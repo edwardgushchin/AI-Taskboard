@@ -1256,6 +1256,8 @@
   "ui.manager_history_pending": "Verlauf konnte nicht gespeichert werden",
   "ui.manager_history_save_failed": "Die Nachricht wurde angenommen, aber der Gesprächsverlauf konnte nicht gespeichert werden. Wiederholen Sie das Speichern über die Warteschlange.",
   "ui.manager_recovery_unknown": "Die Runde hat kein bestätigtes Ergebnis.",
+  "ui.manager_recovery_wait": "Wiederherstellung der Antwort ausstehend",
+  "ui.manager_recovery_stop": "Wiederholung stoppen",
   "ui.manager_recovery_action": "Wiederherstellung Antworten",
   "review_mode.card_question": "Welche Karte ?",
   "review_mode.mode_question": "Welcher Revision Mode?",

@@ -74,9 +74,10 @@ type Run = {
   durationMs?: number;
   lane?: "chat" | "work" | "notice";
   goalId?: string;
-  outcome?: { status: "running" | "completed" | "interrupted"; reason?: string };
+  outcome?: { status: "running" | "recovering" | "completed" | "interrupted"; reason?: string };
   provider?: ProviderTurn;
   recoveryProviders?: ProviderTurn[];
+  checkedRecovery?: true;
 };
 type Turn = { messages: Message[]; items: BoardActivity[]; durationMs?: number; lane?: Run["lane"]; goalId?: string;
   outcome?: Run["outcome"]; recovery?: string };
@@ -289,6 +290,16 @@ export function readManagerRecovery(project: string, file: string) {
   if (!latest?.recovery || !run.message || !latest.messages[0]) return;
   return { ...run, originalMessage: run.message, message: latest.messages[0],
     startedAt: Number(file.slice(0, 13)), id: file.slice(14, -5) };
+}
+
+export function stopManagerRecovery(project: string, file: string, reason: string) {
+  const recovery = readManagerRecovery(project, file);
+  if (!recovery) return;
+  const { startedAt, id, originalMessage, ...run } = recovery;
+  // The queue transaction already holds the runtime lock. The set of unread replies is unchanged.
+  writeJson(join(project, ".tasks", "manager-chat", managerHistoryFile(startedAt, id)), {
+    ...run, message: originalMessage, outcome: { status: "interrupted", reason },
+  });
 }
 
 export function completedManagerAnswer(items: BoardActivity[]) {

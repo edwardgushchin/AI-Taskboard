@@ -1256,6 +1256,8 @@
   "ui.manager_history_pending": "Impossibile salvare la cronologia",
   "ui.manager_history_save_failed": "Il messaggio è stato accettato, ma non è stato possibile salvare la cronologia della conversazione. Riprova dalla coda.",
   "ui.manager_recovery_unknown": "Il turno non ha confermato il risultato.",
+  "ui.manager_recovery_wait": "In attesa di recuperare la risposta",
+  "ui.manager_recovery_stop": "Interrompi i tentativi",
   "ui.manager_recovery_action": "Ristrutturazione risposta",
   "review_mode.card_question": "Quale carta ?",
   "review_mode.mode_question": "Quale modalità di revisione?",

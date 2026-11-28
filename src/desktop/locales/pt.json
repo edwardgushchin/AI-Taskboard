@@ -1256,6 +1256,8 @@
   "ui.manager_history_pending": "Não foi possível guardar o histórico",
   "ui.manager_history_save_failed": "A mensagem foi aceite, mas não foi possível guardar o histórico da conversa. Tente novamente a partir da fila.",
   "ui.manager_recovery_unknown": "A turnê não tem resultado confirmado.",
+  "ui.manager_recovery_wait": "Aguardando a recuperação da resposta",
+  "ui.manager_recovery_stop": "Parar novas tentativas",
   "ui.manager_recovery_action": "Recuperar resposta",
   "review_mode.card_question": "Qual o cartão?",
   "review_mode.mode_question": "Qual é o modo de revisão?",

@@ -6,33 +6,49 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { strToU8, zipSync } from "fflate";
 import { runtimeEntries } from "../src/desktop/board-runtime.ts";
 import { plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "manager-recovery", 110_000, [
-  ["--first"], ["--restart"],
-]);
-const { app, BrowserWindow } = await import("electron");
+const baseline = process.argv.includes("--baseline");
+const phases = baseline ? [["--first"]] : [["--first"], ["--restart"]];
+const { scratch, artifacts } = electronCheck(import.meta.url, "manager-recovery", 110_000, phases);
+const { app, BrowserWindow, nativeImage } = await import("electron");
 const require = createRequire(import.meta.url);
 const node = process.env.TASKBOARD_CHECK_NODE;
 const cliPath = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
-const project = join(scratch, "T-0352-board");
+const project = join(scratch, "Проверка восстановления");
 const other = join(scratch, "other-board");
 const profile = join(scratch, "profile");
 const transcript = join(scratch, "provider.jsonl");
 const fake = join(scratch, "provider.cjs");
+const terminalMarker = join(scratch, "overload-terminal");
+const restartMarker = join(scratch, "restart-provider-ready");
+const lateAnswerMarker = join(scratch, "late-answer-ready");
+const docxPath = join(scratch, "план.docx");
+const pngName = "схема.png";
 const first = process.argv.includes("--first");
-const base = execFileSync("git", ["rev-parse", "HEAD"], { cwd: fileURLToPath(new URL("..", import.meta.url)), encoding: "utf8" }).trim();
+const revision = execFileSync("git", ["rev-parse", "HEAD"], {
+  cwd: fileURLToPath(new URL("..", import.meta.url)), encoding: "utf8",
+}).trim();
 const timeout = "Codex did not respond in time.";
 const capacity = "Selected model is at capacity. Please try a different model.";
+const waiting = "Ожидает восстановления ответа";
+const stopRecovery = "Остановить повтор";
+const stopped = "Ответ остановлен.";
+const manualRecovery = "Восстановить ответ";
 const messages = {
   overload: "Создай карточку для проверки очереди",
   restore: "Подведи итог проверки очереди",
+  late: "Сохрани окончательный ответ после тайм-аута",
   denied: "Смоделируй окончательный отказ",
   drop: "Проверь варианты оптимизации кэша",
   delayed: "Ответь с задержкой",
   stop: "Дождись команды остановки",
+  cancel: "Не повторяй после команды остановки",
+  unknown: "Проверь ход с неизвестным исходом",
+  goal: "Удерживай цель активной во время проверки диалога",
   next: "Ответь на следующее сообщение",
   legacy: "Проверь план по T-0001",
   cache: "Проверь оптимизацию кэша",
@@ -49,6 +65,7 @@ const cacheDraft = plannedDraft({
 });
 const success = "Ход проверен и завершён.";
 const restored = "Сохранённый итог провайдера.";
+const late = "Поздний итог прочитан из истории провайдера.";
 const reconciled = "Текущее состояние подтверждено. Продолжение подготовлено.";
 const rejected = "Провайдер окончательно отклонил запрос.";
 
@@ -66,13 +83,25 @@ function provider() {
   const { spawnSync } = require("node:child_process");
   const { createInterface } = require("node:readline");
   const [log, inputs, ...flags] = process.argv.slice(2);
-  const { messages, draft, cacheDraft, success, restored, reconciled, rejected, capacity } = JSON.parse(inputs);
-  let threadId, turnId, clientId, interruptTimer, mutation, prompt;
+  const {
+    messages, draft, cacheDraft, success, restored, late, reconciled, rejected, capacity,
+    terminalMarker, restartMarker, lateAnswerMarker, baseline,
+  } = JSON.parse(inputs);
+  let threadId, turnId, clientId, interruptTimer, mutation, prompt, goal;
   const send = event => console.log(JSON.stringify(event));
   const record = (event, details = {}) => appendFileSync(log, JSON.stringify({
     event, threadId, turnId, clientId, prompt, pid: process.pid, ...details,
   }) + "\n");
   const history = () => existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").map(JSON.parse) : [];
+  const savedGoal = id => history().findLast(event => event.event === "goal" && event.threadId === id)?.goal ?? null;
+  function status(turn) {
+    if (turn.prompt === messages.unknown) return "unknown";
+    if (turn.prompt === messages.overload && turn.attempt === 1 && !existsSync(terminalMarker)) return "inProgress";
+    if (turn.prompt === messages.drop && turn.attempt === 1 && !existsSync(restartMarker)) return "inProgress";
+    if (turn.prompt === messages.late) return existsSync(lateAnswerMarker) ? "completed" : "inProgress";
+    if (turn.prompt === messages.restore) return "completed";
+    return "interrupted";
+  }
   const notice = (method, params) => send({ method, params: { threadId, turnId, ...params } });
   const done = (status, error) => {
     clearTimeout(interruptTimer);
@@ -125,21 +154,59 @@ function provider() {
       });
       const { tools } = (await response.json()).result;
       result = { data: [{ name: "ai_taskboard", tools: Object.fromEntries(tools.map(tool => [tool.name, tool])) }] };
+    } else if (method === "thread/goal/get") {
+      result = { goal: savedGoal(params.threadId) };
+    } else if (method === "thread/goal/set") {
+      const previous = savedGoal(params.threadId);
+      goal = {
+        objective: params.objective ?? previous?.objective,
+        status: params.status ?? previous?.status,
+      };
+      record("goal", { goal });
+      result = { goal };
+      if (goal.status === "paused" && prompt === messages.goal) {
+        send({ id, result });
+        done("interrupted");
+        return;
+      }
+    } else if (method === "thread/read") {
+      const last = history().findLast(event => event.event === "turn/start" && event.threadId === params.threadId);
+      const active = last && status(last) === "inProgress";
+      result = { thread: { id: params.threadId, status: { type: active ? "active" : "idle" } } };
+    } else if (method === "thread/items/list") {
+      result = { data: [], nextCursor: null };
     } else if (method === "thread/turns/list") {
       threadId = params.threadId;
-      record(method);
-      result = { data: history().filter(event => event.event === "turn/start" && event.threadId === threadId)
-        .toReversed().map(turn => ({ id: turn.turnId, status: turn.prompt === messages.restore ? "completed" : "interrupted",
-          completedAt: Date.now(), itemsView: "full", items: [
-            { type: "userMessage", clientId: turn.clientId },
-            ...(turn.prompt === messages.restore ? [{ type: "agentMessage", phase: "final_answer", text: restored }] : []),
-          ] })) };
+      const turns = history().filter(event => event.event === "turn/start" && event.threadId === threadId).toReversed();
+      record(method, { status: turns[0] && status(turns[0]) });
+      result = {
+        data: turns.map(turn => {
+          const state = status(turn);
+          const answer = turn.prompt === messages.restore ? restored :
+            turn.prompt === messages.late && state === "completed" ? late : undefined;
+          const items = [{ type: "userMessage", clientId: turn.clientId }];
+          if (answer) items.push({ type: "agentMessage", phase: "final_answer", text: answer });
+          return {
+            id: turn.turnId, status: state, completedAt: state === "inProgress" ? null : Date.now(),
+            itemsView: "full", items,
+          };
+        }),
+      };
     } else if (method === "turn/start") {
       prompt = params.input[0].text;
       const attempt = history().filter(event => event.event === method && event.prompt === prompt).length + 1;
       turnId = randomUUID();
       clientId = params.clientUserMessageId;
-      record(method, { attempt, sandbox: params.sandboxPolicy?.type });
+      const attachmentContext = params.additionalContext?.ai_taskboard_attachments?.value;
+      const attachments = attachmentContext ? JSON.parse(attachmentContext).attachments : undefined;
+      record(method, {
+        attempt, sandbox: params.sandboxPolicy?.type,
+        attachments: attachments?.map(({ name, image, path, error }) => ({
+          name, image, path, error,
+          localBytes: path ? readFileSync(path).length : undefined,
+        })),
+        images: params.input.filter(item => item.type === "image").map(item => item.url),
+      });
       send({ id, result: { turn: { id: turnId, status: "inProgress" } } });
       if (prompt === messages.overload || prompt === messages.drop) {
         activity();
@@ -150,10 +217,12 @@ function provider() {
         } });
         if (attempt === 1 && prompt === messages.overload) {
           notice("error", { willRetry: true, error: { message: capacity } });
-          interruptTimer = setTimeout(() => {
-            final(success);
-            done("completed");
-          }, 4200);
+          if (baseline) {
+            interruptTimer = setTimeout(() => {
+              final(success);
+              done("completed");
+            }, 4200);
+          }
         }
       } else if (prompt === messages.restore) {
         activity();
@@ -167,7 +236,7 @@ function provider() {
           final(success);
           done("completed");
         }, 1200);
-      } else if (prompt === messages.stop) {
+      } else if ([messages.stop, messages.cancel, messages.unknown, messages.goal, messages.late].includes(prompt)) {
         activity();
       } else {
         final(reconciled);
@@ -198,6 +267,20 @@ if (first) {
     cli(root, ["init"]);
     cli(root, ["settings", "--stdin"], { autoMode: false });
   }
+  const contentTypes = '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+    '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+    '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>' +
+    '</Types>';
+  const relationships = '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>' +
+    '</Relationships>';
+  const document = '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">' +
+    '<w:body><w:p><w:r><w:t>Контрольный документ</w:t></w:r></w:p></w:body></w:document>';
+  writeFileSync(docxPath, zipSync({
+    "[Content_Types].xml": strToU8(contentTypes),
+    "_rels/.rels": strToU8(relationships),
+    "word/document.xml": strToU8(document),
+  }));
   writeFileSync(join(profile, "appearance.json"), JSON.stringify({ language: "ru" }));
   writeFileSync(fake, "(" + provider.toString() + ")();\n");
 }
@@ -207,7 +290,11 @@ app.setPath("userData", profile);
 app.disableHardwareAcceleration();
 app.requestSingleInstanceLock = () => true;
 globalThis.managerRecoveryClient = {
-  path: node, args: [fake, transcript, JSON.stringify({ messages, draft, cacheDraft, success, restored, reconciled, rejected, capacity })],
+  path: node,
+  args: [fake, transcript, JSON.stringify({
+    messages, draft, cacheDraft, success, restored, late, reconciled, rejected, capacity,
+    terminalMarker, restartMarker, lateAnswerMarker, baseline,
+  })],
   windowsSandbox: "mxc",
 };
 
@@ -231,10 +318,17 @@ const entry = instrument("main", code => code
   .replace("codexStatus, configuredCodex,", "codexStatus,")
   .replace("providerLimitSource, readCodexLimits,", "providerLimitSource,")
   .replaceAll('"./codex-chat.ts"', JSON.stringify(pathToFileURL(chat).href))
+  .replace("shell.openPath(verifyFileLink(link))", "globalThis.managerRecoveryCheck.openFile(verifyFileLink(link))")
   .concat(`
 const configuredCodex = async () => globalThis.managerRecoveryClient;
 const readCodexLimits = async () => ({ provider: "Codex", state: "unknown", windows: [] });
-globalThis.managerRecoveryCheck = { createWindow };
+globalThis.managerRecoveryCheck = {
+  createWindow,
+  openFile(path) {
+    this.openedFile = path;
+    return "";
+  },
+};
 `));
 process.argv.push("--project", project);
 require(entry);
@@ -257,7 +351,8 @@ async function until(read, description, duration = 15_000) {
     if (value) return value;
     await wait(50);
   }
-  throw new Error("Timed out: " + description + "\n" + JSON.stringify(snapshot().slice(-8)));
+  const recent = snapshot().slice(-10).map(({ images, ...event }) => event);
+  throw new Error("Timed out: " + description + "\n" + JSON.stringify(recent));
 }
 async function pin(window) {
   await until(() => evaluate(window, "Boolean(document.querySelector('#board-draft textarea'))"), "manager composer");
@@ -271,13 +366,50 @@ async function prepare(window) {
   await pin(window);
 }
 async function send(window, prompt) {
-  await evaluate(window, `(() => {
+  return evaluate(window, `(() => {
     const form = document.querySelector("#board-draft");
     const input = form.querySelector("textarea[name=request]");
     input.value = ${JSON.stringify(prompt)};
     input.dispatchEvent(new Event("input", { bubbles: true }));
     form.requestSubmit();
   })()`);
+}
+async function sendWithAttachments(window, prompt) {
+  const png = nativeImage.createFromPath(fileURLToPath(new URL("../docs/images/board.png", import.meta.url)))
+    .resize({ width: 180 }).toPNG().toString("base64");
+  await evaluate(window, `(() => {
+    const file = document.createElement("input");
+    file.type = "file";
+    file.id = "qa-docx-file";
+    file.hidden = true;
+    document.body.append(file);
+  })()`);
+  const debug = window.webContents.debugger;
+  debug.attach("1.3");
+  try {
+    const { root } = await debug.sendCommand("DOM.getDocument");
+    const { nodeId } = await debug.sendCommand("DOM.querySelector", {
+      nodeId: root.nodeId, selector: "#qa-docx-file",
+    });
+    assert.ok(nodeId);
+    await debug.sendCommand("DOM.setFileInputFiles", { nodeId, files: [docxPath] });
+  } finally {
+    debug.detach();
+  }
+  const result = await evaluate(window, `(async () => {
+    const file = document.getElementById("qa-docx-file");
+    const bytes = Uint8Array.from(atob(${JSON.stringify(png)}), character => character.charCodeAt(0));
+    const image = new File([bytes], ${JSON.stringify(pngName)}, { type: "image/png" });
+    try {
+      const files = await Promise.all([image, file.files[0]].map(item => window.taskboard.filePayload(item)));
+      return await window.taskboard.boardQueue(${JSON.stringify(project)}, "add", undefined,
+        ${JSON.stringify(prompt)}, false, files);
+    } finally {
+      file.remove();
+    }
+  })()`);
+  assert.ok(result.ok, JSON.stringify(result));
+  return "data:image/png;base64," + png;
 }
 async function clickRecovery(window) {
   return evaluate(window, `(() => {
@@ -287,25 +419,83 @@ async function clickRecovery(window) {
     return Boolean(button);
   })()`);
 }
-async function cacheTimeout(window, click = false) {
+async function recoveryAt(window, prompt) {
   return evaluate(window, `(() => {
-    const shouldClick = ${JSON.stringify(click)};
     const log = document.querySelector(${JSON.stringify(logSelector)});
     const status = [...log?.querySelectorAll(".manager-recovery") ?? []].find(node => {
       const message = node.closest(".chat-run")?.previousElementSibling;
-      return message?.innerText?.includes(${JSON.stringify(messages.drop)}) &&
-        node.innerText.includes(${JSON.stringify(timeout)}) &&
-        !node.innerText.includes(${JSON.stringify(capacity)});
+      return message?.innerText?.includes(${JSON.stringify(prompt)});
     });
-    const button = status?.querySelector("button");
-    if (!button || (shouldClick && button.disabled)) return false;
-    if (shouldClick) button.click();
-    return true;
+    return status?.innerText ?? "";
   })()`);
+}
+async function recoveryWaiting(window) {
+  return evaluate(window, `document.querySelector("#board-draft")?.innerText?.includes(${JSON.stringify(waiting)})`);
+}
+async function queueSummary(window) {
+  const queue = await api(window, "boardQueue", project, "list");
+  assert.ok(queue.ok, JSON.stringify(queue));
+  return queue.data.map(({ id, draft, recovery, retryAt, inFlight, failed }) => ({ id, draft, recovery, retryAt, inFlight, failed }));
+}
+async function dialogueState(window) {
+  const dom = await evaluate(window, `(() => {
+    const log = document.querySelector(${JSON.stringify(logSelector)});
+    return {
+      text: log?.innerText, top: log?.scrollTop, height: log?.clientHeight, scrollHeight: log?.scrollHeight,
+      runs: [...log?.querySelectorAll(".chat-run-final, [data-actor]") ?? []].map(row => ({
+        type: row.className, id: row.dataset.messageId ?? row.dataset.chatAnchor, hidden: row.hidden,
+        text: row.innerText, content: row.textContent, deferred: row.closest(".chat-run")?.style.contentVisibility,
+      })),
+    };
+  })()`);
+  const turns = (await outcomes(window)).filter(turn => turn.messages.some(message => message.text === messages.overload));
+  return {
+    dom, queue: await queueSummary(window),
+    history: turns.map(turn => ({
+      users: turn.messages.map(({ clientId, text }) => ({ clientId, text })),
+      finals: turn.items.filter(item => item.phase === "final_answer").map(({ id, text }) => ({ id, text })),
+      outcome: turn.outcome,
+    })),
+  };
+}
+async function hasScheduledStop(window, click = false) {
+  return evaluate(window, `(() => {
+    const label = ${JSON.stringify(stopRecovery)};
+    const button = [...document.querySelectorAll("#board-draft button")].find(button =>
+      !button.disabled && [button.innerText, button.ariaLabel, button.title].includes(label));
+    if (${JSON.stringify(click)}) button?.click();
+    return Boolean(button);
+  })()`);
+}
+async function openAttachments(window) {
+  assert.ok(await evaluate(window, `(() => {
+    const entry = [...document.querySelectorAll('#board-draft [data-actor="user"]')].find(entry =>
+      entry.innerText.includes(${JSON.stringify(messages.overload)}));
+    const image = entry?.querySelector('button.chat-attachment img');
+    image?.closest("button").click();
+    return Boolean(image);
+  })()`));
+  await until(() => evaluate(window,
+    'document.querySelector(".image-preview[open] .image-preview-stage img")?.naturalWidth === 180'), "image opened");
+  await evaluate(window, 'document.querySelector(".image-preview[open]").close()');
+  assert.ok(await evaluate(window, `(() => {
+    const attachment = [...document.querySelectorAll('button.chat-attachment')].find(button =>
+      button.innerText.includes("план.docx"));
+    attachment?.click();
+    return Boolean(attachment);
+  })()`));
+  await until(() => globalThis.managerRecoveryCheck.openedFile === docxPath, "verified DOCX path passed to shell");
 }
 async function capture(window, name) {
   window.show();
-  await evaluate(window, `document.querySelector(${JSON.stringify(logSelector)}).scrollTo(0, 1000000)`);
+  await evaluate(window, `(async () => {
+    const resize = document.querySelector("#board-draft .board-chat-resize");
+    for (let i = 0; i < 5; i++) {
+      resize?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
+      await new Promise(resolve => setTimeout(resolve, 220));
+    }
+    document.querySelector(${JSON.stringify(logSelector)}).scrollTo(0, 1000000);
+  })()`);
   await wait(120);
   const image = await window.webContents.capturePage();
   assert.deepEqual(image.getSize(), { width: 1280, height: 800 });
@@ -342,75 +532,196 @@ const replyCount = (turns, prompt) => turns.filter(turn => turn.messages.some(me
   .flatMap(turn => turn.items.filter(item => item.phase === "final_answer" && item.status === "completed"));
 
 void app.whenReady().then(async () => {
-  console.log(first ? "Manager recovery: live check." : "Manager recovery: restart check.");
+  console.log(baseline ? "Manager recovery: baseline check." : first
+    ? "Manager recovery: live check." : "Manager recovery: restart check.");
   const window = await until(() => BrowserWindow.getAllWindows()[0], "first window");
   await prepare(window);
   if (first) {
     const twin = globalThis.managerRecoveryCheck.createWindow([project, other], project).window;
     await prepare(twin);
-    await send(window, messages.overload);
+    const settings = cli(project, ["settings"]);
+    assert.equal(settings.autoMode, false);
+    const activeGoal = baseline ? undefined : api(window, "boardRequest", messages.goal, [], project, true)
+      .catch(error => ({ ok: false, error: error.message }));
+    const goalRunning = async () => (await api(window, "boardHistory", project, null, "work")).data.goalRunning;
+    if (activeGoal) {
+      await until(goalRunning, "active goal");
+      assert.equal(starts(messages.goal).length, 1);
+    }
+
+    const png = await sendWithAttachments(window, messages.overload);
+    const providerAttachments = parts => {
+      assert.deepEqual(parts.images, [png]);
+      assert.deepEqual(parts.attachments, [
+        { name: pngName, image: true },
+        { name: "план.docx", image: false, path: docxPath, localBytes: readFileSync(docxPath).length },
+      ]);
+    };
     await until(() => starts(messages.overload).length === 1, "first provider attempt");
+    providerAttachments(starts(messages.overload)[0]);
     await until(() => contains(window, "Сверяю состояние очереди."), "live commentary");
-    assert.equal(await contains(window, "Восстановить ответ"), false);
+    assert.equal(await contains(window, manualRecovery), false);
+    const originalMutation = () => cli(project, ["list", "--compact"]).tasks.filter(task => task.title === title);
+    if (baseline) {
+      await until(() => contains(window, timeout, capacity, manualRecovery), "baseline timeout and manual recovery action");
+      await until(() => contains(twin, timeout, capacity, manualRecovery), "baseline timeout in second window");
+      assert.equal(await recoveryWaiting(window), false);
+      assert.equal(starts(messages.overload).length, 1);
+      assert.equal(originalMutation().length, 1);
+      await capture(window, "before");
+      await openAttachments(window);
+      await until(released, "provider and writer released on baseline");
+      console.log("Baseline: the same text, image and DOCX produced a visible timeout and manual recovery.");
+      app.exit(0);
+      return;
+    }
+
+    await until(() => recoveryWaiting(window), "scheduled recovery in original window");
+    await until(() => recoveryWaiting(twin), "scheduled recovery in second window");
+    for (const view of [window, twin]) {
+      assert.equal(await contains(view, timeout), false);
+      assert.equal(await contains(view, manualRecovery), false);
+    }
+    const original = starts(messages.overload)[0];
+    await until(() => snapshot().some(event => event.event === "thread/turns/list" &&
+      event.threadId === original.threadId && event.status === "inProgress"), "read in-progress provider history");
+    await until(() => hasScheduledStop(window), "cancellable wait after first history check");
     await capture(window, "waiting");
-    await until(() => contains(window, timeout, capacity, "Восстановить ответ"), "persisted timeout in original window");
-    await until(() => contains(twin, timeout, capacity, "Восстановить ответ"), "same timeout in second window");
-    assert.equal(await contains(window, "Выполнено"), false);
-    assert.equal(cli(project, ["list", "--compact"]).tasks.filter(task => task.title === title).length, 1, JSON.stringify(snapshot().slice(-5)));
-    await capture(window, "interrupted");
+    assert.equal(starts(messages.overload).length, 1);
+    assert.equal(originalMutation().length, 1);
     await api(twin, "selectTab", other);
     await until(async () => (await api(twin, "bootstrap")).board?.project === other, "other board selected");
     await api(twin, "selectTab", project);
-    await until(async () => (await api(twin, "bootstrap")).board?.project === project, "original board selected");
+    await until(async () => (await api(twin, "bootstrap")).board?.project === project, "original board selected again");
     await pin(twin);
-    await until(() => contains(twin, timeout, capacity), "timeout after board switch");
-    await Promise.all([clickRecovery(window), clickRecovery(twin)]);
-    await until(async () => settled() && await contains(window, reconciled), "recovered reply");
-    await until(() => contains(twin, reconciled), "same recovered reply in second window");
+    assert.equal(starts(messages.overload).length, 1);
+    writeFileSync(terminalMarker, "");
+
+    try {
+      await until(async () => settled() && await contains(window, reconciled), "automatically recovered reply");
+    } catch (error) {
+      const jobs = await queueSummary(window);
+      console.error("Recovery state:", JSON.stringify({ now: Date.now(), jobs, dialogue: await text(window) }));
+      throw error;
+    }
+    try {
+      for (const view of [window, twin]) {
+        await until(async () => {
+          const snapshot = await dialogueState(view);
+          return snapshot.history.length === 1 && snapshot.history[0].finals.length === 1 &&
+            snapshot.dom.runs.some(row => row.content.includes(reconciled));
+        }, "one persisted answer mounted in each window");
+        view.show();
+        view.focus();
+        await until(async () => {
+          const visible = await text(view);
+          return visible.split(messages.overload).length === 2 && visible.split(reconciled).length === 2;
+        }, "one visible owner message and one answer in the foreground window");
+      }
+    } catch (error) {
+      console.error("Dialogue states:", JSON.stringify(await Promise.all([window, twin].map(dialogueState))));
+      throw error;
+    }
     const turns = await outcomes(window);
-    assert.equal(turns.flatMap(turn => turn.messages).filter(message => message.text === messages.overload).length, 1);
+    const saved = turns.flatMap(turn => turn.messages).filter(message => message.text === messages.overload);
+    assert.equal(saved.length, 1);
     assert.equal(replyCount(turns, messages.overload).length, 1);
-    assert.equal(starts(messages.overload).length, 2);
-    assert.equal(starts(messages.overload)[1].sandbox, "readOnly");
-    // The provider can disconnect before it reads the result of the original mutation.
-    // The card count above confirms that mutation committed before recovery began.
+    assert.equal(saved[0].files[0].url, png);
+    assert.equal(saved[0].files[1].link.path, docxPath);
+    const attempts = starts(messages.overload);
+    assert.equal(attempts.length, 2);
+    assert.equal(attempts[1].sandbox, "readOnly");
+    assert.notEqual(attempts[1].clientId, attempts[0].clientId);
+    providerAttachments(attempts[1]);
     const recoveryMutations = snapshot().filter(event => event.event === "mutation" && event.safe);
     assert.equal(recoveryMutations.length, 1);
     assert.equal(recoveryMutations[0].result?.success, false);
-    assert.equal(cli(project, ["list", "--compact"]).tasks.filter(task => task.title === title).length, 1);
+    assert.equal(originalMutation().length, 1);
+    assert.ok(await goalRunning());
+    assert.equal(starts(messages.goal).length, 1);
+    assert.ok(!snapshot().some(event => event.event === "turn/interrupt"));
+    await openAttachments(window);
     await capture(window, "recovered");
-    await until(released, "providers and writer released after timeout and recovery");
-    console.log("Manager recovery: both windows, switch and protected recovery passed.");
+    const pause = await api(window, "boardGoal", "pause");
+    assert.ok(pause.ok, JSON.stringify(pause));
+    const endedGoal = await activeGoal;
+    assert.ok(endedGoal.ok, JSON.stringify(endedGoal));
+    await until(released, "providers and writer released after goal and recovery");
+    console.log("Recovery: attachments, one guarded retry, both windows, active goal and manual board mode passed.");
+
     await send(window, messages.restore);
     await until(async () => settled() && await contains(window, restored), "saved answer recovered after transport loss");
     assert.equal(starts(messages.restore).length, 1);
     assert.equal(replyCount(await outcomes(window), messages.restore).length, 1);
     await until(released, "providers and writer released after provider history lookup");
-    console.log("Manager recovery: provider history restored.");
+
+    await send(window, messages.late);
+    await until(() => recoveryWaiting(window), "late provider answer waiting");
+    writeFileSync(lateAnswerMarker, "");
+    await until(async () => settled() && await contains(window, late), "late answer restored without a new turn");
+    assert.equal(starts(messages.late).length, 1);
+    assert.equal(replyCount(await outcomes(window), messages.late).length, 1);
+
     await send(window, messages.delayed);
     await until(() => starts(messages.delayed).length === 1, "delayed provider turn");
-    await wait(300);
     const delayed = (await outcomes(window)).find(turn => turn.messages.some(message => message.text === messages.delayed));
     assert.equal(delayed?.outcome?.status, "running");
     await until(async () => settled() && await contains(window, success), "provider recovered before timeout");
+    assert.equal(starts(messages.delayed).length, 1);
+
     await send(window, messages.stop);
-    await until(() => evaluate(window, `document.querySelector("#board-draft .chat-send")?.ariaLabel?.includes("Остановить") && !document.querySelector("#board-draft .chat-send").disabled`), "stop button enabled");
+    await until(() => evaluate(window,
+      'document.querySelector("#board-draft .chat-send")?.ariaLabel?.includes("Остановить") && !document.querySelector("#board-draft .chat-send").disabled'),
+    "active stop button enabled");
     await evaluate(window, 'document.querySelector("#board-draft .chat-send").click()');
     await until(async () => settled() && snapshot().some(event => event.event === "turn/interrupt"), "interrupted by user");
-    await until(released, "providers and writer released after stop");
+    await until(released, "providers and writer released after active stop");
+    assert.equal(starts(messages.stop).length, 1);
+
+    await send(window, messages.cancel);
+    await until(() => recoveryWaiting(window), "scheduled stop control");
+    const cancelJob = await until(async () => (await queueSummary(window)).find(job =>
+      job.draft === messages.cancel && job.retryAt && !job.inFlight), "cancelable queue entry");
+    await until(() => hasScheduledStop(window, true), "scheduled stop clicked");
+    try {
+      await until(async () => !(await recoveryWaiting(window)) && !(await recoveryWaiting(twin)), "scheduled stop in both windows");
+      await until(async () => (await recoveryAt(window, messages.cancel)).includes(stopped), "cancellation in original history");
+      await until(async () => (await recoveryAt(twin, messages.cancel)).includes(stopped), "cancellation in second window history");
+    } catch (error) {
+      const progress = await evaluate(window, 'document.querySelector("#board-draft .draft-progress")?.textContent');
+      console.error("Cancellation state:", JSON.stringify({ cancelJob, jobs: await queueSummary(window), progress }));
+      throw error;
+    }
+    assert.ok(!(await queueSummary(window)).some(job => job.id === cancelJob.id));
+    await wait(Math.max(0, cancelJob.retryAt - Date.now()) + 200);
+    assert.equal(starts(messages.cancel).length, 1);
+    assert.equal(replyCount(await outcomes(window), messages.cancel).length, 0);
+    await until(released, "providers and writer released after scheduled stop");
+
+    await send(window, messages.unknown);
+    await until(() => recoveryWaiting(window), "unknown outcome queued");
+    await until(async () => (await recoveryAt(window, messages.unknown)).includes(manualRecovery), "bounded recovery exhausted", 30_000);
+    const unknown = starts(messages.unknown);
+    assert.equal(unknown.length, 1);
+    const unknownOutcome = (await recoveryAt(window, messages.unknown)).replace(manualRecovery, "").trim();
+    assert.ok(unknownOutcome);
+    assert.ok(snapshot().filter(event => event.event === "thread/turns/list" &&
+      event.threadId === unknown[0].threadId && event.status === "unknown").length >= 2);
+
     await send(window, messages.denied);
-    await until(async () => settled() && await contains(window, rejected), "provider rejected");
-    await send(window, messages.drop);
-    await until(async () => settled() && await cacheTimeout(window), "plain connection timeout");
-    assert.equal(cli(project, ["list", "--compact"]).tasks.filter(task => task.title === cacheTitle).length, 1);
+    await until(async () => {
+      if (!settled()) return false;
+      const status = await recoveryAt(window, messages.denied);
+      return status.includes(rejected) && status.includes(manualRecovery);
+    }, "provider rejection and manual recovery in saved dialogue");
+    assert.equal(starts(messages.denied).length, 1);
+    assert.equal(await recoveryWaiting(window), false);
+
     await send(window, messages.next);
     await until(async () => settled() && replyCount(await outcomes(window), messages.next).length === 1, "next ordinary request");
-    const turnsBeforeRestart = await outcomes(window);
-    const drop = turnsBeforeRestart.find(turn => turn.messages.some(message => message.text === messages.drop));
-    assert.equal(drop.outcome.status, "interrupted");
-    assert.ok(drop.outcome.reason.includes(timeout));
-    assert.ok(!drop.outcome.reason.includes(capacity));
+    assert.equal(starts(messages.cancel).length, 1);
     await until(released, "providers and writer released after next request");
+
     const folder = join(project, ".tasks", "manager-chat");
     const legacyExamples = [
       [1, messages.legacy, "2026-11-23T20:27:00+03:00", 180000],
@@ -421,25 +732,27 @@ void app.whenReady().then(async () => {
       const items = offset === 2 ? [{
         id: randomUUID(), type: "mcpToolCall", title: "ai_taskboard / expert_list", status: "completed", text: "",
       }] : [];
-      writeFileSync(join(folder, `${Date.now() + 100 * offset}-${randomUUID()}.json`), JSON.stringify({
+      writeFileSync(join(folder, (Date.now() + 100 * offset) + "-" + randomUUID() + ".json"), JSON.stringify({
         lane: "chat", message: { text: prompt, files: [], at }, items, durationMs,
+        ...(offset === 3 ? { outcome: { status: "interrupted", reason: timeout } } : {}),
       }));
     }
-    await until(async () => await contains(window, messages.cache) && await cacheTimeout(window),
-      "same cache timeout after background history refresh");
-    await api(twin, "selectTab", other);
-    await until(async () => (await api(twin, "bootstrap")).board?.project === other, "other board selected after cache timeout");
-    await api(twin, "selectTab", project);
-    await prepare(twin);
-    await until(() => cacheTimeout(twin), "same cache timeout after switching back");
+    await send(window, messages.drop);
+    await until(() => recoveryWaiting(window), "automatic job persisted before exit");
+    assert.equal(starts(messages.drop).length, 1);
+    assert.equal(starts(messages.legacy).length, 0);
+    assert.equal(starts(messages.cache).length, 0);
+    await until(settled, "dialogue idle before restart with a scheduled recovery");
+    console.log("Recovery: retained answer, provider wait, active stop, queued stop, unknown outcome, denial and next request passed.");
   } else {
-    await until(() => contains(window, restored, timeout, messages.cache), "restored transcript after Electron restart");
-    await until(() => cacheTimeout(window), "same cache timeout after Electron restart");
-    const applied = cli(project, ["list", "--compact"]).tasks.filter(task => task.title === cacheTitle);
-    assert.equal(applied.length, 1);
-    assert.ok(await cacheTimeout(window, true));
+    assert.equal(starts(messages.drop).length, 1);
+    assert.equal(starts(messages.cancel).length, 1);
+    assert.equal(starts(messages.legacy).length, 0);
+    assert.equal(starts(messages.cache).length, 0);
+    await until(() => recoveryWaiting(window), "pending automatic job restored after restart");
+    writeFileSync(restartMarker, "");
     await until(async () => settled() && replyCount(await outcomes(window), messages.drop).length === 1,
-      "one answer for the cache request after recovery");
+      "one answer after automatic recovery across restart");
     const cacheTurns = (await outcomes(window)).filter(turn => turn.messages.some(message => message.text === messages.drop));
     assert.equal(cacheTurns.flatMap(turn => turn.messages).length, 1);
     assert.equal(cacheTurns[0].outcome.status, "completed");
@@ -449,14 +762,19 @@ void app.whenReady().then(async () => {
     const blocked = snapshot().filter(event => event.event === "mutation" && event.prompt === messages.drop && event.safe);
     assert.equal(blocked.length, 1);
     assert.equal(blocked[0].result?.success, false);
-    const after = cli(project, ["list", "--compact"]).tasks.filter(task => task.title === cacheTitle);
-    assert.deepEqual(after.map(task => task.id), applied.map(task => task.id));
+    assert.equal(cli(project, ["list", "--compact"]).tasks.filter(task => task.title === cacheTitle).length, 1);
+
     const turns = await outcomes(window);
     assert.equal(replyCount(turns, messages.restore).length, 1);
+    assert.equal(replyCount(turns, messages.overload).length, 1);
+    assert.equal(starts(messages.cancel).length, 1);
     const legacy = turns.filter(turn => turn.messages.some(message => [messages.legacy, messages.cache].includes(message.text)));
     assert.equal(legacy.length, 3);
-    assert.ok(legacy.every(turn => turn.recovery && !turn.outcome?.reason));
+    assert.ok(legacy.every(turn => turn.recovery));
+    assert.ok(legacy.some(turn => turn.outcome?.reason === timeout));
     assert.ok(await contains(window, "Итог хода не подтверждён."));
+    assert.equal(starts(messages.legacy).length, 0);
+    assert.equal(starts(messages.cache).length, 0);
     for (const [index, turn] of legacy.entries()) {
       const id = turn.recovery;
       const result = await api(window, "boardQueue", project, "recover", undefined, id);
@@ -468,45 +786,54 @@ void app.whenReady().then(async () => {
     const recoveredLegacy = await outcomes(window);
     assert.equal(replyCount(recoveredLegacy, messages.legacy).length, 2);
     assert.equal(replyCount(recoveredLegacy, messages.cache).length, 1);
-    await until(released, "providers and writer released after legacy recovery");
+    await until(released, "all providers and dialogue writer released");
     assert.equal(cli(project, ["list", "--compact"]).tasks.filter(task => task.title === title).length, 1);
-    const paths = [
-      "scripts/check-manager-recovery.mjs", "scripts/electron-check.mjs", "tests/fixtures/planned-draft.ts",
-      "src/desktop/main.ts", "src/desktop/codex-chat.ts",
-      "src/desktop/manager-history.ts", "src/desktop/renderer.js", "src/desktop/chat.js", "src/desktop/styles.css",
-      "src/desktop/locales/en.json", "src/desktop/locales/ru.json",
-    ];
-    const digest = path => createHash("sha256").update(readFileSync(new URL("../" + path, import.meta.url))).digest("hex");
-    writeFileSync(join(artifacts, "report.md"), [
-      "# Восстановление ответа менеджера",
-      "",
-      `Windows ${process.arch}, Electron ${process.versions.electron}, Chromium ${process.versions.chrome}, Node ${process.versions.node}.`,
-      `База рабочей копии \`${base}\`. Непосредственно проверенные исходники ниже (SHA-256 рабочих файлов, сырые байты).`,
-      "",
-      "Команда",
-      "",
-      "\`\`\`powershell",
-      "node scripts/check-manager-recovery.mjs --artifacts .tasks/qa/manager-recovery",
-      "\`\`\`",
-      "",
-      "- Два окна показали одно и то же прерывание после сообщений о перегрузке. Ожидающий ход показывал промежуточное сообщение и не предлагал восстановление.",
-      "- Стенд воспроизводит интервал исходного сбоя в уменьшенном масштабе. Тайм-аут 2,8 с в копии исходника истекает раньше запланированного повтора через 4,2 с. Настройки модели сохранены.",
-      "- Два одновременных нажатия запустили один сеанс восстановления. Запись сохранила одну реплику и один итог. После попытки повторить уже применённый вызов инструмента на доске осталась одна карточка.",
-      "- Провайдер с сохранённым итогом разорвал соединение. Из его истории восстановился один ответ без нового запуска. Ответ сохранился после перезапуска Electron.",
-      "- Проверены возобновившийся провайдер, окончательный отказ, отдельный тайм-аут без ошибки перегрузки, штатная кнопка остановки и обычное следующее сообщение.",
-      "- После тайм-аута, восстановления и остановки проверено завершение процессов App Server и освобождение записи manager:dialogue.",
-      "- Для одной новой реплики об оптимизации кэша причина обычного тайм-аута осталась видна после фонового обновления, смены проекта и перезапуска Electron. Кнопка этой реплики восстановила ровно один итог. Повторное создание карточки отклонено, исходная карточка сохранила свой ID.",
-      "- Для двух синтетических старых реплик по T-0001 и старой реплики про оптимизацию кэша проверен повтор с точным исходным текстом без выдуманной диагностики.",
-      "- Linux и macOS не запускались. Стенд использует тот же JavaScript и IPC, но Windows-поведение окон и упакованная сборка на других ОС здесь не проверены.",
-      "",
-      ...paths.map(path => `- \`${digest(path)}\` \`${path}\``),
-      "",
-      ...readdirSync(artifacts).filter(name => name.endsWith(".png")).sort().map(name => `- [${name}](${name})`),
-      "",
-    ].join("\n"));
+    console.log("Recovery: pending and canceled jobs, previous errors and resource release after restart passed.");
+    saveReport();
   }
   app.quit();
 }).catch(error => {
   console.error(error);
   app.exit(1);
 });
+
+function saveReport() {
+  const paths = [
+    "scripts/check-manager-recovery.mjs", "scripts/electron-check.mjs", "tests/fixtures/planned-draft.ts",
+    "docs/images/board.png", "src/desktop/main.ts", "src/desktop/codex-chat.ts", "src/desktop/codex-queued-turn.ts",
+    "src/desktop/manager-history.ts", "src/desktop/renderer.js", "src/desktop/chat.js", "src/desktop/styles.css",
+    "src/desktop/locales/en.json", "src/desktop/locales/ru.json",
+  ];
+  const digest = path => createHash("sha256").update(readFileSync(path)).digest("hex");
+  writeFileSync(join(artifacts, "report.md"), [
+    "# Автоматическое восстановление ответа менеджера в Windows",
+    "",
+    process.platform + " " + process.arch + ", Electron " + process.versions.electron +
+      ", Chromium " + process.versions.chrome + ", Node Electron " + process.versions.node + ".",
+    "Проверенная ревизия рабочей копии " + revision + ". Ниже SHA-256 сырых байтов файлов проверенного снимка.",
+    "",
+    "Команда",
+    "",
+    "\x60\x60\x60powershell",
+    "node scripts/check-manager-recovery.mjs --artifacts .tasks/qa/T-0371/after",
+    "\x60\x60\x60",
+    "",
+    "- В двух окнах 1280×800 после сокращённого локального тайм-аута появилась нейтральная отметка ожидания. Пока тестовый провайдер сообщал об активном ходе, повтор не запускался. После подтверждённого завершения запустился один сеанс восстановления с доступом только для чтения.",
+    "- На продуктовой базе 84f19dd0b4b699c3466559182619a20603352c26 та же реплика с PNG и DOCX показывала ошибку и действие ручного восстановления. Для повтора на этой базе используется новый стенд с аргументом `--baseline`.",
+    "- Одна реплика содержит вложенные PNG и DOCX. Провайдер получил те же байты изображения и доступный путь к DOCX в обоих ходах. После восстановления открылись просмотрщик изображения и путь к проверенному документу через тестовый обработчик системного открытия.",
+    "- Провайдер попытался повторить уже применённое создание карточки. Доска отклонила вызов в сеансе восстановления. В истории осталась одна реплика и один итог, на доске одна карточка. В обоих окнах итог одинаковый.",
+    "- Цель оставалась активна во время восстановления диалога. Автоматизация доски была выключена. Переключение второй вкладки не создало конкурирующего хода. История и текст ответа присутствовали в DOM обоих окон. Видимое содержимое проверено, когда каждое окно было на переднем плане, после отложенной отрисовки Chromium.",
+    "- Проверены сохранённый итог без нового хода, поздний итог после постановки в очередь, внутреннее ожидание провайдера, остановка текущего хода и окончательный отказ. После отмены запланированного повтора очередь очистилась, в обоих окнах показалось «Ответ остановлен.», новый ход не запустился после срока. При неизвестном исходе попытки сверки завершились с причиной и кнопкой восстановления.",
+    "- Новый запланированный повтор восстановился после штатного перезапуска Electron. Отмена пережила перезапуск. Три старые реплики, включая сохранённый тайм-аут, остались доступны для ручного восстановления и сами не отправились.",
+    "- После повторных циклов проверены завершение процессов тестового App Server и освобождение записи manager:dialogue. Данные тестовых досок и профиль создаёт и удаляет штатная обёртка Electron.",
+    "- Тест использует сокращённый тайм-аут 2,8 с, локального тестового провайдера и подмену вызова открытия DOCX после штатной проверки пути. Linux, macOS, установленная сборка и живой провайдер в этом сценарии не запускались.",
+    "",
+    ...paths.map(path => {
+      const file = fileURLToPath(new URL("../" + path, import.meta.url));
+      return "- \x60" + digest(file) + "\x60 \x60" + path + "\x60";
+    }),
+    "",
+    ...readdirSync(artifacts).filter(name => name.endsWith(".png")).sort().map(name => "- [" + name + "](" + name + ")"),
+    "",
+  ].join("\n"));
+}

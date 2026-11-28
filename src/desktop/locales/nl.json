@@ -1256,6 +1256,8 @@
   "ui.manager_history_pending": "Geschiedenis kon niet worden opgeslagen",
   "ui.manager_history_save_failed": "Het bericht is geaccepteerd, maar de gespreksgeschiedenis kon niet worden opgeslagen. Probeer het opnieuw vanuit de wachtrij.",
   "ui.manager_recovery_unknown": "De ronde heeft geen bevestigd resultaat.",
+  "ui.manager_recovery_wait": "Wacht op herstel van het antwoord",
+  "ui.manager_recovery_stop": "Nieuwe pogingen stoppen",
   "ui.manager_recovery_action": "Reactie herstellen",
   "review_mode.card_question": "Welke kaart?",
   "review_mode.mode_question": "Welke beoordelingsmodus?",
