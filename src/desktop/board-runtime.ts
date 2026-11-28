@@ -105,11 +105,12 @@ function liveEntries(entries: RuntimeEntry[]) {
   return live;
 }
 
-function queueRestart(entries: RuntimeEntry[], slot: RuntimeEntry, quotaPaused?: boolean) {
+function queueRestart(entries: RuntimeEntry[], slot: RuntimeEntry, limit?: "quota" | "budget") {
   const { task, revision, restart, continuation, newThread } = slot;
-  if (slot.kind !== "slot" || !task || revision === undefined || (!restart && !quotaPaused) ||
+  if (slot.kind !== "slot" || !task || revision === undefined || (!restart && !limit) ||
       entries.some(entry => entry.kind === "queue" && entry.task === task)) return;
-  entries.push({ id: slot.id, kind: "queue", owner: 0, task, revision, restart, continuation, quotaPaused, newThread });
+  entries.push({ id: slot.id, kind: "queue", owner: 0, task, revision, restart, continuation,
+    quotaPaused: limit === "quota" || undefined, newThread });
 }
 
 export function rememberExecutor(project: string, task: QueuedTask, cwd: string,
@@ -340,7 +341,7 @@ export function registerRuntime(project: string, value: Omit<RuntimeEntry, "id" 
     return true;
   });
   if (!accepted) return;
-  const release = (restart: boolean | "quota" = false) => runtimeTransaction(project, entries => {
+  const release = (restart: boolean | "quota" | "budget" = false) => runtimeTransaction(project, entries => {
     const index = entries.findIndex(entry => entry.id === id);
     if (index >= 0) {
       const [entry] = entries.splice(index, 1);
@@ -350,14 +351,15 @@ export function registerRuntime(project: string, value: Omit<RuntimeEntry, "id" 
         if (previous >= 0) entries.splice(previous, 1);
         entries.push({ id: "executor-release:" + entry.id, owner: 0, kind: "executor-release", releasedAt: Date.now() });
       }
-      if (restart === "quota") {
+      const limit = typeof restart === "string" ? restart : undefined;
+      if (limit) {
         const queued = entries.find(candidate => candidate.kind === "queue" && candidate.task === entry.task);
         if (queued) {
-          queued.quotaPaused = true;
+          queued.quotaPaused = limit === "quota" || undefined;
           if (!queued.writeProbeRetry) delete queued.turnRequest;
         }
       }
-      if (restart) queueRestart(entries, entry, restart === "quota" || undefined);
+      if (restart) queueRestart(entries, entry, limit);
     }
   });
   return Object.assign(release, { id, run: <T>(callback: () => T) => context.run(id, callback) });

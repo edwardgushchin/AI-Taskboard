@@ -1,0 +1,413 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { release } from "node:os";
+import { dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { electronCheck } from "./electron-check.mjs";
+import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
+
+const { scratch, artifacts } = electronCheck(import.meta.url, "executor-budget", 150_000);
+const require = createRequire(import.meta.url);
+const { app, BrowserWindow, dialog } = require("electron");
+const { transformSync } = require("esbuild");
+const { runtimeEntries } = require("../src/desktop/board-runtime.ts");
+const { executorExpertTools } = require("../src/desktop/expert-tools.ts");
+const root = fileURLToPath(new URL("../", import.meta.url));
+const node = process.env.TASKBOARD_CHECK_NODE;
+const project = join(scratch, "board");
+const profile = join(scratch, "profile");
+const directory = join(scratch, "provider");
+const threadId = "01900000-0000-7000-8000-000000000001";
+const ledgerPath = join(directory, "events.jsonl");
+const title = "Исполнитель · остановка по суточному бюджету";
+
+function providerMain() {
+  const { appendFileSync, existsSync, readFileSync, writeFileSync } = require("node:fs");
+  const { createInterface } = require("node:readline");
+  const { execFileSync } = require("node:child_process");
+  const { join } = require("node:path");
+  const [directory, threadId, tools] = process.argv.slice(2);
+  const rollout = join(directory, "rollout.jsonl");
+  const ledger = join(directory, "events.jsonl");
+  const turnId = "01900000-0000-7000-8000-" + String(process.pid).padStart(12, "0");
+  let cwd;
+  const write = (path, value) => appendFileSync(path, JSON.stringify(value) + "\n");
+  const send = value => process.stdout.write(JSON.stringify(value) + "\n");
+  const event = (type, fields) => write(rollout, {
+    type: "event_msg", timestamp: new Date().toISOString(), payload: { type, ...fields },
+  });
+  const marker = label => join(directory, process.pid + "-" + label);
+  const trace = (type, data = {}) => write(ledger, { type, pid: process.pid, turnId, ...data });
+  const notify = (method, params) => send({ method, params: { threadId, ...params } });
+  const counts = (totalTokens, lastTokens) => {
+    const tokens = count => ({
+      totalTokens: count, inputTokens: count, cachedInputTokens: 0,
+      cacheWriteInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0,
+    });
+    notify("thread/tokenUsage/updated", { turnId, tokenUsage: { total: tokens(totalTokens), last: tokens(lastTokens) } });
+    event("token_count", { info: {
+      total_token_usage: { total_tokens: totalTokens, input_tokens: totalTokens, cached_input_tokens: 0, output_tokens: 0 },
+      last_token_usage: { total_tokens: lastTokens, input_tokens: lastTokens, cached_input_tokens: 0, output_tokens: 0 },
+    } });
+    trace("spend", { totalTokens });
+  };
+  const requests = createInterface({ input: process.stdin });
+  requests.on("line", line => {
+    const { id, method, params } = JSON.parse(line);
+    if (id === undefined) return;
+    trace("request", { method });
+    let result = {};
+    switch (method) {
+      case "command/exec": {
+        const [file, ...args] = params.command;
+        const stdout = execFileSync(file, args, {
+          cwd: params.cwd, env: { ...process.env, ...params.env }, encoding: "utf8", windowsHide: true,
+        });
+        result = { exitCode: 0, stdout, stderr: "" };
+        break;
+      }
+      case "config/read":
+        result = { config: { mcp_servers: { ai_taskboard: {} } } };
+        break;
+      case "mcpServerStatus/list":
+        result = { data: [{ name: "ai_taskboard", tools: JSON.parse(tools) }] };
+        break;
+      case "thread/start":
+      case "thread/resume":
+        cwd = params.cwd;
+        result = {
+          thread: { id: params.threadId ?? threadId, path: rollout }, model: "fixture",
+          approvalPolicy: params.approvalPolicy, approvalsReviewer: params.approvalsReviewer,
+          activePermissionProfile: { id: params.permissions },
+        };
+        if (!existsSync(rollout)) write(rollout, { type: "session_meta", payload: { id: threadId } });
+        break;
+      case "thread/turns/list":
+        result = { data: [{ id: turnId, status: "inProgress", items: [] }] };
+        break;
+      case "turn/start":
+        trace("start", { cwd, threadId, temp: process.env.TEMP });
+        event("task_started", { turn_id: turnId });
+        result = { turn: { id: turnId, status: "inProgress" } };
+        break;
+      case "turn/interrupt":
+        trace("interrupt", { requested: params.turnId, at: Date.now() });
+        break;
+    }
+    send({ id, result });
+    if (method !== "turn/start") return;
+    notify("turn/started", { turn: result.turn });
+    let spent = 0;
+    let wrongTurn = false;
+    let stopped = false;
+    setInterval(() => {
+      const spendPath = marker("spend");
+      const next = existsSync(spendPath) ? Number(readFileSync(spendPath, "utf8")) : 0;
+      if (next > spent) {
+        counts(next, next - spent);
+        spent = next;
+      }
+      if (!wrongTurn && existsSync(marker("other"))) {
+        wrongTurn = true;
+        event("turn_aborted", { turn_id: "01900000-0000-7000-8001-000000000002", reason: "interrupted" });
+        trace("other");
+      }
+      const end = marker("end");
+      if (stopped || !existsSync(end)) return;
+      stopped = true;
+      const mode = readFileSync(end, "utf8");
+      event("turn_aborted", { turn_id: turnId, reason: "interrupted" });
+      trace("end", { mode });
+      if (mode === "rpc") {
+        const turn = { id: turnId, status: "interrupted", completedAt: Date.now() / 1000 };
+        notify("turn/completed", { turn });
+        notify("turn/completed", { turn });
+      }
+    }, 30).unref();
+  });
+}
+
+function cli(args, input) {
+  const reply = JSON.parse(execFileSync(node, [join(root, "src/cli/main.ts"), "--project", project, "--json",
+    ...args, ...(input === undefined ? [] : ["--stdin"]),
+  ], { cwd: project, encoding: "utf8", input: JSON.stringify(input), windowsHide: true }));
+  assert.equal(reply.ok, true, JSON.stringify(reply));
+  return reply.data;
+}
+
+const events = () => existsSync(ledgerPath)
+  ? readFileSync(ledgerPath, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line)) : [];
+const send = (turn, label, value = "") => writeFileSync(join(directory, turn.pid + "-" + label), String(value));
+const starts = () => events().filter(entry => entry.type === "start");
+
+async function until(label, probe, timeout = 20_000) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const value = await probe();
+    if (value) return value;
+    await delay(80);
+  }
+  throw new Error(label + " · " + JSON.stringify(events()));
+}
+
+async function capture(window, name) {
+  const debug = window.webContents.debugger;
+  debug.attach("1.3");
+  try {
+    await debug.sendCommand("Emulation.setDeviceMetricsOverride", {
+      width: 1440, height: 900, deviceScaleFactor: 1, mobile: false,
+    });
+    await delay(250);
+    const { data } = await debug.sendCommand("Page.captureScreenshot", { format: "png", fromSurface: true });
+    const png = Buffer.from(data, "base64");
+    assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [1440, 900]);
+    assert.ok(png.length > 10_000 && png.length <= 4 * 1024 * 1024);
+    writeFileSync(join(artifacts, name), png);
+  } finally {
+    debug.detach();
+  }
+}
+
+async function run() {
+  for (const path of [project, profile, directory]) mkdirSync(path);
+  symlinkSync(dirname(dirname(require.resolve("electron/package.json"))), join(scratch, "node_modules"),
+    process.platform === "win32" ? "junction" : "dir");
+  const stub = join(directory, "server.cjs");
+  writeFileSync(stub, "(" + providerMain + ")();\n");
+  writeFileSync(join(profile, "appearance.json"), JSON.stringify({ language: "ru" }));
+  app.setPath("userData", profile);
+  app.setPath("appData", scratch);
+  app.disableHardwareAcceleration();
+  app.commandLine.appendSwitch("lang", "ru");
+  app.requestSingleInstanceLock = () => true;
+  dialog.showMessageBox = async () => ({ response: 1 });
+  app.on("web-contents-created", (_event, contents) => {
+    contents.setBackgroundThrottling(false);
+    contents.on("console-message", details => {
+      if (details.level === "error") console.error(details.message);
+    });
+  });
+  process.argv.push("--project", project);
+  process.env.GIT_CEILING_DIRECTORIES = scratch;
+  Object.assign(process.env, { TEMP: scratch, TMP: scratch, TMPDIR: scratch });
+  const git = (...args) => execFileSync("git", args, { cwd: project, windowsHide: true, encoding: "utf8" }).trim();
+  git("init", "-b", "main");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "--no-gpg-sign", "-m", "Fixture");
+  cli(["init"]);
+  cli(["settings"], { autoMode: false, reviewMode: "human", codexDailyTokens: 100, taskLimits: { executor: 1, reviewer: 1 } });
+  const { id } = cli(["create"], plannedDraft({ title }));
+  confirmFixtureDraft(project, id);
+  cli(["approve", id]);
+  const stats = {
+    gate: Promise.withResolvers(),
+    blocked: false,
+    release: false,
+    async wait(report) {
+      if (stats.release || !report.records.some(row => row.dailyTerminal)) return;
+      stats.blocked = true;
+      await stats.gate.promise;
+    },
+  };
+  globalThis.budgetFixture = {
+    stats,
+    config: async () => ({
+      path: node, args: [stub, directory, threadId, JSON.stringify(Object.fromEntries([
+        "task_record_result", ...executorExpertTools.map(tool => tool.name),
+      ].map(name => [name, {}])))], version: "fixture", windowsSandbox: "mxc",
+      env: { ...process.env, CODEX_HOME: join(scratch, "codex-home") },
+    }),
+  };
+  const sourceUrl = new URL("../src/desktop/main.ts", import.meta.url);
+  let source = readFileSync(sourceUrl, "utf8");
+  const replace = (pattern, value) => {
+    assert.ok(source.includes(pattern), "Missing Electron fixture anchor: " + pattern);
+    source = source.replace(pattern, value);
+  };
+  replace("codexStatus, configuredCodex,", "codexStatus, configuredCodex as unusedConfiguredCodex,");
+  replace('readCodexLimits(app.getPath("userData"))', 'Promise.resolve({ state: "error", windows: [] })');
+  replace("      contextIsolation: true, sandbox: true", "      offscreen: true, contextIsolation: true, sandbox: true");
+  replace("    await tokenUsageQueue().enqueue(project, id, { ...report, role });",
+    "    await globalThis.budgetFixture.stats.wait(report);\n    await tokenUsageQueue().enqueue(project, id, { ...report, role });");
+  source = source.replaceAll("import.meta.url", JSON.stringify(sourceUrl.href))
+    .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, sourceUrl).href))
+    + "\nconst configuredCodex = globalThis.budgetFixture.config;\n"
+    + "globalThis.budgetApp = { executorBusy, taskOperations, activeAgents, runningTasks, launchingTasks, boardActions };\n";
+  const entry = join(scratch, "budget-main.mjs");
+  writeFileSync(entry, transformSync(source, { loader: "ts", format: "esm" }).code);
+  require(entry);
+
+  const window = await until("board loaded", async () => {
+    const [window] = BrowserWindow.getAllWindows();
+    if (window && !window.webContents.isLoading()
+        && await window.webContents.executeJavaScript("Boolean(window.taskboard && typeof frame !== 'undefined' && frame.board)")) return window;
+  }).catch(async error => {
+    for (const window of BrowserWindow.getAllWindows()) {
+      console.error(window.webContents.getURL(), await window.webContents.executeJavaScript("document.body.innerText.slice(0, 500)"));
+    }
+    throw error;
+  });
+  window.setContentSize(1440, 900);
+  const render = script => window.webContents.executeJavaScript(script);
+  const frame = () => render("taskboard.bootstrap()");
+  const reset = () => render("taskboard.resetBoardBudget(" + JSON.stringify(project) + ")");
+  const launch = () => render("taskboard.launchTask(" + JSON.stringify(id) + ")");
+  const card = () => render(`(() => {
+    const node = [...document.querySelectorAll(".task-card")].find(card => card.innerText.includes(${JSON.stringify(title)}));
+    return node && { spinner: node.querySelector(".agent-spinner")?.getAttribute("aria-label"), text: node.innerText };
+  })()`);
+  const show = () => cli(["show", id]);
+  const key = project + "\0" + id;
+  const queue = () => runtimeEntries(project);
+  const appState = globalThis.budgetApp;
+  const signal = new AbortController().signal;
+  const dispatch = appState.boardActions(project, [], [], signal, () => assert.fail("Unexpected launch"),
+    () => undefined, task => appState.executorBusy(project, task), () => assert.fail("Unexpected observation"),
+    () => assert.fail("Unexpected notification"), undefined, () => signal);
+  const queueRunning = async () => {
+    const output = await dispatch("board_auto_queue", {});
+    assert.equal(output.ok, true, JSON.stringify(output));
+    return output.data.tasks.find(task => task.id === id)?.running;
+  };
+  const live = async () => {
+    const view = await frame();
+    assert.equal(globalThis.budgetApp.executorBusy(project, id), true);
+    assert.equal(queue().filter(row => row.kind === "slot" && row.task === id).length, 1);
+    assert.ok(view.runningTasks.includes(id));
+    assert.match((await card())?.spinner ?? "", /работает/i);
+    assert.equal(await queueRunning(), true);
+  };
+  const stopped = async (turn, timeout) => {
+    await until("settled turn " + turn.pid, () => !globalThis.budgetApp.executorBusy(project, id), timeout);
+    assert.equal(appState.taskOperations.has(key), false);
+    assert.equal(appState.activeAgents.has(key), false);
+    assert.equal(appState.runningTasks.has(key), false);
+    assert.equal(appState.launchingTasks.has(key), false);
+    assert.equal(queue().some(row => row.kind === "slot" || row.kind === "turn" || row.kind === "provider" && row.pid === turn.pid), false);
+    assert.throws(() => process.kill(turn.pid, 0), { code: "ESRCH" });
+    if (process.platform === "win32") assert.equal(existsSync(turn.temp), false);
+  };
+  const resumed = async expected => {
+    const turn = await until("automatic resume " + expected, () => starts()[expected - 1]);
+    await until("resumed card activity", async () => (await card())?.spinner);
+    await live();
+    assert.equal(turn.cwd, worktree);
+    assert.equal(turn.threadId, threadId);
+    await delay(1700);
+    assert.equal(starts().length, expected);
+    return turn;
+  };
+  const exhaust = async turn => {
+    send(turn, "spend", 110);
+    await until("budget exhaustion requests interruption", () =>
+      events().some(entry => entry.pid === turn.pid && entry.type === "interrupt" && entry.requested === turn.turnId));
+  };
+  const waiting = async (turn, expected) => {
+    await until("card budget label", async () =>
+      (await frame()).quotaTasks?.includes(id) && /бюджет/i.test((await card())?.text ?? ""));
+    assert.equal((await card()).spinner, undefined);
+    assert.equal((await frame()).runningTasks.includes(id), false);
+    assert.equal(await queueRunning(), false);
+    assert.ok(queue().some(row => row.kind === "queue" && row.task === id));
+    assert.equal((await launch()).error?.code, "BOARD_CODEX_BUDGET");
+    await delay(1700);
+    assert.equal(starts().length, expected);
+    assert.equal(show().codexThreadId, threadId);
+    assert.equal(show().git.worktree, worktree);
+    assert.equal(readFileSync(join(worktree, "saved.txt"), "utf8"), "Preserved work");
+    assert.deepEqual(show().history.slice(0, history.length), history);
+    assert.equal(events().filter(entry => entry.pid === turn.pid && entry.type === "interrupt").length, 1);
+  };
+
+  const result = await launch();
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.notEqual(result.data?.status, "blocked", JSON.stringify({ result, events: events() }));
+  const first = await until("first turn", () => starts()[0]);
+  const worktree = show().git.worktree;
+  const history = show().history;
+  writeFileSync(join(worktree, "saved.txt"), "Preserved work");
+  send(first, "spend", 40);
+  await until("below-budget confirmed spend", async () => (await frame()).dailyBudget?.spent === 40);
+  await live();
+  await capture(window, "executor-active.png");
+  await exhaust(first);
+  await live();
+  send(first, "end", "rpc");
+  await until("terminal usage writer held", () => stats.blocked);
+  await stopped(first, 8000);
+  await waiting(first, 1);
+  await capture(window, "executor-budget-wait.png");
+  stats.release = true;
+  stats.gate.resolve();
+  assert.equal(await reset(), true);
+
+  const second = await resumed(2);
+  await exhaust(second);
+  send(second, "other");
+  await until("foreign terminal event recorded", () => events().some(entry => entry.pid === second.pid && entry.type === "other"));
+  await delay(1200);
+  assert.equal(appState.executorBusy(project, id), true);
+  assert.match((await card())?.spinner ?? "", /работает/i);
+  send(second, "end", "lost");
+  const interrupt = events().find(entry => entry.pid === second.pid && entry.type === "interrupt");
+  await stopped(second, Math.max(100, 4500 - (Date.now() - interrupt.at)));
+  const recoveredIn = Date.now() - interrupt.at;
+  assert.ok(recoveredIn < 4500, "Rollout recovery must precede the 5 s watchdog");
+  await waiting(second, 2);
+  assert.equal(await reset(), true);
+
+  const third = await resumed(3);
+  await exhaust(third);
+  assert.equal(await reset(), true);
+  await live();
+  assert.equal(starts().length, 3);
+  send(third, "end", "lost");
+  const fourth = await resumed(4);
+  assert.equal(queue().some(row => row.kind === "provider" && row.pid === third.pid), false);
+  assert.throws(() => process.kill(third.pid, 0), { code: "ESRCH" });
+  if (process.platform === "win32") assert.equal(existsSync(third.temp), false);
+  await exhaust(fourth);
+  send(fourth, "end", "rpc");
+  await stopped(fourth);
+  await waiting(fourth, 4);
+  assert.equal(events().filter(entry => entry.type === "interrupt").length, 4);
+
+  const files = [
+    "scripts/check-executor-budget.mjs", "scripts/electron-check.mjs", "src/desktop/main.ts",
+    "src/desktop/codex-run.ts", "src/desktop/codex-rpc.ts", "src/desktop/codex-token-usage.ts",
+    "src/desktop/codex-daily-budget.ts", "src/desktop/board-runtime.ts", "src/desktop/renderer.js",
+    "src/desktop/board-actions.ts", "src/desktop/preload.cjs", "src/cli/main.ts",
+  ];
+  const hashes = files.map(file =>
+    createHash("sha256").update(readFileSync(join(root, file), "utf8").replaceAll("\r\n", "\n")).digest("hex") + "  " + file);
+  const results = [
+    "Проверка очереди исполнителя и суточного бюджета — пройдена.",
+    "Команда: node scripts/check-executor-budget.mjs --artifacts .tasks/qa/T-0377",
+    "Среда: " + process.platform + " " + release() + " " + process.arch + ", Electron " + process.versions.electron
+      + ", Node " + execFileSync(node, ["--version"], { encoding: "utf8" }).trim(),
+    "Git HEAD: " + execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim()
+      + ". Проверены исходники рабочей копии с SHA-256 ниже.",
+    "",
+    "1. При подтверждённых 40 из 100 токенов ход активен, значок виден и занят один слот.",
+    "2. При 110 токенах приложение запрашивает остановку. Двойное turn/completed завершает ход один раз: running=false, слот свободен, карточка показывает ожидание бюджета уже при удержанном обработчике статистики.",
+    "3. При потерянном уведомлении запись чужого хода сохраняет активность. Запись turn_aborted для точного хода завершает его, снимает активность и возвращает карточку в ожидающую очередь за " + recoveredIn + " мс от запроса прерывания, до тайм-аута 5 с.",
+    "4. Оба сброса после остановки и сброс ещё активного хода возобновляют работу ровно по одному разу. Сохраняются история, чат, рабочая копия и её содержимое.",
+    "5. Четыре цикла завершили PID, очистили временную папку провайдера и освободили управление и слот. Всего четыре запуска и четыре запроса прерывания.",
+    "6. Снимки executor-active.png и executor-budget-wait.png записаны из renderer Windows Electron в 1440×900.",
+    "",
+    "Стенд подменяет App Server и ответ о внешней квоте. Очередь, обработка суточного расхода, история, runtime и renderer работают по штатным путям. Отдельный отчёт incident.md содержит диагностику реального инцидента.",
+    "",
+    "SHA-256 исходников рабочей копии, UTF-8 с LF:",
+    ...hashes,
+  ];
+  writeFileSync(join(artifacts, "executor-budget-check.txt"), results.join("\n") + "\n", "utf8");
+  console.log(results.slice(0, 12).join("\n"));
+}
+
+void run().then(() => app.exit(0), error => {
+  console.error(error);
+  app.exit(1);
+});

@@ -2273,7 +2273,7 @@ function reserveAgent(project: string, role: AgentRole, task?: string, queuedRev
     throw error;
   }
   if (!release) return;
-  return Object.assign((restart: boolean | "quota" = false) => {
+  return Object.assign((restart: boolean | "quota" | "budget" = false) => {
     release(restart);
     scheduleAgentWork();
     void callCli(project, ["maintain"]).catch(error => console.warn("Private lifecycle maintenance deferred", error));
@@ -5784,7 +5784,12 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
   const blockRoutingRetry = (revision: number, reason: string) => callCli<LaunchState>(project, ["block", id, "--compact"], {
     revision, reason, retryExecutor: true, condition: t("ui.resolve_the_reported_issue_and_resume_the_task_2b49bf6d"),
   });
-  let release: ((restart?: boolean | "quota") => void) | undefined;
+  let release: ReturnType<typeof reserveAgent>;
+  const limitPause = () => {
+    if (signal.reason === dailyBudgetInterruption) return "budget";
+    if (signal.reason === quotaInterruption) return "quota";
+    return false;
+  };
   let updateTimer: NodeJS.Timeout | undefined;
   type SteeredReply = { index: number; activity: Map<string, RunActivity> };
   let steeredReply: SteeredReply | undefined;
@@ -6266,7 +6271,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       for (const directory of directories) await rm(directory, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
       runningTasks.delete(key);
       launchingTasks.delete(key);
-      releaseSlot(interruptedForLimit(signal) && !stopRequested ? "quota" : requeueRecoveredTurn || (signal.aborted && closingProjects.has(project)));
+      releaseSlot((!stopRequested && limitPause()) || requeueRecoveredTurn || (signal.aborted && closingProjects.has(project)));
       try {
         if (retry && !signal.aborted && !stopRequested && !closingProjects.has(project)) {
           const resumed = await launchTask(project, id, undefined, false, retry.revision, retry.continuation);
@@ -6309,7 +6314,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     }
     if (interruptedForLimit(signal)) {
       await saveActivity();
-      return quotaFailure();
+      return signal.reason === dailyBudgetInterruption ? dailyBudgetFailure() : quotaFailure();
     }
     if (queued && signal.aborted) {
       await saveActivity();
@@ -6377,7 +6382,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
   } finally {
     if (!monitoring) {
       launchingTasks.delete(key);
-      release?.(interruptedForLimit(signal) ? "quota" : signal.aborted && closingProjects.has(project));
+      release?.(limitPause() || (signal.aborted && closingProjects.has(project)));
       notifyRunChange(project);
       operation.finish();
     }
