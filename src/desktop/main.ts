@@ -5810,7 +5810,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     publishRunActivity(project, id, runLog(activity), undefined, runThreadId);
     if (steeredReply && latestReply() === steeredReply) publishReply();
   };
-  const saveActivity = async () => {
+  const saveActivity = async (interrupted = false) => {
     clearTimeout(updateTimer);
     if (prepared && signal.aborted && closingProjects.has(project)) {
       activity.set("project-closed", {
@@ -5827,6 +5827,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     const persist = async () => {
       const saved = await callCli<{ runLogSequence?: number }>(project, ["run-log", id, "--compact"], {
         entries: items, durationMs, runThreadId,
+        ...(background && interrupted ? { budgetInterrupted: true } : {}),
       });
       if (background && (runActivityByTask.get(key) !== snapshot || (taskOperations.get(key) ?? operation) !== operation)) {
         // Board history still receives the saved log. Its reply must not replace a newer live run.
@@ -6168,7 +6169,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       }
       if (discussionActivityByTask.has(key)) publishDiscussionActivity(project, id, undefined, savedRevision);
       if (interruptedForLimit(signal) && !stopRequested) {
-        await saveActivity();
+        await saveActivity(outcome?.interrupted);
         return;
       }
       if (routingRetryAt !== undefined && outcome?.unconfirmed && !stopRequested && !signal.aborted) {
@@ -6258,7 +6259,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
           text: t("ui.codex_interrupted_the_run_f6f244bf") + "\n\n" + outcome.reason,
         });
       }
-      await saveActivity();
+      await saveActivity(outcome?.interrupted);
       if (retry || signal.aborted || returningDrafts.has(key) || (outcome?.interrupted && !stopRequested && !rejected)) return;
       if (task.schedule && !outcome && !stopRequested && !rejected) {
         const current = await callCli<LaunchState>(project, ["show", id, "--compact"], { launchDetails: true });

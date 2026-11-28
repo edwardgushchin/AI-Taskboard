@@ -215,24 +215,18 @@ async function run() {
       await stats.gate.promise;
     },
   };
-  const runLogSave = {
-    gate: Promise.withResolvers(),
-    completed: Promise.withResolvers(),
-    itemId: undefined,
-    blocked: false,
-    matches(args, input) {
-      return args[0] === "run-log" && args[1] === id
-        && input?.entries?.some(item => item.id === runLogSave.itemId);
-    },
-  };
+  const heldRunLogs = new Map();
   globalThis.budgetFixture = {
     stats,
     async callCli(realCallCli, board, args, input, ...rest) {
-      if (board !== project || !runLogSave.matches(args, input)) return realCallCli(board, args, input, ...rest);
-      runLogSave.blocked = true;
-      await runLogSave.gate.promise;
+      const heldItem = board === project && args[0] === "run-log" && args[1] === id
+        ? input?.entries?.find(item => heldRunLogs.has(item.id)) : undefined;
+      const held = heldItem && heldRunLogs.get(heldItem.id);
+      if (!held) return realCallCli(board, args, input, ...rest);
+      held.blocked = true;
+      await held.gate.promise;
       const result = await realCallCli(board, args, input, ...rest);
-      runLogSave.completed.resolve(result);
+      held.completed.resolve(result);
       return result;
     },
     config: async () => ({
@@ -285,6 +279,11 @@ async function run() {
   const show = () => cli(["show", id]);
   const activityId = turn => "run-note-" + turn.turnId;
   const activityText = turn => "Запись тестового хода " + turn.turnId;
+  const holdRunLog = turn => {
+    const held = { gate: Promise.withResolvers(), completed: Promise.withResolvers(), blocked: false };
+    heldRunLogs.set(activityId(turn), held);
+    return held;
+  };
   const savedActivity = turn => show().history.filter(event =>
     event.action === "run-log" && event.run?.some(item => item.id === activityId(turn)));
   const liveActivity = async turn => (await frame()).runActivity[id]?.some(item => item.id === activityId(turn));
@@ -358,7 +357,7 @@ async function run() {
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.notEqual(result.data?.status, "blocked", JSON.stringify({ result, events: events() }));
   const first = await until("first turn", () => starts()[0]);
-  runLogSave.itemId = activityId(first);
+  const firstRunLog = holdRunLog(first);
   const worktree = show().git.worktree;
   const history = show().history;
   writeFileSync(join(worktree, "saved.txt"), "Preserved work");
@@ -369,7 +368,7 @@ async function run() {
   await exhaust(first);
   await live();
   send(first, "end", "rpc");
-  await until("run-log write held", () => runLogSave.blocked);
+  await until("first run-log write held", () => firstRunLog.blocked);
   await stopped(first, 8000).catch(error => {
     throw new Error("The first turn kept its slot while the run-log write was held.", { cause: error });
   });
@@ -384,8 +383,8 @@ async function run() {
   await render('document.querySelector(\'#task-side button[aria-controls="task-chat-work"]\')?.click()');
   await until("second run displayed in the work log", () => visibleActivity(second));
   assert.equal(savedActivity(first).length, 0);
-  runLogSave.gate.resolve();
-  const saved = await runLogSave.completed.promise;
+  firstRunLog.gate.resolve();
+  const saved = await firstRunLog.completed.promise;
   assert.ok(saved.ok && saved.data.runLogSequence, JSON.stringify(saved));
   await until("first entry displayed in the work log", () => visibleActivity(first));
   const [firstEntry, duplicate] = savedActivity(first);
@@ -420,12 +419,46 @@ async function run() {
   assert.throws(() => process.kill(third.pid, 0), { code: "ESRCH" });
   if (process.platform === "win32") assert.equal(existsSync(third.temp), false);
   stats.armed = true;
+  const fourthRunLog = holdRunLog(fourth);
   await exhaust(fourth);
   send(fourth, "end", "rpc");
   await until("terminal usage writer held", () => stats.blocked);
+  await until("fourth run-log write held", () => fourthRunLog.blocked);
   await stopped(fourth);
   await waiting(fourth, 4);
   stats.gate.resolve();
+  assert.equal(savedActivity(fourth).length, 0);
+
+  const beforeCancel = show();
+  const cancelled = cli(["cancel", id], { revision: beforeCancel.revision, reason: "Отмена во время ожидания бюджета" });
+  assert.equal(cancelled.status, "cancelled");
+  assert.equal(cancelled.revision, beforeCancel.revision + 1);
+  assert.equal(cancelled.history.at(-1)?.action, "cancel");
+  await until("cancelled card rendered", async () => (await frame()).board.tasks.some(task =>
+    task.id === id && task.status === "cancelled"));
+  assert.equal(appState.executorBusy(project, id), false);
+  assert.equal(queue().some(row => row.task === id), false);
+
+  fourthRunLog.gate.resolve();
+  const savedAfterCancel = await fourthRunLog.completed.promise;
+  assert.ok(savedAfterCancel.ok && savedAfterCancel.data.runLogSequence,
+    "Confirmed run-log was not saved after cancellation: " + JSON.stringify(savedAfterCancel));
+  assert.equal(await reset(), true);
+  await until("budget reset on board", async () => !(await frame()).dailyBudget?.reason);
+  await delay(1700);
+  const sealed = show();
+  assert.equal(sealed.status, "cancelled");
+  assert.equal(sealed.revision, cancelled.revision);
+  assert.equal(sealed.closedAt, cancelled.closedAt);
+  assert.deepEqual(sealed.history.slice(0, cancelled.history.length), cancelled.history);
+  assert.equal(sealed.history.at(-1)?.action, "run-log");
+  const [lastEntry, duplicateLastEntry] = savedActivity(fourth);
+  assert.equal(duplicateLastEntry, undefined);
+  assert.equal(lastEntry.runThreadId, threadId);
+  assert.equal(lastEntry.run.find(item => item.id === activityId(fourth)).text, activityText(fourth));
+  assert.equal(starts().length, 4);
+  assert.equal(appState.executorBusy(project, id), false);
+  assert.equal(queue().some(row => row.task === id), false);
   assert.equal(events().filter(entry => entry.type === "interrupt").length, 4);
 
   const files = [
@@ -452,6 +485,7 @@ async function run() {
     "5. Четыре цикла завершили PID, очистили временную папку провайдера и освободили управление и слот. Всего четыре запуска и четыре запроса прерывания.",
     "6. Снимки executor-active.png и executor-budget-wait.png записаны из renderer Windows Electron в 1440×900.",
     "7. Первый run-log оставался в ожидании после сброса и одиночного возобновления. После освобождения записи история сохранила первый журнал один раз. В открытом журнале карточки одновременно видны старая запись и активность нового хода в прежнем чате.",
+    "8. После подтверждённой остановки четвёртого хода CLI отменил карточку при задержанной записи run-log. После отмены журнал сохранился один раз с прежним ID чата. Статус, ревизия и время закрытия отменённой карточки сохранились. После сброса бюджетного ограничения пятый ход не запустился и карточка не вернулась в очередь.",
     "",
     "Стенд подменяет App Server и ответ о внешней квоте. Очередь, обработка суточного расхода, история, runtime и renderer работают по штатным путям. Отдельный отчёт incident.md содержит диагностику реального инцидента.",
     "",
@@ -459,7 +493,7 @@ async function run() {
     ...hashes,
   ];
   writeFileSync(join(artifacts, "executor-budget-check.txt"), results.join("\n") + "\n", "utf8");
-  console.log(results.slice(0, 12).join("\n"));
+  console.log(results.slice(0, 13).join("\n"));
 }
 
 void run().then(() => app.exit(0), error => {

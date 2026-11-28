@@ -190,16 +190,23 @@ export function parseRunEntries(value: unknown) {
 }
 
 export function recordRunLog(task: Task, input: Record<string, unknown>): Task {
-  if (task.status === "done" || task.status === "cancelled") return task;
+  if (task.status === "done") return task;
+  const { runThreadId } = input;
+  if (task.status === "cancelled") {
+    // The executor can release its slot before the interrupted turn's log reaches the board.
+    if (input.budgetInterrupted !== true || typeof runThreadId !== "string") return task;
+    if (runThreadId !== task.codexThreadId && !task.history.some(event => event.previousCodexThreadId === runThreadId)) {
+      return task;
+    }
+  }
   const updated = record(task, "run-log", "agent");
   const event = updated.history.at(-1)!;
   event.run = parseRunEntries(input.entries);
-  if (input.runThreadId !== undefined) {
-    const id = input.runThreadId;
-    if (typeof id !== "string" || !codexThreadPattern.test(id)) {
+  if (runThreadId !== undefined) {
+    if (typeof runThreadId !== "string" || !codexThreadPattern.test(runThreadId)) {
       throw new TaskboardError("INVALID_INPUT", "Expected a valid Codex thread ID for the run log.");
     }
-    event.runThreadId = id;
+    event.runThreadId = runThreadId;
   }
   if (input.durationMs !== undefined) updated.history.at(-1)!.durationMs = number(input.durationMs, "durationMs", 0);
   return { ...updated, revision: task.revision, closedAt: task.closedAt };
