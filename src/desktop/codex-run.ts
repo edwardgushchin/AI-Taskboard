@@ -2,10 +2,11 @@ import { trackActiveRun, trackProvider } from "./active-runs.ts";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, realpathSync } from "node:fs";
-import { rm, rmdir, unlink } from "node:fs/promises";
+import { createReadStream, existsSync, mkdtempSync, readFileSync, realpathSync } from "node:fs";
+import { rm, rmdir, stat, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
+import { createInterface } from "node:readline";
 import { git, gitSafeDirectoryEnvironment, isolatedWorktreesDirectory } from "../cli/git.ts";
 import { boardReviewMode, codexThreadPattern } from "../cli/model.ts";
 import type { BoardSettings, RunActivity, Task } from "../cli/model.ts";
@@ -28,7 +29,7 @@ import type { configuredCodex } from "./codex.ts";
 import { requestExecutorAccess } from "./codex-chat.ts";
 import { windowsGuiEvidence } from "./windows-gui.ts";
 import type { CliReply } from "./cli.ts";
-import { CodexRpcRejection, codexRpc, stopCodexProcess, turnControl } from "./codex-rpc.ts";
+import { CodexRpcRejection, codexRpc, dailyBudgetInterruption, stopCodexProcess, turnControl } from "./codex-rpc.ts";
 import type { AgentControl } from "./codex-rpc.ts";
 import { CodexTokenUsage, type UsageWriter } from "./codex-token-usage.ts";
 import type { TokenUsageReport } from "../cli/token-usage.ts";
@@ -152,6 +153,33 @@ export type ExecutorTask = Pick<Task, "expertId" | "expertTeam" | "expertStage" 
   { feedback?: string; fullAccess?: boolean };
 
 export { missingCodexThread } from "./codex-queued-turn.ts";
+
+async function interruptedTurnInRollout(path: string, threadId: string, turnId: string, signal: AbortSignal): Promise<Turn | undefined> {
+  const input = createReadStream(path, { encoding: "utf8", signal });
+  const lines = createInterface({ input, crlfDelay: Infinity });
+  let sessionVerified = false;
+  try {
+    for await (const line of lines) {
+      const { type, timestamp, payload } = JSON.parse(line) as {
+        type?: string; timestamp?: string;
+        payload?: { id?: string; type?: string; turn_id?: string; reason?: string };
+      };
+      if (!sessionVerified) {
+        if (type !== "session_meta" || payload?.id !== threadId) return;
+        sessionVerified = true;
+      } else if (type === "event_msg" && payload?.type === "turn_aborted" &&
+          payload.turn_id === turnId && payload.reason === "interrupted") {
+        const at = Date.parse(timestamp ?? "");
+        return { id: turnId, status: "interrupted", completedAt: Number.isFinite(at) ? at / 1000 : undefined };
+      }
+    }
+  } catch {
+    // The rollout may be missing, incomplete or still being appended.
+  } finally {
+    lines.close();
+    input.destroy();
+  }
+}
 
 export async function startCodexRun(client: Client, project: string, cwd: string, task: ExecutorTask,
   onActivity?: (item: RunActivity, currentTurn: boolean) => void, onTokenUsage?: UsageWriter, signal?: AbortSignal,
@@ -311,6 +339,8 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   let control: AgentControl | undefined;
   let stopMail: (() => void) | undefined;
   let interruptTimeout: NodeJS.Timeout | undefined;
+  let rolloutCheck: NodeJS.Timeout | undefined;
+  const rolloutRead = new AbortController();
   const probeDirectory = ".taskboard-access-" + randomUUID();
   let probePending = false;
   const timeout = setTimeout(() => {
@@ -323,6 +353,8 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     stopMail?.();
     clearTimeout(timeout);
     clearTimeout(interruptTimeout);
+    clearTimeout(rolloutCheck);
+    rolloutRead.abort();
     signal?.removeEventListener("abort", interrupt);
     rpc.close();
     await stop();
@@ -383,9 +415,44 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   const { request, send } = rpc;
   function interrupt() {
     const reason = signal?.reason instanceof Error ? signal.reason : new Error("The task run was interrupted.");
-    if (control) void control.interrupt().catch(error => { rpc.fail(error); void stop(); });
-    else { rpc.fail(reason); void stop(); }
-    interruptTimeout = setTimeout(() => { rpc.fail(reason); void stop(); }, 5000);
+    const path = rolloutPath;
+    const threadId = activeThreadId;
+    const turnId = activeTurnId;
+    const checkRollout = reason === dailyBudgetInterruption && path && threadId && turnId && !turns.has(turnId);
+    if (checkRollout) {
+      let checkedSize = 0;
+      const check = async () => {
+        const file = await stat(path).catch(() => undefined);
+        if (rolloutRead.signal.aborted || turns.has(turnId)) return;
+        if (file?.isFile() && file.size !== checkedSize) {
+          checkedSize = file.size;
+          const turn = await interruptedTurnInRollout(path, threadId, turnId, rolloutRead.signal);
+          if (rolloutRead.signal.aborted || turns.has(turnId)) return;
+          if (turn) {
+            turns.set(turn.id, turn);
+            rpc.fail(reason);
+            return;
+          }
+        }
+        rolloutCheck = setTimeout(check, 1_000);
+      };
+      rolloutCheck = setTimeout(check, 1_000);
+    }
+    if (control) {
+      void control.interrupt().catch(error => {
+        if (!checkRollout) {
+          rpc.fail(error);
+          void stop();
+        }
+      });
+    } else {
+      rpc.fail(reason);
+      void stop();
+    }
+    interruptTimeout = setTimeout(() => {
+      rpc.fail(reason);
+      void stop();
+    }, 5_000);
   }
   signal?.addEventListener("abort", interrupt, { once: true });
   async function monitor(turnId: string) {
@@ -399,12 +466,6 @@ export async function startCodexRun(client: Client, project: string, cwd: string
         }
         await rpc.receive();
       }
-      const turn = turns.get(turnId)!;
-      if (turn.status !== "completed") failure = {
-        reason: turn.error?.message || "Codex ended the task run: " + turn.status + ".",
-        ...(isRoutingDiscoveryFailure(turn) ? { routingDiscoveryFailure: true } : {}),
-        ...(turn.status === "interrupted" ? { interrupted: true } : {}),
-      };
     } catch (error) {
       const message = (error as Error).message;
       failure = {
@@ -412,20 +473,45 @@ export async function startCodexRun(client: Client, project: string, cwd: string
         unconfirmed: true,
         disconnected: !signal?.aborted && message === "The Codex process closed.",
       };
-    } finally {
-      finishRun();
-      try { worklog.finish(); }
-      finally {
-        await rpc.drain();
-        await close();
-        await worklog.drain();
-        await tokens.save(tokens.finish(Boolean(failure)), onTokenUsage);
-        const terminal = turns.get(turnId) ?? { id: turnId, status: "inProgress" };
-        await tokens.save(await tokens.recoverRollout(rolloutPath, activeThreadId!, terminal), onTokenUsage);
-      }
     }
-    if (failure && signal?.aborted) return { reason: signal.reason instanceof Error
-      ? signal.reason.message : "The task run was interrupted." };
+    try {
+      finishRun();
+      await rpc.drain();
+    } finally {
+      await close();
+    }
+    const budgetStopped = signal?.reason === dailyBudgetInterruption;
+    let terminal = turns.get(turnId);
+    const threadId = activeThreadId!;
+    if (!terminal && budgetStopped && rolloutPath) {
+      terminal = await interruptedTurnInRollout(rolloutPath, threadId, turnId, AbortSignal.timeout(2_000));
+    }
+    if (terminal) {
+      failure = terminal.status === "completed" ? undefined : {
+        reason: terminal.error?.message || "Codex ended the task run: " + terminal.status + ".",
+        ...(isRoutingDiscoveryFailure(terminal) ? { routingDiscoveryFailure: true } : {}),
+        ...(terminal.status === "interrupted" ? { interrupted: true } : {}),
+      };
+    }
+    worklog.finish(terminal?.status);
+    const saveUsage = async () => {
+      await tokens.save(tokens.finish(Boolean(failure)), onTokenUsage);
+      const usage = await tokens.recoverRollout(rolloutPath, threadId, terminal ?? { id: turnId, status: "inProgress" });
+      await tokens.save(usage, onTokenUsage);
+    };
+    if (budgetStopped) {
+      // The child and tools have closed. A delayed journal or statistics write must not retain the executor slot.
+      void saveUsage().catch(error => console.warn("Could not finish Codex usage reconciliation.", error));
+    } else {
+      await worklog.drain();
+      await saveUsage();
+    }
+    if (failure && signal?.aborted) {
+      return {
+        reason: signal.reason instanceof Error ? signal.reason.message : "The task run was interrupted.",
+        ...(signal.reason === dailyBudgetInterruption && failure.interrupted ? { interrupted: true } : {}),
+      };
+    }
     return failure;
   }
 
@@ -507,7 +593,8 @@ export async function startCodexRun(client: Client, project: string, cwd: string
         "Codex did not enable automatic approval review. Check the connected Codex version and its approval policy.");
     }
     const threadId = started.thread.id;
-    rolloutPath = started.thread.path;
+    const path = started.thread.path;
+    rolloutPath = path && isAbsolute(path) ? path : undefined;
     if (!codexThreadPattern.test(threadId) || (existing && threadId !== existing)) throw new Error("Codex returned an unexpected thread ID.");
     // The early start already owns a durable request. Link the chat as soon as
     // Codex returns its ID, before tool discovery can be interrupted by closing.

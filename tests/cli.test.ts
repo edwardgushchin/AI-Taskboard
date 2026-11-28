@@ -2288,6 +2288,41 @@ test("the exact reset-list clarification updates the brief in draft, work and re
   }
 });
 
+test("run-log preserves a budget-interrupted turn in the history of a cancelled task", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const task = cli(root, ["create"], { title: "Save an interrupted run" });
+  const previousThreadId = "10000000-0000-0000-0000-000000000001";
+  const currentThreadId = "10000000-0000-0000-0000-000000000002";
+  cli(root, ["update", task.id], { codexThreadId: previousThreadId });
+  cli(root, ["update", task.id], { actor: "user", previousCodexThreadId: previousThreadId, codexThreadId: currentThreadId });
+  const cancelled = cli(root, ["cancel", task.id], { reason: "No longer needed" });
+  const log = {
+    entries: [{ id: "interrupted", type: "agentMessage", title: "", text: "Saved action", status: "completed" }],
+    durationMs: 100,
+    runThreadId: previousThreadId,
+    budgetInterrupted: true,
+  };
+  for (const input of [
+    { ...log, budgetInterrupted: undefined },
+    { ...log, budgetInterrupted: "true" },
+    { ...log, runThreadId: undefined },
+    { ...log, runThreadId: previousThreadId + " " },
+    { ...log, runThreadId: "10000000-0000-0000-0000-000000000003" },
+  ]) {
+    assert.equal(cli(root, ["run-log", task.id, "--compact"], input).runLogSequence, undefined);
+  }
+  const receipt = cli(root, ["run-log", task.id, "--compact"], log);
+  assert.equal(receipt.runLogSequence, cancelled.history.length + 1);
+  const saved = cli(root, ["show", task.id]);
+  assert.equal(saved.status, "cancelled");
+  assert.equal(saved.revision, cancelled.revision);
+  assert.equal(saved.closedAt, cancelled.closedAt);
+  assert.deepEqual(saved.history.slice(0, -1), cancelled.history);
+  assert.deepEqual(saved.history.at(-1).run, log.entries);
+  assert.equal(saved.history.at(-1).runThreadId, previousThreadId);
+});
+
 test("task chat stores messages and attachments together and archives the conversation", t => {
   const root = fixture(t);
   cli(root, ["init"]);

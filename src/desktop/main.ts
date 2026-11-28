@@ -2273,7 +2273,7 @@ function reserveAgent(project: string, role: AgentRole, task?: string, queuedRev
     throw error;
   }
   if (!release) return;
-  return Object.assign((restart: boolean | "quota" = false) => {
+  return Object.assign((restart: boolean | "quota" | "budget" = false) => {
     release(restart);
     scheduleAgentWork();
     void callCli(project, ["maintain"]).catch(error => console.warn("Private lifecycle maintenance deferred", error));
@@ -5891,7 +5891,12 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
   const blockRoutingRetry = (revision: number, reason: string) => callCli<LaunchState>(project, ["block", id, "--compact"], {
     revision, reason, retryExecutor: true, condition: t("ui.resolve_the_reported_issue_and_resume_the_task_2b49bf6d"),
   });
-  let release: ((restart?: boolean | "quota") => void) | undefined;
+  let release: ReturnType<typeof reserveAgent>;
+  const limitPause = () => {
+    if (signal.reason === dailyBudgetInterruption) return "budget";
+    if (signal.reason === quotaInterruption) return "quota";
+    return false;
+  };
   let updateTimer: NodeJS.Timeout | undefined;
   type SteeredReply = { index: number; activity: Map<string, RunActivity> };
   let steeredReply: SteeredReply | undefined;
@@ -5912,7 +5917,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     publishRunActivity(project, id, runLog(activity), undefined, runThreadId);
     if (steeredReply && latestReply() === steeredReply) publishReply();
   };
-  const saveActivity = async () => {
+  const saveActivity = async (interrupted = false) => {
     clearTimeout(updateTimer);
     if (prepared && signal.aborted && closingProjects.has(project)) {
       activity.set("project-closed", {
@@ -5923,14 +5928,33 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     const items = runLog(activity);
     if (!items.length) return;
     const durationMs = Math.round(performance.now() - runStarted);
-    const saved = await callCli<{ runLogSequence?: number }>(project, ["run-log", id, "--compact"], { entries: items, durationMs, runThreadId });
-    if (saved.ok) {
-      const sequence = saved.data.runLogSequence;
-      publishRunActivity(project, id, [], sequence === undefined ? undefined : { sequence, items, durationMs, threadId: runThreadId });
+    const background = signal.reason === dailyBudgetInterruption;
+    if (background) publishRunActivity(project, id, items, undefined, runThreadId);
+    const snapshot = runActivityByTask.get(key);
+    const persist = async () => {
+      const saved = await callCli<{ runLogSequence?: number }>(project, ["run-log", id, "--compact"], {
+        entries: items, durationMs, runThreadId,
+        ...(background && interrupted ? { budgetInterrupted: true } : {}),
+      });
+      if (background && (runActivityByTask.get(key) !== snapshot || (taskOperations.get(key) ?? operation) !== operation)) {
+        // Board history still receives the saved log. Its reply must not replace a newer live run.
+        if (!saved.ok) console.warn("Could not save interrupted executor activity:", saved.error.code);
+        return;
+      }
+      if (saved.ok) {
+        const sequence = saved.data.runLogSequence;
+        publishRunActivity(project, id, [], sequence === undefined ? undefined : { sequence, items, durationMs, threadId: runThreadId });
+      } else {
+        publishRunActivity(project, id, [
+          { id: "save-error", type: "error", title: "", text: saved.error.message, status: "failed" },
+        ]);
+      }
+    };
+    if (background) {
+      void persist().catch(error => console.warn("Could not save interrupted executor activity:", error));
+    } else {
+      await persist();
     }
-    else publishRunActivity(project, id, [
-      { id: "save-error", type: "error", title: "", text: saved.error.message, status: "failed" },
-    ]);
   };
   try {
     const known = !revisionRequest && !newThread && revision !== undefined
@@ -6252,7 +6276,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       }
       if (discussionActivityByTask.has(key)) publishDiscussionActivity(project, id, undefined, savedRevision);
       if (interruptedForLimit(signal) && !stopRequested) {
-        await saveActivity();
+        await saveActivity(outcome?.interrupted);
         return;
       }
       if (routingRetryAt !== undefined && outcome?.unconfirmed && !stopRequested && !signal.aborted) {
@@ -6342,7 +6366,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
           text: t("ui.codex_interrupted_the_run_f6f244bf") + "\n\n" + outcome.reason,
         });
       }
-      await saveActivity();
+      await saveActivity(outcome?.interrupted);
       if (retry || signal.aborted || returningDrafts.has(key) || (outcome?.interrupted && !stopRequested && !rejected)) return;
       if (task.schedule && !outcome && !stopRequested && !rejected) {
         const current = await callCli<LaunchState>(project, ["show", id, "--compact"], { launchDetails: true });
@@ -6373,7 +6397,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       for (const directory of directories) await rm(directory, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
       runningTasks.delete(key);
       launchingTasks.delete(key);
-      releaseSlot(interruptedForLimit(signal) && !stopRequested ? "quota" : requeueRecoveredTurn || (signal.aborted && closingProjects.has(project)));
+      releaseSlot((!stopRequested && limitPause()) || requeueRecoveredTurn || (signal.aborted && closingProjects.has(project)));
       try {
         if (retry && !signal.aborted && !stopRequested && !closingProjects.has(project)) {
           const resumed = await launchTask(project, id, undefined, false, retry.revision, retry.continuation);
@@ -6416,7 +6440,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     }
     if (interruptedForLimit(signal)) {
       await saveActivity();
-      return quotaFailure();
+      return signal.reason === dailyBudgetInterruption ? dailyBudgetFailure() : quotaFailure();
     }
     if (queued && signal.aborted) {
       await saveActivity();
@@ -6484,7 +6508,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
   } finally {
     if (!monitoring) {
       launchingTasks.delete(key);
-      release?.(interruptedForLimit(signal) ? "quota" : signal.aborted && closingProjects.has(project));
+      release?.(limitPause() || (signal.aborted && closingProjects.has(project)));
       notifyRunChange(project);
       operation.finish();
     }
