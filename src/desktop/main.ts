@@ -5574,7 +5574,9 @@ ipcMain.handle("board:command", async (event, command: unknown, id: unknown, inp
     if (!result.ok) return result;
     return { ok: true, data: { ...result.data, executorFullAccess: executorFullAccess(app.getPath("userData"), project, result.data) } };
   }
-  if (args[0] !== "git") input = { ...(input as Record<string, unknown> ?? {}), actor: "user" };
+  if (args[0] !== "git" && command !== "project-usage") {
+    input = { ...(input as Record<string, unknown> ?? {}), actor: "user" };
+  }
   const fields = input as Record<string, unknown>;
   if (command === "accept" && typeof id === "string" && fields.cancelPending !== true && fields.cancelRepair !== true) {
     return confirmHumanAcceptance(state, state.project, id, fields);
