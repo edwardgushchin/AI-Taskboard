@@ -54,6 +54,13 @@ type BoardMcpConnection = { config: string; env: Record<string, string>; browser
 type CodexClient = NonNullable<Awaited<ReturnType<typeof configuredCodex>>>;
 type RpcRequest = <R>(method: string, params: object) => Promise<R>;
 const idleTimeoutMs = 180_000;
+export class CodexResponseTimeout extends Error {
+  static readonly reason = "Codex did not respond in time.";
+
+  constructor() {
+    super(CodexResponseTimeout.reason);
+  }
+}
 const goalIdleTimeoutMs = 600_000;
 const managerResearchProfile = "ai-taskboard-manager";
 const hostPermissionProfile = ":danger-full-access";
@@ -114,7 +121,7 @@ async function withServer<T>(
   signal?.addEventListener("abort", abort, { once: true });
   if (signal?.aborted) abort();
   let timeoutMs = idleTimeoutMs;
-  const timeoutError = () => rpc.fail(new Error("Codex did not respond in time."));
+  const timeoutError = () => rpc.fail(new CodexResponseTimeout());
   let timeout = setTimeout(timeoutError, idleTimeoutMs);
   const refreshTimeout = (ms = idleTimeoutMs) => {
     if (ms === timeoutMs) timeout.refresh();
@@ -722,9 +729,11 @@ export function readTaskRunHistory(profile: string, project: string, threadId: s
   }, async () => undefined);
 }
 
-export function readManagerTurn(profile: string, project: string, reference: { threadId: string; clientId: string; turnId?: string }) {
-  return withServer(profile, project, ({ request }) => findQueuedTurn(request, reference.threadId, reference),
-    undefined, AbortSignal.timeout(5000), { providerTools: false });
+export function readManagerTurn(profile: string, project: string, reference: { threadId: string; clientId: string; turnId?: string },
+  requireCompletion = false, signal?: AbortSignal) {
+  const timeout = AbortSignal.timeout(5000);
+  return withServer(profile, project, ({ request }) => findQueuedTurn(request, reference.threadId, { ...reference, requireCompletion }),
+    undefined, signal ? AbortSignal.any([signal, timeout]) : timeout, { providerTools: false });
 }
 
 export function readBoardHistory(profile: string, project: string, threadId: string, cursor: string | null = null) {

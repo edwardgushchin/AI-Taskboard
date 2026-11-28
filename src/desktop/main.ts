@@ -33,7 +33,7 @@ import { callCli, cliChild, cliFailure, cliSpawnFailure } from "./cli.ts";
 import { TokenUsageQueue } from "./token-usage-queue.ts";
 import { githubReadTool, readBoardGitHub } from "./github-read.ts";
 import { codexAuthMode, codexStatus, configuredCodex, executorFullAccess, isManagerAccess, managerAccess, setCodexAuth, setCodexExecutable, setCodexWindowsSandbox, setTaskExecutorAccess, withAccountServer } from "./codex.ts";
-import { chatModels, readBoardHistory, readLastTaskTurn, readManagerTurn, readTaskRunHistory, replyToBoard, replyToTask, reviewWithCodex, updateBoardGoal } from "./codex-chat.ts";
+import { chatModels, CodexResponseTimeout, readBoardHistory, readLastTaskTurn, readManagerTurn, readTaskRunHistory, replyToBoard, replyToTask, reviewWithCodex, updateBoardGoal } from "./codex-chat.ts";
 import type { BoardActivity, BoardGoal, BoardGoalAction } from "./codex-chat.ts";
 import { boardReviewModeTool, reviewModeCardReply, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
   reviewModeReplyTarget, setReviewModeFromChat, taskChatActions } from "./chat-actions.ts";
@@ -67,7 +67,7 @@ import { routingRetryDelayMs } from "./codex-routing-retry.ts";
 import { reviewDecisionSequence } from "../cli/expert-team.ts";
 import { readReviewerChatPage, reviewerActivity, withReviewerChat } from "./reviewer-chat.ts";
 import { readStageRunHistory } from "./stage-run-history.ts";
-import { completedManagerAnswer, goalActivityItems, goalMessages, hasManagerImageView, hasManagerMessage, managerChatItems, managerHistoryFile, managerUnread, managerUnreadSnapshot, managerWorkItems, normalizeManagerUnread, readDialogueReference, readManagerHistory, readManagerMessages, readManagerProviderHistory, readManagerRecovery, saveManagerHistory, sendGoalMessage } from "./manager-history.ts";
+import { completedManagerAnswer, goalActivityItems, goalMessages, hasManagerImageView, hasManagerMessage, managerChatItems, managerHistoryFile, managerUnread, managerUnreadSnapshot, managerWorkItems, normalizeManagerUnread, readDialogueReference, readManagerHistory, readManagerMessages, readManagerProviderHistory, readManagerRecovery, saveManagerHistory, sendGoalMessage, stopManagerRecovery } from "./manager-history.ts";
 import { backgroundDialogueHistory, backgroundGoalHistory } from "./goal-history-background.ts";
 import { goalActionTools, runGoalAction } from "./goal-actions.ts";
 import { readManagerImage, saveManagerImage } from "./manager-images.ts";
@@ -2604,11 +2604,14 @@ function boardThreadPath(project: string, dialogue = false) {
 type QueuedBoardMessage = {
   id: string; draft: string; goal: boolean; created: number; failed?: boolean;
   recovery?: string;
+  recoveryWait?: { attempt: number; retryAt: number; reason: string };
   acceptedHistory?: { startedAt: number; id: string; run: Parameters<typeof saveManagerHistory>[3] };
   quotedReferences?: string;
   displayedReviewModeQuestionId?: string;
   files: { name: string; type: string; bytes: string; link?: FileLink }[];
 };
+
+const managerRecoveryDelays = [2000, 4000, 8000];
 
 function readQueuedMessage(path: string) {
   try { return readJson(path) as QueuedBoardMessage; }
@@ -2628,7 +2631,8 @@ function listQueuedMessages(directory: string) {
   return readdirSync(directory).filter(name => name.endsWith(".json")).flatMap(name => {
     const job = readQueuedMessage(join(directory, name));
     return job ? [job] : [];
-  }).sort((left, right) => (order.get(left.id) ?? order.size) - (order.get(right.id) ?? order.size) ||
+  }).sort((left, right) => Number(Boolean(right.recoveryWait)) - Number(Boolean(left.recoveryWait)) ||
+    (order.get(left.id) ?? order.size) - (order.get(right.id) ?? order.size) ||
     left.created - right.created || left.id.localeCompare(right.id));
 }
 
@@ -2643,8 +2647,8 @@ ipcMain.handle("board:queue", async (event, project: string, action: unknown, id
     if (existsSync(directory)) storageDirectory(directory);
     if (action === "list") {
       const context = agentSlots.entries(board.project).find(entry => entry.task === "manager:dialogue");
-      return { ok: true, data: listQueuedMessages(directory).map(({ acceptedHistory, ...job }) => ({
-        ...job, historyPending: Boolean(acceptedHistory), files: queuedFiles(job),
+      return { ok: true, data: listQueuedMessages(directory).map(({ acceptedHistory, recoveryWait, ...job }) => ({
+        ...job, historyPending: Boolean(acceptedHistory), retryAt: recoveryWait?.retryAt, files: queuedFiles(job),
         inFlight: context?.queuedMessageId === job.id || context?.steeringMessageId === job.id,
       })) };
     }
@@ -2686,7 +2690,7 @@ ipcMain.handle("board:queue", async (event, project: string, action: unknown, id
       runtimeTransaction(board.project, entries => {
         const context = entries.find(entry => entry.task === "manager:dialogue");
         const jobs = listQueuedMessages(directory);
-        const canMove = (job: QueuedBoardMessage) => !job.goal &&
+        const canMove = (job: QueuedBoardMessage) => !job.goal && !job.recoveryWait &&
           job.id !== context?.queuedMessageId && job.id !== context?.steeringMessageId;
         const pending = jobs.filter(canMove);
         const index = pending.findIndex(job => job.id === id);
@@ -2702,12 +2706,25 @@ ipcMain.handle("board:queue", async (event, project: string, action: unknown, id
     } else if (action === "remove" || action === "retry" || (action === "edit" && typeof draft === "string")) {
       const error = runtimeTransaction(board.project, entries => {
         const context = entries.find(entry => entry.task === "manager:dialogue");
-        if (context?.queuedMessageId === id || context?.steeringMessageId === id) return;
-        if (action === "remove") { rmSync(path, { force: true }); return; }
         const job = readQueuedMessage(path);
         if (!job) return;
+        if (context?.queuedMessageId === id || context?.steeringMessageId === id) {
+          if (job.recoveryWait && action === "remove") {
+            return cliFailure("BOARD_REQUEST_IN_PROGRESS", t("ui.the_agent_is_already_handling_a_request_72b4da49"));
+          }
+          return;
+        }
+        if (action === "remove") {
+          if (job.recoveryWait && job.recovery) {
+            stopManagerRecovery(project, job.recovery, t("ui.reply_stopped_c7fee9e0"));
+          }
+          rmSync(path, { force: true });
+          if (job.recoveryWait) broadcastBoardChat(project, "orchestrator-history");
+          return;
+        }
         if (action === "retry") { writeJson(path, { ...job, failed: undefined }); return; }
         if (job.acceptedHistory) return cliFailure("INVALID_INPUT", t("ui.manager_history_save_failed"));
+        if (job.recovery) return cliFailure("INVALID_INPUT", t("ui.manager_recovery_action"));
         if (!(draft as string).trim() && !job.quotedReferences && (job.goal || !job.files.length)) {
           return cliFailure("INVALID_INPUT", t("errors.e10b22707db91d58"));
         }
@@ -3305,7 +3322,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       const selection = runtimeTransaction(board.project, entries => {
         const pending = readQueuedMessage(queuedPath);
         if (!pending) return;
-        if (!pending.acceptedHistory && hasManagerMessage(board.project, pending.id, pending.created)) {
+        if (!pending.recovery && !pending.acceptedHistory && hasManagerMessage(board.project, pending.id, pending.created)) {
           rmSync(queuedPath, { force: true });
           return;
         }
@@ -3313,6 +3330,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         if (!pending.goal && listQueuedMessages(dirname(queuedPath)).find(job => !job.goal && !job.failed)?.id !== pending.id) {
           return "changed";
         }
+        if (pending.recoveryWait && pending.recoveryWait.retryAt > Date.now()) return "changed";
         const claim = entries.find(entry => entry.task === context && entry.owner === process.pid);
         if (claim) claim.queuedMessageId = pending.id;
         return pending;
@@ -3458,8 +3476,11 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   let historyAccepted = false;
   const recovery = queued?.recovery;
   let original: ReturnType<typeof readManagerRecovery>;
-  let outcome: { status: "running" | "completed" | "interrupted"; reason?: string } | undefined;
+  let outcome: NonNullable<QueuedBoardMessage["acceptedHistory"]>["run"]["outcome"];
   let providerTurn: NonNullable<NonNullable<typeof original>["provider"]> | undefined;
+  const providerClientId = recovery ? randomUUID() : messageId;
+  let checkedRecovery = queued?.recoveryWait ? true as const : undefined;
+  let deferredRecovery = false;
   let providerRetry: string | undefined;
   const saveHistory = (deliveryPath?: string) => {
     if (cleanupJob) {
@@ -3470,7 +3491,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       } catch (error) { console.warn("Private maintenance diagnostic could not be saved", error); }
       return;
     }
-    if (!(historyAccepted && historyMessage) && !items.length) return false;
+    if (!original && !(historyAccepted && historyMessage) && !items.length) return false;
     const recoveryProviders = original?.recoveryProviders ?? [];
     const record: NonNullable<QueuedBoardMessage["acceptedHistory"]> = {
       startedAt: original?.startedAt ?? startedAt,
@@ -3485,6 +3506,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         outcome,
         provider: original ? original.provider : providerTurn,
         recoveryProviders: original && providerTurn ? [...recoveryProviders, providerTurn] : original?.recoveryProviders,
+        checkedRecovery: checkedRecovery ?? original?.checkedRecovery,
       },
     };
     try {
@@ -3512,9 +3534,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     delivered();
     return true;
   };
-  const restoreAnswer = async (reference: typeof providerTurn) => {
-    if (!reference) return;
-    const turn = await readManagerTurn(app.getPath("userData"), project, reference).catch(() => undefined);
+  const restoreAnswer = (turn: Awaited<ReturnType<typeof readManagerTurn>>) => {
     const answer = turn?.items.findLast(item => item.type === "agentMessage" &&
       item.phase === "final_answer" && item.text?.trim())?.text;
     if (!answer) return;
@@ -3527,6 +3547,33 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     const saved = saveAcceptedHistory();
     return { ok: true as const, data: { answer, items: managerChatItems(items), changes,
       error: saved ? undefined : t("ui.manager_history_save_failed"), keepQueued: Boolean(queuedPath && !saved) } };
+  };
+  const inspectTurn = (reference: NonNullable<typeof providerTurn>, strict = false) =>
+    readManagerTurn(app.getPath("userData"), project, reference, strict, strict ? signal : undefined).catch(() => undefined);
+  const deferRecovery = (reason: string) => {
+    if (!queued || !queuedPath) return;
+    const attempt = queued.recoveryWait ? queued.recoveryWait.attempt + 1 : 0;
+    const delay = managerRecoveryDelays[attempt];
+    if (delay === undefined) return;
+    checkedRecovery = true;
+    outcome = { status: "recovering", reason };
+    if (!saveHistory()) return;
+    try {
+      runtimeTransaction(project, () => {
+        const id = recovery ? queued.id : randomUUID();
+        writeJson(join(dirname(queuedPath), id + ".json"), {
+          ...queued, id, failed: undefined, acceptedHistory: undefined,
+          recovery: recovery ?? managerHistoryFile(startedAt, managerRun.id),
+          recoveryWait: { attempt, retryAt: Date.now() + delay, reason },
+        });
+        if (!recovery) rmSync(queuedPath, { force: true });
+      });
+    } catch (error) {
+      console.warn("Could not schedule manager recovery.", error);
+      return;
+    }
+    deferredRecovery = true;
+    return { ok: true as const, data: { answer: "", changes, error: undefined, recoveryDeferred: true } };
   };
   let threadId: string | undefined;
   let goalId: string | undefined;
@@ -3612,6 +3659,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   }
   try {
     publishRun();
+    if (recovery) running.stop = async () => { operation.controller.abort(); };
     if (queued?.acceptedHistory) {
       // A provider already accepted this message. Retry only the local write.
       const { startedAt, id, run } = queued.acceptedHistory;
@@ -3639,11 +3687,40 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         delivered();
         return { ok: true as const, data: { answer: "", changes } };
       }
-      requestText = original.message.text;
-      const references = [original.provider, ...(original.recoveryProviders ?? []).toReversed()];
+      outcome = original.outcome;
+      if (!queued?.recoveryWait) requestText = original.message.text;
+      const strict = Boolean(checkedRecovery || original.checkedRecovery);
+      const references = [...(original.recoveryProviders ?? []).toReversed(), original.provider];
+      let unconfirmed = false;
+      let rejection: string | undefined;
       for (const reference of references) {
-        const restored = await restoreAnswer(reference);
+        const turn = reference && await inspectTurn(reference, strict);
+        signal.throwIfAborted();
+        const terminal = turn && ["completed", "interrupted", "failed"].includes(turn.status);
+        if (strict && !terminal) {
+          unconfirmed = true;
+          continue;
+        }
+        const restored = restoreAnswer(turn);
         if (restored) return restored;
+        if (queued?.recoveryWait && turn?.status === "failed" &&
+            turn.error?.message && turn.error.message !== CodexResponseTimeout.reason) {
+          rejection = turn.error.message.slice(0, 1500);
+        }
+      }
+      if (strict && (unconfirmed || rejection)) {
+        const reason = rejection ?? queued?.recoveryWait?.reason ?? original.outcome?.reason;
+        if (!rejection && queued?.recoveryWait) {
+          const waiting = deferRecovery(queued.recoveryWait.reason);
+          if (waiting) return waiting;
+        }
+        historyAccepted = acceptedMessage = true;
+        outcome = { status: "interrupted", reason: queued?.recoveryWait && unconfirmed
+          ? [reason, t("ui.manager_recovery_unknown")].filter(Boolean).join("\n")
+          : reason ?? t("ui.manager_recovery_unknown") };
+        const saved = saveAcceptedHistory();
+        return { ok: true as const, data: { answer: "", changes, keepQueued: !saved,
+          error: saved ? undefined : t("ui.manager_history_save_failed") } };
       }
     }
     let ownerObjective = goal === true ? requestText : stored?.ownerObjective;
@@ -4299,17 +4376,28 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             });
           }, 0);
           iterationDispatched = true;
+        } : lane === "chat" && typeof providerClientId === "string" ? () => {
+          if (!threadId) return;
+          providerTurn = { threadId, clientId: providerClientId };
+          if (original?.checkedRecovery) {
+            // A restart must reconcile the same client ID if the start response is lost.
+            outcome = original.outcome;
+            if (!saveHistory()) throw new Error(t("ui.manager_history_save_failed"));
+          }
         } : undefined,
-        onTurnRejected: iteration ? () => { iterationDispatched = false; } : undefined,
+        onTurnRejected: iteration ? () => { iterationDispatched = false; } : lane === "chat" ? () => {
+          providerTurn = undefined;
+        } : undefined,
         readOnly: Boolean(reviewIds || draftNotice || recovery),
         recovery: Boolean(recovery),
         onProviderRetry: lane === "chat" ? reason => { providerRetry = reason.slice(0, 1500); } : undefined,
-        onTurnAccepted: lane === "chat" && typeof messageId === "string" ? (threadId, turnId) => {
-          providerTurn = { threadId, turnId, clientId: messageId };
-          outcome = { status: "running" };
+        onTurnAccepted: lane === "chat" && typeof providerClientId === "string" ? (threadId, turnId) => {
+          providerTurn = { threadId, turnId, clientId: providerClientId };
+          outcome = { status: queued?.recoveryWait ? "recovering" : "running" };
           historyAccepted = true;
           acceptedMessage = true;
-          saveAcceptedHistory();
+          if (queued?.recoveryWait) saveHistory();
+          else saveAcceptedHistory();
         } : undefined,
         onGoalCommit: (confirmed, changeId) => {
           const saved = readBoardThread(binding);
@@ -4331,16 +4419,17 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             if (historySaved && typeof messageId === "string") broadcastMaintenanceSafe(project, "orchestrator-work-accepted", { id: messageId });
           }
         },
-        messageId: typeof messageId === "string" ? messageId : undefined,
+        messageId: typeof providerClientId === "string" ? providerClientId : undefined,
         onMessage: id => {
-          if (id === messageId) {
+          if (id === providerClientId) {
             if (lane === "chat" && threadId) {
               providerTurn ??= { threadId, clientId: id };
-              outcome = { status: "running" };
+              outcome = { status: queued?.recoveryWait ? "recovering" : "running" };
             }
             acceptedMessage = true;
             historyAccepted = true;
-            saveAcceptedHistory();
+            if (queued?.recoveryWait) saveHistory();
+            else saveAcceptedHistory();
             notify("orchestrator-message-time", { at: historyMessage?.at });
           }
           const receipt = steering.get(id);
@@ -4568,6 +4657,10 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       error: error ?? (keepQueued ? t("ui.manager_history_save_failed") : undefined), id: threadId, keepQueued } };
   } catch (error) {
     await pendingAction;
+    if (queued?.recoveryWait && signal.aborted && closingProjects.has(project)) {
+      deferredRecovery = true;
+      return { ok: true as const, data: { answer: "", changes, error: undefined, recoveryDeferred: true } };
+    }
     if (signal.reason === switchMode) return { ok: true as const, data: { answer: "", changes } };
     if (goal && !iteration && signal.reason === dailyBudgetInterruption) {
       const binding = boardThreadPath(project);
@@ -4584,12 +4677,23 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     const message = [t("ui.could_not_complete_the_board_request_91ea559c"), reason,
       providerRetry !== reason ? providerRetry : undefined].filter(Boolean).join("\n");
     if (changes.length && historyMessage) historyAccepted = acceptedMessage = true;
+    const temporaryTimeout = !signal.aborted && (error instanceof CodexResponseTimeout ||
+      reason === CodexResponseTimeout.reason);
+    const canRecoverOriginal = lane === "chat" && !recovery && queued && providerTurn && historyMessage &&
+      !items.some(item => item.userMessage);
+    if ((temporaryTimeout && canRecoverOriginal) || original?.checkedRecovery) {
+      historyAccepted = acceptedMessage = true;
+    }
     if (lane === "chat" && historyAccepted) {
       if (completedManagerAnswer(items)) outcome = { status: "completed" };
       else {
-        const restored = await restoreAnswer(providerTurn);
+        if (temporaryTimeout && (queued?.recoveryWait || canRecoverOriginal)) {
+          const waiting = deferRecovery(message);
+          if (waiting) return waiting;
+        }
+        const restored = providerTurn && restoreAnswer(await inspectTurn(providerTurn));
         if (restored) return restored;
-        outcome = { status: "interrupted", reason: message };
+        outcome = { status: "interrupted", reason: signal.aborted ? t("ui.reply_stopped_c7fee9e0") : message };
       }
       if (outcome.status === "completed") {
         const keepQueued = Boolean(queuedPath && !saveAcceptedHistory());
@@ -4615,8 +4719,10 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       try { rmSync(reviewThreadPath, { force: true }); }
       catch (error) { console.warn("Could not remove the completed review thread binding.", error); }
     }
-    if (acceptedMessage && queuedPath) saveAcceptedHistory();
-    else saveHistory();
+    if (!deferredRecovery) {
+      if (acceptedMessage && queuedPath) saveAcceptedHistory();
+      else saveHistory();
+    }
     for (const id of unsavedSteering) {
       const path = join(project, ".tasks", "manager-queue", id + ".json");
       if (saveHistory(path)) delivered(path);
@@ -4630,7 +4736,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     for (const receipt of steering.values()) receipt.resolve(false);
     await sendingNow?.catch(() => {});
     for (const directory of scratch) await rm(directory, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
-    if (queuedPath && !acceptedMessage && !interruptedForLimit(signal)) {
+    if (queuedPath && !acceptedMessage && !deferredRecovery && !interruptedForLimit(signal)) {
       try {
         runtimeTransaction(project, () => {
           const pending = readQueuedMessage(queuedPath);
@@ -4648,6 +4754,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     }
     requests.delete(projectKey);
     release?.();
+    if (deferredRecovery) broadcastMaintenanceSafe(project, "orchestrator-queue");
     if (managerReviewKey) managerReviewOperations.delete(managerReviewKey);
     if (running.goalRunning) publishGoal({ goalRunning: false });
     running.managerRun = undefined;

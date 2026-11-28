@@ -2223,6 +2223,7 @@ function draftComposer() {
   let managerRun;
   let managerBusy = false;
   let queueRetry;
+  let recoveryTimer;
   let workBudgetRetry;
   let managerWork;
   let startingWork = false;
@@ -3407,6 +3408,7 @@ function draftComposer() {
     quoteDraft.close();
     clearTimeout(readRetry);
     clearTimeout(queueRetry);
+    clearTimeout(recoveryTimer);
     clearTimeout(workBudgetRetry);
     clearTimeout(workStatusTimer);
     cancelAnimationFrame(readFrame);
@@ -3454,7 +3456,9 @@ function draftComposer() {
       const container = element("div", undefined, "chat-run");
       renderRunActivity(container, turn.items.filter(item => !liveIds.has(item.id)), true, turn.durationMs, undefined,
         { dialogue: true, seenMessages: messages, markdownCache, managerIncomplete: Boolean(turn.recovery) });
-      if (turn.recovery && !(turn.outcome?.status === "running" && (active || managerBusy))) {
+      const recovering = turn.outcome?.status === "recovering" &&
+        (active || managerBusy || queued.some(job => job.recovery === turn.recovery && job.retryAt));
+      if (turn.recovery && !recovering && !(turn.outcome?.status === "running" && (active || managerBusy))) {
         const status = element("div", undefined, "manager-recovery");
         status.append(element("span", turn.outcome?.reason || (() => t("ui.manager_recovery_unknown"))));
         const recover = button(() => t("ui.manager_recovery_action"), async () => {
@@ -3592,6 +3596,10 @@ function draftComposer() {
         if (revision === goalRevision) editor.updateGoal(result.data.goal, result.data.goalRunning, result.data.goalResuming, result.data);
         void refreshGoalAvailability();
         const turns = result.data.turns;
+        if (turns.some(turn => turn.outcome?.status === "recovering")) {
+          await restoreQueue().catch(() => {});
+          if (disposed || reloadAfterHistory || !canBrowseHistory()) return;
+        }
         const needsLiveState = active || turns.some(turn => turn.recovery);
         // A focus refresh still reads disk. Keep the mounted page and reading anchor
         // when the stored dialogue and pagination boundary have not changed.
@@ -3652,7 +3660,7 @@ function draftComposer() {
         }
         await restoreQueue().catch(() => {});
         for (const job of [...queued]) {
-          if (!delivered.has(job.id) || job.sending) continue;
+          if (job.recovery || !delivered.has(job.id) || job.sending) continue;
           await queueStorage("remove", job.id);
           if (disposed || !queued.includes(job)) continue;
           queued.splice(queued.indexOf(job), 1);
@@ -3925,7 +3933,7 @@ function draftComposer() {
   let movingQueue = false;
   let draggedJob;
   let dropRow;
-  const canMove = job => !job.goal && !job.editing && !job.sending && !job.inFlight && queued.includes(job);
+  const canMove = job => !job.goal && !job.retryAt && !job.editing && !job.sending && !job.inFlight && queued.includes(job);
   function clearQueueDrop() {
     dropRow?.removeAttribute("data-queue-drop");
     dropRow = undefined;
@@ -3991,27 +3999,29 @@ function draftComposer() {
       for (const job of [...queued]) {
         if (job.id && !ids.has(job.id) && !job.sending && !job.editing) removeWork(job);
       }
-      for (const { id, draft, quotedReferences, goal, files, failed = false, inFlight, recovery, historyPending } of jobs) {
+      for (const { id, draft, quotedReferences, goal, files, failed = false, inFlight, recovery, historyPending, retryAt } of jobs) {
         if (active?.id === id) continue;
         const job = queued.find(job => job.id === id);
         if (!job) {
           const submitted = files.map(file => file.link
             ? { ...file, size: file.link.size }
             : new File([file.bytes], file.name, { type: file.type }));
-          enqueue(id, draft, goal, submitted, failed, inFlight, quotedReferences, recovery, historyPending);
+          enqueue(id, draft, goal, submitted, failed, inFlight, quotedReferences, recovery, historyPending, retryAt);
           continue;
         }
         const changedFlight = job.inFlight !== inFlight;
         const changedHistory = Boolean(job.historyPending) !== Boolean(historyPending);
+        const changedRetry = job.retryAt !== retryAt;
         job.inFlight = inFlight;
         job.historyPending = historyPending;
+        job.retryAt = retryAt;
         if (!job.editing && !job.sending) {
           if (draft !== job.draft || quotedReferences !== job.quotedReferences) {
             job.draft = draft;
             job.quotedReferences = quotedReferences;
             updateQueuedPreview(job);
           }
-          if (failed !== job.failed || changedFlight || changedHistory) {
+          if (failed !== job.failed || changedFlight || changedHistory || changedRetry) {
             job.failed = failed;
             renderQueuedActions(job);
           }
@@ -4086,7 +4096,7 @@ function draftComposer() {
       message("");
       sendNext();
     }, "quiet danger board-queued-remove");
-    controlLabelForIcon(remove, () => t("ui.remove_ddae809b"));
+    controlLabelForIcon(remove, () => t(job.retryAt ? "ui.manager_recovery_stop" : "ui.remove_ddae809b"));
     remove.append(icon("trash"));
     status.append(remove);
   }
@@ -4317,9 +4327,14 @@ function draftComposer() {
   }
   function sendNext() {
     if (refreshingQueue || movingQueue) return;
+    clearTimeout(recoveryTimer);
     sendWorkNext();
     const next = queued.find(job => !job.goal && !job.failed);
     if (disposed || queueRetry || managerBusy || active || sendingQueuedMessage || !next || next.editing || next.sending || next.inFlight) return;
+    if (next.retryAt > Date.now()) {
+      recoveryTimer = setTimeout(sendNext, next.retryAt - Date.now());
+      return;
+    }
     queued.splice(queued.indexOf(next), 1);
     const { request, goal, submitted } = next;
     next.row?.remove();
@@ -4331,6 +4346,7 @@ function draftComposer() {
     let deferred = false;
     let orderChanged = false;
     let persistedError = false;
+    let recoveryDeferred = false;
     void (async () => {
       void loadHistory()?.catch(() => {});
       const pasted = await pasteFiles(submitted);
@@ -4349,6 +4365,8 @@ function draftComposer() {
       if (!result.ok) throw new Error(boardError(result.error));
       const { answer, error, items = [], keepQueued } = result.data;
       accepted = !keepQueued;
+      recoveryDeferred = Boolean(result.data.recoveryDeferred);
+      if (recoveryDeferred) return;
       persistedError = accepted && Boolean(error);
       dialogueViewport.update(() => {
         renderTurn(turn, items, true, Boolean(error));
@@ -4374,11 +4392,12 @@ function draftComposer() {
       editor.updateManagerRun(managerRun);
       if (accepted) {
         releaseSubmittedPreviews(submitted);
-        if (next.recovery || next.historyPending || persistedError || loadingHistory || !container.childElementCount || (historyInvalidated && atEndOfHistory()) ||
+        if (recoveryDeferred || next.recovery || next.historyPending || persistedError || loadingHistory || !container.childElementCount || (historyInvalidated && atEndOfHistory()) ||
             log.childElementCount - olderNodes.length - 2 > 120) {
           editor.invalidateHistory();
         }
-        sendNext();
+        if (recoveryDeferred) editor.refreshQueue();
+        else sendNext();
         return;
       }
       next.failed = !deferred;
@@ -4440,12 +4459,13 @@ function draftComposer() {
   function updateQueuedPreview(job) {
     const message = [job.draft, job.quotedReferences].filter(Boolean).join("\n\n");
     job.request = job.goal ? message : message.trim();
-    job.preview.textContent = job.request.replace(/\s+/g, " ") || job.messageFiles.map(file => file.name).join(", ");
+    if (job.retryAt) bindLocalized(job.preview, "textContent", () => t("ui.manager_recovery_wait"));
+    else job.preview.textContent = job.request.replace(/\s+/g, " ") || job.messageFiles.map(file => file.name).join(", ");
     job.preview.title = job.preview.textContent.slice(0, 180);
     if (job.handle) controlLabelForIcon(job.handle, () => t("ui.reorder_queued_message", { message: job.preview.title }));
   }
-  function enqueue(id, draft, goal, submitted, failed = false, inFlight = false, quotedReferences, recovery, historyPending) {
-    const messageFiles = submitted.map(file => {
+  function enqueue(id, draft, goal, submitted, failed = false, inFlight = false, quotedReferences, recovery, historyPending, retryAt) {
+    const messageFiles = (retryAt ? [] : submitted).map(file => {
       if (!previewSource(file)) return { name: file.name, size: file.size, link: file.link };
       const url = URL.createObjectURL(file);
       previewUrls.push(url);
@@ -4453,9 +4473,10 @@ function draftComposer() {
     });
     const row = element("div", undefined, "board-queued-row");
     row.setAttribute("role", "listitem");
-    const handle = goal ? undefined : reorderHandle();
+    const handle = goal || retryAt ? undefined : reorderHandle();
     const preview = element("span", undefined, "board-queued-preview");
-    row.append(handle ?? icon("target"), preview);
+    if (handle || goal) row.append(handle ?? icon("target"));
+    row.append(preview);
     const images = messageFiles.filter(file => file.url);
     if (images.length) {
       const thumbnail = button("", () => previewImages(images, images[0]), "quiet board-queued-thumbnail");
@@ -4473,7 +4494,7 @@ function draftComposer() {
     row.append(status);
     queue.append(row);
     const job = { id, row, preview, status, handle, draft, quotedReferences, goal, submitted, messageFiles,
-      failed, inFlight, recovery, historyPending };
+      failed, inFlight, recovery, historyPending, retryAt };
     queued.push(job);
     if (handle) {
       handle.addEventListener("dragstart", event => {

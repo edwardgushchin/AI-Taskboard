@@ -1256,6 +1256,8 @@
   "ui.manager_history_pending": "No se pudo guardar el historial",
   "ui.manager_history_save_failed": "Se aceptó el mensaje, pero no se pudo guardar el historial del diálogo. Vuelva a guardar desde la cola.",
   "ui.manager_recovery_unknown": "La vuelta no tiene resultado confirmado.",
+  "ui.manager_recovery_wait": "Esperando para recuperar la respuesta",
+  "ui.manager_recovery_stop": "Detener reintentos",
   "ui.manager_recovery_action": "Recuperar respuesta",
   "review_mode.card_question": "¿Qué tarjeta?",
   "review_mode.mode_question": "¿Qué modo de revisión?",

@@ -1272,6 +1272,8 @@
   "ui.manager_history_pending": "Nie udało się zapisać historii",
   "ui.manager_history_save_failed": "Wiadomość została przyjęta, ale nie udało się zapisać historii rozmowy. Ponów zapisywanie z kolejki.",
   "ui.manager_recovery_unknown": "Turniej nie ma potwierdzonego wyniku.",
+  "ui.manager_recovery_wait": "Oczekiwanie na odzyskanie odpowiedzi",
+  "ui.manager_recovery_stop": "Zatrzymaj ponawianie",
   "ui.manager_recovery_action": "Odzyskiwanie odpowiedzi",
   "review_mode.card_question": "Które karty ?",
   "review_mode.mode_question": "Jaki tryb przeglądu?",

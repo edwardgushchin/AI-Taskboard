@@ -1256,6 +1256,8 @@
   "ui.manager_history_pending": "Impossible d’enregistrer l’historique",
   "ui.manager_history_save_failed": "Le message a été accepté, mais l’historique de la conversation n’a pas pu être enregistré. Réessayez depuis la file d’attente.",
   "ui.manager_recovery_unknown": "Le tour n’a pas de résultat confirmé.",
+  "ui.manager_recovery_wait": "En attente de récupération de la réponse",
+  "ui.manager_recovery_stop": "Arrêter les tentatives",
   "ui.manager_recovery_action": "Récupérer la réponse",
   "review_mode.card_question": "Quelle carte ?",
   "review_mode.mode_question": "Quel mode de revue ?",
