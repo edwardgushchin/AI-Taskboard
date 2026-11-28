@@ -6764,6 +6764,7 @@ function update(next) {
   for (const binding of localizedBindings) if (!binding.node.isConnected) localizedBindings.delete(binding);
   const languageChanged = frame.localization?.locale !== next.localization?.locale;
   const previousProject = frame.project;
+  const previousBoard = frame.board;
   const projectChanged = frame.project !== next.project;
   const referenceNamesChanged = JSON.stringify(frame.boardReferenceNames) !== JSON.stringify(next.boardReferenceNames);
   if (projectChanged) byId("board-composer").firstChild?.suspendBoardView?.();

@@ -101,6 +101,9 @@ function providerMain() {
     send({ id, result });
     if (method !== "turn/start") return;
     notify("turn/started", { turn: result.turn });
+    const item = { id: "run-note-" + turnId, type: "agentMessage", phase: "commentary" };
+    notify("item/started", { turnId, item: { ...item, text: "" } });
+    notify("item/completed", { turnId, item: { ...item, text: "Запись тестового хода " + turnId } });
     let spent = 0;
     let wrongTurn = false;
     let stopped = false;
@@ -205,15 +208,33 @@ async function run() {
   const stats = {
     gate: Promise.withResolvers(),
     blocked: false,
-    release: false,
+    armed: false,
     async wait(report) {
-      if (stats.release || !report.records.some(row => row.dailyTerminal)) return;
+      if (!stats.armed || !report.records.some(row => row.dailyTerminal)) return;
       stats.blocked = true;
       await stats.gate.promise;
     },
   };
+  const runLogSave = {
+    gate: Promise.withResolvers(),
+    completed: Promise.withResolvers(),
+    itemId: undefined,
+    blocked: false,
+    matches(args, input) {
+      return args[0] === "run-log" && args[1] === id
+        && input?.entries?.some(item => item.id === runLogSave.itemId);
+    },
+  };
   globalThis.budgetFixture = {
     stats,
+    async callCli(realCallCli, board, args, input, ...rest) {
+      if (board !== project || !runLogSave.matches(args, input)) return realCallCli(board, args, input, ...rest);
+      runLogSave.blocked = true;
+      await runLogSave.gate.promise;
+      const result = await realCallCli(board, args, input, ...rest);
+      runLogSave.completed.resolve(result);
+      return result;
+    },
     config: async () => ({
       path: node, args: [stub, directory, threadId, JSON.stringify(Object.fromEntries([
         "task_record_result", ...executorExpertTools.map(tool => tool.name),
@@ -228,6 +249,7 @@ async function run() {
     source = source.replace(pattern, value);
   };
   replace("codexStatus, configuredCodex,", "codexStatus, configuredCodex as unusedConfiguredCodex,");
+  replace("import { callCli, cliChild, cliFailure", "import { callCli as realCallCli, cliChild, cliFailure");
   replace('readCodexLimits(app.getPath("userData"))', 'Promise.resolve({ state: "error", windows: [] })');
   replace("      contextIsolation: true, sandbox: true", "      offscreen: true, contextIsolation: true, sandbox: true");
   replace("    await tokenUsageQueue().enqueue(project, id, { ...report, role });",
@@ -235,6 +257,7 @@ async function run() {
   source = source.replaceAll("import.meta.url", JSON.stringify(sourceUrl.href))
     .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, sourceUrl).href))
     + "\nconst configuredCodex = globalThis.budgetFixture.config;\n"
+    + "const callCli = (...args) => globalThis.budgetFixture.callCli(realCallCli, ...args);\n"
     + "globalThis.budgetApp = { executorBusy, taskOperations, activeAgents, runningTasks, launchingTasks, boardActions };\n";
   const entry = join(scratch, "budget-main.mjs");
   writeFileSync(entry, transformSync(source, { loader: "ts", format: "esm" }).code);
@@ -260,6 +283,15 @@ async function run() {
     return node && { spinner: node.querySelector(".agent-spinner")?.getAttribute("aria-label"), text: node.innerText };
   })()`);
   const show = () => cli(["show", id]);
+  const activityId = turn => "run-note-" + turn.turnId;
+  const activityText = turn => "Запись тестового хода " + turn.turnId;
+  const savedActivity = turn => show().history.filter(event =>
+    event.action === "run-log" && event.run?.some(item => item.id === activityId(turn)));
+  const liveActivity = async turn => (await frame()).runActivity[id]?.some(item => item.id === activityId(turn));
+  const visibleActivity = async turn => render(`(() => {
+    const work = document.querySelector("#task-chat-work");
+    return Boolean(work && !work.hidden && work.textContent.includes(${JSON.stringify(activityText(turn))}));
+  })()`);
   const key = project + "\0" + id;
   const queue = () => runtimeEntries(project);
   const appState = globalThis.budgetApp;
@@ -326,6 +358,7 @@ async function run() {
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.notEqual(result.data?.status, "blocked", JSON.stringify({ result, events: events() }));
   const first = await until("first turn", () => starts()[0]);
+  runLogSave.itemId = activityId(first);
   const worktree = show().git.worktree;
   const history = show().history;
   writeFileSync(join(worktree, "saved.txt"), "Preserved work");
@@ -336,15 +369,32 @@ async function run() {
   await exhaust(first);
   await live();
   send(first, "end", "rpc");
-  await until("terminal usage writer held", () => stats.blocked);
-  await stopped(first, 8000);
+  await until("run-log write held", () => runLogSave.blocked);
+  await stopped(first, 8000).catch(error => {
+    throw new Error("The first turn kept its slot while the run-log write was held.", { cause: error });
+  });
   await waiting(first, 1);
+  assert.equal(savedActivity(first).length, 0);
   await capture(window, "executor-budget-wait.png");
-  stats.release = true;
-  stats.gate.resolve();
   assert.equal(await reset(), true);
 
   const second = await resumed(2);
+  await until("second run has its own live activity", () => liveActivity(second));
+  await render("showTask(" + JSON.stringify(id) + ")");
+  await render('document.querySelector(\'#task-side button[aria-controls="task-chat-work"]\')?.click()');
+  await until("second run displayed in the work log", () => visibleActivity(second));
+  assert.equal(savedActivity(first).length, 0);
+  runLogSave.gate.resolve();
+  const saved = await runLogSave.completed.promise;
+  assert.ok(saved.ok && saved.data.runLogSequence, JSON.stringify(saved));
+  await until("first entry displayed in the work log", () => visibleActivity(first));
+  const [firstEntry, duplicate] = savedActivity(first);
+  assert.equal(duplicate, undefined);
+  assert.equal(firstEntry.runThreadId, threadId);
+  assert.equal(firstEntry.run.find(item => item.id === activityId(first)).text, activityText(first));
+  assert.ok(await liveActivity(second));
+  assert.ok(await visibleActivity(second));
+  assert.equal(starts().length, 2);
   await exhaust(second);
   send(second, "other");
   await until("foreign terminal event recorded", () => events().some(entry => entry.pid === second.pid && entry.type === "other"));
@@ -369,17 +419,21 @@ async function run() {
   assert.equal(queue().some(row => row.kind === "provider" && row.pid === third.pid), false);
   assert.throws(() => process.kill(third.pid, 0), { code: "ESRCH" });
   if (process.platform === "win32") assert.equal(existsSync(third.temp), false);
+  stats.armed = true;
   await exhaust(fourth);
   send(fourth, "end", "rpc");
+  await until("terminal usage writer held", () => stats.blocked);
   await stopped(fourth);
   await waiting(fourth, 4);
+  stats.gate.resolve();
   assert.equal(events().filter(entry => entry.type === "interrupt").length, 4);
 
   const files = [
     "scripts/check-executor-budget.mjs", "scripts/electron-check.mjs", "src/desktop/main.ts",
     "src/desktop/codex-run.ts", "src/desktop/codex-rpc.ts", "src/desktop/codex-token-usage.ts",
     "src/desktop/codex-daily-budget.ts", "src/desktop/board-runtime.ts", "src/desktop/renderer.js",
-    "src/desktop/board-actions.ts", "src/desktop/preload.cjs", "src/cli/main.ts",
+    "src/desktop/board-actions.ts", "src/desktop/preload.cjs", "src/desktop/chat.js",
+    "src/cli/main.ts", "src/cli/tasks.ts",
   ];
   const hashes = files.map(file =>
     createHash("sha256").update(readFileSync(join(root, file), "utf8").replaceAll("\r\n", "\n")).digest("hex") + "  " + file);
@@ -392,11 +446,12 @@ async function run() {
       + ". Проверены исходники рабочей копии с SHA-256 ниже.",
     "",
     "1. При подтверждённых 40 из 100 токенов ход активен, значок виден и занят один слот.",
-    "2. При 110 токенах приложение запрашивает остановку. Двойное turn/completed завершает ход один раз: running=false, слот свободен, карточка показывает ожидание бюджета уже при удержанном обработчике статистики.",
+    "2. При 110 токенах приложение запрашивает остановку. Двойное turn/completed завершает ход один раз: running=false, слот свободен, карточка показывает ожидание бюджета, пока запись журнала первого хода удерживается. В четвёртом цикле те же признаки проверены при отдельно удержанной записи статистики.",
     "3. При потерянном уведомлении запись чужого хода сохраняет активность. Запись turn_aborted для точного хода завершает его, снимает активность и возвращает карточку в ожидающую очередь за " + recoveredIn + " мс от запроса прерывания, до тайм-аута 5 с.",
     "4. Оба сброса после остановки и сброс ещё активного хода возобновляют работу ровно по одному разу. Сохраняются история, чат, рабочая копия и её содержимое.",
     "5. Четыре цикла завершили PID, очистили временную папку провайдера и освободили управление и слот. Всего четыре запуска и четыре запроса прерывания.",
     "6. Снимки executor-active.png и executor-budget-wait.png записаны из renderer Windows Electron в 1440×900.",
+    "7. Первый run-log оставался в ожидании после сброса и одиночного возобновления. После освобождения записи история сохранила первый журнал один раз. В открытом журнале карточки одновременно видны старая запись и активность нового хода в прежнем чате.",
     "",
     "Стенд подменяет App Server и ответ о внешней квоте. Очередь, обработка суточного расхода, история, runtime и renderer работают по штатным путям. Отдельный отчёт incident.md содержит диагностику реального инцидента.",
     "",

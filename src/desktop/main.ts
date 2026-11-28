@@ -5821,14 +5821,32 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     const items = runLog(activity);
     if (!items.length) return;
     const durationMs = Math.round(performance.now() - runStarted);
-    const saved = await callCli<{ runLogSequence?: number }>(project, ["run-log", id, "--compact"], { entries: items, durationMs, runThreadId });
-    if (saved.ok) {
-      const sequence = saved.data.runLogSequence;
-      publishRunActivity(project, id, [], sequence === undefined ? undefined : { sequence, items, durationMs, threadId: runThreadId });
+    const background = signal.reason === dailyBudgetInterruption;
+    if (background) publishRunActivity(project, id, items, undefined, runThreadId);
+    const snapshot = runActivityByTask.get(key);
+    const persist = async () => {
+      const saved = await callCli<{ runLogSequence?: number }>(project, ["run-log", id, "--compact"], {
+        entries: items, durationMs, runThreadId,
+      });
+      if (background && (runActivityByTask.get(key) !== snapshot || (taskOperations.get(key) ?? operation) !== operation)) {
+        // Board history still receives the saved log. Its reply must not replace a newer live run.
+        if (!saved.ok) console.warn("Could not save interrupted executor activity:", saved.error.code);
+        return;
+      }
+      if (saved.ok) {
+        const sequence = saved.data.runLogSequence;
+        publishRunActivity(project, id, [], sequence === undefined ? undefined : { sequence, items, durationMs, threadId: runThreadId });
+      } else {
+        publishRunActivity(project, id, [
+          { id: "save-error", type: "error", title: "", text: saved.error.message, status: "failed" },
+        ]);
+      }
+    };
+    if (background) {
+      void persist().catch(error => console.warn("Could not save interrupted executor activity:", error));
+    } else {
+      await persist();
     }
-    else publishRunActivity(project, id, [
-      { id: "save-error", type: "error", title: "", text: saved.error.message, status: "failed" },
-    ]);
   };
   try {
     const known = !revisionRequest && !newThread && revision !== undefined
