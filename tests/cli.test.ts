@@ -160,6 +160,7 @@ test("a natural owner command preserves the selected ID and rejects ambiguous or
     `${expected.id}, либо ${prior.id}`,
     `${expected.id} (миграция) или ${prior.id} (документация)`,
     `миграция (${expected.id}) или документация (${prior.id})`,
+    `миграция (${expected.id}), документация (${prior.id})`,
     "миграция или документация",
     `${expected.id}?`,
   ];
@@ -182,7 +183,7 @@ test("a natural owner command preserves the selected ID and rejects ambiguous or
     ownerText: directText, authorizeOnly: true,
   });
 
-  const ownerText = `Обязательная зависимость: миграция (${expected.id})`;
+  const ownerText = `Обязательная зависимость: миграция (${expected.id}).`;
   const owner = cli(root, ["chat", source.id], { ...chat, text: ownerText });
   const chatAction = taskChatActions(root, owner, ownerText, () => assert.fail("Draft link bypassed the manager"));
   const bypass = await chatAction("task_update", { authorization: ownerText, dependencies: [expected.id] });
@@ -192,7 +193,7 @@ test("a natural owner command preserves the selected ID and rejects ambiguous or
   const reference = { revision: owner.revision, replyTo: sequence, ownerSequence: owner.history.length, ownerText };
   assert.deepEqual(cli(root, command, { ...reference, authorizeOnly: true }), { subject: expected.id });
   cli(root, command, {
-    ...reference, draft: plannedDraft({ title: `миграция (${expected.id})`, tags: ["Profiles"] }),
+    ...reference, draft: plannedDraft({ title: `миграция (${expected.id}).`, tags: ["Profiles"] }),
   }, "USER_DIRECTION_REQUIRED");
   cli(root, command, { ...reference, existingId: prior.id }, "USER_DIRECTION_REQUIRED");
   cli(root, ["update", expected.id], { revision: expected.revision, dependencies: [source.id] });
@@ -234,6 +235,7 @@ test("a clear answer about named separate work creates one draft after contradic
     "в этой задаче",
     "отдельной карточкой\nв этой задаче",
     "отдельной карточкой\nМиграцию не выносить.",
+    "отдельной карточкой\nОставим миграцию в текущей задаче.",
     "> отдельной карточкой",
   ]) {
     cli(root, command, { ...prepare(ownerText), authorizeOnly: true }, "USER_DIRECTION_REQUIRED");

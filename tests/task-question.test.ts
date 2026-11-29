@@ -101,6 +101,10 @@ test("labels between dependency IDs do not turn alternatives into one authorised
 
 test("named dependency alternatives are rejected before falling back to a draft title", () => {
   const alternatives = [
+    "миграция (T-1234), документация (T-5678)",
+    "migration ( `#t-1234` ); documentation ( `T-5678` ).",
+    "миграция (T-1234), T-5678",
+    "миграция (T-1234), документация (T-5678).",
     "миграция или документация",
     "migration or documentation",
     "миграция (T-1234), либо документация",
@@ -121,19 +125,30 @@ test("named dependency alternatives are rejected before falling back to a draft 
   assert.equal(draftDependencySubject("Обязательная зависимость: Сверить миграцию (T-1234) после выпуска (T-5678)"),
     "Сверить миграцию (T-1234) после выпуска (T-5678)");
 
+  for (const alternatives of ["миграции или документации", "миграции (T-1234), документации (T-5678)"]) {
+    const option = dependencyDialogue(
+      `«отдельной карточкой» означает дождаться ${alternatives}.\n\n${migrationQuestion}`,
+      "отдельной карточкой",
+    );
+    assert.equal(draftDependencyDecision(option, migration).sequence, 0);
+  }
+
   const option = dependencyDialogue(
-    `«отдельной карточкой» означает дождаться миграции или документации.\n\n${migrationQuestion}`,
+    `«отдельной карточкой» означает дождаться T-1234, или «в текущей задаче» — выпустить самим.\n\n${migrationQuestion}`,
     "отдельной карточкой",
   );
-  assert.equal(draftDependencyDecision(option, migration).sequence, 0);
-
-  option.history[1].text =
-    `«отдельной карточкой» означает дождаться T-1234, или «в этой задаче» — выпустить самим.\n\n${migrationQuestion}`;
   assert.equal(draftDependencyDecision(option, "T-1234").sequence, 3);
 });
 
 test("a name followed by a single card ID authorizes the card rather than a new title", () => {
-  for (const subject of ["миграция (T-1234)", "migration ( `#t-1234` )"]) {
+  const references = [
+    "миграция (T-1234)",
+    "миграция (T-1234).",
+    "migration ( `#t-1234` )!",
+    "T-1234.",
+    "T-1234 (миграция).",
+  ];
+  for (const subject of references) {
     const text = `Обязательная зависимость: ${subject}`;
     const task = dependencyDialogue(migrationQuestion, text);
     assert.equal(draftDependencySubject(text), "T-1234");
@@ -143,14 +158,23 @@ test("a name followed by a single card ID authorizes the card rather than a new 
   }
   for (const invalid of ["T-123", "T-1234x", "T-1e4", "`T-1234"]) {
     assert.equal(draftDependencySubject(`Обязательная зависимость: миграция (${invalid})`), undefined);
+    assert.equal(draftDependencySubject(`Обязательная зависимость: миграция (${invalid}).`), undefined);
   }
+  assert.equal(draftDependencySubject("Обязательная зависимость: миграция (T-1234)?"), undefined);
+  assert.equal(draftDependencySubject("Обязательная зависимость: Подготовить отчёт."), "Подготовить отчёт.");
 });
 
 test("a conflicting instruction on a separate line requires a new owner choice", () => {
-  const task = dependencyDialogue(migrationQuestion, "отдельной карточкой\nМиграцию не выносить.");
-  assert.equal(draftDependencyDecision(task, migration).sequence, 0);
+  for (const contradiction of [
+    "отдельной карточкой\nОставим миграцию в текущей задаче.",
+    "Миграцию не выносить.\nотдельной карточкой",
+    "separate card\nKeep the migration in the current task.",
+  ]) {
+    const task = dependencyDialogue(migrationQuestion, contradiction);
+    assert.equal(draftDependencyDecision(task, migration).sequence, 0, contradiction);
+  }
 
-  task.history[2].text = "Документацию не обновляем в этом выпуске.\nотдельной карточкой";
+  const task = dependencyDialogue(migrationQuestion, "Документацию не обновляем в этом выпуске.\nотдельной карточкой");
   assert.equal(draftDependencyDecision(task, migration).sequence, 3);
 });
 

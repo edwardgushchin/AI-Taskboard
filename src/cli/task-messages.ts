@@ -128,6 +128,7 @@ const leadingDependencyId = new RegExp(`^${dependencyIdReference.source}(?![\\p{
 const trailingDependencyLabel = /[ \t]+\([ \t]*(`?#?T-\d[^()\s]*)[ \t]*\)$/iu;
 const dependencyIdInText = /(?<![\p{L}\p{N}_])#?(T-\d{4,})(?![\p{L}\p{N}_])/giu;
 const dependencyDisjunction = /(?<![\p{L}\p{N}_])(?:или|либо|or)(?![\p{L}\p{N}_])|\s+\/\s+/iu;
+const namedDependencyListSeparator = /^`?[ \t]*\)?[ \t]*[,;/][ \t]*(?:[^(),;/\r\n]+\([ \t]*)?`?$/u;
 const dependencyConjunction = "(?:или|либо|и|or|and)\\s+";
 const dependencySeparator = `\\s*(?:[,/;]\\s*(?:${dependencyConjunction})?|${dependencyConjunction})\\s*`;
 const dependencyLabelSuffix = "[ \\t]*\\([^()\\r\\n?？]*\\)";
@@ -146,22 +147,24 @@ export function draftDependencySubject(message: string | undefined) {
 
 function dependencySubject(subject: string) {
   if (!/^[^\s«»"\r\n][^«»"\r\n]{0,199}$/u.test(subject) || /[?？]$/u.test(subject)) return;
-  if (dependencyDisjunction.test(subject)) return;
+  if (dependencyDisjunction.test(subject) || hasListedDependencyIds(subject)) return;
 
-  const leading = leadingDependencyId.exec(subject);
+  // Sentence punctuation is optional on a card reference. Keep it in an ordinary title.
+  const referenceText = subject.replace(/[.!]$/u, "");
+  const leading = leadingDependencyId.exec(referenceText);
   if (leading) {
     const id = normalizeDependencyId(leading);
-    const suffix = subject.slice(leading[0].length);
+    const suffix = referenceText.slice(leading[0].length);
     if (hasAnotherDependencyId(suffix, id)) return;
     if (!suffix || dependencyLabelOnly.test(suffix)) return id;
   }
 
-  const trailing = trailingDependencyLabel.exec(subject);
+  const trailing = trailingDependencyLabel.exec(referenceText);
   if (trailing) {
     const reference = singleDependencyId.exec(trailing[1]);
     if (!reference) return;
     const id = normalizeDependencyId(reference);
-    if (!hasAnotherDependencyId(subject.slice(0, trailing.index), id)) return id;
+    if (!hasAnotherDependencyId(referenceText.slice(0, trailing.index), id)) return id;
   }
 
   // A malformed reference on its own cannot be used as a title for a new draft.
@@ -201,6 +204,15 @@ function normalizeDependencyId(match: RegExpExecArray) {
 
 function hasAnotherDependencyId(text: string, id: string) {
   return [...text.matchAll(dependencyIdInText)].some(match => match[1].toUpperCase() !== id);
+}
+
+function hasListedDependencyIds(text: string) {
+  const references = [...text.matchAll(dependencyIdInText)];
+  return references.slice(1).some((current, index) => {
+    const previous = references[index];
+    const between = text.slice(previous.index + previous[0].length, current.index);
+    return normalizeDependencyId(previous) !== normalizeDependencyId(current) && namedDependencyListSeparator.test(between);
+  });
 }
 
 function normalizeDependencySubject(subject: string) {
@@ -247,6 +259,11 @@ const existingDependencyReference = new RegExp(
   `(?<![\\p{L}\\p{N}_])(?:${existingDependencyAction})\\s+${dependencyIdReference.source}(?![\\p{L}\\p{N}_])`,
   "giu",
 );
+const currentTaskChoice = /в (?:этой|текущей|исходной) (?:задаче|карточке)|in (?:this|the current|the original) (?:task|card)/iu;
+const inTaskOptionSeparator = new RegExp(
+  `,\\s+(?:а|but|while)\\s+|(?:,?\\s+(?:или|либо|or)\\s+)?[«"„“](?:${currentTaskChoice.source})[»"“”]`,
+  "iu",
+);
 
 function dependencyChoice(question: string, sourceId: string, legacy: boolean) {
   if (legacy) {
@@ -261,8 +278,9 @@ function dependencyChoice(question: string, sourceId: string, legacy: boolean) {
   const explanations = [...question.matchAll(/(?:[«"„“]отдельной карточкой[»"“”]\s+означает|"separate card"\s+means),?\s+([^\r\n.!]*)/giu)];
   if (explanations.length > 1) return;
   const option = explanations[0]?.[1]
-    ?.split(/,\s+(?:а|but|while)\s+|(?:,?\s+(?:или|либо|or)\s+)?[«"„“](?:в этой задаче|in this task)[»"“”]/iu)[0] ?? "";
-  if (/[?？]/u.test(option) || alternativeDependenciesInOption.test(option) || dependencyDisjunction.test(option)) {
+    ?.split(inTaskOptionSeparator)[0] ?? "";
+  if (/[?？]/u.test(option) || alternativeDependenciesInOption.test(option) ||
+      dependencyDisjunction.test(option) || hasListedDependencyIds(option)) {
     return;
   }
 
@@ -286,17 +304,18 @@ function dependencyChoice(question: string, sourceId: string, legacy: boolean) {
 
 function ownerDependencyChoice(message: string) {
   const separate = /^(?:(?:да,\s*|давайте\s+|выбираю\s+)?отдельной ?карточкой|(?:yes,\s*|use a\s+)?separate card)[.!]?$/iu;
-  const inTask = /^(?:(?:давайте\s+|оставим\s+)?в этой задаче|(?:keep it\s+)?in this task)[.!]?$/iu;
+  const inTask = new RegExp(`^(?:(?:давайте|оставим|keep it)\\s+)?(?:${currentTaskChoice.source})[.!]?$`, "iu");
   const lines = message.split(/\r?\n/u).map(line => line.trim()).filter(Boolean);
   const choices = lines.filter(line => separate.test(line) || inTask.test(line));
   if (choices.length !== 1) return;
   const otherLines = lines.filter(line => line !== choices[0]);
   const other = otherLines.join("\n");
   const quotedOrQuestion = /^(?:>|["«“‘'`])|\?/mu;
-  const otherChoice = /отдельной ?карточкой|в этой задаче|separate card|in this task/iu;
+  const otherChoice = /отдельной ?карточкой|separate card/iu;
   const negation = /(?:^|\s)(?:нет|не (?:надо|нужно|должны)|no|not)(?:\s|[,.!]|$)/iu;
   const rejectsSeparation = /(?<![\p{L}\p{N}_])(?:не[ \t]+(?:выносить|выносим|выносите|выноси|вынести|вынесем|выделять|выделить)|don['’]t[ \t]+(?:separate|split[ \t]+out))(?![\p{L}\p{N}_])/iu;
-  if (quotedOrQuestion.test(other) || otherChoice.test(other) || negation.test(other) || rejectsSeparation.test(other) ||
+  if (quotedOrQuestion.test(other) || otherChoice.test(other) || currentTaskChoice.test(other) ||
+      negation.test(other) || rejectsSeparation.test(other) ||
       otherLines.some(line => dependencyLabel.test(line) || cancelDependency.test(line) || dependencyCommand(line))) {
     return;
   }
