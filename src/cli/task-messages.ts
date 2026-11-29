@@ -131,8 +131,9 @@ const dependencyDisjunction = /(?<![\p{L}\p{N}_])(?:или|либо|or)(?![\p{L}
 const dependencyListSeparator = /^(?:[,;/]|(?:и|and)(?![\p{L}\p{N}_]))/iu;
 const dependencyListToken = /[(),;]|(?<![\p{L}\p{N}_])(?:и|and)(?![\p{L}\p{N}_])/giu;
 const actionAtStart = /^(?:[«"„“]\s*)?\p{L}+(?:ть|ти|чь)(?![\p{L}\p{N}_])/iu;
-const sequenceWord = "(?:затем|потом|далее|then|next)\\s+";
-const sequenceAtStart = new RegExp(`^(?:(?:а|but)\\s+)?${sequenceWord}\\S`, "iu");
+const sequenceConnector = "(?:затем|потом|далее|после\\s+чего|then|next|after\\s+which)\\s+";
+const sequenceAtStart = new RegExp(`^(?:(?:а|but)\\s+)?${sequenceConnector}\\S`, "iu");
+const introductoryContext = /^(?:[«"„“]\s*)?(?:(?:что|that)\s+)?(?:после|перед|до|когда|если|как|поскольку|after|before|when|if|once|as|because)\s+/iu;
 const dependencyConjunction = "(?:или|либо|и|or|and)\\s+";
 const dependencySeparator = `\\s*(?:[,/;]\\s*(?:${dependencyConjunction})?|${dependencyConjunction})\\s*`;
 const dependencyLabelSuffix = "[ \\t]*\\([^()\\r\\n?？]*\\)";
@@ -212,9 +213,10 @@ function hasAnotherDependencyId(text: string, id: string) {
   return [...text.matchAll(dependencyIdInText)].some(match => match[1].toUpperCase() !== id);
 }
 
-function hasTopLevelDependencyList(subject: string, afterReference?: number) {
+function hasTopLevelDependencyList(subject: string, afterReference?: number, allowIntroduction = false) {
   const hasCardReference = Boolean(subject.match(dependencyIdInText));
-  const startsWithAction = actionAtStart.test(subject);
+  let startsWithAction = actionAtStart.test(subject);
+  let inIntroduction = allowIntroduction && introductoryContext.test(subject);
   let depth = 0;
   for (const token of subject.matchAll(dependencyListToken)) {
     if (token[0] === "(") {
@@ -222,11 +224,19 @@ function hasTopLevelDependencyList(subject: string, afterReference?: number) {
     } else if (token[0] === ")") {
       depth = Math.max(0, depth - 1);
     } else if (depth === 0 && token.index > 0 && token.index + token[0].length < subject.length) {
-      if (token[0] === ";" || (hasCardReference && token.index >= (afterReference ?? 0))) {
+      const following = subject.slice(token.index + token[0].length).trimStart();
+      if (token[0] === ";" || sequenceAtStart.test(following)) {
         return true;
       }
-      const following = subject.slice(token.index + token[0].length).trimStart();
-      if (sequenceAtStart.test(following) || (startsWithAction && actionAtStart.test(following))) {
+      if (inIntroduction) {
+        if (token[0] === ",") {
+          inIntroduction = introductoryContext.test(following);
+          startsWithAction = actionAtStart.test(following);
+        }
+        continue;
+      }
+      if ((hasCardReference && token.index >= (afterReference ?? 0)) ||
+          (startsWithAction && actionAtStart.test(following))) {
         return true;
       }
       // In an instruction, two names form a list unless they share one action.
@@ -315,12 +325,12 @@ const existingDependencyReference = new RegExp(
   "giu",
 );
 const coordinatedDependencyAction = new RegExp(
-  `(?:(?<![\\p{L}\\p{N}_])(?:и|and)\\s+(?:${sequenceWord})?|,\\s*${sequenceWord})$`,
+  `(?:(?<![\\p{L}\\p{N}_])(?:и|and)\\s+(?:${sequenceConnector})?|,\\s*${sequenceConnector})$`,
   "iu",
 );
 const currentTaskChoice = /в (?:этой|текущей|исходной) (?:задаче|карточке)|in (?:this|the current|the original) (?:task|card)/iu;
 const inTaskOptionSeparator = new RegExp(
-  `,\\s+(?:а|but|while)(?!\\s+${sequenceWord})\\s+|(?:,?\\s+(?:или|либо|or)\\s+)?[«"„“](?:${currentTaskChoice.source})[»"“”]`,
+  `,\\s+(?:а|but|while)(?!\\s+${sequenceConnector})\\s+|(?:,?\\s+(?:или|либо|or)\\s+)?[«"„“](?:${currentTaskChoice.source})[»"“”]`,
   "iu",
 );
 
@@ -353,9 +363,9 @@ function dependencyChoice(question: string, sourceId: string, legacy: boolean) {
       return;
     }
   }
-  // The explanation can contain incidental clauses before the proposed card.
-  const afterReference = first ? first.index + first[0].length : option.length;
-  if (hasTopLevelDependencyList(option, afterReference)) {
+  // Apply the same list checks to a named option after any introductory clauses.
+  const afterReference = first ? first.index + first[0].length : undefined;
+  if (hasTopLevelDependencyList(option, afterReference, !first)) {
     return;
   }
   const targets = new Set(references.map(normalizeDependencyId));

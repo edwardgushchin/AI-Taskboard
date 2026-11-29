@@ -217,6 +217,35 @@ test("accepting a separate card does not choose one of the works in the explanat
   assert.equal(draftDependencyDecision(task, migration).sequence, 3);
 });
 
+test("separate-card explanations with several named targets require an explicit choice", () => {
+  for (const [option, target] of [
+    ["миграция профилей и обновление справки", migration],
+    ["миграция профилей, обновление справки", migration],
+    ["после проверки API и отчёта, миграция профилей и обновление справки", migration],
+    ["обновить справку, после чего перенести профили", migration],
+    ["обновить справку, после чего дождаться миграции T-1234", "T-1234"],
+  ]) {
+    const task = dependencyDialogue(
+      `«отдельной карточкой» означает «${option}».\n\n${migrationQuestion}`,
+      "отдельной карточкой",
+    );
+    assert.equal(draftDependencyDecision(task, target).sequence, 0, option);
+    assert.equal(draftDependencyDecision(task, migration).sequence, 0, option);
+  }
+
+  for (const option of [
+    "«после проверки API и отчёта, перенести профили»",
+    "что после проверки API и отчёта, как обсуждали, мы перенесём профили",
+    "«Обновить API и документацию»",
+  ]) {
+    const task = dependencyDialogue(
+      `«отдельной карточкой» означает ${option}.\n\n${migrationQuestion}`,
+      "отдельной карточкой",
+    );
+    assert.equal(draftDependencyDecision(task, migration).sequence, 3, option);
+  }
+});
+
 test("one ID in a list does not choose a dependency", () => {
   const subjects = [
     "миграция профилей, обновление справки (T-5678)",

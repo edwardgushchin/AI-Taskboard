@@ -275,15 +275,24 @@ test("a clear answer about named separate work creates one draft after contradic
     cli(root, command, { ...mixedReference, authorizeOnly: true }, "USER_DIRECTION_REQUIRED");
     cli(root, command, { ...mixedReference, existingId: existing.id }, "USER_DIRECTION_REQUIRED");
   }
-  const sequenceWithoutId = `«отдельной карточкой» означает «обновить справку, затем перенести профили».\n\n${question}`;
-  const sequenceReference = prepare("отдельной карточкой", sequenceWithoutId);
-  cli(root, command, { ...sequenceReference, authorizeOnly: true }, "USER_DIRECTION_REQUIRED");
-  cli(root, command, { ...sequenceReference, draft: plannedDraft({ title }) }, "USER_DIRECTION_REQUIRED");
+  for (const option of [
+    "обновить справку, затем перенести профили",
+    "миграция профилей и обновление справки",
+    "обновить справку, после чего перенести профили",
+  ]) {
+    const prompt = `«отдельной карточкой» означает «${option}».\n\n${question}`;
+    const namedReference = prepare("отдельной карточкой", prompt);
+    cli(root, command, { ...namedReference, authorizeOnly: true }, "USER_DIRECTION_REQUIRED");
+    cli(root, command, { ...namedReference, draft: plannedDraft({ title }) }, "USER_DIRECTION_REQUIRED");
+  }
   assert.equal(cli(root, ["list"]).tasks.some((task: Task) => task.title === title), false);
   assert.deepEqual(cli(root, ["show", source.id]).dependencies ?? [], []);
   const withPreamble = `«отдельной карточкой» означает, что после проверки API, выпуск дождётся миграции ${existing.id}.\n\n${question}`;
   const preambleReference = prepare("отдельной карточкой", withPreamble, `Обязательная зависимость: ${existing.id}`);
   assert.deepEqual(cli(root, command, { ...preambleReference, authorizeOnly: true }), { subject: existing.id });
+  const namedWithPreamble = `«отдельной карточкой» означает «после проверки API и отчёта, перенести профили».\n\n${question}`;
+  const namedPreambleReference = prepare("отдельной карточкой", namedWithPreamble);
+  assert.deepEqual(cli(root, command, { ...namedPreambleReference, authorizeOnly: true }), { subject: title });
   const newWork = `«отдельной карточкой» означает вынести миграцию из T-1234 в новый черновик.\n\n${question}`;
   const reference = prepare("должны появиться в этом выпуске\nотдельной карточкой", newWork);
   const draft = plannedDraft({

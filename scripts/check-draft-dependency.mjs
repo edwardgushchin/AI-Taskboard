@@ -882,15 +882,20 @@ async function run() {
   });
   pass(`Команда «${sequenceText}» вызвала один вопрос в чате ${namedSequence.id}. Менеджер не получил запрос, связи и число карточек не изменились.`);
 
-  const namedOption = create("Уточнить предложенную последовательность работ", { dependencies: [prior.id] });
-  const optionText = "обновить справку, затем перенести профили";
-  await verifyClarification(namedOption.id, {
-    question: `«Отдельной карточкой» означает «${optionText}». Вынести «Подготовить выпуск» в отдельную обязательную зависимость?`,
-    ambiguousText: "отдельной карточкой",
-    clarification: namedClarification,
-  });
+  for (const [optionText, clarification] of [
+    ["миграция профилей и обновление справки", "Что сделать обязательной зависимостью — миграцию профилей или обновление справки?"],
+    ["обновить справку, затем перенести профили", namedClarification],
+    ["обновить справку, после чего перенести профили", namedClarification],
+  ]) {
+    const namedOption = create(`Уточнить предложенные работы: ${optionText}`, { dependencies: [prior.id] });
+    await verifyClarification(namedOption.id, {
+      question: `«Отдельной карточкой» означает «${optionText}». Вынести «Подготовить выпуск» в отдельную обязательную зависимость?`,
+      ambiguousText: "отдельной карточкой",
+      clarification,
+    });
+    pass(`Ответ «отдельной карточкой» на вариант «${optionText}» вызвал один вопрос в чате ${namedOption.id}. Менеджер не получил запрос, связи и число карточек не изменились.`);
+  }
   await capture("dependency-clarification.png");
-  pass(`Ответ «отдельной карточкой» на вариант «${optionText}» вызвал один вопрос в чате ${namedOption.id}. Менеджер не получил запрос, связи и число карточек не изменились.`);
 
   if (dialogueOnly) {
     writeReport();
