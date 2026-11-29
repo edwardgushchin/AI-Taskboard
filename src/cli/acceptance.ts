@@ -42,7 +42,7 @@ function splitPaths(output: string): string[] {
   return output.split("\0").filter(Boolean);
 }
 
-function reviewed(task: Task): TaskGit & { submission: NonNullable<TaskGit["submission"]> } {
+function reviewed(task: Pick<Task, "id" | "git">): TaskGit & { submission: NonNullable<TaskGit["submission"]> } {
   const context = task.git;
   if (!context?.submission || context.branch !== "refs/heads/ai-taskboard/" + task.id ||
       !oid.test(context.submission.sha)) {
@@ -168,7 +168,7 @@ export function reviewDetails(store: BoardStore, task: Task, compact: boolean) {
   };
 }
 
-function reviewGitState(store: BoardStore, task: Task) {
+function reviewGitState(store: BoardStore, task: Pick<Task, "id" | "git">) {
   const context = reviewed(task);
   const repo = requireRepository(store.location.repository);
   const target = localBranch(repo, context.target);
@@ -176,6 +176,18 @@ function reviewGitState(store: BoardStore, task: Task) {
   const submitted = context.submission.sha;
   const stale = submissionIsStale(findWorktree(repo, context.branch), submitted);
   return { context, repo, target, head, submitted, stale };
+}
+
+export function reviewSubmissionIsCurrent(
+  store: BoardStore, task: Pick<Task, "id" | "git" | "workingDirectory" | "result">,
+): boolean {
+  try {
+    const noChanges = task.result?.noChanges;
+    return noChanges ? !noChangesReviewIsStale(store, task, noChanges.head) : !reviewGitState(store, task).stale;
+  } catch (error) {
+    if (error instanceof TaskboardError) return false;
+    throw error;
+  }
 }
 
 export function verifyReviewDecision(store: BoardStore, task: Task, expectedHead: unknown) {

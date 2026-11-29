@@ -107,6 +107,7 @@ export interface RunActivity {
 }
 
 export interface TaskEvent {
+  ownerQuestion?: true;
   ownerBriefSource?: number;
   submissionBrief?: Pick<Task, "title" | "description" | "criteria">;
   draftDependency?: {
@@ -344,6 +345,7 @@ export function boardReviewMode(settings: Pick<BoardSettings, "reviewMode" | "au
 }
 
 export interface ArchiveLink {
+  ownerNotices?: { createdAt: string; events: import("./task-messages.ts").TaskNotice[] };
   codexArchivePending?: string[];
   path: string;
   title: string;

@@ -25,7 +25,7 @@ interface SubmitIntent {
   result: NonNullable<Task["result"]>;
 }
 
-function taskCheckout(store: BoardStore, task: Task): { path: string; context: TaskGit } {
+function taskCheckout(store: BoardStore, task: Pick<Task, "id" | "git">): { path: string; context: TaskGit } {
   const repo = requireRepository(store.location.repository);
   const context = task.git;
   if (!context || context.branch !== "refs/heads/ai-taskboard/" + task.id) {
@@ -394,7 +394,7 @@ export function submitTask(store: BoardStore, task: Task, input: Record<string, 
   return updated;
 }
 
-export function noChangesReviewIsStale(store: BoardStore, task: Task, head: string | null): boolean {
+export function noChangesReviewIsStale(store: BoardStore, task: Pick<Task, "id" | "git" | "workingDirectory">, head: string | null): boolean {
   if (head === null) return !task.workingDirectory || Boolean(task.git);
   try {
     const { path } = taskCheckout(store, task);
