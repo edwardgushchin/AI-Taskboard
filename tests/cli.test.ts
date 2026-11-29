@@ -3979,6 +3979,7 @@ test("completed work outside Git can be submitted and accepted without a commit"
   const root = fixture(t, true);
   const head = git(root, "rev-parse", "HEAD");
   cli(root, ["init"]);
+  cli(root, ["settings"], { reviewMode: "human" });
   const task = cli(root, ["create"], { title: "Remove local data", criteria: ["The old local file is absent."] });
   approveFixture(root, ["approve", task.id]);
   const { worktree } = cli(root, ["start", task.id]);
