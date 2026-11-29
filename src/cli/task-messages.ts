@@ -123,18 +123,29 @@ export function pendingDraftDependency(task: Task, question: number) {
 const dependencyLabel = /^(?:Обязательная зависимость|Required dependency): /u;
 const cancelDependency = /^(?:Отменить обязательную зависимость|Cancel required dependency): ([^\r\n]+)$/u;
 const dependencyIdReference = /(?:`#?(T-\d{4,})`|#?(T-\d{4,}))/iu;
+const singleDependencyId = new RegExp(`^${dependencyIdReference.source}$`, "iu");
 const dependencyIdInText = /(?<![\p{L}\p{N}_])#?(T-\d{4,})(?![\p{L}\p{N}_])/giu;
-const dependencyIdList = `${dependencyIdReference.source}\\s*(?:[,/]|(?:или|либо|и|or|and)\\s+)\\s*` +
+const dependencyConjunction = "(?:или|либо|и|or|and)\\s+";
+const dependencySeparator = `\\s*(?:[,/;]\\s*(?:${dependencyConjunction})?|${dependencyConjunction})\\s*`;
+const dependencyIdList = `${dependencyIdReference.source}(?:${dependencySeparator}${dependencyIdReference.source})+`;
+const alternativeDependencyIds = `${dependencyIdReference.source}(?:${dependencySeparator}|\\s*\\(\\s*${dependencyConjunction})` +
   `${dependencyIdReference.source}(?![\\p{L}\\p{N}_])`;
-const alternativeDependencySubject = new RegExp(`^${dependencyIdList}`, "iu");
-const alternativeDependenciesInOption = new RegExp(`(?<![\\p{L}\\p{N}_])${dependencyIdList}`, "iu");
+const alternativeDependencySubject = new RegExp(`^${alternativeDependencyIds}`, "iu");
+const alternativeDependenciesInOption = new RegExp(`(?<![\\p{L}\\p{N}_])${alternativeDependencyIds}`, "iu");
+const dependencyOptionsList = new RegExp(`^${dependencyIdList}$`, "iu");
 
 export function draftDependencySubject(message: string | undefined) {
   if (!message || !dependencyLabel.test(message)) return;
-  const subject = message.replace(dependencyLabel, "").trimEnd();
-  if (/^[^\s«»"\r\n][^«»"\r\n]{0,199}$/u.test(subject) && !alternativeDependencySubject.test(subject)) {
-    return normalizeDependencySubject(subject);
-  }
+  return dependencySubject(message.replace(dependencyLabel, "").trimEnd());
+}
+
+function dependencySubject(subject: string) {
+  if (!/^[^\s«»"\r\n][^«»"\r\n]{0,199}$/u.test(subject) || /[?？]$/u.test(subject) ||
+      alternativeDependencySubject.test(subject)) return;
+  const id = singleDependencyId.exec(subject);
+  if (id) return normalizeDependencyId(id);
+  // A malformed reference on its own cannot be used as a title for a new draft.
+  if (!/^`?#?T-\d\S*$/iu.test(subject)) return subject;
 }
 
 export function draftDependencyRequest(task: Task, sequence: number) {
@@ -169,8 +180,21 @@ function normalizeDependencyId(match: RegExpExecArray) {
 }
 
 function normalizeDependencySubject(subject: string) {
-  const match = new RegExp(`^${dependencyIdReference.source}$`, "iu").exec(subject);
+  const match = singleDependencyId.exec(subject);
   return match ? normalizeDependencyId(match) : subject;
+}
+
+function selectedDependencyOption(question: string, answer: string) {
+  const id = singleDependencyId.exec(answer);
+  if (!id) return;
+  const prompts = [...question.matchAll(
+    /^(?:Какую карточку (?:сделать обязательной зависимостью|выбрать в качестве обязательной зависимости)|Which card should (?:be|I make) a required dependency):[ \t]*([^?\r\n]+)\?[ \t]*$/gimu,
+  )];
+  if (prompts.length !== 1) return;
+  const options = prompts[0][1].trimEnd();
+  if (!dependencyOptionsList.test(options)) return;
+  const selected = normalizeDependencyId(id);
+  if ([...options.matchAll(dependencyIdInText)].some(match => match[1].toUpperCase() === selected)) return selected;
 }
 
 function dependencyCommand(message: string) {
@@ -208,10 +232,13 @@ function dependencyChoice(question: string, sourceId: string, legacy: boolean) {
 
   const prompts = [...question.matchAll(/(?<=^|[.!?]\s|\n)\s*(?:Вынести «([^«»\r\n]+)» в отдельную обязательную зависимость|Make "([^"\r\n]+)" a separate required dependency)\?/giu)];
   if (prompts.length !== 1) return;
-  const title = normalizeDependencySubject(prompts[0][1] ?? prompts[0][2]);
-  const option = /(?:[«"„“]отдельной карточкой[»"“”]\s+означает|"separate card"\s+means),?\s+([^\r\n.!?;]*)/iu.exec(question)?.[1]
+  const title = dependencySubject(prompts[0][1] ?? prompts[0][2]);
+  if (!title) return;
+  const explanations = [...question.matchAll(/(?:[«"„“]отдельной карточкой[»"“”]\s+означает|"separate card"\s+means),?\s+([^\r\n.!]*)/giu)];
+  if (explanations.length > 1) return;
+  const option = explanations[0]?.[1]
     ?.split(/,\s+(?:а|but|while)\s+|[«"„“](?:в этой задаче|in this task)[»"“”]/iu)[0] ?? "";
-  if (alternativeDependencySubject.test(title) || alternativeDependenciesInOption.test(option)) return;
+  if (/[?？]/u.test(option) || alternativeDependenciesInOption.test(option)) return;
 
   // Bind an ID to the proposed dependency action, including when the same option names the source of new work.
   const targets = new Set([...option.matchAll(existingDependencyReference)].map(normalizeDependencyId));
@@ -254,9 +281,10 @@ export function draftDependencyDecision(task: Task, subject: string, legacy = fa
     if (!event.chat || event.action !== "chat") continue;
     if (event.actor === "user") {
       const latestText = event.text ?? "";
-      const context = previousChat?.actor === "agent" && dependencyChoice(previousChat.text ?? "", task.id, legacy);
+      const previousQuestion = previousChat?.actor === "agent" ? previousChat.text ?? "" : "";
+      const context = dependencyChoice(previousQuestion, task.id, legacy);
       const choice = context && (context.title === subject || context.subject === subject) && ownerDependencyChoice(latestText);
-      const direct = dependencyCommand(latestText);
+      const direct = dependencyCommand(latestText) ?? selectedDependencyOption(previousQuestion, latestText);
       const cancelled = cancelDependency.exec(latestText)?.[1];
       const cancelsSelection = cancelled && [subject, selectedSubject, selectedTitle].includes(normalizeDependencySubject(cancelled));
       if (choice === "in-task" || cancelsSelection) {

@@ -290,8 +290,7 @@ globalThis.dependencyDraft = async (prompt, onControl, mode, tools, run) => {
     assert.match(context.managerReplies.at(-1).text, new RegExp(dependencyId));
     return answer({ text: ready(dependencyId), awaitingAnswer: false });
   }
-  if (dialogue?.clarification) {
-    assert.equal(context.latestUserMessage?.text, dialogue.ownerText);
+  if (dialogue?.clarification && context.latestUserMessage?.text === dialogue.ambiguousText) {
     return answer({ text: dialogue.clarification, awaitingAnswer: true, awaitingOwnerAnswer: true, confirmsDraft: false });
   }
   assert.equal(context.latestUserMessage?.text, title.startsWith("Без решения") ? unrelatedText :
@@ -497,7 +496,7 @@ function writeReport() {
     "",
     readFileSync(journal, "utf8").trimEnd(),
     "",
-    "Ответы моделей подставлены сценарием. Полномочия проверяет настоящий CLI. Поведение внешней модели, Linux и macOS не проверялось.",
+    "Реплики владельца отправлены через штатный IPC диалога. Ответы моделей подставлены сценарием. Полномочия проверяет настоящий CLI. Поведение внешней модели, Linux и macOS не проверялось.",
     "",
     "SHA-256 байтов рабочего дерева Windows, идентификатор blob после штатных Git-фильтров и SHA-256 байтов совпавшего blob HEAD:",
     ...hashes,
@@ -645,17 +644,6 @@ async function run() {
     await until(() => evaluate(`document.querySelector(".task-dialogue:not([hidden])")?.textContent.includes(${JSON.stringify(text)})`),
       "visible dialogue for " + id);
   };
-  const submitInDialogue = async (id, scenario) => {
-    await showDialogue(id, scenario.question.split("\n")[0]);
-    await until(() => evaluate('Boolean(document.querySelector("#task-chat-input:enabled:not([readonly])"))'), "ready chat input");
-    await evaluate(`(() => {
-      const input = document.querySelector("#task-chat-input");
-      input.value = ${JSON.stringify(scenario.ownerText)};
-      input.dispatchEvent(new Event("input"));
-      input.form.requestSubmit();
-    })()`);
-    await until(() => ownerMessages(show(id)).some(event => event.text === scenario.ownerText), "saved owner message");
-  };
   const capture = async name => {
     await evaluate("document.fonts.ready.then(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))))");
     assert.deepEqual(window.getContentSize(), viewport);
@@ -667,7 +655,8 @@ async function run() {
   };
   const countBeforeMigration = cards().length;
   assert.equal(cli(["list"]).settings.autoMode, false);
-  await submitInDialogue(releaseDraft.id, releaseScenario);
+  await showDialogue(releaseDraft.id, releaseScenario.question.split("\n")[0]);
+  await sendOwner(releaseDraft.id, releaseScenario.ownerText);
   await verifyOutcome(releaseDraft.id, migration.id, prior.id, [releaseScenario.ownerText]);
   assert.equal(cards().length, countBeforeMigration);
   await showDialogue(releaseDraft.id, ready(migration.id));
@@ -681,27 +670,43 @@ async function run() {
   cli(["settings"], { autoMode: true });
   const ambiguousDraft = create("Уточнить порядок выпуска", { dependencies: [prior.id] });
   const ambiguousScenario = {
+    target: migration,
     question: "Какая карточка должна стать обязательной зависимостью для выпуска?",
-    ownerText: `Обязательная зависимость: ${migration.id} или ${prior.id}`,
+    ambiguousText: `Обязательная зависимость: ${migration.id}, либо ${prior.id}`,
     clarification: `Какую карточку сделать обязательной зависимостью: ${migration.id} или ${prior.id}?`,
+    ownerText: migration.id,
+    request: `Обязательная зависимость: ${migration.id}`,
   };
   dialogueScenarios.set(ambiguousDraft.id, ambiguousScenario);
   const countBeforeClarification = cards().length;
   assert.equal(cli(["list"]).settings.autoMode, true);
   await showDialogue(ambiguousDraft.id, ambiguousScenario.question);
-  await sendOwner(ambiguousDraft.id, ambiguousScenario.ownerText);
+  await sendOwner(ambiguousDraft.id, ambiguousScenario.ambiguousText);
   await until(() => show(ambiguousDraft.id).history.some(event => event.chat && event.text === ambiguousScenario.clarification),
     "saved owner clarification");
   const awaitingChoice = show(ambiguousDraft.id);
   assert.deepEqual(awaitingChoice.dependencies, [prior.id]);
-  assert.deepEqual(ownerMessages(awaitingChoice).map(event => event.text), [ambiguousScenario.ownerText]);
+  assert.deepEqual(ownerMessages(awaitingChoice).map(event => event.text), [ambiguousScenario.ambiguousText]);
   assert.equal(awaitingChoice.awaitingOwnerAnswer, true);
   assert.equal(awaitingChoice.history.filter(event => event.chat && event.text === ambiguousScenario.clarification).length, 1);
   assert.equal(awaitingChoice.history.some(event => event.expertMessage?.to === "manager"), false);
   assert.equal(cards().length, countBeforeClarification);
   await showDialogue(ambiguousDraft.id, ambiguousScenario.clarification);
   await capture("dependency-clarification.png");
-  pass("Авторежим включён. Команда «Обязательная зависимость» с двумя ID через «или» вызвала один вопрос владельцу в исходном диалоге. Связи и число карточек остались прежними, менеджер не получил запрос.");
+  pass("Авторежим включён. Команда «Обязательная зависимость» с двумя ID через «, либо» вызвала один вопрос владельцу в исходном диалоге. Связи и число карточек остались прежними, менеджер не получил запрос.");
+
+  await sendOwner(ambiguousDraft.id, ambiguousScenario.ownerText);
+  await verifyOutcome(ambiguousDraft.id, migration.id, prior.id, [ambiguousScenario.ambiguousText, ambiguousScenario.ownerText]);
+  const resolvedChoice = show(ambiguousDraft.id);
+  assert.equal(resolvedChoice.history.filter(event => event.chat && event.text === ambiguousScenario.clarification).length, 1);
+  assert.equal(managerQuestions.filter(question => question.id === ambiguousDraft.id).length, 1);
+  assert.equal(cards().length, countBeforeClarification);
+  await showDialogue(ambiguousDraft.id, ready(migration.id));
+  for (const dependency of [prior, migration]) {
+    const label = `${dependency.id} · ${dependency.title}`;
+    assert.equal(await evaluate(`document.querySelector("#sheet-body").textContent.includes(${JSON.stringify(label)})`), true);
+  }
+  pass(`Владелец ответил только «${migration.id}». Менеджер нашёл и проверил выбранную карточку. Повтор записи вернул тот же результат. В диалоге появилось одно подтверждение, разбор продолжился, обе связи видны, новых карточек нет.`);
   if (dialogueOnly) {
     writeReport();
     return;

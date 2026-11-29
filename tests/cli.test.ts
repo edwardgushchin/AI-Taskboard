@@ -155,20 +155,18 @@ test("a natural owner command preserves the selected ID and rejects ambiguous or
       authorizeOnly: true,
     }, "USER_DIRECTION_REQUIRED");
   }
-  const alternativeTitle = `${expected.id} или ${prior.id}`;
-  const alternativeText = `Обязательная зависимость: ${alternativeTitle}`;
-  const alternative = cli(root, ["chat", source.id], { ...chat, text: alternativeText });
-  const alternativeQuestion = cli(root, ["expert-message", source.id], {
-    actor: "agent", to: "manager", kind: "question", text: alternativeText,
-  });
-  cli(root, command, {
-    revision: alternative.revision,
-    replyTo: alternativeQuestion.sequence,
-    ownerSequence: alternative.history.length,
-    ownerText: alternativeText,
-    draft: plannedDraft({ title: alternativeTitle, tags: ["Profiles"] }),
-  }, "USER_DIRECTION_REQUIRED");
-  assert.equal(cli(root, ["list"]).tasks.some((card: Task) => card.title === alternativeTitle), false);
+  const unconfirmed = [`${expected.id} или ${prior.id}`, `${expected.id}, либо ${prior.id}`, `${expected.id}?`];
+  for (const title of unconfirmed) {
+    const ownerText = `Обязательная зависимость: ${title}`;
+    const owner = cli(root, ["chat", source.id], { ...chat, text: ownerText });
+    const question = cli(root, ["expert-message", source.id], {
+      actor: "agent", to: "manager", kind: "question", text: ownerText,
+    });
+    const reference = { revision: owner.revision, replyTo: question.sequence, ownerSequence: owner.history.length, ownerText };
+    cli(root, command, { ...reference, authorizeOnly: true }, "USER_DIRECTION_REQUIRED");
+    cli(root, command, { ...reference, draft: plannedDraft({ title, tags: ["Profiles"] }) }, "USER_DIRECTION_REQUIRED");
+  }
+  assert.equal(cli(root, ["list"]).tasks.some((card: Task) => unconfirmed.includes(card.title)), false);
 
   const ownerText = `Сделать \`#${expected.id}\` обязательной зависимостью.`;
   const owner = cli(root, ["chat", source.id], { ...chat, text: ownerText });

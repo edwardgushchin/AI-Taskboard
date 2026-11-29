@@ -47,21 +47,38 @@ test("draft dependency distinguishes the origin of new work from an explicitly s
 });
 
 test("draft dependency rejects alternative IDs in the canonical command and in the chosen option", () => {
-  const alternatives = "T-1234 или T-5678";
-  const request = `Обязательная зависимость: ${alternatives}`;
-  const task = dependencyDialogue(migrationQuestion, request);
-  assert.equal(draftDependencySubject(request), undefined);
-  assert.equal(draftDependencyRequest(task, 3), undefined);
-  assert.equal(draftDependencyDecision(task, alternatives).sequence, 0);
-  assert.equal(draftDependencyDecision(task, "T-1234").sequence, 0);
+  for (const alternatives of ["T-1234 или T-5678", "T-1234, либо T-5678", "T-1234 (или T-5678)", "T-1234?", "`#T-1234` ?", "T-1234x"]) {
+    const request = `Обязательная зависимость: ${alternatives}`;
+    const task = dependencyDialogue(migrationQuestion, request);
+    assert.equal(draftDependencySubject(request), undefined, request);
+    assert.equal(draftDependencyRequest(task, 3), undefined, request);
+    assert.equal(draftDependencyDecision(task, alternatives).sequence, 0, request);
+    assert.equal(draftDependencyDecision(task, "T-1234").sequence, 0, request);
+  }
   assert.equal(draftDependencySubject("Required dependency: `#T-1234` or `T-5678`"), undefined);
   assert.equal(draftDependencySubject("Required dependency: Assess T-1234 after T-5678"), "Assess T-1234 after T-5678");
+  assert.equal(draftDependencySubject("Required dependency: `#t-1234`"), "T-1234");
 
-  const ambiguousOption = dependencyDialogue(
-    `«отдельной карточкой» означает дождаться ${alternatives}.\n\n${migrationQuestion}`,
-    "отдельной карточкой",
-  );
-  assert.equal(draftDependencyDecision(ambiguousOption, migration).sequence, 0);
+  for (const options of ["T-1234 или T-5678", "T-1234, либо T-5678", "T-1234; либо T-5678", "T-1234?", "T-1234 (или T-5678)"]) {
+    const question = `«отдельной карточкой» означает дождаться ${options}.\n\n${migrationQuestion}`;
+    const task = dependencyDialogue(question, "отдельной карточкой");
+    assert.equal(draftDependencyDecision(task, migration).sequence, 0, question);
+  }
+});
+
+test("a bare ID selects only an option named in the immediately preceding dependency question", () => {
+  const question = "Контекст — T-9876.\n\nКакую карточку сделать обязательной зависимостью: T-1234, либо T-5678?";
+  const task = dependencyDialogue(question, "`#t-5678`");
+  assert.deepEqual(draftDependencyDecision(task, "T-5678"), { subject: "T-5678", sequence: 3, cancellation: 0 });
+  assert.equal(draftDependencyDecision(task, "T-1234").sequence, 0);
+  for (const answer of ["T-9876", "T-5678?", "T-5678x", "> T-5678", "T-5678 или T-1234"]) {
+    task.history[2].text = answer;
+    assert.equal(draftDependencyDecision(task, "T-5678").sequence, 0, answer);
+  }
+  task.history[2].text = "T-9876";
+  assert.equal(draftDependencyDecision(task, "T-9876").sequence, 0);
+  assert.equal(draftDependencyDecision(dependencyDialogue("Какую карточку обсудим: T-1234 или T-5678?", "T-5678"), "T-5678").sequence, 0);
+  assert.equal(draftDependencyDecision(dependencyDialogue("Which card should be a required dependency: T-1234 or T-5678?", "T-1234"), "T-1234").sequence, 3);
 });
 
 test("draft dependency cancellation recognises the original title after an ID handoff", () => {
