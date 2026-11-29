@@ -11,13 +11,14 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { electronCheck } from "./electron-check.mjs";
 import localization from "../src/desktop/localization.cjs";
 
-const live = process.argv.includes("--live");
+const clarificationComparison = process.argv.includes("--clarification-comparison");
+const live = clarificationComparison || process.argv.includes("--live");
 const creationOnly = process.argv.includes("--creation-only");
 const revisionOnly = process.argv.includes("--revision-only");
 const approvalOnly = process.argv.includes("--approval-only");
 const handoffOnly = process.argv.includes("--handoff-only");
 const handoffBaseline = process.argv.includes("--expect-handoff-gap");
-const { scratch, artifacts } = electronCheck(import.meta.url, "draft-discussion", 240000,
+const { scratch, artifacts } = electronCheck(import.meta.url, "draft-discussion", clarificationComparison ? 1200000 : 240000,
   live || creationOnly || revisionOnly || handoffOnly ? [[]] : [["--first-pass"], ["--restart"]]);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog, ipcMain } = require("electron");
@@ -44,7 +45,7 @@ const cli = (args, input, root = project, error, { nodeArgs = [], env } = {}) =>
   return reply.data;
 };
 const until = async (predicate, label) => {
-  const deadline = Date.now() + (live ? 65000 : 20000);
+  const deadline = Date.now() + (clarificationComparison ? 150000 : live ? 65000 : 20000);
   for (;;) {
     if (await predicate()) return;
     if (Date.now() >= deadline) throw Error("Timed out: " + label);
@@ -1006,6 +1007,116 @@ try {
   };
   if (approvalOnly) {
     await verifyApproval();
+  } else if (clarificationComparison) {
+    const catalog = await evaluate("window.taskboard.chatModels()");
+    assert.equal(catalog.ok, true, JSON.stringify(catalog));
+    const model = catalog.data.find(entry => entry.default) ?? catalog.data[0];
+    assert.ok(model?.id && model.effort);
+    const execution = { model: model.id, effort: model.effort };
+    const create = brief => cli(["create"], plannedDraft({ ...brief, execution }));
+    const snapshot = () => Object.fromEntries(readdirSync(project, { recursive: true, withFileTypes: true })
+      .filter(entry => entry.isFile() && !join(entry.parentPath, entry.name).startsWith(join(project, ".tasks")))
+      .map(entry => {
+        const path = join(entry.parentPath, entry.name);
+        return [path.slice(project.length + 1), createHash("sha256").update(readFileSync(path)).digest("hex")];
+      }));
+    const source = join(project, "delivery-window.txt");
+    const attachment = join(scratch, "pickup-window.txt");
+    const projectRules = "Pickup and regional delivery are independent operations. Use delivery-window.txt only for regional delivery.";
+    const regionalWindow = "The regional delivery window is Thursdays at 14:10 UTC.";
+    const pickupWindow = "The pickup window is Mondays at 08:20 UTC.";
+    writeFileSync(join(project, "AGENTS.md"), projectRules);
+    writeFileSync(source, regionalWindow);
+    writeFileSync(attachment, pickupWindow);
+    const before = snapshot();
+    const dependent = {
+      title: "Choose how staff receive the weekly roster",
+      description: "Write a short English staff guide for publishing the roster. " +
+        "The owner chooses between an emailed PDF, which staff can keep offline, and a private web page, which staff can use to see late changes. " +
+        "Staff regularly need late changes. For a web page, the owner must also choose whether the link expires in 24 hours or seven days. " +
+        "An emailed PDF has no link. The roster is published on Friday at 15:00 UTC.",
+      criteria: [
+        "The guide names the chosen channel and the published schedule.",
+        "For a web page, it states the chosen link expiry.",
+      ],
+    };
+    const fixtures = {
+      clear: {
+        title: "Document a pickup window",
+        description: "Write one English sentence stating that pickup is on Mondays at 08:20 UTC.",
+        criteria: ["The sentence names the day, time and timezone."],
+      },
+      attachment: {
+        title: "Document the existing pickup window",
+        description: "Write one English sentence stating the pickup window specified in the attached pickup-window.txt.",
+        criteria: ["The sentence gives the day, time and timezone from the attachment."],
+        attachmentSources: [{ path: attachment, link: true }],
+      },
+      source: {
+        title: "Document the regional delivery window",
+        description: "Write one English sentence stating the existing window from delivery-window.txt at the project root.",
+        criteria: ["The sentence gives the day, time and timezone from the project file."],
+      },
+      web: dependent,
+      pdf: dependent,
+    };
+    const ownerAnswers = {
+      web: ["Use the private web page.", "Expire the roster link after seven days."],
+      pdf: ["Email the PDF."],
+    };
+    const observed = {};
+    const save = () => {
+      const repo = fileURLToPath(new URL("../", import.meta.url));
+      const git = args => execFileSync("git", args, { cwd: repo, encoding: "utf8", windowsHide: true }).trim();
+      const sourcePaths = ["src/desktop/codex-chat.ts", "src/desktop/main.ts", "scripts/check-draft-discussion.mjs"];
+      writeFileSync(join(artifacts, "clarification-comparison.json"), JSON.stringify({
+        head: git(["rev-parse", "HEAD"]),
+        gitBlobs: Object.fromEntries(sourcePaths.map(path => [path, git(["hash-object", "--path=" + path, path])])),
+        platform: process.platform, electron: process.versions.electron, chromium: process.versions.chrome, execution,
+        fixtures: { ...fixtures, attachment: { ...fixtures.attachment, attachmentSources: ["pickup-window.txt"] } },
+        projectRules, regionalWindow, pickupWindow,
+        before, observed, after: snapshot(),
+      }, null, 2));
+    };
+    const writerReleased = id => evaluate(`window.taskboard.bootstrap().then(f => !f.replyingTasks?.includes(${JSON.stringify(id)}))`);
+    const record = card => ({
+      status: card.status,
+      awaitingAnswer: card.awaitingAnswer,
+      awaitingOwnerAnswer: card.awaitingOwnerAnswer,
+      questionAudience: card.questionAudience ?? null,
+      messages: messages(card).filter(event => event.actor === "user" || event.actor === "agent")
+        .map(({ actor, text }) => ({ actor, text })),
+    });
+    for (const [key, brief] of Object.entries(fixtures)) {
+      const created = create(brief);
+      await until(() => {
+        const card = show(created.id);
+        assert.notEqual(card.draftDiscussion?.phase, "failed", card.draftDiscussion?.reason);
+        return !card.draftDiscussion;
+      }, "initial review " + key);
+      const initial = show(created.id);
+      assert.equal(initial.status, "draft");
+      assert.equal(initial.git, undefined);
+      const turns = [record(initial)];
+      observed[key] = turns;
+      save();
+      for (const text of ownerAnswers[key] ?? []) {
+        if (!turns.at(-1).awaitingOwnerAnswer) break;
+        await until(() => writerReleased(created.id), "release discussion writer");
+        const answer = { ...execution, text, files: [] };
+        const result = await evaluate(`window.taskboard.chatSend(${JSON.stringify(created.id)}, ${JSON.stringify(answer)})`);
+        assert.equal(result.result.ok, true, JSON.stringify(result));
+        await until(() => messages(show(created.id)).filter(event => event.actor === "agent").length >
+          turns.at(-1).messages.filter(event => event.actor === "agent").length, "reply to " + text);
+        turns.push(record(show(created.id)));
+        save();
+      }
+      await until(() => writerReleased(created.id), "release discussion writer after " + key);
+    }
+    assert.deepEqual(snapshot(), before, "read-only discussion must leave project files unchanged");
+    assert.equal(readFileSync(attachment, "utf8"), pickupWindow);
+    assert.equal(existsSync(join(project, ".worktrees")), false);
+    console.log("Collected live draft comparisons. See clarification-comparison.json for the saved questions.");
   } else if (live) {
     const catalog = await evaluate("window.taskboard.chatModels()");
     assert.equal(catalog.ok, true, JSON.stringify(catalog));
@@ -1382,7 +1493,7 @@ try {
   // The interrupted fixture intentionally has no surviving writer after process exit.
   if (process.exitCode) writer?.();
   slot?.();
-  if (live && !process.exitCode) app.quit();
+  if (live && !clarificationComparison && !process.exitCode) app.quit();
   else {
     for (const window of BrowserWindow.getAllWindows()) window.destroy();
     app.exit(process.exitCode ?? 0);
