@@ -1,12 +1,27 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { nextReadyTask } from "../src/desktop/auto-queue.ts";
+import { needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
 import type { QueueTask } from "../src/desktop/auto-queue.ts";
 import { earliestOpenRelease, releaseWait } from "../src/cli/auto-queue.ts";
 import { goalQueueCondition } from "../src/desktop/iterative-goal.ts";
 
 const task = (id: string, extra: Partial<QueueTask> = {}): QueueTask => ({ id, status: "ready", priority: "normal", ...extra });
 const milestone = (number: number) => ({ repository: "owner/repo", number, title: "Release" });
+
+test("a stale plan is reassessed only when a ready task would launch", () => {
+  const now = Date.parse("2026-11-29T00:00:00Z");
+  const ready = { ...task("T-0001"), expertPlanPending: true as const };
+  const check = (state: Partial<typeof ready>, settings: Parameters<typeof needsExpertReassessment>[1]) =>
+    needsExpertReassessment({ ...ready, ...state }, settings, now, [ready]);
+  assert.equal(check({}, { autoMode: false }), false);
+  assert.equal(check({ launchRequested: true }, { autoMode: false }), true);
+  assert.equal(check({}, { autoMode: true }), true);
+  assert.equal(check({ unfinishedDependencies: ["T-0002"] }, { autoMode: true }), false);
+  assert.equal(check({}, { autoMode: true, autoQueue: { revision: 1, paused: false, held: [ready.id], order: [] } }), false);
+  assert.equal(check({ status: "draft" }, { autoMode: false }), true);
+  assert.equal(check({ status: "in_progress" }, { autoMode: false }), true);
+  assert.equal(check({ status: "review" }, { autoMode: false }), true);
+});
 test("ready selection compares urgency, deadlines, priority and milestone dates before readiness or column position", () => {
   const dates = new Map([[1, "2026-11-20T00:00:00Z"], [2, "2026-11-21T00:00:00Z"]]);
   const winner = (a: Partial<QueueTask>, b: Partial<QueueTask>) => {

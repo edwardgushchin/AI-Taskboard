@@ -127,6 +127,7 @@ export interface TaskEvent {
     agentId: string; sessionId: string; expertId: string; expertRevision: number; items: Record<string, string>;
     outputs?: Record<string, string> };
   expertPhase?: "work" | "review";
+  expertWorkRecheck?: true;
   expertStageStart?: { expertName: string; stageTitle: string };
   expertStageRun?: { phase: "work" | "review"; key: string; state: "running" | "blocked" | "done";
     result?: string; outputs?: Record<string, string>; agentId?: string; sessionId?: string; threadId?: string;
@@ -234,6 +235,9 @@ export interface Task {
   draftManagerReplyThrough?: number;
   expertId?: string;
   expertTeam?: { work?: ExpertPhase; review?: ExpertPhase };
+  expertPlanReview?: { previous: NonNullable<TaskEvent["submissionBrief"]>; missing?: string };
+  expertLaunchRequested?: true;
+  nextExpertWork?: ExpertPhase;
   expertStage?: { parentId: string; key: string; inputs: string[]; outputs: string[] };
   expertStages?: { key: string; taskId: string; expertId: string; title: string; inputs: string[]; outputs: string[]; dependsOn: string[] }[];
   acceptanceRepair?: { phase: "queued" | "running" | "checking" | "failed"; reviewModeVersion?: number; targetHead: string; attempts: number; message: string; reason?: string };

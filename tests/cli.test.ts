@@ -23,6 +23,7 @@ import { TaskboardError } from "../src/cli/model.ts";
 import type { Task, TaskEvent } from "../src/cli/model.ts";
 import { boardToolContent } from "../src/desktop/board-mcp.ts";
 import { setReviewModeFromChat, taskChatActions } from "../src/desktop/chat-actions.ts";
+import { skillEvidence } from "../src/desktop/skill-evidence.ts";
 import { matchesQueuedExecutor, registerRuntime, rememberExecutor, runtimeEntries, runtimeTransaction } from "../src/desktop/board-runtime.ts";
 
 const entry = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
@@ -2273,6 +2274,28 @@ test("the exact reset-list clarification updates the brief in draft, work and re
         assert.ok((await apply(send(replacement), replacement, replacement, [replacement])).ok);
         assert.deepEqual(review().criteria, [replacement]);
         assert.deepEqual(show().history.find(event => event.action === "submit"), snapshot);
+        const changed = show();
+        const obsolete = review();
+        cli(root, ["review-approve", id], {
+          revision: obsolete.revision, targetHead: null, reviewDecision: obsolete.reviewDecision,
+          reviewMode: obsolete.reviewMode, reviewModeVersion: obsolete.reviewModeVersion,
+          summary: "Счётчик показан.", evidence: [replacement],
+        }, "EXPERT_PLAN_STALE");
+        const returned: Task = cli(root, ["expert-reassess", id], {
+          revision: changed.revision, outcome: "reviewed", reason: "The QA assignment covers the updated display requirements.",
+        });
+        assert.equal(returned.status, "in_progress");
+        assert.equal(returned.history.at(-1)?.action, "request-changes");
+        assert.deepEqual(returned.result, initial.result);
+        assert.deepEqual(returned.history.find(event => event.action === "submit"), snapshot);
+        const restarted = cli(root, ["start", id], { revision: returned.revision, discussionReturn: returned.discussionReturn });
+        assert.deepEqual(restarted.task.criteria, [replacement]);
+        cli(root, ["submit", id], {
+          token: cli(root, ["preview", id]).token,
+          noChanges: true,
+          summary: "Счётчик показан после доработки.",
+          checks: [replacement],
+        });
         const current = review();
         const approval = {
           revision: current.revision, targetHead: null, reviewDecision: current.reviewDecision,
@@ -2291,6 +2314,155 @@ test("the exact reset-list clarification updates the brief in draft, work and re
       }
     });
   }
+});
+
+test("expert reassessment waits for the current brief and applies new assignments at the next start", async t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const local = "Synchronize local Git branches.";
+  const card = cli(root, ["create"], {
+    title: "Synchronize changes", description: local, criteria: [local], workingDirectory: root,
+  });
+  const id = card.id;
+  const show = () => cli(root, ["show", id]);
+  const edit = (value: string) => cli(root, ["update", id], {
+    revision: show().revision, actor: "user", description: value, criteria: [value], note: value, preserveStatus: true,
+  });
+  const decide = (revision: number, outcome: string, reason: string, fields = {}, error?: string) =>
+    cli(root, ["expert-reassess", id], { revision, outcome, reason, ...fields }, error);
+  const draft = edit("Synchronize local Git brances.");
+  assert.equal(draft.status, "draft");
+  assert.deepEqual(draft.expertPlanReview.previous.criteria, [local]);
+  const corrected = edit(local);
+  const kept = decide(corrected.revision, "editorial", "The typo changes no requirement.");
+  assert.deepEqual(kept.expertTeam, card.expertTeam);
+  assert.equal(kept.expertPlanReview, undefined);
+  approveFixture(root, ["approve", id]);
+  const server = edit("Synchronize branches through the server API.");
+  assert.equal(server.status, "ready");
+  cli(root, ["start", id], { revision: server.revision }, "EXPERT_PLAN_STALE");
+  const queued = cli(root, ["start", id], { revision: server.revision, actor: "manager", queueExpertPlan: true });
+  assert.equal(queued.task.status, "ready");
+  const latest = edit("Synchronize branches through the server API and report conflicts.");
+  decide(queued.task.revision, "reviewed", "An obsolete result", {}, "REVISION_CONFLICT");
+  const missing = decide(latest.revision, "missing", "Assign an expert in server API authentication.");
+  assert.match(missing.expertPlanReview.missing, /server API authentication/);
+  assert.deepEqual(decide(missing.revision, "missing", missing.expertPlanReview.missing), missing);
+  const checkCommand = "node check-api.mjs";
+  const stage = {
+    key: "verify-conflicts",
+    expertId: "backend-developer",
+    title: "Verify API conflicts",
+    criteria: ["The conflict response matches the agreed API format."],
+    outputs: ["Conflict report"],
+  };
+  const work = {
+    lead: stage.expertId,
+    reason: "Implement synchronization in the server API.",
+    skills: ["workflow"],
+    skillChecks: { workflow: { command: checkCommand } },
+    stages: [stage],
+  };
+  const reviewer = { lead: "api-qa", reason: "Verify API conflicts.", stages: [] };
+  const assessed = decide(missing.revision, "reviewed", "The backend specialist covers the API.", { work, review: reviewer });
+  assert.equal(assessed.expertLaunchRequested, true);
+  assert.equal(assessed.expertPlanReview, undefined);
+  const started = cli(root, ["start", id, "--compact"], { revision: assessed.revision, launchDetails: true });
+  assert.equal(started.task.expertTeam.work.lead, work.lead);
+  assert.equal(started.task.expertTeam.review.lead, reviewer.lead);
+  assert.deepEqual(started.task.criteria, latest.criteria);
+  assert.equal(show().expertLaunchRequested, undefined);
+
+  const evidence = skillEvidence(root, "work", randomUUID(), id);
+  const threadId = randomUUID();
+  const observeCheck = (itemId: string, method: "item/started" | "item/completed" = "item/completed") => {
+    const item = { id: itemId, type: "commandExecution", command: checkCommand };
+    evidence.observe({
+      method,
+      params: {
+        threadId,
+        item: method === "item/started" ? { ...item, status: "inProgress" } : { ...item, status: "completed", exitCode: 0 },
+      },
+    }, threadId);
+  };
+  const finishStage = (revision: number, result: string) => {
+    const assignment = { revision, actor: "agent", phase: "work", key: stage.key };
+    cli(root, ["expert-stage", id], { ...assignment, state: "running" });
+    cli(root, ["expert-stage", id], {
+      ...assignment, state: "done", result, outputs: { "Conflict report": result },
+    });
+  };
+  observeCheck("initial-check", "item/started");
+  observeCheck("initial-check");
+  assert.ok((await evidence.verify({ revision: started.task.revision })).ok);
+  finishStage(started.task.revision, "The API reports a plain-text conflict.");
+  const completed = show();
+  assert.equal(completed.expertStageStatus.work[0].state, "done");
+  const priorResult = completed.history.findLast((event: Task["history"][number]) => event.expertStageRun?.state === "done");
+
+  const priority = cli(root, ["update", id], { revision: started.task.revision, priority: "high", tags: ["api"] });
+  assert.equal(priority.expertPlanReview, undefined);
+  assert.deepEqual(priority.expertTeam, assessed.expertTeam);
+  const typo = edit("Synchronize brances through the server API and report conflicts.");
+  decide(typo.revision, "editorial", "The typo changes no requirement.");
+  assert.equal(show().expertStageStatus.work[0].state, "done");
+
+  const sameTeam = edit("Synchronize branches through the server API and report conflicts in JSON.");
+  observeCheck("pre-assessment-check", "item/started");
+  observeCheck("pre-assessment-check");
+  assert.ok((await evidence.verify({ revision: sameTeam.revision })).ok);
+  observeCheck("still-running-old-check", "item/started");
+  const confirmed = decide(sameTeam.revision, "reviewed", "The same team covers the JSON error format.");
+  assert.deepEqual(confirmed.expertTeam, assessed.expertTeam);
+  assert.equal(confirmed.discussionReturn, undefined);
+  assert.equal(confirmed.nextExpertWork, undefined);
+  const reopenedStage = show();
+  assert.equal(reopenedStage.expertStageStatus.work[0].state, "ready");
+  assert.deepEqual(reopenedStage.history.findLast((event: Task["history"][number]) => event.expertStageRun?.state === "done"),
+    priorResult);
+
+  const report = { summary: "Prepared changes", checks: ["API responds"], noChanges: true };
+  const submit = (error?: string) => cli(root, ["submit", id], {
+    ...report, token: cli(root, ["preview", id]).token,
+  }, error);
+  submit("SKILL_USE_REQUIRED");
+  observeCheck("still-running-old-check", "item/started");
+  observeCheck("still-running-old-check");
+  const oldProof = await evidence.verify({ revision: confirmed.revision });
+  assert.ok(!oldProof.ok && oldProof.error.code === "SKILL_USE_REQUIRED");
+  observeCheck("completion-without-start");
+  observeCheck("completion-without-start", "item/started");
+  const unknownStart = await evidence.verify({ revision: confirmed.revision });
+  assert.ok(!unknownStart.ok && unknownStart.error.code === "SKILL_USE_REQUIRED");
+  observeCheck("json-check", "item/started");
+  observeCheck("json-check");
+  const freshProof = await evidence.verify({ revision: confirmed.revision });
+  assert.ok(freshProof.ok && "skillItems" in freshProof.data);
+  assert.deepEqual(freshProof.data.skillItems, { workflow: "json-check" });
+  submit("EXPERT_STAGES_INCOMPLETE");
+  finishStage(confirmed.revision, "The API reports a JSON conflict.");
+  const submitted = submit();
+  assert.equal(submitted.status, "review");
+  cli(root, ["request-changes", id], { revision: submitted.revision, reason: "Continue work on the requested access check." });
+
+  const incident = edit("Synchronize through the API and perform an independent security check.");
+  const inbox = cli(root, ["expert-inbox", id], { actor: "agent" });
+  assert.match(inbox.messages.at(-1).text, /current description and criteria/);
+  const changedWork = { lead: work.lead, reason: "Implement the API and add an independent check.", stages: [{
+    key: "security-check", expertId: "qa-engineer", title: "Verify API access", criteria: ["Access rules are checked."],
+    outputs: ["Access report"],
+  }] };
+  const deferred = decide(incident.revision, "reviewed", "The new check requires a work stage.", { work: changedWork });
+  assert.deepEqual(deferred.expertTeam.work, assessed.expertTeam.work);
+  assert.equal(deferred.nextExpertWork.stages[0].key, "security-check");
+  submit("EXPERT_RESTART_REQUIRED");
+  writeFileSync(join(root, "work.txt"), "Saved during the previous run.");
+  const next = cli(root, ["start", id], { revision: deferred.revision, discussionReturn: deferred.discussionReturn });
+  assert.equal(next.cwd, started.cwd);
+  assert.equal(readFileSync(join(next.cwd, "work.txt"), "utf8"), "Saved during the previous run.");
+  assert.equal(next.task.expertTeam.work.stages[0].key, "security-check");
+  assert.deepEqual(next.task.criteria, incident.criteria);
+  assert.equal(next.task.nextExpertWork, undefined);
 });
 
 test("run-log preserves a budget-interrupted turn in the history of a cancelled task", t => {

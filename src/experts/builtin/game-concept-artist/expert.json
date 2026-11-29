@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "id": "game-concept-artist",
+  "name": "Концепт-художник игр",
+  "group": "Разработка игр",
+  "enabled": true,
+  "revision": 1,
+  "skills": [
+    {
+      "id": "workflow",
+      "name": "Визуальный поиск для игры",
+      "file": "skills/workflow/SKILL.md"
+    }
+  ],
+  "requirements": [
+    "Описание мира, механики, ракурс камеры, ограничения производства и набор объектов."
+  ],
+  "limitations": ""
+}

@@ -48,6 +48,14 @@ const managerTaskFields = {
 };
 const actions = {
   ...expertActions,
+  expert_reassess: {
+    description: "Resolve a pending expert plan reassessment on the current card revision. Compare expertPlanReview.previous with the current brief and check both applicable phases. Use editorial for wording changes, reviewed for substantive changes, or missing with the required responsibility in reason. For reviewed, omit phases that still fit. Supply a complete replacement with its checks for each changed phase. A substantive change during review returns the card for the next submission.",
+    properties: { ...taskReference,
+      outcome: { type: "string", enum: ["editorial", "reviewed", "missing"] },
+      reason: expertActions.expert_plan.properties.reason,
+      work: expertTeam.properties.work, review: expertTeam.properties.review },
+    required: ["id", "revision", "outcome", "reason"],
+  },
   board_set_auto_mode: { description: "Enable or disable automatic dispatch on the current agent board. Give the reason for your decision. Returns the saved state of the same setting as the Auto mode button. Available to the conversational manager and goal manager without a separate confirmation.",
     properties: { enabled: { type: "boolean" }, reason }, required: ["enabled", "reason"] },
   board_auto_queue: { description: "Read or control the live automatic queue. Read first, then pass its queue revision when changing controls. order lists preferred task IDs first. An empty order restores normal ordering. Use hold for a separate decision or action. If an existing hold was set solely to wait for acceptance of a known card, use replaceHold with the held card's id and revision and the prerequisite's dependency ID. This adds the dependency before releasing the hold and preserves other dependencies. Send replaceHold on its own with the queue revision. Use release for other holds when their reasons are resolved. Pausing dispatch leaves running work and review active.",
@@ -202,6 +210,7 @@ mcpNames.add("board_auto_queue");
 mcpNames.add("board_set_auto_mode");
 mcpNames.add("board_archive_cancelled");
 mcpNames.add("task_return_to_draft");
+mcpNames.add("expert_reassess");
 Object.keys(expertActions).forEach(name => mcpNames.add(name));
 export const boardTools = tools.filter(tool => !mcpNames.has(tool.name));
 export const boardMcpTools = tools.filter(tool => mcpNames.has(tool.name));
@@ -279,6 +288,7 @@ export const boardInstructions = [
   "Send each executor only what changes the recipient's work or answers their question. For a shared decision, identify the affected cards and state the specific consequence for each. Skip unaffected cards. Keep goal-wide summaries and lists of accepted tasks in the manager's context. Include commands, package paths, hashes and checks only when needed to carry out or verify this task.",
   "When an independent reviewer reports a provider or environment failure, keep the submission in review and explain what must change. Wait for new evidence or an owner decision before repeating the same review.",
   "Start approved, independent tasks in parallel, each in its own executor chat. Check dependencies and changes to the same behavior before parallelizing. Use task_start_batch with current revisions to dispatch the whole independent batch. If one launch fails, continue with independent tasks and report each outcome.",
+  "When a launch is waiting for expert reassessment, use task_show and expert_reassess before waiting for the executor. On a revision conflict, reassess the latest brief. Preserve assignments and checks that still cover the requirements.",
   "Set the executor's access with the host-side task_set_executor_access tool before launch or when an older executor asks in manager_inbox. The manager shell's sandbox does not limit this board tool. A confirmed Electron install_dir_access.cc failure in a required Windows UI check is a reason to grant full access for that task. Explain your decision through the reply route specified for the inbox entry. For a resolved access blocker, use task_unblock and task_start with the new revision. The board applies the grant automatically after an active executor finishes its turn.",
   "A card with a schedule is started by the board. Leave those cards out of routine dispatch. Start one manually only if the user asks you to run it now.",
   "If a launch reports EXECUTOR_LIMIT, leave the task available for the next slot. Continue useful work and wait for an active executor on this board before retrying.",
@@ -494,9 +504,10 @@ export function boardActions(project: string, attachments: { path: string; name:
         required.some(key => !Object.hasOwn(input, key))) {
       return cliFailure("INVALID_INPUT", "Use the parameters defined for this board action.");
     }
-    if (Object.hasOwn(expertCommands, action)) {
+    if (action === "expert_reassess" || Object.hasOwn(expertCommands, action)) {
       const { id, ...fields } = input;
-      return callCli(project, [expertCommands[action], ...(typeof id === "string" ? [id] : [])],
+      const command = action === "expert_reassess" ? "expert-reassess" : expertCommands[action];
+      return callCli(project, [command, ...(typeof id === "string" ? [id] : [])],
         { ...fields, ...(action === "expert_stage" ? { phase: "review" } : {}),
           ...(action === "expert_list" ? { catalogOnly: true } : {}), actor: "manager" });
     }
@@ -569,7 +580,8 @@ export function boardActions(project: string, attachments: { path: string; name:
           const result = await startTask(id, revision);
           if (!result.ok) return { id, ...result };
           const { title, status, revision: current } = result.data;
-          const data = { id, title, status, revision: current };
+          const data = { id, title, status, revision: current,
+            ...("expertPlanPending" in result.data && result.data.expertPlanPending ? { expertPlanPending: true } : {}) };
           changes.push({ ...data, action: "start" });
           return { ok: true, data };
         } catch (error) {
@@ -769,7 +781,8 @@ export function boardActions(project: string, attachments: { path: string; name:
         }
         const prior = reviewReports.get(id);
         const previousRead = reviewSnapshots.get(id);
-        const review = await callCli<TaskReview & { settings: { reviewMode: ReviewMode; reviewModeVersion?: number; reviewer?: BoardSettings["reviewer"] } }>(
+        const review = await callCli<TaskReview & { expertPlanPending?: true;
+          settings: { reviewMode: ReviewMode; reviewModeVersion?: number; reviewer?: BoardSettings["reviewer"] } }>(
           project, ["review", id], { compact: true, includeReviewerSettings: true,
             previousTargetHead: prior?.targetHead ?? undefined, previousSubmitted: prior?.submitted });
         if (!review.ok) return review;
@@ -783,7 +796,7 @@ export function boardActions(project: string, attachments: { path: string; name:
           reviewerApproved: Boolean(data.reviewerApproval),
         });
         const reviewerRunning = usesIndependentReviewer(data.reviewMode) && (isReviewRunning?.(id) ?? false);
-        if (reviewerRunning || !runReview || !usesIndependentReviewer(data.reviewMode) || data.stale ||
+        if (reviewerRunning || !runReview || !usesIndependentReviewer(data.reviewMode) || data.stale || data.expertPlanPending ||
             data.reviewNoted || data.reviewerApproval?.targetHead === targetHead) {
           const current = { ...data, targetChangesSinceApproval: data.reviewerApproval ? targetChangesSinceReview : undefined,
             executorRunning: isTaskRunning(id), reviewerRunning };
@@ -925,7 +938,8 @@ export function boardActions(project: string, attachments: { path: string; name:
     if (!result.ok) return result;
     const { id: taskId, title, status, revision } = result.data;
     if (status !== "review" || reviewSnapshots.get(taskId)?.revision !== revision) reviewSnapshots.delete(taskId);
-    const data = { id: taskId, title, status, revision };
+    const data = { id: taskId, title, status, revision,
+      ...("expertPlanPending" in result.data && result.data.expertPlanPending ? { expertPlanPending: true } : {}) };
     if (action !== "task_accept" || status !== "review" || !result.data.acceptanceWait) {
       changes.push({ ...data, action: action.slice("task_".length) });
     }

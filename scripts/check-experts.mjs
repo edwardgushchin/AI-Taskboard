@@ -57,7 +57,15 @@ app.whenReady().then(async () => {
       window.uiReady = expertSettings(); void 0;
     `);
     await evaluate("uiReady");
-    await check("document.querySelectorAll('.expert-list > button').length === 220", "all 220 specializations are searchable in settings");
+    await check(`document.querySelectorAll('.expert-list > button').length === ${catalog.length}`, "all bundled specializations are searchable in settings");
+    await evaluate("document.querySelector('.expert-search').value='game-qa-tester'; document.querySelector('.expert-search').dispatchEvent(new Event('input')); void 0;");
+    await check("document.querySelectorAll('.expert-list > button').length === 1", "Game QA tester is searchable by its catalog ID");
+    await evaluate("document.querySelector('.expert-list > button').click(); void 0;");
+    await settled();
+    await check(`body.querySelector('.expert-skill input')?.value === "Game QA" &&
+      body.querySelector('.expert-skill textarea')?.value.includes("Нативная игра")`, "the game tester profile exposes Game QA");
+    await evaluate("expertSettings(); void 0;");
+    await settled();
     await evaluate("document.querySelector('.expert-search').value='qa-engineer'; document.querySelector('.expert-search').dispatchEvent(new Event('input')); void 0;");
     await check("document.querySelectorAll('.expert-list > button').length === 1", "search narrows the catalogue to the chosen expert");
     await evaluate("document.querySelector('.expert-list > button').click(); void 0;"); await settled();
@@ -66,8 +74,18 @@ app.whenReady().then(async () => {
     await evaluate("body.querySelector('[name=prompt]').value='Собственные правила QA'; body.querySelector('form').requestSubmit(); void 0;"); await settled();
     await check("calls.some(c=>c.action==='expert-save' && c.input.prompt==='Собственные правила QA' && c.input.revision===1)", "saving edits carries the expected package revision");
     await evaluate("editExpert(undefined,catalog); body.querySelector('[name=name]').value='Новый эксперт'; body.querySelector('[name=group]').value='Свои'; body.querySelector('[name=prompt]').value='Проверь исходные данные'; body.querySelector('form').requestSubmit(); void 0;"); await settled();
-    await check("catalog.length===221 && catalog.at(-1).id.startsWith('custom-')", "custom experts are added without provider installation");
-    await evaluate("parentCard.expertStages=[{key:'analysis',taskId:'T-0002',title:'Анализ',expertId:'business-analyst'}]; parentCard.history=[{at:new Date().toISOString(),text:'Нужен выбор рынка <img src=x>',messageKind:'question',expertMessage:{from:'T-0002',to:'owner'}}]; openSheet('expert-team','Команда'); expertTeamSection(parentCard); body.append(expertTeamMail(parentCard)); void 0;");
+    await check(`catalog.length === ${catalog.length + 1} && catalog.at(-1).id.startsWith('custom-')`, "custom experts are added without provider installation");
+    await evaluate(`
+      parentCard.expertStages = [{ key: 'analysis', taskId: 'T-0002', title: 'Анализ', expertId: 'business-analyst' }];
+      parentCard.history = [{
+        at: new Date().toISOString(),
+        text: 'Нужен выбор рынка <img src=x>',
+        messageKind: 'question',
+        expertMessage: { from: 'T-0002', to: 'owner' },
+      }];
+      openSheet('expert-team', 'Команда');
+      expertTeamSection(parentCard);
+    `);
     await check("body.querySelectorAll('.expert-message').length===1 && !body.querySelector('.expert-message img')", "human questions are visible and message HTML remains inert");
     writeFileSync(join(artifacts, "expert-team.png"), (await window.webContents.capturePage()).toPNG());
     await check("!body.querySelector('.task-team-mail button, .task-team-mail textarea')", "expert conversation is read-only for the operator");
@@ -75,13 +93,43 @@ app.whenReady().then(async () => {
     await check(`body.querySelector('.expert-approval-requirements')?.textContent.includes(t("experts.missing_work")) &&
       body.querySelector('.expert-approval-requirements')?.textContent.includes(t("experts.missing_review")) &&
       ![...body.querySelectorAll('button')].some(button => button.textContent === t("ui.approve_535c27a7"))`, "old draft explains both missing leads and prevents approval");
+    await evaluate(`
+      delete parentCard.approvalRequirements;
+      parentCard.expertPlanReview = { previous: { title: parentCard.title, description: 'Local Git', criteria: [] } };
+      openSheet('expert-team', parentCard.title);
+      expertTeamSection(parentCard);
+    `);
+    await check(`body.querySelector('.expert-team')?.textContent.includes(t('experts.plan_reassessment'))`,
+      "the saved plan shows that assignments need reassessment");
+    await evaluate(`
+      parentCard.expertPlanReview.missing = 'Нужен специалист по авторизации серверного API.';
+      body.replaceChildren();
+      expertTeamSection(parentCard);
+    `);
+    await check(`body.querySelector('.expert-team')?.textContent.includes(parentCard.expertPlanReview.missing)`,
+      "the card shows the missing responsibility");
+    await settled();
+    writeFileSync(join(artifacts, "expert-plan-reassessment.png"), (await window.webContents.capturePage()).toPNG());
+    await evaluate(`
+      delete parentCard.expertPlanReview;
+      body.replaceChildren();
+      expertTeamSection(parentCard);
+    `);
+    await check(`!body.textContent.includes(t('experts.plan_reassessment')) && !body.textContent.includes('серверного API')`,
+      "saving a current plan clears both reassessment messages");
     window.setContentSize(800, 760);
     await evaluate("frame.board.settings.requireExpertPlans = false; boardSettings(); void 0;"); await settled();
     await check(`sheet.open && !body.querySelector('[name=requireExpertPlans]') &&
       body.querySelector('[name=reviewMode]')?.value === 'reviewer-human'`, "legacy settings show the saved review mode without an expert plan switch");
     writeFileSync(join(artifacts, "expert-plan-settings.png"), (await window.webContents.capturePage()).toPNG());
     await check("[...body.querySelectorAll('[name$=Limit]')].map(input=>input.placeholder).join(',')==='1,1' && !body.querySelector('[name=managerLimit]')", "board settings inherit one work task and one review task");
-    await evaluate("body.querySelector('[name=executorLimit]').value='2'; body.querySelector('[name=reviewerLimit]').value='0'; body.querySelector('form').requestSubmit(); void 0;"); await settled();
+    await evaluate(`
+      const executorLimit = body.querySelector('[name=executorLimit]');
+      executorLimit.value = '2';
+      body.querySelector('[name=reviewerLimit]').value = '0';
+      executorLimit.form.requestSubmit();
+    `);
+    await settled();
     await check("calls.some(c=>c.action==='settings' && c.input.taskLimits?.executor===2 && c.input.taskLimits?.reviewer===0)", "board settings save phase-specific task limits");
     assert.deepEqual(errors, []); checks.push("no renderer errors"); status = 0;
   } catch (error) { console.error(error); errors.push(error.stack); }

@@ -126,7 +126,7 @@ async function run() {
   const precise = await send(ownerText);
   assert.ok(precise.saved && precise.result.ok, JSON.stringify(precise));
   const updated = show();
-  assert.equal(updated.status, "review");
+  assert.ok(["review", "in_progress"].includes(updated.status));
   assert.match(updated.description, /срок/i);
   assert.ok(updated.criteria.some(criterion => criterion.includes("Доступно сбросов: 0")));
   assert.ok(updated.criteria.some(criterion => /спис|перечис/i.test(criterion) && /срок/i.test(criterion)));
@@ -144,6 +144,15 @@ async function run() {
   assert.deepEqual(questioned.criteria, updated.criteria);
   const ambiguousAnswer = questioned.history.findLast(event => event.actor === "agent" && event.action === "chat");
   assert.ok(ambiguousAnswer?.text.includes("?"));
+
+  const reassessed = await waitFor(() => {
+    const current = show();
+    return current.discussionReturn && !current.expertPlanReview && current;
+  }, "the expert plan reassessment and return for a new submission", 180_000);
+  assert.deepEqual(reassessed.history.findLast(event => event.action === "submit"), snapshot);
+  cli(["start", card.id], { revision: reassessed.revision, discussionReturn: reassessed.discussionReturn });
+  writeFileSync(panel, readFileSync(panel, "utf8") + "// Keep the reset list in the new submission.\n");
+  submit("Повторная сдача после уточнения сохраняет список со сроками.");
 
   console.log("Codex: enabling independent review of the fixture.");
   const settings = cli(["settings"], { reviewMode: "reviewer-human", autoMode: false });

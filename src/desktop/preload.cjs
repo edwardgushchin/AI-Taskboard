@@ -76,6 +76,8 @@ contextBridge.exposeInMainWorld("taskboard", {
   providerLimits: () => ipcRenderer.invoke("providers:limits"),
   resetCodexLimits: account => ipcRenderer.invoke("providers:resetCodex", account),
   onBoardBudgetChanged: listener => { ipcRenderer.on("providers:budgetChanged", (_event, budget) => listener(budget)); },
+  codexBudget: value => ipcRenderer.invoke("providers:commonBudget", value),
+  onCommonBudgetChanged: listener => { ipcRenderer.on("providers:commonBudgetChanged", (_event, budget) => listener(budget)); },
   resetBoardBudget: project => ipcRenderer.invoke("providers:resetBoardBudget", project),
   codexStatus: () => ipcRenderer.invoke("codex:status"),
   setCodexAuth: (mode, key) => ipcRenderer.invoke("codex:auth", mode, key),

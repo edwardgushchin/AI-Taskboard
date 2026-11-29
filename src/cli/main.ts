@@ -26,7 +26,7 @@ import type { BoardLocation, BoardStore } from "./storage.ts";
 import { discoverRepository, invokeGit, resolveCommit, scheduleGitMaintenance } from "./git.ts";
 import { boardGitInfo, changeRepository, createGitHubMilestone, deleteGitHubMilestone, githubMilestones, githubRepository, inspectRepository, manageRepositoryBranches, publishRepository, pushRepositoryBranch, readGitHub, repositoryRefs, setGitHubMilestoneDueDate, updateGitHubMilestone } from "./repository.ts";
 import { previewSubmission, previewTask, submitTask } from "./submission.ts";
-import { changeTask, createTask, recordRunLog } from "./tasks.ts";
+import { boardActor, changeTask, createTask, recordRunLog } from "./tasks.ts";
 import { recordTokenUsage, taskMetrics } from "./token-usage.ts";
 import type { ReviewDecisionTiming } from "./token-usage.ts";
 import { projectUsage } from "./project-usage.ts";
@@ -40,7 +40,7 @@ import packageInfo from "../../package.json" with { type: "json" };
 import { grantTaskTool, requestTaskTool } from "./task-tools.ts";
 import { recoverTestData } from "./test-recovery.ts";
 import { expertContext, expertSkill, listExperts, readExpert, saveExpert } from "./experts.ts";
-import { approvalRequirements, claimTeamMailNotification, createExpertPlan, expertStagesStatus, planNewTask, requireApprovalPlan, requireExpertPlan, requireExpertResults, reviewDecisionSequence, sendTeamMessage, taskExpertPhase, teamInbox, updateExpertStage } from "./expert-team.ts";
+import { approvalRequirements, claimTeamMailNotification, createExpertPlan, expertStagesStatus, planNewTask, reassessExpertPlan, requireApprovalPlan, requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, reviewDecisionSequence, sendTeamMessage, taskExpertPhase, teamInbox, updateExpertStage } from "./expert-team.ts";
 import { syncTaskStatusNotices } from "../desktop/manager-history.ts";
 import { syncSettingsNotices } from "../desktop/settings-notices.ts";
 import { cachedTaskLimits, readProfileTaskLimits } from "../desktop/agent-limits.ts";
@@ -128,6 +128,9 @@ function compactTask(task: Task) {
     activity: taskActivity(task),
     expertWorkPlanned: Boolean(task.expertTeam?.work?.lead || task.expertStage),
     expertReviewPlanned: Boolean(task.expertTeam?.review?.lead),
+    expertPlanPending: task.expertPlanReview ? true : undefined,
+    expertPlanMissing: task.expertPlanReview?.missing,
+    expertLaunchRequested: task.expertLaunchRequested,
     ...(status === "review" && task.git?.submission && !task.result?.noChanges ? { reviewHasCommit: true } : {}),
     ...(currentReviewApproval(task) ? { reviewApproved: true } : {}),
     ...(isMergeRepair(task) ? { mergeRepair: true as const } : {}),
@@ -144,7 +147,8 @@ function taskReceipt({ id, status, revision, git, result, acceptanceWait }: Task
 function taskLaunchState(task: Task) {
   const { id, title, status, revision, createdAt, codexThreadId, blocked, summary, nextStep } = task;
   return { expertId: task.expertId, expertTeam: task.expertTeam, expertStage: task.expertStage, expertStages: task.expertStages, acceptanceRepair: task.acceptanceRepair, discussionReturn: task.discussionReturn, id, title, status, revision, createdAt, codexThreadId, codexServiceThreads: task.codexServiceThreads, blocked, summary, nextStep,
-    reviewReturn: task.reviewReturn, ...(isMergeRepair(task) ? { mergeRepair: true as const } : {}) };
+    reviewReturn: task.reviewReturn, expertPlanPending: task.expertPlanReview ? true as const : undefined,
+    ...(isMergeRepair(task) ? { mergeRepair: true as const } : {}) };
 }
 
 function currentReviewNote(task: Task) {
@@ -161,6 +165,7 @@ function reviewWithSettings(store: BoardStore, task: Task, review: ReturnType<ty
     note.reviewMode === review.reviewMode && note.reviewModeVersion === review.reviewModeVersion &&
     note.targetHead === review.targetHead;
   return { ...review, ...(reviewNoted ? { reviewNoted: true } : {}), reviewTeam: task.expertTeam?.review,
+    ...(task.expertPlanReview ? { expertPlanPending: true as const } : {}),
     reviewDecision: reviewDecision || undefined, settings: {
     reviewMode: review.reviewMode,
     reviewModeVersion: review.reviewModeVersion,
@@ -558,6 +563,7 @@ function run(
     return skill;
   }
   if (command === "expert-plan") return createExpertPlan(store, text(id, "parent task ID", true), input);
+  if (command === "expert-reassess") return reassessExpertPlan(store, text(id, "task ID", true), input);
   if (command === "findings") return boardFindings(store, id, input);
   if (command === "expert-stage") {
     const taskId = text(id, "task ID", true);
@@ -965,6 +971,7 @@ function run(
         if (hasPending(store, task)) throw new TaskboardError("PENDING_OPERATION", "Retry the interrupted Git operation first.");
         const summary = text(input.summary, "review summary", true);
         if (command === "review-approve") {
+          requireCurrentExpertPlan(task);
           requireExpertPlan(task, "review");
           requireExpertResults(task, "review", targetHead);
           const evidence = input.evidence;
@@ -1084,7 +1091,10 @@ function run(
     requireAutoQueue(store.index.settings, id, input.autoQueueRevision);
     requireReleaseTurn(store, { ...task, mergeRepair: isMergeRepair(task) });
   }
-  if (command === "progress" && task.schedule && task.status === "in_progress") requireExpertResults(task, "work");
+  if (command === "progress" && task.schedule && task.status === "in_progress") {
+    requireCurrentExpertPlan(task, true);
+    requireExpertResults(task, "work");
+  }
   if (command === "approve" && task.status === "draft") {
     if (taskMessages(task, "manager").some(message => message.draftDependencyPending)) {
       throw new TaskboardError("PENDING_OPERATION", "Finish saving the draft dependency before approval.");
@@ -1099,6 +1109,17 @@ function run(
   if ((command === "update" || command === "unblock") &&
       briefFields.some(key => !isDeepStrictEqual(task[key], updated[key]))) {
     updated = invalidateDraftDiscussion(updated);
+  }
+  if (command === "update" && !isManual(store.index.settings) && !task.expertStage && task.expertTeam &&
+      (task.title !== updated.title || task.description !== updated.description || !isDeepStrictEqual(task.criteria, updated.criteria))) {
+    updated.expertPlanReview = { previous: task.expertPlanReview?.previous ?? {
+      title: task.title, description: task.description, criteria: task.criteria,
+    } };
+    if (task.status === "in_progress") {
+      updated.history.push({ action: "coordination", actor: "manager", at: updated.updatedAt, messageKind: "update",
+        text: "The card requirements changed. Read the current description and criteria. Continue the work and save your changes while the expert plan is reassessed.",
+        expertMessage: { from: "manager", to: task.id } });
+    }
   }
   if (discussionReturn) updated.discussionReturn = updated.revision;
   if (command === "update" && input.queuedExecutor === true) {
@@ -1187,6 +1208,18 @@ function startTask(location: BoardLocation, id: string, input: Record<string, un
   return withTaskStartLock(location, id, startLockWaitMs => {
     const prepared = onBoard(location, (store, lockWaitMs) => {
       const task = store.card(id);
+      if (input.queueExpertPlan === true) {
+        const actor = boardActor(input);
+        requireState(task, ["ready", "in_progress"]);
+        requireRevision(task, input.revision, true);
+        if (actor === "agent" || !task.expertPlanReview || task.expertStage || input.autoMode || input.scheduled ||
+            input.resolveConflicts || isMergeRepair(task) || task.acceptanceRepair) {
+          throw new TaskboardError("INVALID_TRANSITION", "This launch cannot wait for expert plan reassessment.");
+        }
+        const waiting = task.expertLaunchRequested ? task : store.save(record({ ...task, expertLaunchRequested: true },
+          "expert-plan-launch-requested", actor));
+        return { started: { task: taskLaunchState(waiting) } };
+      }
       if (input.queueExecutor === true && (input.actor !== "user" || input.autoMode || input.scheduled || input.resolveConflicts ||
           isMergeRepair(task) || task.acceptanceRepair)) {
         throw new TaskboardError("INVALID_INPUT", "Only manual executor starts can be queued.");
