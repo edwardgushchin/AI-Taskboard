@@ -1325,7 +1325,7 @@
   "limits.board.invalid": "Enter a positive whole number of tokens in decimal digits or clear the field.",
   "limits.board.title": "Daily Codex budget for this board",
   "limits.board.usage": "Daily Codex usage for this board",
-  "limits.board.reset": "Reset",
+  "limits.reset_button": "Reset",
   "limits.board.reset_label": "Reset daily Codex usage for this board",
   "limits.board.reset_time": "Daily board budget reset time (HH:MM, local)",
   "limits.board.reset_time_invalid": "Enter a local time in HH:MM format, from 00:00 to 23:59.",

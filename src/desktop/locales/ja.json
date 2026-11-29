@@ -1390,7 +1390,7 @@
   "limits.board.invalid": "トークン数を正の整数で入力するか、空欄にしてください。",
   "limits.board.title": "このボードの Codex の1日の予算",
   "limits.board.usage": "このボードの本日の Codex 使用量",
-  "limits.board.reset": "リセット",
+  "limits.reset_button": "リセット",
   "limits.board.reset_label": "このボードの本日の Codex 使用量をリセット",
   "limits.board.reset_time": "1日の予算をリセットする時刻（HH:MM、現地時刻）",
   "limits.board.reset_time_invalid": "00:00 から 23:59 までの現地時刻を HH:MM 形式で入力してください。",
