@@ -1,4 +1,8 @@
 {
+  "tray.close_to_tray": "Minimizar a la bandeja al cerrar la ventana",
+  "tray.window": "Ventana {number}",
+  "tray.save_error": "No se pudo guardar el ajuste de la bandeja.",
+  "tray.unavailable": "No se pudo abrir la bandeja del sistema.",
   "ui.image_save_as": "Guardar como",
   "archive.cancelled.action": "Archivar tarjetas canceladas",
   "archive.cancelled.count": "Tarjetas archivadas: {count}",

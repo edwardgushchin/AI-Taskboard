@@ -1,4 +1,8 @@
 {
+  "tray.close_to_tray": "Minimalizuj do zasobnika przy zamykaniu okna",
+  "tray.window": "Okno {number}",
+  "tray.save_error": "Nie udało się zapisać ustawienia zasobnika.",
+  "tray.unavailable": "Nie udało się otworzyć zasobnika systemowego.",
   "ui.image_save_as": "Zapisz jako",
   "archive.cancelled.action": "Archiwizuj anulowane karty",
   "archive.cancelled.count": "Zarchiwizowane karty: {count}",

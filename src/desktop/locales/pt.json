@@ -1,4 +1,8 @@
 {
+  "tray.close_to_tray": "Minimizar para a área de notificação ao fechar a janela",
+  "tray.window": "Janela {number}",
+  "tray.save_error": "Não foi possível salvar a configuração da área de notificação.",
+  "tray.unavailable": "Não foi possível abrir a área de notificação.",
   "ui.image_save_as": "Salvar como",
   "archive.cancelled.action": "Arquivar cartões cancelados",
   "archive.cancelled.count": "Cartões arquivados: {count}",

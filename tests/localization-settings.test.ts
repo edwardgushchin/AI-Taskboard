@@ -9,7 +9,7 @@ import ts from "typescript";
 import localization from "../src/desktop/localization.cjs";
 import { readJson, writeJson } from "../src/cli/storage.ts";
 
-test("language IPC persists alongside theme, broadcasts to every window and survives preference reload", t => {
+test("language IPC updates all windows and the open tray menu and survives preference reload", t => {
   const profile = mkdtempSync(join(tmpdir(), "taskboard-language-settings-"));
   t.after(() => { localization.select("en"); rmSync(profile, { recursive: true }); });
   const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), "utf8");
@@ -21,11 +21,14 @@ test("language IPC persists alongside theme, broadcasts to every window and surv
     ts.isExpressionStatement(node) && /^ipcMain.handle\("appearance:(theme|language)"/.test(node.getText(ast)));
   const handlers = new Map<string, (event: unknown, value: unknown) => any>();
   const sent: string[] = [];
+  const trayLocales: string[] = [];
   const first = { project: "one", draft: "unsent 日本語" }, second = { project: "two", queue: ["queued"] };
   const runtime = runInNewContext(stripTypeScriptTypes(selected.map(node => node.getText(ast)).join("\n")) + "\n({loadTheme})", {
     localization, t: localization.text, readJson, writeJson, join,
     mkdirSync() {}, stateOf() {}, app: { getPath: () => profile, getPreferredSystemLanguages: () => ["ja-JP", "en-US"] },
     nativeTheme: {}, ipcMain: { handle: (name: string, handler: any) => handlers.set(name, handler) },
+    tray: {},
+    syncTrayMenu: () => trayLocales.push(localization.locale),
     windowStates: new Map([[1, { active: first, window: { isDestroyed: () => false, webContents: { send: () => {} } } }],
       [2, { active: second, window: { isDestroyed: () => false, webContents: { send: () => {} } } }]]),
     send: (active: {project: string}) => sent.push(active.project),
@@ -49,4 +52,5 @@ test("language IPC persists alongside theme, broadcasts to every window and surv
   writeFileSync(join(profile, "appearance.json"), '{"theme":"light","language":"unknown"}');
   runtime.loadTheme();
   assert.equal(localization.locale, "ja");
+  assert.deepEqual(trayLocales, ["pl", "ja"]);
 });

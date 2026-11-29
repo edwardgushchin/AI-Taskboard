@@ -1,4 +1,8 @@
 {
+  "tray.close_to_tray": "ウィンドウを閉じると通知領域に最小化する",
+  "tray.window": "ウィンドウ {number}",
+  "tray.save_error": "通知領域の設定を保存できませんでした。",
+  "tray.unavailable": "通知領域を開けませんでした。",
   "ui.image_save_as": "名前を付けて保存",
   "archive.cancelled.action": "キャンセル済みカードをアーカイブ",
   "archive.cancelled.count": "アーカイブしたカード: {count}",

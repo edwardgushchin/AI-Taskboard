@@ -1,4 +1,8 @@
 {
+  "tray.close_to_tray": "Riduci a icona nell’area di notifica alla chiusura della finestra",
+  "tray.window": "Finestra {number}",
+  "tray.save_error": "Impossibile salvare l’impostazione dell’area di notifica.",
+  "tray.unavailable": "Impossibile aprire l’area di notifica.",
   "ui.image_save_as": "Salva con nome",
   "archive.cancelled.action": "Archivia schede annullate",
   "archive.cancelled.count": "Schede archiviate: {count}",

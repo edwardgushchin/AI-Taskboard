@@ -1,4 +1,8 @@
 {
+  "tray.close_to_tray": "Beim Schließen des Fensters in den Infobereich minimieren",
+  "tray.window": "Fenster {number}",
+  "tray.save_error": "Die Einstellung für den Infobereich konnte nicht gespeichert werden.",
+  "tray.unavailable": "Der Infobereich konnte nicht geöffnet werden.",
   "ui.image_save_as": "Speichern unter",
   "archive.cancelled.action": "Abgebrochene Karten archivieren",
   "archive.cancelled.count": "Archivierte Karten: {count}",

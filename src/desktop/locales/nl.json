@@ -1,4 +1,8 @@
 {
+  "tray.close_to_tray": "Bij sluiten van het venster minimaliseren naar het systeemvak",
+  "tray.window": "Venster {number}",
+  "tray.save_error": "De instelling voor het systeemvak kon niet worden opgeslagen.",
+  "tray.unavailable": "Het systeemvak kon niet worden geopend.",
   "ui.image_save_as": "Opslaan als",
   "archive.cancelled.action": "Geannuleerde kaarten archiveren",
   "archive.cancelled.count": "Gearchiveerde kaarten: {count}",
