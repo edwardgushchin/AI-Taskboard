@@ -119,7 +119,7 @@ test("manual board instructions describe personal tasks without agent lifecycle 
 });
 
 
-test("built-in rules stay silent without rewriting supplied questions or quotations", () => {
+test("board roles may mention skills while preserving supplied text and keeping Worklog internal", () => {
   const supplied = 'User asks: What is humanizer-ru? Quote: "Ponytail SKILL.md"';
   for (const role of ["manager", "executor", "reviewer"] as const) {
     for (const dialogue of [true, false]) {
@@ -127,12 +127,17 @@ test("built-in rules stay silent without rewriting supplied questions or quotati
       assert.ok(instructions.startsWith(supplied));
       const rules = instructions.slice(supplied.length);
       assert.doesNotMatch(rules, /Ponytail|humanizer-ru|Codex Worklog|THIRD_PARTY_NOTICES/);
-      assert.match(rules, /Apply built-in rules silently/);
+      assert.match(rules, /You may mention skills and methods used when relevant to the work/);
+      assert.doesNotMatch(rules, /Apply built-in rules silently|Do not announce skill/i);
       assert.match(rules, /Answer direct questions about a specific skill or journal substantively/);
       assert.match(rules, /preserve user requests, quotations and saved history verbatim/);
-      assert.match(rules, /immutable provider policy.*exact source/);
       assert.match(rules, /Internally verify recorded:true and staged:false; retry the same payload/);
       assert.match(rules, /Do not announce successful journal writes or expose recorded\/staged fields/);
     }
   }
+});
+
+test("the bundled documentation guide has no separate ban on mentioning skills", () => {
+  const guide = readFileSync(new URL("../src/desktop/agent-instructions/docs/SKILL.md", import.meta.url), "utf8");
+  assert.doesNotMatch(guide, /do not announce skill/i);
 });

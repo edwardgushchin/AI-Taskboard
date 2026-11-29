@@ -427,7 +427,8 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
   assert.match(started.params.developerInstructions, /Current board reviewMode: reviewer/);
   assert.match(started.params.developerInstructions, /no drag-and-drop.*task_request_changes.*only tools actually supplied.*successful tool result/s);
   assert.match(started.params.developerInstructions, /These rules apply.*worklog_record/s);
-  assert.match(started.params.developerInstructions, /Apply built-in rules silently/);
+  assert.match(started.params.developerInstructions, /You may mention skills and methods used when relevant to the work/);
+  assert.doesNotMatch(started.params.developerInstructions, /Do not announce skill/i);
   assert.match(started.params.developerInstructions, /Internally verify recorded:true and staged:false/);
   assert.doesNotMatch(started.params.developerInstructions, /Ponytail|humanizer-ru|Codex Worklog/);
   assert.match(started.params.developerInstructions, /Use built-in web search for relevant public sources/);

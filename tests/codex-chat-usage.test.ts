@@ -82,7 +82,8 @@ test("task discussion streams task usage before success, provider failure, or a 
           assert.match(params.developerInstructions, /check every criterion, even if you already found a defect/);
           assert.match(params.developerInstructions, /tested revision or provides concrete evidence that it still applies/);
           assert.match(params.developerInstructions, /These rules apply.*worklog_record/s);
-          assert.match(params.developerInstructions, /Apply built-in rules silently/);
+          assert.match(params.developerInstructions, /You may mention skills and methods used when relevant to the work/);
+          assert.doesNotMatch(params.developerInstructions, /Do not announce skill/i);
           assert.match(params.developerInstructions, /Internally verify recorded:true and staged:false/);
           assert.doesNotMatch(params.developerInstructions, /Ponytail|humanizer-ru|Codex Worklog/);
         } else {
@@ -92,8 +93,11 @@ test("task discussion streams task usage before success, provider failure, or a 
       }
       if (method === "thread/resume") {
         const assert = require("node:assert/strict");
-        assert.equal(outcome, "quota-resume");
+        assert.ok(["quota-resume", "review-resume"].includes(outcome));
         assert.equal(params.threadId, thread);
+        assert.match(params.developerInstructions, /You may mention skills and methods used when relevant to the work/);
+        assert.doesNotMatch(params.developerInstructions, /Do not announce skill/i);
+        assert.match(params.developerInstructions, /Internally verify recorded:true and staged:false/);
         result = { thread: { id: thread }, model: "actual" };
       }
       if (method === "turn/start") {
@@ -161,7 +165,7 @@ test("task discussion streams task usage before success, provider failure, or a 
     .replace(/^import[\s\S]*?;\r?\n/gm, "").replace(/^export /gm, "");
   let discussionThreadId: string | undefined;
   for (const outcome of [
-    "ok", "unknown", "failed", "closed", "storage-failed", "review", "review-storage-failed",
+    "ok", "unknown", "failed", "closed", "storage-failed", "review", "review-resume", "review-storage-failed",
     "quota-failed", "quota-interrupted", "quota-resume",
   ]) {
     const reports: TokenUsageReport[] = [];
@@ -191,7 +195,8 @@ test("task discussion streams task usage before success, provider failure, or a 
           lead: "qa-engineer", stages: [{ key: "check-api", expertId: "backend-developer", title: "Check API",
             description: "Verify the contract", criteria: ["Contract is compatible"], inputs: [], outputs: ["Evidence"], dependsOn: [] }],
         }, undefined, 0, {
-          save: () => {},
+          id: outcome === "review-resume" ? "01234567-1234-5678-1234-123456789012" : undefined,
+          save: () => assert.notEqual(outcome, "review-resume"),
           saveTurn: (turn?: { clientId: string; turnId?: string }) => {
             if (turn) checkpoints.push(turn);
           },
