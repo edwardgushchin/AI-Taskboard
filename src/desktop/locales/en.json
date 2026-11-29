@@ -1392,6 +1392,7 @@
   "experts.assign": "Assign work lead",
   "experts.general": "General executor",
   "experts.plan_title": "Work plan",
+  "experts.plan_reassessment": "The requirements changed. Review the expert assignments before continuing.",
   "experts.conversation": "Expert conversation",
   "experts.referenced_message": "Referenced message",
   "experts.agent_completed": "Specialist finished",

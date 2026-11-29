@@ -11,7 +11,8 @@ type Request = <T>(method: string, params: object) => Promise<T>;
 type EvidenceItem = { id: string; type: string; status?: string; command?: string; exitCode?: number;
   tool?: string; server?: string; arguments?: Record<string, unknown>; success?: boolean;
   result?: { isError?: boolean } | null; error?: unknown; text?: string; phase?: string };
-type Observed = { item: EvidenceItem; at: number };
+type Completion = { item: EvidenceItem; at: number };
+type Observed = { startedAt?: number; completion?: Completion };
 
 function actionMatches(item: EvidenceItem, check: SkillCheck) {
   if ("command" in check) {
@@ -34,32 +35,60 @@ export function skillEvidence(project: string, phase: "work" | "review", session
   const bind = (request: Request, threadId: string) => { provider = request; lead = threadId; };
   const observe = (event: RpcMessage, leadId: string) => {
     const data = event.params as { threadId?: string; item?: EvidenceItem } | undefined;
-    if (event.method !== "item/completed" || !data?.threadId || !data.item?.id) return;
+    if (!data?.threadId || !data.item?.id || !["item/started", "item/completed"].includes(event.method ?? "")) return;
     const { id, type, status, command, exitCode, tool, server, arguments: args, success, result, error, text, phase } = data.item;
     if (!["commandExecution", "mcpToolCall", "dynamicToolCall", "agentMessage"].includes(type)) return;
     if (!lead) lead = leadId;
     const items = observed.get(data.threadId) ?? new Map<string, Observed>();
-    items.set(id, { item: { id, type, status, command, exitCode, tool, server, arguments: args, success,
-      result: result ? { isError: result.isError } : result, error: !!error, text, phase }, at: Date.now() });
+    const previous = items.get(id);
+    if (event.method === "item/started") {
+      // Repeated or late start notifications cannot move the recorded start forward.
+      if (!previous && type !== "agentMessage") items.set(id, { startedAt: Date.now() });
+    } else {
+      const completion = {
+        item: { id, type, status, command, exitCode, tool, server, arguments: args, success,
+          result: result ? { isError: result.isError } : result, error: !!error, text, phase },
+        at: previous?.completion?.at ?? Date.now(),
+      };
+      if (!previous?.completion) items.delete(id);
+      items.set(id, { startedAt: previous?.startedAt, completion });
+    }
     observed.set(data.threadId, items);
   };
-  async function itemsFor(id: string, since: number, delegated: boolean) {
-    const items = new Map([...observed.get(id)?.entries() ?? []].filter(([, entry]) => entry.at >= since));
-    if (!delegated || !provider) return [...items.values()].map(entry => entry.item);
+  async function itemsFor(id: string, since: number, delegated: boolean, recheckAt: number | undefined) {
+    const liveItems = observed.get(id);
+    const items = new Map(liveItems);
     let cursor: string | null = null;
-    do {
+    while (delegated && provider) {
       const page: { data: { item: EvidenceItem; startedAtMs?: number | null; completedAtMs?: number | null }[]; nextCursor: string | null } =
         await provider("thread/items/list", { threadId: id, cursor, limit: 100, sortDirection: "desc" });
       let older = false;
       for (const entry of page.data) {
-        const at = entry.startedAtMs ?? entry.completedAtMs;
-        if (typeof at !== "number") continue;
-        if (at < since) { older = true; continue; }
-        if (!items.has(entry.item.id)) items.set(entry.item.id, { item: entry.item, at });
+        const providerStart = entry.startedAtMs;
+        const at = providerStart ?? entry.completedAtMs;
+        if (typeof at !== "number" || !Number.isFinite(at)) continue;
+        older ||= at < since;
+        const previous = items.get(entry.item.id);
+        const startedAt = providerStart == null ? previous?.startedAt : Math.min(providerStart, previous?.startedAt ?? Infinity);
+        const live = liveItems?.get(entry.item.id);
+        if (live && startedAt !== undefined && startedAt < (live.startedAt ?? Infinity)) {
+          // Keep the historical start if the provider no longer returns this item on a later read.
+          liveItems?.set(entry.item.id, { ...live, startedAt });
+        }
+        items.set(entry.item.id, {
+          startedAt,
+          completion: previous?.completion ?? { item: entry.item, at },
+        });
       }
-      cursor = older ? null : page.nextCursor;
-    } while (cursor);
-    return [...items.values()].sort((a, b) => a.at - b.at).map(entry => entry.item);
+      if (older || !page.nextCursor) break;
+      cursor = page.nextCursor;
+    }
+    return [...items.values()].flatMap(({ startedAt, completion }) => {
+      if (!completion || (startedAt ?? completion.at) < since) return [];
+      if (recheckAt !== undefined && completion.item.type !== "agentMessage" &&
+          (startedAt === undefined || startedAt <= recheckAt)) return [];
+      return [completion];
+    }).sort((a, b) => a.at - b.at).map(entry => entry.item);
   }
   const verify = async (input: Record<string, unknown>, key?: string, child?: string) => {
     const id = assignedTask ?? input.id;
@@ -81,19 +110,23 @@ export function skillEvidence(project: string, phase: "work" | "review", session
       }
       const boundary = started?.expertStageRun?.state === "running" ? started :
         task.history.findLast(event => event.action === (phase === "review" ? "submit" : "start") ||
+          (phase === "work" && event.expertWorkRecheck) ||
           ["request-changes", "expert-plan", "update"].includes(event.action));
-      return { task, scope, since: boundary ? Date.parse(boundary.at) : Date.parse(task.createdAt) };
+      const recheck = phase === "work" ? task.history.findLast(event => event.expertWorkRecheck) : undefined;
+      return { scope, since: boundary ? Date.parse(boundary.at) : Date.parse(task.createdAt),
+        recheckAt: recheck ? Date.parse(recheck.at) : undefined };
     });
     try {
-      const { scope, since } = snapshot();
+      const { scope, since, recheckAt } = snapshot();
       if (!scope) return { ok: true as const, data: { required: false } };
       if (!agentId) return cliFailure("SKILL_USE_REQUIRED", "The responsible Codex thread is unavailable.");
       const currentReview = !assignedTask && phase === "review" && lead ? [...observed.get(lead)?.values() ?? []]
-        .findLast(({ item }) => actionMatches(item, { server: "ai_taskboard", tool: "task_review" })) : undefined;
+        .map(entry => entry.completion)
+        .findLast(entry => entry && actionMatches(entry.item, { server: "ai_taskboard", tool: "task_review" })) : undefined;
       if (!assignedTask && phase === "review" && currentReview?.item.arguments?.id !== id) {
         return cliFailure("REVIEW_REQUIRED", "Open this card with task_review before verifying skill actions.");
       }
-      const available = await itemsFor(agentId, Math.max(since, currentReview?.at ?? 0), !!child);
+      const available = await itemsFor(agentId, Math.max(since, currentReview?.at ?? 0), !!child, recheckAt);
       const items = Object.fromEntries(Object.entries(scope.skillChecks).flatMap(([skill, check]) => {
         const match = available.find(item => actionMatches(item, check));
         return match ? [[skill, match.id]] : [];

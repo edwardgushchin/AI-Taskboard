@@ -6,6 +6,19 @@ export type QueueTask = Pick<Task, "id" | "status" | "priority" | "dueDate" | "m
   readySince?: string; unfinishedDependencies?: string[]; mergeRepair?: boolean;
 };
 
+type PlanningTask = QueueTask & Pick<Task, "expertLaunchRequested"> & { expertPlanPending?: true; expertPlanMissing?: string };
+
+export function needsExpertReassessment(task: PlanningTask, settings: Pick<BoardSettings, "autoMode" | "autoQueue">,
+  now: number, tasks: readonly QueueTask[]) {
+  if (!task.expertPlanPending || task.expertPlanMissing) return false;
+  if (["draft", "in_progress", "review"].includes(task.status)) return true;
+  if (task.status !== "ready") return false;
+  if (task.expertLaunchRequested) return true;
+  if (!task.schedule && !settings.autoMode && !task.launchRequested) return false;
+  const controls = settings.autoMode ? settings.autoQueue : undefined;
+  return launchableTasks([task], now, controls, tasks).length > 0;
+}
+
 // Lexicographic order; dates are deadlines, never start times.
 export function compareReadyTasks(a: QueueTask, b: QueueTask, milestoneDates: ReadonlyMap<number, string | null>) {
   const date = (value?: string | null) => value ? Date.parse(value) : Infinity;

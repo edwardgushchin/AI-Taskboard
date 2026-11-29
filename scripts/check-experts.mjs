@@ -93,6 +93,30 @@ app.whenReady().then(async () => {
     await check(`body.querySelector('.expert-approval-requirements')?.textContent.includes(t("experts.missing_work")) &&
       body.querySelector('.expert-approval-requirements')?.textContent.includes(t("experts.missing_review")) &&
       ![...body.querySelectorAll('button')].some(button => button.textContent === t("ui.approve_535c27a7"))`, "old draft explains both missing leads and prevents approval");
+    await evaluate(`
+      delete parentCard.approvalRequirements;
+      parentCard.expertPlanReview = { previous: { title: parentCard.title, description: 'Local Git', criteria: [] } };
+      openSheet('expert-team', parentCard.title);
+      expertTeamSection(parentCard);
+    `);
+    await check(`body.querySelector('.expert-team')?.textContent.includes(t('experts.plan_reassessment'))`,
+      "the saved plan shows that assignments need reassessment");
+    await evaluate(`
+      parentCard.expertPlanReview.missing = 'Нужен специалист по авторизации серверного API.';
+      body.replaceChildren();
+      expertTeamSection(parentCard);
+    `);
+    await check(`body.querySelector('.expert-team')?.textContent.includes(parentCard.expertPlanReview.missing)`,
+      "the card shows the missing responsibility");
+    await settled();
+    writeFileSync(join(artifacts, "expert-plan-reassessment.png"), (await window.webContents.capturePage()).toPNG());
+    await evaluate(`
+      delete parentCard.expertPlanReview;
+      body.replaceChildren();
+      expertTeamSection(parentCard);
+    `);
+    await check(`!body.textContent.includes(t('experts.plan_reassessment')) && !body.textContent.includes('серверного API')`,
+      "saving a current plan clears both reassessment messages");
     window.setContentSize(800, 760);
     await evaluate("frame.board.settings.requireExpertPlans = false; boardSettings(); void 0;"); await settled();
     await check(`sheet.open && !body.querySelector('[name=requireExpertPlans]') &&

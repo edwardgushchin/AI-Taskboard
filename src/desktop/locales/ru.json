@@ -1408,6 +1408,7 @@
   "experts.assign": "Назначить ответственного за работу",
   "experts.general": "Универсальный исполнитель",
   "experts.plan_title": "План работы",
+  "experts.plan_reassessment": "Требования изменились. Перед продолжением нужно проверить назначения экспертов.",
   "experts.conversation": "Переписка экспертов",
   "experts.referenced_message": "Исходное сообщение",
   "experts.agent_completed": "Специалист закончил работу",

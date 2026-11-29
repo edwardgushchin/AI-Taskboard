@@ -697,10 +697,10 @@ for (const mode of ["reviewer", "manager"] as const) {
     const command = { id: "command", type: "commandExecution", status: "completed", exitCode: 0,
       command: '"C:\\Program Files\\PowerShell\\pwsh.exe" -Command \'node check.mjs\'' };
     const outputs = { "verify.md": "The specialist's own result" };
-    let history: object[] = [];
+    let history: { item: object; startedAtMs?: number }[] = [];
     report.bind(async <T>(_method: string, input: object) => {
       assert.equal((input as { threadId: string }).threadId, "child");
-      return { data: history.map(item => ({ item, completedAtMs: Date.now() })), nextCursor: null } as T;
+      return { data: history.map(entry => ({ ...entry, completedAtMs: Date.now() })), nextCursor: null } as T;
     }, "lead");
     const start = await report.report({ revision, key: "verify", state: "running" });
     assert.ok(start.ok && "assignedSkills" in start.data);
@@ -713,9 +713,13 @@ for (const mode of ["reviewer", "manager"] as const) {
     observe(report, "lead", { type: "collabAgentToolCall", tool: "wait", agentsStates: { child: { status: "completed" } } });
     observe(report, "lead", command);
     await errorCode(report.report(complete), "SKILL_USE_REQUIRED");
-    history = [{ ...command, command: "echo node check.mjs" }, { id: "answer", type: "agentMessage", text: JSON.stringify({ outputs }) }];
+    const answer = { item: { id: "answer", type: "agentMessage", text: JSON.stringify({ outputs }) } };
+    history = [{ item: { ...command, command: "echo node check.mjs" } }, answer];
     await errorCode(report.report(complete), "SKILL_USE_REQUIRED");
-    history = [command, history[1]];
+    observe(report, "child", { ...command, id: "older-command" });
+    history = [{ item: { ...command, id: "older-command" }, startedAtMs: Date.parse(task.createdAt) - 1 }, answer];
+    await errorCode(report.report(complete), "SKILL_USE_REQUIRED");
+    history = [{ item: command, startedAtMs: Date.now() }, answer];
     await errorCode(report.report({ ...complete, outputs: { "verify.md": "Replaced by the lead" } }), "EXPERT_RESULT_MISMATCH");
     assert.ok((await report.report(complete)).ok);
     const preview = await ready<{ token: string }>("preview", undefined, task.id);
