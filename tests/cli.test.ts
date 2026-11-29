@@ -678,6 +678,12 @@ test("edits and attachments preserve an open question outside draft", t => {
     assert.equal(attached.awaitingAnswer, true);
   };
   checkQuestion("in_progress");
+  const renamed = cli(root, ["show", id]);
+  cli(root, ["expert-reassess", id], {
+    revision: renamed.revision,
+    outcome: "editorial",
+    reason: "Only the fixture title changed. The export requirements are the same.",
+  });
 
   const token = cli(root, ["preview", id]).token;
   cli(root, ["submit", id], { token, noChanges: true, summary: "Export ready", checks: ["Checked"] });
