@@ -15,6 +15,7 @@ contextBridge.exposeInMainWorld("taskboard", {
   backupCreate: () => ipcRenderer.invoke("backups:create"),
   backupRestore: id => ipcRenderer.invoke("backups:restore", id),
   open: () => ipcRenderer.invoke("board:open"),
+  openServerBoards: () => ipcRenderer.invoke("board:openServer"),
   boardRequest: (request, files, project, goal, immediate, id) => ipcRenderer.invoke("board:request", request, files, project, goal, immediate, id),
   boardHistory: (project, cursor, view) => ipcRenderer.invoke("board:history", project, cursor, view),
   readManagerMessages: (project, ids) => ipcRenderer.invoke("board:readManagerMessages", project, ids),

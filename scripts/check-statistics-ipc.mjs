@@ -2,33 +2,69 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { release } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
+import { readRecentBoards } from "../src/desktop/recent-boards.ts";
 import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "statistics-ipc", 90_000);
+const { scratch, artifacts } = electronCheck(import.meta.url, "statistics-ipc", 120_000, [
+  [], ["--restart-recent"], ["--restart-evicted"],
+]);
 const root = new URL("../", import.meta.url);
 const sourceUrl = new URL("src/desktop/main.ts", root);
 const cliEntry = fileURLToPath(new URL("src/cli/main.ts", root));
 process.env.GIT_CEILING_DIRECTORIES = scratch;
 const require = createRequire(import.meta.url);
-const { app, BrowserWindow, dialog } = require("electron");
+const { app, BrowserWindow, dialog, ipcMain } = require("electron");
 const { transformSync } = require("esbuild");
 for (const path of ["userData", "appData"]) {
   const directory = join(scratch, path);
-  mkdirSync(directory);
+  mkdirSync(directory, { recursive: true });
   app.setPath(path, directory);
 }
 writeFileSync(join(app.getPath("userData"), "appearance.json"), JSON.stringify({ language: "ru", theme: "light" }));
 app.requestSingleInstanceLock = () => true;
 app.commandLine.appendSwitch("force-device-scale-factor", "1");
 app.disableHardwareAcceleration();
-symlinkSync(dirname(dirname(require.resolve("electron/package.json"))), join(scratch, "node_modules"),
-  process.platform === "win32" ? "junction" : "dir");
+const modules = join(scratch, "node_modules");
+if (!existsSync(modules)) {
+  symlinkSync(dirname(dirname(require.resolve("electron/package.json"))), modules,
+    process.platform === "win32" ? "junction" : "dir");
+}
+
+const restartRecent = process.argv.includes("--restart-recent");
+const restartEvicted = process.argv.includes("--restart-evicted");
+const verifySource = process.argv.includes("--verify-source");
+const projectPath = join(scratch, "statistics");
+const secondPath = join(scratch, "second");
+const excludedPath = join(scratch, "old-excluded");
+const usageFile = join(app.getPath("userData"), "application-usage.json");
+const recentFile = join(app.getPath("appData"), "AI Taskboard", "recent-boards.json");
+const managerId = "00000000-0000-0000-0000-000000000001";
+const projectTitle = "Статистика проекта";
+const applicationTitle = "Статистика по всем проектам";
+let holdProjectReply;
+let usageRequests = 0;
+const handle = ipcMain.handle.bind(ipcMain);
+ipcMain.handle = (channel, listener) => {
+  if (channel !== "board:command") return handle(channel, listener);
+  return handle(channel, async (event, command, ...args) => {
+    if (command === "project-usage" || command === "application-usage") usageRequests++;
+    const hold = command === "project-usage" ? holdProjectReply : undefined;
+    if (hold) holdProjectReply = undefined;
+    const result = await listener(event, command, ...args);
+    if (hold) {
+      hold.ready();
+      await hold.release;
+    }
+    return result;
+  });
+};
 
 function cli(project, args, input) {
   const stdout = execFileSync(process.env.TASKBOARD_CHECK_NODE, [
@@ -55,30 +91,56 @@ function tokens(model, totalTokens, inputTokens) {
   };
 }
 
+function savedProjectUsage(project) {
+  if (!existsSync(usageFile)) return undefined;
+  const saved = JSON.parse(readFileSync(usageFile, "utf8"));
+  return saved.find(row => row.path === project)?.usage;
+}
+
+function nextWindow() {
+  return new Promise(resolve => app.once("browser-window-created", (_event, window) => {
+    window.webContents.setBackgroundThrottling(false);
+    window.webContents.once("did-finish-load", () => resolve(window));
+  }));
+}
+
+async function waitUntil(check, message) {
+  const deadline = Date.now() + 20_000;
+  while (!await check()) {
+    if (Date.now() > deadline) throw new Error("Timed out: " + message);
+    await delay(25);
+  }
+}
+
+async function capture(window) {
+  await window.webContents.executeJavaScript(`new Promise(resolve => {
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+  })`);
+  const image = await window.webContents.capturePage();
+  assert.equal(image.isEmpty(), false);
+  assert.deepEqual(image.getSize(), { width: 1440, height: 900 });
+  const png = image.toPNG();
+  assert.ok(png.length > 0 && png.length <= 4 * 1024 * 1024);
+  return png;
+}
+
 async function check() {
   const source = readFileSync(sourceUrl, "utf8")
     .replaceAll("import.meta.url", JSON.stringify(sourceUrl.href))
     .replace(/from "(\.\.?\/[^"\n]+)"/g, (_match, path) => "from " + JSON.stringify(new URL(path, sourceUrl).href));
   const entry = join(scratch, "main-under-test.mjs");
   writeFileSync(entry, transformSync(source, { loader: "ts", format: "esm" }).code);
-  const loaded = new Promise(resolve => app.once("browser-window-created", (_event, window) => {
-    window.webContents.setBackgroundThrottling(false);
-    window.webContents.once("did-finish-load", () => resolve(window));
-  }));
+  const loaded = nextWindow();
   require(entry);
   const window = await loaded;
   window.setContentSize(1440, 900);
   const evaluate = code => window.webContents.executeJavaScript(code);
-  const waitFor = async predicate => {
-    const deadline = Date.now() + 15_000;
-    while (!await evaluate(predicate)) {
-      if (Date.now() > deadline) throw new Error("Timed out: " + predicate);
-      await new Promise(resolve => setTimeout(resolve, 25));
-    }
-  };
-  const open = async project => {
+  const waitFor = predicate => waitUntil(() => evaluate(predicate), predicate);
+  const open = async (project, owner = window) => {
     dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [project] });
-    await evaluate("window.taskboard.open()");
+    await owner.webContents.executeJavaScript("window.taskboard.open()");
+    const frame = await owner.webContents.executeJavaScript("window.taskboard.bootstrap()");
+    assert.equal(frame.project, project);
     await waitFor("!document.getElementById('sheet').open");
   };
   const openStatistics = () => evaluate(`
@@ -87,9 +149,56 @@ async function check() {
     void 0;
   `);
   const readUsage = () => evaluate("window.taskboard.command('project-usage')");
+  const readApplication = async () => {
+    const result = await evaluate("window.taskboard.command('application-usage')");
+    assert.equal(result.ok, true, JSON.stringify(result));
+    return result.data;
+  };
+  const closeSheet = async () => {
+    await evaluate("document.getElementById('sheet').close(); void 0");
+    await waitFor("!document.getElementById('project-statistics')");
+  };
+  const scope = name => evaluate(`document.getElementById("statistics-${name}").click(); void 0`);
   const status = "document.querySelector('p[role=status]:has(+ #project-statistics)')";
   const knownTotal = "document.querySelector('#project-statistics > h3 + p')";
   const retry = "document.querySelector('#project-statistics + button')";
+  const title = "document.getElementById('sheet-title').textContent";
+
+  if (restartRecent || restartEvicted) {
+    const data = await readApplication();
+    assert.equal(data.total, 515);
+    assert.equal(data.incomplete, false);
+    const savedProject = data.projects.find(row => row.path === projectPath);
+    assert.equal(savedProject?.total, 390);
+    assert.equal(savedProject.open, false);
+    assert.equal(savedProject.unavailable, false);
+    assert.equal(data.projects.find(row => row.path === secondPath)?.total, 125);
+    assert.equal(data.projects.some(row => row.path === excludedPath), false);
+    const recent = readRecentBoards(app.getPath("appData"), app.getPath("userData"));
+    if (restartRecent) {
+      assert.equal(recent.includes(projectPath), true);
+      assert.equal(cli(projectPath, ["project-usage"]).total, 250);
+      prepareEviction();
+      console.log("Statistics restart with a closed, recently used project passed");
+      return;
+    }
+    assert.equal(existsSync(projectPath), false);
+    assert.equal(recent.length, 10);
+    assert.equal(recent.includes(projectPath), false);
+    assert.equal(recent.includes(excludedPath), false);
+    const project = readFileSync(join(artifacts, "statistics-ipc.png"));
+    const application = readFileSync(join(artifacts, "statistics-application.png"));
+    const statsError = readFileSync(join(scratch, "stats-retry.txt"), "utf8");
+    writeFileSync(join(artifacts, "statistics-ipc.md"), report(statsError, project, application));
+    console.log("Statistics restart and pre-collection history boundary passed");
+    return;
+  }
+
+  await openStatistics();
+  await waitFor(`${title} === ${JSON.stringify(applicationTitle)} && ${status}?.textContent === "Нет данных о токенах"`);
+  assert.equal(await evaluate("document.getElementById('statistics-project').disabled"), true);
+  assert.deepEqual((await readApplication()).projects, []);
+  await closeSheet();
 
   const project = testBoard("statistics");
   const archived = cli(project, ["create"], plannedDraft({ title: "Archived statistics fixture" }));
@@ -106,7 +215,6 @@ async function check() {
   cli(project, ["token-usage", active.id], {
     id: "active", sequence: 1, role: "reviewer", records: [reviewerReport],
   });
-  const managerId = "00000000-0000-0000-0000-000000000001";
   const previousManagerReport = tokens("fixture-large", 40, 25);
   cli(project, ["manager-usage"], { id: managerId, sequence: 1, records: [previousManagerReport] });
 
@@ -124,6 +232,8 @@ async function check() {
   const managerReport = tokens("fixture-large", 180, 140);
   cli(project, ["manager-usage"], { id: managerId, sequence: 2, records: [managerReport] });
   await waitFor(`${knownTotal}?.textContent === "360"`);
+  await waitUntil(() => savedProjectUsage(project)?.total === 360,
+    "background collection saved 360 without a request to the application statistics IPC");
   const updated = await readUsage();
   assert.equal(updated.ok, true, JSON.stringify(updated));
   assert.deepEqual(updated.data, cli(project, ["project-usage"]));
@@ -148,23 +258,63 @@ async function check() {
   assert.deepEqual(byGroup["Исполнители"], [["fixture-large", "120"]]);
   assert.deepEqual(byGroup["Ревьюеры"], [["fixture-small", "60"]]);
 
-  const image = await window.webContents.capturePage();
-  assert.equal(image.isEmpty(), false);
-  assert.deepEqual(image.getSize(), { width: 1440, height: 900 });
-  const png = image.toPNG();
-  assert.ok(png.length > 0 && png.length <= 4 * 1024 * 1024);
+  const png = await capture(window);
+  await closeSheet();
 
-  await evaluate(`new Promise(resolve => {
-    const sheet = document.getElementById("sheet");
-    sheet.addEventListener("close", resolve, { once: true });
-    sheet.close();
-  })`);
+  const second = testBoard("second");
+  const closed = cli(second, ["create"], plannedDraft({ title: "Closed statistics fixture" }));
+  cli(second, ["token-usage", closed.id], {
+    id: "closed", sequence: 1, role: "discussion", records: [tokens("fixture-small", 75, 50)],
+  });
+  cli(second, ["cancel", closed.id], { reason: "Fixture", actor: "user" });
+  cli(second, ["manager-usage"], { id: managerId, sequence: 1, records: [tokens("fixture-large", 50, 35)] });
+  await open(second);
+  const snapshot = await readApplication();
+  assert.equal(snapshot.total, 485);
+  assert.equal(snapshot.incomplete, false);
+  assert.deepEqual(Object.fromEntries(snapshot.projects.map(row => [row.path, row.total])),
+    { [project]: 360, [second]: 125 });
+  assert.deepEqual(Object.fromEntries(snapshot.byModel.map(model => [model.model, model.totalTokens])),
+    { "fixture-large": 350, "fixture-small": 135 });
+  const roleTotals = Object.fromEntries(Object.entries(snapshot.byRole).map(([role, models]) =>
+    [role, models.reduce((sum, model) => sum + model.totalTokens, 0)]));
+  assert.deepEqual(roleTotals, { manager: 230, executor: 120, reviewer: 60, discussion: 75, unattributed: 0 });
+  assert.equal(snapshot.byModel.reduce((sum, model) => sum + model.cachedInputTokens, 0), 100);
+  assert.equal(snapshot.byModel.reduce((sum, model) => sum + model.reasoningOutputTokens, 0), 50);
+
+  const openedDuplicate = nextWindow();
+  await evaluate("window.taskboard.menuAction('new-window')");
+  const duplicate = await openedDuplicate;
+  await open(project, duplicate);
+  assert.deepEqual(await readApplication(), snapshot);
+  const duplicateClosed = new Promise(resolve => duplicate.once("closed", resolve));
+  duplicate.close();
+  await duplicateClosed;
+  assert.deepEqual(await readApplication(), snapshot);
+
+  await openStatistics();
+  await scope("application");
+  await waitFor(`${title} === ${JSON.stringify(applicationTitle)} && ${knownTotal}?.textContent === "485"`);
+  const projectRows = await evaluate(`Array.from(document.querySelectorAll("#statistics-by-project dt"),
+    row => [row.title, row.nextElementSibling.textContent])`);
+  assert.deepEqual(Object.fromEntries(projectRows), { [project]: "360", [second]: "125" });
+  const applicationPng = await capture(window);
+
   const boardIndex = JSON.parse(readFileSync(join(project, ".tasks", "board.json"), "utf8"));
   const archivePath = join(project, ".tasks", "archive", basename(boardIndex.archive[archived.id].path));
   const unavailablePath = archivePath + ".unavailable";
   renameSync(archivePath, unavailablePath);
   let statsError;
   try {
+    await waitFor(`document.querySelector("#statistics-by-project")?.textContent.includes("Проект недоступен")
+      && ${status}?.textContent === "Неполный учёт" && ${knownTotal}?.textContent === "485"`);
+    const partial = await readApplication();
+    assert.equal(partial.incomplete, true);
+    assert.equal(partial.projects.find(row => row.path === project)?.unavailable, true);
+    assert.equal(partial.projects.find(row => row.path === second)?.unavailable, false);
+    assert.equal(partial.total, 485);
+    await closeSheet();
+    await evaluate(`window.taskboard.selectTab(${JSON.stringify(project)})`);
     await openStatistics();
     await waitFor(`!${retry}?.hidden && !${retry}?.disabled
       && ${status}?.textContent.startsWith("Не удалось загрузить статистику.")`);
@@ -176,6 +326,50 @@ async function check() {
   }
   await evaluate(`${retry}.click(); void 0`);
   await waitFor(`${knownTotal}?.textContent === "360" && ${retry}?.hidden`);
+  await scope("application");
+  await waitFor(`${status}?.textContent === "Учтённый расход" && ${knownTotal}?.textContent === "485"`);
+  assert.deepEqual(await readApplication(), snapshot);
+  await closeSheet();
+
+  await evaluate(`window.taskboard.selectTab(${JSON.stringify(second)})`);
+  await openStatistics();
+  await scope("application");
+  await waitFor(`${knownTotal}?.textContent === "485"`);
+  const projectRow = `Array.from(document.querySelectorAll("#statistics-by-project dt"))
+    .find(row => row.title === ${JSON.stringify(project)})`;
+  renameSync(archivePath, unavailablePath);
+  try {
+    await waitFor(`(${projectRow})?.textContent.includes("Проект недоступен")
+      && !${retry}.hidden && !${retry}.disabled`);
+    const openFailure = (await readApplication()).projects.find(row => row.path === project);
+    assert.equal(openFailure.open, true);
+    assert.equal(openFailure.unavailable, true);
+    const requestsBeforeRetry = usageRequests;
+    await evaluate(`${retry}.click(); void 0`);
+    await waitUntil(() => usageRequests > requestsBeforeRetry, "retry issued an application statistics request");
+    await waitFor(`!${retry}.hidden && !${retry}.disabled`);
+    await evaluate(`window.taskboard.closeTab(${JSON.stringify(project)})`);
+    await waitFor(`(${projectRow})?.textContent.includes("Данные обновятся при открытии проекта.")
+      && ${retry}.hidden && ${knownTotal}?.textContent === "485"`);
+    const closedFailure = (await readApplication()).projects.find(row => row.path === project);
+    assert.equal(closedFailure.open, false);
+    assert.equal(closedFailure.unavailable, true);
+    assert.equal(closedFailure.total, 360);
+  } finally {
+    renameSync(unavailablePath, archivePath);
+  }
+  const restoredButClosed = (await readApplication()).projects.find(row => row.path === project);
+  assert.equal(restoredButClosed.open, false);
+  assert.equal(restoredButClosed.unavailable, true);
+  await closeSheet();
+  await open(project);
+  await openStatistics();
+  await scope("application");
+  await waitFor(`${status}?.textContent === "Учтённый расход" && ${knownTotal}?.textContent === "485"`);
+  assert.equal(await evaluate(`(${projectRow}).textContent`), "statistics");
+  assert.equal(await evaluate(`${retry}.hidden`), true);
+  assert.deepEqual(await readApplication(), snapshot);
+  await closeSheet();
 
   const comment = await evaluate(`window.taskboard.command("comment", ${JSON.stringify(active.id)},
     { text: "IPC attribution fixture", actor: "agent" })`);
@@ -186,61 +380,162 @@ async function check() {
   assert.equal(action.text, "IPC attribution fixture");
   assert.equal(action.actor, "user");
 
-  const second = testBoard("empty");
-  await open(second);
-  await openStatistics();
-  const empty = await readUsage();
-  assert.equal(empty.ok, true, JSON.stringify(empty));
-  assert.equal(empty.data.total, null);
-  assert.equal(empty.data.tasks, 0);
-  await waitFor(`${status}?.textContent === "Нет данных о токенах"
-    && ${knownTotal}?.textContent === "Нет данных"
-    && document.getElementById('project-statistics').textContent.includes("0 / 0")
-    && ${retry}?.hidden`);
-  assert.equal(await evaluate("document.getElementById('project-statistics').textContent.includes('fixture-large')"), false);
+  for (const change of ["scope", "tab", "close"]) {
+    const ready = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    holdProjectReply = { ready: ready.resolve, release: release.promise };
+    await openStatistics();
+    await ready.promise;
+    try {
+      if (change === "scope") {
+        await scope("application");
+        await waitFor(`${title} === ${JSON.stringify(applicationTitle)} && ${knownTotal}?.textContent === "485"`);
+      } else if (change === "tab") {
+        await evaluate(`window.taskboard.selectTab(${JSON.stringify(second)})`);
+        await waitFor("!document.getElementById('project-statistics')");
+        await openStatistics();
+        await waitFor(`${title} === ${JSON.stringify(projectTitle)} && ${knownTotal}?.textContent === "125"`);
+      } else {
+        await closeSheet();
+      }
+    } finally {
+      release.resolve();
+    }
+    if (change !== "close") {
+      // Let the older IPC response reach the renderer before examining the active scope.
+      await delay(150);
+      const expectedTitle = change === "scope" ? applicationTitle : projectTitle;
+      const expectedTotal = change === "scope" ? "485" : "125";
+      assert.equal(await evaluate(title), expectedTitle);
+      assert.equal(await evaluate(`${knownTotal}?.textContent`), expectedTotal);
+      await closeSheet();
+    }
+  }
+  const afterClose = usageRequests;
+  await delay(5250);
+  assert.equal(usageRequests, afterClose, "Closing statistics must stop polling both scopes");
+
+  cli(project, ["token-usage", active.id], {
+    id: "active", sequence: 2, role: "reviewer", records: [tokens("fixture-small", 90, 65)],
+  });
+  await waitUntil(() => savedProjectUsage(project)?.total === 390,
+    "background collection saved a revision to an active card while statistics were closed");
+  assert.equal(await evaluate("Boolean(document.getElementById('project-statistics'))"), false);
+  await evaluate(`window.taskboard.closeTab(${JSON.stringify(project)})`);
+  assert.equal(usageRequests, afterClose, "Collect a card change and close its tab without statistics IPC");
+  const collected = await readApplication();
+  assert.equal(collected.total, 515);
+  assert.equal(collected.incomplete, false);
+  assert.equal(collected.projects.find(row => row.path === project)?.open, false);
+  assert.equal(collected.projects.find(row => row.path === project)?.total, 390);
+  cli(project, ["manager-usage"], {
+    id: managerId, sequence: 3, records: [previousManagerReport],
+  });
+  assert.equal(cli(project, ["project-usage"]).total, 250);
+  assert.equal(readRecentBoards(app.getPath("appData"), app.getPath("userData")).includes(project), true);
 
   writeFileSync(join(artifacts, "statistics-ipc.png"), png);
-  writeFileSync(join(artifacts, "statistics-ipc.md"), report(statsError, png));
+  writeFileSync(join(artifacts, "statistics-application.png"), applicationPng);
+  writeFileSync(join(scratch, "stats-retry.txt"), statsError);
   console.log("Statistics real preload/main/CLI check passed");
 }
 
-function report(statsError, png) {
+function prepareEviction() {
+  renameSync(projectPath, projectPath + "-moved");
+  const excluded = testBoard("old-excluded");
+  cli(excluded, ["manager-usage"], {
+    id: managerId, sequence: 1, records: [tokens("never-imported", 900, 600)],
+  });
+  const recent = [secondPath];
+  for (let index = 0; index < 9; index++) {
+    const filler = testBoard("recent-" + index);
+    cli(filler, ["manager-usage"], {
+      id: managerId, sequence: 1, records: [{
+        ...tokens("fixture-large", 0, 0), cachedInputTokens: 0, cacheWriteInputTokens: 0, reasoningOutputTokens: 0,
+      }],
+    });
+    recent.push(filler);
+  }
+  writeFileSync(recentFile, JSON.stringify([...recent, excluded, projectPath]));
+}
+
+function report(statsError, png, applicationPng) {
   const sha256 = contents => createHash("sha256").update(contents).digest("hex");
-  const head = execFileSync("git", ["rev-parse", "HEAD"], {
+  const git = args => execFileSync("git", args, {
     cwd: fileURLToPath(root), encoding: "utf8", windowsHide: true,
   }).trim();
+  const head = git(["rev-parse", "HEAD"]);
+  const tree = git(["rev-parse", "HEAD^{tree}"]);
+  const status = git(["status", "--porcelain"]);
+  if (verifySource) assert.equal(status, "", "The verification clone should be clean");
   const node = execFileSync(process.env.TASKBOARD_CHECK_NODE, ["--version"], {
     encoding: "utf8", windowsHide: true,
   }).trim();
-  const files = ["src/desktop/main.ts", "scripts/check-statistics-ipc.mjs"];
+  const files = [...new Set([
+    "scripts/check-statistics-ipc.mjs",
+    "scripts/electron-check.mjs",
+    "src/desktop/main.ts",
+    "src/desktop/application-usage.ts",
+    "src/desktop/renderer.js",
+    "src/desktop/preload.cjs",
+    "src/desktop/recent-boards.ts",
+    "src/desktop/styles.css",
+    "src/desktop/token-usage-queue.ts",
+    "src/desktop/locales/en.json",
+    "src/desktop/locales/ru.json",
+    "src/cli/main.ts",
+    "src/cli/manager-usage.ts",
+    "src/cli/project-usage.ts",
+    "src/cli/token-usage.ts",
+    "docs/explanation/architecture.md",
+    "docs/reference/board.md",
+    ...git(["diff", "--name-only", "HEAD"]).split(/\r?\n/).filter(Boolean),
+    ...git(["ls-files", "--others", "--exclude-standard", "--", "src", "scripts", "tests"]).split(/\r?\n/).filter(Boolean),
+  ])].filter(path => existsSync(new URL(path, root))).sort();
+  const manifest = files.map(path => {
+    const blob = git(["hash-object", "--path=" + path, "--", path]);
+    if (verifySource) assert.equal(blob, git(["rev-parse", "--verify", "HEAD:" + path]), path);
+    return "- " + path + " — Git blob " + blob;
+  });
   return [
     "# Проверка статистики в Electron",
     "",
     `Среда: ${process.platform} ${release()} ${process.arch}, Electron ${process.versions.electron}, Chromium ${process.versions.chrome}, Node.js ${node} (в Electron ${process.versions.node}).`,
-    `Git HEAD \`${head}\`. SHA-256 ниже рассчитан по фактическим байтам файлов рабочей копии.`,
+    "Git HEAD " + head + ", дерево " + tree + ".",
+    verifySource
+      ? "Клон чист после проверки. Для каждого файла результат git hash-object --path совпал с HEAD:path с учётом атрибутов Git."
+      : "Идентификаторы blob рассчитаны по файлам рабочей копии с учётом атрибутов Git.",
     "",
-    ...files.map(path => `- \`${path}\` — \`${sha256(readFileSync(new URL(path, root)))}\``),
+    ...manifest,
     "",
     "## Результат",
     "",
     "- Меню шестерёнки открывает статистику активного проекта. В интерфейсе и в CLI итог совпал с суммой исходных отчётов.",
     "- Архивная карточка, исполнитель, модель fixture-large: 120. Активная карточка, ревьюер, модель fixture-small: 60. Менеджер, модель fixture-large: 180. Итого 360. По моделям: fixture-large — 300, fixture-small — 60.",
-    "- После обновления отчёта менеджера с 40 до 180 открытая статистика сама изменила итог с 220 до 360. Старый отчёт не прибавился повторно.",
+    "- После обновления отчёта менеджера с 40 до 180 открытая статистика сама изменила итог с 220 до 360. Итог 360 также появился в профиле без запроса общей сводки. Старый отчёт не прибавился повторно.",
     `- Временно переместили файл архива внутри изолированной доски. Статистика показала «${statsError}». Вернули файл и нажали «Повторить». Итог снова 360, кнопка скрылась.`,
     "- Комментарий отправлен через preload с переданным actor: agent. CLI прочитал из истории actor: user.",
     "- Явный непустой объект для project-usage вернул INVALID_INPUT. Вызов без объекта и ID вернул данные.",
-    "- После перехода на отдельную пустую доску статистика показала «Нет данных о токенах» и 0 / 0 карточек. Модели прежней доски исчезли.",
-    `- Снимок окна 1440×900, ${png.length} байт, SHA-256 \`${sha256(png)}\`. [Снимок экрана](statistics-ipc.png).`,
+    "- Общая сводка пустого профиля показала «Нет данных о токенах». Кнопка статистики текущего проекта была недоступна, список проектов был пуст.",
+    "- Вторая доска включала 75 токенов закрытой карточки и 50 токенов менеджера. Общий итог 485 (360 + 125), по моделям 350 и 135, по ролям 230 / 120 / 60 / 75. В расходе уже учтены 100 токенов чтения из кэша и 50 токенов рассуждения.",
+    "- При открытии того же проекта во втором окне и после его закрытия строки проектов, модели, роли и итог остались прежними.",
+    "- При временной потере файла архива открытого проекта сводка пометила проект как недоступный и сохранила 485 токенов двух проектов. После возврата файла признак неполного учёта исчез.",
+    "- Для недоступного открытого проекта кнопка «Повторить» отправила запрос. После закрытия вкладки кнопка исчезла, рядом с проектом появилось «Данные обновятся при открытии проекта.». Возврат файла сам по себе сводку не обновил. Повторное открытие проекта сняло отметку.",
+    "- В трёх циклах ответ статистики проекта задержали до переключения области, вкладки или закрытия окна статистики. Заголовок и итог сохранились для актуальной области и вкладки. Закрытие удалило содержимое и остановило опрос обеих областей.",
+    "- При закрытой панели обновили отчёт существующей карточки с 60 до 90 токенов. В профиле итог проекта вырос до 390 без запросов статистики. После закрытия вкладки общая сводка показала 515 (390 + 125).",
+    "- Закрытая доска оставалась в недавних. Отчёт менеджера в её источнике изменили со 180 до 40. После перезапуска CLI показал 250 для доски, сводка сохранила собранные 390 и общий итог 515.",
+    "- После перемещения закрытой доски, исключения её пути из 10 недавних и второго перезапуска сумма осталась 515. Доступный одиннадцатый проект с 900 токенами никогда не открывался и не попал в сводку. Признак неполноты отсутствовал.",
+    `- Оба снимка 1440×900. [Статистика проекта](statistics-ipc.png), ${png.length} байт, SHA-256 \`${sha256(png)}\`. [Сводка по всем проектам](statistics-application.png), ${applicationPng.length} байт, SHA-256 \`${sha256(applicationPng)}\`.`,
     "",
     "## Воспроизведение",
     "",
-    "В рабочей копии с зависимостями запустить:",
+    "В чистом клоне с зависимостями запустить:",
     "",
     "\`\`\`powershell",
-    "node scripts/check-statistics-ipc.mjs --artifacts .tasks/qa",
+    "node scripts/check-statistics-ipc.mjs --verify-source --artifacts .tasks/qa",
     "\`\`\`",
     "",
-    "Проверка запускает штатные renderer, preload, основной процесс и CLI из исходников. Она подставляет пути вместо выбора папок в системном диалоге и удаляет временные доски и профиль по завершении.",
+    "Проверка запускает штатные renderer, preload, основной процесс и CLI. Она подставляет пути в системном диалоге, задерживает отдельные ответы IPC и записывает тестовый список недавних проектов. Временные доски и профиль удаляются по завершении. Проверка выполнялась в Windows. Linux и macOS не запускались.",
     "",
   ].join("\n");
 }

@@ -20,7 +20,7 @@ import { boardAgentRoles, boardReviewMode, taskReviewMode, taskReviewModeVersion
 import { activeManagerGoal } from "./manager-goal.ts";
 import type { GitHubMilestone, Task } from "./model.ts";
 import { codexThreadPattern } from "./model.ts";
-import { exists, initializeBoard, locateBoard, onBoard, readBoardSettings, withMilestoneLinksLock, withTaskStartLock } from "./storage.ts";
+import { exists, initializeBoard, locateBoard, onBoard, readBoardSettings, sha256, withMilestoneLinksLock, withTaskStartLock } from "./storage.ts";
 import { inheritedLimits, recordSettings } from "./settings-notices.ts";
 import { requireAutoQueue, requireReleaseTurn, updateAutoQueue } from "./auto-queue.ts";
 import type { BoardLocation, BoardStore } from "./storage.ts";
@@ -46,6 +46,8 @@ import { syncTaskStatusNotices } from "../desktop/manager-history.ts";
 import { syncSettingsNotices } from "../desktop/settings-notices.ts";
 import { cachedTaskLimits, readProfileTaskLimits } from "../desktop/agent-limits.ts";
 import { deferExecutor, forgetExecutor, linkQueuedExecutor, matchesQueuedExecutor, preserveLegacyFirstLaunch, queueEarlyExecutor, registerRuntime, runtimeEntries } from "../desktop/board-runtime.ts";
+import { migrateSharedBoard, migrateSharedBoardChat, sharedBoardRequest } from "./shared-board.ts";
+import { drainSharedQueue, runSharedCard } from "./shared-board-run.ts";
 
 const taskActions = new Set(["approve", "return-to-draft", "request-changes", "cancel", "comment", "progress", "checklist", "pause", "block", "resume", "unblock", "update"]);
 const help = [
@@ -61,6 +63,10 @@ const help = [
   "          metrics [TASK-ID] (cycle time, submissions, returns, and known token usage)",
   "          project-usage (all available project token usage, including archived tasks and manager)",
   "          manager-usage (known board manager token usage) or manager-usage --stdin (record a run snapshot)",
+  "          server ROUTE [--stdin] (shared board API), server-import BOARD-ID (copy a local board)",
+  "          server-import-chat BOARD-ID --stdin (source UUID, user, client, optional consent)",
+  "          server-run BOARD-ID --stdin (card id, revision, absolute executable, args; local --project)",
+  "          server-drain BOARD-ID --stdin (local executable and args for pending queue items)",
   "          message TASK-ID --stdin (text, optional kind), messages TASK-ID (optional afterSequence with --stdin), manager-inbox",
   "          spawn-child PARENT --stdin (key, basis, title, description, criteria, expertTeam; optional existingId and dependencies)",
   "          tool-request TASK-ID --stdin (server, tool, reason), tool-grant TASK-ID --stdin (revision, server, tool; restart required)",
@@ -174,9 +180,16 @@ function reviewWithSettings(store: BoardStore, task: Task, review: ReturnType<ty
   } };
 }
 
-type CachedCard = { file: Stats; task: CompactTask; review?: Parameters<typeof reviewSubmissionIsCurrent>[1];
+type CachedCard = {
+  file: Stats;
+  task: CompactTask;
+  usageVersion?: string;
+  review?: Parameters<typeof reviewSubmissionIsCurrent>[1];
   approval?: NonNullable<Task["history"][number]["reviewApproval"]>;
-  note?: ReturnType<typeof currentReviewNote>; target?: string; inbox: ReturnType<typeof managerInbox> };
+  note?: ReturnType<typeof currentReviewNote>;
+  target?: string;
+  inbox: ReturnType<typeof managerInbox>;
+};
 
 function snapshotBoard(store: BoardStore, compact = false, cache = new Map<string, CachedCard>()) {
   migrateExperts(store);
@@ -194,11 +207,20 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
       if (saved && saved.file.mtimeMs === file.mtimeMs && saved.file.ctimeMs === file.ctimeMs &&
           saved.file.ino === file.ino && saved.file.size === file.size) return saved;
       const task = store.card(id);
+      const reports = task.tokenUsage?.reports;
+      const usageVersion = reports?.length ? JSON.stringify(reports.map(({ id, sequence }) => [id, sequence])) : undefined;
       const { git, id: taskId, workingDirectory, result } = task;
       const review = task.status === "review" ? { id: taskId, git, workingDirectory, result } : undefined;
-      const card = { file, task: compactTask(task), review,
-        approval: currentReviewApproval(task)?.reviewApproval, note: currentReviewNote(task),
-        target: task.status === "review" && !task.result?.noChanges ? task.git?.target : undefined, inbox: managerInbox([task]) };
+      const card: CachedCard = {
+        file,
+        task: compactTask(task),
+        usageVersion,
+        review,
+        approval: currentReviewApproval(task)?.reviewApproval,
+        note: currentReviewNote(task),
+        target: task.status === "review" && !task.result?.noChanges ? task.git?.target : undefined,
+        inbox: managerInbox([task]),
+      };
       cache.set(id, card);
       return card;
     });
@@ -473,7 +495,11 @@ function watchBoard(location: BoardLocation, compact: boolean): void {
       nextGitRefresh = Date.now() + (gitWatched && !gitInfo.gitError ? 10_000 : 4000);
       gitChanged = false;
     }
-    return { ok: true, data: { ...board, gitInfo, cleanedTasks: [...cleanedTasks] } };
+    // Token reports can change independently of the compact cards and board index.
+    const cardUsageStamp = compact ? sha256(Buffer.from(JSON.stringify([...cards]
+      .filter(([, card]) => card.usageVersion !== undefined)
+      .map(([id, card]) => [id, card.usageVersion])))) : undefined;
+    return { ok: true, data: { ...board, gitInfo, cleanedTasks: [...cleanedTasks], cardUsageStamp } };
   };
   let previous: string;
   let refreshTimer: NodeJS.Timeout | undefined;
@@ -1310,6 +1336,26 @@ async function main() {
     if (values.archived && command !== "list") throw new TaskboardError("INVALID_INPUT", "Use --archived with list.");
     if (values.tag !== undefined && command !== "list") throw new TaskboardError("INVALID_INPUT", "Use --tag with list.");
     const input = readInput(values.stdin, values["input-file"]);
+    if (["server", "server-import", "server-import-chat", "server-run", "server-drain"].includes(command)) {
+      if (!id || (command === "server-import" && Object.keys(input).length)) {
+        throw new TaskboardError("INVALID_INPUT", "Provide the server route or destination board ID.");
+      }
+      const project = values.project ?? process.cwd();
+      let data;
+      if (command === "server") {
+        data = await sharedBoardRequest(id, input);
+      } else if (command === "server-import") {
+        data = await migrateSharedBoard(project, id);
+      } else if (command === "server-import-chat") {
+        data = await migrateSharedBoardChat(project, id, input);
+      } else if (command === "server-run") {
+        data = await runSharedCard(project, id, input);
+      } else {
+        data = await drainSharedQueue(project, id, input);
+      }
+      send({ ok: true, data });
+      return;
+    }
     const location = locateBoard(values.project ?? process.cwd(), command === "init", command === "init" && input.git === true && input.boardType !== "manual", command === "init" && input.boardType === "manual");
     if (command !== "init") guardManual(readBoardSettings(location), command, input);
     if (["worklog-migrate", "recover-test-data"].includes(command) && values.project !== location.root) {

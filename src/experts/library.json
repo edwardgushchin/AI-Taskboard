@@ -1410,6 +1410,15 @@
     "url": "https://github.com/alirezarezvani/claude-skills/blob/f8593c4941210a621a6629ce1da9e07897976d5f/business-operations/skills/procurement-optimizer/SKILL.md",
     "frontmatter_name": "procurement-optimizer"
   },
+  "setcodes--gamedev-skills--skills--game-designer": {
+    "id": "setcodes--gamedev-skills--skills--game-designer",
+    "repo": "setcodes/gamedev-skills",
+    "path": "skills/game-designer/SKILL.md",
+    "commit": "096c224aa498a789fa99d476583029fcb9f538e1",
+    "sha256": "86cb61770809a2705d9a98dec268f312d493688ebe1689574a0d56fd0f0a0155",
+    "url": "https://github.com/setcodes/gamedev-skills/blob/096c224aa498a789fa99d476583029fcb9f538e1/skills/game-designer/SKILL.md",
+    "frontmatter_name": "game-designer"
+  },
   "alirezarezvani--claude-skills--ra-qm-team--skills--regulatory-affairs-head": {
     "id": "alirezarezvani--claude-skills--ra-qm-team--skills--regulatory-affairs-head",
     "repo": "alirezarezvani/claude-skills",

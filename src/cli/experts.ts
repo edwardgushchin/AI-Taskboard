@@ -53,6 +53,11 @@ function validate(value: unknown): Expert {
 function builtinIds() {
   return new Set(readJson(join(expertAssets(), "catalog.json")) as string[]);
 }
+
+function usesBuiltinStorage(store: BoardStore, key: string, builtins = builtinIds()) {
+  // A newer catalogue can claim an ID that is already assigned on this board.
+  return builtins.has(key) && !exists(join(expertRoot(store, false), key, "expert.json"));
+}
 type BuiltinManifest = Omit<Expert, "prompt" | "skills"> & { skills: (ExpertSkill & { file?: string })[] };
 function builtinManifest(key: string) {
   return readJson(join(expertAssets(), "builtin", key, "expert.json")) as BuiltinManifest;
@@ -133,12 +138,6 @@ function removePreviousBuiltinProfile(path: string, key: string) {
 }
 
 const newSecurityExpertIds = new Set(["cloud-security-engineer", "iam-specialist"]);
-
-function usesBuiltinStorage(store: BoardStore, key: string, builtins: Set<string>) {
-  if (!builtins.has(key)) return false;
-  // A board may have assigned one of these IDs before the role was shipped.
-  return !newSecurityExpertIds.has(key) || !exists(join(expertFolder(store, key, false), "expert.json"));
-}
 
 function removeMatchingTree(path: string, source: string) {
   const entry = lstatSync(toNamespacedPath(path), { throwIfNoEntry: false });
@@ -229,7 +228,9 @@ function migrateLegacyExperts(store: BoardStore, root: string) {
       continue;
     }
     const expert = migrationProfile(profile, key);
-    const builtin = usesBuiltinStorage(store, key, builtins);
+    // Before v1 the same directory held stock copies and custom profiles.
+    // These two IDs did not exist among the stock copies written then.
+    const builtin = builtins.has(key) && !newSecurityExpertIds.has(key);
     const shipped = builtin ? builtinPackage(key).expert : undefined;
     pruneLegacySkills(path, [expert, shipped].filter(profile => profile !== undefined), packages);
     if (shipped) {
@@ -276,7 +277,7 @@ function storedExpert(store: BoardStore, key: string, builtin: boolean) {
 export function readExpert(store: BoardStore, key: string, enabled = true): Expert {
   key = id(key);
   migrateExperts(store);
-  const expert = storedExpert(store, key, usesBuiltinStorage(store, key, builtinIds()));
+  const expert = storedExpert(store, key, usesBuiltinStorage(store, key));
   if (!expert) throw new TaskboardError("EXPERT_NOT_FOUND", "Unknown expert: " + key);
   if (enabled && !expert.enabled) throw new TaskboardError("EXPERT_DISABLED", "Expert is disabled: " + key);
   return expert;
@@ -284,7 +285,7 @@ export function readExpert(store: BoardStore, key: string, enabled = true): Expe
 export function saveExpert(store: BoardStore, input: Record<string, unknown>) {
   const expert = validate({ ...input, version: 1, revision: input.revision ?? 1 });
   migrateExperts(store);
-  const builtin = usesBuiltinStorage(store, expert.id, builtinIds());
+  const builtin = usesBuiltinStorage(store, expert.id);
   const previous = storedExpert(store, expert.id, builtin);
   if (previous) {
     if (input.revision !== previous.revision) throw new TaskboardError("REVISION_CONFLICT", "The expert changed. Reload it.");
@@ -301,7 +302,7 @@ export function saveExpert(store: BoardStore, input: Record<string, unknown>) {
   return expert;
 }
 function inlineSkillPath(store: BoardStore, expertId: string, skill: ExpertSkill) {
-  const builtin = usesBuiltinStorage(store, expertId, builtinIds());
+  const builtin = usesBuiltinStorage(store, expertId);
   if (builtin) {
     const shipped = builtinPackage(expertId);
     const file = shipped.files.get(skill.id);

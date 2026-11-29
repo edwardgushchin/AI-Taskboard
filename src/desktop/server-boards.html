@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'">
+  <title>AI Taskboard</title>
+  <link rel="stylesheet" href="./themes.css">
+  <link rel="stylesheet" href="./vendor/codicons/codicon.css">
+  <link rel="stylesheet" href="./server-boards.css">
+  <script src="./localization.cjs" defer></script>
+  <script src="./server-boards.js" defer></script>
+</head>
+<body>
+  <main>
+    <header class="window-heading">
+      <h1 data-text="server.title"></h1>
+      <button id="disconnect" type="button" data-text="server.disconnect" hidden></button>
+    </header>
+    <p id="connection-status" role="status"></p>
+    <form id="connection" class="panel" hidden>
+      <label>
+        <span data-text="server.address"></span>
+        <input id="address" name="address" type="url" placeholder="https://board.example.com" required>
+      </label>
+      <label>
+        <span data-text="server.key"></span>
+        <input id="api-key" name="key" type="password" required autocomplete="off">
+      </label>
+      <div><button class="primary" type="submit" data-text="server.connect"></button></div>
+    </form>
+    <label id="board-picker" class="board-picker" hidden>
+      <span data-text="server.board"></span>
+      <select id="boards"></select>
+    </label>
+    <section id="board-content" hidden>
+      <div class="identity">
+        <p id="identity"></p>
+        <p id="role"></p>
+      </div>
+      <div class="board-grid">
+        <section class="panel" aria-labelledby="cards-label">
+          <div class="section-heading">
+            <h2 id="cards-label" data-text="server.cards"></h2>
+            <label class="inline">
+              <input id="archive" type="checkbox">
+              <span data-text="server.archive"></span>
+            </label>
+          </div>
+          <label class="filter">
+            <span data-text="server.find_card"></span>
+            <input id="card-filter" type="search">
+          </label>
+          <details id="create-card" hidden>
+            <summary data-text="server.create"></summary>
+            <form id="new-card">
+              <label>
+                <span data-text="server.card_id"></span>
+                <input name="id" pattern="[A-Za-z0-9_\-]{1,64}" required>
+              </label>
+              <label>
+                <span data-text="server.card_title"></span>
+                <input name="title" maxlength="4000" required>
+              </label>
+              <div><button class="primary" type="submit" data-text="server.create"></button></div>
+            </form>
+          </details>
+          <p id="empty-cards" data-text="server.empty_cards" hidden></p>
+          <ul id="cards"></ul>
+        </section>
+        <div class="sidebar">
+          <section class="panel" aria-labelledby="automation-label">
+            <h2 id="automation-label" data-text="server.automation"></h2>
+            <p id="owner"></p>
+            <button id="acquire" type="button" data-text="server.acquire" hidden></button>
+            <details id="transfer-owner" hidden>
+              <summary data-text="server.transfer"></summary>
+              <form id="transfer">
+                <label>
+                  <span data-text="server.user"></span>
+                  <input name="user" maxlength="64" required>
+                </label>
+                <label>
+                  <span data-text="server.client"></span>
+                  <input name="client" maxlength="64" required>
+                </label>
+                <div><button type="submit" data-text="server.transfer"></button></div>
+              </form>
+            </details>
+          </section>
+          <section class="panel" aria-labelledby="chat-label">
+            <h2 id="chat-label" data-text="server.private_chat"></h2>
+            <ol id="messages" aria-label=""></ol>
+            <form id="chat">
+              <label>
+                <span data-text="server.message"></span>
+                <textarea name="body" maxlength="4000" rows="3" required></textarea>
+              </label>
+              <div><button class="primary" type="submit" data-text="server.send"></button></div>
+            </form>
+          </section>
+          <details class="panel">
+            <summary data-text="server.settings"></summary>
+            <pre id="settings"></pre>
+          </details>
+        </div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

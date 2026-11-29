@@ -1,0 +1,469 @@
+const api = window.serverBoards;
+const localization = window.taskboardLocalization;
+const t = localization.text;
+const element = id => document.getElementById(id);
+let connected = false;
+let currentBoard = null;
+let boards = [];
+let overview;
+let cards = [];
+let localExecutions = [];
+let messageCursor = 0;
+let selection = 0;
+let refreshTimer;
+let retired = false;
+let busy = false;
+let talking = false;
+let refreshing = false;
+let cardKey = "";
+const openCardHistory = new Set();
+
+function label(key, parameters) {
+  return t("server." + key, parameters);
+}
+
+function announce(message, error = false) {
+  const status = element("connection-status");
+  status.textContent = message;
+  status.toggleAttribute("data-error", error);
+}
+
+function explain(status) {
+  switch (status) {
+    case 400: return label("invalid");
+    case 401: return label("unauthorized");
+    case 403: return label("forbidden");
+    case 404: return label("missing");
+    case 409: return label("conflict");
+    case "storage": return label("storage_unavailable");
+    default: return label("offline");
+  }
+}
+
+function resetBoard() {
+  selection++;
+  overview = undefined;
+  messageCursor = 0;
+  cards = [];
+  localExecutions = [];
+  cardKey = "";
+  openCardHistory.clear();
+  element("messages").replaceChildren();
+  element("cards").replaceChildren();
+  element("board-content").hidden = true;
+  element("chat").reset();
+  element("transfer").reset();
+  element("new-card").reset();
+}
+
+function connectionForm() {
+  resetBoard();
+  connected = false;
+  currentBoard = null;
+  element("board-picker").hidden = true;
+  element("disconnect").hidden = true;
+  element("connection").hidden = false;
+}
+
+function renderBoards(nextBoards) {
+  const select = element("boards");
+  if (JSON.stringify(nextBoards) !== JSON.stringify(boards) || !select.options.length) {
+    const options = nextBoards.map(board => {
+      const option = document.createElement("option");
+      option.value = board.board_id;
+      option.textContent = board.name || board.board_id;
+      return option;
+    });
+    select.replaceChildren(...options);
+  }
+  boards = nextBoards;
+  if (!boards.some(board => board.board_id === currentBoard)) {
+    const hadBoard = currentBoard !== null;
+    resetBoard();
+    currentBoard = boards[0]?.board_id ?? null;
+    if (hadBoard) announce(label("board_removed"), true);
+  }
+  if (currentBoard) select.value = currentBoard;
+  element("board-picker").hidden = boards.length === 0;
+}
+
+function permissions(...values) {
+  return values.some(value => overview.permissions.includes(value));
+}
+
+function pair(actor) {
+  return label("pair", { user: actor.user, client: actor.client });
+}
+
+function samePair(actor, reference) {
+  return actor?.user === reference?.user && actor?.client === reference?.client;
+}
+
+function renderOverview(value) {
+  overview = value;
+  element("identity").textContent = pair(overview.actor);
+  const role = boards.find(board => board.board_id === currentBoard)?.role;
+  const roles = { admin: "admin_role", manage: "manager_role", execute: "executor_role" };
+  element("role").textContent = label("role", { role: Object.hasOwn(roles, role) ? label(roles[role]) : role ?? label("none") });
+  const owner = overview.automation;
+  element("owner").textContent = label("owner", { owner: owner ? pair(owner) : label("none") });
+  element("acquire").hidden = !!owner || !permissions("auto.run");
+  element("transfer-owner").hidden = !permissions("auto.manage");
+  element("create-card").hidden = !permissions("card.create");
+  element("settings").textContent = JSON.stringify(overview.settings, null, 2);
+}
+
+function addMessages(messages) {
+  const list = element("messages");
+  const atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 12;
+  for (const message of messages) {
+    const item = document.createElement("li");
+    const author = document.createElement("strong");
+    author.textContent = message.sender_kind === "manager"
+      ? t("ui.manager_92a95b5c")
+      : message.author ?? label("imported");
+    const body = document.createElement("p");
+    body.className = "chat-body";
+    body.textContent = message.body;
+    item.append(author, body);
+    list.append(item);
+    messageCursor = Math.max(messageCursor, message.seq);
+  }
+  if (atEnd) list.scrollTop = list.scrollHeight;
+}
+
+function button(key, handler) {
+  const control = document.createElement("button");
+  control.type = "button";
+  control.textContent = t(key);
+  control.addEventListener("click", handler);
+  return control;
+}
+
+function field(list, name, content) {
+  const term = document.createElement("dt");
+  term.textContent = label(name);
+  const value = document.createElement("dd");
+  value.textContent = content;
+  list.append(term, value);
+}
+
+function formField(key, value, action, submit) {
+  const form = document.createElement("form");
+  const wrapped = document.createElement("label");
+  const input = document.createElement("input");
+  input.required = true;
+  input.maxLength = 4000;
+  input.value = value ?? "";
+  wrapped.append(label(key), input);
+  const send = button("server." + action, () => {});
+  send.type = "submit";
+  form.append(wrapped, send);
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    void submit(input.value);
+  });
+  return form;
+}
+
+function historyRows(entries) {
+  return entries.map(entry => {
+    const row = document.createElement("li");
+    row.textContent = [entry.at, entry.kind || entry.action || entry.type, entry.actor, entry.revision]
+      .filter(Boolean).join(" · ");
+    return row;
+  });
+}
+
+function renderCardHistory(card) {
+  const history = document.createElement("details");
+  const summary = document.createElement("summary");
+  summary.textContent = label("history");
+  const imported = Array.isArray(card.payload?.history) ? card.payload.history : [];
+  const stored = document.createElement("ol");
+  stored.hidden = !imported.length;
+  stored.append(...historyRows(imported));
+  const recentTitle = document.createElement("p");
+  recentTitle.textContent = label("history_recent");
+  recentTitle.hidden = true;
+  const recent = document.createElement("ol");
+  history.append(summary, stored, recentTitle, recent);
+  let request = 0;
+  history.addEventListener("toggle", async () => {
+    const currentRequest = ++request;
+    if (!history.isConnected) return;
+    if (!history.open) {
+      openCardHistory.delete(card.id);
+      return;
+    }
+    openCardHistory.add(card.id);
+    const selected = selection;
+    let response;
+    try {
+      response = await api.action(currentBoard, "history", { id: card.id, after: 0, latest: true });
+    } catch {
+      response = { ok: false };
+    }
+    if (request !== currentRequest || selection !== selected || !history.isConnected || !history.open) return;
+    const entries = response.ok ? response.data : [];
+    const rows = historyRows(entries);
+    recentTitle.hidden = !rows.length;
+    if (!response.ok || (!rows.length && !imported.length)) {
+      const row = document.createElement("li");
+      row.textContent = response.ok ? label("history_empty") : explain(response.status);
+      rows.push(row);
+    }
+    recent.replaceChildren(...rows);
+  });
+  history.open = openCardHistory.has(card.id);
+  return history;
+}
+
+function renderCard(card) {
+  const item = document.createElement("li");
+  const article = document.createElement("article");
+  article.dataset.cardId = card.id;
+  const heading = document.createElement("h3");
+  heading.textContent = card.id + " · " + card.title;
+  const details = document.createElement("dl");
+  const states = { ready: "ready", in_progress: "in_progress", review: "review", cancelled: "cancelled", done: "done", draft: "draft", blocked: "blocked" };
+  field(details, "state", Object.hasOwn(states, card.state) ? label(states[card.state]) : card.state);
+  field(details, "assignee", card.assignee ?? label("none"));
+  const holder = card.holder ? pair({ user: card.holder_user, client: card.holder }) : label("none");
+  field(details, "holder", holder);
+  if (!card.holder && card.state === "in_progress" && card.execution_client) {
+    field(details, "recovery", pair({ user: card.execution_user, client: card.execution_client }));
+  }
+  field(details, "revision", card.revision);
+
+  const actions = document.createElement("div");
+  actions.className = "actions";
+  const identity = { id: card.id, revision: card.revision };
+  const isAssigned = card.assignee === overview.actor.user && permissions("card.execute");
+  if (!card.archived && card.state === "draft" && permissions("card.edit")) {
+    actions.append(button("ui.approve_535c27a7", () =>
+      submit(() => api.action(currentBoard, "approve", identity))));
+  }
+  if (isAssigned && card.state === "ready") {
+    const start = button("server.start", () => submit(() => api.execution(currentBoard, "start", identity)));
+    start.className = "primary";
+    actions.append(start);
+  }
+  if (isAssigned && card.state === "in_progress" && localExecutions.includes(card.id) &&
+      card.holder === overview.actor.client && card.holder_user === overview.actor.user) {
+    const finish = formField("result", "", "finish", result =>
+      submit(() => api.execution(currentBoard, "finish", { ...identity, result })));
+    actions.append(finish);
+  }
+  if (permissions("card.edit", "card.assign", "card.cancel") && !card.archived) {
+    const edit = document.createElement("details");
+    const summary = document.createElement("summary");
+    summary.textContent = label("edit");
+    edit.append(summary);
+    if (permissions("card.edit")) {
+      edit.append(formField("card_title", card.title, "edit", title =>
+        submit(() => api.action(currentBoard, "edit", { ...identity, title }))));
+    }
+    if (permissions("card.assign") && card.state === "ready") {
+      edit.append(formField("assignee", card.assignee, "assign", assignee =>
+        submit(() => api.action(currentBoard, "assign", { ...identity, assignee }))));
+    }
+    if (permissions("card.cancel") && ["draft", "ready", "in_progress", "blocked", "review"].includes(card.state)) {
+      edit.append(button("server.cancel", () => {
+        if (window.confirm(label("confirm_cancel", { id: card.id }))) {
+          void submit(() => api.action(currentBoard, "cancel", identity));
+        }
+      }));
+    }
+    article.append(heading, details, actions, edit);
+  } else {
+    article.append(heading, details, actions);
+  }
+
+  article.append(renderCardHistory(card));
+  item.append(article);
+  return item;
+}
+
+function renderCards() {
+  const archive = element("archive").checked;
+  const query = element("card-filter").value.trim().toLowerCase();
+  const visible = cards.filter(card => Boolean(card.archived) === archive &&
+    (card.id + " " + card.title).toLowerCase().includes(query));
+  const key = JSON.stringify([visible, localExecutions, overview?.permissions]);
+  if (cardKey === key) return;
+  cardKey = key;
+  element("cards").replaceChildren(...visible.map(renderCard));
+  element("empty-cards").hidden = visible.length > 0;
+}
+
+function schedule(delay = 1500) {
+  window.clearTimeout(refreshTimer);
+  if (connected && !retired) refreshTimer = window.setTimeout(refresh, delay);
+}
+
+async function refresh() {
+  if (!connected) return;
+  if (refreshing || busy) {
+    schedule(200);
+    return;
+  }
+  refreshing = true;
+  const selected = selection;
+  try {
+    const response = await api.refresh(currentBoard, messageCursor);
+    if (selection !== selected || !connected) return;
+    if (!response.ok) {
+      if (response.status === 401) {
+        await api.disconnect();
+        connectionForm();
+      } else if ([403, 404].includes(response.status)) {
+        resetBoard();
+        currentBoard = null;
+      } else {
+        resetBoard();
+      }
+      announce(explain(response.status), true);
+      return;
+    }
+    const hadBoard = currentBoard;
+    renderBoards(response.boards);
+    if (!currentBoard) {
+      announce(label("empty_boards"));
+      return;
+    }
+    if (currentBoard !== hadBoard || response.removed) return;
+    renderOverview(response.overview);
+    cards = response.cards;
+    localExecutions = response.localExecutions;
+    renderCards();
+    addMessages(response.messages);
+    element("board-content").hidden = false;
+    if (!element("connection-status").hasAttribute("data-action-error")) {
+      announce(label("connected"));
+    }
+    const owner = overview.automation;
+    if (owner && samePair(owner, overview.actor) && permissions("auto.run")) {
+      await api.action(currentBoard, "renewAutomation", { fence: owner.fence });
+    }
+  } catch {
+    if (selection === selected) {
+      resetBoard();
+      announce(label("offline"), true);
+    }
+  } finally {
+    refreshing = false;
+    schedule();
+  }
+}
+
+async function submit(action, form, chat = false) {
+  if (chat ? talking : busy) return;
+  const selected = selection;
+  if (chat) {
+    talking = true;
+    form?.setAttribute("aria-busy", "true");
+  } else {
+    busy = true;
+  }
+  try {
+    const response = await action();
+    if (selection !== selected) return;
+    if (response.ok) {
+      element("connection-status").toggleAttribute("data-action-error", Boolean(response.managerFailed));
+      announce(label(response.managerFailed ? "manager_failed" : "connected"), Boolean(response.managerFailed));
+      form?.reset();
+    } else {
+      element("connection-status").setAttribute("data-action-error", "");
+      announce(explain(response.status), true);
+    }
+  } catch {
+    if (selection === selected) announce(label("offline"), true);
+  } finally {
+    if (chat) {
+      talking = false;
+      form?.removeAttribute("aria-busy");
+    } else {
+      busy = false;
+    }
+    schedule(0);
+  }
+}
+
+async function bootstrap() {
+  const state = await api.bootstrap();
+  localization.install(state.language);
+  document.documentElement.lang = state.language.locale;
+  document.title = label("title");
+  for (const node of document.querySelectorAll("[data-text]")) {
+    node.textContent = t(node.dataset.text);
+  }
+  element("messages").setAttribute("aria-label", label("private_chat"));
+  if (state.address) {
+    connected = true;
+    element("disconnect").hidden = false;
+    element("address").value = state.address;
+    await refresh();
+  } else {
+    connectionForm();
+    if (state.storageError) announce(label("storage_unavailable"), true);
+  }
+}
+
+element("connection").addEventListener("submit", async event => {
+  event.preventDefault();
+  const control = element("connection").querySelector("button[type=submit]");
+  if (busy) return;
+  busy = true;
+  control.disabled = true;
+  try {
+    const response = await api.connect(element("address").value, element("api-key").value);
+    if (!response.ok) {
+      announce(explain(response.status), true);
+      return;
+    }
+    element("api-key").value = "";
+    element("connection").hidden = true;
+    element("disconnect").hidden = false;
+    connected = true;
+    renderBoards(response.boards);
+  } catch {
+    announce(label("offline"), true);
+  } finally {
+    control.disabled = false;
+    busy = false;
+    schedule(0);
+  }
+});
+
+element("disconnect").addEventListener("click", async () => {
+  if (busy) return;
+  const response = await api.disconnect();
+  if (response.ok) {
+    connectionForm();
+    announce("");
+  } else {
+    announce(explain(response.status), true);
+  }
+});
+element("boards").addEventListener("change", event => {
+  resetBoard();
+  currentBoard = event.target.value;
+  schedule(0);
+});
+element("archive").addEventListener("change", renderCards);
+element("card-filter").addEventListener("input", renderCards);
+element("acquire").addEventListener("click", () => submit(() => api.action(currentBoard, "acquire", {})));
+for (const [id, action] of [["new-card", "create"], ["transfer", "transfer"], ["chat", "send"]]) {
+  const form = element(id);
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    const payload = Object.fromEntries(new FormData(form));
+    void submit(() => api.action(currentBoard, action, payload), form, action === "send");
+  });
+}
+window.addEventListener("pagehide", () => {
+  retired = true;
+  window.clearTimeout(refreshTimer);
+});
+void bootstrap();
