@@ -233,6 +233,7 @@ export function changeTask(task: Task, action: string, input: Record<string, unk
     delete draft.blocked;
     delete draft.acceptanceRepair;
     delete draft.launchRequested;
+    delete draft.expertLaunchRequested;
     if (task.status === "done") {
       delete draft.git;
       delete draft.codexArchivePending;

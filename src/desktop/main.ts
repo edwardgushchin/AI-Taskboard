@@ -78,7 +78,7 @@ import { acknowledgeInterval, goalQueueCondition, intervalDeadline, iterativeEna
   goalEventConditions, goalReserveTarget, iterationDirectiveAfterEdit, normalizeGoalRules, readIterativeGoal, saveIterativeGoal,
   type GoalReason, type IterationDirective, type IterativeGoalState } from "./iterative-goal.ts";
 import type { taskActivity } from "../cli/task-activity.ts";
-import { launchableTasks, nextReadyTask } from "./auto-queue.ts";
+import { launchableTasks, needsExpertReassessment, nextReadyTask } from "./auto-queue.ts";
 import { automationDelivery, pendingReviewApprovals } from "./automation-delivery.ts";
 import type { AgentRole } from "./agent-limits.ts";
 import { ApplicationUpdates, applicationUpdateTools, prepareWindowsUpdate } from "./installation-updates.ts";
@@ -90,7 +90,7 @@ interface Board {
   settings: BoardSettings;
   tags: BoardTag[];
   tasks: (Task & { activity?: ReturnType<typeof taskActivity>; historyLength?: number; reviewApproved?: boolean; reviewApprovalTargetHead?: string | null; acceptanceWaitUnchanged?: boolean; reviewNoted?: true; reviewHasCommit?: true; reviewPending?: true; reviewSubmissionSequence?: number; reviewDecision?: number; mergeRepair?: true; unfinishedDependencies?: string[];
-    expertWorkPlanned?: boolean; expertReviewPlanned?: boolean })[];
+    expertWorkPlanned?: boolean; expertReviewPlanned?: boolean; expertPlanPending?: true; expertPlanMissing?: string })[];
   managerInbox?: ReturnType<typeof import("../cli/task-messages.ts").managerInbox>;
   archived: (ArchiveLink & { id: string })[];
   cleanedTasks?: string[];
@@ -1761,8 +1761,9 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
   const { project } = watch.board;
   if (boardBudgetFailure(project, watch.board.settings)) return;
   const planned = (task: Board["tasks"][number], settings: BoardSettings) => task.mergeRepair || task.expertStage ||
-    (task.expertWorkPlanned && (task.schedule || taskReviewMode(task, settings) === "human" || task.expertReviewPlanned));
+    (!task.expertPlanPending && task.expertWorkPlanned && (task.schedule || taskReviewMode(task, settings) === "human" || task.expertReviewPlanned));
   const missingPlan = (task: Board["tasks"][number], settings: BoardSettings) => {
+    if (task.expertPlanPending) return false;
     const mode = taskReviewMode(task, settings);
     if (task.status === "review") return (settings.autoMode || usesIndependentReviewer(mode)) && mode !== "human" && !task.expertReviewPlanned &&
       !task.reviewPending && !task.reviewApproved && !task.acceptanceWaitUnchanged &&
@@ -1777,7 +1778,8 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
       (!watch.board.settings.autoMode && !watch.board.tasks.some(task =>
         (task.status === "ready" && (task.launchRequested || (task.schedule && !task.schedule.paused &&
           Date.parse(task.schedule.nextAt) <= now))) || task.discussionReturn !== undefined ||
-        missingPlan(task, watch.board.settings)) &&
+        task.expertLaunchRequested || missingPlan(task, watch.board.settings) ||
+        needsExpertReassessment(task, watch.board.settings, now, watch.board.tasks)) &&
         !agentSlots.entries(project).some(entry => entry.kind === "queue") &&
         !pendingReviewApprovals(watch.board).length &&
         !watch.board.managerInbox?.some(message => message.draftQuestion))) return;
@@ -1850,7 +1852,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           Boolean(board.settings.autoMode), false, controls?.revision ?? 0);
         if (!result.ok) {
           if (["BOARD_BUSY", "REVISION_CONFLICT", "INVALID_TRANSITION", "LAUNCH_IN_PROGRESS", "CHAT_BUSY", "EXECUTOR_LIMIT", "REVIEWER_LIMIT",
-              "PROVIDER_QUOTA", "BOARD_CODEX_BUDGET", "PROJECT_CLOSING", "DEPENDENCIES_INCOMPLETE", "EXPERT_PLAN_REQUIRED",
+              "PROVIDER_QUOTA", "BOARD_CODEX_BUDGET", "PROJECT_CLOSING", "DEPENDENCIES_INCOMPLETE", "EXPERT_PLAN_REQUIRED", "EXPERT_PLAN_STALE",
               "AUTO_MODE_DISABLED", "AUTO_QUEUE_PAUSED", "AUTO_QUEUE_CHANGED", "AUTO_RELEASE_WAIT"].includes(result.error.code)) {
             queue.launches.delete(attempt);
             return false; // Retry on the next event/tick, never spin on the same snapshot.
@@ -1875,7 +1877,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         const integrationKey = (task: Board["tasks"][number]) =>
           JSON.stringify([task.id, task.revision, taskReviewModeVersion(task, board.settings), task.reviewApprovalTargetHead]);
         const task = board.tasks.find(task => task.status === "review" && taskReviewMode(task, board.settings) === "reviewer" &&
-          !task.acceptanceRepair && !task.acceptanceWaitUnchanged && task.reviewApproved && !executorBusy(project, task.id) &&
+          !task.expertPlanPending && !task.acceptanceRepair && !task.acceptanceWaitUnchanged && task.reviewApproved && !executorBusy(project, task.id) &&
           !watch.reviewerRuns.has(task.id) && !queue.integrations.has(integrationKey(task)));
         if (task) {
           const attempt = integrationKey(task);
@@ -1987,14 +1989,21 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
             .catch(error => failed((error as Error).message));
         }
       }
-      const unplanned = board.tasks.filter(task => missingPlan(task, board.settings) &&
-        !queue.notices.has("expert-plan:" + task.id + ":" + task.revision));
+      const planNoticeKey = (task: Board["tasks"][number]) => "expert-plan:" + task.id + ":" + task.revision;
+      const planning = board.tasks.filter(task => missingPlan(task, board.settings) ||
+        needsExpertReassessment(task, board.settings, now, board.tasks));
+      const planNotices = new Set(planning.map(planNoticeKey));
+      for (const notice of queue.notices) {
+        if (notice.startsWith("expert-plan:") && !planNotices.has(notice)) queue.notices.delete(notice);
+      }
+      const unplanned = planning.filter(task => !queue.notices.has(planNoticeKey(task)));
       const activeSlots = new Set(unplanned.length
         ? agentSlots.entries(project).filter(entry => entry.kind === "slot").map(entry => entry.task)
         : []);
       // expert_plan refuses changes while either phase holds a slot. Leave the notice
       // unclaimed so the queue can retry on release even if the card revision is unchanged.
-      const needsPlan = unplanned.filter(task => !activeSlots.has(task.id) && !activeSlots.has("review:" + task.id)).slice(0, 4);
+      const needsPlan = unplanned.filter(task => !activeSlots.has("review:" + task.id) &&
+        !chatRuns.has(project + "\0" + task.id) && (task.expertPlanPending || !activeSlots.has(task.id))).slice(0, 4);
       const iterativeId = board.settings.autoMode && currentActiveGoal(project);
       const state = iterativeId ? readIterativeGoal(project, iterativeId) : undefined;
       const iterative = iterativeId && state && iterativeEnabled(board.settings, state);
@@ -2092,10 +2101,10 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
       if ((addressed.length || needsPlan.length) && tab && !boardWorkRequests.has(key) &&
           !backgroundManagerRequests.has(key) && agentSlots.available(key, "manager", board.settings.taskLimits)) {
         const noticeKeys = [...addressed.map(notice => notice.id + ":" + notice.sequence),
-          ...needsPlan.map(task => "expert-plan:" + task.id + ":" + task.revision)];
+          ...needsPlan.map(planNoticeKey)];
         for (const notice of noticeKeys) queue.notices.add(notice);
         const prompt = "AI Taskboard queue: handle these addressed notices without a goal. " + JSON.stringify(addressed) +
-          (needsPlan.length ? "\nThese existing cards need specialist plans. Read each card and use expert_plan to save the missing work or review phase. Do not approve, start or accept a card in this planning request. " +
+          (needsPlan.length ? "\nRead each assigned card. If expertPlanReview is present, compare the briefs, check both applicable phases, and use expert_reassess. Otherwise use expert_plan for the missing phase. On revision conflict reread the card and reassess the latest requirements. Do not approve, start or accept a card in this planning request. " +
             JSON.stringify(needsPlan.map(({ id, status, revision }) => ({ id, status, revision }))) : "");
         void runBoardRequest(tab.window.webContents, board, prompt, [], false, false, undefined, undefined, undefined, true)
           .then(result => {
@@ -2131,7 +2140,7 @@ function nextDeferredExecutor(board: Board, watch: BoardWatch, available: { exec
       notifyRunChange(project);
       continue;
     }
-    if ((quotaPaused && !settings.autoMode && !reviewReturn && !earlyLaunch && !writeProbeRetry && !routingRetryAt) ||
+    if (task.expertPlanPending || (quotaPaused && !settings.autoMode && !reviewReturn && !earlyLaunch && !writeProbeRetry && !routingRetryAt) ||
         Math.max(writeProbeRetry?.notBefore ?? 0, routingRetryAt ?? 0) > now ||
         queuedRecoveryDelay.has(project + "\0" + id) ||
         !available[task.mergeRepair ? "reviewer" : "executor"] || executorBusy(project, id)) continue;
@@ -2139,7 +2148,8 @@ function nextDeferredExecutor(board: Board, watch: BoardWatch, available: { exec
   }
   if (available.executor) {
     for (const task of tasks) {
-      if (task.status !== "in_progress" || task.discussionReturn === undefined || attempted.has(task.id) ||
+      const requested = task.expertLaunchRequested && ["ready", "in_progress"].includes(task.status);
+      if ((!requested && (task.status !== "in_progress" || task.discussionReturn === undefined)) || task.expertPlanPending || attempted.has(task.id) ||
           executorBusy(project, task.id) || (watch.failedDiscussionStarts?.get(task.id) ?? -1) >= task.revision) continue;
       candidates.push({ task });
     }
@@ -2153,7 +2163,7 @@ async function launchDeferredExecutor(project: string, { task, entry }: Deferred
     false, false, false, false, false, undefined, entry?.revision, entry ? undefined : task.discussionReturn);
   if (result.ok) return;
   if (entry && !["EXECUTOR_LIMIT", "REVIEWER_LIMIT", "BOARD_BUSY", "CHAT_BUSY", "BOARD_CODEX_BUDGET",
-    "LAUNCH_IN_PROGRESS", "PROJECT_CLOSING", "REVISION_CONFLICT", "INVALID_TRANSITION", "CODEX_START_UNCONFIRMED", "PROVIDER_QUOTA"].includes(result.error.code)) {
+    "LAUNCH_IN_PROGRESS", "PROJECT_CLOSING", "REVISION_CONFLICT", "INVALID_TRANSITION", "CODEX_START_UNCONFIRMED", "PROVIDER_QUOTA", "EXPERT_PLAN_STALE"].includes(result.error.code)) {
     agentSlots.defer(project, id, undefined, entry.revision);
     notifyRunChange(project);
     broadcastBoardChat(project, "orchestrator-review-error", { error: id + " · " + result.error.message });
@@ -4848,7 +4858,7 @@ function readyReviews(watch: BoardWatch) {
   const { project, tasks, settings } = watch.board;
   const entries = agentSlots.entries(project);
   return tasks.filter(task => {
-    if (task.status !== "review") return false;
+    if (task.status !== "review" || task.expertPlanPending) return false;
     const mode = taskReviewMode(task, settings);
     const independent = usesIndependentReviewer(mode);
     const pending = independent ? watch.reviewReports.get(task.id)?.pendingDecision : undefined;
@@ -5857,7 +5867,7 @@ async function recordRunFailure(project: string, id: string, reason: string, con
   if (!result.ok && result.error.code !== "INVALID_TRANSITION" && result.error.code !== "REVISION_CONFLICT") return result.error.message;
 }
 
-type LaunchState = Pick<Task, "acceptanceRepair" | "discussionReturn" | "reviewReturn" | "id" | "title" | "status" | "revision" | "createdAt" | "codexThreadId" | "blocked" | "summary" | "nextStep"> & { mergeRepair?: true };
+type LaunchState = Pick<Task, "acceptanceRepair" | "discussionReturn" | "reviewReturn" | "id" | "title" | "status" | "revision" | "createdAt" | "codexThreadId" | "blocked" | "summary" | "nextStep"> & { mergeRepair?: true; expertPlanPending?: true };
 
 async function launchTask(project: string, id: string, revisionRequest?: { input: Record<string, unknown> },
   newThread: false | "user" | "manager" = false, revision?: number,
@@ -6012,6 +6022,17 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       return cliFailure("INVALID_TRANSITION", "This discussion return is no longer waiting to launch.");
     }
     if (current.data.acceptanceRepair) return cliFailure("ACCEPTANCE_PENDING", "The board manager handles this pending acceptance in its existing context.");
+    if (current.data.expertPlanPending && !resolveConflicts && ["ready", "in_progress"].includes(current.data.status)) {
+      if (revisionRequest || queued || discussionReturn !== undefined || autoMode || scheduled) {
+        return revisionRequest ? current : cliFailure("EXPERT_PLAN_STALE", "Reassess the expert plan before launching.");
+      }
+      const waiting = await callCli<{ task: LaunchState }>(project, ["start", id, "--compact"], {
+        revision: revision ?? current.data.revision, actor: manual ? "user" : "manager", launchDetails: true, queueExpertPlan: true,
+      });
+      if (!waiting.ok) return waiting;
+      scheduleAgentWork();
+      return { ok: true, data: waiting.data.task };
+    }
     prepared = Boolean(revisionRequest);
     const ordinaryManualStart = manual && !newThread && !resumeWithFullAccess && current.data.status !== "blocked";
     if (ordinaryManualStart && !["ready", "in_progress"].includes(current.data.status)) {

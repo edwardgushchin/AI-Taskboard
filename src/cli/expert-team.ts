@@ -9,6 +9,8 @@ import { readTask } from "./archive.ts";
 import { artifactSource } from "./artifacts.ts";
 import { activeManagerQuestion, currentReviewApproval, draftManagerQuestion, draftManagerReply, pendingDraftDependency } from "./task-messages.ts";
 import { runtimeEntries } from "../desktop/board-runtime.ts";
+import { changeTask } from "./tasks.ts";
+import { isDeepStrictEqual } from "node:util";
 
 type Phase = NonNullable<TaskEvent["expertPhase"]>;
 type StageRun = NonNullable<TaskEvent["expertStageRun"]>;
@@ -21,6 +23,16 @@ export function taskExpertPhase(value: unknown): Phase {
 export function requireExpertPlan(task: Task, phase: Phase) {
   const plan = task.expertTeam?.[phase];
   if (!plan?.lead) throw new TaskboardError("EXPERT_PLAN_REQUIRED", "Assign a responsible specialization for " + phase + " before launching " + task.id + ".");
+}
+
+export function requireCurrentExpertPlan(task: Task, submitting = false) {
+  if (task.expertPlanReview) {
+    throw new TaskboardError("EXPERT_PLAN_STALE", task.expertPlanReview.missing ??
+      "Reassess the expert plan against the current requirements before continuing.");
+  }
+  if (submitting && task.nextExpertWork) {
+    throw new TaskboardError("EXPERT_RESTART_REQUIRED", "Save your work and let this run finish. Submit after starting with the revised work plan.");
+  }
 }
 
 export function approvalRequirements(task: Task, settings: BoardSettings) {
@@ -186,10 +198,74 @@ export function createExpertPlan(store: BoardStore, parentId: string, input: Rec
   return { parent: updated, phase, ...plan };
 }
 
+export function reassessExpertPlan(store: BoardStore, id: string, input: Record<string, unknown>) {
+  const task = store.card(id);
+  requireState(task, ["draft", "ready", "in_progress", "blocked", "review"]);
+  requireRevision(task, input.revision, true);
+  if (!task.expertPlanReview || isManual(store.index.settings)) {
+    throw new TaskboardError("INVALID_TRANSITION", "This card has no expert plan awaiting reassessment.");
+  }
+  if (exists(store.pendingPath(id))) {
+    throw new TaskboardError("PENDING_OPERATION", "Finish the interrupted Git operation before reassessing the plan.");
+  }
+  const reason = text(input.reason, "reassessment rationale", true);
+  if (reason.length > 2000) throw new TaskboardError("INVALID_INPUT", "Reassessment rationale is limited to 2000 characters.");
+  const outcome = member(input.outcome, ["editorial", "reviewed", "missing"], "reassessment outcome");
+  if (outcome === "missing") {
+    if (input.work !== undefined || input.review !== undefined) {
+      throw new TaskboardError("INVALID_INPUT", "Specify the missing responsibility without a partial plan.");
+    }
+    if (task.expertPlanReview.missing === reason) return task;
+    return store.save(record({ ...task, expertPlanReview: { ...task.expertPlanReview, missing: reason } },
+      "expert-plan-missing", "manager", task.status, reason));
+  }
+  if (outcome === "editorial" && (input.work !== undefined || input.review !== undefined)) {
+    throw new TaskboardError("INVALID_INPUT", "Keep the existing assignments for editorial changes.");
+  }
+  const current = task.expertTeam;
+  const candidate = { ...current, work: task.nextExpertWork ?? current?.work };
+  const changed = new Set<Phase>();
+  for (const phase of ["work", "review"] as const) {
+    if (input[phase] === undefined) continue;
+    const plan = parseExpertPlan(store, task, phase, { ...object(input[phase]), replace: true }, candidate[phase]);
+    const previous = candidate[phase];
+    if (previous && isDeepStrictEqual({ ...previous, reason: plan.reason }, plan)) continue;
+    candidate[phase] = plan;
+    changed.add(phase);
+  }
+  const settings = store.index.settings;
+  const phases: Phase[] = task.schedule || taskReviewMode(task, settings) === "human" ? ["work"] : ["work", "review"];
+  for (const phase of phases) {
+    requireExpertPlan({ ...task, expertTeam: candidate }, phase);
+    const plan = candidate[phase]!;
+    readExpert(store, plan.lead!);
+    for (const stage of plan.stages) readExpert(store, stage.expertId);
+  }
+  const runningReview = runtimeEntries(store.location.root).some(entry => entry.kind === "slot" && entry.task === "review:" + id);
+  if (runningReview) throw new TaskboardError("EXPERT_PHASE_RUNNING", "Wait for the superseded review to release its slot.");
+  const workChanged = candidate.work !== current?.work && Boolean(task.nextExpertWork || changed.has("work"));
+  const deferWork = task.status === "in_progress" && workChanged;
+  let updated = record({ ...task, expertPlanReview: undefined,
+    expertTeam: { ...candidate, work: deferWork ? current?.work : candidate.work },
+    nextExpertWork: deferWork ? candidate.work : undefined,
+  }, "expert-plan-reviewed", "manager", task.status, reason);
+  for (const phase of changed) {
+    if (phase === "work" && deferWork) continue;
+    updated.history.push({ at: updated.updatedAt, action: "expert-plan", actor: "manager", expertPhase: phase,
+      text: candidate[phase]?.reason });
+  }
+  if (task.status === "review" && outcome === "reviewed") {
+    updated = changeTask(updated, "request-changes", { actor: "agent", reason });
+    updated.discussionReturn = updated.revision;
+  } else if (deferWork && updated.discussionReturn === undefined && updated.reviewReturn === undefined) {
+    updated.discussionReturn = updated.revision;
+  }
+  return store.save(updated);
+}
+
 function stageEpoch(task: Task, phase: Phase) {
   const boundary = task.history.findLastIndex(event =>
     (event.action === "expert-plan" && (event.expertPhase === phase || !event.expertPhase)) ||
-    event.action === "update" ||
     (phase === "review" ? event.action === "submit" || event.action === "request-changes" :
       event.action === "request-changes" || event.action === "return-to-draft" || (event.action === "progress" && event.to === "ready")));
   return phase === "review" ? Math.max(boundary, reviewDecisionSequence(task) - 1) : boundary;

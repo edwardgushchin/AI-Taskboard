@@ -8,7 +8,7 @@ import { exists, readJson, removeFile, taskWorkingDirectory, writeJson } from ".
 import type { BoardStore } from "./storage.ts";
 import { findTaskWorktree, gitStatus, requireNoGitOperation, usableWorktree } from "./worktree.ts";
 import { inspectRequiredArtifact, saveArtifacts } from "./artifacts.ts";
-import { expertStagesStatus, requireExpertResults } from "./expert-team.ts";
+import { expertStagesStatus, requireCurrentExpertPlan, requireExpertResults } from "./expert-team.ts";
 
 interface Snapshot {
   head: string;
@@ -233,6 +233,7 @@ function directorySubmissionSnapshot(task: Task) {
 
 export function submitTask(store: BoardStore, task: Task, input: Record<string, unknown>): Task {
   if (task.schedule) throw new TaskboardError("INVALID_TRANSITION", "Record the recurring task result with progress instead of submitting it for review.");
+  requireCurrentExpertPlan(task, true);
   if (!task.acceptanceRepair) requireExpertResults(task, "work");
   if (task.acceptanceRepair?.phase === "running") {
     if (input.noChanges === true) throw new TaskboardError("INVALID_INPUT", "Submit the repaired Git commit with its evidence.");

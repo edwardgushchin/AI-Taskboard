@@ -5618,6 +5618,12 @@ function expertTeamSection(task, mailOpen) {
   const project = frame.project;
   const panels = new Map();
   area.append(element("h3", () => t("experts.plan_title")));
+  if (task.expertPlanReview) {
+    area.append(element("p", () => t("experts.plan_reassessment"), "muted"));
+    if (task.expertPlanReview.missing) {
+      area.append(element("p", task.expertPlanReview.missing, "muted"));
+    }
+  }
   if (task.approvalRequirements?.length) {
     const reason = element("p", () => t("experts.approval_incomplete") + " " +
       task.approvalRequirements.map(field => t("experts.missing_" + field)).join(", ") + ".", "muted");
