@@ -10,6 +10,8 @@ export interface ProviderLimits {
   observedAt?: number;
   availableResetCount?: number;
   resetAccount?: string;
+  resetObservationAccount?: string;
+  availableResetIds?: string[];
   resetCreditExpirations?: (number | null)[];
   incomplete?: boolean;
   plan?: string;
@@ -70,10 +72,16 @@ export function codexLimitSnapshot(data: unknown, observedAt = Date.now()): Prov
   const count = resetCredits?.availableCount;
   const availableResetCount = typeof count === "number" && Number.isSafeInteger(count) && count >= 0 ? count : undefined;
   const resetCreditExpirations: (number | null)[] = [];
+  const availableResetIds = new Set<string>();
   if (availableResetCount && Array.isArray(resetCredits?.credits)) {
     for (const credit of resetCredits.credits) {
       if (credit?.status !== "available") continue;
       const expiresAt = credit.expiresAt;
+      if (typeof credit.id === "string" && credit.id.trim() &&
+          (expiresAt === undefined || expiresAt === null ||
+            Number.isSafeInteger(expiresAt) && expiresAt <= 8.64e12 && expiresAt * 1000 > observedAt)) {
+        availableResetIds.add(createHash("sha256").update(credit.id).digest("hex"));
+      }
       if (expiresAt === null) {
         resetCreditExpirations.push(null);
       } else if (typeof expiresAt === "number" && expiresAt <= 8.64e12 && expiresAt * 1000 > observedAt) {
@@ -85,6 +93,8 @@ export function codexLimitSnapshot(data: unknown, observedAt = Date.now()): Prov
     provider: "Codex", state: codexLimitState(data, windows), windows, observedAt,
     ...(incomplete ? { incomplete: true } : {}),
     ...(availableResetCount !== undefined ? { availableResetCount } : {}),
+    ...(availableResetCount !== undefined && availableResetIds.size === availableResetCount
+      ? { availableResetIds: [...availableResetIds].sort() } : {}),
     ...(resetCreditExpirations.length ? { resetCreditExpirations } : {}),
   };
 }
@@ -124,7 +134,12 @@ export async function readCodexLimits(profile: string): Promise<ProviderLimits |
       const planType = account.planType?.trim();
       if (planType && planType.toLowerCase() !== "unknown") plan = planType;
       const snapshot = codexLimitSnapshot(await rpc.request("account/rateLimits/read", {}));
-      return { ...snapshot, plan, resetAccount: resetIdentity(account, client.path) };
+      return {
+        ...snapshot,
+        plan,
+        resetAccount: resetIdentity(account, client.path),
+        resetObservationAccount: resetIdentity(account, ""),
+      };
     });
     if (!snapshot.resetAccount || !snapshot.availableResetCount || !await supportsReset(client)) {
       delete snapshot.resetAccount;

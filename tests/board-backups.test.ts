@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { createWithAttachments, readAttachment, readTask, sweepArchives } from "../src/cli/archive.ts";
+import { artifactFiles, saveArtifacts } from "../src/cli/artifacts.ts";
 import { record } from "../src/cli/model.ts";
 import { BoardStore, initializeBoard, locateBoard, withLock } from "../src/cli/storage.ts";
 import { changeTask, createTask } from "../src/cli/tasks.ts";
@@ -82,6 +83,7 @@ test("copy defers under writer locks and restores only verified board data", t =
   const active = createWithAttachments(store, createTask("T-0001", { title: "Active" }), attachments);
   const archived = createWithAttachments(store, createTask("T-0002", { title: "Archive" }), attachments);
   store.save(changeTask(archived, "cancel", { reason: "Archive" }));
+  saveArtifacts(store, archived.id, project, ["source.txt"], false, undefined, "saved-artifacts");
   store.index.settings.name = "Preserved title";
   store.index.settings.archiveAfterDays = 0;
   store.index.settings.autoMode = true;
@@ -109,6 +111,8 @@ test("copy defers under writer locks and restores only verified board data", t =
   assert.equal(restored.index.settings.autoMode, false);
   assert.equal(restored.index.settings.name, "Preserved title");
   assert.equal(readTask(restored, archived.id).title, archived.title);
+  const [savedArtifact] = artifactFiles(restored, archived.id, "saved-artifacts");
+  assert.equal(readFileSync(savedArtifact.file, "utf8"), "uploaded bytes");
   assert.equal(readFileSync(join(restored.location.directory, "worklog", "entry.md"), "utf8"), "local journal");
   assert.equal(readFileSync(join(restored.location.directory, "review-history.json"), "utf8"), "[]");
   for (const task of [active, archived]) {

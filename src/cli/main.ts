@@ -3,13 +3,14 @@ import { beginBoardOperation } from "../desktop/board-worklog.ts";
 import { migrateWorklog, readProjectWorklog } from "./worklog-migration.ts";
 import { boardFindings } from "./findings.ts";
 import { maintainBoard, removeLegacyAttachments } from "./maintenance.ts";
+import { reconcileTaskArtifacts } from "./artifact-lifecycle.ts";
 import { maintenanceQueue, claimMaintenance, releaseMaintenance, maintenanceFailure } from "./maintenance-state.ts";
 import { guardManual, manualAction, isManual } from "./manual-board.ts";
 import { existsSync, lstatSync, readFileSync, watch } from "node:fs";
 import type { FSWatcher, Stats } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual, parseArgs } from "node:util";
-import { acceptanceWaitUnchanged, applyAcceptance, cleanAcceptedTask, compareAcceptedTree, inspectReview, inspectReviewDiff, inspectReviewQueue, reopenConflictingReview, reviewDetails, verifyReviewDecision } from "./acceptance.ts";
+import { acceptanceWaitUnchanged, applyAcceptance, cleanAcceptedTask, compareAcceptedTree, inspectReview, inspectReviewDiff, inspectReviewQueue, reopenConflictingReview, reviewDetails, reviewSubmissionIsCurrent, verifyReviewDecision } from "./acceptance.ts";
 import { describeSavedChanges, restoreSavedChanges } from "./saved-changes.ts";
 import {
   addAttachment, addChatMessage, archiveCancelled, archiveDiagnostics, createWithAttachments, isArchived, reactivateArchivedTask, readAttachment, readTask, restoreReplyImages, sweepArchives,
@@ -33,8 +34,8 @@ import { projectUsage } from "./project-usage.ts";
 import { managerUsage } from "./manager-usage.ts";
 import { dependencyStatus, unfinishedDependencies, validateDependencies } from "./dependencies.ts";
 import { checkoutTaskWorktree, cleanTaskWorktree, finishTaskStart, hasPending, inspectCleanup, prepareTaskStart, taskWithCurrentWorktree } from "./worktree.ts";
-import { artifactFiles, openReviewArtifact, readReviewArtifact } from "./artifacts.ts";
-import { acknowledgeTaskMessages, currentReviewApproval, draftDependencyDecision, draftDependencyRequest, draftManagerQuestion, draftManagerReply, managerInbox, matchesDraftDependency, pendingDraftDependency, sendTaskMessage, taskMessages, taskQuestionAudience, taskQuestionState } from "./task-messages.ts";
+import { allTaskArtifacts, openReviewArtifact, readReviewArtifact, reviewArtifactFiles } from "./artifacts.ts";
+import { acknowledgeTaskMessages, currentReviewApproval, draftDependencyDecision, draftDependencyRequest, draftManagerQuestion, draftManagerReply, managerInbox, matchesDraftDependency, pendingDraftDependency, sendTaskMessage, taskMessages, taskNoticeHistory, taskQuestionAudience, taskQuestionState } from "./task-messages.ts";
 import { taskActivity } from "./task-activity.ts";
 import packageInfo from "../../package.json" with { type: "json" };
 import { grantTaskTool, requestTaskTool } from "./task-tools.ts";
@@ -116,6 +117,7 @@ function isMergeRepair(task: Task) {
 }
 
 function compactTask(task: Task) {
+  const ownerNoticeHistory = taskNoticeHistory(task);
   const { id, title, description, status, revision, tags, priority, attachments, coverAttachment, codexThreadId,
     createdAt, updatedAt, blocked, subtasks, goalThreadId, managerGoalId, summary, nextStep, dependencies, milestone, workingDirectory, schedule, origin, launchRequested } = task;
   return { reviewModeOverride: task.reviewModeOverride, expertId: task.expertId, expertTeam: task.expertTeam, expertStage: task.expertStage, expertStages: task.expertStages,
@@ -127,6 +129,7 @@ function compactTask(task: Task) {
     dependencies, milestone, dueDate: task.dueDate, workingDirectory, schedule, origin, launchRequested, discussionReturn: task.discussionReturn,
     awaitingAnswer: task.awaitingAnswer, draftConfirmed: task.draftConfirmed, reviewReturn: task.reviewReturn,
     questionAudience: taskQuestionAudience(task),
+    ...(ownerNoticeHistory.length ? { ownerNoticeHistory } : {}),
     draftDiscussion: status === "draft" ? task.draftDiscussion : undefined, historyLength: task.history.length,
     pendingLimitChat: task.pendingLimitChat,
     activity: taskActivity(task),
@@ -177,7 +180,8 @@ function reviewWithSettings(store: BoardStore, task: Task, review: ReturnType<ty
   } };
 }
 
-type CachedCard = { file: Stats; task: CompactTask; approval?: NonNullable<Task["history"][number]["reviewApproval"]>;
+type CachedCard = { file: Stats; task: CompactTask; review?: Parameters<typeof reviewSubmissionIsCurrent>[1];
+  approval?: NonNullable<Task["history"][number]["reviewApproval"]>;
   note?: ReturnType<typeof currentReviewNote>; target?: string; inbox: ReturnType<typeof managerInbox> };
 
 function snapshotBoard(store: BoardStore, compact = false, cache = new Map<string, CachedCard>()) {
@@ -195,14 +199,17 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
       if (saved && saved.file.mtimeMs === file.mtimeMs && saved.file.ctimeMs === file.ctimeMs &&
           saved.file.ino === file.ino && saved.file.size === file.size) return saved;
       const task = store.card(id);
-      const card = { file, task: compactTask(task), approval: currentReviewApproval(task)?.reviewApproval, note: currentReviewNote(task),
+      const { git, id: taskId, workingDirectory, result } = task;
+      const review = task.status === "review" ? { id: taskId, git, workingDirectory, result } : undefined;
+      const card = { file, task: compactTask(task), review,
+        approval: currentReviewApproval(task)?.reviewApproval, note: currentReviewNote(task),
         target: task.status === "review" && !task.result?.noChanges ? task.git?.target : undefined, inbox: managerInbox([task]) };
       cache.set(id, card);
       return card;
     });
     const statuses = new Map([...cards.map(card => card.task), ...archived].map(task => [task.id, task.status]));
     const acceptanceWaits = new Map<string, boolean>();
-    return { ...header, tasks: cards.map(({ task, target, approval, note }) => {
+    return { ...header, tasks: cards.map(({ task, review, target, approval, note }) => {
       let reviewTargetHead: string | null | undefined;
       const mode = taskReviewMode(task, header.settings);
       const reviewPending = task.status === "review" && exists(store.pendingPath(task.id)) ? true as const : undefined;
@@ -231,8 +238,11 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
       const reviewNoted = note && note.decision === task.reviewDecision &&
         note.reviewMode === mode && note.reviewModeVersion === taskReviewModeVersion(task, header.settings) &&
         note.targetHead === reviewTargetHead;
+      const ownerAcceptanceReady = review && !reviewPending && !task.acceptanceRepair &&
+        (mode === "human" || mode === "reviewer-human" && task.reviewApproved) && reviewSubmissionIsCurrent(store, review);
       return { ...task, reviewTargetHead, reviewPending, reviewApprovalTargetHead: approval?.targetHead,
         acceptanceWaitUnchanged: waitUnchanged,
+        ...(ownerAcceptanceReady ? { ownerAcceptanceReady: true as const } : {}),
         ...(reviewNoted ? { reviewNoted: true } : {}), ...(task.dependencies?.length
         ? { unfinishedDependencies: unfinishedDependencies(task, id => statuses.get(id)) } : {}) };
     }),
@@ -873,7 +883,8 @@ function run(
     if (filters.compact && input.launchDetails === true) return taskLaunchState(stored);
     const task = taskWithCurrentWorktree(store, stored);
     const details = {
-      artifacts: artifactFiles(store, id), savedChanges: describeSavedChanges(store, task),
+      artifacts: task.status === "review" ? reviewArtifactFiles(store, task) : allTaskArtifacts(store, id),
+      savedChanges: describeSavedChanges(store, task),
       ...taskQuestionState(task),
       ...(task.status === "draft" ? { approvalRequirements: approvalRequirements(task, store.index.settings) } : {}),
       ...(task.expertTeam ? { expertStageStatus: {
@@ -1488,13 +1499,15 @@ async function main() {
           onBoard(location, store => previewTask(store, id, task.revision));
         } else if (command === "review-artifact") {
           if (!id) throw new TaskboardError("INVALID_INPUT", "Supply a task ID.");
-          const artifact = onBoard(location, store => {
-            const task = store.card(id);
-            requireState(task, ["review"]);
-            requireRevision(task, input.revision, true);
-            return openReviewArtifact(store, id, input);
+          data = withTaskStartLock(location, id, () => {
+            const artifact = onBoard(location, store => {
+              const task = store.card(id);
+              requireState(task, ["review"]);
+              requireRevision(task, input.revision, true);
+              return openReviewArtifact(store, task, input);
+            });
+            return readReviewArtifact(artifact);
           });
-          data = readReviewArtifact(artifact);
         } else if (command === "review-queue") {
           if (id !== undefined || Object.keys(input).length) {
             throw new TaskboardError("INVALID_INPUT", "Review queue takes no arguments.");
@@ -1535,6 +1548,14 @@ async function main() {
         } else {
           data = command === "init" ? initializeBoard(location, store => snapshotBoard(store, values.compact === true), input.boardType) :
             onBoard(location, (store, lockWaitMs) => run(store, command, id, extra, input, values, lockWaitMs));
+        }
+        if (id && ["accept", "cancel", "submit", "cleanup"].includes(command)) {
+          reconcileTaskArtifacts(location, id);
+        } else if (command === "archive") {
+          const result = data as { archived: string[]; cleaned?: string[] };
+          for (const archived of new Set([...result.archived, ...(result.cleaned ?? [])])) {
+            reconcileTaskArtifacts(location, archived);
+          }
         }
         if (command === "show") {
           const task = data as Pick<Task, "status" | "git">;

@@ -5,7 +5,8 @@ import { createHash } from "node:crypto";
 import { closeSync, lstatSync, openSync, readlinkSync, readSync } from "node:fs";
 import { beginBoardOperation } from "../desktop/board-worklog.ts";
 import { dirname, join, relative } from "node:path";
-import { artifactFiles } from "./artifacts.ts";
+import { reviewArtifactFiles } from "./artifacts.ts";
+import { reconcileTaskArtifacts } from "./artifact-lifecycle.ts";
 import { isolatedWorktreesDirectory, excludeBoard, git, inspectMergeTree, isAncestor, localBranch, mergeTree, requireRepository, resolveCommit, scheduleGitMaintenance, skipAutoMaintenance, worktrees } from "./git.ts";
 import type { Repository, Worktree } from "./git.ts";
 import { taskReviewMode, taskReviewModeVersion, member, number, object, record, requireRevision, requireState, TaskboardError, text } from "./model.ts";
@@ -41,7 +42,7 @@ function splitPaths(output: string): string[] {
   return output.split("\0").filter(Boolean);
 }
 
-function reviewed(task: Task): TaskGit & { submission: NonNullable<TaskGit["submission"]> } {
+function reviewed(task: Pick<Task, "id" | "git">): TaskGit & { submission: NonNullable<TaskGit["submission"]> } {
   const context = task.git;
   if (!context?.submission || context.branch !== "refs/heads/ai-taskboard/" + task.id ||
       !oid.test(context.submission.sha)) {
@@ -161,13 +162,13 @@ export function reviewDetails(store: BoardStore, task: Task, compact: boolean) {
   const fullGitReview = !compact && !task.result?.noChanges;
   return {
     pending,
-    artifacts: compact ? artifactFiles(store, task.id) : [],
+    artifacts: compact ? reviewArtifactFiles(store, task) : [],
     intent: fullGitReview && pending ? readJson(path) : undefined,
     savedChanges: fullGitReview ? describeSavedChanges(store, task) : undefined,
   };
 }
 
-function reviewGitState(store: BoardStore, task: Task) {
+function reviewGitState(store: BoardStore, task: Pick<Task, "id" | "git">) {
   const context = reviewed(task);
   const repo = requireRepository(store.location.repository);
   const target = localBranch(repo, context.target);
@@ -175,6 +176,18 @@ function reviewGitState(store: BoardStore, task: Task) {
   const submitted = context.submission.sha;
   const stale = submissionIsStale(findWorktree(repo, context.branch), submitted);
   return { context, repo, target, head, submitted, stale };
+}
+
+export function reviewSubmissionIsCurrent(
+  store: BoardStore, task: Pick<Task, "id" | "git" | "workingDirectory" | "result">,
+): boolean {
+  try {
+    const noChanges = task.result?.noChanges;
+    return noChanges ? !noChangesReviewIsStale(store, task, noChanges.head) : !reviewGitState(store, task).stale;
+  } catch (error) {
+    if (error instanceof TaskboardError) return false;
+    throw error;
+  }
 }
 
 export function verifyReviewDecision(store: BoardStore, task: Task, expectedHead: unknown) {
@@ -882,6 +895,7 @@ export async function applyDesktopAcceptance(location: BoardLocation, id: string
     throw error;
   }
   audit("completed");
+  if (data.status === "done") reconcileTaskArtifacts(location, id);
   if (data.git?.accepted && location.repository) scheduleGitMaintenance(location.repository.root);
   return data;
 }

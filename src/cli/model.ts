@@ -107,6 +107,7 @@ export interface RunActivity {
 }
 
 export interface TaskEvent {
+  ownerQuestion?: true;
   ownerBriefSource?: number;
   submissionBrief?: Pick<Task, "title" | "description" | "criteria">;
   draftDependency?: {
@@ -285,7 +286,8 @@ export interface Task {
   childWork?: { key: string; basis: string; id: string }[];
   blocked?: { reason: string; condition: string; previousStatus?: "draft" | "ready"; retryExecutor?: true; unconfirmedTurn?: true };
   result?: { summary: string; checks: string[]; limitations: string[]; noChanges?: { head: string | null };
-    artifactEvidence?: { stage: string; output: string; kind: ArtifactKind; source: string; sha256: string }[] };
+    artifactEvidence?: { stage: string; output: string; kind: ArtifactKind; source: string; sha256: string }[];
+    qaArtifacts?: { source: string; sha256: string; reused?: true }[] };
   artifacts?: { source: string; file: string; sha256: string }[];
   git?: TaskGit;
   history: TaskEvent[];
@@ -343,6 +345,7 @@ export function boardReviewMode(settings: Pick<BoardSettings, "reviewMode" | "au
 }
 
 export interface ArchiveLink {
+  ownerNotices?: { createdAt: string; events: import("./task-messages.ts").TaskNotice[] };
   codexArchivePending?: string[];
   path: string;
   title: string;

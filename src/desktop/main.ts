@@ -52,7 +52,7 @@ import { executionModels } from "./codex-models.ts";
 import type { ArchiveLink, BoardSettings, BoardTag, ReviewMode, RunActivity, Task } from "../cli/model.ts";
 import { boardReviewMode, taskReviewMode, taskReviewModeVersion, codexThreadPattern, defaultBoardAgents, maxAttachmentBytes, reviewsAcceptanceRepair, reviewVerifier, taskIdPattern, TaskboardError, usesIndependentReviewer } from "../cli/model.ts";
 import { managerGoalBinding, managerGoalState } from "../cli/manager-goal.ts";
-import { BoardStore, directory as storageDirectory, locateBoard, onBoard, readBoardSettings, readJson, withProjectRulesLock, writeJson } from "../cli/storage.ts";
+import { directory as storageDirectory, locateBoard, onBoard, readBoardSettings, readJson, withProjectRulesLock, writeJson } from "../cli/storage.ts";
 import { migrateBoardProjectRules, readBoardProjectRules, writeBoardProjectRules } from "../cli/board-agents.ts";
 import { applyDesktopAcceptance } from "../cli/acceptance.ts";
 import { missingCodexThread, startCodexRun, writeProbeTimeoutCode } from "./codex-run.ts";
@@ -86,6 +86,8 @@ import { automationDelivery, pendingReviewApprovals } from "./automation-deliver
 import type { AgentRole } from "./agent-limits.ts";
 import { ApplicationUpdates, applicationUpdateTools, prepareWindowsUpdate } from "./installation-updates.ts";
 import { settingsDelivery, syncSettingsNotices } from "./settings-notices.ts";
+import { boardIsVisible, OwnerNotifications, type OwnerNotice } from "./owner-notifications.ts";
+import type { TaskNotice } from "../cli/task-messages.ts";
 
 interface Board {
   project: string;
@@ -93,7 +95,8 @@ interface Board {
   settings: BoardSettings;
   tags: BoardTag[];
   tasks: (Task & { activity?: ReturnType<typeof taskActivity>; historyLength?: number; reviewApproved?: boolean; reviewApprovalTargetHead?: string | null; acceptanceWaitUnchanged?: boolean; reviewNoted?: true; reviewHasCommit?: true; reviewPending?: true; reviewSubmissionSequence?: number; reviewDecision?: number; mergeRepair?: true; unfinishedDependencies?: string[];
-    expertWorkPlanned?: boolean; expertReviewPlanned?: boolean; expertPlanPending?: true; expertPlanMissing?: string })[];
+    expertWorkPlanned?: boolean; expertReviewPlanned?: boolean; expertPlanPending?: true; expertPlanMissing?: string;
+    ownerNoticeHistory?: TaskNotice[]; ownerAcceptanceReady?: true })[];
   managerInbox?: ReturnType<typeof import("../cli/task-messages.ts").managerInbox>;
   archived: (ArchiveLink & { id: string })[];
   cleanedTasks?: string[];
@@ -265,6 +268,66 @@ function stateOf(event: IpcMainInvokeEvent): ProjectTab {
   return state.active;
 }
 
+let ownerNotifications: OwnerNotifications | undefined;
+
+function ownerNotificationStore() {
+  return ownerNotifications ??= new OwnerNotifications(join(app.getPath("userData"), "owner-notifications.json"));
+}
+
+function publishOwnerNotifications() {
+  for (const { active } of windowStates.values()) send(active);
+}
+
+function showOwnerNotification(notice: Pick<OwnerNotice, "project">, title: string, body: string,
+    onClick?: () => void) {
+  try {
+    if (!Notification.isSupported()) return;
+    const windows = [...windowStates.values()].filter(({ window }) => !window.isDestroyed()).map(({ window, active }) => ({
+      focused: window.isFocused(),
+      visible: window.isVisible(),
+      minimized: window.isMinimized(),
+      project: active.board && projectIdentity(active.board.project),
+      codexBoard: Boolean(active.board && !isManual(active.board.settings)),
+    }));
+    if (boardIsVisible(windows, notice.project && projectIdentity(notice.project))) return;
+    const notification = new Notification({ title, body });
+    if (onClick) notification.on("click", onClick);
+    notification.show();
+    return notification;
+  } catch (error) {
+    console.warn("Could not show a system notification.", error);
+  }
+}
+
+function showNotice(notice: OwnerNotice) {
+  if (process.platform !== "win32") return;
+  const title = notice.board ?? "AI Taskboard";
+  const event = t("notifications." + notice.kind);
+  const body = notice.task ? notice.task.id + " · " + notice.task.title + "\n" + event : event;
+  showOwnerNotification(notice, title, body);
+}
+
+function observeBoardNotices(board: Board) {
+  try {
+    const archived = board.archived.flatMap(({ id, title, ownerNotices }) => ownerNotices
+      ? [{ id, title, createdAt: ownerNotices.createdAt, ownerNoticeHistory: ownerNotices.events }]
+      : []);
+    const notices = ownerNotificationStore().observeBoard(projectIdentity(board.project), board.project,
+      board.settings.name?.trim() || basename(board.project), [...archived, ...board.tasks]);
+    if (!notices.length) return;
+    publishOwnerNotifications();
+    for (const notice of notices) showNotice(notice);
+  } catch (error) {
+    console.warn("Could not update board notifications.", error);
+  }
+}
+
+ipcMain.handle("notifications:read", (event, id: unknown) => {
+  stateOf(event);
+  if (typeof id !== "string") return;
+  if (ownerNotificationStore().markRead(id)) publishOwnerNotifications();
+});
+
 function boardUnread(project?: string) {
   if (!project) return [];
   const unread = managerUnreadSnapshot(project);
@@ -327,6 +390,7 @@ function frame(state: ProjectTab) {
         expertCatalogVersion: subscriptions.get(tab.path)?.board.expertCatalogVersion,
       })),
     activeAgents: activity,
+    notifications: ownerNotifications?.unread ?? [],
     managerUnread: state.board ? unreadByProject.get(state.board.project) ?? boardUnread(state.board.project) : [],
     project: state.project, board: state.board, error: state.error, loading: state.loading, localization: localization.state(), theme,
     closeToTray,
@@ -580,6 +644,7 @@ function subscribe(project: string, board: Board): BoardWatch {
         state.error = result.ok ? undefined : { ...result.error, operation: "refresh" };
         send(state);
       }
+      if (result.ok) observeBoardNotices(result.data);
       if (activitySettingsChanged) {
         for (const state of windowStates.values()) {
           if (!state.tabs.some(tab => tabs.has(tab))) send(state.active);
@@ -610,6 +675,7 @@ function bind(state: ProjectTab, board: Board): void {
   }
   watch.tabs.add(state);
   state.board = watch.board;
+  observeBoardNotices(watch.board);
   rememberBoard(board.project, state);
   scheduleAutoReview(watch);
 }
@@ -3852,25 +3918,27 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     try {
       if (goal && !approval) publishGoalNotice(t("ui.question_from_the_goal_8b2d2caf") + "\n\n" + view.text);
       broadcastMaintenanceSafe(project, "orchestrator-question", { question: managerQuestion(projectKey)?.view ?? null });
-      const windows = [...windowStates.values()].filter(({ window, tabs }) =>
-        !window.isDestroyed() && tabs.some(tab => tab.board?.project === project));
-      if (windows.length && !windows.some(({ window, active }) => window.isFocused() &&
-          active.board?.project === project) && Notification.isSupported()) {
-        notification = new Notification({ title: t("ui.project_manager_ae7410e8") + basename(project),
-          body: view.text.length > 200 ? view.text.slice(0, 199) + "…" : view.text });
-        notification.on("click", () => {
-          if (running.question?.view !== view) return;
-          const target = windows.find(({ window, tabs }) => !window.isDestroyed() &&
-            tabs.some(tab => tab.board?.project === project));
-          const tab = target?.tabs.find(tab => tab.board?.project === project);
-          if (!target || !tab) return;
-          if (target.window.isMinimized()) target.window.restore();
-          target.window.show();
-          activateTab(target, tab);
-          target.window.focus();
-        });
-        notification.show();
+      const boardName = board?.settings.name?.trim() || basename(project);
+      let source: Pick<OwnerNotice, "project"> = { project };
+      if (!approval) {
+        try {
+          source = ownerNotificationStore().boardQuestion(view.id, project, boardName);
+          publishOwnerNotifications();
+        } catch (error) {
+          console.warn("Could not save the board question notification.", error);
+        }
       }
+      const body = view.text.length > 200 ? view.text.slice(0, 199) + "…" : view.text;
+      notification = showOwnerNotification(source, t("ui.project_manager_ae7410e8") + boardName, body, () => {
+        if (running.question?.view !== view) return;
+        const target = [...windowStates.values()].find(({ window, tabs }) => !window.isDestroyed() &&
+          tabs.some(tab => tab.board?.project === project));
+        const tab = target?.tabs.find(tab => tab.board?.project === project);
+        if (!target || !tab || target.closing || quitPending) return;
+        activateTab(target, tab);
+        showWindow(target);
+        syncTrayMenu();
+      });
       const answer = await response.promise;
       if (goal && answer && !approval) publishGoalNotice(answer, "user");
       return { ok: true, data: { question: view.text, answer } };
@@ -4031,6 +4099,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       " This turn repairs one user's pending acceptance as board manager. Do the repair yourself; do not launch an executor or reviewer. " +
       "Work only in the assigned task worktree. Read the current card and acceptanceRepair.targetHead, merge that target without destructive Git operations, " +
       "resolve conflicts without changing requirements, run required project checks, then preview and submit with the task CLI. Keep review throughout. " +
+      "Regenerate the QA outputs of affected checks at their previous paths. For missing QA outputs from unaffected checks, pass their relative paths in reuseArtifacts to preview, diff pages and submit so the board verifies the saved copies. " +
       "Use block with a reason and condition for failed checks, missing access, or a product decision. Do not accept directly; the board resumes the persisted user request after checked submission. "
       : reviewIds ? autoReviewInstructions : (isManual(settings.data) ? manualContext(settings.data) + "\n" + russianWriting : boardInstructions) + (autoNotice ?
       " Handle only the specified expert plans, addressed executor questions, blockers or integration failures in this short run. Do not create or resume a goal. " +
@@ -5952,7 +6021,7 @@ ipcMain.handle("board:artifactPreview", (event, path: unknown) => {
   const { project } = stateOf(event);
   if (!project || typeof path !== "string") return null;
   try {
-    const image = readSavedPng(new BoardStore(runtimeLocation(project)), path);
+    const image = onBoard(runtimeLocation(project), store => readSavedPng(store, path), 0);
     return image ? "data:image/png;base64," + image.base64 : null;
   } catch {
     return null;
@@ -6934,7 +7003,17 @@ watchCodexQuotaExceeded(() => {
 function refreshQuota() {
   quotaRefresh ??= readProviderLimits().then(limits => {
     if (codexAuthMode(app.getPath("userData")) === "api") return limits;
-    const confirmation = confirmedQuota(limits.find(limit => limit.provider === "Codex"));
+    const codex = limits.find(limit => limit.provider === "Codex");
+    try {
+      const notice = ownerNotificationStore().observeReset(codex);
+      if (notice) {
+        publishOwnerNotifications();
+        showNotice(notice);
+      }
+    } catch (error) {
+      console.warn("Could not update Codex reset notifications.", error);
+    }
+    const confirmation = confirmedQuota(codex);
     if (confirmation === "available") updateQuota(undefined);
     else if (confirmation) updateQuota(confirmation);
     return limits;
@@ -6952,7 +7031,11 @@ function resetProviderLimits() {
   readProviderLimits.invalidate();
   publishProviderLimits();
 }
-ipcMain.handle("providers:limits", event => { stateOf(event); return refreshQuota(); });
+ipcMain.handle("providers:limits", async event => {
+  stateOf(event);
+  const limits = await refreshQuota();
+  return limits.map(({ resetObservationAccount, availableResetIds, ...visible }) => visible);
+});
 let confirmingCodexReset = false;
 ipcMain.handle("providers:resetCodex", async (event, expected: unknown) => {
   const tab = stateOf(event);
@@ -7083,6 +7166,8 @@ else {
       ? new Response(readFileSync(markdownSource, "utf8"), { headers: { "Content-Type": "text/javascript; charset=utf-8" } })
       : new Response(null, { status: 404 }));
     localization.select("system", app.getPreferredSystemLanguages());
+    try { ownerNotificationStore(); }
+    catch (error) { console.warn("Could not load notifications.", error); }
     loadTheme();
     if (process.platform === "win32") {
       try {
