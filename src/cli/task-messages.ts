@@ -354,7 +354,7 @@ const coordinatedDependencyAction = new RegExp(
 );
 const currentTaskChoice = /в (?:этой|текущей|исходной) (?:задаче|карточке)|in (?:this|the current|the original) (?:task|card)/iu;
 const inTaskOptionSeparator = new RegExp(
-  `,\\s+(?:а|but|while)(?!\\s+${sequenceConnector})\\s+|(?:,?\\s+(?:или|либо|or)\\s+)?[«"„“](?:${currentTaskChoice.source})[»"“”]`,
+  `(?:,?\\s+(?:а|или|либо|but|while|or)\\s+)?[«"„“](?:${currentTaskChoice.source})[»"“”]`,
   "iu",
 );
 
@@ -368,10 +368,17 @@ function dependencyChoice(question: string, sourceId: string, legacy: boolean) {
   if (prompts.length !== 1) return;
   const title = dependencySubject(prompts[0][1] ?? prompts[0][2]);
   if (!title) return;
-  const explanations = [...question.matchAll(/(?:[«"„“]отдельной карточкой[»"“”]\s+означает|"separate card"\s+means),?\s+([^\r\n.!]*)/giu)];
+  const explanations = [...question.matchAll(/(?:[«"„“]отдельной карточкой[»"“”]\s+означает|"separate card"\s+means),?\s+/giu)];
   if (explanations.length > 1) return;
-  const option = explanations[0]?.[1]
-    ?.split(inTaskOptionSeparator)[0] ?? "";
+  let option = "";
+  const explanation = explanations[0];
+  if (explanation) {
+    const start = explanation.index + explanation[0].length;
+    const end = prompts[0].index >= start ? prompts[0].index : question.length;
+    // A version number or a conjunction inside the explanation can precede another work item.
+    const paragraph = question.slice(start, end).split(/\r?\n[ \t]*\r?\n/u)[0];
+    option = paragraph.split(inTaskOptionSeparator)[0];
+  }
   if (/[?？]/u.test(option) || alternativeDependenciesInOption.test(option) ||
       dependencyDisjunction.test(option) || hasListedDependencyIds(option)) {
     return;

@@ -915,12 +915,30 @@ async function run() {
     });
     pass(`В ${draft.id} пояснение «${option}» вызвало один вопрос в исходном чате. Запроса менеджеру нет, связи и число карточек прежние.`);
   }
+  const idQuestion = `Вынести «${migration.id}» в отдельную обязательную зависимость?`;
+  const questionWithId = option => `«Отдельной карточкой» означает ${option}. ${idQuestion}`;
+  for (const [description, option, otherWork] of [
+    ["Уточнить перечень с «а также»", `${migrationAction}, а также обновить справку`, "обновление справки"],
+    [
+      "Уточнить перечень после номера версии",
+      `после проверки API v2.0 приобрести лицензию, ${migrationAction}`,
+      "покупку лицензии",
+    ],
+  ]) {
+    const draft = create(description, { dependencies: [prior.id] });
+    await verifyClarification(draft.id, {
+      question: questionWithId(option),
+      ambiguousText: ownerText,
+      clarification: `Что сделать обязательной зависимостью — ${otherWork} или миграцию ${migration.id}?`,
+    });
+    pass(`В ${draft.id} пояснение «${option}» вызвало один вопрос в исходном чате, хотя вопрос уже называл ${migration.id}. Запроса менеджеру нет, связи и число карточек прежние.`);
+  }
   await capture("dependency-clarification.png");
 
   const singlePreamble = create("Связать одну работу после вводного контекста", { dependencies: [prior.id] });
   const singlePreambleScenario = {
     target: migration,
-    question: migrationQuestion(`после проверки API ${migrationAction}`),
+    question: questionWithId(`после проверки API v2.0 ${migrationAction}`),
     ownerText,
     request: `Обязательная зависимость: ${migration.id}`,
   };

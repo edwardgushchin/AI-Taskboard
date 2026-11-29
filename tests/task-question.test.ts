@@ -280,6 +280,33 @@ test("separate-card explanations with several named targets require an explicit 
   }
 });
 
+test("the entire separate-card option is checked before using an ID from the question", () => {
+  const question = "Вынести «T-1234» в отдельную обязательную зависимость?";
+  const ambiguousOptions = [
+    "дождаться миграции T-1234, а также обновить справку",
+    "дождаться миграции T-1234,\nа также обновить справку",
+    "после проверки API v2.0 приобрести лицензию, дождаться миграции T-1234",
+  ];
+  const singleOptions = [
+    "дождаться миграции T-1234, а «в этой задаче» — обновить справку",
+    "после проверки API v2.0 дождаться миграции T-1234",
+  ];
+  for (const [options, expected] of [[ambiguousOptions, 0], [singleOptions, 3]] as const) {
+    for (const option of options) {
+      for (const quote of [false, true]) {
+        const explanation = quote ? `«${option}»` : option;
+        for (const separator of [" ", "\n\n"]) {
+          const task = dependencyDialogue(
+            `«отдельной карточкой» означает ${explanation}.${separator}${question}`,
+            "отдельной карточкой",
+          );
+          assert.equal(draftDependencyDecision(task, "T-1234").sequence, expected, task.history[1].text);
+        }
+      }
+    }
+  }
+});
+
 test("one ID in a list does not choose a dependency", () => {
   const subjects = [
     "миграция профилей, обновление справки (T-5678)",
