@@ -12,6 +12,7 @@ type PendingReport = {
   project: string;
   task?: string;
   budgetRole?: CodexBudgetRole;
+  budgetDeliveryTime?: number;
   report: TokenUsageReport;
   failure?: CliError;
 };
@@ -40,14 +41,16 @@ export class TokenUsageQueue {
   private readonly directory: string;
   private readonly delays: readonly number[];
   private readonly budgetChanged?: (project: string) => void;
+  private readonly budgetProfile?: string;
   private tail = Promise.resolve();
   private budgetWrites = new Map<string, PendingReport>();
 
   constructor(profile: string, delays: readonly number[] = [5_000, 30_000],
-    budgetChanged?: (project: string) => void) {
+    budgetChanged?: (project: string) => void, budgetProfile?: string) {
     this.directory = join(profile, "pending-token-usage");
     this.delays = delays;
     this.budgetChanged = budgetChanged;
+    this.budgetProfile = budgetProfile;
   }
 
   restore(): void {
@@ -88,10 +91,10 @@ export class TokenUsageQueue {
         record.completedAt >= midnight && record.completedAt <= now));
   }
 
-  enqueueBudget(project: string, role: CodexBudgetRole, report: TokenUsageReport, task?: string): void {
+  enqueueBudget(project: string, role: CodexBudgetRole, report: TokenUsageReport, task?: string, budgetDeliveryTime?: number): void {
     if (!report.records.some(record => record.completedAt !== undefined)) return;
     const path = join(this.directory, randomUUID() + ".json");
-    const entry = { project, task, report, budgetRole: role };
+    const entry = { project, task, report, budgetRole: role, budgetDeliveryTime };
     this.budgetWrites.set(path, entry);
     this.sendBudget(path, entry, 0);
   }
@@ -100,7 +103,8 @@ export class TokenUsageQueue {
     try {
       mkdirSync(this.directory, { recursive: true });
       writeJson(path, entry);
-      const changed = recordCodexDailyUsage(entry.project, entry.budgetRole!, entry.report, entry.task);
+      const changed = recordCodexDailyUsage(entry.project, entry.budgetRole!, entry.report, entry.task, this.budgetProfile,
+        entry.budgetDeliveryTime);
       removeFile(path);
       this.budgetWrites.delete(path);
       if (changed || attempt) this.budgetChanged?.(entry.project);

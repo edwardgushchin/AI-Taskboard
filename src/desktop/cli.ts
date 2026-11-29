@@ -15,7 +15,7 @@ export interface CliError {
 
 export type CliReply<T = unknown> = { ok: true; data: T } | { ok: false; error: CliError };
 
-export function cliFailure(code: string, message: string): CliReply<never> {
+export function cliFailure(code: string, message: string): Extract<CliReply, { ok: false }> {
   return { ok: false, error: { code, message } };
 }
 

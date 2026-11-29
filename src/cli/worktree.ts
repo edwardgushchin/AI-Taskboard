@@ -15,7 +15,7 @@ import {
 import type { Repository, Worktree } from "./git.ts";
 import { taskReviewMode, object, record, requireRevision, requireState, taskIdPattern, TaskboardError, text } from "./model.ts";
 import { isManual } from "./manual-board.ts";
-import { requireExpertPlan, skillProofScope } from "./expert-team.ts";
+import { requireCurrentExpertPlan, requireExpertPlan, skillProofScope } from "./expert-team.ts";
 import { boardActor } from "./tasks.ts";
 import type { Task, TaskGit } from "./model.ts";
 import { directory, exists, locateBoard, readBinary, readJson, removeFile, taskStartInProgress, taskWorkingDirectory, writeJson } from "./storage.ts";
@@ -242,7 +242,14 @@ type TaskCheckout = {
 
 function saveStart(store: BoardStore, task: Task, lockWaitMs: number, prepareMs: number, gitWorktreeAddMs?: number, actor: "user" | "agent" | "manager" = "agent",
   beforeSave?: (task: Task) => void) {
-  const updated = record({ ...task, discussionReturn: undefined }, "start", actor, "in_progress");
+  const work = task.nextExpertWork;
+  const planned = work ? {
+    ...task, expertTeam: { ...task.expertTeam, work },
+    history: [...task.history, { at: new Date().toISOString(), action: "expert-plan", actor: "manager" as const,
+      expertPhase: "work" as const, text: work.reason }],
+  } : task;
+  const updated = record({ ...planned, discussionReturn: undefined, expertLaunchRequested: undefined, nextExpertWork: undefined },
+    "start", actor, "in_progress");
   updated.history.at(-1)!.startTiming = {
     lockWaitMs, prepareMs, ...(gitWorktreeAddMs !== undefined ? { gitWorktreeAddMs } : {}),
   };
@@ -255,12 +262,15 @@ export function prepareTaskStart(store: BoardStore, task: Task, input: Record<st
   const preparing = performance.now();
   const save = (card: Task) => saveStart(store, card, lockWaitMs, Math.round(performance.now() - preparing), undefined, boardActor(input), beforeSave);
   requireState(task, ["ready", "in_progress"]);
-  skillProofScope(store, task, "work");
-  for (const stage of task.expertTeam?.work?.stages ?? []) {
-    if (stage.skills?.length) skillProofScope(store, task, "work", stage.key);
+  requireRevision(task, input.revision);
+  requireCurrentExpertPlan(task);
+  const planned = task.nextExpertWork ? { ...task, expertTeam: { ...task.expertTeam, work: task.nextExpertWork } } : task;
+  skillProofScope(store, planned, "work");
+  for (const stage of planned.expertTeam?.work?.stages ?? []) {
+    if (stage.skills?.length) skillProofScope(store, planned, "work", stage.key);
   }
   if (!isManual(store.index.settings) && !task.expertStage) {
-    requireExpertPlan(task, "work");
+    requireExpertPlan(planned, "work");
     if (!task.schedule && taskReviewMode(task, store.index.settings) !== "human") requireExpertPlan(task, "review");
   }
   if (task.status === "ready" || input.actor === "user") {
@@ -272,7 +282,6 @@ export function prepareTaskStart(store: BoardStore, task: Task, input: Record<st
       throw new TaskboardError("INVALID_TRANSITION", "The task is not due to run.", { nextAt: task.schedule.nextAt });
     }
   }
-  requireRevision(task, input.revision);
   if (input.discussionReturn !== undefined && input.discussionReturn !== task.discussionReturn) {
     throw new TaskboardError("INVALID_TRANSITION", "This discussion return is no longer waiting to launch.");
   }
@@ -287,7 +296,7 @@ export function prepareTaskStart(store: BoardStore, task: Task, input: Record<st
     if (restartCwd && relative(restartCwd, cwd)) {
       throw new TaskboardError("WORKTREE_MISSING", "The previous execution directory is no longer assigned: " + restartCwd);
     }
-    return { task: task.status === "in_progress" && task.discussionReturn === undefined ? task : save(task), cwd };
+    return { task: task.status === "in_progress" && task.discussionReturn === undefined && !task.nextExpertWork && !task.expertLaunchRequested ? task : save(task), cwd };
   }
   const branch = worktreeBranch(task);
   const pendingPath = store.pendingPath(task.id);
@@ -353,7 +362,9 @@ export function prepareTaskStart(store: BoardStore, task: Task, input: Record<st
     }
     const updated = { ...task, git: { ...task.git, worktree } };
     if (pending) removeFile(pendingPath);
-    if (task.status === "in_progress" && task.discussionReturn === undefined) return { task: worktree === task.git.worktree ? task : store.save(updated), worktree };
+    if (task.status === "in_progress" && task.discussionReturn === undefined && !task.nextExpertWork && !task.expertLaunchRequested) {
+      return { task: worktree === task.git.worktree ? task : store.save(updated), worktree };
+    }
     return { task: save(updated), worktree };
   }
 

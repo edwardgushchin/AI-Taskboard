@@ -17,7 +17,7 @@ import type { BoardLocation, BoardStore } from "./storage.ts";
 import { conventionalMessage, noChangesReviewIsStale } from "./submission.ts";
 import { checkProtectedPaths, cleanTaskWorktree, collidingPaths, findWorktree, gitStatus, isolateTaskWorktree, requireNoGitOperation, usableWorktree } from "./worktree.ts";
 import { withoutVerification } from "./tasks.ts";
-import { requireExpertPlan, requireExpertResults } from "./expert-team.ts";
+import { requireCurrentExpertPlan, requireExpertPlan, requireExpertResults } from "./expert-team.ts";
 import { currentReviewApproval, sendTaskMessage } from "./task-messages.ts";
 
 interface AcceptIntent {
@@ -921,6 +921,7 @@ function executeAcceptance(store: BoardStore, task: Task, input: Record<string, 
   const plan = task.expertTeam?.review;
   const managerReview = input.actor === "manager" && mode === "manager";
   const requiresAssignedSkills = mode !== "human" && (plan?.skills?.length || plan?.stages.some(stage => stage.skills?.length));
+  requireCurrentExpertPlan(task);
   if (task.status === "review" && !task.acceptanceRepair) {
     if (managerReview) requireExpertPlan(task, "review");
     if (requiresAssignedSkills || (managerReview && plan?.stages.length)) {

@@ -1901,7 +1901,7 @@ function taskChat(task, renderStageWork, discussionHandoff, previousWork, hasRev
         at: new Date().toISOString(),
       };
       outgoing.set(message.id, message);
-      message.holdComposer = Boolean(frame.quotaWait || frame.dailyBudget?.reason);
+      message.holdComposer = Boolean(frame.quotaWait || frame.commonBudget?.reason || frame.dailyBudget?.reason);
       draft.waitingForSave = message;
     }
     const submission = message ?? {};

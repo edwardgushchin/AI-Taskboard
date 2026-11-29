@@ -12,8 +12,10 @@ type Charge = {
   role: CodexBudgetRole;
   task?: string;
   completedAt: number;
+  commonAt?: number;
   tokens: number | null;
   excludesCache?: true;
+  profile?: string;
 };
 
 function dayPath(project: string, at: number) {
@@ -26,7 +28,12 @@ function readCharges(path: string): Record<string, Charge> {
   return exists(path) ? readJson(path) as Record<string, Charge> : {};
 }
 
-export function recordCodexDailyUsage(project: string, role: CodexBudgetRole, report: TokenUsageReport, task?: string) {
+export function commonChargeTime(at: number, deliveryTime?: number) {
+  return deliveryTime !== undefined && Math.floor(deliveryTime) === at ? deliveryTime : at;
+}
+
+export function recordCodexDailyUsage(project: string, role: CodexBudgetRole, report: TokenUsageReport, task?: string,
+  profile?: string, deliveryTime?: number) {
   const entries = new Map<string, Map<string, Charge>>();
   for (const record of report.records) {
     if (record.completedAt === undefined || record.dailyTokens === undefined) continue;
@@ -45,7 +52,8 @@ export function recordCodexDailyUsage(project: string, role: CodexBudgetRole, re
       : (previous?.tokens ?? 0) + amount;
     charges.set(key, {
       reportId: report.id, sequence: report.sequence, role, task, completedAt: record.completedAt,
-      tokens, excludesCache: true,
+      commonAt: commonChargeTime(record.completedAt, deliveryTime),
+      tokens, excludesCache: true, profile,
     });
   }
   if (!entries.size) return false;
@@ -65,7 +73,7 @@ export function recordCodexDailyUsage(project: string, role: CodexBudgetRole, re
           if (sameReport && previous.sequence === charge.sequence && !upgradesLegacy) continue;
           if (previous.tokens !== null && !upgradesLegacy && (!sameReport || !previous.excludesCache)) continue;
         }
-        charges[key] = charge;
+        charges[key] = { ...charge, profile: previous ? previous.profile : charge.profile };
         dirty = true;
       }
       if (dirty) {
@@ -91,15 +99,16 @@ type TurnCharge = Pick<ConfirmedTurnUsage, "tokens" | "counters"> & {
   completedAt?: number;
   latestAt?: number;
   recoveryPending?: boolean;
+  profile?: string;
 };
 type RecoveryCharge = { threadId: string; turnId: string; completedAt?: number; role?: CodexBudgetRole; task?: string };
-type PendingTurn = TurnCharge & { increments: { at: number; tokens: number }[] };
+type PendingTurn = TurnCharge & { increments: { at: number; tokens: number; commonAt?: number }[] };
 type OldJournal = {
   resets: number[];
   turns: Record<string, TurnCharge & { periods: Record<string, number> }>;
 };
 
-function dailyWindow(at: number, resetTime: string) {
+export function dailyWindow(at: number, resetTime = defaultCodexDailyResetTime) {
   const [hour, minute] = resetTime.split(":").map(Number);
   const today = new Date(at);
   const boundary = today.setHours(hour, minute, 0, 0);
@@ -109,17 +118,26 @@ function dailyWindow(at: number, resetTime: string) {
   return at < boundary ? { startsAt: neighbor, resetsAt: boundary } : { startsAt: boundary, resetsAt: neighbor };
 }
 
+export type UsageRange = { startsAt: number; endsAt: number };
+
+function inRange(at: number, range: UsageRange) {
+  return at >= range.startsAt && at < range.endsAt;
+}
+
 export class BoardCodexUsage {
   private readonly project: string;
   private readonly folder: string;
   private readonly path: string;
+  private readonly profile?: string;
   private readonly pending = new Map<string, PendingTurn>();
   private balance?: { startsAt: number; resetsAt: number; spent: number; resetTime: string };
+  private commonBalance?: { ranges: readonly UsageRange[]; spent: number };
   private initialized = false;
   private timer?: NodeJS.Timeout;
 
-  constructor(project: string) {
+  constructor(project: string, profile?: string) {
     this.project = project;
+    this.profile = profile;
     this.folder = join(project, ".tasks", "codex-daily-usage");
     this.path = join(this.folder, "usage.sqlite");
   }
@@ -144,7 +162,7 @@ export class BoardCodexUsage {
           this.transaction(db, () => {
             if (db.prepare("SELECT 1 FROM migration WHERE version = 1").get()) return;
             const journal = readJson(old) as OldJournal;
-            const insert = db.prepare("INSERT INTO increments VALUES (?, ?, ?)");
+            const insert = db.prepare("INSERT INTO increments (turn, at, tokens) VALUES (?, ?, ?)");
             const save = db.prepare("INSERT OR IGNORE INTO turns (id, tokens, counters, completed) VALUES (?, ?, ?, ?)");
             for (const [key, turn] of Object.entries(journal.turns)) {
               save.run(key, turn.tokens, turn.counters ? JSON.stringify(turn.counters) : null, turn.completedAt ?? null);
@@ -174,6 +192,18 @@ export class BoardCodexUsage {
             `);
           });
         }
+        if (!db.prepare("SELECT 1 FROM migration WHERE version = 4").get()) {
+          this.transaction(db, () => {
+            if (db.prepare("SELECT 1 FROM migration WHERE version = 4").get()) return;
+            db.exec("ALTER TABLE turns ADD COLUMN profile TEXT; INSERT INTO migration VALUES (4)");
+          });
+        }
+        if (!db.prepare("SELECT 1 FROM migration WHERE version = 5").get()) {
+          this.transaction(db, () => {
+            if (db.prepare("SELECT 1 FROM migration WHERE version = 5").get()) return;
+            db.exec("ALTER TABLE increments ADD COLUMN common_at REAL; INSERT INTO migration VALUES (5)");
+          });
+        }
         this.initialized = true;
       }
       return action(db);
@@ -194,12 +224,13 @@ export class BoardCodexUsage {
   }
 
   private storeTurn(db: DatabaseSync, key: string, turn: TurnCharge) {
-    db.prepare(`INSERT INTO turns (id, tokens, counters, completed, recovery_pending, counter_tokens) VALUES (?, ?, ?, ?, ?, ?)
+    db.prepare(`INSERT INTO turns (id, tokens, counters, completed, recovery_pending, counter_tokens, profile)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET tokens = excluded.tokens, counters = excluded.counters,
         completed = excluded.completed, recovery_pending = excluded.recovery_pending,
         counter_tokens = excluded.counter_tokens`)
       .run(key, turn.tokens, turn.counters ? JSON.stringify(turn.counters) : null, turn.completedAt ?? null,
-        turn.recoveryPending === false ? 0 : 1, turn.counterTokens ?? null);
+        turn.recoveryPending === false ? 0 : 1, turn.counterTokens ?? null, turn.profile ?? null);
   }
 
   private readTurn(key: string): TurnCharge | undefined {
@@ -207,7 +238,7 @@ export class BoardCodexUsage {
     if (pending) return pending;
     if (!this.initialized && !exists(this.path) && !exists(join(this.folder, "live.json"))) return;
     return this.database(db => {
-      const row = db.prepare(`SELECT tokens, counters, completed, recovery_pending, counter_tokens,
+      const row = db.prepare(`SELECT tokens, counters, completed, recovery_pending, counter_tokens, profile,
         (SELECT MAX(at) FROM increments WHERE turn = turns.id) AS latest
         FROM turns WHERE id = ?`).get(key);
       if (row) return {
@@ -217,6 +248,7 @@ export class BoardCodexUsage {
         completedAt: typeof row.completed === "number" ? row.completed : undefined,
         latestAt: typeof row.latest === "number" ? row.latest : undefined,
         recoveryPending: row.recovery_pending === 1,
+        profile: typeof row.profile === "string" ? row.profile : undefined,
       };
     });
   }
@@ -249,6 +281,67 @@ export class BoardCodexUsage {
     const { spent, resetsAt } = balance;
     return { limit, spent, remaining: Math.max(0, limit - spent), resetsAt,
       reason: spent >= limit ? "exhausted" as const : undefined };
+  }
+
+  confirmedSpend(ranges: readonly UsageRange[]) {
+    if (this.commonBalance?.ranges === ranges) return this.commonBalance.spent;
+    // Opening a board without a usage journal must not create one.
+    const hasDatabase = this.initialized || exists(this.path) || exists(join(this.folder, "live.json"));
+    let spent = hasDatabase ? this.database(db => {
+      const sum = db.prepare(`
+        SELECT COALESCE(SUM(increments.tokens), 0) AS spent
+        FROM increments JOIN turns ON turns.id = increments.turn
+        WHERE increments.at >= ? AND increments.at < ?
+          AND COALESCE(increments.common_at, increments.at) >= ?
+          AND COALESCE(increments.common_at, increments.at) < ?
+          AND (? IS NULL OR turns.profile IS NULL OR turns.profile = ?)
+      `);
+      const profile = this.profile ?? null;
+      return ranges.reduce((total, { startsAt, endsAt }) => total +
+        (sum.get(Math.floor(startsAt), Math.ceil(endsAt), startsAt, endsAt, profile, profile)?.spent as number), 0);
+    }) : 0;
+    const paths = new Set(ranges.flatMap(range => [
+      dayPath(this.project, range.startsAt), dayPath(this.project, Math.ceil(range.endsAt) - 1),
+    ]));
+    const contains = (at: number) => ranges.some(range => inRange(at, range));
+    for (const path of paths) {
+      for (const charge of Object.values(readCharges(path))) {
+        if (this.includesProfile(charge.profile) && contains(charge.commonAt ?? charge.completedAt)) {
+          spent += charge.tokens ?? 0;
+        }
+      }
+    }
+    for (const turn of this.pending.values()) {
+      if (!this.includesProfile(turn.profile)) continue;
+      for (const charge of turn.increments) {
+        if (contains(charge.commonAt ?? charge.at)) spent += charge.tokens;
+      }
+    }
+    this.commonBalance = { ranges, spent };
+    return spent;
+  }
+
+  private includesProfile(profile?: string) {
+    return this.profile === undefined || profile === undefined || profile === this.profile;
+  }
+
+  hasRecordedThread(threadId: string, now: number) {
+    const { startsAt, resetsAt } = dailyWindow(now);
+    const prefix = "[" + JSON.stringify(threadId);
+    for (const path of new Set([dayPath(this.project, startsAt), dayPath(this.project, resetsAt - 1)])) {
+      for (const [key, charge] of Object.entries(readCharges(path))) {
+        if (key.startsWith(prefix + ",") && this.includesProfile(charge.profile) &&
+            charge.completedAt >= startsAt && charge.completedAt < resetsAt) return true;
+      }
+    }
+    if (!this.initialized && !exists(this.path) && !exists(join(this.folder, "live.json"))) return false;
+    const profile = this.profile ?? null;
+    return this.database(db => Boolean(db.prepare(`
+      SELECT 1 FROM turns JOIN increments ON increments.turn = turns.id
+      WHERE turns.id >= ? AND turns.id < ? AND increments.at >= ? AND increments.at < ?
+        AND (? IS NULL OR turns.profile IS NULL OR turns.profile = ?)
+      LIMIT 1
+    `).get(prefix + ",", prefix + "-", startsAt, resetsAt, profile, profile)));
   }
 
   recover(threadId: string, turnId: string) {
@@ -306,8 +399,8 @@ export class BoardCodexUsage {
         const later = db.prepare("SELECT rowid, tokens FROM increments WHERE turn = ? AND at > ? ORDER BY at, rowid")
           .iterate(key, at);
         const reduce = db.prepare("UPDATE increments SET tokens = tokens - ? WHERE rowid = ?");
-        const move = db.prepare("UPDATE increments SET at = ? WHERE rowid = ?");
-        const insert = db.prepare("INSERT INTO increments VALUES (?, ?, ?)");
+        const move = db.prepare("UPDATE increments SET at = ?, common_at = NULL WHERE rowid = ?");
+        const insert = db.prepare("INSERT INTO increments (turn, at, tokens) VALUES (?, ?, ?)");
         for (const row of later) {
           const amount = row.tokens as number;
           const id = row.rowid as number;
@@ -323,18 +416,23 @@ export class BoardCodexUsage {
         }
       });
     });
-    if (changed) this.balance = undefined;
+    if (changed) this.invalidateLegacy();
     return changed;
   }
 
-  observe({ threadId, turnId, tokens, observedAt, counters, historical }: ConfirmedTurnUsage) {
+  observe({ threadId, turnId, tokens, observedAt, counters, historical }: ConfirmedTurnUsage, commonObservedAt = observedAt) {
     const key = JSON.stringify([threadId, turnId]);
     const known = this.readTurn(key);
-    const previousDay = new Date(observedAt);
-    previousDay.setDate(previousDay.getDate() - 1);
-    const previous = known?.tokens ?? (
-      readCharges(dayPath(this.project, observedAt))[key]?.tokens ??
-      readCharges(dayPath(this.project, previousDay.getTime()))[key]?.tokens ?? 0);
+    let legacy: Charge | undefined;
+    if (!known) {
+      legacy = readCharges(dayPath(this.project, observedAt))[key];
+      if (legacy?.tokens == null) {
+        const previousDay = new Date(observedAt);
+        previousDay.setDate(previousDay.getDate() - 1);
+        legacy = readCharges(dayPath(this.project, previousDay.getTime()))[key] ?? legacy;
+      }
+    }
+    const previous = known?.tokens ?? legacy?.tokens ?? 0;
     const refined = historical && known?.latestAt !== undefined && known.latestAt > observedAt
       ? this.refineTime(key, Math.min(tokens, previous), observedAt)
       : false;
@@ -346,8 +444,10 @@ export class BoardCodexUsage {
         counters.cachedInputTokens !== previousCounters?.cachedInputTokens ||
         tokens !== (known?.counterTokens ?? known?.tokens));
     if (tokens < previous || tokens === previous && !updatesCounters) return refined;
-    const turn = this.pending.get(key) ?? { ...known, tokens: previous, increments: [] };
+    const profile = known || legacy ? (known ?? legacy)?.profile : this.profile;
+    const turn = this.pending.get(key) ?? { ...known, profile, tokens: previous, increments: [] };
     const at = Math.min(turn.completedAt ?? observedAt, observedAt);
+    const commonAt = at === observedAt ? commonObservedAt : at;
     const increment = tokens - previous;
     turn.tokens = tokens;
     if (updatesCounters) {
@@ -356,16 +456,19 @@ export class BoardCodexUsage {
     }
     // The first confirmed baseline dates the turn even if it establishes no spend.
     if (increment > 0 || !known) {
-      turn.increments.push({ at, tokens: increment });
+      turn.increments.push({ at, tokens: increment, commonAt: commonAt === at ? undefined : commonAt });
       turn.latestAt = Math.max(turn.latestAt ?? at, at);
     }
     this.pending.set(key, turn);
     if (this.balance && at >= this.balance.startsAt && at < this.balance.resetsAt) this.balance.spent += increment;
+    if (this.includesProfile(turn.profile) && this.commonBalance?.ranges.some(range => inRange(commonAt, range))) {
+      this.commonBalance.spent += increment;
+    }
     this.timer ??= setTimeout(() => this.flush(), 2_000).unref();
     return increment > 0 || refined;
   }
 
-  reconcile(report: TokenUsageReport): TokenUsageReport {
+  reconcile(report: TokenUsageReport, deliveryTime?: number): TokenUsageReport {
     const completed = new Map<string, { at?: number; tokens: number; recoveryPending: boolean; terminal?: true }>();
     const records = report.records.filter(record => {
       const key = JSON.stringify([record.threadId, record.turnId]);
@@ -406,11 +509,11 @@ export class BoardCodexUsage {
         turn.counterTokens ??= turn.tokens;
       }
       if (increases) {
-        turn.increments.push({ at, tokens: final.tokens - turn.tokens });
+        turn.increments.push({ at, tokens: final.tokens - turn.tokens, commonAt: commonChargeTime(at, deliveryTime) });
         turn.tokens = final.tokens;
       }
       this.pending.set(key, turn);
-      this.balance = undefined;
+      this.invalidateLegacy();
     }
     this.flush();
     return { ...report, records };
@@ -418,6 +521,7 @@ export class BoardCodexUsage {
 
   invalidateLegacy() {
     this.balance = undefined;
+    this.commonBalance = undefined;
   }
 
   reset(now = Date.now()) {
@@ -432,11 +536,11 @@ export class BoardCodexUsage {
     if (!this.pending.size) return true;
     try {
       this.database(db => this.transaction(db, () => {
-        const insert = db.prepare("INSERT INTO increments VALUES (?, ?, ?)");
-        const reassign = db.prepare("UPDATE increments SET at = ? WHERE turn = ? AND at > ?");
+        const insert = db.prepare("INSERT INTO increments (turn, at, tokens, common_at) VALUES (?, ?, ?, ?)");
+        const reassign = db.prepare("UPDATE increments SET at = ?, common_at = NULL WHERE turn = ? AND at > ?");
         for (const [key, turn] of this.pending) {
           this.storeTurn(db, key, turn);
-          for (const charge of turn.increments) insert.run(key, charge.at, charge.tokens);
+          for (const charge of turn.increments) insert.run(key, charge.at, charge.tokens, charge.commonAt ?? null);
           if (turn.completedAt !== undefined) reassign.run(turn.completedAt, key, turn.completedAt);
         }
       }));
