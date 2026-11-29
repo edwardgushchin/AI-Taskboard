@@ -165,23 +165,11 @@ if (typeof document !== "undefined") {
       if (count === undefined) continue;
       const resets = document.createElement("p");
       resets.className = "limits-reset-count";
-      resets.textContent = t("limits.available_resets", { count: new Intl.NumberFormat(localization.locale).format(count) });
+      const available = document.createElement("span");
+      available.textContent = t("limits.available_resets", { count: new Intl.NumberFormat(localization.locale).format(count) });
+      resets.append(available);
       group.append(resets);
-      const expirations = count > 0 ? snapshot.resetCreditExpirations?.filter(time => time === null || time > now) : undefined;
-      if (expirations?.length) {
-        const list = document.createElement("ul");
-        list.className = "limits-reset-credits";
-        for (const time of expirations) {
-          const item = document.createElement("li");
-          item.textContent = time === null ? t("limits.reset_expiry_unknown") :
-            t("limits.reset_expires", { time: new Date(time).toLocaleString(localization.locale) });
-          list.append(item);
-        }
-        group.append(list);
-      }
       if (count > 0 && snapshot.resetAccount) {
-        const row = document.createElement("div");
-        row.className = "limits-actions";
         const reset = createResetButton("limits-account-reset", "limits.reset_codex", resettingCodex);
         reset.addEventListener("click", async () => {
           if (resettingCodex) return;
@@ -198,8 +186,19 @@ if (typeof document !== "undefined") {
             render();
           }
         });
-        row.append(reset);
-        group.append(row);
+        resets.append(reset);
+      }
+      const expirations = count > 0 ? snapshot.resetCreditExpirations?.filter(time => time === null || time > now) : undefined;
+      if (expirations?.length) {
+        const list = document.createElement("ul");
+        list.className = "limits-reset-credits";
+        for (const time of expirations) {
+          const item = document.createElement("li");
+          item.textContent = time === null ? t("limits.reset_expiry_unknown") :
+            t("limits.reset_expires", { time: new Date(time).toLocaleString(localization.locale) });
+          list.append(item);
+        }
+        group.append(list);
       }
     }
     if (codexResetOutcome) {
@@ -233,7 +232,7 @@ if (typeof document !== "undefined") {
     }
     appendBudget(commonBudget, "common");
     appendBudget(boardBudget, "board");
-    if (project) {
+    if (project && boardBudget?.limit) {
       const openedProject = project;
       const action = boardReset;
       const row = document.createElement("div");
