@@ -33,6 +33,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { callCli, cliChild, cliFailure, cliSpawnFailure } from "./cli.ts";
+import { ApplicationUsage } from "./application-usage.ts";
 import { TokenUsageQueue } from "./token-usage-queue.ts";
 import { githubReadTool, readBoardGitHub } from "./github-read.ts";
 import { codexAuthMode, codexStatus, configuredCodex, executorFullAccess, isManagerAccess, managerAccess, setCodexAuth, setCodexExecutable, setCodexWindowsSandbox, setTaskExecutorAccess, withAccountServer } from "./codex.ts";
@@ -121,6 +122,7 @@ interface WindowState {
 }
 
 interface BoardWatch {
+  statisticsStamp?: string;
   usageRecovery?: { nextAt: number; cursor: number; running: boolean; retryAt: Map<string, number> };
   lastBudget?: string;
   unreadMigration?: AbortController;
@@ -206,6 +208,7 @@ function rememberBoard(path: string, current: ProjectTab): void {
     recentBoards = normalizeRecentBoards([path, ...recentBoards]);
   }
   const name = current.board?.settings.name?.trim() || basename(path);
+  void collectProjectUsage(path);
   recentBoardNames.set(path, name);
   recentBoardNames = new Map(recentBoards.map(path => [path, recentBoardNames.get(path) ?? readBoardReferenceName(path)]));
   for (const state of windowStates.values()) {
@@ -1368,6 +1371,18 @@ function usageWriter(project: string, write: UsageWriter): UsageWriter {
   });
 }
 
+let applicationUsage: ApplicationUsage | undefined;
+let importingApplicationUsage: Promise<void> | undefined;
+const profileUsage = () => applicationUsage ??= new ApplicationUsage(app.getPath("userData"));
+
+async function collectProjectUsage(project: string, afterPending = false): Promise<void> {
+  try {
+    await profileUsage().refresh(project, subscriptions.get(project)?.board.settings.name, afterPending);
+  } catch (error) {
+    console.warn("Could not save application token statistics.", error);
+  }
+}
+
 const tokenUsageQueue = () => tokenUsage ??= new TokenUsageQueue(app.getPath("userData"), undefined, project => {
   project = projectPath(project);
   try {
@@ -1378,7 +1393,7 @@ const tokenUsageQueue = () => tokenUsage ??= new TokenUsageQueue(app.getPath("us
   boardUsage.get(project)?.invalidateLegacy();
   budgetUpdated(project);
   scheduleAgentWork();
-}, budgetProfile());
+}, budgetProfile(), project => collectProjectUsage(projectPath(project), true));
 
 function boardCodexBudget(project: string, settings?: BoardSettings) {
   try {
@@ -4703,6 +4718,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           if (cleanupJob) return;
           const saved = await callCli(project, ["manager-usage"], report);
           if (!saved.ok) console.warn("Could not save manager token usage (%s).", saved.error.code);
+          else await collectProjectUsage(project, true);
         }),
         title: t("ui.project_manager_for_3f3547d6") + (basename(board.project) || board.project),
         save: id => {
@@ -5859,6 +5875,19 @@ ipcMain.handle("board:projectRules", (event, project: unknown, input?: Parameter
 
 ipcMain.handle("board:command", async (event, command: unknown, id: unknown, input: unknown) => {
   const state = stateOf(event);
+  if (command === "application-usage") {
+    if (id !== undefined || input !== undefined) return cliFailure("INVALID_INPUT", t("errors.38d774058da8c2d9"));
+    try {
+      await Promise.all([
+        importingApplicationUsage,
+        ...[...subscriptions].filter(([, watch]) => watch.tabs.size).map(([project]) => collectProjectUsage(project)),
+      ]);
+      return { ok: true, data: profileUsage().summary() };
+    } catch (error) {
+      console.warn("Could not read application token statistics.", error);
+      return cliFailure("IO_ERROR", "");
+    }
+  }
   const args = typeof command === "string" ? commands.get(command) : undefined;
   if (!state.project || !args) return cliFailure("INVALID_INPUT", t("errors.38d774058da8c2d9"));
   if (id !== undefined && (typeof id !== "string" || !/^T-\d{4,}$/.test(id))) {
@@ -7091,6 +7120,10 @@ else {
     const preference = readProfileTaskLimits(app.getPath("userData"));
     if (preference) agentSlots.configure(preference.limits, preference.savedAt);
     loadRecentBoards();
+    const recentUsageBoards = recentBoardNames;
+    importingApplicationUsage = Promise.resolve().then(() => profileUsage().importRecent(recentUsageBoards))
+      .catch(error => console.warn("Could not import recent project token statistics.", error))
+      .finally(() => { importingApplicationUsage = undefined; });
     try {
       commonCodexUsage().register(readKnownRecentBoards(app.getPath("appData"), app.getPath("userData")).map(projectPath));
     } catch (error) {
@@ -7107,6 +7140,15 @@ else {
       for (const watch of subscriptions.values()) {
         const project = watch.board.project;
         try {
+          const stamp = (name: string) => statSync(join(project, ".tasks", name), { throwIfNoEntry: false })?.mtimeMs ?? 0;
+          if (watch.tabs.size) {
+            // Also capture reports written by another profile or a direct board CLI.
+            const usageStamp = [stamp("board.json"), stamp("manager-usage")].join(":");
+            if (usageStamp !== watch.statisticsStamp) {
+              watch.statisticsStamp = usageStamp;
+              void collectProjectUsage(project, true);
+            }
+          }
           if (watch.unreadMigrationNeeded && !watch.unreadMigration && watch.tabs.size) boardUnread(project);
           const entries = agentSlots.entries(project);
           const context = entries.find(entry => entry.task === "manager:dialogue");
@@ -7115,7 +7157,6 @@ else {
           const live = context?.owner !== process.pid ? context?.state?.live : undefined;
           const backgroundLive = background?.owner !== process.pid ? background?.state?.live : undefined;
           const goalLive = goalContext?.owner !== process.pid ? goalContext?.state?.live : undefined;
-          const stamp = (name: string) => statSync(join(project, ".tasks", name), { throwIfNoEntry: false })?.mtimeMs ?? 0;
           const previous = watch.shared;
           const budget = JSON.stringify(boardCodexBudget(project, watch.board.settings));
           if (budget !== watch.lastBudget) {
