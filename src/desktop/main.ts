@@ -22,6 +22,7 @@ import { exhaustExecutorRoutingRetry, forgetExecutor, isRuntimeRecord, matchesQu
 import type { RuntimeEntry } from "./board-runtime.ts";
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, Notification, protocol, session, shell, Tray } from "electron";
 import type { IpcMainInvokeEvent, MessageBoxOptions } from "electron";
+import { showServerBoards } from "./server-boards.ts";
 import { hash, randomUUID } from "node:crypto";
 import { serialize } from "node:v8";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
@@ -1153,6 +1154,10 @@ ipcMain.handle("board:closeTab", async (event, project: unknown) => {
   if (tab) await closeTab(owner, tab);
 });
 ipcMain.handle("board:open", async event => pickProject(stateOf(event)));
+ipcMain.handle("board:openServer", event => {
+  stateOf(event);
+  return showServerBoards();
+});
 
 interface PastedFile {
   name: string;

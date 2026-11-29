@@ -46,6 +46,8 @@ import { syncTaskStatusNotices } from "../desktop/manager-history.ts";
 import { syncSettingsNotices } from "../desktop/settings-notices.ts";
 import { cachedTaskLimits, readProfileTaskLimits } from "../desktop/agent-limits.ts";
 import { deferExecutor, forgetExecutor, linkQueuedExecutor, matchesQueuedExecutor, preserveLegacyFirstLaunch, queueEarlyExecutor, registerRuntime, runtimeEntries } from "../desktop/board-runtime.ts";
+import { migrateSharedBoard, migrateSharedBoardChat, sharedBoardRequest } from "./shared-board.ts";
+import { drainSharedQueue, runSharedCard } from "./shared-board-run.ts";
 
 const taskActions = new Set(["approve", "return-to-draft", "request-changes", "cancel", "comment", "progress", "checklist", "pause", "block", "resume", "unblock", "update"]);
 const help = [
@@ -61,6 +63,10 @@ const help = [
   "          metrics [TASK-ID] (cycle time, submissions, returns, and known token usage)",
   "          project-usage (all available project token usage, including archived tasks and manager)",
   "          manager-usage (known board manager token usage) or manager-usage --stdin (record a run snapshot)",
+  "          server ROUTE [--stdin] (shared board API), server-import BOARD-ID (copy a local board)",
+  "          server-import-chat BOARD-ID --stdin (source UUID, user, client, optional consent)",
+  "          server-run BOARD-ID --stdin (card id, revision, absolute executable, args; local --project)",
+  "          server-drain BOARD-ID --stdin (local executable and args for pending queue items)",
   "          message TASK-ID --stdin (text, optional kind), messages TASK-ID (optional afterSequence with --stdin), manager-inbox",
   "          spawn-child PARENT --stdin (key, basis, title, description, criteria, expertTeam; optional existingId and dependencies)",
   "          tool-request TASK-ID --stdin (server, tool, reason), tool-grant TASK-ID --stdin (revision, server, tool; restart required)",
@@ -1330,6 +1336,26 @@ async function main() {
     if (values.archived && command !== "list") throw new TaskboardError("INVALID_INPUT", "Use --archived with list.");
     if (values.tag !== undefined && command !== "list") throw new TaskboardError("INVALID_INPUT", "Use --tag with list.");
     const input = readInput(values.stdin, values["input-file"]);
+    if (["server", "server-import", "server-import-chat", "server-run", "server-drain"].includes(command)) {
+      if (!id || (command === "server-import" && Object.keys(input).length)) {
+        throw new TaskboardError("INVALID_INPUT", "Provide the server route or destination board ID.");
+      }
+      const project = values.project ?? process.cwd();
+      let data;
+      if (command === "server") {
+        data = await sharedBoardRequest(id, input);
+      } else if (command === "server-import") {
+        data = await migrateSharedBoard(project, id);
+      } else if (command === "server-import-chat") {
+        data = await migrateSharedBoardChat(project, id, input);
+      } else if (command === "server-run") {
+        data = await runSharedCard(project, id, input);
+      } else {
+        data = await drainSharedQueue(project, id, input);
+      }
+      send({ ok: true, data });
+      return;
+    }
     const location = locateBoard(values.project ?? process.cwd(), command === "init", command === "init" && input.git === true && input.boardType !== "manual", command === "init" && input.boardType === "manual");
     if (command !== "init") guardManual(readBoardSettings(location), command, input);
     if (["worklog-migrate", "recover-test-data"].includes(command) && values.project !== location.root) {

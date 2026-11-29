@@ -582,6 +582,11 @@ function openSettingsMenu(last = false) {
     trigger.focus();
     return backupSettings();
   });
+  const server = button(() => t("server.open"), () => {
+    menu.hidePopover();
+    trigger.focus();
+    return api.openServerBoards();
+  });
   const update = button(() => t("updates.download"), () => {
     menu.hidePopover();
     trigger.focus();
@@ -595,6 +600,7 @@ function openSettingsMenu(last = false) {
   for (const [id, item] of [
     ["app", app],
     ["board", board],
+    ["server", server],
     ["backups", backups],
     ["statistics", statistics],
     ["update", update],
@@ -7260,6 +7266,7 @@ byId("notifications").addEventListener("toggle", event => {
   if (event.newState === "open") renderNotifications();
 });
 byId("welcome-open").addEventListener("click", protect(() => api.open()));
+byId("welcome-server").addEventListener("click", protect(() => api.openServerBoards()));
 byId("welcome-restore").addEventListener("click", protect(backupSettings));
 byId("notice-close").addEventListener("click", () => {
   if (displayedBoardError) dismissedBoardErrors.set(frame.project, displayedBoardError);
