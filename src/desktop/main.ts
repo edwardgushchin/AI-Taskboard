@@ -4611,7 +4611,9 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
               waitWork.abort();
               waitWork = new AbortController();
               if (receipt && !await receipt.promise) {
-                throw new Error(t(messageId && unsavedSteering.has(messageId) ? "ui.manager_history_save_failed" :
+                const historySaveFailed = messageId && unsavedSteering.has(messageId);
+                if (!historySaveFailed && signal.reason === quotaInterruption) throw quotaInterruption;
+                throw new Error(t(historySaveFailed ? "ui.manager_history_save_failed" :
                   "ui.the_active_reply_ended_before_the_message_was_de_d8eae951"));
               }
               if (messageId) {

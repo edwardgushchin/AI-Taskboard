@@ -26,12 +26,17 @@ const initialText = "Сообщение менеджеру с вложением
 const editedText = "Уточнённое сообщение с вложением";
 const raceText = "Гонка перед началом ответа";
 const tailText = "Следующее сообщение";
+const activeText = "Исходный активный ответ";
+const steerHeadText = "Первое сообщение в очереди";
+const steerText = "Отправить сейчас с вложением";
+const steerTailText = "Третье сообщение в очереди";
 const failedText = "Окончательный отказ";
 const refusal = "Fixture rejected the manager request";
 const unacceptedActivity = "Fixture output from unconfirmed turn";
 const quotaLabel = "Ожидает сброса лимита";
 const calls = [];
 const accepted = [];
+const steerReplies = [];
 const results = [];
 let quota = saving ? 0 : undefined;
 let rejectBeforeStart = true;
@@ -240,6 +245,19 @@ function loadFixture() {
       session.onTurnAccepted(thread, "turn-" + id);
       accepted.push({ id, prompt, images });
       session.onMessage(id);
+      if (prompt === activeText) {
+        session.onControl({
+          async interrupt() {},
+          async steer(steerPrompt, steerImages, steerId) {
+            if (steerId) {
+              // Let the caller reach its receipt wait after this successful turn/steer response.
+              setImmediate(() => steerReplies.push({ id: steerId, prompt: steerPrompt, images: steerImages }));
+            }
+          },
+        }, "Fixture");
+        signal.throwIfAborted();
+        await new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+      }
       return { text: "Получено: " + prompt, model: "Fixture" };
     },
   };
@@ -369,6 +387,8 @@ async function verifyResume(first, second) {
   assert.equal(calls.filter(call => call.id === deferred[1].id).length, 1);
   pass("После сброса при включённом авторежиме оба сообщения приняты по одному разу в исходном порядке. Первая попытка гонки не была принята.");
 
+  await verifySteering(first, second);
+
   await submit(first, failedText);
   await eventually("permanent refusal in both windows", async () =>
     (await Promise.all(windows.map(rows))).every(jobs =>
@@ -377,6 +397,71 @@ async function verifyResume(first, second) {
   assert.equal(failed.failed, true);
   assert.equal(accepted.some(entry => entry.id === failed.id), false);
   pass("Фактический окончательный отказ сохраняется как «Не отправлено» с кнопкой «Повторить» в обоих окнах.");
+}
+
+async function verifySteering(first, second) {
+  const windows = [first, second];
+  await submit(first, activeText);
+  const activeTurn = await eventually("provider accepted the original dialogue", () =>
+    accepted.find(entry => entry.prompt === activeText));
+  await eventually("active original dialogue in the steering window", async () =>
+    (await boardFrame(second)).managerRun?.phase === "running" &&
+    await render(second, "Boolean(document.querySelector('#board-draft .chat-thinking'))"));
+
+  await submit(first, steerHeadText);
+  await eventually("head before steering", async () => (await queue(first)).length === 1);
+  await submit(second, steerText, true);
+  await eventually("middle message before steering", async () => (await queue(first)).length === 2);
+  await submit(first, steerTailText);
+  await eventually("three queued rows in the steering window", async () => (await rows(second)).length === 3);
+  const pending = await queue(first);
+  assert.deepEqual(pending.map(job => job.draft), [steerHeadText, steerText, steerTailText]);
+  const [, selected] = pending;
+  assert.deepEqual(Buffer.from(selected.files[0].bytes), Buffer.from(picture, "base64"));
+
+  await action(second, steerText, "Отправить сейчас");
+  const steerReply = await eventually("turn/steer replied before the delivery receipt", () => steerReplies[0]);
+  assert.equal(steerReply.id, selected.id);
+  assert.equal(JSON.parse(steerReply.prompt).latestUserMessage.text, steerText);
+  assert.deepEqual(steerReply.images, [expectedImage]);
+  assert.equal((await queue(first))[1].inFlight, true);
+  assert.ok(!JSON.stringify(await dialogue(second)).includes(selected.id));
+
+  quota = 0;
+  await globalThis.managerQuotaApp.refresh();
+  await expectWaiting(windows, steerHeadText, steerText, steerTailText);
+  const restored = await eventually("steering and dialogue claims released", async () => {
+    const jobs = await queue(first);
+    if (jobs.length === 3 && jobs.every(job => !job.inFlight) && !(await boardFrame(first)).managerBusy) {
+      return jobs;
+    }
+  });
+  assert.deepEqual(restored, pending);
+  const steeringError = await render(second, `({
+    error: document.querySelector('#board-draft .draft-progress:not([hidden])')?.innerText,
+    failed: Boolean(document.querySelector('#board-draft .board-queued-failed')),
+  })`);
+  assert.equal(steeringError.error, undefined, "Quota during receipt wait in the steering window must stay quiet");
+  assert.equal(steeringError.failed, false);
+  assert.ok(!JSON.stringify(await dialogue(second)).includes(selected.id));
+  assert.equal(steerReplies.length, 1);
+  const acceptedBeforeReset = accepted.length;
+  assert.equal(accepted.filter(entry => entry.id === activeTurn.id).length, 1);
+  assert.ok(pending.every(job => !calls.some(call => call.id === job.id)));
+  pass("После успешного ответа turn/steer квота исчерпалась до onMessage. В двух окнах запись осталась второй с тем же ID и PNG. В окне отправки нет ошибки, в истории нет неподтверждённой реплики.");
+
+  quota = 60;
+  await globalThis.managerQuotaApp.refresh();
+  await eventually("the three steering-race records are delivered after quota recovery", async () =>
+    accepted.length === acceptedBeforeReset + pending.length &&
+    (await queue(first)).length === 0 && (await queue(second)).length === 0);
+  assert.deepEqual(accepted.slice(acceptedBeforeReset).map(entry => entry.id), pending.map(job => job.id));
+  assert.deepEqual(accepted.find(entry => entry.id === selected.id).images, [expectedImage]);
+  assert.equal(calls.filter(call => call.id === selected.id).length, 1);
+  assert.equal(accepted.filter(entry => entry.id === selected.id).length, 1);
+  assert.equal(accepted.filter(entry => entry.id === activeTurn.id).length, 1);
+  assert.equal(steerReplies.length, 1);
+  pass("После сброса три записи приняты по одному разу в исходном порядке. Вложение сохранилось, принятый исходный ход не отправлен повторно.");
 }
 
 async function run() {
