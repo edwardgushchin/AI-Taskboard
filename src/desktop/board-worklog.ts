@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstatSync, readdirSync, statSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, win32 } from "node:path";
+import { readdirSync, statSync } from "node:fs";
+import { isAbsolute, join, relative, resolve, win32 } from "node:path";
 import { redactSecrets } from "../cli/redact.ts";
 import { directory, exists, readJson, removeFile, withLock, writeJson } from "../cli/storage.ts";
-import { appendWorklogBlocks, maxWorklogPartBytes, readWorklogBytes, readWorklogPart, worklogParts } from "../cli/worklog-files.ts";
+import { ensureWorklogSqlite } from "../cli/worklog-migration.ts";
+import { insertWorklogBlocks, prepareWorklogMonth, scheduleWorklogArchive, WorklogConflict, WorklogCorrectionError } from "../cli/worklog-sqlite.ts";
 import type { BoardMcpTool } from "./board-mcp.ts";
 import type { CliReply } from "./cli.ts";
 import type { RpcMessage } from "./codex-rpc.ts";
@@ -196,22 +197,6 @@ function entryId({ threadId, turnId }: Binding, index = 0) {
 const marker = (id: string) => "<!-- codex-worklog-entry:" + id + " -->";
 export class InvalidWorklogSubmission extends Error {}
 
-type IndexedPart = { version: string; ids: Set<string> };
-// Keep only IDs from the most recently used journal in this process or Worker.
-const history = { root: "", parts: new Map<string, IndexedPart>() };
-
-function partVersion(path: string) {
-  const stat = lstatSync(path, { bigint: true });
-  if (!stat.isFile()) throw new Error("Expected a regular Worklog part.");
-  return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
-}
-
-function indexMarkers(text: string, ids: Set<string>) {
-  for (const match of text.matchAll(/<!-- codex-worklog-entry:([0-9a-f]{24}) -->/g)) {
-    ids.add(match[1]!);
-  }
-}
-
 function renderBlock(staged: Staged, entry: Entry, id: string) {
   const { stamp, threadId, turnId, role, taskId, submission } = staged;
   const ru = submission.language.toLowerCase().split("-")[0] === "ru";
@@ -241,82 +226,32 @@ function renderBlock(staged: Staged, entry: Entry, id: string) {
   ].join("\n");
 }
 
-function save(project: string, staged: Staged) {
+function save(project: string, staged: Staged, scheduleArchive: boolean) {
   const day = staged.stamp.slice(0, 10);
-  const board = join(project, ".tasks");
-  const root = join(board, "worklog");
-  directory(board);
-  directory(root, true);
+  const root = ensureWorklogSqlite(project);
   const entry_ids = staged.submission.entries.map((_entry, index) => entryId(staged, index));
-  const path = withLock(root, () => {
-    const blocks = staged.submission.entries.map((entry, index) => renderBlock(staged, entry, entry_ids[index]!));
-    const fact = staged.turnId.includes("_fact_");
-    const missing = new Set(staged.submission.entries.flatMap(entry => entry.supersedes));
-    const read = (file: string, limit?: number) => {
-      directory(dirname(dirname(file)));
-      directory(dirname(file));
-      return readWorklogPart(file, limit);
-    };
-    // Identity, not delivery date, owns the record. Compare the whole block other than its timestamp.
-    const parts = worklogParts(root);
-    const latest = parts.findLast(part => part.day === day);
-    let latestBytes: Buffer | undefined;
-    const index = history.parts;
-    if (history.root !== root) {
-      index.clear();
-      history.root = root;
-    }
-    const paths = new Set(parts.map(part => part.path));
-    for (const path of index.keys()) {
-      if (!paths.has(path)) index.delete(path);
-    }
-    for (const part of parts) {
-      directory(dirname(dirname(part.path)));
-      directory(dirname(part.path));
-      const version = partVersion(part.path);
-      let prior: string | undefined;
-      let indexed = index.get(part.path);
-      if (indexed?.version !== version) {
-        const bytes = readWorklogBytes(part.path);
-        if (part === latest) latestBytes = bytes;
-        prior = bytes.toString("utf8");
-        const ids = new Set<string>();
-        indexMarkers(prior, ids);
-        indexed = { version, ids };
-        index.set(part.path, indexed);
-      }
-      if (!entry_ids.some(id => indexed.ids.has(id))) continue;
-      prior ??= readWorklogPart(part.path);
-      if (!blocks.every(block => prior.includes(block.slice(block.indexOf(" — "))))) throw new InvalidWorklogSubmission(
-        fact ? "Conflicting Worklog event identity." : "This turn already has a different Worklog submission.");
-      return part.path;
-    }
-    if (missing.size) {
-      if (entry_ids.some(id => missing.has(id))) throw new InvalidWorklogSubmission("Worklog entries cannot supersede their own submission.");
-      let days = 0;
-      let remaining = 4 * maxWorklogPartBytes;
-      for (const part of parts) {
-        if (++days > 4096 || remaining <= 0) throw new InvalidWorklogSubmission("Worklog corrections exceed the history lookup limit.");
-        const previous = read(part.path, Math.min(maxWorklogPartBytes, remaining));
-        remaining -= Buffer.byteLength(previous);
-        for (const id of missing) if (previous.includes(marker(id))) missing.delete(id);
-        if (!missing.size) break;
-      }
-      if (missing.size) throw new InvalidWorklogSubmission("The entry to supersede is missing in this board's Worklog.");
-    }
-    const added = blocks.join("");
-    const { path } = appendWorklogBlocks(root, day, [added], latest && { ...latest, bytes: latestBytes });
-    // Publish the new IDs only after the atomic replacement succeeds.
-    const version = partVersion(path);
-    const ids = index.get(path)?.ids ?? new Set<string>();
-    indexMarkers(added, ids);
-    index.set(path, { version, ids });
-    return path;
+  const blocks = staged.submission.entries.map((entry, index) => {
+    const id = entry_ids[index]!;
+    return { id, day, text: renderBlock(staged, entry, id).slice(1) };
   });
-  return { recorded: true, staged: false, entry_ids, path };
+  const supersedes = staged.submission.entries.flatMap(entry => entry.supersedes);
+  const restored = prepareWorklogMonth(root, day.slice(0, 7));
+  try {
+    const { path } = withLock(root, () => insertWorklogBlocks(root, blocks, { replay: true, supersedes, restored }));
+    if (scheduleArchive) scheduleWorklogArchive(root);
+    return { recorded: true, staged: false, entry_ids, path };
+  } catch (error) {
+    if (error instanceof WorklogConflict) {
+      const detail = staged.turnId.includes("_fact_")
+        ? "Conflicting Worklog event identity." : "This turn already has a different Worklog submission.";
+      throw new InvalidWorklogSubmission(detail + " " + error.message);
+    }
+    if (error instanceof WorklogCorrectionError) throw new InvalidWorklogSubmission(error.message);
+    throw error;
+  }
 }
 
-export function worklogStorage(project: string) {
+export function worklogStorage(project: string, scheduleArchive = true) {
   const pendingRoot = join(project, ".tasks", "pending");
   const pendingPath = (binding: Binding) => join(pendingRoot, "worklog-" + entryId(binding) + ".json");
   const recover = (path: string): Staged => {
@@ -333,31 +268,28 @@ export function worklogStorage(project: string) {
     return { threadId, turnId, stamp, role: role as Role, taskId, submission };
   };
   const commit = (path: string, staged: Staged) => {
-    try {
-      const saved = save(project, staged);
-      removeFile(path);
-      return saved;
-    } catch (error) {
-      // Keep conflicting deliveries for diagnosis; never discard historical evidence.
-      throw error;
-    }
+    const saved = save(project, staged, scheduleArchive);
+    withLock(pendingRoot, () => {
+      if (exists(path) && JSON.stringify(recover(path)) === JSON.stringify(staged)) removeFile(path);
+    });
+    return saved;
   };
   const persist = (staged: Staged) => {
     directory(join(project, ".tasks"));
     directory(pendingRoot, true);
     const path = pendingPath(staged);
-    return withLock(pendingRoot, () => {
+    const delivery = withLock(pendingRoot, () => {
       if (exists(path)) {
         const pending = recover(path);
-        if (JSON.stringify(pending.submission) !== JSON.stringify(staged.submission)) {
+        if (JSON.stringify(pending.submission) !== JSON.stringify(submissionOf(staged.submission, project))) {
           throw new Error("This turn already has a different staged Worklog submission.");
         }
-        staged.stamp = pending.stamp;
-        return commit(path, pending);
+        return pending;
       }
       writeJson(path, staged);
-      return commit(path, staged);
+      return recover(path);
     });
+    return commit(path, delivery);
   };
   const retry = () => {
     if (!exists(pendingRoot)) return;
@@ -370,9 +302,8 @@ export function worklogStorage(project: string) {
         }).sort((a, b) => a.time - b.time || a.path.localeCompare(b.path));
       for (const { path } of files) {
         try {
-          withLock(pendingRoot, () => {
-            if (exists(path)) commit(path, recover(path));
-          });
+          const staged = withLock(pendingRoot, () => exists(path) ? recover(path) : undefined);
+          if (staged) commit(path, staged);
         } catch (error) {
           console.warn("Could not retry AI Taskboard Worklog:", (error as Error).message);
         }

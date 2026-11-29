@@ -1,10 +1,29 @@
 import { Worker } from "node:worker_threads";
+import { join } from "node:path";
+import { hasClosedWorklog } from "../cli/worklog-sqlite.ts";
 import { InvalidWorklogSubmission } from "./board-worklog.ts";
 import type { WorklogSaved, WorklogWrite } from "./board-worklog.ts";
 
 let worker: Worker | undefined;
 let next = 0;
-const pending = new Map<number, ReturnType<typeof Promise.withResolvers<WorklogSaved | undefined>>>();
+type Receipt = ReturnType<typeof Promise.withResolvers<WorklogSaved | undefined>>;
+const pending = new Map<number, Receipt & { project: string }>();
+const archiving = new Set<string>();
+
+export function backgroundWorklogArchive(project: string) {
+  if (archiving.has(project)) return;
+  try {
+    const archiveRoot = join(project, ".tasks", "worklog");
+    if (!hasClosedWorklog(archiveRoot)) return;
+    const worker = new Worker(new URL("./worklog-worker.ts", import.meta.url), { execArgv: [], workerData: { archiveRoot } });
+    archiving.add(project);
+    worker.once("error", error => console.warn("Could not archive AI Taskboard Worklog:", error.message));
+    worker.once("exit", () => archiving.delete(project));
+    worker.unref();
+  } catch (error) {
+    console.warn("Could not schedule AI Taskboard Worklog archive:", (error as Error).message);
+  }
+}
 
 export function backgroundWorklog(request: WorklogWrite) {
   try {
@@ -23,7 +42,10 @@ export function backgroundWorklog(request: WorklogWrite) {
         if (!receipt || worker !== instance) return;
         pending.delete(id);
         if (error) receipt.reject(invalid ? new InvalidWorklogSubmission(error) : new Error(error));
-        else receipt.resolve(saved);
+        else {
+          receipt.resolve(saved);
+          backgroundWorklogArchive(receipt.project);
+        }
         if (!pending.size) instance.unref();
       });
     }
@@ -31,7 +53,7 @@ export function backgroundWorklog(request: WorklogWrite) {
     const receipt = Promise.withResolvers<WorklogSaved | undefined>();
     worker.ref();
     worker.postMessage({ id, ...request });
-    pending.set(id, receipt);
+    pending.set(id, { ...receipt, project: request.project });
     return receipt.promise;
   } catch (error) {
     if (!pending.size) worker?.unref();

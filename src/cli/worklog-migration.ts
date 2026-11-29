@@ -1,102 +1,191 @@
 import { createHash } from "node:crypto";
 import { globSync, lstatSync, readdirSync, rmdirSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { directory, exists, locateBoard, readBinary, removeFile, withLock } from "./storage.ts";
-import { appendWorklogBlocks, readWorklogPart, worklogParts } from "./worklog-files.ts";
+import { dirname, join, relative } from "node:path";
+import { gunzipSync } from "node:zlib";
+import { directory, exists, locateBoard, readBinary, removeFile, withLock, writeAtomic, writeJson } from "./storage.ts";
+import { insertWorklogBlocks, readWorklogBlocks, scheduleWorklogArchive, WorklogConflict, worklogHash } from "./worklog-sqlite.ts";
+import type { WorklogBlock } from "./worklog-sqlite.ts";
 
-const hash = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
-const entry = /<!-- codex-worklog-entry:([0-9a-f]{24}) -->/g;
-function blocks(text: string) {
-  const starts = [...text.matchAll(/^## /gm)].map(match => match.index!);
-  if (!starts.length && text.trim().split(/\r?\n/).length > 1) throw new Error("Legacy diary has unrecognized content.");
-  return starts.map((start, index) => {
-    const content = text.slice(start, starts[index + 1] ?? text.length).trimEnd() + "\n";
-    const ids = [...content.matchAll(entry)].map(match => match[1]!);
-    if (ids.length !== 1) throw new Error("Legacy block must have exactly one entry identity.");
-    return { id: ids[0]!, content };
+const decoder = new TextDecoder("utf-8", { fatal: true });
+const marker = /<!-- codex-worklog-entry:([0-9a-f]{24}) -->/g;
+const dailyName = /^(\d{4}-\d{2}-\d{2})(?:\.part-([2-9]|[1-9]\d+))?\.md$/;
+
+function parseDiary(bytes: Buffer, day: string, path: string): WorklogBlock[] {
+  const text = decoder.decode(bytes);
+  const lineEnd = text.indexOf("\n");
+  if (lineEnd < 0 || text.slice(0, lineEnd).replace(/\r$/, "") !== "# Codex Worklog — " + day) {
+    throw new Error("Invalid Worklog diary header: " + path);
+  }
+  const blocks: WorklogBlock[] = [];
+  const headings = text.matchAll(/^## /gm);
+  let heading = headings.next().value;
+  if (text.slice(lineEnd + 1, heading?.index ?? text.length).trim()) {
+    throw new Error("Unrecognized Worklog diary content: " + path);
+  }
+  while (heading) {
+    const start = heading.index;
+    heading = headings.next().value;
+    // Blank separator lines belong to the diary. Keep all lines within the block,
+    // including text after an entry marker in legacy diaries.
+    const block = text.slice(start, heading?.index ?? text.length).replace(/(?<=\n)(?:[ \t]*\r?\n)+$/, "");
+    const identities = [...block.matchAll(marker)];
+    if (identities.length !== 1) {
+      throw new Error("Unrecognized Worklog block: " + path);
+    }
+    blocks.push({ id: identities[0]![1]!, day, text: block });
+  }
+  return blocks;
+}
+
+function dailyFiles(root: string) {
+  if (!exists(root)) return [];
+  directory(root);
+  return globSync("[0-9][0-9][0-9][0-9]/[0-9][0-9]/*.md", { cwd: root }).map(file => {
+    const [year, month, name] = file.split(/[/\\]/);
+    const path = join(root, file);
+    directory(join(root, year!));
+    directory(dirname(path));
+    const match = dailyName.exec(name!);
+    const day = match?.[1];
+    const part = Number(match?.[2] ?? 1);
+    if (!day || !day.startsWith(year + "-" + month + "-") ||
+        !Number.isFinite(Date.parse(day)) || new Date(day).toISOString().slice(0, 10) !== day ||
+        !Number.isSafeInteger(part)) {
+      throw new Error("Unrecognized Worklog diary filename: " + path);
+    }
+    return { path, day, part };
+  }).sort((a, b) => a.day.localeCompare(b.day) || a.part - b.part);
+}
+
+function legacyRoots(project: string) {
+  return [join(project, ".dev-diary"), ...[".worktrees", ".taskboard-worktrees", ".tasks/worktrees"].flatMap(name => {
+    const parent = join(project, name);
+    if (!exists(parent)) return [];
+    directory(parent);
+    return readdirSync(parent).flatMap(name => {
+      const child = join(parent, name);
+      const entry = lstatSync(child, { throwIfNoEntry: false });
+      if (entry?.isSymbolicLink()) throw new Error("Refusing linked legacy worktree: " + child);
+      return entry?.isDirectory() ? [join(child, ".dev-diary")] : [];
+    });
+  })];
+}
+
+function migrateLocked(project: string, root: string, sources?: string[]) {
+  const backupRoot = join(root, "markdown-backup");
+  const archiveDir = join(root, "archive");
+  const snapshot = join(archiveDir, "2026-11-17.before-cleanup.md.gz");
+  const files: ReturnType<typeof dailyFiles> = [];
+  if (!sources && exists(archiveDir)) {
+    directory(archiveDir);
+    if (exists(snapshot)) files.push({ path: snapshot, day: "2026-11-17", part: 0 });
+  }
+  if (!sources) files.push(...dailyFiles(root));
+  for (const source of sources ?? legacyRoots(project)) files.push(...dailyFiles(source));
+
+  const report = [];
+  const known = new Map<string, WorklogBlock>();
+  const months = new Map<string, WorklogBlock[]>();
+  for (const { path, day, part } of files) {
+    const bytes = readBinary(path);
+    const sha256 = worklogHash(bytes);
+    const blocks = parseDiary(part === 0 ? gunzipSync(bytes) : bytes, day, path);
+    const month = day.slice(0, 7);
+    const incoming = months.get(month) ?? [];
+    months.set(month, incoming);
+    for (const block of blocks) {
+      const existing = known.get(block.id);
+      if (!existing) {
+        known.set(block.id, block);
+        incoming.push(block);
+      } else if (existing.day !== block.day || existing.text !== block.text) {
+        throw new WorklogConflict(block.id);
+      }
+    }
+    directory(backupRoot, true);
+    const backup = join(backupRoot, sha256 + (part === 0 ? ".md.gz" : ".md"));
+    if (!exists(backup)) writeAtomic(backup, bytes);
+    if (worklogHash(readBinary(backup)) !== sha256) throw new Error("Worklog backup verification failed: " + backup);
+    report.push({ source: path, backup, sha256, verified: blocks.length });
+  }
+  for (const row of report) {
+    if (worklogHash(readBinary(row.source)) !== row.sha256) {
+      throw new Error("Worklog diary changed during migration: " + row.source);
+    }
+  }
+  const monthly = [];
+  for (const [month, blocks] of [...months].sort(([a], [b]) => a.localeCompare(b))) {
+    if (!blocks.length) continue;
+    const { path: destination, added } = insertWorklogBlocks(root, blocks);
+    const digest = createHash("sha256");
+    for (const block of [...blocks].sort((a, b) => a.id.localeCompare(b.id))) {
+      digest.update(block.id + "\0" + worklogHash(block.text) + "\n");
+    }
+    monthly.push({ month, destination, added, verified: blocks.length, sha256: digest.digest("hex") });
+  }
+  return { sources: report, months: monthly };
+}
+
+const manifestPath = (root: string) => join(root, "markdown-migration.json");
+
+function saveManifest(root: string, result: ReturnType<typeof migrateLocked>) {
+  writeJson(manifestPath(root), {
+    version: 1,
+    sources: result.sources.map(({ source, backup, ...row }) => ({
+      ...row, source: relative(root, source), backup: relative(root, backup),
+    })),
+    months: result.months.map(({ month, verified, sha256 }) => ({ month, verified, sha256 })),
   });
 }
 
-function canonicalBlocks(root: string) {
-  const known = new Map<string, string>();
-  for (const { path } of worklogParts(root)) {
-    directory(dirname(dirname(path)));
-    directory(dirname(path));
-    for (const block of blocks(readWorklogPart(path))) {
-      if (known.has(block.id)) throw new Error("WORKLOG_ID_CONFLICT: duplicate canonical identity " + block.id);
-      known.set(block.id, block.content);
-    }
-  }
-  return known;
+// Publish the migration receipt only after backup and verification succeed.
+export function ensureWorklogSqlite(project: string, root = join(project, ".tasks", "worklog")) {
+  directory(dirname(root));
+  directory(root, true);
+  if (exists(manifestPath(root))) return root;
+  withLock(root, () => {
+    if (!exists(manifestPath(root))) saveManifest(root, migrateLocked(project, root));
+  });
+  return root;
 }
 
-// Source files are never deleted here. Cleanup must separately confirm the copy.
 export function migrateWorklog(project: string, sources?: string[]) {
   const location = locateBoard(project);
   const root = join(location.directory, "worklog");
   directory(location.directory);
   directory(root, true);
-  const roots = sources ?? [join(location.root, ".dev-diary"), ...[".worktrees", ".taskboard-worktrees", ".tasks/worktrees"].flatMap(name => {
-    const parent = join(location.root, name);
-    if (!exists(parent)) return [];
-    directory(parent);
-    return readdirSync(parent).flatMap(name => {
-      const child = join(parent, name);
-      if (lstatSync(child).isSymbolicLink()) throw new Error("Refusing linked legacy worktree: " + child);
-      return lstatSync(child).isDirectory() ? [join(child, ".dev-diary")] : [];
-    });
-  })];
-  const report: { source: string; sha256: string; destination: string; before: string; after: string; added: number; verified: number }[] = [];
-  for (const source of roots) {
-    if (!exists(source)) continue;
-    directory(source);
-    for (const file of globSync("[0-9][0-9][0-9][0-9]/[0-9][0-9]/????-??-??.md", { cwd: source })) {
-      const parts = file.split(/[/\\]/);
-      directory(join(source, parts[0]!)); directory(join(source, parts[0]!, parts[1]!));
-      const path = join(source, file);
-      if (!lstatSync(path).isFile() || lstatSync(path).isSymbolicLink()) throw new Error("Refusing linked legacy diary: " + path);
-      const bytes = readBinary(path);
-      const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-      const day = parts[2]!.slice(0, 10);
-      if (!text.startsWith("# Codex Worklog — " + day)) throw new Error("Invalid legacy diary header: " + path);
-      const incoming = blocks(text);
-      withLock(root, () => {
-        const known = canonicalBlocks(root);
-        const missing: string[] = [];
-        for (const block of incoming) {
-          const previous = known.get(block.id);
-          if (previous !== undefined && previous !== block.content) throw new Error("WORKLOG_ID_CONFLICT: " + block.id + " in " + path);
-          if (previous === undefined) { missing.push("\n" + block.content); known.set(block.id, block.content); }
-        }
-        if (!readBinary(path).equals(bytes)) throw new Error("Legacy diary changed during migration: " + path);
-        const { path: destination, before, after } = appendWorklogBlocks(root, day, missing);
-        const saved = missing.length ? canonicalBlocks(root) : known;
-        if (incoming.some(block => saved.get(block.id) !== block.content)) throw new Error("Worklog migration verification failed: " + path);
-        report.push({ source: path, sha256: hash(bytes), destination, before: hash(before), after: hash(after), added: missing.length, verified: incoming.length });
-      });
-    }
-  }
+  const report = withLock(root, () => {
+    if (sources && !exists(manifestPath(root))) saveManifest(root, migrateLocked(location.root, root));
+    const result = migrateLocked(location.root, root, sources);
+    if (!sources) saveManifest(root, result);
+    return result;
+  });
+  scheduleWorklogArchive(root);
   return report;
+}
+
+export function readProjectWorklog(project: string, options?: Parameters<typeof readWorklogBlocks>[1]) {
+  const { root: projectRoot, directory: board } = locateBoard(project);
+  const root = ensureWorklogSqlite(projectRoot, join(board, "worklog"));
+  scheduleWorklogArchive(root);
+  return readWorklogBlocks(root, options);
 }
 
 // Only used after the lifecycle guard has excluded live worktree users.
 export function removeMigratedWorklog(project: string, source: string) {
   const report = migrateWorklog(project, [source]);
-  const root = join(locateBoard(project).directory, "worklog");
-  withLock(root, () => {
-    const saved = canonicalBlocks(root);
-    for (const row of report) {
-      if (hash(readBinary(row.source)) !== row.sha256) throw new Error("Legacy diary changed before cleanup: " + row.source);
-      if (blocks(readBinary(row.source).toString("utf8")).some(block => saved.get(block.id) !== block.content)) throw new Error("Legacy diary is not fully preserved: " + row.source);
+  for (const row of report.sources) {
+    if (worklogHash(readBinary(row.source)) !== row.sha256) {
+      throw new Error("Legacy diary changed before cleanup: " + row.source);
     }
-    for (const row of report) removeFile(row.source);
-  });
+  }
+  for (const row of report.sources) removeFile(row.source);
   const empty = (path: string) => {
     if (!exists(path)) return;
     directory(path);
     for (const name of readdirSync(path)) {
       const child = join(path, name);
-      if (lstatSync(child).isDirectory() && !lstatSync(child).isSymbolicLink()) empty(child);
+      if (lstatSync(child).isDirectory()) empty(child);
     }
     if (!readdirSync(path).length) rmdirSync(path);
   };
