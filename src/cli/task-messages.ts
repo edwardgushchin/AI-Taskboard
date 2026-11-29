@@ -45,7 +45,7 @@ function reviewerReturn(event: TaskEvent | undefined) {
 }
 
 export function currentReviewApproval(task: Task, settings?: Pick<BoardSettings, "reviewModeVersion">) {
-  if (task.status !== "review") return;
+  if (task.status !== "review" || task.expertPlanReview) return;
   return task.history.findLast(event => event.actor === "reviewer" && event.action === "review-approve" &&
     event.reviewApproval?.revision === task.revision &&
     (!settings || event.reviewApproval.reviewModeVersion === taskReviewModeVersion(task, settings)));

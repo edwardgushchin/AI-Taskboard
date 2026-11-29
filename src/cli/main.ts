@@ -172,7 +172,6 @@ function reviewWithSettings(store: BoardStore, task: Task, review: ReturnType<ty
     note.reviewMode === review.reviewMode && note.reviewModeVersion === review.reviewModeVersion &&
     note.targetHead === review.targetHead;
   return { ...review, ...(reviewNoted ? { reviewNoted: true } : {}), reviewTeam: task.expertTeam?.review,
-    ...(task.expertPlanReview ? { expertPlanPending: true as const } : {}),
     reviewDecision: reviewDecision || undefined, settings: {
     reviewMode: review.reviewMode,
     reviewModeVersion: review.reviewModeVersion,

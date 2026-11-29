@@ -255,6 +255,9 @@ function projectName() {
 }
 
 function boardError(error) {
+  if (error.code === "EXPERT_PLAN_STALE") {
+    return t("ui.expert_reassessment_waiting");
+  }
   if (error.code === "DRAFT_DISCUSSION_REQUIRED") {
     return t("draft_discussion.confirmation_required");
   }
@@ -1111,6 +1114,13 @@ function tagBadges(names) {
 }
 
 function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
+  const boardTask = frame.board?.tasks.find(card => card.id === task.id) ?? task;
+  if (boardTask.status === "review" && boardTask.expertPlanPending) {
+    const status = t(boardTask.expertPlanMissing ? "ui.expert_reassessment_blocked" : "ui.expert_reassessment_waiting");
+    if (target.firstElementChild || target.textContent !== status) target.textContent = status;
+    target.hidden = false;
+    return;
+  }
   const review = frame.reviewingTasks?.[task.id];
   const routingRetry = frame.routingRetries?.[task.id];
   const label = review === "reviewer" ? t("ui.reviewer_is_reviewing_d6afb5da") :
@@ -1125,7 +1135,6 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
     spinner.title = label;
     if (!spinner.parentNode) target.replaceChildren(spinner);
   } else {
-    const boardTask = frame.board?.tasks.find(card => card.id === task.id);
     const repair = boardTask?.acceptanceRepair;
     const hybridReview = task.status === "review" && (task.reviewModeOverride?.mode ?? frame.board?.settings.reviewMode) === "reviewer-human";
     const waitsForReview = frame.waitingReviewTasks?.includes(task.id);
@@ -1243,7 +1252,7 @@ function cardSignature(task, cover) {
     frame.runningTasks?.includes(task.id) ?? false, frame.waitingTasks?.includes(task.id) ?? false,
     frame.reviewingTasks?.[task.id], frame.waitingReviewTasks?.includes(task.id), frame.routingRetries?.[task.id],
     frame.budgetPausedTasks?.includes(task.id), task.status, task.mergeRepair, task.acceptanceRepair,
-    task.acceptanceWaitUnchanged, Boolean(task.codexThreadId),
+    task.acceptanceWaitUnchanged, task.expertPlanPending, task.expertPlanMissing, Boolean(task.codexThreadId),
     task.reviewModeOverride?.mode ?? frame.board?.settings.reviewMode, task.reviewApproved,
     task.unfinishedDependencies, task.blocked, task.subtasks?.map(entry => entry.done),
     task.attachments?.length, task.priority, task.dueDate, task.milestone, task.schedule, task.questionAudience,
@@ -3357,7 +3366,16 @@ function draftComposer() {
     progress.textContent = text;
     progress.hidden = !text;
   };
-  editor.reviewError = (error, id) => {
+  const isReassessmentNotice = (error, code) => code === "EXPERT_PLAN_STALE" ||
+    /(?:^|[\n:·]\s*)(?:EXPERT_PLAN_STALE\s*[:·]?\s*)?Reassess the expert plan against the current requirements before continuing\.$/.test(error ?? "");
+  editor.clearReassessmentNotice = () => {
+    if (isReassessmentNotice(progress.textContent)) message("");
+  };
+  editor.reviewError = (error, id, code) => {
+    if (isReassessmentNotice(error, code)) {
+      editor.clearReassessmentNotice();
+      return;
+    }
     if (error) {
       message(t("ui.automatic_review_was_interrupted_2fded29c") + "\n" + error);
       reviewErrorTask = id;
@@ -5301,6 +5319,29 @@ function acceptanceRepairStatus(repair) {
   return label ? t(label) : "";
 }
 
+function expertReassessmentStatus(id, revision, missing) {
+  const section = element("section", undefined, "sheet-section");
+  section.id = "expert-reassessment-status";
+  const status = element("p", () => t(missing ? "ui.expert_reassessment_blocked" : "ui.expert_reassessment_waiting"), "muted");
+  status.setAttribute("role", "status");
+  const help = missing ? "ui.expert_reassessment_blocked_help" : "ui.expert_reassessment_auto_help";
+  section.append(status, element("p", () => t(help), "muted"));
+  if (missing) section.append(element("p", missing, "muted"));
+  if (missing) {
+    const retry = button(() => t("ui.retry_expert_reassessment"), async () => {
+      retry.disabled = true;
+      try {
+        const result = await api.retryExpertReassessment(id, revision);
+        status.textContent = result.ok ? t("ui.expert_reassessment_queued") : boardError(result.error);
+      } finally {
+        retry.disabled = false;
+      }
+    });
+    section.append(retry);
+  }
+  return section;
+}
+
 async function showReview(task, messageDraft, acceptanceError) {
   if (task.acceptanceRepair) {
     taskInSheet = task;
@@ -5310,6 +5351,10 @@ async function showReview(task, messageDraft, acceptanceError) {
     });
     const status = element("p", acceptanceRepairStatus(task.acceptanceRepair), "muted");
     status.id = "acceptance-repair-status";
+    const card = frame.board?.tasks.find(entry => entry.id === task.id) ?? task;
+    if (card.expertPlanPending) {
+      editor.before(expertReassessmentStatus(task.id, card.revision, card.expertPlanMissing));
+    }
     editor.before(status);
     body.append(button(() => t("ui.work_activity_e01957b7"), () => showTask(task.id)));
     return;
@@ -5320,7 +5365,8 @@ async function showReview(task, messageDraft, acceptanceError) {
   task = { ...task, revision: review.revision, result: review.result };
   taskInSheet = task;
   const hybrid = review.reviewMode === "reviewer-human";
-  const canAccept = !review.pendingModeChanged && (!hybrid || review.pending || review.awaitingHumanAcceptance);
+  const canAccept = !review.expertPlanPending && !review.pendingModeChanged &&
+    (!hybrid || review.pending || review.awaitingHumanAcceptance);
   const decision = { revision: review.revision, targetHead: review.targetHead, reviewModeVersion: review.reviewModeVersion };
   const showReviewStatus = editor => {
     const card = frame.board?.tasks.find(entry => entry.id === task.id);
@@ -5328,6 +5374,10 @@ async function showReview(task, messageDraft, acceptanceError) {
       editor.before(acceptanceWaitDetails(card.acceptanceWait));
     }
     if (!canAccept) editor.querySelector("button[type=submit]").disabled = true;
+    if (review.expertPlanPending) {
+      editor.before(expertReassessmentStatus(task.id, review.revision, review.expertPlanMissing));
+      return;
+    }
     if (!hybrid || review.pendingModeChanged) return;
     editor.before(element("p", () => t(canAccept ? "ui.awaiting_human_acceptance" : "ui.awaiting_reviewer_approval"), "muted"));
   };
@@ -5421,7 +5471,9 @@ async function showReview(task, messageDraft, acceptanceError) {
   if (review.stale && !review.pending) {
     notice(t("ui.the_task_worktree_changed_submit_it_again_6605626c"));
     body.querySelector("button[type=submit]").disabled = true;
-  } else if (conflict || acceptanceError) notice(boardError(conflict ?? acceptanceError));
+  } else if (conflict || (acceptanceError && acceptanceError.code !== "EXPERT_PLAN_STALE")) {
+    notice(boardError(conflict ?? acceptanceError));
+  }
   if (canAccept) body.append(button(() => t("ui.use_an_existing_acceptance_commit_90cb1c90"), () => {
     form("review", () => (t("ui.existing_acceptance_commit_d9e22415")), [
       { name: "commit", label: () => (t("ui.full_commit_sha_79b43d04")), required: true },
@@ -7083,6 +7135,7 @@ function update(next) {
     for (const view of boardViews.values()) view.composer[0]?.updateManagerQuota(waiting);
   }
   render(cardLayout);
+  byId("board-composer").firstChild?.clearReassessmentNotice?.();
   syncBoardNotice(projectChanged);
   if (projectChanged || referenceNamesChanged) {
     syncBoardReferenceLinks(document, frame.boardReferenceNames ?? []);
@@ -7091,7 +7144,10 @@ function update(next) {
   if (tagsChanged && sheet.open && tagSettings) renderTagSettings(tagSettings);
   if (sheetKind === "review" && sheet.open && taskInSheet?.acceptanceRepair) {
     const current = frame.board?.tasks.find(task => task.id === taskInSheet.id);
-    if (current && (current.revision !== taskInSheet.revision || JSON.stringify(current.acceptanceRepair) !== JSON.stringify(taskInSheet.acceptanceRepair))) {
+    const previous = previousBoard?.tasks.find(task => task.id === current?.id);
+    if (current && (current.revision !== taskInSheet.revision || current.expertPlanPending !== previous?.expertPlanPending ||
+        current.expertPlanMissing !== previous?.expertPlanMissing ||
+        JSON.stringify(current.acceptanceRepair) !== JSON.stringify(taskInSheet.acceptanceRepair))) {
       if (current.acceptanceRepair) void showReview({ ...taskInSheet, ...current });
       else void showTask(current.id);
     } else if (current?.acceptanceRepair) {
@@ -7108,6 +7164,8 @@ function update(next) {
     const previousVersion = previous?.reviewModeOverride?.version ?? previousBoard?.settings.reviewModeVersion;
     const currentVersion = current?.reviewModeOverride?.version ?? frame.board?.settings.reviewModeVersion;
     if (current && (previousMode !== currentMode || current.acceptanceWaitUnchanged !== previous?.acceptanceWaitUnchanged ||
+        current.expertPlanPending !== previous?.expertPlanPending || current.expertPlanMissing !== previous?.expertPlanMissing ||
+        ((current.expertPlanPending || previous?.expertPlanPending) && current.revision !== previous?.revision) ||
         current.acceptanceWait?.fingerprint !== previous?.acceptanceWait?.fingerprint ||
         ((previousMode === "reviewer-human" || currentMode === "reviewer-human") &&
         (current.revision !== previous?.revision || current.reviewApproved !== previous?.reviewApproved ||

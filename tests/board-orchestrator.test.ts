@@ -66,6 +66,8 @@ const boardSource = stripTypeScriptTypes(source("board-actions.ts").replace(/^im
 const main = ts.createSourceFile("main.ts", source("main.ts"), ts.ScriptTarget.Latest, true);
 const dispatcherSource = stripTypeScriptTypes(main.statements.map(node => node.getText(main)).filter(text =>
   text.startsWith("const autoBoards =") || text.startsWith("const managerNoticeKey =") ||
+  text.startsWith("const planNoticeKey =") || text.startsWith("const expertReassessmentRetryDelay =") ||
+  text.startsWith("function autoBoardState(") ||
   text.startsWith("const queuedRecoveryDelay =") || text.startsWith("function nextDeferredExecutor(") ||
   text.startsWith("function scheduleAutoBoard(")).join("\n"));
 const handlerSource = stripTypeScriptTypes(main.statements.map(node => node.getText(main)).filter(text =>

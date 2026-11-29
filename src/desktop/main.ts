@@ -2052,13 +2052,27 @@ const agentSlots = createAgentSlots(true);
 type ExecutorContinuation = { afterDisconnect?: boolean; withoutProgress?: boolean };
 type ManagerInbox = NonNullable<Board["managerInbox"]>;
 const managerNoticeKey = ({ id, sequence }: ManagerInbox[number]) => id + ":" + sequence;
+const planNoticeKey = (task: Pick<Task, "id" | "revision">) => "expert-plan:" + task.id + ":" + task.revision;
+const expertReassessmentRetryDelay = 15_000;
+type ExpertReassessmentRetry = { notBefore: number; manual?: boolean };
 const autoBoards = new WeakMap<BoardWatch, {
   running: boolean; milestonesAt: number; dates: Map<number, string | null>; milestonesError?: string;
   launches: Set<string>; integrations: Set<string>; notices: Set<string>;
   approvalRetries: Map<string, number>;
   draftQuestionRetries: Map<string, number>;
+  expertReassessmentRetries: Map<string, ExpertReassessmentRetry>;
 }>();
 let schedulingAgentWork = false;
+
+function autoBoardState(watch: BoardWatch) {
+  let state = autoBoards.get(watch);
+  if (!state) {
+    state = { running: false, milestonesAt: 0, dates: new Map(), launches: new Set(), integrations: new Set(),
+      notices: new Set(), approvalRetries: new Map(), draftQuestionRetries: new Map(), expertReassessmentRetries: new Map() };
+    autoBoards.set(watch, state);
+  }
+  return state;
+}
 
 function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
   if (applicationUpdates.installing) {
@@ -2067,6 +2081,13 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
   if (quotaWait) return;
   const { project } = watch.board;
   if (boardBudgetFailure(project, watch.board.settings)) return;
+  const queue = autoBoardState(watch);
+  const reassessmentDue = (task: Board["tasks"][number], board: Board, at: number) => {
+    if (!task.expertPlanPending || (task.status === "review" && task.reviewPending)) return false;
+    const retry = queue.expertReassessmentRetries.get(planNoticeKey(task));
+    return (retry?.notBefore ?? 0) <= at &&
+      (retry?.manual || needsExpertReassessment(task, board.settings, at, board.tasks));
+  };
   const planned = (task: Board["tasks"][number], settings: BoardSettings) => task.mergeRepair || task.expertStage ||
     (!task.expertPlanPending && task.expertWorkPlanned && (task.schedule || taskReviewMode(task, settings) === "human" || task.expertReviewPlanned));
   const missingPlan = (task: Board["tasks"][number], settings: BoardSettings) => {
@@ -2086,19 +2107,12 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         (task.status === "ready" && (task.launchRequested || (task.schedule && !task.schedule.paused &&
           Date.parse(task.schedule.nextAt) <= now))) || task.discussionReturn !== undefined ||
         task.expertLaunchRequested || missingPlan(task, watch.board.settings) ||
-        needsExpertReassessment(task, watch.board.settings, now, watch.board.tasks)) &&
+        reassessmentDue(task, watch.board, now)) &&
         !agentSlots.entries(project).some(entry => entry.kind === "queue") &&
         !pendingReviewApprovals(watch.board).length &&
         !watch.board.managerInbox?.some(message => message.draftQuestion))) return;
-  let state = autoBoards.get(watch);
-  if (!state) {
-    state = { running: false, milestonesAt: 0, dates: new Map(), launches: new Set(), integrations: new Set(),
-      notices: new Set(), approvalRetries: new Map(), draftQuestionRetries: new Map() };
-    autoBoards.set(watch, state);
-  }
-  if (state.running) return;
-  state.running = true;
-  const queue = state;
+  if (queue.running) return;
+  queue.running = true;
   const failed = (error: string) => {
     broadcastBoardChat(project, "orchestrator-review-error", { error });
     boardWorkRequests.get(projectIdentity(project))?.automationEvent?.({ error });
@@ -2224,7 +2238,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
               queue.integrations.delete(attempt);
               continue;
             }
-            if (["REVISION_CONFLICT", "REVIEW_MODE_CHANGED", "HUMAN_ACCEPTANCE_REQUIRED"].includes(accepted.error.code)) continue;
+            if (["REVISION_CONFLICT", "REVIEW_MODE_CHANGED", "HUMAN_ACCEPTANCE_REQUIRED", "EXPERT_PLAN_STALE"].includes(accepted.error.code)) continue;
             if (accepted.error.code === "REVIEW_REQUIRED") {
               // Accept checks approval before the revision and status. A
               // concurrent decision can invalidate the approval we just read.
@@ -2296,9 +2310,12 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
             .catch(error => failed((error as Error).message));
         }
       }
-      const planNoticeKey = (task: Board["tasks"][number]) => "expert-plan:" + task.id + ":" + task.revision;
+      const pendingPlanKeys = new Set(board.tasks.filter(task => task.expertPlanPending).map(planNoticeKey));
+      for (const key of queue.expertReassessmentRetries.keys()) {
+        if (!pendingPlanKeys.has(key)) queue.expertReassessmentRetries.delete(key);
+      }
       const planning = board.tasks.filter(task => missingPlan(task, board.settings) ||
-        needsExpertReassessment(task, board.settings, now, board.tasks));
+        reassessmentDue(task, board, Date.now()));
       const planNotices = new Set(planning.map(planNoticeKey));
       for (const notice of queue.notices) {
         if (notice.startsWith("expert-plan:") && !planNotices.has(notice)) queue.notices.delete(notice);
@@ -2407,20 +2424,30 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         !goalQuestions.has(message.id + ":" + message.sequence)) : [];
       if ((addressed.length || needsPlan.length) && tab && !boardWorkRequests.has(key) &&
           !backgroundManagerRequests.has(key) && agentSlots.available(key, "manager", board.settings.taskLimits)) {
+        const reassessments = new Set(needsPlan.filter(task => task.status === "review" && task.expertPlanPending).map(planNoticeKey));
         const noticeKeys = [...addressed.map(notice => notice.id + ":" + notice.sequence),
-          ...needsPlan.map(planNoticeKey)];
+          ...needsPlan.map(planNoticeKey).filter(plan => !reassessments.has(plan))];
         for (const notice of noticeKeys) queue.notices.add(notice);
+        for (const plan of reassessments) queue.expertReassessmentRetries.set(plan, { notBefore: Infinity });
         const prompt = "AI Taskboard queue: handle these addressed notices without a goal. " + JSON.stringify(addressed) +
-          (needsPlan.length ? "\nRead each assigned card. If expertPlanReview is present, compare the briefs, check both applicable phases, and use expert_reassess. Otherwise use expert_plan for the missing phase. On revision conflict reread the card and reassess the latest requirements. Do not approve, start or accept a card in this planning request. " +
+          (needsPlan.length ? "\nRead each assigned card. If expertPlanReview is present, compare the briefs, check both applicable phases, and use expert_reassess. If a responsibility is missing, record outcome missing with the reason in the language of the card. Otherwise, for cards without expertPlanReview, use expert_plan for the missing phase. On revision conflict reread the card and reassess the latest requirements. Do not approve, start or accept a card in this planning request. " +
             JSON.stringify(needsPlan.map(({ id, status, revision }) => ({ id, status, revision }))) : "");
         void runBoardRequest(tab.window.webContents, board, prompt, [], false, false, undefined, undefined, undefined, true)
           .then(result => {
             if (!result.ok && ["BOARD_REQUEST_IN_PROGRESS", "MANAGER_LIMIT", "BOARD_BUSY", "AUTO_MODE_DISABLED", "PROVIDER_QUOTA", "BOARD_CODEX_BUDGET"].includes(result.error.code)) {
               for (const notice of noticeKeys) queue.notices.delete(notice);
-            } else if (!result.ok) failed(result.error.message);
-            else if (result.data?.error) failed(result.data.error);
+            } else if (!result.ok) {
+              if (result.error.code !== "EXPERT_PLAN_STALE") failed(result.error.message);
+            } else if (result.data?.error) failed(result.data.error);
           })
-          .catch(error => failed((error as Error).message));
+          .catch(error => failed((error as Error).message))
+          .finally(() => {
+            for (const plan of reassessments) {
+              if (queue.expertReassessmentRetries.has(plan)) {
+                queue.expertReassessmentRetries.set(plan, { notBefore: Date.now() + expertReassessmentRetryDelay });
+              }
+            }
+          });
       }
       if (!await dispatch(nextDeferredExecutor(board, watch, available, attemptedDeferred))) return;
     }
@@ -2655,7 +2682,7 @@ async function continueAcceptance(project: string, task: Task) {
       result = await callCli(project, ["accept", task.id], { revision: task.revision,
         repairFailure: "The repair process ended before submitting checked results. Inspect its saved activity and worktree before retrying." });
     } else return;
-    if (!returningDrafts.has(key) && !result.ok && !["PROVIDER_QUOTA", "BOARD_CODEX_BUDGET", "BOARD_BUSY", "TARGET_CHANGED", "REVISION_CONFLICT", "CHAT_BUSY", "LAUNCH_IN_PROGRESS", "REVIEWER_LIMIT", "BOARD_REQUEST_IN_PROGRESS", "REVIEW_REQUIRED"].includes(result.error.code)) {
+    if (!returningDrafts.has(key) && !result.ok && !["PROVIDER_QUOTA", "BOARD_CODEX_BUDGET", "BOARD_BUSY", "TARGET_CHANGED", "REVISION_CONFLICT", "CHAT_BUSY", "LAUNCH_IN_PROGRESS", "REVIEWER_LIMIT", "BOARD_REQUEST_IN_PROGRESS", "REVIEW_REQUIRED", "EXPERT_PLAN_STALE"].includes(result.error.code)) {
       const current = await callCli<Task>(project, ["show", task.id]);
       if (current.ok && current.data.acceptanceRepair) await callCli(project, ["accept", task.id], {
         revision: current.data.revision, repairFailure: result.error.message });
@@ -5253,7 +5280,7 @@ function scheduleAutoReview(watch: BoardWatch) {
     if (!result.ok) {
       if (["MANAGER_LIMIT", "REVIEWER_LIMIT", "BOARD_REQUEST_IN_PROGRESS", "AUTO_MODE_DISABLED", "BOARD_BUSY", "PROVIDER_QUOTA", "BOARD_CODEX_BUDGET"].includes(result.error.code)) {
         watch.reviewAttempts.delete(task.id);
-      } else if (result.error.code !== "REVIEW_MODE_CHANGED") failed(result.error.message);
+      } else if (!["REVIEW_MODE_CHANGED", "EXPERT_PLAN_STALE"].includes(result.error.code)) failed(result.error.message);
     } else if (result.data?.error) failed(result.data.error);
   }).catch(error => failed((error as Error).message));
 }
@@ -5420,7 +5447,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
     if (decision.ok && findings) notifyRunChange(project);
     return decision;
   };
-  const transientChange = ["TARGET_CHANGED", "REVIEW_MODE_CHANGED", "AUTO_REVIEW_DISABLED", "REVISION_CONFLICT", "INVALID_TRANSITION"];
+  const transientChange = ["TARGET_CHANGED", "REVIEW_MODE_CHANGED", "AUTO_REVIEW_DISABLED", "REVISION_CONFLICT", "INVALID_TRANSITION", "EXPERT_PLAN_STALE"];
   const postpone = (saved: ReviewedSubmission, decision: PendingReviewDecision) => {
     saved.pendingDecision = { ...decision, retryAfter: Date.now() + 1000 };
     saveReviewReports(project, reports);
@@ -5588,6 +5615,29 @@ ipcMain.handle("board:retryReview", (event, id: unknown) => {
   });
   notifyRunChange(project);
   scheduleAgentWork();
+});
+ipcMain.handle("board:retryExpertReassessment", async (event, id: unknown, revision: unknown) => {
+  const state = stateOf(event);
+  const project = state.project;
+  const watch = project && subscriptions.get(project);
+  if (!project || !watch || typeof id !== "string" || !taskIdPattern.test(id) || typeof revision !== "number" ||
+      !Number.isSafeInteger(revision) || revision < 1) {
+    return cliFailure("INVALID_INPUT", t("ui.expert_reassessment_refresh"));
+  }
+  const current = await callCli<Board>(project, ["list", "--compact"]);
+  if (!current.ok) return current;
+  const task = current.data.tasks.find(task => task.id === id);
+  if (stateOf(event).project !== project || subscriptions.get(project) !== watch || isManual(current.data.settings) ||
+      task?.revision !== revision || task.status !== "review" || !task.expertPlanPending || task.reviewPending) {
+    return cliFailure("REVISION_CONFLICT", t("ui.expert_reassessment_refresh"));
+  }
+  const retries = autoBoardState(watch).expertReassessmentRetries;
+  const key = planNoticeKey(task);
+  if (retries.get(key)?.notBefore !== Infinity) {
+    retries.set(key, { notBefore: 0, manual: true });
+    scheduleAutoBoard(watch);
+  }
+  return { ok: true as const, data: null };
 });
 ipcMain.handle("board:create", async (event, type: unknown) => {
   if (type !== "agent" && type !== "manual") return cliFailure("INVALID_INPUT", "Выберите тип доски в приложении.");
@@ -5947,11 +5997,14 @@ async function confirmHumanAcceptance(state: ProjectTab, project: string, id: st
   if (!card.ok || card.data.status === "done") return card;
   if (taskReviewMode(card.data, settings.data) !== "reviewer-human") return callCli(project, ["accept", id], input);
   const review = await callCli<{ revision: number; targetHead: string | null; reviewModeVersion?: number;
-    awaitingHumanAcceptance: boolean; pending?: boolean }>(project, ["review", id, "--compact"]);
+    awaitingHumanAcceptance: boolean; pending?: boolean; expertPlanPending?: true }>(project, ["review", id, "--compact"]);
   if (!review.ok) return review;
   const { revision, targetHead, reviewModeVersion, awaitingHumanAcceptance, pending } = review.data;
   if (revision !== input.revision || targetHead !== input.targetHead || reviewModeVersion !== input.reviewModeVersion) {
     return cliFailure("REVISION_CONFLICT", "Open the current review before accepting.");
+  }
+  if (review.data.expertPlanPending) {
+    return cliFailure("EXPERT_PLAN_STALE", t("ui.expert_reassessment_waiting"));
   }
   if (!awaitingHumanAcceptance && !pending) {
     return cliFailure("REVIEW_REQUIRED", "The reviewer must approve the current submission and target before acceptance.");

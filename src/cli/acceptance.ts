@@ -210,6 +210,7 @@ export function inspectReview(store: BoardStore, task: Task, snapshot: ReturnTyp
   const approval = currentReviewApproval(task, store.index.settings);
   const approvalState = (head: string | null, stale: boolean) => ({
     reviewMode, reviewModeVersion,
+    ...(task.expertPlanReview ? { expertPlanPending: true as const, expertPlanMissing: task.expertPlanReview.missing } : {}),
     ...(compact && snapshot.pending ? { pending: true } : {}),
     awaitingHumanAcceptance: reviewMode === "reviewer-human" && !stale && approval?.reviewApproval?.targetHead === head,
   });
