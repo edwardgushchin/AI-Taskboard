@@ -249,6 +249,9 @@ export function reassessExpertPlan(store: BoardStore, id: string, input: Record<
     expertTeam: { ...candidate, work: deferWork ? current?.work : candidate.work },
     nextExpertWork: deferWork ? candidate.work : undefined,
   }, "expert-plan-reviewed", "manager", task.status, reason);
+  if (outcome === "reviewed" && !deferWork) {
+    updated.history.at(-1)!.expertWorkRecheck = true;
+  }
   for (const phase of changed) {
     if (phase === "work" && deferWork) continue;
     updated.history.push({ at: updated.updatedAt, action: "expert-plan", actor: "manager", expertPhase: phase,
@@ -267,7 +270,8 @@ function stageEpoch(task: Task, phase: Phase) {
   const boundary = task.history.findLastIndex(event =>
     (event.action === "expert-plan" && (event.expertPhase === phase || !event.expertPhase)) ||
     (phase === "review" ? event.action === "submit" || event.action === "request-changes" :
-      event.action === "request-changes" || event.action === "return-to-draft" || (event.action === "progress" && event.to === "ready")));
+      event.expertWorkRecheck || event.action === "request-changes" || event.action === "return-to-draft" ||
+      (event.action === "progress" && event.to === "ready")));
   return phase === "review" ? Math.max(boundary, reviewDecisionSequence(task) - 1) : boundary;
 }
 

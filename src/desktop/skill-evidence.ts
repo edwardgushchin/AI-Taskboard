@@ -81,6 +81,7 @@ export function skillEvidence(project: string, phase: "work" | "review", session
       }
       const boundary = started?.expertStageRun?.state === "running" ? started :
         task.history.findLast(event => event.action === (phase === "review" ? "submit" : "start") ||
+          (phase === "work" && event.expertWorkRecheck) ||
           ["request-changes", "expert-plan", "update"].includes(event.action));
       return { task, scope, since: boundary ? Date.parse(boundary.at) : Date.parse(task.createdAt) };
     });

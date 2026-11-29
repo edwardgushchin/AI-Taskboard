@@ -23,6 +23,7 @@ import { TaskboardError } from "../src/cli/model.ts";
 import type { Task } from "../src/cli/model.ts";
 import { boardToolContent } from "../src/desktop/board-mcp.ts";
 import { setReviewModeFromChat, taskChatActions } from "../src/desktop/chat-actions.ts";
+import { skillEvidence } from "../src/desktop/skill-evidence.ts";
 import { matchesQueuedExecutor, registerRuntime, rememberExecutor, runtimeEntries, runtimeTransaction } from "../src/desktop/board-runtime.ts";
 
 const entry = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
@@ -2313,7 +2314,7 @@ test("the exact reset-list clarification updates the brief in draft, work and re
   }
 });
 
-test("expert reassessment waits for the current brief and applies new assignments at the next start", t => {
+test("expert reassessment waits for the current brief and applies new assignments at the next start", async t => {
   const root = fixture(t);
   cli(root, ["init"]);
   const local = "Synchronize local Git branches.";
@@ -2345,7 +2346,21 @@ test("expert reassessment waits for the current brief and applies new assignment
   const missing = decide(latest.revision, "missing", "Assign an expert in server API authentication.");
   assert.match(missing.expertPlanReview.missing, /server API authentication/);
   assert.deepEqual(decide(missing.revision, "missing", missing.expertPlanReview.missing), missing);
-  const work = { lead: "backend-developer", reason: "Implement synchronization in the server API.", stages: [] };
+  const checkCommand = "node check-api.mjs";
+  const stage = {
+    key: "verify-conflicts",
+    expertId: "backend-developer",
+    title: "Verify API conflicts",
+    criteria: ["The conflict response matches the agreed API format."],
+    outputs: ["Conflict report"],
+  };
+  const work = {
+    lead: stage.expertId,
+    reason: "Implement synchronization in the server API.",
+    skills: ["workflow"],
+    skillChecks: { workflow: { command: checkCommand } },
+    stages: [stage],
+  };
   const reviewer = { lead: "api-qa", reason: "Verify API conflicts.", stages: [] };
   const assessed = decide(missing.revision, "reviewed", "The backend specialist covers the API.", { work, review: reviewer });
   assert.equal(assessed.expertLaunchRequested, true);
@@ -2356,14 +2371,63 @@ test("expert reassessment waits for the current brief and applies new assignment
   assert.deepEqual(started.task.criteria, latest.criteria);
   assert.equal(show().expertLaunchRequested, undefined);
 
+  const evidence = skillEvidence(root, "work", randomUUID(), id);
+  const threadId = randomUUID();
+  const observeCheck = (itemId: string) => {
+    evidence.observe({ method: "item/completed", params: { threadId, item: {
+      id: itemId, type: "commandExecution", status: "completed", exitCode: 0, command: checkCommand,
+    } } }, threadId);
+  };
+  const finishStage = (revision: number, result: string) => {
+    const assignment = { revision, actor: "agent", phase: "work", key: stage.key };
+    cli(root, ["expert-stage", id], { ...assignment, state: "running" });
+    cli(root, ["expert-stage", id], {
+      ...assignment, state: "done", result, outputs: { "Conflict report": result },
+    });
+  };
+  observeCheck("initial-check");
+  assert.ok((await evidence.verify({ revision: started.task.revision })).ok);
+  finishStage(started.task.revision, "The API reports a plain-text conflict.");
+  const completed = show();
+  assert.equal(completed.expertStageStatus.work[0].state, "done");
+  const priorResult = completed.history.findLast((event: Task["history"][number]) => event.expertStageRun?.state === "done");
+
   const priority = cli(root, ["update", id], { revision: started.task.revision, priority: "high", tags: ["api"] });
   assert.equal(priority.expertPlanReview, undefined);
   assert.deepEqual(priority.expertTeam, assessed.expertTeam);
+  const typo = edit("Synchronize brances through the server API and report conflicts.");
+  decide(typo.revision, "editorial", "The typo changes no requirement.");
+  assert.equal(show().expertStageStatus.work[0].state, "done");
+
   const sameTeam = edit("Synchronize branches through the server API and report conflicts in JSON.");
+  observeCheck("pre-assessment-check");
+  assert.ok((await evidence.verify({ revision: sameTeam.revision })).ok);
   const confirmed = decide(sameTeam.revision, "reviewed", "The same team covers the JSON error format.");
   assert.deepEqual(confirmed.expertTeam, assessed.expertTeam);
   assert.equal(confirmed.discussionReturn, undefined);
   assert.equal(confirmed.nextExpertWork, undefined);
+  const reopenedStage = show();
+  assert.equal(reopenedStage.expertStageStatus.work[0].state, "ready");
+  assert.deepEqual(reopenedStage.history.findLast((event: Task["history"][number]) => event.expertStageRun?.state === "done"),
+    priorResult);
+
+  const report = { summary: "Prepared changes", checks: ["API responds"], noChanges: true };
+  const submit = (error?: string) => cli(root, ["submit", id], {
+    ...report, token: cli(root, ["preview", id]).token,
+  }, error);
+  submit("SKILL_USE_REQUIRED");
+  const oldProof = await evidence.verify({ revision: confirmed.revision });
+  assert.ok(!oldProof.ok && oldProof.error.code === "SKILL_USE_REQUIRED");
+  observeCheck("json-check");
+  const freshProof = await evidence.verify({ revision: confirmed.revision });
+  assert.ok(freshProof.ok && "skillItems" in freshProof.data);
+  assert.deepEqual(freshProof.data.skillItems, { workflow: "json-check" });
+  submit("EXPERT_STAGES_INCOMPLETE");
+  finishStage(confirmed.revision, "The API reports a JSON conflict.");
+  const submitted = submit();
+  assert.equal(submitted.status, "review");
+  cli(root, ["request-changes", id], { revision: submitted.revision, reason: "Continue work on the requested access check." });
+
   const incident = edit("Synchronize through the API and perform an independent security check.");
   const inbox = cli(root, ["expert-inbox", id], { actor: "agent" });
   assert.match(inbox.messages.at(-1).text, /current description and criteria/);
@@ -2374,9 +2438,7 @@ test("expert reassessment waits for the current brief and applies new assignment
   const deferred = decide(incident.revision, "reviewed", "The new check requires a work stage.", { work: changedWork });
   assert.deepEqual(deferred.expertTeam.work, assessed.expertTeam.work);
   assert.equal(deferred.nextExpertWork.stages[0].key, "security-check");
-  const preview = cli(root, ["preview", id]);
-  const report = { summary: "Prepared changes", checks: ["API responds"], noChanges: true };
-  cli(root, ["submit", id], { ...report, token: preview.token }, "EXPERT_RESTART_REQUIRED");
+  submit("EXPERT_RESTART_REQUIRED");
   writeFileSync(join(root, "work.txt"), "Saved during the previous run.");
   const next = cli(root, ["start", id], { revision: deferred.revision, discussionReturn: deferred.discussionReturn });
   assert.equal(next.cwd, started.cwd);
