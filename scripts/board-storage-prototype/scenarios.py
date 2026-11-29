@@ -8,7 +8,7 @@ import json
 import secrets
 import sqlite3
 
-from server import LEASE_SECONDS, initialize, serve
+from server import LEASE_SECONDS, MANAGER_TURN_SECONDS, initialize, issue_manager_turn_key, serve
 
 
 class Client(HTTPConnection):
@@ -102,12 +102,19 @@ def card_lifecycle(alice, bob, another_bob, clock):
         bob.call(f"{shared}/assign", expected=400, id="T-1", revision=invalid, assignee="bob")
     bob.call(f"{shared}/assign", id="T-1", revision=2, assignee="bob")
     alice.call(f"{second}/assign", id="T-1", revision=1, assignee="alice")
-    bob.call(f"{second}/start", expected=403, id="T-1", run="denied")
+    bob.call(f"{second}/start", expected=403, id="T-1", run="denied", revision=2)
     alice.call("boards/shared/policy/grant", user="bob", role="execute")
     bob.call(f"{shared}/new", expected=403, id="denied", title="Missing right")
     allowed = {"id": "T-1", "run": "resume-on-origin"}
     other = {"id": "T-1", "run": "another-machine"}
-    status = compete(bob, another_bob, f"{shared}/start", allowed, other)
+    stale_start = bob.call(f"{shared}/start", expected=409, **allowed, revision=2)
+    assert stale_start == {"error": "revision"}
+    task = alice.call("boards/shared/snapshot")[0]
+    assert (task["state"], task["holder"], task["revision"]) == ("ready", None, 3)
+    bob.call(f"{shared}/start", expected=400, **allowed, revision="3e0")
+    status = compete(
+        bob, another_bob, f"{shared}/start", {**allowed, "revision": 3}, {**other, "revision": 3}
+    )
     assert sorted(status) == [200, 409], status
     if status[0] == 200:
         holder, other_client, run_data, runner_id = bob, another_bob, allowed, "b"
@@ -115,16 +122,24 @@ def card_lifecycle(alice, bob, another_bob, clock):
         holder, other_client, run_data, runner_id = another_bob, bob, other, "b2"
     assert alice.call("boards/shared/snapshot")[0]["holder"] == runner_id
     holder.call(f"{shared}/renew", **run_data, fence=1)
+    alice.call(f"{shared}/edit", id="T-1", revision=4, title="Changed during work")
+    stale_finish = holder.call(f"{shared}/finish", expected=409, **run_data, fence=1, revision=4)
+    assert stale_finish == {"error": "revision"}
+    task = alice.call("boards/shared/snapshot")[0]
+    assert (task["state"], task["holder"], task["revision"]) == ("in_progress", runner_id, 5)
+    holder.call(f"{shared}/finish", expected=400, **run_data, fence=1, revision="5abc")
     clock.expire_lease()
     holder.close()
     task = alice.call("boards/shared/snapshot")[0]
     assert (task["state"], task["holder"], task["assignee"]) == ("in_progress", None, "bob")
-    other_client.call(f"{shared}/start", expected=409, **run_data)
+    other_client.call(f"{shared}/start", expected=409, **run_data, revision=5)
     other_client.call(f"{shared}/resume", expected=409, **run_data)
-    holder.call(f"{shared}/finish", expected=409, **run_data, fence=1)
+    expired = holder.call(f"{shared}/finish", expected=409, **run_data, fence=1, revision=5)
+    assert expired == {"error": "expired or fenced"}
     new = holder.call(f"{shared}/resume", **run_data)
-    holder.call(f"{shared}/finish", expected=409, **run_data, fence=1)
-    assert holder.call(f"{shared}/finish", **run_data, **new) == {"state": "review"}
+    fenced = holder.call(f"{shared}/finish", expected=409, **run_data, fence=1, revision=5)
+    assert fenced == {"error": "expired or fenced"}
+    assert holder.call(f"{shared}/finish", **run_data, **new, revision=5) == {"state": "review"}
     assert bob.call("boards/second/snapshot")[0]["title"] == "Second task"
     assert bob.call("boards/second/snapshot")[0]["state"] == "ready"
     alice.call("boards/shared/policy/grant", user="bob", role="manage")
@@ -134,7 +149,7 @@ def card_lifecycle(alice, bob, another_bob, clock):
     print("PASS 2: concurrent revisions, assignments, run fencing, reconnect and cancellation")
 
 
-def chat(alice, bob, another_bob):
+def chat(alice, bob, another_bob, manager):
     private = "boards/shared/private"
     public = "boards/shared/public"
     alice.call(f"{private}/append", body="Alice conversation")
@@ -164,12 +179,24 @@ def chat(alice, bob, another_bob):
     shared = alice.call(f"{public}/poll", after=0)
     assert [(row["author"], row["body"]) for row in shared] == [("bob", "Shared hello")]
     assert alice.call(f"{public}/poll", after=shared[0]["seq"]) == []
-    bob.call(f"{public}/manager-poll", expected=403, after=0)
+    manager.call(f"{public}/read", expected=403, after=0)
+    manager.call(f"{public}/poll", expected=403, after=0)
     alice.call("boards/shared/policy/manager-chat", enabled=True)
-    assert bob.call(f"{public}/manager-poll", after=0) == shared
+    assert manager.call(f"{public}/read", after=0) == shared
+    assert manager.call(f"{public}/poll", after=0) == shared
+    assert manager.call(f"{public}/poll", after=shared[0]["seq"]) == []
+    manager.call("boards/second/public/poll", expected=403, after=0)
+    manager.call(f"{private}/poll", expected=403, after=0)
+    manager.call(f"{public}/append", expected=403, body="Outside turn scope")
+    manager.call(f"{public}/poll", after=0)
+    connected = manager.sock
+    assert connected is not None
     assert bob.call("boards/second/public/poll", after=0) == []
     alice.call("boards/shared/policy/manager-chat", enabled=False)
-    bob.call(f"{public}/manager-poll", expected=403, after=0)
+    assert manager.sock is connected
+    manager.call(f"{public}/poll", expected=403, after=0, context="participant")
+    manager.call(f"{public}/read", expected=403, after=0)
+    assert bob.call(f"{public}/read", after=0) == shared
     assert bob.call(f"{public}/poll", after=0) == shared
     print("PASS 3: private and common chat, cursor recovery, import ownership and manager grant")
 
@@ -199,17 +226,20 @@ def auto_lifecycle(alice, bob, clock):
     print("PASS 4: per-board automation, transfer, expiry and durable deduplication")
 
 
-def revoke(alice, bob):
+def revoke(alice, bob, manager):
     alice.call("boards/shared/policy/grant", user="bob", role="execute")
     bob.call("boards/shared/tasks/new", expected=403, id="denied", title="Demoted client")
     assert bob.call("boards/shared/private/poll", after=0)
     connected = bob.sock
     assert connected is not None
+    alice.call("boards/shared/policy/manager-chat", enabled=True)
+    assert manager.call("boards/shared/public/poll", after=0)
     alice.call("boards/shared/policy/revoke", user="bob")
     assert bob.sock is connected
     bob.call("boards/shared/private/poll", expected=404, after=0)
     bob.call("boards/shared/public/poll", expected=404, after=0)
     bob.call("boards/shared/snapshot", expected=404)
+    manager.call("boards/shared/public/poll", expected=404, after=0)
     assert bob.call("boards") == [{"board_id": "second", "role": "execute"}]
     assert bob.call("boards/second/snapshot")[0]["id"] == "T-1"
     print("PASS 5: role changes and access revocation on an established connection")
@@ -224,9 +254,13 @@ def run_scenarios(path):
         bob.call("boards/bad.id/snapshot", expected=400)
         create_boards(alice, bob)
         card_lifecycle(alice, bob, another_bob, clock)
-        chat(alice, bob, another_bob)
-        auto_lifecycle(alice, bob, clock)
-        revoke(alice, bob)
+        turn_key = issue_manager_turn_key(path, "shared", "bob", "b", clock())
+        expired_key = issue_manager_turn_key(path, "shared", "bob", "b", clock() - MANAGER_TURN_SECONDS)
+        with clients(address, [turn_key, expired_key]) as (manager, expired_manager):
+            expired_manager.call("boards/shared/public/poll", expected=401, after=0)
+            chat(alice, bob, another_bob, manager)
+            auto_lifecycle(alice, bob, clock)
+            revoke(alice, bob, manager)
     with serve(path, clock) as address, clients(address, tokens) as (alice, bob, _):
         assert alice.call("boards/shared/snapshot")[0]["state"] == "review"
         assert bob.call("boards") == [{"board_id": "second", "role": "execute"}]

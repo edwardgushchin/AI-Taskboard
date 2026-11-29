@@ -8,6 +8,7 @@ from threading import Thread
 from urllib.parse import urlsplit
 import json
 import re
+import secrets
 import sqlite3
 import time
 
@@ -16,6 +17,7 @@ IDENTIFIER = re.compile(r"[a-zA-Z0-9_-]{1,64}")
 MANAGERS = ("admin", "manage")
 ROLES = (*MANAGERS, "execute")
 LEASE_SECONDS = 10
+MANAGER_TURN_SECONDS = 60
 
 
 class Rejected(Exception):
@@ -83,6 +85,36 @@ def board_access(db, board, user):
     return member["role"]
 
 
+def issue_manager_turn_key(path, board, user, client, now):
+    """Stand-in for the trusted host broker. This is not an HTTP operation."""
+    token = secrets.token_urlsafe(32)
+    with closing(connect(path)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        board_access(db, board, user)
+        db.execute(
+            "INSERT INTO manager_turn_keys VALUES (?, ?, ?, ?, ?)",
+            (digest(token), board, user, client, now + MANAGER_TURN_SECONDS),
+        )
+    return token
+
+
+def authorized_actor(db, token, route, now):
+    key_hash = digest(token)
+    direct = db.execute("SELECT user_id, id FROM clients WHERE key_hash = ?", (key_hash,)).fetchone()
+    if direct:
+        return tuple(direct)
+
+    turn = db.execute("SELECT * FROM manager_turn_keys WHERE key_hash = ?", (key_hash,)).fetchone()
+    require(turn and turn["expires_at"] > now, 401, "credentials")
+    board = turn["board_id"]
+    allowed_routes = (["boards", board, "public", "read"], ["boards", board, "public", "poll"])
+    require(route in allowed_routes, 403, "manager scope")
+    board_access(db, board, turn["user_id"])
+    policy = db.execute("SELECT manager_public_read FROM boards WHERE id = ?", (board,)).fetchone()
+    require(policy["manager_public_read"], 403, "manager's public access")
+    return turn["user_id"], turn["client_id"]
+
+
 def task_operation(db, board, actor, role, action, data, now):
     user, client = actor
     task_id = identifier(data, "id")
@@ -124,6 +156,8 @@ def task_operation(db, board, actor, role, action, data, now):
     run = identifier(data, "run")
     original_run = (task["run_user"], task["run_client"], task["run_id"])
     if action == "start":
+        revision = number(data, "revision", 1)
+        require(task["revision"] == revision, 409, "revision")
         require(task["state"] == "ready", 409, "state")
         db.execute(
             """UPDATE tasks SET state = 'in_progress', run_user = ?, run_client = ?, run_id = ?,
@@ -131,7 +165,7 @@ def task_operation(db, board, actor, role, action, data, now):
                WHERE board_id = ? AND id = ?""",
             (user, client, run, now + LEASE_SECONDS, *identity),
         )
-        return {"fence": task["fence"] + 1}
+        return {"fence": task["fence"] + 1, "revision": revision + 1}
     require(task["state"] == "in_progress" and original_run == (user, client, run), 409, "run")
     if action == "resume":
         require(now >= task["lease_until"], 409, "lease active")
@@ -150,6 +184,8 @@ def task_operation(db, board, actor, role, action, data, now):
         )
         return {"fence": fence}
     require(action == "finish", 404, "action")
+    revision = number(data, "revision", 1)
+    require(task["revision"] == revision, 409, "revision")
     db.execute(
         """UPDATE tasks SET state = 'review', lease_until = NULL, revision = revision + 1
            WHERE board_id = ? AND id = ?""",
@@ -221,12 +257,9 @@ def events(db, board, actor, role, stream, action, data):
             require(found, 404, "client")
             scope = (board, stream, owner, owner_client)
     else:
-        require(action in ("append", "poll", "manager-poll"), 404, "action")
+        require(action in ("append", "read", "poll"), 404, "action")
         scope = (board, stream, "", "")
-        if action == "manager-poll":
-            enabled = db.execute("SELECT manager_public_read FROM boards WHERE id = ?", (board,)).fetchone()
-            require(enabled["manager_public_read"], 403, "manager's public access")
-    if action in ("poll", "manager-poll"):
+    if action in ("poll", "read"):
         after = number(data, "after")
         return [
             dict(row)
@@ -350,14 +383,12 @@ class PrototypeHandler(BaseHTTPRequestHandler):
             header = self.headers.get("Authorization", "")
             require(header.startswith("Bearer "), 401, "credentials")
             route = urlsplit(self.path).path.strip("/").split("/")
-            read_only = route[-1] in ("boards", "snapshot", "poll", "manager-poll")
+            read_only = route[-1] in ("boards", "snapshot", "poll", "read")
             with closing(connect(self.server.db_path)) as db, db:
                 db.execute("BEGIN" if read_only else "BEGIN IMMEDIATE")
-                row = db.execute(
-                    "SELECT user_id, id FROM clients WHERE key_hash = ?", (digest(header[7:]),)
-                ).fetchone()
-                require(row, 401, "credentials")
-                result = dispatch(db, tuple(row), route, data, self.server.clock())
+                now = self.server.clock()
+                actor = authorized_actor(db, header[7:], route, now)
+                result = dispatch(db, actor, route, data, now)
             self.reply(200, result)
         except Rejected as error:
             self.close_connection = True
