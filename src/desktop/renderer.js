@@ -6355,6 +6355,25 @@ function appearanceSettings() {
   }));
   languageLabel.append(languageSelect);
   panel.append(languageLabel);
+  if (api.isWindows) {
+    const trayLabel = element("label", () => t("tray.close_to_tray"));
+    const trayCheckbox = element("input");
+    trayCheckbox.id = "close-to-tray";
+    trayCheckbox.type = "checkbox";
+    trayCheckbox.checked = Boolean(frame.closeToTray);
+    trayCheckbox.addEventListener("change", protect(async () => {
+      trayCheckbox.disabled = true;
+      try {
+        const result = await api.setCloseToTray(trayCheckbox.checked);
+        if (!result.ok) notice(boardError(result.error));
+      } finally {
+        trayCheckbox.checked = Boolean(frame.closeToTray);
+        trayCheckbox.disabled = false;
+      }
+    }));
+    trayLabel.append(trayCheckbox);
+    panel.append(trayLabel);
+  }
   body.prepend(panel);
   api.themes().then(themes => {
     const translated = {
@@ -6915,6 +6934,8 @@ function update(next) {
   window.renderProviderLimits?.(frame.dailyBudget, frame.project, frame.commonBudget);
   const languageSelect = byId("language-select");
   if (languageSelect) languageSelect.value = next.localization?.preference ?? "system";
+  const trayCheckbox = byId("close-to-tray");
+  if (trayCheckbox) trayCheckbox.checked = Boolean(next.closeToTray);
   if (languageChanged) {
     refreshLocalizedBindings();
     for (const node of document.querySelectorAll("[data-i18n-text]")) node.textContent = t(node.dataset.i18nText);

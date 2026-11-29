@@ -1,4 +1,8 @@
 {
+  "tray.close_to_tray": "Сворачивать в трей при закрытии окна",
+  "tray.window": "Окно {number}",
+  "tray.save_error": "Не удалось сохранить настройку трея.",
+  "tray.unavailable": "Не удалось открыть системный трей.",
   "ui.image_save_as": "Сохранить как",
   "ui.manager_history_pending": "История не записалась",
   "ui.manager_history_save_failed": "Реплика принята, но история диалога не записалась. Повторите сохранение из очереди.",
