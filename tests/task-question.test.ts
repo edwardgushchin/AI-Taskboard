@@ -313,9 +313,11 @@ test("a following work item requires a choice but a discussion update preserves 
     ["Затем обновить справку.", 0],
     ["Обновить справку.", 0],
     ["Когда миграция завершится, разбор продолжится.", 3],
+    ["После миграции продолжим разбор.", 3],
+    ["После обновления справки продолжим разбор.", 0],
     ["Когда обновится справка, разбор продолжится.", 0],
   ] as const) {
-    for (const separator of [" ", "\n"]) {
+    for (const separator of [" ", "\n", "\n\n", "\r\n  \r\n"]) {
       const task = dependencyDialogue(
         `«Отдельной карточкой» означает дождаться миграции T-1234.${separator}${sentence} ${question}`,
         "отдельной карточкой",

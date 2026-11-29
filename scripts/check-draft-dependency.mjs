@@ -662,7 +662,9 @@ async function run() {
   dialogueScenarios.set(releaseDraft.id, releaseScenario);
   const showDialogue = async (id, text) => {
     await evaluate(`showTask(${JSON.stringify(id)}, true)`);
-    await until(() => evaluate(`document.querySelector(".task-dialogue:not([hidden])")?.textContent.includes(${JSON.stringify(text)})`),
+    const displayedText = text.replace(/\s+/gu, " ").trim();
+    await until(() => evaluate(`document.querySelector(".task-dialogue:not([hidden])")?.innerText
+      .replace(/\\s+/gu, " ").includes(${JSON.stringify(displayedText)})`),
       "visible dialogue for " + id);
   };
   const capture = async name => {
@@ -710,6 +712,7 @@ async function run() {
     const countBefore = cards().length;
     dialogueScenarios.set(id, scenario);
     await showDialogue(id, scenario.question);
+    assert.ok(show(id).history.some(event => event.chat && event.text === scenario.question));
     await sendOwner(id, scenario.ambiguousText);
     await until(() => {
       const source = show(id);
@@ -925,6 +928,7 @@ async function run() {
       "покупку лицензии",
     ],
     ["Уточнить работы в двух предложениях", `${migrationAction}. Затем обновить справку`, "обновление справки"],
+    ["Уточнить работы в двух абзацах", `${migrationAction}.\n\nЗатем обновить справку`, "обновление справки"],
   ]) {
     const draft = create(description, { dependencies: [prior.id] });
     await verifyClarification(draft.id, {
@@ -953,22 +957,25 @@ async function run() {
   assert.equal(cards().length, countBeforeSinglePreamble);
   pass(`В ${singlePreamble.id} после того же вводного контекста указана только миграция ${migration.id}. Ответ «отдельной карточкой» сохранил её ID и прежнюю связь ${prior.id}. Разбор продолжился, новых карточек нет.`);
 
-  const continuation = create("Связать работу с пояснением о продолжении разбора", { dependencies: [prior.id] });
-  const continuationScenario = {
-    target: migration,
-    question: questionWithId(`${migrationAction}. Когда миграция завершится, разбор продолжится`),
-    ownerText,
-    request: `Обязательная зависимость: ${migration.id}`,
-  };
-  const countBeforeContinuation = cards().length;
-  dialogueScenarios.set(continuation.id, continuationScenario);
-  await showDialogue(continuation.id, continuationScenario.question);
-  await sendOwner(continuation.id, ownerText);
-  await verifyOutcome(continuation.id, migration.id, prior.id, [ownerText]);
-  await showDialogue(continuation.id, ready(migration.id));
-  assert.equal(managerQuestions.filter(question => question.id === continuation.id).length, 1);
-  assert.equal(cards().length, countBeforeContinuation);
-  pass(`В ${continuation.id} пояснение «Когда миграция завершится, разбор продолжится» не изменило выбор. Ответ «отдельной карточкой» сохранил ${migration.id} и прежнюю связь ${prior.id}. Разбор продолжился, новых карточек нет.`);
+  for (const followUp of ["Когда миграция завершится, разбор продолжится", "После миграции продолжим разбор"]) {
+    const continuation = create(`Связать работу с пояснением: ${followUp}`, { dependencies: [prior.id] });
+    const continuationScenario = {
+      target: migration,
+      question: questionWithId(`${migrationAction}.\n\n${followUp}`),
+      ownerText,
+      request: `Обязательная зависимость: ${migration.id}`,
+    };
+    const countBeforeContinuation = cards().length;
+    dialogueScenarios.set(continuation.id, continuationScenario);
+    await showDialogue(continuation.id, continuationScenario.question);
+    assert.ok(show(continuation.id).history.some(event => event.chat && event.text === continuationScenario.question));
+    await sendOwner(continuation.id, ownerText);
+    await verifyOutcome(continuation.id, migration.id, prior.id, [ownerText]);
+    await showDialogue(continuation.id, ready(migration.id));
+    assert.equal(managerQuestions.filter(question => question.id === continuation.id).length, 1);
+    assert.equal(cards().length, countBeforeContinuation);
+    pass(`В ${continuation.id} после «${followUp}» ответ «отдельной карточкой» сохранил ${migration.id} и прежнюю связь ${prior.id}. Разбор продолжился без повторной реплики владельца, новых карточек нет.`);
+  }
 
   if (dialogueOnly) {
     writeReport();

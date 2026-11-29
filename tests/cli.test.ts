@@ -287,6 +287,7 @@ test("a clear answer about named separate work creates one draft after contradic
     `дождаться миграции ${existing.id}, а также обновить справку`,
     `после проверки API v2.0 приобрести лицензию, дождаться миграции ${existing.id}`,
     `дождаться миграции ${existing.id}. Затем обновить справку`,
+    `дождаться миграции ${existing.id}.\n\nЗатем обновить справку`,
   ]) {
     const prompt = `«отдельной карточкой» означает ${option}. ${idQuestion}`;
     const reference = prepare("отдельной карточкой", prompt, idRequest);
@@ -296,9 +297,11 @@ test("a clear answer about named separate work creates one draft after contradic
   const versionedOption = `«отдельной карточкой» означает после проверки API v2.0 дождаться миграции ${existing.id}. ${idQuestion}`;
   const versionedReference = prepare("отдельной карточкой", versionedOption, idRequest);
   assert.deepEqual(cli(root, command, { ...versionedReference, authorizeOnly: true }), { subject: existing.id });
-  const continuation = `«отдельной карточкой» означает дождаться миграции ${existing.id}. Когда миграция завершится, разбор продолжится. ${idQuestion}`;
-  const continuationReference = prepare("отдельной карточкой", continuation, idRequest);
-  assert.deepEqual(cli(root, command, { ...continuationReference, authorizeOnly: true }), { subject: existing.id });
+  for (const followUp of ["Когда миграция завершится, разбор продолжится", "После миграции продолжим разбор"]) {
+    const continuation = `«отдельной карточкой» означает дождаться миграции ${existing.id}.\n\n${followUp}. ${idQuestion}`;
+    const continuationReference = prepare("отдельной карточкой", continuation, idRequest);
+    assert.deepEqual(cli(root, command, { ...continuationReference, authorizeOnly: true }), { subject: existing.id });
+  }
   for (const option of [
     "обновить справку, затем перенести профили",
     "миграция профилей и обновление справки",
