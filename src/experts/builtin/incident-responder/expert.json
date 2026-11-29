@@ -4,7 +4,7 @@
   "name": "Специалист по реагированию на инциденты",
   "group": "Безопасность и управление рисками",
   "enabled": true,
-  "revision": 1,
+  "revision": 2,
   "skills": [
     {
       "id": "workflow",

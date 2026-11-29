@@ -1,5 +1,5 @@
 import { lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, unlinkSync } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { dirname, join, relative, resolve, sep, toNamespacedPath } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isSea } from "node:sea";
@@ -103,6 +103,27 @@ function removeMatchingFile(path: string, expected: Buffer) {
   }
 }
 
+// SHA-256 of expert.json written by ensureExperts at 2e66af1b, with LF and
+// CRLF source checkouts respectively. The JSON writer itself always used LF.
+const previousBuiltinProfiles = new Map([
+  ["appsec-engineer", [
+    "63eb43938bb6517296b562bb9b934db32335674d728fc168927f4d5327e12cd7",
+    "c6c72ac90ae941bc97d8e802d8304e3ff6d1ef5551631eb795c1dc9f85cddff2",
+  ]],
+  ["incident-responder", [
+    "4b795ac60d948bb825f98d1544cc29388f3c3917edf7eb83d22edb2068ea73f0",
+    "a3eb2bf35eea21e9ba7f461002ea552546e7be199eda28a6098a794cae24396e",
+  ]],
+  ["soc-analyst", [
+    "549a8ec094a692cb4d3c235737523c0ca1f9de49b601a99b8372fa6dea122b9a",
+    "94dd28e2e111624224f506ebb824b17455c4e3a7f4403da645cb80c4f00bd99d",
+  ]],
+  ["supply-chain-security", [
+    "060470aec81778f1b51fb5eb59da725782fa0a0d1ad49bd49c4dbda6cd766099",
+    "fa12febd9ba3b0f3436aa6db71da561d45d81c370b5b228ca601726e7da55aff",
+  ]],
+]);
+
 function removeMatchingTree(path: string, source: string) {
   const entry = lstatSync(toNamespacedPath(path), { throwIfNoEntry: false });
   if (!entry) return;
@@ -182,8 +203,14 @@ export function migrateExperts(store: BoardStore) {
     if (shipped) {
       removeMatchingFile(profile, Buffer.from(JSON.stringify(shipped, null, 2) + "\n"));
       if (expert && exists(profile)) {
-        const override = join(expertFolder(store, key, true, true), "expert.json");
-        if (!exists(override)) renameSync(toNamespacedPath(profile), toNamespacedPath(override));
+        const previous = previousBuiltinProfiles.get(key);
+        const digest = previous && createHash("sha256").update(readFileSync(profile)).digest("hex");
+        if (digest && previous?.includes(digest)) {
+          unlinkSync(toNamespacedPath(profile));
+        } else {
+          const override = join(expertFolder(store, key, true, true), "expert.json");
+          if (!exists(override)) renameSync(toNamespacedPath(profile), toNamespacedPath(override));
+        }
       }
     }
     if (expert && !builtin) {
