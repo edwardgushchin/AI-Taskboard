@@ -3231,10 +3231,8 @@ ipcMain.handle("board:taskRunHistory", async (event, id: unknown) => {
   if (!project || typeof id !== "string" || !taskIdPattern.test(id)) return cliFailure("INVALID_INPUT", t("errors.f6cce3ef8b13aaf9"));
   const task = await callCli<Task>(project, ["show", id]);
   if (!task.ok) return task;
-  const { codexThreadId, history } = task.data;
-  if (!codexThreadId || !codexThreadPattern.test(codexThreadId)) return { ok: true, data: {} };
   try {
-    return { ok: true, data: await readTaskRunHistory(app.getPath("userData"), project, codexThreadId, history) };
+    return { ok: true, data: await readTaskRunHistory(app.getPath("userData"), project, task.data) };
   } catch (error) {
     return cliFailure("TASK_HISTORY_FAILED", (error as Error).message);
   }

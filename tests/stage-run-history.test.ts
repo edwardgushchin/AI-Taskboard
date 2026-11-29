@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { runInNewContext } from "node:vm";
+import type { RunActivity } from "../src/cli/model.ts";
 import { readStageRunHistory, stageRunJournal } from "../src/desktop/stage-run-history.ts";
 
 test("work and review keep all sessions and their event IDs in a new process", t => {
@@ -46,4 +48,81 @@ test("work and review keep all sessions and their event IDs in a new process", t
     assert.ok(reopened[phase].every(item =>
       item.threadId === threadId && item.id === "deliberately-reused" && item.status === "completed"));
   }
+});
+
+test("a specialist attempt follows its confirmed session across executor threads", () => {
+  const source = readFileSync(new URL("../src/desktop/chat.js", import.meta.url), "utf8");
+  const stageWork = runInNewContext(source + "\nstageWork", {
+    IntersectionObserver: class {},
+    frame: { project: "fixture" },
+    api: {},
+  });
+  const oldThread = randomUUID();
+  const newThread = randomUUID();
+  const sessionId = randomUUID();
+  const agentId = randomUUID();
+  const time = (seconds: number) => new Date(seconds * 1000).toISOString();
+  const run = { phase: "work", key: "verify", state: "running", sessionId, agentId, threadId: oldThread };
+  const start = { expertName: "Desktop QA", stageTitle: "Verify the feed" };
+  const stage = (seconds: number, binding: typeof run, expertStageStart?: typeof start) => ({
+    action: "expert-stage",
+    actor: "agent",
+    at: time(seconds),
+    expertStageRun: binding,
+    expertStageStart,
+  });
+  const replacement = { action: "update", actor: "user", at: time(3), previousCodexThreadId: oldThread };
+  const rebound = { ...run, threadId: newThread };
+  const events = (binding: typeof run) => [
+    stage(1, run, start),
+    replacement,
+    stage(4, binding),
+    stage(6, { ...binding, state: "done" }),
+  ];
+  const item = (seconds: number, id: string, stageSessionId = sessionId): RunActivity => ({
+    id, at: time(seconds), stageChild: true, stageSessionId,
+    threadId: agentId, type: "agentMessage", title: "", text: id, status: "completed",
+  });
+  const before = item(2, "before");
+  const after = item(5, "after");
+  const track = (history: object[], items: RunActivity[]) => {
+    const tracker = stageWork({
+      id: "T-0001",
+      codexThreadId: newThread,
+      codexServiceThreads: [oldThread, newThread],
+      history,
+    });
+    const groups: string[][] = [];
+    tracker.onChange = (changes: [unknown, RunActivity[]][]) => {
+      for (const [, entries] of changes) groups.push(Array.from(entries, entry => entry.id));
+    };
+    tracker.update("work", items);
+    return { attempts: tracker.attempts, groups };
+  };
+
+  const bridged = track(events(rebound), [before, after, after, item(7, "after-done")]);
+  assert.equal(bridged.attempts.length, 1);
+  assert.equal(bridged.attempts[0].start, start);
+  assert.equal(bridged.attempts[0].finish.at, time(6));
+  assert.deepEqual(bridged.groups, [["before", "after"]]);
+
+  const legacyReplacement = {
+    action: "update", actor: "user", at: time(3), text: "Previous chat: `" + oldThread + "`",
+  };
+  const finishedAfterRebind = track([
+    stage(1, run, start),
+    legacyReplacement,
+    stage(6, { ...rebound, state: "done" }),
+  ], [before, after]);
+  assert.equal(finishedAfterRebind.attempts.length, 1);
+  assert.equal(finishedAfterRebind.attempts[0].finish.at, time(6));
+  assert.deepEqual(finishedAfterRebind.groups, [["before", "after"]]);
+
+  const interrupted = track([stage(1, run, start), replacement], [before, after]);
+  assert.deepEqual(interrupted.groups, [["before"]]);
+
+  const retry = { ...rebound, sessionId: randomUUID() };
+  const repeated = track(events(retry), [before, after, item(5, "new attempt", retry.sessionId)]);
+  assert.equal(repeated.attempts.length, 2);
+  assert.deepEqual(repeated.groups, [["before"], ["new attempt"]]);
 });

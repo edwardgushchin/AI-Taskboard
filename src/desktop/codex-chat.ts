@@ -32,7 +32,7 @@ import type { ChatSettings, ChatUsage, ExpertPhase, Task } from "../cli/model.ts
 import type { Expert } from "../cli/experts.ts";
 import { CodexTokenUsage, type UsageWriter } from "./codex-token-usage.ts";
 import { runActivity, runLog } from "./run-activity.ts";
-import type { RunActivity, TaskEvent } from "../cli/model.ts";
+import type { RunActivity } from "../cli/model.ts";
 import type { TokenUsageReport } from "../cli/token-usage.ts";
 import { managerCliContext, probeManagerCli } from "./manager-cli.ts";
 import { expertCommands, executorExpertTools, leadInstructions, leadSkillInstructions, phaseStageReporter, subagentInstructions, watchTeamMail } from "./expert-tools.ts";
@@ -757,34 +757,57 @@ export function readLastTaskTurn(profile: string, project: string, threadId: str
   }, async () => undefined, signal);
 }
 
-export function readTaskRunHistory(profile: string, project: string, threadId: string, history: Pick<TaskEvent, "at" | "durationMs" | "run" | "action" | "runThreadId">[]) {
-  const runs = history.flatMap((event, index) => {
-    if (event.action !== "run-log" || event.run?.length || event.durationMs === undefined ||
-      (event.runThreadId && event.runThreadId !== threadId)) return [];
+export function readTaskRunHistory(profile: string, project: string, task: Pick<Task, "codexThreadId" | "codexServiceThreads" | "history">) {
+  type Run = { index: number; start: number; end: number; items: Map<string, RunActivity> };
+  type Page = {
+    data: { item: Record<string, unknown>; startedAtMs?: number | null; completedAtMs?: number | null }[];
+    nextCursor: string | null;
+  };
+  const byThread = new Map<string, Run[]>();
+  let historyThread = task.codexThreadId;
+  for (let index = task.history.length - 1; index >= 0; index--) {
+    const event = task.history[index];
+    if (event.action === "update" && event.actor === "user") {
+      historyThread = event.previousCodexThreadId ?? task.codexServiceThreads?.find(id =>
+        id !== task.codexThreadId && event.text?.endsWith("`" + id + "`")) ?? historyThread;
+    }
+    const threadId = event.runThreadId ?? historyThread;
+    if (event.action !== "run-log" || event.actor !== "agent" || event.run?.length ||
+      event.durationMs === undefined || !threadId || !codexThreadPattern.test(threadId)) continue;
     const end = Date.parse(event.at);
-    return Number.isFinite(end) ? [{ index, start: end - event.durationMs, end, items: new Map<string, RunActivity>() }] : [];
-  });
-  if (!runs.length) return Promise.resolve({});
+    if (!Number.isFinite(end)) continue;
+    const runs = byThread.get(threadId) ?? [];
+    runs.push({ index, start: end - event.durationMs, end, items: new Map() });
+    byThread.set(threadId, runs);
+  }
+  if (!byThread.size) return Promise.resolve({});
   return withServer(profile, project, async ({ request, refreshTimeout }) => {
-    let cursor: string | null = null;
-    do {
-      refreshTimeout();
-      const page: { data: {
-        item: Record<string, unknown>; startedAtMs?: number | null; completedAtMs?: number | null;
-      }[]; nextCursor: string | null } =
-        await request("thread/items/list", { threadId, cursor, limit: 100, sortDirection: "asc" });
-      for (const { item, startedAtMs, completedAtMs } of page.data) {
-        const at = startedAtMs ?? completedAtMs;
-        if (typeof at !== "number" || !Number.isFinite(at) || item.type === "userMessage") continue;
-        const run = runs.findLast(entry => at >= entry.start && at <= entry.end);
-        if (!run) continue;
-        const activity = runActivity(run.items, "item/completed", { item, threadId }, new Date(at).toISOString());
-        if (activity) run.items.set(activity.id, activity);
+    const restored: Record<number, RunActivity[]> = {};
+    for (const [threadId, runs] of byThread) {
+      try {
+        let cursor: string | null = null;
+        do {
+          refreshTimeout();
+          const page: Page = await request("thread/items/list", { threadId, cursor, limit: 100, sortDirection: "asc" });
+          for (const { item, startedAtMs, completedAtMs } of page.data) {
+            const at = startedAtMs ?? completedAtMs;
+            if (typeof at !== "number" || !Number.isFinite(at) || item.type === "userMessage") continue;
+            const run = runs.find(entry => at >= entry.start && at <= entry.end);
+            if (!run) continue;
+            const activity = runActivity(run.items, "item/completed", { item, threadId }, new Date(at).toISOString());
+            if (activity) run.items.set(activity.id, activity);
+          }
+          cursor = page.nextCursor;
+        } while (cursor);
+      } catch (error) {
+        if (!(error instanceof CodexRpcRejection)) throw error;
+        // Return a thread's runs only after all its pages have loaded.
+        continue;
       }
-      cursor = page.nextCursor;
-    } while (cursor);
-    return Object.fromEntries(runs.map(run => [run.index, runLog(run.items)]));
-  }, async () => undefined);
+      for (const run of runs) restored[run.index] = runLog(run.items);
+    }
+    return restored;
+  }, async () => undefined, undefined, { providerTools: false });
 }
 
 export function readManagerTurn(profile: string, project: string, reference: { threadId: string; clientId: string; turnId?: string },
