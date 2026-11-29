@@ -1261,8 +1261,10 @@ if (!process.versions.electron) {
       if (command.action === "acceptFixture") data = await BrowserWindow.getAllWindows()[0].webContents.executeJavaScript(
         `window.taskboard.command("accept", ${JSON.stringify(command.id)}, ${JSON.stringify(command.input)})`);
       if (command.action === "boardCommand") {
-        const args = JSON.stringify([command.command, command.id, command.input]);
-        data = await BrowserWindow.getAllWindows()[0].webContents.executeJavaScript(`window.taskboard.command(...${args})`);
+        const name = JSON.stringify(command.command);
+        const id = JSON.stringify(command.id) ?? "undefined";
+        const input = JSON.stringify(command.input) ?? "undefined";
+        data = await BrowserWindow.getAllWindows()[0].webContents.executeJavaScript(`window.taskboard.command(${name}, ${id}, ${input})`);
       }
       if (command.action === "exhaustQuota") {
         quotaExhausted = true;
