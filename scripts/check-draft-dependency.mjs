@@ -900,16 +900,17 @@ async function run() {
   const migrationQuestion = option =>
     `«Отдельной карточкой» означает «${option}». Вынести «Миграция профилей» в отдельную обязательную зависимость?`;
   const migrationAction = `дождаться миграции ${migration.id}`;
-  for (const [description, firstWork] of [
-    ["Уточнить список работ", "учесть замечания"],
-    ["Уточнить список после вводного оборота", "после проверки API учесть замечания"],
+  for (const [description, firstWork, alternative] of [
+    ["Уточнить список работ", "учесть замечания", "учёт замечаний"],
+    ["Уточнить список после вводного оборота", "после проверки API учесть замечания", "учёт замечаний"],
+    ["Уточнить выбор между лицензией и миграцией", "после проверки API соблюсти требования лицензии", "соблюдение требований лицензии"],
   ]) {
     const draft = create(description, { dependencies: [prior.id] });
     const option = `${firstWork}, ${migrationAction}`;
     await verifyClarification(draft.id, {
       question: migrationQuestion(option),
       ambiguousText: ownerText,
-      clarification: `Что сделать обязательной зависимостью — учёт замечаний или миграцию ${migration.id}?`,
+      clarification: `Что сделать обязательной зависимостью — ${alternative} или миграцию ${migration.id}?`,
     });
     pass(`В ${draft.id} пояснение «${option}» вызвало один вопрос в исходном чате. Запроса менеджеру нет, связи и число карточек прежние.`);
   }

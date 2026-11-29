@@ -132,7 +132,7 @@ const dependencyListSeparator = /^(?:[,;/]|(?:и|and)(?![\p{L}\p{N}_]))/iu;
 // Match stems for endings that also occur in nouns such as «части» or «области».
 const dependencyInfinitiveStems = [
   "[\\p{Script=Cyrillic}]{2,}(?:[аеёиоуыэюя]ть|чь)",
-  "[\\p{Script=Cyrillic}]*(?:вести|нести|расти|плести|грести|скрести|трясти|спасти|брести|лезти|везти|ползти)",
+  "[\\p{Script=Cyrillic}]*(?:блюсти|вести|нести|расти|плести|грести|скрести|трясти|спасти|брести|лезти|везти|ползти)",
   "[\\p{Script=Cyrillic}]+(?:йти|честь)",
   "идти",
 ];
