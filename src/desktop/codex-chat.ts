@@ -784,27 +784,26 @@ export function readTaskRunHistory(profile: string, project: string, task: Pick<
   return withServer(profile, project, async ({ request, refreshTimeout }) => {
     const restored: Record<number, RunActivity[]> = {};
     for (const [threadId, runs] of byThread) {
-      let cursor: string | null = null;
-      do {
-        refreshTimeout();
-        let page: Page;
-        try {
-          page = await request("thread/items/list", { threadId, cursor, limit: 100, sortDirection: "asc" });
-        } catch (error) {
-          // An unavailable provider thread must not hide the task's other runs.
-          if (!(error instanceof CodexRpcRejection)) throw error;
-          break;
-        }
-        for (const { item, startedAtMs, completedAtMs } of page.data) {
-          const at = startedAtMs ?? completedAtMs;
-          if (typeof at !== "number" || !Number.isFinite(at) || item.type === "userMessage") continue;
-          const run = runs.find(entry => at >= entry.start && at <= entry.end);
-          if (!run) continue;
-          const activity = runActivity(run.items, "item/completed", { item, threadId }, new Date(at).toISOString());
-          if (activity) run.items.set(activity.id, activity);
-        }
-        cursor = page.nextCursor;
-      } while (cursor);
+      try {
+        let cursor: string | null = null;
+        do {
+          refreshTimeout();
+          const page: Page = await request("thread/items/list", { threadId, cursor, limit: 100, sortDirection: "asc" });
+          for (const { item, startedAtMs, completedAtMs } of page.data) {
+            const at = startedAtMs ?? completedAtMs;
+            if (typeof at !== "number" || !Number.isFinite(at) || item.type === "userMessage") continue;
+            const run = runs.find(entry => at >= entry.start && at <= entry.end);
+            if (!run) continue;
+            const activity = runActivity(run.items, "item/completed", { item, threadId }, new Date(at).toISOString());
+            if (activity) run.items.set(activity.id, activity);
+          }
+          cursor = page.nextCursor;
+        } while (cursor);
+      } catch (error) {
+        if (!(error instanceof CodexRpcRejection)) throw error;
+        // Return a thread's runs only after all its pages have loaded.
+        continue;
+      }
       for (const run of runs) restored[run.index] = runLog(run.items);
     }
     return restored;
