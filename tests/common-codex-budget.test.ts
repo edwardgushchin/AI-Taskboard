@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -49,23 +49,95 @@ test("migration finds a closed board outside the legacy ten, using archived sess
   const cwd = join(project, ".worktrees", "T-0001"); // The old worktree was already removed.
   const updatedAt = at / 1_000;
   const calls: [boolean, string | null][] = [];
-  const discovered = await discoverBudgetBoards(at, async (archived, cursor) => {
+  const discovered: string[] = [];
+  const complete = await discoverBudgetBoards(at, async (archived, cursor) => {
     calls.push([archived, cursor]);
     if (!archived) return { data: [{ id: otherThread, cwd, updatedAt }] };
     if (cursor === null) return { data: [{ id: otherThread, cwd, updatedAt }], nextCursor: "more" };
     return { data: [{ id: thread, cwd, updatedAt }] };
-  }, (board, id) => new BoardCodexUsage(board).hasRecordedThread(id, at));
+  }, (board, id) => new BoardCodexUsage(board).hasRecordedThread(id, at), board => discovered.push(board));
+  assert.equal(complete, true);
   assert.deepEqual(calls, [[false, null], [true, null], [true, "more"]]);
   assert.deepEqual(discovered, [project]);
   const budget = new CommonCodexBudget(profile, board => new BoardCodexUsage(board));
   budget.register([...readKnownRecentBoards(root, profile), ...discovered]);
-  budget.setLimit(100, at, true);
+  budget.setLimit(100, at);
+  budget.finishLegacyImport();
   assert.equal(budget.get(at)?.remaining, 45);
-  assert.equal(new CommonCodexBudget(profile, board => new BoardCodexUsage(board)).legacyImported, true);
+  assert.equal(new CommonCodexBudget(profile, board => new BoardCodexUsage(board)).needsLegacyImport, false);
   rememberRecentBoard(root, profile, project);
   for (const board of [...recent].reverse()) rememberRecentBoard(root, profile, board);
   assert.deepEqual(readRecentBoards(root, profile), recent);
   assert.ok(readKnownRecentBoards(root, profile).includes(project));
+});
+
+test("external executor directories import only verified board charges and retry isolated journal failures", async t => {
+  const root = mkdtempSync(join(tmpdir(), "common-codex-external-work-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const profile = join(root, "profile");
+  const broken = join(root, "board-one");
+  const healthy = join(root, "board-two");
+  const cwd = join(root, "existing-task-folder");
+  const config = join(profile, "codex-common-budget.json");
+  for (const directory of [profile, cwd]) mkdirSync(directory);
+  for (const board of [broken, healthy]) {
+    mkdirSync(join(board, ".tasks"), { recursive: true });
+    writeFileSync(join(board, ".tasks", "board.json"), "{}");
+  }
+  const at = new Date(2026, 10, 29, 10).getTime();
+  const brokenId = "01900000-0000-7000-8000-000000000001";
+  const healthyId = "01900000-0000-7000-8000-000000000002";
+  const externalId = "01900000-0000-7000-8000-000000000003";
+  function archivedThread(id: string, board: string, asResponseItem = false) {
+    const path = join(root, id + ".jsonl");
+    const prompt = [
+      "Выполни задачу AI Taskboard T-0001 в назначенной рабочей папке.",
+      "Корень доски: " + board,
+      "Папка задачи: " + cwd,
+    ].join("\n");
+    const message = asResponseItem
+      ? { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: prompt }] } }
+      : { type: "event_msg", payload: { type: "user_message", message: prompt } };
+    const records = [{ type: "session_meta", payload: { id, cwd } }, message];
+    writeFileSync(path, records.map(record => JSON.stringify(record)).join("\n") + "\n");
+    return { id, cwd, path, updatedAt: at / 1_000 };
+  }
+  const threads = [
+    archivedThread(brokenId, broken),
+    archivedThread(healthyId, healthy, true),
+    archivedThread(externalId, healthy),
+  ];
+  assert.ok(recordCodexDailyUsage(broken, "executor", terminalReport(brokenId, "broken-turn", at, 30)));
+  assert.ok(recordCodexDailyUsage(healthy, "executor", terminalReport(healthyId, "healthy-turn", at, 20)));
+  const journal = join(broken, ".tasks", "codex-daily-usage", "2026-11-29.json");
+  const saved = readFileSync(journal);
+  writeFileSync(journal, "broken");
+  writeFileSync(config, JSON.stringify({ projects: [], disabled: [], legacyImported: true }));
+  const usage = (board: string) => new BoardCodexUsage(board);
+  let budget = new CommonCodexBudget(profile, usage);
+  budget.setLimit(100, at);
+  assert.equal(budget.get(at)?.reason, "unavailable");
+  const calls: string[] = [];
+  function attempt() {
+    return discoverBudgetBoards(at, async archived => ({ data: archived ? threads : [] }), (board, id) => {
+      calls.push(id);
+      return usage(board).hasRecordedThread(id, at);
+    }, board => budget.register([board]));
+  }
+  assert.equal(await attempt(), false);
+  assert.deepEqual(JSON.parse(readFileSync(config, "utf8")).projects, [healthy]);
+  assert.equal(budget.get(at)?.spent, 20);
+  assert.equal(budget.get(at)?.reason, "unavailable");
+  budget = new CommonCodexBudget(profile, usage);
+  assert.equal(budget.limit, 100);
+  assert.equal(budget.get(at)?.spent, 20);
+  assert.equal(budget.get(at)?.reason, "unavailable");
+  writeFileSync(journal, saved);
+  assert.equal(await attempt(), true);
+  budget.finishLegacyImport();
+  assert.equal(budget.get(at)?.remaining, 50);
+  assert.equal(budget.get(at)?.reason, undefined);
+  assert.ok(calls.includes(healthyId));
 });
 
 test("an unreadable journal cannot clear the shared restriction, and a broken profile does not stop local accounting", t => {
@@ -83,6 +155,7 @@ test("an unreadable journal cannot clear the shared restriction, and a broken pr
   const budget = new CommonCodexBudget(root, usage);
   budget.register([first, second]);
   budget.setLimit(20, at);
+  budget.finishLegacyImport();
   assert.equal(budget.get(at)?.reason, "unavailable");
   local.observe({ threadId: "thread", turnId: "turn", tokens: 25, observedAt: at }, budget.eventTime(at));
   budget.update(second);
@@ -111,6 +184,7 @@ test("terminal-only and reconciled charges use delivery order at a same-millisec
   const at = new Date(2026, 10, 29, 10).getTime();
   budget.register([project]);
   budget.setLimit(100, at - 1);
+  budget.finishLegacyImport();
   board.observe({ threadId: "thread", turnId: "live", tokens: 10, observedAt: at }, budget.eventTime(at));
   budget.setLimit(null, budget.eventTime(at));
   assert.equal(board.reconcile(terminalReport("thread", "live", at, 30), budget.eventTime(at)).records.length, 0);
@@ -177,6 +251,7 @@ test("common budget uses confirmed spend across open and closed boards and survi
   assert.equal(otherProfile.flush(), true);
   assert.equal(budget.get(at), undefined);
   budget.setLimit(100, at + 1);
+  budget.finishLegacyImport();
   assert.equal(budget.get(at + 1)?.remaining, 68);
 
   const live = new CodexTokenUsage(snapshot => {

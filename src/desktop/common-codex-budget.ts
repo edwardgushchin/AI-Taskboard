@@ -3,7 +3,8 @@ import { readJson, writeJson } from "../cli/storage.ts";
 import { dailyWindow, type BoardCodexUsage, type UsageRange } from "./codex-daily-budget.ts";
 
 type DisabledPeriod = { startsAt: number; endsAt?: number };
-type BudgetSettings = { limit?: number; disabled: DisabledPeriod[]; projects: string[]; legacyImported?: true };
+const legacyImportVersion = 2;
+type BudgetSettings = { limit?: number; disabled: DisabledPeriod[]; projects: string[]; legacyImported?: true | number };
 export const unavailableCommonBudget = { limit: 0, spent: 0, remaining: 0, resetsAt: 0, reason: "unavailable" as const };
 
 export function parseCommonCodexLimit(value: unknown) {
@@ -67,8 +68,14 @@ export class CommonCodexBudget {
     return this.settings.limit;
   }
 
-  get legacyImported() {
-    return this.settings.legacyImported === true;
+  get needsLegacyImport() {
+    return !this.settingsRetryAt && this.settings.limit !== undefined && this.settings.legacyImported !== legacyImportVersion;
+  }
+
+  finishLegacyImport() {
+    const next = { ...this.settings, legacyImported: legacyImportVersion };
+    writeJson(this.path, next);
+    this.settings = next;
   }
 
   eventTime(at = Date.now()) {
@@ -86,19 +93,19 @@ export class CommonCodexBudget {
       if (!this.projects.has(key)) added.set(key, project);
     }
     if (!added.size) return;
+    const next = { ...this.settings, projects: [...this.projects.values(), ...added.values()] };
+    if (!this.settingsRetryAt) writeJson(this.path, next);
     for (const [key, project] of added) this.projects.set(key, project);
     this.balance = undefined;
-    const next = { ...this.settings, projects: [...this.projects.values()] };
-    if (!this.settingsRetryAt) writeJson(this.path, next);
     this.settings = next;
   }
 
-  setLimit(limit: number | null, now = this.eventTime(), legacyImported = false) {
+  setLimit(limit: number | null, now = this.eventTime()) {
     if (this.settingsRetryAt) {
       this.readSettings();
       if (this.settingsRetryAt) throw new Error("Common Codex budget settings are unavailable.");
     }
-    if ((limit ?? undefined) === this.settings.limit && (!legacyImported || this.legacyImported)) return;
+    if ((limit ?? undefined) === this.settings.limit) return;
     const { startsAt } = dailyWindow(now);
     const disabled = this.settings.disabled.filter(period => (period.endsAt ?? now) > startsAt);
     const last = disabled.at(-1);
@@ -107,8 +114,7 @@ export class CommonCodexBudget {
     } else if (last && last.endsAt === undefined) {
       disabled[disabled.length - 1] = { ...last, endsAt: now };
     }
-    const next: BudgetSettings = { ...this.settings, projects: [...this.projects.values()], limit: limit ?? undefined, disabled,
-      legacyImported: legacyImported || this.legacyImported ? true : undefined };
+    const next: BudgetSettings = { ...this.settings, projects: [...this.projects.values()], limit: limit ?? undefined, disabled };
     writeJson(this.path, next);
     this.settings = next;
     this.balance = undefined;
@@ -140,7 +146,8 @@ export class CommonCodexBudget {
     const { spent, resetsAt } = balance;
     return {
       limit, spent, remaining: Math.max(0, limit - spent), resetsAt,
-      reason: spent >= limit ? "exhausted" as const : balance.failed.size ? "unavailable" as const : undefined,
+      reason: spent >= limit ? "exhausted" as const :
+        balance.failed.size || this.needsLegacyImport ? "unavailable" as const : undefined,
     };
   }
 

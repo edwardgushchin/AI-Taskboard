@@ -7,7 +7,7 @@ import type { FileLink } from "../cli/attachment-links.ts";
 import { CodexQuotaExceeded, CodexRpcRejection, dailyBudgetInterruption, watchCodexQuotaExceeded } from "./codex-rpc.ts";
 import { archiveAcceptedCodexChats, rememberTaskCodexThread } from "./codex-task-archive.ts";
 import { confirmedQuota, consumeCodexReset, providerLimitSource, readCodexLimits, type QuotaWait } from "./provider-limits.ts";
-import { BoardCodexUsage, type CodexBudgetRole } from "./codex-daily-budget.ts";
+import { BoardCodexUsage, dailyWindow, type CodexBudgetRole } from "./codex-daily-budget.ts";
 import { CommonCodexBudget, parseCommonCodexLimit, unavailableCommonBudget } from "./common-codex-budget.ts";
 import { discoverBudgetBoards } from "./codex-budget-migration.ts";
 import type { ConfirmedTurnUsage, TurnUsageStatus, UsageWriter } from "./codex-token-usage.ts";
@@ -5534,21 +5534,39 @@ ipcMain.handle("appearance:themes", event => {
   stateOf(event);
   return Object.entries(themes).map(([id, [label]]) => [id, label]);
 });
-let importingBudgetBoards: Promise<boolean> | undefined;
+let importingBudgetBoards: Promise<void> | undefined;
+let nextBudgetImportAt = 0;
 
-async function importBudgetBoards(budget: CommonCodexBudget, profile: string) {
+async function importBudgetBoards(budget: CommonCodexBudget, profile: string, now: number) {
   budget.register(backups().status().backups.map(backup => projectPath(backup.project)));
   const client = await configuredCodex(profile);
   if (!client) return false;
-  const now = Date.now();
-  const projects = await withAccountServer(client, rpc => discoverBudgetBoards(now,
+  return await withAccountServer(client, rpc => discoverBudgetBoards(now,
     (archived, cursor) => rpc.request("thread/list", {
       archived, cursor, limit: 100, sortKey: "updated_at", sortDirection: "desc",
     }),
     (project, threadId) => (boardUsage.get(project) ?? new BoardCodexUsage(project, budgetProfile()))
-      .hasRecordedThread(threadId, now)));
-  budget.register(projects);
-  return true;
+      .hasRecordedThread(threadId, now),
+    project => budget.register([project])));
+}
+
+function retryBudgetImport(budget = commonCodexUsage()) {
+  if (importingBudgetBoards || !budget.needsLegacyImport) return importingBudgetBoards;
+  const now = Date.now();
+  if (now < nextBudgetImportAt) return;
+  importingBudgetBoards = importBudgetBoards(budget, app.getPath("userData"), now)
+    .then(complete => {
+      if (complete && dailyWindow(now).resetsAt === dailyWindow(Date.now()).resetsAt) {
+        budget.finishLegacyImport();
+      }
+    })
+    .catch(error => console.warn("Could not import closed boards for the common Codex budget.", error))
+    .finally(() => {
+      importingBudgetBoards = undefined;
+      nextBudgetImportAt = Date.now() + 15_000;
+      updateCommonBudget(undefined, true);
+    });
+  return importingBudgetBoards;
 }
 
 ipcMain.handle("providers:commonBudget", async (event, value: unknown) => {
@@ -5558,13 +5576,9 @@ ipcMain.handle("providers:commonBudget", async (event, value: unknown) => {
     if (value === undefined) return { ok: true, data: budget.limit ?? null };
     const limit = parseCommonCodexLimit(value);
     if (limit === undefined) return cliFailure("INVALID_INPUT", t("limits.common.invalid"));
-    if (limit !== null && !budget.legacyImported) {
-      importingBudgetBoards ??= importBudgetBoards(budget, app.getPath("userData"))
-        .finally(() => { importingBudgetBoards = undefined; });
-    }
-    const imported = await importingBudgetBoards;
-    budget.setLimit(limit, budget.eventTime(), imported);
+    budget.setLimit(limit);
     updateCommonBudget(undefined, true);
+    if (limit !== null) await retryBudgetImport(budget);
     return { ok: true, data: limit };
   } catch (error) {
     console.warn("Could not save the common Codex budget.", error);
@@ -6944,6 +6958,7 @@ else {
     // profiles and after owner death, then wake the ordinary queues.
     setInterval(() => {
       updateCommonBudget();
+      retryBudgetImport();
       for (const watch of subscriptions.values()) {
         const project = watch.board.project;
         try {
