@@ -129,7 +129,14 @@ const trailingDependencyLabel = /[ \t]+\([ \t]*(`?#?T-\d[^()\s]*)[ \t]*\)$/iu;
 const dependencyIdInText = /(?<![\p{L}\p{N}_])#?(T-\d{4,})(?![\p{L}\p{N}_])/giu;
 const dependencyDisjunction = /(?<![\p{L}\p{N}_])(?:или|либо|or)(?![\p{L}\p{N}_])|\s+\/\s+/iu;
 const dependencyListSeparator = /^(?:[,;/]|(?:и|and)(?![\p{L}\p{N}_]))/iu;
-const dependencyInfinitive = "[\\p{Script=Cyrillic}]{2,}(?:[аеёиоуыэюя]ть|[сзй]ти|чь)(?:ся|сь)?";
+// Match stems for endings that also occur in nouns such as «части» or «области».
+const dependencyInfinitiveStems = [
+  "[\\p{Script=Cyrillic}]{2,}(?:[аеёиоуыэюя]ть|чь)",
+  "[\\p{Script=Cyrillic}]*(?:вести|нести|расти|плести|грести|скрести|трясти|спасти|брести|лезти|везти|ползти)",
+  "[\\p{Script=Cyrillic}]+(?:йти|честь)",
+  "идти",
+];
+const dependencyInfinitive = `(?:${dependencyInfinitiveStems.join("|")})(?:ся|сь)?`;
 const dependencyListToken = new RegExp(
   `[(),;]|(?<![\\p{L}\\p{N}_])(?:и|and|(?<action>${dependencyInfinitive}))(?![\\p{L}\\p{N}_])`,
   "giu",

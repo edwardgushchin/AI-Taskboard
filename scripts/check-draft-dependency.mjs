@@ -897,22 +897,28 @@ async function run() {
   }
   await capture("dependency-clarification.png");
 
-  const preambleQuestion = option =>
-    `«Отдельной карточкой» означает «после проверки API ${option}». Вынести «Миграция профилей» в отдельную обязательную зависимость?`;
+  const migrationQuestion = option =>
+    `«Отдельной карточкой» означает «${option}». Вынести «Миграция профилей» в отдельную обязательную зависимость?`;
   const migrationAction = `дождаться миграции ${migration.id}`;
-  const preambleList = create("Уточнить список работ после вводного контекста", { dependencies: [prior.id] });
-  await verifyClarification(preambleList.id, {
-    question: preambleQuestion(`обновить справку, ${migrationAction}`),
-    ambiguousText: ownerText,
-    clarification: `Что сделать обязательной зависимостью — обновление справки или миграцию ${migration.id}?`,
-  });
+  for (const [description, firstWork] of [
+    ["Уточнить список работ", "учесть замечания"],
+    ["Уточнить список после вводного оборота", "после проверки API учесть замечания"],
+  ]) {
+    const draft = create(description, { dependencies: [prior.id] });
+    const option = `${firstWork}, ${migrationAction}`;
+    await verifyClarification(draft.id, {
+      question: migrationQuestion(option),
+      ambiguousText: ownerText,
+      clarification: `Что сделать обязательной зависимостью — учёт замечаний или миграцию ${migration.id}?`,
+    });
+    pass(`В ${draft.id} пояснение «${option}» вызвало один вопрос в исходном чате. Запроса менеджеру нет, связи и число карточек прежние.`);
+  }
   await capture("dependency-clarification.png");
-  pass(`В ${preambleList.id} после оборота «после проверки API» без запятой перечислены обновление справки и миграция ${migration.id}. Ответ «отдельной карточкой» вызвал один вопрос в исходном чате. Запроса менеджеру нет, связи и число карточек прежние.`);
 
   const singlePreamble = create("Связать одну работу после вводного контекста", { dependencies: [prior.id] });
   const singlePreambleScenario = {
     target: migration,
-    question: preambleQuestion(migrationAction),
+    question: migrationQuestion(`после проверки API ${migrationAction}`),
     ownerText,
     request: `Обязательная зависимость: ${migration.id}`,
   };

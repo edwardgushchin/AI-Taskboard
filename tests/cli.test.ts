@@ -270,6 +270,8 @@ test("a clear answer about named separate work creates one draft after contradic
     `обновить справку, затем дождаться миграции ${existing.id}`,
     `после проверки API, обновить справку, дождаться миграции ${existing.id}`,
     `после проверки API обновить справку, дождаться миграции ${existing.id}`,
+    `учесть замечания, дождаться миграции ${existing.id}`,
+    `после проверки API учесть замечания, дождаться миграции ${existing.id}`,
   ];
   for (const option of mixedOptions) {
     const prompt = `«отдельной карточкой» означает «${option}».\n\n${question}`;
