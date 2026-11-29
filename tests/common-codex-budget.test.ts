@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -69,6 +70,98 @@ test("migration finds a closed board outside the legacy ten, using archived sess
   for (const board of [...recent].reverse()) rememberRecentBoard(root, profile, board);
   assert.deepEqual(readRecentBoards(root, profile), recent);
   assert.ok(readKnownRecentBoards(root, profile).includes(project));
+});
+
+test("a denied cwd leaves the import pending and persists later boards", async t => {
+  const root = mkdtempSync(join(tmpdir(), "common-codex-denied-cwd-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const profile = join(root, "profile");
+  const denied = join(root, "denied");
+  const healthy = join(root, "healthy");
+  const at = new Date(2026, 10, 29, 10).getTime();
+  mkdirSync(profile);
+  const threads = [denied, healthy].map((cwd, index) => {
+    const id = "01900000-0000-7000-8000-00000000000" + (index + 1);
+    mkdirSync(join(cwd, ".tasks"), { recursive: true });
+    writeFileSync(join(cwd, ".tasks", "board.json"), "{}");
+    assert.ok(recordCodexDailyUsage(cwd, "executor", terminalReport(id, "turn", at, (index + 1) * 10)));
+    return { id, cwd, updatedAt: at / 1_000 };
+  });
+  const usage = (board: string) => new BoardCodexUsage(board);
+  const budget = new CommonCodexBudget(profile, usage);
+  budget.setLimit(100, at);
+  const target = join(denied, ".tasks", "board.json");
+  const lstat = fs.lstatSync;
+  const deniedStat = t.mock.method(fs, "lstatSync", (...args: Parameters<typeof lstat>) => {
+    if (args[0] === target) {
+      throw Object.assign(new Error("Fixture directory access denied"), { code: "EACCES" });
+    }
+    return lstat(...args);
+  });
+  syncBuiltinESMExports();
+  const run = () => discoverBudgetBoards(
+    at,
+    async archived => ({ data: archived ? threads : [] }),
+    (board, id) => usage(board).hasRecordedThread(id, at),
+    board => budget.register([board]),
+  );
+  try {
+    assert.equal(await run(), false);
+    const reopened = new CommonCodexBudget(profile, usage);
+    assert.equal(reopened.get(at)?.spent, 20);
+    assert.equal(reopened.get(at)?.reason, "unavailable");
+  } finally {
+    deniedStat.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(await run(), true);
+  budget.finishLegacyImport();
+  assert.equal(budget.get(at)?.remaining, 70);
+  assert.equal(budget.get(at)?.reason, undefined);
+});
+
+test("every session is verified against its board journal before opening an archive", async t => {
+  const root = mkdtempSync(join(tmpdir(), "common-codex-known-thread-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const board = join(root, "closed-board");
+  const at = new Date(2026, 10, 29, 10).getTime();
+  mkdirSync(join(board, ".tasks"), { recursive: true });
+  writeFileSync(join(board, ".tasks", "board.json"), "{}");
+  const brokenArchive = join(root, "archived.jsonl");
+  writeFileSync(brokenArchive, "not JSON");
+  const first = "01900000-0000-7000-8000-000000000001";
+  const second = "01900000-0000-7000-8000-000000000002";
+  assert.ok(recordCodexDailyUsage(board, "executor", terminalReport(first, "first", at, 12)));
+  assert.ok(recordCodexDailyUsage(board, "executor", terminalReport(second, "second", at, 18)));
+  const usage = new BoardCodexUsage(board);
+  const budget = new CommonCodexBudget(root, () => usage);
+  budget.setLimit(100, at);
+  const queried: string[] = [];
+  const registered: string[] = [];
+  const complete = await discoverBudgetBoards(
+    at,
+    async archived => ({
+      data: archived ? [
+        { id: first, cwd: board, updatedAt: at / 1_000 },
+        { id: second, cwd: board, updatedAt: at / 1_000, path: brokenArchive },
+      ] : [],
+    }),
+    (project, id) => {
+      queried.push(id);
+      assert.equal(project, board);
+      return usage.hasRecordedThread(id, at);
+    },
+    project => {
+      registered.push(project);
+      budget.register([project]);
+    },
+  );
+  assert.equal(complete, true);
+  assert.deepEqual(queried, [first, second]);
+  assert.deepEqual(registered, [board]);
+  budget.finishLegacyImport();
+  assert.equal(budget.get(at)?.remaining, 70);
+  assert.equal(budget.get(at)?.reason, undefined);
 });
 
 test("external executor directories import only verified board charges and retry isolated journal failures", async t => {

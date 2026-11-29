@@ -75,11 +75,13 @@ export async function discoverBudgetBoards(now: number,
   const byCwd = new Map<string, string | undefined>();
   let complete = true;
   function confirm(project: string | undefined, id: string) {
-    if (!project || found.has(project)) return Boolean(project);
+    if (!project) return false;
     try {
       if (!hasCharge(project, id)) return false;
-      register(project);
-      found.add(project);
+      if (!found.has(project)) {
+        register(project);
+        found.add(project);
+      }
       return true;
     } catch {
       complete = false;
@@ -95,12 +97,11 @@ export async function discoverBudgetBoards(now: number,
         const { id, cwd, updatedAt } = thread;
         if (updatedAt < Math.floor(startsAt / 1000)) break;
         if (typeof cwd !== "string" || !codexThreadPattern.test(id)) continue;
-        if (!byCwd.has(cwd)) byCwd.set(cwd, boardWithUsage(cwd));
-        const project = byCwd.get(cwd);
-        // A task can run in another board's tree. An existing match only skips the rollout
-        // when this exact thread is known to be charged there.
-        if (project && !found.has(project) && confirm(project, id)) continue;
         try {
+          if (!byCwd.has(cwd)) byCwd.set(cwd, boardWithUsage(cwd));
+          // An executor can work in another board's tree. Verify this thread before
+          // relying on the matching directory, even when its board is already registered.
+          if (confirm(byCwd.get(cwd), id)) continue;
           confirm(await boardFromRollout(thread), id);
         } catch {
           complete = false;
