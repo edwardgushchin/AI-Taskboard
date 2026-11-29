@@ -24,6 +24,51 @@ import { runActivity, runLog } from "../src/desktop/run-activity.ts";
 import type { RunActivity } from "../src/cli/model.ts";
 import type { TokenUsageReport } from "../src/cli/token-usage.ts";
 
+test("restores compact executor logs from their own Codex chats", async () => {
+  const previous = "01234567-1234-5678-1234-123456789012";
+  const current = "01234567-1234-5678-1234-123456789013";
+  const unavailable = "01234567-1234-5678-1234-123456789014";
+  const requests: string[] = [];
+  const source = readFileSync(new URL("../src/desktop/codex-chat.ts", import.meta.url), "utf8");
+  const start = source.indexOf("export function readTaskRunHistory(");
+  const end = source.indexOf("export function readManagerTurn(", start);
+  assert.ok(start >= 0 && end > start);
+  class CodexRpcRejection extends Error {}
+
+  const request = async (method: string, { threadId, cursor }: { threadId: string; cursor: string | null }) => {
+    assert.equal(method, "thread/items/list");
+    requests.push(threadId);
+    if (threadId === unavailable) throw new CodexRpcRejection("Thread unavailable");
+    if (threadId === previous && cursor === null) return { data: [], nextCursor: "older-page" };
+    const item = {
+      id: "same-provider-item-id", type: "agentMessage", phase: "commentary",
+      text: threadId === previous ? "Previous executor" : "Current executor",
+    };
+    return { data: [{ item, startedAtMs: Date.parse("2026-11-29T18:00:01Z") }], nextCursor: null };
+  };
+  const readHistory = runInNewContext(stripTypeScriptTypes(source.slice(start, end).replace("export ", "")) +
+    "\nreadTaskRunHistory", {
+    codexThreadPattern, CodexRpcRejection, runActivity, runLog,
+    withServer: (_profile: string, _project: string, callback: Function) => callback({ request, refreshTimeout() {} }),
+  });
+  const log = { at: "2026-11-29T18:00:02Z", durationMs: 2000, action: "run-log", actor: "agent" };
+  const restored = await readHistory("profile", "board", {
+    codexThreadId: current,
+    history: [
+      log,
+      { action: "update", actor: "user", previousCodexThreadId: previous },
+      { ...log, runThreadId: unavailable },
+      { ...log, runThreadId: current },
+    ],
+  });
+  assert.deepEqual(requests, [current, unavailable, previous, previous]);
+  assert.equal(restored[0][0].text, "Previous executor");
+  assert.equal(restored[0][0].threadId, previous);
+  assert.equal(restored[2].length, 0);
+  assert.equal(restored[3][0].text, "Current executor");
+  assert.equal(restored[3][0].threadId, current);
+});
+
 test("task discussion streams task usage before success, provider failure, or a disconnect", async t => {
   const counts: number[] = [];
   const stop = observeActiveRuns(() => counts.push(activeRunSummary().total));

@@ -901,6 +901,7 @@ function openSheet(kind, title) {
   disposeStatistics?.();
   if (kind !== "task") taskSheetRequest++;
   chatPreviews.disconnect();
+  if (sheetKind === "task") releaseLocalizedTree(body);
   sheetKind = kind;
   sheet.classList.toggle("task-sheet", kind === "task");
   replaceTaskSide();
@@ -7331,6 +7332,10 @@ sheet.addEventListener("close", () => {
   disposeStatistics?.();
   chatPreviews.disconnect();
   replaceTaskSide();
+  if (sheetKind === "task") {
+    releaseLocalizedTree(body);
+    body.replaceChildren();
+  }
   byId("task-retry-load")?.remove();
   taskSheetRequest++;
   sheetKind = "";
