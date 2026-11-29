@@ -297,7 +297,6 @@ function frame(state: ProjectTab) {
   const watch = state.project ? subscriptions.get(state.project) : undefined;
   const dailyBudget = state.board && boardCodexBudget(state.board.project, state.board.settings);
   const commonBudget = commonCodexBalance();
-  const budgetWaiting = commonBudget?.reason || dailyBudget?.reason;
   const reviewerRuns = watch?.reviewerRuns;
   const sharedRuns = state.board ? agentSlots.entries(state.board.project) : [];
   const managerContext = sharedRuns.find(entry => entry.task === "manager:dialogue");
@@ -349,17 +348,13 @@ function frame(state: ProjectTab) {
     managerQuotaWaiting: Boolean(quotaWait || commonBudget?.reason),
     managerWork: work?.managerRun ?? (sharedGoal ? { ...sharedGoal, live: undefined } : undefined) ??
       (background ? { ...background, live: undefined } : null),
-    quotaWait: quotaWait && state.board && !isManual(state.board.settings) ? quotaWait : undefined,
+    quotaWait,
     dailyBudget,
     commonBudget,
-    quotaTasks: quotaWait || budgetWaiting ? state.board?.tasks.filter(task => task.status === "ready" ||
-      (budgetWaiting && task.status === "draft" &&
-        (task.draftDiscussion?.phase === "queued" || task.draftDiscussion?.phase === "running")) ||
-      (task.status === "in_progress" && sharedRuns.some(entry => matchesQueuedExecutor(entry, task))) ||
-      (task.status === "review" && (task.acceptanceRepair
-        ? task.acceptanceRepair.phase !== "failed"
-        : !task.reviewApproved && !task.reviewPending && taskReviewMode(task, state.board!.settings) !== "human")))
-      .map(task => task.id) : undefined,
+    budgetPausedTasks: state.board?.tasks.filter(task =>
+      sharedRuns.some(entry => entry.budgetPaused && matchesQueuedExecutor(entry, task)) &&
+      !sharedRuns.some(entry => entry.kind === "slot" && entry.task === task.id)
+    ).map(task => task.id),
     runningTasks: state.board?.tasks.filter(task => {
       const key = state.project + "\0" + task.id;
       return runningTasks.has(key) || sharedRuns.some(entry => entry.kind === "slot" && entry.task === task.id);
@@ -1318,10 +1313,13 @@ function publishBudget(project: string) {
   const watch = subscriptions.get(project);
   if (!watch) return;
   const budget = boardCodexBudget(project, watch.board.settings);
+  const wasExhausted = watch.lastBudget?.includes('"exhausted"') ?? false;
+  const changedAdmission = (budget?.reason === "exhausted") !== wasExhausted;
   watch.lastBudget = JSON.stringify(budget);
   for (const tab of watch.tabs) {
     if (!tab.window.isDestroyed() && windowStates.get(tab.window.webContents.id)?.active === tab) {
       tab.window.webContents.send("providers:budgetChanged", budget);
+      if (changedAdmission) send(tab);
     }
   }
 }
@@ -2478,8 +2476,8 @@ function reserveAgent(project: string, role: AgentRole, task?: string, queuedRev
     throw error;
   }
   if (!release) return;
-  return Object.assign((restart: boolean | "quota" | "budget" = false) => {
-    release(restart);
+  return Object.assign((restart: boolean | "quota" | "budget" = false, budgetPaused = false) => {
+    release(restart, budgetPaused);
     scheduleAgentWork();
     void callCli(project, ["maintain"]).catch(error => console.warn("Private lifecycle maintenance deferred", error));
   }, { id: release.id, run: release.run });
@@ -6578,6 +6576,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     notifyRunChange(project);
     let retry: { revision: number; reason: string; continuation: ExecutorContinuation } | undefined;
     let requeueRecoveredTurn = false;
+    let budgetPaused = false;
     void completion.then(async outcome => {
       const reply = steeredReply;
       steeredReply = undefined;
@@ -6600,6 +6599,8 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       }
       if (discussionActivityByTask.has(key)) publishDiscussionActivity(project, id, undefined, savedRevision);
       if (interruptedForLimit(signal) && !stopRequested) {
+        budgetPaused = role === "executor" && limitPause() === "budget" && outcome?.interrupted === true &&
+          operation.commonBudgetPaused !== "unavailable";
         await saveActivity(outcome?.interrupted);
         return;
       }
@@ -6721,7 +6722,8 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       for (const directory of directories) await rm(directory, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
       runningTasks.delete(key);
       launchingTasks.delete(key);
-      releaseSlot((!stopRequested && limitPause()) || requeueRecoveredTurn || (signal.aborted && closingProjects.has(project)));
+      releaseSlot((!stopRequested && limitPause()) || requeueRecoveredTurn || (signal.aborted && closingProjects.has(project)),
+        !stopRequested && budgetPaused);
       try {
         if (retry && !signal.aborted && !stopRequested && !closingProjects.has(project)) {
           const resumed = await launchTask(project, id, undefined, false, retry.revision, retry.continuation);
@@ -7116,10 +7118,7 @@ else {
           const previous = watch.shared;
           const budget = JSON.stringify(boardCodexBudget(project, watch.board.settings));
           if (budget !== watch.lastBudget) {
-            const exhausted = (value?: string) => value?.includes('"exhausted"') ?? false;
-            const changedAdmission = exhausted(budget) !== exhausted(watch.lastBudget);
             publishBudget(project);
-            if (changedAdmission) for (const tab of watch.tabs) send(tab);
           }
           resumeDeferredBoardGoal(watch);
           recoverBoardUsage(watch);

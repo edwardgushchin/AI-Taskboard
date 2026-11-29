@@ -6,6 +6,21 @@ import { codexLimitWindows, codexLimitState, codexLimitSnapshot, confirmedQuota,
 import '../src/desktop/provider-limits.js';
 const summary = (globalThis as any).providerLimitSummary;
 
+test("reset countdown uses localized day, hour and minute units at their boundaries", () => {
+  const { providerLimitResetDuration: duration } = globalThis as typeof globalThis & {
+    providerLimitResetDuration: (resetsAt: unknown, now: number, locale: string) => string | undefined;
+  };
+  const now = 1_700_000_000_000;
+  assert.equal(duration(now + 24 * 3_600_000, now, "ru"), "1 день 0 ч");
+  assert.equal(duration(now + 3_600_000, now, "ru"), "1 ч");
+  assert.equal(duration(now + 59 * 60_000, now, "ru"), "59 мин");
+  assert.equal(duration(now + 1, now, "ru"), "1 мин");
+  assert.equal(duration(now, now, "ru"), "0 мин");
+  assert.equal(duration(now + 26 * 3_600_000, now, "en"), "1 day 2h");
+  assert.equal(duration(undefined, now, "ru"), undefined);
+  assert.equal(duration(String(now), now, "ru"), undefined);
+});
+
 test("reset count comes from the numeric total even without complete details or quota windows", () => {
   const now = 200_000;
   const visibleCount = (globalThis as any).providerLimitResetCount;

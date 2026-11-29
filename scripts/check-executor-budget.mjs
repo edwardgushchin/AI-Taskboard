@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { electronCheck } from "./electron-check.mjs";
 import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "executor-budget", 150_000);
+const { scratch, artifacts } = electronCheck(import.meta.url, "executor-budget", 210_000);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog } = require("electron");
 const { transformSync } = require("esbuild");
@@ -19,6 +19,7 @@ const { executorExpertTools } = require("../src/desktop/expert-tools.ts");
 const root = fileURLToPath(new URL("../", import.meta.url));
 const node = process.env.TASKBOARD_CHECK_NODE;
 const project = join(scratch, "board");
+const anotherProject = join(scratch, "another-board");
 const profile = join(scratch, "profile");
 const directory = join(scratch, "provider");
 const threadId = "01900000-0000-7000-8000-000000000001";
@@ -134,10 +135,10 @@ function providerMain() {
   });
 }
 
-function cli(args, input) {
-  const reply = JSON.parse(execFileSync(node, [join(root, "src/cli/main.ts"), "--project", project, "--json",
+function cli(args, input, board = project) {
+  const reply = JSON.parse(execFileSync(node, [join(root, "src/cli/main.ts"), "--project", board, "--json",
     ...args, ...(input === undefined ? [] : ["--stdin"]),
-  ], { cwd: project, encoding: "utf8", input: JSON.stringify(input), windowsHide: true }));
+  ], { cwd: board, encoding: "utf8", input: JSON.stringify(input), windowsHide: true }));
   assert.equal(reply.ok, true, JSON.stringify(reply));
   return reply.data;
 }
@@ -176,7 +177,7 @@ async function capture(window, name) {
 }
 
 async function run() {
-  for (const path of [project, profile, directory]) mkdirSync(path);
+  for (const path of [project, anotherProject, profile, directory]) mkdirSync(path);
   symlinkSync(dirname(dirname(require.resolve("electron/package.json"))), join(scratch, "node_modules"),
     process.platform === "win32" ? "junction" : "dir");
   const stub = join(directory, "server.cjs");
@@ -202,9 +203,17 @@ async function run() {
   git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "--no-gpg-sign", "-m", "Fixture");
   cli(["init"]);
   cli(["settings"], { autoMode: false, reviewMode: "human", codexDailyTokens: 100, taskLimits: { executor: 1, reviewer: 1 } });
+  git("-C", anotherProject, "init", "-b", "main");
+  cli(["init"], undefined, anotherProject);
+  cli(["settings"], { name: "Вторая доска", autoMode: true }, anotherProject);
   const { id } = cli(["create"], plannedDraft({ title }));
   confirmFixtureDraft(project, id);
   cli(["approve", id]);
+  for (const title of ["Первая зависимая задача", "Вторая зависимая задача"]) {
+    const { id: dependent } = cli(["create"], plannedDraft({ title, dependencies: [id] }));
+    confirmFixtureDraft(project, dependent);
+    cli(["approve", dependent]);
+  }
   const stats = {
     gate: Promise.withResolvers(),
     blocked: false,
@@ -244,7 +253,10 @@ async function run() {
   };
   replace("codexStatus, configuredCodex,", "codexStatus, configuredCodex as unusedConfiguredCodex,");
   replace("import { callCli, cliChild, cliFailure", "import { callCli as realCallCli, cliChild, cliFailure");
-  replace('readCodexLimits(app.getPath("userData"))', 'Promise.resolve({ state: "error", windows: [] })');
+  replace('readCodexLimits(app.getPath("userData"))', `Promise.resolve({
+    provider: "Codex", state: "ready", observedAt: Date.now(),
+    windows: [{ name: "Codex", durationMins: 10080, remaining: 60, resetsAt: Date.now() + 86400000 }],
+  })`);
   replace("      contextIsolation: true, sandbox: true", "      offscreen: true, contextIsolation: true, sandbox: true");
   replace("    await tokenUsageQueue().enqueue(project, id, { ...report, role });",
     "    await globalThis.budgetFixture.stats.wait(report);\n    await tokenUsageQueue().enqueue(project, id, { ...report, role });");
@@ -252,7 +264,7 @@ async function run() {
     .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, sourceUrl).href))
     + "\nconst configuredCodex = globalThis.budgetFixture.config;\n"
     + "const callCli = (...args) => globalThis.budgetFixture.callCli(realCallCli, ...args);\n"
-    + "globalThis.budgetApp = { executorBusy, taskOperations, activeAgents, runningTasks, launchingTasks, boardActions };\n";
+    + "globalThis.budgetApp = { executorBusy, taskOperations, activeAgents, runningTasks, launchingTasks, boardActions, openProject, windowStates };\n";
   const entry = join(scratch, "budget-main.mjs");
   writeFileSync(entry, transformSync(source, { loader: "ts", format: "esm" }).code);
   require(entry);
@@ -272,6 +284,27 @@ async function run() {
   const frame = () => render("taskboard.bootstrap()");
   const reset = () => render("taskboard.resetBoardBudget(" + JSON.stringify(project) + ")");
   const launch = () => render("taskboard.launchTask(" + JSON.stringify(id) + ")");
+  const mode = () => render(`(() => {
+    const button = document.querySelector("#status-auto-mode");
+    const icon = button.querySelector("i");
+    return {
+      enabled: button.dataset.enabled === "true",
+      disabled: button.disabled,
+      glyph: icon.classList.item(2),
+      animation: getComputedStyle(icon).animationName,
+      background: getComputedStyle(button).backgroundColor,
+    };
+  })()`);
+  const openLimits = () => render(`document.querySelector("#provider-limits").showPopover()`);
+  const closeLimits = () => render(`document.querySelector("#provider-limits").hidePopover()`);
+  const budgetPanel = () => render(`(() => {
+    const section = document.querySelector("#provider-limits [data-board-budget]");
+    return section && {
+      remaining: section.querySelector("meter").value,
+      text: section.innerText,
+      countdown: section.querySelector(".limits-reset")?.innerText,
+    };
+  })()`);
   const card = () => render(`(() => {
     const node = [...document.querySelectorAll(".task-card")].find(card => card.innerText.includes(${JSON.stringify(title)}));
     return node && { spinner: node.querySelector(".agent-spinner")?.getAttribute("aria-label"), text: node.innerText };
@@ -325,6 +358,7 @@ async function run() {
     const turn = await until("automatic resume " + expected, () => starts()[expected - 1]);
     await until("resumed card activity", async () => (await card())?.spinner);
     await live();
+    assert.doesNotMatch((await card()).text, /Ждёт продолжения/);
     assert.equal(turn.cwd, worktree);
     assert.equal(turn.threadId, threadId);
     await delay(1700);
@@ -337,8 +371,8 @@ async function run() {
       events().some(entry => entry.pid === turn.pid && entry.type === "interrupt" && entry.requested === turn.turnId));
   };
   const waiting = async (turn, expected) => {
-    await until("card budget label", async () =>
-      (await frame()).quotaTasks?.includes(id) && /бюджет/i.test((await card())?.text ?? ""));
+    await until("card continuation after budget stop", async () =>
+      (await frame()).budgetPausedTasks?.includes(id) && (await card())?.text.includes("Ждёт продолжения"));
     assert.equal((await card()).spinner, undefined);
     assert.equal((await frame()).runningTasks.includes(id), false);
     assert.equal(await queueRunning(), false);
@@ -364,6 +398,12 @@ async function run() {
   send(first, "spend", 40);
   await until("below-budget confirmed spend", async () => (await frame()).dailyBudget?.spent === 40);
   await live();
+  assert.equal((await mode()).glyph, "codicon-play");
+  cli(["settings"], { autoMode: true });
+  await until("enabled auto-mode spins", async () => (await mode()).animation === "agent-spin");
+  await render(`Promise.allSettled(document.querySelector("#status-auto-mode").getAnimations().map(animation => animation.finished))`);
+  const activeMode = await mode();
+  assert.equal(activeMode.glyph, "codicon-sync");
   await capture(window, "executor-active.png");
   await exhaust(first);
   await live();
@@ -374,10 +414,55 @@ async function run() {
   });
   await waiting(first, 1);
   assert.equal(savedActivity(first).length, 0);
+  const paused = await mode();
+  assert.deepEqual(paused, { ...activeMode, glyph: "codicon-debug-pause", animation: "none" });
+  assert.equal((await frame()).board.settings.autoMode, true);
+  assert.equal((await frame()).quotaWait, undefined);
+  await render(`document.querySelector("#status-auto-mode").click()`);
+  await until("auto-mode switch can be used during the pause", () => render(`(() => {
+    const toggle = document.querySelector("#auto-mode-switch");
+    return document.querySelector("#auto-mode-panel").matches(":popover-open") && toggle.checked && !toggle.disabled;
+  })()`));
+  await render(`document.querySelector("#auto-mode-switch").click()`);
+  await until("switch turns off paused auto-mode", async () =>
+    !(await frame()).board.settings.autoMode && (await mode()).glyph === "codicon-play");
+  await until("switch re-enabled after saving", () => render(`!document.querySelector("#auto-mode-switch").disabled`));
+  await render(`document.querySelector("#auto-mode-switch").click()`);
+  await until("switch returns to the paused enabled state", async () =>
+    (await frame()).board.settings.autoMode && (await mode()).glyph === "codicon-debug-pause");
+  await render(`document.querySelector("#auto-mode-panel").hidePopover()`);
+  await until("positive account quota still displayed", () =>
+    render(`document.querySelector("#status-limits span").textContent.endsWith(" 60%")`));
+  assert.deepEqual(await render(`(() => {
+    const cards = [...document.querySelectorAll(".task-card")];
+    return {
+      dependencies: cards.filter(card => card.querySelector(".dependency-warning")).length,
+      repeatedBudget: cards.filter(card => card.querySelector(".task-run-status")?.textContent.includes("бюджет")).length,
+    };
+  })()`), { dependencies: 2, repeatedBudget: 0 });
   await capture(window, "executor-budget-wait.png");
+  await openLimits();
+  const exhausted = await budgetPanel();
+  assert.equal(exhausted.remaining, 0);
+  assert.match(exhausted.text, /Дневной бюджет Codex исчерпан/);
+  assert.match(exhausted.countdown, /^До сброса: /);
+  const owner = appState.windowStates.get(window.webContents.id);
+  await appState.openProject(owner.active, anotherProject);
+  await until("other board shows normal enabled auto-mode", async () =>
+    (await frame()).project === anotherProject && (await mode()).animation === "agent-spin");
+  assert.equal((await frame()).dailyBudget, undefined);
+  assert.equal((await budgetPanel()), null);
+  await render(`taskboard.selectTab(${JSON.stringify(project)})`);
+  await until("local pause returns when switching back", async () => (await mode()).glyph === "codicon-debug-pause");
+  if (!await render(`document.querySelector("#provider-limits").matches(":popover-open")`)) await openLimits();
+  await capture(window, "executor-budget-limits.png");
+  await closeLimits();
   assert.equal(await reset(), true);
+  console.log("PASS budget pause, manual auto-mode toggle, both tabs and Limits before reset");
 
   const second = await resumed(2);
+  assert.deepEqual(await mode(), activeMode);
+  console.log("PASS initial budget reset resumes the original executor and restores the spinning icon");
   await until("second run has its own live activity", () => liveActivity(second));
   await render("showTask(" + JSON.stringify(id) + ")");
   await render('document.querySelector(\'#task-side button[aria-controls="task-chat-work"]\')?.click()');
@@ -394,6 +479,7 @@ async function run() {
   assert.ok(await liveActivity(second));
   assert.ok(await visibleActivity(second));
   assert.equal(starts().length, 2);
+  console.log("PASS the resumed work log shows both runs");
   await exhaust(second);
   send(second, "other");
   await until("foreign terminal event recorded", () => events().some(entry => entry.pid === second.pid && entry.type === "other"));
@@ -407,6 +493,7 @@ async function run() {
   assert.ok(recoveredIn < 4500, "Rollout recovery must precede the 5 s watchdog");
   await waiting(second, 2);
   assert.equal(await reset(), true);
+  console.log("PASS lost terminal event recovery and second budget reset");
 
   const third = await resumed(3);
   await exhaust(third);
@@ -426,6 +513,7 @@ async function run() {
   await until("fourth run-log write held", () => fourthRunLog.blocked);
   await stopped(fourth);
   await waiting(fourth, 4);
+  console.log("PASS repeated stop frees the slot while statistics and run log writes are delayed");
   stats.gate.resolve();
   assert.equal(savedActivity(fourth).length, 0);
 
@@ -465,25 +553,26 @@ async function run() {
     "scripts/check-executor-budget.mjs", "scripts/electron-check.mjs", "src/desktop/main.ts",
     "src/desktop/codex-run.ts", "src/desktop/codex-rpc.ts", "src/desktop/codex-token-usage.ts",
     "src/desktop/codex-daily-budget.ts", "src/desktop/board-runtime.ts", "src/desktop/renderer.js",
-    "src/desktop/board-actions.ts", "src/desktop/preload.cjs", "src/desktop/chat.js",
+    "src/desktop/board-actions.ts", "src/desktop/preload.cjs", "src/desktop/chat.js", "src/desktop/index.html",
+    "src/desktop/provider-limits.js", "src/desktop/styles.css", "src/desktop/locales/en.json", "src/desktop/locales/ru.json",
     "src/cli/main.ts", "src/cli/tasks.ts",
   ];
   const hashes = files.map(file =>
     createHash("sha256").update(readFileSync(join(root, file), "utf8").replaceAll("\r\n", "\n")).digest("hex") + "  " + file);
   const results = [
     "Проверка очереди исполнителя и суточного бюджета — пройдена.",
-    "Команда: node scripts/check-executor-budget.mjs --artifacts .tasks/qa/T-0377",
+    "Команда: node scripts/check-executor-budget.mjs --artifacts .tasks/qa/T-0380",
     "Среда: " + process.platform + " " + release() + " " + process.arch + ", Electron " + process.versions.electron
       + ", Node " + execFileSync(node, ["--version"], { encoding: "utf8" }).trim(),
     "Git HEAD: " + execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim()
       + ". Проверены исходники рабочей копии с SHA-256 ниже.",
     "",
     "1. При подтверждённых 40 из 100 токенов ход активен, значок виден и занят один слот.",
-    "2. При 110 токенах приложение запрашивает остановку. Двойное turn/completed завершает ход один раз: running=false, слот свободен, карточка показывает ожидание бюджета, пока запись журнала первого хода удерживается. В четвёртом цикле те же признаки проверены при отдельно удержанной записи статистики.",
+    "2. При 110 токенах приложение запрашивает остановку. Двойное turn/completed завершает ход один раз: running=false, слот свободен, карточка показывает «Ждёт продолжения», пока запись журнала удерживается. После запуска в том же чате отметка исчезает. В четвёртом цикле те же признаки проверены при удержанной записи статистики.",
     "3. При потерянном уведомлении запись чужого хода сохраняет активность. Запись turn_aborted для точного хода завершает его, снимает активность и возвращает карточку в ожидающую очередь за " + recoveredIn + " мс от запроса прерывания, до тайм-аута 5 с.",
     "4. Оба сброса после остановки и сброс ещё активного хода возобновляют работу ровно по одному разу. Сохраняются история, чат, рабочая копия и её содержимое.",
     "5. Четыре цикла завершили PID, очистили временную папку провайдера и освободили управление и слот. Всего четыре запуска и четыре запроса прерывания.",
-    "6. Снимки executor-active.png и executor-budget-wait.png записаны из renderer Windows Electron в 1440×900.",
+    "6. На первой доске при остатке квоты 60% видна неподвижная подсвеченная пауза. Во второй вкладке значок вращается. Возврат в первую вкладку возвращает паузу, сброс бюджета возвращает вращение. Переключатель во время паузы сохраняет оба положения, выключенному режиму соответствует значок запуска. Две карточки сохраняют предупреждения о зависимостях без строк о бюджете. «Лимиты» показывают причину паузы, нулевой остаток бюджета и известное время до сброса. Снимки записаны в 1440×900.",
     "7. Первый run-log оставался в ожидании после сброса и одиночного возобновления. После освобождения записи история сохранила первый журнал один раз. В открытом журнале карточки одновременно видны старая запись и активность нового хода в прежнем чате.",
     "8. После подтверждённой остановки четвёртого хода CLI отменил карточку при задержанной записи run-log. После отмены журнал сохранился один раз с прежним ID чата. Статус, ревизия и время закрытия отменённой карточки сохранились. После сброса бюджетного ограничения пятый ход не запустился и карточка не вернулась в очередь.",
     "",
