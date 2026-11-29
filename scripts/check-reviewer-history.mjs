@@ -24,6 +24,9 @@ const crashPath = join(scratch, "crash.json");
 const metricsPath = join(scratch, "live.json");
 const id = "T-0001";
 const title = "Проверка истории ревью";
+const readableCommand = "Get-Item -LiteralPath '.\\результат.txt'";
+const executable = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+const originalCommand = JSON.stringify(executable) + " -Command " + JSON.stringify(readableCommand);
 const node = process.env.TASKBOARD_CHECK_NODE;
 const notes = [];
 const sha256 = value => createHash("sha256").update(value).digest("hex");
@@ -68,7 +71,8 @@ function fixture() {
   const expected = [];
   const note = (id, text, phase = "commentary") => ({ id, type: "agentMessage", phase, text, status: "completed" });
   const command = (id, aggregatedOutput, status = "completed") => ({
-    id, type: "commandExecution", command: "qa-check " + id, aggregatedOutput, status,
+    id, type: "commandExecution", command: id === "early-command" ? originalCommand : "qa-check " + id,
+    aggregatedOutput, status,
     ...(status === "completed" ? { exitCode: 0 } : {}),
   });
   const record = item => {
@@ -158,6 +162,41 @@ const feed = "document.querySelector('#task-chat-work')";
 const closeCard = "document.querySelector('#close-sheet').click()";
 const selectWork = "document.querySelector('[aria-controls=task-chat-work]').click()";
 const row = id => feed + ".querySelector('[data-item$=\":" + id + "\"]')";
+const painted = "new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))";
+
+async function detachBeforeToggle(contents, evaluate) {
+  const observed = await evaluate(`new Promise((resolve, reject) => {
+    const action = ${row("command-01")};
+    if (action.open || action.querySelector(".chat-run-output")) {
+      reject(new Error("Гонка требует закрытой команды с отложенным выводом."));
+      return;
+    }
+    globalThis.detachedReviewAction = new WeakRef(action);
+    const timeout = setTimeout(() => reject(new Error("Не пришёл toggle отсоединённой команды.")), 2000);
+    action.addEventListener("toggle", () => {
+      clearTimeout(timeout);
+      const connected = action.isConnected;
+      setTimeout(() => resolve({
+        open: action.open,
+        connected,
+        hasOutput: Boolean(action.querySelector(".chat-run-output")),
+      }), 0);
+    }, { once: true });
+    action.querySelector("summary").click();
+    sheet.close();
+    replaceTaskSide();
+  })`);
+  await delay(1500);
+  contents.debugger.attach();
+  try {
+    await contents.debugger.sendCommand("HeapProfiler.collectGarbage");
+    observed.retained = await evaluate("Boolean(detachedReviewAction.deref())");
+  } finally {
+    contents.debugger.detach();
+  }
+  assert.deepEqual(observed, { open: true, connected: false, hasOutput: false, retained: false },
+    "Отсоединённая до toggle команда не создаёт отложенный вывод и освобождается.");
+}
 
 async function run() {
   console.log("Проверка журнала ревью: " + phase);
@@ -226,7 +265,7 @@ async function run() {
   const verifyRows = async (attempt, items) => {
     const saved = items.map(item => item.id);
     const idPrefix = JSON.stringify(":" + attempt.id + ":");
-    const actual = await evaluate(`[...${feed}.querySelectorAll('[data-item]')]
+    const actual = await evaluate(`[...${feed}.querySelectorAll('[data-item]:not(.chat-run-original)')]
       .filter(row => row.dataset.item.includes(${idPrefix}))
       .map(row => ({ id: row.dataset.item.split(':').at(-1), visible: row.checkVisibility() }))`);
     assert.deepEqual(actual, saved.map(id => ({ id, visible: true })));
@@ -263,13 +302,52 @@ async function run() {
       contents.debugger.detach();
     }
     await waitFor(() => evaluate(`Math.abs(${feed}.scrollTop) < 5`), "прокрутка к началу без загрузки");
-    await evaluate(`${row("early-command")}.scrollIntoView({ block: 'center' });
-      ${row("early-command")}.querySelector('summary').click()`);
-    assert.equal(await evaluate(`${row("early-command")}.querySelector('pre').checkVisibility()`), true);
-    await waitFor(() => evaluate(`Math.abs(${row("early-command")}.getBoundingClientRect().top - ${feed}.getBoundingClientRect().top) < 350`),
-      "первая команда в видимой области");
-    const offset = () => evaluate(`${row("early-command")}.getBoundingClientRect().top - ${feed}.getBoundingClientRect().top`);
-    const initialOffset = await offset();
+    const early = row("early-command");
+    const original = early + ".querySelector('.chat-run-original')";
+    const readCommand = () => evaluate(`({
+      open: ${early}.open,
+      readable: ${early}.querySelector('.chat-run-command')?.textContent,
+      output: ${early}.querySelector('.chat-run-output')?.textContent,
+      originalOpen: ${original}?.open,
+      originalLabel: ${original}?.querySelector('summary').textContent,
+      originalText: ${original}?.querySelector('pre')?.textContent,
+      originalVisible: ${original}?.querySelector('pre')?.checkVisibility() ?? false,
+    })`);
+    const openOriginal = async () => {
+      await evaluate(`if (!${early}.open) ${early}.querySelector('summary').click()`);
+      await waitFor(() => evaluate(`Boolean(${early}.querySelector('.chat-run-output'))`), "отложенный вывод команды");
+      await evaluate(`if (!${original}.open) ${original}.querySelector('summary').click()`);
+    };
+    const offset = (target = early) => evaluate(`${target}.getBoundingClientRect().top - ${feed}.getBoundingClientRect().top`);
+    const expectedCommand = output => ({
+      open: true, readable: readableCommand, output, originalOpen: true, originalLabel: "Исходная команда",
+      originalText: originalCommand, originalVisible: true,
+    });
+    const positionOriginal = async () => {
+      await evaluate(`${original}.scrollIntoView({ block: 'start' })`);
+      await evaluate(painted);
+      const before = await offset(original);
+      assert.ok(Math.abs(before) < 32, "Исходная команда находится в начале видимой области.");
+      return before;
+    };
+    const compareOriginalOffset = async (before, stage) => {
+      const restored = await offset(original);
+      assert.ok(Math.abs(restored - before) < 24,
+        stage + ": положение исходной команды изменилось с " + before + " до " + restored + " px.");
+      return restored;
+    };
+    const defects = [];
+    const captureDefect = async (label, check) => {
+      try {
+        return await check();
+      } catch (error) {
+        defects.push(new Error(label, { cause: error }));
+      }
+    };
+    assert.equal(await evaluate(`${early}.querySelectorAll('pre').length`), 0);
+    await openOriginal();
+    assert.deepEqual(await readCommand(), expectedCommand("Первый вывод"));
+    const offsetBeforeUpdate = await positionOriginal();
     writeFileSync(completedPath, "");
     await running;
     const finished = await waitFor(async () => {
@@ -278,19 +356,42 @@ async function run() {
     }, "завершение той же попытки");
     compare(finished, updated);
     await verifyRows(finished, updated);
-    assert.ok(Math.abs(await offset() - initialOffset) < 24, "Запоздавший результат сохраняет место чтения.");
-    assert.match(await evaluate(`${row("early-command")}.innerText`), /Запоздавший результат первой команды/);
+    const returnedOutput = expectedCommand(stream.late + "\nExit code: 0");
+    const offsetAfterUpdate = await captureDefect("Поздний результат через IPC", async () => {
+      assert.deepEqual(await readCommand(), returnedOutput);
+      return compareOriginalOffset(offsetBeforeUpdate, "После позднего результата");
+    });
+    // Run the refresh check independently if the preceding IPC update lost the disclosure.
+    if (offsetAfterUpdate === undefined) await openOriginal();
+    const offsetBeforeRefresh = await positionOriginal();
+    await evaluate("void (globalThis.oldReviewFeed = new WeakRef(" + feed + "))");
+    await evaluate(`showTask(${JSON.stringify(id)})`);
+    await evaluate(painted);
+    assert.equal(await evaluate(`oldReviewFeed.deref() !== ${feed} && ${feed}.checkVisibility()`), true,
+      "Штатное обновление карточки заменило панель и оставило выбранной вкладку «Ход работы».");
+    const offsetAfterRefresh = await captureDefect("Обновление открытой карточки через showTask", async () => {
+      assert.deepEqual(await readCommand(), returnedOutput);
+      return compareOriginalOffset(offsetBeforeRefresh, "После штатного обновления карточки");
+    });
+    if (offsetAfterRefresh === undefined) await openOriginal();
     assert.match(await evaluate(`${row("final-result")}.innerText`), /Новая попытка завершена/);
+    await evaluate(`${early}.scrollIntoView({ block: 'center' })`);
+    await evaluate(painted);
+    const initialOffset = await offset();
     await close();
     await open();
     await waitFor(async () => Math.abs(await offset() - initialOffset) < 24, "место чтения после повторного открытия");
     await verifyRows(finished, updated);
     assert.equal(await evaluate(`${row("first-note")}.checkVisibility()`), true);
-    await evaluate(`if (!${row("early-command")}.open) ${row("early-command")}.querySelector('summary').click();
-      ${feed}.scrollTop = 0`);
-    await snapshot(contents);
-    await close();
-    writeFileSync(metricsPath, JSON.stringify({ openedIn, streamBytes, pid: process.pid, id: active.id }));
+    await openOriginal();
+    await evaluate(feed + ".scrollTop = 0");
+    if (!defects.length) await snapshot(contents);
+    await captureDefect("Закрытие карточки до toggle", () => detachBeforeToggle(contents, evaluate));
+    if (defects.length) throw new AggregateError(defects, "Регрессии раскрытия подробностей ревью.");
+    writeFileSync(metricsPath, JSON.stringify({
+      openedIn, streamBytes, pid: process.pid, id: active.id,
+      originalOffsets: { offsetBeforeUpdate, offsetAfterUpdate, offsetBeforeRefresh, offsetAfterRefresh },
+    }));
     return;
   }
 
@@ -366,6 +467,11 @@ async function run() {
   }
   notes.push(`Поток: ${live.streamBytes} байт входных уведомлений (без завершающей пачки), ${expected.length} живых записей, ${updated.length} завершённых.`);
   notes.push(`Активная лента: ${live.openedIn} мс от нажатия «Ход работы» до появления полной пачки. Проверены прокрутка колесом, раскрытие только первой команды, позднее обновление её вывода, позиция чтения и повторное открытие.`);
+  const { offsetBeforeUpdate, offsetAfterUpdate, offsetBeforeRefresh, offsetAfterRefresh } = live.originalOffsets;
+  notes.push("Для команды PowerShell проверены читаемый текст, полный исходный текст и отложенный вывод. «Исходная команда» осталась раскрыта после позднего IPC и штатного обновления карточки через showTask.");
+  notes.push("Смещение «Исходной команды» относительно верха ленты в CSS px: после позднего IPC " +
+    offsetBeforeUpdate + " → " + offsetAfterUpdate + ", после обновления карточки " + offsetBeforeRefresh + " → " + offsetAfterRefresh + ".");
+  notes.push("В одном ходе открыта закрытая команда и отсоединена панель до доставки toggle. Событие пришло, но вывод в отсоединённой строке не создан. Сборщик освободил строку.");
   notes.push(`Перезапуск: PID ${live.pid} (завершение), ${crashPid} (выход без финализации), ${process.pid} (чтение). Обе новые попытки сверены с источником по идентификаторам, тексту, порядку и отсутствию дублей.`);
   notes.push("Старый JSON: пояснение об утрате и обе сохранившиеся записи видны. Место чтения в прежней попытке восстановилось после закрытия и повторного открытия. Незавершённая попытка показана как прерванная.");
   notes.push("Освобождение памяти: 8 циклов закрытия с принудительной GC, включая два цикла прогрева. Девятый цикл удержан положительным контролем и освобождён после удаления ссылки. Окно и PID renderer сохранялись.");

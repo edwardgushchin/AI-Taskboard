@@ -441,23 +441,31 @@ function renderRunActivity(container, items, completed = false, durationMs, task
       detail.append(links);
       if (noticeChanges) appendChatTime(detail, item.at);
     }
+    // Keep the nested fold in viewport snapshots even before the command text is rendered.
+    const original = command === item.title ? null : element("details", undefined, "chat-run-original");
+    if (original) {
+      original.dataset.item = "item:" + item.id + "/original";
+      original.open = previous.get(original.dataset.item) ?? false;
+      original.append(element("summary", () => t("ui.original_command_40a5f550")));
+      detail.append(original);
+    }
     const appendOutput = () => {
-      if (command) detail.append(element("pre", command, "chat-run-command"));
-      detail.append(element("pre", () => item.text || t("ui.no_output_868de65b"), "chat-run-output"));
-      if (command !== item.title) {
-        const original = element("details", undefined, "chat-run-original");
-        original.dataset.item = "item:" + item.id + "/original";
-        original.open = previous.get(original.dataset.item) ?? false;
-        original.append(element("summary", () => t("ui.original_command_40a5f550")), element("pre", item.title));
-        detail.append(original);
+      if (command) detail.insertBefore(element("pre", command, "chat-run-command"), original);
+      detail.insertBefore(element("pre", () => item.text || t("ui.no_output_868de65b"), "chat-run-output"), original);
+      if (original) {
+        const source = element("pre", item.title);
+        if (reviewTimeline) source.dataset.chatAnchor = original.dataset.item + "/text";
+        original.append(source);
       }
     };
     if (reviewTimeline && !detail.open) {
       const openOutput = () => {
-        if (!detail.open) return;
+        if (!detail.open || !detail.isConnected) return;
         detail.removeEventListener("toggle", openOutput);
+        delete detail.renderOpenRunOutput;
         appendOutput();
       };
+      detail.renderOpenRunOutput = openOutput;
       detail.addEventListener("toggle", openOutput);
     } else {
       appendOutput();
