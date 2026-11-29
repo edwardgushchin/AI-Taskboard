@@ -57,7 +57,7 @@ app.whenReady().then(async () => {
       window.uiReady = expertSettings(); void 0;
     `);
     await evaluate("uiReady");
-    await check("document.querySelectorAll('.expert-list > button').length === 220", "all 220 specializations are searchable in settings");
+    await check("document.querySelectorAll('.expert-list > button').length === 225", "all 225 specializations are searchable in settings");
     await evaluate("document.querySelector('.expert-search').value='qa-engineer'; document.querySelector('.expert-search').dispatchEvent(new Event('input')); void 0;");
     await check("document.querySelectorAll('.expert-list > button').length === 1", "search narrows the catalogue to the chosen expert");
     await evaluate("document.querySelector('.expert-list > button').click(); void 0;"); await settled();
@@ -66,7 +66,7 @@ app.whenReady().then(async () => {
     await evaluate("body.querySelector('[name=prompt]').value='Собственные правила QA'; body.querySelector('form').requestSubmit(); void 0;"); await settled();
     await check("calls.some(c=>c.action==='expert-save' && c.input.prompt==='Собственные правила QA' && c.input.revision===1)", "saving edits carries the expected package revision");
     await evaluate("editExpert(undefined,catalog); body.querySelector('[name=name]').value='Новый эксперт'; body.querySelector('[name=group]').value='Свои'; body.querySelector('[name=prompt]').value='Проверь исходные данные'; body.querySelector('form').requestSubmit(); void 0;"); await settled();
-    await check("catalog.length===221 && catalog.at(-1).id.startsWith('custom-')", "custom experts are added without provider installation");
+    await check("catalog.length===226 && catalog.at(-1).id.startsWith('custom-')", "custom experts are added without provider installation");
     await evaluate("parentCard.expertStages=[{key:'analysis',taskId:'T-0002',title:'Анализ',expertId:'business-analyst'}]; parentCard.history=[{at:new Date().toISOString(),text:'Нужен выбор рынка <img src=x>',messageKind:'question',expertMessage:{from:'T-0002',to:'owner'}}]; openSheet('expert-team','Команда'); expertTeamSection(parentCard); body.append(expertTeamMail(parentCard)); void 0;");
     await check("body.querySelectorAll('.expert-message').length===1 && !body.querySelector('.expert-message img')", "human questions are visible and message HTML remains inert");
     writeFileSync(join(artifacts, "expert-team.png"), (await window.webContents.capturePage()).toPNG());
