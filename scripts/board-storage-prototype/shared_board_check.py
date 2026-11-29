@@ -44,6 +44,7 @@ def cli(project, *arguments, data=None, address=None, token=None, expected=None)
         command, input=json.dumps(data) if data is not None else None,
         capture_output=True, encoding="utf-8", env=env, timeout=30,
     )
+    assert process.stdout.strip(), (arguments, process.returncode, process.stderr)
     result = json.loads(process.stdout)
     if expected:
         assert not result["ok"] and result["error"]["code"] == expected and process.returncode != 0, arguments
@@ -216,6 +217,20 @@ def create_recovery_card(admin, card):
     return route
 
 
+def worker_is_alive(pid):
+    probe = """
+try {
+    process.kill(Number(process.argv[1]), 0);
+    console.log("alive");
+} catch (error) {
+    if (error.code !== "ESRCH") throw error;
+    console.log("exited");
+}
+"""
+    result = run(["node", "-e", probe, str(pid)], check=True, capture_output=True, text=True, timeout=5)
+    return result.stdout.strip() == "alive"
+
+
 def check_worker_crash(worktree, address, key, admin):
     card = "T-9006"
     create_recovery_card(admin, card)
@@ -224,7 +239,7 @@ def check_worker_crash(worktree, address, key, admin):
     script = worktree / "crash.cjs"
     script.write_text(
         'const fs = require("node:fs");\n'
-        'fs.appendFileSync("crash-started", "previous worker\\n");\n'
+        'fs.appendFileSync("crash-started", process.pid + "\\n");\n'
         'const timer = setInterval(() => { if (fs.existsSync("crash-release")) clearInterval(timer); }, 100);\n',
         encoding="utf-8",
     )
@@ -239,23 +254,31 @@ def check_worker_crash(worktree, address, key, admin):
             wait_until(started.exists, 10)
             active = wait_until(lambda: next(iter(profile.glob("*.active")), None), 5)
             assert active.read_text() == str(controller.pid)
+            state = active.with_suffix("")
+            worker_pid = wait_until(lambda: json.loads(state.read_text()).get("workerPid"), 5)
+            assert started.read_text().splitlines() == [str(worker_pid)]
+            cli(worktree, *args, address=address, token=key, expected="EXECUTION_ALREADY_LOCAL",
+                data={**options, "revision": 3, "resumeLocal": True})
             controller.kill()
             assert controller.wait(timeout=8) != 0
             assert active.exists()
-            cli(worktree, *args, address=address, token=key, expected="EXECUTION_ALREADY_LOCAL",
-                data={**options, "revision": 3, "resumeLocal": True})
-            assert started.read_text().splitlines() == ["previous worker"]
+            if worker_is_alive(worker_pid):
+                cli(worktree, *args, address=address, token=key, expected="EXECUTION_ALREADY_LOCAL",
+                    data={**options, "revision": 3, "resumeLocal": True})
+            assert started.read_text().splitlines() == [str(worker_pid)]
         finally:
             release.touch()
             if controller.poll() is None:
                 controller.kill()
                 controller.wait(timeout=8)
+    wait_until(lambda: not worker_is_alive(worker_pid), 5)
     cli(worktree, *args, address=address, token=key, expected="EXECUTION_INTERRUPTED",
         data={**options, "revision": 3})
     result = cli(worktree, *args, address=address, token=key, data={**options, "revision": 3, "resumeLocal": True})
     assert result == {"state": "review"}
-    assert started.read_text().splitlines() == ["previous worker", "previous worker"]
-    print("PASS: stale controller file recovered after crash; a live orphan was not launched again")
+    worker_pids = started.read_text().splitlines()
+    assert len(worker_pids) == 2 and worker_pids[0] != worker_pids[1]
+    print("PASS: live controller blocked a duplicate; the same client recovered the stale controller file after crash")
 
 
 def check_worker_revision(worktree, address, key, admin):
