@@ -1048,10 +1048,8 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
     const waitsForExecutor = frame.waitingTasks?.includes(task.id);
     const reviewerSlotLabel = "ui.waiting_for_a_reviewer_slot_8918dd95";
     let status = "";
-    if (frame.quotaTasks?.includes(task.id)) {
-      status = quotaLabel();
-    } else if (repair && !(hybridReview && repair.phase === "checking" && !task.reviewApproved)) {
-      status = acceptanceRepairStatus(task.id, repair);
+    if (repair && !(hybridReview && repair.phase === "checking" && !task.reviewApproved)) {
+      status = acceptanceRepairStatus(repair);
     } else if (boardTask?.acceptanceWaitUnchanged === true) {
       status = t("ui.acceptance_wait_local_changes");
     } else if (routingRetry) {
@@ -1064,6 +1062,8 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
         return;
       }
       status = routingRetry.exhausted ? routingRetry.reason : t("ui.waiting_for_codex_retry");
+    } else if (frame.budgetPausedTasks?.includes(task.id)) {
+      status = t("ui.waiting_to_resume");
     } else if (waitsForReview || waitsForExecutor) {
       if (!waitsForReview && (task.mergeRepair || boardTask?.mergeRepair)) {
         status = t(reviewerSlotLabel);
@@ -1147,16 +1147,6 @@ function launchWaitsForLimit(task) {
     (frame.commonBudget?.reason && task.status !== "ready" && task.status !== "in_progress"));
 }
 
-function quotaLabel() {
-  if (!frame.quotaWait && frame.commonBudget?.reason) return t("limits.common." + frame.commonBudget.reason);
-  if (!frame.quotaWait && frame.dailyBudget?.reason) {
-    return t("limits.board." + frame.dailyBudget.reason);
-  }
-  return frame.quotaWait?.resetsAt
-    ? t("ui.waiting_for_provider_quota_until", { time: new Date(frame.quotaWait.resetsAt).toLocaleString(frame.localization?.locale) })
-    : t("ui.waiting_for_provider_quota");
-}
-
 function cardCover(task) {
   const showCover = archiveView || frame.board.settings?.showCardPreviews !== false;
   return showCover ? selectedCover(task, (task.attachments ?? []).filter(isImageAttachment)) : undefined;
@@ -1168,7 +1158,7 @@ function cardSignature(task, cover) {
     task.tags?.map(name => boardTags.get(tagKey(name)) ?? { name }), cover?.file,
     frame.runningTasks?.includes(task.id) ?? false, frame.waitingTasks?.includes(task.id) ?? false,
     frame.reviewingTasks?.[task.id], frame.waitingReviewTasks?.includes(task.id), frame.routingRetries?.[task.id],
-    frame.quotaTasks?.includes(task.id) ? quotaLabel() : null, task.status, task.mergeRepair, task.acceptanceRepair,
+    frame.budgetPausedTasks?.includes(task.id), task.status, task.mergeRepair, task.acceptanceRepair,
     task.acceptanceWaitUnchanged, Boolean(task.codexThreadId),
     task.reviewModeOverride?.mode ?? frame.board?.settings.reviewMode, task.reviewApproved,
     task.unfinishedDependencies, task.blocked, task.subtasks?.map(entry => entry.done),
@@ -1803,14 +1793,18 @@ function render({ affectedLanes = [], added = [], moves = [] } = {}) {
   const noBoard = !board;
   const autoMode = byId("status-auto-mode");
   autoMode.hidden = noBoard || manualBoard();
-  const quota = byId("status-provider-quota");
-  const sharedLimitWait = frame.quotaWait || frame.commonBudget?.reason;
-  quota.hidden = !sharedLimitWait;
-  quota.textContent = sharedLimitWait ? quotaLabel() : "";
   const enabled = board?.settings.autoMode === true;
+  const paused = enabled && (frame.quotaWait || frame.commonBudget?.reason === "exhausted" ||
+    frame.dailyBudget?.reason === "exhausted");
+  if (paused) {
+    autoMode.setAttribute("aria-description", t("task_chat.waiting_for_limit"));
+  } else {
+    autoMode.removeAttribute("aria-description");
+  }
   autoMode.dataset.enabled = String(enabled);
   renderAutoMode();
-  autoMode.querySelector("i").className = `icon codicon codicon-${enabled ? "sync" : "play"}`;
+  const glyph = paused ? "debug-pause" : enabled ? "sync" : "play";
+  autoMode.querySelector("i").className = `icon codicon codicon-${glyph}`;
   const loading = Boolean(frame.loading || frame.restoring);
   byId("welcome").hidden = !noBoard || loading;
   byId("app-content").setAttribute("aria-busy", String(noBoard && loading));
@@ -5204,8 +5198,7 @@ function acceptanceWaitDetails(wait, open = false) {
   return section;
 }
 
-function acceptanceRepairStatus(id, repair) {
-  if (frame.quotaTasks?.includes(id)) return quotaLabel();
+function acceptanceRepairStatus(repair) {
   if (repair.reason) return repair.reason;
   const label = {
     queued: "ui.waiting_for_a_reviewer_slot_8918dd95",
@@ -5222,7 +5215,7 @@ async function showReview(task, messageDraft, acceptanceError) {
       const cancelled = await command("accept", task.id, { revision: task.revision, cancelRepair: true });
       if (cancelled) sheet.close();
     });
-    const status = element("p", acceptanceRepairStatus(task.id, task.acceptanceRepair), "muted");
+    const status = element("p", acceptanceRepairStatus(task.acceptanceRepair), "muted");
     status.id = "acceptance-repair-status";
     editor.before(status);
     body.append(button(() => t("ui.work_activity_e01957b7"), () => showTask(task.id)));
@@ -6903,7 +6896,7 @@ function update(next) {
   if (referenceNamesChanged) rememberBoardReferenceNames(next.boardReferenceNames ?? []);
   const quotaChanged = frame.managerQuotaWaiting !== next.managerQuotaWaiting;
   frame = next;
-  window.renderProviderLimits?.(frame.dailyBudget, frame.project, frame.commonBudget);
+  window.renderProviderLimits?.(frame.dailyBudget, frame.project, frame.commonBudget, frame.quotaWait);
   const languageSelect = byId("language-select");
   if (languageSelect) languageSelect.value = next.localization?.preference ?? "system";
   const trayCheckbox = byId("close-to-tray");
@@ -6969,7 +6962,7 @@ function update(next) {
       else void showTask(current.id);
     } else if (current?.acceptanceRepair) {
       const status = byId("acceptance-repair-status");
-      const label = acceptanceRepairStatus(current.id, current.acceptanceRepair);
+      const label = acceptanceRepairStatus(current.acceptanceRepair);
       if (status && status.textContent !== label) status.textContent = label;
     }
   }
@@ -7090,8 +7083,12 @@ function renderAutoMode() {
       hint = t(goal.running ? "autoMode.running" : "autoMode.manual");
     } else if (!settings?.autoMode) {
       hint = t("autoMode.autoOff");
-    } else if (frame.quotaWait || frame.commonBudget?.reason || frame.dailyBudget?.reason) {
-      hint = frame.quotaWait ? t("autoMode.quota") : quotaLabel();
+    } else if (frame.quotaWait) {
+      hint = t("autoMode.quota");
+    } else if (frame.commonBudget?.reason) {
+      hint = t("limits.common." + frame.commonBudget.reason);
+    } else if (frame.dailyBudget?.reason) {
+      hint = t("limits.board." + frame.dailyBudget.reason);
     } else if (goal.status !== "active") {
       hint = t("autoMode.manual");
     } else if (goal.running) {

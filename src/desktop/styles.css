@@ -1367,7 +1367,7 @@ pre { max-height: 290px; margin: 0; overflow: auto; background: var(--lane); pad
 .status-tracking[aria-busy="true"] { opacity: 1; }
 @media (prefers-reduced-motion: no-preference) {
   .status-tracking[aria-busy="true"] .codicon { animation: agent-spin .8s linear infinite; }
-  #status-auto-mode[data-enabled="true"] .codicon { animation: agent-spin .8s linear infinite; }
+  #status-auto-mode[data-enabled="true"] .codicon-sync { animation: agent-spin .8s linear infinite; }
 }
 .status-activity { margin-inline-start: auto; flex: none; display: flex; align-items: center; gap: 4px; }
 #status-agents { display: flex; align-items: center; gap: 4px; padding-inline: 4px; font-variant-numeric: tabular-nums; }
@@ -1443,6 +1443,7 @@ pre { max-height: 290px; margin: 0; overflow: auto; background: var(--lane); pad
 #agent-activity ul { margin: 8px 0 0; padding-inline-start: 18px; }
 #agent-activity p { margin: 8px 0 0; color: var(--muted); }
 #status-limits { anchor-name: --provider-limits; flex: 0 1 auto; min-width: 36px; max-width: 150px; }
+#status-limits.quota-exhausted { max-width: none; }
 #status-limits span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #status-limits.quota-low { font-weight: bold; }
 #status-limits.quota-low,

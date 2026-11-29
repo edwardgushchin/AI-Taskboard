@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 import { checkMemoryCycles, memoryWindowAction } from "./memory-cycles.mjs";
+import { registerRuntime } from "../src/desktop/board-runtime.ts";
 const require = createRequire(import.meta.url);
 const root = fileURLToPath(new URL("../", import.meta.url));
 const script = fileURLToPath(import.meta.url);
@@ -511,16 +512,22 @@ if (!process.versions.electron) {
       git("commit", "--allow-empty", "-m", "chore: initialize fixture");
       const initial = git("rev-parse", "HEAD");
       const { reviewModeVersion } = cli(project, ["settings"], { reviewMode: "reviewer-human", autoMode: true, reviewer: { model: "fixture", effort: "low" } });
-      const task = cli(project, ["create"], { title: "Shared acceptance", criteria: ["Result exists"] });
+      const task = cli(project, ["create"], plannedDraft({ title: "Shared acceptance", criteria: ["Result exists"] }));
       cli(project, ["approve", task.id]);
       const { worktree } = cli(project, ["start", task.id]);
       writeFileSync(join(worktree, "result.txt"), "Checked result");
+      const report = ".tasks/qa/review.txt";
+      mkdirSync(dirname(join(worktree, report)), { recursive: true });
+      writeFileSync(join(worktree, report), "Evidence for the reviewer");
       const { token } = cli(project, ["preview", task.id]);
       const submitted = cli(project, ["submit", task.id], { token, message: "feat: submit fixture",
-        summary: "Submitted fixture", checks: ["Read the result"] });
+        summary: "Submitted fixture", checks: ["Read the result"], artifacts: [report] });
+      const artifact = cli(project, ["show", task.id]).artifacts[0];
+      assert.equal(existsSync(join(worktree, report)), false);
+      assert.equal(readFileSync(artifact.file, "utf8"), "Evidence for the reviewer");
       // Prepare CLI-driven cards before opening windows, so no draft discussion owns their executor.
-      const external = cli(project, ["create"], { title: "External result", criteria: ["Result exists"] });
-      const dependent = cli(project, ["create"], { title: "Dependent", criteria: ["Dependency is accepted"], dependencies: [external.id] });
+      const external = cli(project, ["create"], plannedDraft({ title: "External result", criteria: ["Result exists"], workingDirectory: project }));
+      const dependent = cli(project, ["create"], plannedDraft({ title: "Dependent", criteria: ["Dependency is accepted"], dependencies: [external.id] }));
       cli(project, ["approve", external.id]);
       cli(project, ["start", external.id]);
       cli(project, ["approve", dependent.id]);
@@ -542,15 +549,17 @@ if (!process.versions.electron) {
       await restarted.ask({ action: "answerConfirmation", response: 0 });
       assert.equal((await cancelled).error.code, "ACCEPTANCE_CANCELLED");
       assert.equal(cli(project, ["show", task.id]).status, "review");
+      assert.equal(existsSync(artifact.file), true);
       const requests = [restarted, b].map(worker => worker.ask({ action: "acceptFixture", id: task.id, input }));
       await wait(async () => await restarted.ask({ action: "confirmations" }) === 2 && await b.ask({ action: "confirmations" }) === 1,
         "native confirmation in both windows");
       await Promise.all([restarted, b].map(worker => worker.ask({ action: "answerConfirmation", response: 1 })));
       const replies = await Promise.all(requests);
       assert.ok(replies.every(reply => reply.ok && reply.data.status === "done"), JSON.stringify(replies));
+      await wait(() => !existsSync(artifact.file), "review artifact removal after native acceptance");
       assert.equal(git("rev-list", "--first-parent", "--count", initial + "..HEAD"), "1");
       assert.equal(await restarted.ask({ action: "reviews" }), 0);
-      record("PASS: one reviewer across two profiles; approval survives restart; cancel preserves the Git target; two native confirmations produce one integration");
+      record("PASS: one reviewer across two profiles; rejected confirmation preserves the Git target and review evidence; two native confirmations produce one integration and remove review evidence");
       cli(project, ["settings"], { autoMode: false });
       const externalToken = cli(project, ["preview", external.id]).token;
       const externalSubmission = cli(project, ["submit", external.id], { token: externalToken,
@@ -575,6 +584,40 @@ if (!process.versions.electron) {
       assert.deepEqual(cli(project, ["show", dependent.id]).unfinishedDependencies, []);
       assert.equal(git("rev-list", "--first-parent", "--count", initial + "..HEAD"), "1");
       record("PASS: mode change during confirmation invalidates it; result without Git changes unblocks dependencies only after fresh review and confirmation");
+      for (const worker of [restarted, b]) await worker.ask({ action: "exhaustQuota" });
+      await wait(async () => (await restarted.ask({ action: "frames" })).some(frame =>
+        frame.board.settings.autoMode === false && frame.managerQuotaWaiting === true), "quota pause with auto mode off");
+      const evidence = "quota-report.txt";
+      writeFileSync(join(project, evidence), "Check remains available until closure");
+      const submitExternal = title => {
+        const card = cli(project, ["create"], plannedDraft({ title, workingDirectory: project }));
+        cli(project, ["approve", card.id]);
+        cli(project, ["start", card.id]);
+        const { token } = cli(project, ["preview", card.id]);
+        cli(project, ["submit", card.id], {
+          token, noChanges: true, summary: title, checks: ["Read report"], artifacts: [evidence],
+        });
+        return { id: card.id, file: cli(project, ["show", card.id]).artifacts[0].file };
+      };
+      const cancel = submitExternal("Cancel under quota");
+      const archive = submitExternal("Archive under quota");
+      const cancelledFromApp = await restarted.ask({
+        action: "boardCommand", command: "cancel", id: cancel.id, input: { reason: "Cancel from application" },
+      });
+      assert.equal(cancelledFromApp.data?.status, "cancelled", JSON.stringify(cancelledFromApp));
+      await wait(() => !existsSync(cancel.file), "artifact removal after application cancellation");
+      const release = registerRuntime(project, { kind: "slot", role: "executor", task: archive.id });
+      assert.ok(release);
+      try {
+        cli(project, ["cancel", archive.id], { reason: "Retain evidence until release" });
+        assert.equal(existsSync(archive.file), true);
+      } finally {
+        release();
+      }
+      const archivedFromApp = await restarted.ask({ action: "boardCommand", command: "archive-cancelled" });
+      assert.ok(archivedFromApp.data?.archived.includes(archive.id), JSON.stringify(archivedFromApp));
+      await wait(() => !existsSync(archive.file), "artifact removal after application archival");
+      record("PASS: application cancellation and archival remove review evidence with auto mode off and exhausted provider quota");
       if (output) {
         mkdirSync(output, { recursive: true });
         writeFileSync(join(output, "reviewer-human-runtime.txt"), results.join("\n") + "\n");
@@ -1151,8 +1194,14 @@ if (!process.versions.electron) {
     .replace('replyToBoard, replyToTask', 'replyToBoard as unusedReplyToBoard, replyToTask')
     .replace('reviewWithCodex, updateBoardGoal', 'reviewWithCodex, updateBoardGoal as unusedUpdateBoardGoal');
   source = 'const configuredCodex = async () => ({}); const startCodexRun = globalThis.runtimeCheckStart; const replyToBoard = globalThis.runtimeCheckReply; const updateBoardGoal = globalThis.runtimeCheckUpdateGoal;\n' + source;
-  let reviews = 0, confirmations = 0, pendingConfirmation;
+  let reviews = 0, confirmations = 0, pendingConfirmation, quotaExhausted = false;
   if (process.argv.includes("--reviewer-human-only")) {
+    globalThis.runtimeCheckLimits = async () => [{
+      provider: "Codex",
+      state: quotaExhausted ? "ready" : "unknown",
+      windows: quotaExhausted ? [{ name: "Codex", remaining: 0 }] : [],
+      observedAt: Date.now(),
+    }];
     dialog.showMessageBox = async (_window, options) => {
       assert.equal(options.defaultId, 0);
       assert.equal(options.cancelId, 0);
@@ -1167,10 +1216,12 @@ if (!process.versions.electron) {
     };
     source = source.replace(", reviewWithCodex,", ", reviewWithCodex as unusedReviewWithCodex,");
     source = "const reviewWithCodex = globalThis.runtimeCheckReview;\n" + source;
+    source = source.replace("readCodexLimits, type QuotaWait", "readCodexLimits as unusedReadCodexLimits, type QuotaWait");
+    source = "const readCodexLimits = globalThis.runtimeCheckLimits;\n" + source;
   }
   source = source.replaceAll("import.meta.url", JSON.stringify(sourceUrl.href)).replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, sourceUrl).href));
   const entry = join(scratch, name + ".mjs");
-  writeFileSync(entry, transformSync(source + "\nglobalThis.sharedCheck = {createWindow,activateTab,windowStates,launchTask,agentSlots,reserveAgent,scheduleAgentWork,scheduleMaintenance,activeAgents,subscriptions};", { loader: "ts", format: "esm" }).code);
+  writeFileSync(entry, transformSync(source + "\nglobalThis.sharedCheck = {createWindow,activateTab,windowStates,launchTask,agentSlots,reserveAgent,scheduleAgentWork,scheduleMaintenance,activeAgents,subscriptions,updateQuota};", { loader: "ts", format: "esm" }).code);
   if (name === "memory" || (restartOnly && name === "restart-false")) {
     const profile = app.getPath("userData"), layout = join(profile, "project-tabs.json");
     mkdirSync(profile, { recursive: true });
@@ -1209,6 +1260,17 @@ if (!process.versions.electron) {
       }
       if (command.action === "acceptFixture") data = await BrowserWindow.getAllWindows()[0].webContents.executeJavaScript(
         `window.taskboard.command("accept", ${JSON.stringify(command.id)}, ${JSON.stringify(command.input)})`);
+      if (command.action === "boardCommand") {
+        const name = JSON.stringify(command.command);
+        const id = JSON.stringify(command.id) ?? "undefined";
+        const input = JSON.stringify(command.input) ?? "undefined";
+        data = await BrowserWindow.getAllWindows()[0].webContents.executeJavaScript(`window.taskboard.command(${name}, ${id}, ${input})`);
+      }
+      if (command.action === "exhaustQuota") {
+        quotaExhausted = true;
+        qa.updateQuota({});
+        data = true;
+      }
       if (command.action === "versions") data = process.versions;
       if (command.action === "executorBinding") data = executorBindings.get(command.id);
       if (command.action === "reviewBinding") data = reviewBindings.get(command.id);

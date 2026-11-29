@@ -582,10 +582,14 @@ app.whenReady().then(async () => {
         }
       }
     }
-    await evaluate(`fixture.russian = true; fixture.quotaTasks = ['T-0096']; push(); void 0`);
+    await evaluate(`fixture.russian = true; fixture.quotaWait = {}; push(); void 0`);
+    await check(`Boolean(findCard('T-0096').querySelector('.task-queue-indicator'))`,
+      'account quota keeps the existing queue status');
+    await evaluate(`delete fixture.quotaWait; fixture.budgetPausedTasks = ['T-0096']; push(); void 0`);
     await check(`!findCard('T-0096').querySelector('.task-queue-indicator') &&
-      findCard('T-0096').querySelector('.task-run-status').textContent === quotaLabel()`, 'quota takes precedence over waiting');
-    await evaluate(`fixture.quotaTasks = []; fixture.waitingTasks = []; push(); void 0`);
+      findCard('T-0096').querySelector('.task-run-status').textContent === 'Ждёт продолжения'`,
+    'confirmed budget interruption shows a continuation label');
+    await evaluate(`fixture.budgetPausedTasks = []; fixture.waitingTasks = []; push(); void 0`);
     await check(`!findCard('T-0096').querySelector('.task-queue-indicator') &&
       findCard('T-0096').querySelector('.task-run-status').textContent === 'Запуск с доски не активен'`,
     'dequeue replaces the indicator with inactive status');

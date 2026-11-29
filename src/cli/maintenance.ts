@@ -4,6 +4,8 @@ import { migrateSavedWorktree } from "./saved-changes.ts";
 import { readdirSync, rmSync, rmdirSync } from "node:fs";
 import { isAbsolute, join, relative } from "node:path";
 import { readTask } from "./archive.ts";
+import { taskArtifactFolders } from "./artifacts.ts";
+import { reconcileTaskArtifacts } from "./artifact-lifecycle.ts";
 import { directory, exists, onBoard, withTaskStartLock } from "./storage.ts";
 import type { BoardLocation, BoardStore } from "./storage.ts";
 import { cleanupRetryDeferred, maintenanceFailure, maintenanceSuccess } from "./maintenance-state.ts";
@@ -32,10 +34,13 @@ export function maintainBoard(location: BoardLocation): string[] {
   const branches = new Set(location.repository ? git(location.repository.root,
     ["for-each-ref", "--format=%(refname)", "refs/heads/ai-taskboard/"]).trim().split("\n") : []);
   let known = new Set<string>();
+  let artifacts: string[] = [];
   const ids = onBoard(location, store => {
     try { removeLegacyAttachments(store); }
     catch (error) { maintenanceFailure(store, "attachments", error); }
     known = new Set([...Object.keys(store.index.tasks), ...Object.keys(store.index.archive)]);
+    try { artifacts = taskArtifactFolders(store).filter(id => known.has(id)); }
+    catch { /* Unsafe or temporarily inaccessible artifact root. */ }
     return [...known].filter(id => {
       const task = readTask(store, id);
       return task.git && (branches.has(task.git.branch) || Boolean(task.git.worktree && exists(task.git.worktree)) || exists(store.pendingPath(id) + ".saved"));
@@ -87,6 +92,7 @@ export function maintainBoard(location: BoardLocation): string[] {
       }
     }
   }
+  for (const id of artifacts) reconcileTaskArtifacts(location, id);
   let projectFault = false;
   for (const path of [join(location.root, ".taskboard-worktrees"), join(location.directory, "worktrees")]) {
     if (!exists(path)) continue;
