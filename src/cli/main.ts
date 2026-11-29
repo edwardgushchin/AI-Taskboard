@@ -40,7 +40,7 @@ import { taskActivity } from "./task-activity.ts";
 import packageInfo from "../../package.json" with { type: "json" };
 import { grantTaskTool, requestTaskTool } from "./task-tools.ts";
 import { recoverTestData } from "./test-recovery.ts";
-import { expertContext, expertSkill, listExperts, readExpert, saveExpert } from "./experts.ts";
+import { expertContext, expertSkill, listExperts, migrateExperts, readExpert, saveExpert } from "./experts.ts";
 import { approvalRequirements, claimTeamMailNotification, createExpertPlan, expertStagesStatus, planNewTask, reassessExpertPlan, requireApprovalPlan, requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, reviewDecisionSequence, sendTeamMessage, taskExpertPhase, teamInbox, updateExpertStage } from "./expert-team.ts";
 import { syncTaskStatusNotices } from "../desktop/manager-history.ts";
 import { syncSettingsNotices } from "../desktop/settings-notices.ts";
@@ -179,6 +179,7 @@ type CachedCard = { file: Stats; task: CompactTask; review?: Parameters<typeof r
   note?: ReturnType<typeof currentReviewNote>; target?: string; inbox: ReturnType<typeof managerInbox> };
 
 function snapshotBoard(store: BoardStore, compact = false, cache = new Map<string, CachedCard>()) {
+  migrateExperts(store);
   upgradeTagCatalog(store, false);
   const archived = store.archivedCards();
   const targetHeads = new Map<string, string | undefined>();
