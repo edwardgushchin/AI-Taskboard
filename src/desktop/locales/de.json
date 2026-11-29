@@ -759,6 +759,8 @@
   "ui.max_b409d5a5": "Max",
   "ui.ultra_b4cfa729": "Ultra",
   "settings.language": "Sprache",
+  "settings.windows_login": "Mit Windows starten",
+  "settings.windows_login_failed": "Die Autostarteinstellung konnte nicht geändert werden.",
   "settings.system": "System",
   "settings.save_language_error": "Die Sprache konnte nicht gespeichert werden.",
   "tasks.show_more": {

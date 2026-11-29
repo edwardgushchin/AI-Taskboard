@@ -892,6 +892,8 @@
   "ui.max_b409d5a5": "Максимальное",
   "ui.ultra_b4cfa729": "Ультра",
   "settings.language": "Язык",
+  "settings.windows_login": "Запускать вместе с Windows",
+  "settings.windows_login_failed": "Не удалось изменить настройку автозапуска Windows.",
   "settings.system": "Системный",
   "settings.save_language_error": "Не удалось сохранить язык.",
   "tasks.show_more": {

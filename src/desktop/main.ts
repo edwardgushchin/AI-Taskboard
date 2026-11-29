@@ -751,10 +751,23 @@ function updateBusy() {
   });
 }
 
+function isInstalledWindowsDesktop() {
+  return process.platform === "win32" && app.isPackaged &&
+    !process.env.PORTABLE_EXECUTABLE_DIR &&
+    existsSync(join(dirname(process.execPath), "Uninstall " + basename(process.execPath)));
+}
+
+// This name also identifies the values removed by the NSIS uninstaller.
+const loginItem = { name: "org.aitaskboard.desktop", path: process.execPath };
+
+function windowsLoginItem() {
+  return app.getLoginItemSettings(loginItem).launchItems.find(item =>
+    item.scope === "user" && item.name === loginItem.name && item.args.length === 0);
+}
+
 const applicationUpdates = new ApplicationUpdates({
   version: () => app.getVersion(),
-  supported: () => process.platform === "win32" && app.isPackaged && ["x64", "arm64"].includes(process.arch) &&
-    !process.env.PORTABLE_EXECUTABLE_DIR && existsSync(join(dirname(process.execPath), "Uninstall " + basename(process.execPath))),
+  supported: () => ["x64", "arm64"].includes(process.arch) && isInstalledWindowsDesktop(),
   busy: updateBusy,
   changed: () => {
     const update = applicationUpdates.state;
@@ -5537,6 +5550,20 @@ ipcMain.handle("app:discardUpdate", async (event, version: unknown) => {
 ipcMain.handle("app:confirmUpdate", (event, version: unknown) => {
   stateOf(event);
   if (!quitPending && applicationUpdates.confirmDownload(version)) app.quit();
+});
+ipcMain.handle("app:windowsLogin", (event, requested?: unknown) => {
+  stateOf(event);
+  if (!isInstalledWindowsDesktop()) return null;
+  if (requested !== undefined && typeof requested !== "boolean") {
+    throw new TypeError("Expected a boolean for Windows login");
+  }
+  if (typeof requested === "boolean") {
+    app.setLoginItemSettings({ ...loginItem, openAtLogin: requested, enabled: requested });
+  }
+  const item = windowsLoginItem();
+  const enabled = item?.enabled === true;
+  const failed = (requested === true && !enabled) || (requested === false && item !== undefined);
+  return { enabled, failed };
 });
 ipcMain.handle("appearance:themes", event => {
   stateOf(event);

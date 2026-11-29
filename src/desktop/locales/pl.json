@@ -759,6 +759,8 @@
   "ui.max_b409d5a5": "Maks",
   "ui.ultra_b4cfa729": "Ultra",
   "settings.language": "Język",
+  "settings.windows_login": "Uruchamiaj wraz z systemem Windows",
+  "settings.windows_login_failed": "Nie udało się zmienić ustawienia uruchamiania z systemem Windows.",
   "settings.system": "Systemu",
   "settings.save_language_error": "Nie udało się zapisać języka.",
   "tasks.show_more": {

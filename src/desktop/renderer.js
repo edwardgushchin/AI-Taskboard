@@ -6335,9 +6335,50 @@ reducedMotion.addEventListener("change", () => {
   }
 });
 
+function windowsLoginSetting(panel) {
+  const label = element("label", () => t("settings.windows_login"));
+  const checkbox = element("input");
+  const status = element("p", () => t("settings.windows_login_failed"), "muted");
+  status.setAttribute("role", "status");
+  checkbox.id = "windows-login";
+  checkbox.type = "checkbox";
+  label.hidden = true;
+  status.hidden = true;
+
+  async function sync(requested) {
+    if (checkbox.disabled) return;
+    checkbox.disabled = true;
+    try {
+      const result = await api.windowsLogin(requested);
+      if (!checkbox.isConnected) return;
+      label.hidden = result === null;
+      checkbox.indeterminate = false;
+      checkbox.checked = result?.enabled === true;
+      status.hidden = !result?.failed;
+    } catch {
+      if (!checkbox.isConnected) return;
+      checkbox.indeterminate = true;
+      status.hidden = false;
+    } finally {
+      checkbox.disabled = false;
+    }
+  }
+
+  checkbox.addEventListener("change", () => void sync(checkbox.checked));
+  checkbox.addEventListener("refresh-login-state", () => void sync());
+  label.append(checkbox);
+  panel.append(label, status);
+  void sync();
+}
+
+window.addEventListener("focus", () => {
+  byId("windows-login")?.dispatchEvent(new Event("refresh-login-state"));
+});
+
 function appearanceSettings() {
   const panel = element("section", undefined, "appearance-panel");
   panel.append(element("h3", () => t("ui.appearance_0dc18b20")));
+  if (api.isWindows) windowsLoginSetting(panel);
   const label = element("label", () => t("ui.theme_9b54a012"));
   const select = element("select");
   select.id = "theme-select";

@@ -30,6 +30,9 @@
 
 !define TASKBOARD_ENV_KEY "Environment"
 !define TASKBOARD_OWNED_PATH_KEY "Software\AI Taskboard"
+!define TASKBOARD_LOGIN_ITEM "org.aitaskboard.desktop"
+!define TASKBOARD_RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
+!define TASKBOARD_STARTUP_APPROVED_KEY "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 
 # Updates must never use electron-builder's default process-killing path.
 !include "getProcessInfo.nsh"
@@ -113,6 +116,18 @@ Var pid
   Push $1
   Push $2
   Push $3
+  ${IfNot} ${isUpdated}
+    ReadRegStr $0 HKCU "${TASKBOARD_RUN_KEY}" "${TASKBOARD_LOGIN_ITEM}"
+    ${If} $0 == '$\"$INSTDIR\${APP_EXECUTABLE_FILENAME}$\"'
+    ${OrIf} $0 == "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
+      ClearErrors
+      DeleteRegValue HKCU "${TASKBOARD_RUN_KEY}" "${TASKBOARD_LOGIN_ITEM}"
+      ${IfNot} ${Errors}
+        DeleteRegValue HKCU "${TASKBOARD_STARTUP_APPROVED_KEY}" "${TASKBOARD_LOGIN_ITEM}"
+      ${EndIf}
+      ClearErrors
+    ${EndIf}
+  ${EndIf}
   ReadRegStr $2 HKCU "${TASKBOARD_OWNED_PATH_KEY}" "CliPath"
   ${If} $2 == "$INSTDIR\resources\bin"
     !insertmacro ReadTaskboardUserPath

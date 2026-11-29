@@ -759,6 +759,8 @@
   "ui.max_b409d5a5": "マックス",
   "ui.ultra_b4cfa729": "ウルトラ",
   "settings.language": "言語",
+  "settings.windows_login": "Windows と一緒に起動",
+  "settings.windows_login_failed": "Windows の起動設定を変更できませんでした。",
   "settings.system": "システム",
   "settings.save_language_error": "言語を保存できませんでした。",
   "tasks.show_more": {
