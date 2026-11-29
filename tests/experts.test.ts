@@ -11,7 +11,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { BoardStore, initializeBoard, onBoard, readJson, writeJson } from "../src/cli/storage.ts";
 import { expertAssets, expertContext, expertSkill, listExperts, readExpert, saveExpert } from "../src/cli/experts.ts";
 import { createTask } from "../src/cli/tasks.ts";
-import { createExpertPlan, expertStagesStatus, reviewDecisionSequence, sendTeamMessage, teamInbox, updateExpertStage } from "../src/cli/expert-team.ts";
+import { createExpertPlan, expertStagesStatus, reviewDecisionSequence, sendTeamMessage, skillProofScope, teamInbox, updateExpertStage } from "../src/cli/expert-team.ts";
 import { managerInbox } from "../src/cli/task-messages.ts";
 import { callCli } from "../src/desktop/cli.ts";
 import { turnControl } from "../src/desktop/codex-rpc.ts";
@@ -220,6 +220,65 @@ test("legacy expert copies are pruned while profiles and unknown bytes survive a
   assert.equal(cli(f.root, "experts", { query: owner.id })[0].id, owner.id);
   assert.deepEqual(readdirSync(recovery), batches);
   assert.deepEqual(readdirSync(legacy), [custom.id]);
+});
+
+test("a new bundled ID preserves the local profile and saved skill assignment on a migrated board", t => {
+  const f = fixture(t);
+  const fresh = fixture(t);
+  const local = {
+    version: 1,
+    id: "game-designer",
+    name: "Local puzzle designer",
+    group: "Custom",
+    enabled: true,
+    revision: 3,
+    prompt: "Design puzzles for this board.",
+    skills: [{ id: "puzzles", name: "Puzzle rules", content: "Use the board's puzzle rules." }],
+    requirements: [],
+    limitations: "",
+  };
+  const folder = join(f.location.directory, "experts", local.id);
+  mkdirSync(folder, { recursive: true });
+  writeJson(join(folder, "expert.json"), local);
+  writeFileSync(join(f.location.directory, "expert-storage-v1"), "1\n");
+
+  const card = f.run(store => store.create({
+    ...createTask(store.allocateId(), { title: "Check the saved puzzle rules" }),
+    expertTeam: {
+      work: {
+        lead: local.id,
+        reason: "Use the existing puzzle profile.",
+        skills: ["puzzles"],
+        skillChecks: { puzzles: { command: "node check-puzzles.mjs" } },
+        skillExpertRevision: local.revision,
+        stages: [],
+      },
+    },
+  }));
+
+  f.run(store => {
+    assert.deepEqual(listExperts(store, local.id).map(expert => expert.name), [local.name]);
+    assert.deepEqual(expertContext(store, [local.id]), [local]);
+    const saved = store.card(card.id);
+    assert.deepEqual(saved.expertTeam, card.expertTeam);
+    assert.equal(skillProofScope(store, saved, "work")?.expertRevision, local.revision);
+    const skill = expertSkill(store, local.id, "puzzles");
+    assert.equal(skill.directory, join(folder, "skills", "puzzles"));
+    assert.match(skill.content, /Use the board's puzzle rules\./);
+    assert.throws(() => saveExpert(store, { ...local, revision: 2 }), /changed/);
+    const disabled = saveExpert(store, { ...local, enabled: false });
+    assert.equal(disabled.revision, 4);
+    assert.equal(readExpert(store, local.id, false).enabled, false);
+    assert.throws(() => expertContext(store, [local.id]), /disabled/);
+    saveExpert(store, { ...disabled, enabled: true });
+  });
+
+  f.run(store => {
+    assert.equal(readExpert(store, local.id).revision, 5);
+    assert.equal(listExperts(store, local.id)[0].name, local.name);
+  });
+  assert.equal(existsSync(join(f.location.directory, "expert-overrides", local.id)), false);
+  assert.equal(fresh.run(store => readExpert(store, local.id).name), "Геймдизайнер");
 });
 
 test("every upstream skill is pinned and a loaded package carries scripts, references and license files", t => {

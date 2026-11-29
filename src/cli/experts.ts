@@ -53,6 +53,11 @@ function validate(value: unknown): Expert {
 function builtinIds() {
   return new Set(readJson(join(expertAssets(), "catalog.json")) as string[]);
 }
+
+function usesBuiltinStorage(store: BoardStore, key: string, builtins = builtinIds()) {
+  // A newer catalogue can claim an ID that is already assigned on this board.
+  return builtins.has(key) && !exists(join(expertRoot(store, false), key, "expert.json"));
+}
 type BuiltinManifest = Omit<Expert, "prompt" | "skills"> & { skills: (ExpertSkill & { file?: string })[] };
 function builtinManifest(key: string) {
   return readJson(join(expertAssets(), "builtin", key, "expert.json")) as BuiltinManifest;
@@ -205,7 +210,7 @@ export function listExperts(store: BoardStore, query = "") {
   const custom = exists(root) ? readdirSync(root).filter(key => identifier.test(key)) : [];
   const needle = query.toLocaleLowerCase();
   return [...new Set([...builtins, ...custom])].sort().flatMap(key => {
-    const builtin = builtins.has(key);
+    const builtin = usesBuiltinStorage(store, key, builtins);
     const expert = storedProfile(store, key, builtin) ?? (builtin ? builtinManifest(key) : undefined);
     if (!expert) return [];
     return (expert.id + " " + expert.name + " " + expert.group).toLocaleLowerCase().includes(needle)
@@ -223,7 +228,7 @@ function storedExpert(store: BoardStore, key: string, builtin: boolean) {
 export function readExpert(store: BoardStore, key: string, enabled = true): Expert {
   key = id(key);
   migrateExperts(store);
-  const expert = storedExpert(store, key, builtinIds().has(key));
+  const expert = storedExpert(store, key, usesBuiltinStorage(store, key));
   if (!expert) throw new TaskboardError("EXPERT_NOT_FOUND", "Unknown expert: " + key);
   if (enabled && !expert.enabled) throw new TaskboardError("EXPERT_DISABLED", "Expert is disabled: " + key);
   return expert;
@@ -231,7 +236,7 @@ export function readExpert(store: BoardStore, key: string, enabled = true): Expe
 export function saveExpert(store: BoardStore, input: Record<string, unknown>) {
   const expert = validate({ ...input, version: 1, revision: input.revision ?? 1 });
   migrateExperts(store);
-  const builtin = builtinIds().has(expert.id);
+  const builtin = usesBuiltinStorage(store, expert.id);
   const previous = storedExpert(store, expert.id, builtin);
   if (previous) {
     if (input.revision !== previous.revision) throw new TaskboardError("REVISION_CONFLICT", "The expert changed. Reload it.");
@@ -248,7 +253,7 @@ export function saveExpert(store: BoardStore, input: Record<string, unknown>) {
   return expert;
 }
 function inlineSkillPath(store: BoardStore, expertId: string, skill: ExpertSkill) {
-  const builtin = builtinIds().has(expertId);
+  const builtin = usesBuiltinStorage(store, expertId);
   if (builtin) {
     const shipped = builtinPackage(expertId);
     const file = shipped.files.get(skill.id);
