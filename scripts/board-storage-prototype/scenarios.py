@@ -7,6 +7,7 @@ from threading import Barrier
 import json
 import secrets
 import sqlite3
+from pathlib import Path
 
 from server import LEASE_SECONDS, MANAGER_TURN_SECONDS, initialize, issue_manager_turn_key, serve
 
@@ -156,11 +157,16 @@ def chat(alice, bob, another_bob, manager):
     bob.call(f"{private}/append", body="Original Bob conversation")
     another_bob.call(f"{private}/append", body="Other Bob client")
     migrated = dict(source="import-1", user="bob", client="b", body="Legacy Bob message")
+    alice.call(f"{private}/import", expected=403, **migrated)
+    migrated["consent"] = bob.call(f"{private}/consent")["consent"]
     inserted = alice.call(f"{private}/import", **migrated)
     assert alice.call(f"{private}/import", **migrated) == inserted
-    alice.call(f"{private}/import", expected=409, **{**migrated, "client": "b2"})
+    alice.call(f"{private}/import", expected=403, **{**migrated, "client": "b2"})
+    other_consent = another_bob.call(f"{private}/consent")["consent"]
+    alice.call(f"{private}/import", expected=409, **{**migrated, "client": "b2", "consent": other_consent})
     alice.call(f"{private}/import", expected=409, **{**migrated, "body": "conflict"})
-    bob.call(f"{private}/import", expected=403, **migrated)
+    assert bob.call(f"{private}/import", **migrated) == inserted
+    another_bob.call(f"{private}/import", expected=403, **migrated)
     alice.close()
     bob.close()
     another_bob.close()
@@ -267,8 +273,9 @@ def run_scenarios(path):
         lease = alice.call("boards/shared/auto/transfer", user="alice", client="a")
         alice.call("boards/shared/auto/claim", expected=409, **lease, item="interrupted")
         assert len(alice.call("boards/shared/public/poll", after=0)) == 1
-    with sqlite3.connect(path) as database:
-        assert database.execute("PRAGMA quick_check").fetchone()[0] == "ok"
-        assert database.execute("PRAGMA foreign_key_check").fetchall() == []
-    database.close()
+    if isinstance(path, Path):
+        with sqlite3.connect(path) as database:
+            assert database.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+            assert database.execute("PRAGMA foreign_key_check").fetchall() == []
+        database.close()
     print("PASS 6: server restart kept state, rights, chat, queue markers and valid storage")

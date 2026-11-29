@@ -1,0 +1,296 @@
+"""Check the public CLI against an isolated shared board server."""
+
+from argparse import ArgumentParser
+from base64 import b64decode, b64encode
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from hashlib import sha256
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from shutil import which
+from subprocess import run
+from tempfile import TemporaryDirectory
+from threading import Event, Thread
+from time import monotonic, sleep
+import json
+import os
+import secrets
+import sys
+
+from board_database import BoardDatabase
+from scenarios import clients, run_scenarios
+from server import LEASE_SECONDS, initialize, serve
+
+
+CLI = Path(__file__).resolve().parents[2] / "src" / "cli" / "main.ts"
+
+
+def cli(project, *arguments, data=None, address=None, token=None, expected=None):
+    command = ["node", "--disable-warning=ExperimentalWarning", str(CLI), "--project", str(project), "--json", *arguments]
+    env = os.environ.copy()
+    env["LOCALAPPDATA"] = str(project.parent / "profile")
+    if token:
+        env["AI_TASKBOARD_SERVER_KEY"] = token
+        env["AI_TASKBOARD_SERVER_URL"] = f"http://{address[0]}:{address[1]}"
+    if data is not None:
+        command.append("--stdin")
+    process = run(
+        command, input=json.dumps(data) if data is not None else None,
+        capture_output=True, encoding="utf-8", env=env, timeout=30,
+    )
+    result = json.loads(process.stdout)
+    if expected:
+        assert not result["ok"] and result["error"]["code"] == expected and process.returncode != 0, arguments
+    else:
+        assert result["ok"] and process.returncode == 0, (arguments, result.get("error"), process.stderr)
+        return result["data"]
+
+
+def local_fixture(root):
+    root.joinpath("original").mkdir()
+    project = root / "original"
+    cli(project, "init")
+    cli(project, "settings", data={"name": "Original board", "archiveAfterDays": None})
+    lead = {"lead": "qa-engineer", "reason": "Exercise server import.", "stages": []}
+    brief = {"criteria": ["Preserve the card."], "expertTeam": {"work": lead, "review": lead}}
+    first = cli(project, "create", data={**brief, "title": "Первое", "description": "Содержимое"})
+    other = cli(project, "create", data={**brief, "title": "Dependency", "description": "Wait for the first card.",
+                                        "dependencies": [first["id"]]})
+    source = root / "original.txt"
+    original = "Проверка\n".encode()
+    source.write_bytes(original)
+    first = cli(project, "attachment", "add", first["id"], data={"path": str(source)})
+    first = cli(project, "cancel", first["id"], data={"revision": first["revision"], "reason": "Archive fixture"})
+    assert cli(project, "archive", "cancelled")["count"] == 1
+    saved = project / ".tasks" / "manager-chat"
+    saved.mkdir()
+    entry = {
+        "lane": "chat", "message": {"text": "Private question"},
+        "items": [{"type": "agentMessage", "status": "completed", "phase": "final_answer", "text": "Private answer"}],
+    }
+    saved.joinpath("1700000000000-00000000-0000-4000-8000-000000000001.json").write_text(json.dumps(entry), encoding="utf-8")
+    return project, first, other, original
+
+
+def hashes(project):
+    return {str(path.relative_to(project)): sha256(path.read_bytes()).hexdigest()
+            for path in project.rglob("*") if path.is_file()}
+
+
+@contextmanager
+def relay(target):
+    disconnected = Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            if disconnected.is_set():
+                self.close_connection = True
+                return
+            upstream = HTTPConnection(*target, timeout=3)
+            try:
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                upstream.request("POST", self.path, body, {"Authorization": self.headers["Authorization"]})
+                result = upstream.getresponse()
+                value = result.read()
+                self.send_response(result.status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(value)))
+                self.end_headers()
+                self.wfile.write(value)
+            finally:
+                upstream.close()
+
+        def log_message(self, *args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as gateway:
+        service = Thread(target=gateway.serve_forever, kwargs={"poll_interval": 0.05})
+        service.start()
+        try:
+            yield gateway.server_address, disconnected
+        finally:
+            gateway.shutdown()
+            service.join(timeout=5)
+
+
+def wait_until(check, seconds):
+    deadline = monotonic() + seconds
+    while monotonic() < deadline:
+        value = check()
+        if value:
+            return value
+        sleep(0.1)
+    raise AssertionError("Expected condition timed out.")
+
+
+def check_worker_reconnection(worktree, address, token, admin):
+    route = "boards/worker"
+    card_id = "T-9005"
+    admin.call(route + "/tasks/new", id=card_id, title="Network recovery fixture")
+    admin.call(route + "/tasks/assign", id=card_id, revision=1, assignee="operator")
+    second_key = admin.call("server/accounts/key", user="operator", client="second-pc")["key"]
+    marker = worktree / "started"
+    release = worktree / "release"
+    script = worktree / "recover.cjs"
+    script.write_text(
+        'const fs = require("node:fs");\n'
+        'fs.appendFileSync("started", "run\\n");\n'
+        'const timer = setInterval(() => { if (fs.existsSync("release")) clearInterval(timer); }, 100);\n',
+        encoding="utf-8",
+    )
+
+    def card():
+        return next(row for row in admin.call(route + "/snapshot") if row["id"] == card_id)
+
+    with relay(address) as (gateway, disconnected), ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(
+            cli, worktree, "server-run", "worker", address=gateway, token=token,
+            data={"id": card_id, "revision": 2, "executable": which("node"), "args": [str(script)]},
+        )
+        try:
+            wait_until(marker.exists, 6)
+            assert card()["holder"] == "setup"
+            disconnected.set()
+            wait_until(lambda: card()["holder"] is None, LEASE_SECONDS + 4)
+            assert (card()["state"], card()["execution_client"]) == ("in_progress", "setup")
+            with clients(address, [second_key]) as (second,):
+                second.call(route + "/tasks/start", expected=409, id=card_id, revision=3, run="different-machine")
+            disconnected.clear()
+            wait_until(lambda: card()["holder"] == "setup", 7)
+        finally:
+            release.touch()
+            disconnected.clear()
+        assert worker.result(timeout=8) == {"state": "review"}
+    assert marker.read_text(encoding="utf-8").splitlines() == ["run"]
+    assert card()["state"] == "review"
+    print("PASS: original CLI process survived loss of transport and reacquired the lock without a second launch")
+
+
+def check_worker(project, address, key, admin):
+    admin.call("boards/new", id="worker")
+    route = "boards/worker"
+    for card_id in ("T-9003", "T-9004"):
+        admin.call(route + "/tasks/new", id=card_id, title="Local process fixture")
+        admin.call(route + "/tasks/assign", id=card_id, revision=1, assignee="operator")
+    item = admin.call(route + "/auto/enqueue", id="T-9004", revision=2)["item"]
+    assert admin.call(route + "/auto/enqueue", id="T-9004", revision=2)["item"] == item
+    script = project.parent / "worker.cjs"
+    script.write_text(
+        'if (process.env.AI_TASKBOARD_SERVER_KEY) process.exit(2);\n'
+        'require("node:fs").appendFileSync("worker.log", process.env.AI_TASKBOARD_EXECUTION_CARD + "\\n");\n',
+        encoding="utf-8",
+    )
+    worktree = project.parent / "worker"
+    worktree.mkdir()
+    options = {"executable": which("node"), "args": [str(script)]}
+    assert cli(worktree, "server-run", "worker", address=address, token=key,
+               data={**options, "id": "T-9003", "revision": 2}) == {"state": "review"}
+    assert cli(worktree, "server-drain", "worker", address=address, token=key, data=options) == {"completed": [item]}
+    assert cli(worktree, "server-drain", "worker", address=address, token=key, data=options) == {"completed": []}
+    assert worktree.joinpath("worker.log").read_text(encoding="utf-8").splitlines() == ["T-9003", "T-9004"]
+    assert [card["state"] for card in admin.call(route + "/snapshot")] == ["review", "review"]
+    assert admin.call(route + "/overview")["queue"][0]["state"] == "done"
+    check_worker_reconnection(worktree, address, key, admin)
+    assert not list(project.parent.joinpath("profile", ".ai-taskboard", "shared-executions").glob("*"))
+    print("PASS: CLI local worker and automatic queue run exactly once without inheriting the API key")
+
+
+def check_migration(database, root):
+    admin_key = secrets.token_urlsafe(32)
+    initialize(database, [("operator", 1)], [("operator", "setup", admin_key)])
+    project, first, other, original = local_fixture(root)
+    before = hashes(project)
+    with serve(database) as address, clients(address, [admin_key]) as (admin,):
+        admin.call("boards/new", id="imported")
+        admin.call("boards/new", id="other")
+        admin.call("server/accounts/user", user="executor")
+        executor_key = admin.call("server/accounts/key", user="executor", client="pc")["key"]
+        with clients(address, [executor_key]) as (executor,):
+            admin.call("boards/imported/policy/grant", user="executor", role="execute")
+            executor.call("boards/imported/stage-object", expected=403, sha256="bad")
+            executor.call("boards/other/changes", expected=404, after=0)
+            admin.call("boards/imported/import", expected=400, manifest="e30=", sha256="bad")
+            assert admin.call("boards/imported/snapshot") == []
+            request = {"address": address, "token": admin_key}
+            receipt = cli(project, "server-import", "imported", **request)
+            assert cli(project, "server-import", "imported", **request) == receipt
+            assert receipt["cards"] == 2 and receipt["attachments"] == 1
+            cards = admin.call("boards/imported/snapshot")
+            assert executor.call("boards/imported/snapshot") == cards
+            assert [(card["id"], card["state"], card["archived"]) for card in cards] == [
+                (first["id"], "cancelled", True), (other["id"], "draft", False),
+            ]
+            assert cards[1]["payload"]["dependencies"] == [first["id"]]
+            assert "cancel" in {event["action"] for event in cards[0]["payload"]["history"]}
+            assert cards[0]["payload"]["description"] == "Содержимое"
+            checksum = next(iter(cards[0]["payload"]["attachmentObjects"].values()))
+            data = executor.call("boards/imported/attachment", sha256=checksum)
+            assert b64decode(data["content"]) == original
+            admin.call("boards/other/attachment", expected=404, sha256=checksum)
+            new_content = b"server-side attachment"
+            new_checksum = sha256(new_content).hexdigest()
+            payload = {
+                "id": other["id"], "revision": cards[1]["revision"], "name": "evidence.txt",
+                "sha256": new_checksum, "content": b64encode(new_content).decode("ascii"),
+            }
+            executor.call("boards/imported/tasks/attach", expected=403, **payload)
+            admin.call("boards/imported/tasks/attach", expected=400, **{**payload, "name": "../evidence.txt"})
+            admin.call("boards/imported/tasks/attach", **payload)
+            admin.call("boards/imported/tasks/attach", expected=409, **payload)
+            assert b64decode(executor.call("boards/imported/attachment", sha256=new_checksum)["content"]) == new_content
+            assert executor.call("boards/imported/overview")["settings"]["name"] == "Original board"
+            assert [change["kind"] for change in executor.call("boards/imported/changes", after=0)][-2:] == ["import", "attach"]
+
+            consent = executor.call("boards/imported/private/consent")["consent"]
+            source = "00000000-0000-4000-8000-000000000002"
+            migration = {"source": source, "user": "executor", "client": "pc", "consent": consent}
+            result = cli(project, "server-import-chat", "imported", data=migration, **request)
+            assert cli(project, "server-import-chat", "imported", data=migration, **request) == result
+            assert result["messages"] == 2
+            assert admin.call("boards/imported/private/poll", after=0) == []
+            assert [(row["body"], row["sender_kind"]) for row in executor.call("boards/imported/private/poll", after=0)] == [
+                ("Private question", "user"), ("Private answer", "manager"),
+            ]
+
+            manager_key = executor.call("boards/imported/manager/open")["key"]
+            with clients(address, [manager_key]) as (manager,):
+                denied = {"id": "T-9000", "title": "Permission test"}
+                manager.call("boards/imported/tasks/new", expected=403, **denied)
+                admin.call("boards/imported/policy/grant", user="executor", role="manage", permissions=["card.create"])
+                executor.call("boards/imported/tasks/new", id="T-9001", title="Direct allowed")
+                manager.call("boards/imported/tasks/new", **denied)
+                manager.call("boards/imported/tasks/cancel", expected=403, id="T-9000", revision=1)
+                admin.call("boards/imported/policy/grant", user="executor", role="execute")
+                manager.call("boards/imported/tasks/new", expected=403, id="T-9002", title="Demotion test")
+                admin.call("server/accounts/revoke", user="executor", client="pc")
+                executor.call("boards", expected=401)
+                manager.call("boards/imported/snapshot", expected=401)
+        check_worker(project, address, admin_key, admin)
+    assert hashes(project) == before
+    assert cli(project, "show", other["id"])["status"] == "draft"
+    print("PASS: CLI migration, archive, history, settings, attachments, private import, scoped manager and key revocation")
+
+
+def main():
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("--postgres", action="store_true")
+    parser.add_argument("--lifecycle", action="store_true")
+    args = parser.parse_args()
+    if args.postgres:
+        dsn = os.environ.get("AI_TASKBOARD_POSTGRES_DSN")
+        if not dsn:
+            parser.error("Set AI_TASKBOARD_POSTGRES_DSN to an empty disposable database.")
+    print(f"Python {sys.version.split()[0]} | {'PostgreSQL' if args.postgres else 'SQLite'}")
+    with TemporaryDirectory(prefix="shared-board-check-") as folder:
+        root = Path(folder)
+        database = BoardDatabase(dsn=dsn) if args.postgres else root / "board.sqlite"
+        if args.lifecycle:
+            run_scenarios(database)
+        else:
+            check_migration(database, root)
+    assert not root.exists()
+
+
+if __name__ == "__main__":
+    main()
