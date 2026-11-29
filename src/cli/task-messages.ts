@@ -209,7 +209,7 @@ function hasAnotherDependencyId(text: string, id: string) {
   return [...text.matchAll(dependencyIdInText)].some(match => match[1].toUpperCase() !== id);
 }
 
-function hasTopLevelDependencyList(subject: string, afterReference = 0) {
+function hasTopLevelDependencyList(subject: string, afterReference?: number) {
   const hasCardReference = Boolean(subject.match(dependencyIdInText));
   let depth = 0;
   for (const token of subject.matchAll(dependencyListToken)) {
@@ -218,7 +218,8 @@ function hasTopLevelDependencyList(subject: string, afterReference = 0) {
     } else if (token[0] === ")") {
       depth = Math.max(0, depth - 1);
     } else if (depth === 0 && token.index > 0 && token.index + token[0].length < subject.length) {
-      if (token[0] === ";" || (hasCardReference && token.index >= afterReference)) {
+      const separatesNames = token[0] === ";" || (token[0] === "," && afterReference === undefined);
+      if (separatesNames || (hasCardReference && token.index >= (afterReference ?? 0))) {
         return true;
       }
     }
@@ -301,6 +302,7 @@ const existingDependencyReference = new RegExp(
   `(?<![\\p{L}\\p{N}_])(?:${existingDependencyAction})\\s+${dependencyIdReference.source}(?![\\p{L}\\p{N}_])`,
   "giu",
 );
+const coordinatedDependencyAction = /(?<![\p{L}\p{N}_])(?:и|and)\s+$/iu;
 const currentTaskChoice = /в (?:этой|текущей|исходной) (?:задаче|карточке)|in (?:this|the current|the original) (?:task|card)/iu;
 const inTaskOptionSeparator = new RegExp(
   `,\\s+(?:а|but|while)\\s+|(?:,?\\s+(?:или|либо|or)\\s+)?[«"„“](?:${currentTaskChoice.source})[»"“”]`,
@@ -329,6 +331,9 @@ function dependencyChoice(question: string, sourceId: string, legacy: boolean) {
   // Bind an ID to the proposed dependency action, including when the same option names the source of new work.
   const references = [...option.matchAll(existingDependencyReference)];
   const first = references[0];
+  if (first && coordinatedDependencyAction.test(option.slice(0, first.index))) {
+    return;
+  }
   // The explanation can contain incidental clauses before the proposed card.
   const afterReference = first ? first.index + first[0].length : option.length;
   if (hasTopLevelDependencyList(option, afterReference)) {

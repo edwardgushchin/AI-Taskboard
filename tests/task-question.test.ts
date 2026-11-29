@@ -158,12 +158,13 @@ test("named dependency alternatives are rejected before falling back to a draft 
   assert.equal(draftDependencyDecision(option, "T-1234").sequence, 3);
 });
 
-test("a named list separated by a semicolon requires a choice", () => {
-  const subject = "миграция профилей; обновление справки";
-  const text = `Обязательная зависимость: ${subject}`;
-  const task = dependencyDialogue(migrationQuestion, text);
-  assert.equal(draftDependencySubject(text), undefined);
-  assert.equal(draftDependencyDecision(task, subject).sequence, 0);
+test("comma-separated and semicolon-separated named lists require a choice", () => {
+  for (const subject of ["миграция профилей, обновление справки", "миграция профилей; обновление справки"]) {
+    const text = `Обязательная зависимость: ${subject}`;
+    const task = dependencyDialogue(migrationQuestion, text);
+    assert.equal(draftDependencySubject(text), undefined, text);
+    assert.equal(draftDependencyDecision(task, subject).sequence, 0, text);
+  }
   assert.equal(draftDependencySubject("Обязательная зависимость: Справка (схемы; примеры)"),
     "Справка (схемы; примеры)");
 });
@@ -177,7 +178,12 @@ test("accepting a separate card does not choose one of the works in the explanat
   assert.equal(draftDependencyDecision(task, migration).sequence, 0);
 
   task.history[1].text =
-    `«отдельной карточкой» означает, что после проверки API, где нужен отчёт, выпуск дождётся миграции T-1234 (профили и настройки).\n\n${migrationQuestion}`;
+    `«отдельной карточкой» означает «обновить справку и дождаться миграции T-1234».\n\n${migrationQuestion}`;
+  assert.equal(draftDependencyDecision(task, "T-1234").sequence, 0);
+  assert.equal(draftDependencyDecision(task, migration).sequence, 0);
+
+  task.history[1].text =
+    `«отдельной карточкой» означает, что после проверки API и отчёта, как обсуждали, выпуск дождётся миграции T-1234 (профили и настройки).\n\n${migrationQuestion}`;
   assert.equal(draftDependencyDecision(task, "T-1234").sequence, 3);
 });
 
@@ -197,8 +203,8 @@ test("one ID in a list does not choose a dependency", () => {
     task.history[2].text = "Сделать T-5678 обязательной зависимостью.";
     assert.equal(draftDependencyDecision(task, "T-5678").sequence, 3);
   }
-  assert.equal(draftDependencySubject("Обязательная зависимость: Сверить профили, сохранить копию"),
-    "Сверить профили, сохранить копию");
+  assert.equal(draftDependencySubject("Обязательная зависимость: Сверить профили (локальные, общие)"),
+    "Сверить профили (локальные, общие)");
   assert.equal(draftDependencySubject("Обязательная зависимость: Справка (схемы, примеры и API) (T-5678)"),
     "T-5678");
   assert.equal(draftDependencySubject("Обязательная зависимость: Справка API/SDK (T-5678)"),

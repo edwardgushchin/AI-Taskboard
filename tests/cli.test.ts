@@ -165,6 +165,7 @@ test("a natural owner command preserves the selected ID and rejects ambiguous or
     `миграция (${expected.id}), документация (API) (${prior.id})`,
     `миграция ${expected.id} (профили) и документация ${prior.id} (API)`,
     "миграция или документация",
+    "миграция профилей, обновление справки",
     "миграция профилей; обновление справки",
     `${expected.id}?`,
   ];
@@ -261,10 +262,16 @@ test("a clear answer about named separate work creates one draft after contradic
   const ambiguousReference = prepare("отдельной карточкой", ambiguous);
   cli(root, command, { ...ambiguousReference, authorizeOnly: true }, "USER_DIRECTION_REQUIRED");
   const existing = cli(root, ["create"], { title: "Load the built-in profiles" });
-  const mixedOption = `«отдельной карточкой» означает дождаться миграции ${existing.id} и обновления справки.\n\n${question}`;
-  const mixedReference = prepare("отдельной карточкой", mixedOption, `Обязательная зависимость: ${existing.id}`);
-  cli(root, command, { ...mixedReference, authorizeOnly: true }, "USER_DIRECTION_REQUIRED");
-  cli(root, command, { ...mixedReference, existingId: existing.id }, "USER_DIRECTION_REQUIRED");
+  const mixedOptions = [
+    `дождаться миграции ${existing.id} и обновления справки`,
+    `обновить справку и дождаться миграции ${existing.id}`,
+  ];
+  for (const option of mixedOptions) {
+    const prompt = `«отдельной карточкой» означает «${option}».\n\n${question}`;
+    const mixedReference = prepare("отдельной карточкой", prompt, `Обязательная зависимость: ${existing.id}`);
+    cli(root, command, { ...mixedReference, authorizeOnly: true }, "USER_DIRECTION_REQUIRED");
+    cli(root, command, { ...mixedReference, existingId: existing.id }, "USER_DIRECTION_REQUIRED");
+  }
   assert.deepEqual(cli(root, ["show", source.id]).dependencies ?? [], []);
   const newWork = `«отдельной карточкой» означает вынести миграцию из T-1234 в новый черновик.\n\n${question}`;
   const reference = prepare("должны появиться в этом выпуске\nотдельной карточкой", newWork);

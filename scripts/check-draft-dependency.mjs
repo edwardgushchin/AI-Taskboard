@@ -14,7 +14,7 @@ import { electronCheck } from "./electron-check.mjs";
 const dialogueOnly = process.argv.includes("--dialogue-only");
 const dialogueRecovery = process.argv.includes("--dialogue-recovery");
 assert.ok(!dialogueOnly || !dialogueRecovery, "Choose only one dialogue check mode.");
-const { scratch, artifacts } = electronCheck(import.meta.url, "draft-dependency", 420_000,
+const { scratch, artifacts } = electronCheck(import.meta.url, "draft-dependency", 600_000,
   dialogueOnly ? [[]] : [[], ["--restart"]]);
 const restart = process.argv.includes("--restart");
 const require = createRequire(import.meta.url);
@@ -828,7 +828,6 @@ async function run() {
   };
   const countBeforeSavedChoice = cards().length;
   await verifyClarification(savedChoiceDraft.id, savedChoiceScenario);
-  await capture("dependency-clarification.png");
   pass(`Ответ «отдельной карточкой» на сохранённый вопрос о миграции ${migration.id} и обновлении справки вызвал один уточняющий вопрос в исходном чате ${savedChoiceDraft.id}. До выбора менеджер не получил запрос, связи и число карточек сохранились.`);
 
   await sendOwner(savedChoiceDraft.id, savedChoiceScenario.ownerText);
@@ -837,6 +836,39 @@ async function run() {
   assert.equal(cards().length, countBeforeSavedChoice);
   await showDialogue(savedChoiceDraft.id, ready(migration.id));
   pass(`После явного выбора миграции ${migration.id} в диалоге ${savedChoiceDraft.id} добавилась только выбранная связь. Прежняя связь ${prior.id} сохранилась, разбор продолжился, новых карточек нет.`);
+
+  const commaDraft = create("Уточнить список работ через запятую", { dependencies: [prior.id] });
+  const commaText = "Обязательная зависимость: миграция профилей, обновление справки";
+  await verifyClarification(commaDraft.id, {
+    question: "Какая работа должна стать обязательной зависимостью для выпуска?",
+    ambiguousText: commaText,
+    clarification: "Что сделать обязательной зависимостью — миграцию профилей или обновление справки?",
+  });
+  pass(`Команда «${commaText}» вызвала один вопрос в исходном чате ${commaDraft.id}. До выбора менеджер не получил запрос, связи и число карточек сохранились.`);
+
+  const precedingWorkDraft = create("Уточнить работу перед упоминанием ID", { dependencies: [prior.id] });
+  const precedingWorkScenario = {
+    target: migration,
+    question: `«Отдельной карточкой» означает «обновить справку и дождаться миграции ${migration.id}». Вынести «Подготовить выпуск» в отдельную обязательную зависимость?`,
+    ambiguousText: "отдельной карточкой",
+    clarification: `Что сделать обязательной зависимостью — обновление справки или миграцию ${migration.id}?`,
+    ownerText: `Сделать ${migration.id} обязательной зависимостью.`,
+    request: `Обязательная зависимость: ${migration.id}`,
+  };
+  const countBeforePrecedingWorkChoice = cards().length;
+  await verifyClarification(precedingWorkDraft.id, precedingWorkScenario);
+  await capture("dependency-clarification.png");
+  pass(`Ответ «отдельной карточкой» на вопрос об обновлении справки и миграции ${migration.id} вызвал один уточняющий вопрос в исходном чате ${precedingWorkDraft.id}. До выбора менеджер не получил запрос, связи и число карточек сохранились.`);
+
+  await sendOwner(precedingWorkDraft.id, precedingWorkScenario.ownerText);
+  await verifyOutcome(precedingWorkDraft.id, migration.id, prior.id, [
+    precedingWorkScenario.ambiguousText,
+    precedingWorkScenario.ownerText,
+  ]);
+  assert.equal(managerQuestions.filter(question => question.id === precedingWorkDraft.id).length, 1);
+  assert.equal(cards().length, countBeforePrecedingWorkChoice);
+  await showDialogue(precedingWorkDraft.id, ready(migration.id));
+  pass(`После явного выбора ${migration.id} в диалоге ${precedingWorkDraft.id} записалась только выбранная связь, прежняя связь ${prior.id} сохранилась. Разбор продолжился, новых карточек нет.`);
 
   if (dialogueOnly) {
     writeReport();
