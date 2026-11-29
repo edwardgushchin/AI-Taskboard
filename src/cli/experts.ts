@@ -1,5 +1,5 @@
 import { lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, unlinkSync } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { dirname, join, relative, resolve, sep, toNamespacedPath } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isSea } from "node:sea";
@@ -76,7 +76,7 @@ function builtinPackage(key: string) {
   return { expert, files };
 }
 
-type LibraryEntry = { repo: string; path: string; commit: string; url: string };
+type LibraryEntry = { repo: string; path: string; commit?: string; url?: string };
 function skillLibrary() {
   return readJson(join(expertAssets(), "library.json")) as Record<string, LibraryEntry>;
 }
@@ -108,10 +108,42 @@ function removeMatchingFile(path: string, expected: Buffer) {
   }
 }
 
+// SHA-256 of expert.json written by ensureExperts at 2e66af1b, with LF and
+// CRLF source checkouts respectively. The JSON writer itself always used LF.
+const previousBuiltinProfiles = new Map([
+  ["appsec-engineer", [
+    "63eb43938bb6517296b562bb9b934db32335674d728fc168927f4d5327e12cd7",
+    "c6c72ac90ae941bc97d8e802d8304e3ff6d1ef5551631eb795c1dc9f85cddff2",
+  ]],
+  ["incident-responder", [
+    "4b795ac60d948bb825f98d1544cc29388f3c3917edf7eb83d22edb2068ea73f0",
+    "a3eb2bf35eea21e9ba7f461002ea552546e7be199eda28a6098a794cae24396e",
+  ]],
+  ["soc-analyst", [
+    "549a8ec094a692cb4d3c235737523c0ca1f9de49b601a99b8372fa6dea122b9a",
+    "94dd28e2e111624224f506ebb824b17455c4e3a7f4403da645cb80c4f00bd99d",
+  ]],
+  ["supply-chain-security", [
+    "060470aec81778f1b51fb5eb59da725782fa0a0d1ad49bd49c4dbda6cd766099",
+    "fa12febd9ba3b0f3436aa6db71da561d45d81c370b5b228ca601726e7da55aff",
+  ]],
+]);
+
+function removePreviousBuiltinProfile(path: string, key: string) {
+  const known = previousBuiltinProfiles.get(key);
+  const file = toNamespacedPath(path);
+  if (!known || !lstatSync(file, { throwIfNoEntry: false })?.isFile()) return;
+  const digest = createHash("sha256").update(readFileSync(file)).digest("hex");
+  if (known.includes(digest)) unlinkSync(file);
+}
+
+const newSecurityExpertIds = new Set(["cloud-security-engineer", "iam-specialist"]);
+
 function removeMatchingTree(path: string, source: string) {
   const entry = lstatSync(toNamespacedPath(path), { throwIfNoEntry: false });
   if (!entry) return;
-  const shipped = lstatSync(toNamespacedPath(source));
+  const shipped = lstatSync(toNamespacedPath(source), { throwIfNoEntry: false });
+  if (!shipped) return;
   if (entry.isFile() && shipped.isFile() && entry.size === shipped.size) {
     removeMatchingFile(path, readFileSync(toNamespacedPath(source)));
   } else if (entry.isDirectory() && shipped.isDirectory()) {
@@ -133,7 +165,7 @@ function pruneLegacySkills(expertPath: string, profiles: Expert[], packages: Map
   if (lstatSync(cache, { throwIfNoEntry: false })?.isDirectory()) {
     for (const entry of readdirSync(toNamespacedPath(cache), { withFileTypes: true })) {
       const source = packages.get(entry.name);
-      if (!entry.isDirectory() || !source) continue;
+      if (!entry.isDirectory() || !source?.commit) continue;
       const legacy = join(cache, entry.name);
       removeMatchingFile(join(legacy, ".ready"), Buffer.from(source.commit));
       removeMatchingTree(legacy, join(expertAssets(), "library", repositoryName(source)));
@@ -157,10 +189,25 @@ function pruneLegacySkills(expertPath: string, profiles: Expert[], packages: Map
 export function migrateExperts(store: BoardStore) {
   const root = expertRoot(store, false);
   const marker = join(store.location.directory, "expert-storage-v1");
-  if (exists(marker) || !exists(root)) return;
+  if (!exists(marker) && exists(root)) {
+    migrateLegacyExperts(store, root);
+    writeAtomic(marker, "1\n");
+  }
+  const upgrade = join(store.location.directory, "expert-storage-v2");
+  if (exists(upgrade) || !exists(expertRoot(store, true))) return;
+  // v1 compared against the current checkout, so it could preserve a stock
+  // profile as an override when the copied profile used other line endings.
+  for (const key of previousBuiltinProfiles.keys()) {
+    removePreviousBuiltinProfile(join(expertFolder(store, key, true), "expert.json"), key);
+  }
+  writeAtomic(upgrade, "2\n");
+}
+
+function migrateLegacyExperts(store: BoardStore, root: string) {
   directory(root);
   const builtins = builtinIds();
-  const packages = new Map(Object.values(skillLibrary()).map(source => [repositoryName(source) + "-" + source.commit, source]));
+  const packages = new Map(Object.values(skillLibrary()).filter(source => source.commit)
+    .map(source => [repositoryName(source) + "-" + source.commit, source]));
   let backup: string | undefined;
   function preserve(path: string, key: string, name?: string) {
     if (!backup) {
@@ -176,16 +223,19 @@ export function migrateExperts(store: BoardStore) {
     const key = entry.name;
     const path = join(root, key);
     const profile = join(path, "expert.json");
-    const builtin = builtins.has(key);
     if (!entry.isDirectory() || !identifier.test(key)) {
       preserve(path, key);
       continue;
     }
     const expert = migrationProfile(profile, key);
+    // Before v1 the same directory held stock copies and custom profiles.
+    // These two IDs did not exist among the stock copies written then.
+    const builtin = builtins.has(key) && !newSecurityExpertIds.has(key);
     const shipped = builtin ? builtinPackage(key).expert : undefined;
     pruneLegacySkills(path, [expert, shipped].filter(profile => profile !== undefined), packages);
     if (shipped) {
       removeMatchingFile(profile, Buffer.from(JSON.stringify(shipped, null, 2) + "\n"));
+      removePreviousBuiltinProfile(profile, key);
       if (expert && exists(profile)) {
         const override = join(expertFolder(store, key, true, true), "expert.json");
         if (!exists(override)) renameSync(toNamespacedPath(profile), toNamespacedPath(override));
@@ -201,7 +251,6 @@ export function migrateExperts(store: BoardStore) {
       rmdirSync(path);
     }
   }
-  writeAtomic(marker, "1\n");
 }
 export function listExperts(store: BoardStore, query = "") {
   migrateExperts(store);

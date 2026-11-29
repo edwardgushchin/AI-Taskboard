@@ -153,6 +153,77 @@ test("board-local expert packages can be edited, disabled and extended without c
   assert.equal(existsSync(join(f.root, ".codex")), false); assert.equal(existsSync(join(f.root, ".claude")), false);
 });
 
+test("existing board profiles keep their assigned IDs when matching builtins ship", t => {
+  for (const migrated of [false, true]) {
+    const f = fixture(t);
+    const ids = ["cloud-security-engineer", "iam-specialist"];
+    const shelf = join(f.location.directory, "experts");
+    mkdirSync(shelf);
+    if (migrated) {
+      writeFileSync(join(f.location.directory, "expert-storage-v1"), "1\n");
+    }
+    for (const id of ids) {
+      const path = join(shelf, id);
+      mkdirSync(path);
+      writeJson(join(path, "expert.json"), {
+        version: 1,
+        id,
+        name: "Local " + id,
+        group: "Local",
+        enabled: true,
+        revision: 7,
+        prompt: "Use local procedures",
+        skills: [{ id: "workflow", name: "Local instructions", content: "Local checklist" }],
+        requirements: [],
+        limitations: "",
+      });
+    }
+    const task = f.run(store => {
+      const task = store.create(createTask(store.allocateId(), { title: "Keep the old role" }));
+      createExpertPlan(store, task.id, {
+        revision: task.revision,
+        phase: "work",
+        lead: ids[0],
+        reason: "Use the local role",
+        stages: [brief("iam", ids[1])],
+      });
+      return task;
+    });
+    f.run(store => {
+      for (const id of ids) {
+        assert.equal(listExperts(store, id)[0].name, "Local " + id);
+        const profile = readExpert(store, id);
+        assert.equal(profile.revision, 7);
+        assert.match(expertSkill(store, id, "workflow").content, /Local checklist/);
+        saveExpert(store, { ...profile, prompt: "Updated local procedures" });
+      }
+    });
+    f.run(store => {
+      const updated = store.card(task.id);
+      assert.equal(updated.expertTeam?.work?.lead, ids[0]);
+      assert.equal(updated.expertTeam?.work?.stages[0].expertId, ids[1]);
+      for (const id of ids) {
+        assert.equal(readExpert(store, id).prompt, "Updated local procedures");
+        assert.equal(existsSync(join(f.location.directory, "expert-overrides", id)), false);
+      }
+    });
+  }
+});
+
+test("saved threat-model skill IDs resolve to the shared MIT instruction", t => {
+  const f = fixture(t);
+  const skillId = "openai--plugins--plugins--codex-security--skills--threat-model";
+  f.run(store => {
+    for (const id of ["appsec-engineer", "security-architect", "ai-security-specialist"]) {
+      const result = expertSkill(store, id, skillId);
+      assert.equal(result.skillId, skillId);
+      assert.equal(result.directory, join(expertAssets(), "library", "ai-taskboard", "skills", "threat-model"));
+      assert.equal(result.sourceUrl, undefined);
+      assert.match(result.content, /^license: MIT$/m);
+    }
+  });
+});
+
 test("legacy expert copies are pruned while profiles and unknown bytes survive a restart", t => {
   const f = fixture(t);
   const other = fixture(t);
