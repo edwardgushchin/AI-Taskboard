@@ -131,6 +131,8 @@ const dependencyDisjunction = /(?<![\p{L}\p{N}_])(?:или|либо|or)(?![\p{L}
 const dependencyListSeparator = /^(?:[,;/]|(?:и|and)(?![\p{L}\p{N}_]))/iu;
 const dependencyListToken = /[(),;]|(?<![\p{L}\p{N}_])(?:и|and)(?![\p{L}\p{N}_])/giu;
 const actionAtStart = /^(?:[«"„“]\s*)?\p{L}+(?:ть|ти|чь)(?![\p{L}\p{N}_])/iu;
+const sequenceWord = "(?:затем|потом|далее|then|next)\\s+";
+const sequenceAtStart = new RegExp(`^(?:(?:а|but)\\s+)?${sequenceWord}\\S`, "iu");
 const dependencyConjunction = "(?:или|либо|и|or|and)\\s+";
 const dependencySeparator = `\\s*(?:[,/;]\\s*(?:${dependencyConjunction})?|${dependencyConjunction})\\s*`;
 const dependencyLabelSuffix = "[ \\t]*\\([^()\\r\\n?？]*\\)";
@@ -212,6 +214,7 @@ function hasAnotherDependencyId(text: string, id: string) {
 
 function hasTopLevelDependencyList(subject: string, afterReference?: number) {
   const hasCardReference = Boolean(subject.match(dependencyIdInText));
+  const startsWithAction = actionAtStart.test(subject);
   let depth = 0;
   for (const token of subject.matchAll(dependencyListToken)) {
     if (token[0] === "(") {
@@ -222,12 +225,14 @@ function hasTopLevelDependencyList(subject: string, afterReference?: number) {
       if (token[0] === ";" || (hasCardReference && token.index >= (afterReference ?? 0))) {
         return true;
       }
-      if (afterReference === undefined) {
-        // One action can share its objects, as in «Обновить API и документацию».
-        const following = subject.slice(token.index + token[0].length).trimStart();
-        if (token[0] === "," || !actionAtStart.test(subject) || actionAtStart.test(following)) {
-          return true;
-        }
+      const following = subject.slice(token.index + token[0].length).trimStart();
+      if (sequenceAtStart.test(following) || (startsWithAction && actionAtStart.test(following))) {
+        return true;
+      }
+      // In an instruction, two names form a list unless they share one action.
+      // In an explanation, a comma or conjunction can belong to introductory context.
+      if (afterReference === undefined && (token[0] === "," || !startsWithAction)) {
+        return true;
       }
     }
   }
@@ -309,14 +314,13 @@ const existingDependencyReference = new RegExp(
   `(?<![\\p{L}\\p{N}_])(?:${existingDependencyAction})\\s+${dependencyIdReference.source}(?![\\p{L}\\p{N}_])`,
   "giu",
 );
-const sequenceWord = "(?:затем|потом|далее|then|next)\\s+";
 const coordinatedDependencyAction = new RegExp(
   `(?:(?<![\\p{L}\\p{N}_])(?:и|and)\\s+(?:${sequenceWord})?|,\\s*${sequenceWord})$`,
   "iu",
 );
 const currentTaskChoice = /в (?:этой|текущей|исходной) (?:задаче|карточке)|in (?:this|the current|the original) (?:task|card)/iu;
 const inTaskOptionSeparator = new RegExp(
-  `,\\s+(?:а|but|while)\\s+|(?:,?\\s+(?:или|либо|or)\\s+)?[«"„“](?:${currentTaskChoice.source})[»"“”]`,
+  `,\\s+(?:а|but|while)(?!\\s+${sequenceWord})\\s+|(?:,?\\s+(?:или|либо|or)\\s+)?[«"„“](?:${currentTaskChoice.source})[»"“”]`,
   "iu",
 );
 

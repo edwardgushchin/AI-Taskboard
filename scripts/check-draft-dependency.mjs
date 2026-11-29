@@ -872,6 +872,26 @@ async function run() {
   await showDialogue(precedingWorkDraft.id, ready(migration.id));
   pass(`После явного выбора ${migration.id} в диалоге ${precedingWorkDraft.id} записалась только выбранная связь, прежняя связь ${prior.id} сохранилась. Разбор продолжился, новых карточек нет.`);
 
+  const namedSequence = create("Уточнить последовательность работ без ID", { dependencies: [prior.id] });
+  const sequenceText = "Обязательная зависимость: Обновить справку и затем перенести профили";
+  const namedClarification = "Что сделать обязательной зависимостью — обновление справки или перенос профилей?";
+  await verifyClarification(namedSequence.id, {
+    question: "Какая работа должна стать обязательной зависимостью для выпуска?",
+    ambiguousText: sequenceText,
+    clarification: namedClarification,
+  });
+  pass(`Команда «${sequenceText}» вызвала один вопрос в чате ${namedSequence.id}. Менеджер не получил запрос, связи и число карточек не изменились.`);
+
+  const namedOption = create("Уточнить предложенную последовательность работ", { dependencies: [prior.id] });
+  const optionText = "обновить справку, затем перенести профили";
+  await verifyClarification(namedOption.id, {
+    question: `«Отдельной карточкой» означает «${optionText}». Вынести «Подготовить выпуск» в отдельную обязательную зависимость?`,
+    ambiguousText: "отдельной карточкой",
+    clarification: namedClarification,
+  });
+  await capture("dependency-clarification.png");
+  pass(`Ответ «отдельной карточкой» на вариант «${optionText}» вызвал один вопрос в чате ${namedOption.id}. Менеджер не получил запрос, связи и число карточек не изменились.`);
+
   if (dialogueOnly) {
     writeReport();
     return;

@@ -165,6 +165,9 @@ test("named lists require a choice regardless of how entries are joined", () => 
     "миграция профилей и обновление справки",
     "profile migration and documentation update",
     "Обновить справку и перенести профили",
+    "Обновить справку и затем перенести профили",
+    "Обновить справку, затем перенести профили",
+    "Update the guide and then migrate profiles",
   ]) {
     const text = `Обязательная зависимость: ${subject}`;
     const task = dependencyDialogue(migrationQuestion, text);
@@ -192,6 +195,11 @@ test("accepting a separate card does not choose one of the works in the explanat
     "обновить справку, затем дождаться миграции T-1234",
     "обновить справку и затем дождаться миграции T-1234",
     "обновить справку, дождаться миграции T-1234",
+    "обновить справку, затем перенести профили",
+    "обновить справку и затем перенести профили",
+    "обновить справку, а затем перенести профили",
+    "обновить справку, а  затем перенести профили",
+    "обновить справку и перенести профили",
   ]) {
     task.history[1].text = `«отдельной карточкой» означает «${option}».\n\n${migrationQuestion}`;
     assert.equal(draftDependencyDecision(task, "T-1234").sequence, 0, option);
@@ -204,6 +212,9 @@ test("accepting a separate card does not choose one of the works in the explanat
   task.history[1].text =
     `«отдельной карточкой» означает, что после проверки API, выпуск дождётся миграции T-1234.\n\n${migrationQuestion}`;
   assert.equal(draftDependencyDecision(task, "T-1234").sequence, 3);
+  task.history[1].text =
+    `«отдельной карточкой» означает, что после проверки API и отчёта, как обсуждали, мы перенесём профили.\n\n${migrationQuestion}`;
+  assert.equal(draftDependencyDecision(task, migration).sequence, 3);
 });
 
 test("one ID in a list does not choose a dependency", () => {
