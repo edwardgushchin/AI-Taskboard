@@ -135,8 +135,73 @@ export function pendingDraftDependency(task: Task, question: number) {
     event.draftDependency.subject)?.draftDependency;
 }
 
+const dependencyLabel = /^(?:Обязательная зависимость|Required dependency): /u;
+const cancelDependency = /^(?:Отменить обязательную зависимость|Cancel required dependency): ([^\r\n]+)$/u;
+const dependencyIdReference = /(?:`#?(T-\d{4,})`|#?(T-\d{4,}))/iu;
+const singleDependencyId = new RegExp(`^${dependencyIdReference.source}$`, "iu");
+const leadingDependencyId = new RegExp(`^${dependencyIdReference.source}(?![\\p{L}\\p{N}_])`, "iu");
+const trailingDependencyLabel = /[ \t]+\([ \t]*(`?#?T-\d[^()\s]*)[ \t]*\)$/iu;
+const dependencyIdInText = /(?<![\p{L}\p{N}_])#?(T-\d{4,})(?![\p{L}\p{N}_])/giu;
+const dependencyDisjunction = /(?<![\p{L}\p{N}_])(?:или|либо|or)(?![\p{L}\p{N}_])|\s+\/\s+/iu;
+const dependencyListSeparator = /^(?:[,;/]|(?:и|and)(?![\p{L}\p{N}_]))/iu;
+// Match stems for endings that also occur in nouns such as «части» or «области».
+const dependencyInfinitiveStems = [
+  "[\\p{Script=Cyrillic}]{2,}(?:[аеёиоуыэюя]ть|чь)",
+  "[\\p{Script=Cyrillic}]*(?:блюсти|вести|нести|расти|плести|грести|скрести|трясти|спасти|брести|лезти|везти|ползти)",
+  "[\\p{Script=Cyrillic}]+(?:йти|честь)",
+  "идти",
+];
+const dependencyInfinitive = `(?:${dependencyInfinitiveStems.join("|")})(?:ся|сь)?`;
+const dependencyListToken = new RegExp(
+  `[(),;]|(?<![\\p{L}\\p{N}_])(?:и|and|(?<action>${dependencyInfinitive}))(?![\\p{L}\\p{N}_])`,
+  "giu",
+);
+const actionAtStart = new RegExp(`^(?:[«"„“]\\s*)?${dependencyInfinitive}(?![\\p{L}\\p{N}_])`, "iu");
+const sequenceConnector = "(?:затем|потом|далее|после\\s+чего|then|next|after\\s+which)\\s+";
+const sequenceAtStart = new RegExp(`^(?:(?:а|but)\\s+)?${sequenceConnector}\\S`, "iu");
+const introductoryContext = /^(?:[«"„“]\s*)?(?:(?:что|that)\s+)?(?:(?<nominal>после|перед|до)(?!\s+того(?:\s|$))|после|перед|до|когда|если|как|поскольку|after|before|when|if|once|as|because)\s+/iu;
+const dependencyConjunction = "(?:или|либо|и|or|and)\\s+";
+const dependencySeparator = `\\s*(?:[,/;]\\s*(?:${dependencyConjunction})?|${dependencyConjunction})\\s*`;
+const dependencyLabelSuffix = "[ \\t]*\\([^()\\r\\n?？]*\\)";
+const labelledDependencyId = `${dependencyIdReference.source}(?:${dependencyLabelSuffix})?`;
+const dependencyLabelOnly = new RegExp(`^${dependencyLabelSuffix}$`, "u");
+const dependencyOptionsList = new RegExp(`^${labelledDependencyId}(?:${dependencySeparator}${labelledDependencyId})+$`, "iu");
+const listedDependencyId = new RegExp(labelledDependencyId, "giu");
+const alternativeDependencyIds = `(?:${labelledDependencyId}${dependencySeparator}|${dependencyIdReference.source}\\s*\\(\\s*${dependencyConjunction})` +
+  `${dependencyIdReference.source}(?![\\p{L}\\p{N}_])`;
+const alternativeDependenciesInOption = new RegExp(`(?<![\\p{L}\\p{N}_])${alternativeDependencyIds}`, "iu");
+
 export function draftDependencySubject(message: string | undefined) {
-  return /^(?:Обязательная зависимость|Required dependency): ([^\s«»"\r\n][^«»"\r\n]{0,199})$/u.exec(message ?? "")?.[1].trimEnd();
+  if (!message || !dependencyLabel.test(message)) return;
+  return dependencySubject(message.replace(dependencyLabel, "").trimEnd());
+}
+
+function dependencySubject(subject: string) {
+  if (!/^[^\s«»"\r\n][^«»"\r\n]{0,199}$/u.test(subject) || /[?？]$/u.test(subject)) return;
+  if (dependencyDisjunction.test(subject) || hasTopLevelDependencyList(subject) || hasListedDependencyIds(subject)) {
+    return;
+  }
+
+  // Sentence punctuation is optional on a card reference. Keep it in an ordinary title.
+  const referenceText = subject.replace(/[.!]$/u, "");
+  const leading = leadingDependencyId.exec(referenceText);
+  if (leading) {
+    const id = normalizeDependencyId(leading);
+    const suffix = referenceText.slice(leading[0].length);
+    if (hasAnotherDependencyId(suffix, id)) return;
+    if (!suffix || dependencyLabelOnly.test(suffix)) return id;
+  }
+
+  const trailing = trailingDependencyLabel.exec(referenceText);
+  if (trailing) {
+    const reference = singleDependencyId.exec(trailing[1]);
+    if (!reference) return;
+    const id = normalizeDependencyId(reference);
+    if (!hasAnotherDependencyId(referenceText.slice(0, trailing.index), id)) return id;
+  }
+
+  // A malformed reference on its own cannot be used as a title for a new draft.
+  if (!/^`?#?T-\d\S*$/iu.test(subject)) return subject;
 }
 
 export function draftDependencyRequest(task: Task, sequence: number) {
@@ -166,40 +231,268 @@ export function matchesDraftDependency(subject: string, task: Pick<Task, "id" | 
   return taskIdPattern.test(subject) ? task.id === subject : task.title === subject;
 }
 
+function normalizeDependencyId(match: RegExpExecArray) {
+  return (match[1] ?? match[2]).toUpperCase();
+}
+
+function hasAnotherDependencyId(text: string, id: string) {
+  return [...text.matchAll(dependencyIdInText)].some(match => match[1].toUpperCase() !== id);
+}
+
+function hasTopLevelDependencyList(subject: string, afterReference?: number, allowIntroduction = false) {
+  const hasCardReference = Boolean(subject.match(dependencyIdInText));
+  let listStartsAt = afterReference ?? 0;
+  let startsWithAction = actionAtStart.test(subject);
+  let introduction = allowIntroduction ? introductoryContext.exec(subject) : null;
+  let depth = 0;
+  for (const token of subject.matchAll(dependencyListToken)) {
+    if (token.groups?.action) {
+      // A work verb can end a prepositional introduction without a comma.
+      if (depth === 0 && introduction?.groups?.nominal) {
+        introduction = null;
+        startsWithAction = true;
+        listStartsAt = token.index;
+      }
+      continue;
+    }
+    if (token[0] === "(") {
+      depth++;
+    } else if (token[0] === ")") {
+      depth = Math.max(0, depth - 1);
+    } else if (depth === 0 && token.index > 0 && token.index + token[0].length < subject.length) {
+      const following = subject.slice(token.index + token[0].length).trimStart();
+      if (token[0] === ";" || sequenceAtStart.test(following) ||
+          (afterReference !== undefined && token.index >= afterReference)) {
+        return true;
+      }
+      if (introduction) {
+        if (token[0] === ",") {
+          introduction = introductoryContext.exec(following);
+          startsWithAction = actionAtStart.test(following);
+          // After the introduction, check lists even before the first card ID.
+          listStartsAt = token.index + token[0].length;
+        }
+        continue;
+      }
+      if ((hasCardReference && token.index >= listStartsAt) ||
+          (startsWithAction && actionAtStart.test(following))) {
+        return true;
+      }
+      // In an instruction, two names form a list unless they share one action.
+      // In an explanation, a comma or conjunction can belong to introductory context.
+      if (afterReference === undefined && (token[0] === "," || !startsWithAction)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function dependencyListRemainder(afterId: string) {
+  let depth = 0;
+  const start = afterId.startsWith("`") ? 1 : 0;
+  // Skip the closing parentheses around the ID and any balanced notes after it.
+  for (let index = start; index < afterId.length; index++) {
+    const character = afterId[index];
+    if (character === "(") {
+      depth++;
+    } else if (character === ")") {
+      depth = Math.max(0, depth - 1);
+    } else if (depth === 0 && character !== " " && character !== "\t") {
+      const separator = dependencyListSeparator.exec(afterId.slice(index));
+      if (separator) {
+        return afterId.slice(index + separator[0].length);
+      }
+      return;
+    }
+  }
+}
+
+function hasListedDependencyIds(text: string) {
+  for (const reference of text.matchAll(dependencyIdInText)) {
+    const afterId = text.slice(reference.index + reference[0].length);
+    const remaining = dependencyListRemainder(afterId);
+    if (remaining && hasAnotherDependencyId(remaining, normalizeDependencyId(reference))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function normalizeDependencySubject(subject: string) {
+  const match = singleDependencyId.exec(subject);
+  return match ? normalizeDependencyId(match) : subject;
+}
+
+function selectedDependencyOption(question: string, answer: string) {
+  const id = singleDependencyId.exec(answer);
+  if (!id) return;
+  const prompts = [...question.matchAll(
+    /^(?:Какую карточку (?:сделать обязательной зависимостью|выбрать в качестве обязательной зависимости)|Which card should (?:be|I make) a required dependency):[ \t]*([^?\r\n]+)\?[ \t]*$/gimu,
+  )];
+  if (prompts.length !== 1) return;
+  const options = prompts[0][1].trimEnd();
+  if (!dependencyOptionsList.test(options)) return;
+  const selected = normalizeDependencyId(id);
+  if ([...options.matchAll(listedDependencyId)].some(match => normalizeDependencyId(match) === selected)) return selected;
+}
+
+function dependencyCommand(message: string) {
+  const subject = draftDependencySubject(message);
+  if (subject) return subject;
+  const commands = [
+    `^(?:сделай(?:те)?|сделать) ${dependencyIdReference.source} обязательной зависимостью[.!]?$`,
+    `^(?:добавь(?:те)?|добавить) ${dependencyIdReference.source} (?:как обязательную зависимость|в качестве обязательной зависимости)[.!]?$`,
+    `^(?:добавь(?:те)?|добавить) обязательную зависимость от ${dependencyIdReference.source}[.!]?$`,
+    `^(?:make|add) ${dependencyIdReference.source} (?:as )?a required dependency[.!]?$`,
+    `^add a required dependency on ${dependencyIdReference.source}[.!]?$`,
+  ];
+  for (const command of commands) {
+    const match = new RegExp(command, "iu").exec(message);
+    if (match) return normalizeDependencyId(match);
+  }
+}
+
+const existingDependencyAction = [
+  "дожд(?:аться|[её]тся)(?: (?:миграции|завершения|при[её]мки))?",
+  "(?:пере)?использовать(?: (?:существующую )?карточку)?",
+  "wait for(?: (?:the )?(?:migration in|completion of|acceptance of))?",
+  "(?:reuse|use)(?: the existing card)?",
+].join("|");
+const existingDependencyReference = new RegExp(
+  `(?<![\\p{L}\\p{N}_])(?:${existingDependencyAction})\\s+${dependencyIdReference.source}(?![\\p{L}\\p{N}_])`,
+  "giu",
+);
+const coordinatedDependencyAction = new RegExp(
+  `(?:(?<![\\p{L}\\p{N}_])(?:и|and)\\s+(?:${sequenceConnector})?|,\\s*${sequenceConnector})$`,
+  "iu",
+);
+const currentTaskChoice = /в (?:этой|текущей|исходной) (?:задаче|карточке)|in (?:this|the current|the original) (?:task|card)/iu;
+const inTaskOptionSeparator = new RegExp(
+  `(?:,?\\s+(?:а|или|либо|but|while|or)\\s+)?[«"„“](?:${currentTaskChoice.source})[»"“”]`,
+  "iu",
+);
+const dependencyOptionSentenceBreak = /(?<=[.!?][»"“”]?)\s+(?=[\p{L}«"„“])|\r?\n[ \t]*\r?\n\s*/u;
+const dependencyDiscussionResumes = new RegExp(
+  "^(?:" +
+  "(?:когда (?:миграция|эта работа|зависимость) завершится,\\s*)?разбор продолжится|" +
+  "после (?:миграции|этой работы|завершения зависимости) (?:мы )?продолжим разбор|" +
+  "(?:when (?:the migration|this work|the dependency) (?:is complete|completes),\\s*)?(?:the )?analysis (?:will resume|resumes)" +
+  ")[.!]?[»\"“”]?\\.?$",
+  "iu",
+);
+
+function dependencyChoice(question: string, sourceId: string, legacy: boolean) {
+  if (legacy) {
+    const match = /(?:^|[.!?] )Как (?:оформляем|оформить) (.+?) [—–-] отдельной карточкой, которую нужно завершить до сдачи (T-\d+), или прямо в (T-\d+)\?$/u.exec(question);
+    if (match?.[2] === sourceId && match[3] === sourceId) return { title: match[1], subject: match[1] };
+  }
+
+  const prompts = [...question.matchAll(/(?<=^|[.!?]\s|\n)\s*(?:Вынести «([^«»\r\n]+)» в отдельную обязательную зависимость|Make "([^"\r\n]+)" a separate required dependency)\?/giu)];
+  if (prompts.length !== 1) return;
+  const title = dependencySubject(prompts[0][1] ?? prompts[0][2]);
+  if (!title) return;
+  const explanations = [...question.matchAll(/(?:[«"„“]отдельной карточкой[»"“”]\s+означает|"separate card"\s+means),?\s+/giu)];
+  if (explanations.length > 1) return;
+  let option = "";
+  const explanation = explanations[0];
+  if (explanation) {
+    const start = explanation.index + explanation[0].length;
+    const end = prompts[0].index >= start ? prompts[0].index : question.length;
+    const separateOption = question.slice(start, end).split(inTaskOptionSeparator)[0].trimEnd();
+    const [work, ...followUp] = separateOption.split(dependencyOptionSentenceBreak);
+    // Only a description of the same work's effect on the discussion can follow the choice.
+    if (followUp.some(sentence => !dependencyDiscussionResumes.test(sentence))) {
+      return;
+    }
+    option = work;
+  }
+  if (/[?？]/u.test(option) || alternativeDependenciesInOption.test(option) ||
+      dependencyDisjunction.test(option) || hasListedDependencyIds(option)) {
+    return;
+  }
+
+  // Bind an ID to the proposed dependency action, including when the same option names the source of new work.
+  const references = [...option.matchAll(existingDependencyReference)];
+  const first = references[0];
+  if (first) {
+    const beforeAction = option.slice(0, first.index);
+    if (coordinatedDependencyAction.test(beforeAction) ||
+        (actionAtStart.test(beforeAction) && beforeAction.trimEnd().endsWith(","))) {
+      return;
+    }
+  }
+  // Check for lists after any introductory clauses, including lists before the first ID.
+  const afterReference = first ? first.index + first[0].length : undefined;
+  if (hasTopLevelDependencyList(option, afterReference, true)) {
+    return;
+  }
+  const targets = new Set(references.map(normalizeDependencyId));
+  if (taskIdPattern.test(title)) targets.add(title);
+  const newDraft = /(?:нов|отдельн)(?:ый черновик|ую карточку)|\bnew (?:draft|card)\b/iu.test(option);
+  const negated = /(?:^|\s)(?:не|not|без|without)\s/iu.test(option);
+  if (targets.size > 1 || (targets.size > 0 && (newDraft || negated))) return;
+  const [target] = targets;
+  if (target) {
+    if (first && hasAnotherDependencyId(option.slice(first.index + first[0].length), target)) return;
+    return { title, subject: target };
+  }
+
+  const mentionsOtherCard = [...option.matchAll(dependencyIdInText)].some(match => match[1].toUpperCase() !== sourceId);
+  if (newDraft || !mentionsOtherCard) return { title, subject: title };
+}
+
+function ownerDependencyChoice(message: string) {
+  const separate = /^(?:(?:да,\s*|давайте\s+|выбираю\s+)?отдельной ?карточкой|(?:yes,\s*|use a\s+)?separate card)[.!]?$/iu;
+  const inTask = new RegExp(`^(?:(?:давайте|оставим|keep it)\\s+)?(?:${currentTaskChoice.source})[.!]?$`, "iu");
+  const lines = message.split(/\r?\n/u).map(line => line.trim()).filter(Boolean);
+  const choices = lines.filter(line => separate.test(line) || inTask.test(line));
+  if (choices.length !== 1) return;
+  const otherLines = lines.filter(line => line !== choices[0]);
+  const other = otherLines.join("\n");
+  const quotedOrQuestion = /^(?:>|["«“‘'`])|\?/mu;
+  const otherChoice = /отдельной ?карточкой|separate card/iu;
+  const negation = /(?:^|\s)(?:нет|не (?:надо|нужно|должны)|no|not)(?:\s|[,.!]|$)/iu;
+  const rejectsSeparation = /(?<![\p{L}\p{N}_])(?:не[ \t]+(?:выносить|выносим|выносите|выноси|вынести|вынесем|выделять|выделить)|don['’]t[ \t]+(?:separate|split[ \t]+out))(?![\p{L}\p{N}_])/iu;
+  if (quotedOrQuestion.test(other) || otherChoice.test(other) || currentTaskChoice.test(other) ||
+      negation.test(other) || rejectsSeparation.test(other) ||
+      otherLines.some(line => dependencyLabel.test(line) || cancelDependency.test(line) || dependencyCommand(line))) {
+    return;
+  }
+  return separate.test(choices[0]) ? "separate" : "in-task";
+}
+
 export function draftDependencyDecision(task: Task, subject: string, legacy = false, before = task.history.length + 1) {
   const transition = task.history.findLastIndex(event => event.to !== undefined);
   let previousChat: TaskEvent | undefined;
   let sequence = 0;
   let cancellation = 0;
+  let selectedSubject = subject;
+  let selectedTitle = subject;
   for (let index = transition + 1; index < task.history.length; index++) {
     const event = task.history[index];
     if (!event.chat || event.action !== "chat") continue;
     if (event.actor === "user") {
       const latestText = event.text ?? "";
-      const legacyQuestion = legacy && previousChat?.actor === "agent"
-        ? /(?:^|[.!?] )Как (?:оформляем|оформить) (.+?) [—–-] отдельной карточкой, которую нужно завершить до сдачи (T-\d+), или прямо в (T-\d+)\?$/u.exec(previousChat.text ?? "")
-        : null;
-      const answeredLegacy = legacyQuestion?.[1] === subject && legacyQuestion[2] === task.id &&
-        legacyQuestion[3] === task.id && /^отдельной ?карточкой$/iu.test(latestText);
-      const answeredChoice = previousChat?.actor === "agent" &&
-        ((previousChat.text === `Вынести «${subject}» в отдельную обязательную зависимость? Ответьте «отдельной карточкой» или «в этой задаче».` &&
-          /^(?:отдельной карточкой|в этой задаче)$/iu.test(latestText)) ||
-         (previousChat.text === `Make "${subject}" a separate required dependency? Reply "separate card" or "in this task".` &&
-          /^(?:separate card|in this task)$/iu.test(latestText)));
-      if (answeredChoice || answeredLegacy || draftDependencySubject(latestText) === subject) {
-        if (/^(?:в этой задаче|in this task)$/iu.test(latestText)) {
-          cancellation = index + 1;
-        } else if (index + 1 < before) {
-          sequence = index + 1;
-        }
-      } else if (latestText === `Отменить обязательную зависимость: ${subject}` ||
-          latestText === `Cancel required dependency: ${subject}`) {
+      const previousQuestion = previousChat?.actor === "agent" ? previousChat.text ?? "" : "";
+      const context = dependencyChoice(previousQuestion, task.id, legacy);
+      const choice = context && (context.title === subject || context.subject === subject) && ownerDependencyChoice(latestText);
+      const direct = dependencyCommand(latestText) ?? selectedDependencyOption(previousQuestion, latestText);
+      const cancelled = cancelDependency.exec(latestText)?.[1];
+      const cancelsSelection = cancelled && [subject, selectedSubject, selectedTitle].includes(normalizeDependencySubject(cancelled));
+      if (choice === "in-task" || cancelsSelection) {
         cancellation = index + 1;
+      } else if (index + 1 < before && (choice === "separate" || direct === subject)) {
+        sequence = index + 1;
+        selectedSubject = choice === "separate" && context ? context.subject : subject;
+        selectedTitle = choice === "separate" && context ? context.title : subject;
+      } else if (index + 1 < before) {
+        sequence = 0;
       }
     }
     previousChat = event;
   }
-  return { sequence, cancellation };
+  return { sequence, cancellation, subject: selectedSubject };
 }
 
 export function taskMessages(task: Task, recipient: "manager" | "agent") {

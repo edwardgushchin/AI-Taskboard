@@ -132,6 +132,252 @@ test("draft dependency reads and writes require the owner's decision for the nam
   }
 });
 
+test("a natural owner command preserves the selected ID and rejects ambiguous or quoted requests", async t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const expected = cli(root, ["create"], { title: "Migrate local profiles" });
+  const prior = cli(root, ["create"], { title: "Ship the package" });
+  const source = cli(root, ["create"], { title: "Check profile availability", dependencies: [prior.id] });
+  const chat = { model: "fixture", effort: "low" };
+  const command = ["draft-dependency", source.id];
+  const request = `Обязательная зависимость: ${expected.id}`;
+  const askManager = () => cli(root, ["expert-message", source.id], {
+    actor: "agent", to: "manager", kind: "question", text: request,
+  });
+  const rejected = [
+    `Сделать ${expected.id} или ${prior.id} обязательной зависимостью`,
+    `Сделать ${expected.id}x обязательной зависимостью`,
+    `Сделать ${expected.id} обязательной зависимостью?`,
+    `> Сделать ${expected.id} обязательной зависимостью`,
+    `«Сделать ${expected.id} обязательной зависимостью»`,
+  ];
+  for (const ownerText of rejected) {
+    const owner = cli(root, ["chat", source.id], { ...chat, text: ownerText });
+    const { sequence } = askManager();
+    cli(root, command, {
+      revision: owner.revision, replyTo: sequence, ownerSequence: owner.history.length, ownerText,
+      authorizeOnly: true,
+    }, "USER_DIRECTION_REQUIRED");
+  }
+  const unconfirmed = [
+    `${expected.id} или ${prior.id}`,
+    `${expected.id}, либо ${prior.id}`,
+    `${expected.id} (миграция) или ${prior.id} (документация)`,
+    `миграция (${expected.id}) или документация (${prior.id})`,
+    `миграция (${expected.id}), документация (${prior.id})`,
+    `миграция (${expected.id}) и документация (${prior.id})`,
+    `миграция (${expected.id}), документация (API) (${prior.id})`,
+    `миграция ${expected.id} (профили) и документация ${prior.id} (API)`,
+    "миграция или документация",
+    "миграция профилей, обновление справки",
+    "миграция профилей; обновление справки",
+    "миграция профилей и обновление справки",
+    "Обновить справку и затем перенести профили",
+    `${expected.id}?`,
+  ];
+  for (const title of unconfirmed) {
+    const ownerText = `Обязательная зависимость: ${title}`;
+    const owner = cli(root, ["chat", source.id], { ...chat, text: ownerText });
+    const question = cli(root, ["expert-message", source.id], {
+      actor: "agent", to: "manager", kind: "question", text: ownerText,
+    });
+    const reference = { revision: owner.revision, replyTo: question.sequence, ownerSequence: owner.history.length, ownerText };
+    cli(root, command, { ...reference, authorizeOnly: true }, "USER_DIRECTION_REQUIRED");
+    cli(root, command, { ...reference, draft: plannedDraft({ title, tags: ["Profiles"] }) }, "USER_DIRECTION_REQUIRED");
+  }
+  assert.equal(cli(root, ["list"]).tasks.some((card: Task) => unconfirmed.includes(card.title)), false);
+  assert.deepEqual(cli(root, ["show", source.id]).dependencies, [prior.id]);
+
+  const mixedText = `Обязательная зависимость: миграция профилей, обновление справки (${expected.id})`;
+  const mixed = cli(root, ["chat", source.id], { ...chat, text: mixedText });
+  const mixedReference = {
+    revision: mixed.revision,
+    replyTo: askManager().sequence,
+    ownerSequence: mixed.history.length,
+    ownerText: mixedText,
+  };
+  cli(root, command, { ...mixedReference, authorizeOnly: true }, "USER_DIRECTION_REQUIRED");
+  cli(root, command, { ...mixedReference, existingId: expected.id }, "USER_DIRECTION_REQUIRED");
+  assert.deepEqual(cli(root, ["show", source.id]).dependencies, [prior.id]);
+
+  const directText = `Сделать \`#${expected.id}\` обязательной зависимостью.`;
+  const direct = cli(root, ["chat", source.id], { ...chat, text: directText });
+  cli(root, command, {
+    revision: direct.revision, replyTo: askManager().sequence, ownerSequence: direct.history.length,
+    ownerText: directText, authorizeOnly: true,
+  });
+
+  const ownerText = `Обязательная зависимость: миграция (${expected.id}).`;
+  const owner = cli(root, ["chat", source.id], { ...chat, text: ownerText });
+  const chatAction = taskChatActions(root, owner, ownerText, () => assert.fail("Draft link bypassed the manager"));
+  const bypass = await chatAction("task_update", { authorization: ownerText, dependencies: [expected.id] });
+  assert.equal(bypass.ok, false);
+  const { sequence } = askManager();
+  assert.equal(askManager().sequence, sequence);
+  const reference = { revision: owner.revision, replyTo: sequence, ownerSequence: owner.history.length, ownerText };
+  assert.deepEqual(cli(root, command, { ...reference, authorizeOnly: true }), { subject: expected.id });
+  cli(root, command, {
+    ...reference, draft: plannedDraft({ title: `миграция (${expected.id}).`, tags: ["Profiles"] }),
+  }, "USER_DIRECTION_REQUIRED");
+  cli(root, command, { ...reference, existingId: prior.id }, "USER_DIRECTION_REQUIRED");
+  cli(root, ["update", expected.id], { revision: expected.revision, dependencies: [source.id] });
+  cli(root, command, { ...reference, existingId: expected.id }, "DEPENDENCY_CYCLE");
+  const blockedTarget = cli(root, ["show", expected.id]);
+  cli(root, ["update", expected.id], { revision: blockedTarget.revision, dependencies: [] });
+  const saved = cli(root, command, { ...reference, existingId: expected.id });
+  assert.deepEqual(cli(root, command, { replyTo: sequence }), saved);
+  assert.equal(askManager().sequence, sequence);
+  const resolved = cli(root, ["show", source.id]);
+  assert.deepEqual(resolved.dependencies, [prior.id, expected.id]);
+  assert.equal(resolved.status, "draft");
+  assert.equal(resolved.draftDiscussion.managerReply, saved.sequence);
+  cli(root, ["approve", source.id], { revision: resolved.revision }, "TASK_AWAITING_ANSWER");
+});
+
+test("a clear answer about named separate work creates one draft after contradictory choices are corrected", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const source = cli(root, ["create"], { title: "Check profile availability" });
+  const title = "Миграция локальных профилей";
+  const chat = { model: "fixture", effort: "low" };
+  const command = ["draft-dependency", source.id];
+  const question = `Вынести «${title}» в отдельную обязательную зависимость?`;
+  const request = `Обязательная зависимость: ${title}`;
+  const prepare = (ownerText: string, prompt = question, managerRequest = request) => {
+    const opener = cli(root, ["chat", source.id], { ...chat, text: "Уточните порядок работ." });
+    cli(root, ["chat", source.id], {
+      ...chat, actor: "agent", text: prompt, replyTo: opener.history.length - 1,
+      revision: opener.revision, awaitingAnswer: true, awaitingOwnerAnswer: true,
+    });
+    const owner = cli(root, ["chat", source.id], { ...chat, text: ownerText });
+    const mail = cli(root, ["expert-message", source.id], {
+      actor: "agent", to: "manager", kind: "question", text: managerRequest,
+    });
+    return { revision: owner.revision, replyTo: mail.sequence, ownerSequence: owner.history.length, ownerText };
+  };
+  for (const ownerText of [
+    "в этой задаче",
+    "отдельной карточкой\nв этой задаче",
+    "отдельной карточкой\nМиграцию не выносить.",
+    "отдельной карточкой\nОставим миграцию в текущей задаче.",
+    "> отдельной карточкой",
+  ]) {
+    cli(root, command, { ...prepare(ownerText), authorizeOnly: true }, "USER_DIRECTION_REQUIRED");
+  }
+  const ambiguous = `«отдельной карточкой» означает дождаться T-1234 (миграция) или T-5678 (документация).\n\n${question}`;
+  const ambiguousReference = prepare("отдельной карточкой", ambiguous);
+  cli(root, command, { ...ambiguousReference, authorizeOnly: true }, "USER_DIRECTION_REQUIRED");
+  const existing = cli(root, ["create"], { title: "Load the built-in profiles" });
+  const mixedOptions = [
+    `дождаться миграции ${existing.id} и обновления справки`,
+    `обновить справку и дождаться миграции ${existing.id}`,
+    `обновить справку, затем дождаться миграции ${existing.id}`,
+    `после проверки API, обновить справку, дождаться миграции ${existing.id}`,
+    `после проверки API обновить справку, дождаться миграции ${existing.id}`,
+    `учесть замечания, дождаться миграции ${existing.id}`,
+    `после проверки API учесть замечания, дождаться миграции ${existing.id}`,
+    `после проверки API соблюсти требования лицензии, дождаться миграции ${existing.id}`,
+    `после проверки API приобрести лицензию, дождаться миграции ${existing.id}`,
+  ];
+  for (const option of mixedOptions) {
+    const prompt = `«отдельной карточкой» означает «${option}».\n\n${question}`;
+    const mixedReference = prepare("отдельной карточкой", prompt, `Обязательная зависимость: ${existing.id}`);
+    cli(root, command, { ...mixedReference, authorizeOnly: true }, "USER_DIRECTION_REQUIRED");
+    cli(root, command, { ...mixedReference, existingId: existing.id }, "USER_DIRECTION_REQUIRED");
+  }
+  const idQuestion = `Вынести «${existing.id}» в отдельную обязательную зависимость?`;
+  const idRequest = `Обязательная зависимость: ${existing.id}`;
+  for (const option of [
+    `дождаться миграции ${existing.id}, а также обновить справку`,
+    `после проверки API v2.0 приобрести лицензию, дождаться миграции ${existing.id}`,
+    `дождаться миграции ${existing.id}. Затем обновить справку`,
+    `дождаться миграции ${existing.id}.\n\nЗатем обновить справку`,
+  ]) {
+    const prompt = `«отдельной карточкой» означает ${option}. ${idQuestion}`;
+    const reference = prepare("отдельной карточкой", prompt, idRequest);
+    cli(root, command, { ...reference, authorizeOnly: true }, "USER_DIRECTION_REQUIRED");
+    cli(root, command, { ...reference, existingId: existing.id }, "USER_DIRECTION_REQUIRED");
+  }
+  const versionedOption = `«отдельной карточкой» означает после проверки API v2.0 дождаться миграции ${existing.id}. ${idQuestion}`;
+  const versionedReference = prepare("отдельной карточкой", versionedOption, idRequest);
+  assert.deepEqual(cli(root, command, { ...versionedReference, authorizeOnly: true }), { subject: existing.id });
+  for (const followUp of ["Когда миграция завершится, разбор продолжится", "После миграции продолжим разбор"]) {
+    const continuation = `«отдельной карточкой» означает дождаться миграции ${existing.id}.\n\n${followUp}. ${idQuestion}`;
+    const continuationReference = prepare("отдельной карточкой", continuation, idRequest);
+    assert.deepEqual(cli(root, command, { ...continuationReference, authorizeOnly: true }), { subject: existing.id });
+  }
+  for (const option of [
+    "обновить справку, затем перенести профили",
+    "миграция профилей и обновление справки",
+    "обновить справку, после чего перенести профили",
+  ]) {
+    const prompt = `«отдельной карточкой» означает «${option}».\n\n${question}`;
+    const namedReference = prepare("отдельной карточкой", prompt);
+    cli(root, command, { ...namedReference, authorizeOnly: true }, "USER_DIRECTION_REQUIRED");
+    cli(root, command, { ...namedReference, draft: plannedDraft({ title }) }, "USER_DIRECTION_REQUIRED");
+  }
+  assert.equal(cli(root, ["list"]).tasks.some((task: Task) => task.title === title), false);
+  assert.deepEqual(cli(root, ["show", source.id]).dependencies ?? [], []);
+  for (const preamble of ["после проверки API,", "после проверки API"]) {
+    const prompt = `«отдельной карточкой» означает «${preamble} дождаться миграции ${existing.id}».\n\n${question}`;
+    const preambleReference = prepare("отдельной карточкой", prompt, `Обязательная зависимость: ${existing.id}`);
+    assert.deepEqual(cli(root, command, { ...preambleReference, authorizeOnly: true }), { subject: existing.id });
+  }
+  const namedWithPreamble = `«отдельной карточкой» означает «после проверки API и отчёта, перенести профили».\n\n${question}`;
+  const namedPreambleReference = prepare("отдельной карточкой", namedWithPreamble);
+  assert.deepEqual(cli(root, command, { ...namedPreambleReference, authorizeOnly: true }), { subject: title });
+  const newWork = `«отдельной карточкой» означает вынести миграцию из T-1234 в новый черновик.\n\n${question}`;
+  const reference = prepare("должны появиться в этом выпуске\nотдельной карточкой", newWork);
+  const draft = plannedDraft({
+    title,
+    description: "Перенести сохранённые профили.",
+    criteria: ["Изменения владельца сохраняются."],
+    tags: ["Профили"],
+  });
+  assert.deepEqual(cli(root, command, { ...reference, authorizeOnly: true }), { subject: title });
+  const saved = cli(root, command, { ...reference, draft });
+  assert.deepEqual(cli(root, command, { replyTo: reference.replyTo }), saved);
+  assert.equal(cli(root, ["show", saved.dependencyId]).status, "draft");
+  assert.deepEqual(cli(root, ["show", source.id]).dependencies, [saved.dependencyId]);
+  assert.equal(cli(root, ["list"]).tasks.filter((card: Task) => card.title === title).length, 1);
+});
+
+test("cancellation by the original title stops a pending ID handoff", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const target = cli(root, ["create"], { title: "Load built-in profiles" });
+  const prior = cli(root, ["create"], { title: "Ship the package" });
+  const source = cli(root, ["create"], { title: "Update profiles", dependencies: [prior.id] });
+  const title = "Миграция профилей";
+  const chat = { model: "fixture", effort: "low" };
+  const opener = cli(root, ["chat", source.id], { ...chat, text: "Уточните порядок работ." });
+  const explanation = `«отдельной карточкой» означает, что ${source.id} дождётся миграции ${target.id}.`;
+  cli(root, ["chat", source.id], {
+    ...chat, actor: "agent", text: `${explanation}\n\nВынести «${title}» в отдельную обязательную зависимость?`,
+    replyTo: opener.history.length - 1, revision: opener.revision, awaitingAnswer: true, awaitingOwnerAnswer: true,
+  });
+  const ownerText = `Отчёт уже включён в ${prior.id}.\nотдельной карточкой`;
+  const owner = cli(root, ["chat", source.id], { ...chat, text: ownerText });
+  const question = cli(root, ["expert-message", source.id], {
+    actor: "agent", to: "manager", kind: "question", text: `Обязательная зависимость: ${target.id}`,
+  });
+  const command = ["draft-dependency", source.id];
+  const replyTo = question.sequence;
+  const ownerSequence = owner.history.length;
+  const reference = { replyTo, ownerSequence, ownerText, revision: owner.revision };
+  assert.deepEqual(cli(root, command, { ...reference, authorizeOnly: true }), { subject: target.id });
+  onBoard(locateBoard(root), store => {
+    const pending = record(store.card(source.id), "draft-dependency-request", "manager");
+    pending.history.at(-1)!.draftDependency = { subject: target.id, question: replyTo, ownerMessage: ownerSequence, existingId: target.id };
+    store.save(pending);
+  });
+  cli(root, ["chat", source.id], { ...chat, text: `Отменить обязательную зависимость: ${title}` });
+  const cancelled = cli(root, command, { replyTo });
+  assert.equal(cancelled.cancelled, true);
+  assert.deepEqual(cli(root, command, { replyTo }), cancelled);
+  assert.deepEqual(cli(root, ["show", source.id]).dependencies, [prior.id]);
+});
+
 test("a named cancellation ends a saved draft dependency request after unrelated owner chat", t => {
   const root = fixture(t);
   cli(root, ["init"]);

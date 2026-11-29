@@ -1,6 +1,6 @@
 import { callCli, cliFailure } from "./cli.ts";
 import type { CliReply } from "./cli.ts";
-import { exists, locateBoard, onBoard } from "../cli/storage.ts";
+import { exists, locateBoard, onBoard, readBoardSettings } from "../cli/storage.ts";
 import { readTask } from "../cli/archive.ts";
 import { member, requireRevision, requireState, record, reviewModes, taskReviewMode, taskIdPattern, TaskboardError, priorities } from "../cli/model.ts";
 import type { ReviewMode, Task } from "../cli/model.ts";
@@ -220,6 +220,10 @@ export function taskChatActions(project: string, initial: Task, userText: string
     const { authorization, ...fields } = input;
     if (typeof authorization !== "string" || !authorization.trim() || !userText.includes(authorization)) {
       return cliFailure("USER_DIRECTION_REQUIRED", "Quote the new information or edit request from the latest user's message.");
+    }
+    if (task.status === "draft" && Object.hasOwn(fields, "dependencies") &&
+        readBoardSettings(locateBoard(project)).boardType !== "manual") {
+      return cliFailure("INVALID_INPUT", "Send a confirmed required dependency to the draft's manager through team_message.");
     }
     const editsBrief = ["description", "criteria"].some(key => Object.hasOwn(fields, key));
     const otherRequirements = ["title", "questions", "subtasks", "dependencies", "expertId"].some(key => Object.hasOwn(fields, key));
