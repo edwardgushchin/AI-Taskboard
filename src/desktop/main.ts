@@ -8,6 +8,7 @@ import { CodexQuotaExceeded, CodexRpcRejection, dailyBudgetInterruption, watchCo
 import { archiveAcceptedCodexChats, rememberTaskCodexThread } from "./codex-task-archive.ts";
 import { confirmedQuota, consumeCodexReset, providerLimitSource, readCodexLimits, type QuotaWait } from "./provider-limits.ts";
 import { BoardCodexUsage, type CodexBudgetRole } from "./codex-daily-budget.ts";
+import { CommonCodexBudget, parseCommonCodexLimit } from "./common-codex-budget.ts";
 import type { ConfirmedTurnUsage, TurnUsageStatus, UsageWriter } from "./codex-token-usage.ts";
 import { CodexTokenUsage, isTerminalUsageStatus } from "./codex-token-usage.ts";
 import localization from "./localization.cjs";
@@ -191,6 +192,12 @@ function loadRecentBoards(): void {
 
 function rememberBoard(path: string, current: ProjectTab): void {
   try {
+    commonCodexUsage().register([path]);
+    updateCommonBudget(path);
+  } catch (error) {
+    console.warn("Could not register the board for the common Codex budget.", error);
+  }
+  try {
     recentBoards = rememberRecentBoard(app.getPath("appData"), app.getPath("userData"), path);
   } catch {
     recentBoards = normalizeRecentBoards([path, ...recentBoards]);
@@ -286,6 +293,8 @@ function frame(state: ProjectTab) {
   const goalIteration = goal?.id && state.board ? readIterativeGoal(state.board.project, goal.id) : undefined;
   const watch = state.project ? subscriptions.get(state.project) : undefined;
   const dailyBudget = state.board && boardCodexBudget(state.board.project, state.board.settings);
+  const commonBudget = commonCodexBalance();
+  const budgetWaiting = commonBudget?.reason || dailyBudget?.reason;
   const reviewerRuns = watch?.reviewerRuns;
   const sharedRuns = state.board ? agentSlots.entries(state.board.project) : [];
   const managerContext = sharedRuns.find(entry => entry.task === "manager:dialogue");
@@ -337,8 +346,9 @@ function frame(state: ProjectTab) {
       (background ? { ...background, live: undefined } : null),
     quotaWait: quotaWait && state.board && !isManual(state.board.settings) ? quotaWait : undefined,
     dailyBudget,
-    quotaTasks: quotaWait || dailyBudget?.reason ? state.board?.tasks.filter(task => task.status === "ready" ||
-      (dailyBudget?.reason && task.status === "draft" &&
+    commonBudget,
+    quotaTasks: quotaWait || budgetWaiting ? state.board?.tasks.filter(task => task.status === "ready" ||
+      (budgetWaiting && task.status === "draft" &&
         (task.draftDiscussion?.phase === "queued" || task.draftDiscussion?.phase === "running")) ||
       (task.status === "in_progress" && sharedRuns.some(entry => matchesQueuedExecutor(entry, task))) ||
       (task.status === "review" && (task.acceptanceRepair
@@ -402,9 +412,11 @@ function send(state: ProjectTab): void {
       // Usage-only changes have their own IPC. Keep admission and rollover
       // in the full frame so controls still change when those states change.
       const budget = next.dailyBudget;
+      const common = next.commonBudget;
       const serialized = serialize({
         ...next,
         dailyBudget: budget && { limit: budget.limit, resetsAt: budget.resetsAt, reason: budget.reason },
+        commonBudget: common && { limit: common.limit, resetsAt: common.resetsAt, reason: common.reason },
       });
       if (!owner.lastFrame?.equals(serialized)) {
         contents.send("board:changed", next);
@@ -703,6 +715,7 @@ interface ProjectOperation {
   label?: string;
   agent?: boolean;
   budgeted?: boolean;
+  commonBudgetPaused?: boolean;
   ownerReply?: boolean;
   controller: AbortController;
   done: Promise<void>;
@@ -1120,6 +1133,69 @@ type ChatUpdate = { type: "saved"; requestId?: string } | { type: "changed" } | 
 let tokenUsage: TokenUsageQueue | undefined;
 const boardUsage = new Map<string, BoardCodexUsage>();
 const budgetPublications = new Map<string, NodeJS.Timeout>();
+let commonUsage: CommonCodexBudget | undefined;
+let commonBudgetPublication: NodeJS.Timeout | undefined;
+let commonBudgetExhausted = false;
+let commonBudgetReset: number | undefined;
+let codexBudgetProfile: string | undefined;
+
+function budgetProfile() {
+  if (!codexBudgetProfile) {
+    const path = projectPath(app.getPath("userData"));
+    codexBudgetProfile = hash("sha256", process.platform === "win32" ? path.toLowerCase() : path);
+  }
+  return codexBudgetProfile;
+}
+
+function commonCodexUsage() {
+  return commonUsage ??= new CommonCodexBudget(app.getPath("userData"),
+    project => boardUsage.get(project) ?? new BoardCodexUsage(project, budgetProfile()));
+}
+
+function commonCodexBalance() {
+  try {
+    return commonCodexUsage().get();
+  } catch (error) {
+    console.warn("Could not read the common Codex budget.", error);
+  }
+}
+
+function updateCommonBudget(project?: string, settingsChanged = false) {
+  try {
+    if (project) commonCodexUsage().update(project);
+  } catch (error) {
+    console.warn("Could not update the common Codex budget.", error);
+  }
+  const balance = commonCodexBalance();
+  const exhausted = balance?.reason === "exhausted";
+  if (exhausted !== commonBudgetExhausted || balance?.resetsAt !== commonBudgetReset || settingsChanged) {
+    commonBudgetExhausted = exhausted;
+    commonBudgetReset = balance?.resetsAt;
+    if (exhausted) {
+      for (const operations of projectOperations.values()) {
+        for (const operation of operations) {
+          if (operation.agent && !operation.controller.signal.aborted) {
+            operation.commonBudgetPaused = true;
+            operation.controller.abort(dailyBudgetInterruption);
+          }
+        }
+      }
+    }
+    for (const state of windowStates.values()) send(state.active);
+    if (!exhausted) scheduleAgentWork();
+  }
+  if (project && balance && !commonBudgetPublication) {
+    commonBudgetPublication = setTimeout(() => {
+      commonBudgetPublication = undefined;
+      const budget = commonCodexBalance();
+      for (const state of windowStates.values()) {
+        if (!state.active.window.isDestroyed()) {
+          state.active.window.webContents.send("providers:commonBudgetChanged", budget);
+        }
+      }
+    }, 250).unref();
+  }
+}
 
 function releaseBoardUsage(project: string) {
   if (projectOperations.has(project)) return;
@@ -1131,7 +1207,7 @@ function releaseBoardUsage(project: string) {
 function usageForBoard(project: string) {
   let usage = boardUsage.get(project);
   if (!usage) {
-    usage = new BoardCodexUsage(project);
+    usage = new BoardCodexUsage(project, budgetProfile());
     boardUsage.set(project, usage);
   }
   return usage;
@@ -1150,6 +1226,7 @@ function publishBudget(project: string) {
 }
 
 function budgetUpdated(project: string) {
+  updateCommonBudget(project);
   if (!subscriptions.has(project) && !projectOperations.has(project)) return;
   const budget = boardCodexBudget(project, subscriptions.get(project)?.board.settings);
   let interrupted = false;
@@ -1183,7 +1260,8 @@ function usageWriter(project: string, write: UsageWriter): UsageWriter {
     },
     observe: (usage: ConfirmedTurnUsage) => {
       try {
-        if (usageForBoard(project).observe(usage)) budgetUpdated(project);
+        const commonAt = usage.historical ? usage.observedAt : commonCodexUsage().eventTime(usage.observedAt);
+        if (usageForBoard(project).observe(usage, commonAt)) budgetUpdated(project);
       } catch (error) {
         console.warn("Could not account for a Codex usage snapshot.", error);
       }
@@ -1192,10 +1270,16 @@ function usageWriter(project: string, write: UsageWriter): UsageWriter {
 }
 
 const tokenUsageQueue = () => tokenUsage ??= new TokenUsageQueue(app.getPath("userData"), undefined, project => {
+  project = projectPath(project);
+  try {
+    commonCodexUsage().register([project]);
+  } catch (error) {
+    console.warn("Could not register the source of a Codex usage report.", error);
+  }
   boardUsage.get(project)?.invalidateLegacy();
   budgetUpdated(project);
   scheduleAgentWork();
-});
+}, budgetProfile());
 
 function boardCodexBudget(project: string, settings?: BoardSettings) {
   try {
@@ -1203,7 +1287,7 @@ function boardCodexBudget(project: string, settings?: BoardSettings) {
     if (effective.codexDailyTokens === undefined) return;
     const usage = subscriptions.has(project) || projectOperations.has(project)
       ? usageForBoard(project)
-      : boardUsage.get(project) ?? new BoardCodexUsage(project);
+      : boardUsage.get(project) ?? new BoardCodexUsage(project, budgetProfile());
     return usage.get(effective.codexDailyTokens, Date.now(), effective.codexDailyResetTime);
   } catch (error) {
     console.warn("Could not read the board Codex budget.", error);
@@ -1211,12 +1295,13 @@ function boardCodexBudget(project: string, settings?: BoardSettings) {
 }
 
 function boardBudgetFailure(project: string, settings?: BoardSettings) {
+  if (commonCodexBalance()?.reason === "exhausted") return dailyBudgetFailure(true);
   const budget = boardCodexBudget(project, settings);
   if (budget?.reason === "exhausted") return dailyBudgetFailure();
 }
 
-function dailyBudgetFailure() {
-  return cliFailure("BOARD_CODEX_BUDGET", t("limits.board.exhausted"));
+function dailyBudgetFailure(common = false) {
+  return cliFailure("BOARD_CODEX_BUDGET", t(common ? "limits.common.exhausted" : "limits.board.exhausted"));
 }
 
 function saveDailyUsage(project: string, role: CodexBudgetRole, report: TokenUsageReport, task?: string) {
@@ -1229,13 +1314,15 @@ function saveDailyUsage(project: string, role: CodexBudgetRole, report: TokenUsa
       for (const tab of subscriptions.get(project)?.tabs ?? []) send(tab);
       scheduleAgentWork();
     }
+  } else {
+    updateCommonBudget(project);
   }
   tokenUsageQueue().enqueueBudget(project, role, reconciled, task);
 }
 
 function recoverBoardUsage(watch: BoardWatch) {
   const { project, settings } = watch.board;
-  if (settings.codexDailyTokens === undefined || closingProjects.has(project)) return;
+  if ((settings.codexDailyTokens === undefined && commonCodexBalance() === undefined) || closingProjects.has(project)) return;
   const now = Date.now();
   const recovery = watch.usageRecovery ??= { nextAt: 0, cursor: 0, running: false, retryAt: new Map() };
   if (recovery.running || recovery.nextAt > now) return;
@@ -1594,6 +1681,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
         id: continuation?.threadId,
         accepted: threadId => { discussionThreadId = threadId; },
       })).finally(() => ready.reject(new Error("The agent session ended.")));
+    signal.throwIfAborted();
     if ("interrupted" in answer) return { saved, result: { ok: true as const, data: task } };
     if (ownerDiscussion) ownerDiscussion.ended = true;
     await Promise.all(pendingSteering);
@@ -1615,8 +1703,10 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
     }
     return { saved, result };
   } catch (error) {
-    if (!signal.aborted && deferredIndex !== undefined && (error === deferReply || error instanceof CodexQuotaExceeded)) {
-      if (ownerDiscussion && error instanceof CodexQuotaExceeded) ownerDiscussion.ended = true;
+    const deferredForBudget = signal.reason === dailyBudgetInterruption && !automatic;
+    if (deferredIndex !== undefined &&
+        (deferredForBudget || !signal.aborted && (error === deferReply || error instanceof CodexQuotaExceeded))) {
+      if (ownerDiscussion && (deferredForBudget || error instanceof CodexQuotaExceeded)) ownerDiscussion.ended = true;
       const interruptedIndex = await settledReplyIndex?.() ?? deferredIndex;
       const result = await callCli<Task>(project, ["chat", id], {
         deferAt: interruptedIndex,
@@ -1624,7 +1714,9 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       });
       return { saved, result };
     }
-    if (signal.reason === dailyBudgetInterruption) return { saved, result: dailyBudgetFailure() };
+    if (signal.reason === dailyBudgetInterruption) {
+      return { saved, result: dailyBudgetFailure(operation.commonBudgetPaused) };
+    }
     if (signal.reason === quotaInterruption) return { saved, result: quotaFailure() };
     const message = error instanceof Error ? error.message : String(error);
     discussionFailure = message;
@@ -3181,10 +3273,9 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   const broadcastMaintenanceSafe: typeof broadcastBoardChat = (...args) => { if (!cleanupJob) broadcastBoardChat(...args); };
   const projectKey = projectIdentity(board.project);
   const background = Boolean(reviewIds || autoNotice || draftNotice || repairTask || cleanupJob || approvalNotices);
-  if (background || goal) {
-    const blocked = boardBudgetFailure(board.project);
-    if (blocked) return blocked;
-  }
+  const blocked = background || goal ? boardBudgetFailure(board.project) :
+    commonCodexBalance()?.reason === "exhausted" ? dailyBudgetFailure(true) : undefined;
+  if (blocked) return blocked;
   const lane = goal || background ? "work" : "chat";
   const requests = background ? backgroundManagerRequests : goal ? boardWorkRequests : boardRequests;
   const context = background ? "manager:background" : goal ? "manager:context" : "manager:dialogue";
@@ -3375,6 +3466,10 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   const operation = beginOperation(project, cleanupJob
     ? [t("ui.checking_worktree_cleanup_1f82f9a8"), cleanupJob.task].filter(Boolean).join(" · ")
     : [t("ui.project_manager_48697fa0"), repairTask?.id ?? reviewIds?.join(", ")].filter(Boolean).join(" · "), true, Boolean(background || goal));
+  if (commonCodexBalance()?.reason === "exhausted") {
+    operation.commonBudgetPaused = true;
+    operation.controller.abort(dailyBudgetInterruption);
+  }
   const signal = operation.controller.signal;
   if (managerReviewKey) managerReviewOperations.set(managerReviewKey, operation);
   const startedAt = Date.now();
@@ -4667,7 +4762,14 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       const saved = readBoardThread(binding);
       if (saved?.goal?.status === "active") writeJson(binding, { ...saved, budgetDeferred: true });
     }
-    if (signal.reason === dailyBudgetInterruption) return dailyBudgetFailure();
+    if (signal.reason === dailyBudgetInterruption) {
+      if (lane === "chat" && providerTurn && queued && historyMessage) {
+        const continuation = deferRecovery(t("limits.common.exhausted"));
+        if (continuation) return continuation;
+        outcome = { status: "interrupted", reason: t("limits.common.exhausted") };
+      }
+      return dailyBudgetFailure(operation.commonBudgetPaused);
+    }
     if (signal.reason === quotaInterruption) {
       if (lane === "chat") outcome = { status: "interrupted", reason: t("ui.codex_reached_its_usage_limit_391a3158") };
       return quotaFailure();
@@ -5398,6 +5500,21 @@ ipcMain.handle("appearance:themes", event => {
   stateOf(event);
   return Object.entries(themes).map(([id, [label]]) => [id, label]);
 });
+ipcMain.handle("providers:commonBudget", (event, value: unknown) => {
+  stateOf(event);
+  try {
+    const budget = commonCodexUsage();
+    if (value === undefined) return { ok: true, data: budget.limit ?? null };
+    const limit = parseCommonCodexLimit(value);
+    if (limit === undefined) return cliFailure("INVALID_INPUT", t("limits.common.invalid"));
+    budget.setLimit(limit);
+    updateCommonBudget(undefined, true);
+    return { ok: true, data: limit };
+  } catch (error) {
+    console.warn("Could not save the common Codex budget.", error);
+    return cliFailure("STORAGE_ERROR", t("limits.common.save_failed"));
+  }
+});
 ipcMain.handle("agents:limits", (event, value: unknown) => {
   stateOf(event);
   if (value === undefined) {
@@ -5852,7 +5969,9 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
   const waitingForQuota = Boolean(quotaWait);
   if (waitingForQuota && !revisionRequest) return quotaFailure();
   const dailyWait = boardBudgetFailure(project);
-  if (dailyWait && !revisionRequest) return dailyWait;
+  const canQueueForCommonBudget = manual && !newThread && !resumeWithFullAccess &&
+    commonCodexBalance()?.reason === "exhausted";
+  if (dailyWait && !revisionRequest && !canQueueForCommonBudget) return dailyWait;
   if (manual && queuedRevision === undefined) {
     queuedRevision = agentSlots.entries(project).find(entry => entry.kind === "queue" && entry.task === id && entry.quotaPaused)?.revision;
   }
@@ -6006,7 +6125,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     release = releaseSlot;
     if (!releaseSlot) {
       if (!revisionRequest && !queued) {
-        if (!ordinaryManualStart || role !== "executor") return taskRunLimit(role);
+        if (!ordinaryManualStart || role !== "executor") return dailyWait ?? taskRunLimit(role);
         signal.throwIfAborted();
         const pending = await callCli<{ task: LaunchState }>(project, ["start", id, "--compact"], {
           revision: current.data.revision, actor: "user", launchDetails: true, queueExecutor: true,
@@ -6442,7 +6561,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     }
     if (interruptedForLimit(signal)) {
       await saveActivity();
-      return signal.reason === dailyBudgetInterruption ? dailyBudgetFailure() : quotaFailure();
+      return signal.reason === dailyBudgetInterruption ? dailyBudgetFailure(operation.commonBudgetPaused) : quotaFailure();
     }
     if (queued && signal.aborted) {
       await saveActivity();
@@ -6754,12 +6873,18 @@ else {
     const preference = readProfileTaskLimits(app.getPath("userData"));
     if (preference) agentSlots.configure(preference.limits, preference.savedAt);
     loadRecentBoards();
+    try {
+      commonCodexUsage().register(recentBoards.map(projectPath));
+    } catch (error) {
+      console.warn("Could not register recently used boards for the common Codex budget.", error);
+    }
     Menu.setApplicationMenu(null);
     setInterval(scheduleRecurringTasks, 10_000).unref();
     setInterval(scheduleCodexArchives, 10_000).unref();
     // Runtime changes do not change card revisions. Poll as a fallback across
     // profiles and after owner death, then wake the ordinary queues.
     setInterval(() => {
+      updateCommonBudget();
       for (const watch of subscriptions.values()) {
         const project = watch.board.project;
         try {
@@ -6908,6 +7033,7 @@ else {
         }
       }
       for (const usage of boardUsage.values()) usage.flush();
+      clearTimeout(commonBudgetPublication);
       quitting = true;
       app.quit();
     })().finally(() => { quitPending = false; });

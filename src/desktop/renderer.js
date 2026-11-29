@@ -1132,7 +1132,13 @@ function blockerBanner({ reason, condition }) {
   return banner;
 }
 
+function launchWaitsForLimit(task) {
+  return Boolean(frame.quotaWait || frame.dailyBudget?.reason ||
+    (frame.commonBudget?.reason && task.status !== "ready" && task.status !== "in_progress"));
+}
+
 function quotaLabel() {
+  if (!frame.quotaWait && frame.commonBudget?.reason) return t("limits.common.exhausted");
   if (!frame.quotaWait && frame.dailyBudget?.reason) {
     return t("limits.board." + frame.dailyBudget.reason);
   }
@@ -1420,12 +1426,12 @@ function codexTaskAction(task) {
         [t("ui.starting_task_1cd51aaa"), task.id, projectName()].join(" · "));
       else if (sheetKind === "task" && taskInSheet?.id === task.id) await showTask(task.id);
     } finally {
-      launch.disabled = Boolean(frame.quotaWait || frame.dailyBudget?.reason || task.unfinishedDependencies?.length);
+      launch.disabled = launchWaitsForLimit(task) || Boolean(task.unfinishedDependencies?.length);
     }
   });
   launch.id = "task-launch";
   launch.hidden = frame.runningTasks?.includes(task.id) ?? false;
-  launch.disabled = Boolean(frame.quotaWait || frame.dailyBudget?.reason || task.unfinishedDependencies?.length);
+  launch.disabled = launchWaitsForLimit(task) || Boolean(task.unfinishedDependencies?.length);
   return launch;
 }
 
@@ -1788,8 +1794,9 @@ function render({ affectedLanes = [], added = [], moves = [] } = {}) {
   const autoMode = byId("status-auto-mode");
   autoMode.hidden = noBoard || manualBoard();
   const quota = byId("status-provider-quota");
-  quota.hidden = !frame.quotaWait;
-  quota.textContent = frame.quotaWait ? quotaLabel() : "";
+  const sharedLimitWait = frame.quotaWait || frame.commonBudget?.reason;
+  quota.hidden = !sharedLimitWait;
+  quota.textContent = sharedLimitWait ? quotaLabel() : "";
   const enabled = board?.settings.autoMode === true;
   autoMode.dataset.enabled = String(enabled);
   renderAutoMode();
@@ -1826,6 +1833,7 @@ function render({ affectedLanes = [], added = [], moves = [] } = {}) {
   composer.updateManagerBusy(frame.managerBusy);
   composer.updateManagerRun(frame.managerRun);
   composer.updateManagerWork(frame.managerWork);
+  composer.updateManagerLimitWait(Boolean(frame.quotaWait || frame.commonBudget?.reason));
   composer.syncManagerUnread(frame.managerUnread);
   if (!archiveView) {
     composer.revealPinned();
@@ -4058,7 +4066,7 @@ function draftComposer() {
       status.append(element("span", () => t("ui.sending_15dba7c5")));
       return;
     }
-    if (job.waitForBudget) {
+    if (job.waitForBudget || managerLimitWait) {
       status.append(element("span", () => t("task_chat.waiting_for_limit")));
     }
     if (job.failed) {
@@ -4250,6 +4258,13 @@ function draftComposer() {
     managerBusy = Boolean(busy);
     if (!managerBusy) sendNext();
   };
+  let managerLimitWait = Boolean(frame.quotaWait || frame.commonBudget?.reason);
+  editor.updateManagerLimitWait = waiting => {
+    if (managerLimitWait === waiting) return;
+    managerLimitWait = waiting;
+    for (const job of queued) renderQueuedActions(job);
+    if (!waiting) sendNext();
+  };
   editor.updateManagerWork = run => {
     if (disposed) return;
     if (run !== undefined) managerWork = run;
@@ -4260,7 +4275,8 @@ function draftComposer() {
   };
   function sendWorkNext() {
     const next = queued.find(job => job.goal);
-    if (disposed || refreshingQueue || movingQueue || queueRetry || workBudgetRetry || managerBusy || active || startingWork ||
+    if (disposed || refreshingQueue || movingQueue || queueRetry || workBudgetRetry || managerLimitWait ||
+        managerBusy || active || startingWork ||
         !next || next.failed || next.editing || next.sending || next.inFlight) return;
     startingWork = true;
     syncViews();
@@ -4280,7 +4296,7 @@ function draftComposer() {
         retryQueue();
         return;
       }
-      if (!result.ok && result.error.code === "BOARD_CODEX_BUDGET") {
+      if (!result.ok && ["BOARD_CODEX_BUDGET", "PROVIDER_QUOTA"].includes(result.error.code)) {
         next.waitForBudget = true;
         renderQueuedActions(next);
         workBudgetRetry = setTimeout(() => {
@@ -4326,7 +4342,7 @@ function draftComposer() {
     }, 1000);
   }
   function sendNext() {
-    if (refreshingQueue || movingQueue) return;
+    if (refreshingQueue || movingQueue || managerLimitWait) return;
     clearTimeout(recoveryTimer);
     sendWorkNext();
     const next = queued.find(job => !job.goal && !job.failed);
@@ -4356,7 +4372,7 @@ function draftComposer() {
         orderChanged = deferred = true;
         return;
       }
-      if (!result.ok && result.error.code === "BOARD_REQUEST_IN_PROGRESS") {
+      if (!result.ok && ["BOARD_REQUEST_IN_PROGRESS", "BOARD_CODEX_BUDGET", "PROVIDER_QUOTA"].includes(result.error.code)) {
         deferred = true;
         retryQueue();
         return;
@@ -5844,6 +5860,39 @@ function settings() {
     }
     save.disabled = false;
   }).catch(error => { if (editor.isConnected) notice(error.message); });
+  const budget = element("form", undefined, "form");
+  budget.id = "common-codex-budget";
+  const budgetLabel = element("label", () => t("limits.common.setting"));
+  const budgetInput = element("input");
+  budgetInput.name = "codexDailyTokens";
+  budgetInput.inputMode = "numeric";
+  const budgetSave = element("button", () => t("limits.common.save"), "button primary");
+  budgetSave.type = "submit";
+  budgetInput.disabled = budgetSave.disabled = true;
+  budgetLabel.append(budgetInput);
+  budget.append(budgetLabel, budgetSave);
+  body.append(budget);
+  const saveBudget = protect(async () => {
+    if (budgetSave.disabled) return;
+    budgetSave.disabled = true;
+    try {
+      const result = await api.codexBudget(budgetInput.value);
+      if (!result.ok) return notice(boardError(result.error));
+      if (budget.isConnected) sheet.close();
+    } finally {
+      budgetSave.disabled = false;
+    }
+  });
+  budget.addEventListener("submit", event => {
+    event.preventDefault();
+    saveBudget();
+  });
+  void api.codexBudget().then(result => {
+    if (!budget.isConnected) return;
+    if (!result.ok) return notice(boardError(result.error));
+    budgetInput.value = result.data ?? "";
+    budgetInput.disabled = budgetSave.disabled = false;
+  }).catch(error => { if (budget.isConnected) notice(error.message); });
   appearanceSettings();
   body.append(button(() => t("backup.title"), backupSettings));
   codexSettings();
@@ -6802,7 +6851,7 @@ function update(next) {
   if (next.localization) localization.install(next.localization);
   if (referenceNamesChanged) rememberBoardReferenceNames(next.boardReferenceNames ?? []);
   frame = next;
-  window.renderProviderLimits?.(frame.dailyBudget, frame.project);
+  window.renderProviderLimits?.(frame.dailyBudget, frame.project, frame.commonBudget);
   const languageSelect = byId("language-select");
   if (languageSelect) languageSelect.value = next.localization?.preference ?? "system";
   if (languageChanged) {
@@ -6835,6 +6884,9 @@ function update(next) {
       if (openProjects.has(project)) continue;
       view.composer[0]?.dispose?.();
       boardViews.delete(project);
+    }
+    for (const view of boardViews.values()) {
+      view.composer[0]?.updateManagerLimitWait(Boolean(frame.quotaWait || frame.commonBudget?.reason));
     }
     let refreshExpertNames = false;
     for (const [project, catalog] of taskExpertCatalog) {
@@ -6888,7 +6940,7 @@ function update(next) {
     const launch = byId("task-launch");
     if (launch) {
       launch.hidden = frame.runningTasks?.includes(taskInSheet.id) ?? false;
-      launch.disabled = Boolean(frame.quotaWait || frame.dailyBudget?.reason || taskInSheet.unfinishedDependencies?.length);
+      launch.disabled = launchWaitsForLimit(taskInSheet) || Boolean(taskInSheet.unfinishedDependencies?.length);
     }
     if (tagsChanged) byId("task-sheet-tags")?.replaceChildren(...tagBadges(taskInSheet.tags));
     const task = frame.board?.tasks.find(entry => entry.id === taskInSheet.id);
@@ -6982,7 +7034,7 @@ function renderAutoMode() {
       hint = t(goal.running ? "autoMode.running" : "autoMode.manual");
     } else if (!settings?.autoMode) {
       hint = t("autoMode.autoOff");
-    } else if (frame.quotaWait || frame.dailyBudget?.reason) {
+    } else if (frame.quotaWait || frame.commonBudget?.reason || frame.dailyBudget?.reason) {
       hint = frame.quotaWait ? t("autoMode.quota") : quotaLabel();
     } else if (goal.status !== "active") {
       hint = t("autoMode.manual");

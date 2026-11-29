@@ -75,7 +75,7 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
     applicationUpdates: { installing: false },
     quotaWait: undefined, quotaInterruption: new Error("Fixture quota pause"), refreshQuota: async () => [],
     dailyBudgetInterruption,
-    boardBudgetFailure: () => undefined, saveDailyUsage: () => {},
+    boardBudgetFailure: () => undefined, commonCodexBalance: () => undefined, saveDailyUsage: () => {},
     usageWriter: (_project: string, write: unknown) => write,
     AbortController, AbortSignal, wait, performance, setTimeout, clearTimeout, setImmediate, subscriptions, agentSlots: slots,
     isManual, runtimeLocation: (project: string) => project,

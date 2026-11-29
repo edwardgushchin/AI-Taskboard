@@ -1574,6 +1574,8 @@ pre { max-height: 290px; margin: 0; overflow: auto; background: var(--lane); pad
 #provider-limits .limits-row { display: flex; justify-content: space-between; gap: 8px; font-weight: 600; }
 #provider-limits .limits-row > :last-child { white-space: nowrap; font-variant-numeric: tabular-nums; }
 #provider-limits .limits-reset { margin-top: 4px; color: var(--muted); font-size: 12px; }
+#provider-limits .limits-budget-remaining { display: block; color: var(--muted); font-size: 12px; }
+#provider-limits .limits-budget-remaining + .limits-reset { display: block; }
 #provider-limits .limits-board-actions {
   display: flex;
   flex-wrap: wrap;

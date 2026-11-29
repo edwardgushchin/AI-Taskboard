@@ -41,6 +41,7 @@ if (typeof document !== "undefined") {
   panel.tabIndex = -1;
   let providers = [];
   let boardBudget;
+  let commonBudget;
   let project;
   let boardReset = { pending: false, failed: false };
   let displayedLocale;
@@ -170,27 +171,31 @@ if (typeof document !== "undefined") {
       content.append(status);
     }
     let resetButton;
+    function appendBudget(budget, scope) {
+      if (!budget) return;
+      const quota = document.createElement("section");
+      quota.className = "limits-window";
+      quota.dataset[scope + "Budget"] = "";
+      const title = document.createElement("strong");
+      title.textContent = t("limits." + scope + ".title");
+      const meter = document.createElement("meter");
+      meter.max = budget.limit;
+      meter.value = budget.remaining;
+      meter.setAttribute("aria-label", title.textContent);
+      const remaining = document.createElement("small");
+      remaining.className = "limits-budget-remaining";
+      remaining.textContent = budgetRemaining(budget);
+      const schedule = document.createElement("small");
+      schedule.className = "limits-reset";
+      schedule.textContent = t("limits.reset", { time: new Date(budget.resetsAt).toLocaleString(localization.locale) });
+      quota.append(title, meter, remaining, schedule);
+      content.append(quota);
+    }
+    appendBudget(commonBudget, "common");
+    appendBudget(boardBudget, "board");
     if (project) {
       const openedProject = project;
       const action = boardReset;
-      const quota = document.createElement("section");
-      quota.className = "limits-window";
-      quota.dataset.boardBudget = "";
-      const title = document.createElement("strong");
-      title.textContent = t(boardBudget ? "limits.board.title" : "limits.board.usage");
-      quota.append(title);
-      if (boardBudget) {
-        const { limit, remaining, resetsAt } = boardBudget;
-        const meter = document.createElement("meter");
-        meter.max = limit;
-        meter.value = remaining;
-        meter.dataset.resetsAt = String(resetsAt);
-        meter.setAttribute("aria-label", title.textContent);
-        const schedule = document.createElement("small");
-        schedule.className = "limits-reset";
-        schedule.textContent = t("limits.reset", { time: new Date(resetsAt).toLocaleString(localization.locale) });
-        quota.append(meter, schedule);
-      }
       const row = document.createElement("div");
       row.className = "limits-board-actions";
       const status = document.createElement("p");
@@ -199,7 +204,7 @@ if (typeof document !== "undefined") {
       const reset = document.createElement("button");
       reset.type = "button";
       reset.className = "button quiet limits-board-reset";
-      reset.textContent = t("limits.board.reset");
+      reset.textContent = t("limits.board.reset_label");
       reset.setAttribute("aria-label", t("limits.board.reset_label"));
       reset.setAttribute("aria-disabled", String(action.pending));
       reset.addEventListener("click", async () => {
@@ -217,15 +222,16 @@ if (typeof document !== "undefined") {
           action.pending = false;
           if (action === boardReset) {
             const currentReset = panel.querySelector(".limits-board-reset");
-            currentReset.setAttribute("aria-disabled", "false");
-            currentReset.nextElementSibling.textContent = action.failed ? t("limits.board.reset_failed") : "";
+            if (currentReset) {
+              currentReset.setAttribute("aria-disabled", "false");
+              currentReset.nextElementSibling.textContent = action.failed ? t("limits.board.reset_failed") : "";
+            }
           }
         }
       });
       resetButton = reset;
       row.append(reset, status);
-      quota.append(row);
-      content.append(quota);
+      content.append(row);
     }
     const restoreResetFocus = document.activeElement?.matches("#provider-limits .limits-board-reset");
     panel.replaceChildren(content);
@@ -252,24 +258,45 @@ if (typeof document !== "undefined") {
   control.setAttribute("aria-controls", panel.id);
   control.setAttribute("aria-expanded", "false");
   window.taskboard.onProviderLimitsChanged(() => { providers = []; render(); void refresh(); });
-  function applyBoardBudget(budget) {
-    boardBudget = budget;
-    if (!panel.matches(":popover-open")) return;
-    const meter = panel.querySelector("[data-board-budget] meter");
-    if (meter && budget && meter.max === budget.limit &&
-        meter.dataset.resetsAt === String(budget.resetsAt)) meter.value = budget.remaining;
-    else if (Boolean(meter) !== Boolean(budget) || meter) render();
+  function budgetRemaining(budget) {
+    const format = new Intl.NumberFormat(localization.locale);
+    return t("limits.budget_remaining", { remaining: format.format(budget.remaining), limit: format.format(budget.limit) });
   }
-  window.taskboard.onBoardBudgetChanged(applyBoardBudget);
-  window.renderProviderLimits = (budget, openedProject) => {
-    if (project === openedProject && displayedLocale === localization.locale) {
-      applyBoardBudget(budget);
-      return;
+  function updateBudget(budget, previous, scope) {
+    if (!panel.matches(":popover-open")) return;
+    if (budget?.limit !== previous?.limit || budget?.resetsAt !== previous?.resetsAt) {
+      render();
+    } else if (budget && budget.remaining !== previous?.remaining) {
+      const section = panel.querySelector("[data-" + scope + "-budget]");
+      if (!section) return;
+      section.querySelector("meter").value = budget.remaining;
+      section.querySelector(".limits-budget-remaining").textContent = budgetRemaining(budget);
     }
+  }
+  window.taskboard.onBoardBudgetChanged(budget => {
+    const previous = boardBudget;
+    boardBudget = budget;
+    updateBudget(budget, previous, "board");
+  });
+  window.taskboard.onCommonBudgetChanged?.(budget => {
+    const previous = commonBudget;
+    commonBudget = budget;
+    updateBudget(budget, previous, "common");
+  });
+  window.renderProviderLimits = (budget, openedProject, common) => {
+    const previousBoard = boardBudget;
+    const previousCommon = commonBudget;
+    const sameView = project === openedProject && displayedLocale === localization.locale;
     if (project !== openedProject) boardReset = { pending: false, failed: false };
     project = openedProject;
     boardBudget = budget;
-    render();
+    commonBudget = common;
+    if (sameView) {
+      updateBudget(budget, previousBoard, "board");
+      updateBudget(common, previousCommon, "common");
+    } else {
+      render();
+    }
   };
   void refresh();
   setInterval(refresh, 60_000);

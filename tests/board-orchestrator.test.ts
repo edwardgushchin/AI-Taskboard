@@ -164,7 +164,8 @@ function fixture(t: TestContext) {
   let quotaPaused = false;
   const runtime = runInNewContext(handlerSource + "\n({ frame, scheduleAutoReview, boardRequests, boardWorkRequests, backgroundManagerRequests, acceptanceWork, managerQuestion, runBoardRequest, scheduleRecurringTasks })", {
     get quotaWait() { return quotaPaused ? {} : undefined; },
-    boardBudgetFailure: () => undefined, boardCodexBudget: () => undefined, saveDailyUsage: () => {},
+    boardBudgetFailure: () => undefined, boardCodexBudget: () => undefined, commonCodexBalance: () => undefined,
+    saveDailyUsage: () => {},
     dailyBudgetInterruption,
     usageWriter: (_project: string, write: UsageWriter) => write,
     quotaInterruption: new Error("Fixture quota pause"), refreshQuota: async () => [],
