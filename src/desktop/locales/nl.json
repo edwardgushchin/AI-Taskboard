@@ -1,4 +1,8 @@
 {
+  "server.chat": "Chat",
+  "server.shared_chat": "Gedeelde chat",
+  "server.manager_chat_read": "Toestaan dat de manager de gedeelde chat leest",
+  "server.no_goal": "Geen doel ingesteld.",
   "server.history_recent": "Laatste servergebeurtenissen",
   "server.manager_failed": "Bericht opgeslagen. De manager kon niet antwoorden.",
   "server.open": "Serverborden openen",

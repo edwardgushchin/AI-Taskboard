@@ -1,4 +1,8 @@
 {
+  "server.chat": "Чат",
+  "server.shared_chat": "Общий чат",
+  "server.manager_chat_read": "Разрешить менеджеру читать общий чат",
+  "server.no_goal": "Цель не задана.",
   "server.history_recent": "Последние события сервера",
   "server.manager_failed": "Сообщение сохранено. Менеджер не смог ответить.",
   "server.open": "Открыть серверные доски",

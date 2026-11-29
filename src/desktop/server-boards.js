@@ -9,6 +9,9 @@ let overview;
 let cards = [];
 let localExecutions = [];
 let messageCursor = 0;
+let dialogueAtEnd = true;
+let sharedChatCursor = 0;
+let chatView = "dialogue-view";
 let selection = 0;
 let refreshTimer;
 let retired = false;
@@ -17,6 +20,7 @@ let talking = false;
 let refreshing = false;
 let cardKey = "";
 const openCardHistory = new Set();
+const chatViews = Array.from(element("chat-views").querySelectorAll("button"));
 
 function label(key, parameters) {
   return t("server." + key, parameters);
@@ -44,6 +48,8 @@ function resetBoard() {
   selection++;
   overview = undefined;
   messageCursor = 0;
+  dialogueAtEnd = true;
+  clearSharedChat();
   cards = [];
   localExecutions = [];
   cardKey = "";
@@ -52,8 +58,10 @@ function resetBoard() {
   element("cards").replaceChildren();
   element("board-content").hidden = true;
   element("chat").reset();
+  element("shared-chat-permission").reset();
   element("transfer").reset();
   element("new-card").reset();
+  selectChatView("dialogue-view");
 }
 
 function connectionForm() {
@@ -110,13 +118,36 @@ function renderOverview(value) {
   element("acquire").hidden = !!owner || !permissions("auto.run");
   element("transfer-owner").hidden = !permissions("auto.manage");
   element("create-card").hidden = !permissions("card.create");
+  const goal = typeof overview.goal === "string" ? overview.goal : "";
+  element("goal-text").textContent = goal || label("no_goal");
+  element("shared-chat-permission").hidden = !permissions("board.admin") ||
+    typeof overview.manager_public_read !== "boolean";
+  element("manager-chat-read").defaultChecked = overview.manager_public_read === true;
   element("settings").textContent = JSON.stringify(overview.settings, null, 2);
 }
 
-function addMessages(messages) {
-  const list = element("messages");
-  const atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 12;
+function selectChatView(id) {
+  const dialogue = element("messages");
+  if (chatView === "dialogue-view" && id !== chatView) {
+    dialogueAtEnd = atEndOfMessages(dialogue);
+  }
+  chatView = id;
+  for (const control of chatViews) {
+    const panel = element(control.getAttribute("aria-controls"));
+    panel.hidden = panel.id !== id;
+    control.setAttribute("aria-pressed", String(!panel.hidden));
+  }
+  if (id === "dialogue-view" && dialogueAtEnd) dialogue.scrollTop = dialogue.scrollHeight;
+}
+
+function atEndOfMessages(list) {
+  return list.scrollHeight - list.scrollTop - list.clientHeight < 12;
+}
+
+function addMessages(list, messages, after) {
+  const atEnd = atEndOfMessages(list);
   for (const message of messages) {
+    if (message.seq <= after) continue;
     const item = document.createElement("li");
     const author = document.createElement("strong");
     author.textContent = message.sender_kind === "manager"
@@ -127,9 +158,43 @@ function addMessages(messages) {
     body.textContent = message.body;
     item.append(author, body);
     list.append(item);
-    messageCursor = Math.max(messageCursor, message.seq);
+    after = message.seq;
   }
   if (atEnd) list.scrollTop = list.scrollHeight;
+  return after;
+}
+
+function announceSharedChat(message) {
+  const status = element("shared-chat-status");
+  status.textContent = message;
+  status.hidden = !message;
+}
+
+function clearSharedChat() {
+  sharedChatCursor = 0;
+  element("shared-messages").replaceChildren();
+  element("shared-chat").reset();
+  announceSharedChat("");
+}
+
+async function refreshSharedChat(selected) {
+  if (chatView !== "shared-chat-view") return false;
+  let response;
+  try {
+    response = await api.action(currentBoard, "sharedChatHistory", { after: sharedChatCursor });
+  } catch {
+    response = { ok: false };
+  }
+  if (selection !== selected || chatView !== "shared-chat-view") return false;
+  if (!response.ok) {
+    if ([401, 403, 404].includes(response.status)) clearSharedChat();
+    announceSharedChat(explain(response.status));
+    return false;
+  }
+  announceSharedChat("");
+  const after = sharedChatCursor;
+  sharedChatCursor = addMessages(element("shared-messages"), response.data, after);
+  return response.data.length === 50 && sharedChatCursor > after;
 }
 
 function button(key, handler) {
@@ -303,13 +368,14 @@ function schedule(delay = 1500) {
 }
 
 async function refresh() {
-  if (!connected) return;
+  if (!connected || retired) return;
   if (refreshing || busy) {
     schedule(200);
     return;
   }
   refreshing = true;
   const selected = selection;
+  let moreMessages = false;
   try {
     const response = await api.refresh(currentBoard, messageCursor);
     if (selection !== selected || !connected) return;
@@ -320,8 +386,6 @@ async function refresh() {
       } else if ([403, 404].includes(response.status)) {
         resetBoard();
         currentBoard = null;
-      } else {
-        resetBoard();
       }
       announce(explain(response.status), true);
       return;
@@ -337,23 +401,23 @@ async function refresh() {
     cards = response.cards;
     localExecutions = response.localExecutions;
     renderCards();
-    addMessages(response.messages);
     element("board-content").hidden = false;
+    messageCursor = addMessages(element("messages"), response.messages, messageCursor);
     if (!element("connection-status").hasAttribute("data-action-error")) {
       announce(label("connected"));
     }
     const owner = overview.automation;
-    if (owner && samePair(owner, overview.actor) && permissions("auto.run")) {
-      await api.action(currentBoard, "renewAutomation", { fence: owner.fence });
-    }
+    const renew = owner && samePair(owner, overview.actor) && permissions("auto.run")
+      ? api.action(currentBoard, "renewAutomation", { fence: owner.fence })
+      : undefined;
+    [moreMessages] = await Promise.all([refreshSharedChat(selected), renew]);
   } catch {
     if (selection === selected) {
-      resetBoard();
       announce(label("offline"), true);
     }
   } finally {
     refreshing = false;
-    schedule();
+    schedule(moreMessages ? 0 : undefined);
   }
 }
 
@@ -399,6 +463,7 @@ async function bootstrap() {
     node.textContent = t(node.dataset.text);
   }
   element("messages").setAttribute("aria-label", label("private_chat"));
+  element("shared-messages").setAttribute("aria-label", label("shared_chat"));
   if (state.address) {
     connected = true;
     element("disconnect").hidden = false;
@@ -454,7 +519,24 @@ element("boards").addEventListener("change", event => {
 element("archive").addEventListener("change", renderCards);
 element("card-filter").addEventListener("input", renderCards);
 element("acquire").addEventListener("click", () => submit(() => api.action(currentBoard, "acquire", {})));
-for (const [id, action] of [["new-card", "create"], ["transfer", "transfer"], ["chat", "send"]]) {
+for (const control of chatViews) {
+  control.addEventListener("click", () => {
+    selectChatView(control.getAttribute("aria-controls"));
+    if (chatView === "shared-chat-view") schedule(0);
+  });
+}
+element("shared-chat-permission").addEventListener("submit", event => {
+  event.preventDefault();
+  const enabled = element("manager-chat-read").checked;
+  void submit(() => api.action(currentBoard, "sharedChatPermission", { enabled }), event.currentTarget);
+});
+const forms = [
+  ["new-card", "create"],
+  ["transfer", "transfer"],
+  ["chat", "send"],
+  ["shared-chat", "sharedChatSend"],
+];
+for (const [id, action] of forms) {
   const form = element(id);
   form.addEventListener("submit", event => {
     event.preventDefault();
@@ -464,6 +546,7 @@ for (const [id, action] of [["new-card", "create"], ["transfer", "transfer"], ["
 }
 window.addEventListener("pagehide", () => {
   retired = true;
+  selection++;
   window.clearTimeout(refreshTimer);
 });
 void bootstrap();

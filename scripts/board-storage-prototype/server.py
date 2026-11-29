@@ -38,6 +38,7 @@ CARD_ACTIONS = {
 }
 LEASE_SECONDS = 10
 MANAGER_TURN_SECONDS = 60
+MANAGER_CHAT_CONTEXT_LIMIT = 12
 MAX_BODY = 128 * 1024 * 1024
 
 
@@ -138,6 +139,7 @@ def authorized_actor(db, token, route, now):
     key_hash = digest(token)
     direct = db.execute("SELECT user_id, id FROM clients WHERE key_hash = ?", (key_hash,)).fetchone()
     if direct:
+        require(route[2:] != ["public", "remember"], 403, "manager scope")
         return direct["user_id"], direct["id"]
 
     turn = db.execute("SELECT * FROM manager_turn_keys WHERE key_hash = ?", (key_hash,)).fetchone()
@@ -146,9 +148,11 @@ def authorized_actor(db, token, route, now):
     require(route[:2] == ["boards", board], 403, "manager scope")
     board_access(db, board, turn["user_id"])
     suffix = route[2:]
-    if suffix in (["public", "read"], ["public", "poll"]):
+    if suffix in (["public", "read"], ["public", "poll"], ["public", "remember"]):
         policy = db.execute("SELECT manager_public_read FROM boards WHERE id = ?", (board,)).fetchone()
         require(policy["manager_public_read"], 403, "manager's public access")
+        if suffix == ["public", "remember"]:
+            require(turn["scope"] == "private", 403, "manager scope")
     else:
         allowed = (
             ["snapshot"], ["overview"], ["history"], ["changes"],
@@ -545,6 +549,45 @@ def automation(db, board, actor, role, action, data, now):
     return {"state": "done"}
 
 
+def manager_chat_context(db, board, actor, data=None):
+    scope = (board, *actor)
+    if data is None:
+        return [dict(row) for row in db.execute(
+            """SELECT seq, author, body FROM manager_chat_context
+               WHERE board_id = ? AND user_id = ? AND client_id = ? ORDER BY seq""", scope,
+        )]
+    if "after" in data:
+        after = number(data, "after")
+        rows = db.execute(
+            """SELECT seq, author, body FROM events
+               WHERE board_id = ? AND stream = 'public' AND owner_user = '' AND owner_client = ''
+               AND seq > ? ORDER BY seq LIMIT ?""", (board, after, MANAGER_CHAT_CONTEXT_LIMIT),
+        )
+        messages = [dict(row) for row in rows]
+    else:
+        rows = db.execute(
+            """SELECT seq, author, body FROM events
+               WHERE board_id = ? AND stream = 'public' AND owner_user = '' AND owner_client = ''
+               ORDER BY seq DESC LIMIT ?""", (board, MANAGER_CHAT_CONTEXT_LIMIT),
+        )
+        messages = [dict(row) for row in rows][::-1]
+    if messages:
+        db.executemany(
+            """INSERT INTO manager_chat_context (board_id, user_id, client_id, seq, author, body)
+               VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING""",
+            [(*scope, row["seq"], row["author"], row["body"]) for row in messages],
+        )
+        db.execute(
+            """DELETE FROM manager_chat_context
+               WHERE board_id = ? AND user_id = ? AND client_id = ? AND seq NOT IN (
+                   SELECT seq FROM manager_chat_context
+                   WHERE board_id = ? AND user_id = ? AND client_id = ?
+                   ORDER BY seq DESC LIMIT ?
+               )""", (*scope, *scope, MANAGER_CHAT_CONTEXT_LIMIT),
+        )
+    return messages
+
+
 def events(db, board, actor, role, stream, action, data, now):
     user, client = actor
     if stream == "private":
@@ -598,6 +641,8 @@ def events(db, board, actor, role, stream, action, data, now):
             )
         ]
     body = string(data, "body", 65536 if stream == "private" else 4000)
+    if stream == "public":
+        require(body.strip(), 400, "body")
     sender = data.get("sender", "user")
     require(sender in ("user", "manager") and (stream == "private" or sender == "user"), 400, "sender")
     source = None
@@ -679,6 +724,10 @@ def dispatch(db, actor, route, data, now):
         return {"content": base64.b64encode(obj["content"]).decode("ascii")}
     if len(route) == 4:
         category, action = route[2:]
+        if (category, action) == ("public", "remember"):
+            return manager_chat_context(db, board, actor, data)
+        if (category, action) == ("private", "shared-context"):
+            return manager_chat_context(db, board, actor)
         if category == "tasks":
             require(action in CARD_ACTIONS, 404, "action")
             task_id = identifier(data, "id")
@@ -764,7 +813,8 @@ def server_accounts(db, actor, action, data):
 
 def overview(db, board, actor, member, now):
     settings = db.execute(
-        "SELECT settings, tags, settings_revision, goal, import_digest FROM boards WHERE id = ?", (board,),
+        """SELECT settings, tags, settings_revision, goal, import_digest, manager_public_read
+           FROM boards WHERE id = ?""", (board,),
     ).fetchone()
     lease = db.execute(
         """SELECT user_id AS user, client_id AS client, fence, lease_until
@@ -783,6 +833,7 @@ def overview(db, board, actor, member, now):
         "settings_revision": settings["settings_revision"],
         "goal": settings["goal"],
         "import_digest": settings["import_digest"],
+        "manager_public_read": bool(settings["manager_public_read"]),
         "automation": dict(lease) if lease else None,
         "queue": items,
         "permissions": sorted(permissions(member)),
@@ -986,7 +1037,10 @@ class BoardHandler(BaseHTTPRequestHandler):
             require(isinstance(data, dict), 400, "body")
             header = self.headers.get("Authorization", "")
             require(header.startswith("Bearer "), 401, "credentials")
-            read_only = route[-1] in ("boards", "snapshot", "overview", "changes", "history", "attachment", "poll", "read", "recent")
+            read_only = route[-1] in (
+                "boards", "snapshot", "overview", "changes", "history", "attachment",
+                "poll", "read", "recent", "shared-context",
+            )
             def operation(db):
                 now = self.server.clock()
                 actor = authorized_actor(db, header[7:], route, now)

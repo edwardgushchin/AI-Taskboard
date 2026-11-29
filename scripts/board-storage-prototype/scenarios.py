@@ -187,6 +187,32 @@ def chat(alice, bob, another_bob, manager):
     assert alice.call(f"{public}/poll", after=shared[0]["seq"]) == []
     manager.call(f"{public}/read", expected=403, after=0)
     manager.call(f"{public}/poll", expected=403, after=0)
+    assert alice.call("boards/shared/overview")["manager_public_read"] is False
+    bob.call("boards/shared/policy/manager-chat", expected=403, enabled=True)
+    alice.call("boards/shared/policy/manager-chat", expected=400, enabled="true")
+    with clients((alice.host, alice.port), [bob.call("boards/shared/manager/open")["key"]]) as (personal_manager,):
+        personal_manager.call(f"{public}/remember", expected=403)
+        assert bob.call(f"{private}/shared-context") == []
+        alice.call("boards/shared/policy/manager-chat", enabled=True)
+        assert bob.call("boards/shared/overview")["manager_public_read"] is True
+        for cursor in ("1x", "1e0", 1.0, True, -1):
+            personal_manager.call(f"{public}/remember", expected=400, after=cursor)
+        expected_context = [{key: row[key] for key in ("seq", "author", "body")} for row in shared]
+        assert personal_manager.call(f"{public}/remember", after=0) == expected_context
+        assert personal_manager.call(f"{public}/remember") == expected_context
+        personal_manager.call("boards/second/public/remember", expected=403)
+        personal_manager.call(f"{private}/shared-context", expected=403)
+        bob.call(f"{public}/remember", expected=403)
+        assert alice.call(f"{private}/shared-context") == []
+        assert another_bob.call(f"{private}/shared-context") == []
+        assert bob.call("boards/second/private/shared-context") == []
+        alice.call("boards/shared/policy/manager-chat", enabled=False)
+        personal_manager.call(f"{public}/remember", expected=403)
+        alice.call("boards/second/public/append", body="Second board message")
+        assert bob.call(f"{private}/shared-context") == expected_context
+        assert bob.call(f"{private}/poll", after=0) == bob_poll
+    for invalid_body in ("", " \n ", "x" * 4001):
+        alice.call(f"{public}/append", expected=400, body=invalid_body)
     alice.call("boards/shared/policy/manager-chat", enabled=True)
     assert manager.call(f"{public}/read", after=0) == shared
     assert manager.call(f"{public}/poll", after=0) == shared
@@ -197,7 +223,7 @@ def chat(alice, bob, another_bob, manager):
     manager.call(f"{public}/poll", after=0)
     connected = manager.sock
     assert connected is not None
-    assert bob.call("boards/second/public/poll", after=0) == []
+    assert [row["body"] for row in bob.call("boards/second/public/poll", after=0)] == ["Second board message"]
     alice.call("boards/shared/policy/manager-chat", enabled=False)
     assert manager.sock is connected
     manager.call(f"{public}/poll", expected=403, after=0, context="participant")
@@ -246,6 +272,7 @@ def revoke(alice, bob, manager):
     bob.call("boards/shared/public/poll", expected=404, after=0)
     bob.call("boards/shared/snapshot", expected=404)
     manager.call("boards/shared/public/poll", expected=404, after=0)
+    bob.call("boards/shared/private/shared-context", expected=404)
     assert bob.call("boards") == [{"board_id": "second", "role": "execute"}]
     assert bob.call("boards/second/snapshot")[0]["id"] == "T-1"
     print("PASS 5: role changes and access revocation on an established connection")
@@ -273,6 +300,8 @@ def run_scenarios(path):
         lease = alice.call("boards/shared/auto/transfer", user="alice", client="a")
         alice.call("boards/shared/auto/claim", expected=409, **lease, item="interrupted")
         assert len(alice.call("boards/shared/public/poll", after=0)) == 1
+        alice.call("boards/shared/policy/grant", user="bob", role="execute")
+        assert [row["body"] for row in bob.call("boards/shared/private/shared-context")] == ["Shared hello"]
     if isinstance(path, Path):
         with sqlite3.connect(path) as database:
             assert database.execute("PRAGMA quick_check").fetchone()[0] == "ok"

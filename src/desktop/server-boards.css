@@ -45,7 +45,7 @@ h3 { font-size: 15px; }
   gap: 16px;
 }
 
-.sidebar, form, #cards, #messages {
+.sidebar, form, #cards, .chat-messages {
   display: grid;
   gap: 10px;
 }
@@ -122,19 +122,44 @@ button:not(:disabled):hover { border-color: var(--blue); }
   margin-top: 9px;
 }
 
-#cards, #messages {
+.board-chat-views {
+  display: flex;
+  flex-wrap: wrap;
+  width: fit-content;
+  gap: 2px;
+  padding: 2px;
+  margin: 10px 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.board-chat-views button {
+  min-height: 26px;
+  padding: 3px 9px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.board-chat-views button[aria-pressed="true"] {
+  background: var(--bg);
+  color: var(--text);
+}
+
+#cards, .chat-messages {
   padding: 0;
   margin: 0;
   list-style: none;
 }
 
-#messages {
+.chat-messages {
   max-height: 300px;
   overflow: auto;
   margin: 10px 0;
 }
 
-#messages li {
+.chat-messages li {
   padding: 8px;
   border-radius: 4px;
   background: var(--toolbar);

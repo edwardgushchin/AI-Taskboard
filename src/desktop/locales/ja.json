@@ -1,4 +1,8 @@
 {
+  "server.chat": "チャット",
+  "server.shared_chat": "共有チャット",
+  "server.manager_chat_read": "マネージャーに共有チャットの閲覧を許可する",
+  "server.no_goal": "目標が設定されていません。",
   "server.history_recent": "サーバーの最新イベント",
   "server.manager_failed": "メッセージを保存しました。マネージャーは応答できませんでした。",
   "server.open": "サーバーボードを開く",

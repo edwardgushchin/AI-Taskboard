@@ -11,7 +11,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const output = resolve(process.argv[2] ?? join(root, ".tasks", "qa"));
+const args = process.argv.slice(2);
+const sharedChat = args.includes("--shared-chat");
+const output = resolve(args.find(arg => !arg.startsWith("--")) ?? join(root, ".tasks", "qa"));
 const require = createRequire(import.meta.url);
 const temp = await mkdtemp(join(tmpdir(), "taskboard-shared-qa-"));
 const appRoot = join(temp, "source");
@@ -51,6 +53,7 @@ async function managerFixture() {
   const source = join(temp, "manager-fixture.cs");
   const executable = join(temp, "manager-fixture.exe");
   await writeFile(source, String.raw`using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Threading;
 using System.Web.Script.Serialization;
@@ -67,15 +70,31 @@ class Fixture {
     if (Array.IndexOf(args, "--version") >= 0) { Console.WriteLine("codex-cli 0.160.0"); return; }
     if (Array.IndexOf(args, "--help") >= 0) return;
     var json = new JavaScriptSerializer();
+    string prompt = "";
     string line;
     while ((line = Console.ReadLine()) != null) {
       var request = json.Deserialize<Dictionary<string, object>>(line);
       if (!request.ContainsKey("id")) continue;
       if (!request.ContainsKey("method")) {
         var result = request["result"] as Dictionary<string, object>;
-        if (result == null || !result.ContainsKey("success") || !(bool)result["success"]) Environment.Exit(3);
+        if (result == null || !result.ContainsKey("success")) Environment.Exit(3);
+        bool success = (bool)result["success"];
+        string content = json.Serialize(result);
+        string answer = "Fixture manager read verified.";
+        if (prompt == "QA chat before grant") {
+          if (success || !content.Contains("403")) Environment.Exit(4);
+          answer = "Default access denied.";
+        } else if (prompt == "QA project status") {
+          if (!success || !content.Contains("QA-room-context") || content.Contains("QA-private-alpha")) Environment.Exit(5);
+          answer = "Shared context read.";
+        } else if (prompt == "QA project follow-up") {
+          if (success || !content.Contains("403")) Environment.Exit(6);
+          answer = "Saved context reused after revocation.";
+        } else if (!success) {
+          Environment.Exit(7);
+        }
         Reply("item/completed", new { threadId = ThreadId, turnId = TurnId, item = new {
-          type = "agentMessage", id = "qa-answer", phase = "final_answer", text = "Fixture manager read verified."
+          type = "agentMessage", id = "qa-answer", phase = "final_answer", text = answer
         } });
         Reply("turn/completed", new { threadId = ThreadId, turn = new { id = TurnId, status = "completed", items = new object[0] } });
         continue;
@@ -83,12 +102,26 @@ class Fixture {
       object body = new object();
       string method = (string)request["method"];
       if (method == "thread/start") body = new { thread = new { id = ThreadId, model = "qa-fixture" }, model = "qa-fixture" };
-      if (method == "turn/start") body = new { turn = new { id = TurnId, status = "inProgress", items = new object[0] } };
+      if (method == "turn/start") {
+        var parameters = (Dictionary<string, object>)request["params"];
+        var input = (IList)parameters["input"];
+        var message = (Dictionary<string, object>)input[0];
+        var conversation = json.Deserialize<Dictionary<string, object>>((string)message["text"]);
+        prompt = (string)conversation["currentUserMessage"];
+        if (prompt == "QA project follow-up") {
+          var saved = json.Serialize(conversation["savedSharedChatMessages"]);
+          if (!saved.Contains("QA-room-context") || saved.Contains("QA-after-revocation") ||
+              saved.Contains("QA-private-alpha") || saved.Contains("QA-other-board")) Environment.Exit(8);
+        }
+        body = new { turn = new { id = TurnId, status = "inProgress", items = new object[0] } };
+      }
       Console.WriteLine(json.Serialize(new { id = request["id"], result = body }));
       if (method == "turn/start") {
-        Thread.Sleep(12000);
+        bool boardFixture = prompt == "Fixture question from lock holder";
+        if (boardFixture) Thread.Sleep(12000);
         Console.WriteLine(json.Serialize(new { id = 9001, method = "item/tool/call", @params = new {
-          tool = "shared_board_read", arguments = new object(), threadId = ThreadId, turnId = TurnId, callId = "qa-call"
+          tool = boardFixture ? "shared_board_read" : "shared_chat_read",
+          arguments = new object(), threadId = ThreadId, turnId = TurnId, callId = "qa-call"
         } }));
       }
     }
@@ -159,7 +192,7 @@ async function gateway(destination) {
 async function launch(electron, label, endpoint, key, manager) {
   const profile = join(temp, label);
   await mkdir(profile);
-  await writeFile(join(profile, "appearance.json"), JSON.stringify({ language: "en" }));
+  await writeFile(join(profile, "appearance.json"), JSON.stringify({ language: sharedChat ? "ru" : "en" }));
   await writeFile(join(profile, "codex.json"), JSON.stringify({ executable: manager }));
   const appData = join(profile, "app-data");
   const codex = join(profile, "no-provider-account");
@@ -305,7 +338,154 @@ async function verifySharedViews(admin, request, task, shared, alpha, beta) {
   report.push("Оба окна показали в раскрытой истории событие ревизии 103 без повторного открытия. Серверный курсор события выше границы первых 100 записей.");
 }
 
-try {
+async function verifySharedChat(admin, request, alpha, beta, alphaGateway, betaGateway) {
+  const room = "boards/team";
+  const tab = (client, id) => client.page.locator(`#chat-views button[aria-controls="${id}-view"]`);
+  const messages = client => client.page.locator("#shared-messages li");
+  const sendMessage = async (client, form, body) => {
+    const composer = client.page.locator(form);
+    await composer.locator("textarea").fill(body);
+    await composer.locator("button[type=submit]").click();
+  };
+  const expectMessages = async (client, expected) => {
+    await wait(async () => await messages(client).count() === expected.length, "Unexpected message count.");
+    const actual = await messages(client).evaluateAll(entries => entries.map(entry => [
+      entry.querySelector("strong").textContent, entry.querySelector("p").textContent,
+    ]));
+    assert.deepEqual(actual, expected);
+  };
+  const roomContext = "Согласовали выпуск. QA-room-context";
+  const secondMessage = "Проверю сборку и напишу результат.";
+
+  for (const client of [alpha, beta]) {
+    assert.deepEqual(await client.page.locator("#chat-views button").allTextContents(), [
+      "Диалог", "Ход цели", "Общий чат",
+    ]);
+    await tab(client, "goal").click();
+    await client.page.locator("#goal-view").waitFor();
+    await tab(client, "shared-chat").click();
+    await client.page.locator("#shared-chat").waitFor();
+  }
+  const privateNote = "QA-private-alpha";
+  await request(alpha, room + "/private/append", { body: privateNote });
+  await sendMessage(alpha, "#shared-chat", roomContext);
+  await expectMessages(beta, [["operator", roomContext]]);
+  await sendMessage(beta, "#shared-chat", secondMessage);
+  const transcript = [["operator", roomContext], ["participant", secondMessage]];
+  for (const client of [alpha, beta]) {
+    await expectMessages(client, transcript);
+  }
+  assert.equal(await beta.page.locator("#messages").getByText(privateNote, { exact: true }).count(), 0);
+  const preferences = await alpha.app.evaluate(({ BrowserWindow }, url) => {
+    const window = BrowserWindow.getAllWindows().find(candidate => candidate.webContents.getURL() === url);
+    window.setContentSize(1440, 900);
+    return window.webContents.getLastWebPreferences();
+  }, alpha.page.url());
+  assert.equal(preferences.sandbox, true);
+  assert.equal(preferences.contextIsolation, true);
+  assert.equal(preferences.nodeIntegration, false);
+  await wait(() => alpha.page.evaluate(() => innerWidth === 1440 && innerHeight === 900),
+    "Windows did not apply the 1440×900 content size.");
+  await alpha.page.locator("#chat-views").scrollIntoViewIfNeeded();
+  const shot = join(output, "T-0388-shared-chat.png");
+  const screenshot = await alpha.page.screenshot({ path: shot, animations: "disabled" });
+  assert.ok(screenshot.length <= 4 * 1024 * 1024);
+  assert.deepEqual([screenshot.readUInt32BE(16), screenshot.readUInt32BE(20)], [1440, 900]);
+  report.push("Два пользователя отправили сообщения из своих окон. Оба увидели обе реплики и серверные имена авторов. В Chromium подтверждены sandbox, context isolation и отключённая интеграция Node.js.");
+
+  betaGateway.cut();
+  await beta.page.getByRole("status").filter({ hasText: /сервер недоступен/i }).waitFor();
+  await expectMessages(beta, transcript);
+  const missed = [];
+  for (let index = 1; index <= 52; index++) {
+    const body = "Пропущенное сообщение " + index;
+    await request(alpha, room + "/public/append", { body });
+    missed.push(["operator", body]);
+  }
+  betaGateway.restore();
+  await expectMessages(beta, [...transcript, ...missed]);
+  await sendMessage(alpha, "#shared-chat", "Новое сообщение после восстановления");
+  const recovered = [...transcript, ...missed, ["operator", "Новое сообщение после восстановления"]];
+  await expectMessages(beta, recovered);
+  report.push("Второй клиент при обрыве сохранил две уже принятые реплики. После восстановления вычитал 52 пропущенные реплики за две страницы и принял следующее сообщение. Порядок, авторы и число записей совпали с ожиданием.");
+
+  await request(beta, "boards/zeta/public/append", { body: "QA-other-board" });
+  await beta.page.locator("#boards").selectOption("zeta");
+  await tab(beta, "shared-chat").click();
+  await expectMessages(beta, [["participant", "QA-other-board"]]);
+  await beta.page.locator("#boards").selectOption("team");
+  await tab(beta, "shared-chat").click();
+  await expectMessages(beta, recovered);
+
+  for (const client of [alpha, beta]) {
+    await client.page.getByText("Настройки доски", { exact: true }).click();
+  }
+  const permission = alpha.page.locator("#shared-chat-permission");
+  await permission.waitFor();
+  assert.equal(await beta.page.locator("#shared-chat-permission").isVisible(), false);
+  const checkbox = permission.locator("#manager-chat-read");
+  assert.equal(await checkbox.isChecked(), false);
+  await request(beta, room + "/policy/manager-chat", { enabled: true }, 403);
+  const setPermission = async enabled => {
+    await checkbox.setChecked(enabled);
+    await permission.locator("button[type=submit]").click();
+    await wait(async () => (await admin(room + "/overview")).manager_public_read === enabled,
+      "Server did not apply the manager chat permission.");
+  };
+  await tab(alpha, "dialogue").click();
+  await alpha.page.locator("#messages").getByText(privateNote, { exact: true }).waitFor();
+  assert.equal(await alpha.page.locator("#messages").getByText(roomContext, { exact: true }).count(), 0);
+  const managerTurn = async (prompt, answer) => {
+    await sendMessage(alpha, "#chat", prompt);
+    await alpha.page.locator("#messages").getByText(answer, { exact: true }).waitFor();
+  };
+  await managerTurn("QA chat before grant", "Default access denied.");
+  await setPermission(true);
+  // Put the earlier chat detail in the latest page before the model asks for it.
+  await request(beta, room + "/public/append", { body: "QA-room-context" });
+  await managerTurn("QA project status", "Shared context read.");
+  const manager = { key: (await request(alpha, room + "/manager/open")).key };
+  assert.ok((await request(manager, room + "/public/poll", { after: 0 })).length);
+  await request(manager, "boards/zeta/public/read", { after: 0 }, 403);
+  await setPermission(false);
+  await request(beta, room + "/public/append", { body: "QA-after-revocation" });
+  for (const action of ["read", "poll"]) {
+    await request(manager, room + "/public/" + action, { after: 0 }, 403);
+  }
+  await managerTurn("QA project follow-up", "Saved context reused after revocation.");
+  assert.equal(await request(beta, room + "/private/shared-context").then(rows => rows.length), 0);
+  assert.equal(await request(alpha, "boards/zeta/private/shared-context").then(rows => rows.length), 0);
+  report.push("Сервер отклонил чтение менеджером по умолчанию. Администратор открыл доступ из окна, а участник без права настройки получил 403. Заглушка менеджера сама вызвала чтение при общем запросе о статусе. После отзыва чтение и опрос временным ключом вернули 403. Следующий личный ход получил ранее прочитанный контекст и не получил новую реплику. Смена доски и отдельный личный диалог не раскрыли чужие данные.");
+
+  for (const [client, bridge] of [[alpha, alphaGateway], [beta, betaGateway]]) {
+    for (let cycle = 0; cycle < 2; cycle++) {
+      await tab(client, "shared-chat").click();
+      await client.page.locator("#shared-messages li").first().waitFor();
+      const url = client.page.url();
+      const view = await client.app.evaluate(({ BrowserWindow }, address) => {
+        const window = BrowserWindow.getAllWindows().find(candidate => candidate.webContents.getURL() === address);
+        const resource = { id: window.webContents.id, pid: window.webContents.getOSProcessId() };
+        window.close();
+        return resource;
+      }, url);
+      await wait(() => client.app.evaluate(({ app, BrowserWindow, webContents }, state) =>
+        BrowserWindow.getAllWindows().length === state.count && !webContents.fromId(state.view.id) &&
+        !app.getAppMetrics().some(row => row.pid === state.view.pid), { count: client.localWindowCount, view }),
+      "The closed server view kept its window, webContents or renderer.");
+      const afterClose = bridge.requests.length;
+      await delay(1800);
+      assert.equal(bridge.requests.length, afterClose, "A closed window must stop polling.");
+      client.page = await client.reopen();
+      await client.page.locator("#board-content").waitFor();
+    }
+  }
+  await openLocalBoard(alpha);
+  assert.equal(await alpha.main.getByText("Общий чат", { exact: true }).count(), 0);
+  report.push("На каждом клиенте после двух закрытий вкладки исчезли BrowserWindow, webContents и PID renderer, а в шлюз не поступали запросы. Повторное открытие использовало сохранённый ключ. На отдельно открытой локальной доске вкладки общего чата нет.");
+  return { shot, screenshot };
+}
+
+async function check() {
   await mkdir(output, { recursive: true });
   const { electron, version: playwrightVersion } = await dependency();
   const manager = await managerFixture();
@@ -322,10 +502,14 @@ try {
     "scripts/check-shared-board.mjs",
     "src/cli/main.ts",
     "src/desktop/main.ts",
+    "src/desktop/codex-chat.ts",
+    "src/desktop/server-boards.css",
     "src/desktop/server-boards.html",
     "src/desktop/server-boards.js",
     "src/desktop/server-boards.ts",
+    "src/desktop/server-boards-preload.cjs",
     "src/desktop/locales/en.json",
+    "src/desktop/locales/ru.json",
     ...changed,
   ])].sort();
   await mkdir(appRoot);
@@ -361,6 +545,48 @@ try {
   const port = Number(line.match(/:(\d+)$/)?.[1]);
   assert.ok(port, "Server did not provide an address");
   const admin = (route, payload, status) => api(port, bootstrap.key, route, payload, status);
+  if (sharedChat) {
+    for (const id of ["team", "zeta"]) {
+      await admin("boards/new", { id });
+    }
+    await admin("server/accounts/user", { user: "participant" });
+    for (const id of ["team", "zeta"]) {
+      await admin(`boards/${id}/policy/grant`, { user: "participant", role: "execute" });
+    }
+    const first = await admin("server/accounts/key", { user: "operator", client: "alpha-client" });
+    const second = await admin("server/accounts/key", { user: "participant", client: "beta-client" });
+    const alphaGateway = await gateway(port);
+    const betaGateway = await gateway(port);
+    const alpha = await launch(electron, "alpha", alphaGateway.port, first.key, manager);
+    const beta = await launch(electron, "beta", betaGateway.port, second.key, manager);
+    const request = (client, route, payload, status) => api(port, client.key, route, payload, status);
+    const { shot, screenshot } = await verifySharedChat(admin, request, alpha, beta, alphaGateway, betaGateway);
+    const electronVersion = await alpha.app.evaluate(() => process.versions.electron);
+    await writeFile(join(output, "T-0388-shared-chat.md"), [
+      "# Проверка общего чата в двух клиентах Electron",
+      "",
+      `Windows ${release()}, Electron ${electronVersion}, Playwright Core ${playwrightVersion}, Node ${process.version}, ${run(python, ["--version"])}. Два профиля и временный сервер SQLite на loopback.`,
+      "",
+      ...report.map(item => "- " + item),
+      "",
+      `Окно 1440×900. Снимок \`${basename(shot)}\`, ${screenshot.length} байт, SHA-256 \`${sha(screenshot)}\`.`,
+      "Ответ менеджера подставлял локальный заменитель Codex. Живая модель, PostgreSQL, Linux и macOS в этом прогоне не проверялись.",
+      "",
+      "## Воспроизведение",
+      "",
+      "\`\`\`powershell",
+      "node scripts/check-shared-board.mjs .tasks/qa --shared-chat",
+      "\`\`\`",
+      "",
+      `Git HEAD при проверке — \`${base}\`, дерево HEAD — \`${tree}\`. ${changed.length ? "Проверена копия рабочей папки с изменениями." : "Проверена копия чистой рабочей папки."} SHA-256 посчитан по байтам файлов изолированной копии после checkout.`,
+      "",
+      "| Файл | SHA-256 |",
+      "| --- | --- |",
+      hashes,
+    ].join("\n"));
+    for (const check of report) console.log("PASS " + check);
+    return;
+  }
   const firstKey = (await admin("server/accounts/key", { user: "operator", client: "alpha-client" })).key;
   const secondKey = (await admin("server/accounts/key", { user: "operator", client: "beta-client" })).key;
   const request = (client, route, payload, status) => api(port, client.key, route, payload, status);
@@ -560,6 +786,10 @@ try {
   ];
   await writeFile(join(output, "T-0383-electron.md"), sections.join("\n"));
   for (const check of report) console.log("PASS " + check);
+}
+
+try {
+  await check();
 } finally {
   await Promise.allSettled(clients.map(client => client.app.close()));
   await Promise.allSettled(gateways.map(gateway => gateway.close()));

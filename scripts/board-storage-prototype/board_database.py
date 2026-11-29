@@ -12,6 +12,19 @@ CREATE TABLE IF NOT EXISTS auto_lease_recovery (
 )
 """
 
+MANAGER_CHAT_CONTEXT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS manager_chat_context (
+    board_id TEXT NOT NULL REFERENCES boards(id),
+    user_id TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    seq BIGINT NOT NULL,
+    author TEXT NOT NULL,
+    body TEXT NOT NULL,
+    PRIMARY KEY (board_id, user_id, client_id, seq),
+    FOREIGN KEY (user_id, client_id) REFERENCES clients(user_id, id)
+)
+"""
+
 
 class StorageUnavailable(Exception):
     pass
@@ -95,6 +108,7 @@ class BoardDatabase:
                 if statement.strip():
                     db.execute(statement)
             db.execute(AUTO_RECOVERY_SCHEMA)
+            db.execute(MANAGER_CHAT_CONTEXT_SCHEMA)
             db.executemany("INSERT INTO users (id, server_admin) VALUES (?, ?)", accounts)
             db.executemany("INSERT INTO clients (user_id, id, key_hash) VALUES (?, ?, ?)", clients)
 
@@ -103,6 +117,10 @@ class BoardDatabase:
             raise ValueError("Initialize the database with bootstrap first.")
         try:
             self.run(lambda db: db.execute("SELECT id FROM boards LIMIT 1").fetchone(), readonly=True)
-            self.run(lambda db: db.execute(AUTO_RECOVERY_SCHEMA))
+            def ensure_schema(db):
+                db.execute(AUTO_RECOVERY_SCHEMA)
+                db.execute(MANAGER_CHAT_CONTEXT_SCHEMA)
+
+            self.run(ensure_schema)
         except StorageUnavailable:
             raise ValueError("The board database is unavailable or has not been initialized.") from None

@@ -1,4 +1,8 @@
 {
+  "server.chat": "Chat",
+  "server.shared_chat": "Chat condivisa",
+  "server.manager_chat_read": "Consenti al gestore di leggere la chat condivisa",
+  "server.no_goal": "Nessun obiettivo impostato.",
   "server.history_recent": "Ultimi eventi del server",
   "server.manager_failed": "Messaggio salvato. Il gestore non ha potuto rispondere.",
   "server.open": "Apri bacheche del server",

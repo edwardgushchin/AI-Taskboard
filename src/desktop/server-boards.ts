@@ -109,9 +109,16 @@ async function sendToManager(connection: Connection, path: string, data: unknown
     throw new ServerResponseError(400);
   }
   const prompt = data.body;
-  const recent = await post(connection, path + "/private/recent", {}, signal) as Array<{
-    body: string; sender_kind?: string;
-  }>;
+  const [recent, sharedChatContext] = await Promise.all([
+    post(connection, path + "/private/recent", {}, signal) as Promise<Array<{
+      body: string; sender_kind?: string;
+    }>>,
+    post(connection, path + "/private/shared-context", {}, signal).catch(error => {
+      // Older servers have a private dialogue but cannot supply saved shared-chat context.
+      if (error instanceof ServerResponseError && error.status === 404) return [];
+      throw error;
+    }),
+  ]);
   const saved = await post(connection, path + "/private/append", { body: prompt }, signal);
   const scratch = mkdtempSync(join(tmpdir(), "taskboard-shared-manager-"));
   try {
@@ -119,13 +126,19 @@ async function sendToManager(connection: Connection, path: string, data: unknown
     const turnSignal = AbortSignal.any([signal, AbortSignal.timeout(180_000)]);
     const result = await replyToSharedBoard(app.getPath("userData"), scratch, JSON.stringify({
       recentMessages: context,
+      savedSharedChatMessages: sharedChatContext,
       currentUserMessage: prompt,
     }), async (name, args) => {
       const update = args && typeof args === "object" ? args as Record<string, unknown> : {};
       const operation = update.action;
-      const route = name === "shared_board_read" ? "/snapshot" :
-        name === "shared_card_update" && typeof operation === "string" && managerUpdates.has(operation)
-          ? "/tasks/" + operation : undefined;
+      let route: string | undefined;
+      if (name === "shared_board_read") {
+        route = "/snapshot";
+      } else if (name === "shared_chat_read") {
+        route = "/public/remember";
+      } else if (name === "shared_card_update" && typeof operation === "string" && managerUpdates.has(operation)) {
+        route = "/tasks/" + operation;
+      }
       if (!route) return { ok: false, error: { code: "MANAGER_SCOPE", message: "Unknown board action." } };
       try {
         // Reissue on each call so a long model turn still uses current membership and permissions.
@@ -377,6 +390,9 @@ const routes = {
   transfer: "/auto/transfer",
   renewAutomation: "/auto/renew",
   send: "/private/append",
+  sharedChatHistory: "/public/poll",
+  sharedChatSend: "/public/append",
+  sharedChatPermission: "/policy/manager-chat",
   history: "/history",
 } as const;
 

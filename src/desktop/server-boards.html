@@ -89,18 +89,46 @@
             </details>
           </section>
           <section class="panel" aria-labelledby="chat-label">
-            <h2 id="chat-label" data-text="server.private_chat"></h2>
-            <ol id="messages" aria-label=""></ol>
-            <form id="chat">
-              <label>
-                <span data-text="server.message"></span>
-                <textarea name="body" maxlength="4000" rows="3" required></textarea>
-              </label>
-              <div><button class="primary" type="submit" data-text="server.send"></button></div>
-            </form>
+            <h2 id="chat-label" data-text="server.chat"></h2>
+            <div id="chat-views" class="board-chat-views" role="group" aria-labelledby="chat-label">
+              <button type="button" aria-controls="dialogue-view" aria-pressed="true" data-text="ui.dialogue_e154ab04"></button>
+              <button type="button" aria-controls="goal-view" aria-pressed="false" data-text="ui.goal_activity"></button>
+              <button type="button" aria-controls="shared-chat-view" aria-pressed="false" data-text="server.shared_chat"></button>
+            </div>
+            <div id="dialogue-view">
+              <ol id="messages" class="chat-messages"></ol>
+              <form id="chat">
+                <label>
+                  <span data-text="server.message"></span>
+                  <textarea name="body" maxlength="4000" rows="3" required></textarea>
+                </label>
+                <div><button class="primary" type="submit" data-text="server.send"></button></div>
+              </form>
+            </div>
+            <div id="goal-view" hidden>
+              <p id="goal-text" class="chat-body"></p>
+            </div>
+            <div id="shared-chat-view" hidden>
+              <p id="shared-chat-status" role="status" hidden></p>
+              <ol id="shared-messages" class="chat-messages" role="log"></ol>
+              <form id="shared-chat">
+                <label>
+                  <span data-text="server.message"></span>
+                  <textarea name="body" maxlength="4000" rows="3" required></textarea>
+                </label>
+                <div><button class="primary" type="submit" data-text="server.send"></button></div>
+              </form>
+            </div>
           </section>
           <details class="panel">
             <summary data-text="server.settings"></summary>
+            <form id="shared-chat-permission" hidden>
+              <label class="inline">
+                <input id="manager-chat-read" type="checkbox">
+                <span data-text="server.manager_chat_read"></span>
+              </label>
+              <div><button type="submit" data-text="ui.save_changes_c6c74561"></button></div>
+            </form>
             <pre id="settings"></pre>
           </details>
         </div>
