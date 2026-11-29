@@ -35,11 +35,17 @@
     }
   ],
   "win": {
+    "files": [
+      "src/**/*",
+      "!node_modules/onnxruntime-node/bin/napi-v6/{darwin,linux}/**/*",
+      "!node_modules/onnxruntime-node/bin/napi-v6/win32/!(${arch})/**/*"
+    ],
     "target": [
       "nsis"
     ]
   },
   "nsis": {
+    "differentialPackage": false,
     "oneClick": false,
     "perMachine": false,
     "allowElevation": false,
