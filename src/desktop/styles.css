@@ -1578,6 +1578,13 @@ pre { max-height: 290px; margin: 0; overflow: auto; background: var(--lane); pad
 #provider-limits .limits-overview { margin-bottom: var(--surface-section-gap); color: var(--muted); }
 #provider-limits .limits-window + :is(.limits-window, .limits-reset-count),
 #provider-limits section + [role="status"] { margin-top: var(--surface-section-gap); }
+#provider-limits .limits-reset-count {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+#provider-limits .limits-account-reset { flex-shrink: 0; }
 #provider-limits .limits-reset-credits {
   margin: 4px 0 0;
   padding-inline-start: 20px;
