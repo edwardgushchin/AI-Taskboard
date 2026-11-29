@@ -71,7 +71,7 @@ function builtinPackage(key: string) {
   return { expert, files };
 }
 
-type LibraryEntry = { repo: string; path: string; commit: string; url: string };
+type LibraryEntry = { repo: string; path: string; commit?: string; url?: string };
 function skillLibrary() {
   return readJson(join(expertAssets(), "library.json")) as Record<string, LibraryEntry>;
 }
@@ -124,10 +124,27 @@ const previousBuiltinProfiles = new Map([
   ]],
 ]);
 
+function removePreviousBuiltinProfile(path: string, key: string) {
+  const known = previousBuiltinProfiles.get(key);
+  const file = toNamespacedPath(path);
+  if (!known || !lstatSync(file, { throwIfNoEntry: false })?.isFile()) return;
+  const digest = createHash("sha256").update(readFileSync(file)).digest("hex");
+  if (known.includes(digest)) unlinkSync(file);
+}
+
+const newSecurityExpertIds = new Set(["cloud-security-engineer", "iam-specialist"]);
+
+function usesBuiltinStorage(store: BoardStore, key: string, builtins: Set<string>) {
+  if (!builtins.has(key)) return false;
+  // A board may have assigned one of these IDs before the role was shipped.
+  return !newSecurityExpertIds.has(key) || !exists(join(expertFolder(store, key, false), "expert.json"));
+}
+
 function removeMatchingTree(path: string, source: string) {
   const entry = lstatSync(toNamespacedPath(path), { throwIfNoEntry: false });
   if (!entry) return;
-  const shipped = lstatSync(toNamespacedPath(source));
+  const shipped = lstatSync(toNamespacedPath(source), { throwIfNoEntry: false });
+  if (!shipped) return;
   if (entry.isFile() && shipped.isFile() && entry.size === shipped.size) {
     removeMatchingFile(path, readFileSync(toNamespacedPath(source)));
   } else if (entry.isDirectory() && shipped.isDirectory()) {
@@ -149,7 +166,7 @@ function pruneLegacySkills(expertPath: string, profiles: Expert[], packages: Map
   if (lstatSync(cache, { throwIfNoEntry: false })?.isDirectory()) {
     for (const entry of readdirSync(toNamespacedPath(cache), { withFileTypes: true })) {
       const source = packages.get(entry.name);
-      if (!entry.isDirectory() || !source) continue;
+      if (!entry.isDirectory() || !source?.commit) continue;
       const legacy = join(cache, entry.name);
       removeMatchingFile(join(legacy, ".ready"), Buffer.from(source.commit));
       removeMatchingTree(legacy, join(expertAssets(), "library", repositoryName(source)));
@@ -173,10 +190,25 @@ function pruneLegacySkills(expertPath: string, profiles: Expert[], packages: Map
 export function migrateExperts(store: BoardStore) {
   const root = expertRoot(store, false);
   const marker = join(store.location.directory, "expert-storage-v1");
-  if (exists(marker) || !exists(root)) return;
+  if (!exists(marker) && exists(root)) {
+    migrateLegacyExperts(store, root);
+    writeAtomic(marker, "1\n");
+  }
+  const upgrade = join(store.location.directory, "expert-storage-v2");
+  if (exists(upgrade) || !exists(expertRoot(store, true))) return;
+  // v1 compared against the current checkout, so it could preserve a stock
+  // profile as an override when the copied profile used other line endings.
+  for (const key of previousBuiltinProfiles.keys()) {
+    removePreviousBuiltinProfile(join(expertFolder(store, key, true), "expert.json"), key);
+  }
+  writeAtomic(upgrade, "2\n");
+}
+
+function migrateLegacyExperts(store: BoardStore, root: string) {
   directory(root);
   const builtins = builtinIds();
-  const packages = new Map(Object.values(skillLibrary()).map(source => [repositoryName(source) + "-" + source.commit, source]));
+  const packages = new Map(Object.values(skillLibrary()).filter(source => source.commit)
+    .map(source => [repositoryName(source) + "-" + source.commit, source]));
   let backup: string | undefined;
   function preserve(path: string, key: string, name?: string) {
     if (!backup) {
@@ -192,25 +224,20 @@ export function migrateExperts(store: BoardStore) {
     const key = entry.name;
     const path = join(root, key);
     const profile = join(path, "expert.json");
-    const builtin = builtins.has(key);
     if (!entry.isDirectory() || !identifier.test(key)) {
       preserve(path, key);
       continue;
     }
     const expert = migrationProfile(profile, key);
+    const builtin = usesBuiltinStorage(store, key, builtins);
     const shipped = builtin ? builtinPackage(key).expert : undefined;
     pruneLegacySkills(path, [expert, shipped].filter(profile => profile !== undefined), packages);
     if (shipped) {
       removeMatchingFile(profile, Buffer.from(JSON.stringify(shipped, null, 2) + "\n"));
+      removePreviousBuiltinProfile(profile, key);
       if (expert && exists(profile)) {
-        const previous = previousBuiltinProfiles.get(key);
-        const digest = previous && createHash("sha256").update(readFileSync(profile)).digest("hex");
-        if (digest && previous?.includes(digest)) {
-          unlinkSync(toNamespacedPath(profile));
-        } else {
-          const override = join(expertFolder(store, key, true, true), "expert.json");
-          if (!exists(override)) renameSync(toNamespacedPath(profile), toNamespacedPath(override));
-        }
+        const override = join(expertFolder(store, key, true, true), "expert.json");
+        if (!exists(override)) renameSync(toNamespacedPath(profile), toNamespacedPath(override));
       }
     }
     if (expert && !builtin) {
@@ -223,7 +250,6 @@ export function migrateExperts(store: BoardStore) {
       rmdirSync(path);
     }
   }
-  writeAtomic(marker, "1\n");
 }
 export function listExperts(store: BoardStore, query = "") {
   migrateExperts(store);
@@ -232,7 +258,7 @@ export function listExperts(store: BoardStore, query = "") {
   const custom = exists(root) ? readdirSync(root).filter(key => identifier.test(key)) : [];
   const needle = query.toLocaleLowerCase();
   return [...new Set([...builtins, ...custom])].sort().flatMap(key => {
-    const builtin = builtins.has(key);
+    const builtin = usesBuiltinStorage(store, key, builtins);
     const expert = storedProfile(store, key, builtin) ?? (builtin ? builtinManifest(key) : undefined);
     if (!expert) return [];
     return (expert.id + " " + expert.name + " " + expert.group).toLocaleLowerCase().includes(needle)
@@ -250,7 +276,7 @@ function storedExpert(store: BoardStore, key: string, builtin: boolean) {
 export function readExpert(store: BoardStore, key: string, enabled = true): Expert {
   key = id(key);
   migrateExperts(store);
-  const expert = storedExpert(store, key, builtinIds().has(key));
+  const expert = storedExpert(store, key, usesBuiltinStorage(store, key, builtinIds()));
   if (!expert) throw new TaskboardError("EXPERT_NOT_FOUND", "Unknown expert: " + key);
   if (enabled && !expert.enabled) throw new TaskboardError("EXPERT_DISABLED", "Expert is disabled: " + key);
   return expert;
@@ -258,7 +284,7 @@ export function readExpert(store: BoardStore, key: string, enabled = true): Expe
 export function saveExpert(store: BoardStore, input: Record<string, unknown>) {
   const expert = validate({ ...input, version: 1, revision: input.revision ?? 1 });
   migrateExperts(store);
-  const builtin = builtinIds().has(expert.id);
+  const builtin = usesBuiltinStorage(store, expert.id, builtinIds());
   const previous = storedExpert(store, expert.id, builtin);
   if (previous) {
     if (input.revision !== previous.revision) throw new TaskboardError("REVISION_CONFLICT", "The expert changed. Reload it.");
@@ -275,7 +301,7 @@ export function saveExpert(store: BoardStore, input: Record<string, unknown>) {
   return expert;
 }
 function inlineSkillPath(store: BoardStore, expertId: string, skill: ExpertSkill) {
-  const builtin = builtinIds().has(expertId);
+  const builtin = usesBuiltinStorage(store, expertId, builtinIds());
   if (builtin) {
     const shipped = builtinPackage(expertId);
     const file = shipped.files.get(skill.id);

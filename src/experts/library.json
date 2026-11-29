@@ -442,11 +442,9 @@
   },
   "openai--plugins--plugins--codex-security--skills--threat-model": {
     "id": "openai--plugins--plugins--codex-security--skills--threat-model",
-    "repo": "openai/plugins",
-    "path": "plugins/codex-security/skills/threat-model/SKILL.md",
-    "commit": "d420d13051bffe4543ed39e30fa46b87148e47dd",
-    "sha256": "42568e50c787c4c0bfb9495ad67e72ab6c1a951bb910ecba2c67cff8961c4d56",
-    "url": "https://github.com/openai/plugins/blob/d420d13051bffe4543ed39e30fa46b87148e47dd/plugins/codex-security/skills/threat-model/SKILL.md",
+    "repo": "ai-taskboard",
+    "path": "skills/threat-model/SKILL.md",
+    "sha256": "37b41b7d8b4bd6811a2cc99d03b7e5f7b9ba7eb406901b651a324a9b34bbac9a",
     "frontmatter_name": "threat-model"
   },
   "trailofbits--skills--plugins--differential-review--skills--differential-review": {
