@@ -58,6 +58,23 @@ app.whenReady().then(async () => {
     `);
     await evaluate("uiReady");
     await check(`document.querySelectorAll('.expert-list > button').length === ${catalog.length}`, "all bundled specializations are searchable in settings");
+    await evaluate(`
+      const search = document.querySelector('.expert-search');
+      search.value = 'Геймдизайнер';
+      search.dispatchEvent(new Event('input'));
+    `);
+    await check(`document.querySelectorAll('.expert-list > button').length === 1 &&
+      document.querySelector('.expert-list > button').textContent.includes('Геймдизайнер')`,
+      "Game Designer has a separate result in settings");
+    await evaluate("document.querySelector('.expert-list > button').click(); void 0;");
+    await settled();
+    await check(`calls.some(call => call.action === 'expert-get' && call.input.expertId === 'game-designer') &&
+      [...body.querySelectorAll('.expert-skill input')].some(input => input.value === 'Game Designer') &&
+      body.querySelector('[name=prompt]').value.includes('Передавай реализацию на движке')`,
+      "the Game Designer editor shows the bundled skill and the handoff to game development");
+    writeFileSync(join(artifacts, "game-designer-settings.png"), (await window.webContents.capturePage()).toPNG());
+    await evaluate("expertSettings(); void 0;");
+    await settled();
     await evaluate("document.querySelector('.expert-search').value='game-qa-tester'; document.querySelector('.expert-search').dispatchEvent(new Event('input')); void 0;");
     await check("document.querySelectorAll('.expert-list > button').length === 1", "Game QA tester is searchable by its catalog ID");
     await evaluate("document.querySelector('.expert-list > button').click(); void 0;");
