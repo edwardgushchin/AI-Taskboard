@@ -104,10 +104,36 @@ export function recoverWorklogTransactions(root: string) {
     const { live } = paths(root, month);
     if (version(live) && exists(live + "-journal")) {
       using db = new DatabaseSync(live);
-      db.prepare("SELECT id FROM blocks LIMIT 1").get();
+      db.prepare("SELECT name FROM sqlite_schema LIMIT 1").get();
     }
   }
 }
+
+// A process can die after ATTACH creates the file and before it creates blocks.
+// Only an empty schema without any accepted identities is safe to skip.
+function hasBlocks(root: string, month: string, db: DatabaseSync) {
+  if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'blocks'").get()) return true;
+  using identities = catalog(root);
+  if (db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get() ||
+      identities.prepare("SELECT 1 FROM identities WHERE month = ? LIMIT 1").get(month)) {
+    throw new Error("Missing Worklog blocks table for " + month + ".");
+  }
+  return false;
+}
+
+class RestoreWorklogMonth extends Error {
+  readonly month: string;
+  readonly version: string;
+
+  constructor(month: string, version: string) {
+    super("The archived Worklog month must be prepared before writing.");
+    this.month = month;
+    this.version = version;
+  }
+}
+
+type PreparedMonth = { month: string; path: string; version: string };
+type WorklogInsertOptions = { replay?: boolean; supersedes?: readonly string[] };
 
 // Ignore the delivery time on a retry. Keep the original bytes in the monthly database.
 function identityDigest(text: string) {
@@ -115,9 +141,7 @@ function identityDigest(text: string) {
 }
 
 // Caller holds the journal lock. The catalog and monthly writes commit together.
-export function insertWorklogBlocks(root: string, blocks: WorklogBlock[], options: {
-  replay?: boolean; supersedes?: readonly string[]; restored?: { month: string; bytes: Buffer; version: string };
-} = {}) {
+function insertWorklogBlocks(root: string, blocks: WorklogBlock[], options: WorklogInsertOptions, prepared?: PreparedMonth) {
   const month = blocks[0]?.day.slice(0, 7);
   if (!month || blocks.some(block => block.day.slice(0, 7) !== month)) {
     throw new Error("Expected one Worklog month per transaction.");
@@ -160,7 +184,13 @@ export function insertWorklogBlocks(root: string, blocks: WorklogBlock[], option
         using image = new DatabaseSync(path);
         verify(image);
       } else {
-        withImage(gunzipSync(readBinary(path)), verify);
+        const archived = version(path);
+        if (!archived) throw new Error("Missing Worklog archive for " + previousMonth + ".");
+        if (prepared?.month !== previousMonth || prepared.version !== archived) {
+          throw new RestoreWorklogMonth(previousMonth, archived);
+        }
+        using image = new DatabaseSync(prepared.path, { readOnly: true });
+        verify(image);
       }
     }
     return { path, added: 0 };
@@ -173,10 +203,10 @@ export function insertWorklogBlocks(root: string, blocks: WorklogBlock[], option
   if (!version(live)) {
     const archived = version(archive);
     if (archived) {
-      const prepared = options.restored;
-      const bytes = prepared?.month === month && prepared.version === archived
-        ? prepared.bytes : gunzipSync(readBinary(archive));
-      writeAtomic(live, bytes);
+      if (prepared?.month !== month || prepared.version !== archived) {
+        throw new RestoreWorklogMonth(month, archived);
+      }
+      renameSync(prepared.path, live);
     }
   }
   db.prepare("ATTACH DATABASE ? AS journal").run(live);
@@ -208,11 +238,52 @@ export function insertWorklogBlocks(root: string, blocks: WorklogBlock[], option
   return { path: live, added: missing.length };
 }
 
-export function prepareWorklogMonth(root: string, month: string) {
-  const { live, archive } = paths(root, month);
-  if (exists(live)) return;
-  const archived = version(archive);
-  if (archived) return { month, version: archived, bytes: gunzipSync(readBinary(archive)) };
+export function writeWorklogBlocks(root: string, blocks: WorklogBlock[], options: WorklogInsertOptions = {}) {
+  const attempt = (prepared?: PreparedMonth) => {
+    try {
+      return withLock(root, () => insertWorklogBlocks(root, blocks, options, prepared));
+    } catch (error) {
+      if (!(error instanceof RestoreWorklogMonth)) throw error;
+      return error;
+    }
+  };
+  let result = attempt();
+  while (result instanceof RestoreWorklogMonth) {
+    const request = result;
+    const restores = join(root, ".restore-work");
+    const control = join(restores, request.month);
+    directory(restores, true);
+    directory(control, true);
+    result = withLock(control, () => {
+      const current = attempt();
+      if (!(current instanceof RestoreWorklogMonth)) return current;
+      const { archive } = paths(root, current.month);
+      const staged = join(control, "month.sqlite");
+      // This directory is private to the month and guarded across processes.
+      // The previous process may have died with a partially written image.
+      for (const name of readdirSync(control)) {
+        if (name === "month.sqlite" || /^\.month\.sqlite\.[0-9a-f-]{36}\.tmp$/.test(name)) {
+          const abandoned = join(control, name);
+          if (version(abandoned)) removeFile(abandoned);
+        }
+      }
+      let packed: Buffer;
+      try {
+        packed = readBinary(archive);
+      } catch (error) {
+        // The live file or another generation may have won before opening gzip.
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT" || version(archive) === current.version) throw error;
+        return attempt();
+      }
+      try {
+        writeAtomic(staged, gunzipSync(packed));
+        return attempt({ month: current.month, path: staged, version: current.version });
+      } finally {
+        removeFile(staged);
+      }
+    });
+  }
+  return result;
 }
 
 export function readWorklogBlocks(root: string, options: { month?: string; search?: string; taskId?: string } = {}) {
@@ -238,7 +309,7 @@ export function readWorklogBlocks(root: string, options: { month?: string; searc
       recoverWorklogTransactions(root);
       if (version(live)) {
         using db = new DatabaseSync(live);
-        return read(db);
+        if (hasBlocks(root, month, db)) return read(db);
       }
       if (version(archive)) return readBinary(archive);
       return [];
@@ -273,9 +344,11 @@ async function archiveClosedMonths(root: string, currentMonth: string) {
       if (!version(live)) return;
       // Opening read-write recovers a hot journal before taking the snapshot.
       recoverWorklogTransactions(root);
-      using db = new DatabaseSync(live);
-      db.prepare("SELECT id FROM blocks LIMIT 1").get();
-      return version(live);
+      {
+        using db = new DatabaseSync(live);
+        if (hasBlocks(root, month, db)) return version(live);
+      }
+      removeFile(live);
     });
     if (!prior) continue;
     let bytes: Buffer;

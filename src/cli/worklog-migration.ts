@@ -3,7 +3,7 @@ import { globSync, lstatSync, readdirSync, rmdirSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { directory, exists, locateBoard, readBinary, removeFile, withLock, writeAtomic, writeJson } from "./storage.ts";
-import { insertWorklogBlocks, readWorklogBlocks, scheduleWorklogArchive, WorklogConflict, worklogHash } from "./worklog-sqlite.ts";
+import { writeWorklogBlocks, readWorklogBlocks, scheduleWorklogArchive, WorklogConflict, worklogHash } from "./worklog-sqlite.ts";
 import type { WorklogBlock } from "./worklog-sqlite.ts";
 
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -116,7 +116,7 @@ function migrateLocked(project: string, root: string, sources?: string[]) {
   const monthly = [];
   for (const [month, blocks] of [...months].sort(([a], [b]) => a.localeCompare(b))) {
     if (!blocks.length) continue;
-    const { path: destination, added } = insertWorklogBlocks(root, blocks);
+    const { path: destination, added } = writeWorklogBlocks(root, blocks);
     const digest = createHash("sha256");
     for (const block of [...blocks].sort((a, b) => a.id.localeCompare(b.id))) {
       digest.update(block.id + "\0" + worklogHash(block.text) + "\n");
@@ -127,6 +127,12 @@ function migrateLocked(project: string, root: string, sources?: string[]) {
 }
 
 const manifestPath = (root: string) => join(root, "markdown-migration.json");
+
+function withMigrationLock<T>(root: string, action: () => T) {
+  const control = join(root, ".migration-work");
+  directory(control, true);
+  return withLock(control, action);
+}
 
 function saveManifest(root: string, result: ReturnType<typeof migrateLocked>) {
   writeJson(manifestPath(root), {
@@ -143,7 +149,7 @@ export function ensureWorklogSqlite(project: string, root = join(project, ".task
   directory(dirname(root));
   directory(root, true);
   if (exists(manifestPath(root))) return root;
-  withLock(root, () => {
+  withMigrationLock(root, () => {
     if (!exists(manifestPath(root))) saveManifest(root, migrateLocked(project, root));
   });
   return root;
@@ -154,7 +160,7 @@ export function migrateWorklog(project: string, sources?: string[]) {
   const root = join(location.directory, "worklog");
   directory(location.directory);
   directory(root, true);
-  const report = withLock(root, () => {
+  const report = withMigrationLock(root, () => {
     if (sources && !exists(manifestPath(root))) saveManifest(root, migrateLocked(location.root, root));
     const result = migrateLocked(location.root, root, sources);
     if (!sources) saveManifest(root, result);

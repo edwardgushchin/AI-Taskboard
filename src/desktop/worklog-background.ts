@@ -1,13 +1,10 @@
 import { Worker } from "node:worker_threads";
 import { join } from "node:path";
-import { hasClosedWorklog } from "../cli/worklog-sqlite.ts";
+import { hasClosedWorklog, worklogMonth } from "../cli/worklog-sqlite.ts";
 import { InvalidWorklogSubmission } from "./board-worklog.ts";
 import type { WorklogSaved, WorklogWrite } from "./board-worklog.ts";
 
-let worker: Worker | undefined;
-let next = 0;
 type Receipt = ReturnType<typeof Promise.withResolvers<WorklogSaved | undefined>>;
-const pending = new Map<number, Receipt & { project: string }>();
 const archiving = new Set<string>();
 
 export function backgroundWorklogArchive(project: string) {
@@ -25,10 +22,28 @@ export function backgroundWorklogArchive(project: string) {
   }
 }
 
-export function backgroundWorklog(request: WorklogWrite) {
-  try {
-    if (!worker) {
-      const instance = worker = new Worker(new URL("./worklog-worker.ts", import.meta.url), { execArgv: [] });
+function writer(closed: boolean) {
+  let worker: Worker | undefined;
+  let next = 0;
+  const pending = new Map<number, Receipt & { project: string }>();
+  return (request: WorklogWrite) => {
+    try {
+      worker ??= start();
+      const id = ++next;
+      const receipt = Promise.withResolvers<WorklogSaved | undefined>();
+      worker.ref();
+      worker.postMessage({ id, ...request });
+      pending.set(id, { ...receipt, project: request.project });
+      return receipt.promise;
+    } catch (error) {
+      if (!pending.size) worker?.unref();
+      return Promise.reject(error);
+    }
+
+    function start() {
+      const instance = new Worker(new URL("./worklog-worker.ts", import.meta.url), {
+        execArgv: [], workerData: { closed },
+      });
       const fail = (error: Error) => {
         if (worker !== instance) return;
         worker = undefined;
@@ -46,17 +61,26 @@ export function backgroundWorklog(request: WorklogWrite) {
           receipt.resolve(saved);
           backgroundWorklogArchive(receipt.project);
         }
-        if (!pending.size) instance.unref();
+        if (!pending.size) {
+          if (closed) {
+            worker = undefined;
+            void instance.terminate();
+          } else {
+            instance.unref();
+          }
+        }
       });
+      return instance;
     }
-    const id = ++next;
-    const receipt = Promise.withResolvers<WorklogSaved | undefined>();
-    worker.ref();
-    worker.postMessage({ id, ...request });
-    pending.set(id, { ...receipt, project: request.project });
-    return receipt.promise;
-  } catch (error) {
-    if (!pending.size) worker?.unref();
-    return Promise.reject(error);
+  };
+}
+
+const writeCurrent = writer(false);
+const writeClosed = writer(true);
+
+export function backgroundWorklog(request: WorklogWrite) {
+  if (!request.staged) {
+    return Promise.all([writeCurrent(request), writeClosed(request)]).then(() => undefined);
   }
+  return (request.staged.stamp.slice(0, 7) < worklogMonth() ? writeClosed : writeCurrent)(request);
 }

@@ -66,7 +66,8 @@ function inventory(root: string, measure: (path: string) => string, source = fal
   const result: Manifest["inventory"] = [];
   function walk(folder: string, prefix: string): void {
     for (const name of readdirSync(folder).sort()) {
-      if (source && (temporaryFile.test(name) || /^\.lock\.sqlite(?:-|$)/.test(name))) continue;
+      if (source && (temporaryFile.test(name) || /^\.lock\.sqlite(?:-|$)/.test(name) ||
+          (prefix === "worklog/" && name === ".restore-work"))) continue;
       if (!prefix && !folders.has(name) && !files.has(name)) {
         if (source) continue;
         throw new Error("Unexpected item in the backup: " + name);

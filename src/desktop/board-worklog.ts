@@ -4,7 +4,7 @@ import { isAbsolute, join, relative, resolve, win32 } from "node:path";
 import { redactSecrets } from "../cli/redact.ts";
 import { directory, exists, readJson, removeFile, withLock, writeJson } from "../cli/storage.ts";
 import { ensureWorklogSqlite } from "../cli/worklog-migration.ts";
-import { insertWorklogBlocks, prepareWorklogMonth, scheduleWorklogArchive, WorklogConflict, WorklogCorrectionError } from "../cli/worklog-sqlite.ts";
+import { writeWorklogBlocks, scheduleWorklogArchive, WorklogConflict, WorklogCorrectionError, worklogMonth } from "../cli/worklog-sqlite.ts";
 import type { BoardMcpTool } from "./board-mcp.ts";
 import type { CliReply } from "./cli.ts";
 import type { RpcMessage } from "./codex-rpc.ts";
@@ -235,9 +235,8 @@ function save(project: string, staged: Staged, scheduleArchive: boolean) {
     return { id, day, text: renderBlock(staged, entry, id).slice(1) };
   });
   const supersedes = staged.submission.entries.flatMap(entry => entry.supersedes);
-  const restored = prepareWorklogMonth(root, day.slice(0, 7));
   try {
-    const { path } = withLock(root, () => insertWorklogBlocks(root, blocks, { replay: true, supersedes, restored }));
+    const { path } = writeWorklogBlocks(root, blocks, { replay: true, supersedes });
     if (scheduleArchive) scheduleWorklogArchive(root);
     return { recorded: true, staged: false, entry_ids, path };
   } catch (error) {
@@ -291,9 +290,10 @@ export function worklogStorage(project: string, scheduleArchive = true) {
     });
     return commit(path, delivery);
   };
-  const retry = () => {
+  const retry = (closed?: boolean) => {
     if (!exists(pendingRoot)) return;
     try {
+      const month = worklogMonth();
       directory(pendingRoot);
       const files = readdirSync(pendingRoot).filter(name => /^worklog-[0-9a-f]{24}\.json$/.test(name))
         .map(name => {
@@ -303,7 +303,9 @@ export function worklogStorage(project: string, scheduleArchive = true) {
       for (const { path } of files) {
         try {
           const staged = withLock(pendingRoot, () => exists(path) ? recover(path) : undefined);
-          if (staged) commit(path, staged);
+          if (staged && (closed === undefined || (staged.stamp.slice(0, 7) < month) === closed)) {
+            commit(path, staged);
+          }
         } catch (error) {
           console.warn("Could not retry AI Taskboard Worklog:", (error as Error).message);
         }

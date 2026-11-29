@@ -3,12 +3,14 @@ import { test, type TestContext } from "node:test";
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, readdirSync, unlinkSync, existsSync, rmdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as wait } from "node:timers/promises";
 import { boardWorklog, worklogStorage } from "../src/desktop/board-worklog.ts";
 import { migrateWorklog, removeMigratedWorklog } from "../src/cli/worklog-migration.ts";
 import { archiveWorklog, readWorklogBlocks, worklogMonth } from "../src/cli/worklog-sqlite.ts";
+import { backgroundWorklog } from "../src/desktop/worklog-background.ts";
 
 function fixture(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), "taskboard-journal-"));
@@ -77,7 +79,7 @@ test("a blocked background Worklog writer leaves the event loop free and saves t
   assert.ok(!readdirSync(pending).some(name => name.startsWith("worklog-")));
 });
 
-test("migration preserves bytes of blocks, current entries and sources; repeat and conflict", t => {
+test("migration preserves bytes of blocks, current entries and sources; repeat and conflict", async t => {
   const root = fixture(t);
   const source = join(root, ".dev-diary");
   mkdirSync(join(source, "2026", "11"), { recursive: true });
@@ -88,6 +90,18 @@ test("migration preserves bytes of blocks, current entries and sources; repeat a
   assert.equal(first.months[0]?.added, 1);
   assert.equal(read(root), text.slice(text.indexOf("\n\n") + 2));
   assert.equal(migrateWorklog(root).months[0]?.added, 0);
+  const journal = join(root, ".tasks", "worklog");
+  await archiveWorklog(journal, "2026-12");
+  const archivePath = join(journal, "2026-11.sqlite.gz");
+  const deadline = Date.now() + 6000;
+  while (existsSync(join(journal, "2026-11.sqlite")) && Date.now() < deadline) {
+    await wait(20);
+  }
+  assert.equal(existsSync(archivePath), true);
+  const archived = migrateWorklog(root).months[0];
+  assert.equal(archived?.added, 0);
+  assert.equal(archived?.destination, archivePath);
+  assert.equal(archived?.sha256, first.months[0]?.sha256);
   assert.equal(readFileSync(path, "utf8"), text);
   const previous = read(root);
   writeFileSync(path, text.replace("Original content", "Conflicting content"));
@@ -191,4 +205,163 @@ test("archive publication preserves both months across interruption and a late d
   assert.equal(after.length, 2);
   assert.deepEqual(after[0], before[0]);
   assert.equal(storage.persist({ ...base, stamp: worklogMonth() + "-01 03:02 +03:00" }).path, packed);
+});
+
+const delivery = {
+  threadId: "recovery", turnId: "before-crash", stamp: "2000-01-02 10:00 +00:00",
+  role: "executor" as const,
+  submission: { language: "en", entries: [{
+    title: "Verified recovery result",
+    context: ["Context."],
+    timeline: [{ time: null, items: ["Recovered."] }],
+    changes: ["Changed."],
+    decisions: ["Decided."],
+    checks: ["Checked."],
+    next_steps: ["Complete."],
+    artifacts: [],
+    supersedes: [],
+  }] },
+};
+
+test("a crash after SQLite ATTACH leaves accepted history readable and other months archivable", async t => {
+  const project = fixture(t);
+  const root = join(project, ".tasks", "worklog");
+  const storage = worklogStorage(project, false);
+  const accepted = storage.persist({ ...delivery, turnId: "accepted", stamp: "2000-02-02 10:00 +00:00" });
+  const worklog = new URL("../src/desktop/board-worklog.ts", import.meta.url).href;
+  const script = [
+    'import { DatabaseSync } from "node:sqlite";',
+    'const exec = DatabaseSync.prototype.exec;',
+    'DatabaseSync.prototype.exec = function (sql) {',
+    '  if (sql.includes("CREATE TABLE IF NOT EXISTS journal.blocks")) process.exit(77);',
+    '  return exec.call(this, sql);',
+    '};',
+    'const { worklogStorage } = await import(' + JSON.stringify(worklog) + ');',
+    'worklogStorage(' + JSON.stringify(project) + ', false).persist(' + JSON.stringify(delivery) + ');',
+  ].join("\n");
+  const child = spawnSync(process.execPath, ["--disable-warning=ExperimentalWarning", "--input-type=module", "-e", script], {
+    encoding: "utf8", windowsHide: true,
+  });
+  assert.equal(child.status, 77, child.stderr);
+  assert.equal(readFileSync(join(root, "2000-01.sqlite")).length, 0);
+  assert.deepEqual(readWorklogBlocks(root).map(block => block.id), accepted.entry_ids);
+  assert.equal(readWorklogBlocks(root, { search: "RECOVERY" }).length, 1);
+
+  await archiveWorklog(root, "2000-03");
+  assert.equal(existsSync(join(root, "2000-01.sqlite")), false);
+  assert.equal(existsSync(accepted.path + ".gz"), true);
+  assert.deepEqual(readWorklogBlocks(root).map(block => block.id), accepted.entry_ids);
+
+  const restarted = worklogStorage(project, false);
+  restarted.retry();
+  const recovered = restarted.persist(delivery);
+  assert.deepEqual(readWorklogBlocks(root).map(block => block.id), [...recovered.entry_ids, ...accepted.entry_ids]);
+  assert.equal(existsSync(restarted.pendingPath(delivery)), false);
+});
+
+test("current Worklog submissions commit while a closed month waits for its restoration file", async t => {
+  const project = fixture(t);
+  const root = join(project, ".tasks", "worklog");
+  const storage = worklogStorage(project, false);
+  const original = storage.persist(delivery);
+  await archiveWorklog(root);
+  assert.equal(existsSync(original.path + ".gz"), true);
+
+  const control = join(root, ".restore-work", "2000-01");
+  mkdirSync(control, { recursive: true });
+  const lock = new DatabaseSync(join(control, ".lock.sqlite"));
+  lock.exec("BEGIN IMMEDIATE");
+  const late = { ...delivery, turnId: "late" };
+  const lateReceipt = backgroundWorklog({ project, staged: late });
+  let lateFinished = false;
+  void lateReceipt.then(() => { lateFinished = true; }, () => { lateFinished = true; });
+  const current = boardWorklog(project, "manager", undefined, true);
+  try {
+    const deadline = Date.now() + 6000;
+    while (!existsSync(storage.pendingPath(late)) && Date.now() < deadline) {
+      await wait(20);
+    }
+    assert.equal(existsSync(storage.pendingPath(late)), true);
+    assert.equal(existsSync(original.path), false);
+    current.start("concurrent", "current");
+    const timeout = new AbortController();
+    try {
+      const receipt = await Promise.race([
+        current.submit(delivery.submission),
+        wait(6000, undefined, { signal: timeout.signal }).then(() => {
+          throw new Error("Current Worklog writer waited for the closed month.");
+        }),
+      ]);
+      assert.equal(receipt.ok, true);
+      assert.equal(lateFinished, false);
+      assert.equal(readWorklogBlocks(root, { month: worklogMonth() }).length, 1);
+    } finally {
+      timeout.abort();
+    }
+  } finally {
+    lock.close();
+    await lateReceipt;
+    await current.drain();
+  }
+  assert.equal(existsSync(storage.pendingPath(late)), false);
+  assert.equal(readWorklogBlocks(root, { month: "2000-01" }).length, 2);
+  assert.deepEqual(readdirSync(control), [".lock.sqlite"]);
+});
+
+test("synchronizing the restored SQLite image leaves the shared Worklog lock free", async t => {
+  const project = fixture(t);
+  const root = join(project, ".tasks", "worklog");
+  const storage = worklogStorage(project, false);
+  storage.persist(delivery);
+  await archiveWorklog(root);
+  const release = join(project, "release-fsync");
+  const worklog = new URL("../src/desktop/board-worklog.ts", import.meta.url).href;
+  const script = [
+    'import fs from "node:fs";',
+    'import { basename } from "node:path";',
+    'import { syncBuiltinESMExports } from "node:module";',
+    'const open = fs.openSync;',
+    'const sync = fs.fsyncSync;',
+    'let image;',
+    'fs.openSync = function (path, ...args) {',
+    '  const fd = open(path, ...args);',
+    '  if (typeof path === "string" && basename(path).startsWith(".month.sqlite.")) image = fd;',
+    '  return fd;',
+    '};',
+    'fs.fsyncSync = function (fd) {',
+    '  if (fd === image) {',
+    '    fs.writeSync(1, "restoring\\n");',
+    '    const signal = new Int32Array(new SharedArrayBuffer(4));',
+    '    const deadline = Date.now() + 12000;',
+    '    while (!fs.existsSync(' + JSON.stringify(release) + ')) {',
+    '      if (Date.now() > deadline) process.exit(78);',
+    '      Atomics.wait(signal, 0, 0, 20);',
+    '    }',
+    '    image = undefined;',
+    '  }',
+    '  return sync(fd);',
+    '};',
+    'syncBuiltinESMExports();',
+    'const { worklogStorage } = await import(' + JSON.stringify(worklog) + ');',
+    'worklogStorage(' + JSON.stringify(project) + ', false).persist(' +
+      JSON.stringify({ ...delivery, turnId: "late-at-fsync" }) + ');',
+  ].join("\n");
+  const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", "--input-type=module", "-e", script], {
+    windowsHide: true, stdio: ["ignore", "pipe", "inherit"],
+  });
+  const exited = once(child, "close");
+  try {
+    const [message] = await Promise.race([once(child.stdout, "data"), exited]);
+    assert.equal(String(message).trim(), "restoring");
+    const current = storage.persist({
+      ...delivery, turnId: "current-at-fsync", stamp: worklogMonth() + "-01 10:00 +00:00",
+    });
+    assert.deepEqual(readWorklogBlocks(root, { month: worklogMonth() }).map(block => block.id), current.entry_ids);
+    assert.equal(child.exitCode, null);
+  } finally {
+    writeFileSync(release, "");
+    const [code] = await exited;
+    assert.equal(code, 0);
+  }
+  assert.equal(readWorklogBlocks(root, { month: "2000-01" }).length, 2);
 });

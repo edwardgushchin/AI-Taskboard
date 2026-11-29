@@ -12,6 +12,7 @@ import { isRoutingDiscoveryFailure } from "../src/desktop/codex-routing-retry.ts
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { boardProjectRulesPrompt, readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
+import { readProjectWorklog } from "../src/cli/worklog-migration.ts";
 import { reviewModeInstruction } from "../src/desktop/chat-actions.ts";
 import { codexThreadPattern } from "../src/cli/model.ts";
 import { CodexTokenUsage } from "../src/desktop/codex-token-usage.ts";
@@ -134,7 +135,7 @@ test("task discussion streams task usage before success, provider failure, or a 
             body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "worklog_record", arguments: args } }) });
           const reply = JSON.parse((await response.json()).result.content[0].text);
           if (!reply.ok) throw new Error(JSON.stringify(reply));
-          require("node:fs").writeFileSync("worklog-path", reply.data.path);
+          require("node:fs").writeFileSync("worklog-receipt.json", JSON.stringify(reply.data));
         }
         if (outcome === "closed") { process.stdin.destroy(); return; }
         if (outcome.startsWith("review")) {
@@ -206,8 +207,13 @@ test("task discussion streams task usage before success, provider failure, or a 
       assert.deepEqual(Array.from(activity, item => item.id), ["commentary", "tool", "final"]);
       assert.equal(activity[1]?.title, "task_review_diff");
       if (outcome === "review") {
-        const diaryPath = readFileSync(join(folder, "worklog-path"), "utf8");
-        assert.match(readFileSync(diaryPath, "utf8"), /Reviewed the task[\s\S]*<!-- ai-taskboard-role:reviewer T-0001 -->/);
+        const receipt = JSON.parse(readFileSync(join(folder, "worklog-receipt.json"), "utf8"));
+        assert.equal(receipt.recorded, true);
+        assert.equal(receipt.staged, false);
+        const authored = readProjectWorklog(folder, { taskId: "T-0001" });
+        assert.equal(authored.length, 1);
+        assert.deepEqual(authored.map(block => block.id), receipt.entry_ids);
+        assert.match(authored[0]!.text, /Reviewed the task[\s\S]*<!-- ai-taskboard-role:reviewer T-0001 -->/);
         assert.equal(reports.length, 1);
         assert.deepEqual(Array.from(reports[0].records, record => record.totalTokens), [120, 120]);
       }
