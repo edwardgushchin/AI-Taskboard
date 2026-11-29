@@ -605,7 +605,7 @@ if (!process.versions.electron) {
         action: "boardCommand", command: "cancel", id: cancel.id, input: { reason: "Cancel from application" },
       });
       assert.equal(cancelledFromApp.data?.status, "cancelled", JSON.stringify(cancelledFromApp));
-      assert.equal(existsSync(cancel.file), false);
+      await wait(() => !existsSync(cancel.file), "artifact removal after application cancellation");
       const release = registerRuntime(project, { kind: "slot", role: "executor", task: archive.id });
       assert.ok(release);
       try {
@@ -616,7 +616,7 @@ if (!process.versions.electron) {
       }
       const archivedFromApp = await restarted.ask({ action: "boardCommand", command: "archive-cancelled" });
       assert.ok(archivedFromApp.data?.archived.includes(archive.id), JSON.stringify(archivedFromApp));
-      assert.equal(existsSync(archive.file), false);
+      await wait(() => !existsSync(archive.file), "artifact removal after application archival");
       record("PASS: application cancellation and archival remove review evidence with auto mode off and exhausted provider quota");
       if (output) {
         mkdirSync(output, { recursive: true });
