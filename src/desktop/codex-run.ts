@@ -223,8 +223,18 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   }
   const requestTool = { name: "task_tool_request", description: "Request a missing provider MCP tool for this task. The manager receives a question. Assignment requires a restarted task run; provider permissions still apply.",
     inputSchema: { type: "object", properties: { server: { type: "string" }, tool: { type: "string" }, reason: { type: "string" } }, required: ["server", "tool", "reason"], additionalProperties: false } };
-  const accessTool = { name: "task_request_executor_access", description: "Request full host access for the current execution. Describe the required operation and the sandbox error. On approval the board applies access and continues the same work automatically.",
-    inputSchema: { type: "object", properties: { reason: { type: "string", minLength: 1, maxLength: 3000 } }, required: ["reason"], additionalProperties: false } };
+  const accessTool = {
+    name: "task_request_executor_access",
+    description: "Request full host access for the current execution. Describe the required operation and the sandbox error. " +
+      "For a network operation, include the source without credentials and why the operation needs host access. " +
+      "On approval the board applies access and continues the same work automatically.",
+    inputSchema: {
+      type: "object",
+      properties: { reason: { type: "string", minLength: 1, maxLength: 3000 } },
+      required: ["reason"],
+      additionalProperties: false,
+    },
+  };
   const tools = [worklogTool, checkWaitTool, requestTool, executorResultTool, githubReadTool, milestonesListTool, githubCreateMilestoneTool, githubSetMilestoneDueTool, ...executorExpertTools];
   if (task.schedule) tools.push(recurringChildTool);
   if (desktopProfile && !fullAccess) tools.push(accessTool);
