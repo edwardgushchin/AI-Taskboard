@@ -244,6 +244,7 @@ async function run() {
     globalThis.queueProvider = async (...args) => {
       if (args[2] !== "Keep chat active") return provider(...args);
       const session = args[8];
+      session.onTurnAccepted("10000000-0000-0000-0000-000000000001", "fixture-active-turn");
       session.onControl({ interrupt() {}, async steer(text, images, id) {
         if (text === "Edited text") {
           steeringStarted.resolve(id);

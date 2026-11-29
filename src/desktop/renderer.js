@@ -2221,6 +2221,8 @@ function draftComposer() {
   let sendingQueuedMessage = false;
   let active;
   let managerRun;
+  let startingDialogue;
+  let managerQuotaWaiting = Boolean(frame.managerQuotaWaiting);
   let managerBusy = false;
   let queueRetry;
   let recoveryTimer;
@@ -4054,11 +4056,12 @@ function draftComposer() {
       job.handle.draggable = !job.inFlight;
       job.handle.setAttribute("aria-disabled", String(Boolean(job.inFlight)));
     }
+    const waitingForQuota = managerQuotaWaiting && !job.goal && !job.failed;
     if (job.inFlight) {
-      status.append(element("span", () => t("ui.sending_15dba7c5")));
+      status.append(element("span", () => t(waitingForQuota ? "task_chat.waiting_for_limit" : "ui.sending_15dba7c5")));
       return;
     }
-    if (job.waitForBudget) {
+    if (job.waitForBudget || waitingForQuota) {
       status.append(element("span", () => t("task_chat.waiting_for_limit")));
     }
     if (job.failed) {
@@ -4153,11 +4156,11 @@ function draftComposer() {
     edit.focus({ preventScroll: true });
   }
   async function sendQueuedNow(job) {
-    if (disposed || sendingQueuedMessage || job.sending || job.editing || !queued.includes(job)) return;
+    if (disposed || managerQuotaWaiting || sendingQueuedMessage || job.sending || job.editing || !queued.includes(job)) return;
     const turn = active;
     if (!turn) {
       await loadHistory()?.catch(() => {});
-      if (disposed || !queued.includes(job) || job.sending || job.editing) return;
+      if (disposed || managerQuotaWaiting || !queued.includes(job) || job.sending || job.editing) return;
       if (active) return sendQueuedNow(job);
       await moveQueueJob(job);
       return;
@@ -4173,6 +4176,11 @@ function draftComposer() {
       if (disposed) return;
       const result = await api.boardRequest(job.request, pasted, project, false, true, job.id);
       if (disposed) return;
+      if (!result.ok && result.error.code === "BOARD_QUEUE_QUOTA") {
+        turn.deliveries.delete(job.id);
+        renderQueuedActions(job);
+        return;
+      }
       if (!result.ok) throw new Error(boardError(result.error));
       const index = queued.indexOf(job);
       if (index >= 0) queued.splice(index, 1);
@@ -4250,6 +4258,17 @@ function draftComposer() {
     managerBusy = Boolean(busy);
     if (!managerBusy) sendNext();
   };
+  editor.acceptDialogue = id => {
+    if (startingDialogue?.id === id) startingDialogue.show();
+  };
+  editor.updateManagerQuota = waiting => {
+    if (disposed || managerQuotaWaiting === waiting) return;
+    managerQuotaWaiting = waiting;
+    for (const job of queued) {
+      if (!job.goal && !job.editing) renderQueuedActions(job);
+    }
+    if (!waiting) sendNext();
+  };
   editor.updateManagerWork = run => {
     if (disposed) return;
     if (run !== undefined) managerWork = run;
@@ -4260,7 +4279,7 @@ function draftComposer() {
   };
   function sendWorkNext() {
     const next = queued.find(job => job.goal);
-    if (disposed || refreshingQueue || movingQueue || queueRetry || workBudgetRetry || managerBusy || active || startingWork ||
+    if (disposed || refreshingQueue || movingQueue || queueRetry || workBudgetRetry || managerBusy || active || startingDialogue || startingWork ||
         !next || next.failed || next.editing || next.sending || next.inFlight) return;
     startingWork = true;
     syncViews();
@@ -4330,18 +4349,31 @@ function draftComposer() {
     clearTimeout(recoveryTimer);
     sendWorkNext();
     const next = queued.find(job => !job.goal && !job.failed);
-    if (disposed || queueRetry || managerBusy || active || sendingQueuedMessage || !next || next.editing || next.sending || next.inFlight) return;
+    if (disposed || managerQuotaWaiting || queueRetry || managerBusy || active || startingDialogue ||
+        sendingQueuedMessage || !next || next.editing || next.sending || next.inFlight) return;
     if (next.retryAt > Date.now()) {
       recoveryTimer = setTimeout(sendNext, next.retryAt - Date.now());
       return;
     }
-    queued.splice(queued.indexOf(next), 1);
     const { request, goal, submitted } = next;
-    next.row?.remove();
-    const entry = next.recovery || next.historyPending ? undefined :
-      next.entry ?? chatMessage("user", request, next.messageFiles, true, false, next.id);
-    const turn = beginTurn(next.id, entry);
-    const { container, thinking } = turn;
+    next.sending = true;
+    let turn;
+    let index;
+    let followingRow;
+    const show = () => {
+      if (!turn && !disposed) {
+        index = queued.indexOf(next);
+        queued.splice(index, 1);
+        followingRow = next.row.nextElementSibling;
+        next.row.remove();
+        const entry = next.recovery || next.historyPending ? undefined :
+          next.entry ?? chatMessage("user", request, next.messageFiles, true, false, next.id);
+        turn = beginTurn(next.id, entry);
+      }
+      return turn;
+    };
+    startingDialogue = { id: next.id, show };
+    if (next.recovery || next.historyPending) show();
     let accepted = false;
     let deferred = false;
     let orderChanged = false;
@@ -4352,6 +4384,7 @@ function draftComposer() {
       const pasted = await pasteFiles(submitted);
       if (disposed) return;
       const result = await api.boardRequest(request, pasted, project, goal, false, next.id);
+      if (disposed) return;
       if (!result.ok && result.error.code === "BOARD_QUEUE_CHANGED") {
         orderChanged = deferred = true;
         return;
@@ -4361,6 +4394,10 @@ function draftComposer() {
         retryQueue();
         return;
       }
+      if (!result.ok && result.error.code === "BOARD_QUEUE_QUOTA") {
+        deferred = true;
+        return;
+      }
       if (!result.ok && result.error.code === "BOARD_WAIT_CANCELLED") return;
       if (!result.ok) throw new Error(boardError(result.error));
       const { answer, error, items = [], keepQueued } = result.data;
@@ -4368,6 +4405,8 @@ function draftComposer() {
       recoveryDeferred = Boolean(result.data.recoveryDeferred);
       if (recoveryDeferred) return;
       persistedError = accepted && Boolean(error);
+      if (!turn && !answer && !error && !items.length) return;
+      const { container } = show();
       dialogueViewport.update(() => {
         renderTurn(turn, items, true, Boolean(error));
         updateUnreadMessages();
@@ -4381,18 +4420,24 @@ function draftComposer() {
     })().catch(error => {
       message(error.message);
     }).finally(() => {
-      dialogueViewport.update(() => {
-        thinking.remove();
-        if (!container.childElementCount) container.remove();
-      });
-      active = undefined;
-      busy(false);
-      syncGoal();
+      startingDialogue = undefined;
+      next.sending = false;
+      if (turn) {
+        const { thinking, container } = turn;
+        dialogueViewport.update(() => {
+          thinking.remove();
+          if (!container.childElementCount) container.remove();
+        });
+        active = undefined;
+        busy(false);
+        syncGoal();
+      }
       if (disposed) return;
       editor.updateManagerRun(managerRun);
       if (accepted) {
-        releaseSubmittedPreviews(submitted);
-        if (recoveryDeferred || next.recovery || next.historyPending || persistedError || loadingHistory || !container.childElementCount || (historyInvalidated && atEndOfHistory()) ||
+        if (turn) releaseSubmittedPreviews(submitted);
+        else removeWork(next);
+        if (recoveryDeferred || next.recovery || next.historyPending || persistedError || loadingHistory || !turn?.container.childElementCount || (historyInvalidated && atEndOfHistory()) ||
             log.childElementCount - olderNodes.length - 2 > 120) {
           editor.invalidateHistory();
         }
@@ -4401,10 +4446,12 @@ function draftComposer() {
         return;
       }
       next.failed = !deferred;
-      queued.unshift(next);
+      if (turn) {
+        queued.splice(index, 0, next);
+        turn.entry?.remove();
+        queue.insertBefore(next.row, followingRow?.parentNode === queue ? followingRow : null);
+      }
       renderQueuedActions(next);
-      entry?.remove();
-      queue.prepend(next.row);
       if (orderChanged || !deferred) editor.refreshQueue();
       else sendNext();
     });
@@ -6801,6 +6848,7 @@ function update(next) {
       byId("settings-menu").matches(":popover-open")) byId("settings-menu").hidePopover();
   if (next.localization) localization.install(next.localization);
   if (referenceNamesChanged) rememberBoardReferenceNames(next.boardReferenceNames ?? []);
+  const quotaChanged = frame.managerQuotaWaiting !== next.managerQuotaWaiting;
   frame = next;
   window.renderProviderLimits?.(frame.dailyBudget, frame.project);
   const languageSelect = byId("language-select");
@@ -6846,6 +6894,11 @@ function update(next) {
     if (refreshExpertNames && sheet.open && sheetKind === "task") {
       void body.querySelector(".expert-team")?.refreshRoleNames?.();
     }
+  }
+  if (quotaChanged) {
+    const waiting = Boolean(frame.managerQuotaWaiting);
+    byId("board-composer").firstChild?.updateManagerQuota(waiting);
+    for (const view of boardViews.values()) view.composer[0]?.updateManagerQuota(waiting);
   }
   render(cardLayout);
   syncBoardNotice(projectChanged);

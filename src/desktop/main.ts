@@ -333,6 +333,7 @@ function frame(state: ProjectTab) {
       running: Boolean(work?.goalRunning || sharedGoal?.goalRunning),
     },
     managerRun: request?.managerRun ?? (sharedManager?.lane === "chat" ? sharedManager : null),
+    managerQuotaWaiting: Boolean(quotaWait),
     managerWork: work?.managerRun ?? (sharedGoal ? { ...sharedGoal, live: undefined } : undefined) ??
       (background ? { ...background, live: undefined } : null),
     quotaWait: quotaWait && state.board && !isManual(state.board.settings) ? quotaWait : undefined,
@@ -3167,7 +3168,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         (typeof goal !== "boolean" && !(goal === "iterate" && iteration)) || (!request.trim() && (goal || !files.length)))) {
     return cliFailure("INVALID_INPUT", t("ui.enter_a_request_on_an_open_board_3f8d0084"));
   }
-  if (quotaWait) return quotaFailure();
+  if (quotaWait) return typeof messageId === "string" && goal === false ? queuedQuotaFailure() : quotaFailure();
   const queuedPath = typeof messageId === "string" ? join(board.project, ".tasks", "manager-queue", messageId + ".json") : undefined;
   const delivered = (path = queuedPath) => {
     if (!path) return;
@@ -3222,6 +3223,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       }
       return { ok: true as const, data: null };
     } catch (error) {
+      if (queuedPath && (error === quotaInterruption || error instanceof CodexQuotaExceeded)) return queuedQuotaFailure();
       return cliFailure("CHAT_SEND_FAILED", (error as Error).message);
     } finally {
       if (claimed) {
@@ -3378,8 +3380,9 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   const signal = operation.controller.signal;
   if (managerReviewKey) managerReviewOperations.set(managerReviewKey, operation);
   const startedAt = Date.now();
+  const waitForAcceptance = lane === "chat" && queued && !queued.recovery && !queued.acceptedHistory;
   const managerRun: ManagerRun = { id: randomUUID(), phase: "starting", startedAt, lane: cleanupJob ? "maintenance" : lane };
-  const running: ManagerRequest = { managerRun };
+  const running: ManagerRequest = { managerRun: waitForAcceptance ? undefined : managerRun };
   const switchMode = Symbol("iterative goal enabled");
   if (goal && !iteration) running.switchToIterative = () => operation.controller.abort(switchMode);
   requests.set(projectKey, running);
@@ -3405,8 +3408,14 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   const setRunPhase = (phase: ManagerRun["phase"]) => {
     if (managerRun.phase === phase) return;
     managerRun.phase = phase;
-    publishRun();
+    if (running.managerRun) publishRun();
   };
+  function publishAcceptedRun() {
+    if (!waitForAcceptance || running.managerRun) return;
+    running.managerRun = managerRun;
+    notify("orchestrator-dialogue-accepted", { id: queued?.id });
+    publishRun();
+  }
   function publishLiveActivity() {
     liveTimer = undefined;
     const recent = items.slice(-45);
@@ -3423,6 +3432,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   }
   function showLatestActivity() {
     activityTimer = undefined;
+    if (waitForAcceptance && !running.managerRun) return;
     if (lane === "chat") broadcastBoardChat(project, "orchestrator", { items: managerChatItems(items) });
     if (lane === "work" || managerWorkItems(items).length) {
       broadcastMaintenanceSafe(project, "orchestrator-work-activity");
@@ -3583,7 +3593,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   let activeGoal: BoardGoal | undefined;
   let recordedGoalStatus: BoardGoal["status"] | undefined;
   let goalWork = new AbortController();
-  const notify = (type: string, details: { at?: string; items?: RunActivity[]; model?: string; goalId?: string; goal?: BoardGoal | null; goalRunning?: boolean } = {}) => {
+  const notify = (type: string, details: { id?: string; at?: string; items?: RunActivity[]; model?: string; goalId?: string; goal?: BoardGoal | null; goalRunning?: boolean } = {}) => {
     if (cleanupJob) return;
     if (lane === "work" && type !== "orchestrator-goal") return;
     if (!sender.isDestroyed()) sender.send("chat:update", { project: board.project, type, ...details });
@@ -3658,7 +3668,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     }
   }
   try {
-    publishRun();
+    if (running.managerRun) publishRun();
     if (recovery) running.stop = async () => { operation.controller.abort(); };
     if (queued?.acceptedHistory) {
       // A provider already accepted this message. Retry only the local write.
@@ -4398,6 +4408,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           acceptedMessage = true;
           if (queued?.recoveryWait) saveHistory();
           else saveAcceptedHistory();
+          publishAcceptedRun();
         } : undefined,
         onGoalCommit: (confirmed, changeId) => {
           const saved = readBoardThread(binding);
@@ -4430,6 +4441,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             historyAccepted = true;
             if (queued?.recoveryWait) saveHistory();
             else saveAcceptedHistory();
+            publishAcceptedRun();
             notify("orchestrator-message-time", { at: historyMessage?.at });
           }
           const receipt = steering.get(id);
@@ -4505,7 +4517,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             cancelledWhileWaiting = true;
             operation.controller.abort();
           } : undefined;
-          notify(waiting ? "orchestrator-waiting" : "orchestrator-sending");
+          if (running.managerRun) notify(waiting ? "orchestrator-waiting" : "orchestrator-sending");
           setRunPhase(waiting ? "waiting" : "starting");
         },
         onControl: (control, model) => {
@@ -4566,6 +4578,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
               const text = ownerText(draft);
               const prepared = await prepareBoardAttachments(files, scratch);
               signal.throwIfAborted();
+              if (messageId && quotaWait) throw quotaInterruption;
               let imageIndex = 0;
               const firstAttachment = attachments.length;
               const prompt = prepared.length || references ? JSON.stringify({ latestUserMessage: {
@@ -4598,7 +4611,9 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
               waitWork.abort();
               waitWork = new AbortController();
               if (receipt && !await receipt.promise) {
-                throw new Error(t(messageId && unsavedSteering.has(messageId) ? "ui.manager_history_save_failed" :
+                const historySaveFailed = messageId && unsavedSteering.has(messageId);
+                if (!historySaveFailed && signal.reason === quotaInterruption) throw quotaInterruption;
+                throw new Error(t(historySaveFailed ? "ui.manager_history_save_failed" :
                   "ui.the_active_reply_ended_before_the_message_was_de_d8eae951"));
               }
               if (messageId) {
@@ -4611,7 +4626,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             });
             return sendingNow;
           };
-          notify("orchestrator-ready", { model });
+          if (running.managerRun) notify("orchestrator-ready", { model });
         },
       }));
     await pendingAction;
@@ -4669,6 +4684,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     }
     if (signal.reason === dailyBudgetInterruption) return dailyBudgetFailure();
     if (signal.reason === quotaInterruption) {
+      if (waitForAcceptance && !acceptedMessage) return queuedQuotaFailure();
       if (lane === "chat") outcome = { status: "interrupted", reason: t("ui.codex_reached_its_usage_limit_391a3158") };
       return quotaFailure();
     }
@@ -4708,6 +4724,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     }
     return cliFailure("CODEX_BOARD_REQUEST_FAILED", message);
   } finally {
+    const waitingForQuota = waitForAcceptance && !acceptedMessage && signal.reason === quotaInterruption;
     clearTimeout(liveTimer);
     clearTimeout(activityTimer);
     stopAutomation();
@@ -4719,7 +4736,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       try { rmSync(reviewThreadPath, { force: true }); }
       catch (error) { console.warn("Could not remove the completed review thread binding.", error); }
     }
-    if (!deferredRecovery) {
+    if (!deferredRecovery && !waitingForQuota) {
       if (acceptedMessage && queuedPath) saveAcceptedHistory();
       else saveHistory();
     }
@@ -4754,7 +4771,9 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     }
     requests.delete(projectKey);
     release?.();
-    if (deferredRecovery) broadcastMaintenanceSafe(project, "orchestrator-queue");
+    if (deferredRecovery || waitingForQuota) {
+      broadcastMaintenanceSafe(project, "orchestrator-queue");
+    }
     if (managerReviewKey) managerReviewOperations.delete(managerReviewKey);
     if (running.goalRunning) publishGoal({ goalRunning: false });
     running.managerRun = undefined;
@@ -6568,6 +6587,10 @@ let quotaRefresh: ReturnType<typeof readProviderLimits> | undefined;
 
 function quotaFailure() {
   return cliFailure("PROVIDER_QUOTA", t("ui.waiting_for_provider_quota"));
+}
+
+function queuedQuotaFailure() {
+  return cliFailure("BOARD_QUEUE_QUOTA", t("task_chat.waiting_for_limit"));
 }
 
 function updateQuota(wait: QuotaWait | undefined) {
