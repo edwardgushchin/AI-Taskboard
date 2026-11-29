@@ -134,6 +134,7 @@ The Astropy skill declares BSD-3-Clause in its frontmatter. Its bundled director
 | [obra/superpowers](https://github.com/obra/superpowers) | `22f0b463e7a5e579904dd6211a520321035526f7` |
 | [openai/plugins](https://github.com/openai/plugins) | `d420d13051bffe4543ed39e30fa46b87148e47dd` |
 | [openai/skills](https://github.com/openai/skills) | `49f948faa9258a0c61caceaf225e179651397431` |
+| [setcodes/gamedev-skills](https://github.com/setcodes/gamedev-skills) | `096c224aa498a789fa99d476583029fcb9f538e1` |
 | [supabase/agent-skills](https://github.com/supabase/agent-skills) | `c9be0e931b7930f7d02126d04774d904c381e7d7` |
 | [trailofbits/skills](https://github.com/trailofbits/skills) | `149d7b21f4067765b82e67029730b42d228ef4b4` |
 | [vercel-labs/agent-browser](https://github.com/vercel-labs/agent-browser) | `b06e2533ba9b3823b8a96c859d455cb55f4d7893` |
