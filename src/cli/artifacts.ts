@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readSync, readdirSync, renameSync, rmdirSync, writeSync } from "node:fs";
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readSync, readdirSync, realpathSync, renameSync, rmdirSync, writeSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, sep, win32 } from "node:path";
 import { maxAttachmentBytes, member, number, object, TaskboardError, strings, taskIdPattern } from "./model.ts";
 import type { ArtifactKind, Task } from "./model.ts";
@@ -9,6 +9,7 @@ import type { BoardStore } from "./storage.ts";
 interface TaskArtifact {
   source: string;
   sha256: string;
+  reviewOnly?: true;
 }
 
 const maxArtifactEntries = 64;
@@ -32,20 +33,26 @@ function artifactFolder(store: BoardStore, id: string, create = false, area: Art
   return folder;
 }
 
-export function artifactFiles(store: BoardStore, id: string, area?: ArtifactArea) {
+function artifactManifest(store: BoardStore, id: string, area?: ArtifactArea) {
   const folder = artifactFolder(store, id, false, area);
   const manifest = join(folder, "manifest.json");
   if (!exists(manifest)) return [];
   const entries = readJson(manifest);
   if (!Array.isArray(entries)) throw new TaskboardError("CORRUPT_STORAGE", "Invalid artifact manifest.");
   return entries.map(entry => {
-    const { source, sha256 } = object(entry);
+    const { source, sha256, reviewOnly } = object(entry);
     if (typeof source !== "string" || typeof sha256 !== "string" || !/^[a-f0-9]{64}$/.test(sha256)) {
       throw new TaskboardError("CORRUPT_STORAGE", "Invalid artifact manifest entry.");
     }
     const parts = pathParts(source);
-    return { source, sha256, file: join(folder, sha256, parts.at(-1)!) };
+    const artifact: TaskArtifact = { source, sha256 };
+    if (reviewOnly === true) artifact.reviewOnly = true;
+    return { ...artifact, file: join(folder, sha256, parts.at(-1)!) };
   });
+}
+
+export function artifactFiles(store: BoardStore, id: string, area?: ArtifactArea) {
+  return artifactManifest(store, id, area).map(({ source, sha256, file }) => ({ source, sha256, file }));
 }
 
 export function allTaskArtifacts(store: BoardStore, id: string) {
@@ -72,22 +79,39 @@ export function discardTaskArtifacts(store: BoardStore, id: string): void {
   const manifest = join(folder, "manifest.json");
   if (!exists(manifest)) return;
   if (lstatSync(manifest).nlink !== 1) return;
-  const entries = artifactFiles(store, id);
+  const entries = artifactManifest(store, id);
+  const retained = entries.filter(entry => !entry.reviewOnly);
+  if (retained.length === entries.length) return;
+  const retainedFiles = new Set(retained.map(({ file }) => artifactFileIdentity(file)));
   const buckets = new Set<string>();
-  for (const { file, sha256 } of entries) {
+  for (const { file, sha256, reviewOnly } of entries) {
+    if (!reviewOnly) continue;
     const bucket = dirname(file);
     if (!exists(bucket)) continue;
     const entry = lstatSync(bucket);
     if (!entry.isDirectory()) continue;
     buckets.add(bucket);
+    const identity = artifactFileIdentity(file);
+    if (identity !== undefined && retainedFiles.has(identity)) continue;
     removeMatchingFile(file, sha256, () => {
       artifactFolder(store, id);
       directory(bucket);
     });
   }
   for (const bucket of buckets) removeEmptyDirectory(bucket);
-  removeFile(manifest);
-  removeEmptyDirectory(folder);
+  if (retained.length) {
+    writeJson(manifest, retained.map(({ source, sha256 }) => ({ source, sha256 })));
+  } else {
+    removeFile(manifest);
+    removeEmptyDirectory(folder);
+  }
+}
+
+function artifactFileIdentity(file: string): string | undefined {
+  if (!lstatSync(dirname(file), { throwIfNoEntry: false })?.isDirectory()) return;
+  const entry = lstatSync(file, { throwIfNoEntry: false, bigint: true });
+  if (!entry?.isFile()) return;
+  return entry.ino ? entry.dev + ":" + entry.ino : realpathSync.native(file);
 }
 
 function removeEmptyDirectory(path: string): void {
@@ -299,13 +323,15 @@ export function saveArtifacts(store: BoardStore, id: string, root: string, input
     checkArtifactBudget(entry.size, paths.size);
   }
   if (!paths.size) return [];
-  const existing = artifactFiles(store, id, area);
+  const existing = artifactManifest(store, id, area);
   const other = artifactFiles(store, id, area === "artifacts" ? "saved-artifacts" : "artifacts");
   const folder = artifactFolder(store, id, false, area);
   const entries = new Map<string, TaskArtifact>();
   const stored = new Map<string, number>();
   let total = 0;
-  for (const { source, sha256 } of existing) entries.set(source + "\0" + sha256, { source, sha256 });
+  for (const { source, sha256, reviewOnly } of existing) {
+    entries.set(source + "\0" + sha256, { source, sha256, reviewOnly });
+  }
   for (const { file } of [...existing, ...other]) {
     if (stored.has(file) || !exists(file)) continue;
     directory(dirname(file));
@@ -329,12 +355,15 @@ export function saveArtifacts(store: BoardStore, id: string, root: string, input
       stored.set(file, bytes);
       total += bytes;
     }
-    entries.set(source + "\0" + sha256, { source, sha256 });
+    const key = source + "\0" + sha256;
+    if (!entries.has(key)) entries.set(key, { source, sha256 });
     checkArtifactBudget(total, entries.size + other.length);
     planned.push({ source, path, bytes, sha256, file });
   }
   artifactFolder(store, id, true, area);
   const created: string[] = [];
+  const reviewFiles = new Set(existing.filter(entry => entry.reviewOnly).map(({ file }) => artifactFileIdentity(file)));
+  const existingKeys = new Set(existing.map(({ source, sha256 }) => source + "\0" + sha256));
   const buckets = new Set<string>();
   try {
     for (const { source, path, bytes, sha256, file } of planned) {
@@ -359,11 +388,21 @@ export function saveArtifacts(store: BoardStore, id: string, root: string, input
           verifyArtifact(temporary, sha256, bytes);
           renameSync(temporary, file);
           created.push(file);
+          reviewFiles.add(artifactFileIdentity(file));
         } finally {
           removeFile(temporary);
         }
       } else {
         verifyArtifact(file, sha256, bytes);
+      }
+      const key = source + "\0" + sha256;
+      // Earlier versions used the same manifest for submission and explicit
+      // cleanup. Never reclassify a pre-existing entry or an unclaimed file.
+      if (area === "artifacts" && !existingKeys.has(key)) {
+        const identity = artifactFileIdentity(file);
+        if (identity !== undefined && reviewFiles.has(identity)) {
+          entries.set(key, { source, sha256, reviewOnly: true });
+        }
       }
     }
     writeJson(join(folder, "manifest.json"), [...entries.values()]);

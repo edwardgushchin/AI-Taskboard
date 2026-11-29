@@ -1,6 +1,6 @@
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import childProcess, { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
@@ -4818,6 +4818,47 @@ test("Windows artifact cleanup retries a blocked unlink and preserves a bucket j
   cli(root, ["maintain"]);
   assert.equal(existsSync(locked.file), false);
   assert.equal(readFileSync(join(outside, source), "utf8"), "Review evidence");
+});
+
+test("artifact cleanup preserves an old manifest record shared by a new submission", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  cli(root, ["settings"], { autoMode: false, archiveAfterDays: null });
+  const task = cli(root, ["create"], { title: "Results saved before upgrade", workingDirectory: root });
+  approveFixture(root, ["approve", task.id]);
+  cli(root, ["start", task.id]);
+  const source = "report.txt";
+  const alias = "other/report.txt";
+  const fresh = "new-report.txt";
+  const contents = "Legacy result";
+  writeFileSync(join(root, source), contents);
+  mkdirSync(join(root, "other"));
+  writeFileSync(join(root, alias), contents);
+  writeFileSync(join(root, fresh), "Temporary evidence");
+  const sha256 = createHash("sha256").update(contents).digest("hex");
+  const folder = join(root, ".tasks", "artifacts", task.id);
+  const legacyFile = join(folder, sha256, source);
+  mkdirSync(dirname(legacyFile), { recursive: true });
+  writeFileSync(legacyFile, contents);
+  writeFileSync(join(folder, "manifest.json"), JSON.stringify([{ source, sha256 }]));
+
+  const { token } = cli(root, ["preview", task.id]);
+  cli(root, ["submit", task.id], {
+    token, noChanges: true, summary: "Check both formats", checks: ["Read results"], artifacts: [source, alias, fresh],
+  });
+  const evidence = cli(root, ["show", task.id]).artifacts;
+  const freshFile = evidence.find((entry: { source: string }) => entry.source === fresh).file;
+  cli(root, ["cancel", task.id], { reason: "Close fixture" });
+  cli(root, ["archive", "cancelled"]);
+  cli(root, ["maintain"]);
+  cli(root, ["maintain"]);
+
+  assert.equal(readFileSync(legacyFile, "utf8"), contents);
+  assert.equal(existsSync(freshFile), false);
+  const archived = cli(root, ["show", task.id]);
+  assert.ok(archived.artifacts.some((entry: { source: string; sha256: string }) =>
+    entry.source === source && entry.sha256 === sha256));
+  assert.ok(archived.artifacts.every((entry: { file: string }) => entry.file === legacyFile));
 });
 
 test("acceptance repair verifies missing QA copies and replaces the outputs of affected checks", t => {
