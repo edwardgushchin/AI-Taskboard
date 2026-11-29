@@ -2746,7 +2746,8 @@ test("manager adopts expert roles, loads a board skill and plans an addressed sp
     const overLimit = await act("expert_context", { ids: experts.data.slice(0, 7).map(({ id }: { id: string }) => id) });
     assert.equal(overLimit.error.code, "INVALID_INPUT");
     const skill = await act("expert_skill", { expertId: "product-owner", skillId: "workflow" });
-    assert.equal(skill.ok, true); assert.match(skill.data.directory, /experts[\\/]product-owner[\\/]skills/);
+    assert.equal(skill.ok, true);
+    assert.match(skill.data.directory, /experts[\\/]builtin[\\/]product-owner[\\/]skills/);
     const stages = [
       { key: "analysis", expertId: "business-analyst", title: "Requirements", criteria: ["Acceptance criteria"], outputs: ["requirements.md"] },
       { key: "test", expertId: "qa-engineer", title: "Tests", criteria: ["Requirements covered"], inputs: ["requirements.md"], outputs: ["test-plan.md"], dependsOn: ["analysis"] },

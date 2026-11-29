@@ -1,7 +1,7 @@
 import { confirmFixtureDraft } from "./fixtures/planned-draft.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -133,6 +133,7 @@ test("board-local expert packages can be edited, disabled and extended without c
   const f = fixture(t);
   f.run(store => {
     assert.deepEqual(listExperts(store).map(expert => expert.id), [...builtinIds].sort());
+    assert.equal(existsSync(join(f.location.directory, "experts")), false);
     const managerRoles = expertContext(store, ["business-analyst", "product-owner"]);
     assert.equal(managerRoles.length, 2); assert.match(managerRoles[0].prompt, /Бизнес/);
     const role = readExpert(store, "product-owner");
@@ -148,7 +149,77 @@ test("board-local expert packages can be edited, disabled and extended without c
     assert.equal(listExperts(store).length, builtinIds.length + 1);
   });
   f.run(store => assert.equal(readExpert(store, "product-owner").prompt, "Our own product rules"));
+  assert.deepEqual(readdirSync(join(f.location.directory, "experts")), ["custom-editor"]);
   assert.equal(existsSync(join(f.root, ".codex")), false); assert.equal(existsSync(join(f.root, ".claude")), false);
+});
+
+test("legacy expert copies are pruned while profiles and unknown bytes survive a restart", t => {
+  const f = fixture(t);
+  const other = fixture(t);
+  const legacy = join(f.location.directory, "experts");
+  const [qa, owner, reviewer] = f.run(store => expertContext(store, ["qa-engineer", "product-owner", "desktop-qa"]));
+  f.run(store => {
+    const draft = store.create(createTask(store.allocateId(), { title: "Keep the original lead" }));
+    createExpertPlan(store, draft.id, {
+      revision: draft.revision,
+      phase: "work",
+      lead: qa.id,
+      reason: "Verify the saved board plan",
+      stages: [],
+    });
+  });
+  const custom = {
+    ...owner, id: "local-reviewer", name: "Local reviewer",
+  };
+  const changed = { ...qa, revision: 8, prompt: "Use the board checklist" };
+  const disabled = { ...reviewer, revision: 2, enabled: false };
+  for (const profile of [owner, changed, disabled, custom]) {
+    const path = join(legacy, profile.id);
+    mkdirSync(path, { recursive: true });
+    writeJson(join(path, "expert.json"), profile);
+  }
+  const copy = join(legacy, owner.id, "skills", ".library");
+  const shipped = expertAssets();
+  const library = readJson(join(shipped, "library.json")) as Record<string, { repo: string; path: string; commit: string }>;
+  const source = library[qa.skills.find(skill => skill.name === "webapp-testing")!.library!];
+  const repo = source.repo.toLowerCase().replaceAll("/", "--");
+  const cache = join(copy, repo + "-" + source.commit);
+  mkdirSync(copy, { recursive: true });
+  cpSync(join(shipped, "library", repo), cache, { recursive: true });
+  writeFileSync(join(cache, ".ready"), source.commit);
+  const changedFile = join(dirname(source.path), "scripts", "with_server.py");
+  const unknown = Buffer.from([0, 128, 255]);
+  writeFileSync(join(cache, changedFile), unknown);
+  writeFileSync(join(legacy, custom.id, "notes.bin"), unknown);
+  writeFileSync(join(legacy, "unidentified"), unknown);
+  const cli = (root: string, command: string, input?: unknown) => {
+    const args = ["--disable-warning=ExperimentalWarning", "src/cli/main.ts", "--project", root, "--json", command];
+    if (input !== undefined) args.push("--stdin");
+    const result = spawnSync(process.execPath, args, { input: JSON.stringify(input), encoding: "utf8" });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    return JSON.parse(result.stdout).data;
+  };
+  assert.equal(cli(f.root, "list").tasks[0].expertTeam.work.lead, changed.id);
+  assert.deepEqual(readdirSync(legacy), [custom.id]);
+  assert.deepEqual(cli(f.root, "expert-context", { ids: [changed.id, custom.id] }), [changed, custom]);
+  assert.deepEqual(cli(f.root, "expert-get", { expertId: disabled.id }), disabled);
+  assert.deepEqual(cli(other.root, "expert-context", { ids: [qa.id] }), [qa]);
+  assert.deepEqual(cli(other.root, "experts", { query: custom.id }), []);
+  assert.equal(existsSync(join(other.location.directory, "experts")), false);
+  assert.equal(existsSync(join(f.location.directory, "expert-overrides", owner.id)), false);
+  const recovery = join(f.location.directory, "expert-recovery");
+  const batches = readdirSync(recovery);
+  assert.equal(batches.length, 1);
+  const backup = join(recovery, batches[0]);
+  assert.deepEqual(readFileSync(join(backup, "unidentified")), unknown);
+  assert.deepEqual(readFileSync(join(backup, custom.id, "notes.bin")), unknown);
+  const recoveredCache = join(backup, owner.id, "skills", ".library", repo + "-" + source.commit);
+  assert.deepEqual(readFileSync(join(recoveredCache, changedFile)), unknown);
+  assert.equal(existsSync(join(recoveredCache, source.path)), false);
+  assert.equal(existsSync(join(recoveredCache, ".ready")), false);
+  assert.equal(cli(f.root, "experts", { query: owner.id })[0].id, owner.id);
+  assert.deepEqual(readdirSync(recovery), batches);
+  assert.deepEqual(readdirSync(legacy), [custom.id]);
 });
 
 test("every upstream skill is pinned and a loaded package carries scripts, references and license files", t => {
@@ -167,12 +238,15 @@ test("every upstream skill is pinned and a loaded package carries scripts, refer
     assert.match(result.content, /Playwright/);
     assert.equal(existsSync(join(result.directory, "scripts", "with_server.py")), true);
     assert.equal(existsSync(join(result.directory, "LICENSE.txt")), true);
-    assert.equal(result.directory.startsWith(join(f.root, ".tasks", "experts", expert.id)), true);
+    assert.equal(result.directory.startsWith(join(assets, "library")), true);
+    const inline = expertSkill(store, "product-owner", "workflow");
+    assert.equal(inline.directory, join(assets, "builtin", "product-owner", "skills", "workflow"));
     const assistant = readExpert(store, "personal-assistant");
     const taskSkill = assistant.skills.find(s => s.name === "task-management")!;
     const loaded = expertSkill(store, assistant.id, taskSkill.id);
     assert.doesNotMatch(loaded.content, /\$\{CLAUDE_PLUGIN_ROOT\}/);
     assert.equal(existsSync(join(loaded.directory, "..", "dashboard.html")), true);
+    assert.equal(existsSync(join(f.location.directory, "experts")), false);
   });
 });
 

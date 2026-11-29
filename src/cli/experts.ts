@@ -1,4 +1,4 @@
-import { constants, copyFileSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, unlinkSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname, join, relative, resolve, sep, toNamespacedPath } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,10 +21,14 @@ function id(value: unknown) {
 export function expertAssets() {
   return isSea() ? join(dirname(process.execPath), "experts") : fileURLToPath(new URL("../experts/", import.meta.url));
 }
-function root(store: BoardStore) { const path = join(store.location.directory, "experts"); directory(path, true); return path; }
-function folder(store: BoardStore, key: string) {
-  const path = join(root(store), id(key));
-  directory(path, true);
+function expertRoot(store: BoardStore, builtin: boolean) {
+  return join(store.location.directory, builtin ? "expert-overrides" : "experts");
+}
+function expertFolder(store: BoardStore, key: string, builtin: boolean, create = false) {
+  const root = expertRoot(store, builtin);
+  const path = join(root, key);
+  if (create || exists(root)) directory(root, create);
+  if (create || exists(path)) directory(path, create);
   return path;
 }
 function validate(value: unknown): Expert {
@@ -46,104 +50,241 @@ function validate(value: unknown): Expert {
   if (Buffer.byteLength(JSON.stringify(result)) > 512_000) throw new TaskboardError("INVALID_INPUT", "Expert package exceeds 512 KB.");
   return result;
 }
-export function ensureExperts(store: BoardStore) {
-  const assets = expertAssets();
-  const catalog = readJson(join(assets, "catalog.json")) as string[];
-  for (const key of catalog) {
-    const path = join(folder(store, key), "expert.json");
-    if (exists(path)) continue;
-    const source = join(assets, "builtin", key);
-    const manifest = readJson(join(source, "expert.json")) as Record<string, unknown> & { skills: { file?: string }[] };
-    writeJson(path, validate({ ...manifest, prompt: readFileSync(join(source, "system.md"), "utf8"),
-      skills: manifest.skills.map(skill => skill.file ? { ...skill, content: readFileSync(join(source, skill.file), "utf8") } : skill) }));
+function builtinIds() {
+  return new Set(readJson(join(expertAssets(), "catalog.json")) as string[]);
+}
+type BuiltinManifest = Omit<Expert, "prompt" | "skills"> & { skills: (ExpertSkill & { file?: string })[] };
+function builtinManifest(key: string) {
+  return readJson(join(expertAssets(), "builtin", key, "expert.json")) as BuiltinManifest;
+}
+function builtinPackage(key: string) {
+  const path = join(expertAssets(), "builtin", key);
+  const manifest = builtinManifest(key);
+  const files = new Map<string, string>();
+  const skills = manifest.skills.map(skill => {
+    if (!skill.file) return skill;
+    const file = join(path, skill.file);
+    files.set(skill.id, file);
+    return { ...skill, content: readFileSync(file, "utf8") };
+  });
+  const expert = validate({ ...manifest, prompt: readFileSync(join(path, "system.md"), "utf8"), skills });
+  return { expert, files };
+}
+
+type LibraryEntry = { repo: string; path: string; commit: string; url: string };
+function skillLibrary() {
+  return readJson(join(expertAssets(), "library.json")) as Record<string, LibraryEntry>;
+}
+function repositoryName({ repo }: LibraryEntry) {
+  return repo.toLowerCase().replaceAll("/", "--");
+}
+
+function readProfile(path: string, key: string) {
+  const expert = validate(readJson(path));
+  if (expert.id !== key) {
+    throw new TaskboardError("CORRUPT_STORAGE", "Expert ID differs from its directory.");
+  }
+  return expert;
+}
+
+function migrationProfile(path: string, key: string) {
+  if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) return;
+  try {
+    return readProfile(path, key);
+  } catch (error) {
+    if (!(error instanceof TaskboardError)) throw error;
   }
 }
+
+function removeMatchingFile(path: string, expected: Buffer) {
+  const entry = lstatSync(toNamespacedPath(path), { throwIfNoEntry: false });
+  if (entry?.isFile() && entry.size === expected.length && readFileSync(toNamespacedPath(path)).equals(expected)) {
+    unlinkSync(toNamespacedPath(path));
+  }
+}
+
+function removeMatchingTree(path: string, source: string) {
+  const entry = lstatSync(toNamespacedPath(path), { throwIfNoEntry: false });
+  if (!entry) return;
+  const shipped = lstatSync(toNamespacedPath(source));
+  if (entry.isFile() && shipped.isFile() && entry.size === shipped.size) {
+    removeMatchingFile(path, readFileSync(toNamespacedPath(source)));
+  } else if (entry.isDirectory() && shipped.isDirectory()) {
+    for (const name of readdirSync(toNamespacedPath(source))) {
+      removeMatchingTree(join(path, name), join(source, name));
+    }
+    removeEmptyDirectory(path);
+  }
+}
+
+function removeEmptyDirectory(path: string) {
+  if (readdirSync(toNamespacedPath(path)).length === 0) rmdirSync(toNamespacedPath(path));
+}
+
+function pruneLegacySkills(expertPath: string, profiles: Expert[], packages: Map<string, LibraryEntry>) {
+  const path = join(expertPath, "skills");
+  if (!lstatSync(path, { throwIfNoEntry: false })?.isDirectory()) return;
+  const cache = join(path, ".library");
+  if (lstatSync(cache, { throwIfNoEntry: false })?.isDirectory()) {
+    for (const entry of readdirSync(toNamespacedPath(cache), { withFileTypes: true })) {
+      const source = packages.get(entry.name);
+      if (!entry.isDirectory() || !source) continue;
+      const legacy = join(cache, entry.name);
+      removeMatchingFile(join(legacy, ".ready"), Buffer.from(source.commit));
+      removeMatchingTree(legacy, join(expertAssets(), "library", repositoryName(source)));
+    }
+    removeEmptyDirectory(cache);
+  }
+  for (const profile of profiles) {
+    for (const skill of profile.skills) {
+      if (skill.content === undefined) continue;
+      const folder = join(path, skill.id);
+      if (!lstatSync(folder, { throwIfNoEntry: false })?.isDirectory()) continue;
+      removeMatchingFile(join(folder, "SKILL.md"), Buffer.from(skill.content + "\n"));
+      removeEmptyDirectory(folder);
+    }
+  }
+  removeEmptyDirectory(path);
+}
+
+// Called under the board lock. Each move is atomic and the marker is written
+// last, so an interrupted migration can resume without overwriting saved data.
+export function migrateExperts(store: BoardStore) {
+  const root = expertRoot(store, false);
+  const marker = join(store.location.directory, "expert-storage-v1");
+  if (exists(marker) || !exists(root)) return;
+  directory(root);
+  const builtins = builtinIds();
+  const packages = new Map(Object.values(skillLibrary()).map(source => [repositoryName(source) + "-" + source.commit, source]));
+  let backup: string | undefined;
+  function preserve(path: string, key: string, name?: string) {
+    if (!backup) {
+      const recovery = join(store.location.directory, "expert-recovery");
+      directory(recovery, true);
+      backup = mkdtempSync(join(recovery, "legacy-"));
+    }
+    const target = join(backup, key);
+    if (name !== undefined) directory(target, true);
+    renameSync(toNamespacedPath(path), toNamespacedPath(name === undefined ? target : join(target, name)));
+  }
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    const key = entry.name;
+    const path = join(root, key);
+    const profile = join(path, "expert.json");
+    const builtin = builtins.has(key);
+    if (!entry.isDirectory() || !identifier.test(key)) {
+      preserve(path, key);
+      continue;
+    }
+    const expert = migrationProfile(profile, key);
+    const shipped = builtin ? builtinPackage(key).expert : undefined;
+    pruneLegacySkills(path, [expert, shipped].filter(profile => profile !== undefined), packages);
+    if (shipped) {
+      removeMatchingFile(profile, Buffer.from(JSON.stringify(shipped, null, 2) + "\n"));
+      if (expert && exists(profile)) {
+        const override = join(expertFolder(store, key, true, true), "expert.json");
+        if (!exists(override)) renameSync(toNamespacedPath(profile), toNamespacedPath(override));
+      }
+    }
+    if (expert && !builtin) {
+      for (const name of readdirSync(path)) {
+        if (name !== "expert.json") preserve(join(path, name), key, name);
+      }
+    } else if (readdirSync(path).length) {
+      preserve(path, key);
+    } else {
+      rmdirSync(path);
+    }
+  }
+  writeAtomic(marker, "1\n");
+}
 export function listExperts(store: BoardStore, query = "") {
-  ensureExperts(store);
+  migrateExperts(store);
+  const builtins = builtinIds();
+  const root = expertRoot(store, false);
+  const custom = exists(root) ? readdirSync(root).filter(key => identifier.test(key)) : [];
   const needle = query.toLocaleLowerCase();
-  return readdirSync(root(store)).filter(key => identifier.test(key)).flatMap(key => {
-    const path = join(folder(store, key), "expert.json");
-    if (!exists(path)) return [];
-    const expert = validate(readJson(path));
+  return [...new Set([...builtins, ...custom])].sort().flatMap(key => {
+    const builtin = builtins.has(key);
+    const expert = storedProfile(store, key, builtin) ?? (builtin ? builtinManifest(key) : undefined);
+    if (!expert) return [];
     return (expert.id + " " + expert.name + " " + expert.group).toLocaleLowerCase().includes(needle)
       ? [{ id: expert.id, name: expert.name, group: expert.group, enabled: expert.enabled, revision: expert.revision,
         skills: expert.skills.map(({ id, name, library }) => ({ id, name, ...(library ? { library } : {}) })) }] : [];
   });
 }
+function storedProfile(store: BoardStore, key: string, builtin: boolean) {
+  const path = join(expertFolder(store, key, builtin), "expert.json");
+  if (exists(path)) return readProfile(path, key);
+}
+function storedExpert(store: BoardStore, key: string, builtin: boolean) {
+  return storedProfile(store, key, builtin) ?? (builtin ? builtinPackage(key).expert : undefined);
+}
 export function readExpert(store: BoardStore, key: string, enabled = true): Expert {
-  ensureExperts(store);
-  const path = join(folder(store, key), "expert.json");
-  if (!exists(path)) throw new TaskboardError("EXPERT_NOT_FOUND", "Unknown expert: " + key);
-  const expert = validate(readJson(path));
-  if (expert.id !== key) throw new TaskboardError("CORRUPT_STORAGE", "Expert ID differs from its directory.");
+  key = id(key);
+  migrateExperts(store);
+  const expert = storedExpert(store, key, builtinIds().has(key));
+  if (!expert) throw new TaskboardError("EXPERT_NOT_FOUND", "Unknown expert: " + key);
   if (enabled && !expert.enabled) throw new TaskboardError("EXPERT_DISABLED", "Expert is disabled: " + key);
   return expert;
 }
 export function saveExpert(store: BoardStore, input: Record<string, unknown>) {
-  ensureExperts(store);
   const expert = validate({ ...input, version: 1, revision: input.revision ?? 1 });
-  const path = join(folder(store, expert.id), "expert.json");
-  if (exists(path)) {
-    const previous = readExpert(store, expert.id, false);
+  migrateExperts(store);
+  const builtin = builtinIds().has(expert.id);
+  const previous = storedExpert(store, expert.id, builtin);
+  if (previous) {
     if (input.revision !== previous.revision) throw new TaskboardError("REVISION_CONFLICT", "The expert changed. Reload it.");
     expert.revision = previous.revision + 1;
   } else if (input.revision !== undefined) throw new TaskboardError("REVISION_CONFLICT", "The expert no longer exists.");
-  const library = readJson(join(expertAssets(), "library.json")) as Record<string, unknown>;
+  const library = skillLibrary();
   for (const skill of expert.skills) if (skill.library && !Object.hasOwn(library, skill.library))
     throw new TaskboardError("INVALID_INPUT", "Unknown bundled skill: " + skill.library);
   // The board lock covers both writes. Publish the version first so a failed
   // index write cannot leave a changed profile behind an old version.
   store.index.expertCatalogVersion = randomUUID();
   store.saveIndex();
-  writeJson(path, expert);
+  writeJson(join(expertFolder(store, expert.id, builtin, true), "expert.json"), expert);
   return expert;
 }
-function safeTree(path: string) {
-  const entry = lstatSync(path);
-  if (entry.isSymbolicLink()) throw new TaskboardError("INVALID_STORAGE_PATH", "Expert assets cannot contain links.");
-  if (entry.isDirectory()) for (const child of readdirSync(path)) safeTree(join(path, child));
-  else if (!entry.isFile()) throw new TaskboardError("INVALID_STORAGE_PATH", "Expected regular expert assets.");
-}
-function copyPackage(source: string, destination: string) {
-  directory(destination, true);
-  for (const entry of readdirSync(source, { withFileTypes: true })) {
-    const from = join(source, entry.name), to = join(destination, entry.name);
-    if (entry.isSymbolicLink()) throw new TaskboardError("INVALID_STORAGE_PATH", "Expert assets cannot contain links.");
-    if (entry.isDirectory()) copyPackage(from, to);
-    else if (entry.isFile() && !exists(to)) copyFileSync(toNamespacedPath(from), toNamespacedPath(to), constants.COPYFILE_EXCL);
+function inlineSkillPath(store: BoardStore, expertId: string, skill: ExpertSkill) {
+  const builtin = builtinIds().has(expertId);
+  if (builtin) {
+    const shipped = builtinPackage(expertId);
+    const file = shipped.files.get(skill.id);
+    if (file && shipped.expert.skills.some(item => item.id === skill.id && item.content === skill.content)) {
+      return dirname(file);
+    }
   }
+  const skills = join(expertFolder(store, expertId, builtin, true), "skills");
+  directory(skills, true);
+  const path = join(skills, skill.id);
+  directory(path, true);
+  writeAtomic(join(path, "SKILL.md"), skill.content! + "\n");
+  return path;
 }
 export function expertSkill(store: BoardStore, expertId: string, skillId: string) {
   const expert = readExpert(store, expertId);
   const skill = expert.skills.find(s => s.id === id(skillId));
   if (!skill) throw new TaskboardError("SKILL_NOT_FOUND", "Skill is not part of this expert.");
-  const destination = join(folder(store, expertId), "skills"); directory(destination, true);
-  let path = join(destination, skill.id);
+  let path: string;
   let sourceUrl: string | undefined;
   let pluginRoot: string | undefined;
   if (skill.library) {
-    const library = readJson(join(expertAssets(), "library.json")) as Record<string, { repo: string; path: string; commit: string; url: string }>;
-    const source = library[skill.library];
+    const source = skillLibrary()[skill.library];
     if (!source) throw new TaskboardError("SKILL_NOT_FOUND", "Bundled skill is unavailable.");
-    const repository = join(expertAssets(), "library", source.repo.toLowerCase().replaceAll("/", "--"));
+    const repository = join(expertAssets(), "library", repositoryName(source));
     const sourcePath = join(repository, dirname(source.path));
     const child = relative(realpathSync(repository), realpathSync(sourcePath));
     if (child.startsWith(".." + sep) || child === ".." || resolve(repository, child) !== realpathSync(sourcePath))
       throw new TaskboardError("INVALID_STORAGE_PATH", "Skill escapes its package.");
-    const cache = join(destination, ".library"); directory(cache, true);
-    const packagePath = join(cache, source.repo.toLowerCase().replaceAll("/", "--") + "-" + source.commit);
-    directory(packagePath, true); safeTree(packagePath);
-    const main = join(packagePath, source.path);
-    if (!exists(join(packagePath, ".ready")) || !exists(main)) {
-      // Node 24 SEA cpSync silently skips this tree for some Unicode Windows destinations.
-      copyPackage(repository, packagePath);
-      if (!exists(main)) throw new TaskboardError("SKILL_NOT_FOUND", "The skill package copy is incomplete.");
-      writeAtomic(join(packagePath, ".ready"), source.commit);
-    }
-    path = join(packagePath, dirname(source.path)); sourceUrl = source.url;
+    path = sourcePath;
+    sourceUrl = source.url;
     const skillsRoot = source.path.indexOf("/skills/");
-    if (skillsRoot >= 0) pluginRoot = join(packagePath, source.path.slice(0, skillsRoot));
-  } else { directory(path, true); writeAtomic(join(path, "SKILL.md"), skill.content! + "\n"); }
+    if (skillsRoot >= 0) pluginRoot = join(repository, source.path.slice(0, skillsRoot));
+  } else {
+    path = inlineSkillPath(store, expert.id, skill);
+  }
   let content = readFileSync(join(path, "SKILL.md"), "utf8");
   if (sourceUrl) {
     content = content.replaceAll("{baseDir}", path.replaceAll("\\", "/")).replaceAll("%7BbaseDir%7D", path.replaceAll("\\", "/"));
