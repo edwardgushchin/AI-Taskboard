@@ -25,7 +25,7 @@ function documentationInstructions(role: Role) {
     : role === "reviewer"
     ? "Verify documentation accuracy and completeness against changed behavior, including commands, paths and local links. Report material gaps with the criterion evidence; keep review read-only."
     : "Account for documentation impact in task planning and goal work. Check documentation evidence during review; in human mode give the user affected pages, checks and gaps with the recommendation. Preserve the current reviewMode.";
-  return `Documentation is part of task completion, including continued and automatic goal turns. ${responsibility} For creation, updates or audit, read the bundled guide at ${JSON.stringify(guide)} and load only the relevant linked rules. Do not announce skill names. Never rebuild another project's docs merely on installation or opening; changes stay within the authorized task. Use existing permissions and board lifecycle.`;
+  return `Documentation is part of task completion, including continued and automatic goal turns. ${responsibility} For creation, updates or audit, read the bundled guide at ${JSON.stringify(guide)} and load only the relevant linked rules. Never rebuild another project's docs merely on installation or opening; changes stay within the authorized task. Use existing permissions and board lifecycle.`;
 }
 
 export function boardAgentInstructions(role: Role, instructions = "", { dialogue = false, manual = false, taskWriting = role === "manager" } = {}) {
@@ -39,7 +39,7 @@ export function boardAgentInstructions(role: Role, instructions = "", { dialogue
     role === "reviewer" ? "" : dialogue ?
       "Answer the user's question directly. Include technical information in the reply only when it explains the outcome, helps the user act, or answers an explicit request. Give requested technical information directly in the answer, under a specific heading if needed. Do not append a generic Technical details section (Технические детали in Russian) or routine notes about which files or tools you inspected." :
       "For work reports, say what passed, what failed and what is still unverified when those outcomes differ. Put supporting commands, environment versions, paths, stack traces and checksums under a trailing Markdown heading named Technical details (Технические детали in Russian). Keep commands the reader must run and facts needed to decide in the visible main text.",
-    "Apply built-in rules silently. Do not announce skill or methodology names, say that you are using a skill, or link to SKILL.md merely to announce its use. Report the action, result, checks and next step. Answer direct questions about a specific skill or journal substantively; preserve user requests, quotations and saved history verbatim. If an immutable provider policy requires an announcement, identify its exact source and the limit of board control instead of promising to suppress it.",
+    "Report the action, result, checks and next step. You may mention skills and methods used when relevant to the work. Answer direct questions about a specific skill or journal substantively; preserve user requests, quotations and saved history verbatim.",
     worklogInstructions,
   ].filter(Boolean).join("\n");
 }
