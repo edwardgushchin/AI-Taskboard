@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import childProcess, { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { chmodSync, existsSync, globSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { syncBuiltinESMExports } from "node:module";
@@ -17,7 +17,7 @@ import { locateBoard, onBoard } from "../src/cli/storage.ts";
 import { writeBoardProjectRules } from "../src/cli/board-agents.ts";
 import { applyDesktopAcceptance } from "../src/cli/acceptance.ts";
 import { restoreChangesOnStart, saveLocalChanges, inspectLocalChanges } from "../src/cli/saved-changes.ts";
-import { maxWorklogPartBytes } from "../src/cli/worklog-files.ts";
+import { readWorklogBlocks } from "../src/cli/worklog-sqlite.ts";
 import { maintenanceFailure } from "../src/cli/maintenance-state.ts";
 import { TaskboardError } from "../src/cli/model.ts";
 import type { Task } from "../src/cli/model.ts";
@@ -26,6 +26,9 @@ import { setReviewModeFromChat, taskChatActions } from "../src/desktop/chat-acti
 import { matchesQueuedExecutor, registerRuntime, rememberExecutor, runtimeEntries, runtimeTransaction } from "../src/desktop/board-runtime.ts";
 
 const entry = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
+function worklogText(root: string) {
+  return readWorklogBlocks(join(root, ".tasks", "worklog")).map(block => block.text).join("");
+}
 const env = {
   ...process.env,
   GIT_CEILING_DIRECTORIES: realpathSync(tmpdir()),
@@ -3520,8 +3523,7 @@ test("T-0138 cleanup retains QA and unknown files, queues dependency repair and 
   assert.equal(JSON.parse(readFileSync(fault, "utf8")).filter((job: { operation: string }) => job.operation === "cleanup").length, 1);
   const artifact = cli(root, ["show", task.id]).artifacts.find((item: { source: string }) => item.source === ".tasks/qa/required.png");
   assert.equal(readFileSync(artifact.file, "utf8"), "review evidence");
-  const readCleanupFacts = () => globSync(".tasks/worklog/*/*/*.md", { cwd: root })
-    .flatMap(path => readFileSync(join(root, path), "utf8").match(/^  - worktree cleanup:.*$/gm) ?? []);
+  const readCleanupFacts = () => worklogText(root).match(/^  - worktree cleanup:.*$/gm) ?? [];
   const originalJobs = JSON.parse(readFileSync(fault, "utf8"));
   const cleanup = originalJobs.find((job: { operation: string }) => job.operation === "cleanup");
   const beforeRetry = readCleanupFacts();
@@ -3634,7 +3636,7 @@ test("discussion return does not decide the manager's independent review", t => 
   assert.equal(returned.history.at(-1).actor, "agent");
 });
 
-test("a full daily Worklog allows start, submit and accept", t => {
+test("a large Markdown Worklog migrates before start, submit and accept", t => {
   const root = fixture(t, true);
   cli(root, ["init"]);
   const now = new Date();
@@ -3644,16 +3646,14 @@ test("a full daily Worklog allows start, submit and accept", t => {
   const folder = join(root, ".tasks", "worklog", year, month);
   mkdirSync(folder, { recursive: true });
   const header = "# Codex Worklog — " + day + "\n";
-  const full = Buffer.concat([Buffer.from(header), Buffer.alloc(maxWorklogPartBytes - Buffer.byteLength(header), 10)]);
+  const full = Buffer.concat([Buffer.from(header), Buffer.alloc(32 * 1024 * 1024 - Buffer.byteLength(header), 10)]);
   const original = join(folder, day + ".md");
   writeFileSync(original, full);
   const { task } = submitFixture(root, path => writeFileSync(join(path, "result.txt"), "result\n"));
   const done = cli(root, ["accept", task.id], { revision: task.revision });
   assert.equal(done.status, "done");
   assert.ok(readFileSync(original).equals(full));
-  const next = globSync("*.part-2.md", { cwd: folder });
-  assert.equal(next.length, 1);
-  assert.match(readFileSync(join(folder, next[0]!), "utf8"), /start: started[\s\S]*submit: started[\s\S]*accept: started/);
+  assert.match(worklogText(root), /start: started[\s\S]*submit: started[\s\S]*accept: started/);
 });
 
 test("acceptance publishes completion and releases the board before worktree cleanup", t => {
@@ -4668,7 +4668,7 @@ test("accept discards Crashpad and temporary worktree attachments and preserves 
   assert.equal(git(root, "branch", "--list", "ai-taskboard/" + task.id), "");
   assert.ok(existsSync(join(root, ".tasks", "artifacts")));
   assert.equal(readFileSync(projectDiary, "utf8"), "Project diary\n");
-  assert.match(readFileSync(join(root, ".tasks", "worklog", "2026", "11", "2026-11-12.md"), "utf8"), /Task diary/);
+  assert.match(worklogText(root), /Task diary/);
   const file = done.attachments[0].file;
   assert.equal(cli(root, ["attachment", "read", task.id], { file }).base64, bytes.toString("base64"));
 });
@@ -5779,8 +5779,8 @@ test("canonical journal survives cancellation, worktree cleanup, archival and ph
   log.start("interrupted", "before-cancel");
   log.fact("edit", "fileChange: completed; final report not submitted");
   log.finish();
-  const read = () => globSync(".tasks/worklog/*/*/*.md", { cwd: root }).map(file => readFileSync(join(root, file), "utf8")).join("");
-  assert.deepEqual(cli(root, ["worklog-migrate"]), []);
+  const read = () => worklogText(root);
+  assert.deepEqual(cli(root, ["worklog-migrate"]), { sources: [], months: [] });
   const before = read();
   assert.match(before, /fileChange: completed/);
   assert.equal(existsSync(join(worktree, ".dev-diary")), false);

@@ -212,9 +212,7 @@ export async function reviewWithCodex(profile: string, project: string, settings
     ...skills,
   ];
   const options = {
-    role: "reviewer" as const, settings, tools, signal, onActivity: stages && onActivity
-      ? (items: RunActivity[]) => onActivity(items.map(item => ({ ...item, stageSessionId: stages.sessionId })))
-      : onActivity,
+    role: "reviewer" as const, settings, tools, signal, onActivity,
     specialistDelegation: Boolean(plan?.stages.length),
     onControl: taskId ? (control: AgentControl) => { stopMail = watchTeamMail(project, taskId, control, "reviewer", submissionSequence); } : undefined,
     observeProvider: stages?.observe, onProviderReady: stages?.bind, stageReporter: stages, reviewThread,
@@ -404,8 +402,11 @@ export function replyToTask(
         "You are the agent in an AI Taskboard task discussion. Answer the latest user message in their language. When continuing a draft discussion, use the previous questions, the user's answers and the project and attachment context. Ask only about remaining material gaps. When the user's answer resolves the last material gap in a draft, briefly say the task is ready for approval without recapping its description or criteria. Approval remains a separate user action; do not approve or start the task.",
       "Use the supplied card and conversation as context. Ask unresolved questions in your reply when needed.",
       ...(mode || draft ? [
-        "Before asking the owner or manager, check each proposed question and any still-open question against the current description, acceptance criteria, subtasks, and relevant answers in the conversation and manager replies.",
+        // Adapted for AI Taskboard from Matt Pocock's grilling approach.
+        "Resolve factual gaps first. Check each proposed question and any still-open question against the current description, acceptance criteria, subtasks, and relevant answers in the conversation and manager replies. Verify relevant attachments and available project files before asking.",
         "Use the current saved brief over older versions quoted in chat. Apply explicit answers and answers that follow unambiguously from the available information. Do not repeat a resolved question or ask for confirmation of the same decision.",
+        "Ask only about gaps that would change implementation or acceptance. Ask one concrete question per open decision. For a meaningful choice, recommend a specific option and briefly explain what choosing it would change.",
+        "Group only independent questions and keep the group short. If a question depends on a decision still open, wait for that answer before asking it. Reassess which questions still apply after each answer.",
         "If the user says the answer is already in the task, reread the current brief and locate the applicable rule before deciding whether to ask again. That reference alone is not evidence that every scenario is covered.",
         "Distinguish scenarios by their trigger, starting state and failure. A rule for one scenario only resolves another when the brief makes it applicable there. When a question about one scenario could be confused with a separate scenario already covered by the brief, state the rule for that separate scenario before asking only about the unresolved case. Include this distinction even when some aspects of the unresolved case are already specified.",
         "On automatic review with awaitingAnswer true in the supplied task, reconcile the outstanding questions with the saved brief and prior answers. Keep waiting for any material gap that remains. If the last gap is resolved and the initial-review schema applies, return an empty questions string. In a dialogue reply, explicitly close the resolved question and set awaitingAnswer to false when no material question remains.",
@@ -1014,16 +1015,29 @@ function reply(profile: string, project: string, prompt: string, images: string[
     const commentary: string[] = [];
     const generated = new Map<string, ChatImage>();
     let activityTimer: NodeJS.Timeout | undefined;
+    const reviewer = options.role === "reviewer";
+    const changedReviewItems = new Map<string, RunActivity>();
     const publish = () => {
       activityTimer = undefined;
       session?.onActivity([...activity.values()]);
-      if (onActivity) onActivity(runLog(activity, 96_000, options.role === "reviewer"));
+      if (!onActivity) return;
+      if (reviewer) {
+        onActivity([...changedReviewItems.values()]);
+        changedReviewItems.clear();
+      } else {
+        onActivity(runLog(activity, 96_000));
+      }
+    };
+    const recordActivity = (item: BoardActivity) => {
+      if (reviewer) {
+        item.stageSessionId = options.stageReporter?.sessionId;
+        changedReviewItems.set(item.id, item);
+      }
+      activity.set(item.id, item);
+      activityTimer ??= setTimeout(publish, 80);
     };
     if (onActivity) {
-      options.stageReporter?.listen(item => {
-        activity.set(item.id, item);
-        activityTimer ??= setTimeout(publish, 80);
-      });
+      options.stageReporter?.listen(recordActivity);
     }
     let currentGoal: BoardGoal | null | undefined;
     let launchChange: ReturnType<typeof stageGoalChange> | undefined;
@@ -1077,8 +1091,14 @@ function reply(profile: string, project: string, prompt: string, images: string[
         if (retry.willRetry && retry.error?.message) session.onProviderRetry(retry.error.message);
       }
       const itemMethod = message.method;
-      const activityItem: BoardActivity | undefined = itemMethod?.startsWith("item/") && (session || onActivity) ?
-        (session ? boardActivity : runActivity)(activity, itemMethod, message.params as Record<string, unknown>, new Date().toISOString()) : undefined;
+      let activityItem: BoardActivity | undefined;
+      if (itemMethod?.startsWith("item/") && (session || onActivity)) {
+        const params = message.params as Record<string, unknown>;
+        const at = new Date().toISOString();
+        activityItem = session
+          ? boardActivity(activity, itemMethod, params, at)
+          : runActivity(activity, itemMethod, params, at, reviewer);
+      }
       options.worklog?.observe(message, thread.id);
       if (message.method === "item/completed" && data.item?.type === "userMessage") {
         const user = data.item as { clientId?: string; content?: unknown };
@@ -1110,8 +1130,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
             };
           }
         }
-        activity.set(activityItem.id, activityItem);
-        activityTimer ??= setTimeout(publish, 80);
+        recordActivity(activityItem);
       }
       if (message.method === "item/completed" && data.item?.type === "imageGeneration" &&
           imageDirectory && data.item.status === "completed" && data.item.id) {
@@ -1338,7 +1357,9 @@ function reply(profile: string, project: string, prompt: string, images: string[
       signal?.throwIfAborted();
       const attachmentSources = imageDirectory === undefined ? [] :
         await saveChatImages([...generated.values()], imageDirectory, imageLimit);
-      const run = onActivity ? runLog(new Map([...activity].filter(([, item]) => item.phase !== "final_answer")), 96_000) : [];
+      const run = onActivity && !reviewer
+        ? runLog(new Map([...activity].filter(([, item]) => item.phase !== "final_answer")), 96_000)
+        : [];
       return { text, usage, commentary, attachmentSources, model: started.model ?? thread.model, goalStatus,
         ...(run.length ? { run } : {}) } as const;
     } catch (error) {

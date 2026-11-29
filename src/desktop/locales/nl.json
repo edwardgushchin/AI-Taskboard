@@ -1464,6 +1464,7 @@
   "updates.cleaning": "Het verwijderen van de gedownload installer...",
   "updates.cleanup_failed": "Kan de gedownloadde installator niet verwijderen. sluit elk programma met behulp van de bestand en probeer het opnieuw. {reason}",
   "work.expert_started": "De expert begon",
+  "work.review_history_incomplete": "Een deel van de gebeurtenissen van deze beoordelingspoging is verloren gegaan. Het logboek toont de bewaarde vermeldingen.",
   "work.review_started": "Reviews begonnen",
   "work.review_finished": "Recensie voltooid",
   "work.review_failed": "Recensie mislukt",

@@ -279,6 +279,25 @@ test("T-0140 question reconciliation uses the same rules in auto review and draf
   }
 });
 
+test("clarification instructions reach automatic review, manager handoff and resumed draft dialogue", async () => {
+  const initial = { questions: "", awaitingOwnerAnswer: false };
+  const reply = { text: "The draft is ready.", awaitingAnswer: false, awaitingOwnerAnswer: false };
+  for (const [mode, draft, answer] of [
+    ["initial", true, initial],
+    ["handoff", true, reply],
+    [undefined, true, { ...reply, confirmsDraft: true }],
+    [undefined, false, reply],
+  ] as const) {
+    const fixture = providerResult({ text: JSON.stringify(answer) }, mode, undefined, draft);
+    await fixture.pending;
+    const instructions = fixture.options().instructions;
+    const usesDraftClarification = Boolean(mode || draft);
+    assert.equal(instructions.includes("Verify relevant attachments and available project files before asking"), usesDraftClarification);
+    assert.equal(instructions.includes("recommend a specific option and briefly explain what choosing it would change"), usesDraftClarification);
+    assert.equal(instructions.includes("If a question depends on a decision still open, wait for that answer before asking it"), usesDraftClarification);
+  }
+});
+
 test("both discussion modes return explicit question state without parsing punctuation", async () => {
   for (const questions of ["Which format and destination?", ""]) {
     const awaitingOwnerAnswer = Boolean(questions);

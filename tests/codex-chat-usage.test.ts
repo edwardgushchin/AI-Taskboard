@@ -12,6 +12,7 @@ import { isRoutingDiscoveryFailure } from "../src/desktop/codex-routing-retry.ts
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { boardProjectRulesPrompt, readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
+import { readProjectWorklog } from "../src/cli/worklog-migration.ts";
 import { reviewModeInstruction } from "../src/desktop/chat-actions.ts";
 import { codexThreadPattern } from "../src/cli/model.ts";
 import { CodexTokenUsage } from "../src/desktop/codex-token-usage.ts";
@@ -82,7 +83,8 @@ test("task discussion streams task usage before success, provider failure, or a 
           assert.match(params.developerInstructions, /check every criterion, even if you already found a defect/);
           assert.match(params.developerInstructions, /tested revision or provides concrete evidence that it still applies/);
           assert.match(params.developerInstructions, /These rules apply.*worklog_record/s);
-          assert.match(params.developerInstructions, /Apply built-in rules silently/);
+          assert.match(params.developerInstructions, /You may mention skills and methods used when relevant to the work/);
+          assert.doesNotMatch(params.developerInstructions, /Do not announce skill/i);
           assert.match(params.developerInstructions, /Internally verify recorded:true and staged:false/);
           assert.doesNotMatch(params.developerInstructions, /Ponytail|humanizer-ru|Codex Worklog/);
         } else {
@@ -92,8 +94,11 @@ test("task discussion streams task usage before success, provider failure, or a 
       }
       if (method === "thread/resume") {
         const assert = require("node:assert/strict");
-        assert.equal(outcome, "quota-resume");
+        assert.ok(["quota-resume", "review-resume"].includes(outcome));
         assert.equal(params.threadId, thread);
+        assert.match(params.developerInstructions, /You may mention skills and methods used when relevant to the work/);
+        assert.doesNotMatch(params.developerInstructions, /Do not announce skill/i);
+        assert.match(params.developerInstructions, /Internally verify recorded:true and staged:false/);
         result = { thread: { id: thread }, model: "actual" };
       }
       if (method === "turn/start") {
@@ -134,7 +139,7 @@ test("task discussion streams task usage before success, provider failure, or a 
             body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "worklog_record", arguments: args } }) });
           const reply = JSON.parse((await response.json()).result.content[0].text);
           if (!reply.ok) throw new Error(JSON.stringify(reply));
-          require("node:fs").writeFileSync("worklog-path", reply.data.path);
+          require("node:fs").writeFileSync("worklog-receipt.json", JSON.stringify(reply.data));
         }
         if (outcome === "closed") { process.stdin.destroy(); return; }
         if (outcome.startsWith("review")) {
@@ -161,7 +166,7 @@ test("task discussion streams task usage before success, provider failure, or a 
     .replace(/^import[\s\S]*?;\r?\n/gm, "").replace(/^export /gm, "");
   let discussionThreadId: string | undefined;
   for (const outcome of [
-    "ok", "unknown", "failed", "closed", "storage-failed", "review", "review-storage-failed",
+    "ok", "unknown", "failed", "closed", "storage-failed", "review", "review-resume", "review-storage-failed",
     "quota-failed", "quota-interrupted", "quota-resume",
   ]) {
     const reports: TokenUsageReport[] = [];
@@ -191,7 +196,8 @@ test("task discussion streams task usage before success, provider failure, or a 
           lead: "qa-engineer", stages: [{ key: "check-api", expertId: "backend-developer", title: "Check API",
             description: "Verify the contract", criteria: ["Contract is compatible"], inputs: [], outputs: ["Evidence"], dependsOn: [] }],
         }, undefined, 0, {
-          save: () => {},
+          id: outcome === "review-resume" ? "01234567-1234-5678-1234-123456789012" : undefined,
+          save: () => assert.notEqual(outcome, "review-resume"),
           saveTurn: (turn?: { clientId: string; turnId?: string }) => {
             if (turn) checkpoints.push(turn);
           },
@@ -206,8 +212,13 @@ test("task discussion streams task usage before success, provider failure, or a 
       assert.deepEqual(Array.from(activity, item => item.id), ["commentary", "tool", "final"]);
       assert.equal(activity[1]?.title, "task_review_diff");
       if (outcome === "review") {
-        const diaryPath = readFileSync(join(folder, "worklog-path"), "utf8");
-        assert.match(readFileSync(diaryPath, "utf8"), /Reviewed the task[\s\S]*<!-- ai-taskboard-role:reviewer T-0001 -->/);
+        const receipt = JSON.parse(readFileSync(join(folder, "worklog-receipt.json"), "utf8"));
+        assert.equal(receipt.recorded, true);
+        assert.equal(receipt.staged, false);
+        const authored = readProjectWorklog(folder, { taskId: "T-0001" });
+        assert.equal(authored.length, 1);
+        assert.deepEqual(authored.map(block => block.id), receipt.entry_ids);
+        assert.match(authored[0]!.text, /Reviewed the task[\s\S]*<!-- ai-taskboard-role:reviewer T-0001 -->/);
         assert.equal(reports.length, 1);
         assert.deepEqual(Array.from(reports[0].records, record => record.totalTokens), [120, 120]);
       }

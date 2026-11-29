@@ -17,6 +17,7 @@ import { CodexRpcRejection, codexRpc, stopCodexProcess, watchCodexQuotaExceeded 
 import { russianWriting } from "../src/desktop/russian-writing.ts";
 import { createTask } from "../src/cli/tasks.ts";
 import { readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
+import { readProjectWorklog } from "../src/cli/worklog-migration.ts";
 import type { RunActivity } from "../src/cli/model.ts";
 import type { TokenUsageReport } from "../src/cli/token-usage.ts";
 
@@ -291,7 +292,7 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
     '        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "worklog_record", arguments: args } }) });',
     '      const reply = JSON.parse((await response.json()).result.content[0].text);',
     '      if (!reply.ok) throw new Error(JSON.stringify(reply));',
-    '      fs.writeFileSync(capture + ".worklog", reply.data.path);',
+    '      fs.writeFileSync(capture + ".worklog", JSON.stringify(reply.data));',
     '    }',
     '    if (outcome === "check-wait") {',
     '      const url = flags.find(flag => flag.startsWith("mcp_servers.ai_taskboard=")).match(/http[^\"]+/)[0];',
@@ -389,9 +390,14 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
   assert.ok(launched.flags.some((flag: string) => flag.startsWith("mcp_servers.ai_taskboard=") && flag.includes("github_read")));
   assert.ok(launched.flags.some((flag: string) => flag.startsWith("mcp_servers.ai_taskboard=") && flag.includes("check_wait") && flag.includes("tool_timeout_sec=1220")));
   assert.ok(!launched.flags.some((flag: string) => flag.includes("codex-worklog-codex-worklog")));
-  const diaryPath = readFileSync(capture + ".worklog", "utf8");
-  assert.ok(diaryPath.startsWith(join(folder, ".tasks", "worklog")));
-  assert.match(readFileSync(diaryPath, "utf8"), /ai-taskboard-role:executor T-0001/);
+  const receipt = JSON.parse(readFileSync(capture + ".worklog", "utf8"));
+  assert.equal(receipt.recorded, true);
+  assert.equal(receipt.staged, false);
+  assert.ok(receipt.path.startsWith(join(folder, ".tasks", "worklog")));
+  const authored = readProjectWorklog(folder, { taskId: "T-0001" });
+  assert.equal(authored.length, 1);
+  assert.deepEqual(authored.map(block => block.id), receipt.entry_ids);
+  assert.match(authored[0]!.text, /ai-taskboard-role:executor T-0001/);
   assert.equal(existsSync(join(worktree, ".dev-diary")), false);
   assert.deepEqual(launched.requests.map((req: { method: string }) => req.method),
     ["initialize", "command/exec", "config/read", "thread/start", "mcpServerStatus/list", "turn/start"]);
@@ -427,7 +433,8 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
   assert.match(started.params.developerInstructions, /Current board reviewMode: reviewer/);
   assert.match(started.params.developerInstructions, /no drag-and-drop.*task_request_changes.*only tools actually supplied.*successful tool result/s);
   assert.match(started.params.developerInstructions, /These rules apply.*worklog_record/s);
-  assert.match(started.params.developerInstructions, /Apply built-in rules silently/);
+  assert.match(started.params.developerInstructions, /You may mention skills and methods used when relevant to the work/);
+  assert.doesNotMatch(started.params.developerInstructions, /Do not announce skill/i);
   assert.match(started.params.developerInstructions, /Internally verify recorded:true and staged:false/);
   assert.doesNotMatch(started.params.developerInstructions, /Ponytail|humanizer-ru|Codex Worklog/);
   assert.match(started.params.developerInstructions, /Use built-in web search for relevant public sources/);
@@ -566,7 +573,7 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
   assert.doesNotMatch(started.params.developerInstructions, /Rebase the task branch onto the reported target SHA/);
   assert.match(resumedCalls[3].params.developerInstructions,
     /mcp__ai_taskboard__worklog_record[\s\S]*Use only the built-in worklog_record tool and canonical project/);
-  assert.equal(readFileSync(diaryPath, "utf8").match(/codex-worklog-entry:/g)?.length, 1);
+  assert.deepEqual(readProjectWorklog(folder, { taskId: "T-0001" }), authored);
   assert.match(resumedCalls[5].params.input[0].text, /Check the CSV header\./);
   assert.match(resumedCalls[5].params.input[0].text, /"summary":"Created the report\.".*"nextStep":"Verify the report\."/);
   assert.match(resumedCalls[5].params.input[0].text, /После возврата проверь другие затронутые сценарии того же критерия/);
@@ -575,8 +582,10 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
 
   const skippedLog = await startCodexRun(client("legacy-worklog"), folder, worktree, { ...task, codexThreadId: thread });
   assert.equal(await skippedLog.completion, undefined);
-  const diary = readFileSync(diaryPath, "utf8");
-  assert.equal(diary.match(/codex-worklog-entry:/g)?.length, 3);
+  const blocks = readProjectWorklog(folder, { taskId: "T-0001" });
+  assert.equal(blocks.length, 3);
+  assert.deepEqual(blocks[0], authored[0]);
+  const diary = blocks.map(block => block.text).join("\n");
   assert.match(diary, /commandExecution: completed/);
   assert.doesNotMatch(diary, /Проверил рабочую копию|git status|private|команда текущего хода/);
 
@@ -785,5 +794,5 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
   await assert.rejects(startCodexRun(client("ok"), folder, worktree, task, undefined, undefined, controller.signal), /aborted/i);
   assert.equal(realpathSync(worktree), worktree);
   git("worktree", "remove", "--force", worktree);
-  assert.match(readFileSync(diaryPath, "utf8"), /Исполнитель записал результат/);
+  assert.deepEqual(readProjectWorklog(folder, { taskId: "T-0001", search: "Исполнитель записал результат" }), authored);
 });

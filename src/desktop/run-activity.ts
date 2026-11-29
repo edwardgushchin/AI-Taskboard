@@ -52,7 +52,9 @@ function parseRunActivity(entries: Map<string, RunActivity>, method: string, par
     const type = string(item?.type);
     if (!item || !id || !type || type === "userMessage") return;
     const previous = entries.get(id);
-    const status = string(item.status) || (method === "item/completed" ? "completed" : "inProgress");
+    const reportedStatus = string(item.status) || (method === "item/completed" ? "completed" : "inProgress");
+    const lateStart = full && reportedStatus === "inProgress" && previous && previous.status !== "inProgress";
+    const status = lateStart ? previous.status : reportedStatus;
     if (type === "agentMessage" || type === "plan") {
       const phase = item.phase ?? previous?.phase;
       return { id, type, title: "", text: limit(string(item.text) || previous?.text || ""), status,
@@ -76,7 +78,7 @@ function parseRunActivity(entries: Map<string, RunActivity>, method: string, par
           snapshots.push(snapshot);
         }
       }
-      const exitCode = typeof item.exitCode === "number" ? item.exitCode : prior?.exitCode;
+      const exitCode = !lateStart && typeof item.exitCode === "number" ? item.exitCode : prior?.exitCode;
       return commandResult({
         id, type, title: limit(string(item.command) || previous?.title || ""), text: "", status,
       }, { output, snapshots, exitCode }, limit);
@@ -136,31 +138,15 @@ function toolResult(item: RunActivity, state: ToolResult, limit: (value: string)
   return item;
 }
 
-export function runLog(entries: Map<string, RunActivity>, maxBytes = 900_000, keepSummaries = false): RunActivity[] {
+export function runLog(entries: Map<string, RunActivity>, maxBytes = 900_000): RunActivity[] {
   const result: RunActivity[] = [];
   const items = [...entries.values()].reverse().filter(item => item.text || item.title);
-  const summaries = new Set<RunActivity>();
   let remaining = maxBytes;
-  const size = (item: RunActivity) => Buffer.byteLength(JSON.stringify(item)) + 1;
-  if (keepSummaries) {
-    // Leave room for recent checks and the final report.
-    for (const item of items) {
-      if (item.type !== "reasoning" || !item.text.trim() || remaining - size(item) < maxBytes / 2) continue;
-      summaries.add(item);
-      remaining -= size(item);
-    }
-  }
   for (const item of items) {
-    if (summaries.has(item)) {
-      result.push(item);
-      continue;
-    }
-    remaining -= size(item);
+    remaining -= Buffer.byteLength(JSON.stringify(item)) + 1;
     if (remaining < 0) {
-      if (result.at(-1)?.type === "truncated") continue;
       result.push({ id: "truncated", type: "truncated", title: "", text: "", status: "" });
-      if (!summaries.size) break;
-      continue;
+      break;
     }
     result.push(item);
   }
