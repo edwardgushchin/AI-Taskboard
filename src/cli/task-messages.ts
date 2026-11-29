@@ -129,11 +129,15 @@ const trailingDependencyLabel = /[ \t]+\([ \t]*(`?#?T-\d[^()\s]*)[ \t]*\)$/iu;
 const dependencyIdInText = /(?<![\p{L}\p{N}_])#?(T-\d{4,})(?![\p{L}\p{N}_])/giu;
 const dependencyDisjunction = /(?<![\p{L}\p{N}_])(?:или|либо|or)(?![\p{L}\p{N}_])|\s+\/\s+/iu;
 const dependencyListSeparator = /^(?:[,;/]|(?:и|and)(?![\p{L}\p{N}_]))/iu;
-const dependencyListToken = /[(),;]|(?<![\p{L}\p{N}_])(?:и|and)(?![\p{L}\p{N}_])/giu;
-const actionAtStart = /^(?:[«"„“]\s*)?\p{L}+(?:ть|ти|чь)(?![\p{L}\p{N}_])/iu;
+const dependencyInfinitive = "[\\p{Script=Cyrillic}]{2,}(?:[аеёиоуыэюя]ть|[сзй]ти|чь)(?:ся|сь)?";
+const dependencyListToken = new RegExp(
+  `[(),;]|(?<![\\p{L}\\p{N}_])(?:и|and|(?<action>${dependencyInfinitive}))(?![\\p{L}\\p{N}_])`,
+  "giu",
+);
+const actionAtStart = new RegExp(`^(?:[«"„“]\\s*)?${dependencyInfinitive}(?![\\p{L}\\p{N}_])`, "iu");
 const sequenceConnector = "(?:затем|потом|далее|после\\s+чего|then|next|after\\s+which)\\s+";
 const sequenceAtStart = new RegExp(`^(?:(?:а|but)\\s+)?${sequenceConnector}\\S`, "iu");
-const introductoryContext = /^(?:[«"„“]\s*)?(?:(?:что|that)\s+)?(?:после|перед|до|когда|если|как|поскольку|after|before|when|if|once|as|because)\s+/iu;
+const introductoryContext = /^(?:[«"„“]\s*)?(?:(?:что|that)\s+)?(?:(?<nominal>после|перед|до)(?!\s+того(?:\s|$))|после|перед|до|когда|если|как|поскольку|after|before|when|if|once|as|because)\s+/iu;
 const dependencyConjunction = "(?:или|либо|и|or|and)\\s+";
 const dependencySeparator = `\\s*(?:[,/;]\\s*(?:${dependencyConjunction})?|${dependencyConjunction})\\s*`;
 const dependencyLabelSuffix = "[ \\t]*\\([^()\\r\\n?？]*\\)";
@@ -217,9 +221,18 @@ function hasTopLevelDependencyList(subject: string, afterReference?: number, all
   const hasCardReference = Boolean(subject.match(dependencyIdInText));
   let listStartsAt = afterReference ?? 0;
   let startsWithAction = actionAtStart.test(subject);
-  let inIntroduction = allowIntroduction && introductoryContext.test(subject);
+  let introduction = allowIntroduction ? introductoryContext.exec(subject) : null;
   let depth = 0;
   for (const token of subject.matchAll(dependencyListToken)) {
+    if (token.groups?.action) {
+      // A work verb can end a prepositional introduction without a comma.
+      if (depth === 0 && introduction?.groups?.nominal) {
+        introduction = null;
+        startsWithAction = true;
+        listStartsAt = token.index;
+      }
+      continue;
+    }
     if (token[0] === "(") {
       depth++;
     } else if (token[0] === ")") {
@@ -230,9 +243,9 @@ function hasTopLevelDependencyList(subject: string, afterReference?: number, all
           (afterReference !== undefined && token.index >= afterReference)) {
         return true;
       }
-      if (inIntroduction) {
+      if (introduction) {
         if (token[0] === ",") {
-          inIntroduction = introductoryContext.test(following);
+          introduction = introductoryContext.exec(following);
           startsWithAction = actionAtStart.test(following);
           // After the introduction, check lists even before the first card ID.
           listStartsAt = token.index + token[0].length;

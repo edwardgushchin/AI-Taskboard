@@ -898,7 +898,7 @@ async function run() {
   await capture("dependency-clarification.png");
 
   const preambleQuestion = option =>
-    `«Отдельной карточкой» означает «после проверки API, ${option}». Вынести «Миграция профилей» в отдельную обязательную зависимость?`;
+    `«Отдельной карточкой» означает «после проверки API ${option}». Вынести «Миграция профилей» в отдельную обязательную зависимость?`;
   const migrationAction = `дождаться миграции ${migration.id}`;
   const preambleList = create("Уточнить список работ после вводного контекста", { dependencies: [prior.id] });
   await verifyClarification(preambleList.id, {
@@ -907,7 +907,7 @@ async function run() {
     clarification: `Что сделать обязательной зависимостью — обновление справки или миграцию ${migration.id}?`,
   });
   await capture("dependency-clarification.png");
-  pass(`В ${preambleList.id} после вводного «после проверки API» перечислены обновление справки и миграция ${migration.id}. Ответ «отдельной карточкой» вызвал один вопрос в исходном чате. Запроса менеджеру нет, связи и число карточек прежние.`);
+  pass(`В ${preambleList.id} после оборота «после проверки API» без запятой перечислены обновление справки и миграция ${migration.id}. Ответ «отдельной карточкой» вызвал один вопрос в исходном чате. Запроса менеджеру нет, связи и число карточек прежние.`);
 
   const singlePreamble = create("Связать одну работу после вводного контекста", { dependencies: [prior.id] });
   const singlePreambleScenario = {

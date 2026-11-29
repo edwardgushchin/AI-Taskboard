@@ -269,6 +269,7 @@ test("a clear answer about named separate work creates one draft after contradic
     `обновить справку и дождаться миграции ${existing.id}`,
     `обновить справку, затем дождаться миграции ${existing.id}`,
     `после проверки API, обновить справку, дождаться миграции ${existing.id}`,
+    `после проверки API обновить справку, дождаться миграции ${existing.id}`,
   ];
   for (const option of mixedOptions) {
     const prompt = `«отдельной карточкой» означает «${option}».\n\n${question}`;
@@ -288,9 +289,11 @@ test("a clear answer about named separate work creates one draft after contradic
   }
   assert.equal(cli(root, ["list"]).tasks.some((task: Task) => task.title === title), false);
   assert.deepEqual(cli(root, ["show", source.id]).dependencies ?? [], []);
-  const withPreamble = `«отдельной карточкой» означает «после проверки API, дождаться миграции ${existing.id}».\n\n${question}`;
-  const preambleReference = prepare("отдельной карточкой", withPreamble, `Обязательная зависимость: ${existing.id}`);
-  assert.deepEqual(cli(root, command, { ...preambleReference, authorizeOnly: true }), { subject: existing.id });
+  for (const preamble of ["после проверки API,", "после проверки API"]) {
+    const prompt = `«отдельной карточкой» означает «${preamble} дождаться миграции ${existing.id}».\n\n${question}`;
+    const preambleReference = prepare("отдельной карточкой", prompt, `Обязательная зависимость: ${existing.id}`);
+    assert.deepEqual(cli(root, command, { ...preambleReference, authorizeOnly: true }), { subject: existing.id });
+  }
   const namedWithPreamble = `«отдельной карточкой» означает «после проверки API и отчёта, перенести профили».\n\n${question}`;
   const namedPreambleReference = prepare("отдельной карточкой", namedWithPreamble);
   assert.deepEqual(cli(root, command, { ...namedPreambleReference, authorizeOnly: true }), { subject: title });
