@@ -7,6 +7,7 @@ let frame = {};
 let projectGeneration = 0;
 let archiveView = false;
 let sheetKind = "";
+let disposeStatistics;
 let taskInSheet;
 let taskSheetRequest = 0;
 let focusBeforeSheet;
@@ -375,20 +376,60 @@ async function checkUpdates() {
 }
 
 async function projectStatistics() {
-  if (!frame.board) return;
-  openSheet("statistics", () => t("ui.project_statistics_e6a29f59"));
+  const hasProject = Boolean(frame.board);
+  let scope = hasProject ? "project" : "application";
+  const title = () => t(scope === "project" ? "ui.project_statistics_e6a29f59" : "ui.statistics_all_projects");
+  openSheet("statistics", title);
   const generation = projectGeneration;
   const content = element("section", undefined, "sheet-section");
   content.id = "project-statistics";
   const status = element("p");
   status.setAttribute("role", "status");
   const retry = button(() => t("ui.retry_553b2066"), run);
+  retry.hidden = true;
+  const project = button(() => t("ui.statistics_current_project"), () => selectScope("project"));
+  project.id = "statistics-project";
+  project.disabled = !hasProject;
+  const application = button(() => t("ui.statistics_all_projects_scope"), () => selectScope("application"));
+  application.id = "statistics-application";
+  const scopeButtons = element("div", undefined, "statistics-scope");
+  scopeButtons.setAttribute("role", "group");
+  bindLocalized(scopeButtons, "aria-label", () => t("ui.statistics_68cdd4da"), true);
+  scopeButtons.append(project, application);
+  const name = element("p", hasProject ? projectName() : "");
+  const help = element("p", () => t(scope === "project" ? "ui.all_available_project_records_including_closed_a_cae4b7bc"
+    : "ui.statistics_all_projects_help"), "muted");
   let timer;
   let loading = false;
+  let request = 0;
   const current = () => generation === projectGeneration && sheet.open && content.isConnected;
-  const stop = () => { clearTimeout(timer); sheet.removeEventListener("close", stop); };
-  sheet.addEventListener("close", stop);
-  body.append(element("p", projectName()), element("p", () => t("ui.all_available_project_records_including_closed_a_cae4b7bc"), "muted"), status, content, retry);
+  disposeStatistics = () => {
+    clearTimeout(timer);
+    releaseLocalizedTree(byId("sheet-title"));
+    releaseLocalizedTree(body);
+    body.replaceChildren();
+    disposeStatistics = undefined;
+  };
+  body.append(scopeButtons, name, help, status, content, retry);
+  function clearContent() {
+    releaseLocalizedTree(content);
+    content.replaceChildren();
+  }
+
+  function selectScope(next) {
+    if (!current() || scope === next && request) return;
+    scope = next;
+    project.setAttribute("aria-pressed", String(scope === "project"));
+    application.setAttribute("aria-pressed", String(scope === "application"));
+    name.hidden = scope !== "project";
+    bindLocalized(byId("sheet-title"), "textContent", title);
+    bindLocalized(help, "textContent", () => t(scope === "project"
+      ? "ui.all_available_project_records_including_closed_a_cae4b7bc" : "ui.statistics_all_projects_help"));
+    clearContent();
+    loading = false;
+    retry.hidden = true;
+    return run();
+  }
   const fields = [
     ["totalTokens", "ui.total_3398e3ff"], ["inputTokens", "ui.input_5a192b55"],
     ["outputTokens", "ui.output_44d9862a"], ["cachedInputTokens", "ui.cache_read_69f0ff95"],
@@ -407,28 +448,65 @@ async function projectStatistics() {
   async function run() {
     if (!current() || loading) return;
     clearTimeout(timer);
+    const sequence = ++request;
+    const overview = scope === "application";
+    const isLatest = () => current() && sequence === request;
     loading = true;
     retry.disabled = true;
     bindLocalized(status, "textContent", () => t("ui.loading_2ad65fd8"));
     try {
-      const result = await api.command("project-usage");
-      if (!current()) return;
+      const result = await api.command(overview ? "application-usage" : "project-usage");
+      if (!isLatest()) return;
       if (!result.ok) throw result.error;
       const data = result.data;
-      content.replaceChildren();
-      bindLocalized(status, "textContent", () => data.total === null ? t("ui.no_token_data_acff9652")
-        : data.incomplete ? t("ui.partial_accounting_3e4cdf56") : t("ui.recorded_usage_02e49032"));
+      clearContent();
+      bindLocalized(status, "textContent", () => {
+        if (data.total === null) {
+          const empty = t("ui.no_token_data_acff9652");
+          return overview && data.incomplete ? empty + " · " + t("ui.partial_accounting_3e4cdf56") : empty;
+        }
+        return t(data.incomplete ? "ui.partial_accounting_3e4cdf56" : "ui.recorded_usage_02e49032");
+      });
       content.append(element("h3", () => t("ui.known_total_ba291063")), element("p", () => data.total === null
         ? t("ui.no_data_24fdb418") : data.total.toLocaleString(localization.locale)));
-      content.append(element("p", () => t("ui.tasks_without_reports_1310f4b1") + data.missingTasks + " / " + data.tasks));
-      content.append(element("p", () => t("ui.manager_reports_ee9f6438") + data.managerReports));
-      content.append(element("p", () => t("ui.usage_before_telemetry_or_outside_the_board_is_u_2cc6c15c"), "muted"));
-      for (const [title, models] of [[t("ui.by_model_e992eced"), data.byModel],
-        ...Object.entries(data.byRole).map(([role, models]) => [{ manager: t("ui.manager_92a95b5c"),
-          executor: t("ui.executors_66276668"), reviewer: t("ui.reviewers_fd4fe839"),
-          discussion: t("ui.task_discussions_6e9601cc"), unattributed: t("ui.unattributed_role_4cbf5f24") }[role], models])]) {
+      if (overview) {
         const group = element("section", undefined, "sheet-section");
-        group.append(element("h3", title));
+        group.id = "statistics-by-project";
+        group.append(element("h3", () => t("ui.statistics_by_project")));
+        const list = element("dl", undefined, "statistics-counts");
+        for (const entry of data.projects) {
+          const label = element("dt", entry.detail ? entry.name + " · " + entry.detail : entry.name);
+          label.title = entry.path;
+          if (entry.unavailable || entry.incomplete) {
+            const key = entry.unavailable ? "ui.statistics_project_unavailable" : "ui.partial_accounting_3e4cdf56";
+            label.append(element("div", () => t(key), "muted"));
+            if (entry.unavailable && !entry.open) {
+              label.append(element("div", () => t("ui.statistics_reopens_to_refresh"), "muted"));
+            }
+          }
+          list.append(label, element("dd", () => entry.total === null
+            ? t("ui.no_data_24fdb418") : entry.total.toLocaleString(localization.locale)));
+        }
+        if (data.projects.length) group.append(list);
+        else group.append(element("p", () => t("ui.no_data_24fdb418")));
+        content.append(group);
+      } else {
+        content.append(element("p", () => t("ui.tasks_without_reports_1310f4b1") + data.missingTasks + " / " + data.tasks));
+        content.append(element("p", () => t("ui.manager_reports_ee9f6438") + data.managerReports));
+        content.append(element("p", () => t("ui.usage_before_telemetry_or_outside_the_board_is_u_2cc6c15c"), "muted"));
+      }
+      const roles = {
+        manager: "ui.manager_92a95b5c",
+        executor: "ui.executors_66276668",
+        reviewer: "ui.reviewers_fd4fe839",
+        discussion: "ui.task_discussions_6e9601cc",
+        unattributed: "ui.unattributed_role_4cbf5f24",
+      };
+      const groups = [["ui.by_model_e992eced", data.byModel],
+        ...Object.entries(roles).map(([role, label]) => [label, data.byRole[role] ?? []])];
+      for (const [label, models] of groups) {
+        const group = element("section", undefined, "sheet-section");
+        group.append(element("h3", () => t(label)));
         if (!models.length) group.append(element("p", () => t("ui.no_data_24fdb418")));
         for (const model of models) {
           group.append(element("h4", () => model.model ?? t("ui.unknown_model_a335af5d")));
@@ -436,21 +514,21 @@ async function projectStatistics() {
         }
         content.append(group);
       }
-      retry.hidden = true;
+      retry.hidden = !overview || !data.projects.some(entry => entry.unavailable && entry.open);
     } catch (error) {
-      if (!current()) return;
-      content.replaceChildren();
+      if (!isLatest()) return;
+      clearContent();
       bindLocalized(status, "textContent", () => t("ui.could_not_load_statistics_f6605b49") + boardError(error));
       retry.hidden = false;
     } finally {
-      loading = false;
-      if (current()) {
+      if (isLatest()) {
+        loading = false;
         retry.disabled = false;
         timer = setTimeout(run, 5000);
-      } else stop();
+      }
     }
   }
-  await run();
+  await selectScope(scope);
 }
 
 function positionSettingsMenu() {
@@ -499,7 +577,6 @@ function openSettingsMenu(last = false) {
     trigger.focus();
     return projectStatistics();
   });
-  statistics.disabled = !frame.board;
   const backups = button(() => t("backup.title"), () => {
     menu.hidePopover();
     trigger.focus();
@@ -815,6 +892,7 @@ function replaceTaskSide(...children) {
 }
 
 function openSheet(kind, title) {
+  disposeStatistics?.();
   if (kind !== "task") taskSheetRequest++;
   chatPreviews.disconnect();
   sheetKind = kind;
@@ -7202,6 +7280,7 @@ document.addEventListener("keydown", event => {
 });
 sheet.addEventListener("close", () => {
   if (sheet.open) return;
+  disposeStatistics?.();
   chatPreviews.disconnect();
   replaceTaskSide();
   byId("task-retry-load")?.remove();

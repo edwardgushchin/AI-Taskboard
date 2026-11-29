@@ -42,15 +42,18 @@ export class TokenUsageQueue {
   private readonly delays: readonly number[];
   private readonly budgetChanged?: (project: string) => void;
   private readonly budgetProfile?: string;
+  private readonly taskUsageSaved?: (project: string) => void;
   private tail = Promise.resolve();
   private budgetWrites = new Map<string, PendingReport>();
 
   constructor(profile: string, delays: readonly number[] = [5_000, 30_000],
-    budgetChanged?: (project: string) => void, budgetProfile?: string) {
+    budgetChanged?: (project: string) => void, budgetProfile?: string,
+    taskUsageSaved?: (project: string) => void) {
     this.directory = join(profile, "pending-token-usage");
     this.delays = delays;
     this.budgetChanged = budgetChanged;
     this.budgetProfile = budgetProfile;
+    this.taskUsageSaved = taskUsageSaved;
   }
 
   restore(): void {
@@ -121,6 +124,7 @@ export class TokenUsageQueue {
       const result = await callCli(entry.project, ["token-usage", entry.task!, "--compact"], entry.report);
       if (result.ok) {
         removeFile(path);
+        this.taskUsageSaved?.(entry.project);
         return;
       }
       const failure = pendingFailure(result.error);
