@@ -2547,7 +2547,10 @@ app.whenReady().then(async () => {
   await check(`!findCard('T-0002') && !!findCard('T-0003')`, "column filters use newly received tasks");
   await evaluate(`fixture.board.tasks[2].priority = 'normal'; push(); void 0`);
   await check(`lane('ready').querySelectorAll('.task-card').length === 0 && !!lane('ready').querySelector('.lane-filter-empty')`, "refresh applies active filters and shows the empty state");
-  await evaluate(`lane('ready').querySelector('.lane-filter-options button').click(); void 0`);
+  await evaluate(`
+    lane('ready').querySelector('.lane-filter-reset').click();
+    void 0;
+  `);
   await check(`!findCard('T-0003').hasAttribute('aria-description') && getComputedStyle(findCard('T-0003'), '::before').content === 'none'`,
     "changing a card back to normal removes its priority description and stripe");
   await check(`!!findCard('T-0002') && !!findCard('T-0003')`, "resetting the column filter restores current data");
@@ -2747,7 +2750,12 @@ app.whenReady().then(async () => {
   writeFileSync(join(artifacts, "board-newest-first.png"), (await window.webContents.capturePage()).toPNG());
   await evaluate(`fixture.board.tasks.find(task => task.id === 'T-0102').priority = 'high'; fixture.board.tasks.find(task => task.id === 'T-0000').priority = 'high'; push(); const sortingFilter = lane('ready').querySelector('select'); sortingFilter.value = 'high'; sortingFilter.dispatchEvent(new Event('change', { bubbles: true })); void 0`);
   await check(`laneIds('ready') === 'T-0000,T-0102'`, "column filters preserve newest-first order for the matching subset");
-  await evaluate(`lane('ready').querySelector('.lane-filter-options button').click(); fixture.board.tasks.find(task => task.id === 'T-0103').unfinishedDependencies = ['T-0100']; push(); settle()`);
+  await evaluate(`
+    lane('ready').querySelector('.lane-filter-reset').click();
+    fixture.board.tasks.find(task => task.id === 'T-0103').unfinishedDependencies = ['T-0100'];
+    push();
+    settle();
+  `);
   await check(`laneIds('blocked') === 'T-0106,T-0107' && laneIds('ready') === 'T-0000,T-0102,T-0103'`, "dependency waiting retains the ready column and its last-change order");
   await evaluate(`fixture.board.tasks.push(task('T-9999', 'Совпадающая дата', { createdAt: '2026-11-05T12:00:00.000Z', updatedAt: 'invalid' })); push(); settle()`);
   await evaluate(`const tiedOrder = laneIds('ready'); fixture.board.tasks.reverse(); push(); settle()`);

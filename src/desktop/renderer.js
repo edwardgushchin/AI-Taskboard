@@ -1513,9 +1513,10 @@ function laneTools(state, title, tasks, total, count, content) {
   priority.append(localizedOption(t("ui.any_priority_369b9b54"), ""),
     ...priorities.map(value => localizedOption(priorityName(value), value)));
   priority.value = priorities.includes(saved?.priority) ? saved.priority : "";
+  let needsAnswer = saved?.needsAnswer === true;
   let collapsed = saved?.collapsed === true;
   const persist = () => {
-    lanePreferences[state] = { tags: [...selected], priority: priority.value, collapsed };
+    lanePreferences[state] = { tags: [...selected], priority: priority.value, needsAnswer, collapsed };
     try {
       localStorage.setItem(lanePreferenceKey(), JSON.stringify({ ...loadLanePreferences(), [state]: lanePreferences[state] }));
     } catch {
@@ -1531,9 +1532,14 @@ function laneTools(state, title, tasks, total, count, content) {
   const options = element("div", undefined, "lane-filter-options");
   const priorityLabel = element("label", undefined, "lane-priority");
   priorityLabel.append(element("span", () => t("ui.priority_b114c9b5")), priority);
+  const answerFilter = button(() => t("task_question.needs_answer"), () => {
+    needsAnswer = !needsAnswer;
+    persist();
+    updateCards();
+  }, "quiet lane-answer-filter");
   const resetLabel = t("ui.reset_column_filter_b2d9ca59");
-  const reset = button(resetLabel, clearFilters, "quiet");
-  options.append(priorityLabel);
+  const reset = button(resetLabel, clearFilters, "quiet lane-filter-reset");
+  options.append(answerFilter, priorityLabel);
   options.append(...tagChoices([...boardTags].sort(([, a], [, b]) => a.name.localeCompare(b.name)), selected));
   options.append(reset);
   if (state === "cancelled" && !manualBoard()) {
@@ -1566,6 +1572,7 @@ function laneTools(state, title, tasks, total, count, content) {
   });
   function clearFilters() {
     priority.value = "";
+    needsAnswer = false;
     selected.clear();
     for (const checkbox of options.querySelectorAll("input:checked")) checkbox.checked = false;
     persist();
@@ -1607,7 +1614,8 @@ function laneTools(state, title, tasks, total, count, content) {
     content.children[firstNew]?.focus({ preventScroll: true });
   }, "quiet lane-more");
   function updateCards() {
-    matching = tasks.filter(task => (!priority.value || task.priority === priority.value) &&
+    matching = tasks.filter(task => (!needsAnswer || task.questionAudience === "owner") &&
+      (!priority.value || task.priority === priority.value) &&
       (!selected.size || task.tags.some(name => selected.has(tagKey(name)))));
     activeCount = 0;
     if (!manualBoard() && (state === "in_progress" || state === "review")) {
@@ -1626,8 +1634,9 @@ function laneTools(state, title, tasks, total, count, content) {
       next.focus({ preventScroll: true });
     }
     scheduleLaneFit();
-    const active = selected.size + Number(Boolean(priority.value));
+    const active = selected.size + Number(Boolean(priority.value)) + Number(needsAnswer);
     const label = matching.length === total ? String(total) : matching.length + t("ui.of_45303c22") + total;
+    answerFilter.setAttribute("aria-pressed", String(needsAnswer));
     if (count.textContent !== label) count.textContent = label;
     if (filterCount.textContent !== String(active)) filterCount.textContent = active;
     filterCount.hidden = active === 0;
@@ -1644,7 +1653,7 @@ function laneTools(state, title, tasks, total, count, content) {
       bindLocalized(more, "textContent", () => t("tasks.show_more", { count: remaining }));
       children.push(more);
     }
-    const filtered = selected.size || priority.value;
+    const filtered = needsAnswer || selected.size || priority.value;
     if (!matching.length && (total || filtered)) {
       if (!empty) {
         empty = element("div", undefined, "lane-filter-empty");
