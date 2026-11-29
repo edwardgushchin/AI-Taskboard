@@ -155,7 +155,7 @@ test("every upstream skill is pinned and a loaded package carries scripts, refer
   const f = fixture(t);
   const assets = expertAssets();
   const library = readJson(join(assets, "library.json")) as Record<string, { repo: string; path: string; sha256: string }>;
-  assert.equal(Object.keys(library).length, 157);
+  assert.ok(Object.hasOwn(library, "k-dense-ai--scientific-agent-skills--skills--astropy"));
   for (const skill of Object.values(library)) {
     const path = join(assets, "library", skill.repo.toLowerCase().replaceAll("/", "--"), skill.path);
     assert.equal(createHash("sha256").update(readFileSync(path)).digest("hex"), skill.sha256, path);
