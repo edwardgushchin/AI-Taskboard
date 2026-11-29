@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "id": "technical-artist",
+  "name": "Технический художник",
+  "group": "Разработка игр",
+  "enabled": true,
+  "revision": 1,
+  "skills": [
+    {
+      "id": "workflow",
+      "name": "Пайплайн игровых ассетов",
+      "file": "skills/workflow/SKILL.md"
+    }
+  ],
+  "requirements": [
+    "Движок, образцы ассетов, тестовая сцена, целевое устройство и бюджеты кадра и памяти."
+  ],
+  "limitations": ""
+}

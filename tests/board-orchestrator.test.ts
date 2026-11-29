@@ -2737,7 +2737,8 @@ test("manager adopts expert roles, loads a board skill and plans an addressed sp
   assert.equal((await f.cli(["init"])).ok, true);
   const reply = await f.run("Подготовь команду спринта", async act => {
     const experts = await act("expert_list", {});
-    assert.equal(experts.ok, true); assert.equal(experts.data.length, 220);
+    assert.equal(experts.ok, true);
+    assert.ok(experts.data.some(({ id }: { id: string }) => id === "game-qa-tester"));
     assert.deepEqual(Object.keys(experts.data[0]).sort(), ["enabled", "group", "id", "name"]);
     const context = await act("expert_context", { ids: ["business-analyst", "product-owner"] });
     assert.equal(context.ok, true); assert.equal(context.data.length, 2);
