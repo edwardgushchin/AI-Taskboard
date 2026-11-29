@@ -113,6 +113,9 @@ async function waitUntil(check, message) {
 }
 
 async function capture(window) {
+  await window.webContents.executeJavaScript(`new Promise(resolve => {
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+  })`);
   const image = await window.webContents.capturePage();
   assert.equal(image.isEmpty(), false);
   assert.deepEqual(image.getSize(), { width: 1440, height: 900 });
