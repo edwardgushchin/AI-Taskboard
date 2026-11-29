@@ -684,7 +684,8 @@ let closeToTray = false;
 let tray: Tray | undefined;
 
 function visibleWindow(): WindowState | undefined {
-  return [...windowStates.values()].find(state => !state.inTray);
+  return [...windowStates.values()].find(({ window, inTray }) =>
+    !inTray && window.isVisible() && !window.isMinimized());
 }
 
 function showWindow(state: WindowState): void {
@@ -726,7 +727,7 @@ function syncTrayMenu(): void {
       };
     }),
     { type: "separator" },
-    { label: t("ui.exit_522b8be3"), click: () => app.quit() },
+    { label: t("ui.exit_522b8be3"), enabled: !hidden.some(state => state.closing), click: () => app.quit() },
   ]));
 }
 
@@ -904,7 +905,7 @@ async function closeWindow(state: WindowState): Promise<void> {
 }
 
 async function closeTab(owner: WindowState, tab: ProjectTab): Promise<void> {
-  if (owner.closing) return;
+  if (owner.closing || quitPending) return;
   owner.closing = true;
   try {
     if (!await confirmProjectClose(owner, [tab]) || owner.window.isDestroyed()) return;
@@ -6857,7 +6858,7 @@ if (!app.requestSingleInstanceLock()) app.quit();
 else {
   app.on("second-instance", () => {
     if (quitPending || quitting) return;
-    const state = visibleWindow();
+    const state = visibleWindow() ?? [...windowStates.values()].find(state => !state.inTray);
     if (state) showWindow(state);
     else if (windowStates.size) restoreTrayWindows();
     else if (app.isReady()) createWindow();
@@ -7014,12 +7015,15 @@ else {
     if (quitPending) return;
     quitPending = true;
     void (async () => {
-      if (applicationUpdates.prepared && updateBusy()) {
-        await applicationUpdates.cancel();
+      const closing = [...windowStates.values()].some(state => state.closing);
+      if (closing || (applicationUpdates.prepared && updateBusy())) {
+        if (applicationUpdates.prepared) {
+          await applicationUpdates.cancel();
+        }
         return;
       }
       for (const state of windowStates.values()) {
-        if (state.closing || !await confirmProjectClose(state, state.tabs)) {
+        if (!await confirmProjectClose(state, state.tabs)) {
           if (applicationUpdates.prepared) {
             await applicationUpdates.cancel();
           }
