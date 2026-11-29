@@ -128,7 +128,7 @@ const leadingDependencyId = new RegExp(`^${dependencyIdReference.source}(?![\\p{
 const trailingDependencyLabel = /[ \t]+\([ \t]*(`?#?T-\d[^()\s]*)[ \t]*\)$/iu;
 const dependencyIdInText = /(?<![\p{L}\p{N}_])#?(T-\d{4,})(?![\p{L}\p{N}_])/giu;
 const dependencyDisjunction = /(?<![\p{L}\p{N}_])(?:или|либо|or)(?![\p{L}\p{N}_])|\s+\/\s+/iu;
-const namedDependencyListSeparator = /^`?[ \t]*\)?[ \t]*[,;/][ \t]*(?:[^(),;/\r\n]+\([ \t]*)?`?$/u;
+const dependencyListSeparator = /^`?(?:[ \t]*\))*[ \t]*(?:[,;/]|(?:и|and)(?![\p{L}\p{N}_]))/iu;
 const dependencyConjunction = "(?:или|либо|и|or|and)\\s+";
 const dependencySeparator = `\\s*(?:[,/;]\\s*(?:${dependencyConjunction})?|${dependencyConjunction})\\s*`;
 const dependencyLabelSuffix = "[ \\t]*\\([^()\\r\\n?？]*\\)";
@@ -211,7 +211,8 @@ function hasListedDependencyIds(text: string) {
   return references.slice(1).some((current, index) => {
     const previous = references[index];
     const between = text.slice(previous.index + previous[0].length, current.index);
-    return normalizeDependencyId(previous) !== normalizeDependencyId(current) && namedDependencyListSeparator.test(between);
+    // Match the separator at the end of the first reference. The next name may contain its own parentheses.
+    return normalizeDependencyId(previous) !== normalizeDependencyId(current) && dependencyListSeparator.test(between);
   });
 }
 

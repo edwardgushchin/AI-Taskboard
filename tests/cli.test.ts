@@ -161,6 +161,8 @@ test("a natural owner command preserves the selected ID and rejects ambiguous or
     `${expected.id} (миграция) или ${prior.id} (документация)`,
     `миграция (${expected.id}) или документация (${prior.id})`,
     `миграция (${expected.id}), документация (${prior.id})`,
+    `миграция (${expected.id}) и документация (${prior.id})`,
+    `миграция (${expected.id}), документация (API) (${prior.id})`,
     "миграция или документация",
     `${expected.id}?`,
   ];
@@ -175,6 +177,7 @@ test("a natural owner command preserves the selected ID and rejects ambiguous or
     cli(root, command, { ...reference, draft: plannedDraft({ title, tags: ["Profiles"] }) }, "USER_DIRECTION_REQUIRED");
   }
   assert.equal(cli(root, ["list"]).tasks.some((card: Task) => unconfirmed.includes(card.title)), false);
+  assert.deepEqual(cli(root, ["show", source.id]).dependencies, [prior.id]);
 
   const directText = `Сделать \`#${expected.id}\` обязательной зависимостью.`;
   const direct = cli(root, ["chat", source.id], { ...chat, text: directText });

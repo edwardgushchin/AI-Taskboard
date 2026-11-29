@@ -743,14 +743,29 @@ async function run() {
     ambiguousText: "отдельной карточкой\nОставим миграцию в текущей задаче.",
     clarification: "Вынести миграцию в отдельную карточку или оставить в этой задаче?",
   });
-  await capture("dependency-clarification.png");
   pass(`Двухстрочный ответ «отдельной карточкой» и «Оставим миграцию в текущей задаче.» вызвал один вопрос в диалоге ${contradictoryDraft.id}. Менеджер не получил запрос, прежняя связь ${prior.id} сохранилась, новый черновик не создан.`);
+
+  const labelledLists = [
+    `миграция (${migration.id}), документация (${prior.id})`,
+    `миграция (${migration.id}), документация (API) (${prior.id})`,
+  ];
+  for (const list of labelledLists) {
+    const draft = create("Выбрать одну карточку для выпуска", { dependencies: [prior.id] });
+    const ambiguousText = `Обязательная зависимость: ${list}`;
+    await verifyClarification(draft.id, {
+      question: "Какая карточка должна стать обязательной зависимостью для выпуска?",
+      ambiguousText,
+      clarification: `Какую карточку сделать обязательной зависимостью: ${migration.id} или ${prior.id}?`,
+    });
+    pass(`Команда «${ambiguousText}» вызвала один вопрос в диалоге ${draft.id}. Менеджер не получил запрос, прежняя связь ${prior.id} сохранилась, новый черновик не создан.`);
+  }
+  await capture("dependency-clarification.png");
 
   const ambiguousDraft = create("Уточнить порядок выпуска", { dependencies: [prior.id] });
   const ambiguousScenario = {
     target: migration,
     question: "Какая карточка должна стать обязательной зависимостью для выпуска?",
-    ambiguousText: `Обязательная зависимость: миграция (${migration.id}), документация (${prior.id})`,
+    ambiguousText: `Обязательная зависимость: миграция (${migration.id}) и документация (${prior.id})`,
     clarification: `Какую карточку сделать обязательной зависимостью: ${migration.id} или ${prior.id}?`,
     ownerText: migration.id,
     request: `Обязательная зависимость: ${migration.id}`,
