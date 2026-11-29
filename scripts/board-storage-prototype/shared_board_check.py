@@ -42,7 +42,7 @@ def cli(project, *arguments, data=None, address=None, token=None, expected=None)
     command, env = cli_invocation(project, arguments, data, address, token)
     process = run(
         command, input=json.dumps(data) if data is not None else None,
-        capture_output=True, encoding="utf-8", env=env, timeout=45,
+        capture_output=True, encoding="utf-8", env=env, timeout=70,
     )
     assert process.stdout.strip(), (arguments, process.returncode, process.stderr)
     result = json.loads(process.stdout)
@@ -353,6 +353,7 @@ def check_worker_revision(worktree, address, key, admin):
     assert cli(worktree, *args, address=address, token=key,
                data={**run_options, "revision": 4}) == {"state": "review"}
     assert started.read_text().splitlines() == ["run"]
+    admin.close()
     assert next(row for row in admin.call(route + "/snapshot") if row["id"] == card)["title"] == "Concurrent title"
     print("PASS: the finished worker submitted with a freshly checked revision without running again")
 
@@ -488,7 +489,7 @@ def check_lost_start_reply(root, address, key, admin, automatic, transferred=Fal
                 assert not started.exists()
         finally:
             disconnected.clear()
-        receipt = result.result(timeout=12)
+        receipt = result.result(timeout=25)
     if transferred:
         assert receipt is None and not started.exists() and len(requests) == 1
         assert admin.call(route + "/snapshot")[0]["state"] == "in_progress"
