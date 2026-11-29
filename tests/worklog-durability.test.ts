@@ -3,7 +3,7 @@ import { test, type TestContext } from "node:test";
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, readdirSync, unlinkSync, existsSync, rmdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as wait } from "node:timers/promises";
@@ -206,6 +206,63 @@ test("mixed migration keeps rejected sources and imports historical turn formats
   assert.equal(existsSync(join(worktree, ".dev-diary")), false);
   assert.equal(existsSync(join(journal, "markdown-backup")), false);
   assert.equal(readWorklogBlocks(journal).length, 6);
+});
+
+test("migration removes verified Git-tracked Markdown from the root and linked worktrees", t => {
+  const project = fixture(t);
+  const worktree = join(project, ".worktrees", "tracked");
+  const journal = join(project, ".tasks", "worklog");
+  const directory = join(".dev-diary", "2026", "11");
+  const daily = join(directory, "2026-11-12.md");
+  const part = join(directory, "2026-11-12.part-2.md");
+  const unknown = join(directory, "unknown.md");
+  const rootText = legacy("a".repeat(24), "Tracked root");
+  const partText = legacy("b".repeat(24), "Tracked worktree part");
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", args, {
+    cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  git(project, "init", "-q");
+  git(project, "config", "user.name", "Worklog fixture");
+  git(project, "config", "user.email", "worklog@example.invalid");
+  git(project, "commit", "--no-gpg-sign", "--allow-empty", "-qm", "Fixture base");
+  git(project, "worktree", "add", "--detach", worktree, "HEAD");
+  mkdirSync(join(project, directory), { recursive: true });
+  mkdirSync(join(worktree, directory), { recursive: true });
+  writeFileSync(join(project, daily), rootText);
+  writeFileSync(join(worktree, part), partText);
+  writeFileSync(join(worktree, unknown), "Preserve tracked unknown Markdown.\n");
+  git(project, "add", "-f", "--", daily);
+  git(worktree, "add", "-f", "--", part, unknown);
+  git(project, "commit", "--no-gpg-sign", "-qm", "Tracked root diary");
+  git(worktree, "commit", "--no-gpg-sign", "-qm", "Tracked worktree diaries");
+
+  const result = migrateWorklog(project);
+  assert.equal(result.complete, false);
+  assert.deepEqual(result.issues.map(issue => issue.source), [join(".worktrees", "tracked", unknown)]);
+  assert.equal(result.sources.length, 2);
+  assert.ok(result.sources.every(source => source.removed));
+  assert.equal(existsSync(join(project, ".dev-diary")), false);
+  assert.equal(existsSync(join(worktree, part)), false);
+  assert.equal(readFileSync(join(worktree, unknown), "utf8"), "Preserve tracked unknown Markdown.\n");
+  assert.equal(existsSync(join(journal, "markdown-backup")), false);
+  assert.equal(git(project, "show", ":" + daily.replaceAll("\\", "/")).replaceAll("\r\n", "\n"), rootText);
+  assert.equal(git(worktree, "show", ":" + part.replaceAll("\\", "/")).replaceAll("\r\n", "\n"), partText);
+  assert.deepEqual(readProjectWorklog(project), [
+    { id: "a".repeat(24), day: "2026-11-12", text: rootText.slice(rootText.indexOf("\n\n") + 2) },
+    { id: "b".repeat(24), day: "2026-11-12", text: partText.slice(partText.indexOf("\n\n") + 2) },
+  ]);
+
+  const repaired = legacy("c".repeat(24), "Repaired tracked file");
+  const repairedPath = join(directory, "2026-11-12.part-3.md");
+  writeFileSync(join(worktree, repairedPath), repaired);
+  git(worktree, "add", "-f", "--", repairedPath);
+  unlinkSync(join(worktree, unknown));
+  assert.equal(migrateWorklog(project).complete, true);
+  assert.equal(existsSync(join(worktree, ".dev-diary")), false);
+  assert.equal(existsSync(worktree), true);
+  assert.deepEqual(migrateWorklog(project).months, []);
+  assert.equal(readProjectWorklog(project).length, 3);
 });
 
 test("interrupted migration retains its backup until verification and removes it on retry", t => {

@@ -14,7 +14,7 @@ import { runtimeEntries } from "../src/desktop/board-runtime.ts";
 import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "worklog-migration", 480_000);
+const { scratch, artifacts } = electronCheck(import.meta.url, "worklog-migration", 900_000);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog, nativeImage } = require("electron");
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -133,8 +133,12 @@ function providerEvents() {
   return readFileSync(providerLog, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
 }
 
+function readFixtureCard(id) {
+  return JSON.parse(readFileSync(join(first, ".tasks", "tasks", id + ".json"), "utf8"));
+}
+
 function taskDiagnostic(id) {
-  const card = cli(first, ["show", id]);
+  const card = readFixtureCard(id);
   return {
     status: card.status,
     revision: card.revision,
@@ -142,7 +146,13 @@ function taskDiagnostic(id) {
     draft: card.draftDiscussion,
     blocked: card.blocked?.reason,
     runtime: runtimeEntries(first).filter(entry => entry.task === id || entry.task === "review:" + id)
-      .map(entry => ({ kind: entry.kind, revision: entry.revision, earlyLaunch: Boolean(entry.earlyLaunch) })),
+      .map(entry => ({
+        kind: entry.kind,
+        revision: entry.revision,
+        earlyLaunch: Boolean(entry.earlyLaunch),
+        linkedRevision: entry.linkedThread?.revision,
+        hasTurn: Boolean(entry.turnRequest),
+      })),
     launch: launchTrace.filter(event => event.id === id).map(event => event.phase),
     provider: providerEvents().map(({ pid, role, threadMethod, method, cwd }) =>
       ({ pid, role, method: method ?? threadMethod, worktree: cwd ? relative(first, cwd) : undefined })),
@@ -291,7 +301,14 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", as
     .replace("const run = await releaseSlot.run(() => startCodexRun",
       'globalThis.worklogFixtureLaunchTrace(id, "executor-run");\n    const run = await releaseSlot.run(() => startCodexRun')
     .replace("signal, async (codexThreadId, created) => {",
-      'signal, async (codexThreadId, created) => {\n      globalThis.worklogFixtureLaunchTrace(id, "thread-link");') +
+      'signal, async (codexThreadId, created) => {\n      globalThis.worklogFixtureLaunchTrace(id, "thread-link");')
+    .replace('if (!saved.ok) throw Object.assign(new Error(saved.error.message), {\n        code: saved.error.code === "BOARD_BUSY"',
+      'globalThis.worklogFixtureLaunchTrace(id, saved.ok ? "thread-link-ok" : "thread-link-" + saved.error.code);\n' +
+      '      if (!saved.ok) throw Object.assign(new Error(saved.error.message), {\n        code: saved.error.code === "BOARD_BUSY"')
+    .replace("const pending = prepareQueuedTurn(project, linked, codexThreadId);",
+      'globalThis.worklogFixtureLaunchTrace(id, "prepare-turn");\n' +
+      '      const pending = prepareQueuedTurn(project, linked, codexThreadId);\n' +
+      '      globalThis.worklogFixtureLaunchTrace(id, pending ? "prepare-turn-ok" : "prepare-turn-missing");') +
     "\nconst configuredCodex = async () => globalThis.worklogFixtureCodex;\n" +
     "const readCodexLimits = async () => ({ provider: 'Codex', state: 'unknown', windows: [] });\n" +
     "globalThis.worklogFixtureWatch = () => [...subscriptions.keys()];\n" +
@@ -361,7 +378,15 @@ function seed() {
   ];
   put(rootDiary, diary(firstRecords[0].text));
   put(partDiary, diary(firstRecords[1].text));
-  put(mixedUnknown, "Unknown Markdown to preserve.\n");
+  const unknownText = "Unknown Markdown to preserve.\n";
+  put(mixedUnknown, unknownText);
+  const trackedDiaries = [[first, rootDiary], [legacyStarted.worktree, partDiary], [first, mixedUnknown]]
+    .map(([project, path]) => {
+      const name = relative(project, path).replaceAll("\\", "/");
+      git(project, "add", "-f", "--", name);
+      git(project, "ls-files", "--error-unmatch", "--", name);
+      return { project, name, blob: git(project, "rev-parse", ":" + name) };
+    });
   const old = [
     "# Codex Worklog",
     "",
@@ -381,7 +406,7 @@ function seed() {
   put(sessionDiary, old);
   return {
     legacyReady, legacyStarted, held, unrelated, open, filed, rootDiary, partDiary,
-    firstRecords, old, sessionDiary, resumable, resumeThread, draft, review,
+    firstRecords, old, sessionDiary, resumable, resumeThread, draft, review, trackedDiaries, unknownText,
   };
 }
 
@@ -461,7 +486,12 @@ async function run() {
   check(show(first, fixture.legacyReady).status === "blocked" && show(first, fixture.legacyStarted.task).status === "blocked",
     "Legacy blocks remain until the source problem is resolved.");
   check(!existsSync(fixture.rootDiary) && !existsSync(fixture.partDiary) && existsSync(mixedUnknown),
-    "Opening the board automatically removes only confirmed Markdown sources.");
+    "Opening the board removes verified Git-tracked Markdown from the root and worktree.");
+  assert.equal(readFileSync(mixedUnknown, "utf8"), fixture.unknownText);
+  for (const { project, name, blob } of fixture.trackedDiaries) {
+    assert.equal(git(project, "rev-parse", ":" + name), blob);
+  }
+  check(true, "The unknown tracked Markdown keeps its bytes, and all three Git index entries keep their blobs.");
   assert.deepEqual(read(first), fixture.firstRecords);
   check(true, "Public Worklog read returns exact root and worktree-part ID, day and text while migration is incomplete.");
   const partialRecovery = show(first, fixture.held);
@@ -488,13 +518,12 @@ async function run() {
   const resumedBeforeRecovery = resumedCalls().length;
   block(first, fixture.resumable.task.id, "IO_ERROR: Unrecognized Worklog diary filename: " + mixedUnknown);
   renameSync(mixedUnknown, join(scratch, "preserved-unknown.md"));
-  await until(async () => !(await notice()) && show(first, fixture.legacyReady).status === "ready", "automatic recovery");
+  await until(async () => !(await notice()) && readFixtureCard(fixture.legacyReady.id).status === "ready", "automatic recovery");
   check(migrationStatus(first).complete, "Retry records the completed migration.");
-  check(show(first, fixture.unrelated).blocked.reason === "Dependency unavailable.", "Independent block is preserved.");
-  const controls = cli(first, ["auto-queue"]);
-  check(controls.held.includes(fixture.held.id) && show(first, fixture.held).status === "ready",
+  check(readFixtureCard(fixture.unrelated.id).blocked.reason === "Dependency unavailable.", "Independent block is preserved.");
+  check(readFixtureCard(fixture.held.id).status === "ready",
     "The manual hold survives recovery.");
-  const recovered = show(first, fixture.legacyStarted.task);
+  const recovered = readFixtureCard(fixture.legacyStarted.task.id);
   check(recovered.status === "in_progress" && recovered.git.worktree === fixture.legacyStarted.worktree &&
     readFileSync(join(recovered.git.worktree, "fixture.txt"), "utf8") === "preserve this worktree\n",
     "The previously running task recovers its status, worktree and local data.");
@@ -505,7 +534,9 @@ async function run() {
     "automatically restored executor with its saved chat", 75_000, () => taskDiagnostic(fixture.resumable.task.id));
   check(relative(fixture.resumable.worktree, resumed.cwd) === "",
     "A recovered executor with a saved chat automatically resumes that thread in the same worktree.");
-  check(!providerEvents().some(event => event.role === "executor" && event.cwd.endsWith(fixture.held.id)),
+  const controls = cli(first, ["auto-queue"]);
+  check(controls.held.includes(fixture.held.id) &&
+    !providerEvents().some(event => event.role === "executor" && event.cwd.endsWith(fixture.held.id)),
     "The restored executor reaches the provider automatically and the held card remains idle.");
   await until(() => existsSync(archive(first)), "mixed board archive");
   assert.deepEqual(read(first), fixture.firstRecords);

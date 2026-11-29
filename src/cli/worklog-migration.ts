@@ -1,7 +1,6 @@
 import { lstatSync, readdirSync, rmdirSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { gunzipSync } from "node:zlib";
-import { git } from "./git.ts";
 import { TaskboardError } from "./model.ts";
 import { directory, exists, locateBoard, readBinary, readJson, removeFile, withLock, writeAtomic, writeJson } from "./storage.ts";
 import { writeWorklogBlocks, readWorklogBlocks, scheduleWorklogArchive, worklogHash, WorklogConflict } from "./worklog-sqlite.ts";
@@ -26,7 +25,7 @@ const turnTime = new RegExp(
   "^### (?:(\\d{4}-\\d{2}-\\d{2})T" + times + "(?:[+-]" + times + "|Z)|" + times + ") — ",
 );
 
-type Diary = { path: string; day?: string; part?: number; session?: RegExpExecArray; backup?: string; tracked?: boolean };
+type Diary = { path: string; day?: string; part?: number; session?: RegExpExecArray; backup?: string };
 type Source = Diary & { blocks: WorklogBlock[]; sha256: string; failed?: true };
 const worktreeRoots = [".worktrees", ".taskboard-worktrees", ".tasks/worktrees"];
 
@@ -161,11 +160,6 @@ function migrateLocked(project: string, root: string, selected?: string[]) {
       if (!exists(source)) return;
       directory(source);
       if (source !== root) folders.add(source);
-      const base = dirname(source);
-      const ownsGitDirectory = source !== root && exists(join(base, ".git"));
-      const tracked = ownsGitDirectory
-        ? new Set(git(base, ["ls-files", "-z", "--", ".dev-diary"]).split("\0"))
-        : new Set<string>();
       for (const year of readdirSync(source).filter(name => /^\d{4}$/.test(name))) {
         const yearDir = join(source, year);
         attempt(yearDir, () => {
@@ -178,9 +172,8 @@ function migrateLocked(project: string, root: string, selected?: string[]) {
               folders.add(monthDir);
               for (const name of readdirSync(monthDir)) {
                 const path = join(monthDir, name);
-                const key = relative(base, path).replaceAll(sep, "/");
                 const lockDay = diaryLockName.exec(name)?.[1];
-                if (lockDay?.startsWith(year + "-" + month + "-") && validDay(lockDay) && !tracked.has(key)) {
+                if (lockDay?.startsWith(year + "-" + month + "-") && validDay(lockDay)) {
                   diaryLocks.set(path, lockDay);
                 }
                 if (!/\.md$/i.test(name)) continue;
@@ -192,7 +185,7 @@ function migrateLocked(project: string, root: string, selected?: string[]) {
                       (daily?.[2] && !Number.isSafeInteger(Number(daily[2])))) {
                     throw new Error("Unrecognized Worklog diary filename");
                   }
-                  diaries.push({ path, day, part: Number(daily?.[2] ?? 1), session, tracked: tracked.has(key) });
+                  diaries.push({ path, day, part: Number(daily?.[2] ?? 1), session });
                 });
               }
             });
@@ -268,7 +261,6 @@ function migrateLocked(project: string, root: string, selected?: string[]) {
   const backups = new Map<string, { path: string; originals: Set<string> }>();
   const selectedPaths = selected?.map(path => resolve(path) + sep);
   const mayClean = (path: string) => !selectedPaths || selectedPaths.some(root => (path + sep).startsWith(root));
-  const shouldRemove = (source: Source) => !source.tracked && mayClean(source.path);
 
   for (const source of sources) {
     if (source.failed || source.backup) continue;
@@ -325,7 +317,7 @@ function migrateLocked(project: string, root: string, selected?: string[]) {
         removeFile(path);
       }
       temporaryBackups.delete(source.sha256);
-      const removed = shouldRemove(source);
+      const removed = mayClean(source.path);
       if (removed) removeFile(source.path);
       report.push({ source: relative(project, source.path), sha256: source.sha256, verified: source.blocks.length, removed });
       if (copy) {
