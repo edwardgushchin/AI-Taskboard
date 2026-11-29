@@ -156,6 +156,14 @@ function refreshLocalizedBindings() {
     binding.value = value;
   }
 }
+function releaseLocalizedTree(root) {
+  for (const node of [root, ...root.querySelectorAll("*")]) {
+    const bindings = nodeBindings.get(node);
+    if (!bindings) continue;
+    for (const binding of bindings.values()) localizedBindings.delete(binding);
+    nodeBindings.delete(node);
+  }
+}
 const lanes = [
   ["draft", "ui.draft_c685cd08"], ["ready", "ui.ready_83de5408"],
   ["in_progress", "ui.in_progress_59da65c9"], ["blocked", "ui.blocked_bd8f5170"],
@@ -800,8 +808,10 @@ async function command(action, id, input) {
 
 function replaceTaskSide(...children) {
   const side = byId("task-side");
-  side.firstElementChild?.disposeWork?.();
+  const previous = side.firstElementChild;
+  previous?.disposeWork?.();
   side.replaceChildren(...children);
+  if (previous && !previous.isConnected) releaseLocalizedTree(previous);
 }
 
 function openSheet(kind, title) {

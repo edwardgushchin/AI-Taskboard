@@ -212,9 +212,7 @@ export async function reviewWithCodex(profile: string, project: string, settings
     ...skills,
   ];
   const options = {
-    role: "reviewer" as const, settings, tools, signal, onActivity: stages && onActivity
-      ? (items: RunActivity[]) => onActivity(items.map(item => ({ ...item, stageSessionId: stages.sessionId })))
-      : onActivity,
+    role: "reviewer" as const, settings, tools, signal, onActivity,
     specialistDelegation: Boolean(plan?.stages.length),
     onControl: taskId ? (control: AgentControl) => { stopMail = watchTeamMail(project, taskId, control, "reviewer", submissionSequence); } : undefined,
     observeProvider: stages?.observe, onProviderReady: stages?.bind, stageReporter: stages, reviewThread,
@@ -1014,16 +1012,29 @@ function reply(profile: string, project: string, prompt: string, images: string[
     const commentary: string[] = [];
     const generated = new Map<string, ChatImage>();
     let activityTimer: NodeJS.Timeout | undefined;
+    const reviewer = options.role === "reviewer";
+    const changedReviewItems = new Map<string, RunActivity>();
     const publish = () => {
       activityTimer = undefined;
       session?.onActivity([...activity.values()]);
-      if (onActivity) onActivity(runLog(activity, 96_000, options.role === "reviewer"));
+      if (!onActivity) return;
+      if (reviewer) {
+        onActivity([...changedReviewItems.values()]);
+        changedReviewItems.clear();
+      } else {
+        onActivity(runLog(activity, 96_000));
+      }
+    };
+    const recordActivity = (item: BoardActivity) => {
+      if (reviewer) {
+        item.stageSessionId = options.stageReporter?.sessionId;
+        changedReviewItems.set(item.id, item);
+      }
+      activity.set(item.id, item);
+      activityTimer ??= setTimeout(publish, 80);
     };
     if (onActivity) {
-      options.stageReporter?.listen(item => {
-        activity.set(item.id, item);
-        activityTimer ??= setTimeout(publish, 80);
-      });
+      options.stageReporter?.listen(recordActivity);
     }
     let currentGoal: BoardGoal | null | undefined;
     let launchChange: ReturnType<typeof stageGoalChange> | undefined;
@@ -1077,8 +1088,14 @@ function reply(profile: string, project: string, prompt: string, images: string[
         if (retry.willRetry && retry.error?.message) session.onProviderRetry(retry.error.message);
       }
       const itemMethod = message.method;
-      const activityItem: BoardActivity | undefined = itemMethod?.startsWith("item/") && (session || onActivity) ?
-        (session ? boardActivity : runActivity)(activity, itemMethod, message.params as Record<string, unknown>, new Date().toISOString()) : undefined;
+      let activityItem: BoardActivity | undefined;
+      if (itemMethod?.startsWith("item/") && (session || onActivity)) {
+        const params = message.params as Record<string, unknown>;
+        const at = new Date().toISOString();
+        activityItem = session
+          ? boardActivity(activity, itemMethod, params, at)
+          : runActivity(activity, itemMethod, params, at, reviewer);
+      }
       options.worklog?.observe(message, thread.id);
       if (message.method === "item/completed" && data.item?.type === "userMessage") {
         const user = data.item as { clientId?: string; content?: unknown };
@@ -1110,8 +1127,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
             };
           }
         }
-        activity.set(activityItem.id, activityItem);
-        activityTimer ??= setTimeout(publish, 80);
+        recordActivity(activityItem);
       }
       if (message.method === "item/completed" && data.item?.type === "imageGeneration" &&
           imageDirectory && data.item.status === "completed" && data.item.id) {
@@ -1338,7 +1354,9 @@ function reply(profile: string, project: string, prompt: string, images: string[
       signal?.throwIfAborted();
       const attachmentSources = imageDirectory === undefined ? [] :
         await saveChatImages([...generated.values()], imageDirectory, imageLimit);
-      const run = onActivity ? runLog(new Map([...activity].filter(([, item]) => item.phase !== "final_answer")), 96_000) : [];
+      const run = onActivity && !reviewer
+        ? runLog(new Map([...activity].filter(([, item]) => item.phase !== "final_answer")), 96_000)
+        : [];
       return { text, usage, commentary, attachmentSources, model: started.model ?? thread.model, goalStatus,
         ...(run.length ? { run } : {}) } as const;
     } catch (error) {

@@ -367,6 +367,7 @@ function renderRunActivity(container, items, completed = false, durationMs, task
       : finalRunMessages(items);
   }
   let operations = [];
+  const reviewTimeline = context?.reviewer && context?.taskWork;
   function operation(item) {
     const kind = activityKind(item);
     const labels = {
@@ -440,14 +441,26 @@ function renderRunActivity(container, items, completed = false, durationMs, task
       detail.append(links);
       if (noticeChanges) appendChatTime(detail, item.at);
     }
-    if (command) detail.append(element("pre", command, "chat-run-command"));
-    detail.append(element("pre", () => item.text || t("ui.no_output_868de65b"), "chat-run-output"));
-    if (command !== item.title) {
-      const original = element("details", undefined, "chat-run-original");
-      original.dataset.item = "item:" + item.id + "/original";
-      original.open = previous.get(original.dataset.item) ?? false;
-      original.append(element("summary", () => t("ui.original_command_40a5f550")), element("pre", item.title));
-      detail.append(original);
+    const appendOutput = () => {
+      if (command) detail.append(element("pre", command, "chat-run-command"));
+      detail.append(element("pre", () => item.text || t("ui.no_output_868de65b"), "chat-run-output"));
+      if (command !== item.title) {
+        const original = element("details", undefined, "chat-run-original");
+        original.dataset.item = "item:" + item.id + "/original";
+        original.open = previous.get(original.dataset.item) ?? false;
+        original.append(element("summary", () => t("ui.original_command_40a5f550")), element("pre", item.title));
+        detail.append(original);
+      }
+    };
+    if (reviewTimeline && !detail.open) {
+      const openOutput = () => {
+        if (!detail.open) return;
+        detail.removeEventListener("toggle", openOutput);
+        appendOutput();
+      };
+      detail.addEventListener("toggle", openOutput);
+    } else {
+      appendOutput();
     }
     return detail;
   }
@@ -552,13 +565,22 @@ function renderRunActivity(container, items, completed = false, durationMs, task
         nodes.push(entry);
       }
       else if (item.type === "reasoning") nodes.push(operation(item));
-      else nodes.push(element("p", () => item.type === "error" ? item.text : t("ui.earlier_activity_exceeded_the_log_limit_030e2178"), item.type === "error" ? "chat-run-error" : "muted"));
+      else {
+        const label = context?.reviewer ? "work.review_history_incomplete" : "ui.earlier_activity_exceeded_the_log_limit_030e2178";
+        const notice = element("p", () => item.type === "error" ? item.text : t(label), item.type === "error" ? "chat-run-error" : "muted");
+        notice.dataset.item = "item:" + item.id;
+        nodes.push(notice);
+      }
     } else if (showTaskEvent) {
       flush();
       const row = operation(item);
       nodes.push(row);
       taskEventRows.add(row);
-    } else operations.push(item);
+    } else if (reviewTimeline) {
+      nodes.push(operation(item));
+    } else {
+      operations.push(item);
+    }
   }
   appendUnansweredImages(previousTurnId);
   flush();
@@ -636,7 +658,13 @@ function renderRunActivity(container, items, completed = false, durationMs, task
       detail.open = previous.get(detail.dataset.item) ?? false;
     }
   }
+  const discarded = reviewTimeline ? [...container.children] : [];
   container.replaceChildren(...nodes);
+  for (const row of discarded) {
+    if (container.contains(row)) continue;
+    for (const tile of row.querySelectorAll(".chat-attachment")) chatPreviews.unobserve(tile);
+    releaseLocalizedTree(row);
+  }
   container.hidden = nodes.length === 0;
   if (copyItem) {
     [...container.querySelectorAll("[data-item]")].find(node => node.dataset.item === copyItem.dataset.item)
@@ -794,6 +822,7 @@ function reviewerItems(attempt) {
   const seen = new Set();
   return attempt.items.flatMap(item => {
     if (item.stageChild || collaborationItem(item)) return [];
+    if (!item.text && !item.title && item.type !== "truncated") return [];
     const id = JSON.stringify([item.threadId, item.id]);
     if (seen.has(id)) return [];
     seen.add(id);
@@ -1114,6 +1143,7 @@ function taskChat(task, renderStageWork, discussionHandoff, previousWork, hasRev
     for (const state of workLogs.values()) {
       for (const segment of state.segments.splice(state.segmentCount)) {
         segment.row.remove();
+        if (state.log.dataset.actor === "reviewer") releaseLocalizedTree(segment.row);
       }
       if (!state.segmentCount && state.log === liveRun) {
         state.log.replaceChildren();
@@ -1425,8 +1455,10 @@ function taskChat(task, renderStageWork, discussionHandoff, previousWork, hasRev
         });
       });
 
-      if (attempt.durationMs === undefined || node.finish) continue;
-      const finishedAt = attempt.finishedAt ?? new Date(Date.parse(attempt.at) + attempt.durationMs).toISOString();
+      if ((attempt.durationMs === undefined && !attempt.interrupted) || node.finish) continue;
+      const finishedAt = attempt.finishedAt ?? (attempt.durationMs === undefined
+        ? attempt.items.reduce((latest, item) => item.at > latest ? item.at : latest, attempt.at)
+        : new Date(Date.parse(attempt.at) + attempt.durationMs).toISOString());
       const outcome = attempt.error ? "review_failed" : attempt.interrupted ? "review_interrupted" :
         attempt.report?.needsHuman ? "review_needs_human" : attempt.report?.findings.length ? "review_findings" : "review_finished";
       node.finish = marker(rowKey + "2:" + key, reviewRank(finishedAt, 2), finishedAt, "reviewer",
@@ -1491,7 +1523,7 @@ function taskChat(task, renderStageWork, discussionHandoff, previousWork, hasRev
       const overlaps = result.data.attempts.some(attempt => review.attempts.has(attempt.id));
       for (const attempt of result.data.attempts) {
         const cached = review.attempts.get(attempt.id);
-        if (!cached || cached.durationMs === undefined) review.attempts.set(attempt.id, attempt);
+        if (!cached || (cached.durationMs === undefined && !cached.interrupted)) review.attempts.set(attempt.id, attempt);
       }
       review.boundaries = result.data.boundaries;
       if (before !== undefined || !overlaps) review.before = result.data.before;

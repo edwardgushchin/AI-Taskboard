@@ -5010,11 +5010,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
             });
 
         try {
-          let firstPass: RunActivity[] = [];
-          const initial = checkpoint.candidate ?? await reviewPass(settings, context, items => {
-            firstPass = items;
-            onActivity(items);
-          });
+          const initial = checkpoint.candidate ?? await reviewPass(settings, context, onActivity);
           const candidate = initial as Partial<ReviewReport> | null;
           if (settings?.model !== defaultBoardAgents.reviewer.model || candidate?.needsHuman !== false ||
               (!candidate.verifyRisk && !candidate.findings?.length)) return initial;
@@ -5025,11 +5021,10 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
           reviewSignal.throwIfAborted();
           const verification: RunActivity = { id: "review-verification", type: "agentMessage", title: "",
             text: t("ui.independent_confirmation_gpt_6_1_sol_715d9f57"),
-            status: "completed", phase: "commentary" };
-          const previous = [...firstPass, verification];
-          onActivity(previous);
+            status: "completed", phase: "commentary", at: new Date().toISOString() };
+          onActivity([verification]);
           return await reviewPass(reviewVerifier, JSON.stringify({ ...evidence, candidateReview: candidate }),
-            items => onActivity([...previous, ...items]));
+            onActivity);
         } finally {
           if (!retry && !interruptedForLimit(signal)) {
             try { rmSync(path, { force: true }); }

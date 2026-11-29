@@ -1464,6 +1464,7 @@
   "updates.cleaning": "Eliminar el installer descargado...",
   "updates.cleanup_failed": "No puede eliminar el instalador descargado. cerrar cualquier programa utilizando el archivo y intentarlo de nuevo. {reason}",
   "work.expert_started": "El experto comenzó",
+  "work.review_history_incomplete": "Se perdieron algunos eventos de este intento de revisión. El registro muestra las entradas conservadas.",
   "work.review_started": "Comienza la revisión",
   "work.review_finished": "Revisión terminada",
   "work.review_failed": "La revisión fracasó",

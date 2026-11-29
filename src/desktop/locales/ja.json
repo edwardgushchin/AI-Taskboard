@@ -1464,6 +1464,7 @@
   "updates.cleaning": "ダウンロードインストラクターを削除する...",
   "updates.cleanup_failed": "ダウンロードされたインストラクターを削除することはできません. ファイルを使用してプログラムを閉じ、再度試してみてください. {reason}",
   "work.expert_started": "専門家開始",
+  "work.review_history_incomplete": "このレビュー試行のイベントの一部が失われました。ログには残っている記録が表示されます。",
   "work.review_started": "レビュー開始",
   "work.review_finished": "レビュー終了",
   "work.review_failed": "レビュー失敗",
