@@ -1160,6 +1160,15 @@
     "url": "https://github.com/K-Dense-AI/claude-scientific-skills/blob/ec59a29a03d5c40f73ab40878df04860bc00e876/skills/peer-review/SKILL.md",
     "frontmatter_name": "peer-review"
   },
+  "k-dense-ai--scientific-agent-skills--skills--astropy": {
+    "id": "k-dense-ai--scientific-agent-skills--skills--astropy",
+    "repo": "K-Dense-AI/scientific-agent-skills",
+    "path": "skills/astropy/SKILL.md",
+    "commit": "c21d13b3cc2894680229ba9959a53281acb9200e",
+    "sha256": "2f9d43ae65766a9715112e3b56cb83fb9c12e4e8b6356c0c4c22131c6cfa536f",
+    "url": "https://github.com/K-Dense-AI/scientific-agent-skills/blob/c21d13b3cc2894680229ba9959a53281acb9200e/skills/astropy/SKILL.md",
+    "frontmatter_name": "astropy"
+  },
   "k-dense-ai--claude-scientific-skills--skills--sympy": {
     "id": "k-dense-ai--claude-scientific-skills--skills--sympy",
     "repo": "K-Dense-AI/claude-scientific-skills",

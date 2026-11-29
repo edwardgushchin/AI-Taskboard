@@ -71,6 +71,7 @@ contextBridge.exposeInMainWorld("taskboard", {
   themes: () => ipcRenderer.invoke("appearance:themes"),
   setLanguage: language => ipcRenderer.invoke("appearance:language", language),
   setTheme: theme => ipcRenderer.invoke("appearance:theme", theme),
+  setCloseToTray: value => ipcRenderer.invoke("app:closeToTray", value),
   onTheme: listener => { ipcRenderer.on("appearance:changed", (_event, theme) => listener(theme)); },
   onProviderLimitsChanged: listener => { ipcRenderer.on("providers:changed", () => listener()); },
   providerLimits: () => ipcRenderer.invoke("providers:limits"),

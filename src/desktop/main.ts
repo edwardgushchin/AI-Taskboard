@@ -20,9 +20,9 @@ import { exhaustExecutorRoutingRetry, forgetExecutor, isRuntimeRecord, matchesQu
   queueExecutorRoutingRetry, queueWriteProbeRetry, recordQueuedTurn, recordWriteProbeRetryFailure,
   registerRuntime, rememberExecutor, runtimeLocation, runtimeTransaction } from "./board-runtime.ts";
 import type { RuntimeEntry } from "./board-runtime.ts";
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, Notification, protocol, session, shell } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, Notification, protocol, session, shell, Tray } from "electron";
+import type { IpcMainInvokeEvent, MessageBoxOptions } from "electron";
 import { showServerBoards } from "./server-boards.ts";
-import type { IpcMainInvokeEvent } from "electron";
 import { hash, randomUUID } from "node:crypto";
 import { serialize } from "node:v8";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
@@ -114,6 +114,7 @@ interface WindowState {
   tabs: ProjectTab[];
   active: ProjectTab;
   closing?: boolean;
+  inTray?: boolean;
   ready?: Promise<void>;
   restoring: boolean;
   restoredActive?: ProjectTab;
@@ -297,7 +298,6 @@ function frame(state: ProjectTab) {
   const watch = state.project ? subscriptions.get(state.project) : undefined;
   const dailyBudget = state.board && boardCodexBudget(state.board.project, state.board.settings);
   const commonBudget = commonCodexBalance();
-  const budgetWaiting = commonBudget?.reason || dailyBudget?.reason;
   const reviewerRuns = watch?.reviewerRuns;
   const sharedRuns = state.board ? agentSlots.entries(state.board.project) : [];
   const managerContext = sharedRuns.find(entry => entry.task === "manager:dialogue");
@@ -329,6 +329,7 @@ function frame(state: ProjectTab) {
     activeAgents: activity,
     managerUnread: state.board ? unreadByProject.get(state.board.project) ?? boardUnread(state.board.project) : [],
     project: state.project, board: state.board, error: state.error, loading: state.loading, localization: localization.state(), theme,
+    closeToTray,
     managerQuestion: key ? managerQuestion(key)?.view : undefined,
     managerAccess: state.project ? managerAccess(app.getPath("userData"), state.project) : "auto",
     managerBusy: Boolean(managerContext),
@@ -348,17 +349,13 @@ function frame(state: ProjectTab) {
     managerQuotaWaiting: Boolean(quotaWait || commonBudget?.reason),
     managerWork: work?.managerRun ?? (sharedGoal ? { ...sharedGoal, live: undefined } : undefined) ??
       (background ? { ...background, live: undefined } : null),
-    quotaWait: quotaWait && state.board && !isManual(state.board.settings) ? quotaWait : undefined,
+    quotaWait,
     dailyBudget,
     commonBudget,
-    quotaTasks: quotaWait || budgetWaiting ? state.board?.tasks.filter(task => task.status === "ready" ||
-      (budgetWaiting && task.status === "draft" &&
-        (task.draftDiscussion?.phase === "queued" || task.draftDiscussion?.phase === "running")) ||
-      (task.status === "in_progress" && sharedRuns.some(entry => matchesQueuedExecutor(entry, task))) ||
-      (task.status === "review" && (task.acceptanceRepair
-        ? task.acceptanceRepair.phase !== "failed"
-        : !task.reviewApproved && !task.reviewPending && taskReviewMode(task, state.board!.settings) !== "human")))
-      .map(task => task.id) : undefined,
+    budgetPausedTasks: state.board?.tasks.filter(task =>
+      sharedRuns.some(entry => entry.budgetPaused && matchesQueuedExecutor(entry, task)) &&
+      !sharedRuns.some(entry => entry.kind === "slot" && entry.task === task.id)
+    ).map(task => task.id),
     runningTasks: state.board?.tasks.filter(task => {
       const key = state.project + "\0" + task.id;
       return runningTasks.has(key) || sharedRuns.some(entry => entry.kind === "slot" && entry.task === task.id);
@@ -692,6 +689,75 @@ async function loadProject(owner: WindowState, state: ProjectTab, project: strin
 let restoringSession = false;
 let quitting = false;
 let quitPending = false;
+let closeToTray = false;
+let tray: Tray | undefined;
+
+function visibleWindow(): WindowState | undefined {
+  return [...windowStates.values()].find(({ window, inTray }) =>
+    !inTray && window.isVisible() && !window.isMinimized());
+}
+
+function showWindow(state: WindowState): void {
+  if (state.window.isDestroyed()) return;
+  state.inTray = false;
+  if (state.window.isMinimized()) state.window.restore();
+  state.window.show();
+  state.window.focus();
+}
+
+function restoreTrayWindows(): void {
+  if (quitPending) return;
+  for (const state of windowStates.values()) {
+    if (state.inTray && !state.closing) showWindow(state);
+  }
+  syncTrayMenu();
+}
+
+function syncTrayMenu(): void {
+  const hidden = [...windowStates.values()].filter(state => state.inTray);
+  if (!hidden.length) {
+    tray?.destroy();
+    tray = undefined;
+    return;
+  }
+  tray?.setContextMenu(Menu.buildFromTemplate([
+    ...hidden.map((state, index) => {
+      const { project, board } = state.active;
+      const windowLabel = t("tray.window", { number: index + 1 });
+      const name = project ? board?.settings.name?.trim() || basename(project) : "";
+      return {
+        label: name ? windowLabel + " — " + name.replaceAll("&", "&&") : windowLabel,
+        enabled: !state.closing,
+        click: () => {
+          if (quitPending || !state.inTray || state.closing) return;
+          showWindow(state);
+          syncTrayMenu();
+        },
+      };
+    }),
+    { type: "separator" },
+    { label: t("ui.exit_522b8be3"), enabled: !hidden.some(state => state.closing), click: () => app.quit() },
+  ]));
+}
+
+function hideInTray(state: WindowState): void {
+  try {
+    if (!tray) {
+      tray = new Tray(fileURLToPath(new URL("./tray-tasklist.ico", import.meta.url)));
+      tray.setToolTip(desktopAppName);
+      tray.on("double-click", restoreTrayWindows);
+    }
+    state.inTray = true;
+    syncTrayMenu();
+    state.window.hide();
+  } catch (error) {
+    state.inTray = false;
+    syncTrayMenu();
+    void dialog.showMessageBox(state.window, {
+      type: "error", title: desktopAppName, message: t("tray.unavailable"), detail: String(error),
+    });
+  }
+}
 
 function saveSession(): boolean {
   if (restoringSession || quitting || !windowStates.size) {
@@ -808,7 +874,7 @@ async function confirmProjectClose(state: WindowState, tabs: ProjectTab[]): Prom
   const projects = [...new Set(tabs.flatMap(tab => tab.project ? [tab.project] : []))];
   const operations = projects.flatMap(project => [...(projectOperations.get(project) ?? [])]);
   if (!operations.length) return true;
-  const result = await dialog.showMessageBox(state.window, {
+  const options: MessageBoxOptions = {
     type: "warning", title: "AI Taskboard",
     message: t("ui.a_task_is_still_running_in_the_project_closing_w_52cab0f1"),
     detail: projects.flatMap(project => {
@@ -819,7 +885,9 @@ async function confirmProjectClose(state: WindowState, tabs: ProjectTab[]): Prom
     }).join("\n\n"),
     buttons: [t("ui.cancel_4c6dcc32"), t("ui.interrupt_and_close_03ea6433")],
     defaultId: 0, cancelId: 0, noLink: true,
-  });
+  };
+  const parent = state.inTray ? visibleWindow()?.window : state.window;
+  const result = await (parent ? dialog.showMessageBox(parent, options) : dialog.showMessageBox(options));
   if (result.response !== 1) return false;
   for (const project of projects) closingProjects.add(project);
   try {
@@ -832,8 +900,22 @@ async function confirmProjectClose(state: WindowState, tabs: ProjectTab[]): Prom
   }
 }
 
+async function closeWindow(state: WindowState): Promise<void> {
+  try {
+    if (!await confirmProjectClose(state, state.tabs)) return;
+    saveSession();
+    state.window.destroy();
+  } finally {
+    state.closing = false;
+    if (state.inTray && !state.window.isDestroyed()) {
+      showWindow(state);
+      syncTrayMenu();
+    }
+  }
+}
+
 async function closeTab(owner: WindowState, tab: ProjectTab): Promise<void> {
-  if (owner.closing) return;
+  if (owner.closing || quitPending) return;
   owner.closing = true;
   try {
     if (!await confirmProjectClose(owner, [tab]) || owner.window.isDestroyed()) return;
@@ -895,20 +977,21 @@ function createWindow(initial: string[] = [], selected?: string): WindowState {
     if (quitting) return;
     event.preventDefault();
     if (state.closing || quitPending) return;
+    if (closeToTray) {
+      hideInTray(state);
+      return;
+    }
     if (process.platform !== "darwin" && windowStates.size === 1 && applicationUpdates.hasDownloadToDiscard) {
       app.quit();
       return;
     }
     state.closing = true;
-    void confirmProjectClose(state, state.tabs).then(confirmed => {
-      if (!confirmed) return;
-      saveSession();
-      window.destroy();
-    }).finally(() => { state.closing = false; });
+    void closeWindow(state).catch(console.error);
   });
   window.once("closed", () => {
     for (const tab of state.tabs) { unbind(tab); tab.selection++; }
     windowStates.delete(id);
+    if (state.inTray) syncTrayMenu();
     saveSession();
   });
   state.ready = window.loadFile(fileURLToPath(html)).then(async () => {
@@ -1235,10 +1318,13 @@ function publishBudget(project: string) {
   const watch = subscriptions.get(project);
   if (!watch) return;
   const budget = boardCodexBudget(project, watch.board.settings);
+  const wasExhausted = watch.lastBudget?.includes('"exhausted"') ?? false;
+  const changedAdmission = (budget?.reason === "exhausted") !== wasExhausted;
   watch.lastBudget = JSON.stringify(budget);
   for (const tab of watch.tabs) {
     if (!tab.window.isDestroyed() && windowStates.get(tab.window.webContents.id)?.active === tab) {
       tab.window.webContents.send("providers:budgetChanged", budget);
+      if (changedAdmission) send(tab);
     }
   }
 }
@@ -2395,8 +2481,8 @@ function reserveAgent(project: string, role: AgentRole, task?: string, queuedRev
     throw error;
   }
   if (!release) return;
-  return Object.assign((restart: boolean | "quota" | "budget" = false) => {
-    release(restart);
+  return Object.assign((restart: boolean | "quota" | "budget" = false, budgetPaused = false) => {
+    release(restart, budgetPaused);
     scheduleAgentWork();
     void callCli(project, ["maintain"]).catch(error => console.warn("Private lifecycle maintenance deferred", error));
   }, { id: release.id, run: release.run });
@@ -5652,8 +5738,35 @@ ipcMain.handle("appearance:language", (event, value: unknown) => {
     writeJson(join(profile, "appearance.json"), { theme, language: value });
   } catch { return cliFailure("STORAGE_ERROR", t("settings.save_language_error")); }
   localization.select(value, app.getPreferredSystemLanguages());
+  if (tray) syncTrayMenu();
   for (const state of windowStates.values()) if (!state.window.isDestroyed()) send(state.active);
   return { ok: true, data: localization.state() };
+});
+ipcMain.handle("app:closeToTray", (event, value: unknown) => {
+  stateOf(event);
+  if (process.platform !== "win32" || typeof value !== "boolean" || quitPending) {
+    return cliFailure("INVALID_INPUT", t("tray.save_error"));
+  }
+  try {
+    writeJson(join(app.getPath("userData"), "window-settings.json"), { closeToTray: value });
+  } catch {
+    return cliFailure("STORAGE_ERROR", t("tray.save_error"));
+  }
+  closeToTray = value;
+  for (const state of windowStates.values()) send(state.active);
+  if (!value) {
+    const hidden = [...windowStates.values()].filter(state => state.inTray && !state.closing);
+    if (hidden.length) {
+      for (const state of hidden) state.closing = true;
+      syncTrayMenu();
+      void (async () => {
+        for (const state of hidden) {
+          await closeWindow(state).catch(console.error);
+        }
+      })();
+    }
+  }
+  return { ok: true, data: closeToTray };
 });
 const windowsDictations = new Map<number, ReturnType<typeof startWindowsDictation>>();
 ipcMain.handle("chat:windowsSpeech", async (event, action: unknown, language: unknown) => {
@@ -6468,6 +6581,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     notifyRunChange(project);
     let retry: { revision: number; reason: string; continuation: ExecutorContinuation } | undefined;
     let requeueRecoveredTurn = false;
+    let budgetPaused = false;
     void completion.then(async outcome => {
       const reply = steeredReply;
       steeredReply = undefined;
@@ -6490,6 +6604,8 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       }
       if (discussionActivityByTask.has(key)) publishDiscussionActivity(project, id, undefined, savedRevision);
       if (interruptedForLimit(signal) && !stopRequested) {
+        budgetPaused = role === "executor" && limitPause() === "budget" && outcome?.interrupted === true &&
+          operation.commonBudgetPaused !== "unavailable";
         await saveActivity(outcome?.interrupted);
         return;
       }
@@ -6611,7 +6727,8 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       for (const directory of directories) await rm(directory, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
       runningTasks.delete(key);
       launchingTasks.delete(key);
-      releaseSlot((!stopRequested && limitPause()) || requeueRecoveredTurn || (signal.aborted && closingProjects.has(project)));
+      releaseSlot((!stopRequested && limitPause()) || requeueRecoveredTurn || (signal.aborted && closingProjects.has(project)),
+        !stopRequested && budgetPaused);
       try {
         if (retry && !signal.aborted && !stopRequested && !closingProjects.has(project)) {
           const resumed = await launchTask(project, id, undefined, false, retry.revision, retry.continuation);
@@ -6937,11 +7054,11 @@ app.setName(desktopAppName);
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
   app.on("second-instance", () => {
-    const state = [...windowStates.values()][0];
-    if (state) {
-      if (state.window.isMinimized()) state.window.restore();
-      state.window.focus();
-    } else if (app.isReady()) createWindow();
+    if (quitPending || quitting) return;
+    const state = visibleWindow() ?? [...windowStates.values()].find(state => !state.inTray);
+    if (state) showWindow(state);
+    else if (windowStates.size) restoreTrayWindows();
+    else if (app.isReady()) createWindow();
   });
   void app.whenReady().then(() => {
     try { tokenUsageQueue().restore(); }
@@ -6967,6 +7084,14 @@ else {
       : new Response(null, { status: 404 }));
     localization.select("system", app.getPreferredSystemLanguages());
     loadTheme();
+    if (process.platform === "win32") {
+      try {
+        const preference = readJson(join(app.getPath("userData"), "window-settings.json")) as { closeToTray?: unknown };
+        closeToTray = preference?.closeToTray === true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") console.warn("Could not read the window settings.", error);
+      }
+    }
     const preference = readProfileTaskLimits(app.getPath("userData"));
     if (preference) agentSlots.configure(preference.limits, preference.savedAt);
     loadRecentBoards();
@@ -6998,10 +7123,7 @@ else {
           const previous = watch.shared;
           const budget = JSON.stringify(boardCodexBudget(project, watch.board.settings));
           if (budget !== watch.lastBudget) {
-            const exhausted = (value?: string) => value?.includes('"exhausted"') ?? false;
-            const changedAdmission = exhausted(budget) !== exhausted(watch.lastBudget);
             publishBudget(project);
-            if (changedAdmission) for (const tab of watch.tabs) send(tab);
           }
           resumeDeferredBoardGoal(watch);
           recoverBoardUsage(watch);
@@ -7094,12 +7216,15 @@ else {
     if (quitPending) return;
     quitPending = true;
     void (async () => {
-      if (applicationUpdates.prepared && updateBusy()) {
-        await applicationUpdates.cancel();
+      const closing = [...windowStates.values()].some(state => state.closing);
+      if (closing || (applicationUpdates.prepared && updateBusy())) {
+        if (applicationUpdates.prepared) {
+          await applicationUpdates.cancel();
+        }
         return;
       }
       for (const state of windowStates.values()) {
-        if (state.closing || !await confirmProjectClose(state, state.tabs)) {
+        if (!await confirmProjectClose(state, state.tabs)) {
           if (applicationUpdates.prepared) {
             await applicationUpdates.cancel();
           }

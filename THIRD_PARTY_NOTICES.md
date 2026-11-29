@@ -115,12 +115,15 @@ SOFTWARE.
 
 ## Board-owned expert skills
 
-The application ships 220 board-owned expert templates and a pinned selection of 157 upstream skill directories. Original instructions, scripts, references and applicable LICENSE, NOTICE and COPYING files remain beside or above the corresponding directories under src/experts/library. These packages are loaded inside a board and are not installed as Codex or Claude plugins. Upstream terms apply to their contents; the application license does not relicense them.
+The application ships board-owned expert templates and a pinned selection of upstream skill directories. Original instructions, scripts, references and applicable LICENSE, NOTICE and COPYING files remain beside or above the corresponding directories under src/experts/library. These packages are loaded inside a board and are not installed as Codex or Claude plugins. Upstream terms apply to their contents; the application license does not relicense them.
+
+The Astropy skill declares BSD-3-Clause in its frontmatter. Its bundled directory retains the upstream repository MIT notice and includes the BSD-3-Clause terms for the Astropy skill and references.
 
 | Source | Pinned commit |
 | --- | --- |
 | [AvdLee/SwiftUI-Agent-Skill](https://github.com/AvdLee/SwiftUI-Agent-Skill) | `62bd760f005093d1e2e4de5db156e456a5f96400` |
 | [Jeffallan/claude-skills](https://github.com/Jeffallan/claude-skills) | `67c1961b180dc92cf08983344627109e983e8f51` |
+| [K-Dense-AI/scientific-agent-skills](https://github.com/K-Dense-AI/scientific-agent-skills/tree/c21d13b3cc2894680229ba9959a53281acb9200e/skills/astropy) | `c21d13b3cc2894680229ba9959a53281acb9200e` |
 | [K-Dense-AI/claude-scientific-skills](https://github.com/K-Dense-AI/claude-scientific-skills) | `ec59a29a03d5c40f73ab40878df04860bc00e876` |
 | [alirezarezvani/claude-skills](https://github.com/alirezarezvani/claude-skills) | `f8593c4941210a621a6629ce1da9e07897976d5f` |
 | [android/skills](https://github.com/android/skills) | `c72942584fff970dac86ced78b367fce0c441e52` |
