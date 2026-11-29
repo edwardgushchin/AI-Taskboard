@@ -1,4 +1,8 @@
 {
+  "server.chat": "Discussion",
+  "server.shared_chat": "Discussion commune",
+  "server.manager_chat_read": "Autoriser le gestionnaire à lire la discussion commune",
+  "server.no_goal": "Aucun objectif défini.",
   "server.history_recent": "Derniers événements du serveur",
   "server.manager_failed": "Message enregistré. Le gestionnaire n’a pas pu répondre.",
   "server.open": "Ouvrir les tableaux du serveur",

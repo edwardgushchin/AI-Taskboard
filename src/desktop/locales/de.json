@@ -1,4 +1,8 @@
 {
+  "server.chat": "Chat",
+  "server.shared_chat": "Gemeinsamer Chat",
+  "server.manager_chat_read": "Dem Manager erlauben, den gemeinsamen Chat zu lesen",
+  "server.no_goal": "Kein Ziel festgelegt.",
   "server.history_recent": "Neueste Serverereignisse",
   "server.manager_failed": "Nachricht gespeichert. Der Manager konnte nicht antworten.",
   "server.open": "Server-Boards öffnen",

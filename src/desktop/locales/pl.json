@@ -1,4 +1,8 @@
 {
+  "server.chat": "Czat",
+  "server.shared_chat": "Wspólny czat",
+  "server.manager_chat_read": "Zezwól menedżerowi na czytanie wspólnego czatu",
+  "server.no_goal": "Nie ustawiono celu.",
   "server.history_recent": "Najnowsze zdarzenia serwera",
   "server.manager_failed": "Wiadomość zapisana. Menedżer nie mógł odpowiedzieć.",
   "server.open": "Otwórz tablice serwera",
