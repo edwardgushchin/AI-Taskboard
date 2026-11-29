@@ -12,7 +12,9 @@ import { readRecentBoards } from "../src/desktop/recent-boards.ts";
 import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "statistics-ipc", 120_000, [[], ["--restart"]]);
+const { scratch, artifacts } = electronCheck(import.meta.url, "statistics-ipc", 120_000, [
+  [], ["--restart-recent"], ["--restart-evicted"],
+]);
 const root = new URL("../", import.meta.url);
 const sourceUrl = new URL("src/desktop/main.ts", root);
 const cliEntry = fileURLToPath(new URL("src/cli/main.ts", root));
@@ -35,11 +37,14 @@ if (!existsSync(modules)) {
     process.platform === "win32" ? "junction" : "dir");
 }
 
-const restarted = process.argv.includes("--restart");
+const restartRecent = process.argv.includes("--restart-recent");
+const restartEvicted = process.argv.includes("--restart-evicted");
+const verifySource = process.argv.includes("--verify-source");
 const projectPath = join(scratch, "statistics");
 const secondPath = join(scratch, "second");
 const excludedPath = join(scratch, "old-excluded");
 const usageFile = join(app.getPath("userData"), "application-usage.json");
+const recentFile = join(app.getPath("appData"), "AI Taskboard", "recent-boards.json");
 const managerId = "00000000-0000-0000-0000-000000000001";
 const projectTitle = "Статистика проекта";
 const applicationTitle = "Статистика по всем проектам";
@@ -84,6 +89,12 @@ function tokens(model, totalTokens, inputTokens) {
     totalTokens, inputTokens, outputTokens: totalTokens - inputTokens,
     cachedInputTokens: 20, cacheWriteInputTokens: 5, reasoningOutputTokens: 10,
   };
+}
+
+function savedProjectUsage(project) {
+  if (!existsSync(usageFile)) return undefined;
+  const saved = JSON.parse(readFileSync(usageFile, "utf8"));
+  return saved.find(row => row.path === project)?.usage;
 }
 
 function nextWindow() {
@@ -150,15 +161,25 @@ async function check() {
   const retry = "document.querySelector('#project-statistics + button')";
   const title = "document.getElementById('sheet-title').textContent";
 
-  if (restarted) {
+  if (restartRecent || restartEvicted) {
     const data = await readApplication();
-    assert.equal(data.total, 485);
+    assert.equal(data.total, 515);
     assert.equal(data.incomplete, false);
-    assert.equal(data.projects.find(row => row.path === projectPath)?.total, 360);
+    const savedProject = data.projects.find(row => row.path === projectPath);
+    assert.equal(savedProject?.total, 390);
+    assert.equal(savedProject.open, false);
+    assert.equal(savedProject.unavailable, false);
     assert.equal(data.projects.find(row => row.path === secondPath)?.total, 125);
     assert.equal(data.projects.some(row => row.path === excludedPath), false);
-    assert.equal(existsSync(projectPath), false);
     const recent = readRecentBoards(app.getPath("appData"), app.getPath("userData"));
+    if (restartRecent) {
+      assert.equal(recent.includes(projectPath), true);
+      assert.equal(cli(projectPath, ["project-usage"]).total, 250);
+      prepareEviction();
+      console.log("Statistics restart with a closed, recently used project passed");
+      return;
+    }
+    assert.equal(existsSync(projectPath), false);
     assert.equal(recent.length, 10);
     assert.equal(recent.includes(projectPath), false);
     assert.equal(recent.includes(excludedPath), false);
@@ -208,11 +229,8 @@ async function check() {
   const managerReport = tokens("fixture-large", 180, 140);
   cli(project, ["manager-usage"], { id: managerId, sequence: 2, records: [managerReport] });
   await waitFor(`${knownTotal}?.textContent === "360"`);
-  await waitUntil(() => {
-    if (!existsSync(usageFile)) return false;
-    const saved = JSON.parse(readFileSync(usageFile, "utf8"));
-    return saved.find(row => row.path === project)?.usage.total === 360;
-  }, "background collection saved 360 without a request to the application statistics IPC");
+  await waitUntil(() => savedProjectUsage(project)?.total === 360,
+    "background collection saved 360 without a request to the application statistics IPC");
   const updated = await readUsage();
   assert.equal(updated.ok, true, JSON.stringify(updated));
   assert.deepEqual(updated.data, cli(project, ["project-usage"]));
@@ -310,6 +328,46 @@ async function check() {
   assert.deepEqual(await readApplication(), snapshot);
   await closeSheet();
 
+  await evaluate(`window.taskboard.selectTab(${JSON.stringify(second)})`);
+  await openStatistics();
+  await scope("application");
+  await waitFor(`${knownTotal}?.textContent === "485"`);
+  const projectRow = `Array.from(document.querySelectorAll("#statistics-by-project dt"))
+    .find(row => row.title === ${JSON.stringify(project)})`;
+  renameSync(archivePath, unavailablePath);
+  try {
+    await waitFor(`(${projectRow})?.textContent.includes("Проект недоступен")
+      && !${retry}.hidden && !${retry}.disabled`);
+    const openFailure = (await readApplication()).projects.find(row => row.path === project);
+    assert.equal(openFailure.open, true);
+    assert.equal(openFailure.unavailable, true);
+    const requestsBeforeRetry = usageRequests;
+    await evaluate(`${retry}.click(); void 0`);
+    await waitUntil(() => usageRequests > requestsBeforeRetry, "retry issued an application statistics request");
+    await waitFor(`!${retry}.hidden && !${retry}.disabled`);
+    await evaluate(`window.taskboard.closeTab(${JSON.stringify(project)})`);
+    await waitFor(`(${projectRow})?.textContent.includes("Данные обновятся при открытии проекта.")
+      && ${retry}.hidden && ${knownTotal}?.textContent === "485"`);
+    const closedFailure = (await readApplication()).projects.find(row => row.path === project);
+    assert.equal(closedFailure.open, false);
+    assert.equal(closedFailure.unavailable, true);
+    assert.equal(closedFailure.total, 360);
+  } finally {
+    renameSync(unavailablePath, archivePath);
+  }
+  const restoredButClosed = (await readApplication()).projects.find(row => row.path === project);
+  assert.equal(restoredButClosed.open, false);
+  assert.equal(restoredButClosed.unavailable, true);
+  await closeSheet();
+  await open(project);
+  await openStatistics();
+  await scope("application");
+  await waitFor(`${status}?.textContent === "Учтённый расход" && ${knownTotal}?.textContent === "485"`);
+  assert.equal(await evaluate(`(${projectRow}).textContent`), "statistics");
+  assert.equal(await evaluate(`${retry}.hidden`), true);
+  assert.deepEqual(await readApplication(), snapshot);
+  await closeSheet();
+
   const comment = await evaluate(`window.taskboard.command("comment", ${JSON.stringify(active.id)},
     { text: "IPC attribution fixture", actor: "agent" })`);
   assert.equal(comment.ok, true, JSON.stringify(comment));
@@ -354,14 +412,38 @@ async function check() {
   await delay(5250);
   assert.equal(usageRequests, afterClose, "Closing statistics must stop polling both scopes");
 
+  cli(project, ["token-usage", active.id], {
+    id: "active", sequence: 2, role: "reviewer", records: [tokens("fixture-small", 90, 65)],
+  });
+  await waitUntil(() => savedProjectUsage(project)?.total === 390,
+    "background collection saved a revision to an active card while statistics were closed");
+  assert.equal(await evaluate("Boolean(document.getElementById('project-statistics'))"), false);
   await evaluate(`window.taskboard.closeTab(${JSON.stringify(project)})`);
-  assert.deepEqual(await readApplication(), snapshot);
-  renameSync(project, project + "-moved");
+  assert.equal(usageRequests, afterClose, "Collect a card change and close its tab without statistics IPC");
+  const collected = await readApplication();
+  assert.equal(collected.total, 515);
+  assert.equal(collected.incomplete, false);
+  assert.equal(collected.projects.find(row => row.path === project)?.open, false);
+  assert.equal(collected.projects.find(row => row.path === project)?.total, 390);
+  cli(project, ["manager-usage"], {
+    id: managerId, sequence: 3, records: [previousManagerReport],
+  });
+  assert.equal(cli(project, ["project-usage"]).total, 250);
+  assert.equal(readRecentBoards(app.getPath("appData"), app.getPath("userData")).includes(project), true);
+
+  writeFileSync(join(artifacts, "statistics-ipc.png"), png);
+  writeFileSync(join(artifacts, "statistics-application.png"), applicationPng);
+  writeFileSync(join(scratch, "stats-retry.txt"), statsError);
+  console.log("Statistics real preload/main/CLI check passed");
+}
+
+function prepareEviction() {
+  renameSync(projectPath, projectPath + "-moved");
   const excluded = testBoard("old-excluded");
   cli(excluded, ["manager-usage"], {
     id: managerId, sequence: 1, records: [tokens("never-imported", 900, 600)],
   });
-  const recent = [second];
+  const recent = [secondPath];
   for (let index = 0; index < 9; index++) {
     const filler = testBoard("recent-" + index);
     cli(filler, ["manager-usage"], {
@@ -371,15 +453,7 @@ async function check() {
     });
     recent.push(filler);
   }
-  const recentFile = join(app.getPath("appData"), "AI Taskboard", "recent-boards.json");
-  writeFileSync(recentFile, JSON.stringify([...recent, excluded, project]));
-  await evaluate("window.taskboard.bootstrap()");
-  assert.deepEqual(await readApplication(), snapshot);
-
-  writeFileSync(join(artifacts, "statistics-ipc.png"), png);
-  writeFileSync(join(artifacts, "statistics-application.png"), applicationPng);
-  writeFileSync(join(scratch, "stats-retry.txt"), statsError);
-  console.log("Statistics real preload/main/CLI check passed");
+  writeFileSync(recentFile, JSON.stringify([...recent, excluded, projectPath]));
 }
 
 function report(statsError, png, applicationPng) {
@@ -388,6 +462,9 @@ function report(statsError, png, applicationPng) {
     cwd: fileURLToPath(root), encoding: "utf8", windowsHide: true,
   }).trim();
   const head = git(["rev-parse", "HEAD"]);
+  const tree = git(["rev-parse", "HEAD^{tree}"]);
+  const status = git(["status", "--porcelain"]);
+  if (verifySource) assert.equal(status, "", "The verification clone should be clean");
   const node = execFileSync(process.env.TASKBOARD_CHECK_NODE, ["--version"], {
     encoding: "utf8", windowsHide: true,
   }).trim();
@@ -400,21 +477,33 @@ function report(statsError, png, applicationPng) {
     "src/desktop/preload.cjs",
     "src/desktop/recent-boards.ts",
     "src/desktop/styles.css",
+    "src/desktop/token-usage-queue.ts",
     "src/desktop/locales/en.json",
     "src/desktop/locales/ru.json",
     "src/cli/main.ts",
+    "src/cli/manager-usage.ts",
     "src/cli/project-usage.ts",
     "src/cli/token-usage.ts",
+    "docs/explanation/architecture.md",
+    "docs/reference/board.md",
     ...git(["diff", "--name-only", "HEAD"]).split(/\r?\n/).filter(Boolean),
     ...git(["ls-files", "--others", "--exclude-standard", "--", "src", "scripts", "tests"]).split(/\r?\n/).filter(Boolean),
   ])].filter(path => existsSync(new URL(path, root))).sort();
+  const manifest = files.map(path => {
+    const blob = git(["hash-object", "--path=" + path, "--", path]);
+    if (verifySource) assert.equal(blob, git(["rev-parse", "--verify", "HEAD:" + path]), path);
+    return "- " + path + " — Git blob " + blob;
+  });
   return [
     "# Проверка статистики в Electron",
     "",
     `Среда: ${process.platform} ${release()} ${process.arch}, Electron ${process.versions.electron}, Chromium ${process.versions.chrome}, Node.js ${node} (в Electron ${process.versions.node}).`,
-    `Git HEAD \`${head}\`. SHA-256 ниже рассчитан по фактическим байтам файлов рабочей копии.`,
+    "Git HEAD " + head + ", дерево " + tree + ".",
+    verifySource
+      ? "Клон чист после проверки. Для каждого файла результат git hash-object --path совпал с HEAD:path с учётом атрибутов Git."
+      : "Идентификаторы blob рассчитаны по файлам рабочей копии с учётом атрибутов Git.",
     "",
-    ...files.map(path => `- \`${path}\` — \`${sha256(readFileSync(new URL(path, root)))}\``),
+    ...manifest,
     "",
     "## Результат",
     "",
@@ -428,16 +517,19 @@ function report(statsError, png, applicationPng) {
     "- Вторая доска включала 75 токенов закрытой карточки и 50 токенов менеджера. Общий итог 485 (360 + 125), по моделям 350 и 135, по ролям 230 / 120 / 60 / 75. В расходе уже учтены 100 токенов чтения из кэша и 50 токенов рассуждения.",
     "- При открытии того же проекта во втором окне и после его закрытия строки проектов, модели, роли и итог остались прежними.",
     "- При временной потере файла архива открытого проекта сводка пометила проект как недоступный и сохранила 485 токенов двух проектов. После возврата файла признак неполного учёта исчез.",
+    "- Для недоступного открытого проекта кнопка «Повторить» отправила запрос. После закрытия вкладки кнопка исчезла, рядом с проектом появилось «Данные обновятся при открытии проекта.». Возврат файла сам по себе сводку не обновил. Повторное открытие проекта сняло отметку.",
     "- В трёх циклах ответ статистики проекта задержали до переключения области, вкладки или закрытия окна статистики. Заголовок и итог сохранились для актуальной области и вкладки. Закрытие удалило содержимое и остановило опрос обеих областей.",
-    "- После закрытия вкладки, перемещения её доски, исключения её пути из 10 недавних и перезапуска сумма осталась 485. Доступный одиннадцатый проект с 900 токенами никогда не открывался и не попал в сводку. Признак неполноты отсутствовал.",
+    "- При закрытой панели обновили отчёт существующей карточки с 60 до 90 токенов. В профиле итог проекта вырос до 390 без запросов статистики. После закрытия вкладки общая сводка показала 515 (390 + 125).",
+    "- Закрытая доска оставалась в недавних. Отчёт менеджера в её источнике изменили со 180 до 40. После перезапуска CLI показал 250 для доски, сводка сохранила собранные 390 и общий итог 515.",
+    "- После перемещения закрытой доски, исключения её пути из 10 недавних и второго перезапуска сумма осталась 515. Доступный одиннадцатый проект с 900 токенами никогда не открывался и не попал в сводку. Признак неполноты отсутствовал.",
     `- Оба снимка 1440×900. [Статистика проекта](statistics-ipc.png), ${png.length} байт, SHA-256 \`${sha256(png)}\`. [Сводка по всем проектам](statistics-application.png), ${applicationPng.length} байт, SHA-256 \`${sha256(applicationPng)}\`.`,
     "",
     "## Воспроизведение",
     "",
-    "В рабочей копии с зависимостями запустить:",
+    "В чистом клоне с зависимостями запустить:",
     "",
     "\`\`\`powershell",
-    "node scripts/check-statistics-ipc.mjs --artifacts .tasks/qa",
+    "node scripts/check-statistics-ipc.mjs --verify-source --artifacts .tasks/qa",
     "\`\`\`",
     "",
     "Проверка запускает штатные renderer, preload, основной процесс и CLI. Она подставляет пути в системном диалоге, задерживает отдельные ответы IPC и записывает тестовый список недавних проектов. Временные доски и профиль удаляются по завершении. Проверка выполнялась в Windows. Linux и macOS не запускались.",

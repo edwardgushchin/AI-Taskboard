@@ -235,6 +235,7 @@
   "ui.statistics_all_projects_help": "The profile summary includes manager and task reports across the available history of open and recent projects, including reports from closed and archived tasks. Collected usage stays in the summary after a project closes.",
   "ui.statistics_by_project": "By project",
   "ui.statistics_project_unavailable": "Project unavailable",
+  "ui.statistics_reopens_to_refresh": "Data will refresh when the project opens.",
   "ui.check_for_updates_6a5aded8": "Check for updates…",
   "ui.settings_and_updates_f9f74584": "Settings and updates",
   "ui.application_menu_8ee321c8": "Application menu",

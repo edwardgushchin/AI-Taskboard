@@ -97,6 +97,7 @@ interface Board {
   managerInbox?: ReturnType<typeof import("../cli/task-messages.ts").managerInbox>;
   archived: (ArchiveLink & { id: string })[];
   cleanedTasks?: string[];
+  cardUsageStamp?: string;
   gitInfo?: ReturnType<typeof import("../cli/repository.ts").boardGitInfo>;
 }
 
@@ -572,7 +573,9 @@ function subscribe(project: string, board: Board): BoardWatch {
         queueNotices(result.data);
         activitySettingsChanged = watch.board.settings.name !== result.data.settings.name ||
           JSON.stringify(watch.board.settings.taskLimits) !== JSON.stringify(result.data.settings.taskLimits);
+        const usageChanged = watch.board.cardUsageStamp !== result.data.cardUsageStamp;
         watch.board = result.data;
+        if (usageChanged && tabs.size) void collectProjectUsage(project, true);
         for (const requests of [boardRequests, boardWorkRequests]) requests.get(projectIdentity(project))?.automationChanged?.(result.data);
         for (const listener of watch.listeners) listener(result.data);
         scheduleAgentWork();
@@ -905,6 +908,7 @@ async function confirmProjectClose(state: WindowState, tabs: ProjectTab[]): Prom
 async function closeWindow(state: WindowState): Promise<void> {
   try {
     if (!await confirmProjectClose(state, state.tabs)) return;
+    await collectClosingProjectUsage(state.tabs);
     saveSession();
     state.window.destroy();
   } finally {
@@ -921,6 +925,8 @@ async function closeTab(owner: WindowState, tab: ProjectTab): Promise<void> {
   owner.closing = true;
   try {
     if (!await confirmProjectClose(owner, [tab]) || owner.window.isDestroyed()) return;
+    await collectClosingProjectUsage([tab]);
+    if (owner.window.isDestroyed()) return;
     const index = owner.tabs.indexOf(tab);
     if (index < 0) return;
     owner.restoredActive = undefined;
@@ -1381,6 +1387,17 @@ async function collectProjectUsage(project: string, afterPending = false): Promi
   } catch (error) {
     console.warn("Could not save application token statistics.", error);
   }
+}
+
+function openUsageProjects() {
+  return [...subscriptions].filter(([, watch]) => watch.tabs.size).map(([project]) => project);
+}
+
+async function collectClosingProjectUsage(tabs: ProjectTab[]): Promise<void> {
+  const closingTabs = new Set(tabs);
+  await Promise.all([...subscriptions].filter(([, watch]) =>
+    watch.tabs.size && [...watch.tabs].every(tab => closingTabs.has(tab)))
+    .map(([project]) => collectProjectUsage(project, true)));
 }
 
 const tokenUsageQueue = () => tokenUsage ??= new TokenUsageQueue(app.getPath("userData"), undefined, project => {
@@ -5880,9 +5897,9 @@ ipcMain.handle("board:command", async (event, command: unknown, id: unknown, inp
     try {
       await Promise.all([
         importingApplicationUsage,
-        ...[...subscriptions].filter(([, watch]) => watch.tabs.size).map(([project]) => collectProjectUsage(project)),
+        ...openUsageProjects().map(project => collectProjectUsage(project)),
       ]);
-      return { ok: true, data: profileUsage().summary() };
+      return { ok: true, data: profileUsage().summary(openUsageProjects()) };
     } catch (error) {
       console.warn("Could not read application token statistics.", error);
       return cliFailure("IO_ERROR", "");
@@ -7268,6 +7285,7 @@ else {
           return;
         }
       }
+      await collectClosingProjectUsage([...windowStates.values()].flatMap(state => state.tabs));
       if (!saveSession() && applicationUpdates.prepared) {
         await applicationUpdates.cancel();
         return;

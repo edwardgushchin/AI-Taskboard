@@ -36,7 +36,11 @@ export class ApplicationUsage {
   }
 
   async importRecent(boards: ReadonlyMap<string, string>) {
-    await Promise.all([...boards].map(([path, name]) => this.refresh(projectPath(path), name)));
+    const missing = [...boards].filter(([path]) => !this.projects.has(projectKey(path)));
+    await Promise.all(missing.map(([path, name]) => {
+      const canonical = projectPath(path);
+      if (!this.projects.has(projectKey(canonical))) return this.refresh(canonical, name);
+    }));
   }
 
   refresh(path: string, name?: string, afterPending = false): Promise<void> {
@@ -73,9 +77,10 @@ export class ApplicationUsage {
     }
   }
 
-  summary() {
+  summary(openProjects: string[]) {
     const entries = [...this.projects.values()];
     const labels = projectLabels(entries);
+    const openKeys = new Set(openProjects.map(projectKey));
     const modelsByRole = new Map<string, ModelTokenUsage[]>();
     for (const { usage } of entries) {
       for (const [role, models] of Object.entries(usage?.byRole ?? {})) {
@@ -91,6 +96,7 @@ export class ApplicationUsage {
       total: usage?.total ?? null,
       incomplete: unavailable || (usage?.incomplete ?? true),
       unavailable,
+      open: openKeys.has(projectKey(labels[index].path)),
     }));
     return {
       ...summarizeTokenUsage(byModel),

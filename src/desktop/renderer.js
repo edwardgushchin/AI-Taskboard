@@ -480,6 +480,9 @@ async function projectStatistics() {
           if (entry.unavailable || entry.incomplete) {
             const key = entry.unavailable ? "ui.statistics_project_unavailable" : "ui.partial_accounting_3e4cdf56";
             label.append(element("div", () => t(key), "muted"));
+            if (entry.unavailable && !entry.open) {
+              label.append(element("div", () => t("ui.statistics_reopens_to_refresh"), "muted"));
+            }
           }
           list.append(label, element("dd", () => entry.total === null
             ? t("ui.no_data_24fdb418") : entry.total.toLocaleString(localization.locale)));
@@ -511,7 +514,7 @@ async function projectStatistics() {
         }
         content.append(group);
       }
-      retry.hidden = !overview || !data.projects.some(entry => entry.unavailable);
+      retry.hidden = !overview || !data.projects.some(entry => entry.unavailable && entry.open);
     } catch (error) {
       if (!isLatest()) return;
       clearContent();

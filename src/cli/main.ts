@@ -20,7 +20,7 @@ import { boardAgentRoles, boardReviewMode, taskReviewMode, taskReviewModeVersion
 import { activeManagerGoal } from "./manager-goal.ts";
 import type { GitHubMilestone, Task } from "./model.ts";
 import { codexThreadPattern } from "./model.ts";
-import { exists, initializeBoard, locateBoard, onBoard, readBoardSettings, withMilestoneLinksLock, withTaskStartLock } from "./storage.ts";
+import { exists, initializeBoard, locateBoard, onBoard, readBoardSettings, sha256, withMilestoneLinksLock, withTaskStartLock } from "./storage.ts";
 import { inheritedLimits, recordSettings } from "./settings-notices.ts";
 import { requireAutoQueue, requireReleaseTurn, updateAutoQueue } from "./auto-queue.ts";
 import type { BoardLocation, BoardStore } from "./storage.ts";
@@ -172,7 +172,7 @@ function reviewWithSettings(store: BoardStore, task: Task, review: ReturnType<ty
   } };
 }
 
-type CachedCard = { file: Stats; task: CompactTask; approval?: NonNullable<Task["history"][number]["reviewApproval"]>;
+type CachedCard = { file: Stats; task: CompactTask; usageVersion?: string; approval?: NonNullable<Task["history"][number]["reviewApproval"]>;
   note?: ReturnType<typeof currentReviewNote>; target?: string; inbox: ReturnType<typeof managerInbox> };
 
 function snapshotBoard(store: BoardStore, compact = false, cache = new Map<string, CachedCard>()) {
@@ -190,7 +190,9 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
       if (saved && saved.file.mtimeMs === file.mtimeMs && saved.file.ctimeMs === file.ctimeMs &&
           saved.file.ino === file.ino && saved.file.size === file.size) return saved;
       const task = store.card(id);
-      const card = { file, task: compactTask(task), approval: currentReviewApproval(task)?.reviewApproval, note: currentReviewNote(task),
+      const reports = task.tokenUsage?.reports;
+      const usageVersion = reports?.length ? JSON.stringify(reports.map(({ id, sequence }) => [id, sequence])) : undefined;
+      const card = { file, task: compactTask(task), usageVersion, approval: currentReviewApproval(task)?.reviewApproval, note: currentReviewNote(task),
         target: task.status === "review" && !task.result?.noChanges ? task.git?.target : undefined, inbox: managerInbox([task]) };
       cache.set(id, card);
       return card;
@@ -463,7 +465,11 @@ function watchBoard(location: BoardLocation, compact: boolean): void {
       nextGitRefresh = Date.now() + (gitWatched && !gitInfo.gitError ? 10_000 : 4000);
       gitChanged = false;
     }
-    return { ok: true, data: { ...board, gitInfo, cleanedTasks: [...cleanedTasks] } };
+    // Token reports can change independently of the compact cards and board index.
+    const cardUsageStamp = compact ? sha256(Buffer.from(JSON.stringify([...cards]
+      .filter(([, card]) => card.usageVersion !== undefined)
+      .map(([id, card]) => [id, card.usageVersion])))) : undefined;
+    return { ok: true, data: { ...board, gitInfo, cleanedTasks: [...cleanedTasks], cardUsageStamp } };
   };
   let previous: string;
   let refreshTimer: NodeJS.Timeout | undefined;
