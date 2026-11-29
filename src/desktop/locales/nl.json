@@ -1392,6 +1392,7 @@
   "limits.common.title": "Gedeelde limiet",
   "limits.common.setting": "Gedeelde daglimiet voor Codex in tokens (leeg om uit te schakelen)",
   "limits.common.exhausted": "De gedeelde daglimiet voor Codex is bereikt.",
+  "limits.common.unavailable": "Wachten op gegevens over gedeeld Codex-gebruik.",
   "limits.common.invalid": "Voer een positief geheel aantal tokens in of laat het veld leeg.",
   "limits.common.save": "Gedeelde limiet opslaan",
   "limits.common.save_failed": "De gedeelde Codex-limiet kon niet worden opgeslagen.",

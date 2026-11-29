@@ -1392,6 +1392,7 @@
   "limits.common.title": "Límite común",
   "limits.common.setting": "Límite diario común de Codex en tokens (vacío para desactivar)",
   "limits.common.exhausted": "Se alcanzó el límite diario común de Codex.",
+  "limits.common.unavailable": "Esperando los datos de uso común de Codex.",
   "limits.common.invalid": "Introduce un número entero positivo de tokens o deja el campo vacío.",
   "limits.common.save": "Guardar límite común",
   "limits.common.save_failed": "No se pudo guardar el límite común de Codex.",

@@ -1408,6 +1408,7 @@
   "limits.common.title": "Wspólny limit",
   "limits.common.setting": "Wspólny dzienny limit Codex w tokenach (puste pole wyłącza limit)",
   "limits.common.exhausted": "Osiągnięto wspólny dzienny limit Codex.",
+  "limits.common.unavailable": "Oczekiwanie na dane o wspólnym zużyciu Codex.",
   "limits.common.invalid": "Wprowadź dodatnią całkowitą liczbę tokenów lub zostaw puste pole.",
   "limits.common.save": "Zapisz wspólny limit",
   "limits.common.save_failed": "Nie udało się zapisać wspólnego limitu Codex.",

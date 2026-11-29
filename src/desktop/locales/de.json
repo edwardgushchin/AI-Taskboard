@@ -1392,6 +1392,7 @@
   "limits.common.title": "Gemeinsames Limit",
   "limits.common.setting": "Gemeinsames tägliches Codex-Limit in Tokens (leer zum Deaktivieren)",
   "limits.common.exhausted": "Das gemeinsame tägliche Codex-Limit ist erreicht.",
+  "limits.common.unavailable": "Warten auf die Daten zum gemeinsamen Codex-Verbrauch.",
   "limits.common.invalid": "Gib eine positive ganze Tokenzahl ein oder lass das Feld leer.",
   "limits.common.save": "Gemeinsames Limit speichern",
   "limits.common.save_failed": "Das gemeinsame Codex-Limit konnte nicht gespeichert werden.",

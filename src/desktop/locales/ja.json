@@ -1392,6 +1392,7 @@
   "limits.common.title": "共通の上限",
   "limits.common.setting": "Codex の共通日次上限（トークン数、空欄で無効）",
   "limits.common.exhausted": "Codex の共通日次上限に達しました。",
+  "limits.common.unavailable": "Codex の共通使用量データを待機しています。",
   "limits.common.invalid": "正の整数でトークン数を入力するか、空欄にしてください。",
   "limits.common.save": "共通の上限を保存",
   "limits.common.save_failed": "Codex の共通上限を保存できませんでした。",

@@ -1392,6 +1392,7 @@
   "limits.common.title": "Limite commune",
   "limits.common.setting": "Limite quotidienne commune de Codex en jetons (laisser vide pour la désactiver)",
   "limits.common.exhausted": "La limite quotidienne commune de Codex est atteinte.",
+  "limits.common.unavailable": "En attente des données d’utilisation commune de Codex.",
   "limits.common.invalid": "Saisissez un nombre entier positif de jetons ou laissez le champ vide.",
   "limits.common.save": "Enregistrer la limite commune",
   "limits.common.save_failed": "Impossible d’enregistrer la limite commune de Codex.",
