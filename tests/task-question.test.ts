@@ -101,6 +101,9 @@ test("labels between dependency IDs do not turn alternatives into one authorised
 
 test("named dependency alternatives are rejected before falling back to a draft title", () => {
   const alternatives = [
+    "миграция T-1234 (профили) и документация T-5678 (API)",
+    "migration `#T-1234` (profiles and API (v2)) and documentation T-5678 (API)",
+    "миграция T-1234 (см. T-5678), документация T-5678 (API)",
     "миграция (T-1234) и документация (T-5678)",
     "миграция (T-1234), документация (API) (T-5678)",
     "migration (`#T-1234`) and documentation (API v2) (T-5678).",
@@ -130,12 +133,15 @@ test("named dependency alternatives are rejected before falling back to a draft 
     "Сверить миграцию (T-1234) после выпуска (T-5678)");
   const title = "Обновить API и документацию";
   assert.equal(draftDependencySubject(`Обязательная зависимость: ${title}`), title);
+  const contextual = "Сверить миграцию T-1234 (профили и API) после выпуска T-5678";
+  assert.equal(draftDependencySubject(`Обязательная зависимость: ${contextual}`), contextual);
 
   const ambiguousOptions = [
     "миграции или документации",
     "миграции (T-1234), документации (T-5678)",
     "миграции (T-1234) и документации (T-5678)",
     "миграции (T-1234), документации (API) (T-5678)",
+    "миграции T-1234 (профили) и документации T-5678 (API)",
   ];
   for (const alternatives of ambiguousOptions) {
     const option = dependencyDialogue(

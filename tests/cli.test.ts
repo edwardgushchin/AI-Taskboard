@@ -163,6 +163,7 @@ test("a natural owner command preserves the selected ID and rejects ambiguous or
     `миграция (${expected.id}), документация (${prior.id})`,
     `миграция (${expected.id}) и документация (${prior.id})`,
     `миграция (${expected.id}), документация (API) (${prior.id})`,
+    `миграция ${expected.id} (профили) и документация ${prior.id} (API)`,
     "миграция или документация",
     `${expected.id}?`,
   ];

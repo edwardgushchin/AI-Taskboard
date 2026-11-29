@@ -748,6 +748,7 @@ async function run() {
   const labelledLists = [
     `миграция (${migration.id}), документация (${prior.id})`,
     `миграция (${migration.id}), документация (API) (${prior.id})`,
+    `миграция (${migration.id}) и документация (${prior.id})`,
   ];
   for (const list of labelledLists) {
     const draft = create("Выбрать одну карточку для выпуска", { dependencies: [prior.id] });
@@ -759,19 +760,19 @@ async function run() {
     });
     pass(`Команда «${ambiguousText}» вызвала один вопрос в диалоге ${draft.id}. Менеджер не получил запрос, прежняя связь ${prior.id} сохранилась, новый черновик не создан.`);
   }
-  await capture("dependency-clarification.png");
 
   const ambiguousDraft = create("Уточнить порядок выпуска", { dependencies: [prior.id] });
   const ambiguousScenario = {
     target: migration,
     question: "Какая карточка должна стать обязательной зависимостью для выпуска?",
-    ambiguousText: `Обязательная зависимость: миграция (${migration.id}) и документация (${prior.id})`,
+    ambiguousText: `Обязательная зависимость: миграция ${migration.id} (профили) и документация ${prior.id} (API)`,
     clarification: `Какую карточку сделать обязательной зависимостью: ${migration.id} или ${prior.id}?`,
     ownerText: migration.id,
     request: `Обязательная зависимость: ${migration.id}`,
   };
   const countBeforeClarification = cards().length;
   await verifyClarification(ambiguousDraft.id, ambiguousScenario);
+  await capture("dependency-clarification.png");
   pass(`Авторежим включён. Команда «${ambiguousScenario.ambiguousText}» вызвала один вопрос владельцу в исходном диалоге. Связи и число карточек остались прежними, менеджер не получил запрос.`);
 
   await sendOwner(ambiguousDraft.id, ambiguousScenario.ownerText);

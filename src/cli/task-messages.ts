@@ -128,7 +128,7 @@ const leadingDependencyId = new RegExp(`^${dependencyIdReference.source}(?![\\p{
 const trailingDependencyLabel = /[ \t]+\([ \t]*(`?#?T-\d[^()\s]*)[ \t]*\)$/iu;
 const dependencyIdInText = /(?<![\p{L}\p{N}_])#?(T-\d{4,})(?![\p{L}\p{N}_])/giu;
 const dependencyDisjunction = /(?<![\p{L}\p{N}_])(?:или|либо|or)(?![\p{L}\p{N}_])|\s+\/\s+/iu;
-const dependencyListSeparator = /^`?(?:[ \t]*\))*[ \t]*(?:[,;/]|(?:и|and)(?![\p{L}\p{N}_]))/iu;
+const dependencyListSeparator = /^(?:[,;/]|(?:и|and)(?![\p{L}\p{N}_]))/iu;
 const dependencyConjunction = "(?:или|либо|и|or|and)\\s+";
 const dependencySeparator = `\\s*(?:[,/;]\\s*(?:${dependencyConjunction})?|${dependencyConjunction})\\s*`;
 const dependencyLabelSuffix = "[ \\t]*\\([^()\\r\\n?？]*\\)";
@@ -206,14 +206,35 @@ function hasAnotherDependencyId(text: string, id: string) {
   return [...text.matchAll(dependencyIdInText)].some(match => match[1].toUpperCase() !== id);
 }
 
+function dependencyListRemainder(afterId: string) {
+  let depth = 0;
+  const start = afterId.startsWith("`") ? 1 : 0;
+  // Skip the closing parentheses around the ID and any balanced notes after it.
+  for (let index = start; index < afterId.length; index++) {
+    const character = afterId[index];
+    if (character === "(") {
+      depth++;
+    } else if (character === ")") {
+      depth = Math.max(0, depth - 1);
+    } else if (depth === 0 && character !== " " && character !== "\t") {
+      const separator = dependencyListSeparator.exec(afterId.slice(index));
+      if (separator) {
+        return afterId.slice(index + separator[0].length);
+      }
+      return;
+    }
+  }
+}
+
 function hasListedDependencyIds(text: string) {
-  const references = [...text.matchAll(dependencyIdInText)];
-  return references.slice(1).some((current, index) => {
-    const previous = references[index];
-    const between = text.slice(previous.index + previous[0].length, current.index);
-    // Match the separator at the end of the first reference. The next name may contain its own parentheses.
-    return normalizeDependencyId(previous) !== normalizeDependencyId(current) && dependencyListSeparator.test(between);
-  });
+  for (const reference of text.matchAll(dependencyIdInText)) {
+    const afterId = text.slice(reference.index + reference[0].length);
+    const remaining = dependencyListRemainder(afterId);
+    if (remaining && hasAnotherDependencyId(remaining, normalizeDependencyId(reference))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function normalizeDependencySubject(subject: string) {
