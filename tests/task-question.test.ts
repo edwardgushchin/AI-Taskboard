@@ -222,6 +222,10 @@ test("separate-card explanations with several named targets require an explicit 
     ["миграция профилей и обновление справки", migration],
     ["миграция профилей, обновление справки", migration],
     ["после проверки API и отчёта, миграция профилей и обновление справки", migration],
+    ["после проверки API, обновить справку, дождаться миграции T-1234", "T-1234"],
+    ["после проверки API, как обсуждали, обновить справку, дождаться миграции T-1234", "T-1234"],
+    ["после проверки API, обновление справки, дождаться миграции T-1234", "T-1234"],
+    ["после проверки API дождаться миграции T-1234 и обновления справки", "T-1234"],
     ["обновить справку, после чего перенести профили", migration],
     ["обновить справку, после чего дождаться миграции T-1234", "T-1234"],
   ]) {
@@ -243,6 +247,18 @@ test("separate-card explanations with several named targets require an explicit 
       "отдельной карточкой",
     );
     assert.equal(draftDependencyDecision(task, migration).sequence, 3, option);
+  }
+
+  for (const option of [
+    "после проверки API, дождаться миграции T-1234",
+    "после проверки API и отчёта, как обсуждали, дождаться миграции T-1234 (API, SDK)",
+    "после проверки API и отчёта дождаться миграции T-1234",
+  ]) {
+    const task = dependencyDialogue(
+      `«отдельной карточкой» означает «${option}».\n\n${migrationQuestion}`,
+      "отдельной карточкой",
+    );
+    assert.equal(draftDependencyDecision(task, "T-1234").sequence, 3, option);
   }
 });
 

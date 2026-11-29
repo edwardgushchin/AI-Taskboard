@@ -215,6 +215,7 @@ function hasAnotherDependencyId(text: string, id: string) {
 
 function hasTopLevelDependencyList(subject: string, afterReference?: number, allowIntroduction = false) {
   const hasCardReference = Boolean(subject.match(dependencyIdInText));
+  let listStartsAt = afterReference ?? 0;
   let startsWithAction = actionAtStart.test(subject);
   let inIntroduction = allowIntroduction && introductoryContext.test(subject);
   let depth = 0;
@@ -225,17 +226,20 @@ function hasTopLevelDependencyList(subject: string, afterReference?: number, all
       depth = Math.max(0, depth - 1);
     } else if (depth === 0 && token.index > 0 && token.index + token[0].length < subject.length) {
       const following = subject.slice(token.index + token[0].length).trimStart();
-      if (token[0] === ";" || sequenceAtStart.test(following)) {
+      if (token[0] === ";" || sequenceAtStart.test(following) ||
+          (afterReference !== undefined && token.index >= afterReference)) {
         return true;
       }
       if (inIntroduction) {
         if (token[0] === ",") {
           inIntroduction = introductoryContext.test(following);
           startsWithAction = actionAtStart.test(following);
+          // After the introduction, check lists even before the first card ID.
+          listStartsAt = token.index + token[0].length;
         }
         continue;
       }
-      if ((hasCardReference && token.index >= (afterReference ?? 0)) ||
+      if ((hasCardReference && token.index >= listStartsAt) ||
           (startsWithAction && actionAtStart.test(following))) {
         return true;
       }
@@ -363,9 +367,9 @@ function dependencyChoice(question: string, sourceId: string, legacy: boolean) {
       return;
     }
   }
-  // Apply the same list checks to a named option after any introductory clauses.
+  // Check for lists after any introductory clauses, including lists before the first ID.
   const afterReference = first ? first.index + first[0].length : undefined;
-  if (hasTopLevelDependencyList(option, afterReference, !first)) {
+  if (hasTopLevelDependencyList(option, afterReference, true)) {
     return;
   }
   const targets = new Set(references.map(normalizeDependencyId));
