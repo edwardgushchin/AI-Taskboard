@@ -180,6 +180,18 @@ test("a natural owner command preserves the selected ID and rejects ambiguous or
   assert.equal(cli(root, ["list"]).tasks.some((card: Task) => unconfirmed.includes(card.title)), false);
   assert.deepEqual(cli(root, ["show", source.id]).dependencies, [prior.id]);
 
+  const mixedText = `Обязательная зависимость: миграция профилей, обновление справки (${expected.id})`;
+  const mixed = cli(root, ["chat", source.id], { ...chat, text: mixedText });
+  const mixedReference = {
+    revision: mixed.revision,
+    replyTo: askManager().sequence,
+    ownerSequence: mixed.history.length,
+    ownerText: mixedText,
+  };
+  cli(root, command, { ...mixedReference, authorizeOnly: true }, "USER_DIRECTION_REQUIRED");
+  cli(root, command, { ...mixedReference, existingId: expected.id }, "USER_DIRECTION_REQUIRED");
+  assert.deepEqual(cli(root, ["show", source.id]).dependencies, [prior.id]);
+
   const directText = `Сделать \`#${expected.id}\` обязательной зависимостью.`;
   const direct = cli(root, ["chat", source.id], { ...chat, text: directText });
   cli(root, command, {

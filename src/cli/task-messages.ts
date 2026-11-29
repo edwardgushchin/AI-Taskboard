@@ -129,6 +129,7 @@ const trailingDependencyLabel = /[ \t]+\([ \t]*(`?#?T-\d[^()\s]*)[ \t]*\)$/iu;
 const dependencyIdInText = /(?<![\p{L}\p{N}_])#?(T-\d{4,})(?![\p{L}\p{N}_])/giu;
 const dependencyDisjunction = /(?<![\p{L}\p{N}_])(?:или|либо|or)(?![\p{L}\p{N}_])|\s+\/\s+/iu;
 const dependencyListSeparator = /^(?:[,;/]|(?:и|and)(?![\p{L}\p{N}_]))/iu;
+const dependencyListToken = /[(),;]|(?<![\p{L}\p{N}_])(?:и|and)(?![\p{L}\p{N}_])/giu;
 const dependencyConjunction = "(?:или|либо|и|or|and)\\s+";
 const dependencySeparator = `\\s*(?:[,/;]\\s*(?:${dependencyConjunction})?|${dependencyConjunction})\\s*`;
 const dependencyLabelSuffix = "[ \\t]*\\([^()\\r\\n?？]*\\)";
@@ -147,7 +148,9 @@ export function draftDependencySubject(message: string | undefined) {
 
 function dependencySubject(subject: string) {
   if (!/^[^\s«»"\r\n][^«»"\r\n]{0,199}$/u.test(subject) || /[?？]$/u.test(subject)) return;
-  if (dependencyDisjunction.test(subject) || hasListedDependencyIds(subject)) return;
+  if (dependencyDisjunction.test(subject) || hasTopLevelDependencyList(subject) || hasListedDependencyIds(subject)) {
+    return;
+  }
 
   // Sentence punctuation is optional on a card reference. Keep it in an ordinary title.
   const referenceText = subject.replace(/[.!]$/u, "");
@@ -204,6 +207,25 @@ function normalizeDependencyId(match: RegExpExecArray) {
 
 function hasAnotherDependencyId(text: string, id: string) {
   return [...text.matchAll(dependencyIdInText)].some(match => match[1].toUpperCase() !== id);
+}
+
+function hasTopLevelDependencyList(subject: string) {
+  if (!subject.match(dependencyIdInText)) {
+    return false;
+  }
+
+  // An ID on either side of a separator does not select that item.
+  let depth = 0;
+  for (const token of subject.matchAll(dependencyListToken)) {
+    if (token[0] === "(") {
+      depth++;
+    } else if (token[0] === ")") {
+      depth = Math.max(0, depth - 1);
+    } else if (depth === 0 && token.index > 0 && token.index + token[0].length < subject.length) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function dependencyListRemainder(afterId: string) {

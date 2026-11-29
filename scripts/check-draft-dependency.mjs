@@ -772,7 +772,6 @@ async function run() {
   };
   const countBeforeClarification = cards().length;
   await verifyClarification(ambiguousDraft.id, ambiguousScenario);
-  await capture("dependency-clarification.png");
   pass(`Авторежим включён. Команда «${ambiguousScenario.ambiguousText}» вызвала один вопрос владельцу в исходном диалоге. Связи и число карточек остались прежними, менеджер не получил запрос.`);
 
   await sendOwner(ambiguousDraft.id, ambiguousScenario.ownerText);
@@ -787,6 +786,29 @@ async function run() {
     assert.equal(await evaluate(`document.querySelector("#sheet-body").textContent.includes(${JSON.stringify(label)})`), true);
   }
   pass(`Владелец ответил только «${migration.id}». Менеджер нашёл и проверил выбранную карточку. Повтор записи вернул тот же результат. В диалоге появилось одно подтверждение, разбор продолжился, обе связи видны, новых карточек нет.`);
+
+  const help = create("Обновить справку");
+  const mixedDraft = create("Выбрать зависимость по названию или ID", { dependencies: [prior.id] });
+  const mixedScenario = {
+    target: help,
+    question: "Какая работа должна стать обязательной зависимостью для выпуска?",
+    ambiguousText: `Обязательная зависимость: миграция профилей, обновление справки (${help.id})`,
+    clarification: `Что сделать обязательной зависимостью — миграцию профилей или обновление справки (${help.id})?`,
+    ownerText: `Сделать ${help.id} обязательной зависимостью.`,
+    request: `Обязательная зависимость: ${help.id}`,
+  };
+  const countBeforeMixedChoice = cards().length;
+  await verifyClarification(mixedDraft.id, mixedScenario);
+  await capture("dependency-clarification.png");
+  pass(`Список с одним ID «${mixedScenario.ambiguousText}» вызвал один вопрос в исходном чате ${mixedDraft.id}. До выбора менеджер не получил запрос, связи и число карточек сохранились.`);
+
+  await sendOwner(mixedDraft.id, mixedScenario.ownerText);
+  await verifyOutcome(mixedDraft.id, help.id, prior.id, [mixedScenario.ambiguousText, mixedScenario.ownerText]);
+  assert.equal(managerQuestions.filter(question => question.id === mixedDraft.id).length, 1);
+  assert.equal(cards().length, countBeforeMixedChoice);
+  await showDialogue(mixedDraft.id, ready(help.id));
+  pass(`После явного поручения «${mixedScenario.ownerText}» найдена и сохранена только выбранная новая связь ${help.id}, прежняя связь ${prior.id} сохранилась. Разбор продолжился, новых карточек нет.`);
+
   if (dialogueOnly) {
     writeReport();
     return;

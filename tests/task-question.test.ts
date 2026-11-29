@@ -158,6 +158,30 @@ test("named dependency alternatives are rejected before falling back to a draft 
   assert.equal(draftDependencyDecision(option, "T-1234").sequence, 3);
 });
 
+test("one ID in a list does not choose a dependency", () => {
+  const subjects = [
+    "миграция профилей, обновление справки (T-5678)",
+    "обновление справки (T-5678), миграция профилей",
+    "миграция профилей и обновление справки (T-5678)",
+    "миграция профилей / обновление справки (T-5678)",
+    "profile migration; documentation (`#t-5678`)",
+  ];
+  for (const subject of subjects) {
+    const text = `Обязательная зависимость: ${subject}`;
+    const task = dependencyDialogue(migrationQuestion, text);
+    assert.equal(draftDependencySubject(text), undefined, text);
+    assert.equal(draftDependencyDecision(task, "T-5678").sequence, 0, text);
+    task.history[2].text = "Сделать T-5678 обязательной зависимостью.";
+    assert.equal(draftDependencyDecision(task, "T-5678").sequence, 3);
+  }
+  assert.equal(draftDependencySubject("Обязательная зависимость: Сверить профили, сохранить копию"),
+    "Сверить профили, сохранить копию");
+  assert.equal(draftDependencySubject("Обязательная зависимость: Справка (схемы, примеры и API) (T-5678)"),
+    "T-5678");
+  assert.equal(draftDependencySubject("Обязательная зависимость: Справка API/SDK (T-5678)"),
+    "T-5678");
+});
+
 test("a name followed by a single card ID authorizes the card rather than a new title", () => {
   const references = [
     "миграция (T-1234)",
