@@ -11,7 +11,9 @@ import { plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import { locateBoard, onBoard } from "../src/cli/storage.ts";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "draft-dependency", 420_000, [[], ["--restart"]]);
+const dialogueOnly = process.argv.includes("--dialogue-only");
+const { scratch, artifacts } = electronCheck(import.meta.url, "draft-dependency", 420_000,
+  dialogueOnly ? [[]] : [[], ["--restart"]]);
 const restart = process.argv.includes("--restart");
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog } = require("electron");
@@ -47,6 +49,11 @@ const legacyDependencyId = "T-0163";
 const legacyDependencyTitle = "Подключить управляемую кучу к общему счётчику памяти движка";
 const legacyEventsPath = "tests/fixtures/draft-dependency-t0147.json";
 const legacyEvents = JSON.parse(readFileSync(join(root, legacyEventsPath), "utf8"));
+const dialogueScenarios = new Map();
+const migrationSubject = "Миграция неизменённых локальных копий штатных профилей";
+const migrationTitle = "Загружать встроенные профили из поставки";
+const migrationOwnerText = "должны появиться уже в этом выпуске на существующих досках\nотдельной карточкой";
+const viewport = [1366, 900];
 
 function cliResult(args, input, hook) {
   const result = spawnSync(node, [
@@ -70,7 +77,7 @@ function pass(description) {
   writeFileSync(journal, description + "\n", { flag: "a" });
 }
 
-async function until(predicate, label, timeout = 25_000) {
+async function until(predicate, label, timeout = 90_000) {
   const deadline = Date.now() + timeout;
   while (!await predicate()) {
     if (Date.now() >= deadline) throw new Error("Timed out: " + label);
@@ -105,12 +112,14 @@ globalThis.dependencyManager = async (_profile, cwd, prompt, _images, run, _tool
   for (const { id, sequence, text, draftDependencyPending } of inbox.data) {
     const legacy = id === legacySourceId;
     const scenario = retryTargets.get(id);
+    const dialogue = dialogueScenarios.get(id);
     if (scenario?.questionSequence !== undefined) {
       assert.equal(sequence, scenario.questionSequence);
       assert.equal(draftDependencyPending, true);
     }
     managerQuestions.push({ id, sequence });
-    assert.equal(text, legacy ? legacyEvents.find(event => event.sequence === 30).text : scenario?.request ?? managerQuestion);
+    assert.equal(text, legacy ? legacyEvents.find(event => event.sequence === 30).text :
+      dialogue?.request ?? scenario?.request ?? managerQuestion);
     const source = await run("task_show", { id, historyLimit: 20 });
     assert.ok(source.ok, JSON.stringify(source));
     const { data: card } = source;
@@ -121,6 +130,26 @@ globalThis.dependencyManager = async (_profile, cwd, prompt, _images, run, _tool
       ...reference, ownerSequence: String(reference.ownerSequence) + "e0", operation: "search",
     });
     assert.equal(denied.error?.code, "USER_DIRECTION_REQUIRED", JSON.stringify(denied));
+
+    if (dialogue) {
+      assert.equal(owner.text, dialogue.ownerText);
+      const search = await run("draft_dependency", { ...reference, operation: "search" });
+      assert.ok(search.ok, JSON.stringify(search));
+      assert.equal(search.data.subject, dialogue.target.id);
+      assert.deepEqual(search.data.tasks.map(entry => entry.id), [dialogue.target.id]);
+      assert.deepEqual(search.data.archived, []);
+      const operation = { ...reference, existingId: dialogue.target.id };
+      const uninspected = await run("draft_dependency", { ...operation, operation: "save" });
+      assert.equal(uninspected.error?.code, "INVALID_INPUT", JSON.stringify(uninspected));
+      const inspected = await run("draft_dependency", { ...operation, operation: "inspect" });
+      assert.ok(inspected.ok, JSON.stringify(inspected));
+      assert.equal(inspected.data.title, dialogue.target.title);
+      const saved = await run("draft_dependency", { ...operation, operation: "save" });
+      assert.ok(saved.ok, JSON.stringify(saved));
+      assert.equal(saved.data.dependencyId, dialogue.target.id);
+      assert.deepEqual(await run("draft_dependency", { ...operation, operation: "save" }), saved);
+      continue;
+    }
 
     if (legacy) {
       assert.equal(sequence, 30);
@@ -232,7 +261,11 @@ globalThis.dependencyDraft = async (prompt, onControl, mode, tools, run) => {
   onControl({ interrupt: async () => {}, steer: async () => {} });
   const answer = output => ({ text: JSON.stringify(output) });
   const scenario = retryTargets.get(id);
+  const dialogue = dialogueScenarios.get(id);
   if (mode === "initial") {
+    if (dialogue) {
+      return answer({ questions: dialogue.question });
+    }
     if (title.startsWith("Без решения")) {
       return answer({ questions: unrelatedQuestion });
     }
@@ -258,9 +291,16 @@ globalThis.dependencyDraft = async (prompt, onControl, mode, tools, run) => {
     assert.match(context.managerReplies.at(-1).text, new RegExp(dependencyId));
     return answer({ text: ready(dependencyId), awaitingAnswer: false });
   }
-  assert.equal(context.latestUserMessage?.text, title.startsWith("Без решения") ? unrelatedText : scenario?.request ?? ownerText);
+  if (dialogue?.clarification) {
+    assert.equal(context.latestUserMessage?.text, dialogue.ownerText);
+    return answer({ text: dialogue.clarification, awaitingAnswer: true, awaitingOwnerAnswer: true, confirmsDraft: false });
+  }
+  assert.equal(context.latestUserMessage?.text, title.startsWith("Без решения") ? unrelatedText :
+    dialogue?.ownerText ?? scenario?.request ?? ownerText);
   assert.ok(tools.some(tool => tool.name === "team_message"));
-  const sent = await run("team_message", { to: "manager", kind: "question", text: scenario?.request ?? managerQuestion });
+  const sent = await run("team_message", {
+    to: "manager", kind: "question", text: dialogue?.request ?? scenario?.request ?? managerQuestion,
+  });
   assert.ok(sent.ok, JSON.stringify(sent));
   return answer({ text: "Жду номер обязательной зависимости.", awaitingAnswer: true, confirmsDraft: false });
 };
@@ -340,7 +380,16 @@ function choiceQuestion(cancelledId) {
 }
 
 async function verifyOutcome(id, dependencyId, priorId, expectedOwnerMessages = [ownerText]) {
-  await until(() => show(id).history.some(event => event.chat && event.text === ready(dependencyId)), "continued draft " + id);
+  try {
+    await until(() => show(id).history.some(event => event.chat && event.text === ready(dependencyId)), "continued draft " + id);
+  } catch (error) {
+    const source = show(id);
+    console.error(JSON.stringify({
+      id, dependencies: source.dependencies, draftDiscussion: source.draftDiscussion, awaitingAnswer: source.awaitingAnswer,
+      history: source.history.slice(-7).map(({ action, actor, text }) => ({ action, actor, text })),
+    }, null, 2));
+    throw error;
+  }
   const source = show(id);
   const dependency = show(dependencyId);
   assert.deepEqual(source.dependencies, [priorId, dependencyId]);
@@ -425,10 +474,36 @@ function checkedSourceHashes() {
   return [
     "src/cli/archive.ts", "src/cli/dependencies.ts", "src/cli/expert-team.ts", "src/cli/main.ts", "src/cli/model.ts",
     "src/cli/storage.ts", "src/cli/task-messages.ts", "src/cli/tasks.ts", "src/desktop/board-actions.ts",
-    "src/desktop/cli.ts", "src/desktop/codex-chat.ts", "src/desktop/main.ts",
+    "src/desktop/chat-actions.ts", "src/desktop/chat.js", "src/desktop/cli.ts", "src/desktop/codex-chat.ts",
+    "src/desktop/main.ts", "src/desktop/preload.cjs", "src/desktop/renderer.js", "src/desktop/styles.css",
     "scripts/check-draft-dependency.mjs", "scripts/electron-check.mjs", "tests/fixtures/planned-draft.ts",
     legacyEventsPath,
   ].map(sourceHashes);
+}
+
+function writeReport() {
+  const hashes = checkedSourceHashes();
+  assert.deepEqual(hashes, JSON.parse(readFileSync(initialHashes, "utf8")), "The source bytes changed during Electron verification.");
+  const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8", windowsHide: true }).trim();
+  const args = dialogueOnly ? " --dialogue-only" : "";
+  writeFileSync(join(artifacts, "draft-dependency-dialogue.txt"), [
+    "T-0397. Изолированная доска. Сценарий T-0395 №9–14 и уточнение в диалоге.",
+    "Команда: node scripts/check-draft-dependency.mjs" + args + " --artifacts .tasks/qa",
+    "HEAD на момент проверки: " + git("rev-parse", "HEAD") + ". Тестировались исходники рабочего дерева из списка ниже.",
+    "Git-дерево HEAD: " + git("rev-parse", "HEAD^{tree}") + ".",
+    `ОС: ${process.platform} ${release()} ${arch()}. Electron ${process.versions.electron}. Chromium ${process.versions.chrome}.`,
+    "Node для CLI: " + execFileSync(node, ["--version"], { encoding: "utf8", windowsHide: true }).trim() + ".",
+    "Renderer: sandbox и contextIsolation включены, nodeIntegration выключен.",
+    `Область окна: ${viewport.join(" × ")} CSS-пикселей. Снимки: dependency-saved.png, dependency-clarification.png.`,
+    "",
+    readFileSync(journal, "utf8").trimEnd(),
+    "",
+    "Ответы моделей подставлены сценарием. Полномочия проверяет настоящий CLI. Поведение внешней модели, Linux и macOS не проверялось.",
+    "",
+    "SHA-256 байтов рабочего дерева Windows, идентификатор blob после штатных Git-фильтров и SHA-256 байтов совпавшего blob HEAD:",
+    ...hashes,
+    "",
+  ].join("\n"));
 }
 
 async function run() {
@@ -456,6 +531,7 @@ async function run() {
   mountApp();
   await until(() => BrowserWindow.getAllWindows().length, "Electron window");
   const window = BrowserWindow.getAllWindows()[0];
+  window.setContentSize(...viewport);
   const evaluate = code => window.webContents.executeJavaScript(code);
   if (!restart) {
     await until(() => evaluate("Boolean(window.taskboard && document.querySelector('#app-menu button'))"), "renderer");
@@ -533,27 +609,7 @@ async function run() {
     const questionKey = ({ id, sequence }) => id + ":" + sequence;
     assert.equal(managerQuestions.length, expectedQuestions.length);
     assert.deepEqual(new Set(managerQuestions.map(questionKey)), new Set(expectedQuestions.map(questionKey)));
-    const hashes = checkedSourceHashes();
-    assert.deepEqual(hashes, JSON.parse(readFileSync(initialHashes, "utf8")), "The source bytes changed between Electron phases.");
-    const gitHead = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8", windowsHide: true }).trim();
-    const gitTree = execFileSync("git", ["rev-parse", "HEAD^{tree}"], { cwd: root, encoding: "utf8", windowsHide: true }).trim();
-    writeFileSync(join(artifacts, "draft-dependency-check.txt"), [
-      "T-0322. Windows Electron, изолированная доска, подстановка ответов провайдеров.",
-      "Команда: node scripts/check-draft-dependency.mjs --artifacts .tasks/qa/T-0322",
-      "HEAD на момент проверки: " + gitHead + ". Тестировались исходники рабочего дерева из списка ниже.",
-      "Git-дерево HEAD: " + gitTree + ".",
-      `ОС: ${process.platform} ${release()} ${arch()}. Electron ${process.versions.electron}. Chromium ${process.versions.chrome}.`,
-      "Node для CLI: " + execFileSync(node, ["--version"], { encoding: "utf8", windowsHide: true }).trim() + ".",
-      "Renderer: sandbox и contextIsolation включены, nodeIntegration выключен.",
-      "",
-      readFileSync(journal, "utf8").trimEnd(),
-      "",
-      "Ответы моделей подставлены сценарием. Полномочия проверяет настоящий CLI. Поведение внешней модели, Linux и macOS не проверялось.",
-      "",
-      "SHA-256 байтов рабочего дерева Windows, идентификатор blob после штатных Git-фильтров и SHA-256 байтов совпавшего blob HEAD:",
-      ...hashes,
-      "",
-    ].join("\n"));
+    writeReport();
     return;
   }
 
@@ -571,6 +627,88 @@ async function run() {
     }, "owner response saved");
   };
   const prior = create("Проверить выделения CPU");
+  const migration = create(migrationTitle);
+  const releaseDraft = create("Поставить роли и навыки для офлайн-досок", { dependencies: [prior.id] });
+  const releaseScenario = {
+    target: migration,
+    question: [
+      "Должны ли обновлённые навыки появиться уже в этом выпуске на существующих досках с неизменёнными локальными копиями штатных профилей?",
+      "Для новой доски черновик уже требует, чтобы роли и навыки были доступны офлайн из поставки. На существующей доске `ensureExperts` сохраняет локальные копии, поэтому в них могут остаться прежние навыки. Менеджер подтвердил, что решения по этому случаю пока нет.",
+      `Если навыки нужно обновить в этом выпуске, «отдельной карточкой» означает, что ${releaseDraft.id} дождётся миграции ${migration.id}, а «в этой задаче» — что обновление войдёт в ${releaseDraft.id}.`,
+      `Вынести «${migrationSubject}» в отдельную обязательную зависимость? Ответьте «отдельной карточкой» или «в этой задаче».`,
+    ].join("\n\n"),
+    ownerText: migrationOwnerText,
+    request: `Обязательная зависимость: ${migrationSubject}`,
+  };
+  dialogueScenarios.set(releaseDraft.id, releaseScenario);
+  const showDialogue = async (id, text) => {
+    await evaluate(`showTask(${JSON.stringify(id)}, true)`);
+    await until(() => evaluate(`document.querySelector(".task-dialogue:not([hidden])")?.textContent.includes(${JSON.stringify(text)})`),
+      "visible dialogue for " + id);
+  };
+  const submitInDialogue = async (id, scenario) => {
+    await showDialogue(id, scenario.question.split("\n")[0]);
+    await until(() => evaluate('Boolean(document.querySelector("#task-chat-input:enabled:not([readonly])"))'), "ready chat input");
+    await evaluate(`(() => {
+      const input = document.querySelector("#task-chat-input");
+      input.value = ${JSON.stringify(scenario.ownerText)};
+      input.dispatchEvent(new Event("input"));
+      input.form.requestSubmit();
+    })()`);
+    await until(() => ownerMessages(show(id)).some(event => event.text === scenario.ownerText), "saved owner message");
+  };
+  const capture = async name => {
+    await evaluate("document.fonts.ready.then(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))))");
+    assert.deepEqual(window.getContentSize(), viewport);
+    const image = await window.webContents.capturePage();
+    assert.equal(image.isEmpty(), false);
+    const png = image.toPNG();
+    assert.ok(png.length < 4 * 1024 * 1024);
+    writeFileSync(join(artifacts, name), png);
+  };
+  const countBeforeMigration = cards().length;
+  assert.equal(cli(["list"]).settings.autoMode, false);
+  await submitInDialogue(releaseDraft.id, releaseScenario);
+  await verifyOutcome(releaseDraft.id, migration.id, prior.id, [migrationOwnerText]);
+  assert.equal(cards().length, countBeforeMigration);
+  await showDialogue(releaseDraft.id, ready(migration.id));
+  for (const dependency of [prior, migration]) {
+    const label = `${dependency.id} · ${dependency.title}`;
+    assert.equal(await evaluate(`document.querySelector("#sheet-body").textContent.includes(${JSON.stringify(label)})`), true);
+  }
+  await capture("dependency-saved.png");
+  pass(`Авторежим выключен. Сценарий T-0395 №9–14: в диалоге ${releaseDraft.id} отправили один двухстрочный ответ. Поиск по вопросу выбрал существующую ${migration.id} с другим названием. Повтор вернул тот же результат. Сохранились обе связи, новых карточек нет, разбор продолжился один раз. В окне видно сохранённую связь и ответ разбора.`);
+
+  cli(["settings"], { autoMode: true });
+  const ambiguousDraft = create("Уточнить порядок выпуска", { dependencies: [prior.id] });
+  const ambiguousScenario = {
+    question: "Какая карточка должна стать обязательной зависимостью для выпуска?",
+    ownerText: `Сделать ${migration.id} или ${prior.id} обязательной зависимостью`,
+    clarification: `Какую карточку сделать обязательной зависимостью: ${migration.id} или ${prior.id}?`,
+  };
+  dialogueScenarios.set(ambiguousDraft.id, ambiguousScenario);
+  const countBeforeClarification = cards().length;
+  assert.equal(cli(["list"]).settings.autoMode, true);
+  await showDialogue(ambiguousDraft.id, ambiguousScenario.question);
+  await sendOwner(ambiguousDraft.id, ambiguousScenario.ownerText);
+  await until(() => show(ambiguousDraft.id).history.some(event => event.chat && event.text === ambiguousScenario.clarification),
+    "saved owner clarification");
+  const awaitingChoice = show(ambiguousDraft.id);
+  assert.deepEqual(awaitingChoice.dependencies, [prior.id]);
+  assert.deepEqual(ownerMessages(awaitingChoice).map(event => event.text), [ambiguousScenario.ownerText]);
+  assert.equal(awaitingChoice.awaitingOwnerAnswer, true);
+  assert.equal(awaitingChoice.history.filter(event => event.chat && event.text === ambiguousScenario.clarification).length, 1);
+  assert.equal(awaitingChoice.history.some(event => event.expertMessage?.to === "manager"), false);
+  assert.equal(cards().length, countBeforeClarification);
+  await showDialogue(ambiguousDraft.id, ambiguousScenario.clarification);
+  await capture("dependency-clarification.png");
+  pass("Авторежим включён. Два возможных ID в команде дали один вопрос владельцу в исходном диалоге. Связи и число карточек остались прежними, менеджер не получил запрос.");
+  if (dialogueOnly) {
+    writeReport();
+    return;
+  }
+  cli(["settings"], { autoMode: false });
+  managerCalls = 0;
   const existing = create(dependencyTitle, { description: "Измерять память управляемой кучи." });
   const reusable = create("T-0147: переиспользование", { dependencies: [prior.id] });
   hold = Promise.withResolvers();

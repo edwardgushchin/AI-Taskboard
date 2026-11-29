@@ -256,8 +256,11 @@ function draftDependency(store: BoardStore, id: string, input: Record<string, un
   if (!scope) {
     throw new TaskboardError("USER_DIRECTION_REQUIRED", "The draft question must name the specific required dependency.");
   }
-  const { subject, legacy } = scope;
-  const { sequence: ownerMessage, cancellation } = draftDependencyDecision(source, subject, legacy, question);
+  const { legacy } = scope;
+  const decision = draftDependencyDecision(source, scope.subject, legacy, question);
+  const { sequence: ownerMessage, cancellation } = decision;
+  let saved = pendingDraftDependency(source, question);
+  const subject = saved?.subject ?? decision.subject;
 
   const prepareDraft = (draft: Record<string, unknown>) => {
     if (typeof draft.title !== "string" || taskIdPattern.test(subject) ||
@@ -298,7 +301,6 @@ function draftDependency(store: BoardStore, id: string, input: Record<string, un
   const hasUnreviewedMatch = (reviewed: Record<string, unknown>) =>
     matches().some(card => reviewed[card.id] !== readTask(store, card.id).revision);
 
-  let saved = pendingDraftDependency(source, question);
   if (saved && input.authorizeOnly !== true && cancellation > saved.ownerMessage) {
     const reply = sendTeamMessage(store, id, "manager", {
       to: request.from, replyTo: question, kind: "decision", text: `The owner cancelled the request for a required dependency: ${subject}.`,

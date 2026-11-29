@@ -128,6 +128,98 @@ test("draft dependency reads and writes require the owner's decision for the nam
   }
 });
 
+test("a natural owner command preserves the selected ID and rejects ambiguous or quoted requests", async t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const expected = cli(root, ["create"], { title: "Migrate local profiles" });
+  const prior = cli(root, ["create"], { title: "Ship the package" });
+  const source = cli(root, ["create"], { title: "Check profile availability", dependencies: [prior.id] });
+  const chat = { model: "fixture", effort: "low" };
+  const command = ["draft-dependency", source.id];
+  const request = `Обязательная зависимость: ${expected.id}`;
+  const askManager = () => cli(root, ["expert-message", source.id], {
+    actor: "agent", to: "manager", kind: "question", text: request,
+  });
+  const rejected = [
+    `Сделать ${expected.id} или ${prior.id} обязательной зависимостью`,
+    `Сделать ${expected.id}x обязательной зависимостью`,
+    `Сделать ${expected.id} обязательной зависимостью?`,
+    `> Сделать ${expected.id} обязательной зависимостью`,
+    `«Сделать ${expected.id} обязательной зависимостью»`,
+  ];
+  for (const ownerText of rejected) {
+    const owner = cli(root, ["chat", source.id], { ...chat, text: ownerText });
+    const { sequence } = askManager();
+    cli(root, command, {
+      revision: owner.revision, replyTo: sequence, ownerSequence: owner.history.length, ownerText,
+      authorizeOnly: true,
+    }, "USER_DIRECTION_REQUIRED");
+  }
+  const ownerText = `Сделать \`#${expected.id}\` обязательной зависимостью.`;
+  const owner = cli(root, ["chat", source.id], { ...chat, text: ownerText });
+  const chatAction = taskChatActions(root, owner, ownerText, () => assert.fail("Draft link bypassed the manager"));
+  const bypass = await chatAction("task_update", { authorization: ownerText, dependencies: [expected.id] });
+  assert.equal(bypass.ok, false);
+  const { sequence } = askManager();
+  assert.equal(askManager().sequence, sequence);
+  const reference = { revision: owner.revision, replyTo: sequence, ownerSequence: owner.history.length, ownerText };
+  assert.deepEqual(cli(root, command, { ...reference, authorizeOnly: true }), { subject: expected.id });
+  cli(root, command, { ...reference, existingId: prior.id }, "USER_DIRECTION_REQUIRED");
+  cli(root, ["update", expected.id], { revision: expected.revision, dependencies: [source.id] });
+  cli(root, command, { ...reference, existingId: expected.id }, "DEPENDENCY_CYCLE");
+  const blockedTarget = cli(root, ["show", expected.id]);
+  cli(root, ["update", expected.id], { revision: blockedTarget.revision, dependencies: [] });
+  const saved = cli(root, command, { ...reference, existingId: expected.id });
+  assert.deepEqual(cli(root, command, { replyTo: sequence }), saved);
+  assert.equal(askManager().sequence, sequence);
+  const resolved = cli(root, ["show", source.id]);
+  assert.deepEqual(resolved.dependencies, [prior.id, expected.id]);
+  assert.equal(resolved.status, "draft");
+  assert.equal(resolved.draftDiscussion.managerReply, saved.sequence);
+  cli(root, ["approve", source.id], { revision: resolved.revision }, "TASK_AWAITING_ANSWER");
+});
+
+test("a clear answer about named separate work creates one draft after contradictory choices are corrected", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const source = cli(root, ["create"], { title: "Check profile availability" });
+  const title = "Миграция локальных профилей";
+  const chat = { model: "fixture", effort: "low" };
+  const command = ["draft-dependency", source.id];
+  const question = `Вынести «${title}» в отдельную обязательную зависимость?`;
+  const request = `Обязательная зависимость: ${title}`;
+  const prepare = (ownerText: string, prompt = question) => {
+    const opener = cli(root, ["chat", source.id], { ...chat, text: "Уточните порядок работ." });
+    cli(root, ["chat", source.id], {
+      ...chat, actor: "agent", text: prompt, replyTo: opener.history.length - 1,
+      revision: opener.revision, awaitingAnswer: true, awaitingOwnerAnswer: true,
+    });
+    const owner = cli(root, ["chat", source.id], { ...chat, text: ownerText });
+    const mail = cli(root, ["expert-message", source.id], {
+      actor: "agent", to: "manager", kind: "question", text: request,
+    });
+    return { revision: owner.revision, replyTo: mail.sequence, ownerSequence: owner.history.length, ownerText };
+  };
+  for (const ownerText of ["в этой задаче", "отдельной карточкой\nв этой задаче", "> отдельной карточкой"]) {
+    cli(root, command, { ...prepare(ownerText), authorizeOnly: true }, "USER_DIRECTION_REQUIRED");
+  }
+  const ambiguous = `«отдельной карточкой» означает дождаться T-1234 или T-5678.\n\n${question}`;
+  cli(root, command, { ...prepare("отдельной карточкой", ambiguous), authorizeOnly: true }, "USER_DIRECTION_REQUIRED");
+  const reference = prepare("должны появиться в этом выпуске\nотдельной карточкой");
+  const draft = plannedDraft({
+    title,
+    description: "Перенести сохранённые профили.",
+    criteria: ["Изменения владельца сохраняются."],
+    tags: ["Профили"],
+  });
+  assert.deepEqual(cli(root, command, { ...reference, authorizeOnly: true }), { subject: title });
+  const saved = cli(root, command, { ...reference, draft });
+  assert.deepEqual(cli(root, command, { replyTo: reference.replyTo }), saved);
+  assert.equal(cli(root, ["show", saved.dependencyId]).status, "draft");
+  assert.deepEqual(cli(root, ["show", source.id]).dependencies, [saved.dependencyId]);
+  assert.equal(cli(root, ["list"]).tasks.filter((card: Task) => card.title === title).length, 1);
+});
+
 test("a named cancellation ends a saved draft dependency request after unrelated owner chat", t => {
   const root = fixture(t);
   cli(root, ["init"]);

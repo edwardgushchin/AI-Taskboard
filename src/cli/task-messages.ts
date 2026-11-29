@@ -121,7 +121,8 @@ export function pendingDraftDependency(task: Task, question: number) {
 }
 
 export function draftDependencySubject(message: string | undefined) {
-  return /^(?:Обязательная зависимость|Required dependency): ([^\s«»"\r\n][^«»"\r\n]{0,199})$/u.exec(message ?? "")?.[1].trimEnd();
+  const subject = /^(?:Обязательная зависимость|Required dependency): ([^\s«»"\r\n][^«»"\r\n]{0,199})$/u.exec(message ?? "")?.[1].trimEnd();
+  if (subject) return normalizeDependencySubject(subject);
 }
 
 export function draftDependencyRequest(task: Task, sequence: number) {
@@ -151,40 +152,98 @@ export function matchesDraftDependency(subject: string, task: Pick<Task, "id" | 
   return taskIdPattern.test(subject) ? task.id === subject : task.title === subject;
 }
 
+const dependencyIdReference = /(?:`#?(T-\d{4,})`|#?(T-\d{4,}))/iu;
+const dependencyIdInText = /(?<![\p{L}\p{N}_])#?(T-\d{4,})(?![\p{L}\p{N}_])/giu;
+
+function normalizeDependencyId(match: RegExpExecArray) {
+  return (match[1] ?? match[2]).toUpperCase();
+}
+
+function normalizeDependencySubject(subject: string) {
+  const match = new RegExp(`^${dependencyIdReference.source}$`, "iu").exec(subject);
+  return match ? normalizeDependencyId(match) : subject;
+}
+
+function dependencyCommand(message: string) {
+  const subject = draftDependencySubject(message);
+  if (subject) return subject;
+  const commands = [
+    `^(?:сделай(?:те)?|сделать) ${dependencyIdReference.source} обязательной зависимостью[.!]?$`,
+    `^(?:добавь(?:те)?|добавить) ${dependencyIdReference.source} (?:как обязательную зависимость|в качестве обязательной зависимости)[.!]?$`,
+    `^(?:добавь(?:те)?|добавить) обязательную зависимость от ${dependencyIdReference.source}[.!]?$`,
+    `^(?:make|add) ${dependencyIdReference.source} (?:as )?a required dependency[.!]?$`,
+    `^add a required dependency on ${dependencyIdReference.source}[.!]?$`,
+  ];
+  for (const command of commands) {
+    const match = new RegExp(command, "iu").exec(message);
+    if (match) return normalizeDependencyId(match);
+  }
+}
+
+function dependencyChoice(question: string, sourceId: string, legacy: boolean) {
+  if (legacy) {
+    const match = /(?:^|[.!?] )Как (?:оформляем|оформить) (.+?) [—–-] отдельной карточкой, которую нужно завершить до сдачи (T-\d+), или прямо в (T-\d+)\?$/u.exec(question);
+    if (match?.[2] === sourceId && match[3] === sourceId) return { title: match[1], subject: match[1] };
+  }
+
+  const prompts = [...question.matchAll(/(?<=^|[.!?]\s|\n)\s*(?:Вынести «([^«»\r\n]+)» в отдельную обязательную зависимость|Make "([^"\r\n]+)" a separate required dependency)\?/giu)];
+  if (prompts.length !== 1) return;
+  const title = normalizeDependencySubject(prompts[0][1] ?? prompts[0][2]);
+  const ids = [...new Set([...question.matchAll(dependencyIdInText)]
+    .map(match => match[1].toUpperCase()).filter(id => id !== sourceId))];
+  if (!ids.length) return { title, subject: title };
+  if (ids.length > 1) return;
+
+  // The ID must belong to the separate-work option, rather than an incidental mention.
+  const separateOption = /(?:[«"]отдельной карточкой[»"]\s+означает|"separate card"\s+means),?\s+([^\r\n.!?;]*)/iu.exec(question)?.[1]
+    ?.split(/,\s+(?:а|but|while)\s+|[«"](?:в этой задаче|in this task)[»"]/iu)[0];
+  const optionNamesId = separateOption && !/(?:^|\s)(?:не|not|без|without)\s/iu.test(separateOption) &&
+    [...separateOption.matchAll(dependencyIdInText)].some(match => match[1].toUpperCase() === ids[0]);
+  if (title === ids[0] || optionNamesId) return { title, subject: ids[0] };
+}
+
+function ownerDependencyChoice(message: string) {
+  const separate = /^(?:(?:да,\s*|давайте\s+|выбираю\s+)?отдельной ?карточкой|(?:yes,\s*|use a\s+)?separate card)[.!]?$/iu;
+  const inTask = /^(?:(?:давайте\s+|оставим\s+)?в этой задаче|(?:keep it\s+)?in this task)[.!]?$/iu;
+  const lines = message.split(/\r?\n/u).map(line => line.trim()).filter(Boolean);
+  const choices = lines.filter(line => separate.test(line) || inTask.test(line));
+  if (choices.length !== 1) return;
+  const other = lines.filter(line => line !== choices[0]).join("\n");
+  const quotedOrQuestion = /^(?:>|["«“‘'`])|\?/mu;
+  const otherChoice = /отдельной ?карточкой|в этой задаче|separate card|in this task/iu;
+  const negation = /(?:^|\s)(?:нет|не (?:надо|нужно|должны)|no|not)(?:\s|[,.!]|$)/iu;
+  if (quotedOrQuestion.test(other) || otherChoice.test(other) || negation.test(other) ||
+      [...other.matchAll(dependencyIdInText)].length) return;
+  return separate.test(choices[0]) ? "separate" : "in-task";
+}
+
 export function draftDependencyDecision(task: Task, subject: string, legacy = false, before = task.history.length + 1) {
   const transition = task.history.findLastIndex(event => event.to !== undefined);
   let previousChat: TaskEvent | undefined;
   let sequence = 0;
   let cancellation = 0;
+  let selectedSubject = subject;
   for (let index = transition + 1; index < task.history.length; index++) {
     const event = task.history[index];
     if (!event.chat || event.action !== "chat") continue;
     if (event.actor === "user") {
       const latestText = event.text ?? "";
-      const legacyQuestion = legacy && previousChat?.actor === "agent"
-        ? /(?:^|[.!?] )Как (?:оформляем|оформить) (.+?) [—–-] отдельной карточкой, которую нужно завершить до сдачи (T-\d+), или прямо в (T-\d+)\?$/u.exec(previousChat.text ?? "")
-        : null;
-      const answeredLegacy = legacyQuestion?.[1] === subject && legacyQuestion[2] === task.id &&
-        legacyQuestion[3] === task.id && /^отдельной ?карточкой$/iu.test(latestText);
-      const answeredChoice = previousChat?.actor === "agent" &&
-        ((previousChat.text === `Вынести «${subject}» в отдельную обязательную зависимость? Ответьте «отдельной карточкой» или «в этой задаче».` &&
-          /^(?:отдельной карточкой|в этой задаче)$/iu.test(latestText)) ||
-         (previousChat.text === `Make "${subject}" a separate required dependency? Reply "separate card" or "in this task".` &&
-          /^(?:separate card|in this task)$/iu.test(latestText)));
-      if (answeredChoice || answeredLegacy || draftDependencySubject(latestText) === subject) {
-        if (/^(?:в этой задаче|in this task)$/iu.test(latestText)) {
-          cancellation = index + 1;
-        } else if (index + 1 < before) {
-          sequence = index + 1;
-        }
-      } else if (latestText === `Отменить обязательную зависимость: ${subject}` ||
-          latestText === `Cancel required dependency: ${subject}`) {
+      const context = previousChat?.actor === "agent" && dependencyChoice(previousChat.text ?? "", task.id, legacy);
+      const choice = context && (context.title === subject || context.subject === subject) && ownerDependencyChoice(latestText);
+      const direct = dependencyCommand(latestText);
+      if (choice === "in-task" || [subject, selectedSubject].some(name =>
+        latestText === `Отменить обязательную зависимость: ${name}` || latestText === `Cancel required dependency: ${name}`)) {
         cancellation = index + 1;
+      } else if (index + 1 < before && (choice === "separate" || direct === subject)) {
+        sequence = index + 1;
+        selectedSubject = choice === "separate" && context ? context.subject : subject;
+      } else if (index + 1 < before) {
+        sequence = 0;
       }
     }
     previousChat = event;
   }
-  return { sequence, cancellation };
+  return { sequence, cancellation, subject: selectedSubject };
 }
 
 export function taskMessages(task: Task, recipient: "manager" | "agent") {

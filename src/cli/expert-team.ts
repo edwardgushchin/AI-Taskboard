@@ -7,7 +7,7 @@ import { isManual } from "./manual-board.ts";
 import { readExpert } from "./experts.ts";
 import { readTask } from "./archive.ts";
 import { artifactSource } from "./artifacts.ts";
-import { activeManagerQuestion, currentReviewApproval, draftManagerQuestion, draftManagerReply, pendingDraftDependency } from "./task-messages.ts";
+import { activeManagerQuestion, currentReviewApproval, draftDependencyDecision, draftDependencySubject, draftManagerQuestion, draftManagerReply, pendingDraftDependency } from "./task-messages.ts";
 import { runtimeEntries } from "../desktop/board-runtime.ts";
 
 type Phase = NonNullable<TaskEvent["expertPhase"]>;
@@ -398,6 +398,24 @@ export function sendTeamMessage(store: BoardStore, taskId: string, sender: strin
     ? parent.history[replyTo - 1]?.expertMessage
     : teamInbox(store, taskId, sender).messages.some(m => m.sequence === replyTo)))
     throw new TaskboardError("INVALID_INPUT", "Reply to a team message available to you.");
+  if (parent.status === "draft" && sender === parent.id && to === "manager" && kind === "question") {
+    const subject = draftDependencySubject(message);
+    if (subject && !isManual(store.index.settings)) {
+      const decision = draftDependencyDecision(parent, subject);
+      if (decision.sequence > decision.cancellation) {
+        const existing = parent.history.findIndex((event, index) => {
+          if (index + 1 <= decision.sequence || draftManagerQuestion(parent, index + 1)?.from !== sender) return false;
+          const previousSubject = draftDependencySubject(event.text);
+          if (!previousSubject) return false;
+          const previous = draftDependencyDecision(parent, previousSubject, false, index + 1);
+          return previous.sequence === decision.sequence && previous.subject === decision.subject;
+        });
+        if (existing !== -1) {
+          return { parentId: parent.id, sequence: existing + 1, at: parent.history[existing].at };
+        }
+      }
+    }
+  }
   const question = sender === "manager" && kind !== "question" && !isManual(store.index.settings)
     ? draftManagerQuestion(parent, replyTo) : undefined;
   const answersDraft = question?.from === to && replyTo !== undefined;
