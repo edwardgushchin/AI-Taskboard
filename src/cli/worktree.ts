@@ -1,5 +1,5 @@
 import { beginBoardOperation } from "../desktop/board-worklog.ts";
-import { migrateWorklog, removeMigratedWorklog } from "./worklog-migration.ts";
+import { removeMigratedWorklog } from "./worklog-migration.ts";
 import { maintenanceFailure, maintenanceSuccess } from "./maintenance-state.ts";
 import { inspectLocalChanges, isRestoreAttemptId, restoredForStart, restoreChangesOnStart, saveLocalChanges } from "./saved-changes.ts";
 import { randomUUID } from "node:crypto";
@@ -716,8 +716,7 @@ function removeTaskWorktree(store: BoardStore, task: Task, repo: Repository, ite
     }
   }
   if (exists(join(path, ".dev-diary"))) {
-    if (git(path, ["ls-files", "-z", "--", ".dev-diary"])) migrateWorklog(store.location.root, [join(path, ".dev-diary")]);
-    else removeMigratedWorklog(store.location.root, join(path, ".dev-diary"));
+    removeMigratedWorklog(store.location.root, join(path, ".dev-diary"));
   }
   if (task.status === "cancelled") {
     const head = resolveCommit(path, "HEAD")!;

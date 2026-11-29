@@ -103,6 +103,7 @@ interface Board {
   cleanedTasks?: string[];
   cardUsageStamp?: string;
   gitInfo?: ReturnType<typeof import("../cli/repository.ts").boardGitInfo>;
+  worklogMigrationIssue?: { source: string; message: string };
 }
 
 interface ProjectTab {

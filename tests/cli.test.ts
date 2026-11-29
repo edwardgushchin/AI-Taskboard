@@ -3823,7 +3823,7 @@ test("discussion return does not decide the manager's independent review", t => 
   assert.equal(returned.history.at(-1).actor, "agent");
 });
 
-test("a large Markdown Worklog migrates before start, submit and accept", t => {
+test("a large Markdown Worklog stays separate from start, submit and accept", t => {
   const root = fixture(t, true);
   cli(root, ["init"]);
   const now = new Date();
@@ -3841,6 +3841,8 @@ test("a large Markdown Worklog migrates before start, submit and accept", t => {
   assert.equal(done.status, "done");
   assert.ok(readFileSync(original).equals(full));
   assert.match(worklogText(root), /start: started[\s\S]*submit: started[\s\S]*accept: started/);
+  assert.equal(cli(root, ["worklog-migrate"]).complete, true);
+  assert.equal(existsSync(original), false);
 });
 
 test("acceptance publishes completion and releases the board before worktree cleanup", t => {
@@ -6227,7 +6229,7 @@ test("canonical journal survives cancellation, worktree cleanup, archival and ph
   log.fact("edit", "fileChange: completed; final report not submitted");
   log.finish();
   const read = () => worklogText(root);
-  assert.deepEqual(cli(root, ["worklog-migrate"]), { sources: [], months: [] });
+  assert.deepEqual(cli(root, ["worklog-migrate"]), { complete: true, issues: [], sources: [], months: [] });
   const before = read();
   assert.match(before, /fileChange: completed/);
   assert.equal(existsSync(join(worktree, ".dev-diary")), false);

@@ -64,12 +64,16 @@ function withImage<T>(bytes: Buffer, action: (db: DatabaseSync) => T) {
   }
 }
 
+function verifyIntegrity(db: DatabaseSync, schema: "main" | "journal" = "main") {
+  const result = db.prepare("PRAGMA " + schema + ".integrity_check").all();
+  if (result.length !== 1 || result[0]?.integrity_check !== "ok") {
+    throw new Error("Worklog SQLite integrity check failed.");
+  }
+}
+
 function verifyImage(bytes: Buffer) {
   withImage(bytes, db => {
-    const result = db.prepare("PRAGMA integrity_check").all();
-    if (result.length !== 1 || result[0]?.integrity_check !== "ok") {
-      throw new Error("Worklog SQLite integrity check failed.");
-    }
+    verifyIntegrity(db);
     db.prepare("SELECT id, day, text FROM blocks LIMIT 0").all();
   });
 }
@@ -133,7 +137,7 @@ class RestoreWorklogMonth extends Error {
 }
 
 type PreparedMonth = { month: string; path: string; version: string };
-type WorklogInsertOptions = { replay?: boolean; supersedes?: readonly string[] };
+type WorklogInsertOptions = { replay?: boolean; supersedes?: readonly string[]; verifyIntegrity?: boolean };
 
 // Ignore the delivery time on a retry. Keep the original bytes in the monthly database.
 function identityDigest(text: string) {
@@ -172,6 +176,7 @@ function insertWorklogBlocks(root: string, blocks: WorklogBlock[], options: Work
     const path = version(destination.live) ? destination.live : destination.archive;
     if (!options.replay) {
       const verify = (image: DatabaseSync) => {
+        if (options.verifyIntegrity) verifyIntegrity(image);
         const findBlock = image.prepare("SELECT day, text FROM blocks WHERE id = ?");
         for (const block of blocks) {
           const saved = findBlock.get(block.id);
@@ -234,6 +239,7 @@ function insertWorklogBlocks(root: string, blocks: WorklogBlock[], options: Work
       }
     }
   }
+  if (options.verifyIntegrity) verifyIntegrity(db, "journal");
   db.exec("COMMIT");
   return { path: live, added: missing.length };
 }

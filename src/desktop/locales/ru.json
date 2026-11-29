@@ -242,6 +242,7 @@
   "ui.resolving_acceptance_conflict": "Разрешение конфликта",
   "ui.dismiss_notification_9a17797e": "Скрыть уведомление",
   "ui.board_refresh_4c949d36": "Обновление доски",
+  "worklog.migration_incomplete": "Перенос Worklog не завершён. Проверенная история доступна. Проверьте {source}. {message}",
   "ui.opening_project_bc49a4b5": "Открытие проекта",
   "ui.creating_board_b832d368": "Создание доски",
   "ui.saving_tabs_30c5a2ed": "Сохранение вкладок",

@@ -242,6 +242,7 @@
   "ui.resolving_acceptance_conflict": "Resolving conflict",
   "ui.dismiss_notification_9a17797e": "Dismiss notification",
   "ui.board_refresh_4c949d36": "Board refresh",
+  "worklog.migration_incomplete": "Worklog migration is incomplete. Verified history is available. Check {source}. {message}",
   "ui.opening_project_bc49a4b5": "Opening project",
   "ui.creating_board_b832d368": "Creating board",
   "ui.saving_tabs_30c5a2ed": "Saving tabs",

@@ -3,7 +3,7 @@ import { readdirSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, win32 } from "node:path";
 import { redactSecrets } from "../cli/redact.ts";
 import { directory, exists, readJson, removeFile, withLock, writeJson } from "../cli/storage.ts";
-import { ensureWorklogSqlite } from "../cli/worklog-migration.ts";
+import { worklogSqliteDirectory } from "../cli/worklog-migration.ts";
 import { writeWorklogBlocks, scheduleWorklogArchive, WorklogConflict, WorklogCorrectionError, worklogMonth } from "../cli/worklog-sqlite.ts";
 import type { BoardMcpTool } from "./board-mcp.ts";
 import type { CliReply } from "./cli.ts";
@@ -228,7 +228,7 @@ function renderBlock(staged: Staged, entry: Entry, id: string) {
 
 function save(project: string, staged: Staged, scheduleArchive: boolean) {
   const day = staged.stamp.slice(0, 10);
-  const root = ensureWorklogSqlite(project);
+  const root = worklogSqliteDirectory(project);
   const entry_ids = staged.submission.entries.map((_entry, index) => entryId(staged, index));
   const blocks = staged.submission.entries.map((entry, index) => {
     const id = entry_ids[index]!;
