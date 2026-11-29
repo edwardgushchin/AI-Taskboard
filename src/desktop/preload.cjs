@@ -69,6 +69,7 @@ contextBridge.exposeInMainWorld("taskboard", {
   launchTask: (id, options) => ipcRenderer.invoke("board:launchTask", id, options),
   retryReview: id => ipcRenderer.invoke("board:retryReview", id),
   subscribe: listener => { ipcRenderer.on("board:changed", (_event, frame) => listener(frame)); },
+  windowsLogin: enabled => ipcRenderer.invoke("app:windowsLogin", enabled),
   themes: () => ipcRenderer.invoke("appearance:themes"),
   setLanguage: language => ipcRenderer.invoke("appearance:language", language),
   setTheme: theme => ipcRenderer.invoke("appearance:theme", theme),

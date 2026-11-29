@@ -831,6 +831,8 @@
   "ui.max_b409d5a5": "Máx.",
   "ui.ultra_b4cfa729": "Ultra",
   "settings.language": "Idioma",
+  "settings.windows_login": "Iniciar com o Windows",
+  "settings.windows_login_failed": "Não foi possível alterar a definição de arranque do Windows.",
   "settings.system": "Sistema",
   "settings.save_language_error": "Não foi possível salvar o idioma.",
   "tasks.show_more": {

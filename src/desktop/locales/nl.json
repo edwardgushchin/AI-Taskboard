@@ -831,6 +831,8 @@
   "ui.max_b409d5a5": "Max",
   "ui.ultra_b4cfa729": "Ultra",
   "settings.language": "Taal",
+  "settings.windows_login": "Starten met Windows",
+  "settings.windows_login_failed": "De opstartinstelling voor Windows kon niet worden gewijzigd.",
   "settings.system": "Systeem",
   "settings.save_language_error": "Kan de taal niet opslaan.",
   "tasks.show_more": {

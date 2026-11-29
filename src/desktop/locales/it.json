@@ -831,6 +831,8 @@
   "ui.max_b409d5a5": "Massimo",
   "ui.ultra_b4cfa729": "Ultra",
   "settings.language": "Lingua",
+  "settings.windows_login": "Avvia con Windows",
+  "settings.windows_login_failed": "Impossibile modificare l’impostazione di avvio di Windows.",
   "settings.system": "Sistema",
   "settings.save_language_error": "Impossibile salvare la lingua.",
   "tasks.show_more": {

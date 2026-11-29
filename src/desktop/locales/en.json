@@ -980,6 +980,8 @@
   "ui.max_b409d5a5": "Max",
   "ui.ultra_b4cfa729": "Ultra",
   "settings.language": "Language",
+  "settings.windows_login": "Start with Windows",
+  "settings.windows_login_failed": "Could not change the Windows startup setting.",
   "settings.system": "System",
   "settings.save_language_error": "Could not save the language.",
   "tasks.show_more": {

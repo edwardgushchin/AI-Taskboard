@@ -831,6 +831,8 @@
   "ui.max_b409d5a5": "Max.",
   "ui.ultra_b4cfa729": "Ultra",
   "settings.language": "Langue",
+  "settings.windows_login": "Démarrer avec Windows",
+  "settings.windows_login_failed": "Impossible de modifier le paramètre de démarrage de Windows.",
   "settings.system": "Système",
   "settings.save_language_error": "Impossible d'enregistrer la langue.",
   "tasks.show_more": {
