@@ -1390,7 +1390,7 @@
   "limits.board.invalid": "Saisissez un nombre entier positif de jetons en chiffres décimaux ou videz le champ.",
   "limits.board.title": "Budget quotidien de Codex pour ce tableau",
   "limits.board.usage": "Consommation de Codex du jour pour ce tableau",
-  "limits.board.reset": "Réinitialiser",
+  "limits.reset_button": "Réinitialiser",
   "limits.board.reset_label": "Réinitialiser la consommation de Codex du jour pour ce tableau",
   "limits.board.reset_time": "Heure de réinitialisation du budget quotidien (HH:MM, heure locale)",
   "limits.board.reset_time_invalid": "Saisissez une heure locale de 00:00 à 23:59 au format HH:MM.",

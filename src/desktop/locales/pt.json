@@ -1390,7 +1390,7 @@
   "limits.board.invalid": "Introduza um número inteiro positivo de tokens em algarismos decimais ou deixe o campo em branco.",
   "limits.board.title": "Orçamento diário do Codex para este quadro",
   "limits.board.usage": "Utilização do Codex hoje neste quadro",
-  "limits.board.reset": "Repor",
+  "limits.reset_button": "Repor",
   "limits.board.reset_label": "Repor a utilização do Codex de hoje neste quadro",
   "limits.board.reset_time": "Hora de reposição do orçamento diário (HH:MM, hora local)",
   "limits.board.reset_time_invalid": "Introduza uma hora local de 00:00 a 23:59 no formato HH:MM.",

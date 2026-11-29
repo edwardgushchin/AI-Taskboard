@@ -46,6 +46,15 @@ if (typeof document !== "undefined") {
   let displayedLocale;
   let resettingCodex = false;
   let codexResetOutcome = "";
+  function createResetButton(actionClass, labelKey, pending) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "button quiet limits-action " + actionClass;
+    button.textContent = t("limits.reset_button");
+    button.setAttribute("aria-label", t(labelKey));
+    button.setAttribute("aria-disabled", String(pending));
+    return button;
+  }
   function render() {
     if (!localization.state().english) return;
     displayedLocale = localization.locale;
@@ -141,14 +150,13 @@ if (typeof document !== "undefined") {
         group.append(list);
       }
       if (count > 0 && snapshot.resetAccount) {
-        const reset = document.createElement("button");
-        reset.type = "button";
-        reset.disabled = resettingCodex;
-        reset.textContent = t("limits.reset_codex");
+        const row = document.createElement("div");
+        row.className = "limits-actions";
+        const reset = createResetButton("limits-account-reset", "limits.reset_codex", resettingCodex);
         reset.addEventListener("click", async () => {
           if (resettingCodex) return;
           resettingCodex = true;
-          reset.disabled = true;
+          reset.setAttribute("aria-disabled", "true");
           codexResetOutcome = "";
           try {
             const outcome = await window.taskboard.resetCodexLimits(snapshot.resetAccount);
@@ -160,7 +168,8 @@ if (typeof document !== "undefined") {
             render();
           }
         });
-        group.append(reset);
+        row.append(reset);
+        group.append(row);
       }
     }
     if (codexResetOutcome) {
@@ -169,7 +178,6 @@ if (typeof document !== "undefined") {
       status.textContent = t("limits.reset_result." + codexResetOutcome);
       content.append(status);
     }
-    let resetButton;
     if (project) {
       const openedProject = project;
       const action = boardReset;
@@ -192,16 +200,11 @@ if (typeof document !== "undefined") {
         quota.append(meter, schedule);
       }
       const row = document.createElement("div");
-      row.className = "limits-board-actions";
+      row.className = "limits-actions";
       const status = document.createElement("p");
       status.setAttribute("role", "status");
       status.textContent = action.failed ? t("limits.board.reset_failed") : "";
-      const reset = document.createElement("button");
-      reset.type = "button";
-      reset.className = "button quiet limits-board-reset";
-      reset.textContent = t("limits.board.reset");
-      reset.setAttribute("aria-label", t("limits.board.reset_label"));
-      reset.setAttribute("aria-disabled", String(action.pending));
+      const reset = createResetButton("limits-board-reset", "limits.board.reset_label", action.pending);
       reset.addEventListener("click", async () => {
         if (action !== boardReset || action.pending) return;
         action.pending = true;
@@ -222,14 +225,19 @@ if (typeof document !== "undefined") {
           }
         }
       });
-      resetButton = reset;
       row.append(reset, status);
       quota.append(row);
       content.append(quota);
     }
-    const restoreResetFocus = document.activeElement?.matches("#provider-limits .limits-board-reset");
+    const focused = document.activeElement;
+    const restoreResetFocus = focused?.matches("#provider-limits .limits-action");
     panel.replaceChildren(content);
-    if (restoreResetFocus) resetButton?.focus({ preventScroll: true });
+    if (restoreResetFocus) {
+      const selector = focused.classList.contains("limits-board-reset")
+        ? ".limits-board-reset"
+        : ".limits-account-reset";
+      panel.querySelector(selector)?.focus({ preventScroll: true });
+    }
   }
   async function refresh() {
     try { providers = await window.taskboard.providerLimits(); }
