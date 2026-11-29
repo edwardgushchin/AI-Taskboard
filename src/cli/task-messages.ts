@@ -209,12 +209,8 @@ function hasAnotherDependencyId(text: string, id: string) {
   return [...text.matchAll(dependencyIdInText)].some(match => match[1].toUpperCase() !== id);
 }
 
-function hasTopLevelDependencyList(subject: string) {
-  if (!subject.match(dependencyIdInText)) {
-    return false;
-  }
-
-  // An ID on either side of a separator does not select that item.
+function hasTopLevelDependencyList(subject: string, afterReference = 0) {
+  const hasCardReference = Boolean(subject.match(dependencyIdInText));
   let depth = 0;
   for (const token of subject.matchAll(dependencyListToken)) {
     if (token[0] === "(") {
@@ -222,7 +218,9 @@ function hasTopLevelDependencyList(subject: string) {
     } else if (token[0] === ")") {
       depth = Math.max(0, depth - 1);
     } else if (depth === 0 && token.index > 0 && token.index + token[0].length < subject.length) {
-      return true;
+      if (token[0] === ";" || (hasCardReference && token.index >= afterReference)) {
+        return true;
+      }
     }
   }
   return false;
@@ -330,6 +328,12 @@ function dependencyChoice(question: string, sourceId: string, legacy: boolean) {
 
   // Bind an ID to the proposed dependency action, including when the same option names the source of new work.
   const references = [...option.matchAll(existingDependencyReference)];
+  const first = references[0];
+  // The explanation can contain incidental clauses before the proposed card.
+  const afterReference = first ? first.index + first[0].length : option.length;
+  if (hasTopLevelDependencyList(option, afterReference)) {
+    return;
+  }
   const targets = new Set(references.map(normalizeDependencyId));
   if (taskIdPattern.test(title)) targets.add(title);
   const newDraft = /(?:нов|отдельн)(?:ый черновик|ую карточку)|\bnew (?:draft|card)\b/iu.test(option);
@@ -337,7 +341,6 @@ function dependencyChoice(question: string, sourceId: string, legacy: boolean) {
   if (targets.size > 1 || (targets.size > 0 && (newDraft || negated))) return;
   const [target] = targets;
   if (target) {
-    const first = references[0];
     if (first && hasAnotherDependencyId(option.slice(first.index + first[0].length), target)) return;
     return { title, subject: target };
   }

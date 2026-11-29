@@ -158,6 +158,29 @@ test("named dependency alternatives are rejected before falling back to a draft 
   assert.equal(draftDependencyDecision(option, "T-1234").sequence, 3);
 });
 
+test("a named list separated by a semicolon requires a choice", () => {
+  const subject = "миграция профилей; обновление справки";
+  const text = `Обязательная зависимость: ${subject}`;
+  const task = dependencyDialogue(migrationQuestion, text);
+  assert.equal(draftDependencySubject(text), undefined);
+  assert.equal(draftDependencyDecision(task, subject).sequence, 0);
+  assert.equal(draftDependencySubject("Обязательная зависимость: Справка (схемы; примеры)"),
+    "Справка (схемы; примеры)");
+});
+
+test("accepting a separate card does not choose one of the works in the explanation", () => {
+  const task = dependencyDialogue(
+    `«отдельной карточкой» означает «дождаться миграции T-1234 и обновления справки».\n\n${migrationQuestion}`,
+    "отдельной карточкой",
+  );
+  assert.equal(draftDependencyDecision(task, "T-1234").sequence, 0);
+  assert.equal(draftDependencyDecision(task, migration).sequence, 0);
+
+  task.history[1].text =
+    `«отдельной карточкой» означает, что после проверки API, где нужен отчёт, выпуск дождётся миграции T-1234 (профили и настройки).\n\n${migrationQuestion}`;
+  assert.equal(draftDependencyDecision(task, "T-1234").sequence, 3);
+});
+
 test("one ID in a list does not choose a dependency", () => {
   const subjects = [
     "миграция профилей, обновление справки (T-5678)",

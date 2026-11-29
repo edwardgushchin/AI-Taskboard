@@ -799,7 +799,6 @@ async function run() {
   };
   const countBeforeMixedChoice = cards().length;
   await verifyClarification(mixedDraft.id, mixedScenario);
-  await capture("dependency-clarification.png");
   pass(`Список с одним ID «${mixedScenario.ambiguousText}» вызвал один вопрос в исходном чате ${mixedDraft.id}. До выбора менеджер не получил запрос, связи и число карточек сохранились.`);
 
   await sendOwner(mixedDraft.id, mixedScenario.ownerText);
@@ -808,6 +807,36 @@ async function run() {
   assert.equal(cards().length, countBeforeMixedChoice);
   await showDialogue(mixedDraft.id, ready(help.id));
   pass(`После явного поручения «${mixedScenario.ownerText}» найдена и сохранена только выбранная новая связь ${help.id}, прежняя связь ${prior.id} сохранилась. Разбор продолжился, новых карточек нет.`);
+
+  const semicolonDraft = create("Выбрать одну из двух работ без ID", { dependencies: [prior.id] });
+  const semicolonText = "Обязательная зависимость: миграция профилей; обновление справки";
+  await verifyClarification(semicolonDraft.id, {
+    question: "Какая работа должна стать обязательной зависимостью для выпуска?",
+    ambiguousText: semicolonText,
+    clarification: "Что сделать обязательной зависимостью — миграцию профилей или обновление справки?",
+  });
+  pass(`Команда «${semicolonText}» вызвала один вопрос в исходном чате ${semicolonDraft.id}. До выбора менеджер не получил запрос, связи и число карточек сохранились.`);
+
+  const savedChoiceDraft = create("Уточнить работу из сохранённого вопроса", { dependencies: [prior.id] });
+  const savedChoiceScenario = {
+    target: migration,
+    question: `«Отдельной карточкой» означает дождаться миграции ${migration.id} и обновления справки. Вынести «Подготовить выпуск» в отдельную обязательную зависимость?`,
+    ambiguousText: "отдельной карточкой",
+    clarification: `Что сделать обязательной зависимостью — миграцию ${migration.id} или обновление справки?`,
+    ownerText: `Сделать ${migration.id} обязательной зависимостью.`,
+    request: `Обязательная зависимость: ${migration.id}`,
+  };
+  const countBeforeSavedChoice = cards().length;
+  await verifyClarification(savedChoiceDraft.id, savedChoiceScenario);
+  await capture("dependency-clarification.png");
+  pass(`Ответ «отдельной карточкой» на сохранённый вопрос о миграции ${migration.id} и обновлении справки вызвал один уточняющий вопрос в исходном чате ${savedChoiceDraft.id}. До выбора менеджер не получил запрос, связи и число карточек сохранились.`);
+
+  await sendOwner(savedChoiceDraft.id, savedChoiceScenario.ownerText);
+  await verifyOutcome(savedChoiceDraft.id, migration.id, prior.id, [savedChoiceScenario.ambiguousText, savedChoiceScenario.ownerText]);
+  assert.equal(managerQuestions.filter(question => question.id === savedChoiceDraft.id).length, 1);
+  assert.equal(cards().length, countBeforeSavedChoice);
+  await showDialogue(savedChoiceDraft.id, ready(migration.id));
+  pass(`После явного выбора миграции ${migration.id} в диалоге ${savedChoiceDraft.id} добавилась только выбранная связь. Прежняя связь ${prior.id} сохранилась, разбор продолжился, новых карточек нет.`);
 
   if (dialogueOnly) {
     writeReport();
