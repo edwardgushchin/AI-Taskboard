@@ -9,13 +9,73 @@ import { addChatMessage, readTask } from "../src/cli/archive.ts";
 import { sendTeamMessage, teamInbox } from "../src/cli/expert-team.ts";
 import { TaskboardError } from "../src/cli/model.ts";
 import { BoardStore, initializeBoard, validateCard } from "../src/cli/storage.ts";
-import { acknowledgeTaskMessages, managerInbox, sendTaskMessage, taskQuestionAudience, taskQuestionState } from "../src/cli/task-messages.ts";
+import { acknowledgeTaskMessages, draftDependencyDecision, draftDependencyRequest, draftDependencySubject, managerInbox,
+  sendTaskMessage, taskQuestionAudience, taskQuestionState } from "../src/cli/task-messages.ts";
 import { changeTask, createTask } from "../src/cli/tasks.ts";
 
 const source = readFileSync(new URL("../src/desktop/codex-chat.ts", import.meta.url), "utf8");
 const start = source.indexOf("export function replyToTask(");
 const end = source.indexOf("\nexport async function requestExecutorAccess", start);
 assert.ok(start >= 0 && end > start);
+
+const migration = "Миграция профилей";
+const migrationQuestion = `Вынести «${migration}» в отдельную обязательную зависимость?`;
+
+function dependencyDialogue(question: string, answer: string) {
+  const task = createTask("T-0395", { title: "Выпуск" });
+  const chat = { at: task.createdAt, action: "chat", chat: { model: "fixture", effort: "low" } } as const;
+  task.history.push({ ...chat, actor: "agent", text: question }, { ...chat, actor: "user", text: answer });
+  return task;
+}
+
+test("draft dependency distinguishes the origin of new work from an explicitly selected existing card", () => {
+  const newDraft = dependencyDialogue(
+    `„отдельной карточкой“ означает вынести миграцию из T-1234 в новый черновик.\n\n${migrationQuestion}`,
+    "отдельной карточкой",
+  );
+  assert.equal(draftDependencyDecision(newDraft, migration).subject, migration);
+  assert.equal(draftDependencyDecision(newDraft, migration).sequence, 3);
+  assert.equal(draftDependencyDecision(newDraft, "T-1234").sequence, 0);
+
+  const existing = dependencyDialogue(
+    `Отчёт находится в T-1234.\n\n«отдельной карточкой» означает, что T-0395 дождётся миграции T-0387, а «в этой задаче» — обновим копии сами.\n\n${migrationQuestion}`,
+    "Отчёт уже включён в T-1234.\nотдельной карточкой",
+  );
+  assert.deepEqual(draftDependencyDecision(existing, migration), { subject: "T-0387", sequence: 3, cancellation: 0 });
+  existing.history[2].text = "Сделать T-1234 обязательной зависимостью.\nотдельной карточкой";
+  assert.equal(draftDependencyDecision(existing, migration).sequence, 0);
+});
+
+test("draft dependency rejects alternative IDs in the canonical command and in the chosen option", () => {
+  const alternatives = "T-1234 или T-5678";
+  const request = `Обязательная зависимость: ${alternatives}`;
+  const task = dependencyDialogue(migrationQuestion, request);
+  assert.equal(draftDependencySubject(request), undefined);
+  assert.equal(draftDependencyRequest(task, 3), undefined);
+  assert.equal(draftDependencyDecision(task, alternatives).sequence, 0);
+  assert.equal(draftDependencyDecision(task, "T-1234").sequence, 0);
+  assert.equal(draftDependencySubject("Required dependency: `#T-1234` or `T-5678`"), undefined);
+  assert.equal(draftDependencySubject("Required dependency: Assess T-1234 after T-5678"), "Assess T-1234 after T-5678");
+
+  const ambiguousOption = dependencyDialogue(
+    `«отдельной карточкой» означает дождаться ${alternatives}.\n\n${migrationQuestion}`,
+    "отдельной карточкой",
+  );
+  assert.equal(draftDependencyDecision(ambiguousOption, migration).sequence, 0);
+});
+
+test("draft dependency cancellation recognises the original title after an ID handoff", () => {
+  for (const cancelled of [migration, "#T-0387"]) {
+    const task = dependencyDialogue(
+      `«отдельной карточкой» означает дождаться миграции T-0387.\n\n${migrationQuestion}`,
+      "отдельной карточкой",
+    );
+    task.history.push({ at: task.createdAt, action: "coordination", actor: "agent", text: "Обязательная зависимость: T-0387" });
+    task.history.push({ at: task.createdAt, action: "chat", actor: "user", chat: { model: "fixture", effort: "low" },
+      text: `Отменить обязательную зависимость: ${cancelled}` });
+    assert.deepEqual(draftDependencyDecision(task, "T-0387", false, 4), { subject: "T-0387", sequence: 3, cancellation: 5 });
+  }
+});
 
 test("draft manager replies are linked, persisted once, and survive a concurrent discussion", t => {
   const root = mkdtempSync(join(tmpdir(), "draft-manager-reply-"));

@@ -52,7 +52,6 @@ const legacyEvents = JSON.parse(readFileSync(join(root, legacyEventsPath), "utf8
 const dialogueScenarios = new Map();
 const migrationSubject = "Миграция неизменённых локальных копий штатных профилей";
 const migrationTitle = "Загружать встроенные профили из поставки";
-const migrationOwnerText = "должны появиться уже в этом выпуске на существующих досках\nотдельной карточкой";
 const viewport = [1366, 900];
 
 function cliResult(args, input, hook) {
@@ -637,7 +636,7 @@ async function run() {
       `Если навыки нужно обновить в этом выпуске, «отдельной карточкой» означает, что ${releaseDraft.id} дождётся миграции ${migration.id}, а «в этой задаче» — что обновление войдёт в ${releaseDraft.id}.`,
       `Вынести «${migrationSubject}» в отдельную обязательную зависимость? Ответьте «отдельной карточкой» или «в этой задаче».`,
     ].join("\n\n"),
-    ownerText: migrationOwnerText,
+    ownerText: `Навыки — в этом выпуске, проверка CPU — ${prior.id}\nотдельной карточкой`,
     request: `Обязательная зависимость: ${migrationSubject}`,
   };
   dialogueScenarios.set(releaseDraft.id, releaseScenario);
@@ -669,7 +668,7 @@ async function run() {
   const countBeforeMigration = cards().length;
   assert.equal(cli(["list"]).settings.autoMode, false);
   await submitInDialogue(releaseDraft.id, releaseScenario);
-  await verifyOutcome(releaseDraft.id, migration.id, prior.id, [migrationOwnerText]);
+  await verifyOutcome(releaseDraft.id, migration.id, prior.id, [releaseScenario.ownerText]);
   assert.equal(cards().length, countBeforeMigration);
   await showDialogue(releaseDraft.id, ready(migration.id));
   for (const dependency of [prior, migration]) {
@@ -677,13 +676,13 @@ async function run() {
     assert.equal(await evaluate(`document.querySelector("#sheet-body").textContent.includes(${JSON.stringify(label)})`), true);
   }
   await capture("dependency-saved.png");
-  pass(`Авторежим выключен. Сценарий T-0395 №9–14: в диалоге ${releaseDraft.id} отправили один двухстрочный ответ. Поиск по вопросу выбрал существующую ${migration.id} с другим названием. Повтор вернул тот же результат. Сохранились обе связи, новых карточек нет, разбор продолжился один раз. В окне видно сохранённую связь и ответ разбора.`);
+  pass(`Авторежим выключен. В сценарии по T-0395 №9–14 владелец отправил двухстрочный ответ в ${releaseDraft.id}. В первой строке он упомянул ${prior.id} по другому вопросу. Вторая строка подтвердила отдельную работу. Поиск выбрал ${migration.id} с другим заголовком. Повтор вернул тот же результат. Сохранились обе связи, новых карточек нет, разбор продолжился один раз. В окне видны сохранённая связь и ответ разбора.`);
 
   cli(["settings"], { autoMode: true });
   const ambiguousDraft = create("Уточнить порядок выпуска", { dependencies: [prior.id] });
   const ambiguousScenario = {
     question: "Какая карточка должна стать обязательной зависимостью для выпуска?",
-    ownerText: `Сделать ${migration.id} или ${prior.id} обязательной зависимостью`,
+    ownerText: `Обязательная зависимость: ${migration.id} или ${prior.id}`,
     clarification: `Какую карточку сделать обязательной зависимостью: ${migration.id} или ${prior.id}?`,
   };
   dialogueScenarios.set(ambiguousDraft.id, ambiguousScenario);
@@ -702,7 +701,7 @@ async function run() {
   assert.equal(cards().length, countBeforeClarification);
   await showDialogue(ambiguousDraft.id, ambiguousScenario.clarification);
   await capture("dependency-clarification.png");
-  pass("Авторежим включён. Два возможных ID в команде дали один вопрос владельцу в исходном диалоге. Связи и число карточек остались прежними, менеджер не получил запрос.");
+  pass("Авторежим включён. Команда «Обязательная зависимость» с двумя ID через «или» вызвала один вопрос владельцу в исходном диалоге. Связи и число карточек остались прежними, менеджер не получил запрос.");
   if (dialogueOnly) {
     writeReport();
     return;

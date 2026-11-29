@@ -155,6 +155,21 @@ test("a natural owner command preserves the selected ID and rejects ambiguous or
       authorizeOnly: true,
     }, "USER_DIRECTION_REQUIRED");
   }
+  const alternativeTitle = `${expected.id} или ${prior.id}`;
+  const alternativeText = `Обязательная зависимость: ${alternativeTitle}`;
+  const alternative = cli(root, ["chat", source.id], { ...chat, text: alternativeText });
+  const alternativeQuestion = cli(root, ["expert-message", source.id], {
+    actor: "agent", to: "manager", kind: "question", text: alternativeText,
+  });
+  cli(root, command, {
+    revision: alternative.revision,
+    replyTo: alternativeQuestion.sequence,
+    ownerSequence: alternative.history.length,
+    ownerText: alternativeText,
+    draft: plannedDraft({ title: alternativeTitle, tags: ["Profiles"] }),
+  }, "USER_DIRECTION_REQUIRED");
+  assert.equal(cli(root, ["list"]).tasks.some((card: Task) => card.title === alternativeTitle), false);
+
   const ownerText = `Сделать \`#${expected.id}\` обязательной зависимостью.`;
   const owner = cli(root, ["chat", source.id], { ...chat, text: ownerText });
   const chatAction = taskChatActions(root, owner, ownerText, () => assert.fail("Draft link bypassed the manager"));
@@ -205,7 +220,8 @@ test("a clear answer about named separate work creates one draft after contradic
   }
   const ambiguous = `«отдельной карточкой» означает дождаться T-1234 или T-5678.\n\n${question}`;
   cli(root, command, { ...prepare("отдельной карточкой", ambiguous), authorizeOnly: true }, "USER_DIRECTION_REQUIRED");
-  const reference = prepare("должны появиться в этом выпуске\nотдельной карточкой");
+  const newWork = `«отдельной карточкой» означает вынести миграцию из T-1234 в новый черновик.\n\n${question}`;
+  const reference = prepare("должны появиться в этом выпуске\nотдельной карточкой", newWork);
   const draft = plannedDraft({
     title,
     description: "Перенести сохранённые профили.",
@@ -218,6 +234,42 @@ test("a clear answer about named separate work creates one draft after contradic
   assert.equal(cli(root, ["show", saved.dependencyId]).status, "draft");
   assert.deepEqual(cli(root, ["show", source.id]).dependencies, [saved.dependencyId]);
   assert.equal(cli(root, ["list"]).tasks.filter((card: Task) => card.title === title).length, 1);
+});
+
+test("cancellation by the original title stops a pending ID handoff", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const target = cli(root, ["create"], { title: "Load built-in profiles" });
+  const prior = cli(root, ["create"], { title: "Ship the package" });
+  const source = cli(root, ["create"], { title: "Update profiles", dependencies: [prior.id] });
+  const title = "Миграция профилей";
+  const chat = { model: "fixture", effort: "low" };
+  const opener = cli(root, ["chat", source.id], { ...chat, text: "Уточните порядок работ." });
+  const explanation = `«отдельной карточкой» означает, что ${source.id} дождётся миграции ${target.id}.`;
+  cli(root, ["chat", source.id], {
+    ...chat, actor: "agent", text: `${explanation}\n\nВынести «${title}» в отдельную обязательную зависимость?`,
+    replyTo: opener.history.length - 1, revision: opener.revision, awaitingAnswer: true, awaitingOwnerAnswer: true,
+  });
+  const ownerText = `Отчёт уже включён в ${prior.id}.\nотдельной карточкой`;
+  const owner = cli(root, ["chat", source.id], { ...chat, text: ownerText });
+  const question = cli(root, ["expert-message", source.id], {
+    actor: "agent", to: "manager", kind: "question", text: `Обязательная зависимость: ${target.id}`,
+  });
+  const command = ["draft-dependency", source.id];
+  const replyTo = question.sequence;
+  const ownerSequence = owner.history.length;
+  const reference = { replyTo, ownerSequence, ownerText, revision: owner.revision };
+  assert.deepEqual(cli(root, command, { ...reference, authorizeOnly: true }), { subject: target.id });
+  onBoard(locateBoard(root), store => {
+    const pending = record(store.card(source.id), "draft-dependency-request", "manager");
+    pending.history.at(-1)!.draftDependency = { subject: target.id, question: replyTo, ownerMessage: ownerSequence, existingId: target.id };
+    store.save(pending);
+  });
+  cli(root, ["chat", source.id], { ...chat, text: `Отменить обязательную зависимость: ${title}` });
+  const cancelled = cli(root, command, { replyTo });
+  assert.equal(cancelled.cancelled, true);
+  assert.deepEqual(cli(root, command, { replyTo }), cancelled);
+  assert.deepEqual(cli(root, ["show", source.id]).dependencies, [prior.id]);
 });
 
 test("a named cancellation ends a saved draft dependency request after unrelated owner chat", t => {
