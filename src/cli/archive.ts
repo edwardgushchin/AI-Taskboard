@@ -9,7 +9,7 @@ import { hasDraftConfirmation, imageAttachmentPattern, invalidateDraftDiscussion
 import type { ArchiveLink, Attachment, BoardTag, Task } from "./model.ts";
 import { directory, exists, readBinary, removeFile, validateCard, writeAtomic } from "./storage.ts";
 import type { BoardStore } from "./storage.ts";
-import { linkedDraftManagerReply, managerInbox } from "./task-messages.ts";
+import { linkedDraftManagerReply, managerInbox, taskNoticeHistory } from "./task-messages.ts";
 import { actorFor, parseRunEntries, withoutVerification } from "./tasks.ts";
 
 const maxCard = 16 * 1024 * 1024;
@@ -483,6 +483,7 @@ function archiveTask(store: BoardStore, task: Task, now: Date, closure: string):
     const card = readBinary(store.cardPath(task.id));
     if (card.length > maxCard) throw new TaskboardError("ARCHIVE_LIMIT", "The task card exceeds 16 MiB.");
     checkOriginals(store, task, card);
+    const ownerNoticeEvents = taskNoticeHistory(task);
     const link: ArchiveLink = {
       path: "archive/" + task.id + (task.attachments.length ? ".zip" : ".json.gz"),
       title: task.title, status: task.status, closedAt: closure, archivedAt: now.toISOString(),
@@ -490,6 +491,7 @@ function archiveTask(store: BoardStore, task: Task, now: Date, closure: string):
       updatedAt: task.updatedAt,
       tags: task.tags,
       milestone: task.milestone,
+      ...(ownerNoticeEvents.length ? { ownerNotices: { createdAt: task.createdAt, events: ownerNoticeEvents } } : {}),
     };
     let compressed: Uint8Array;
     if (task.attachments.length) {

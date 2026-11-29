@@ -334,6 +334,13 @@ function readIndex(path: string): BoardIndex {
       throw new TaskboardError("CORRUPT_STORAGE", "Invalid archive link in the board index.", { id });
     }
     const edit = entry.tagOverride;
+    const notices = entry.ownerNotices;
+    if (notices !== undefined && (!isRecord(notices) || typeof notices.createdAt !== "string" ||
+        !Array.isArray(notices.events) || notices.events.some(event => !isRecord(event) ||
+          (event.kind !== "done" && event.kind !== "taskQuestion") ||
+          typeof event.sequence !== "number" || !Number.isSafeInteger(event.sequence) || event.sequence < 1))) {
+      throw new TaskboardError("CORRUPT_STORAGE", "Invalid archived task notification history.", { id });
+    }
     if (edit !== undefined && (!isRecord(edit) || !isTagList(edit.tags) ||
         !Array.isArray(edit.history) || !edit.history.length || edit.history.some(event =>
           !isRecord(event) || event.action !== "update" || typeof event.at !== "string" ||

@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import type { BoardSettings, Task, TaskEvent } from "../src/cli/model.ts";
+import type { TaskEvent } from "../src/cli/model.ts";
 import { taskNoticeHistory } from "../src/cli/task-messages.ts";
 import { boardIsVisible, OwnerNotifications } from "../src/desktop/owner-notifications.ts";
 import { codexLimitSnapshot } from "../src/desktop/provider-limits.ts";
@@ -14,7 +14,7 @@ function profile(t: TestContext) {
   return () => new OwnerNotifications(join(folder, "notifications.json"));
 }
 
-test("confirmed resets persist across restart and identify a replacement at the same count", t => {
+test("confirmed resets persist across restart and detect new IDs at any balance", t => {
   const open = profile(t);
   const snapshot = (account: string, count: unknown, ids: string[] = []) => ({
     ...codexLimitSnapshot({
@@ -41,39 +41,38 @@ test("confirmed resets persist across restart and identify a replacement at the 
   assert.equal(notices.observeReset(snapshot("b", 2, ["one", "two"])), undefined);
   assert.equal(notices.observeReset(snapshot("b", 2, ["two", "one"])), undefined);
   assert.equal(notices.observeReset(snapshot("b", 1, ["two"])), undefined);
+  assert.equal(notices.observeReset(snapshot("b", 2, ["two", "three"]))?.kind, "codexReset");
+  notices = open();
+  assert.equal(notices.observeReset(snapshot("b", 1, ["four"]))?.kind, "codexReset");
+  assert.equal(notices.observeReset(snapshot("b", 1, ["four"])), undefined);
   assert.equal(notices.observeReset(snapshot("a", 1)), undefined);
-  assert.equal(notices.unread.length, 2);
+  assert.equal(notices.unread.length, 4);
   assert.equal(notices.markRead(notices.unread[0].id), true);
-  assert.equal(open().unread.length, 1);
+  assert.equal(open().unread.length, 3);
 });
 
-test("board snapshots baseline history, preserve offline events, and apply the effective acceptance mode", t => {
+test("board snapshots baseline history, preserve offline events, and deduplicate actionable acceptance", t => {
   const open = profile(t);
   const done: TaskEvent = { at: "2026-01-01", action: "accept", actor: "user", from: "review", to: "done" };
   const question: TaskEvent = {
     at: "2026-01-01", action: "coordination", actor: "manager", messageKind: "question",
     expertMessage: { from: "manager", to: "owner" },
   };
-  const settings = { reviewMode: "human" } as BoardSettings;
-  const human = {
-    id: "T-0001", createdAt: "2026-01-01", title: "Human", status: "review" as const, reviewSubmissionSequence: 1,
+  const waiting = {
+    id: "T-0001", createdAt: "2026-01-01", title: "Waiting", reviewSubmissionSequence: 1,
   };
-  const hybrid = {
-    ...human, id: "T-0002", title: "Hybrid", reviewModeOverride: { mode: "reviewer-human" } as Task["reviewModeOverride"],
-  };
-  const reviewer = {
-    ...human, id: "T-0003", title: "Reviewer", reviewModeOverride: { mode: "reviewer" } as Task["reviewModeOverride"],
-  };
-  const historical = { ...human, id: "T-0004", status: "done" as const, ownerNoticeHistory: taskNoticeHistory({ history: [done] }) };
+  const ready = { ...waiting, id: "T-0002", title: "Ready", ownerAcceptanceReady: true as const };
+  const reviewer = { ...waiting, id: "T-0003", title: "Reviewer" };
+  const historical = { ...waiting, id: "T-0004", ownerNoticeHistory: taskNoticeHistory({ history: [done] }) };
   let notices = open();
-  const observe = (tasks: Parameters<OwnerNotifications["observeBoard"]>[4]) =>
-    notices.observeBoard("board", "project", "Board name", settings, tasks);
+  const observe = (tasks: Parameters<OwnerNotifications["observeBoard"]>[3]) =>
+    notices.observeBoard("board", "project", "Board name", tasks);
 
   assert.deepEqual(observe([historical]), []);
-  assert.deepEqual(observe([historical, human, hybrid, { ...reviewer, reviewApproved: true }]).map(item => item.task?.id),
-    ["T-0001"]);
-  assert.deepEqual(observe([human, { ...hybrid, reviewApproved: true }]).map(item => item.kind), ["acceptance"]);
-  assert.deepEqual(observe([human, { ...hybrid, reviewApproved: true }]), []);
+  assert.deepEqual(observe([historical, waiting, ready, reviewer]).map(item => item.task?.id), ["T-0002"]);
+  const current = { ...waiting, ownerAcceptanceReady: true as const };
+  assert.deepEqual(observe([current, ready]).map(item => item.kind), ["acceptance"]);
+  assert.deepEqual(observe([current, ready]), []);
 
   notices = open();
   const completed = {

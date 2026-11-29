@@ -4004,9 +4004,11 @@ test("completed work outside Git can be submitted and accepted without a commit"
   assert.equal(submitted.git.submission, undefined);
   assert.equal(git(worktree, "rev-parse", "HEAD"), head);
   const review = cli(root, ["review", task.id]);
+  const ownerReady = () => cli(root, ["list", "--compact"]).tasks[0].ownerAcceptanceReady;
   assert.equal(review.noChanges, true);
   assert.equal(review.targetHead, null);
   assert.equal(review.stale, false);
+  assert.equal(ownerReady(), true);
   assert.deepEqual(review.result.checks, input.checks);
 
   const log = join(worktree, "debug.log");
@@ -4014,8 +4016,10 @@ test("completed work outside Git can be submitted and accepted without a commit"
   assert.equal(cli(root, ["review", task.id]).stale, false);
   writeFileSync(source, "modified after submission\n");
   assert.equal(cli(root, ["review", task.id]).stale, true);
+  assert.equal(ownerReady(), undefined);
   cli(root, ["accept", task.id], { revision: review.revision }, "STALE_SUBMISSION");
   writeFileSync(source, "baseline\n");
+  assert.equal(ownerReady(), true);
   cli(root, ["accept", task.id], { revision: review.revision - 1 }, "REVISION_CONFLICT");
   const done = cli(root, ["accept", task.id], { revision: review.revision });
   assert.equal(done.status, "done");
@@ -5601,7 +5605,16 @@ for (const recover of [false, true]) test("reviewer-human repeats approval after
   });
   const acceptance = { actor: "user", reviewModeVersion, revision: task.revision,
     targetHead: initial, message: "feat: integrate checked result" };
+  const compactReview = () => cli(root, ["list", "--compact"]).tasks.find((card: Task) => card.id === task.id);
+  assert.equal(compactReview().ownerAcceptanceReady, undefined);
   approve(task.revision, initial);
+  assert.equal(compactReview().ownerAcceptanceReady, true);
+  writeFileSync(join(worktree, "source.txt"), "local change after approval\n");
+  assert.equal(cli(root, ["review", task.id, "--compact"]).stale, true);
+  assert.equal(compactReview().reviewApproved, true);
+  assert.equal(compactReview().ownerAcceptanceReady, undefined);
+  writeFileSync(join(worktree, "source.txt"), "task version\n");
+  assert.equal(compactReview().ownerAcceptanceReady, true);
   onBoard(locateBoard(root), store => {
     const saved = store.card(task.id);
     store.save({ ...saved, expertTeam: { work: saved.expertTeam?.work } });

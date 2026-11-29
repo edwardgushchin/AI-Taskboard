@@ -1,14 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { taskReviewMode, type BoardSettings, type Task } from "../cli/model.ts";
+import type { Task } from "../cli/model.ts";
 import { readJson, writeJson } from "../cli/storage.ts";
 import type { TaskNotice } from "../cli/task-messages.ts";
 import type { ProviderLimits } from "./provider-limits.ts";
 
-type NoticeTask = Pick<Task, "id" | "title" | "createdAt" | "status" | "reviewModeOverride" | "acceptanceRepair"> & {
+type NoticeTask = Pick<Task, "id" | "title" | "createdAt"> & {
   ownerNoticeHistory?: TaskNotice[];
+  ownerAcceptanceReady?: true;
   reviewSubmissionSequence?: number;
-  reviewApproved?: boolean;
-  reviewPending?: boolean;
 };
 
 export interface OwnerNotice {
@@ -68,15 +67,13 @@ export class OwnerNotifications {
     this.state = next;
   }
 
-  observeBoard(key: string, project: string, board: string, settings: BoardSettings, tasks: NoticeTask[]) {
+  observeBoard(key: string, project: string, board: string, tasks: NoticeTask[]) {
     const previous = this.state.boards[key];
     const seen = new Set(previous);
     const added: OwnerNotice[] = [];
     for (const task of tasks) {
       const notices: { kind: TaskNotice["kind"] | "acceptance"; sequence: number }[] = [...(task.ownerNoticeHistory ?? [])];
-      const mode = taskReviewMode(task, settings);
-      if (task.status === "review" && task.reviewSubmissionSequence && !task.reviewPending &&
-          !task.acceptanceRepair && (mode === "human" || mode === "reviewer-human" && task.reviewApproved)) {
+      if (task.ownerAcceptanceReady && task.reviewSubmissionSequence) {
         notices.push({ kind: "acceptance", sequence: task.reviewSubmissionSequence });
       }
       for (const { kind, sequence } of notices) {
@@ -107,8 +104,9 @@ export class OwnerNotifications {
     const previous = this.state.reset;
     if (JSON.stringify(previous) === JSON.stringify(next)) return;
     const previousIds = previous?.ids;
-    const replaced = count === previous?.count && previousIds && ids && ids.some(id => !previousIds.includes(id));
-    const arrived = previous?.account === account && (count > previous.count || replaced);
+    const arrived = previous?.account === account && (previousIds && ids
+      ? ids.some(id => !previousIds.includes(id))
+      : count > previous.count);
     const notice = arrived ? { id: randomUUID(), kind: "codexReset" as const } : undefined;
     this.save({
       ...this.state,

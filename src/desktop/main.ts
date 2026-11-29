@@ -95,7 +95,7 @@ interface Board {
   tags: BoardTag[];
   tasks: (Task & { activity?: ReturnType<typeof taskActivity>; historyLength?: number; reviewApproved?: boolean; reviewApprovalTargetHead?: string | null; acceptanceWaitUnchanged?: boolean; reviewNoted?: true; reviewHasCommit?: true; reviewPending?: true; reviewSubmissionSequence?: number; reviewDecision?: number; mergeRepair?: true; unfinishedDependencies?: string[];
     expertWorkPlanned?: boolean; expertReviewPlanned?: boolean; expertPlanPending?: true; expertPlanMissing?: string;
-    ownerNoticeHistory?: TaskNotice[] })[];
+    ownerNoticeHistory?: TaskNotice[]; ownerAcceptanceReady?: true })[];
   managerInbox?: ReturnType<typeof import("../cli/task-messages.ts").managerInbox>;
   archived: (ArchiveLink & { id: string })[];
   cleanedTasks?: string[];
@@ -308,8 +308,11 @@ function showNotice(notice: OwnerNotice) {
 
 function observeBoardNotices(board: Board) {
   try {
+    const archived = board.archived.flatMap(({ id, title, ownerNotices }) => ownerNotices
+      ? [{ id, title, createdAt: ownerNotices.createdAt, ownerNoticeHistory: ownerNotices.events }]
+      : []);
     const notices = ownerNotificationStore().observeBoard(projectIdentity(board.project), board.project,
-      board.settings.name?.trim() || basename(board.project), board.settings, board.tasks);
+      board.settings.name?.trim() || basename(board.project), [...archived, ...board.tasks]);
     if (!notices.length) return;
     publishOwnerNotifications();
     for (const notice of notices) showNotice(notice);
