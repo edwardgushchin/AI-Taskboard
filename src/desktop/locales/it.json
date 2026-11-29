@@ -1397,7 +1397,7 @@
   "limits.common.save_failed": "Impossibile salvare il limite comune di Codex.",
   "limits.budget_remaining": "Restano {remaining} token su {limit}",
   "limits.board.usage": "Consumo di Codex di oggi per questa bacheca",
-  "limits.board.reset": "Azzera",
+  "limits.reset_button": "Azzera",
   "limits.board.reset_label": "Azzera il consumo di Codex di oggi per questa bacheca",
   "limits.board.reset_time": "Orario di azzeramento del budget giornaliero (HH:MM, ora locale)",
   "limits.board.reset_time_invalid": "Inserisci un orario locale da 00:00 a 23:59 nel formato HH:MM.",

@@ -678,6 +678,7 @@ function updateChat({ project, id, type, text, items, requestId, savedRevision, 
     else if (type === "orchestrator-work-activity") composer?.refreshWork?.();
     else if (type === "orchestrator-work-history") composer?.invalidateWork?.();
     else if (type === "orchestrator-work-accepted") composer?.acceptWork?.(id);
+    else if (type === "orchestrator-dialogue-accepted") composer?.acceptDialogue?.(id);
     else if (type === "orchestrator-goal") {
       composer?.updateGoal?.(goal, goalRunning, goalResuming, {
         goalId,

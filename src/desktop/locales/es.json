@@ -1397,7 +1397,7 @@
   "limits.common.save_failed": "No se pudo guardar el límite común de Codex.",
   "limits.budget_remaining": "Quedan {remaining} de {limit} tokens",
   "limits.board.usage": "Uso de Codex de hoy en este tablero",
-  "limits.board.reset": "Restablecer",
+  "limits.reset_button": "Restablecer",
   "limits.board.reset_label": "Restablecer el uso de Codex de hoy en este tablero",
   "limits.board.reset_time": "Hora de restablecimiento del presupuesto diario (HH:MM, hora local)",
   "limits.board.reset_time_invalid": "Introduzca una hora local de 00:00 a 23:59 en formato HH:MM.",

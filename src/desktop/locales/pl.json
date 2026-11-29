@@ -1413,7 +1413,7 @@
   "limits.common.save_failed": "Nie udało się zapisać wspólnego limitu Codex.",
   "limits.budget_remaining": "Pozostało {remaining} z {limit} tokenów",
   "limits.board.usage": "Dzisiejsze zużycie Codex dla tej tablicy",
-  "limits.board.reset": "Wyzeruj",
+  "limits.reset_button": "Wyzeruj",
   "limits.board.reset_label": "Wyzeruj dzisiejsze zużycie Codex dla tej tablicy",
   "limits.board.reset_time": "Godzina zerowania dziennego budżetu (HH:MM, czas lokalny)",
   "limits.board.reset_time_invalid": "Wpisz czas lokalny od 00:00 do 23:59 w formacie HH:MM.",

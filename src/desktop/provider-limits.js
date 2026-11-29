@@ -47,6 +47,15 @@ if (typeof document !== "undefined") {
   let displayedLocale;
   let resettingCodex = false;
   let codexResetOutcome = "";
+  function createResetButton(actionClass, labelKey, pending) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "button quiet limits-action " + actionClass;
+    button.textContent = t("limits.reset_button");
+    button.setAttribute("aria-label", t(labelKey));
+    button.setAttribute("aria-disabled", String(pending));
+    return button;
+  }
   function render() {
     if (!localization.state().english) return;
     displayedLocale = localization.locale;
@@ -142,14 +151,13 @@ if (typeof document !== "undefined") {
         group.append(list);
       }
       if (count > 0 && snapshot.resetAccount) {
-        const reset = document.createElement("button");
-        reset.type = "button";
-        reset.disabled = resettingCodex;
-        reset.textContent = t("limits.reset_codex");
+        const row = document.createElement("div");
+        row.className = "limits-actions";
+        const reset = createResetButton("limits-account-reset", "limits.reset_codex", resettingCodex);
         reset.addEventListener("click", async () => {
           if (resettingCodex) return;
           resettingCodex = true;
-          reset.disabled = true;
+          reset.setAttribute("aria-disabled", "true");
           codexResetOutcome = "";
           try {
             const outcome = await window.taskboard.resetCodexLimits(snapshot.resetAccount);
@@ -161,7 +169,8 @@ if (typeof document !== "undefined") {
             render();
           }
         });
-        group.append(reset);
+        row.append(reset);
+        group.append(row);
       }
     }
     if (codexResetOutcome) {
@@ -170,9 +179,8 @@ if (typeof document !== "undefined") {
       status.textContent = t("limits.reset_result." + codexResetOutcome);
       content.append(status);
     }
-    let resetButton;
     function appendBudget(budget, scope) {
-      if (!budget) return;
+      if (!budget?.limit) return;
       const quota = document.createElement("section");
       quota.className = "limits-window";
       quota.dataset[scope + "Budget"] = "";
@@ -197,16 +205,12 @@ if (typeof document !== "undefined") {
       const openedProject = project;
       const action = boardReset;
       const row = document.createElement("div");
-      row.className = "limits-board-actions";
+      row.className = "limits-actions";
       const status = document.createElement("p");
       status.setAttribute("role", "status");
       status.textContent = action.failed ? t("limits.board.reset_failed") : "";
-      const reset = document.createElement("button");
-      reset.type = "button";
-      reset.className = "button quiet limits-board-reset";
+      const reset = createResetButton("limits-board-reset", "limits.board.reset_label", action.pending);
       reset.textContent = t("limits.board.reset_label");
-      reset.setAttribute("aria-label", t("limits.board.reset_label"));
-      reset.setAttribute("aria-disabled", String(action.pending));
       reset.addEventListener("click", async () => {
         if (action !== boardReset || action.pending) return;
         action.pending = true;
@@ -229,13 +233,18 @@ if (typeof document !== "undefined") {
           }
         }
       });
-      resetButton = reset;
       row.append(reset, status);
       content.append(row);
     }
-    const restoreResetFocus = document.activeElement?.matches("#provider-limits .limits-board-reset");
+    const focused = document.activeElement;
+    const restoreResetFocus = focused?.matches("#provider-limits .limits-action");
     panel.replaceChildren(content);
-    if (restoreResetFocus) resetButton?.focus({ preventScroll: true });
+    if (restoreResetFocus) {
+      const selector = focused.classList.contains("limits-board-reset")
+        ? ".limits-board-reset"
+        : ".limits-account-reset";
+      panel.querySelector(selector)?.focus({ preventScroll: true });
+    }
   }
   async function refresh() {
     try { providers = await window.taskboard.providerLimits(); }

@@ -1397,7 +1397,7 @@
   "limits.common.save_failed": "Impossible d’enregistrer la limite commune de Codex.",
   "limits.budget_remaining": "Il reste {remaining} jetons sur {limit}",
   "limits.board.usage": "Consommation de Codex du jour pour ce tableau",
-  "limits.board.reset": "Réinitialiser",
+  "limits.reset_button": "Réinitialiser",
   "limits.board.reset_label": "Réinitialiser la consommation de Codex du jour pour ce tableau",
   "limits.board.reset_time": "Heure de réinitialisation du budget quotidien (HH:MM, heure locale)",
   "limits.board.reset_time_invalid": "Saisissez une heure locale de 00:00 à 23:59 au format HH:MM.",

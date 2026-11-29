@@ -12,6 +12,7 @@ type Charge = {
   role: CodexBudgetRole;
   task?: string;
   completedAt: number;
+  commonAt?: number;
   tokens: number | null;
   excludesCache?: true;
   profile?: string;
@@ -27,8 +28,12 @@ function readCharges(path: string): Record<string, Charge> {
   return exists(path) ? readJson(path) as Record<string, Charge> : {};
 }
 
+export function commonChargeTime(at: number, deliveryTime?: number) {
+  return deliveryTime !== undefined && Math.floor(deliveryTime) === at ? deliveryTime : at;
+}
+
 export function recordCodexDailyUsage(project: string, role: CodexBudgetRole, report: TokenUsageReport, task?: string,
-  profile?: string) {
+  profile?: string, deliveryTime?: number) {
   const entries = new Map<string, Map<string, Charge>>();
   for (const record of report.records) {
     if (record.completedAt === undefined || record.dailyTokens === undefined) continue;
@@ -47,6 +52,7 @@ export function recordCodexDailyUsage(project: string, role: CodexBudgetRole, re
       : (previous?.tokens ?? 0) + amount;
     charges.set(key, {
       reportId: report.id, sequence: report.sequence, role, task, completedAt: record.completedAt,
+      commonAt: commonChargeTime(record.completedAt, deliveryTime),
       tokens, excludesCache: true, profile,
     });
   }
@@ -300,7 +306,9 @@ export class BoardCodexUsage {
     const contains = (at: number) => ranges.some(range => inRange(at, range));
     for (const path of paths) {
       for (const charge of Object.values(readCharges(path))) {
-        if (this.includesProfile(charge.profile) && contains(charge.completedAt)) spent += charge.tokens ?? 0;
+        if (this.includesProfile(charge.profile) && contains(charge.commonAt ?? charge.completedAt)) {
+          spent += charge.tokens ?? 0;
+        }
       }
     }
     for (const turn of this.pending.values()) {
@@ -315,6 +323,25 @@ export class BoardCodexUsage {
 
   private includesProfile(profile?: string) {
     return this.profile === undefined || profile === undefined || profile === this.profile;
+  }
+
+  hasRecordedThread(threadId: string, now: number) {
+    const { startsAt, resetsAt } = dailyWindow(now);
+    const prefix = "[" + JSON.stringify(threadId);
+    for (const path of new Set([dayPath(this.project, startsAt), dayPath(this.project, resetsAt - 1)])) {
+      for (const [key, charge] of Object.entries(readCharges(path))) {
+        if (key.startsWith(prefix + ",") && this.includesProfile(charge.profile) &&
+            charge.completedAt >= startsAt && charge.completedAt < resetsAt) return true;
+      }
+    }
+    if (!this.initialized && !exists(this.path) && !exists(join(this.folder, "live.json"))) return false;
+    const profile = this.profile ?? null;
+    return this.database(db => Boolean(db.prepare(`
+      SELECT 1 FROM turns JOIN increments ON increments.turn = turns.id
+      WHERE turns.id >= ? AND turns.id < ? AND increments.at >= ? AND increments.at < ?
+        AND (? IS NULL OR turns.profile IS NULL OR turns.profile = ?)
+      LIMIT 1
+    `).get(prefix + ",", prefix + "-", startsAt, resetsAt, profile, profile)));
   }
 
   recover(threadId: string, turnId: string) {
@@ -441,7 +468,7 @@ export class BoardCodexUsage {
     return increment > 0 || refined;
   }
 
-  reconcile(report: TokenUsageReport): TokenUsageReport {
+  reconcile(report: TokenUsageReport, deliveryTime?: number): TokenUsageReport {
     const completed = new Map<string, { at?: number; tokens: number; recoveryPending: boolean; terminal?: true }>();
     const records = report.records.filter(record => {
       const key = JSON.stringify([record.threadId, record.turnId]);
@@ -482,7 +509,7 @@ export class BoardCodexUsage {
         turn.counterTokens ??= turn.tokens;
       }
       if (increases) {
-        turn.increments.push({ at, tokens: final.tokens - turn.tokens });
+        turn.increments.push({ at, tokens: final.tokens - turn.tokens, commonAt: commonChargeTime(at, deliveryTime) });
         turn.tokens = final.tokens;
       }
       this.pending.set(key, turn);

@@ -78,6 +78,8 @@ test("an executor access request gets an independent manager decision scoped to 
       assert.equal(options.tools.length, 0);
       assert.equal(options.finalAnswerSchema.properties.approved.type, "boolean");
       assert.match(options.instructions, /read-only shell does not limit that decision/);
+      assert.match(options.instructions, /require the source address without credentials/);
+      assert.match(options.instructions, /A permanent provider restriction, a source HTTP error or a transport failure alone does not justify full OS access/);
       assert.ok(options.instructions.includes(responseLanguageInstructions()));
       return { text: answer };
     },

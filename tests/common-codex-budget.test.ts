@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -7,6 +7,18 @@ import { emptyTokenCounts } from "../src/cli/token-usage.ts";
 import { BoardCodexUsage, recordCodexDailyUsage, type CodexBudgetRole } from "../src/desktop/codex-daily-budget.ts";
 import { CommonCodexBudget, parseCommonCodexLimit } from "../src/desktop/common-codex-budget.ts";
 import { CodexTokenUsage } from "../src/desktop/codex-token-usage.ts";
+import { discoverBudgetBoards } from "../src/desktop/codex-budget-migration.ts";
+import { readKnownRecentBoards, readRecentBoards, rememberRecentBoard } from "../src/desktop/recent-boards.ts";
+
+function terminalReport(threadId: string, turnId: string, at: number, tokens: number) {
+  return {
+    id: turnId, sequence: 1,
+    records: [{
+      ...emptyTokenCounts(), threadId, turnId, model: "model", incomplete: false,
+      completedAt: at, dailyTokens: tokens, dailyTokensExcludeCache: true as const,
+    }],
+  };
+}
 
 test("common budget accepts only positive decimal integers or an empty field", () => {
   for (const value of ["123abc", "0x10", "1e3", "+5", "-5", "1.5", "١٠", "10\n", " 10", "0",
@@ -16,6 +28,101 @@ test("common budget accepts only positive decimal integers or an empty field", (
   assert.equal(parseCommonCodexLimit("00123"), 123);
   assert.equal(parseCommonCodexLimit("9007199254740991"), Number.MAX_SAFE_INTEGER);
   assert.equal(parseCommonCodexLimit(""), null);
+});
+
+test("migration finds a closed board outside the legacy ten, using archived session metadata", async t => {
+  const root = mkdtempSync(join(tmpdir(), "common-codex-import-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const profile = join(root, "profile");
+  const project = join(root, "evicted-board");
+  mkdirSync(profile);
+  mkdirSync(join(project, ".tasks"), { recursive: true });
+  writeFileSync(join(project, ".tasks", "board.json"), "{}");
+  const at = new Date(2026, 10, 29, 10).getTime();
+  const thread = "01900000-0000-7000-8000-000000000001";
+  const otherThread = "01900000-0000-7000-8000-000000000002";
+  assert.equal(recordCodexDailyUsage(project, "reviewer", terminalReport(thread, "recorded", at, 55)), true);
+  const recent = Array.from({ length: 10 }, (_, index) => join(root, "recent-" + index));
+  writeFileSync(join(profile, "recent-boards.json"), JSON.stringify(recent));
+  assert.deepEqual(readRecentBoards(root, profile), recent);
+  assert.ok(!readKnownRecentBoards(root, profile).includes(project));
+  const cwd = join(project, ".worktrees", "T-0001"); // The old worktree was already removed.
+  const updatedAt = at / 1_000;
+  const calls: [boolean, string | null][] = [];
+  const discovered = await discoverBudgetBoards(at, async (archived, cursor) => {
+    calls.push([archived, cursor]);
+    if (!archived) return { data: [{ id: otherThread, cwd, updatedAt }] };
+    if (cursor === null) return { data: [{ id: otherThread, cwd, updatedAt }], nextCursor: "more" };
+    return { data: [{ id: thread, cwd, updatedAt }] };
+  }, (board, id) => new BoardCodexUsage(board).hasRecordedThread(id, at));
+  assert.deepEqual(calls, [[false, null], [true, null], [true, "more"]]);
+  assert.deepEqual(discovered, [project]);
+  const budget = new CommonCodexBudget(profile, board => new BoardCodexUsage(board));
+  budget.register([...readKnownRecentBoards(root, profile), ...discovered]);
+  budget.setLimit(100, at, true);
+  assert.equal(budget.get(at)?.remaining, 45);
+  assert.equal(new CommonCodexBudget(profile, board => new BoardCodexUsage(board)).legacyImported, true);
+  rememberRecentBoard(root, profile, project);
+  for (const board of [...recent].reverse()) rememberRecentBoard(root, profile, board);
+  assert.deepEqual(readRecentBoards(root, profile), recent);
+  assert.ok(readKnownRecentBoards(root, profile).includes(project));
+});
+
+test("an unreadable journal cannot clear the shared restriction, and a broken profile does not stop local accounting", t => {
+  const root = mkdtempSync(join(tmpdir(), "common-codex-failures-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const first = join(root, "first");
+  const second = join(root, "second");
+  mkdirSync(join(first, ".tasks", "codex-daily-usage"), { recursive: true });
+  mkdirSync(join(second, ".tasks"), { recursive: true });
+  const at = new Date(2026, 10, 29, 10).getTime();
+  const journal = join(first, ".tasks", "codex-daily-usage", "2026-11-29.json");
+  writeFileSync(journal, "broken");
+  const local = new BoardCodexUsage(second);
+  const usage = (project: string) => project === second ? local : new BoardCodexUsage(project);
+  const budget = new CommonCodexBudget(root, usage);
+  budget.register([first, second]);
+  budget.setLimit(20, at);
+  assert.equal(budget.get(at)?.reason, "unavailable");
+  local.observe({ threadId: "thread", turnId: "turn", tokens: 25, observedAt: at }, budget.eventTime(at));
+  budget.update(second);
+  assert.equal(budget.get(at)?.reason, "exhausted");
+  assert.equal(budget.get(at)?.spent, 25);
+  writeFileSync(journal, "{}");
+  budget.update(first);
+  assert.equal(budget.get(at)?.reason, "exhausted");
+
+  const settings = join(root, "codex-common-budget.json");
+  writeFileSync(settings, "broken");
+  const brokenBudget = new CommonCodexBudget(root, usage);
+  assert.equal(brokenBudget.get(at)?.reason, "unavailable");
+  local.observe({ threadId: "thread", turnId: "turn", tokens: 29, observedAt: at }, brokenBudget.eventTime(at));
+  assert.equal(local.get(35, at).remaining, 6);
+  assert.equal(local.flush(), true);
+});
+
+test("terminal-only and reconciled charges use delivery order at a same-millisecond cutoff", t => {
+  const root = mkdtempSync(join(tmpdir(), "common-codex-terminal-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const project = join(root, "project");
+  mkdirSync(join(project, ".tasks"), { recursive: true });
+  const board = new BoardCodexUsage(project);
+  const budget = new CommonCodexBudget(root, () => board);
+  const at = new Date(2026, 10, 29, 10).getTime();
+  budget.register([project]);
+  budget.setLimit(100, at - 1);
+  board.observe({ threadId: "thread", turnId: "live", tokens: 10, observedAt: at }, budget.eventTime(at));
+  budget.setLimit(null, budget.eventTime(at));
+  assert.equal(board.reconcile(terminalReport("thread", "live", at, 30), budget.eventTime(at)).records.length, 0);
+  const terminal = terminalReport("thread", "terminal", at, 40);
+  assert.equal(recordCodexDailyUsage(project, "manager", terminal, undefined, undefined, budget.eventTime(at)), true);
+  budget.setLimit(100, budget.eventTime(at));
+  const after = terminalReport("thread", "after", at, 5);
+  assert.equal(recordCodexDailyUsage(project, "manager", after, undefined, undefined, budget.eventTime(at)), true);
+  assert.equal(recordCodexDailyUsage(project, "manager", terminal, undefined, undefined, budget.eventTime(at)), false);
+  assert.equal(budget.get(at)?.remaining, 85);
+  assert.equal(board.get(100, at).remaining, 25);
+  assert.equal(new CommonCodexBudget(root, () => new BoardCodexUsage(project)).get(at)?.remaining, 85);
 });
 
 test("common budget uses confirmed spend across open and closed boards and survives local resets", t => {

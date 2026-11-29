@@ -1397,7 +1397,7 @@
   "limits.common.save_failed": "Das gemeinsame Codex-Limit konnte nicht gespeichert werden.",
   "limits.budget_remaining": "Noch {remaining} von {limit} Tokens",
   "limits.board.usage": "Heutiger Codex-Verbrauch für dieses Board",
-  "limits.board.reset": "Zurücksetzen",
+  "limits.reset_button": "Zurücksetzen",
   "limits.board.reset_label": "Heutigen Codex-Verbrauch für dieses Board zurücksetzen",
   "limits.board.reset_time": "Uhrzeit für das Zurücksetzen des Tagesbudgets (HH:MM, Ortszeit)",
   "limits.board.reset_time_invalid": "Geben Sie eine Ortszeit von 00:00 bis 23:59 im Format HH:MM ein.",

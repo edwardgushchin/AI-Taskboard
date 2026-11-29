@@ -1397,7 +1397,7 @@
   "limits.common.save_failed": "De gedeelde Codex-limiet kon niet worden opgeslagen.",
   "limits.budget_remaining": "{remaining} van {limit} tokens over",
   "limits.board.usage": "Codex-gebruik van vandaag op dit bord",
-  "limits.board.reset": "Resetten",
+  "limits.reset_button": "Resetten",
   "limits.board.reset_label": "Codex-gebruik van vandaag op dit bord resetten",
   "limits.board.reset_time": "Tijdstip waarop het dagbudget wordt gereset (HH:MM, lokale tijd)",
   "limits.board.reset_time_invalid": "Voer een lokale tijd van 00:00 tot 23:59 in, in de notatie HH:MM.",
