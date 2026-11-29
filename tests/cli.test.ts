@@ -2373,10 +2373,15 @@ test("expert reassessment waits for the current brief and applies new assignment
 
   const evidence = skillEvidence(root, "work", randomUUID(), id);
   const threadId = randomUUID();
-  const observeCheck = (itemId: string) => {
-    evidence.observe({ method: "item/completed", params: { threadId, item: {
-      id: itemId, type: "commandExecution", status: "completed", exitCode: 0, command: checkCommand,
-    } } }, threadId);
+  const observeCheck = (itemId: string, method: "item/started" | "item/completed" = "item/completed") => {
+    const item = { id: itemId, type: "commandExecution", command: checkCommand };
+    evidence.observe({
+      method,
+      params: {
+        threadId,
+        item: method === "item/started" ? { ...item, status: "inProgress" } : { ...item, status: "completed", exitCode: 0 },
+      },
+    }, threadId);
   };
   const finishStage = (revision: number, result: string) => {
     const assignment = { revision, actor: "agent", phase: "work", key: stage.key };
@@ -2402,6 +2407,7 @@ test("expert reassessment waits for the current brief and applies new assignment
   const sameTeam = edit("Synchronize branches through the server API and report conflicts in JSON.");
   observeCheck("pre-assessment-check");
   assert.ok((await evidence.verify({ revision: sameTeam.revision })).ok);
+  observeCheck("still-running-old-check", "item/started");
   const confirmed = decide(sameTeam.revision, "reviewed", "The same team covers the JSON error format.");
   assert.deepEqual(confirmed.expertTeam, assessed.expertTeam);
   assert.equal(confirmed.discussionReturn, undefined);
@@ -2416,8 +2422,15 @@ test("expert reassessment waits for the current brief and applies new assignment
     ...report, token: cli(root, ["preview", id]).token,
   }, error);
   submit("SKILL_USE_REQUIRED");
+  observeCheck("still-running-old-check", "item/started");
+  observeCheck("still-running-old-check");
   const oldProof = await evidence.verify({ revision: confirmed.revision });
   assert.ok(!oldProof.ok && oldProof.error.code === "SKILL_USE_REQUIRED");
+  observeCheck("completion-without-start");
+  observeCheck("completion-without-start", "item/started");
+  const unknownStart = await evidence.verify({ revision: confirmed.revision });
+  assert.ok(!unknownStart.ok && unknownStart.error.code === "SKILL_USE_REQUIRED");
+  observeCheck("json-check", "item/started");
   observeCheck("json-check");
   const freshProof = await evidence.verify({ revision: confirmed.revision });
   assert.ok(freshProof.ok && "skillItems" in freshProof.data);
