@@ -505,7 +505,10 @@ test("quit can retry a locked package and handles vetoes of a confirmed installa
         },
       },
       applicationUpdates,
-      windowStates: new Map([[1, { closing: scenario === "window closing", tabs: [] }]]),
+      windowStates: new Map([
+        [1, { closing: false, tabs: [] }],
+        [2, { closing: scenario === "window closing", tabs: [] }],
+      ]),
       quitting: false,
       quitPending: false,
       boardUsage: new Map(),

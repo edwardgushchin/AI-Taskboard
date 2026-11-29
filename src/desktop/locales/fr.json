@@ -1,4 +1,8 @@
 {
+  "tray.close_to_tray": "Réduire dans la zone de notification à la fermeture de la fenêtre",
+  "tray.window": "Fenêtre {number}",
+  "tray.save_error": "Impossible d’enregistrer le réglage de la zone de notification.",
+  "tray.unavailable": "Impossible d’ouvrir la zone de notification.",
   "ui.image_save_as": "Enregistrer sous",
   "archive.cancelled.action": "Archiver les cartes annulées",
   "archive.cancelled.count": "Cartes archivées : {count}",
