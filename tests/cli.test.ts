@@ -167,6 +167,7 @@ test("a natural owner command preserves the selected ID and rejects ambiguous or
     "миграция или документация",
     "миграция профилей, обновление справки",
     "миграция профилей; обновление справки",
+    "миграция профилей и обновление справки",
     `${expected.id}?`,
   ];
   for (const title of unconfirmed) {
@@ -265,6 +266,7 @@ test("a clear answer about named separate work creates one draft after contradic
   const mixedOptions = [
     `дождаться миграции ${existing.id} и обновления справки`,
     `обновить справку и дождаться миграции ${existing.id}`,
+    `обновить справку, затем дождаться миграции ${existing.id}`,
   ];
   for (const option of mixedOptions) {
     const prompt = `«отдельной карточкой» означает «${option}».\n\n${question}`;
@@ -273,6 +275,9 @@ test("a clear answer about named separate work creates one draft after contradic
     cli(root, command, { ...mixedReference, existingId: existing.id }, "USER_DIRECTION_REQUIRED");
   }
   assert.deepEqual(cli(root, ["show", source.id]).dependencies ?? [], []);
+  const withPreamble = `«отдельной карточкой» означает, что после проверки API, выпуск дождётся миграции ${existing.id}.\n\n${question}`;
+  const preambleReference = prepare("отдельной карточкой", withPreamble, `Обязательная зависимость: ${existing.id}`);
+  assert.deepEqual(cli(root, command, { ...preambleReference, authorizeOnly: true }), { subject: existing.id });
   const newWork = `«отдельной карточкой» означает вынести миграцию из T-1234 в новый черновик.\n\n${question}`;
   const reference = prepare("должны появиться в этом выпуске\nотдельной карточкой", newWork);
   const draft = plannedDraft({

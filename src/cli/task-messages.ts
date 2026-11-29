@@ -130,6 +130,7 @@ const dependencyIdInText = /(?<![\p{L}\p{N}_])#?(T-\d{4,})(?![\p{L}\p{N}_])/giu;
 const dependencyDisjunction = /(?<![\p{L}\p{N}_])(?:или|либо|or)(?![\p{L}\p{N}_])|\s+\/\s+/iu;
 const dependencyListSeparator = /^(?:[,;/]|(?:и|and)(?![\p{L}\p{N}_]))/iu;
 const dependencyListToken = /[(),;]|(?<![\p{L}\p{N}_])(?:и|and)(?![\p{L}\p{N}_])/giu;
+const actionAtStart = /^(?:[«"„“]\s*)?\p{L}+(?:ть|ти|чь)(?![\p{L}\p{N}_])/iu;
 const dependencyConjunction = "(?:или|либо|и|or|and)\\s+";
 const dependencySeparator = `\\s*(?:[,/;]\\s*(?:${dependencyConjunction})?|${dependencyConjunction})\\s*`;
 const dependencyLabelSuffix = "[ \\t]*\\([^()\\r\\n?？]*\\)";
@@ -218,9 +219,15 @@ function hasTopLevelDependencyList(subject: string, afterReference?: number) {
     } else if (token[0] === ")") {
       depth = Math.max(0, depth - 1);
     } else if (depth === 0 && token.index > 0 && token.index + token[0].length < subject.length) {
-      const separatesNames = token[0] === ";" || (token[0] === "," && afterReference === undefined);
-      if (separatesNames || (hasCardReference && token.index >= (afterReference ?? 0))) {
+      if (token[0] === ";" || (hasCardReference && token.index >= (afterReference ?? 0))) {
         return true;
+      }
+      if (afterReference === undefined) {
+        // One action can share its objects, as in «Обновить API и документацию».
+        const following = subject.slice(token.index + token[0].length).trimStart();
+        if (token[0] === "," || !actionAtStart.test(subject) || actionAtStart.test(following)) {
+          return true;
+        }
       }
     }
   }
@@ -302,7 +309,11 @@ const existingDependencyReference = new RegExp(
   `(?<![\\p{L}\\p{N}_])(?:${existingDependencyAction})\\s+${dependencyIdReference.source}(?![\\p{L}\\p{N}_])`,
   "giu",
 );
-const coordinatedDependencyAction = /(?<![\p{L}\p{N}_])(?:и|and)\s+$/iu;
+const sequenceWord = "(?:затем|потом|далее|then|next)\\s+";
+const coordinatedDependencyAction = new RegExp(
+  `(?:(?<![\\p{L}\\p{N}_])(?:и|and)\\s+(?:${sequenceWord})?|,\\s*${sequenceWord})$`,
+  "iu",
+);
 const currentTaskChoice = /в (?:этой|текущей|исходной) (?:задаче|карточке)|in (?:this|the current|the original) (?:task|card)/iu;
 const inTaskOptionSeparator = new RegExp(
   `,\\s+(?:а|but|while)\\s+|(?:,?\\s+(?:или|либо|or)\\s+)?[«"„“](?:${currentTaskChoice.source})[»"“”]`,
@@ -331,8 +342,12 @@ function dependencyChoice(question: string, sourceId: string, legacy: boolean) {
   // Bind an ID to the proposed dependency action, including when the same option names the source of new work.
   const references = [...option.matchAll(existingDependencyReference)];
   const first = references[0];
-  if (first && coordinatedDependencyAction.test(option.slice(0, first.index))) {
-    return;
+  if (first) {
+    const beforeAction = option.slice(0, first.index);
+    if (coordinatedDependencyAction.test(beforeAction) ||
+        (actionAtStart.test(beforeAction) && beforeAction.trimEnd().endsWith(","))) {
+      return;
+    }
   }
   // The explanation can contain incidental clauses before the proposed card.
   const afterReference = first ? first.index + first[0].length : option.length;

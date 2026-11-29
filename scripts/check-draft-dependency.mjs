@@ -837,19 +837,21 @@ async function run() {
   await showDialogue(savedChoiceDraft.id, ready(migration.id));
   pass(`После явного выбора миграции ${migration.id} в диалоге ${savedChoiceDraft.id} добавилась только выбранная связь. Прежняя связь ${prior.id} сохранилась, разбор продолжился, новых карточек нет.`);
 
-  const commaDraft = create("Уточнить список работ через запятую", { dependencies: [prior.id] });
-  const commaText = "Обязательная зависимость: миграция профилей, обновление справки";
-  await verifyClarification(commaDraft.id, {
-    question: "Какая работа должна стать обязательной зависимостью для выпуска?",
-    ambiguousText: commaText,
-    clarification: "Что сделать обязательной зависимостью — миграцию профилей или обновление справки?",
-  });
-  pass(`Команда «${commaText}» вызвала один вопрос в исходном чате ${commaDraft.id}. До выбора менеджер не получил запрос, связи и число карточек сохранились.`);
+  for (const workList of ["миграция профилей, обновление справки", "миграция профилей и обновление справки"]) {
+    const listDraft = create(`Уточнить список работ: ${workList}`, { dependencies: [prior.id] });
+    const listText = `Обязательная зависимость: ${workList}`;
+    await verifyClarification(listDraft.id, {
+      question: "Какая работа должна стать обязательной зависимостью для выпуска?",
+      ambiguousText: listText,
+      clarification: "Что сделать обязательной зависимостью — миграцию профилей или обновление справки?",
+    });
+    pass(`Команда «${listText}» вызвала один вопрос в исходном чате ${listDraft.id}. До выбора менеджер не получил запрос, связи и число карточек сохранились.`);
+  }
 
   const precedingWorkDraft = create("Уточнить работу перед упоминанием ID", { dependencies: [prior.id] });
   const precedingWorkScenario = {
     target: migration,
-    question: `«Отдельной карточкой» означает «обновить справку и дождаться миграции ${migration.id}». Вынести «Подготовить выпуск» в отдельную обязательную зависимость?`,
+    question: `«Отдельной карточкой» означает «обновить справку, затем дождаться миграции ${migration.id}». Вынести «Подготовить выпуск» в отдельную обязательную зависимость?`,
     ambiguousText: "отдельной карточкой",
     clarification: `Что сделать обязательной зависимостью — обновление справки или миграцию ${migration.id}?`,
     ownerText: `Сделать ${migration.id} обязательной зависимостью.`,

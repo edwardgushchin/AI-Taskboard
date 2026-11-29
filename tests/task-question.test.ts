@@ -158,8 +158,14 @@ test("named dependency alternatives are rejected before falling back to a draft 
   assert.equal(draftDependencyDecision(option, "T-1234").sequence, 3);
 });
 
-test("comma-separated and semicolon-separated named lists require a choice", () => {
-  for (const subject of ["миграция профилей, обновление справки", "миграция профилей; обновление справки"]) {
+test("named lists require a choice regardless of how entries are joined", () => {
+  for (const subject of [
+    "миграция профилей, обновление справки",
+    "миграция профилей; обновление справки",
+    "миграция профилей и обновление справки",
+    "profile migration and documentation update",
+    "Обновить справку и перенести профили",
+  ]) {
     const text = `Обязательная зависимость: ${subject}`;
     const task = dependencyDialogue(migrationQuestion, text);
     assert.equal(draftDependencySubject(text), undefined, text);
@@ -182,8 +188,21 @@ test("accepting a separate card does not choose one of the works in the explanat
   assert.equal(draftDependencyDecision(task, "T-1234").sequence, 0);
   assert.equal(draftDependencyDecision(task, migration).sequence, 0);
 
+  for (const option of [
+    "обновить справку, затем дождаться миграции T-1234",
+    "обновить справку и затем дождаться миграции T-1234",
+    "обновить справку, дождаться миграции T-1234",
+  ]) {
+    task.history[1].text = `«отдельной карточкой» означает «${option}».\n\n${migrationQuestion}`;
+    assert.equal(draftDependencyDecision(task, "T-1234").sequence, 0, option);
+    assert.equal(draftDependencyDecision(task, migration).sequence, 0, option);
+  }
+
   task.history[1].text =
     `«отдельной карточкой» означает, что после проверки API и отчёта, как обсуждали, выпуск дождётся миграции T-1234 (профили и настройки).\n\n${migrationQuestion}`;
+  assert.equal(draftDependencyDecision(task, "T-1234").sequence, 3);
+  task.history[1].text =
+    `«отдельной карточкой» означает, что после проверки API, выпуск дождётся миграции T-1234.\n\n${migrationQuestion}`;
   assert.equal(draftDependencyDecision(task, "T-1234").sequence, 3);
 });
 
