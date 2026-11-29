@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { boardProjectRulesPrompt, readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
+import { readProjectWorklog } from "../src/cli/worklog-migration.ts";
 import { withBoardMcp } from "../src/desktop/board-mcp.ts";
 import { executorExpertTools, expertCommands } from "../src/desktop/expert-tools.ts";
 import { goalTaskWaitSeconds } from "../src/desktop/board-actions.ts";
@@ -477,7 +478,8 @@ test("board chat keeps a goal streaming across turns and times out only after in
           const args = { language: "ru", entries: [entry] };
           const result = await invoke("tools/call", { name: "worklog_record", arguments: args });
           if (result.isError) throw new Error(result.content[0].text);
-          fs.writeFileSync("worklog-path", JSON.parse(result.content[0].text).data.path);
+          const reply = JSON.parse(result.content[0].text);
+          fs.writeFileSync("worklog-receipt.json", JSON.stringify(reply.data));
         }
         const total = Object.fromEntries(Object.entries(usage).map(([key, value]) => [key, value * 2]));
         send({ method: "thread/tokenUsage/updated", params: { threadId, turnId: "continuation", tokenUsage: { total, last: usage } } });
@@ -617,8 +619,13 @@ test("board chat keeps a goal streaming across turns and times out only after in
   assert.doesNotMatch(requests[6].params.developerInstructions, /Ponytail|humanizer-ru|Codex Worklog/);
   assert.match(requests[6].params.developerInstructions, /Format substantial progress updates in Markdown/);
   assert.ok(requests[6].params.developerInstructions.includes(russianWriting));
-  const diaryPath = readFileSync(join(directory, "worklog-path"), "utf8");
-  assert.match(readFileSync(diaryPath, "utf8"), /Менеджер продолжил цель/);
+  const worklogReceipt = JSON.parse(readFileSync(join(directory, "worklog-receipt.json"), "utf8"));
+  assert.equal(worklogReceipt.recorded, true);
+  assert.equal(worklogReceipt.staged, false);
+  const authored = readProjectWorklog(directory, { search: "Менеджер продолжил цель" });
+  assert.equal(authored.length, 1);
+  assert.deepEqual(authored.map(block => block.id), worklogReceipt.entry_ids);
+  assert.match(authored[0]!.text, /Менеджер продолжил цель[\s\S]*<!-- ai-taskboard-role:manager -->/);
   assert.deepEqual(requests[6].params.config, { model_reasoning_effort: "high" });
   assert.equal(requests.at(-2).params.effort, "high");
   assert.deepEqual(requests.at(-2).params.additionalContext.ai_taskboard_worklog, { value: worklogReminder, kind: "application" });

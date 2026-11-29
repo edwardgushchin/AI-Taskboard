@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { beginBoardOperation } from "../desktop/board-worklog.ts";
-import { migrateWorklog } from "./worklog-migration.ts";
+import { migrateWorklog, readProjectWorklog } from "./worklog-migration.ts";
 import { boardFindings } from "./findings.ts";
 import { maintainBoard, removeLegacyAttachments } from "./maintenance.ts";
 import { maintenanceQueue, claimMaintenance, releaseMaintenance, maintenanceFailure } from "./maintenance-state.ts";
@@ -75,7 +75,8 @@ const help = [
   "          milestone-batch --stdin (tasks: [{id, revision}], milestone: {repository, number} or null)",
   "          git refs, git inspect, git switch, git create, git detach, git publish --stdin, git push --stdin (branch and head)",
   "For init, pass git: true with --stdin to initialize Git in the chosen folder.",
-  "worklog-migrate (copy and verify legacy project/worktree diaries; sources remain unchanged)",
+  "worklog-migrate (import and verify Markdown Worklog; sources remain unchanged)",
+  "worklog-read (JSON filters: month YYYY-MM, search, taskId)",
   "findings [TASK-ID] --stdin (query or finding with symptom, environment, cause and verification)",
   "recover-test-data --stdin (manifest, optional apply:true); explicit canonical --project required; defaults to dry-run.",
   "Pass one UTF-8 JSON object with --stdin or --input-file PATH.",
@@ -579,7 +580,6 @@ function run(
       ["reviewer", "manager"].includes(String(input.actor)) && input.stage.startsWith("review:")) ? input.stage :
       input.actor === "manager" ? "manager" : input.actor === "user" ? "owner" : input.actor === "reviewer" ? "reviewer" : id!, input);
   if (["create", "update"].includes(command) && input.expertId != null) readExpert(store, text(input.expertId, "expert ID", true));
-  if (command === "worklog-migrate") return migrateWorklog(store.location.root);
   if (command === "maintenance") {
     if (input.action === "claim" && typeof input.id === "string" && Number.isSafeInteger(input.owner))
       return { claimed: claimMaintenance(store, input.id, input.owner as number) };
@@ -1273,12 +1273,28 @@ async function main() {
     if (command === "watch") {
       watchBoard(location, values.compact === true);
     } else {
-      const audited = new Set(["start", "submit", "accept", "cancel", "return-to-draft", "cleanup", "archive", "restore-changes", "recover-test-data", "worklog-migrate", "git"]);
+      const audited = new Set(["start", "submit", "accept", "cancel", "return-to-draft", "cleanup", "archive", "restore-changes", "recover-test-data", "git"]);
       const finishOperation = audited.has(command) && command !== "git" || command === "git" && !["refs", "inspect", "branches"].includes(id ?? "")
         ? beginBoardOperation(location.root, command + (extra ? "/" + extra : ""), id && /^T-\d+$/.test(id) ? id : undefined) : undefined;
       try {
         let data;
-        if (command === "settings" && !Object.keys(input).length) {
+        if (command === "worklog-migrate") {
+          if (id !== undefined || Object.keys(input).length) {
+            throw new TaskboardError("INVALID_INPUT", "Worklog migration takes no arguments.");
+          }
+          data = migrateWorklog(location.root);
+          const finish = beginBoardOperation(location.root, command);
+          finish("completed");
+        } else if (command === "worklog-read") {
+          const { month, search, taskId } = input;
+          if (id !== undefined || Object.keys(input).some(key => !["month", "search", "taskId"].includes(key)) ||
+              (month !== undefined && (typeof month !== "string" || !/^\d{4}-(?:0[1-9]|1[0-2])$/.test(month))) ||
+              (search !== undefined && (typeof search !== "string" || !search.trim())) ||
+              (taskId !== undefined && (typeof taskId !== "string" || !/^T-\d+$/.test(taskId)))) {
+            throw new TaskboardError("INVALID_INPUT", "Use month YYYY-MM, search text, or a task ID in the JSON input.");
+          }
+          data = readProjectWorklog(location.root, { month, search, taskId });
+        } else if (command === "settings" && !Object.keys(input).length) {
           data = readBoardSettings(location);
         } else if (command === "sync-notices") {
           if (id !== undefined) throw new TaskboardError("INVALID_INPUT", "Notice synchronization takes no task ID.");

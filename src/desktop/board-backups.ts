@@ -5,6 +5,7 @@ import {
 } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { BoardStore, directory, exists, locateBoard, readJson, withLock, withRuntimeLock, writeJson } from "../cli/storage.ts";
+import { recoverWorklogTransactions } from "../cli/worklog-sqlite.ts";
 
 export const backupHour = 60 * 60 * 1000;
 export const backupLifetime = 24 * backupHour;
@@ -65,7 +66,8 @@ function inventory(root: string, measure: (path: string) => string, source = fal
   const result: Manifest["inventory"] = [];
   function walk(folder: string, prefix: string): void {
     for (const name of readdirSync(folder).sort()) {
-      if (source && (temporaryFile.test(name) || /^\.lock\.sqlite(?:-|$)/.test(name))) continue;
+      if (source && (temporaryFile.test(name) || /^\.lock\.sqlite(?:-|$)/.test(name) ||
+          (prefix === "worklog/" && name === ".restore-work"))) continue;
       if (!prefix && !folders.has(name) && !files.has(name)) {
         if (source) continue;
         throw new Error("Unexpected item in the backup: " + name);
@@ -181,7 +183,10 @@ export function createBackup(root: string, project: string, now: number): Backup
           // Create the shared lock even on a board that has not recorded its first block.
           mkdirSync(journal, { recursive: true });
           directory(journal);
-          withLock(journal, save, 0);
+          withLock(journal, () => {
+            recoverWorklogTransactions(journal);
+            save();
+          }, 0);
         }, 0);
       }, 0);
       const manifest: Manifest = { version: 1, id, project: location.root, createdAt: now, inventory: inventory(data, digest) };

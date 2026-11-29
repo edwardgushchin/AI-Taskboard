@@ -12,6 +12,7 @@ import type { ConfirmedTurnUsage, TurnUsageStatus, UsageWriter } from "./codex-t
 import { CodexTokenUsage, isTerminalUsageStatus } from "./codex-token-usage.ts";
 import localization from "./localization.cjs";
 import { BackupService } from "./backup-service.ts";
+import { backgroundWorklogArchive } from "./worklog-background.ts";
 import { activeRunSummary, observeActiveRuns, enableSharedRuns } from "./active-runs.ts";
 import { exhaustExecutorRoutingRetry, forgetExecutor, isRuntimeRecord, matchesQueuedExecutor, prepareQueuedTurn,
   queueExecutorRoutingRetry, queueWriteProbeRetry, recordQueuedTurn, recordWriteProbeRetryFailure,
@@ -2390,7 +2391,9 @@ const codexArchiveWork = new Set<string>();
 
 function scheduleCodexArchives() {
   for (const [project, watch] of subscriptions) {
-    if (closingProjects.has(project) || codexArchiveWork.has(project)) continue;
+    if (closingProjects.has(project)) continue;
+    backgroundWorklogArchive(project);
+    if (codexArchiveWork.has(project)) continue;
     const cards = [...watch.board.tasks, ...watch.board.archived].filter(task =>
       task.status === "done" && task.codexArchivePending?.length);
     if (!cards.length) continue;

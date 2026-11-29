@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { test } from "node:test";
 import { boardAgentInstructions, boardWorklog } from "../src/desktop/board-agent-hooks.ts";
+import { readProjectWorklog } from "../src/cli/worklog-migration.ts";
 
 test("Worklog writes only complete authored blocks and recovers a staged turn after reopening", async t => {
   const project = mkdtempSync(join(tmpdir(), "ai-taskboard-worklog-"));
@@ -58,13 +59,14 @@ test("Worklog writes only complete authored blocks and recovers a staged turn af
   assert.equal(recorded, true);
   assert.equal(staged, false);
   assert.equal(entry_ids.length, 2);
-  assert.match(relative(project, path).replaceAll("\\", "/"), /^\.tasks\/worklog\/\d{4}\/\d{2}\/\d{4}-\d{2}-\d{2}\.md$/);
+  assert.match(relative(project, path).replaceAll("\\", "/"), /^\.tasks\/worklog\/\d{4}-\d{2}\.sqlite$/);
   assert.deepEqual(await worklog.submit(document), saved);
   assert.equal((await worklog.submit({ ...document, entries: [{ ...entry, title: "Повтор с изменением" }] })).ok, false);
   worklog.finish();
 
-  const text = readFileSync(path, "utf8");
-  assert.equal(text.match(/codex-worklog-entry:/g)?.length, 2);
+  const blocks = readProjectWorklog(project);
+  assert.deepEqual(blocks.map(block => block.id), entry_ids);
+  const text = blocks.map(block => block.text).join("\n");
   assert.match(text, /^## \d{4}-\d{2}-\d{2} \d{2}:\d{2} [+-]\d{2}:\d{2} — Проверил сохранение результата$/m);
   assert.match(text, /ai-taskboard-role:executor T-0042/);
   assert.match(text, /### Хронология\n\n- \x6011:20\x60\n  - Сверил изменения\.\n    Повторил проверку\./);
@@ -89,11 +91,12 @@ test("Worklog writes only complete authored blocks and recovers a staged turn af
   unlinkSync(blocked);
   const reopened = boardWorklog(blockedProject, "manager");
   reopened.start("manager", "post-restart");
-  const retried = readFileSync(join(blockedProject, relative(project, path)), "utf8");
+  const recovered = readProjectWorklog(blockedProject, { taskId: "T-0042" });
+  assert.equal(recovered.length, 1);
+  const retried = recovered[0]!.text;
   assert.match(retried, /Проверил сохранение результата[\s\S]*turn:pending[\s\S]*ai-taskboard-role:reviewer T-0042/);
   assert.match(retried, /Bearer \[redacted\]/);
   assert.doesNotMatch(retried, /syntheticSecretForTest/);
-  assert.equal(retried.match(/codex-worklog-entry:/g)?.length, 1);
   assert.equal(readdirSync(stagedDir).filter(name => name.endsWith(".json")).length, 0);
 });
 
