@@ -307,6 +307,24 @@ test("the entire separate-card option is checked before using an ID from the que
   }
 });
 
+test("a following work item requires a choice but a discussion update preserves the chosen ID", () => {
+  const question = "Вынести «T-1234» в отдельную обязательную зависимость?";
+  for (const [sentence, expected] of [
+    ["Затем обновить справку.", 0],
+    ["Обновить справку.", 0],
+    ["Когда миграция завершится, разбор продолжится.", 3],
+    ["Когда обновится справка, разбор продолжится.", 0],
+  ] as const) {
+    for (const separator of [" ", "\n"]) {
+      const task = dependencyDialogue(
+        `«Отдельной карточкой» означает дождаться миграции T-1234.${separator}${sentence} ${question}`,
+        "отдельной карточкой",
+      );
+      assert.equal(draftDependencyDecision(task, "T-1234").sequence, expected, task.history[1].text);
+    }
+  }
+});
+
 test("one ID in a list does not choose a dependency", () => {
   const subjects = [
     "миграция профилей, обновление справки (T-5678)",

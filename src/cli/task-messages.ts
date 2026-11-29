@@ -357,6 +357,14 @@ const inTaskOptionSeparator = new RegExp(
   `(?:,?\\s+(?:а|или|либо|but|while|or)\\s+)?[«"„“](?:${currentTaskChoice.source})[»"“”]`,
   "iu",
 );
+const dependencyOptionSentenceBreak = /(?<=[.!?][»"“”]?)\s+(?=[\p{L}«"„“])/u;
+const dependencyDiscussionResumes = new RegExp(
+  "^(?:" +
+  "(?:когда (?:миграция|эта работа|зависимость) завершится,\\s*)?разбор продолжится|" +
+  "(?:when (?:the migration|this work|the dependency) (?:is complete|completes),\\s*)?(?:the )?analysis (?:will resume|resumes)" +
+  ")[.!]?[»\"“”]?\\.?$",
+  "iu",
+);
 
 function dependencyChoice(question: string, sourceId: string, legacy: boolean) {
   if (legacy) {
@@ -377,7 +385,13 @@ function dependencyChoice(question: string, sourceId: string, legacy: boolean) {
     const end = prompts[0].index >= start ? prompts[0].index : question.length;
     // A version number or a conjunction inside the explanation can precede another work item.
     const paragraph = question.slice(start, end).split(/\r?\n[ \t]*\r?\n/u)[0];
-    option = paragraph.split(inTaskOptionSeparator)[0];
+    const separateOption = paragraph.split(inTaskOptionSeparator)[0].trimEnd();
+    const [work, ...followUp] = separateOption.split(dependencyOptionSentenceBreak);
+    // Only a description of the same work's effect on the discussion can follow the choice.
+    if (followUp.some(sentence => !dependencyDiscussionResumes.test(sentence))) {
+      return;
+    }
+    option = work;
   }
   if (/[?？]/u.test(option) || alternativeDependenciesInOption.test(option) ||
       dependencyDisjunction.test(option) || hasListedDependencyIds(option)) {

@@ -924,6 +924,7 @@ async function run() {
       `после проверки API v2.0 приобрести лицензию, ${migrationAction}`,
       "покупку лицензии",
     ],
+    ["Уточнить работы в двух предложениях", `${migrationAction}. Затем обновить справку`, "обновление справки"],
   ]) {
     const draft = create(description, { dependencies: [prior.id] });
     await verifyClarification(draft.id, {
@@ -951,6 +952,23 @@ async function run() {
   assert.equal(managerQuestions.filter(question => question.id === singlePreamble.id).length, 1);
   assert.equal(cards().length, countBeforeSinglePreamble);
   pass(`В ${singlePreamble.id} после того же вводного контекста указана только миграция ${migration.id}. Ответ «отдельной карточкой» сохранил её ID и прежнюю связь ${prior.id}. Разбор продолжился, новых карточек нет.`);
+
+  const continuation = create("Связать работу с пояснением о продолжении разбора", { dependencies: [prior.id] });
+  const continuationScenario = {
+    target: migration,
+    question: questionWithId(`${migrationAction}. Когда миграция завершится, разбор продолжится`),
+    ownerText,
+    request: `Обязательная зависимость: ${migration.id}`,
+  };
+  const countBeforeContinuation = cards().length;
+  dialogueScenarios.set(continuation.id, continuationScenario);
+  await showDialogue(continuation.id, continuationScenario.question);
+  await sendOwner(continuation.id, ownerText);
+  await verifyOutcome(continuation.id, migration.id, prior.id, [ownerText]);
+  await showDialogue(continuation.id, ready(migration.id));
+  assert.equal(managerQuestions.filter(question => question.id === continuation.id).length, 1);
+  assert.equal(cards().length, countBeforeContinuation);
+  pass(`В ${continuation.id} пояснение «Когда миграция завершится, разбор продолжится» не изменило выбор. Ответ «отдельной карточкой» сохранил ${migration.id} и прежнюю связь ${prior.id}. Разбор продолжился, новых карточек нет.`);
 
   if (dialogueOnly) {
     writeReport();
