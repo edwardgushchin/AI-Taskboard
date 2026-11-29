@@ -9,7 +9,7 @@ from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from shutil import which
-from subprocess import run
+from subprocess import DEVNULL, PIPE, Popen, run
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from time import monotonic, sleep
@@ -26,7 +26,7 @@ from server import LEASE_SECONDS, initialize, serve
 CLI = Path(__file__).resolve().parents[2] / "src" / "cli" / "main.ts"
 
 
-def cli(project, *arguments, data=None, address=None, token=None, expected=None):
+def cli_invocation(project, arguments, data, address, token):
     command = ["node", "--disable-warning=ExperimentalWarning", str(CLI), "--project", str(project), "--json", *arguments]
     env = os.environ.copy()
     env["LOCALAPPDATA"] = str(project.parent / "profile")
@@ -35,6 +35,11 @@ def cli(project, *arguments, data=None, address=None, token=None, expected=None)
         env["AI_TASKBOARD_SERVER_URL"] = f"http://{address[0]}:{address[1]}"
     if data is not None:
         command.append("--stdin")
+    return command, env
+
+
+def cli(project, *arguments, data=None, address=None, token=None, expected=None):
+    command, env = cli_invocation(project, arguments, data, address, token)
     process = run(
         command, input=json.dumps(data) if data is not None else None,
         capture_output=True, encoding="utf-8", env=env, timeout=30,
@@ -63,6 +68,11 @@ def local_fixture(root):
     first = cli(project, "attachment", "add", first["id"], data={"path": str(source)})
     first = cli(project, "cancel", first["id"], data={"revision": first["revision"], "reason": "Archive fixture"})
     assert cli(project, "archive", "cancelled")["count"] == 1
+    goal_id = "00000000-0000-4000-8000-000000000003"
+    goal = {"provider": "codex", "id": goal_id, "goal": {"status": "active", "objective": "Complete the imported goal"}}
+    project.joinpath(".tasks", "manager-dialog.json").write_text(json.dumps(goal), encoding="utf-8")
+    cli(project, "settings", data={"autoMode": True, "iterativeGoal": goal_id})
+    cli(project, "auto-queue", data={"revision": 0, "paused": True, "order": [other["id"]], "hold": [other["id"]]})
     saved = project / ".tasks" / "manager-chat"
     saved.mkdir()
     entry = {
@@ -192,8 +202,159 @@ def check_worker(project, address, key, admin):
     assert [card["state"] for card in admin.call(route + "/snapshot")] == ["review", "review"]
     assert admin.call(route + "/overview")["queue"][0]["state"] == "done"
     check_worker_reconnection(worktree, address, key, admin)
-    assert not list(project.parent.joinpath("profile", ".ai-taskboard", "shared-executions").glob("*"))
+    check_worker_crash(worktree, address, key, admin)
+    check_worker_revision(worktree, address, key, admin)
+    state = project.parent.joinpath("profile", ".ai-taskboard", "shared-executions")
+    assert not list(state.glob("*.json*"))
     print("PASS: CLI local worker and automatic queue run exactly once without inheriting the API key")
+
+
+def create_recovery_card(admin, card):
+    route = "boards/worker"
+    admin.call(route + "/tasks/new", id=card, title="Recovery fixture")
+    admin.call(route + "/tasks/assign", id=card, revision=1, assignee="operator")
+    return route
+
+
+def check_worker_crash(worktree, address, key, admin):
+    card = "T-9006"
+    create_recovery_card(admin, card)
+    started = worktree / "crash-started"
+    release = worktree / "crash-release"
+    script = worktree / "crash.cjs"
+    script.write_text(
+        'const fs = require("node:fs");\n'
+        'fs.appendFileSync("crash-started", "previous worker\\n");\n'
+        'const timer = setInterval(() => { if (fs.existsSync("crash-release")) clearInterval(timer); }, 100);\n',
+        encoding="utf-8",
+    )
+    options = {"id": card, "revision": 2, "executable": which("node"), "args": [str(script)]}
+    args = ("server-run", "worker")
+    command, env = cli_invocation(worktree, args, options, address, key)
+    profile = worktree.parent.joinpath("profile", ".ai-taskboard", "shared-executions")
+    with Popen(command, stdin=PIPE, stdout=DEVNULL, stderr=DEVNULL, env=env) as controller:
+        try:
+            controller.stdin.write(json.dumps(options).encode())
+            controller.stdin.close()
+            wait_until(started.exists, 10)
+            active = wait_until(lambda: next(iter(profile.glob("*.active")), None), 5)
+            assert active.read_text() == str(controller.pid)
+            controller.kill()
+            assert controller.wait(timeout=8) != 0
+            assert active.exists()
+            cli(worktree, *args, address=address, token=key, expected="EXECUTION_ALREADY_LOCAL",
+                data={**options, "revision": 3, "resumeLocal": True})
+            assert started.read_text().splitlines() == ["previous worker"]
+        finally:
+            release.touch()
+            if controller.poll() is None:
+                controller.kill()
+                controller.wait(timeout=8)
+    cli(worktree, *args, address=address, token=key, expected="EXECUTION_INTERRUPTED",
+        data={**options, "revision": 3})
+    result = cli(worktree, *args, address=address, token=key, data={**options, "revision": 3, "resumeLocal": True})
+    assert result == {"state": "review"}
+    assert started.read_text().splitlines() == ["previous worker", "previous worker"]
+    print("PASS: stale controller file recovered after crash; a live orphan was not launched again")
+
+
+def check_worker_revision(worktree, address, key, admin):
+    card = "T-9007"
+    route = create_recovery_card(admin, card)
+    started = worktree / "revision-started"
+    release = worktree / "revision-release"
+    script = worktree / "revision.cjs"
+    script.write_text(
+        'const fs = require("node:fs");\n'
+        'fs.appendFileSync("revision-started", "run\\n");\n'
+        'const timer = setInterval(() => { if (fs.existsSync("revision-release")) clearInterval(timer); }, 100);\n',
+        encoding="utf-8",
+    )
+    args = ("server-run", "worker")
+    run_options = {"id": card, "revision": 2, "executable": which("node"), "args": [str(script)]}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(cli, worktree, *args, address=address, token=key,
+                             data=run_options, expected="REVISION_CONFLICT")
+        try:
+            wait_until(started.exists, 10)
+            admin.call(route + "/tasks/edit", id=card, title="Concurrent title", revision=3)
+        finally:
+            release.touch()
+        worker.result(timeout=12)
+    for malformed in ("4", "4e0", "4a"):
+        cli(worktree, *args, address=address, token=key, expected="INVALID_INPUT",
+            data={**run_options, "revision": malformed})
+    cli(worktree, *args, address=address, token=key, expected="REVISION_CONFLICT",
+        data={**run_options, "revision": 3})
+    assert cli(worktree, *args, address=address, token=key,
+               data={**run_options, "revision": 4}) == {"state": "review"}
+    assert started.read_text().splitlines() == ["run"]
+    assert next(row for row in admin.call(route + "/snapshot") if row["id"] == card)["title"] == "Concurrent title"
+    print("PASS: the finished worker submitted with a freshly checked revision without running again")
+
+
+def check_imported_queue(admin, executor, card):
+    route = "boards/imported"
+    info = admin.call(route + "/overview")
+    settings = info["settings"]
+    assert info["goal"] == "Complete the imported goal"
+    assert settings["autoQueue"]["paused"] and settings["autoQueue"]["held"] == [card["id"]]
+    assert info["queue"] == [
+        {"item": card["id"], "state": "pending", "task_id": card["id"], "task_revision": card["revision"]},
+    ]
+    id = card["id"]
+    revision = card["revision"]
+    executor.call(route + "/tasks/approve", expected=403, id=id, revision=revision)
+    admin.call(route + "/tasks/approve", expected=409, id=id, revision=revision - 1)
+    ready = admin.call(route + "/tasks/approve", id=id, revision=revision)["revision"]
+    assigned = admin.call(route + "/tasks/assign", id=id, revision=ready, assignee="operator")["revision"]
+    assert admin.call(route + "/tasks/start", expected=409, id=id, revision=assigned, run="imported") == {
+        "error": "unfinished dependency",
+    }
+    ready = admin.call(route + "/tasks/edit", id=id, revision=assigned, dependencies=[])["revision"]
+    lease = admin.call(route + "/auto/acquire")
+    start = {"id": id, "item": id, "run": "imported", "revision": ready, **lease}
+    admin.call(route + "/auto/start", expected=409, **start)
+    controls = settings["autoQueue"]
+    controls["paused"] = False
+    new_settings = admin.call(route + "/settings/replace", revision=info["settings_revision"], settings=settings)
+    admin.call(route + "/auto/start", expected=409, **start)
+    controls["held"] = []
+    admin.call(route + "/settings/replace", **new_settings, settings=settings)
+    run = admin.call(route + "/auto/start", **start)
+    assert admin.call(route + "/tasks/finish", id=id, run="imported", **run, autoFence=lease["fence"]) == {"state": "review"}
+    assert admin.call(route + "/overview")["queue"][0]["state"] == "done"
+    print("PASS: original goal and queue migrated; imported draft approved, assigned, unheld and executed")
+
+
+def check_review_rules(address, admin, executor, executor_key):
+    route = "boards/reviewed"
+    admin.call("boards/new", id="reviewed")
+    admin.call(route + "/policy/grant", user="executor", role="manage")
+    for number, mode in enumerate(("reviewer", "reviewer-human", "human")):
+        id = f"T-91{number:02}"
+        settings = admin.call(route + "/settings/replace", revision=number * 2, settings={"reviewMode": mode})
+        admin.call(route + "/tasks/new", id=id, title="Review mode fixture")
+        admin.call(route + "/tasks/assign", id=id, revision=1, assignee="executor")
+        started = executor.call(route + "/tasks/start", id=id, run="local", revision=2)
+        executor.call(route + "/tasks/finish", id=id, run="local", **started)
+        revision = started["revision"] + 1
+        if mode != "human":
+            denied = admin.call(route + "/tasks/accept", expected=409, id=id, revision=revision)
+            assert denied == {"error": "independent approval required"}
+            executor.call(route + "/tasks/review-approve", expected=403, id=id, revision=revision)
+            admin.call(route + "/tasks/review-approve", expected=409, id=id, revision=revision - 1)
+            admin.call(route + "/tasks/review-approve", id=id, revision=revision)
+            settings = admin.call(route + "/settings/replace", **settings,
+                                  settings={"reviewMode": mode, "name": "Updated policy snapshot"})
+            admin.call(route + "/tasks/accept", expected=409, id=id, revision=revision)
+            admin.call(route + "/tasks/review-approve", id=id, revision=revision)
+        else:
+            admin.call(route + "/tasks/review-approve", expected=409, id=id, revision=revision)
+            admin.call(route + "/settings/replace", **settings, settings={"reviewMode": mode})
+        admin.call(route + "/tasks/accept", id=id, revision=revision)
+        assert next(card for card in admin.call(route + "/snapshot") if card["id"] == id)["state"] == "done"
+    print("PASS: independent and hybrid modes reject acceptance without current independent approval; human mode works")
 
 
 def check_migration(database, root):
@@ -241,6 +402,9 @@ def check_migration(database, root):
             assert b64decode(executor.call("boards/imported/attachment", sha256=new_checksum)["content"]) == new_content
             assert executor.call("boards/imported/overview")["settings"]["name"] == "Original board"
             assert [change["kind"] for change in executor.call("boards/imported/changes", after=0)][-2:] == ["import", "attach"]
+            updated = next(card for card in admin.call("boards/imported/snapshot") if card["id"] == other["id"])
+            check_imported_queue(admin, executor, updated)
+            check_review_rules(address, admin, executor, executor_key)
 
             consent = executor.call("boards/imported/private/consent")["consent"]
             source = "00000000-0000-4000-8000-000000000002"

@@ -16,6 +16,7 @@ let busy = false;
 let talking = false;
 let refreshing = false;
 let cardKey = "";
+const openCardHistory = new Set();
 
 function label(key, parameters) {
   return t("server." + key, parameters);
@@ -46,6 +47,7 @@ function resetBoard() {
   cards = [];
   localExecutions = [];
   cardKey = "";
+  openCardHistory.clear();
   element("messages").replaceChildren();
   element("cards").replaceChildren();
   element("board-content").hidden = true;
@@ -130,11 +132,10 @@ function addMessages(messages) {
   if (atEnd) list.scrollTop = list.scrollHeight;
 }
 
-function button(key, handler, disabled = false) {
+function button(key, handler) {
   const control = document.createElement("button");
   control.type = "button";
-  control.textContent = label(key);
-  control.disabled = disabled;
+  control.textContent = t(key);
   control.addEventListener("click", handler);
   return control;
 }
@@ -155,7 +156,7 @@ function formField(key, value, action, submit) {
   input.maxLength = 4000;
   input.value = value ?? "";
   wrapped.append(label(key), input);
-  const send = button(action, () => {});
+  const send = button("server." + action, () => {});
   send.type = "submit";
   form.append(wrapped, send);
   form.addEventListener("submit", event => {
@@ -163,6 +164,59 @@ function formField(key, value, action, submit) {
     void submit(input.value);
   });
   return form;
+}
+
+function historyRows(entries) {
+  return entries.map(entry => {
+    const row = document.createElement("li");
+    row.textContent = [entry.at, entry.kind || entry.action || entry.type, entry.actor, entry.revision]
+      .filter(Boolean).join(" · ");
+    return row;
+  });
+}
+
+function renderCardHistory(card) {
+  const history = document.createElement("details");
+  const summary = document.createElement("summary");
+  summary.textContent = label("history");
+  const imported = Array.isArray(card.payload?.history) ? card.payload.history : [];
+  const stored = document.createElement("ol");
+  stored.hidden = !imported.length;
+  stored.append(...historyRows(imported));
+  const recentTitle = document.createElement("p");
+  recentTitle.textContent = label("history_recent");
+  recentTitle.hidden = true;
+  const recent = document.createElement("ol");
+  history.append(summary, stored, recentTitle, recent);
+  let request = 0;
+  history.addEventListener("toggle", async () => {
+    const currentRequest = ++request;
+    if (!history.isConnected) return;
+    if (!history.open) {
+      openCardHistory.delete(card.id);
+      return;
+    }
+    openCardHistory.add(card.id);
+    const selected = selection;
+    let response;
+    try {
+      response = await api.action(currentBoard, "history", { id: card.id, after: 0, latest: true });
+    } catch {
+      response = { ok: false };
+    }
+    if (request !== currentRequest || selection !== selected || !history.isConnected || !history.open) return;
+    const entries = response.ok ? response.data : [];
+    const rows = historyRows(entries);
+    recentTitle.hidden = !rows.length;
+    if (!response.ok || (!rows.length && !imported.length)) {
+      const row = document.createElement("li");
+      row.textContent = response.ok ? label("history_empty") : explain(response.status);
+      rows.push(row);
+    }
+    recent.replaceChildren(...rows);
+  });
+  history.open = openCardHistory.has(card.id);
+  return history;
 }
 
 function renderCard(card) {
@@ -186,8 +240,12 @@ function renderCard(card) {
   actions.className = "actions";
   const identity = { id: card.id, revision: card.revision };
   const isAssigned = card.assignee === overview.actor.user && permissions("card.execute");
+  if (!card.archived && card.state === "draft" && permissions("card.edit")) {
+    actions.append(button("ui.approve_535c27a7", () =>
+      submit(() => api.action(currentBoard, "approve", identity))));
+  }
   if (isAssigned && card.state === "ready") {
-    const start = button("start", () => submit(() => api.execution(currentBoard, "start", identity)));
+    const start = button("server.start", () => submit(() => api.execution(currentBoard, "start", identity)));
     start.className = "primary";
     actions.append(start);
   }
@@ -211,7 +269,7 @@ function renderCard(card) {
         submit(() => api.action(currentBoard, "assign", { ...identity, assignee }))));
     }
     if (permissions("card.cancel") && ["draft", "ready", "in_progress", "blocked", "review"].includes(card.state)) {
-      edit.append(button("cancel", () => {
+      edit.append(button("server.cancel", () => {
         if (window.confirm(label("confirm_cancel", { id: card.id }))) {
           void submit(() => api.action(currentBoard, "cancel", identity));
         }
@@ -222,32 +280,7 @@ function renderCard(card) {
     article.append(heading, details, actions);
   }
 
-  const history = document.createElement("details");
-  const summary = document.createElement("summary");
-  summary.textContent = label("history");
-  const list = document.createElement("ol");
-  history.append(summary, list);
-  history.addEventListener("toggle", async () => {
-    if (!history.open) return;
-    const selected = selection;
-    const response = await api.action(currentBoard, "history", { id: card.id, after: 0 });
-    if (selection !== selected || !history.isConnected) return;
-    const entries = response.ok ? response.data : [];
-    const imported = Array.isArray(card.payload?.history) ? card.payload.history : [];
-    const events = [...imported, ...entries];
-    const rows = events.map(entry => {
-      const row = document.createElement("li");
-      row.textContent = [entry.at, entry.kind || entry.action || entry.type, entry.actor, entry.revision].filter(Boolean).join(" · ");
-      return row;
-    });
-    if (!rows.length) {
-      const row = document.createElement("li");
-      row.textContent = response.ok ? label("history_empty") : explain(response.status);
-      rows.push(row);
-    }
-    list.replaceChildren(...rows);
-  });
-  article.append(history);
+  article.append(renderCardHistory(card));
   item.append(article);
   return item;
 }

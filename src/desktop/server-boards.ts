@@ -369,6 +369,7 @@ ipcMain.handle("serverBoards:execution", async (event, board: unknown, action: u
 
 const routes = {
   create: "/tasks/new",
+  approve: "/tasks/approve",
   edit: "/tasks/edit",
   assign: "/tasks/assign",
   cancel: "/tasks/cancel",

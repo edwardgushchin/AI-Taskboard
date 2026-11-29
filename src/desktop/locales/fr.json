@@ -1,4 +1,5 @@
 {
+  "server.history_recent": "Derniers événements du serveur",
   "server.manager_failed": "Message enregistré. Le gestionnaire n’a pas pu répondre.",
   "server.open": "Ouvrir les tableaux du serveur",
   "server.title": "Tableaux du serveur",

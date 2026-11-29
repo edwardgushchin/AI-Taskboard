@@ -1,4 +1,5 @@
 {
+  "server.history_recent": "サーバーの最新イベント",
   "server.manager_failed": "メッセージを保存しました。マネージャーは応答できませんでした。",
   "server.open": "サーバーボードを開く",
   "server.title": "サーバーボード",

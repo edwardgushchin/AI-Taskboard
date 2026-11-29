@@ -2,6 +2,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readAttachment, readTask } from "./archive.ts";
+import { managerGoalState } from "./manager-goal.ts";
 import { TaskboardError, codexThreadPattern, maxAttachmentBytes } from "./model.ts";
 import type { Task } from "./model.ts";
 import { BoardStore, locateBoard, sha256, withLock } from "./storage.ts";
@@ -107,7 +108,15 @@ export async function migrateSharedBoard(project: string, board: string): Promis
         ...Object.keys(store.index.tasks).sort().map(id => snapshotCard(store, readTask(store, id), false, scratch, objects)),
         ...Object.keys(store.index.archive).sort().map(id => snapshotCard(store, readTask(store, id), true, scratch, objects)),
       ];
-      return { version: 1, settings: store.index.settings, tags: store.index.tags ?? [], cards, objects: [...objects].sort() };
+      const goal = managerGoalState(location.root);
+      return {
+        version: 1,
+        settings: store.index.settings,
+        tags: store.index.tags ?? [],
+        cards,
+        objects: [...objects].sort(),
+        goal: goal?.status === "active" ? goal.objective : undefined,
+      };
     });
     const bytes = Buffer.from(JSON.stringify(snapshot));
     const checksum = sha256(bytes);

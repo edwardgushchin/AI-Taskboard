@@ -1,4 +1,5 @@
 {
+  "server.history_recent": "Neueste Serverereignisse",
   "server.manager_failed": "Nachricht gespeichert. Der Manager konnte nicht antworten.",
   "server.open": "Server-Boards öffnen",
   "server.title": "Server-Boards",

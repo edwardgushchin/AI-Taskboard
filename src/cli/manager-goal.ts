@@ -10,13 +10,19 @@ export function managerGoalBinding(project: string) {
 export function managerGoalState(project: string) {
   const path = managerGoalBinding(project);
   if (!exists(path)) return;
-  const saved = readJson(path) as { provider?: string; id?: string; goalId?: string; goal?: { status?: string } } | null;
+  const saved = readJson(path) as {
+    provider?: string;
+    id?: string;
+    goalId?: string;
+    goal?: { status?: string; objective?: unknown };
+  } | null;
   if (saved?.provider !== "codex" || !saved.goal ||
       typeof saved.id !== "string" || !codexThreadPattern.test(saved.id)) return;
   const id = saved.goalId ?? saved.id;
   const status = saved.goal.status;
   const iterativeGoalId = status === "active" && typeof id === "string" && codexThreadPattern.test(id) ? id : undefined;
-  return { status, iterativeGoalId, id };
+  const objective = typeof saved.goal.objective === "string" ? saved.goal.objective : undefined;
+  return { status, iterativeGoalId, id, objective };
 }
 
 export function activeManagerGoal(project: string): string | undefined {

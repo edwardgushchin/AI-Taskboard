@@ -23,15 +23,16 @@ from board_database import BoardDatabase, StorageUnavailable
 IDENTIFIER = re.compile(r"[a-zA-Z0-9_-]{1,64}")
 MANAGERS = ("admin", "manage")
 ROLES = (*MANAGERS, "execute")
-CARD_MANAGEMENT = {"card.create", "card.edit", "card.assign", "card.cancel", "card.accept"}
+CARD_MANAGEMENT = {"card.create", "card.edit", "card.assign", "card.cancel", "card.accept", "card.review"}
 ROLE_PERMISSIONS = {
     "execute": {"card.execute"},
     "manage": CARD_MANAGEMENT | {"card.execute", "auto.run"},
     "admin": CARD_MANAGEMENT | {"card.execute", "auto.run", "auto.manage", "board.admin"},
 }
 CARD_ACTIONS = {
-    "new": "card.create", "edit": "card.edit", "assign": "card.assign",
+    "new": "card.create", "edit": "card.edit", "assign": "card.assign", "approve": "card.edit",
     "cancel": "card.cancel", "accept": "card.accept", "archive": "card.accept", "attach": "card.edit",
+    "review-approve": "card.review",
     "start": "card.execute", "resume": "card.execute", "renew": "card.execute",
     "progress": "card.execute", "finish": "card.execute",
 }
@@ -175,7 +176,7 @@ def task_operation(db, board, actor, role, action, data, now):
         return {"revision": 1}
     require(task, 404, "task")
     require(not task["archived"], 409, "archived")
-    if action in ("edit", "assign", "cancel", "accept", "archive", "attach"):
+    if action in ("edit", "assign", "approve", "cancel", "review-approve", "accept", "archive", "attach"):
         revision = number(data, "revision", 1)
         require(task["revision"] == revision, 409, "revision")
         if action == "edit":
@@ -195,6 +196,9 @@ def task_operation(db, board, actor, role, action, data, now):
                 "UPDATE tasks SET assignee = ?, revision = revision + 1 WHERE board_id = ? AND id = ?",
                 (assignee, *identity),
             )
+        elif action == "approve":
+            require(task["state"] == "draft", 409, "state")
+            db.execute("UPDATE tasks SET state = 'ready', revision = revision + 1 WHERE board_id = ? AND id = ?", identity)
         elif action == "cancel":
             require(task["state"] in ("draft", "ready", "in_progress", "blocked", "review"), 409, "state")
             db.execute(
@@ -202,12 +206,16 @@ def task_operation(db, board, actor, role, action, data, now):
                    fence = fence + 1, revision = revision + 1 WHERE board_id = ? AND id = ?""",
                 identity,
             )
-        elif action == "accept":
-            require(task["state"] == "review", 409, "state")
-            db.execute("UPDATE tasks SET state = 'done', revision = revision + 1 WHERE board_id = ? AND id = ?", identity)
+        elif action in ("review-approve", "accept"):
+            return review_task(db, identity, task, user, action)
         else:
             require(task["state"] in ("done", "cancelled"), 409, "state")
             db.execute("UPDATE tasks SET archived = 1, revision = revision + 1 WHERE board_id = ? AND id = ?", identity)
+        if action in ("approve", "assign", "edit", "attach"):
+            db.execute(
+                "UPDATE queue SET task_revision = ? WHERE board_id = ? AND task_id = ? AND state = 'pending'",
+                (revision + 1, *identity),
+            )
         return {"revision": revision + 1}
     require(task["assignee"] == user, 403, "assignee")
     run = identifier(data, "run")
@@ -260,6 +268,7 @@ def task_operation(db, board, actor, role, action, data, now):
             (now + LEASE_SECONDS, *identity),
         )
         return {"fence": fence}
+    validate_automatic_result(db, identity, actor, run, data, now)
     revision = number(data, "revision", 1)
     require(task["revision"] == revision, 409, "revision")
     payload = json.loads(task["payload"] or "{}")
@@ -286,6 +295,72 @@ def task_operation(db, board, actor, role, action, data, now):
         (*identity, run),
     )
     return {"state": "review"}
+
+
+def board_settings(db, board):
+    row = db.execute("SELECT settings, settings_revision FROM boards WHERE id = ?", (board,)).fetchone()
+    return json.loads(row["settings"]), row["settings_revision"]
+
+
+def queue_controls(settings):
+    queue = settings.get("autoQueue")
+    if queue is None:
+        return {"paused": False, "order": [], "held": []}
+    require(isinstance(queue, dict), 400, "autoQueue")
+    paused = queue.get("paused", False)
+    require(type(paused) is bool, 400, "autoQueue.paused")
+    controls = {"paused": paused}
+    for field in ("order", "held"):
+        values = queue.get(field, [])
+        require(isinstance(values, list) and all(
+            isinstance(value, str) and IDENTIFIER.fullmatch(value) for value in values
+        ) and len(set(values)) == len(values), 400, "autoQueue." + field)
+        controls[field] = values
+    return controls
+
+
+def review_task(db, identity, task, user, action):
+    board, _ = identity
+    require(task["state"] == "review", 409, "state")
+    settings, settings_revision = board_settings(db, board)
+    payload = json.loads(task["payload"] or "{}")
+    override = payload.get("reviewModeOverride") or {}
+    mode = override.get("mode") or settings.get("reviewMode")
+    if mode is None:
+        mode = "reviewer" if settings.get("autoReview") is True else "human"
+    require(mode in ("human", "manager", "reviewer", "reviewer-human"), 409, "invalid review mode")
+    independent = mode in ("reviewer", "reviewer-human")
+    revision = task["revision"]
+    if action == "review-approve":
+        require(independent, 409, "review mode")
+        require(user not in (task["run_user"], task["assignee"]), 403, "independent reviewer required")
+        payload["serverReviewApproval"] = {"user": user, "revision": revision, "settingsRevision": settings_revision}
+        db.execute("UPDATE tasks SET payload = ? WHERE board_id = ? AND id = ?", (encode(payload), *identity))
+        return {"revision": revision}
+    if independent:
+        approval = payload.get("serverReviewApproval") or {}
+        require((approval.get("revision"), approval.get("settingsRevision")) == (revision, settings_revision),
+                409, "independent approval required")
+    db.execute("UPDATE tasks SET state = 'done', revision = revision + 1 WHERE board_id = ? AND id = ?", identity)
+    return {"revision": revision + 1}
+
+
+def auto_lease_matches(lease, actor, fence, now):
+    return lease and lease["lease_until"] > now and (lease["user_id"], lease["client_id"], lease["fence"]) == (*actor, fence)
+
+
+def validate_automatic_result(db, identity, actor, run, data, now):
+    board, _ = identity
+    queued = db.execute(
+        "SELECT fence FROM queue WHERE board_id = ? AND task_id = ? AND run_id = ? AND state = 'started'",
+        (*identity, run),
+    ).fetchone()
+    if queued is None:
+        return
+    fence = data.get("autoFence")
+    lease = db.execute("SELECT * FROM auto_leases WHERE board_id = ?", (board,)).fetchone()
+    require(type(fence) is int and queued["fence"] == fence and auto_lease_matches(lease, actor, fence, now),
+            409, "automation ownership changed")
 
 
 def card_fields(db, board, card, data, payload):
@@ -365,6 +440,10 @@ def automation(db, board, actor, role, action, data, now):
             require(target, 404, "client")
         else:
             require(not active, 409, "lease active")
+            if "expectedFence" in data:
+                expected = number(data, "expectedFence", 1)
+                require(lease and (lease["user_id"], lease["client_id"], lease["fence"]) == (*actor, expected),
+                        409, "automation ownership changed")
         fence = lease["fence"] + 1 if lease else 1
         db.execute(
             """INSERT INTO auto_leases VALUES (?, ?, ?, ?, ?)
@@ -374,8 +453,7 @@ def automation(db, board, actor, role, action, data, now):
         )
         return {"fence": fence}
     fence = number(data, "fence", 1)
-    owned = active and (lease["user_id"], lease["client_id"], lease["fence"]) == (*actor, fence)
-    require(owned, 409, "expired or fenced")
+    require(auto_lease_matches(lease, actor, fence, now), 409, "expired or fenced")
     if action == "renew":
         db.execute("UPDATE auto_leases SET lease_until = ? WHERE board_id = ?", (now + LEASE_SECONDS, board))
         return {"fence": fence}
@@ -387,10 +465,30 @@ def automation(db, board, actor, role, action, data, now):
         db.execute("UPDATE boards SET goal = ? WHERE id = ?", (goal, board))
         return {"goal": goal}
     item = identifier(data, "item")
+    if action == "resume":
+        task_id = identifier(data, "id")
+        run = identifier(data, "run")
+        task = db.execute(
+            "SELECT assignee, state, run_user, run_client, run_id FROM tasks WHERE board_id = ? AND id = ?",
+            (board, task_id),
+        ).fetchone()
+        permitted(role, "card.execute")
+        require(task and task["assignee"] == actor[0] and task["state"] == "in_progress" and
+                (task["run_user"], task["run_client"], task["run_id"]) == (*actor, run), 409, "run")
+        updated = db.execute(
+            "UPDATE queue SET fence = ? WHERE board_id = ? AND item = ? AND task_id = ? AND run_id = ? AND state = 'started'",
+            (fence, board, item, task_id, run),
+        ).rowcount
+        require(updated, 409, "unknown or stale dispatch")
+        return {"fence": fence}
     if action in ("claim", "start"):
         task_id = identifier(data, "id") if action == "start" else None
         run_id = identifier(data, "run") if action == "start" else None
         if action == "start":
+            settings, _ = board_settings(db, board)
+            queue = queue_controls(settings)
+            require(settings.get("autoMode") is not False and not queue["paused"] and task_id not in queue["held"],
+                    409, "automatic queue paused")
             current = db.execute(
                 "SELECT state, task_id, run_id, task_revision FROM queue WHERE board_id = ? AND item = ?", (board, item),
             ).fetchone()
@@ -416,7 +514,8 @@ def automation(db, board, actor, role, action, data, now):
         return {"state": "started"}
     require(action == "finish", 404, "action")
     updated = db.execute(
-        "UPDATE queue SET state = 'done' WHERE board_id = ? AND item = ? AND fence = ? AND state = 'started'",
+        """UPDATE queue SET state = 'done'
+           WHERE board_id = ? AND item = ? AND fence = ? AND state = 'started' AND task_id IS NULL""",
         (board, item, fence),
     ).rowcount
     require(updated, 409, "unknown or stale dispatch")
@@ -568,7 +667,7 @@ def dispatch(db, actor, route, data, now):
                 revision = db.execute(
                     "SELECT revision FROM tasks WHERE board_id = ? AND id = ?", (board, task_id),
                 ).fetchone()["revision"]
-                if action == "resume" or not before or before["revision"] != revision:
+                if action in ("resume", "review-approve") or not before or before["revision"] != revision:
                     board_change(db, board, user, action, now, task_id, revision)
             return result
         if category == "auto":
@@ -585,6 +684,7 @@ def dispatch(db, actor, route, data, now):
             revision = number(data, "revision")
             settings = data.get("settings")
             require(isinstance(settings, dict), 400, "settings")
+            queue_controls(settings)
             count = db.execute(
                 """UPDATE boards SET settings = ?, settings_revision = settings_revision + 1
                    WHERE id = ? AND settings_revision = ?""", (encode(settings), board, revision),
@@ -646,18 +746,21 @@ def overview(db, board, actor, member, now):
         """SELECT user_id AS user, client_id AS client, fence, lease_until
            FROM auto_leases WHERE board_id = ? AND lease_until > ?""", (board, now),
     ).fetchone()
+    board_config = json.loads(settings["settings"])
+    queue = queue_controls(board_config)
+    positions = {card: index for index, card in enumerate(queue["order"])}
+    items = [dict(row) for row in db.execute(
+        "SELECT item, state, task_id, task_revision FROM queue WHERE board_id = ? ORDER BY item", (board,),
+    )]
+    items.sort(key=lambda row: positions.get(row["task_id"], len(positions)))
     return {
-        "settings": json.loads(settings["settings"]),
+        "settings": board_config,
         "tags": json.loads(settings["tags"]),
         "settings_revision": settings["settings_revision"],
         "goal": settings["goal"],
         "import_digest": settings["import_digest"],
         "automation": dict(lease) if lease else None,
-        "queue": [
-            dict(row) for row in db.execute(
-                "SELECT item, state, task_id, task_revision FROM queue WHERE board_id = ? ORDER BY item", (board,),
-            )
-        ],
+        "queue": items,
         "permissions": sorted(permissions(member)),
         "actor": dict(zip(("user", "client"), actor)),
         "lease_seconds": LEASE_SECONDS,
@@ -684,7 +787,11 @@ def changes(db, board, data, task=None):
     if task is not None:
         query += " AND task_id = ?"
         params += (task,)
-    return [dict(row) for row in db.execute(query + " ORDER BY seq LIMIT 100", params)]
+    latest = data.get("latest", False)
+    require(type(latest) is bool and (task is not None or not latest), 400, "latest")
+    order = "DESC" if latest else "ASC"
+    result = [dict(row) for row in db.execute(query + f" ORDER BY seq {order} LIMIT 100", params)]
+    return result[::-1] if latest else result
 
 
 def update_policy(db, board, actor, role, action, data, now):
@@ -754,6 +861,10 @@ def import_board(db, board, actor, data, now):
     cards = manifest.get("cards")
     settings = manifest.get("settings")
     require(isinstance(cards, list) and isinstance(settings, dict), 400, "manifest")
+    controls = queue_controls(settings)
+    goal = manifest.get("goal")
+    require(goal is None or isinstance(goal, str) and 0 < len(goal) <= 65536 and "\x00" not in goal, 400, "goal")
+    queued_ids = set(controls["order"]) | set(controls["held"])
     tags = manifest.get("tags", [])
     require(isinstance(tags, list), 400, "tags")
     raw_objects = manifest.get("objects")
@@ -778,10 +889,18 @@ def import_board(db, board, actor, data, now):
         require(isinstance(objects, dict) and all(
             isinstance(checksum, str) and checksum in available_objects for checksum in objects.values()
         ), 400, "attachment reference")
+        payload = dict(card)
+        payload.pop("serverReviewApproval", None)
         db.execute(
             "INSERT INTO tasks (board_id, id, title, revision, state, archived, payload) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (board, card_id, title, revision, state, int(archived), encode(card)),
+            (board, card_id, title, revision, state, int(archived), encode(payload)),
         )
+        if not archived and ((card_id in queued_ids and state in ("draft", "ready", "blocked")) or
+                             (settings.get("autoMode") is True and state == "ready")):
+            db.execute(
+                """INSERT INTO queue (board_id, item, fence, state, task_id, task_revision)
+                   VALUES (?, ?, 0, 'pending', ?, ?)""", (board, card_id, card_id, revision),
+            )
     for card in cards:
         dependencies = card.get("dependencies", [])
         require(isinstance(dependencies, list) and all(
@@ -789,8 +908,8 @@ def import_board(db, board, actor, data, now):
             for dependency in dependencies
         ), 400, "dependency reference")
     db.execute(
-        "UPDATE boards SET settings = ?, tags = ?, settings_revision = 1, import_digest = ? WHERE id = ?",
-        (encode(settings), encode(tags), expected, board),
+        "UPDATE boards SET settings = ?, tags = ?, settings_revision = 1, import_digest = ?, goal = ? WHERE id = ?",
+        (encode(settings), encode(tags), expected, goal, board),
     )
     db.executemany(
         "DELETE FROM objects WHERE board_id = ? AND sha256 = ? AND published = 0",

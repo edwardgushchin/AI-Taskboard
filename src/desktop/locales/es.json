@@ -1,4 +1,5 @@
 {
+  "server.history_recent": "Eventos más recientes del servidor",
   "server.manager_failed": "Mensaje guardado. El gestor no pudo responder.",
   "server.open": "Abrir tableros del servidor",
   "server.title": "Tableros del servidor",

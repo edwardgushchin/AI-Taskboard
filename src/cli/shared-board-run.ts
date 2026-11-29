@@ -1,11 +1,11 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { TaskboardError } from "./model.ts";
-import { sha256, writeAtomic } from "./storage.ts";
+import { sha256, withRuntimeLock, writeAtomic } from "./storage.ts";
 import { sharedBoardRequest } from "./shared-board.ts";
 
 const identifier = /^[a-z0-9_-]{1,64}$/i;
@@ -15,7 +15,9 @@ interface LocalRun {
   project: string;
   fence?: number;
   revision: number;
-  phase: "start" | "working" | "finished";
+  phase: "start" | "launching" | "working" | "finished";
+  workerPid?: number;
+  automation?: { item: string; fence: number };
 }
 
 function objectReply(value: unknown): Record<string, unknown> {
@@ -40,6 +42,37 @@ function isTransient(error: unknown) {
 function leaseConflict(error: unknown) {
   return error instanceof TaskboardError && error.code === "SERVER_REJECTED" &&
     (error.details as { reason?: string })?.reason === "expired or fenced";
+}
+
+function automationConflict(error: unknown) {
+  return error instanceof TaskboardError && error.code === "SERVER_REJECTED" &&
+    (error.details as { reason?: string })?.reason === "automation ownership changed";
+}
+
+function processExists(pid: number) {
+  if (!Number.isSafeInteger(pid) || pid < 1) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+    throw error;
+  }
+}
+
+function claimController(root: string, guard: string) {
+  withRuntimeLock(root, () => {
+    let saved: string | undefined;
+    try {
+      saved = readFileSync(guard, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    if (saved !== undefined && (!/^[1-9][0-9]*$/.test(saved) || processExists(Number(saved)))) {
+      throw new TaskboardError("EXECUTION_ALREADY_LOCAL", "The existing local controller is still active or cannot be identified.");
+    }
+    writeAtomic(guard, String(process.pid));
+  });
 }
 
 export async function runSharedCard(project: string, board: string, input: Record<string, unknown>) {
@@ -67,12 +100,7 @@ export async function runSharedCard(project: string, board: string, input: Recor
   const name = sha256(Buffer.from(JSON.stringify([origin, board, actor.user, actor.client, id])));
   const statePath = join(stateRoot, name + ".json");
   const guard = statePath + ".active";
-  try {
-    writeFileSync(guard, String(process.pid), { flag: "wx", mode: 0o600 });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    throw new TaskboardError("EXECUTION_ALREADY_LOCAL", "A local worker already owns this card or needs recovery.");
-  }
+  claimController(stateRoot, guard);
   const shutdown = new AbortController();
   const stop = () => shutdown.abort();
   process.once("SIGINT", stop);
@@ -88,6 +116,12 @@ export async function runSharedCard(project: string, board: string, input: Recor
     if (state.project !== worktree) {
       throw new TaskboardError("EXECUTION_DIRECTORY_CHANGED", "Continue from the original local working directory.");
     }
+    if (typeof item === "string" && (!state.automation || state.automation.item === item)) {
+      state.automation = { item, fence: Number(autoFence) };
+    } else if (item !== undefined) {
+      throw new TaskboardError("INVALID_INPUT", "Continue with the original automatic queue item.");
+    }
+    const finishedRetry = state.phase === "finished";
     const save = () => writeAtomic(statePath, JSON.stringify(state));
     save();
     const request = (action: string, details: Record<string, unknown> = {}) =>
@@ -97,27 +131,61 @@ export async function runSharedCard(project: string, board: string, input: Recor
       state.fence = responseNumber(lease.fence);
       save();
     };
+    const renewAutomation = async (bindRun = false) => {
+      const automation = state.automation;
+      if (!automation) return;
+      try {
+        await sharedBoardRequest(base + "/auto/renew", { fence: automation.fence }, shutdown.signal);
+        if (bindRun) {
+          await sharedBoardRequest(base + "/auto/resume", {
+            id, item: automation.item, run: state.run, fence: automation.fence,
+          }, shutdown.signal);
+        }
+        return;
+      } catch (error) {
+        if (!leaseConflict(error)) throw error;
+      }
+      const current = objectReply(await sharedBoardRequest(base + "/overview", {}, shutdown.signal));
+      const lease = current.automation ? objectReply(current.automation) : undefined;
+      if (lease && (lease.user !== actor.user || lease.client !== actor.client ||
+                    lease.fence !== automation.fence + 1)) {
+        throw new TaskboardError("AUTOMATION_OWNED", "This execution is still tied to its original client. Automatic mode belongs to another client.");
+      }
+      const permission = lease ?? objectReply(await sharedBoardRequest(base + "/auto/acquire", {
+        expectedFence: automation.fence,
+      }, shutdown.signal));
+      const fence = responseNumber(permission.fence);
+      await sharedBoardRequest(base + "/auto/resume", { id, item: automation.item, run: state.run, fence }, shutdown.signal);
+      automation.fence = fence;
+      save();
+    };
     if (state.phase === "start") {
+      const automation = state.automation;
       const started = objectReply(await sharedBoardRequest(
-        item === undefined ? base + "/tasks/start" : base + "/auto/start",
-        { id, run: state.run, revision, ...(item === undefined ? {} : { item, fence: autoFence }) },
+        automation ? base + "/auto/start" : base + "/tasks/start",
+        { id, run: state.run, revision, ...(automation ? { item: automation.item, fence: automation.fence } : {}) },
         shutdown.signal,
       ));
       state.fence = responseNumber(started.fence);
       state.revision = responseNumber(started.revision);
       state.phase = "working";
       save();
-    } else if (state.phase === "working") {
+    } else if (state.phase === "launching" || state.phase === "working") {
+      if (state.workerPid !== undefined && processExists(state.workerPid)) {
+        throw new TaskboardError("EXECUTION_ALREADY_LOCAL", "The previous local worker is still running.");
+      }
       if (!resumeLocal) {
         throw new TaskboardError("EXECUTION_INTERRUPTED",
           "Check whether the previous local process stopped, then retry with resumeLocal: true.");
       }
+      await renewAutomation();
       try {
         await request("renew", { fence: state.fence });
       } catch (error) {
         if (!leaseConflict(error)) throw error;
         await resume();
       }
+      state.phase = "working";
     }
     if (state.phase === "working") {
       const env = { ...process.env };
@@ -125,20 +193,33 @@ export async function runSharedCard(project: string, board: string, input: Recor
       delete env.AI_TASKBOARD_SERVER_URL;
       env.AI_TASKBOARD_EXECUTION_CARD = id;
       env.AI_TASKBOARD_EXECUTION_BOARD = board;
+      state.phase = "launching";
+      delete state.workerPid;
+      save();
       const worker = spawn(program, args, {
         cwd: worktree, env, signal: shutdown.signal, stdio: ["ignore", process.stderr, process.stderr],
       });
-      let exit: { code: number | null } | undefined;
+      let exit: { code: number | null; saveError?: unknown } | undefined;
       const workerClosed = new AbortController();
       const complete = new Promise<void>(resolve => {
         worker.once("error", () => { exit = { code: null }; });
         worker.once("close", code => {
           exit ??= { code };
+          delete state.workerPid;
+          state.phase = exit.code === 0 ? "finished" : "working";
+          try {
+            save();
+          } catch (error) {
+            exit.saveError = error;
+          }
           workerClosed.abort();
           resolve();
         });
       });
       try {
+        state.phase = "working";
+        state.workerPid = worker.pid;
+        save();
         while (!exit) {
           try {
             await delay(2500, undefined, { signal: AbortSignal.any([shutdown.signal, workerClosed.signal]) });
@@ -146,11 +227,12 @@ export async function runSharedCard(project: string, board: string, input: Recor
             if (!workerClosed.signal.aborted) throw error;
           }
           if (exit) break;
-          if (item !== undefined) {
-            try {
-              await sharedBoardRequest(base + "/auto/renew", { fence: autoFence }, shutdown.signal);
-            } catch (error) {
-              if (!leaseConflict(error) && !isTransient(error)) throw error;
+          try {
+            await renewAutomation();
+          } catch (error) {
+            if (!isTransient(error) && !leaseConflict(error) && !automationConflict(error) &&
+                !(error instanceof TaskboardError && error.code === "AUTOMATION_OWNED")) {
+              throw error;
             }
           }
           try {
@@ -173,25 +255,27 @@ export async function runSharedCard(project: string, board: string, input: Recor
           await complete;
         }
       }
+      if (exit?.saveError !== undefined) throw exit.saveError;
       if (exit?.code !== 0) {
         throw new TaskboardError("LOCAL_EXECUTION_FAILED", "The worker did not finish successfully.", { exit: exit?.code });
       }
-      state.phase = "finished";
-      save();
     }
+    const finishRevision = finishedRetry ? Math.max(Number(revision), state.revision) : state.revision;
     for (;;) {
       try {
         const receipt = await request("finish", {
-          revision: state.revision,
+          revision: finishRevision,
           fence: state.fence,
+          autoFence: state.automation?.fence,
           result: { summary: "The local executor reported successful completion." },
         });
         rmSync(statePath);
         return receipt;
       } catch (error) {
-        if (leaseConflict(error)) {
+        if (leaseConflict(error) || automationConflict(error) && state.automation) {
           try {
-            await resume();
+            if (leaseConflict(error)) await resume();
+            else await renewAutomation(true);
             continue;
           } catch (recovery) {
             if (!isTransient(recovery)) throw recovery;
@@ -205,7 +289,7 @@ export async function runSharedCard(project: string, board: string, input: Recor
   } finally {
     process.off("SIGINT", stop);
     process.off("SIGTERM", stop);
-    rmSync(guard);
+    withRuntimeLock(stateRoot, () => rmSync(guard));
   }
 }
 
@@ -217,6 +301,10 @@ export async function drainSharedQueue(project: string, board: string, input: Re
   const completed: string[] = [];
   for (;;) {
     const overview = objectReply(await sharedBoardRequest(base + "/overview", {}));
+    const settings = objectReply(overview.settings);
+    const controls = settings.autoQueue ? objectReply(settings.autoQueue) : undefined;
+    if (settings.autoMode === false || controls?.paused === true) return { completed };
+    const held = Array.isArray(controls?.held) ? controls.held : [];
     const actor = objectReply(overview.actor);
     const lease = overview.automation ? objectReply(overview.automation) : undefined;
     if (lease && (lease.user !== actor.user || lease.client !== actor.client)) {
@@ -227,7 +315,7 @@ export async function drainSharedQueue(project: string, board: string, input: Re
     const queue = overview.queue as Array<Record<string, unknown>>;
     let candidate;
     for (const row of queue) {
-      if (row.state !== "pending") continue;
+      if (row.state !== "pending" || held.includes(row.task_id)) continue;
       const card = cards.find(card => card.id === row.task_id && card.revision === row.task_revision &&
         card.state === "ready" && card.assignee === actor.user);
       if (card) {

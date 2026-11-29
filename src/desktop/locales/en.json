@@ -1,4 +1,5 @@
 {
+  "server.history_recent": "Latest server events",
   "server.manager_failed": "Message saved. The manager could not reply.",
   "server.open": "Open server boards",
   "server.title": "Server boards",

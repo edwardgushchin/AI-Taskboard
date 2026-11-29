@@ -203,8 +203,8 @@ async function api(port, key, route, payload = {}, status = 200) {
   return response.json();
 }
 
-function card(page) {
-  return page.locator('article[data-card-id="T-0001"]');
+function card(page, id = "T-0001") {
+  return page.locator(`article[data-card-id="${id}"]`);
 }
 
 async function field(page, name) {
@@ -221,15 +221,113 @@ async function fileHashes(files) {
   return hashes.join("");
 }
 
+async function openLocalBoard(client) {
+  const project = join(temp, "local-board");
+  await mkdir(project);
+  const cli = join(appRoot, "src", "cli", "main.ts");
+  const localCli = (action, input) => run(process.execPath, [
+    "--disable-warning=ExperimentalWarning", cli, "--project", project, "--json", action, "--stdin",
+  ], { input: JSON.stringify(input) });
+  localCli("init", { boardType: "manual" });
+  const title = "Local card from disk after server login";
+  localCli("create", { title });
+
+  // Only supply the folder selected by the OS dialog. The button, IPC and local CLI remain unchanged.
+  await client.app.evaluate(({ dialog }, folder) => {
+    const original = dialog.showOpenDialog;
+    dialog.showOpenDialog = async (_window, options) => {
+      dialog.showOpenDialog = original;
+      if (!options.properties.includes("openDirectory")) {
+        throw new Error("Expected the normal folder picker.");
+      }
+      return { canceled: false, filePaths: [folder] };
+    };
+  }, project);
+  await client.main.locator("#welcome-open").click();
+  await client.main.getByText(title, { exact: true }).waitFor();
+  assert.equal(await client.main.locator("#welcome-server").isVisible(), false);
+  await client.page.locator("#board-content").waitFor();
+  assert.equal(await client.page.getByText(title, { exact: true }).count(), 0);
+}
+
+async function verifySharedViews(admin, request, task, shared, alpha, beta) {
+  const settings = { name: "Shared verification board", archiveAfterDays: 37 };
+  const overview = await admin(shared + "/overview");
+  await request(alpha, shared + "/settings/replace", { revision: overview.settings_revision, settings });
+  for (const client of [alpha, beta]) {
+    await client.page.getByText("Board settings", { exact: true }).click();
+    const visible = client.page.locator("#settings");
+    await visible.waitFor();
+    await wait(async () => JSON.parse(await visible.textContent()).name === settings.name, "Board settings did not update.");
+    assert.deepEqual(JSON.parse(await visible.textContent()), settings);
+  }
+
+  const archivedId = "T-0090";
+  await admin(task + "new", { id: archivedId, title: "Common archive fixture" });
+  await request(alpha, task + "cancel", { id: archivedId, revision: 1 });
+  await request(alpha, task + "archive", { id: archivedId, revision: 2 });
+  const archiveViews = [];
+  for (const client of [alpha, beta]) {
+    await client.page.locator("#archive").check();
+    const archived = card(client.page, archivedId);
+    await archived.getByText("T-0090 · Common archive fixture", { exact: true }).waitFor();
+    const fields = await archived.locator("dl").textContent();
+    assert.match(fields, /Cancelled.*Revision3/s);
+    archiveViews.push(fields);
+    await client.page.locator("#archive").uncheck();
+    await archived.waitFor({ state: "detached" });
+  }
+  assert.equal(archiveViews[0], archiveViews[1]);
+  report.push("Оба окна прочитали одинаковые настройки (название и срок архивации) и архивную карточку с одинаковыми полями. Изменения отправил первый клиент.");
+
+  const historyId = "T-0100";
+  await admin(task + "new", { id: historyId, title: "Long history fixture" });
+  for (let revision = 1; revision <= 101; revision++) {
+    await admin(task + "edit", { id: historyId, revision, title: "History edit " + revision });
+  }
+  const firstPage = await admin(shared + "/history", { id: historyId, after: 0 });
+  assert.equal(firstPage.length, 100);
+  const historyViews = [];
+  for (const client of [alpha, beta]) {
+    const view = card(client.page, historyId).locator("details").filter({ has: client.page.getByText("History", { exact: true }) });
+    await view.locator("summary").click();
+    await view.getByText(/ · edit · operator · 102$/).waitFor();
+    historyViews.push(view);
+  }
+  await request(alpha, task + "edit", { id: historyId, revision: 102, title: "Latest edit after page one" });
+  const freshPage = await admin(shared + "/history", { id: historyId, after: 0, latest: true });
+  assert.equal(freshPage.at(-1).revision, 103);
+  assert.ok(freshPage.at(-1).seq > firstPage.at(-1).seq);
+  for (const view of historyViews) {
+    await view.getByText(/ · edit · operator · 103$/).waitFor();
+    assert.equal(await view.locator("ol").last().locator("li").count(), 100);
+  }
+  report.push("Оба окна показали в раскрытой истории событие ревизии 103 без повторного открытия. Серверный курсор события выше границы первых 100 записей.");
+}
+
 try {
   await mkdir(output, { recursive: true });
   const { electron, version: playwrightVersion } = await dependency();
   const manager = await managerFixture();
   const base = run("git", ["rev-parse", "HEAD"]);
-  const files = run("git", [
+  const tree = run("git", ["rev-parse", "HEAD^{tree}"]);
+  const changed = run("git", [
     "ls-files", "--modified", "--others", "--exclude-standard", "--",
     "src/desktop", "src/cli", "scripts/board-storage-prototype", "scripts/check-shared-board.mjs",
   ]).split(/\r?\n/).filter(Boolean);
+  const files = [...new Set([
+    "scripts/board-storage-prototype/board_database.py",
+    "scripts/board-storage-prototype/server.py",
+    "scripts/board-storage-prototype/server.sql",
+    "scripts/check-shared-board.mjs",
+    "src/cli/main.ts",
+    "src/desktop/main.ts",
+    "src/desktop/server-boards.html",
+    "src/desktop/server-boards.js",
+    "src/desktop/server-boards.ts",
+    "src/desktop/locales/en.json",
+    ...changed,
+  ])].sort();
   await mkdir(appRoot);
   const excludedLibrary = join(root, "src", "experts", "library");
   await cp(join(root, "src"), join(appRoot, "src"), {
@@ -351,6 +449,14 @@ try {
   await ownerText.filter({ hasText: "operator · alpha-client" }).waitFor();
   const currentOwner = (await admin(shared + "/overview")).automation;
   await request(alpha, shared + "/auto/claim", { item: "queue-once", fence: currentOwner.fence });
+  const transferredId = "T-0040";
+  const nextId = "T-0041";
+  for (const [id, title] of [[transferredId, "Pre-transfer execution"], [nextId, "New owner execution"]]) {
+    await admin(task + "new", { id, title });
+    await admin(task + "assign", { id, revision: 1, assignee: "operator" });
+  }
+  const originalRun = { id: transferredId, item: "active-item", run: "active-run", revision: 2, fence: currentOwner.fence };
+  const activeTask = await request(alpha, shared + "/auto/start", originalRun);
   const transfer = alpha.page.locator("#transfer-owner");
   await transfer.locator("summary").click();
   await transfer.locator('[name="user"]').fill("operator");
@@ -358,11 +464,37 @@ try {
   await transfer.locator("button").click();
   await beta.page.locator("#owner").filter({ hasText: "operator · beta-client" }).waitFor();
   const nextOwner = (await admin(shared + "/overview")).automation;
+  const transferredCard = async () => (await admin(shared + "/snapshot")).find(row => row.id === transferredId);
+  const queuedItem = async () => (await admin(shared + "/overview")).queue.find(row => row.item === originalRun.item);
+  const stale = {
+    id: transferredId, run: originalRun.run, revision: activeTask.revision,
+    fence: activeTask.fence, autoFence: currentOwner.fence,
+  };
+  assert.equal((await request(alpha, task + "renew", stale)).fence, activeTask.fence);
+  const before = await transferredCard();
+  const queueBefore = await queuedItem();
+  assert.equal(before.holder, "alpha-client");
+  assert.equal(queueBefore.state, "started");
+  assert.equal((await request(alpha, task + "finish", { ...stale, result: { summary: "Stale result" } }, 409)).error,
+    "automation ownership changed");
+  assert.deepEqual(await transferredCard(), before);
+  assert.deepEqual(await queuedItem(), queueBefore);
   await request(alpha, shared + "/auto/claim", { item: "not-allowed", fence: currentOwner.fence }, 409);
   await request(beta, shared + "/auto/claim", { item: "queue-once", fence: nextOwner.fence }, 409);
-  await request(beta, shared + "/auto/claim", { item: "next-item", fence: nextOwner.fence });
+  await request(beta, shared + "/auto/start", {
+    ...originalRun, revision: activeTask.revision, fence: nextOwner.fence, run: "duplicate-active-run",
+  }, 409);
+  const nextRun = { id: nextId, item: "next-item", run: "new-queue-run", revision: 2, fence: nextOwner.fence };
+  const nextStarted = await request(beta, shared + "/auto/start", nextRun);
+  await request(beta, task + "finish", {
+    id: nextId, run: nextRun.run, revision: nextStarted.revision,
+    fence: nextStarted.fence, autoFence: nextOwner.fence, result: { summary: "New owner result" },
+  });
+  assert.equal((await admin(shared + "/overview")).queue.find(row => row.item === nextRun.item).state, "done");
   assert.equal((await admin("boards/zeta/overview")).automation, null);
-  report.push("Передача авторежима через окно стала видна второму клиенту. Прежний fence и повтор элемента получили 409. Новый владелец взял следующий элемент. На второй доске владелец не изменился.");
+  report.push("Передача авторежима через окно отклонила сдачу уже запущенной карточки старым владельцем с кодом 409. Его рабочий fence оставался действующим, карточка и элемент сохранили прежнее состояние. Новый владелец получил отказ на повтор и успешно сдал другую карточку. На второй доске владелец не изменился.");
+
+  await verifySharedViews(admin, request, task, shared, alpha, beta);
 
   await request(alpha, shared + "/private/append", { body: "Alpha private QA note" });
   await request(beta, shared + "/private/append", { body: "Beta private QA note" });
@@ -396,6 +528,8 @@ try {
     await client.page.locator("#board-content").waitFor();
     assert.equal(await client.page.locator("#connection").isVisible(), false);
   }
+  await openLocalBoard(alpha);
+  report.push("После входа на сервер первое основное окно открыло отдельную локальную доску с диска через штатную кнопку. Стенд подставил только выбранную в системном диалоге папку, IPC и чтение выполнило приложение. Локальная карточка появилась в основном окне, серверная доска осталась открыта отдельно.");
   await admin("server/accounts/revoke", { user: "operator", client: "beta-client" });
   await beta.page.locator("#connection").waitFor();
   assert.equal(await beta.page.locator("#board-content").isVisible(), false);
@@ -418,7 +552,7 @@ try {
     "node scripts/check-shared-board.mjs .tasks/qa",
     "\`\`\`",
     "",
-    `Git HEAD при снятии: \`${base}\`. Хеши ниже вычислены по сырым байтам файлов в изолированной копии. Сравнивать после checkout с теми же преобразованиями концов строк.`,
+    `Git HEAD при снятии — \`${base}\`, дерево HEAD — \`${tree}\`. ${changed.length ? "Для прогона использованы также изменения рабочей папки." : "Проверенные исходники получены из checkout этого коммита."} Хеши ниже вычислены по сырым байтам файлов в изолированной копии. Для сравнения используйте те же преобразования концов строк.`,
     "",
     "| Файл | SHA-256 |",
     "| --- | --- |",

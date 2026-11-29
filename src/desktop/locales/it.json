@@ -1,4 +1,5 @@
 {
+  "server.history_recent": "Ultimi eventi del server",
   "server.manager_failed": "Messaggio salvato. Il gestore non ha potuto rispondere.",
   "server.open": "Apri bacheche del server",
   "server.title": "Bacheche del server",
