@@ -252,6 +252,10 @@ def task_operation(db, board, actor, role, action, data, now, *, allow_start_rep
         return {"state": "review"}
     require(task["state"] == "in_progress" and original_run == (user, client, run), 409, "run")
     if action == "resume":
+        previous = number(data, "fence", 1) if "fence" in data else None
+        require(previous is None or previous <= task["fence"], 409, "expired or fenced")
+        if previous is not None and previous < task["fence"] and task["lease_until"] > now:
+            return {"fence": task["fence"]}
         require(now >= task["lease_until"], 409, "lease active")
         db.execute(
             """UPDATE tasks SET fence = fence + 1, lease_until = ?
@@ -429,6 +433,7 @@ def automation(db, board, actor, role, action, data, now):
         )
         return {"item": item}
     if action in ("acquire", "transfer"):
+        recovery_fence = None
         if action == "transfer":
             user = identifier(data, "user")
             client = identifier(data, "client")
@@ -437,12 +442,19 @@ def automation(db, board, actor, role, action, data, now):
                 "SELECT 1 FROM clients WHERE user_id = ? AND id = ? AND key_hash IS NOT NULL", (user, client)
             ).fetchone()
             require(target, 404, "client")
+        elif "expectedFence" in data:
+            recovery_fence = number(data, "expectedFence", 1)
+            recovery = db.execute(
+                "SELECT expected_fence FROM auto_lease_recovery WHERE board_id = ?", (board,),
+            ).fetchone()
+            require(lease and (lease["user_id"], lease["client_id"]) == actor, 409, "automation ownership changed")
+            repeated = recovery and recovery["expected_fence"] == recovery_fence
+            require(repeated or lease["fence"] == recovery_fence, 409, "automation ownership changed")
+            if repeated and active:
+                return {"fence": lease["fence"]}
+            require(not active, 409, "lease active")
         else:
             require(not active, 409, "lease active")
-            if "expectedFence" in data:
-                expected = number(data, "expectedFence", 1)
-                require(lease and (lease["user_id"], lease["client_id"], lease["fence"]) == (*actor, expected),
-                        409, "automation ownership changed")
         fence = lease["fence"] + 1 if lease else 1
         db.execute(
             """INSERT INTO auto_leases VALUES (?, ?, ?, ?, ?)
@@ -450,6 +462,14 @@ def automation(db, board, actor, role, action, data, now):
                client_id = excluded.client_id, fence = excluded.fence, lease_until = excluded.lease_until""",
             (board, user, client, fence, now + LEASE_SECONDS),
         )
+        if recovery_fence is None:
+            db.execute("DELETE FROM auto_lease_recovery WHERE board_id = ?", (board,))
+        else:
+            db.execute(
+                """INSERT INTO auto_lease_recovery VALUES (?, ?)
+                   ON CONFLICT(board_id) DO UPDATE SET expected_fence = excluded.expected_fence""",
+                (board, recovery_fence),
+            )
         return {"fence": fence}
     fence = number(data, "fence", 1)
     require(auto_lease_matches(lease, actor, fence, now), 409, "expired or fenced")
@@ -663,14 +683,15 @@ def dispatch(db, actor, route, data, now):
             require(action in CARD_ACTIONS, 404, "action")
             task_id = identifier(data, "id")
             before = db.execute(
-                "SELECT revision FROM tasks WHERE board_id = ? AND id = ?", (board, task_id),
+                "SELECT revision, fence FROM tasks WHERE board_id = ? AND id = ?", (board, task_id),
             ).fetchone()
             result = task_operation(db, board, actor, role, action, data, now)
             if action != "renew":
                 revision = db.execute(
                     "SELECT revision FROM tasks WHERE board_id = ? AND id = ?", (board, task_id),
                 ).fetchone()["revision"]
-                if action in ("resume", "review-approve") or not before or before["revision"] != revision:
+                if (action == "review-approve" or not before or before["revision"] != revision or
+                        action == "resume" and before["fence"] != result["fence"]):
                     board_change(db, board, user, action, now, task_id, revision)
             return result
         if category == "auto":

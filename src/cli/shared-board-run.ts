@@ -131,7 +131,7 @@ export async function runSharedCard(project: string, board: string, input: Recor
     const request = (action: string, details: Record<string, unknown> = {}) =>
       sharedBoardRequest(base + "/tasks/" + action, { id, run: state.run, ...details }, shutdown.signal);
     const resume = async () => {
-      const lease = objectReply(await request("resume"));
+      const lease = objectReply(await request("resume", { fence: state.fence }));
       state.fence = responseNumber(lease.fence);
       save();
     };
@@ -149,15 +149,15 @@ export async function runSharedCard(project: string, board: string, input: Recor
       } catch (error) {
         if (!leaseConflict(error)) throw error;
       }
-      const current = objectReply(await sharedBoardRequest(base + "/overview", {}, shutdown.signal));
-      const lease = current.automation ? objectReply(current.automation) : undefined;
-      if (lease && (lease.user !== actor.user || lease.client !== actor.client ||
-                    lease.fence !== automation.fence + 1)) {
-        throw new TaskboardError("AUTOMATION_OWNED", "This execution is still tied to its original client. Automatic mode belongs to another client.");
+      let permission;
+      try {
+        permission = objectReply(await sharedBoardRequest(base + "/auto/acquire", {
+          expectedFence: automation.fence,
+        }, shutdown.signal));
+      } catch (error) {
+        if (!automationConflict(error)) throw error;
+        throw new TaskboardError("AUTOMATION_OWNED", "Automatic mode has changed ownership since this execution started.");
       }
-      const permission = lease ?? objectReply(await sharedBoardRequest(base + "/auto/acquire", {
-        expectedFence: automation.fence,
-      }, shutdown.signal));
       const fence = responseNumber(permission.fence);
       if (mode !== "starting") {
         await sharedBoardRequest(base + "/auto/resume", {

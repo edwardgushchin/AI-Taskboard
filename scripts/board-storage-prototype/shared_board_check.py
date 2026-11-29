@@ -138,29 +138,54 @@ def wait_until(check, seconds):
     raise AssertionError("Expected condition timed out.")
 
 
-def check_worker_reconnection(worktree, address, token, admin):
+def check_worker_reconnection(worktree, address, token, admin, automatic=False):
     route = "boards/worker"
-    card_id = "T-9005"
+    card_id = "T-9008" if automatic else "T-9005"
     admin.call(route + "/tasks/new", id=card_id, title="Network recovery fixture")
     admin.call(route + "/tasks/assign", id=card_id, revision=1, assignee="operator")
     second_key = admin.call("server/accounts/key", user="operator", client="second-pc")["key"]
-    marker = worktree / "started"
-    release = worktree / "release"
-    script = worktree / "recover.cjs"
+    options = {"id": card_id, "revision": 2, "executable": which("node")}
+    suffix = "auto" if automatic else "manual"
+    marker = worktree / f"started-{suffix}"
+    release = worktree / f"release-{suffix}"
+    finished = worktree / f"finished-{suffix}"
+    script = worktree / f"recover-{suffix}.cjs"
     script.write_text(
         'const fs = require("node:fs");\n'
-        'fs.appendFileSync("started", "run\\n");\n'
-        'const timer = setInterval(() => { if (fs.existsSync("release")) clearInterval(timer); }, 100);\n',
+        f'fs.appendFileSync("{marker.name}", process.pid + "\\n");\n'
+        'const timer = setInterval(() => {\n'
+        f'  if (fs.existsSync("{release.name}")) {{\n'
+        f'    fs.writeFileSync("{finished.name}", String(process.pid));\n'
+        '    clearInterval(timer);\n'
+        '  }\n'
+        '}, 100);\n',
         encoding="utf-8",
     )
+    options["args"] = [str(script)]
+    if automatic:
+        item = admin.call(route + "/auto/enqueue", id=card_id, revision=2)["item"]
+        lease = admin.call(route + "/overview")["automation"] or admin.call(route + "/auto/acquire")
+        options.update(item=item, autoFence=lease["fence"])
+
+    resumed = Event()
+    attempts = []
+
+    def drop_resume(path, status, body):
+        if path != "/" + route + "/tasks/resume" or status != 200:
+            return False
+        attempts.append(json.loads(body))
+        if len(attempts) == 1:
+            resumed.set()
+            return True
+        return False
 
     def card():
         return next(row for row in admin.call(route + "/snapshot") if row["id"] == card_id)
 
-    with relay(address) as (gateway, disconnected), ThreadPoolExecutor(max_workers=1) as pool:
+    with relay(address, drop_resume) as (gateway, disconnected), ThreadPoolExecutor(max_workers=1) as pool:
         worker = pool.submit(
             cli, worktree, "server-run", "worker", address=gateway, token=token,
-            data={"id": card_id, "revision": 2, "executable": which("node"), "args": [str(script)]},
+            data=options,
         )
         try:
             wait_until(marker.exists, 6)
@@ -171,14 +196,22 @@ def check_worker_reconnection(worktree, address, token, admin):
             with clients(address, [second_key]) as (second,):
                 second.call(route + "/tasks/start", expected=409, id=card_id, revision=3, run="different-machine")
             disconnected.clear()
-            wait_until(lambda: card()["holder"] == "setup", 7)
+            assert resumed.wait(9)
+            assert card()["holder"] == "setup"
+            wait_until(lambda: len(attempts) == 2, 7)
+            assert attempts[0] == attempts[1] and attempts[0]["fence"] == 1
         finally:
             release.touch()
             disconnected.clear()
         assert worker.result(timeout=8) == {"state": "review"}
-    assert marker.read_text(encoding="utf-8").splitlines() == ["run"]
+    assert marker.read_text(encoding="utf-8").splitlines() == [finished.read_text()]
     assert card()["state"] == "review"
-    print("PASS: original CLI process survived loss of transport and reacquired the lock without a second launch")
+    history = admin.call(route + "/history", id=card_id, after=0)
+    assert sum(event["kind"] == "resume" for event in history) == 1
+    if automatic:
+        queue = admin.call(route + "/overview")["queue"]
+        assert next(row for row in queue if row["item"] == item)["state"] == "done"
+    print(f"PASS: {suffix} CLI kept the same worker after a committed resume response was dropped")
 
 
 def check_worker(project, address, key, admin):
@@ -206,6 +239,7 @@ def check_worker(project, address, key, admin):
     assert [card["state"] for card in admin.call(route + "/snapshot")] == ["review", "review"]
     assert admin.call(route + "/overview")["queue"][0]["state"] == "done"
     check_worker_reconnection(worktree, address, key, admin)
+    check_worker_reconnection(worktree, address, key, admin, automatic=True)
     check_worker_crash(worktree, address, key, admin)
     check_worker_revision(worktree, address, key, admin)
     state = project.parent.joinpath("profile", ".ai-taskboard", "shared-executions")
@@ -405,9 +439,19 @@ def check_lost_start_reply(root, address, key, admin, automatic, transferred=Fal
         options.update(id="T-1", revision=2)
         expected = {"state": "review"}
     committed = Event()
+    acquired_again = Event()
     requests = []
+    acquisitions = []
 
     def drop_first_reply(path, status, body):
+        if path == "/" + route + "/auto/acquire" and status == 200:
+            data = json.loads(body)
+            if "expectedFence" in data:
+                acquisitions.append(data["expectedFence"])
+                if len(acquisitions) == 1:
+                    disconnected.set()
+                    acquired_again.set()
+                    return True
         if path != "/" + route + "/" + action or status != 200:
             return False
         requests.append(json.loads(body))
@@ -425,13 +469,19 @@ def check_lost_start_reply(root, address, key, admin, automatic, transferred=Fal
             card = admin.call(route + "/snapshot")[0]
             assert (card["state"], card["holder"], card["revision"]) == ("in_progress", "setup", 3)
             assert not started.exists()
-            if transferred:
-                admin.call(route + "/auto/transfer", user="operator", client="new-owner")
-            elif automatic:
+            if automatic:
                 admin.call(route + "/tasks/edit", id="T-1", title="Edited before start reply", revision=3)
                 admin.call(route + "/settings/replace", revision=0, settings={"autoQueue": {"paused": True}})
                 wait_until(lambda: admin.call(route + "/snapshot")[0]["holder"] is None, LEASE_SECONDS + 4)
                 assert admin.call(route + "/overview")["automation"] is None
+                disconnected.clear()
+                assert acquired_again.wait(9)
+                assert admin.call(route + "/overview")["automation"]["fence"] == requests[0]["fence"] + 1
+                if transferred:
+                    admin.call(route + "/auto/transfer", user="operator", client="new-owner")
+                else:
+                    wait_until(lambda: admin.call(route + "/overview")["automation"] is None, LEASE_SECONDS + 4)
+                assert not started.exists()
         finally:
             disconnected.clear()
         receipt = result.result(timeout=12)
@@ -446,7 +496,8 @@ def check_lost_start_reply(root, address, key, admin, automatic, transferred=Fal
     assert requests[0]["revision"] == requests[1]["revision"] == 2
     assert started.read_text().splitlines() == ["worker"]
     if automatic:
-        assert requests[1]["fence"] == requests[0]["fence"] + 1
+        assert acquisitions == [requests[0]["fence"]] * 2
+        assert requests[1]["fence"] == requests[0]["fence"] + 2
         assert requests[1]["item"] == requests[0]["item"] == item
         assert admin.call(route + "/overview")["queue"][0]["state"] == "done"
     assert admin.call(route + "/snapshot")[0]["state"] == "review"
