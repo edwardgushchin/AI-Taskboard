@@ -116,6 +116,10 @@ export async function runSharedCard(project: string, board: string, input: Recor
     if (state.project !== worktree) {
       throw new TaskboardError("EXECUTION_DIRECTORY_CHANGED", "Continue from the original local working directory.");
     }
+    if (state.phase === "launching") {
+      throw new TaskboardError("EXECUTION_LAUNCH_UNKNOWN",
+        "The controller stopped during local launch. The previous worker outcome is unknown. Resolve the card on the server without restarting this execution.");
+    }
     if (typeof item === "string" && (!state.automation || state.automation.item === item)) {
       state.automation = { item, fence: Number(autoFence) };
     } else if (item !== undefined) {
@@ -131,12 +135,12 @@ export async function runSharedCard(project: string, board: string, input: Recor
       state.fence = responseNumber(lease.fence);
       save();
     };
-    const renewAutomation = async (bindRun = false) => {
+    const renewAutomation = async (mode: "running" | "rebind" | "starting" = "running") => {
       const automation = state.automation;
       if (!automation) return;
       try {
         await sharedBoardRequest(base + "/auto/renew", { fence: automation.fence }, shutdown.signal);
-        if (bindRun) {
+        if (mode === "rebind") {
           await sharedBoardRequest(base + "/auto/resume", {
             id, item: automation.item, run: state.run, fence: automation.fence,
           }, shutdown.signal);
@@ -155,22 +159,43 @@ export async function runSharedCard(project: string, board: string, input: Recor
         expectedFence: automation.fence,
       }, shutdown.signal));
       const fence = responseNumber(permission.fence);
-      await sharedBoardRequest(base + "/auto/resume", { id, item: automation.item, run: state.run, fence }, shutdown.signal);
+      if (mode !== "starting") {
+        await sharedBoardRequest(base + "/auto/resume", {
+          id, item: automation.item, run: state.run, fence,
+        }, shutdown.signal);
+      }
       automation.fence = fence;
       save();
     };
     if (state.phase === "start") {
-      const automation = state.automation;
-      const started = objectReply(await sharedBoardRequest(
-        automation ? base + "/auto/start" : base + "/tasks/start",
-        { id, run: state.run, revision, ...(automation ? { item: automation.item, fence: automation.fence } : {}) },
-        shutdown.signal,
-      ));
-      state.fence = responseNumber(started.fence);
-      state.revision = responseNumber(started.revision);
-      state.phase = "working";
-      save();
-    } else if (state.phase === "launching" || state.phase === "working") {
+      for (;;) {
+        const automation = state.automation;
+        try {
+          const started = objectReply(await sharedBoardRequest(
+            automation ? base + "/auto/start" : base + "/tasks/start",
+            { id, run: state.run, revision, ...(automation ? { item: automation.item, fence: automation.fence } : {}) },
+            shutdown.signal,
+          ));
+          state.fence = responseNumber(started.fence);
+          state.revision = responseNumber(started.revision);
+          state.phase = "working";
+          save();
+          break;
+        } catch (error) {
+          if (automation && leaseConflict(error)) {
+            try {
+              await renewAutomation("starting");
+              continue;
+            } catch (recovery) {
+              if (!isTransient(recovery)) throw recovery;
+            }
+          } else if (!isTransient(error)) {
+            throw error;
+          }
+          await delay(2500, undefined, { signal: shutdown.signal });
+        }
+      }
+    } else if (state.phase === "working") {
       if (state.workerPid !== undefined && processExists(state.workerPid)) {
         throw new TaskboardError("EXECUTION_ALREADY_LOCAL", "The previous local worker is still running.");
       }
@@ -275,7 +300,7 @@ export async function runSharedCard(project: string, board: string, input: Recor
         if (leaseConflict(error) || automationConflict(error) && state.automation) {
           try {
             if (leaseConflict(error)) await resume();
-            else await renewAutomation(true);
+            else await renewAutomation("rebind");
             continue;
           } catch (recovery) {
             if (!isTransient(recovery)) throw recovery;

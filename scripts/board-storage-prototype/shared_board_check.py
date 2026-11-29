@@ -42,7 +42,7 @@ def cli(project, *arguments, data=None, address=None, token=None, expected=None)
     command, env = cli_invocation(project, arguments, data, address, token)
     process = run(
         command, input=json.dumps(data) if data is not None else None,
-        capture_output=True, encoding="utf-8", env=env, timeout=30,
+        capture_output=True, encoding="utf-8", env=env, timeout=45,
     )
     assert process.stdout.strip(), (arguments, process.returncode, process.stderr)
     result = json.loads(process.stdout)
@@ -90,7 +90,7 @@ def hashes(project):
 
 
 @contextmanager
-def relay(target):
+def relay(target, on_reply=None):
     disconnected = Event()
 
     class Handler(BaseHTTPRequestHandler):
@@ -104,6 +104,9 @@ def relay(target):
                 upstream.request("POST", self.path, body, {"Authorization": self.headers["Authorization"]})
                 result = upstream.getresponse()
                 value = result.read()
+                if on_reply and on_reply(self.path, result.status, body):
+                    self.close_connection = True
+                    return
                 self.send_response(result.status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(value)))
@@ -316,6 +319,142 @@ def check_worker_revision(worktree, address, key, admin):
     print("PASS: the finished worker submitted with a freshly checked revision without running again")
 
 
+def startup_fixture(admin, board):
+    admin.call("boards/new", id=board)
+    route = f"boards/{board}"
+    admin.call(route + "/tasks/new", id="T-1", title="Startup fixture")
+    admin.call(route + "/tasks/assign", id="T-1", revision=1, assignee="operator")
+    return route
+
+
+def check_unknown_launch(root, address, key, admin, automatic):
+    mode = "automatic" if automatic else "manual"
+    board = f"unknown-{mode}"
+    route = startup_fixture(admin, board)
+    project = root / board
+    project.mkdir()
+    worker = project / "unknown-worker.cjs"
+    worker.write_text('require("node:fs").appendFileSync("launches", "worker\\n");\n', encoding="utf-8")
+    preload = project / "abort-controller.mjs"
+    preload.write_text("""
+import childProcess from "node:child_process";
+import { appendFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+
+const { spawn } = childProcess;
+childProcess.spawn = function (program, args, options) {
+    const worker = spawn(program, args, options);
+    if (args.some(arg => arg.endsWith("unknown-worker.cjs")) && worker.pid) {
+        appendFileSync(new URL("./spawned", import.meta.url), String(worker.pid));
+        process.exit(91);
+    }
+    return worker;
+};
+syncBuiltinESMExports();
+""", encoding="utf-8")
+    options = {"id": "T-1", "revision": 2, "executable": which("node"), "args": [str(worker)]}
+    if automatic:
+        item = admin.call(route + "/auto/enqueue", id="T-1", revision=2)["item"]
+        fence = admin.call(route + "/auto/acquire")["fence"]
+        options.update(item=item, autoFence=fence)
+    args = ("server-run", board)
+    command, env = cli_invocation(project, args, options, address, key)
+    env["NODE_OPTIONS"] = "--import=" + preload.as_uri()
+    controller = run(command, input=json.dumps(options), env=env, text=True, capture_output=True, timeout=15)
+    assert controller.returncode == 91, controller.stderr
+    worker_pid = int(project.joinpath("spawned").read_text())
+    wait_until(lambda: not worker_is_alive(worker_pid), 5)
+    profile = project.parent.joinpath("profile", ".ai-taskboard", "shared-executions")
+    active = next(path for path in profile.glob("*.active") if path.read_text() != "")
+    state_path = active.with_suffix("")
+    state = json.loads(state_path.read_text())
+    assert state["phase"] == "launching" and "workerPid" not in state
+    marker = project / "launches"
+    before = marker.read_bytes() if marker.exists() else None
+    for resume in (False, True):
+        cli(project, *args, data={**options, "resumeLocal": resume}, address=address, token=key,
+            expected="EXECUTION_LAUNCH_UNKNOWN")
+        assert (marker.read_bytes() if marker.exists() else None) == before
+        assert admin.call(route + "/snapshot")[0]["state"] == "in_progress"
+    assert not active.exists() and json.loads(state_path.read_text()) == state
+    if automatic:
+        assert admin.call(route + "/overview")["queue"][0]["state"] == "started"
+        assert cli(project, "server-drain", board, address=address, token=key, data=options) == {"completed": []}
+    print(f"PASS: {mode} start was not repeated after the controller exited before saving its worker PID")
+
+
+def check_lost_start_reply(root, address, key, admin, automatic, transferred=False):
+    mode = "transferred" if transferred else "automatic" if automatic else "manual"
+    board = f"lost-{mode}"
+    route = startup_fixture(admin, board)
+    action = "auto/start" if automatic else "tasks/start"
+    project = root / board
+    project.mkdir()
+    script = project / "worker.cjs"
+    script.write_text('require("node:fs").appendFileSync("launches", "worker\\n");\n', encoding="utf-8")
+    started = project / "launches"
+    options = {"executable": which("node"), "args": [str(script)]}
+    if automatic:
+        item = admin.call(route + "/auto/enqueue", id="T-1", revision=2)["item"]
+        arguments = ("server-drain", board)
+        expected = {"completed": [item]}
+        if transferred:
+            admin.call("server/accounts/key", user="operator", client="new-owner")
+    else:
+        arguments = ("server-run", board)
+        options.update(id="T-1", revision=2)
+        expected = {"state": "review"}
+    committed = Event()
+    requests = []
+
+    def drop_first_reply(path, status, body):
+        if path != "/" + route + "/" + action or status != 200:
+            return False
+        requests.append(json.loads(body))
+        if len(requests) == 1:
+            disconnected.set()
+            committed.set()
+            return True
+        return False
+
+    with relay(address, drop_first_reply) as (gateway, disconnected), ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(cli, project, *arguments, address=gateway, token=key, data=options,
+                             expected="AUTOMATION_OWNED" if transferred else None)
+        try:
+            assert committed.wait(10)
+            card = admin.call(route + "/snapshot")[0]
+            assert (card["state"], card["holder"], card["revision"]) == ("in_progress", "setup", 3)
+            assert not started.exists()
+            if transferred:
+                admin.call(route + "/auto/transfer", user="operator", client="new-owner")
+            elif automatic:
+                admin.call(route + "/tasks/edit", id="T-1", title="Edited before start reply", revision=3)
+                admin.call(route + "/settings/replace", revision=0, settings={"autoQueue": {"paused": True}})
+                wait_until(lambda: admin.call(route + "/snapshot")[0]["holder"] is None, LEASE_SECONDS + 4)
+                assert admin.call(route + "/overview")["automation"] is None
+        finally:
+            disconnected.clear()
+        receipt = result.result(timeout=12)
+    if transferred:
+        assert receipt is None and not started.exists() and len(requests) == 1
+        assert admin.call(route + "/snapshot")[0]["state"] == "in_progress"
+        assert admin.call(route + "/overview")["queue"][0]["state"] == "started"
+        print("PASS: a lost automatic start reply did not launch the worker after ownership transferred")
+        return
+    assert receipt == expected
+    assert len(requests) == 2 and requests[0]["run"] == requests[1]["run"]
+    assert requests[0]["revision"] == requests[1]["revision"] == 2
+    assert started.read_text().splitlines() == ["worker"]
+    if automatic:
+        assert requests[1]["fence"] == requests[0]["fence"] + 1
+        assert requests[1]["item"] == requests[0]["item"] == item
+        assert admin.call(route + "/overview")["queue"][0]["state"] == "done"
+    assert admin.call(route + "/snapshot")[0]["state"] == "review"
+    history = admin.call(route + "/history", id="T-1", after=0)
+    assert sum(event["kind"] == "start" for event in history) == 1
+    print(f"PASS: {mode} start recovered a lost committed reply using the original run and launched once")
+
+
 def check_imported_queue(admin, executor, card):
     route = "boards/imported"
     info = admin.call(route + "/overview")
@@ -454,6 +593,10 @@ def check_migration(database, root):
                 executor.call("boards", expected=401)
                 manager.call("boards/imported/snapshot", expected=401)
         check_worker(project, address, admin_key, admin)
+        for automatic in (False, True):
+            check_unknown_launch(root, address, admin_key, admin, automatic)
+            check_lost_start_reply(root, address, admin_key, admin, automatic)
+        check_lost_start_reply(root, address, admin_key, admin, automatic=True, transferred=True)
     assert hashes(project) == before
     assert cli(project, "show", other["id"])["status"] == "draft"
     print("PASS: CLI migration, archive, history, settings, attachments, private import, scoped manager and key revocation")

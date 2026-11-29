@@ -159,7 +159,7 @@ def authorized_actor(db, token, route, now):
     return turn["user_id"], turn["client_id"]
 
 
-def task_operation(db, board, actor, role, action, data, now):
+def task_operation(db, board, actor, role, action, data, now, *, allow_start_replay=True):
     user, client = actor
     permitted(role, CARD_ACTIONS[action])
     task_id = identifier(data, "id")
@@ -222,8 +222,7 @@ def task_operation(db, board, actor, role, action, data, now):
     original_run = (task["run_user"], task["run_client"], task["run_id"])
     if action == "start":
         revision = number(data, "revision", 1)
-        if task["state"] == "in_progress" and original_run == (user, client, run):
-            require(task["revision"] == revision + 1, 409, "revision")
+        if allow_start_replay and task["state"] == "in_progress" and original_run == (user, client, run):
             if task["lease_until"] > now:
                 return {"fence": task["fence"], "revision": task["revision"]}
             db.execute(
@@ -485,19 +484,23 @@ def automation(db, board, actor, role, action, data, now):
         task_id = identifier(data, "id") if action == "start" else None
         run_id = identifier(data, "run") if action == "start" else None
         if action == "start":
+            current = db.execute(
+                "SELECT state, task_id, run_id, task_revision, fence FROM queue WHERE board_id = ? AND item = ?",
+                (board, item),
+            ).fetchone()
+            if current and current["state"] != "pending":
+                require(current["task_id"] == task_id and current["run_id"] == run_id, 409, "already dispatched")
+                result = task_operation(db, board, actor, role, "start", data, now)
+                if current["fence"] != fence:
+                    db.execute("UPDATE queue SET fence = ? WHERE board_id = ? AND item = ?", (fence, board, item))
+                return result
             settings, _ = board_settings(db, board)
             queue = queue_controls(settings)
             require(settings.get("autoMode") is not False and not queue["paused"] and task_id not in queue["held"],
                     409, "automatic queue paused")
-            current = db.execute(
-                "SELECT state, task_id, run_id, task_revision FROM queue WHERE board_id = ? AND item = ?", (board, item),
-            ).fetchone()
-            if current and current["state"] != "pending":
-                require(current["task_id"] == task_id and current["run_id"] == run_id, 409, "already dispatched")
-                return task_operation(db, board, actor, role, "start", data, now)
             require(not current or (current["task_id"], current["task_revision"]) == (task_id, data.get("revision")),
                     409, "item task or revision")
-            result = task_operation(db, board, actor, role, "start", data, now)
+            result = task_operation(db, board, actor, role, "start", data, now, allow_start_replay=False)
             db.execute(
                 """INSERT INTO queue (board_id, item, fence, state, task_id, run_id)
                    VALUES (?, ?, ?, 'started', ?, ?) ON CONFLICT(board_id, item) DO UPDATE SET
