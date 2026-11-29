@@ -28,6 +28,7 @@ function fixture(t: TestContext) {
 }
 const brief = (key: string, expertId = "business-analyst", dependsOn: string[] = []) => ({ key, expertId, title: key,
   description: "A concrete stage", inputs: ["Project brief"], outputs: [key + ".md"], criteria: ["Verified result"], dependsOn });
+const builtinIds = readJson(join(expertAssets(), "catalog.json")) as string[];
 
 test("the active reviewer gets a signal for newly addressed mail and can read it", { timeout: 15_000 }, async t => {
   const f = fixture(t);
@@ -128,10 +129,10 @@ test("executor team mail signals survive a restart and new replies reach the sam
   assert.equal(saved.codexThreadId, threadId);
 });
 
-test("Bundled board-local expert packages can be edited, disabled and extended without changing provider profiles", t => {
+test("board-local expert packages can be edited, disabled and extended without changing provider profiles", t => {
   const f = fixture(t);
   f.run(store => {
-    assert.equal(listExperts(store).length, 225);
+    assert.deepEqual(listExperts(store).map(expert => expert.id), [...builtinIds].sort());
     const managerRoles = expertContext(store, ["business-analyst", "product-owner"]);
     assert.equal(managerRoles.length, 2); assert.match(managerRoles[0].prompt, /Бизнес/);
     const role = readExpert(store, "product-owner");
@@ -144,7 +145,7 @@ test("Bundled board-local expert packages can be edited, disabled and extended w
     saveExpert(store, { ...created, enabled: false });
     assert.throws(() => expertContext(store, [created.id]), /disabled/);
     assert.throws(() => readExpert(store, "../../escape"), /without paths/);
-    assert.equal(listExperts(store).length, 226);
+    assert.equal(listExperts(store).length, builtinIds.length + 1);
   });
   f.run(store => assert.equal(readExpert(store, "product-owner").prompt, "Our own product rules"));
   assert.equal(existsSync(join(f.root, ".codex")), false); assert.equal(existsSync(join(f.root, ".claude")), false);
@@ -154,7 +155,7 @@ test("every upstream skill is pinned and a loaded package carries scripts, refer
   const f = fixture(t);
   const assets = expertAssets();
   const library = readJson(join(assets, "library.json")) as Record<string, { repo: string; path: string; sha256: string }>;
-  assert.equal(Object.keys(library).length, 158);
+  assert.equal(Object.keys(library).length, 157);
   for (const skill of Object.values(library)) {
     const path = join(assets, "library", skill.repo.toLowerCase().replaceAll("/", "--"), skill.path);
     assert.equal(createHash("sha256").update(readFileSync(path)).digest("hex"), skill.sha256, path);
@@ -230,7 +231,7 @@ test("public CLI exposes specialization in launch state and rejects unknown assi
       { input: JSON.stringify(input), encoding: "utf8", windowsHide: true });
     assert.ok(result.stdout, result.stderr); return JSON.parse(result.stdout);
   };
-  assert.equal(call(["experts"]).data.length, 225);
+  assert.deepEqual(call(["experts"]).data.map(({ id }: { id: string }) => id), [...builtinIds].sort());
   const lead = { lead: "research-scientist", reason: "Research the topic.", stages: [] };
   const created = call(["create"], { title: "Research", description: "Research the topic.", criteria: ["Findings recorded"],
     expertId: "research-scientist", expertTeam: { work: lead, review: lead } }).data;

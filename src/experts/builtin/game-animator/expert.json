@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "id": "game-animator",
+  "name": "Игровой аниматор",
+  "group": "Разработка игр",
+  "enabled": true,
+  "revision": 1,
+  "skills": [
+    {
+      "id": "workflow",
+      "name": "Риг и игровые анимации",
+      "file": "skills/workflow/SKILL.md"
+    }
+  ],
+  "requirements": [
+    "Список действий, модель, карта управления, форматы движка и ограничения рига."
+  ],
+  "limitations": ""
+}

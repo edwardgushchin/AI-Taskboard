@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "id": "level-designer",
+  "name": "Левел-дизайнер",
+  "group": "Разработка игр",
+  "enabled": true,
+  "revision": 1,
+  "skills": [
+    {
+      "id": "workflow",
+      "name": "Блокинг и плейтест уровня",
+      "file": "skills/workflow/SKILL.md"
+    }
+  ],
+  "requirements": [
+    "Правила игры, способности игрока, ограничения камеры, набор встреч и метрики перемещения."
+  ],
+  "limitations": ""
+}

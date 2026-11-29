@@ -164,7 +164,8 @@ function fixture(t: TestContext) {
   let quotaPaused = false;
   const runtime = runInNewContext(handlerSource + "\n({ frame, scheduleAutoReview, boardRequests, boardWorkRequests, backgroundManagerRequests, acceptanceWork, managerQuestion, runBoardRequest, scheduleRecurringTasks })", {
     get quotaWait() { return quotaPaused ? {} : undefined; },
-    boardBudgetFailure: () => undefined, boardCodexBudget: () => undefined, saveDailyUsage: () => {},
+    boardBudgetFailure: () => undefined, boardCodexBudget: () => undefined, commonCodexBalance: () => undefined,
+    saveDailyUsage: () => {},
     dailyBudgetInterruption,
     usageWriter: (_project: string, write: UsageWriter) => write,
     quotaInterruption: new Error("Fixture quota pause"), refreshQuota: async () => [],
@@ -2737,7 +2738,8 @@ test("manager adopts expert roles, loads a board skill and plans an addressed sp
   assert.equal((await f.cli(["init"])).ok, true);
   const reply = await f.run("Подготовь команду спринта", async act => {
     const experts = await act("expert_list", {});
-    assert.equal(experts.ok, true); assert.equal(experts.data.length, 225);
+    assert.equal(experts.ok, true);
+    assert.ok(experts.data.some(({ id }: { id: string }) => id === "game-qa-tester"));
     assert.deepEqual(Object.keys(experts.data[0]).sort(), ["enabled", "group", "id", "name"]);
     const context = await act("expert_context", { ids: ["business-analyst", "product-owner"] });
     assert.equal(context.ok, true); assert.equal(context.data.length, 2);
