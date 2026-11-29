@@ -872,15 +872,19 @@ function stageWork(task, panels = new Map()) {
   for (const [index, event] of task.history.entries()) {
     const run = event.expertStageRun;
     if (!run) {
+      const previousThread = previousTaskChatThread(event, task);
       // An open stage from an interrupted run cannot claim later activity.
       for (const [address, attempt] of active) {
         const phase = attempt.run.phase;
         const planChanged = event.action === "expert-plan" && (!event.expertPhase || event.expertPhase === phase);
-        if (planChanged || previousTaskChatThread(event, task) || (event.action === "progress" && event.to === "ready") ||
+        if (planChanged || (event.action === "progress" && event.to === "ready") ||
             ["start", "submit", "pause", "resume", "block", "cancel",
           "return-to-draft", "request-changes", "review-approve", "accept"].includes(event.action)) {
-          attempt.until = event.at;
+          attempt.until ??= event.at;
           active.delete(address);
+        } else if (previousThread && attempt.threadIds.has(previousThread)) {
+          // Bound activity stops here unless the same stage session is confirmed again.
+          attempt.until ??= event.at;
         }
       }
       if (event.action === "expert-plan") {
@@ -893,22 +897,33 @@ function stageWork(task, panels = new Map()) {
 
     const address = run.phase + ":" + run.key;
     let attempt = active.get(address);
-    if (run.state === "running" && run.agentId && attempt?.run.sessionId &&
-        run.sessionId === attempt.run.sessionId && run.threadId === attempt.run.threadId &&
-        run.targetHead === attempt.run.targetHead) {
-      attempt.agentId = run.agentId;
+    const specialistChanged = run.agentId && attempt?.agentId && run.agentId !== attempt.agentId;
+    const sameSession = attempt?.run.sessionId && run.sessionId === attempt.run.sessionId &&
+      run.targetHead === attempt.run.targetHead && !specialistChanged;
+    if (sameSession && run.state === "running") {
+      if (run.threadId) attempt.threadIds.add(run.threadId);
+      attempt.agentId ??= run.agentId;
       attempt.start ??= event.expertStageStart;
+      attempt.until = undefined;
       continue;
     }
     if (attempt) {
-      attempt.until = event.at;
+      if (sameSession) {
+        if (run.threadId) attempt.threadIds.add(run.threadId);
+        attempt.until = event.at;
+      } else {
+        attempt.until ??= event.at;
+      }
       active.delete(address);
     }
-    if (run.state === "running" || !attempt ||
-        (run.threadId && run.threadId !== attempt.run.threadId) || run.targetHead !== attempt.run.targetHead) {
+    const differentBinding = attempt && !sameSession &&
+      (specialistChanged || (run.threadId && !attempt.threadIds.has(run.threadId)) ||
+        run.targetHead !== attempt.run.targetHead ||
+        (run.sessionId && attempt.run.sessionId && run.sessionId !== attempt.run.sessionId));
+    if (run.state === "running" || !attempt || differentBinding) {
       attempt = {
         address, run, agentId: run.agentId, at: event.at, sequence: index + 1,
-        actor: event.actor, start: event.expertStageStart,
+        actor: event.actor, start: event.expertStageStart, threadIds: new Set(run.threadId ? [run.threadId] : []),
       };
       attempts.push(attempt);
     }
@@ -967,8 +982,8 @@ function stageWork(task, panels = new Map()) {
     const ordered = [...unique.values()].sort((first, second) => first.at.localeCompare(second.at));
     for (const item of ordered) {
       if (item.type === "truncated") continue;
-      let matches = running.filter(({ run, agentId, at, until }) =>
-        (item.stageChild ? agentId === item.threadId && Boolean(item.stageSessionId) : run.threadId === item.threadId) &&
+      let matches = running.filter(({ run, agentId, threadIds, at, until }) =>
+        (item.stageChild ? agentId === item.threadId && Boolean(item.stageSessionId) : threadIds.has(item.threadId)) &&
         (item.stageSessionId ? item.stageSessionId === run.sessionId : Boolean(until)) &&
         item.at >= at && (!until || item.at < until));
       const collaboration = collaborationItem(item);
@@ -1397,21 +1412,19 @@ function taskChat(task, stages = stageWork(task), discussionHandoff, previousWor
   }
   const renderedRestoredRuns = new Set();
   function renderRestoredRuns(itemsAt) {
-    let restored = 0;
     let lastRestored;
     for (const [index, { log, at, durationMs }] of missingRuns) {
       const restoredItems = itemsAt(index) ?? [];
-      if (renderedRestoredRuns.has(index)) continue;
-      if (stages && restoredItems.length) savedStageItems.set(index, restoredItems);
-      const items = addSavedItems(restoredItems, runThreads.get(index));
-      if (!items.length) continue;
+      if (renderedRestoredRuns.has(index) || !restoredItems.length) continue;
       restoredRuns.set(index, { at, durationMs, items: restoredItems });
       renderedRestoredRuns.add(index);
+      if (stages) savedStageItems.set(index, restoredItems);
+      const items = addSavedItems(restoredItems, runThreads.get(index));
+      if (!items.length) continue;
       registerExecutorLog(log, "run:" + historyKey(index), items, at, index + 1, durationMs);
-      restored++;
       lastRestored = log;
     }
-    return { restored, lastRestored };
+    return lastRestored;
   }
   for (const [index, entry] of restoredRuns) {
     const run = missingRuns.get(index);
@@ -1429,21 +1442,26 @@ function taskChat(task, stages = stageWork(task), discussionHandoff, previousWor
         const result = await api.taskRunHistory(task.id);
         if (!area.isConnected || frame.project !== project) return;
         if (!result.ok) throw new Error(boardError(result.error));
-        let restored;
         let lastRestored;
         workViewport.update(() => {
-          ({ restored, lastRestored } = renderRestoredRuns(index => result.data[index]));
+          lastRestored = renderRestoredRuns(index => result.data[index]);
           layoutWork();
-          if (restored) load.remove();
+          if (renderedRestoredRuns.size === missingRuns.size) {
+            releaseLocalizedTree(load);
+            load.remove();
+          }
         }, true);
         renderLiveStageWork();
         renderLiveWork();
+        const restored = renderedRestoredRuns.size;
         bindLocalized(status, "textContent", () => restored === missingRuns.size ? "" : restored
           ? t("ui.some_runs_are_unavailable_in_the_saved_codex_cha_7d8bfad3")
           : t("ui.no_activity_for_these_runs_in_the_saved_codex_ch_261837a1"));
         lastRestored?.querySelector(".chat-work > summary")?.focus({ preventScroll: true });
       } catch (error) {
-        bindLocalized(status, "textContent", () => t("ui.could_not_load_the_codex_activity_5cf03362") + error.message);
+        if (area.isConnected && frame.project === project) {
+          bindLocalized(status, "textContent", () => t("ui.could_not_load_the_codex_activity_5cf03362") + error.message);
+        }
       } finally {
         load.disabled = false;
       }
