@@ -160,6 +160,7 @@ test("a natural owner command preserves the selected ID and rejects ambiguous or
     `${expected.id}, либо ${prior.id}`,
     `${expected.id} (миграция) или ${prior.id} (документация)`,
     `миграция (${expected.id}) или документация (${prior.id})`,
+    "миграция или документация",
     `${expected.id}?`,
   ];
   for (const title of unconfirmed) {
@@ -174,7 +175,14 @@ test("a natural owner command preserves the selected ID and rejects ambiguous or
   }
   assert.equal(cli(root, ["list"]).tasks.some((card: Task) => unconfirmed.includes(card.title)), false);
 
-  const ownerText = `Сделать \`#${expected.id}\` обязательной зависимостью.`;
+  const directText = `Сделать \`#${expected.id}\` обязательной зависимостью.`;
+  const direct = cli(root, ["chat", source.id], { ...chat, text: directText });
+  cli(root, command, {
+    revision: direct.revision, replyTo: askManager().sequence, ownerSequence: direct.history.length,
+    ownerText: directText, authorizeOnly: true,
+  });
+
+  const ownerText = `Обязательная зависимость: миграция (${expected.id})`;
   const owner = cli(root, ["chat", source.id], { ...chat, text: ownerText });
   const chatAction = taskChatActions(root, owner, ownerText, () => assert.fail("Draft link bypassed the manager"));
   const bypass = await chatAction("task_update", { authorization: ownerText, dependencies: [expected.id] });
@@ -183,6 +191,9 @@ test("a natural owner command preserves the selected ID and rejects ambiguous or
   assert.equal(askManager().sequence, sequence);
   const reference = { revision: owner.revision, replyTo: sequence, ownerSequence: owner.history.length, ownerText };
   assert.deepEqual(cli(root, command, { ...reference, authorizeOnly: true }), { subject: expected.id });
+  cli(root, command, {
+    ...reference, draft: plannedDraft({ title: `миграция (${expected.id})`, tags: ["Profiles"] }),
+  }, "USER_DIRECTION_REQUIRED");
   cli(root, command, { ...reference, existingId: prior.id }, "USER_DIRECTION_REQUIRED");
   cli(root, ["update", expected.id], { revision: expected.revision, dependencies: [source.id] });
   cli(root, command, { ...reference, existingId: expected.id }, "DEPENDENCY_CYCLE");
@@ -219,7 +230,12 @@ test("a clear answer about named separate work creates one draft after contradic
     });
     return { revision: owner.revision, replyTo: mail.sequence, ownerSequence: owner.history.length, ownerText };
   };
-  for (const ownerText of ["в этой задаче", "отдельной карточкой\nв этой задаче", "> отдельной карточкой"]) {
+  for (const ownerText of [
+    "в этой задаче",
+    "отдельной карточкой\nв этой задаче",
+    "отдельной карточкой\nМиграцию не выносить.",
+    "> отдельной карточкой",
+  ]) {
     cli(root, command, { ...prepare(ownerText), authorizeOnly: true }, "USER_DIRECTION_REQUIRED");
   }
   const ambiguous = `«отдельной карточкой» означает дождаться T-1234 (миграция) или T-5678 (документация).\n\n${question}`;

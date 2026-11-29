@@ -125,6 +125,7 @@ const cancelDependency = /^(?:Отменить обязательную зави
 const dependencyIdReference = /(?:`#?(T-\d{4,})`|#?(T-\d{4,}))/iu;
 const singleDependencyId = new RegExp(`^${dependencyIdReference.source}$`, "iu");
 const leadingDependencyId = new RegExp(`^${dependencyIdReference.source}(?![\\p{L}\\p{N}_])`, "iu");
+const trailingDependencyLabel = /[ \t]+\([ \t]*(`?#?T-\d[^()\s]*)[ \t]*\)$/iu;
 const dependencyIdInText = /(?<![\p{L}\p{N}_])#?(T-\d{4,})(?![\p{L}\p{N}_])/giu;
 const dependencyDisjunction = /(?<![\p{L}\p{N}_])(?:или|либо|or)(?![\p{L}\p{N}_])|\s+\/\s+/iu;
 const dependencyConjunction = "(?:или|либо|и|or|and)\\s+";
@@ -145,7 +146,7 @@ export function draftDependencySubject(message: string | undefined) {
 
 function dependencySubject(subject: string) {
   if (!/^[^\s«»"\r\n][^«»"\r\n]{0,199}$/u.test(subject) || /[?？]$/u.test(subject)) return;
-  if (hasAlternativeDependencyIds(subject)) return;
+  if (dependencyDisjunction.test(subject)) return;
 
   const leading = leadingDependencyId.exec(subject);
   if (leading) {
@@ -154,6 +155,15 @@ function dependencySubject(subject: string) {
     if (hasAnotherDependencyId(suffix, id)) return;
     if (!suffix || dependencyLabelOnly.test(suffix)) return id;
   }
+
+  const trailing = trailingDependencyLabel.exec(subject);
+  if (trailing) {
+    const reference = singleDependencyId.exec(trailing[1]);
+    if (!reference) return;
+    const id = normalizeDependencyId(reference);
+    if (!hasAnotherDependencyId(subject.slice(0, trailing.index), id)) return id;
+  }
+
   // A malformed reference on its own cannot be used as a title for a new draft.
   if (!/^`?#?T-\d\S*$/iu.test(subject)) return subject;
 }
@@ -191,15 +201,6 @@ function normalizeDependencyId(match: RegExpExecArray) {
 
 function hasAnotherDependencyId(text: string, id: string) {
   return [...text.matchAll(dependencyIdInText)].some(match => match[1].toUpperCase() !== id);
-}
-
-function hasAlternativeDependencyIds(text: string) {
-  const references = [...text.matchAll(dependencyIdInText)];
-  return references.slice(1).some((current, index) => {
-    const previous = references[index];
-    const between = text.slice(previous.index + previous[0].length, current.index);
-    return previous[1].toUpperCase() !== current[1].toUpperCase() && dependencyDisjunction.test(between);
-  });
 }
 
 function normalizeDependencySubject(subject: string) {
@@ -260,8 +261,10 @@ function dependencyChoice(question: string, sourceId: string, legacy: boolean) {
   const explanations = [...question.matchAll(/(?:[«"„“]отдельной карточкой[»"“”]\s+означает|"separate card"\s+means),?\s+([^\r\n.!]*)/giu)];
   if (explanations.length > 1) return;
   const option = explanations[0]?.[1]
-    ?.split(/,\s+(?:а|but|while)\s+|[«"„“](?:в этой задаче|in this task)[»"“”]/iu)[0] ?? "";
-  if (/[?？]/u.test(option) || alternativeDependenciesInOption.test(option) || hasAlternativeDependencyIds(option)) return;
+    ?.split(/,\s+(?:а|but|while)\s+|(?:,?\s+(?:или|либо|or)\s+)?[«"„“](?:в этой задаче|in this task)[»"“”]/iu)[0] ?? "";
+  if (/[?？]/u.test(option) || alternativeDependenciesInOption.test(option) || dependencyDisjunction.test(option)) {
+    return;
+  }
 
   // Bind an ID to the proposed dependency action, including when the same option names the source of new work.
   const references = [...option.matchAll(existingDependencyReference)];
@@ -292,8 +295,11 @@ function ownerDependencyChoice(message: string) {
   const quotedOrQuestion = /^(?:>|["«“‘'`])|\?/mu;
   const otherChoice = /отдельной ?карточкой|в этой задаче|separate card|in this task/iu;
   const negation = /(?:^|\s)(?:нет|не (?:надо|нужно|должны)|no|not)(?:\s|[,.!]|$)/iu;
-  if (quotedOrQuestion.test(other) || otherChoice.test(other) || negation.test(other) ||
-      otherLines.some(line => dependencyLabel.test(line) || cancelDependency.test(line) || dependencyCommand(line))) return;
+  const rejectsSeparation = /(?<![\p{L}\p{N}_])(?:не[ \t]+(?:выносить|выносим|выносите|выноси|вынести|вынесем|выделять|выделить)|don['’]t[ \t]+(?:separate|split[ \t]+out))(?![\p{L}\p{N}_])/iu;
+  if (quotedOrQuestion.test(other) || otherChoice.test(other) || negation.test(other) || rejectsSeparation.test(other) ||
+      otherLines.some(line => dependencyLabel.test(line) || cancelDependency.test(line) || dependencyCommand(line))) {
+    return;
+  }
   return separate.test(choices[0]) ? "separate" : "in-task";
 }
 

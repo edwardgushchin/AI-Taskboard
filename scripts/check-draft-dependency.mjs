@@ -689,6 +689,63 @@ async function run() {
   pass(`Авторежим выключен. В сценарии по T-0395 №9–14 владелец отправил двухстрочный ответ в ${releaseDraft.id}. В первой строке он упомянул ${prior.id} по другому вопросу. Вторая строка подтвердила отдельную работу. Поиск выбрал ${migration.id} с другим заголовком. Повтор вернул тот же результат. Сохранились обе связи, новых карточек нет, разбор продолжился один раз. В окне видны сохранённая связь и ответ разбора.`);
 
   cli(["settings"], { autoMode: true });
+  assert.equal(cli(["list"]).settings.autoMode, true);
+  const labelledDraft = create("Связать указанную карточку миграции", { dependencies: [prior.id] });
+  const labelledScenario = {
+    target: migration,
+    question: "Какая карточка должна стать обязательной зависимостью для выпуска?",
+    ownerText: `Обязательная зависимость: миграция (${migration.id})`,
+    request: `Обязательная зависимость: ${migration.id}`,
+  };
+  dialogueScenarios.set(labelledDraft.id, labelledScenario);
+  const countBeforeLabelled = cards().length;
+  await showDialogue(labelledDraft.id, labelledScenario.question);
+  await sendOwner(labelledDraft.id, labelledScenario.ownerText);
+  await verifyOutcome(labelledDraft.id, migration.id, prior.id, [labelledScenario.ownerText]);
+  await showDialogue(labelledDraft.id, ready(migration.id));
+  assert.equal(cards().length, countBeforeLabelled);
+  pass(`Авторежим включён. Команда «${labelledScenario.ownerText}» привела к поиску по ${migration.id}. Менеджер проверил карточку с другим заголовком и сохранил связь. Прежняя связь ${prior.id} осталась, новый черновик не создан.`);
+
+  const verifyClarification = async (id, scenario) => {
+    const countBefore = cards().length;
+    dialogueScenarios.set(id, scenario);
+    await showDialogue(id, scenario.question);
+    await sendOwner(id, scenario.ambiguousText);
+    await until(() => {
+      const source = show(id);
+      return source.awaitingOwnerAnswer && !source.draftDiscussion &&
+        source.history.some(event => event.chat && event.text === scenario.clarification);
+    }, "saved owner clarification");
+    const awaitingChoice = show(id);
+    const replyIndex = awaitingChoice.history.findIndex(event => event.chat && event.actor === "user");
+    const agentReplies = awaitingChoice.history.slice(replyIndex + 1)
+      .filter(event => event.chat && event.actor === "agent");
+    assert.deepEqual(agentReplies.map(event => event.text), [scenario.clarification]);
+    assert.deepEqual(awaitingChoice.dependencies, [prior.id]);
+    assert.deepEqual(ownerMessages(awaitingChoice).map(event => event.text), [scenario.ambiguousText]);
+    assert.equal(awaitingChoice.history.some(event => event.expertMessage?.to === "manager"), false);
+    assert.equal(managerQuestions.some(question => question.id === id), false);
+    assert.equal(cards().length, countBefore);
+    await showDialogue(id, scenario.clarification);
+  };
+
+  const namedAlternatives = create("Выбрать работу для выпуска", { dependencies: [prior.id] });
+  await verifyClarification(namedAlternatives.id, {
+    question: "Какая работа должна стать обязательной зависимостью для выпуска?",
+    ambiguousText: "Обязательная зависимость: миграция или документация",
+    clarification: "Что сделать обязательной зависимостью — миграцию или документацию?",
+  });
+  pass(`Команда «Обязательная зависимость: миграция или документация» вызвала один вопрос в диалоге ${namedAlternatives.id}. Менеджер не получил запрос, прежняя связь ${prior.id} сохранилась, новый черновик не создан.`);
+
+  const contradictoryDraft = create("Уточнить, выносить ли миграцию", { dependencies: [prior.id] });
+  await verifyClarification(contradictoryDraft.id, {
+    question: "Вынести «Миграция» в отдельную обязательную зависимость?",
+    ambiguousText: "отдельной карточкой\nМиграцию не выносить.",
+    clarification: "Вынести миграцию в отдельную карточку или оставить в этой задаче?",
+  });
+  await capture("dependency-clarification.png");
+  pass(`Двухстрочный ответ «отдельной карточкой» и «Миграцию не выносить.» вызвал один вопрос в диалоге ${contradictoryDraft.id}. Менеджер не получил запрос, прежняя связь ${prior.id} сохранилась, новый черновик не создан.`);
+
   const ambiguousDraft = create("Уточнить порядок выпуска", { dependencies: [prior.id] });
   const ambiguousScenario = {
     target: migration,
@@ -698,22 +755,8 @@ async function run() {
     ownerText: migration.id,
     request: `Обязательная зависимость: ${migration.id}`,
   };
-  dialogueScenarios.set(ambiguousDraft.id, ambiguousScenario);
   const countBeforeClarification = cards().length;
-  assert.equal(cli(["list"]).settings.autoMode, true);
-  await showDialogue(ambiguousDraft.id, ambiguousScenario.question);
-  await sendOwner(ambiguousDraft.id, ambiguousScenario.ambiguousText);
-  await until(() => show(ambiguousDraft.id).history.some(event => event.chat && event.text === ambiguousScenario.clarification),
-    "saved owner clarification");
-  const awaitingChoice = show(ambiguousDraft.id);
-  assert.deepEqual(awaitingChoice.dependencies, [prior.id]);
-  assert.deepEqual(ownerMessages(awaitingChoice).map(event => event.text), [ambiguousScenario.ambiguousText]);
-  assert.equal(awaitingChoice.awaitingOwnerAnswer, true);
-  assert.equal(awaitingChoice.history.filter(event => event.chat && event.text === ambiguousScenario.clarification).length, 1);
-  assert.equal(awaitingChoice.history.some(event => event.expertMessage?.to === "manager"), false);
-  assert.equal(cards().length, countBeforeClarification);
-  await showDialogue(ambiguousDraft.id, ambiguousScenario.clarification);
-  await capture("dependency-clarification.png");
+  await verifyClarification(ambiguousDraft.id, ambiguousScenario);
   pass("Авторежим включён. Команда «Обязательная зависимость» с двумя названиями и ID в скобках вызвала один вопрос владельцу в исходном диалоге. Связи и число карточек остались прежними, менеджер не получил запрос.");
 
   await sendOwner(ambiguousDraft.id, ambiguousScenario.ownerText);
