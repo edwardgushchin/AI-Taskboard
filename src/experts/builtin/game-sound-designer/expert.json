@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "id": "game-sound-designer",
+  "name": "Саунд-дизайнер игр",
+  "group": "Разработка игр",
+  "enabled": true,
+  "revision": 1,
+  "skills": [
+    {
+      "id": "workflow",
+      "name": "Игровые звуковые события",
+      "file": "skills/workflow/SKILL.md"
+    }
+  ],
+  "requirements": [
+    "Список игровых событий, правила микса, целевые устройства и звуковые ограничения."
+  ],
+  "limitations": ""
+}
