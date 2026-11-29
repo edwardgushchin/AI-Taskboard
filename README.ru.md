@@ -4,6 +4,9 @@
 <hr>
 <p align="center">
   <a href="https://github.com/edwardgushchin/AI-Taskboard/blob/main/package.json"><img src="https://img.shields.io/badge/Node.js-%E2%89%A524.12.0-339933?logo=node.js&amp;logoColor=white" alt="Node.js для запуска из исходников: 24.12.0 или новее"></a>
+  <a href="docs/how-to/setup.md#установка-и-подключение-codex">
+    <img src="https://img.shields.io/badge/Codex%20CLI-%D0%BF%D1%80%D0%BE%D0%B2%D0%B5%D1%80%D0%B5%D0%BD%D0%BE%200.170.0-2563eb" alt="Codex CLI: проверена версия 0.170.0">
+  </a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue" alt="Лицензия: MIT"></a>
   <a href="https://github.com/edwardgushchin/AI-Taskboard/releases"><img src="https://img.shields.io/github/v/release/edwardgushchin/AI-Taskboard?include_prereleases&amp;label=alpha" alt="Последний опубликованный alpha-выпуск"></a>
 </p>
@@ -12,8 +15,6 @@
   <a href="https://github.com/edwardgushchin/AI-Taskboard/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://github.com/edwardgushchin/AI-Taskboard/actions/workflows/ci.yml/badge.svg?branch=main" alt="Native CI (main)"></a>
 </p>
 <p align="center">
-  <a href="https://github.com/edwardgushchin/AI-Taskboard/releases"><strong>Скачать alpha-сборку</strong></a> ·
-  <a href="release-notes/v0.1.5-alpha.md">Примечания к 0.1.5-alpha (англ.)</a> ·
   <a href="#quick-start">Быстрый старт</a> ·
   <a href="#features">Возможности</a> ·
   <a href="#workflow">Рабочий процесс</a> ·
