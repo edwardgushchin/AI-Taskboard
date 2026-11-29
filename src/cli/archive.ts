@@ -363,13 +363,15 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
       }
     }
     const updated = record(current, "chat", actor, task.status, message);
-    updated.history.at(-1)!.chat = {
+    const event = updated.history.at(-1)!;
+    if (awaitingOwnerAnswer || requiresChoice) event.ownerQuestion = true;
+    event.chat = {
       ...chat,
       ...(actor === "user" || attachments.length ? { files: attachments.map(attachment => attachment.file) } : {}),
     };
-    if (typeof at === "string") updated.history.at(-1)!.at = at;
-    if (durationMs !== undefined) updated.history.at(-1)!.durationMs = durationMs;
-    if (run) updated.history.at(-1)!.run = run;
+    if (typeof at === "string") event.at = at;
+    if (durationMs !== undefined) event.durationMs = durationMs;
+    if (run) event.run = run;
     return store.save(updated);
   });
 }

@@ -107,6 +107,7 @@ export interface RunActivity {
 }
 
 export interface TaskEvent {
+  ownerQuestion?: true;
   ownerBriefSource?: number;
   submissionBrief?: Pick<Task, "title" | "description" | "criteria">;
   draftDependency?: {

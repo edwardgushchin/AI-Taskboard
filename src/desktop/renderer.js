@@ -6539,61 +6539,51 @@ async function publishToGitHub() {
   editor.querySelector("input").focus();
 }
 
-let reviewNotifications = [];
-let reviewNotificationKey = "";
-let reviewNotificationRequest = 0;
+let notificationRenderKey;
 
-function renderReviewNotifications(results = [], message = "") {
+function renderNotifications() {
   const menu = byId("notifications");
-  const statuses = new Map(results.map(entry => [entry.id, entry]));
-  const labels = {
-    clean: ["ui.no_git_conflicts_f66aeb42"],
-    conflict: ["ui.git_conflict_48a68f12"],
-    integrated: ["ui.already_integrated_in_git_ee75b991"],
-    noChanges: ["ui.submitted_without_git_changes_8fe2f6e6"],
-    pending: ["ui.git_operation_pending_2ff48571"],
-    stale: ["ui.submission_changed_f579fee3"],
-    unchecked: ["ui.git_compatibility_unchecked_12f6c4b4"],
-  };
-  const rows = reviewNotifications.map(task => {
-    const result = statuses.get(task.id);
-    const status = result?.revision === task.revision ? result.status : undefined;
-    const running = frame.runningTasks?.includes(task.id);
-    return { ...task, status, running,
-      rank: !running && ["clean", "noChanges"].includes(status) ? 0 : ["conflict", "stale", "pending"].includes(status) ? 2 : 1 };
-  }).sort((a, b) => a.rank - b.rank || (a.at ?? "").localeCompare(b.at ?? ""));
-  const focusedTask = menu.contains(document.activeElement) ? document.activeElement.dataset.reviewTask : undefined;
-  const items = rows.map(task => {
-    const open = button("", () => {
-      menu.hidePopover();
-      return showTask(task.id);
-    }, "quiet notification-entry");
-    open.dataset.reviewTask = task.id;
-    const details = [task.status && Object.hasOwn(labels, task.status) && t(...labels[task.status]),
-      task.reviewApproved && t("ui.approved_by_reviewer_cb27fd26"),
-      task.running && t("ui.executor_still_running_e4f5841e"), task.at && relativeCommitDate(task.at)];
-    const detail = element("span", details.filter(Boolean).join(" · "));
-    if (task.at) detail.title = shortDate(task.at);
-    open.append(element("strong", task.id + " · " + task.title), detail);
-    return open;
-  });
-  if (message || !items.length) {
-    const status = element("p", () => message || t("ui.no_tasks_in_review_a697a250"), "muted");
-    status.setAttribute("role", "status");
-    items.unshift(status);
-  }
-  menu.replaceChildren(...items);
-  if (focusedTask) items.find(item => item.dataset.reviewTask === focusedTask)?.focus({ preventScroll: true });
-}
+  const bell = byId("status-notifications");
+  const notices = frame.notifications ?? [];
+  const label = t("notifications.label");
+  const count = bell.querySelector(".count");
+  bell.title = label;
+  bell.setAttribute("aria-label", notices.length ? label + " · " + notices.length : label);
+  count.textContent = notices.length;
+  count.hidden = !notices.length;
+  menu.setAttribute("aria-label", label);
+  const key = JSON.stringify([frame.localization?.locale, notices]);
+  if (!menu.matches(":popover-open") || notificationRenderKey === key) return;
+  notificationRenderKey = key;
 
-async function refreshReviewNotifications() {
-  const request = ++reviewNotificationRequest;
-  if (!reviewNotifications.length) return renderReviewNotifications();
-  renderReviewNotifications([], t("ui.checking_git_compatibility_6eaa5008"));
-  const result = await api.command("review-queue").catch(error => ({ ok: false, error }));
-  if (request !== reviewNotificationRequest || !byId("notifications").matches(":popover-open")) return;
-  if (result.ok) renderReviewNotifications(result.data);
-  else renderReviewNotifications([], boardError(result.error));
+  const previousRows = [...menu.querySelectorAll("button")];
+  const focusedIndex = previousRows.indexOf(document.activeElement);
+  const focusedId = previousRows[focusedIndex]?.dataset.noticeId;
+  const rows = notices.map(notice => {
+    const label = t("notifications." + notice.kind);
+    const title = notice.task ? notice.task.id + " · " + notice.task.title : notice.board ?? label;
+    const detail = notice.task ? notice.board + " · " + label : notice.board ? label : "";
+    const read = button("", () => api.readNotification(notice.id), "quiet notification-entry");
+    read.dataset.noticeId = notice.id;
+    read.setAttribute("aria-label", t("notifications.markRead", { title, detail }));
+    read.append(element("strong", title));
+    if (detail) read.append(element("span", detail));
+    read.append(element("span", t("notifications.read")));
+    return read;
+  });
+
+  if (!rows.length) {
+    const empty = element("p", t("notifications.empty"), "muted");
+    empty.setAttribute("role", "status");
+    menu.replaceChildren(empty);
+  } else {
+    menu.replaceChildren(...rows);
+  }
+  if (focusedIndex >= 0) {
+    const next = rows.find(row => row.dataset.noticeId === focusedId) ??
+      rows[Math.min(focusedIndex, rows.length - 1)] ?? bell;
+    next.focus({ preventScroll: true });
+  }
 }
 
 function renderActiveAgents() {
@@ -6690,25 +6680,7 @@ function renderStatusBar(projectChanged) {
     const branches = byId("git-branches");
     if (branches.matches(":popover-open")) branches.hidePopover();
   }
-  const menu = byId("notifications");
-  if (projectChanged && menu.matches(":popover-open")) menu.hidePopover();
-  const bell = byId("status-notifications");
-  const label = t("ui.review_queue_df5dcbe5");
-  const submitted = (frame.board?.tasks ?? []).filter(task => task.status === "review").map(task => {
-    const at = task.submittedAt ?? task.history?.findLast(entry => entry.action === "submit" && entry.actor === "agent" && entry.to === "review")?.at;
-    return { id: task.id, title: task.title, revision: task.revision, reviewApproved: task.reviewApproved, at };
-  });
-  bell.title = label;
-  bell.setAttribute("aria-label", submitted.length ? label + " · " + submitted.length : label);
-  const count = bell.querySelector(".count");
-  count.textContent = submitted.length;
-  count.hidden = !submitted.length;
-  menu.setAttribute("aria-label", label);
-  const key = JSON.stringify([frame.project, frame.localization?.locale, head, submitted, submitted.map(task => frame.runningTasks?.includes(task.id))]);
-  if (reviewNotificationKey === key) return;
-  reviewNotificationKey = key;
-  reviewNotifications = submitted;
-  if (menu.matches(":popover-open")) void refreshReviewNotifications();
+  renderNotifications();
 }
 
 let tabsSignature = "";
@@ -7133,8 +7105,7 @@ window.addEventListener("resize", () => {
   if (menu.matches(":popover-open")) menu.hidePopover();
 });
 byId("notifications").addEventListener("toggle", event => {
-  if (event.newState === "open") void refreshReviewNotifications();
-  else reviewNotificationRequest++;
+  if (event.newState === "open") renderNotifications();
 });
 byId("welcome-open").addEventListener("click", protect(() => api.open()));
 byId("welcome-restore").addEventListener("click", protect(backupSettings));

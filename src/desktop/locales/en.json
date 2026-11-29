@@ -1,4 +1,13 @@
 {
+  "notifications.label": "Notifications",
+  "notifications.empty": "No new notifications",
+  "notifications.read": "Mark as read",
+  "notifications.markRead": "Mark as read. {title} {detail}",
+  "notifications.codexReset": "A Codex limit reset is available",
+  "notifications.acceptance": "Ready for your acceptance",
+  "notifications.done": "Completed",
+  "notifications.taskQuestion": "A question for you",
+  "notifications.boardQuestion": "A question from the board manager",
   "ui.image_save_as": "Save as",
   "ui.manager_history_pending": "History could not be saved",
   "ui.manager_history_save_failed": "The message was accepted, but the dialogue history could not be saved. Retry saving from the queue.",

@@ -20,7 +20,7 @@ import { restoreChangesOnStart, saveLocalChanges, inspectLocalChanges } from "..
 import { readWorklogBlocks } from "../src/cli/worklog-sqlite.ts";
 import { maintenanceFailure } from "../src/cli/maintenance-state.ts";
 import { TaskboardError } from "../src/cli/model.ts";
-import type { Task } from "../src/cli/model.ts";
+import type { Task, TaskEvent } from "../src/cli/model.ts";
 import { boardToolContent } from "../src/desktop/board-mcp.ts";
 import { setReviewModeFromChat, taskChatActions } from "../src/desktop/chat-actions.ts";
 import { matchesQueuedExecutor, registerRuntime, rememberExecutor, runtimeEntries, runtimeTransaction } from "../src/desktop/board-runtime.ts";
@@ -658,10 +658,12 @@ test("edits and attachments preserve an open question outside draft", t => {
 
   const settings = { model: "fixture", effort: "low" };
   const prompt = cli(root, ["chat", id], { ...settings, text: "What do you need?" });
-  cli(root, ["chat", id], {
+  const reply = cli(root, ["chat", id], {
     ...settings, actor: "agent", text: "Which locale should the export use?",
-    replyTo: prompt.history.length - 1, awaitingAnswer: true,
+    replyTo: prompt.history.length - 1, awaitingAnswer: true, awaitingOwnerAnswer: true,
   });
+  assert.deepEqual(cli(root, ["list", "--compact"]).tasks[0].ownerNoticeHistory,
+    [{ kind: "taskQuestion", sequence: reply.history.length }]);
 
   const path = join(root, "sample.csv");
   writeFileSync(path, "id,name\n1,example\n");
@@ -3786,6 +3788,8 @@ test("an existing working directory supports start, resume, review and acceptanc
   assert.equal(review.artifacts[0].source, "report.txt");
   const done = cli(root, ["accept", task.id], { revision: review.revision });
   assert.equal(done.status, "done");
+  assert.deepEqual(cli(root, ["list", "--compact"]).tasks[0].ownerNoticeHistory,
+    [{ kind: "done", sequence: cli(root, ["show", task.id]).history.findIndex((event: TaskEvent) => event.to === "done") + 1 }]);
   assert.equal(done.git, undefined);
   assert.equal(done.cleanupWarning, undefined);
   assert.equal(readFileSync(join(cwd, "report.txt"), "utf8"), "Verified\n");
@@ -5384,6 +5388,9 @@ test("reviewer-human requires fresh reviewer approval and desktop acceptance", a
     { code: "HUMAN_ACCEPTANCE_REQUIRED" });
   approve();
   assert.equal(review().awaitingHumanAcceptance, true);
+  const compact = cli(root, ["list", "--compact"]).tasks.find((card: Task) => card.id === task.id);
+  assert.equal(compact.reviewApproved, true);
+  assert.equal(compact.ownerNoticeHistory, undefined);
   assert.equal(cli(root, ["show", task.id]).status, "review");
   assert.deepEqual(cli(root, ["show", dependent.id]).unfinishedDependencies, [task.id]);
   cli(root, ["accept", task.id], { ...input(), userAcceptance: true }, "HUMAN_ACCEPTANCE_REQUIRED", true);

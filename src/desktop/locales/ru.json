@@ -1,4 +1,13 @@
 {
+  "notifications.label": "Уведомления",
+  "notifications.empty": "Нет новых уведомлений",
+  "notifications.read": "Отметить прочитанным",
+  "notifications.markRead": "Отметить прочитанным. {title} {detail}",
+  "notifications.codexReset": "Доступен сброс лимитов Codex",
+  "notifications.acceptance": "Задача ждёт вашей приёмки",
+  "notifications.done": "Завершено",
+  "notifications.taskQuestion": "Вопрос владельцу",
+  "notifications.boardQuestion": "Вопрос менеджера доски",
   "ui.image_save_as": "Сохранить как",
   "ui.manager_history_pending": "История не записалась",
   "ui.manager_history_save_failed": "Реплика принята, но история диалога не записалась. Повторите сохранение из очереди.",
