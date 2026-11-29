@@ -2282,6 +2282,8 @@ test("the exact reset-list clarification updates the brief in draft, work and re
         assert.deepEqual(show().history.find(event => event.action === "submit"), snapshot);
         const changed = show();
         const obsolete = review();
+        assert.equal(obsolete.expertPlanPending, true);
+        assert.equal(obsolete.awaitingHumanAcceptance, false);
         cli(root, ["review-approve", id], {
           revision: obsolete.revision, targetHead: null, reviewDecision: obsolete.reviewDecision,
           reviewMode: obsolete.reviewMode, reviewModeVersion: obsolete.reviewModeVersion,
@@ -2303,6 +2305,8 @@ test("the exact reset-list clarification updates the brief in draft, work and re
           checks: [replacement],
         });
         const current = review();
+        assert.equal(current.expertPlanPending, undefined);
+        assert.equal(current.awaitingHumanAcceptance, false);
         const approval = {
           revision: current.revision, targetHead: null, reviewDecision: current.reviewDecision,
           reviewMode: current.reviewMode, reviewModeVersion: current.reviewModeVersion,
