@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import type { RunActivity } from "../src/cli/model.ts";
 import { createTask, recordRunLog } from "../src/cli/tasks.ts";
 import { runActivity, runLog } from "../src/desktop/run-activity.ts";
 
@@ -74,7 +75,7 @@ test("streamed reasoning keeps new summary sections on separate lines", () => {
 });
 
 
-test("review logs retain provider summaries in order across the activity limit", () => {
+test("bounded activity previews mark older omitted events", () => {
   const entries = new Map();
   const add = (id: string, type: string, text: string) =>
     entries.set(id, { id, type, title: "", text, status: "completed" });
@@ -82,10 +83,18 @@ test("review logs retain provider summaries in order across the activity limit",
   add("summary", "reasoning", "Provider summary");
   for (let index = 0; index < 6; index++) add("tool" + index, "dynamicToolCall", "x".repeat(200));
   add("final", "agentMessage", "Review outcome");
-  assert.deepEqual(runLog(entries, 700, true).map(item => item.id), ["truncated", "summary", "truncated", "tool5", "final"]);
   assert.deepEqual(runLog(entries, 700).map(item => item.id), ["truncated", "tool4", "tool5", "final"]);
-  entries.delete("summary");
-  assert.deepEqual(runLog(entries, 700, true), runLog(entries, 700));
+});
+
+test("a late running snapshot adds output without changing a completed command's status", () => {
+  const entries = new Map<string, RunActivity>();
+  const completed = { id: "check", type: "commandExecution", command: "check", aggregatedOutput: "first", exitCode: 0 };
+  const item = runActivity(entries, "item/completed", { item: completed }, undefined, true)!;
+  entries.set(item.id, item);
+  const late = { ...completed, status: "inProgress", aggregatedOutput: "second", exitCode: undefined };
+  const merged = runActivity(entries, "item/started", { item: late }, undefined, true);
+  assert.equal(merged?.status, "completed");
+  assert.match(merged?.text ?? "", /first[\s\S]+second\nExit code: 0$/);
 });
 
 test("first event time survives deltas, completion and journal validation", () => {

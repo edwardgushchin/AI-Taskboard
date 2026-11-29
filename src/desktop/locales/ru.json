@@ -1480,6 +1480,7 @@
   "updates.install_button": "Установить и перезапустить",
   "updates.preparing": "Готовится обновление приложения. Повторите после перезапуска или отмены.",
   "work.expert_started": "Эксперт начал работу",
+  "work.review_history_incomplete": "Часть событий этой попытки утрачена. В журнале показаны сохранившиеся записи.",
   "work.review_started": "Ревью началось",
   "work.review_finished": "Ревью завершилось",
   "work.review_failed": "Ошибка ревью",

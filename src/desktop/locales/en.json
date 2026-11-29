@@ -1464,6 +1464,7 @@
   "updates.install_button": "Install and restart",
   "updates.preparing": "An application update is being prepared. Try again after the restart or cancellation.",
   "work.expert_started": "Expert started",
+  "work.review_history_incomplete": "Some events from this review attempt were lost. The log shows the entries that remain.",
   "work.review_started": "Review started",
   "work.review_finished": "Review finished",
   "work.review_failed": "Review failed",

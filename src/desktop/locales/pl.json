@@ -1480,6 +1480,7 @@
   "updates.cleaning": "Usuwanie pobranego instalatora...",
   "updates.cleanup_failed": "Nie można usunąć pobranego instalera. zamknij dowolny program za pomocą pliku i spróbuj ponownie. {reason}",
   "work.expert_started": "Eksperci rozpoczęli",
+  "work.review_history_incomplete": "Część zdarzeń z tej próby recenzji została utracona. Dziennik pokazuje zachowane wpisy.",
   "work.review_started": "Recenzja rozpoczęła się",
   "work.review_finished": "Przegląd zakończony",
   "work.review_failed": "Recenzja nie powiodła się",

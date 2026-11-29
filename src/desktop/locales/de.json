@@ -1464,6 +1464,7 @@
   "updates.cleaning": "Entfernen der heruntergeladenen Installer...",
   "updates.cleanup_failed": "Kann nicht entfernen die heruntergeladenen Installer. Schließen Sie jedes Programm mit der Datei und versuchen Sie erneut. {reason}",
   "work.expert_started": "Experten begonnen",
+  "work.review_history_incomplete": "Einige Ereignisse dieses Prüfversuchs sind verloren gegangen. Das Protokoll zeigt die verbliebenen Einträge.",
   "work.review_started": "Überprüfung beginnt",
   "work.review_finished": "Überprüfung abgeschlossen",
   "work.review_failed": "Überprüfung fehlte",

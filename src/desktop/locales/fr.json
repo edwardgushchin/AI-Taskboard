@@ -1464,6 +1464,7 @@
   "updates.cleaning": "Supprimer l’installateur téléchargé...",
   "updates.cleanup_failed": "Vous ne pouvez pas supprimer l'installateur téléchargé. Close tout programme en utilisant le fichier et essayez à nouveau. {reason}",
   "work.expert_started": "Les experts ont commencé",
+  "work.review_history_incomplete": "Certains événements de cette tentative de revue ont été perdus. Le journal affiche les entrées conservées.",
   "work.review_started": "La révision commence",
   "work.review_finished": "La révision est terminée",
   "work.review_failed": "La révision échoue",

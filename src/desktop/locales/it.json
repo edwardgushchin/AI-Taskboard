@@ -1464,6 +1464,7 @@
   "updates.cleaning": "Rimuovere l’installazione scaricata...",
   "updates.cleanup_failed": "Non è possibile rimuovere l'installer scaricato. chiudere qualsiasi programma utilizzando il file e provare di nuovo. {reason}",
   "work.expert_started": "L’esperto ha iniziato",
+  "work.review_history_incomplete": "Alcuni eventi di questo tentativo di revisione sono andati persi. Il registro mostra le voci rimaste.",
   "work.review_started": "La revisione è iniziata",
   "work.review_finished": "La revisione è finita",
   "work.review_failed": "Recensione fallita",

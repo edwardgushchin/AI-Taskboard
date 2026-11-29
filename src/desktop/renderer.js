@@ -156,6 +156,14 @@ function refreshLocalizedBindings() {
     binding.value = value;
   }
 }
+function releaseLocalizedTree(root) {
+  for (const node of [root, ...root.querySelectorAll("*")]) {
+    const bindings = nodeBindings.get(node);
+    if (!bindings) continue;
+    for (const binding of bindings.values()) localizedBindings.delete(binding);
+    nodeBindings.delete(node);
+  }
+}
 const lanes = [
   ["draft", "ui.draft_c685cd08"], ["ready", "ui.ready_83de5408"],
   ["in_progress", "ui.in_progress_59da65c9"], ["blocked", "ui.blocked_bd8f5170"],
@@ -800,8 +808,10 @@ async function command(action, id, input) {
 
 function replaceTaskSide(...children) {
   const side = byId("task-side");
-  side.firstElementChild?.disposeWork?.();
+  const previous = side.firstElementChild;
+  previous?.disposeWork?.();
   side.replaceChildren(...children);
+  if (previous && !previous.isConnected) releaseLocalizedTree(previous);
 }
 
 function openSheet(kind, title) {
@@ -2060,6 +2070,8 @@ function chatViewport(list) {
   const key = row => row.dataset.chatAnchor ?? activityRowKey(row.dataset.item);
   const report = ".chat-report-details";
   const reportBlocks = report + "[open] > .chat-report-body > *";
+  const originalCommand = ".chat-run-original[open]";
+  const originalRows = originalCommand + ", " + originalCommand + " > pre[data-chat-anchor]";
   const foldsSelector = "details[data-item], " + report;
   function foldKey(fold) {
     if (!fold.matches(report)) return fold.dataset.item;
@@ -2090,14 +2102,14 @@ function chatViewport(list) {
     const anchors = [];
     if (!end) {
       const bottom = top + list.clientHeight;
-      // Text wraps differently after a resize, so prefer anchors inside open reports.
+      // Prefer the content being read over its surrounding activity log.
       const anchorContainers = [...list.children].filter(child => {
         // Reading a descendant's bounds would lay out a skipped history run.
         if (child.style.contentVisibility !== "auto") return true;
         const bounds = child.getBoundingClientRect();
         return bounds.bottom > top && bounds.top < bottom;
       });
-      for (const selector of [reportBlocks, rows]) {
+      for (const selector of [reportBlocks, originalRows, rows]) {
         const candidates = anchorContainers.flatMap(child => [
           ...(child.matches(selector) ? [child] : []),
           ...child.querySelectorAll(selector),
@@ -2153,7 +2165,10 @@ function chatViewport(list) {
   function applyFolds(states) {
     for (const fold of list.querySelectorAll(foldsSelector)) {
       const id = foldKey(fold);
-      if (states.has(id)) fold.open = states.get(id);
+      if (!states.has(id)) continue;
+      fold.open = states.get(id);
+      // Restore the content before measuring the saved scroll anchor.
+      fold.renderOpenRunOutput?.();
     }
   }
   function snapshotPosition() {
