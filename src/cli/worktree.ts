@@ -3,9 +3,9 @@ import { migrateWorklog, removeMigratedWorklog } from "./worklog-migration.ts";
 import { maintenanceFailure, maintenanceSuccess } from "./maintenance-state.ts";
 import { inspectLocalChanges, isRestoreAttemptId, restoredForStart, restoreChangesOnStart, saveLocalChanges } from "./saved-changes.ts";
 import { randomUUID } from "node:crypto";
-import { lstatSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, unlinkSync } from "node:fs";
+import { lstatSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync } from "node:fs";
 import { availableParallelism } from "node:os";
-import { artifactFiles, removeSavedSource, saveArtifacts } from "./artifacts.ts";
+import { artifactFiles, isQaArtifact, removeSavedSource, saveArtifacts, submittedQaSources } from "./artifacts.ts";
 import { dependencyStatus, unfinishedDependencies } from "./dependencies.ts";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import {
@@ -493,13 +493,14 @@ export function taskResourcesInUse(store: BoardStore, id: string): boolean {
     try { process.kill(pid, 0); return true; }
     catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
   };
-  if (entries.some(entry => entry.task === id && entry.kind !== "queue" && alive(entry.pid ?? entry.owner))) return true;
+  const matchesTask = (entry: { task?: string }) => entry.task === id || entry.task === "review:" + id || entry.task === "draft:" + id;
+  if (entries.some(entry => matchesTask(entry) && entry.kind !== "queue" && alive(entry.pid ?? entry.owner))) return true;
   return entries.some(provider => {
     if (provider.kind !== "provider" || !alive(provider.pid)) return false;
     let entry = provider;
     const seen = new Set<string>();
     while (entry && !seen.has(entry.id)) {
-      if (entry.task === id) return true;
+      if (matchesTask(entry)) return true;
       seen.add(entry.id);
       entry = entries.find(candidate => candidate.id === entry.parent);
     }
@@ -647,13 +648,7 @@ function clearEmptyQa(path: string): void {
   directory(path);
   for (const entry of readdirSync(path, { withFileTypes: true })) {
     const child = join(path, entry.name);
-    if (entry.isSymbolicLink()) {
-      try { unlinkSync(child); }
-      catch (error) {
-        if (process.platform !== "win32") throw error;
-        rmdirSync(child); // A junction entry, never its target.
-      }
-    } else if (entry.isDirectory()) clearEmptyQa(child);
+    if (entry.isDirectory()) clearEmptyQa(child);
   }
   try { rmdirSync(path); }
   catch (error) {
@@ -734,21 +729,12 @@ function removeTaskWorktree(store: BoardStore, task: Task, repo: Repository, ite
     directory(legacyAttachments);
     rmSync(legacyAttachments, { recursive: true });
   }
-  const qa = git(path, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", ".tasks/qa"])
-    .split("\0").filter(source => {
-      if (!source) return false;
-      let cursor = path;
-      for (const part of source.split("/")) {
-        cursor = join(cursor, part);
-        if (lstatSync(cursor).isSymbolicLink()) return false;
-      }
-      return lstatSync(cursor).isFile();
-    });
-  const previouslySaved = new Set(artifactFiles(store, task.id).map(artifact => artifact.source));
-  const newQa = qa.filter(source => !previouslySaved.has(source));
-  if (newQa.length) saveArtifacts(store, task.id, path, newQa, true);
-  if (artifacts !== undefined) saveArtifacts(store, task.id, path, artifacts, true);
-  const saved = artifactFiles(store, task.id);
+  if (artifacts !== undefined) saveArtifacts(store, task.id, path, artifacts, true, undefined, "saved-artifacts");
+  const submitted = submittedQaSources(task);
+  const saved = [
+    ...artifactFiles(store, task.id).filter(({ source, sha256 }) => !isQaArtifact(source) || submitted.get(source) === sha256),
+    ...artifactFiles(store, task.id, "saved-artifacts"),
+  ];
   const retainedArtifacts = new Set<string>();
   if (saved.length) {
     const ignored = new Set(git(path, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard"]).split("\0"));
@@ -760,7 +746,10 @@ function removeTaskWorktree(store: BoardStore, task: Task, repo: Repository, ite
     }
   }
   const qaRoot = join(path, ".tasks", "qa");
-  if (exists(qaRoot) && !retainedArtifacts.size) clearEmptyQa(qaRoot);
+  if (exists(qaRoot) && !retainedArtifacts.size) {
+    directory(dirname(qaRoot));
+    clearEmptyQa(qaRoot);
+  }
   let changes = gitStatus(path, "all");
   if (accepted && changes.split("\0").some(entry => entry === "? debug.log" || entry === "! debug.log") &&
       removeCrashpadDebugLog(path)) {
