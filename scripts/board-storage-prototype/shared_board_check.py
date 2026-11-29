@@ -200,6 +200,8 @@ def check_worker_reconnection(worktree, address, token, admin, automatic=False):
             assert card()["holder"] == "setup"
             wait_until(lambda: len(attempts) == 2, 7)
             assert attempts[0] == attempts[1] and attempts[0]["fence"] == 1
+            for malformed in ("1", "1e0", "1a"):
+                admin.call(route + "/tasks/resume", expected=400, **{**attempts[0], "fence": malformed})
         finally:
             release.touch()
             disconnected.clear()
@@ -241,6 +243,8 @@ def check_worker(project, address, key, admin):
     check_worker_reconnection(worktree, address, key, admin)
     check_worker_reconnection(worktree, address, key, admin, automatic=True)
     check_worker_crash(worktree, address, key, admin)
+    # The crash test may outlast the server's idle HTTP connection timeout.
+    admin.close()
     check_worker_revision(worktree, address, key, admin)
     state = project.parent.joinpath("profile", ".ai-taskboard", "shared-executions")
     assert not list(state.glob("*.json*"))
@@ -573,6 +577,9 @@ def check_review_rules(address, admin, executor, executor_key):
 def check_migration(database, root):
     admin_key = secrets.token_urlsafe(32)
     initialize(database, [("operator", 1)], [("operator", "setup", admin_key)])
+    # Exercise startup on a database initialized before recovery receipts existed.
+    storage = database if isinstance(database, BoardDatabase) else BoardDatabase(database)
+    storage.run(lambda db: db.execute("DROP TABLE auto_lease_recovery"))
     project, first, other, original = local_fixture(root)
     before = hashes(project)
     with serve(database) as address, clients(address, [admin_key]) as (admin,):
