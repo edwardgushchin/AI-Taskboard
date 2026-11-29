@@ -2390,6 +2390,7 @@ test("expert reassessment waits for the current brief and applies new assignment
       ...assignment, state: "done", result, outputs: { "Conflict report": result },
     });
   };
+  observeCheck("initial-check", "item/started");
   observeCheck("initial-check");
   assert.ok((await evidence.verify({ revision: started.task.revision })).ok);
   finishStage(started.task.revision, "The API reports a plain-text conflict.");
@@ -2405,6 +2406,7 @@ test("expert reassessment waits for the current brief and applies new assignment
   assert.equal(show().expertStageStatus.work[0].state, "done");
 
   const sameTeam = edit("Synchronize branches through the server API and report conflicts in JSON.");
+  observeCheck("pre-assessment-check", "item/started");
   observeCheck("pre-assessment-check");
   assert.ok((await evidence.verify({ revision: sameTeam.revision })).ok);
   observeCheck("still-running-old-check", "item/started");

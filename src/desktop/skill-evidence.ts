@@ -56,7 +56,8 @@ export function skillEvidence(project: string, phase: "work" | "review", session
     observed.set(data.threadId, items);
   };
   async function itemsFor(id: string, since: number, delegated: boolean, recheckAt: number | undefined) {
-    const items = new Map(observed.get(id));
+    const liveItems = observed.get(id);
+    const items = new Map(liveItems);
     let cursor: string | null = null;
     while (delegated && provider) {
       const page: { data: { item: EvidenceItem; startedAtMs?: number | null; completedAtMs?: number | null }[]; nextCursor: string | null } =
@@ -69,6 +70,11 @@ export function skillEvidence(project: string, phase: "work" | "review", session
         older ||= at < since;
         const previous = items.get(entry.item.id);
         const startedAt = providerStart == null ? previous?.startedAt : Math.min(providerStart, previous?.startedAt ?? Infinity);
+        const live = liveItems?.get(entry.item.id);
+        if (live && startedAt !== undefined && startedAt < (live.startedAt ?? Infinity)) {
+          // Keep the historical start if the provider no longer returns this item on a later read.
+          liveItems?.set(entry.item.id, { ...live, startedAt });
+        }
         items.set(entry.item.id, {
           startedAt,
           completion: previous?.completion ?? { item: entry.item, at },
