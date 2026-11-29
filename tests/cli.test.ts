@@ -3507,7 +3507,7 @@ test("Windows watch retries cancelled cleanup after a file lock is released", {
   assert.equal(registrations().includes("branch " + task.git.branch), false);
 });
 
-test("T-0138 cleanup retains QA and unknown files, queues dependency repair and closes its internal fault after retry", t => {
+test("cleanup preserves unregistered QA, queues dependency repair and closes its internal fault after retry", t => {
   const root = fixture(t, true);
   const { task, worktree } = submitFixture(root, path => writeFileSync(join(path, "result.txt"), "result\n"));
   const exclude = join(root, ".git", "info", "exclude");
@@ -3521,8 +3521,8 @@ test("T-0138 cleanup retains QA and unknown files, queues dependency repair and 
   assert.equal(done.status, "done"); assert.equal(done.cleanupWarning, undefined);
   const fault = join(root, ".tasks", "maintenance.json");
   assert.equal(JSON.parse(readFileSync(fault, "utf8")).filter((job: { operation: string }) => job.operation === "cleanup").length, 1);
-  const artifact = cli(root, ["show", task.id]).artifacts.find((item: { source: string }) => item.source === ".tasks/qa/required.png");
-  assert.equal(readFileSync(artifact.file, "utf8"), "review evidence");
+  const qaSource = ".tasks/qa/required.png";
+  assert.equal(readFileSync(join(worktree, qaSource), "utf8"), "review evidence");
   const readCleanupFacts = () => worklogText(root).match(/^  - worktree cleanup:.*$/gm) ?? [];
   const originalJobs = JSON.parse(readFileSync(fault, "utf8"));
   const cleanup = originalJobs.find((job: { operation: string }) => job.operation === "cleanup");
@@ -3547,14 +3547,17 @@ test("T-0138 cleanup retains QA and unknown files, queues dependency repair and 
   assert.equal(readFileSync(join(worktree, "node_modules", "fixture-dependency", "index.js"), "utf8"), "export default 1;\n");
   rmSync(join(worktree, "node_modules"), { recursive: true });
   cli(root, ["cleanup", task.id], undefined, "DIRTY_WORKTREE");
-  cli(root, ["cleanup", task.id], { artifacts: ["unknown.local"] });
+  cli(root, ["cleanup", task.id], { artifacts: ["unknown.local", qaSource] });
   assert.ok(!existsSync(worktree));
   assert.deepEqual(JSON.parse(readFileSync(fault, "utf8")), []);
-  assert.equal(cli(root, ["show", task.id]).status, "done");
+  const closed = cli(root, ["show", task.id]);
+  assert.equal(closed.status, "done");
+  const artifact = closed.artifacts.find((item: { source: string }) => item.source === qaSource);
+  assert.match(artifact.file, /saved-artifacts/);
   assert.equal(readFileSync(artifact.file, "utf8"), "review evidence");
 });
 
-function submitFixture(root: string, edit: (worktree: string) => void, target?: string) {
+function submitFixture(root: string, edit: (worktree: string) => void, target?: string, artifacts?: string[]) {
   cli(root, ["init"]);
   const task = cli(root, ["create"], { title: "Deliver result", criteria: ["Result is delivered."] });
   approveFixture(root, ["approve", task.id]);
@@ -3562,7 +3565,7 @@ function submitFixture(root: string, edit: (worktree: string) => void, target?: 
   edit(worktree);
   const { token } = cli(worktree, ["preview", task.id]);
   const reviewed = cli(worktree, ["submit", task.id], {
-    token, message: "feat: deliver result", summary: "Delivered", checks: ["Read the result"],
+    token, message: "feat: deliver result", summary: "Delivered", checks: ["Read the result"], artifacts,
   });
   return { task: reviewed, worktree };
 }
@@ -4405,7 +4408,7 @@ test("review pages can omit unchanged context without losing edits", t => {
   assert.equal(JSON.parse(changed.stdout).error?.code, "REVISION_CONFLICT", changed.stdout + changed.stderr);
 });
 
-test("accepted task cleanup removes legacy attachments, saves QA and refuses to delete a changed branch", t => {
+test("accepted task cleanup removes legacy attachments, keeps unknown QA and refuses to delete a changed branch", t => {
   const root = fixture(t, true);
   const { task, worktree } = submitFixture(root, path => writeFileSync(join(path, "result.txt"), "delivered\n"));
   const exclude = join(root, ".git", "info", "exclude");
@@ -4422,8 +4425,9 @@ test("accepted task cleanup removes legacy attachments, saves QA and refuses to 
   assert.equal(done.cleanupWarning, undefined);
   assert.equal(readFileSync(ignored, "utf8"), "keep this file");
   assert.ok(!existsSync(join(worktree, ".codex-attachments")));
-  const retainedQa = cli(root, ["show", task.id]).artifacts.find((item: { source: string }) => item.source === ".tasks/qa/report.txt");
-  assert.equal(readFileSync(retainedQa.file, "utf8"), "keep this report");
+  const unregistered = join(worktree, ".tasks", "qa", "report.txt");
+  assert.equal(readFileSync(unregistered, "utf8"), "keep this report");
+  assert.deepEqual(cli(root, ["show", task.id]).artifacts, []);
   assert.equal(git(root, "rev-parse", task.git.branch), task.git.submission.sha);
 
   git(worktree, "commit", "--allow-empty", "-m", "chore: save further work");
@@ -4432,10 +4436,11 @@ test("accepted task cleanup removes legacy attachments, saves QA and refuses to 
   assert.equal(git(worktree, "rev-parse", "HEAD"), extra);
   git(worktree, "reset", "--hard", task.git.submission.sha);
   rmSync(ignored);
+  rmSync(unregistered);
   assert.equal(cli(root, ["cleanup", task.id]).branchRemoved, true);
   assert.equal(git(root, "branch", "--list", "ai-taskboard/" + task.id), "");
   assert.equal(existsSync(worktree), false);
-  assert.ok(existsSync(join(root, ".tasks", "artifacts")));
+  assert.equal(existsSync(join(root, ".tasks", "artifacts", task.id)), false);
   assert.equal(cli(root, ["cleanup", task.id]).removed, false);
 });
 
@@ -4494,6 +4499,203 @@ test("required stage artifacts are pinned to the submitted snapshot and availabl
   const metrics = cli(root, ["metrics", task.id]);
   assert.ok(metrics.readyToAcceptanceMs >= 0 && metrics.readyToAcceptanceMs <= metrics.cycleMs);
   assert.equal(metrics.acceptedOnFirstSubmission, true);
+});
+
+test("registered QA waits for a successful submission and the active writer, then remains readable in review", t => {
+  const root = fixture(t, true);
+  cli(root, ["init"]);
+  cli(root, ["settings"], { autoMode: false });
+  const task = cli(root, ["create"], { title: "Check transient QA" });
+  approveFixture(root, ["approve", task.id]);
+  const { worktree } = cli(root, ["start", task.id]);
+  const source = ".tasks/qa/report.txt";
+  mkdirSync(join(worktree, ".tasks", "qa"), { recursive: true });
+  const unknown = join(worktree, ".tasks", "qa", "personal.txt");
+  writeFileSync(unknown, "Personal notes");
+  writeFileSync(join(worktree, source), "QA evidence");
+  writeFileSync(join(worktree, "source.txt"), "Changed\n");
+  const { token } = cli(root, ["preview", task.id]);
+  const submission = { token, message: "feat: verify result", summary: "Verified", checks: ["Inspect results"], artifacts: [source] };
+  cli(root, ["submit", task.id], { ...submission, token: "stale" }, "STALE_SNAPSHOT");
+  assert.equal(readFileSync(join(worktree, source), "utf8"), "QA evidence");
+  const release = registerRuntime(root, { kind: "slot", role: "executor", task: task.id });
+  assert.ok(release);
+  let submitted;
+  try {
+    submitted = cli(root, ["submit", task.id], submission);
+    cli(root, ["maintain"]);
+    assert.equal(readFileSync(join(worktree, source), "utf8"), "QA evidence");
+  } finally {
+    release();
+  }
+  cli(root, ["maintain"]);
+  cli(root, ["maintain"]);
+  assert.equal(existsSync(join(worktree, source)), false);
+  assert.equal(readFileSync(unknown, "utf8"), "Personal notes");
+  const [saved] = cli(root, ["review", task.id, "--compact"]).artifacts;
+  const opened = cli(root, ["review-artifact", task.id], { source, sha256: saved.sha256, revision: submitted.revision });
+  assert.equal(opened.text, "QA evidence");
+  cli(root, ["accept", task.id], { revision: submitted.revision });
+  assert.equal(existsSync(saved.file), false);
+  assert.equal(readFileSync(unknown, "utf8"), "Personal notes");
+});
+
+test("closed artifacts respect live operations, cancelled-to-draft, unknown files and archive state", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  cli(root, ["settings"], { autoMode: false, archiveAfterDays: null });
+  const report = "report.txt";
+  const attachment = join(root, "attachment.txt");
+  writeFileSync(join(root, report), "Review evidence");
+  writeFileSync(attachment, "Persistent attachment");
+  const submit = (title: string) => {
+    const task = cli(root, ["create"], { title, workingDirectory: root, attachmentSources: [{ path: attachment }] });
+    approveFixture(root, ["approve", task.id]);
+    cli(root, ["start", task.id]);
+    const { token } = cli(root, ["preview", task.id]);
+    const card = cli(root, ["submit", task.id], { token, noChanges: true, summary: title, checks: ["Read report"], artifacts: [report] });
+    return { id: card.id, file: cli(root, ["show", card.id]).artifacts[0].file as string };
+  };
+  const archived = submit("Archive evidence");
+  const reopened = submit("Preserve evidence after reopening");
+  const closed = submit("Clean immediately");
+  const unknown = join(dirname(archived.file), "personal.txt");
+  writeFileSync(unknown, "Personal storage");
+  const releaseArchive = registerRuntime(root, { kind: "slot", role: "reviewer", task: "review:" + archived.id });
+  const releaseReopen = registerRuntime(root, { kind: "slot", role: "executor", task: reopened.id });
+  assert.ok(releaseArchive && releaseReopen);
+  try {
+    for (const task of [archived, reopened, closed]) cli(root, ["cancel", task.id], { reason: "Close fixture" });
+    assert.equal(existsSync(closed.file), false);
+    const current = cli(root, ["show", reopened.id]);
+    releaseReopen();
+    assert.equal(cli(root, ["return-to-draft", reopened.id], { revision: current.revision }).status, "draft");
+    assert.ok(cli(root, ["archive", "cancelled"]).archived.includes(archived.id));
+    cli(root, ["maintain"]);
+    assert.equal(existsSync(archived.file), true);
+    assert.equal(existsSync(reopened.file), true);
+    const card = cli(root, ["show", archived.id]);
+    assert.ok(card.history.some((event: { action: string }) => event.action === "submit"));
+    assert.equal(cli(root, ["attachment", "read", archived.id], { file: card.attachments[0].file }).name, "attachment.txt");
+  } finally {
+    releaseArchive();
+    releaseReopen();
+  }
+  cli(root, ["maintain"]);
+  cli(root, ["maintain"]);
+  assert.equal(existsSync(archived.file), false);
+  assert.equal(readFileSync(unknown, "utf8"), "Personal storage");
+  assert.equal(readFileSync(reopened.file, "utf8"), "Review evidence");
+  assert.equal(readFileSync(join(root, report), "utf8"), "Review evidence");
+  assert.match(worklogText(root), /archive card/);
+});
+
+test("Windows artifact cleanup retries a blocked unlink and preserves a bucket junction", {
+  skip: process.platform !== "win32",
+  timeout: 60_000,
+}, async t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  cli(root, ["settings"], { autoMode: false, archiveAfterDays: null });
+  const source = "report.txt";
+  writeFileSync(join(root, source), "Review evidence");
+  const submit = (title: string) => {
+    const card = cli(root, ["create"], { title, workingDirectory: root });
+    approveFixture(root, ["approve", card.id]);
+    cli(root, ["start", card.id]);
+    const { token } = cli(root, ["preview", card.id]);
+    cli(root, ["submit", card.id], { token, noChanges: true, summary: title, checks: ["Read report"], artifacts: [source] });
+    return { id: card.id, file: cli(root, ["show", card.id]).artifacts[0].file as string };
+  };
+  const locked = submit("Locked copy");
+  const linked = submit("Linked bucket");
+  const outside = join(root, "external");
+  renameSync(dirname(linked.file), outside);
+  symlinkSync(outside, dirname(linked.file), "junction");
+  const script = [
+    "$file = [IO.File]::Open($env:TASKBOARD_TEST_LOCKED_FILE, 'Open', 'Read', 'Read')",
+    "try { [Console]::WriteLine('locked'); [Console]::ReadLine() } finally { $file.Dispose() }",
+  ].join("\n");
+  const holder = spawn("powershell.exe", ["-NoProfile", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], {
+    env: { ...env, TASKBOARD_TEST_LOCKED_FILE: locked.file },
+    windowsHide: true,
+    stdio: ["pipe", "pipe", "inherit"],
+  });
+  const released = once(holder, "close");
+  try {
+    const lock = await Promise.race([once(holder.stdout, "data"), released]);
+    assert.equal(String(lock[0]).trim(), "locked");
+    assert.equal(cli(root, ["cancel", locked.id], { reason: "Close while locked" }).status, "cancelled");
+    cli(root, ["maintain"]);
+    assert.equal(readFileSync(locked.file, "utf8"), "Review evidence");
+    const release = registerRuntime(root, { kind: "slot", role: "executor", task: linked.id });
+    assert.ok(release);
+    try {
+      cli(root, ["cancel", linked.id], { reason: "Archive before deleting" });
+    } finally {
+      release();
+    }
+    assert.ok(cli(root, ["archive", "cancelled"]).archived.includes(linked.id));
+    assert.equal(readFileSync(join(outside, source), "utf8"), "Review evidence");
+    assert.equal(realpathSync(dirname(linked.file)), realpathSync(outside));
+  } finally {
+    holder.stdin.end();
+    await released;
+  }
+  cli(root, ["maintain"]);
+  cli(root, ["maintain"]);
+  assert.equal(existsSync(locked.file), false);
+  assert.equal(readFileSync(join(outside, source), "utf8"), "Review evidence");
+});
+
+test("acceptance repair verifies missing QA copies and replaces the outputs of affected checks", t => {
+  const root = fixture(t, true);
+  const stable = ".tasks/qa/stable.txt";
+  const affected = ".tasks/qa/affected.txt";
+  const { task, worktree } = submitFixture(root, path => {
+    mkdirSync(join(path, ".tasks", "qa"), { recursive: true });
+    writeFileSync(join(path, stable), "Stable check");
+    writeFileSync(join(path, affected), "Before repair");
+    writeFileSync(join(path, "source.txt"), "Task change\n");
+  }, undefined, [stable, affected]);
+  const stored = cli(root, ["show", task.id]).artifacts;
+  const saved = stored.find((file: { source: string }) => file.source === stable);
+  assert.equal(existsSync(join(worktree, stable)), false);
+  assert.equal(existsSync(join(worktree, affected)), false);
+  cli(root, ["settings"], { autoMode: false, reviewMode: "human" });
+  writeFileSync(join(root, "source.txt"), "Target change\n");
+  git(root, "commit", "-am", "fix: update target");
+  const targetHead = git(root, "rev-parse", "HEAD");
+  const queued = cli(root, ["accept", task.id], {
+    actor: "user", revision: task.revision, targetHead, message: "fix: accept checked repair",
+  });
+  cli(root, ["start", task.id], { revision: queued.revision, resolveConflicts: true });
+  assert.throws(() => git(worktree, "merge", "--no-edit", targetHead));
+  writeFileSync(join(worktree, "source.txt"), "Combined\n");
+  git(worktree, "add", "source.txt");
+  git(worktree, "commit", "-m", "fix: combine versions\n\nTask: " + task.id);
+  const reuse = { reuseArtifacts: [stable] };
+  cli(root, ["preview", task.id], { reuseArtifacts: ["../stable.txt"] }, "INVALID_ARTIFACT_PATH");
+  writeFileSync(saved.file, "Altered copy");
+  cli(root, ["preview", task.id], reuse, "ARTIFACT_CHANGED");
+  writeFileSync(saved.file, "Stable check");
+  const preview = cli(root, ["preview", task.id], reuse);
+  const submit = { ...reuse, token: preview.token, message: preview.commitMessage, summary: "Combined", checks: ["Reran affected check"] };
+  cli(root, ["submit", task.id], submit, "ARTIFACT_NOT_FOUND");
+  writeFileSync(join(worktree, affected), "After repair");
+  cli(root, ["preview", task.id], { reuseArtifacts: [stable, affected] }, "INVALID_INPUT");
+  const checked = cli(root, ["submit", task.id], submit);
+  const refreshed = checked.result.qaArtifacts.find((file: { source: string }) => file.source === affected);
+  const reused = checked.result.qaArtifacts.find((file: { source: string }) => file.source === stable);
+  assert.equal(reused.sha256, saved.sha256);
+  assert.equal(reused.reused, true);
+  const opened = cli(root, ["review-artifact", task.id], { ...refreshed, revision: checked.revision });
+  assert.equal(opened.text, "After repair");
+  const outdated = stored.find((file: { source: string }) => file.source === affected);
+  cli(root, ["review-artifact", task.id], { ...outdated, revision: checked.revision }, "ARTIFACT_NOT_FOUND");
+  const current = cli(root, ["review", task.id, "--compact"]).artifacts;
+  assert.equal(current.find((file: { source: string }) => file.source === affected).sha256, refreshed.sha256);
+  assert.equal(existsSync(join(worktree, affected)), false);
 });
 
 test("confirmed findings can be reused from another card after archiving the source", t => {
@@ -4608,7 +4810,7 @@ test("artifact retention is bounded until cleanup and changed or unknown origina
   const accepted = cli(root, ["accept", draft.id], { revision: submitted.revision });
   assert.equal(accepted.status, "done");
   assert.equal(accepted.cleanupWarning, undefined);
-  assert.equal(existsSync(savedReport.file), true);
+  assert.equal(existsSync(savedReport.file), false);
   assert.equal(existsSync(report), false);
   assert.equal(readFileSync(packageFile, "utf8"), "new build");
   assert.equal(readFileSync(unknown, "utf8"), "keep this");
@@ -4625,9 +4827,10 @@ test("artifact retention is bounded until cleanup and changed or unknown origina
   assert.equal(cli(root, ["cleanup-status", draft.id]).pending, false);
   const final = cli(root, ["show", draft.id]);
   assert.equal(final.status, "done");
-  assert.ok(final.artifacts.length >= 3);
+  assert.deepEqual(final.artifacts.map((artifact: { source: string }) => artifact.source), ["build.local/package.bin", "unknown.local"]);
+  assert.ok(final.artifacts.every((artifact: { file: string }) => artifact.file.includes("saved-artifacts")));
   assert.deepEqual(final.result.checks, []);
-  assert.equal(existsSync(savedReport.file), true);
+  assert.equal(existsSync(savedReport.file), false);
   cli(root, ["settings"], { archiveAfterDays: 0 });
   cli(root, ["archive", "sweep"]);
   assert.equal(cli(root, ["list"], undefined).archived.some((task: { id: string }) => task.id === draft.id), true);

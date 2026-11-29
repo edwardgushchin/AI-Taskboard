@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readSync, readdirSync, renameSync, rmSync, rmdirSync, writeSync } from "node:fs";
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readSync, readdirSync, renameSync, rmdirSync, writeSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, sep, win32 } from "node:path";
 import { maxAttachmentBytes, member, number, object, TaskboardError, strings, taskIdPattern } from "./model.ts";
-import type { ArtifactKind } from "./model.ts";
+import type { ArtifactKind, Task } from "./model.ts";
 import { directory, exists, readJson, removeFile, writeJson } from "./storage.ts";
 import type { BoardStore } from "./storage.ts";
 
@@ -12,6 +12,7 @@ interface TaskArtifact {
 }
 
 const maxArtifactEntries = 64;
+type ArtifactArea = "artifacts" | "saved-artifacts";
 
 function checkArtifactBudget(bytes: number, entries: number): void {
   if (bytes > maxAttachmentBytes || entries > maxArtifactEntries) {
@@ -21,17 +22,18 @@ function checkArtifactBudget(bytes: number, entries: number): void {
   }
 }
 
-function artifactFolder(store: BoardStore, id: string, create = false): string {
+function artifactFolder(store: BoardStore, id: string, create = false, area: ArtifactArea = "artifacts"): string {
   if (!taskIdPattern.test(id)) throw new TaskboardError("INVALID_INPUT", "Use an exact task ID.");
-  const root = join(store.location.directory, "artifacts");
+  directory(store.location.directory);
+  const root = join(store.location.directory, area);
   if (create || exists(root)) directory(root, create);
   const folder = join(root, id);
   if (create || exists(folder)) directory(folder, create);
   return folder;
 }
 
-export function artifactFiles(store: BoardStore, id: string) {
-  const folder = artifactFolder(store, id);
+export function artifactFiles(store: BoardStore, id: string, area?: ArtifactArea) {
+  const folder = artifactFolder(store, id, false, area);
   const manifest = join(folder, "manifest.json");
   if (!exists(manifest)) return [];
   const entries = readJson(manifest);
@@ -46,13 +48,58 @@ export function artifactFiles(store: BoardStore, id: string) {
   });
 }
 
-export function discardTaskArtifacts(store: BoardStore, id: string): void {
-  const folder = artifactFolder(store, id);
-  if (exists(folder)) rmSync(folder, { recursive: true });
+export function allTaskArtifacts(store: BoardStore, id: string) {
+  return [...artifactFiles(store, id), ...artifactFiles(store, id, "saved-artifacts")];
 }
 
-export function openReviewArtifact(store: BoardStore, id: string, input: Record<string, unknown>) {
-  const artifact = artifactFiles(store, id).find(entry => entry.source === input.source && entry.sha256 === input.sha256);
+export function reviewArtifactFiles(store: BoardStore, task: Task) {
+  const currentQa = new Map(task.result?.qaArtifacts?.map(({ source, sha256 }) => [source, sha256]));
+  return artifactFiles(store, task.id).filter(({ source, sha256 }) =>
+    !currentQa.has(source) || currentQa.get(source) === sha256);
+}
+
+export function taskArtifactFolders(store: BoardStore): string[] {
+  const root = join(store.location.directory, "artifacts");
+  if (!exists(root)) return [];
+  directory(root);
+  return readdirSync(root, { withFileTypes: true })
+    .filter(entry => entry.isDirectory() && taskIdPattern.test(entry.name)).map(entry => entry.name);
+}
+
+export function discardTaskArtifacts(store: BoardStore, id: string): void {
+  const folder = artifactFolder(store, id);
+  if (!exists(folder) || !readdirSync(dirname(folder)).includes(id)) return;
+  const manifest = join(folder, "manifest.json");
+  if (!exists(manifest)) return;
+  if (lstatSync(manifest).nlink !== 1) return;
+  const entries = artifactFiles(store, id);
+  const buckets = new Set<string>();
+  for (const { file, sha256 } of entries) {
+    const bucket = dirname(file);
+    if (!exists(bucket)) continue;
+    const entry = lstatSync(bucket);
+    if (!entry.isDirectory()) continue;
+    buckets.add(bucket);
+    removeMatchingFile(file, sha256, () => {
+      artifactFolder(store, id);
+      directory(bucket);
+    });
+  }
+  for (const bucket of buckets) removeEmptyDirectory(bucket);
+  removeFile(manifest);
+  removeEmptyDirectory(folder);
+}
+
+function removeEmptyDirectory(path: string): void {
+  if (!lstatSync(path, { throwIfNoEntry: false })?.isDirectory()) return;
+  try { rmdirSync(path); }
+  catch (error) {
+    if (!["ENOTEMPTY", "EEXIST", "ENOENT"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+  }
+}
+
+export function openReviewArtifact(store: BoardStore, task: Task, input: Record<string, unknown>) {
+  const artifact = reviewArtifactFiles(store, task).find(entry => entry.source === input.source && entry.sha256 === input.sha256);
   if (!artifact) throw new TaskboardError("ARTIFACT_NOT_FOUND", "Select the source and SHA-256 from this submission's saved materials.");
   const offset = input.offset === undefined ? 0 : number(input.offset, "offset", 0);
   const format = member(input.format ?? "text", ["text", "png"], "artifact format");
@@ -72,9 +119,10 @@ function openSavedArtifact(artifact: ReturnType<typeof artifactFiles>[number], f
 export function readSavedPng(store: BoardStore, path: string) {
   const comparable = (value: string) => sep === "\\" ? value.replaceAll("\\", "/").toLowerCase() : value;
   const candidate = comparable(path);
-  const id = /(?:^|\/)\.tasks\/artifacts\/(T-\d{4,})\/[a-f0-9]{64}\/[^/]+\.png$/i.exec(candidate)?.[1].toUpperCase();
-  if (!id) return null;
-  const artifact = artifactFiles(store, id).find(({ file }) =>
+  const match = /(?:^|\/)\.tasks\/(artifacts|saved-artifacts)\/(T-\d{4,})\/[a-f0-9]{64}\/[^/]+\.png$/i.exec(candidate);
+  if (!match) return null;
+  const area = match[1].toLowerCase() === "saved-artifacts" ? "saved-artifacts" : "artifacts";
+  const artifact = artifactFiles(store, match[2].toUpperCase(), area).find(({ file }) =>
     candidate === comparable(file) || candidate === comparable(relative(store.location.root, file)));
   if (!artifact) return null;
   const result = readReviewArtifact(openSavedArtifact(artifact, "png", 0));
@@ -157,6 +205,15 @@ export function artifactSource(value: string) {
   return pathParts(value).join("/");
 }
 
+export function isQaArtifact(source: string): boolean {
+  return source.startsWith(".tasks/qa/");
+}
+
+export function submittedQaSources(task: Task) {
+  return new Map(task.result?.qaArtifacts?.filter(({ source, reused }) => !reused && isQaArtifact(source))
+    .map(({ source, sha256 }) => [source, sha256]));
+}
+
 function sourcePath(root: string, parts: string[], allowMissing = false) {
   let path = root;
   for (const part of parts.slice(0, -1)) {
@@ -184,9 +241,20 @@ export function inspectRequiredArtifact(root: string, source: string, kind: Arti
   return createHash("sha256").update(bytes).digest("hex");
 }
 
+export function artifactSourceExists(root: string, source: string): boolean {
+  return sourcePath(root, pathParts(source), true) !== undefined;
+}
+
+export function matchesSavedSource(root: string, { source, sha256 }: TaskArtifact): boolean {
+  const original = sourcePath(root, pathParts(source), true);
+  return Boolean(original?.entry.isFile() && original.entry.nlink === 1 && original.entry.size <= maxAttachmentBytes &&
+    checksum(original.path, undefined, original.entry.size) === sha256);
+}
+
 function checksum(path: string, copy?: number, expectedBytes?: number): string {
-  const fd = openSync(path, "r");
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
+    if (!fstatSync(fd).isFile()) throw new TaskboardError("INVALID_ARTIFACT_PATH", "Expected a regular file.", { path });
     const hash = createHash("sha256");
     const buffer = Buffer.allocUnsafe(256 * 1024);
     let bytes: number;
@@ -211,9 +279,9 @@ function checksum(path: string, copy?: number, expectedBytes?: number): string {
 }
 
 export function saveArtifacts(store: BoardStore, id: string, root: string, input: unknown, allowMissing = false,
-  pinned?: ReadonlyMap<string, string>) {
+  pinned?: ReadonlyMap<string, string>, area: ArtifactArea = "artifacts") {
   const selected = strings(input, "artifacts");
-  if (!selected.length) return;
+  if (!selected.length) return [];
   const paths = new Map<string, { path: string; bytes: number }>();
   for (const value of selected) {
     const parts = pathParts(value);
@@ -230,14 +298,15 @@ export function saveArtifacts(store: BoardStore, id: string, root: string, input
     paths.set(source, { path, bytes: entry.size });
     checkArtifactBudget(entry.size, paths.size);
   }
-  if (!paths.size) return;
-  const existing = artifactFiles(store, id);
-  const folder = artifactFolder(store, id);
+  if (!paths.size) return [];
+  const existing = artifactFiles(store, id, area);
+  const other = artifactFiles(store, id, area === "artifacts" ? "saved-artifacts" : "artifacts");
+  const folder = artifactFolder(store, id, false, area);
   const entries = new Map<string, TaskArtifact>();
   const stored = new Map<string, number>();
   let total = 0;
-  for (const { source, sha256, file } of existing) {
-    entries.set(source + "\0" + sha256, { source, sha256 });
+  for (const { source, sha256 } of existing) entries.set(source + "\0" + sha256, { source, sha256 });
+  for (const { file } of [...existing, ...other]) {
     if (stored.has(file) || !exists(file)) continue;
     directory(dirname(file));
     const entry = lstatSync(file);
@@ -245,7 +314,7 @@ export function saveArtifacts(store: BoardStore, id: string, root: string, input
     stored.set(file, entry.size);
     total += entry.size;
   }
-  checkArtifactBudget(total, entries.size);
+  checkArtifactBudget(total, entries.size + other.length);
   const planned = [];
   for (const [source, { path, bytes }] of paths) {
     if (!sourcePath(root, pathParts(source))?.entry.isFile()) {
@@ -261,10 +330,10 @@ export function saveArtifacts(store: BoardStore, id: string, root: string, input
       total += bytes;
     }
     entries.set(source + "\0" + sha256, { source, sha256 });
-    checkArtifactBudget(total, entries.size);
+    checkArtifactBudget(total, entries.size + other.length);
     planned.push({ source, path, bytes, sha256, file });
   }
-  artifactFolder(store, id, true);
+  artifactFolder(store, id, true, area);
   const created: string[] = [];
   const buckets = new Set<string>();
   try {
@@ -305,11 +374,13 @@ export function saveArtifacts(store: BoardStore, id: string, root: string, input
     }
     throw error;
   }
+  return planned.map(({ source, sha256 }) => ({ source, sha256 }));
 }
 
 function verifyArtifact(path: string, sha256: string, expectedBytes?: number): void {
   directory(dirname(path));
-  if (!lstatSync(path).isFile() || checksum(path, undefined, expectedBytes) !== sha256) {
+  const entry = lstatSync(path);
+  if (!entry.isFile() || entry.size > maxAttachmentBytes || checksum(path, undefined, expectedBytes ?? entry.size) !== sha256) {
     throw new TaskboardError("ARTIFACT_CHANGED", "The file differs from the verified artifact.", { path });
   }
 }
@@ -321,7 +392,33 @@ export function removeSavedSource(root: string, artifact: ReturnType<typeof arti
   const { path, entry } = original;
   if (!entry.isFile() || !exists(file)) return false;
   verifyArtifact(file, sha256);
-  if (!sourcePath(root, pathParts(source), true)?.entry.isFile() || checksum(path) !== sha256) return false;
+  return removeMatchingFile(path, sha256, () => { sourcePath(root, pathParts(source), true); });
+}
+
+function removeMatchingFile(path: string, sha256: string, checkParents: () => void): boolean {
+  checkParents();
+  const before = lstatSync(path, { throwIfNoEntry: false });
+  if (!before?.isFile() || before.nlink !== 1 || before.size > maxAttachmentBytes ||
+      checksum(path, undefined, before.size) !== sha256) return false;
+  checkParents();
+  const after = lstatSync(path, { throwIfNoEntry: false });
+  if (!after?.isFile() || after.nlink !== 1 || after.dev !== before.dev || after.ino !== before.ino ||
+      after.size !== before.size || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs) return false;
   removeFile(path);
   return true;
+}
+
+export function verifySavedArtifact(store: BoardStore, id: string, source: string, sha256: string, kind?: ArtifactKind): void {
+  const artifact = artifactFiles(store, id).find(entry => entry.source === source && entry.sha256 === sha256);
+  if (!artifact) throw new TaskboardError("ARTIFACT_NOT_FOUND", "No verified copy from the previous submission.", { source });
+  if (kind) {
+    const bytes = readArtifactBytes(openSavedArtifact(artifact, kind, 0).fd, kind);
+    if (createHash("sha256").update(bytes).digest("hex") !== sha256) {
+      throw new TaskboardError("ARTIFACT_CHANGED", "The saved material does not match the submitted SHA-256.", { source });
+    }
+    if (kind === "png") pngDimensions(bytes);
+    else if (!artifactText(bytes).trim()) throw new TaskboardError("ARTIFACT_NOT_TEXT", "Include a non-empty check report.", { source });
+  } else {
+    verifyArtifact(artifact.file, sha256);
+  }
 }

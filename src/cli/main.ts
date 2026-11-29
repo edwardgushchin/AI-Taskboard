@@ -3,6 +3,7 @@ import { beginBoardOperation } from "../desktop/board-worklog.ts";
 import { migrateWorklog, readProjectWorklog } from "./worklog-migration.ts";
 import { boardFindings } from "./findings.ts";
 import { maintainBoard, removeLegacyAttachments } from "./maintenance.ts";
+import { reconcileTaskArtifacts } from "./artifact-lifecycle.ts";
 import { maintenanceQueue, claimMaintenance, releaseMaintenance, maintenanceFailure } from "./maintenance-state.ts";
 import { guardManual, manualAction, isManual } from "./manual-board.ts";
 import { existsSync, lstatSync, readFileSync, watch } from "node:fs";
@@ -33,7 +34,7 @@ import { projectUsage } from "./project-usage.ts";
 import { managerUsage } from "./manager-usage.ts";
 import { dependencyStatus, unfinishedDependencies, validateDependencies } from "./dependencies.ts";
 import { checkoutTaskWorktree, cleanTaskWorktree, finishTaskStart, hasPending, inspectCleanup, prepareTaskStart, taskWithCurrentWorktree } from "./worktree.ts";
-import { artifactFiles, openReviewArtifact, readReviewArtifact } from "./artifacts.ts";
+import { allTaskArtifacts, openReviewArtifact, readReviewArtifact, reviewArtifactFiles } from "./artifacts.ts";
 import { acknowledgeTaskMessages, currentReviewApproval, draftDependencyDecision, draftDependencyRequest, draftManagerQuestion, draftManagerReply, managerInbox, matchesDraftDependency, pendingDraftDependency, sendTaskMessage, taskMessages, taskQuestionAudience, taskQuestionState } from "./task-messages.ts";
 import { taskActivity } from "./task-activity.ts";
 import packageInfo from "../../package.json" with { type: "json" };
@@ -861,7 +862,8 @@ function run(
     if (filters.compact && input.launchDetails === true) return taskLaunchState(stored);
     const task = taskWithCurrentWorktree(store, stored);
     const details = {
-      artifacts: artifactFiles(store, id), savedChanges: describeSavedChanges(store, task),
+      artifacts: task.status === "review" ? reviewArtifactFiles(store, task) : allTaskArtifacts(store, id),
+      savedChanges: describeSavedChanges(store, task),
       ...taskQuestionState(task),
       ...(task.status === "draft" ? { approvalRequirements: approvalRequirements(task, store.index.settings) } : {}),
       ...(task.expertTeam ? { expertStageStatus: {
@@ -1429,13 +1431,15 @@ async function main() {
           onBoard(location, store => previewTask(store, id, task.revision));
         } else if (command === "review-artifact") {
           if (!id) throw new TaskboardError("INVALID_INPUT", "Supply a task ID.");
-          const artifact = onBoard(location, store => {
-            const task = store.card(id);
-            requireState(task, ["review"]);
-            requireRevision(task, input.revision, true);
-            return openReviewArtifact(store, id, input);
+          data = withTaskStartLock(location, id, () => {
+            const artifact = onBoard(location, store => {
+              const task = store.card(id);
+              requireState(task, ["review"]);
+              requireRevision(task, input.revision, true);
+              return openReviewArtifact(store, task, input);
+            });
+            return readReviewArtifact(artifact);
           });
-          data = readReviewArtifact(artifact);
         } else if (command === "review-queue") {
           if (id !== undefined || Object.keys(input).length) {
             throw new TaskboardError("INVALID_INPUT", "Review queue takes no arguments.");
@@ -1476,6 +1480,14 @@ async function main() {
         } else {
           data = command === "init" ? initializeBoard(location, store => snapshotBoard(store, values.compact === true), input.boardType) :
             onBoard(location, (store, lockWaitMs) => run(store, command, id, extra, input, values, lockWaitMs));
+        }
+        if (id && ["accept", "cancel", "submit", "cleanup"].includes(command)) {
+          reconcileTaskArtifacts(location, id);
+        } else if (command === "archive") {
+          const result = data as { archived: string[]; cleaned?: string[] };
+          for (const archived of new Set([...result.archived, ...(result.cleaned ?? [])])) {
+            reconcileTaskArtifacts(location, archived);
+          }
         }
         if (command === "show") {
           const task = data as Pick<Task, "status" | "git">;

@@ -49,7 +49,7 @@ import { executionModels } from "./codex-models.ts";
 import type { ArchiveLink, BoardSettings, BoardTag, ReviewMode, RunActivity, Task } from "../cli/model.ts";
 import { boardReviewMode, taskReviewMode, taskReviewModeVersion, codexThreadPattern, defaultBoardAgents, maxAttachmentBytes, reviewsAcceptanceRepair, reviewVerifier, taskIdPattern, TaskboardError, usesIndependentReviewer } from "../cli/model.ts";
 import { managerGoalBinding, managerGoalState } from "../cli/manager-goal.ts";
-import { BoardStore, directory as storageDirectory, locateBoard, onBoard, readBoardSettings, readJson, withProjectRulesLock, writeJson } from "../cli/storage.ts";
+import { directory as storageDirectory, locateBoard, onBoard, readBoardSettings, readJson, withProjectRulesLock, writeJson } from "../cli/storage.ts";
 import { migrateBoardProjectRules, readBoardProjectRules, writeBoardProjectRules } from "../cli/board-agents.ts";
 import { applyDesktopAcceptance } from "../cli/acceptance.ts";
 import { missingCodexThread, startCodexRun, writeProbeTimeoutCode } from "./codex-run.ts";
@@ -3821,6 +3821,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       " This turn repairs one user's pending acceptance as board manager. Do the repair yourself; do not launch an executor or reviewer. " +
       "Work only in the assigned task worktree. Read the current card and acceptanceRepair.targetHead, merge that target without destructive Git operations, " +
       "resolve conflicts without changing requirements, run required project checks, then preview and submit with the task CLI. Keep review throughout. " +
+      "Regenerate the QA outputs of affected checks at their previous paths. For missing QA outputs from unaffected checks, pass their relative paths in reuseArtifacts to preview, diff pages and submit so the board verifies the saved copies. " +
       "Use block with a reason and condition for failed checks, missing access, or a product decision. Do not accept directly; the board resumes the persisted user request after checked submission. "
       : reviewIds ? autoReviewInstructions : (isManual(settings.data) ? manualContext(settings.data) + "\n" + russianWriting : boardInstructions) + (autoNotice ?
       " Handle only the specified expert plans, addressed executor questions, blockers or integration failures in this short run. Do not create or resume a goal. " +
@@ -5656,7 +5657,7 @@ ipcMain.handle("board:artifactPreview", (event, path: unknown) => {
   const { project } = stateOf(event);
   if (!project || typeof path !== "string") return null;
   try {
-    const image = readSavedPng(new BoardStore(runtimeLocation(project)), path);
+    const image = onBoard(runtimeLocation(project), store => readSavedPng(store, path), 0);
     return image ? "data:image/png;base64," + image.base64 : null;
   } catch {
     return null;

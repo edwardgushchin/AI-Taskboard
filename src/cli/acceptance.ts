@@ -5,7 +5,8 @@ import { createHash } from "node:crypto";
 import { closeSync, lstatSync, openSync, readlinkSync, readSync } from "node:fs";
 import { beginBoardOperation } from "../desktop/board-worklog.ts";
 import { dirname, join, relative } from "node:path";
-import { artifactFiles } from "./artifacts.ts";
+import { reviewArtifactFiles } from "./artifacts.ts";
+import { reconcileTaskArtifacts } from "./artifact-lifecycle.ts";
 import { isolatedWorktreesDirectory, excludeBoard, git, inspectMergeTree, isAncestor, localBranch, mergeTree, requireRepository, resolveCommit, scheduleGitMaintenance, skipAutoMaintenance, worktrees } from "./git.ts";
 import type { Repository, Worktree } from "./git.ts";
 import { taskReviewMode, taskReviewModeVersion, member, number, object, record, requireRevision, requireState, TaskboardError, text } from "./model.ts";
@@ -161,7 +162,7 @@ export function reviewDetails(store: BoardStore, task: Task, compact: boolean) {
   const fullGitReview = !compact && !task.result?.noChanges;
   return {
     pending,
-    artifacts: compact ? artifactFiles(store, task.id) : [],
+    artifacts: compact ? reviewArtifactFiles(store, task) : [],
     intent: fullGitReview && pending ? readJson(path) : undefined,
     savedChanges: fullGitReview ? describeSavedChanges(store, task) : undefined,
   };
@@ -882,6 +883,7 @@ export async function applyDesktopAcceptance(location: BoardLocation, id: string
     throw error;
   }
   audit("completed");
+  if (data.status === "done") reconcileTaskArtifacts(location, id);
   if (data.git?.accepted && location.repository) scheduleGitMaintenance(location.repository.root);
   return data;
 }

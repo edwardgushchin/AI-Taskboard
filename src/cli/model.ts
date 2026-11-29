@@ -281,7 +281,8 @@ export interface Task {
   childWork?: { key: string; basis: string; id: string }[];
   blocked?: { reason: string; condition: string; previousStatus?: "draft" | "ready"; retryExecutor?: true; unconfirmedTurn?: true };
   result?: { summary: string; checks: string[]; limitations: string[]; noChanges?: { head: string | null };
-    artifactEvidence?: { stage: string; output: string; kind: ArtifactKind; source: string; sha256: string }[] };
+    artifactEvidence?: { stage: string; output: string; kind: ArtifactKind; source: string; sha256: string }[];
+    qaArtifacts?: { source: string; sha256: string; reused?: true }[] };
   artifacts?: { source: string; file: string; sha256: string }[];
   git?: TaskGit;
   history: TaskEvent[];

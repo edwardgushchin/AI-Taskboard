@@ -12,7 +12,7 @@ export const backupLifetime = 24 * backupHour;
 const snapshotId = /^(\d{13})-[0-9a-f-]{36}$/;
 const temporaryFile = /^\..+\.[0-9a-f-]{36}\.tmp$/;
 const folders = new Set([
-  "tasks", "archive", "attachments", "artifacts", "worklog", "experts", "manager-chat",
+  "tasks", "archive", "attachments", "artifacts", "saved-artifacts", "worklog", "experts", "manager-chat",
   "manager-images", "manager-usage", "reviewer-chat", "maintenance-runs", "stage-run-history",
   "codex-daily-usage",
 ]);

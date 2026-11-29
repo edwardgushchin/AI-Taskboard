@@ -7,7 +7,7 @@ import type { Task, TaskGit } from "./model.ts";
 import { exists, readJson, removeFile, taskWorkingDirectory, writeJson } from "./storage.ts";
 import type { BoardStore } from "./storage.ts";
 import { findTaskWorktree, gitStatus, requireNoGitOperation, usableWorktree } from "./worktree.ts";
-import { inspectRequiredArtifact, saveArtifacts } from "./artifacts.ts";
+import { artifactSource, artifactSourceExists, inspectRequiredArtifact, isQaArtifact, saveArtifacts, verifySavedArtifact } from "./artifacts.ts";
 import { expertStagesStatus, requireExpertResults } from "./expert-team.ts";
 
 interface Snapshot {
@@ -39,8 +39,9 @@ function taskCheckout(store: BoardStore, task: Task): { path: string; context: T
   return { path, context };
 }
 
-function capture(store: BoardStore, task: Task, path: string, includeDiff: boolean, storedResult?: SubmitIntent["result"]) {
-  const artifactEvidence = storedResult ? storedResult.artifactEvidence : captureArtifactEvidence(task, path);
+function capture(store: BoardStore, task: Task, path: string, includeDiff: boolean, storedResult?: SubmitIntent["result"],
+  reuse?: ReadonlyMap<string, string>) {
+  const artifactEvidence = storedResult ? storedResult.artifactEvidence : captureArtifactEvidence(task, path, reuse);
   const head = resolveCommit(path, "HEAD");
   if (!head) throw new TaskboardError("GIT_FAILED", "The task branch has no commit.");
   const index = git(path, ["rev-parse", "--path-format=absolute", "--git-path", "index"]).trimEnd();
@@ -113,7 +114,7 @@ function resultOf(input: Record<string, unknown>): SubmitIntent["result"] {
   };
 }
 
-function captureArtifactEvidence(task: Task, path: string): SubmitIntent["result"]["artifactEvidence"] {
+function captureArtifactEvidence(task: Task, path: string, reuse?: ReadonlyMap<string, string>): SubmitIntent["result"]["artifactEvidence"] {
   const outputs = task.acceptanceRepair ? task.result?.artifactEvidence ?? [] :
     expertStagesStatus(task, "work").filter(stage => stage.state === "done").flatMap(stage =>
       Object.entries(stage.artifactOutputs ?? {}).map(([output, kind]) => ({
@@ -121,20 +122,59 @@ function captureArtifactEvidence(task: Task, path: string): SubmitIntent["result
       })));
   if (!outputs.length) return;
   return outputs.map(({ stage, output, kind, source }) => ({
-    stage, output, kind, source, sha256: inspectRequiredArtifact(path, source, kind),
+    stage, output, kind, source, sha256: reuse?.get(source) ?? inspectRequiredArtifact(path, source, kind),
   }));
 }
 
-function withArtifactEvidence(store: BoardStore, id: string, path: string, input: Record<string, unknown>,
-  result: SubmitIntent["result"], evidence: SubmitIntent["result"]["artifactEvidence"]): SubmitIntent["result"] {
-  if (!evidence) {
-    if (input.artifacts !== undefined) saveArtifacts(store, id, path, input.artifacts);
-    return result;
+function previousRepairQa(task: Task) {
+  const mergeRepair = task.git?.submission && task.history.findLast(event =>
+    event.action === "resolve-conflicts" || event.to === "review" || event.to === "draft")?.action === "resolve-conflicts";
+  return task.acceptanceRepair?.phase === "running" || mergeRepair ? task.result?.qaArtifacts ?? [] : undefined;
+}
+
+function reusableQaArtifacts(store: BoardStore, task: Task, path: string, input: Record<string, unknown>) {
+  const sources = strings(input.reuseArtifacts ?? [], "reuseArtifacts").map(artifactSource);
+  const verified = new Map<string, string>();
+  if (!sources.length) return verified;
+  const previousQa = previousRepairQa(task);
+  if (!previousQa) {
+    throw new TaskboardError("INVALID_INPUT", "Reuse saved QA only during conflict repair.");
   }
-  const pinned = new Map(evidence.map(({ source, sha256 }) => [source, sha256]));
-  const files = [...pinned.keys(), ...strings(input.artifacts ?? [], "artifacts")];
-  saveArtifacts(store, id, path, files, false, pinned);
-  return { ...result, artifactEvidence: evidence };
+  for (const source of sources) {
+    const previous = previousQa.find(artifact => artifact.source === source);
+    if (!previous || !isQaArtifact(source) || artifactSourceExists(path, source)) {
+      throw new TaskboardError("INVALID_INPUT", "Reuse only a missing QA file from the previous submission.", { source });
+    }
+    const kind = task.result?.artifactEvidence?.find(artifact => artifact.source === source)?.kind;
+    verifySavedArtifact(store, task.id, source, previous.sha256, kind);
+    verified.set(source, previous.sha256);
+  }
+  return verified;
+}
+
+function withArtifactEvidence(store: BoardStore, task: Task, path: string, input: Record<string, unknown>,
+  result: SubmitIntent["result"], evidence: SubmitIntent["result"]["artifactEvidence"]): SubmitIntent["result"] {
+  const reuse = reusableQaArtifacts(store, task, path, input);
+  const pinned = new Map(evidence?.map(({ source, sha256 }) => [source, sha256]));
+  for (const [source, sha256] of reuse) {
+    if (pinned.has(source) && pinned.get(source) !== sha256) {
+      throw new TaskboardError("ARTIFACT_CHANGED", "The required artifact changed after preview.", { source });
+    }
+  }
+  const previous = previousRepairQa(task)?.map(({ source }) => source) ?? [];
+  for (const source of previous) {
+    if (!reuse.has(source) && !artifactSourceExists(path, source)) {
+      throw new TaskboardError("ARTIFACT_NOT_FOUND", "Regenerate the previous QA output or list it for verified reuse.", { source });
+    }
+  }
+  const additional = strings(input.artifacts ?? [], "artifacts").map(artifactSource);
+  const files = [...new Set([...pinned.keys(), ...previous, ...additional])].filter(source => !reuse.has(source));
+  const saved = saveArtifacts(store, task.id, path, files, false, pinned);
+  const qaArtifacts = task.git ? [
+    ...saved.filter(artifact => isQaArtifact(artifact.source)),
+    ...Array.from(reuse, ([source, sha256]) => ({ source, sha256, reused: true as const })),
+  ] : [];
+  return { ...result, ...(evidence ? { artifactEvidence: evidence } : {}), ...(qaArtifacts.length ? { qaArtifacts } : {}) };
 }
 
 export function previewTask(store: BoardStore, id: string, revision?: number): Task {
@@ -155,7 +195,8 @@ export function previewSubmission(store: BoardStore, task: Task, compact: boolea
   }
   const { path, context } = taskCheckout(store, task);
   const page = input.paths !== undefined;
-  const { base, ...snapshot } = capture(store, task, path, !compact && !page);
+  const reuse = reusableQaArtifacts(store, task, path, input);
+  const { base, ...snapshot } = capture(store, task, path, !compact && !page, undefined, reuse);
   requireCleanIndex(path, snapshot.head);
   if (!page) return { ...snapshot, target: context.target, targetHead: checkSubmissionMerge(path, context, snapshot) };
   if (snapshot.token !== text(input.token, "token", true)) {
@@ -260,7 +301,7 @@ export function submitTask(store: BoardStore, task: Task, input: Record<string, 
     }
     const result = resultOf(input);
     if (!result.checks.length) throw new TaskboardError("CHECKS_REQUIRED", "Report how you verified the result outside Git.");
-    const verified = withArtifactEvidence(store, task.id, path, input, result, artifactEvidence);
+    const verified = withArtifactEvidence(store, task, path, input, result, artifactEvidence);
     return store.save(record({ ...task, result: { ...verified, noChanges: { head: null } } },
       "submit", "agent", "review", result.summary));
   }
@@ -276,7 +317,8 @@ export function submitTask(store: BoardStore, task: Task, input: Record<string, 
     const message = noChanges ? null : conventionalMessage(input.message, task.id);
     const result = resultOf(input);
     requireCleanIndex(path, head);
-    const snapshot = capture(store, task, path, false);
+    const reuse = reusableQaArtifacts(store, task, path, input);
+    const snapshot = capture(store, task, path, false, undefined, reuse);
     if (snapshot.token !== text(input.token, "token", true)) {
       throw new TaskboardError("STALE_SNAPSHOT", "The worktree changed. Prepare a new submission.", { paths: snapshot.paths });
     }
@@ -287,7 +329,7 @@ export function submitTask(store: BoardStore, task: Task, input: Record<string, 
       if (snapshot.paths.length || gitStatus(path).length) {
         throw new TaskboardError("CHANGES_PRESENT", "Submit the Git changes with a commit message.");
       }
-      const verified = withArtifactEvidence(store, task.id, path, input, result, snapshot.artifactEvidence);
+      const verified = withArtifactEvidence(store, task, path, input, result, snapshot.artifactEvidence);
       return store.save(record({
         ...task, git: { ...context, submission: undefined }, result: { ...verified, noChanges: { head: snapshot.head } },
       }, "submit", "agent", "review", result.summary));
@@ -297,7 +339,7 @@ export function submitTask(store: BoardStore, task: Task, input: Record<string, 
       if (snapshot.commitMessage !== message) {
         throw new TaskboardError("INVALID_COMMIT_MESSAGE", "Confirm the existing Conventional Commit message with this task's trailer.");
       }
-      const verified = withArtifactEvidence(store, task.id, path, input, result, snapshot.artifactEvidence);
+      const verified = withArtifactEvidence(store, task, path, input, result, snapshot.artifactEvidence);
       return store.save(record({
         ...task, result: verified, git: { ...context, submission: { sha: snapshot.head, message } },
       }, "submit", "agent", "review", result.summary));
@@ -305,7 +347,7 @@ export function submitTask(store: BoardStore, task: Task, input: Record<string, 
     if (!snapshot.paths.length) {
       throw new TaskboardError("NO_CHANGES", "Use noChanges: true to submit a completed result without Git changes.");
     }
-    const verified = withArtifactEvidence(store, task.id, path, input, result, snapshot.artifactEvidence);
+    const verified = withArtifactEvidence(store, task, path, input, result, snapshot.artifactEvidence);
     intent = { action: "submit", revision: task.revision, snapshot, message, result: verified };
     writeJson(pendingPath, intent);
   }
