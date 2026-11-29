@@ -256,6 +256,8 @@ test("discussion steering and interruption share the streaming connection, inclu
       if (method === 'model/list') result = { data: [{ model: 'test', defaultReasoningEffort: 'low', supportedReasoningEfforts: [] }], nextCursor: null };
       if (method === 'thread/start') {
         assert.equal(params.sandbox, 'read-only');
+        assert.match(params.developerInstructions, /You may mention skills and methods used when relevant to the work/);
+        assert.doesNotMatch(params.developerInstructions, /Do not announce skill/i);
         const [update] = params.dynamicTools;
         assert.equal(update.name, 'task_update');
         assert.deepEqual(update.inputSchema.required, ['authorization']);
@@ -363,6 +365,11 @@ test("board chat keeps a goal streaming across turns and times out only after in
       }
       if (id === undefined) return;
       requests.push({ method, params });
+      if (method === "thread/start" || method === "thread/resume") {
+        const assert = require("node:assert/strict");
+        assert.match(params.developerInstructions, /You may mention skills and methods used when relevant to the work/);
+        assert.doesNotMatch(params.developerInstructions, /Do not announce skill/i);
+      }
       if (method === "thread/resume" && retries++ < 4) {
         send({ id, error: { message: "thread " + threadId + " already has an active writer" } });
         return;
@@ -614,7 +621,6 @@ test("board chat keeps a goal streaming across turns and times out only after in
   assert.equal(requests[6].params.sandbox, undefined);
   assert.match(requests[6].params.developerInstructions, /documentation impact in task planning and goal work/);
   assert.match(requests[6].params.developerInstructions, /These rules apply.*worklog_record/s);
-  assert.match(requests[6].params.developerInstructions, /Apply built-in rules silently/);
   assert.match(requests[6].params.developerInstructions, /Internally verify recorded:true and staged:false/);
   assert.doesNotMatch(requests[6].params.developerInstructions, /Ponytail|humanizer-ru|Codex Worklog/);
   assert.match(requests[6].params.developerInstructions, /Format substantial progress updates in Markdown/);

@@ -18,7 +18,6 @@ This is a thin index: load only the rules needed for the current phase.
 
 An existing docs tree is merged in task scope. Never rebuild another project's docs merely because a board is installed or opened.
 A rebuild requires explicit authorization. README work stays within the assigned scope.
-Do not announce skill names to the user.
 
 ## Procedure
 
