@@ -159,6 +159,7 @@ test("a natural owner command preserves the selected ID and rejects ambiguous or
     `${expected.id} или ${prior.id}`,
     `${expected.id}, либо ${prior.id}`,
     `${expected.id} (миграция) или ${prior.id} (документация)`,
+    `миграция (${expected.id}) или документация (${prior.id})`,
     `${expected.id}?`,
   ];
   for (const title of unconfirmed) {

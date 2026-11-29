@@ -693,7 +693,7 @@ async function run() {
   const ambiguousScenario = {
     target: migration,
     question: "Какая карточка должна стать обязательной зависимостью для выпуска?",
-    ambiguousText: `Обязательная зависимость: ${migration.id} (миграция) или ${prior.id} (документация)`,
+    ambiguousText: `Обязательная зависимость: миграция (${migration.id}) или документация (${prior.id})`,
     clarification: `Какую карточку сделать обязательной зависимостью: ${migration.id} или ${prior.id}?`,
     ownerText: migration.id,
     request: `Обязательная зависимость: ${migration.id}`,
@@ -714,7 +714,7 @@ async function run() {
   assert.equal(cards().length, countBeforeClarification);
   await showDialogue(ambiguousDraft.id, ambiguousScenario.clarification);
   await capture("dependency-clarification.png");
-  pass("Авторежим включён. Команда «Обязательная зависимость» с двумя ID и подписями в скобках вызвала один вопрос владельцу в исходном диалоге. Связи и число карточек остались прежними, менеджер не получил запрос.");
+  pass("Авторежим включён. Команда «Обязательная зависимость» с двумя названиями и ID в скобках вызвала один вопрос владельцу в исходном диалоге. Связи и число карточек остались прежними, менеджер не получил запрос.");
 
   await sendOwner(ambiguousDraft.id, ambiguousScenario.ownerText);
   await verifyOutcome(ambiguousDraft.id, migration.id, prior.id, [ambiguousScenario.ambiguousText, ambiguousScenario.ownerText]);

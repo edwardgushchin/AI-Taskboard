@@ -99,6 +99,25 @@ test("labels between dependency IDs do not turn alternatives into one authorised
   assert.equal(draftDependencyDecision(reply, "T-9876").sequence, 0);
 });
 
+test("named dependency alternatives are rejected before falling back to a draft title", () => {
+  const alternatives = [
+    "миграция (T-1234) или документация (T-5678)",
+    "миграция (`#t-1234`), либо документация (T-5678)",
+    "migration (T-1234) or documentation (T-5678)",
+    "миграция (T-1234) / документация (T-5678)",
+  ];
+  for (const subject of alternatives) {
+    const text = `Обязательная зависимость: ${subject}`;
+    const task = dependencyDialogue(migrationQuestion, text);
+    assert.equal(draftDependencySubject(text), undefined, text);
+    assert.equal(draftDependencyRequest(task, 3), undefined, text);
+    assert.equal(draftDependencyDecision(task, subject).sequence, 0, text);
+    assert.equal(draftDependencyDecision(task, "T-1234").sequence, 0, text);
+  }
+  assert.equal(draftDependencySubject("Обязательная зависимость: Сверить миграцию (T-1234) после выпуска (T-5678)"),
+    "Сверить миграцию (T-1234) после выпуска (T-5678)");
+});
+
 test("a bare ID selects only an option named in the immediately preceding dependency question", () => {
   const question = "Контекст — T-9876.\n\nКакую карточку сделать обязательной зависимостью: T-1234, либо T-5678?";
   const task = dependencyDialogue(question, "`#t-5678`");

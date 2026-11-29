@@ -126,6 +126,7 @@ const dependencyIdReference = /(?:`#?(T-\d{4,})`|#?(T-\d{4,}))/iu;
 const singleDependencyId = new RegExp(`^${dependencyIdReference.source}$`, "iu");
 const leadingDependencyId = new RegExp(`^${dependencyIdReference.source}(?![\\p{L}\\p{N}_])`, "iu");
 const dependencyIdInText = /(?<![\p{L}\p{N}_])#?(T-\d{4,})(?![\p{L}\p{N}_])/giu;
+const dependencyDisjunction = /(?<![\p{L}\p{N}_])(?:или|либо|or)(?![\p{L}\p{N}_])|\s+\/\s+/iu;
 const dependencyConjunction = "(?:или|либо|и|or|and)\\s+";
 const dependencySeparator = `\\s*(?:[,/;]\\s*(?:${dependencyConjunction})?|${dependencyConjunction})\\s*`;
 const dependencyLabelSuffix = "[ \\t]*\\([^()\\r\\n?？]*\\)";
@@ -144,6 +145,8 @@ export function draftDependencySubject(message: string | undefined) {
 
 function dependencySubject(subject: string) {
   if (!/^[^\s«»"\r\n][^«»"\r\n]{0,199}$/u.test(subject) || /[?？]$/u.test(subject)) return;
+  if (hasAlternativeDependencyIds(subject)) return;
+
   const leading = leadingDependencyId.exec(subject);
   if (leading) {
     const id = normalizeDependencyId(leading);
@@ -188,6 +191,15 @@ function normalizeDependencyId(match: RegExpExecArray) {
 
 function hasAnotherDependencyId(text: string, id: string) {
   return [...text.matchAll(dependencyIdInText)].some(match => match[1].toUpperCase() !== id);
+}
+
+function hasAlternativeDependencyIds(text: string) {
+  const references = [...text.matchAll(dependencyIdInText)];
+  return references.slice(1).some((current, index) => {
+    const previous = references[index];
+    const between = text.slice(previous.index + previous[0].length, current.index);
+    return previous[1].toUpperCase() !== current[1].toUpperCase() && dependencyDisjunction.test(between);
+  });
 }
 
 function normalizeDependencySubject(subject: string) {
@@ -249,7 +261,7 @@ function dependencyChoice(question: string, sourceId: string, legacy: boolean) {
   if (explanations.length > 1) return;
   const option = explanations[0]?.[1]
     ?.split(/,\s+(?:а|but|while)\s+|[«"„“](?:в этой задаче|in this task)[»"“”]/iu)[0] ?? "";
-  if (/[?？]/u.test(option) || alternativeDependenciesInOption.test(option)) return;
+  if (/[?？]/u.test(option) || alternativeDependenciesInOption.test(option) || hasAlternativeDependencyIds(option)) return;
 
   // Bind an ID to the proposed dependency action, including when the same option names the source of new work.
   const references = [...option.matchAll(existingDependencyReference)];
