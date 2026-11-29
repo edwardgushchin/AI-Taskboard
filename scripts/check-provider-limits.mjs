@@ -79,7 +79,7 @@ app.whenReady().then(async () => {
       void 0;
     `);
 
-    const weekly = { name: "codex", remaining: 19, durationMins: 10080, resetsAt: Date.now() + 86_400_000 };
+    const weekly = { name: "codex", remaining: 19, durationMins: 10080, resetsAt: Date.now() + 87_000_000 };
     const codex = {
       provider: "Codex", plan: "plus", state: "ready", observedAt: Date.now(),
       windows: [{ name: "Codex", remaining: 83, durationMins: 300 }, weekly],
@@ -203,7 +203,7 @@ app.whenReady().then(async () => {
         return label.textContent === "Неделя" && value.textContent.replace(/\\s/g, "") === "19%" &&
           label.getBoundingClientRect().right < value.getBoundingClientRect().left &&
           meter.value / meter.max === 0.19 && meter.getAttribute("aria-valuetext").includes("19%") &&
-          weekly.querySelector(".limits-reset").textContent.includes("Сброс") &&
+          weekly.querySelector(".limits-reset").textContent === "До сброса: 1 день 0 ч" &&
           !popup.querySelector(".limits-window").querySelector(".limits-reset");
       })()`, `${theme}: 19% remaining, split row, reset only when reported`);
       await check(`(() => {
@@ -249,14 +249,10 @@ app.whenReady().then(async () => {
           time === null ? "Срок действия не указан" :
             "Действует до " + new Date(time).toLocaleString(taskboardLocalization.locale)
         ) : [];
-        const expectedDates = [${dailyReset}, ${weekly.resetsAt}].map(time =>
-          taskboardLocalization.text("limits.reset", {
-            time: new Date(time).toLocaleString(taskboardLocalization.locale),
-          })
-        );
+        const expectedTimes = ["До сброса: 6 ч", "До сброса: 1 день 0 ч"];
         return innerWidth === 1280 && innerHeight === 900 && popup.matches(":popover-open") &&
           counters.length === 1 && counters[0].textContent === "Доступно сбросов: ${count}" &&
-          dates.length === 2 && dates.every((row, index) => row.textContent === expectedDates[index]) &&
+          dates.length === 2 && dates.every((row, index) => row.textContent === expectedTimes[index]) &&
           [...popup.querySelectorAll(".limits-window")].every(window =>
             window.getBoundingClientRect().bottom <= counters[0].getBoundingClientRect().top
           ) &&
@@ -265,7 +261,7 @@ app.whenReady().then(async () => {
             item.getBoundingClientRect().top >= counters[0].getBoundingClientRect().bottom
           ) &&
           !query("button, a, input");
-      })()`, `1280×900: one reset count (${count}) below both quota windows, window dates, and credit expirations`);
+      })()`, `1280×900: one reset count (${count}) below both quota windows, countdowns, and credit expirations`);
       const area = await evaluate(`(() => {
         const rect = popup.getBoundingClientRect();
         const x = Math.max(0, Math.floor(rect.left) - 8);
@@ -277,7 +273,7 @@ app.whenReady().then(async () => {
     }
     await set([{ ...resetFixture, resetCreditExpirations }]);
     await check('!query(".limits-reset-count, .limits-reset-credits") && popup.querySelectorAll(".limits-reset").length === 2',
-      "An absent count hides credit details and keeps both window dates");
+      "An absent count hides credit details and keeps both countdowns");
     for (const count of ["5e1", "3x", null, -1, 1.5]) {
       await set([{ ...resetFixture, availableResetCount: count, resetCreditExpirations }]);
       await check('!query(".limits-reset-count, .limits-reset-credits")', `Malformed count is hidden: ${JSON.stringify(count)}`);
