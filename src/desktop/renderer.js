@@ -1591,9 +1591,10 @@ function laneTools(state, title, tasks, total, count, content) {
   priority.append(localizedOption(t("ui.any_priority_369b9b54"), ""),
     ...priorities.map(value => localizedOption(priorityName(value), value)));
   priority.value = priorities.includes(saved?.priority) ? saved.priority : "";
+  let needsAnswer = saved?.needsAnswer === true;
   let collapsed = saved?.collapsed === true;
   const persist = () => {
-    lanePreferences[state] = { tags: [...selected], priority: priority.value, collapsed };
+    lanePreferences[state] = { tags: [...selected], priority: priority.value, needsAnswer, collapsed };
     try {
       localStorage.setItem(lanePreferenceKey(), JSON.stringify({ ...loadLanePreferences(), [state]: lanePreferences[state] }));
     } catch {
@@ -1609,9 +1610,14 @@ function laneTools(state, title, tasks, total, count, content) {
   const options = element("div", undefined, "lane-filter-options");
   const priorityLabel = element("label", undefined, "lane-priority");
   priorityLabel.append(element("span", () => t("ui.priority_b114c9b5")), priority);
+  const answerFilter = button(() => t("task_question.needs_answer"), () => {
+    needsAnswer = !needsAnswer;
+    persist();
+    updateCards();
+  }, "quiet lane-answer-filter");
   const resetLabel = t("ui.reset_column_filter_b2d9ca59");
-  const reset = button(resetLabel, clearFilters, "quiet");
-  options.append(priorityLabel);
+  const reset = button(resetLabel, clearFilters, "quiet lane-filter-reset");
+  options.append(answerFilter, priorityLabel);
   options.append(...tagChoices([...boardTags].sort(([, a], [, b]) => a.name.localeCompare(b.name)), selected));
   options.append(reset);
   if (state === "cancelled" && !manualBoard()) {
@@ -1644,6 +1650,7 @@ function laneTools(state, title, tasks, total, count, content) {
   });
   function clearFilters() {
     priority.value = "";
+    needsAnswer = false;
     selected.clear();
     for (const checkbox of options.querySelectorAll("input:checked")) checkbox.checked = false;
     persist();
@@ -1685,7 +1692,8 @@ function laneTools(state, title, tasks, total, count, content) {
     content.children[firstNew]?.focus({ preventScroll: true });
   }, "quiet lane-more");
   function updateCards() {
-    matching = tasks.filter(task => (!priority.value || task.priority === priority.value) &&
+    matching = tasks.filter(task => (!needsAnswer || task.questionAudience === "owner") &&
+      (!priority.value || task.priority === priority.value) &&
       (!selected.size || task.tags.some(name => selected.has(tagKey(name)))));
     activeCount = 0;
     if (!manualBoard() && (state === "in_progress" || state === "review")) {
@@ -1704,8 +1712,9 @@ function laneTools(state, title, tasks, total, count, content) {
       next.focus({ preventScroll: true });
     }
     scheduleLaneFit();
-    const active = selected.size + Number(Boolean(priority.value));
+    const active = selected.size + Number(Boolean(priority.value)) + Number(needsAnswer);
     const label = matching.length === total ? String(total) : matching.length + t("ui.of_45303c22") + total;
+    answerFilter.setAttribute("aria-pressed", String(needsAnswer));
     if (count.textContent !== label) count.textContent = label;
     if (filterCount.textContent !== String(active)) filterCount.textContent = active;
     filterCount.hidden = active === 0;
@@ -1722,7 +1731,7 @@ function laneTools(state, title, tasks, total, count, content) {
       bindLocalized(more, "textContent", () => t("tasks.show_more", { count: remaining }));
       children.push(more);
     }
-    const filtered = selected.size || priority.value;
+    const filtered = needsAnswer || selected.size || priority.value;
     if (!matching.length && (total || filtered)) {
       if (!empty) {
         empty = element("div", undefined, "lane-filter-empty");
@@ -6676,61 +6685,51 @@ async function publishToGitHub() {
   editor.querySelector("input").focus();
 }
 
-let reviewNotifications = [];
-let reviewNotificationKey = "";
-let reviewNotificationRequest = 0;
+let notificationRenderKey;
 
-function renderReviewNotifications(results = [], message = "") {
+function renderNotifications() {
   const menu = byId("notifications");
-  const statuses = new Map(results.map(entry => [entry.id, entry]));
-  const labels = {
-    clean: ["ui.no_git_conflicts_f66aeb42"],
-    conflict: ["ui.git_conflict_48a68f12"],
-    integrated: ["ui.already_integrated_in_git_ee75b991"],
-    noChanges: ["ui.submitted_without_git_changes_8fe2f6e6"],
-    pending: ["ui.git_operation_pending_2ff48571"],
-    stale: ["ui.submission_changed_f579fee3"],
-    unchecked: ["ui.git_compatibility_unchecked_12f6c4b4"],
-  };
-  const rows = reviewNotifications.map(task => {
-    const result = statuses.get(task.id);
-    const status = result?.revision === task.revision ? result.status : undefined;
-    const running = frame.runningTasks?.includes(task.id);
-    return { ...task, status, running,
-      rank: !running && ["clean", "noChanges"].includes(status) ? 0 : ["conflict", "stale", "pending"].includes(status) ? 2 : 1 };
-  }).sort((a, b) => a.rank - b.rank || (a.at ?? "").localeCompare(b.at ?? ""));
-  const focusedTask = menu.contains(document.activeElement) ? document.activeElement.dataset.reviewTask : undefined;
-  const items = rows.map(task => {
-    const open = button("", () => {
-      menu.hidePopover();
-      return showTask(task.id);
-    }, "quiet notification-entry");
-    open.dataset.reviewTask = task.id;
-    const details = [task.status && Object.hasOwn(labels, task.status) && t(...labels[task.status]),
-      task.reviewApproved && t("ui.approved_by_reviewer_cb27fd26"),
-      task.running && t("ui.executor_still_running_e4f5841e"), task.at && relativeCommitDate(task.at)];
-    const detail = element("span", details.filter(Boolean).join(" · "));
-    if (task.at) detail.title = shortDate(task.at);
-    open.append(element("strong", task.id + " · " + task.title), detail);
-    return open;
-  });
-  if (message || !items.length) {
-    const status = element("p", () => message || t("ui.no_tasks_in_review_a697a250"), "muted");
-    status.setAttribute("role", "status");
-    items.unshift(status);
-  }
-  menu.replaceChildren(...items);
-  if (focusedTask) items.find(item => item.dataset.reviewTask === focusedTask)?.focus({ preventScroll: true });
-}
+  const bell = byId("status-notifications");
+  const notices = frame.notifications ?? [];
+  const label = t("notifications.label");
+  const count = bell.querySelector(".count");
+  bell.title = label;
+  bell.setAttribute("aria-label", notices.length ? label + " · " + notices.length : label);
+  count.textContent = notices.length;
+  count.hidden = !notices.length;
+  menu.setAttribute("aria-label", label);
+  const key = JSON.stringify([frame.localization?.locale, notices]);
+  if (!menu.matches(":popover-open") || notificationRenderKey === key) return;
+  notificationRenderKey = key;
 
-async function refreshReviewNotifications() {
-  const request = ++reviewNotificationRequest;
-  if (!reviewNotifications.length) return renderReviewNotifications();
-  renderReviewNotifications([], t("ui.checking_git_compatibility_6eaa5008"));
-  const result = await api.command("review-queue").catch(error => ({ ok: false, error }));
-  if (request !== reviewNotificationRequest || !byId("notifications").matches(":popover-open")) return;
-  if (result.ok) renderReviewNotifications(result.data);
-  else renderReviewNotifications([], boardError(result.error));
+  const previousRows = [...menu.querySelectorAll("button")];
+  const focusedIndex = previousRows.indexOf(document.activeElement);
+  const focusedId = previousRows[focusedIndex]?.dataset.noticeId;
+  const rows = notices.map(notice => {
+    const label = t("notifications." + notice.kind);
+    const title = notice.task ? notice.task.id + " · " + notice.task.title : notice.board ?? label;
+    const detail = notice.task ? notice.board + " · " + label : notice.board ? label : "";
+    const read = button("", () => api.readNotification(notice.id), "quiet notification-entry");
+    read.dataset.noticeId = notice.id;
+    read.setAttribute("aria-label", t("notifications.markRead", { title, detail }));
+    read.append(element("strong", title));
+    if (detail) read.append(element("span", detail));
+    read.append(element("span", t("notifications.read")));
+    return read;
+  });
+
+  if (!rows.length) {
+    const empty = element("p", t("notifications.empty"), "muted");
+    empty.setAttribute("role", "status");
+    menu.replaceChildren(empty);
+  } else {
+    menu.replaceChildren(...rows);
+  }
+  if (focusedIndex >= 0) {
+    const next = rows.find(row => row.dataset.noticeId === focusedId) ??
+      rows[Math.min(focusedIndex, rows.length - 1)] ?? bell;
+    next.focus({ preventScroll: true });
+  }
 }
 
 function renderActiveAgents() {
@@ -6827,25 +6826,7 @@ function renderStatusBar(projectChanged) {
     const branches = byId("git-branches");
     if (branches.matches(":popover-open")) branches.hidePopover();
   }
-  const menu = byId("notifications");
-  if (projectChanged && menu.matches(":popover-open")) menu.hidePopover();
-  const bell = byId("status-notifications");
-  const label = t("ui.review_queue_df5dcbe5");
-  const submitted = (frame.board?.tasks ?? []).filter(task => task.status === "review").map(task => {
-    const at = task.submittedAt ?? task.history?.findLast(entry => entry.action === "submit" && entry.actor === "agent" && entry.to === "review")?.at;
-    return { id: task.id, title: task.title, revision: task.revision, reviewApproved: task.reviewApproved, at };
-  });
-  bell.title = label;
-  bell.setAttribute("aria-label", submitted.length ? label + " · " + submitted.length : label);
-  const count = bell.querySelector(".count");
-  count.textContent = submitted.length;
-  count.hidden = !submitted.length;
-  menu.setAttribute("aria-label", label);
-  const key = JSON.stringify([frame.project, frame.localization?.locale, head, submitted, submitted.map(task => frame.runningTasks?.includes(task.id))]);
-  if (reviewNotificationKey === key) return;
-  reviewNotificationKey = key;
-  reviewNotifications = submitted;
-  if (menu.matches(":popover-open")) void refreshReviewNotifications();
+  renderNotifications();
 }
 
 let tabsSignature = "";
@@ -7276,8 +7257,7 @@ window.addEventListener("resize", () => {
   if (menu.matches(":popover-open")) menu.hidePopover();
 });
 byId("notifications").addEventListener("toggle", event => {
-  if (event.newState === "open") void refreshReviewNotifications();
-  else reviewNotificationRequest++;
+  if (event.newState === "open") renderNotifications();
 });
 byId("welcome-open").addEventListener("click", protect(() => api.open()));
 byId("welcome-restore").addEventListener("click", protect(backupSettings));

@@ -1573,7 +1573,7 @@ app.whenReady().then(async () => {
       }
     }
     await evaluate(`byId('status-notifications').click(); settle()`);
-    await check(`byId('notifications').matches(':popover-open')`, "the review notification menu still opens after refresh and project switches");
+    await check(`byId('notifications').matches(':popover-open')`, "the notification menu still opens after refresh and project switches");
     console.log("Git status Chromium checks passed: " + checks);
     return;
   }
@@ -2446,46 +2446,51 @@ app.whenReady().then(async () => {
   await check(`lane('ready').querySelector('.task-id').textContent === 'T-0002'`, "initial board shows the newest task first");
   await evaluate(`
     const baselineTasks = fixture.board.tasks;
-    const baselineCommand = window.taskboard.command;
-    let reviewQueueCalls = 0;
-    window.taskboard.command = async action => {
-      if (action !== 'review-queue') throw Error('Unexpected command: ' + action);
-      reviewQueueCalls++;
-      return { ok: true, data: [
-        { id: 'T-0003', revision: 2, status: 'conflict' },
-        { id: 'T-0004', revision: 2, status: 'clean' },
-        { id: 'T-0005', revision: 1, status: 'clean' },
-      ] };
-    };
+    const baselineReadNotification = window.taskboard.readNotification;
     fixture.board.tasks = [...baselineTasks,
-      task('T-0003', 'Первая сдача', { status: 'review', revision: 2, submittedAt: '2026-11-01T00:00:00Z' }),
-      task('T-0004', 'Чистое слияние', { status: 'review', revision: 2, reviewApproved: true, submittedAt: '2026-11-02T00:00:00Z' }),
-      task('T-0005', 'Смена ревизии', { status: 'review', revision: 2, submittedAt: '2026-11-03T00:00:00Z' }),
+      task('T-0003', 'На ревью', { status: 'review' }),
     ];
-    fixture.runningTasks = ['T-0005'];
+    fixture.notifications = [
+      { id: 'reset', kind: 'codexReset' },
+      { id: 'completed', kind: 'done', board: 'Тестовая доска', task: { id: 'T-0004', title: 'Задача' } },
+    ];
+    window.taskboard.readNotification = async id => {
+      fixture.notifications = fixture.notifications.filter(notice => notice.id !== id);
+      push();
+    };
     push();
     void 0;
   `);
-  await check(`reviewQueueCalls === 0 && byId('status-notifications').getAttribute('aria-label') === 'Очередь приёмки · 3'`, "the review badge updates without running Git while the queue is closed");
-  await evaluate(`byId('notifications').showPopover(); waitFor(() => byId('notifications').textContent.includes('Конфликт Git'))`);
+  await check(`byId('status-notifications').getAttribute('aria-label') === 'Уведомления · 2'`,
+    "the closed bell counts unread events");
+  await evaluate(`byId('notifications').showPopover(); waitFor(() => byId('notifications').querySelector('[data-notice-id]'))`);
   await check(`(() => {
-    const rows = [...byId('notifications').querySelectorAll('[data-review-task]')];
-    return reviewQueueCalls === 1 && rows.map(row => row.dataset.reviewTask).join(',') === 'T-0004,T-0005,T-0003' &&
-      rows[0].textContent.includes('Без конфликтов Git') && rows[0].textContent.includes('Согласовано ревьюером') && rows[0].querySelector('span').title &&
-      rows[1].textContent.includes('Исполнитель ещё работает') && !rows[1].textContent.includes('Без конфликтов Git');
-  })()`, "the queue prioritizes completed clean submissions and ignores checks for older revisions");
-  await evaluate(`fixture.board.tasks = fixture.board.tasks.filter(task => task.id !== 'T-0004'); push(); waitFor(() => reviewQueueCalls === 2 && !byId('notifications').querySelector('[data-review-task="T-0004"]'))`);
-  await check(`byId('status-notifications').getAttribute('aria-label') === 'Очередь приёмки · 2'`, "a completed decision removes the review row and updates the badge");
-  if (process.argv.includes("--review-queue-only")) {
-    console.log("Review queue Chromium checks passed: " + checks);
+    const menu = byId('notifications');
+    const rows = [...menu.querySelectorAll('[data-notice-id]')];
+    return rows.map(row => row.dataset.noticeId).join(',') === 'reset,completed' &&
+      rows[0].textContent.includes('Доступен сброс лимитов Codex') &&
+      rows[1].textContent.includes('T-0004 · Задача') &&
+      rows[1].textContent.includes('Тестовая доска · Завершено');
+  })()`, "the bell labels unread events and their origin");
+  await evaluate(`byId('notifications').querySelector('[data-notice-id="reset"]').click();
+    waitFor(() => !byId('notifications').querySelector('[data-notice-id="reset"]'))`);
+  await check(`byId('status-notifications').getAttribute('aria-label') === 'Уведомления · 1'`,
+    "marking a notice read updates the badge");
+  await evaluate(`byId('notifications').querySelector('[data-notice-id="completed"]').click();
+    waitFor(() => byId('notifications').textContent.includes('Нет новых уведомлений'))`);
+  await check(`byId('status-notifications').querySelector('.count').hidden && findCard('T-0003') &&
+    !byId('notifications').querySelector('[data-notice-id]')`, "the bell stays empty with a card still in review");
+  if (process.argv.includes("--notifications-only") || process.argv.includes("--review-queue-only")) {
+    console.log("Notifications Chromium checks passed: " + checks);
     return;
   }
   await evaluate(`
     byId('notifications').hidePopover();
     fixture.board.tasks = baselineTasks;
-    fixture.runningTasks = [];
-    window.taskboard.command = baselineCommand;
-    push(); void 0;
+    fixture.notifications = [];
+    window.taskboard.readNotification = baselineReadNotification;
+    push();
+    void 0;
   `);
   await evaluate(`
     const originalCard = findCard('T-0001');
@@ -2542,7 +2547,10 @@ app.whenReady().then(async () => {
   await check(`!findCard('T-0002') && !!findCard('T-0003')`, "column filters use newly received tasks");
   await evaluate(`fixture.board.tasks[2].priority = 'normal'; push(); void 0`);
   await check(`lane('ready').querySelectorAll('.task-card').length === 0 && !!lane('ready').querySelector('.lane-filter-empty')`, "refresh applies active filters and shows the empty state");
-  await evaluate(`lane('ready').querySelector('.lane-filter-options button').click(); void 0`);
+  await evaluate(`
+    lane('ready').querySelector('.lane-filter-reset').click();
+    void 0;
+  `);
   await check(`!findCard('T-0003').hasAttribute('aria-description') && getComputedStyle(findCard('T-0003'), '::before').content === 'none'`,
     "changing a card back to normal removes its priority description and stripe");
   await check(`!!findCard('T-0002') && !!findCard('T-0003')`, "resetting the column filter restores current data");
@@ -2742,7 +2750,12 @@ app.whenReady().then(async () => {
   writeFileSync(join(artifacts, "board-newest-first.png"), (await window.webContents.capturePage()).toPNG());
   await evaluate(`fixture.board.tasks.find(task => task.id === 'T-0102').priority = 'high'; fixture.board.tasks.find(task => task.id === 'T-0000').priority = 'high'; push(); const sortingFilter = lane('ready').querySelector('select'); sortingFilter.value = 'high'; sortingFilter.dispatchEvent(new Event('change', { bubbles: true })); void 0`);
   await check(`laneIds('ready') === 'T-0000,T-0102'`, "column filters preserve newest-first order for the matching subset");
-  await evaluate(`lane('ready').querySelector('.lane-filter-options button').click(); fixture.board.tasks.find(task => task.id === 'T-0103').unfinishedDependencies = ['T-0100']; push(); settle()`);
+  await evaluate(`
+    lane('ready').querySelector('.lane-filter-reset').click();
+    fixture.board.tasks.find(task => task.id === 'T-0103').unfinishedDependencies = ['T-0100'];
+    push();
+    settle();
+  `);
   await check(`laneIds('blocked') === 'T-0106,T-0107' && laneIds('ready') === 'T-0000,T-0102,T-0103'`, "dependency waiting retains the ready column and its last-change order");
   await evaluate(`fixture.board.tasks.push(task('T-9999', 'Совпадающая дата', { createdAt: '2026-11-05T12:00:00.000Z', updatedAt: 'invalid' })); push(); settle()`);
   await evaluate(`const tiedOrder = laneIds('ready'); fixture.board.tasks.reverse(); push(); settle()`);

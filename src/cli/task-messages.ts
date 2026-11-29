@@ -2,6 +2,21 @@ import localization from "../desktop/localization.cjs";
 import { member, number, requireState, taskIdPattern, taskReviewModeVersion, TaskboardError, text } from "./model.ts";
 import type { BoardSettings, Task, TaskEvent } from "./model.ts";
 
+export type TaskNotice = { kind: "done" | "taskQuestion"; sequence: number };
+
+export function taskNoticeHistory(task: Pick<Task, "history">): TaskNotice[] {
+  return task.history.flatMap((event, index): TaskNotice[] => {
+    if (event.to === "done" && event.from !== "done") {
+      return [{ kind: "done", sequence: index + 1 }];
+    }
+    if (event.ownerQuestion || (event.action === "coordination" && event.messageKind === "question" &&
+        event.expertMessage?.to === "owner" && event.expertMessage.from !== "owner")) {
+      return [{ kind: "taskQuestion", sequence: index + 1 }];
+    }
+    return [];
+  });
+}
+
 export function statusNotice(task: Task, event: TaskEvent, language: string | boolean = true) {
   if (event.actor === "user") return;
   if (!event.from || !event.to || event.from === event.to) return;

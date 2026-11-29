@@ -20,7 +20,7 @@ import { restoreChangesOnStart, saveLocalChanges, inspectLocalChanges } from "..
 import { readWorklogBlocks } from "../src/cli/worklog-sqlite.ts";
 import { maintenanceFailure } from "../src/cli/maintenance-state.ts";
 import { TaskboardError } from "../src/cli/model.ts";
-import type { Task } from "../src/cli/model.ts";
+import type { Task, TaskEvent } from "../src/cli/model.ts";
 import { boardToolContent } from "../src/desktop/board-mcp.ts";
 import { setReviewModeFromChat, taskChatActions } from "../src/desktop/chat-actions.ts";
 import { skillEvidence } from "../src/desktop/skill-evidence.ts";
@@ -659,10 +659,12 @@ test("edits and attachments preserve an open question outside draft", t => {
 
   const settings = { model: "fixture", effort: "low" };
   const prompt = cli(root, ["chat", id], { ...settings, text: "What do you need?" });
-  cli(root, ["chat", id], {
+  const reply = cli(root, ["chat", id], {
     ...settings, actor: "agent", text: "Which locale should the export use?",
-    replyTo: prompt.history.length - 1, awaitingAnswer: true,
+    replyTo: prompt.history.length - 1, awaitingAnswer: true, awaitingOwnerAnswer: true,
   });
+  assert.deepEqual(cli(root, ["list", "--compact"]).tasks[0].ownerNoticeHistory,
+    [{ kind: "taskQuestion", sequence: reply.history.length }]);
 
   const path = join(root, "sample.csv");
   writeFileSync(path, "id,name\n1,example\n");
@@ -676,6 +678,12 @@ test("edits and attachments preserve an open question outside draft", t => {
     assert.equal(attached.awaitingAnswer, true);
   };
   checkQuestion("in_progress");
+  const renamed = cli(root, ["show", id]);
+  cli(root, ["expert-reassess", id], {
+    revision: renamed.revision,
+    outcome: "editorial",
+    reason: "Only the fixture title changed. The export requirements are the same.",
+  });
 
   const token = cli(root, ["preview", id]).token;
   cli(root, ["submit", id], { token, noChanges: true, summary: "Export ready", checks: ["Checked"] });
@@ -3961,6 +3969,8 @@ test("an existing working directory supports start, resume, review and acceptanc
   assert.equal(review.artifacts[0].source, "report.txt");
   const done = cli(root, ["accept", task.id], { revision: review.revision });
   assert.equal(done.status, "done");
+  assert.deepEqual(cli(root, ["list", "--compact"]).tasks[0].ownerNoticeHistory,
+    [{ kind: "done", sequence: cli(root, ["show", task.id]).history.findIndex((event: TaskEvent) => event.to === "done") + 1 }]);
   assert.equal(done.git, undefined);
   assert.equal(done.cleanupWarning, undefined);
   assert.equal(readFileSync(join(cwd, "report.txt"), "utf8"), "Verified\n");
@@ -3972,6 +3982,7 @@ test("completed work outside Git can be submitted and accepted without a commit"
   const root = fixture(t, true);
   const head = git(root, "rev-parse", "HEAD");
   cli(root, ["init"]);
+  cli(root, ["settings"], { reviewMode: "human" });
   const task = cli(root, ["create"], { title: "Remove local data", criteria: ["The old local file is absent."] });
   approveFixture(root, ["approve", task.id]);
   const { worktree } = cli(root, ["start", task.id]);
@@ -3997,9 +4008,11 @@ test("completed work outside Git can be submitted and accepted without a commit"
   assert.equal(submitted.git.submission, undefined);
   assert.equal(git(worktree, "rev-parse", "HEAD"), head);
   const review = cli(root, ["review", task.id]);
+  const ownerReady = () => cli(root, ["list", "--compact"]).tasks[0].ownerAcceptanceReady;
   assert.equal(review.noChanges, true);
   assert.equal(review.targetHead, null);
   assert.equal(review.stale, false);
+  assert.equal(ownerReady(), true);
   assert.deepEqual(review.result.checks, input.checks);
 
   const log = join(worktree, "debug.log");
@@ -4007,8 +4020,10 @@ test("completed work outside Git can be submitted and accepted without a commit"
   assert.equal(cli(root, ["review", task.id]).stale, false);
   writeFileSync(source, "modified after submission\n");
   assert.equal(cli(root, ["review", task.id]).stale, true);
+  assert.equal(ownerReady(), undefined);
   cli(root, ["accept", task.id], { revision: review.revision }, "STALE_SUBMISSION");
   writeFileSync(source, "baseline\n");
+  assert.equal(ownerReady(), true);
   cli(root, ["accept", task.id], { revision: review.revision - 1 }, "REVISION_CONFLICT");
   const done = cli(root, ["accept", task.id], { revision: review.revision });
   assert.equal(done.status, "done");
@@ -5800,6 +5815,9 @@ test("reviewer-human requires fresh reviewer approval and desktop acceptance", a
     { code: "HUMAN_ACCEPTANCE_REQUIRED" });
   approve();
   assert.equal(review().awaitingHumanAcceptance, true);
+  const compact = cli(root, ["list", "--compact"]).tasks.find((card: Task) => card.id === task.id);
+  assert.equal(compact.reviewApproved, true);
+  assert.equal(compact.ownerNoticeHistory, undefined);
   assert.equal(cli(root, ["show", task.id]).status, "review");
   assert.deepEqual(cli(root, ["show", dependent.id]).unfinishedDependencies, [task.id]);
   cli(root, ["accept", task.id], { ...input(), userAcceptance: true }, "HUMAN_ACCEPTANCE_REQUIRED", true);
@@ -5832,7 +5850,16 @@ for (const recover of [false, true]) test("reviewer-human repeats approval after
   });
   const acceptance = { actor: "user", reviewModeVersion, revision: task.revision,
     targetHead: initial, message: "feat: integrate checked result" };
+  const compactReview = () => cli(root, ["list", "--compact"]).tasks.find((card: Task) => card.id === task.id);
+  assert.equal(compactReview().ownerAcceptanceReady, undefined);
   approve(task.revision, initial);
+  assert.equal(compactReview().ownerAcceptanceReady, true);
+  writeFileSync(join(worktree, "source.txt"), "local change after approval\n");
+  assert.equal(cli(root, ["review", task.id, "--compact"]).stale, true);
+  assert.equal(compactReview().reviewApproved, true);
+  assert.equal(compactReview().ownerAcceptanceReady, undefined);
+  writeFileSync(join(worktree, "source.txt"), "task version\n");
+  assert.equal(compactReview().ownerAcceptanceReady, true);
   onBoard(locateBoard(root), store => {
     const saved = store.card(task.id);
     store.save({ ...saved, expertTeam: { work: saved.expertTeam?.work } });
