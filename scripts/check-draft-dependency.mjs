@@ -12,6 +12,8 @@ import { locateBoard, onBoard } from "../src/cli/storage.ts";
 import { electronCheck } from "./electron-check.mjs";
 
 const dialogueOnly = process.argv.includes("--dialogue-only");
+const dialogueRecovery = process.argv.includes("--dialogue-recovery");
+assert.ok(!dialogueOnly || !dialogueRecovery, "Choose only one dialogue check mode.");
 const { scratch, artifacts } = electronCheck(import.meta.url, "draft-dependency", 420_000,
   dialogueOnly ? [[]] : [[], ["--restart"]]);
 const restart = process.argv.includes("--restart");
@@ -366,7 +368,11 @@ function installFault(id, beforeCreation = false) {
         return { ok: false, error: { code: "EIO", message: "QA_WRITE_FAILURE" } };
       }
       if (args[1] === id && (input?.draft || input?.existingId)) {
-        return cliResult(args, input, true).reply;
+        const result = cliResult(args, input, true);
+        if (!result.reply.ok && result.reply.error.message.includes("QA_WRITE_FAILURE")) {
+          assert.equal(result.exitCode, 1);
+        }
+        return result.reply;
       }
     }
     return real(cwd, args, input, options);
@@ -483,7 +489,7 @@ function writeReport() {
   const hashes = checkedSourceHashes();
   assert.deepEqual(hashes, JSON.parse(readFileSync(initialHashes, "utf8")), "The source bytes changed during Electron verification.");
   const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8", windowsHide: true }).trim();
-  const args = dialogueOnly ? " --dialogue-only" : "";
+  const args = dialogueOnly ? " --dialogue-only" : dialogueRecovery ? " --dialogue-recovery" : "";
   writeFileSync(join(artifacts, "draft-dependency-dialogue.txt"), [
     "T-0397. Изолированная доска. Сценарий T-0395 №9–14 и уточнение в диалоге.",
     "Команда: node scripts/check-draft-dependency.mjs" + args + " --artifacts .tasks/qa",
@@ -543,12 +549,27 @@ async function run() {
   assert.equal(preferences.nodeIntegration, false);
 
   if (restart) {
-    const { id, dependencyId, priorId, completeId } = state;
+    const { id, dependencyId, priorId, completeId, questionSequence, phaseOnePid, totalBeforeRestart } = state;
+    assert.notEqual(process.pid, phaseOnePid);
     await verifyOutcome(id, dependencyId, priorId, [ownerText, unrelatedText]);
     assert.equal(handoffs.get(completeId), undefined);
-    assert.equal(show(dependencyId).title, state.renamedCreatedTitle);
+    const restored = show(dependencyId);
+    assert.equal(restored.title, state.renamedCreatedTitle);
+    assert.deepEqual(restored.history[0].draftDependencySource, { id, question: questionSequence });
     assert.equal(cards().some(card => card.title === dependencyTitle && card.status !== "cancelled"), false);
-    pass("После EIO созданный черновик переименовали, а владелец уточнил другую часть задачи. После перезапуска очередь восстановила исходный ID по метке происхождения и продолжила разбор один раз без повторного создания.");
+    const linked = replies(show(id))[0];
+    assert.equal(linked.expertMessage.replyTo, questionSequence);
+    const replay = cli(["draft-dependency", id], { replyTo: questionSequence });
+    assert.equal(replay.dependencyId, dependencyId);
+    assert.deepEqual(cli(["draft-dependency", id], { replyTo: questionSequence }), replay);
+    assert.equal(replies(show(id)).length, 1);
+    const restoredCards = cards();
+    assert.deepEqual(restoredCards.filter(card => card.title === state.renamedCreatedTitle && card.status === "draft")
+      .map(card => card.id), [dependencyId]);
+    if (dialogueRecovery) {
+      assert.equal(restoredCards.length, totalBeforeRestart);
+    }
+    pass(`Фаза 2. Electron PID ${process.pid} после перезапуска восстановил один черновик ${dependencyId} по метке происхождения, даже после переименования. У ${id} две связи [${priorId}, ${dependencyId}], из них одна новая, и один связанный ответ. Разбор продолжился один раз. Два повтора записи вернули тот же ID и ответ без дублей.`);
 
     for (const scenario of retryTargets.values()) {
       const { sourceId, initialId, replacementId, request, questionSequence } = scenario;
@@ -672,7 +693,7 @@ async function run() {
   const ambiguousScenario = {
     target: migration,
     question: "Какая карточка должна стать обязательной зависимостью для выпуска?",
-    ambiguousText: `Обязательная зависимость: ${migration.id}, либо ${prior.id}`,
+    ambiguousText: `Обязательная зависимость: ${migration.id} (миграция) или ${prior.id} (документация)`,
     clarification: `Какую карточку сделать обязательной зависимостью: ${migration.id} или ${prior.id}?`,
     ownerText: migration.id,
     request: `Обязательная зависимость: ${migration.id}`,
@@ -693,7 +714,7 @@ async function run() {
   assert.equal(cards().length, countBeforeClarification);
   await showDialogue(ambiguousDraft.id, ambiguousScenario.clarification);
   await capture("dependency-clarification.png");
-  pass("Авторежим включён. Команда «Обязательная зависимость» с двумя ID через «, либо» вызвала один вопрос владельцу в исходном диалоге. Связи и число карточек остались прежними, менеджер не получил запрос.");
+  pass("Авторежим включён. Команда «Обязательная зависимость» с двумя ID и подписями в скобках вызвала один вопрос владельцу в исходном диалоге. Связи и число карточек остались прежними, менеджер не получил запрос.");
 
   await sendOwner(ambiguousDraft.id, ambiguousScenario.ownerText);
   await verifyOutcome(ambiguousDraft.id, migration.id, prior.id, [ambiguousScenario.ambiguousText, ambiguousScenario.ownerText]);
@@ -709,6 +730,48 @@ async function run() {
   pass(`Владелец ответил только «${migration.id}». Менеджер нашёл и проверил выбранную карточку. Повтор записи вернул тот же результат. В диалоге появилось одно подтверждение, разбор продолжился, обе связи видны, новых карточек нет.`);
   if (dialogueOnly) {
     writeReport();
+    return;
+  }
+  const prepareRecovery = async () => {
+    const createSource = create("T-0147: создание после сбоя", { dependencies: [prior.id] });
+    const countBeforeFault = cards().length;
+    failSource = createSource.id;
+    installFault(failSource);
+    await sendOwner(createSource.id);
+    await until(() => observedFault === failSource, "EIO while saving the newly created dependency", 60_000);
+    const pending = show(createSource.id);
+    const currentCards = cards();
+    const newDrafts = currentCards.filter(card => card.title === dependencyTitle && card.status === "draft");
+    assert.equal(newDrafts.length, 1);
+    assert.equal(currentCards.length, countBeforeFault + 1);
+    const [dependency] = newDrafts;
+    assert.deepEqual(pending.dependencies, [prior.id]);
+    assert.equal(replies(pending).length, 0);
+    const queued = cli(["manager-inbox"]).find(entry => entry.id === pending.id && entry.draftDependencyPending);
+    assert.ok(queued);
+    assert.deepEqual(show(dependency.id).history[0].draftDependencySource, { id: pending.id, question: queued.sequence });
+    const approve = cliResult(["approve", pending.id], { revision: pending.revision, actor: "user" });
+    assert.equal(approve.reply.error?.code, "PENDING_OPERATION", JSON.stringify(approve));
+    cli(["chat", pending.id], { actor: "user", ...execution, text: unrelatedText });
+    assert.equal(cli(["manager-inbox"]).some(entry => entry.id === pending.id && entry.draftDependencyPending), true);
+    assert.deepEqual(show(pending.id).dependencies, [prior.id]);
+    pass(`Фаза 1. Авторежим включён. Electron PID ${process.pid}. CLI получил внедрённый EIO при файловой записи связи после создания одного черновика ${dependency.id}. У ${pending.id} осталась прежняя связь [${prior.id}], нового ID и ответа менеджера ещё нет. Несвязанное уточнение сохранило запрос №${queued.sequence} в очереди, утверждение заблокировано.`);
+    return { id: pending.id, dependencyId: dependency.id, priorId: prior.id, questionSequence: queued.sequence, phaseOnePid: process.pid };
+  };
+  const saveRecoveryState = (recovery, completeId) => {
+    const renamedCreatedTitle = "Измерять текущую и пиковую память управляемой кучи";
+    cli(["update", recovery.dependencyId], { revision: show(recovery.dependencyId).revision, title: renamedCreatedTitle });
+    writeFileSync(fixtureState, JSON.stringify({
+      ...recovery,
+      completeId,
+      renamedCreatedTitle,
+      totalBeforeRestart: cards().length,
+      retryTargets: [...retryTargets.values()],
+    }));
+  };
+  if (dialogueRecovery) {
+    const recovery = await prepareRecovery();
+    saveRecoveryState(recovery, releaseDraft.id);
     return;
   }
   cli(["settings"], { autoMode: false });
@@ -749,23 +812,7 @@ async function run() {
   cli(["cancel", existing.id], { revision: show(existing.id).revision, reason: "Отдельный случай отсутствия совпадения." });
   cli(["settings"], { autoMode: true });
   await verifyDenial(true);
-  const createSource = create("T-0147: создание после сбоя", { dependencies: [prior.id] });
-  failSource = createSource.id;
-  installFault(failSource);
-  await sendOwner(createSource.id);
-  await until(() => observedFault === failSource, "EIO while saving the newly created dependency", 60_000);
-  const pending = show(createSource.id);
-  const dependency = cards().find(card => card.title === dependencyTitle && card.status === "draft");
-  assert.ok(dependency);
-  assert.deepEqual(pending.dependencies, [prior.id]);
-  assert.equal(replies(pending).length, 0);
-  assert.equal(cli(["manager-inbox"]).some(entry => entry.id === pending.id && entry.draftDependencyPending), true);
-  const approve = cliResult(["approve", pending.id], { revision: pending.revision, actor: "user" });
-  assert.equal(approve.reply.error?.code, "PENDING_OPERATION", JSON.stringify(approve));
-  cli(["chat", pending.id], { actor: "user", ...execution, text: unrelatedText });
-  assert.equal(cli(["manager-inbox"]).some(entry => entry.id === pending.id && entry.draftDependencyPending), true);
-  assert.deepEqual(show(pending.id).dependencies, [prior.id]);
-  pass("Авторежим включён. После поиска без совпадения создан один черновик. Ошибка EIO и следующее несвязанное уточнение оставили запрос в очереди, без ответа агенту и без утверждения. Чужую карточку или название подставить не удалось.");
+  const recovery = await prepareRecovery();
 
   for (const fixture of [
     { title: "Проверять текущий размер буфера" },
@@ -830,16 +877,7 @@ async function run() {
     assert.deepEqual(show(source.id).dependencies, [prior.id]);
   }
 
-  const renamedCreatedTitle = "Измерять текущую и пиковую память управляемой кучи";
-  cli(["update", dependency.id], { revision: show(dependency.id).revision, title: renamedCreatedTitle });
-  writeFileSync(fixtureState, JSON.stringify({
-    id: pending.id,
-    dependencyId: dependency.id,
-    renamedCreatedTitle,
-    priorId: prior.id,
-    completeId: reusable.id,
-    retryTargets: [...retryTargets.values()],
-  }));
+  saveRecoveryState(recovery, reusable.id);
 }
 
 process.on("unhandledRejection", error => {

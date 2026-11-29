@@ -155,7 +155,12 @@ test("a natural owner command preserves the selected ID and rejects ambiguous or
       authorizeOnly: true,
     }, "USER_DIRECTION_REQUIRED");
   }
-  const unconfirmed = [`${expected.id} или ${prior.id}`, `${expected.id}, либо ${prior.id}`, `${expected.id}?`];
+  const unconfirmed = [
+    `${expected.id} или ${prior.id}`,
+    `${expected.id}, либо ${prior.id}`,
+    `${expected.id} (миграция) или ${prior.id} (документация)`,
+    `${expected.id}?`,
+  ];
   for (const title of unconfirmed) {
     const ownerText = `Обязательная зависимость: ${title}`;
     const owner = cli(root, ["chat", source.id], { ...chat, text: ownerText });
@@ -216,8 +221,9 @@ test("a clear answer about named separate work creates one draft after contradic
   for (const ownerText of ["в этой задаче", "отдельной карточкой\nв этой задаче", "> отдельной карточкой"]) {
     cli(root, command, { ...prepare(ownerText), authorizeOnly: true }, "USER_DIRECTION_REQUIRED");
   }
-  const ambiguous = `«отдельной карточкой» означает дождаться T-1234 или T-5678.\n\n${question}`;
-  cli(root, command, { ...prepare("отдельной карточкой", ambiguous), authorizeOnly: true }, "USER_DIRECTION_REQUIRED");
+  const ambiguous = `«отдельной карточкой» означает дождаться T-1234 (миграция) или T-5678 (документация).\n\n${question}`;
+  const ambiguousReference = prepare("отдельной карточкой", ambiguous);
+  cli(root, command, { ...ambiguousReference, authorizeOnly: true }, "USER_DIRECTION_REQUIRED");
   const newWork = `«отдельной карточкой» означает вынести миграцию из T-1234 в новый черновик.\n\n${question}`;
   const reference = prepare("должны появиться в этом выпуске\nотдельной карточкой", newWork);
   const draft = plannedDraft({

@@ -124,15 +124,18 @@ const dependencyLabel = /^(?:Обязательная зависимость|Req
 const cancelDependency = /^(?:Отменить обязательную зависимость|Cancel required dependency): ([^\r\n]+)$/u;
 const dependencyIdReference = /(?:`#?(T-\d{4,})`|#?(T-\d{4,}))/iu;
 const singleDependencyId = new RegExp(`^${dependencyIdReference.source}$`, "iu");
+const leadingDependencyId = new RegExp(`^${dependencyIdReference.source}(?![\\p{L}\\p{N}_])`, "iu");
 const dependencyIdInText = /(?<![\p{L}\p{N}_])#?(T-\d{4,})(?![\p{L}\p{N}_])/giu;
 const dependencyConjunction = "(?:или|либо|и|or|and)\\s+";
 const dependencySeparator = `\\s*(?:[,/;]\\s*(?:${dependencyConjunction})?|${dependencyConjunction})\\s*`;
-const dependencyIdList = `${dependencyIdReference.source}(?:${dependencySeparator}${dependencyIdReference.source})+`;
-const alternativeDependencyIds = `${dependencyIdReference.source}(?:${dependencySeparator}|\\s*\\(\\s*${dependencyConjunction})` +
+const dependencyLabelSuffix = "[ \\t]*\\([^()\\r\\n?？]*\\)";
+const labelledDependencyId = `${dependencyIdReference.source}(?:${dependencyLabelSuffix})?`;
+const dependencyLabelOnly = new RegExp(`^${dependencyLabelSuffix}$`, "u");
+const dependencyOptionsList = new RegExp(`^${labelledDependencyId}(?:${dependencySeparator}${labelledDependencyId})+$`, "iu");
+const listedDependencyId = new RegExp(labelledDependencyId, "giu");
+const alternativeDependencyIds = `(?:${labelledDependencyId}${dependencySeparator}|${dependencyIdReference.source}\\s*\\(\\s*${dependencyConjunction})` +
   `${dependencyIdReference.source}(?![\\p{L}\\p{N}_])`;
-const alternativeDependencySubject = new RegExp(`^${alternativeDependencyIds}`, "iu");
 const alternativeDependenciesInOption = new RegExp(`(?<![\\p{L}\\p{N}_])${alternativeDependencyIds}`, "iu");
-const dependencyOptionsList = new RegExp(`^${dependencyIdList}$`, "iu");
 
 export function draftDependencySubject(message: string | undefined) {
   if (!message || !dependencyLabel.test(message)) return;
@@ -140,10 +143,14 @@ export function draftDependencySubject(message: string | undefined) {
 }
 
 function dependencySubject(subject: string) {
-  if (!/^[^\s«»"\r\n][^«»"\r\n]{0,199}$/u.test(subject) || /[?？]$/u.test(subject) ||
-      alternativeDependencySubject.test(subject)) return;
-  const id = singleDependencyId.exec(subject);
-  if (id) return normalizeDependencyId(id);
+  if (!/^[^\s«»"\r\n][^«»"\r\n]{0,199}$/u.test(subject) || /[?？]$/u.test(subject)) return;
+  const leading = leadingDependencyId.exec(subject);
+  if (leading) {
+    const id = normalizeDependencyId(leading);
+    const suffix = subject.slice(leading[0].length);
+    if (hasAnotherDependencyId(suffix, id)) return;
+    if (!suffix || dependencyLabelOnly.test(suffix)) return id;
+  }
   // A malformed reference on its own cannot be used as a title for a new draft.
   if (!/^`?#?T-\d\S*$/iu.test(subject)) return subject;
 }
@@ -179,6 +186,10 @@ function normalizeDependencyId(match: RegExpExecArray) {
   return (match[1] ?? match[2]).toUpperCase();
 }
 
+function hasAnotherDependencyId(text: string, id: string) {
+  return [...text.matchAll(dependencyIdInText)].some(match => match[1].toUpperCase() !== id);
+}
+
 function normalizeDependencySubject(subject: string) {
   const match = singleDependencyId.exec(subject);
   return match ? normalizeDependencyId(match) : subject;
@@ -194,7 +205,7 @@ function selectedDependencyOption(question: string, answer: string) {
   const options = prompts[0][1].trimEnd();
   if (!dependencyOptionsList.test(options)) return;
   const selected = normalizeDependencyId(id);
-  if ([...options.matchAll(dependencyIdInText)].some(match => match[1].toUpperCase() === selected)) return selected;
+  if ([...options.matchAll(listedDependencyId)].some(match => normalizeDependencyId(match) === selected)) return selected;
 }
 
 function dependencyCommand(message: string) {
@@ -241,13 +252,18 @@ function dependencyChoice(question: string, sourceId: string, legacy: boolean) {
   if (/[?？]/u.test(option) || alternativeDependenciesInOption.test(option)) return;
 
   // Bind an ID to the proposed dependency action, including when the same option names the source of new work.
-  const targets = new Set([...option.matchAll(existingDependencyReference)].map(normalizeDependencyId));
+  const references = [...option.matchAll(existingDependencyReference)];
+  const targets = new Set(references.map(normalizeDependencyId));
   if (taskIdPattern.test(title)) targets.add(title);
   const newDraft = /(?:нов|отдельн)(?:ый черновик|ую карточку)|\bnew (?:draft|card)\b/iu.test(option);
   const negated = /(?:^|\s)(?:не|not|без|without)\s/iu.test(option);
   if (targets.size > 1 || (targets.size > 0 && (newDraft || negated))) return;
   const [target] = targets;
-  if (target) return { title, subject: target };
+  if (target) {
+    const first = references[0];
+    if (first && hasAnotherDependencyId(option.slice(first.index + first[0].length), target)) return;
+    return { title, subject: target };
+  }
 
   const mentionsOtherCard = [...option.matchAll(dependencyIdInText)].some(match => match[1].toUpperCase() !== sourceId);
   if (newDraft || !mentionsOtherCard) return { title, subject: title };

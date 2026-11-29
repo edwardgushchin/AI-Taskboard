@@ -66,6 +66,39 @@ test("draft dependency rejects alternative IDs in the canonical command and in t
   }
 });
 
+test("labels between dependency IDs do not turn alternatives into one authorised target", () => {
+  const alternatives = "T-1234 (миграция) или T-5678 (документация)";
+  const command = `Обязательная зависимость: ${alternatives}`;
+  assert.equal(draftDependencySubject(command), undefined);
+  const direct = dependencyDialogue(migrationQuestion, command);
+  assert.equal(draftDependencyDecision(direct, alternatives).sequence, 0);
+  assert.equal(draftDependencyDecision(direct, "T-1234").sequence, 0);
+  assert.equal(draftDependencySubject("Required dependency: T-1234 (migration) or T-5678 (docs)"), undefined);
+  assert.equal(draftDependencySubject("Обязательная зависимость: T-1234 — перенос или перенести документацию в T-5678"), undefined);
+
+  const option = dependencyDialogue(
+    `«отдельной карточкой» означает, что T-0395 должна дождаться ${alternatives}.\n\n${migrationQuestion}`,
+    "отдельной карточкой",
+  );
+  assert.equal(draftDependencyDecision(option, migration).sequence, 0);
+  assert.equal(draftDependencyDecision(option, "T-1234").sequence, 0);
+
+  const unique = "T-1234 (миграция)";
+  assert.equal(draftDependencySubject(`Обязательная зависимость: ${unique}`), "T-1234");
+  const confirmed = dependencyDialogue(
+    `«отдельной карточкой» означает, что T-0395 должна дождаться ${unique}.\n\n${migrationQuestion}`,
+    "отдельной карточкой",
+  );
+  assert.equal(draftDependencyDecision(confirmed, migration).subject, "T-1234");
+  assert.equal(draftDependencyDecision(confirmed, migration).sequence, 3);
+
+  const question = "Какую карточку сделать обязательной зависимостью: T-1234 (миграция по T-9876) или T-5678 (документация)?";
+  const reply = dependencyDialogue(question, "T-5678");
+  assert.equal(draftDependencyDecision(reply, "T-5678").sequence, 3);
+  reply.history[2].text = "T-9876";
+  assert.equal(draftDependencyDecision(reply, "T-9876").sequence, 0);
+});
+
 test("a bare ID selects only an option named in the immediately preceding dependency question", () => {
   const question = "Контекст — T-9876.\n\nКакую карточку сделать обязательной зависимостью: T-1234, либо T-5678?";
   const task = dependencyDialogue(question, "`#t-5678`");
