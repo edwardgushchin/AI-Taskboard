@@ -18,7 +18,7 @@ import type { RuntimeEntry } from "../src/desktop/board-runtime.ts";
 import { matchesQueuedExecutor } from "../src/desktop/board-runtime.ts";
 import { reviewModeConfirmation, reviewModeQuestion, taskChatActions } from "../src/desktop/chat-actions.ts";
 import { CodexQuotaExceeded, dailyBudgetInterruption } from "../src/desktop/codex-rpc.ts";
-import { launchableTasks, nextReadyTask } from "../src/desktop/auto-queue.ts";
+import { launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
 import { pendingReviewApprovals } from "../src/desktop/automation-delivery.ts";
 
 const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), "utf8");
@@ -33,7 +33,8 @@ const names = new Set([
   "releaseBoardUsage", "boardUsage", "budgetPublications", "interruptedForLimit", "dailyBudgetFailure",
   "reviewRetryFor", "reviewRetryBinding",
   "canScheduleAutoReview", "autoReviewTab", "availableReviewSlots", "readyReviews", "reviewAttempt",
-  "scheduleAutoBoard", "autoBoards", "managerNoticeKey", "nextDeferredExecutor", "launchDeferredExecutor",
+  "scheduleAutoBoard", "autoBoards", "autoBoardState", "managerNoticeKey", "planNoticeKey",
+  "expertReassessmentRetryDelay", "nextDeferredExecutor", "launchDeferredExecutor",
 ]);
 // Exercise the main-process lifecycle without starting Electron or a real provider.
 const activitySource = parsed.statements.filter(node => {
@@ -72,13 +73,15 @@ function fixture(options: { writeFailure?: boolean; attachmentFailure?: boolean;
     usageWriter: (_project: string, write: unknown) => write,
     clearTimeout,
     applicationUpdates: { installing: false },
+    ownerNotifications: undefined, closeToTray: false,
     agentSlots: { ...slots, entries: (project: string) => sharedRuns.get(project) ?? [] },
     registerRuntime: () => () => {}, matchesQueuedExecutor, activeRunSummary, basename, extname, join, performance, projectLabels, AbortController, AbortSignal, wait, subscriptions,
     isManual: () => options.manual, runtimeLocation: (project: string) => project, readBoardSettings: () => ({}),
     noteSchedule: () => scheduled.push(true), setImmediate: (callback: () => void) => callback(), reserveAgent: slots.acquire,
     scheduleAutoReview: () => {}, scheduleDraftDiscussions: () => {},
     scheduleLimitChat: () => {},
-    launchableTasks, nextReadyTask, pendingReviewApprovals,
+    launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
+    boardGoalResumes: new Map(),
     broadcastBoardChat: (_project: string, _type: string, { error }: { error: string }) => assert.fail(error),
     executorBusy: (project: string, id: string) => runtime.chatRuns.has(project + "\0" + id),
     launchTask: async () => {

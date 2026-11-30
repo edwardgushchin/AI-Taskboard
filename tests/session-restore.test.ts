@@ -29,6 +29,7 @@ function fixture(projects = ["slow", "active", "broken"], selected = "active") {
     cliFailure: (code: string, message: string) => ({ ok: false, error: { code, message } }), lang: (v: string) => v,
     bind: (tab: any, board: any) => { tab.board = board; tab.project = board.project; bound.add(tab); },
     unbind: (tab: any) => bound.delete(tab), confirmProjectClose: async () => true, saveSession() {},
+    quitPending: false, collectClosingProjectUsage: async () => {},
     send: (tab: any) => { const owner = windowStates.get(tab.window.webContents.id); frames.push({
       project: owner.active.project, loading: owner.active.loading, restoring: owner.restoring,
       error: owner.active.error, board: owner.active.board, tabs: Array.from(owner.tabs, (t: any) => t.project),

@@ -27,6 +27,16 @@ function fixture(russian = true) {
     value = "";
     click?: () => unknown;
     constructor(tag: string, text = "", className = "") { this.tag = tag; this.value = typeof text === "function" ? (text as () => string)() : text; this.className = className; }
+    get firstChild(): Node | null { return this.children[0] ?? null; }
+    insertBefore(node: Node, reference: Node | null): Node {
+      if (node === reference) return node;
+      if (node.parent) node.parent.children.splice(node.parent.children.indexOf(node), 1);
+      const index = reference ? this.children.indexOf(reference) : this.children.length;
+      assert.ok(index >= 0, "The reference must belong to the parent");
+      node.parent = this;
+      this.children.splice(index, 0, node);
+      return node;
+    }
     get textContent(): string { return this.value + this.children.map(child => child.textContent).join(""); }
     classList = { add: (name: string) => { this.className += " " + name; } };
     set innerText(text: string) { this.value = typeof text === "function" ? (text as () => string)() : text; }

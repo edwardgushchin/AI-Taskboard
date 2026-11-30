@@ -10,15 +10,16 @@ import { setTimeout as wait } from "node:timers/promises";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { changeTask, createTask } from "../src/cli/tasks.ts";
-import { reviewsAcceptanceRepair, taskIdPattern, taskReviewMode, usesIndependentReviewer } from "../src/cli/model.ts";
+import { reviewsAcceptanceRepair, TaskboardError, taskIdPattern, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer } from "../src/cli/model.ts";
 import type { RunActivity, Task } from "../src/cli/model.ts";
-import { missingCodexThread } from "../src/desktop/codex-run.ts";
-import { dailyBudgetInterruption } from "../src/desktop/codex-rpc.ts";
+import { missingCodexThread, writeProbeTimeoutCode } from "../src/desktop/codex-run.ts";
+import { CodexRpcRejection, dailyBudgetInterruption } from "../src/desktop/codex-rpc.ts";
 import { createAgentSlots, parseAgentLimits } from "../src/desktop/agent-limits.ts";
 import type { DeferredExecutor } from "../src/desktop/board-runtime.ts";
 import { deferExecutor, forgetExecutor, linkQueuedExecutor, matchesQueuedExecutor, prepareQueuedTurn, rememberExecutor, runtimeEntries } from "../src/desktop/board-runtime.ts";
-import { launchableTasks, nextReadyTask } from "../src/desktop/auto-queue.ts";
+import { launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
 import { pendingReviewApprovals } from "../src/desktop/automation-delivery.ts";
+import { routingRetryDelayMs } from "../src/desktop/codex-routing-retry.ts";
 
 const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), "utf8");
 const parsed = ts.createSourceFile("main.ts", source, ts.ScriptTarget.Latest, true);
@@ -26,7 +27,8 @@ const names = new Set(["launchTask", "recordRunFailure", "publishRunActivity", "
   "beginOperation", "confirmProjectClose", "projectOperations", "closingProjects", "launchingTasks", "runningTasks", "runActivityByTask",
   "activeAgents", "chatRuns", "windowStates", "executorBusy", "reserveAgent", "scheduleAgentWork", "scheduleRecurringTasks",
   "queuedRecoveryDelay", "schedulingAgentWork", "taskRunLimit", "acceptanceWork", "continueAcceptance",
-  "scheduleAutoBoard", "autoBoards", "nextDeferredExecutor", "launchDeferredExecutor", "discussionActivityByTask", "managerNoticeKey",
+  "scheduleAutoBoard", "autoBoards", "autoBoardState", "planNoticeKey", "expertReassessmentRetryDelay",
+  "nextDeferredExecutor", "launchDeferredExecutor", "discussionActivityByTask", "managerNoticeKey", "publishDiscussionActivity",
   "returnTaskToDraft", "returningDrafts", "reviewOperations", "managerReviewOperations", "taskOperations", "steeringOperations",
   "releaseBoardUsage", "boardUsage", "budgetPublications", "interruptedForLimit", "dailyBudgetFailure"]);
 const lifecycle = parsed.statements.filter(node => {
@@ -74,7 +76,7 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
   const runtime = runInNewContext(stripTypeScriptTypes(lifecycle) + "\n({launchTask, returnTaskToDraft, scheduleAgentWork, scheduleRecurringTasks, beginOperation, confirmProjectClose, projectOperations, runningTasks, activeAgents})", {
     applicationUpdates: { installing: false },
     quotaWait: undefined, quotaInterruption: new Error("Fixture quota pause"), refreshQuota: async () => [],
-    dailyBudgetInterruption,
+    CodexRpcRejection, TaskboardError, dailyBudgetInterruption, routingRetryDelayMs, writeProbeTimeoutCode,
     boardBudgetFailure: () => undefined, commonCodexBalance: () => undefined, saveDailyUsage: () => {},
     usageWriter: (_project: string, write: unknown) => write,
     AbortController, AbortSignal, wait, performance, setTimeout, clearTimeout, setImmediate, subscriptions, agentSlots: slots,
@@ -82,14 +84,17 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
     readBoardSettings: (project: string) => savedSettings.get(project) ?? subscriptions.get(project)?.board.settings ?? {},
     scheduleMaintenance: async () => {}, scheduleAutoReview: () => {}, scheduleDraftDiscussions: () => {},
     scheduleLimitChat: () => {},
-    launchableTasks, nextReadyTask, pendingReviewApprovals, reviewsAcceptanceRepair, taskReviewMode, usesIndependentReviewer,
+    launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
+    reviewsAcceptanceRepair, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer,
     currentActiveGoal: () => undefined, backgroundManagerRequests: new Map(),
+    boardGoalResumes: new Map(), rememberTaskCodexThread: () => {},
     projectIdentity: (project: string) => project, matchesQueuedExecutor,
     rememberExecutor: (project: string, ...args: Parameters<typeof rememberExecutor> extends [string, ...infer Rest] ? Rest : never) =>
       rememberExecutor(location(project), ...args),
     forgetExecutor: (project: string, id: string) => forgetExecutor(location(project), id),
     prepareQueuedTurn: (project: string, ...args: [Task, string]) => prepareQueuedTurn(location(project), ...args),
     broadcastBoardChat: () => {}, boardRequests: new Map(), boardWorkRequests: new Map(),
+    send: () => {},
     t: (key: string, parameters = {}) => localization.text(key, parameters, "en"), localization, cliFailure: failure, missingCodexThread,
     app: { getPath: () => "profile" }, dialog: { showMessageBox: async (_window: unknown, options: { message: string; detail: string }) => {
       closeDialogs.push(options);
