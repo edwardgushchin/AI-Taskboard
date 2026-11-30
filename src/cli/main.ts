@@ -4,6 +4,7 @@ import { legacyWorklogPath, migrateWorklog, readProjectWorklog } from "./worklog
 import type { WorklogMigrationIssue } from "./worklog-migration.ts";
 import { boardFindings } from "./findings.ts";
 import { maintainBoard, removeLegacyAttachments } from "./maintenance.ts";
+import { cleanConfirmedLegacyIndex } from "./submission-index.ts";
 import { reconcileTaskArtifacts } from "./artifact-lifecycle.ts";
 import { maintenanceQueue, claimMaintenance, releaseMaintenance, maintenanceFailure } from "./maintenance-state.ts";
 import { guardManual, manualAction, isManual } from "./manual-board.ts";
@@ -1592,7 +1593,19 @@ async function main() {
             });
           });
         } else if (command === "maintain") {
-          data = input.attachmentsOnly === true ? onBoard(location, store => { removeLegacyAttachments(store); return { attachmentsRemoved: true }; }) : { cleaned: maintainBoard(location) };
+          if (Object.hasOwn(input, "legacySubmissionIndex")) {
+            if (id !== undefined || Object.keys(input).length !== 1) {
+              throw new TaskboardError("INVALID_INPUT", "Use legacySubmissionIndex on its own.");
+            }
+            data = onBoard(location, store => ({ removed: cleanConfirmedLegacyIndex(store, input.legacySubmissionIndex) }));
+          } else if (input.attachmentsOnly === true) {
+            data = onBoard(location, store => {
+              removeLegacyAttachments(store);
+              return { attachmentsRemoved: true };
+            });
+          } else {
+            data = { cleaned: maintainBoard(location) };
+          }
         } else if (command === "start") {
           if (!id) throw new TaskboardError("INVALID_INPUT", "Supply a task ID.");
           data = startTask(location, id, input, values.compact === true);

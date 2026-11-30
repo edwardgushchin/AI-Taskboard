@@ -3868,13 +3868,13 @@ test("submission preview pages reconstruct a long diff for an existing commit", 
   assert.equal(JSON.parse(changed.stdout).error.code, "REVISION_CONFLICT");
 });
 
-test("maintenance preserves a legacy index while its writer is paused", { timeout: 30_000 }, async t => {
+test("maintenance removes a confirmed legacy index only after its writers exit", { timeout: 60_000 }, async t => {
   const root = fixture(t, true);
   cli(root, ["init"]);
   const source = join(root, ".git", "index");
   const temporary = join(root, ".tasks", "pending", ".index-" + randomUUID());
   const writer = `
-    const { copyFileSync, readFileSync, renameSync, utimesSync } = require("node:fs");
+    const { copyFileSync, utimesSync } = require("node:fs");
     const [source, index] = process.argv.slice(1);
     const lock = index + ".lock";
     const old = new Date(Date.now() - 48 * 60 * 60 * 1000);
@@ -3884,11 +3884,8 @@ test("maintenance preserves a legacy index while its writer is paused", { timeou
     utimesSync(lock, old, old);
     console.log("paused");
     process.stdin.on("end", () => {
-      if (readFileSync(index).subarray(0, 4).toString() !== "DIRC") {
-        process.exitCode = 1;
-        return;
-      }
-      renameSync(lock, index);
+      copyFileSync(index, lock);
+      utimesSync(lock, old, old);
     });
     process.stdin.resume();
   `;
@@ -3903,14 +3900,48 @@ test("maintenance preserves a legacy index while its writer is paused", { timeou
     const line = await reader[Symbol.asyncIterator]().next();
     assert.equal(line.value, "paused");
     cli(root, ["maintain"]);
+    const confirmation = { name: basename(temporary), writerPids: [child.pid!] };
+    const maintain = (legacySubmissionIndex: unknown, expectedCode?: string) =>
+      cli(root, ["maintain"], { legacySubmissionIndex }, expectedCode);
+    assert.deepEqual(maintain(confirmation), { removed: false });
     assert.deepEqual(readFileSync(temporary), index);
     assert.deepEqual(readFileSync(temporary + ".lock"), index);
 
     child.stdin.end();
     assert.deepEqual(await closed, [0, null]);
-    assert.equal(existsSync(temporary + ".lock"), false);
     cli(root, ["maintain"]);
     assert.deepEqual(readFileSync(temporary), index);
+    assert.deepEqual(readFileSync(temporary + ".lock"), index);
+    assert.deepEqual(maintain({ ...confirmation, writerPids: [child.pid!, process.pid] }), { removed: false });
+    for (const writerPids of [[], [0], [2_147_483_648], [child.pid + "x"], [child.pid + "e0"]]) {
+      maintain({ ...confirmation, writerPids }, "INVALID_INPUT");
+    }
+    maintain({ ...confirmation, name: "../" + confirmation.name }, "INVALID_INPUT");
+    maintain({ ...confirmation, name: confirmation.name + ".lock" }, "INVALID_INPUT");
+    maintain({ ...confirmation, name: confirmation.name + "\n" }, "INVALID_INPUT");
+    cli(root, ["maintain"], { legacySubmissionIndex: confirmation, attachmentsOnly: true }, "INVALID_INPUT");
+    assert.deepEqual(readFileSync(temporary), index);
+    assert.deepEqual(readFileSync(temporary + ".lock"), index);
+
+    const sibling = join(root, ".tasks", "pending", ".index-" + randomUUID());
+    writeFileSync(sibling, index);
+    assert.deepEqual(maintain(confirmation), { removed: true });
+    assert.equal(existsSync(temporary), false);
+    assert.equal(existsSync(temporary + ".lock"), false);
+    assert.deepEqual(readFileSync(sibling), index);
+    assert.deepEqual(maintain(confirmation), { removed: false });
+
+    const old = new Date(Date.now() - 48 * 60 * 60 * 1000);
+    writeFileSync(temporary, "unknown");
+    writeFileSync(temporary + ".lock", "DI");
+    utimesSync(temporary, old, old);
+    utimesSync(temporary + ".lock", old, old);
+    assert.deepEqual(maintain(confirmation), { removed: false });
+    assert.equal(readFileSync(temporary, "utf8"), "unknown");
+    assert.equal(readFileSync(temporary + ".lock", "utf8"), "DI");
+    rmSync(temporary);
+    assert.deepEqual(maintain(confirmation), { removed: true });
+    assert.equal(existsSync(temporary + ".lock"), false);
   } finally {
     reader.close();
     child.kill();
