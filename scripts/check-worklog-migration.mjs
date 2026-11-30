@@ -625,11 +625,11 @@ async function verifyMixedDaily({ window, close, open, frame, notice, read }) {
   const diaryPath = join(folder, day + ".md");
   const partPath = join(folder, day + ".part-2.md");
   const heading = "# Codex Worklog — " + day + "\n\n";
-  const makeRecord = (id, title, body) => ({
+  const makeRecord = (id, title, body, headingSeparator = " ") => ({
     id,
     day,
     text: [
-      "## " + title,
+      "##" + headingSeparator + title,
       "",
       "<!-- codex-worklog-session:fixture turn:fixture-" + id + " -->",
       "",
@@ -641,11 +641,15 @@ async function verifyMixedDaily({ window, close, open, frame, notice, read }) {
       "",
     ].join("\n"),
   });
-  const stamped = makeRecord("a".repeat(24), day + " 10:17 +03:00 — Explicit stamp", "Anonymized stamped entry.");
+  const stamped = makeRecord(
+    "a".repeat(24), day + " 10:17 +03:00 — Explicit stamp", "Anonymized stamped entry.", "  ",
+  );
   const historical = makeRecord("b".repeat(24), "Board turn · completed", "Anonymized entry without a time.");
-  const part = makeRecord("c".repeat(24), day + " 11:25 +03:00 — Diary part", "Anonymized entry in a diary part.");
+  const part = makeRecord(
+    "c".repeat(24), day + " 11:25 +03:00 — Diary part", "Anonymized entry in a diary part.", "\t",
+  );
   const mixed = heading + stamped.text + "\n" + historical.text;
-  const wrongDate = mixed.replace("## " + day + " ", "## 2025-10-16 ");
+  const wrongDate = mixed.replace("##  " + day + " ", "##  2025-10-16 ");
   const wrongTime = heading + part.text.replace("11:25", "11:2x");
   const records = [stamped, historical, part];
   const ids = new Set(records.map(record => record.id));
@@ -669,14 +673,14 @@ async function verifyMixedDaily({ window, close, open, frame, notice, read }) {
   assert.deepEqual(readFileSync(partPath), Buffer.from(wrongTime));
   assert.deepEqual(stored(), []);
   await saveEvidence(window, "worklog-daily-timestamp.png");
-  check(true, "A timestamp with the wrong date is diagnosed in Russian; the mixed diary and its part are preserved byte for byte.");
+  check(true, "A timestamp with two spaces after ## and the wrong date is diagnosed in Russian. The mixed diary and its part stay byte for byte.");
 
   put(diaryPath, mixed);
   await expectTimestamp(partPath);
   assert.equal(existsSync(diaryPath), false);
   assert.deepEqual(readFileSync(partPath), Buffer.from(wrongTime));
   assert.deepEqual(stored(), [stamped, historical]);
-  check(true, "Automatic retry imports both headings with exact ID, day and text; the malformed explicit time still preserves the diary part.");
+  check(true, "Automatic retry imports both headings with exact ID, day and text, including the doubled space. A tab after ## does not hide the malformed time in the preserved diary part.");
 
   put(partPath, heading + part.text);
   await until(async () => !existsSync(partPath) && migrationStatus(first).complete &&

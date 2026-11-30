@@ -617,7 +617,11 @@ test("an invalid daily timestamp or incomplete historical markers preserve the w
   const original = "## 2026-11-12 19:48 +03:00 — Another entry";
   const cases = [
     ["timestamp", second.replace(original, "## 2026-11-13 19:48 +03:00 — Wrong date")],
+    ["timestamp", second.replace(original, "##  2026-11-13 19:48 +03:00 — Wrong date")],
+    ["timestamp", second.replace(original, "##\t2026-11-13 19:48 +03:00 — Wrong date")],
+    ["timestamp", second.replace(original, "## \u00a02026-11-13 19:48 +03:00 — Invalid separator")],
     ["timestamp", second.replace(original, "## 2026-11-12 19:4x +03:00 — Damaged time")],
+    ["timestamp", second.replace(original, "## \t 2026-11-12 19:4x +03:00 — Damaged time")],
     ["timestamp", second.replace(original, "## 2026-x1-12 19:48 +03:00 — Damaged date")],
     ["timestamp", second.replace(original, "## 2026-11-12 19:48 +0x:00 — Damaged offset")],
     ["format", second.replace(original, "## Historical").replace(" turn:old", "")],
@@ -625,17 +629,38 @@ test("an invalid daily timestamp or incomplete historical markers preserve the w
     ["format", second.replace(original, "## ")],
   ];
   for (const [reason, block] of cases) {
-    const contents = prefix + block;
+    const contents = Buffer.from((prefix + block).replaceAll("\n", "\r\n"));
     writeFileSync(file, contents);
     const result = migrateWorklog(project);
     assert.equal(result.complete, false);
     assert.equal(result.issues[0]?.reason, reason);
-    assert.equal(readFileSync(file, "utf8"), contents);
+    assert.deepEqual(readFileSync(file), contents);
     assert.deepEqual(readProjectWorklog(project), []);
   }
-  writeFileSync(file, prefix + second.replace(original, "## Historical"));
-  assert.equal(migrateWorklog(project).months[0]?.added, 2);
+  const corrected = second.replace(original, "##  2026-11-12 19:48 +03:00 — Corrected date");
+  const byTab = legacy("c".repeat(24), "Tab separator").split("\n\n").slice(1).join("\n\n")
+    .replace("## ", "##\t");
+  const historical = legacy("d".repeat(24), "Historical").split("\n\n").slice(1).join("\n\n")
+    .replace("## 2026-11-12 19:48 +03:00 — ", "## \t ");
+  const repaired = prefix + corrected + "\n" + byTab + "\n" + historical;
+  writeFileSync(file, repaired);
+  assert.equal(migrateWorklog(project).months[0]?.added, 4);
   assert.equal(existsSync(file), false);
+  const entries = readProjectWorklog(project);
+  assert.deepEqual(entries.slice(1), [
+    { id: "b".repeat(24), day: "2026-11-12", text: corrected },
+    { id: "c".repeat(24), day: "2026-11-12", text: byTab },
+    { id: "d".repeat(24), day: "2026-11-12", text: historical },
+  ]);
+
+  mkdirSync(directory, { recursive: true });
+  writeFileSync(file, repaired);
+  const retry = migrateWorklog(project);
+  assert.equal(retry.complete, true);
+  assert.equal(retry.months[0]?.added, 0);
+  assert.equal(retry.months[0]?.verified, 4);
+  assert.equal(existsSync(file), false);
+  assert.deepEqual(readProjectWorklog(project), entries);
 });
 
 test("migration identifies the affected SQLite month and preserves the source until retry", t => {
