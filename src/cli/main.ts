@@ -316,7 +316,7 @@ function draftDependency(store: BoardStore, id: string, input: Record<string, un
     }
     const task = createTask(store.allocateId(), { title: draft.title, description, criteria, tags, actor: "manager" });
     task.draftDiscussion = { phase: "queued" };
-    planNewTask(store, task, draft.expertTeam);
+    planNewTask(store, task, draft.expertTeam, input.skillReads);
     task.history[0].draftDependencySource = { id, question };
     return task;
   };
@@ -767,7 +767,7 @@ function run(
       if (column.terminal) task.closedAt = task.updatedAt;
     } else if (input.initialStatus !== undefined) throw new TaskboardError("INVALID_INPUT", "Выбор начальной колонки доступен только на обычной доске.");
     else task.draftDiscussion = { phase: "queued" };
-    planNewTask(store, task, input.expertTeam);
+    planNewTask(store, task, input.expertTeam, input.skillReads);
     validateDependencies(store, task);
     return createWithAttachments(store, task.tags.length ? assignTags(store, task) : task, input.attachmentSources);
   }

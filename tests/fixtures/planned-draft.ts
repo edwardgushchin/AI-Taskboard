@@ -9,7 +9,7 @@ export function confirmFixtureDraft(project: string, id: string): void {
   });
 }
 
-const lead = { lead: "qa-engineer", reason: "One specialist covers the fixture.", stages: [] };
+const lead = { lead: "qa-engineer", reason: "One specialist covers the fixture.", skills: [], stages: [] };
 
 export function plannedDraft<T extends object>(fields: T) {
   return {

@@ -1,8 +1,8 @@
 import { isDeepStrictEqual } from "node:util";
 import { locateBoard, onBoard } from "../cli/storage.ts";
 import { requireRevision, requireState, TaskboardError } from "../cli/model.ts";
-import type { SkillCheck, TaskEvent } from "../cli/model.ts";
-import { skillProofScope, expertStagesStatus } from "../cli/expert-team.ts";
+import type { SkillCheck, Task, TaskEvent } from "../cli/model.ts";
+import { skillProofScope, stageEpoch } from "../cli/expert-team.ts";
 import { verifyReviewDecision } from "../cli/acceptance.ts";
 import { cliFailure } from "./cli.ts";
 import type { RpcMessage } from "./codex-rpc.ts";
@@ -55,19 +55,23 @@ export function skillEvidence(project: string, phase: "work" | "review", session
     }
     observed.set(data.threadId, items);
   };
-  async function itemsFor(id: string, since: number, delegated: boolean, recheckAt: number | undefined) {
+  async function itemsFor(id: string, since: number, delegated: boolean) {
     const liveItems = observed.get(id);
     const items = new Map(liveItems);
     let cursor: string | null = null;
     while (delegated && provider) {
       const page: { data: { item: EvidenceItem; startedAtMs?: number | null; completedAtMs?: number | null }[]; nextCursor: string | null } =
         await provider("thread/items/list", { threadId: id, cursor, limit: 100, sortDirection: "desc" });
-      let older = false;
+      let older = page.data.length > 0;
       for (const entry of page.data) {
         const providerStart = entry.startedAtMs;
-        const at = providerStart ?? entry.completedAtMs;
-        if (typeof at !== "number" || !Number.isFinite(at)) continue;
-        older ||= at < since;
+        const at = entry.completedAtMs;
+        const eventTime = providerStart ?? at;
+        if (typeof eventTime !== "number" || !Number.isFinite(eventTime)) {
+          older = false;
+          continue;
+        }
+        older &&= eventTime < since;
         const previous = items.get(entry.item.id);
         const startedAt = providerStart == null ? previous?.startedAt : Math.min(providerStart, previous?.startedAt ?? Infinity);
         const live = liveItems?.get(entry.item.id);
@@ -77,16 +81,16 @@ export function skillEvidence(project: string, phase: "work" | "review", session
         }
         items.set(entry.item.id, {
           startedAt,
-          completion: previous?.completion ?? { item: entry.item, at },
+          completion: previous?.completion ?? (typeof at === "number" && Number.isFinite(at) ? { item: entry.item, at } : undefined),
         });
       }
       if (older || !page.nextCursor) break;
       cursor = page.nextCursor;
     }
     return [...items.values()].flatMap(({ startedAt, completion }) => {
-      if (!completion || (startedAt ?? completion.at) < since) return [];
-      if (recheckAt !== undefined && completion.item.type !== "agentMessage" &&
-          (startedAt === undefined || startedAt <= recheckAt)) return [];
+      if (!completion || completion.at < since) return [];
+      if (completion.item.type !== "agentMessage" &&
+          (startedAt === undefined || startedAt < since || startedAt > completion.at)) return [];
       return [completion];
     }).sort((a, b) => a.at - b.at).map(entry => entry.item);
   }
@@ -96,28 +100,31 @@ export function skillEvidence(project: string, phase: "work" | "review", session
     const targetHead = phase === "review" ? (assignedTask ? head : input.targetHead) as string | null : undefined;
     if (typeof id !== "string") return cliFailure("INVALID_INPUT", "Supply the card being verified.");
     const location = locateBoard(project);
+    const attempt = (task: Task) => {
+      const epoch = stageEpoch(task, phase);
+      const stageAttempt = key ? task.history.findLast((event, index) => {
+        const run = event.expertStageRun;
+        return index > epoch && run?.key === key && run.phase === phase &&
+          run.targetHead === targetHead && run.state !== "done";
+      }) : undefined;
+      return { boundary: task.history[epoch], stageAttempt };
+    };
     const snapshot = () => onBoard(location, store => {
       const task = store.card(id);
       requireState(task, phase === "work" ? ["in_progress"] : ["review"]);
       requireRevision(task, input.revision, true);
       if (phase === "review") verifyReviewDecision(store, task, targetHead);
-      const stage = key ? expertStagesStatus(task, phase, targetHead).find(entry => entry.key === key) : undefined;
-      const started = key ? task.history.findLast(event => event.expertStageRun?.key === key &&
-        event.expertStageRun.phase === phase && event.expertStageRun.targetHead === targetHead && event.expertStageRun.state === "running") : undefined;
       const scope = skillProofScope(store, task, phase, key);
-      if (scope && key && stage?.state !== "running" && stage?.state !== "done") {
-        throw new TaskboardError("EXPERT_STAGE_NOT_RUNNING", "Start the stage before verifying its assigned skill actions.");
+      const current = attempt(task);
+      const run = current.stageAttempt?.expertStageRun;
+      if (scope && key && (run?.state !== "running" || run.sessionId !== sessionId ||
+          run.threadId !== lead || run.agentId !== child)) {
+        throw new TaskboardError("EXPERT_STAGE_NOT_RUNNING", "Bind the responsible agent to the current stage attempt before verifying its actions.");
       }
-      const boundary = started?.expertStageRun?.state === "running" ? started :
-        task.history.findLast(event => event.action === (phase === "review" ? "submit" : "start") ||
-          (phase === "work" && event.expertWorkRecheck) ||
-          ["request-changes", "expert-plan", "update"].includes(event.action));
-      const recheck = phase === "work" ? task.history.findLast(event => event.expertWorkRecheck) : undefined;
-      return { scope, since: boundary ? Date.parse(boundary.at) : Date.parse(task.createdAt),
-        recheckAt: recheck ? Date.parse(recheck.at) : undefined };
+      return { scope, current, since: Date.parse((current.stageAttempt ?? current.boundary)?.at ?? task.createdAt) };
     });
     try {
-      const { scope, since, recheckAt } = snapshot();
+      const { scope, current, since } = snapshot();
       if (!scope) return { ok: true as const, data: { required: false } };
       if (!agentId) return cliFailure("SKILL_USE_REQUIRED", "The responsible Codex thread is unavailable.");
       const currentReview = !assignedTask && phase === "review" && lead ? [...observed.get(lead)?.values() ?? []]
@@ -126,7 +133,7 @@ export function skillEvidence(project: string, phase: "work" | "review", session
       if (!assignedTask && phase === "review" && currentReview?.item.arguments?.id !== id) {
         return cliFailure("REVIEW_REQUIRED", "Open this card with task_review before verifying skill actions.");
       }
-      const available = await itemsFor(agentId, Math.max(since, currentReview?.at ?? 0), !!child, recheckAt);
+      const available = await itemsFor(agentId, Math.max(since, currentReview?.at ?? 0), !!child);
       const items = Object.fromEntries(Object.entries(scope.skillChecks).flatMap(([skill, check]) => {
         const match = available.find(item => actionMatches(item, check));
         return match ? [[skill, match.id]] : [];
@@ -159,8 +166,8 @@ export function skillEvidence(project: string, phase: "work" | "review", session
         requireState(task, phase === "work" ? ["in_progress"] : ["review"]);
         requireRevision(task, input.revision, true);
         if (phase === "review") verifyReviewDecision(store, task, targetHead);
-        if (!isDeepStrictEqual(skillProofScope(store, task, phase, key), scope))
-          throw new TaskboardError("REVISION_CONFLICT", "The skill package changed while verifying it. Reload the assignment.");
+        if (!isDeepStrictEqual(skillProofScope(store, task, phase, key), scope) || !isDeepStrictEqual(attempt(task), current))
+          throw new TaskboardError("REVISION_CONFLICT", "The skill assignment changed while verifying it. Reload the assignment.");
         store.save({ ...task, history: [...task.history, { at: new Date().toISOString(), action: "expert-skill-proof",
           actor: phase === "work" ? "agent" : assignedTask ? "reviewer" : "manager", expertSkillProof: proof }] });
         return { ok: true as const, data: { agentId, skillItems: items } };

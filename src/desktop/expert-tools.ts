@@ -79,12 +79,9 @@ export function watchTeamMail(project: string, taskId: string, control: AgentCon
 }
 
 export async function leadSkillInstructions(project: string, taskId: string, expert: Expert, plan: ExpertPhase | undefined,
-  actor: "agent" | "reviewer", context: string) {
-  const workflow = expert.skills.filter(skill => skill.id === "workflow").map(skill => skill.id);
-  const selected = plan?.skills ?? (/\bElectron\b/i.test(context)
-    ? expert.skills.filter(skill => skill.name === "electron").map(skill => skill.id) : []);
+  actor: "agent" | "reviewer") {
   const loaded = [];
-  for (const skillId of new Set([...workflow, ...selected])) {
+  for (const skillId of assignedSkillIds(expert, plan?.skills)) {
     const skill = await callCli<{ content: string; directory: string }>(project, ["expert-skill", taskId],
       { expertId: expert.id, skillId, actor, source: "plan" });
     if (!skill.ok) throw new Error("Could not load " + expert.id + "/" + skillId + ": " + skill.error.message);
@@ -92,9 +89,16 @@ export async function leadSkillInstructions(project: string, taskId: string, exp
   }
   return loaded;
 }
+
+function assignedSkillIds(expert: Expert, skills: string[] = []) {
+  const selected = new Set<string>();
+  if (expert.skills.some(skill => skill.id === "workflow")) selected.add("workflow");
+  for (const skill of skills) selected.add(skill);
+  return selected;
+}
 export const expertInstructions = "Board experts are internal instruction packages, never Codex/Claude plugins. Apply these instructions when the corresponding expert/team tools are provided. " +
   "Before working or reviewing as an assigned expert, match the main action in the brief to the skills in the supplied expert package. Choose the most specific match for the requested result, such as writing new copy or editing a supplied draft. Load another skill only when it is needed for a distinct part of the brief. For each selected skill whose instructions you have not received, call expert_skill with that expert's ID and the exact skill ID before doing the work. Follow the returned procedure. " +
-  "Select and load relevant skills yourself even when the plan has no explicit skills and the user did not mention skills. The generic workflow is separate from this selection. If no library skill applies, continue with the general workflow. " +
+  "The plan defines the actions that count toward phase completion. Consult additional relevant procedures when needed, including on older plans, and tell the manager if an assigned action no longer fits. If no specialized procedure applies, use the general workflow. " +
   "As manager, before planning a sprint or doing domain work, use expert_list to choose the necessary specializations yourself, then expert_context " +
   "(for example business-analyst and product-owner) and expert_skill for the relevant methods. Load at most six distinct IDs per expert_context call. Choose the roles needed now and load later roles when their phase begins; " +
   "they never change your process authority or tool permissions. Before launching or queuing work, save the expert_plan for work and review on the same card. " +
@@ -114,7 +118,7 @@ export const expertInstructions = "Board experts are internal instruction packag
 export const leadInstructions = "You are responsible for this card's current phase and its final result. Apply the assigned lead specialization and read your team inbox before delegating or reporting a decision. " +
   "After spawning a specialist, repeat expert_stage with state running and the provider agent ID before waiting. For a reused specialist, bind that ID to the new stage before sending the next assignment. " +
   "Read the current revision and recorded stage states before opening work with expert_stage. On REVISION_CONFLICT, reread the card and reconcile changed requirements before retrying. A completed stage already has a result; reuse it. After collecting the result, use expert_stage with state done, a summary, and an outputs object keyed by each exact declared output. For delegated work pass the actual child agent ID after waiting for its result. " +
-  "Apply the preloaded lead skills. If your lead has explicit skillChecks in this phase, perform them and call expert_verify_skills before submitting or approving when the tool is available. The implicit workflow alone requires no verification call. When opening a stage, select library skills from the returned specialist package for that stage's outputs. Reuse the instructions in assignedSkills and call expert_skill for relevant skills that are still missing. Pass the loaded instructions and any assigned actions to the specialist. For a stage with assigned skills, the specialist must perform the actions personally and return JSON with an outputs object keyed by the exact declared output names. Pass those outputs unchanged to expert_stage. Handle your own stages yourself and reuse the same native subagent for later stages of its specialization. " +
+  "Apply the preloaded lead skills. Perform every action in the lead's skillChecks in this assignment and call expert_verify_skills before submitting or approving. When the plan only uses the implicit workflow, proceed directly. For a stage, pass assignedSkills and skillChecks from expert_stage to the specialist. Bind the specialist before asking it to perform those actions. The specialist performs the actions personally and returns JSON with an outputs object keyed by the exact declared output names. Pass those outputs unchanged to expert_stage. Handle your own stages yourself and reuse the same native subagent for later stages of its specialization. " +
   "Run only independent, non-conflicting stages in parallel. Wait for prerequisites and pass their results to dependent specialists. Use the provider's messaging and wait mechanisms to coordinate. Wait for the current run to report completion after following up with a previous specialist. " +
   "Keep browser profiles and disposable checks in a system temporary directory. Save only the files needed for review in the task's ignored .tasks/qa/ directory and register all retained files before submission. If a QA command is delivered to the user, run it in an ordinary clean clone and check git status --porcelain after it finishes. Finish the stage with a path for each declared artifact output. Capture from the same sources you will submit. Open saved screenshots and verify the required state is visible. For review, use PNGs up to 4 MiB and 16 megapixels. Capture the relevant viewport or region for oversized pages. If a capture is empty or clipped, repair the delivered capture or document the tested replacement in the reproducible QA procedure. Every executable verification report must identify the tested commit or list the tested source hashes and their representation. Run on committed sources when possible. For a worktree snapshot, verify its source hashes against the final preview before submitting. Keep commit IDs separate from tree and blob IDs. Recheck any affected source changed after QA. The board saves the declared outputs with the submission. " +
   "Capture the primary evidence as you collect external facts, before drafting the comparison. Keep short source excerpts or legible crops with the URL, observation time and enough surrounding context to verify each material claim. For a tariff, keep the actual row or card showing which service, amount, unit and conditions belong together. A paraphrase or line number from an unsaved extraction does not verify the claim offline. Keep the compact evidence at durable paths, check that the handoff links open from a clean checkout and register unique evidence PNGs for task_review_artifact. Prefer a small set of fully supported claims. Label unestablished details as unknown and remove claims without saved support before first preview. If an interactive browser is unavailable, use a permitted alternative to capture the evidence or limit claims to what you can preserve and verify. " +
@@ -348,8 +352,7 @@ export function phaseStageReporter(project: string, phase: "work" | "review", id
         journals.get(taskId)?.flush();
       }
       if (input.state !== "running") return updated;
-      const skills = new Set(updated.data.skills);
-      if (updated.data.package.skills.some(skill => skill.id === "workflow")) skills.add("workflow");
+      const skills = assignedSkillIds(updated.data.package, updated.data.skills);
       if (!skills.size) return updated;
       const assignedSkills = [];
       for (const skillId of skills) {

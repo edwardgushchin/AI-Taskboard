@@ -2772,31 +2772,36 @@ test("manager adopts expert roles, loads a board skill and plans an addressed sp
     assert.equal(context.ok, true); assert.equal(context.data.length, 2);
     const overLimit = await act("expert_context", { ids: experts.data.slice(0, 7).map(({ id }: { id: string }) => id) });
     assert.equal(overLimit.error.code, "INVALID_INPUT");
-    const skill = await act("expert_skill", { expertId: "product-owner", skillId: "workflow" });
+    const skillId = "anthropics--knowledge-work-plugins--product-management--skills--write-spec";
+    const skill = await act("expert_skill", { expertId: "product-owner", skillId });
     assert.equal(skill.ok, true);
-    assert.match(skill.data.directory, /experts[\\/]builtin[\\/]product-owner[\\/]skills/);
+    assert.match(skill.data.content, /# Write Spec\b/);
     const stages = [
-      { key: "analysis", expertId: "business-analyst", title: "Requirements", criteria: ["Acceptance criteria"], outputs: ["requirements.md"] },
-      { key: "test", expertId: "qa-engineer", title: "Tests", criteria: ["Requirements covered"], inputs: ["requirements.md"], outputs: ["test-plan.md"], dependsOn: ["analysis"] },
+      { key: "analysis", expertId: "business-analyst", title: "Requirements", skills: [],
+        criteria: ["Acceptance criteria"], outputs: ["requirements.md"] },
+      { key: "test", expertId: "qa-engineer", title: "Tests", skills: [],
+        criteria: ["Requirements covered"], inputs: ["requirements.md"], outputs: ["test-plan.md"], dependsOn: ["analysis"] },
     ];
     const brief = { title: "Sprint", description: "Prepare requirements and a test plan.", criteria: ["Both plans are ready."], tags: ["Planning"] };
     const incomplete = await act("task_create", brief);
     assert.equal(incomplete.error.code, "EXPERT_PLAN_REQUIRED");
     const invalidArtifact = await act("task_create", { ...brief,
-      expertTeam: { work: { lead: "product-owner", reason: "Plan work.", stages: [
+      expertTeam: { work: { lead: "product-owner", reason: "Plan work.", skills: [], stages: [
         { ...stages[1], dependsOn: [], artifactOutputs: { desktop: "png" } },
-      ] }, review: { lead: "qa-engineer", reason: "Verify the output.", stages: [] } } });
+      ] }, review: { lead: "qa-engineer", reason: "Verify the output.", skills: [], stages: [] } } });
     assert.equal(invalidArtifact.error.code, "INVALID_INPUT");
     assert.match(invalidArtifact.error.message, /Stage test.*"desktop".*outputs/);
     assert.equal((await act("board_list", {})).data.tasks.length, 0);
     const planned = await act("task_create", { ...brief,
-      expertTeam: { work: { lead: "product-owner", reason: "Coordinate requirements and test planning.",
+      expertTeam: { work: { lead: "product-owner", reason: "Coordinate requirements and test planning.", skills: [skillId],
+        skillChecks: { [skillId]: { tool: "spec_validate", server: "fixtures", arguments: { file: "requirements.md" } } },
         stages: [stages[0], { ...stages[1], artifactOutputs: { "test-plan.md": "text" } }] },
-        review: { lead: "qa-engineer", reason: "One QA specialist can verify both outputs.", stages: [] } } });
+        review: { lead: "qa-engineer", reason: "One QA specialist can verify both outputs.", skills: [], stages: [] } } });
     assert.equal(planned.ok, true, JSON.stringify(planned.error));
     const parent = planned.data;
     assert.equal(parent.revision, 1);
     const saved = await act("task_show", { id: parent.id });
+    assert.deepEqual(saved.data.expertTeam.work.skills, [skillId]);
     assert.equal(saved.data.expertTeam.work.stages[1].dependsOn[0], stages[0].key);
     assert.deepEqual(saved.data.expertTeam.work.stages[1].artifactOutputs, { "test-plan.md": "text" });
     const sent = await act("team_message", { id: parent.id, to: parent.id, kind: "decision", text: "Start with the EU market" });

@@ -203,7 +203,7 @@ export async function reviewWithCodex(profile: string, project: string, settings
   const stages = taskId && plan ? phaseStageReporter(project, "review", taskId, targetHead) : undefined;
   const lead = plan?.lead ? await callCli<Expert[]>(project, ["expert-context"], { ids: [plan.lead] }) : undefined;
   if (lead && !lead.ok) throw new Error(lead.error.message);
-  const skills = taskId && lead?.ok ? await leadSkillInstructions(project, taskId, lead.data[0], plan, "reviewer", context) : [];
+  const skills = taskId && lead?.ok ? await leadSkillInstructions(project, taskId, lead.data[0], plan, "reviewer") : [];
   const assignment = [
     ...(plan ? [leadInstructions, "Assigned review plan: " + JSON.stringify(plan)] : [
       "Select and apply suitable review specializations from the board catalogue when the evidence needs domain expertise.",

@@ -650,7 +650,7 @@ test("legacy unchecked workflow is persisted as implicit context before manual a
     assert.equal(task.revision, launchable.revision + 1);
     assert.deepEqual((readJson(path) as Task).expertTeam, expected);
     assert.deepEqual(task.expertTeam, expected);
-    const instructions = await leadSkillInstructions(f.root, task.id, f.run(store => readExpert(store, work.lead)), task.expertTeam?.work, "agent", "");
+    const instructions = await leadSkillInstructions(f.root, task.id, f.run(store => readExpert(store, work.lead)), task.expertTeam?.work, "agent");
     assert.match(instructions[0], /Loaded board skill workflow/);
     const stage = await phaseStageReporter(f.root, "work", task.id).report({ revision: task.revision, state: "running", key: "verify" });
     assert.ok(stage.ok && "assignedSkills" in stage.data && stage.data.assignedSkills.length === 1);
@@ -907,6 +907,8 @@ for (const mode of ["reviewer", "manager"] as const) {
     };
     const observe = (reporter: ReturnType<typeof phaseStageReporter>, threadId: string, item: object, lead = "lead") =>
       reporter.observe({ method: "item/completed", params: { threadId, item } }, lead);
+    const begin = (reporter: ReturnType<typeof phaseStageReporter>, threadId: string, item: object, lead = "lead") =>
+      reporter.observe({ method: "item/started", params: { threadId, item } }, lead);
     const workSkill = "anthropics--knowledge-work-plugins--product-management--skills--write-spec";
     const stageSkill = "anthropics--skills--skills--webapp-testing";
     const reviewSkill = "anthropics--knowledge-work-plugins--design--skills--accessibility-review";
@@ -925,7 +927,7 @@ for (const mode of ["reviewer", "manager"] as const) {
     const { task } = await ready<{ task: Task }>("start", { revision: approved.revision }, draft.id);
     const revision = task.revision;
     const workExpert = f.run(store => readExpert(store, work.lead));
-    const workInstructions = await leadSkillInstructions(f.root, task.id, workExpert, task.expertTeam?.work, "agent", "");
+    const workInstructions = await leadSkillInstructions(f.root, task.id, workExpert, task.expertTeam?.work, "agent");
     assert.equal(workInstructions.length, 2);
     assert.match(workInstructions[1], /# Write Spec\b/);
 
@@ -941,12 +943,17 @@ for (const mode of ["reviewer", "manager"] as const) {
     const start = await report.report({ revision, key: "verify", state: "running" });
     assert.ok(start.ok && "assignedSkills" in start.data);
     const assigned = start.data.assignedSkills as ReturnType<typeof expertSkill>[];
-    assert.deepEqual(assigned.map(skill => skill.skillId), [stageSkill, "workflow"]);
-    assert.match(assigned[0].content, /Reconnaissance-Then-Action Pattern/);
-    assert.ok(assigned[0].sourceUrl);
+    assert.deepEqual(assigned.map(skill => skill.skillId), ["workflow", stageSkill]);
+    assert.match(assigned[1].content, /Reconnaissance-Then-Action Pattern/);
+    assert.ok(assigned[1].sourceUrl);
     const complete = { revision, key: "verify", state: "done", agentId: "child", result: "Checked", outputs };
     observe(report, "lead", { type: "collabAgentToolCall", tool: "spawnAgent", status: "completed", receiverThreadIds: ["child"] });
+    await errorCode(report.report(complete), "EXPERT_AGENT_RUNNING");
     observe(report, "lead", { type: "collabAgentToolCall", tool: "wait", agentsStates: { child: { status: "completed" } } });
+    await errorCode(report.report(complete), "EXPERT_STAGE_NOT_RUNNING");
+    const bind = { revision, key: "verify", state: "running", agentId: "child" };
+    assert.ok((await report.report(bind)).ok);
+    begin(report, "lead", command);
     observe(report, "lead", command);
     await errorCode(report.report(complete), "SKILL_USE_REQUIRED");
     const answer = { item: { id: "answer", type: "agentMessage", text: JSON.stringify({ outputs }) } };
@@ -955,21 +962,31 @@ for (const mode of ["reviewer", "manager"] as const) {
     observe(report, "child", { ...command, id: "older-command" });
     history = [{ item: { ...command, id: "older-command" }, startedAtMs: Date.parse(task.createdAt) - 1 }, answer];
     await errorCode(report.report(complete), "SKILL_USE_REQUIRED");
+    const previousAttempt = Date.now();
+    assert.ok((await report.report({ revision, key: "verify", state: "blocked", result: "Retry the check" })).ok);
+    assert.ok((await report.report(bind)).ok);
+    history = [{ item: command, startedAtMs: previousAttempt }, answer];
+    await errorCode(report.report(complete), "SKILL_USE_REQUIRED");
     history = [{ item: command, startedAtMs: Date.now() }, answer];
     await errorCode(report.report({ ...complete, outputs: { "verify.md": "Replaced by the lead" } }), "EXPERT_RESULT_MISMATCH");
     assert.ok((await report.report(complete)).ok);
     const preview = await ready<{ token: string }>("preview", undefined, task.id);
     const submission = { token: preview.token, noChanges: true, summary: "Checked", checks: ["Verified"] };
     await errorCode(callCli(f.root, ["submit", task.id], submission), "SKILL_USE_REQUIRED");
-    observe(report, "lead", action("trace", { case: "lead" }, "failed", true));
-    observe(report, "lead", action("trace", { case: "other" }, "wrong"));
+    for (const item of [action("trace", { case: "lead" }, "failed", true), action("trace", { case: "other" }, "wrong")]) {
+      begin(report, "lead", item);
+      observe(report, "lead", item);
+    }
     await errorCode(report.verify({ revision }), "SKILL_USE_REQUIRED");
-    observe(report, "lead", action("trace", { case: "lead" }, "correct"));
+    const verified = action("trace", { case: "lead" }, "correct");
+    begin(report, "lead", verified);
+    await errorCode(report.verify({ revision }), "SKILL_USE_REQUIRED");
+    observe(report, "lead", verified);
     assert.ok((await report.verify({ revision })).ok);
     const submitted = await ready<Task>("submit", submission, task.id);
     if (mode === "reviewer") {
       const reviewExpert = f.run(store => readExpert(store, review.lead));
-      const reviewInstructions = await leadSkillInstructions(f.root, task.id, reviewExpert, submitted.expertTeam?.review, "reviewer", "");
+      const reviewInstructions = await leadSkillInstructions(f.root, task.id, reviewExpert, submitted.expertTeam?.review, "reviewer");
       assert.equal(reviewInstructions.length, 2);
       assert.match(reviewInstructions[1], /## Testing Approach\b/);
     } else {
@@ -992,7 +1009,9 @@ for (const mode of ["reviewer", "manager"] as const) {
     }
     observe(reviewing, "lead", action("trace", { case: "review" }, "other-thread"), reviewerId);
     await errorCode(reviewing.verify({ ...decision, id: task.id }), "SKILL_USE_REQUIRED");
-    observe(reviewing, reviewerId, action("trace", { case: "review" }, "reviewed"), reviewerId);
+    const reviewAction = action("trace", { case: "review" }, "reviewed");
+    begin(reviewing, reviewerId, reviewAction, reviewerId);
+    observe(reviewing, reviewerId, reviewAction, reviewerId);
     assert.ok((await reviewing.verify({ ...decision, id: task.id })).ok);
     await ready(finish, { ...decision, ...actor }, task.id);
     const historyAfterReview = f.run(store => store.card(task.id).history);
@@ -1001,7 +1020,7 @@ for (const mode of ["reviewer", "manager"] as const) {
       return skill && skill.skillId !== "workflow" ? [[event.actor, skill.expertId, skill.skillId, skill.source]] : [];
     }), [
       ["agent", work.lead, workSkill, "plan"],
-      ["agent", "qa-engineer", stageSkill, "plan"],
+      ...Array.from({ length: 3 }, () => ["agent", "qa-engineer", stageSkill, "plan"]),
       ...(mode === "reviewer" ? [["reviewer", review.lead, reviewSkill, "plan"]] : []),
     ]);
     assert.deepEqual(historyAfterReview.flatMap(event => {
