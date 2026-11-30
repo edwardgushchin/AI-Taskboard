@@ -1477,6 +1477,7 @@
   "ui.write_probe_retry_timed_out": "Le codex écrit check dépassait 15 secondes sur les deux tentatives.",
   "ui.waiting_for_codex_retry": "En attendant la retraite du Codex",
   "ui.retry_review": "Revue de retraite",
+  "ui.review_report_retry_exhausted": "Le réviseur a envoyé deux fois un rapport incomplet ou mal formaté.",
   "ui.write_probe_retry_interrupted": "Le retrait automatique du codex d'écriture a été interrompu.",
   "ui.write_probe_retry_access_changed": "L’accès complet a été annulé avant que le codex de l’écriture puisse se retirer.",
   "ui.write_probe_recovery_thread_missing": "L'original Codex chat est manqué. le bureau ne peut pas confirmer si le tour a commencé.",

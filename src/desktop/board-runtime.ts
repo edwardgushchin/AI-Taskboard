@@ -26,7 +26,7 @@ export interface RuntimeEntry {
   restart?: { threadId: string; cwd: string };
   routingRetryAt?: number;
   routingRetryFailure?: string;
-  reviewRetry?: { binding: string; reason: string; notBefore: number; exhausted?: true; manual?: true };
+  reviewRetry?: { binding: string; reason: string; notBefore: number; exhausted?: true; manual?: true; reportBinding?: string };
   earlyLaunch?: { cwd: string };
   writeProbeRetry?: {
     cwd: string;

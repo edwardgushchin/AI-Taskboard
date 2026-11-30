@@ -1493,6 +1493,7 @@
   "ui.write_probe_retry_timed_out": "Codeks pisemny sprawdzenie przekroczyło 15 sekund w obu próbach.",
   "ui.waiting_for_codex_retry": "W oczekiwaniu na odzyskanie kodeksu",
   "ui.retry_review": "Recenzja Retry",
+  "ui.review_report_retry_exhausted": "Recenzent dwukrotnie przesłał niepełny lub niepoprawnie sformatowany raport.",
   "ui.write_probe_retry_interrupted": "Automatyczna rezygnacja z kontroli kodeksu pisemnego została przerwana.",
   "ui.write_probe_retry_access_changed": "Pełny dostęp został odwołany, zanim kodeks pisemny mógł zrezygnować.",
   "ui.write_probe_recovery_thread_missing": "Oryginalny czat Codex jest zagubiony. zarząd nie może potwierdzić, czy turniej rozpoczął się.",

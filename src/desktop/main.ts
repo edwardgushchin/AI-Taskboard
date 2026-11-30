@@ -42,7 +42,7 @@ import { chatModels, CodexResponseTimeout, readBoardHistory, readLastTaskTurn, r
 import type { BoardActivity, BoardGoal, BoardGoalAction } from "./codex-chat.ts";
 import { boardReviewModeTool, reviewModeCardReply, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
   reviewModeReplyTarget, setReviewModeFromChat, taskChatActions } from "./chat-actions.ts";
-import { autoReviewInstructions, autoReviewReadTools, autoReviewTaskTools, boardActions, boardInstructions, boardMcpTools, boardTools, manualReviewInstructions, reviewerTools } from "./board-actions.ts";
+import { autoReviewInstructions, autoReviewReadTools, autoReviewTaskTools, boardActions, boardInstructions, boardMcpTools, boardTools, manualReviewInstructions, reviewerTools, reviewReportProblem } from "./board-actions.ts";
 import { phaseStageReporter } from "./expert-tools.ts";
 import type { BoardChange, PendingReviewDecision, ReviewedSubmission, ReviewReport } from "./board-actions.ts";
 import type { AgentControl } from "./codex-rpc.ts";
@@ -97,7 +97,7 @@ interface Board {
   tags: BoardTag[];
   tasks: (Task & { activity?: ReturnType<typeof taskActivity>; historyLength?: number; reviewApproved?: boolean; reviewApprovalTargetHead?: string | null; acceptanceWaitUnchanged?: boolean; reviewNoted?: true; reviewHasCommit?: true; reviewPending?: true; reviewSubmissionSequence?: number; reviewDecision?: number; mergeRepair?: true; unfinishedDependencies?: string[];
     expertWorkPlanned?: boolean; expertReviewPlanned?: boolean; expertPlanPending?: true; expertPlanMissing?: string;
-    ownerNoticeHistory?: TaskNotice[]; ownerAcceptanceReady?: true })[];
+    ownerNoticeHistory?: TaskNotice[]; ownerAcceptanceReady?: true; reviewTargetHead?: string | null; reviewSubmitted?: string })[];
   managerInbox?: ReturnType<typeof import("../cli/task-messages.ts").managerInbox>;
   archived: (ArchiveLink & { id: string })[];
   cleanedTasks?: string[];
@@ -443,7 +443,10 @@ function frame(state: ProjectTab) {
     waitingReviewTasks,
     routingRetries: Object.fromEntries(state.board?.tasks.flatMap(task => {
       const reviewRetry = reviewRetryFor(task, state.board!.settings, sharedRuns);
-      if (reviewRetry) return [[task.id, { reason: reviewRetry.reason, exhausted: Boolean(reviewRetry.exhausted) }]];
+      if (reviewRetry) return [[task.id, {
+        reason: reviewRetry.reportBinding ? t("ui.review_report_retry_exhausted") : reviewRetry.reason,
+        exhausted: Boolean(reviewRetry.exhausted),
+      }]];
       const queued = sharedRuns.find(entry => entry.routingRetryAt !== undefined && matchesQueuedExecutor(entry, task));
       return queued ? [[task.id, { reason: "", exhausted: false }]] : [];
     }) ?? []),
@@ -5203,7 +5206,10 @@ function reviewRetryBinding(task: Task & { reviewSubmissionSequence?: number; re
 function reviewRetryFor(task: Board["tasks"][number], settings: Board["settings"], entries: RuntimeEntry[]) {
   if (task.status !== "review" || task.reviewApproved || task.reviewNoted) return;
   const retry = entries.find(entry => entry.kind === "review-retry" && entry.task === "review-retry:" + task.id)?.reviewRetry;
-  if (retry?.binding === reviewRetryBinding(task, settings)) return retry;
+  if (retry?.binding === reviewRetryBinding(task, settings) &&
+      (!retry.reportBinding || retry.reportBinding === JSON.stringify([task.revision, task.reviewTargetHead, task.reviewSubmitted]))) {
+    return retry;
+  }
 }
 
 function readyReviews(watch: BoardWatch) {
@@ -5332,6 +5338,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
   };
   let usage: TokenUsageReport | undefined;
   let checkpointToRemove: string | undefined;
+  let invalidReportBinding: { binding: string; reportBinding: string } | undefined;
   const review = boardActions(project, [], [], signal, async () => cliFailure("INVALID_INPUT", t("errors.6c4fab5f39631a35")),
     () => undefined, id => executorBusy(project, id), () => () => {}, async () => false, undefined, () => signal,
     (settings, context, call, reviewSignal, submissionSequence) => {
@@ -5339,7 +5346,8 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
       if (evidence.reviewMode !== expectedMode) throw new TaskboardError("REVIEW_MODE_CHANGED", "The review mode changed before the reviewer started.");
       if (retry && (submissionSequence !== task.reviewSubmissionSequence ||
           (evidence.reviewDecision ?? 0) !== (task.reviewDecision ?? 0) ||
-          evidence.reviewModeVersion !== taskReviewModeVersion(task, watch.board.settings))) {
+          evidence.reviewModeVersion !== taskReviewModeVersion(task, watch.board.settings) ||
+          (retry.reportBinding && retry.reportBinding !== JSON.stringify([evidence.revision, evidence.targetHead, evidence.submitted])))) {
         throw new TaskboardError("REVIEW_MODE_CHANGED", "The submission changed before the reviewer started.");
       }
       const startedAtMs = Date.now();
@@ -5362,10 +5370,11 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
         // A manual retry starts fresh even if shutdown left the exhausted turn's checkpoint behind.
         const path = join(runtimeLocation(project).directory, "reviewer-quota-" + id + ".json");
         const binding = JSON.stringify([
-          submissionSequence, evidence.reviewDecision, evidence.targetHead, expectedMode, settings,
+          submissionSequence, evidence.revision, evidence.reviewDecision, evidence.targetHead, evidence.submitted,
+          expectedMode, evidence.reviewModeVersion, settings,
           ...(retry?.manual ? ["manual"] : []),
         ]);
-        let checkpoint: { binding: string; threadId?: string; candidate?: Partial<ReviewReport>;
+        let checkpoint: { binding: string; threadId?: string; candidate?: Partial<ReviewReport>; correctionUsed?: true;
           turn?: { clientId: string; turnId?: string } } = { binding };
         try {
           const saved = readJson(path) as typeof checkpoint;
@@ -5374,10 +5383,28 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
         }
         if (retry) checkpointToRemove = path;
-        const reviewPass = (model: Parameters<typeof reviewWithCodex>[2], prompt: string,
-          activity: (items: RunActivity[]) => void) =>
+        const verifyCurrentSubmission = async () => {
+          const current = await callCli<{
+            stale: boolean; revision: number; targetHead: string | null; submitted?: string; submissionSequence: number;
+            reviewDecision?: number; reviewNoted?: boolean; reviewerApproval?: { targetHead: string | null };
+            settings: { reviewMode: ReviewMode; reviewModeVersion?: number };
+          }>(project, ["review", id, "--compact"], { includeReviewerSettings: true });
+          reviewSignal.throwIfAborted();
+          if (!current.ok) {
+            throw new TaskboardError(current.error.code, current.error.message);
+          }
+          const { data } = current;
+          if (data.stale || data.reviewNoted || data.reviewerApproval?.targetHead === data.targetHead ||
+              data.revision !== evidence.revision || data.targetHead !== evidence.targetHead ||
+              data.submitted !== evidence.submitted || data.submissionSequence !== submissionSequence ||
+              data.reviewDecision !== evidence.reviewDecision || data.settings.reviewMode !== expectedMode ||
+              data.settings.reviewModeVersion !== evidence.reviewModeVersion) {
+            throw new TaskboardError("REVISION_CONFLICT", "The submission changed before the reviewer could correct its report.");
+          }
+        };
+        const runReviewPass = (model: Parameters<typeof reviewWithCodex>[2], prompt: string, correct = false) =>
           reviewWithCodex(app.getPath("userData"), project, model, prompt, reviewerTools, call, reviewSignal,
-            trackUsage, id, activity, evidence.reviewTeam, evidence.targetHead, submissionSequence, {
+            trackUsage, id, onActivity, evidence.reviewTeam, evidence.targetHead, submissionSequence, {
               id: checkpoint.threadId,
               save: threadId => {
                 rememberTaskCodexThread(project, id, threadId);
@@ -5385,7 +5412,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
                 writeJson(path, checkpoint);
               },
               ...(retry ? {
-                turn: checkpoint.turn,
+                turn: correct ? undefined : checkpoint.turn,
                 saveTurn: (turn?: typeof checkpoint.turn) => {
                   checkpoint.turn = turn;
                   writeJson(path, checkpoint);
@@ -5393,13 +5420,36 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
               } : {}),
             });
 
+        const reviewPass = async (model: Parameters<typeof reviewWithCodex>[2], prompt: string) => {
+          let report = await runReviewPass(model, prompt);
+          let problem = reviewReportProblem(report, evidence.criteria.length);
+          if (problem && !checkpoint.correctionUsed) {
+            await verifyCurrentSubmission();
+            // saveTurn persists this flag with the correcting turn before it is sent to Codex.
+            checkpoint.correctionUsed = true;
+            const reportCorrection = "The previous report was invalid. " + problem +
+              " Return the complete corrected report for this submission. Keep substantiated findings. Use null when evidence is missing. Do not invent evidence.";
+            report = await runReviewPass(model, JSON.stringify({ ...JSON.parse(prompt), reportCorrection }), true);
+            problem = reviewReportProblem(report, evidence.criteria.length);
+          }
+          if (problem) {
+            await verifyCurrentSubmission();
+            invalidReportBinding = {
+              binding: JSON.stringify([submissionSequence, evidence.reviewDecision ?? 0, expectedMode, evidence.reviewModeVersion]),
+              reportBinding: JSON.stringify([evidence.revision, evidence.targetHead, evidence.submitted]),
+            };
+            throw new TaskboardError("REVIEW_REPORT_INVALID", problem);
+          }
+          return report;
+        };
+
         try {
-          const initial = checkpoint.candidate ?? await reviewPass(settings, context, onActivity);
+          const initial = checkpoint.candidate ?? await reviewPass(settings, context);
           const candidate = initial as Partial<ReviewReport> | null;
           if (settings?.model !== defaultBoardAgents.reviewer.model || candidate?.needsHuman !== false ||
               (!candidate.verifyRisk && !candidate.findings?.length)) return initial;
           if (!checkpoint.candidate) {
-            checkpoint = { binding, candidate };
+            checkpoint = { binding, candidate, correctionUsed: checkpoint.correctionUsed };
             writeJson(path, checkpoint);
           }
           reviewSignal.throwIfAborted();
@@ -5407,8 +5457,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
             text: t("ui.independent_confirmation_gpt_6_1_sol_715d9f57"),
             status: "completed", phase: "commentary", at: new Date().toISOString() };
           onActivity([verification]);
-          return await reviewPass(reviewVerifier, JSON.stringify({ ...evidence, candidateReview: candidate }),
-            onActivity);
+          return await reviewPass(reviewVerifier, JSON.stringify({ ...evidence, candidateReview: candidate }));
         } finally {
           if (!retry && !interruptedForLimit(signal)) {
             try { rmSync(path, { force: true }); }
@@ -5502,6 +5551,11 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
       }
       if (!result.ok) {
         if (retry && result.error.code === "BOARD_BUSY") return;
+        if (!signal.aborted && result.error.code === "REVIEW_REPORT_INVALID" && invalidReportBinding) {
+          setRetry({ ...invalidReportBinding, reason: result.error.message, notBefore: 0, exhausted: true });
+          if (checkpointToRemove) rmSync(checkpointToRemove, { force: true });
+          return;
+        }
         if (!signal.aborted && result.error.code === "CODEX_ROUTING_RETRY") {
           const exhausted = Boolean(retry && !retry.manual);
           // Keep the turn available for reconciliation until the queue records its outcome.
@@ -5602,6 +5656,7 @@ ipcMain.handle("board:retryReview", (event, id: unknown) => {
   const { board } = stateOf(event);
   if (!board || typeof id !== "string" || !taskIdPattern.test(id)) return;
   const { project } = board;
+  const visibleTask = board.tasks.find(task => task.id === id);
   onBoard(runtimeLocation(project), store => {
     const task = store.card(id);
     const settings = store.index.settings;
@@ -5612,7 +5667,9 @@ ipcMain.handle("board:retryReview", (event, id: unknown) => {
     runtimeTransaction(project, entries => {
       const entry = entries.find(item => item.kind === "review-retry" && item.task === "review-retry:" + id);
       if (entry?.reviewRetry?.binding !== binding || !entry.reviewRetry.exhausted) return;
-      entry.reviewRetry = { binding, reason: entry.reviewRetry.reason, notBefore: 0, manual: true };
+      if (entry.reviewRetry.reportBinding && entry.reviewRetry.reportBinding !==
+          JSON.stringify([task.revision, visibleTask?.reviewTargetHead, visibleTask?.reviewSubmitted])) return;
+      entry.reviewRetry = { ...entry.reviewRetry, exhausted: undefined, notBefore: 0, manual: true };
     });
   });
   notifyRunChange(project);

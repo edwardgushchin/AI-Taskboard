@@ -250,6 +250,7 @@ export async function reviewWithCodex(profile: string, project: string, settings
       "Skip stylistic preferences, speculative edge cases, unrelated refactoring and demands for broad new coverage. For essential verification, check that the report identifies the result and tested revision or provides concrete evidence that it still applies to the submitted changes. Report a missing essential check as a finding when the executor can supply it.",
       "If acceptance would remove evidence that the task or project requires keeping, check that the minimal required evidence is already saved in its durable location or that a reproduction recipe is sufficient. Report a concrete finding if the executor still needs to preserve it.",
       "Return a compact report in the language of the task. In evidence, give one independently verified observation per fully supported criterion in the original order. Use null for a partially supported criterion and for a criterion blocked by missing evidence. Set needsHuman only when the user's judgment is required. In summary name the affected criterion and the judgment or evidence needed.",
+      "When the review context includes reportCorrection, follow the board's format feedback and return the full corrected report for the same submission.",
       "Set verifyRisk only if a concrete changed behavior requires independent confirmation because an error could cause material harm, data loss, deadlocks, incompatible API or schema changes, or a significant security regression. Point to that behavior in the summary. If candidateReview is present, reuse recorded expert-stage outputs and independently try to refute its material findings and check the cited risk. Return a complete final report based on your own evidence. Keep only substantiated findings and explain any differing conclusion briefly.",
     ].join(" ")) + "\n\n" + assignment.join("\n\n"),
   };
@@ -272,7 +273,13 @@ export async function reviewWithCodex(profile: string, project: string, settings
     }
   });
   if ("interrupted" in result) throw new Error("The reviewer was interrupted.");
-  return JSON.parse(result.text) as unknown;
+  try {
+    return JSON.parse(result.text) as unknown;
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    // The reviewer journal keeps the original final answer.
+    return result.text;
+  }
 }
 
 type GoalStatus = "active" | "paused" | "blocked" | "usageLimited" | "budgetLimited" | "complete";
@@ -1271,7 +1278,12 @@ function reply(profile: string, project: string, prompt: string, images: string[
           if (saved.status !== "completed") throw new Error(saved.error?.message ?? "Codex did not complete the review.");
           turn = saved;
           for (const item of saved.items) {
-            if (item.type === "agentMessage" && item.phase !== "commentary" && item.text) answers.push(item.text);
+            if (item.type === "agentMessage" && item.phase !== "commentary" && item.text) {
+              answers.push(item.text);
+              const recoveredAnswer = runActivity(activity, "item/completed", { item, threadId: thread.id },
+                new Date().toISOString(), reviewer);
+              if (recoveredAnswer) recordActivity(recoveredAnswer);
+            }
           }
         }
       }

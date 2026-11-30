@@ -1477,6 +1477,7 @@
   "ui.write_probe_retry_timed_out": "Der Codex Schreibcheck überschritten 15 Sekunden bei beiden Versuchen.",
   "ui.waiting_for_codex_retry": "Warten auf die Rückgabe von Codex",
   "ui.retry_review": "Retry Überprüfung",
+  "ui.review_report_retry_exhausted": "Der Prüfer hat zweimal einen unvollständigen oder fehlerhaft formatierten Bericht gesendet.",
   "ui.write_probe_retry_interrupted": "Die automatische Rückführung des Codex Schreibcheckes wurde unterbrochen.",
   "ui.write_probe_retry_access_changed": "Der vollständige Zugang wurde abgesagt, bevor der Codex Schreibcheck zurückkehren konnte.",
   "ui.write_probe_recovery_thread_missing": "Der ursprüngliche Codex-Chat fehlt. Das Board kann nicht bestätigen, ob die Runde begonnen hat.",

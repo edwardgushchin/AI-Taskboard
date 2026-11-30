@@ -1477,6 +1477,7 @@
   "ui.write_probe_retry_timed_out": "El control de escritura del Codex superó los 15 segundos en ambos intentos.",
   "ui.waiting_for_codex_retry": "Acerca de la retirada del Codex",
   "ui.retry_review": "Revisión de retraso",
+  "ui.review_report_retry_exhausted": "El revisor envió dos veces un informe incompleto o con un formato incorrecto.",
   "ui.write_probe_retry_interrupted": "La retirada automática del cheque de escritura del Codex fue interrumpida.",
   "ui.write_probe_retry_access_changed": "El acceso completo fue revocado antes de que el cheque de escritura del Codex pudiera retirarse.",
   "ui.write_probe_recovery_thread_missing": "La conversación original de Codex está ausente. la junta no puede confirmar si la vuelta comenzó.",
