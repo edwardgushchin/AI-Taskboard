@@ -5,6 +5,7 @@ import { directory, exists, locateBoard, readJson, withRuntimeLock, writeJson } 
 import { TaskboardError } from "../cli/model.ts";
 import type { BoardLocation } from "../cli/storage.ts";
 import type { AgentLimits, RunActivity, Task } from "../cli/model.ts";
+import type { PendingLimitChange } from "../cli/settings-notices.ts";
 import type { BoardActivity } from "./codex-chat.ts";
 
 const context = new AsyncLocalStorage<string>();
@@ -20,6 +21,7 @@ export interface RuntimeEntry {
   parent?: string;
   limits?: AgentLimits;
   limitsSavedAt?: number;
+  pendingLimits?: PendingLimitChange[];
   revision?: number;
   linkedThread?: { revision: number; codexThreadId: string };
   turnRequest?: { threadId: string; clientId: string; turnId?: string };
@@ -220,7 +222,7 @@ export function queueEarlyExecutor(project: string, task: QueuedTask, slotId: st
   });
 }
 
-export function runtimeTransaction<T>(project: string, action: (entries: RuntimeEntry[]) => T): T {
+export function runtimeTransaction<T>(project: string, action: (entries: RuntimeEntry[]) => T, timeoutMs: 0 | 15_000 = 15_000): T {
   const { directory } = runtimeLocation(project);
   const path = join(directory, "runtime.json");
   return withRuntimeLock(directory, () => {
@@ -230,7 +232,7 @@ export function runtimeTransaction<T>(project: string, action: (entries: Runtime
     const result = action(kept);
     if (JSON.stringify(kept) !== before) writeJson(path, kept);
     return result;
-  });
+  }, timeoutMs);
 }
 
 export function runtimeEntries(project: string) {

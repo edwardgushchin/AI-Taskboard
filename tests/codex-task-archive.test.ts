@@ -8,12 +8,12 @@ import { setTimeout as wait } from "node:timers/promises";
 import { applyAcceptance } from "../src/cli/acceptance.ts";
 import { readTask, sweepArchives } from "../src/cli/archive.ts";
 import { record } from "../src/cli/model.ts";
-import { inheritedLimits } from "../src/cli/settings-notices.ts";
+import { inheritedLimits, recordSettings } from "../src/cli/settings-notices.ts";
 import { initializeBoard, locateBoard, onBoard } from "../src/cli/storage.ts";
 import { createTask } from "../src/cli/tasks.ts";
 import { registerRuntime, runtimeEntries } from "../src/desktop/board-runtime.ts";
 import { archiveAcceptedCodexChats, createCodexArchiveScheduler, hasDueCodexArchives, rememberTaskCodexThread } from "../src/desktop/codex-task-archive.ts";
-import { settingsDelivery, syncSettingsNotices } from "../src/desktop/settings-notices.ts";
+import { readSettingsNotices, settingsDelivery, syncSettingsNotices } from "../src/desktop/settings-notices.ts";
 
 test("acceptance archives dedicated Codex threads after their writers release the card", async t => {
   const project = realpathSync(mkdtempSync(join(tmpdir(), "taskboard-codex-archive-")));
@@ -85,17 +85,14 @@ test("acceptance archives dedicated Codex threads after their writers release th
   } finally {
     release();
   }
-  const readSettings = () => syncSettingsNotices(project, inheritedLimits);
-  const settings = settingsDelivery(project, "work", readSettings);
-  settings.acknowledge(settings.initial().sequence);
+  const settings = settingsDelivery(project, "work", () => readSettingsNotices(project));
+  settings.acknowledge(settings.initial(syncSettingsNotices(project, inheritedLimits)).sequence);
   const stopWriter = Promise.withResolvers<void>();
   const writer = onBoard(location, () => stopWriter.promise);
   try {
     await run();
     assert.deepEqual(calls, []);
-    await assert.rejects(settings.flush(async () => assert.fail("The write lock is still held.")), {
-      code: "BOARD_BUSY",
-    });
+    await settings.flush(async () => assert.fail("There are no new settings to deliver."));
   } finally {
     stopWriter.resolve();
     await writer;
@@ -110,12 +107,13 @@ test("acceptance archives dedicated Codex threads after their writers release th
     assert.deepEqual(calls, [service, reviewer]);
     onBoard(location, store => {
       store.index.settings.taskLimits = { executor: 3 };
+      store.index.managerSettings = recordSettings(store.index.settings, store.index.managerSettings);
       store.saveIndex();
     }, 0);
     const notices: string[] = [];
-    await settings.flush(async notice => {
+    await onBoard(location, () => settings.flush(async notice => {
       notices.push(notice);
-    });
+    }), 0);
     assert.equal(notices.length, 1);
   } finally {
     const boardWrite = Promise.withResolvers<void>();

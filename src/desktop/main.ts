@@ -78,7 +78,7 @@ import { backgroundDialogueHistory, backgroundGoalHistory } from "./goal-history
 import { goalActionTools, runGoalAction } from "./goal-actions.ts";
 import { readManagerImage, saveManagerImage } from "./manager-images.ts";
 import type { BoardMcpTool } from "./board-mcp.ts";
-import { createAgentSlots, desktopAppName, parseAgentLimits, readProfileTaskLimits } from "./agent-limits.ts";
+import { cachedTaskLimits, createAgentSlots, desktopAppName, parseAgentLimits, readProfileTaskLimits } from "./agent-limits.ts";
 import { acknowledgeInterval, goalQueueCondition, intervalDeadline, iterativeEnabled, ownerIterationDirective,
   goalEventConditions, goalReserveTarget, iterationDirectiveAfterEdit, normalizeGoalRules, readIterativeGoal, saveIterativeGoal,
   type GoalReason, type IterationDirective, type IterativeGoalState } from "./iterative-goal.ts";
@@ -87,7 +87,7 @@ import { launchableTasks, needsExpertReassessment, nextReadyTask } from "./auto-
 import { automationDelivery, pendingReviewApprovals } from "./automation-delivery.ts";
 import type { AgentRole } from "./agent-limits.ts";
 import { ApplicationUpdates, applicationUpdateTools, prepareWindowsUpdate } from "./installation-updates.ts";
-import { settingsDelivery, syncSettingsNotices } from "./settings-notices.ts";
+import { readSettingsNotices, reconcileSettingsDefaults, settingsDelivery, syncSettingsNotices } from "./settings-notices.ts";
 import { boardIsVisible, OwnerNotifications, windowsOwnerNoticeId, windowsOwnerToast, type OwnerNotice } from "./owner-notifications.ts";
 import type { TaskNotice } from "../cli/task-messages.ts";
 
@@ -103,6 +103,7 @@ interface Board {
   archived: (ArchiveLink & { id: string })[];
   cleanedTasks?: string[];
   cardUsageStamp?: string;
+  managerSettingsSequence?: number;
   gitInfo?: ReturnType<typeof import("../cli/repository.ts").boardGitInfo>;
   worklogMigrationIssue?: WorklogMigrationIssue;
 }
@@ -140,6 +141,7 @@ interface BoardWatch {
   tabs: Set<ProjectTab>;
   listeners: Set<(board: Board, runChanged?: boolean) => void>;
   board: Board;
+  syncSettingsDefaults: ReturnType<typeof reconcileSettingsDefaults>;
   stop: () => void;
   reviewAttempts: Map<string, string>;
   shared?: { runtime: string; context?: string; goalRunning: boolean; activity: string; queue: number; history: number;
@@ -614,6 +616,7 @@ function subscribe(project: string, board: Board): BoardWatch {
   const watch: BoardWatch = {
     tabs, board, listeners: new Set(), reviewAttempts: new Map(),
     reviewReports: readReviewReports(app.getPath("userData"), project), reviewerRuns: new Map(),
+    syncSettingsDefaults: reconcileSettingsDefaults(project, error => console.warn("Could not synchronize manager settings.", project, error)),
     stop: () => {
       stopped = true;
       watch.unreadMigration?.abort();
@@ -647,10 +650,6 @@ function subscribe(project: string, board: Board): BoardWatch {
       if (result.data.changed) {
         broadcastBoardChat(project, "orchestrator-work-history");
       }
-      const key = projectIdentity(project);
-      boardRequests.get(key)?.settingsChanged?.();
-      boardWorkRequests.get(key)?.settingsChanged?.();
-      backgroundManagerRequests.get(key)?.settingsChanged?.();
     } catch (error) {
       if (!stopped) console.error("Could not synchronize board notices.", error);
     } finally {
@@ -701,6 +700,12 @@ function subscribe(project: string, board: Board): BoardWatch {
       let activitySettingsChanged = false;
       if (result.ok) {
         queueNotices(result.data);
+        if ((result.data.managerSettingsSequence ?? 0) > (watch.board.managerSettingsSequence ?? 0)) {
+          const key = projectIdentity(project);
+          boardRequests.get(key)?.settingsChanged?.();
+          boardWorkRequests.get(key)?.settingsChanged?.();
+          backgroundManagerRequests.get(key)?.settingsChanged?.();
+        }
         activitySettingsChanged = watch.board.settings.name !== result.data.settings.name ||
           JSON.stringify(watch.board.settings.taskLimits) !== JSON.stringify(result.data.settings.taskLimits);
         const usageChanged = watch.board.cardUsageStamp !== result.data.cardUsageStamp;
@@ -732,6 +737,7 @@ function subscribe(project: string, board: Board): BoardWatch {
     });
   };
   queueNotices(board);
+  watch.syncSettingsDefaults(agentSlots.inherited(project));
   launch();
   return watch;
 }
@@ -3840,6 +3846,8 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   const waitForAcceptance = lane === "chat" && queued && !queued.recovery && !queued.acceptedHistory;
   const managerRun: ManagerRun = { id: randomUUID(), phase: "starting", startedAt, lane: cleanupJob ? "maintenance" : lane };
   const running: ManagerRequest = { managerRun: waitForAcceptance ? undefined : managerRun };
+  const settingsDeliveryController = new AbortController();
+  const settingsSignal = AbortSignal.any([signal, settingsDeliveryController.signal]);
   const switchMode = Symbol("iterative goal enabled");
   if (goal && !iteration) running.switchToIterative = () => operation.controller.abort(switchMode);
   requests.set(projectKey, running);
@@ -4241,10 +4249,10 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       if (!checkedApprovals.size) return { ok: true as const, data: { answer: "", changes: [] } };
       requestText += "\nCards: " + JSON.stringify([...checkedApprovals.keys()]);
     }
-    const settingsNotices = settingsDelivery(project, background ? "background" : lane, () => syncSettingsNotices(project, agentSlots.inherited(project)));
+    const settingsNotices = settingsDelivery(project, background ? "background" : lane, () => readSettingsNotices(project));
     let initialSettings;
     while (!initialSettings) {
-      try { initialSettings = settingsNotices.initial(); }
+      try { initialSettings = settingsNotices.initial(syncSettingsNotices(project, agentSlots.inherited(project))); }
       catch (error) {
         if ((error as { code?: string }).code !== "BOARD_BUSY") throw error;
         await wait(250, undefined, { signal });
@@ -4997,10 +5005,11 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             void settingsNotices.flush(async text => {
               await control.steer(text + "\nМодель текущего запуска: " + JSON.stringify(model ?? "определяется провайдером") +
                 "; рассуждение этого запуска: " + JSON.stringify(settings.data.manager?.effort ?? "по умолчанию провайдера") + ".", []);
+              if (settingsSignal.aborted) return;
               waitWork.abort();
               waitWork = new AbortController();
-            }, signal).catch(error => {
-              if (!signal.aborted) console.warn("Settings delivery deferred until next run.", (error as Error).message);
+            }, settingsSignal).catch(error => {
+              if (!settingsSignal.aborted) console.warn("Could not deliver manager settings.", error);
             });
           };
           running.settingsChanged();
@@ -5204,6 +5213,8 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     return cliFailure("CODEX_BOARD_REQUEST_FAILED", message);
   } finally {
     const waitingForQuota = waitForAcceptance && !acceptedMessage && signal.reason === quotaInterruption;
+    running.settingsChanged = undefined;
+    settingsDeliveryController.abort();
     clearTimeout(liveTimer);
     clearTimeout(activityTimer);
     stopAutomation();
@@ -6059,12 +6070,8 @@ ipcMain.handle("agents:limits", (event, value: unknown) => {
     return cliFailure("STORAGE_ERROR", t("ui.could_not_save_agent_limits_a463f6f4"));
   }
   agentSlots.configure(limits, savedAt);
-  for (const project of subscriptions.keys()) {
-    syncSettingsNotices(project, agentSlots.inherited(project));
-    const key = projectIdentity(project);
-    boardRequests.get(key)?.settingsChanged?.();
-    boardWorkRequests.get(key)?.settingsChanged?.();
-    backgroundManagerRequests.get(key)?.settingsChanged?.();
+  for (const [project, watch] of subscriptions) {
+    watch.syncSettingsDefaults(agentSlots.inherited(project));
   }
   scheduleAgentWork();
   return { ok: true, data: limits };
@@ -7610,6 +7617,7 @@ else {
           }
           if (watch.unreadMigrationNeeded && !watch.unreadMigration && watch.tabs.size) boardUnread(project);
           const entries = agentSlots.entries(project);
+          watch.syncSettingsDefaults(cachedTaskLimits(entries) ?? agentSlots.limits, entries);
           const context = entries.find(entry => entry.task === "manager:dialogue");
           const goalContext = entries.find(entry => entry.task === "manager:context");
           const background = entries.find(entry => entry.task === "manager:background");
