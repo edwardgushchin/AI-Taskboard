@@ -904,6 +904,16 @@ function collaborationItem(item) {
   return item.type === "collabAgentToolCall" || item.type === "subAgentActivity";
 }
 
+function repeatsLegacyManagerQuestion(text, managerQuestions) {
+  if (!text || !managerQuestions.length) return false;
+  const message = text.trim();
+  if (managerQuestions.includes(message)) return true;
+  // Old replies have no audience. Require wording that addresses or asks the manager.
+  const asksManager = /(?:^|\n)\s*(?:менеджер[,:]|(?:уточни(?:те)?|спроси(?:те)?) у менеджера|(?:dear )?manager[,:]|(?:ask|check with) (?:the )?manager\b)/iu;
+  const waitsForManager = /^(?:жду ответа менеджера|waiting for (?:the )?manager(?:'s (?:answer|reply))?)/iu;
+  return asksManager.test(message) || (waitsForManager.test(message) && /[?？](?=\s|$)/u.test(message));
+}
+
 function taskWorkItem(item, specialist = false) {
   if (!specialist && (item.stageChild || collaborationItem(item))) return false;
   if (item.type === "error" && ["project-closed", "save-error", "discussion-launch-error", "schedule-error", "block-error"].includes(item.id)) {
@@ -1442,7 +1452,7 @@ function taskChat(task, stages = stageWork(task), discussionHandoff, previousWor
   let latestOwnerQuestion;
   let notificationQuestion;
   const openOwnerQuestions = new Set(task.openOwnerQuestionSequences);
-  let askedManagerInTurn = false;
+  let managerQuestions = [];
   for (const { event, index } of events) {
     const returned = event.actor === "reviewer" && event.action === "request-changes";
     const questionMail = event.action === "coordination" && event.messageKind === "question"
@@ -1450,17 +1460,16 @@ function taskChat(task, stages = stageWork(task), discussionHandoff, previousWor
     const ownerQuestion = event.ownerQuestion || (questionMail?.to === "owner" && questionMail.from !== "owner");
     const selectedQuestion = ownerQuestion && index + 1 === questionSequence && Boolean(event.text?.trim());
     if (event.action === "draft-discussion-running" || (event.action === "chat" && event.actor === "user")) {
-      askedManagerInTurn = false;
+      managerQuestions = [];
     }
     if (questionMail?.to === "manager" && questionMail.from === task.id && event.actor === "agent") {
-      askedManagerInTurn = true;
+      if (event.text?.trim()) managerQuestions.push(event.text.trim());
     }
     let managerReply = false;
     if (event.action === "chat" && event.actor === "agent") {
-      // Old records have no audience field. The outgoing letter identifies the request turn.
       const audience = event.chat?.dialogueAudience;
-      managerReply = audience === "manager" || (audience === undefined && !ownerQuestion && askedManagerInTurn);
-      askedManagerInTurn = false;
+      managerReply = audience === "manager" ||
+        (audience === undefined && !ownerQuestion && repeatsLegacyManagerQuestion(event.text, managerQuestions));
     }
     const conversation = ["chat", "comment", "questions"].includes(event.action) || returned || ownerQuestion;
     if (event.expertMessage && !ownerQuestion) continue;
