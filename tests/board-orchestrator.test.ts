@@ -424,6 +424,7 @@ function fixture(t: TestContext) {
         runChanged: () => { for (const listener of boardListeners) listener(watch.board); },
         reloadReviewReports: () => { watch.reviewReports = readReviewReports(folder, project); return watch.reviewReports; },
         reviewing,
+        reviewDone: (id: string) => watch.reviewerRuns.get(id),
         refresh: async () => { watch.board = (await callCli(project, ["list", "--compact"])).data; },
         done: async () => {
           await Promise.all(watch.reviewerRuns.values());
@@ -1710,19 +1711,19 @@ test("a stale reviewer-human snapshot cannot reserve a reviewer after switching 
 });
 
 for (const reviewMode of ["reviewer", "reviewer-human"]) {
-  test(reviewMode + " uses the shared review queue with and without automatic mode", { timeout: 120_000 }, async t => {
-    const f = fixture(t);
-    const git = (...args: string[]) => {
-      const result = spawnSync("git", ["-C", f.project, ...args], { encoding: "utf8", windowsHide: true });
-      assert.equal(result.status, 0, result.stderr);
-    };
-    git("init", "-b", "main");
-    git("config", "user.name", "Taskboard");
-    git("config", "user.email", "taskboard@example.invalid");
-    git("commit", "--allow-empty", "-m", "Initial commit");
-    await f.cli(["init"]);
-    f.agentSlots.configure({ executor: 1, manager: 1, reviewer: 1 });
-    for (const autoMode of [false, true]) {
+  for (const autoMode of [false, true]) {
+    test(`${reviewMode} uses the shared review queue (automatic mode: ${autoMode})`, { timeout: 120_000 }, async t => {
+      const f = fixture(t);
+      const git = (...args: string[]) => {
+        const result = spawnSync("git", ["-C", f.project, ...args], { encoding: "utf8", windowsHide: true });
+        assert.equal(result.status, 0, result.stderr);
+      };
+      git("init", "-b", "main");
+      git("config", "user.name", "Taskboard");
+      git("config", "user.email", "taskboard@example.invalid");
+      git("commit", "--allow-empty", "-m", "Initial commit");
+      await f.cli(["init"]);
+      f.agentSlots.configure({ executor: 1, manager: 1, reviewer: 1 });
       assert.equal((await f.cli(["settings"], { reviewMode, autoMode, reviewer: { model: "fixture", effort: "low" } })).ok, true);
       const ids: string[] = [];
       const submit = async (id: string, commit = false) => {
@@ -1806,8 +1807,8 @@ for (const reviewMode of ["reviewer", "reviewer-human"]) {
         assert.equal(data.reviewerApproval?.targetHead, data.targetHead);
         t.diagnostic(JSON.stringify({ advancedTarget: calls[3] }));
       }
-    }
-  });
+    });
+  }
 }
 
 test("a saved reviewer note prevents duplicate reviews after restart for both submission types", { timeout: 180_000 }, async t => {
@@ -2096,13 +2097,17 @@ test("reviewers agree to submissions or return defects, and the manager controls
   const handleApproval: Parameters<typeof f.schedule>[1] = async () => assert.fail("Unexpected automatic manager integration");
   const watch = f.schedule(board, handleApproval);
   const waitForDecision = async (id: string, action: string) => {
-    const deadline = Date.now() + 30_000;
-    while (Date.now() < deadline) {
+    for (let attempt = 0; attempt <= 8; attempt++) {
+      if (attempt > 0) {
+        await wait(1000);
+        await watch.refresh();
+        watch.tick();
+      }
+      await watch.reviewDone(id);
       const { data: card } = await f.cli(["show", id]);
-      if (card.history.some((event: Task["history"][number]) => event.action === action)) return card;
-      await wait(1000);
-      await watch.refresh();
-      watch.tick();
+      if (card.history.some((event: Task["history"][number]) => event.action === action)) {
+        return card;
+      }
     }
     assert.fail(`Decision ${action} was not recorded for ${id}.`);
   };
