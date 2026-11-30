@@ -574,6 +574,100 @@ test("a partial backup without a verified source is reported and preserved until
   assert.deepEqual(readProjectWorklog(project), [{ id, day: "2026-11-12", text }]);
 });
 
+test("mixed daily diaries keep dates and exact text for timestamped and historical headings", t => {
+  const project = fixture(t);
+  const journal = join(project, ".tasks", "worklog");
+  const day = "2026-11-12";
+  const directory = join(journal, "2026", "11");
+  const file = join(directory, day + ".md");
+  const first = legacy("a".repeat(24), "Timestamped entry");
+  const second = legacy("b".repeat(24), "Historical entry").split("\n\n").slice(1).join("\n\n")
+    .replace("## 2026-11-12 19:48 +03:00 — Historical entry", "## Board turn · completed") +
+    "\n### Internal section\n\nOriginal text after the entry marker.\n";
+  const contents = first + "\n" + second;
+  mkdirSync(directory, { recursive: true });
+  writeFileSync(file, contents);
+  const initial = migrateWorklog(project);
+  assert.equal(initial.complete, true);
+  assert.equal(initial.months[0]?.added, 2);
+  assert.equal(existsSync(file), false);
+  const entries = [
+    { id: "a".repeat(24), day, text: first.slice(first.indexOf("\n\n") + 2) },
+    { id: "b".repeat(24), day, text: second },
+  ];
+  assert.deepEqual(readProjectWorklog(project), entries);
+
+  mkdirSync(directory, { recursive: true });
+  writeFileSync(file, contents.replaceAll("\n", "\r\n"));
+  const retry = migrateWorklog(project);
+  assert.equal(retry.complete, true);
+  assert.equal(retry.months[0]?.added, 0);
+  assert.equal(existsSync(file), false);
+  assert.deepEqual(readProjectWorklog(project), entries);
+});
+
+test("an invalid daily timestamp or incomplete historical markers preserve the whole source", t => {
+  const project = fixture(t);
+  const journal = join(project, ".tasks", "worklog");
+  const directory = join(journal, "2026", "11");
+  const file = join(directory, "2026-11-12.md");
+  mkdirSync(directory, { recursive: true });
+  const prefix = legacy("a".repeat(24), "Valid entry") + "\n";
+  const second = legacy("b".repeat(24), "Another entry").split("\n\n").slice(1).join("\n\n");
+  const original = "## 2026-11-12 19:48 +03:00 — Another entry";
+  const cases = [
+    ["timestamp", second.replace(original, "## 2026-11-13 19:48 +03:00 — Wrong date")],
+    ["timestamp", second.replace(original, "## 2026-11-12 19:4x +03:00 — Damaged time")],
+    ["timestamp", second.replace(original, "## 2026-x1-12 19:48 +03:00 — Damaged date")],
+    ["timestamp", second.replace(original, "## 2026-11-12 19:48 +0x:00 — Damaged offset")],
+    ["format", second.replace(original, "## Historical").replace(" turn:old", "")],
+    ["format", second.replace(original, "## Historical").replace("b".repeat(24), "bad-id")],
+    ["format", second.replace(original, "## ")],
+  ];
+  for (const [reason, block] of cases) {
+    const contents = prefix + block;
+    writeFileSync(file, contents);
+    const result = migrateWorklog(project);
+    assert.equal(result.complete, false);
+    assert.equal(result.issues[0]?.reason, reason);
+    assert.equal(readFileSync(file, "utf8"), contents);
+    assert.deepEqual(readProjectWorklog(project), []);
+  }
+  writeFileSync(file, prefix + second.replace(original, "## Historical"));
+  assert.equal(migrateWorklog(project).months[0]?.added, 2);
+  assert.equal(existsSync(file), false);
+});
+
+test("migration identifies the affected SQLite month and preserves the source until retry", t => {
+  const project = fixture(t);
+  const journal = join(project, ".tasks", "worklog");
+  const backups = join(journal, "markdown-backup");
+  mkdirSync(backups, { recursive: true });
+  const source = join(backups, oldSessionName);
+  const contents = oldSessionHeader + oldSessionTurn("1".repeat(16), "Only copy");
+  writeFileSync(source, contents);
+  const database = join(journal, "2026-11.sqlite");
+  mkdirSync(database);
+  const inaccessible = migrateWorklog(project);
+  assert.equal(inaccessible.complete, false);
+  assert.equal(inaccessible.issues[0]?.reason, "database_failed");
+  assert.equal(inaccessible.issues[0]?.month, "2026-11");
+  assert.match(inaccessible.issues[0]!.message, /Expected a regular Worklog file/);
+  assert.equal(readFileSync(source, "utf8"), contents);
+  rmdirSync(database);
+  const damaged = Buffer.alloc(256, 0x41);
+  writeFileSync(database, damaged);
+  const failed = migrateWorklog(project);
+  assert.equal(failed.complete, false);
+  assert.equal(failed.issues[0]?.reason, "database_invalid");
+  assert.equal(failed.issues[0]?.month, "2026-11");
+  assert.equal(readFileSync(source, "utf8"), contents);
+  assert.deepEqual(readFileSync(database), damaged);
+  unlinkSync(database);
+  assert.equal(migrateWorklog(project).months[0]?.added, 1);
+  assert.equal(existsSync(source), false);
+});
+
 test("operation facts survive interruption, missing card, restart and delivery failures without raw data", async t => {
   const root = fixture(t);
   const log = boardWorklog(root, "executor", "T-0042");

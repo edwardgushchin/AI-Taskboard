@@ -618,6 +618,85 @@ async function verifyDiagnosticBackups(fixture, { window, frame, notice, expectN
   check(true, "After the matching complete source appears, automatic retry saves its exact SQLite record, removes both verified copies and clears the warning.");
 }
 
+async function verifyMixedDaily({ window, close, open, frame, notice, read }) {
+  const day = "2025-10-15";
+  const calendarMonth = "2025-10";
+  const folder = join(first, ".tasks", "worklog", "2025", "10");
+  const diaryPath = join(folder, day + ".md");
+  const partPath = join(folder, day + ".part-2.md");
+  const heading = "# Codex Worklog — " + day + "\n\n";
+  const makeRecord = (id, title, body) => ({
+    id,
+    day,
+    text: [
+      "## " + title,
+      "",
+      "<!-- codex-worklog-session:fixture turn:fixture-" + id + " -->",
+      "",
+      "### Context",
+      "",
+      body,
+      "",
+      "<!-- codex-worklog-entry:" + id + " -->",
+      "",
+    ].join("\n"),
+  });
+  const stamped = makeRecord("a".repeat(24), day + " 10:17 +03:00 — Explicit stamp", "Anonymized stamped entry.");
+  const historical = makeRecord("b".repeat(24), "Board turn · completed", "Anonymized entry without a time.");
+  const part = makeRecord("c".repeat(24), day + " 11:25 +03:00 — Diary part", "Anonymized entry in a diary part.");
+  const mixed = heading + stamped.text + "\n" + historical.text;
+  const wrongDate = mixed.replace("## " + day + " ", "## 2025-10-16 ");
+  const wrongTime = heading + part.text.replace("11:25", "11:2x");
+  const records = [stamped, historical, part];
+  const ids = new Set(records.map(record => record.id));
+  const stored = () => read(first, calendarMonth).filter(record => ids.has(record.id));
+
+  async function expectTimestamp(path) {
+    await until(async () => {
+      const alert = await notice();
+      return alert.includes(basename(path)) &&
+        alert.includes("Метка даты или времени записи не соответствует формату или дате дневника.") &&
+        (await frame()).board.worklogMigrationIssue?.reason === "timestamp";
+    }, "localized timestamp notice for " + basename(path));
+  }
+
+  await close(first);
+  put(diaryPath, wrongDate);
+  put(partPath, wrongTime);
+  await open(first);
+  await expectTimestamp(diaryPath);
+  assert.deepEqual(readFileSync(diaryPath), Buffer.from(wrongDate));
+  assert.deepEqual(readFileSync(partPath), Buffer.from(wrongTime));
+  assert.deepEqual(stored(), []);
+  await saveEvidence(window, "worklog-daily-timestamp.png");
+  check(true, "A timestamp with the wrong date is diagnosed in Russian; the mixed diary and its part are preserved byte for byte.");
+
+  put(diaryPath, mixed);
+  await expectTimestamp(partPath);
+  assert.equal(existsSync(diaryPath), false);
+  assert.deepEqual(readFileSync(partPath), Buffer.from(wrongTime));
+  assert.deepEqual(stored(), [stamped, historical]);
+  check(true, "Automatic retry imports both headings with exact ID, day and text; the malformed explicit time still preserves the diary part.");
+
+  put(partPath, heading + part.text);
+  await until(async () => !existsSync(partPath) && migrationStatus(first).complete &&
+    !(await notice()), "automatic mixed daily cleanup");
+  assert.deepEqual(stored(), records);
+  check(true, "Automatic retry clears the warning after verifying the corrected diary part without rewriting any stored daily entry.");
+
+  await close(first);
+  put(diaryPath, mixed);
+  put(partPath, heading + part.text);
+  await open(first);
+  await until(async () => !existsSync(diaryPath) && !existsSync(partPath) && migrationStatus(first).complete &&
+    !(await notice()), "replayed daily files are verified and removed");
+  assert.deepEqual(stored(), records);
+  const monthReport = migrationStatus(first).months.find(entry => entry.month === calendarMonth);
+  assert.equal(monthReport?.added, 0);
+  assert.equal(monthReport?.verified, 3);
+  check(true, "Reopening a board with the same mixed daily Markdown verifies all three records, removes both files and creates no duplicates.");
+}
+
 async function verifyLegacyBackups(fixture, { window, evaluate, frame, notice, open, errors }) {
   const read = (project, value = month) => cli(project, ["worklog-read"], { month: value });
   const expectNotice = phrase => until(async () => (await notice()).includes(phrase), "migration notice: " + phrase);
@@ -660,19 +739,23 @@ async function verifyLegacyBackups(fixture, { window, evaluate, frame, notice, o
   assert.deepEqual(read(second), secondHistory);
   check(true, "The valid SHA-256 backup is verified and removed. A wrongly named SHA-256 copy keeps its bytes and gets a Russian checksum diagnostic.");
   renameSync(badHash.path, join(scratch, "preserved-bad-checksum.md"));
-  await expectNotice("Один из шагов переноса завершился с ошибкой.");
+  const march = single.records[1].day.slice(0, 7);
+  await expectNotice("База Worklog за " + march + " повреждена или имеет неверный формат.");
+  const databaseIssue = (await frame()).board.worklogMigrationIssue;
+  assert.equal(databaseIssue.reason, "database_invalid");
+  assert.equal(databaseIssue.month, march);
+  assert.ok((await notice()).includes(basename(single.path)));
   assert.equal(readFileSync(single.path, "utf8"), single.contents);
   assert.deepEqual(read(second), secondHistory);
-  check(true, "A retry interrupted by an unavailable March database reports a localized failure and preserves the original backup while retaining the committed February turn.");
+  await saveEvidence(window, "worklog-database-invalid.png");
+  check(true, "Russian diagnostics identify the invalid SQLite format and the affected month while retaining the original backup and the committed February turn.");
   unlinkSync(impediment);
   await until(async () => !(await notice()) && !existsSync(single.path) && migrationStatus(second).complete,
     "automatic second-board cleanup retry");
   await verifyBoard(second, secondCard, secondHistory, []);
-  const march = single.records[1].day.slice(0, 7);
   assert.deepEqual(read(second, march), [single.records[1]]);
   check(true, "After retry the warning clears automatically and the only copy of the March turn is recovered with exact ID, day and text.");
-  await close(first);
-  await open(first);
+  await verifyMixedDaily({ window, close, open, frame, notice, read });
   await verifyBoard(first, firstCard, firstHistory, [firstCard.id]);
   await close(second);
   await open(second);

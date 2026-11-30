@@ -14,6 +14,7 @@ const decoder = new TextDecoder("utf-8", { fatal: true });
 const dailyName = /^(\d{4}-\d{2}-\d{2})(?:\.part-([2-9]|[1-9]\d+))?\.md$/;
 const sessionName = /^(\d{4}-\d{2}-\d{2})--((?:[01]\d|2[0-3])[0-5]\d[0-5]\d)--([0-9a-f]{12})\.md$/;
 const dailyMarker = /^<!-- codex-worklog-entry:([0-9a-f]{24}) -->\r?$/gm;
+const dailySessionMarker = /^<!-- codex-worklog-session:[^\s<>]+ turn:[^\s<>]+ -->\r?$/gm;
 const turnMarker = /^<!-- codex-worklog-turn:([0-9a-f]{16}) -->\r?$/gm;
 const snapshotName = "2026-11-17.before-cleanup.md.gz";
 const backupName = /^([0-9a-f]{64})\.md(?:\.gz)?$/;
@@ -21,6 +22,8 @@ const temporaryBackupName = /^\.([0-9a-f]{64}\.md(?:\.gz)?)\.[0-9a-f]{8}(?:-[0-9
 const diaryLockName = /^\.(\d{4}-\d{2}-\d{2})\.lock$/;
 const times = "(?:[01]\\d|2[0-3]):[0-5]\\d";
 const dailyTime = new RegExp("^## (\\d{4}-\\d{2}-\\d{2}) " + times + " [+-]" + times + " — ");
+// Recognize an attempted timestamp before allowing a historical title.
+const dailyTimePrefix = /^## (?:\d{4}[-/](?:\d|[\da-z]{1,2}[-/])|[\da-z]{4}[-/]\d{1,2}[-/]\d{1,2}\b|\d{1,2}:)/i;
 const sessionStart = new RegExp(
   "^# Codex Worklog\\r?\\n\\r?\\n- (?:Started|Начат): (\\d{4}-\\d{2}-\\d{2})T(" +
   times + "):([0-5]\\d)(?:[+-]" + times + "|Z)\\r?$", "m",
@@ -34,10 +37,13 @@ type Source = Diary & { blocks: WorklogBlock[]; sha256: string; failed?: true };
 export type WorklogMigrationIssue = {
   source: string;
   message: string;
-  reason: "filename" | "format" | "checksum" | "conflict" | "verification" | "orphaned_backup" | "failed";
+  reason: "filename" | "format" | "timestamp" | "checksum" | "conflict" | "verification" |
+    "orphaned_backup" | "database_invalid" | "database_failed" | "failed";
   id?: string;
   code?: string;
+  month?: string;
 };
+class InvalidDailyTimestamp extends Error {}
 const worktreeRoots = [".worktrees", ".taskboard-worktrees", ".tasks/worktrees"];
 
 function removalKey(project: string, path: string) {
@@ -119,7 +125,13 @@ function parseDiary(bytes: Buffer, diary: Diary): WorklogBlock[] {
   if (!diary.session && date && validDay(date) && (!diary.day || date === diary.day)) {
     return parseBlocks(text, header![0].length, /^## /gm, dailyMarker, block => {
       const stamp = dailyTime.exec(block);
-      if (stamp?.[1] !== date) throw new Error("Invalid Worklog entry timestamp");
+      if (stamp?.[1] === date) return date;
+      if (stamp || dailyTimePrefix.test(block)) {
+        throw new InvalidDailyTimestamp("Invalid Worklog entry timestamp");
+      }
+      if (!/^## [ \t]*\S/.test(block) || [...block.matchAll(dailySessionMarker)].length !== 1) {
+        throw new Error("Unrecognized Worklog entry without a timestamp");
+      }
       return date;
     }, diary.path);
   }
@@ -217,6 +229,8 @@ function migrateLocked(project: string, root: string, selected?: string[]) {
         issues.push({ source, message, reason: "conflict", id: error.id });
       } else if (error instanceof WorklogVerificationError) {
         issues.push({ source, message, reason: "verification", id: error.id });
+      } else if (error instanceof InvalidDailyTimestamp) {
+        issues.push({ source, message, reason: "timestamp" });
       } else {
         issues.push({ source, message, reason, code });
       }
@@ -373,8 +387,10 @@ function migrateLocked(project: string, root: string, selected?: string[]) {
     attempt(source.path, () => {
       if (worklogHash(readBinary(source.path)) !== source.sha256) throw new Error("Worklog diary changed during migration");
       const groups = Map.groupBy(source.blocks, block => block.day.slice(0, 7));
+      let writingMonth: string | undefined;
       try {
         for (const [month, rows] of groups) {
+          writingMonth = month;
           const blocks = [...new Map(rows.map(block => [block.id, block])).values()];
           const { path: destination, added } = writeWorklogBlocks(root, blocks, {
             verifyIntegrity: true,
@@ -392,6 +408,20 @@ function migrateLocked(project: string, root: string, selected?: string[]) {
         if (error instanceof WorklogConflict && copy && worklogHash(readBinary(source.path)) === source.sha256) {
           copy.originals.delete(source.path);
           if (!copy.originals.size) removeFile(copy.path);
+        }
+        if (writingMonth && !(error instanceof WorklogConflict) && !(error instanceof WorklogVerificationError)) {
+          const { message, code, errcode } = error as NodeJS.ErrnoException & { errcode?: number };
+          // SQLite keeps the primary result code in the low byte of an extended result code.
+          const primaryCode = errcode === undefined ? undefined : errcode & 0xff;
+          const invalid = primaryCode === 11 || primaryCode === 26; // SQLITE_CORRUPT or SQLITE_NOTADB
+          issues.push({
+            source: relative(project, source.path),
+            message,
+            code,
+            month: writingMonth,
+            reason: invalid ? "database_invalid" : "database_failed",
+          });
+          return;
         }
         throw error;
       }
