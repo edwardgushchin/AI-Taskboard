@@ -4,6 +4,24 @@ import type { RunActivity } from "../src/cli/model.ts";
 import { createTask, recordRunLog } from "../src/cli/tasks.ts";
 import { runActivity, runLog } from "../src/desktop/run-activity.ts";
 
+test("a reviewer tool keeps its turn, error status, arguments and result after completion", () => {
+  const entries = new Map<string, RunActivity>();
+  const item = {
+    id: "diff",
+    type: "mcpToolCall",
+    server: "ai_taskboard",
+    tool: "task_review_diff",
+    arguments: { offset: 20 },
+  };
+  const started = runActivity(entries, "item/started", { item, turnId: "turn-1" }, undefined, true)!;
+  entries.set(started.id, started);
+  const result = { isError: true, content: [{ type: "text", text: "Diff page failed" }] };
+  const completed = runActivity(entries, "item/completed", { item: { ...item, result } }, undefined, true)!;
+  assert.equal(completed.providerTurnId, "turn-1");
+  assert.equal(completed.status, "failed");
+  assert.deepEqual(JSON.parse(completed.text), { server: item.server, tool: item.tool, arguments: item.arguments, result });
+});
+
 test("nonzero command exit codes remain visible as failures in collapsed activity groups", () => {
   const item = { id: "command", type: "commandExecution", command: "npm test", status: "completed", aggregatedOutput: "failed", exitCode: 1 };
   const failed = runActivity(new Map(), "item/completed", { item })!;

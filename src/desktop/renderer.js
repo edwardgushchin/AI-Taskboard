@@ -5063,8 +5063,7 @@ async function showTask(id, dialogue = false, source) {
       () => api.openLink("https://github.com/" + repository + "/milestone/" + number), "quiet task-milestone-link"));
   }
   taskBriefSections(task);
-  const stagePanels = !manualBoard() && !task.expertStage ? expertTeamSection(task, previousMail?.open ?? false) : undefined;
-  const renderStageWork = stageWork(task, stagePanels);
+  if (!manualBoard() && !task.expertStage) expertTeamSection(task, previousMail?.open ?? false);
   if (!manualBoard()) {
     if (task.expertStage) body.append(button(task.expertStage.parentId, () => showTask(task.expertStage.parentId), "quiet"));
   }
@@ -5093,7 +5092,6 @@ async function showTask(id, dialogue = false, source) {
     section(() => (t("ui.schedule_dadf83ce")), schedule);
   }
   showSubmissionResult(task.result);
-  const hasReviewStages = stagePanels && [...stagePanels.keys()].some(key => key.startsWith("review:"));
   showTaskArtifacts(task, body, openDetails.has("task-review-files"));
   if (task.git) showTaskGit(task.git, openDetails.has("task-git"));
   if (task.attachments.length) {
@@ -5212,7 +5210,7 @@ async function showTask(id, dialogue = false, source) {
   const side = byId("task-side");
   const questionSource = source?.kind === "taskQuestion";
   const sequence = questionSource ? source.questionSequence : undefined;
-  replaceTaskSide(taskChat(task, renderStageWork, discussionHandoff, previousWork, hasReviewStages, sequence));
+  replaceTaskSide(taskChat(task, discussionHandoff, previousWork, sequence));
   side.hidden = false;
   if (dialogue) {
     const found = side.firstChild.openDialogue(questionSource);
@@ -5830,7 +5828,6 @@ function expertAvatar(id, name) {
 function expertTeamSection(task, mailOpen) {
   const area = element("section", undefined, "expert-team");
   const project = frame.project;
-  const panels = new Map();
   area.append(element("h3", () => t("experts.plan_title")));
   if (task.expertPlanReview) {
     area.append(element("p", () => t("experts.plan_reassessment"), "muted"));
@@ -5845,8 +5842,6 @@ function expertTeamSection(task, mailOpen) {
     area.append(reason);
   }
   const labels = new Map();
-  const keyForTask = frame.project + "\0" + task.id;
-  const openStages = chatDrafts.get(keyForTask)?.openStages;
   const role = id => {
     const label = element("span", id?.replaceAll("-", " "));
     if (id) {
@@ -5874,35 +5869,16 @@ function expertTeamSection(task, mailOpen) {
     }
     for (const stage of plan?.stages ?? []) {
       const state = task.expertStageStatus?.[phase]?.find(item => item.key === stage.key);
-      const details = element("details", undefined, "expert-stage");
-      const key = phase + ":" + stage.key;
-      details.open = openStages?.has(key) ?? false;
-      details.addEventListener("toggle", () => {
-        const draft = chatDrafts.get(keyForTask);
-        if (!draft || !details.isConnected) return;
-        const expanded = draft.openStages ??= new Set();
-        if (details.open) expanded.add(key);
-        else expanded.delete(key);
-      });
-      const title = element("summary", undefined, "expert-stage-row");
+      const title = element("div", undefined, "expert-stage-row");
       const copy = element("span", undefined, "expert-stage-copy");
       copy.append(element("strong", stage.title), role(stage.expertId));
-      title.append(icon("chevron-right"), expertAvatar(stage.expertId, stage.expertId), copy);
+      title.append(expertAvatar(stage.expertId, stage.expertId), copy);
       if (state) {
         const status = element("span", () => t("experts.stage_" + state.state), "expert-stage-status");
         status.dataset.state = state.state;
         title.append(status);
       }
-      details.append(title);
-      const work = element("div", undefined, "expert-stage-work");
-      const log = element("div", undefined, "chat-log expert-stage-log");
-      log.tabIndex = 0;
-      log.setAttribute("role", "region");
-      bindLocalized(log, "aria-label", () => t("ui.work_activity_e01957b7"), true);
-      work.append(element("h5", () => t("ui.work_activity_e01957b7")), log);
-      details.append(work);
-      panels.set(key, log);
-      phaseArea.append(details);
+      phaseArea.append(title);
     }
     const legacy = phase === "work" ? task.expertStages ?? [] : [];
     for (const stage of legacy) {
@@ -5939,7 +5915,6 @@ function expertTeamSection(task, mailOpen) {
     };
     void area.refreshRoleNames();
   }
-  return panels;
 }
 
 function expertTeamMail(task) {
