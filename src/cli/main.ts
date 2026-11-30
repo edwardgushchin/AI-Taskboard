@@ -22,7 +22,7 @@ import { activeManagerGoal } from "./manager-goal.ts";
 import type { GitHubMilestone, Task } from "./model.ts";
 import { codexThreadPattern } from "./model.ts";
 import { exists, initializeBoard, locateBoard, onBoard, readBoardSettings, sha256, withMilestoneLinksLock, withTaskStartLock } from "./storage.ts";
-import { inheritedLimits, recordSettings } from "./settings-notices.ts";
+import { inheritedLimits, recordPendingLimits, recordSettings } from "./settings-notices.ts";
 import { requireAutoQueue, requireReleaseTurn, updateAutoQueue } from "./auto-queue.ts";
 import type { BoardLocation, BoardStore } from "./storage.ts";
 import { discoverRepository, invokeGit, resolveCommit, scheduleGitMaintenance } from "./git.ts";
@@ -45,7 +45,7 @@ import { expertContext, expertSkill, listExperts, migrateExperts, readExpert, sa
 import { approvalRequirements, claimTeamMailNotification, createExpertPlan, expertStagesStatus, planNewTask, reassessExpertPlan, requireApprovalPlan, requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, requireIndependentReviewResults, reviewDecisionSequence, sendTeamMessage, taskExpertPhase, teamInbox, updateExpertStage } from "./expert-team.ts";
 import { syncTaskStatusNotices } from "../desktop/manager-history.ts";
 import { syncSettingsNotices } from "../desktop/settings-notices.ts";
-import { cachedTaskLimits, readProfileTaskLimits } from "../desktop/agent-limits.ts";
+import { cachedTaskLimits, readProfileTaskLimits, savedDefaults } from "../desktop/agent-limits.ts";
 import { deferExecutor, forgetExecutor, linkQueuedExecutor, matchesQueuedExecutor, preserveLegacyFirstLaunch, queueEarlyExecutor, registerRuntime, runtimeEntries } from "../desktop/board-runtime.ts";
 import { migrateSharedBoard, migrateSharedBoardChat, sharedBoardRequest } from "./shared-board.ts";
 import { drainSharedQueue, runSharedCard } from "./shared-board-run.ts";
@@ -872,7 +872,10 @@ function run(
     if (input.requireExpertPlans !== undefined) {
       throw new TaskboardError("INVALID_INPUT", "Expert plans are required on agent boards. Remove requireExpertPlans from the settings request.");
     }
-    const settingsJournal = store.index.managerSettings ?? recordSettings(store.index.settings);
+    // The runtime file is replaced atomically. The board lock keeps the journal stable
+    // while this command records accepted defaults against the old board settings.
+    const pending = savedDefaults(runtimeEntries(store.location.root))?.pendingLimits;
+    const settingsJournal = recordPendingLimits(store.index.settings, store.index.managerSettings, pending);
     if (input.name !== undefined) {
       const name = text(input.name, "Board name");
       if (/[\r\n\0]/.test(name)) throw new TaskboardError("INVALID_INPUT", "Board name must be a single line.");

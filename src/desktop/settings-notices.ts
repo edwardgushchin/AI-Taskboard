@@ -3,7 +3,7 @@ import { TaskboardError, type AgentLimits } from "../cli/model.ts";
 import { BoardStore, onBoard, readJson, exists, writeJson } from "../cli/storage.ts";
 import { runtimeEntries, runtimeLocation, runtimeTransaction, type RuntimeEntry } from "./board-runtime.ts";
 import { savedDefaults } from "./agent-limits.ts";
-import { recordSettings, settingsContext } from "../cli/settings-notices.ts";
+import { recordPendingLimits, recordSettings, settingsContext } from "../cli/settings-notices.ts";
 import type { SettingsJournal } from "../cli/settings-notices.ts";
 
 export function syncSettingsNotices(project: string, defaults: AgentLimits, entries = runtimeEntries(project)): SettingsJournal {
@@ -18,24 +18,12 @@ export function syncSettingsNotices(project: string, defaults: AgentLimits, entr
   // Re-read the queue under its lock. The board lock never waits while the queue is held.
   return runtimeTransaction(project, live => {
     const published = savedDefaults(live);
-    const pending = published?.pendingLimits ?? [];
+    const pending = published?.pendingLimits;
     const journal = onBoard(location, store => {
       const previous = store.index.managerSettings;
-      const receipt = pending.at(-1)?.id;
-      let next: SettingsJournal;
-      if (receipt) {
-        // A committed receipt also covers a crash before the runtime queue was cleared.
-        const recorded = pending.findIndex(change => change.id === previous?.limitsReceipt);
-        next = previous ?? recordSettings(store.index.settings, undefined, pending[0].previous);
-        for (const change of pending.slice(recorded + 1)) {
-          next = recordSettings(store.index.settings, next, change.limits);
-        }
-        if (next.limitsReceipt !== receipt) {
-          next = { ...next, limitsReceipt: receipt };
-        }
-      } else {
-        next = recordSettings(store.index.settings, previous, published?.limits ?? defaults);
-      }
+      const next = pending?.length
+        ? recordPendingLimits(store.index.settings, previous, pending)
+        : recordSettings(store.index.settings, previous, published?.limits ?? defaults);
       if (next !== previous) {
         store.index.managerSettings = next;
         store.saveIndex();

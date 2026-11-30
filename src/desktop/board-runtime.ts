@@ -5,6 +5,7 @@ import { directory, exists, locateBoard, readJson, withRuntimeLock, writeJson } 
 import { TaskboardError } from "../cli/model.ts";
 import type { BoardLocation } from "../cli/storage.ts";
 import type { AgentLimits, RunActivity, Task } from "../cli/model.ts";
+import type { PendingLimitChange } from "../cli/settings-notices.ts";
 import type { BoardActivity } from "./codex-chat.ts";
 
 const context = new AsyncLocalStorage<string>();
@@ -20,7 +21,7 @@ export interface RuntimeEntry {
   parent?: string;
   limits?: AgentLimits;
   limitsSavedAt?: number;
-  pendingLimits?: { id: string; previous: AgentLimits; limits: AgentLimits }[];
+  pendingLimits?: PendingLimitChange[];
   revision?: number;
   linkedThread?: { revision: number; codexThreadId: string };
   turnRequest?: { threadId: string; clientId: string; turnId?: string };

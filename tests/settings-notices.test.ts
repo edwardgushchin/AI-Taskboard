@@ -16,17 +16,26 @@ process.env.GIT_CEILING_DIRECTORIES = tmpdir();
 process.env.GIT_CONFIG_NOSYSTEM = "1";
 process.env.GIT_CONFIG_GLOBAL = process.platform === "win32" ? "NUL" : "/dev/null";
 
+function cli(project: string, args: string[], input?: unknown, expectedError?: string) {
+  const result = spawnSync(process.execPath, [
+    "--disable-warning=ExperimentalWarning", fileURLToPath(new URL("../src/cli/main.ts", import.meta.url)),
+    "--project", project, "--json", ...args, ...(input === undefined ? [] : ["--stdin"]),
+  ], {
+    encoding: "utf8", windowsHide: true,
+    input: input === undefined ? undefined : JSON.stringify(input),
+  });
+  if (expectedError) {
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    assert.equal(JSON.parse(result.stdout).error.code, expectedError);
+    return;
+  }
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  return JSON.parse(result.stdout).data;
+}
+
 test("settings writes survive coalesced watches, inactive manager and restart; lanes and boards stay isolated", async t => {
   const root = mkdtempSync(join(tmpdir(), "taskboard-settings-"));
   t.after(() => { rmSync(root, { recursive: true, force: true }); assert.equal(existsSync(root), false); });
-  const cli = (project: string, args: string[], input?: unknown) => {
-    const result = spawnSync(process.execPath, ["--disable-warning=ExperimentalWarning",
-      fileURLToPath(new URL("../src/cli/main.ts", import.meta.url)), "--project", project, "--json", ...args,
-      ...(input === undefined ? [] : ["--stdin"])], { encoding: "utf8", windowsHide: true,
-      input: input === undefined ? undefined : JSON.stringify(input) });
-    assert.equal(result.status, 0, result.stdout + result.stderr);
-    return JSON.parse(result.stdout).data;
-  };
   const a = join(root, "a"), b = join(root, "b");
   mkdirSync(a); mkdirSync(b);
   cli(a, ["init"]); cli(b, ["init"]);
@@ -165,6 +174,52 @@ test("shared inherited limits retain a round trip through contention and restart
     savedDefaults(entries)!.pendingLimits = pending;
   });
   assert.deepEqual(syncSettingsNotices(project, defaults), journal);
+  assert.equal(savedDefaults(runtimeEntries(project))?.pendingLimits, undefined);
+});
+
+test("CLI journals pending inherited limits before setting or removing an explicit override", async t => {
+  const project = mkdtempSync(join(tmpdir(), "taskboard-override-settings-"));
+  t.after(() => {
+    rmSync(project, { recursive: true, force: true });
+    assert.equal(existsSync(project), false);
+  });
+  const location = locateBoard(project, true);
+  initializeBoard(location, store => {
+    store.index.settings.taskLimits = {};
+    store.saveIndex();
+  });
+  const slots = createAgentSlots(true);
+  slots.remember(project);
+  const initial = syncSettingsNotices(project, inheritedLimits);
+  const label = "Лимит задач в работе";
+  const transitions = (journal: typeof initial) =>
+    journal.events.map(event => [event.previous[label], event.changes[label]]);
+  const reconcile = reconcileSettingsDefaults(project, error => assert.fail(String(error)));
+  await withLock(location.directory, async () => {
+    slots.configure({ ...inheritedLimits, executor: 7 }, 1);
+    reconcile(slots.inherited(project));
+    slots.configure(inheritedLimits, 2);
+    reconcile(slots.inherited(project));
+  });
+  assert.deepEqual(readSettingsNotices(project), initial);
+  for (const invalid of ["4tail", "0x4"]) {
+    cli(project, ["settings"], { taskLimits: { executor: invalid } }, "INVALID_INPUT");
+    assert.deepEqual(readSettingsNotices(project), initial);
+  }
+
+  cli(project, ["settings"], { taskLimits: { executor: 4 } });
+  const explicit = readSettingsNotices(project);
+  assert.deepEqual(transitions(explicit), [[3, 7], [7, 3], [3, 4]]);
+  assert.equal(explicit.effective[label], 4);
+  assert.equal(savedDefaults(runtimeEntries(project))?.pendingLimits?.length, 2);
+
+  // A new transition can arrive while the already acknowledged prefix still occupies the queue.
+  slots.configure({ ...inheritedLimits, executor: 9 }, 3);
+  cli(project, ["settings"], { taskLimits: {} });
+  const restored = readSettingsNotices(project);
+  assert.deepEqual(transitions(restored), [[3, 7], [7, 3], [3, 4], [4, 9]]);
+  assert.equal(restored.effective[label], 9);
+  assert.deepEqual(syncSettingsNotices(project, slots.inherited(project)), restored);
   assert.equal(savedDefaults(runtimeEntries(project))?.pendingLimits, undefined);
 });
 

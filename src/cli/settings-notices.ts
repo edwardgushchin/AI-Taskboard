@@ -9,6 +9,7 @@ export type SettingsJournal = {
   events: { sequence: number; changes: Values; previous: Values; effective: Values }[];
   limitsReceipt?: string;
 };
+export type PendingLimitChange = { id: string; previous: AgentLimits; limits: AgentLimits };
 
 // Enumerate supported fields: unknown configuration and credentials never enter context.
 export function effectiveSettings(settings: BoardSettings, defaults: AgentLimits): Values {
@@ -57,6 +58,21 @@ export function recordSettings(settings: BoardSettings, journal?: SettingsJourna
     sequence: (journal.events.at(-1)?.sequence ?? 0) + 1, changes, previous, effective,
   }];
   return { ...journal, defaults, effective, events };
+}
+
+export function recordPendingLimits(settings: BoardSettings, journal: SettingsJournal | undefined,
+  pending: readonly PendingLimitChange[] = []): SettingsJournal {
+  const last = pending.at(-1);
+  if (!last || last.id === journal?.limitsReceipt) {
+    return journal ?? recordSettings(settings);
+  }
+  // A receipt covers a crash before queue cleanup or a batch already written by the CLI.
+  const recorded = pending.findIndex(change => change.id === journal?.limitsReceipt);
+  let next = journal ?? recordSettings(settings, undefined, pending[0].previous);
+  for (const change of pending.slice(recorded + 1)) {
+    next = recordSettings(settings, next, change.limits);
+  }
+  return { ...next, limitsReceipt: last.id };
 }
 
 export function settingsContext(journal: SettingsJournal, after = 0): string {

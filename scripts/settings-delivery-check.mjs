@@ -22,6 +22,10 @@ export async function checkSettingsDelivery({ project, other, cli, start, exitWo
   };
   const sequences = text => Array.from(text.matchAll(/Изменение (\d+):/g), match => Number(match[1]));
   const journal = () => JSON.parse(readFileSync(join(project, ".tasks", "board.json"), "utf8")).managerSettings;
+  const pendingLimits = () => {
+    const entries = JSON.parse(readFileSync(join(project, ".tasks", "runtime.json"), "utf8"));
+    return entries.find(entry => entry.id === "task-defaults-v2")?.pendingLimits ?? [];
+  };
   const latest = () => journal().events.at(-1).sequence;
   const deliveredTo = (state, lane) => state.received.filter(row => row.lane === lane).flatMap(row => sequences(row.text));
   const waitFor = (lane, sequence) => wait(async () => deliveredTo(await status(), lane).includes(sequence), "settings " + sequence + " to " + lane);
@@ -67,6 +71,7 @@ export async function checkSettingsDelivery({ project, other, cli, start, exitWo
     const limit = "Лимит задач в работе";
     assert.equal(journal().effective[limit], 3);
     const holdMs = 2600;
+    await ask("pauseReconciliation");
     const saves = await ask("limits", { executors: [7, 3], holdMs });
     assert.deepEqual(saves.map(({ reply, locked }) => [reply.ok, reply.data?.executor, locked]), [
       [true, 7, true],
@@ -77,38 +82,62 @@ export async function checkSettingsDelivery({ project, other, cli, start, exitWo
     assert.equal(latest(), unchanged);
     const busy = await status();
     for (const lane of ["chat", "work"]) assert.deepEqual(deliveredTo(busy, lane), []);
-    console.log(JSON.stringify({ acceptedUnderLock: saves.map(({ reply }) => reply.data.executor), deliveredBeforeRelease: 0 }));
-    const inheritedSequences = [unchanged + 1, unchanged + 2];
-    await waitFor("chat", unchanged + 2);
-    await waitFor("work", unchanged + 2);
-    const inherited = await status();
+    await wait(async () => !(await status()).locked, "board lock released before explicit CLI settings");
+    const released = await status();
+    assert.equal(released.reconciliationPaused, true);
+    assert.ok(released.skippedReconciliations > 0);
+    assert.equal(latest(), unchanged);
+    for (const lane of ["chat", "work"]) assert.deepEqual(deliveredTo(released, lane), []);
+    const queued = pendingLimits().map(change => [change.previous.executor, change.limits.executor]);
+    assert.deepEqual(queued, [[3, 7], [7, 3]]);
+    const configured = cli(project, ["settings"], { taskLimits: { executor: 4 } });
+    assert.equal(configured.taskLimits.executor, 4);
     const transitions = journal().events
       .filter(event => event.sequence > unchanged)
       .map(event => [event.previous[limit], event.changes[limit]]);
+    console.log(JSON.stringify({
+      acceptedUnderLock: saves.map(({ reply }) => reply.data.executor),
+      lockReleasedBeforeCli: !released.locked,
+      reconciliationPaused: released.reconciliationPaused,
+      skippedReconciliations: released.skippedReconciliations,
+      queuedBeforeCli: queued,
+      deliveredBeforeCli: released.received.length - before.received.length,
+      explicitCli: configured.taskLimits.executor,
+      journalAfterCli: transitions,
+    }));
+    assert.deepEqual(transitions, [[3, 7], [7, 3], [3, 4]]);
+    await ask("resumeReconciliation");
+    const inheritedSequences = [unchanged + 1, unchanged + 2, unchanged + 3];
+    await waitFor("chat", unchanged + 3);
+    await waitFor("work", unchanged + 3);
+    await wait(() => pendingLimits().length === 0, "published runtime queue cleared");
+    const inherited = await status();
     report.inherited = {
       value: journal().effective[limit],
       holdMs,
       acceptedUnderLock: saves.map(({ reply }) => reply.data.executor),
+      skippedReconciliations: released.skippedReconciliations,
+      queuedBeforeCli: queued,
+      explicitCli: configured.taskLimits.executor,
       lockAttempts: inherited.attempts - after.attempts,
       transitions,
       chat: deliveredTo(inherited, "chat"),
       work: deliveredTo(inherited, "work"),
     };
-    assert.equal(report.inherited.value, 3);
+    assert.equal(report.inherited.value, 4);
     assert.ok(report.inherited.lockAttempts >= 2);
-    assert.deepEqual(transitions, [[3, 7], [7, 3]]);
     assert.deepEqual(report.inherited.chat, inheritedSequences);
     assert.deepEqual(report.inherited.work, inheritedSequences);
     for (const lane of ["chat", "work"]) {
       const context = inherited.received.filter(row => row.lane === lane).map(row => row.text).join("\n");
-      assert.match(context, /Лимит задач в работе: 3 → 7[\s\S]*Лимит задач в работе: 7 → 3/);
+      assert.match(context, /Лимит задач в работе: 3 → 7[\s\S]*Лимит задач в работе: 7 → 3[\s\S]*Лимит задач в работе: 3 → 4/);
     }
 
-    for (const executor of [4, 5, 4]) cli(project, ["settings"], { taskLimits: { executor } });
+    for (const executor of [5, 4]) cli(project, ["settings"], { taskLimits: { executor } });
     await waitFor("chat", unchanged + 5);
     await waitFor("work", unchanged + 5);
     const rapid = await status();
-    const ordered = [...inheritedSequences, unchanged + 3, unchanged + 4, unchanged + 5];
+    const ordered = [...inheritedSequences, unchanged + 4, unchanged + 5];
     for (const lane of ["chat", "work"]) assert.deepEqual(deliveredTo(rapid, lane), ordered);
     report.orderedSequences = ordered;
 
@@ -183,6 +212,9 @@ export function settingsDeliveryFixture(project) {
   let locked = false;
   let armed = false;
   let rejectChatDelivery = false;
+  let reconciliationGateInstalled = false;
+  let reconciliationPaused = false;
+  let skippedReconciliations = 0;
   DatabaseSync.prototype.exec = function (sql) {
     if (sql === "BEGIN IMMEDIATE" && /desktop[\\/]settings-notices\.ts/.test(new Error().stack)) attempts++;
     return exec.call(this, sql);
@@ -216,14 +248,21 @@ export function settingsDeliveryFixture(project) {
     armed = false;
     hold(650);
   };
+  globalThis.runtimeCheckReconciliationAllowed = () => {
+    if (reconciliationPaused) skippedReconciliations++;
+    return !reconciliationPaused;
+  };
   return {
     instrument(source) {
       const anchor = /if \(result\.data\.changed\) \{\r?\n        broadcastBoardChat\(project,/;
       assert.match(source, anchor, "settings fixture must observe successful notice sync");
       const windowOptions = "new BrowserWindow({";
       assert.ok(source.includes(windowOptions), "settings fixture must hide the desktop windows");
+      const background = /watch\.syncSettingsDefaults\(cachedTaskLimits\(entries\).*\);/;
+      reconciliationGateInstalled = background.test(source);
       return source
         .replace(anchor, match => "globalThis.runtimeCheckNoticeSynced();\n      " + match)
+        .replace(background, match => `if (globalThis.runtimeCheckReconciliationAllowed()) { ${match} }`)
         .replaceAll(windowOptions, windowOptions + "\n    show: false,")
         .replace(/\bstate\.window\.(?:show|focus)\(\);/g, "");
     },
@@ -259,11 +298,17 @@ export function settingsDeliveryFixture(project) {
       const windows = BrowserWindow.getAllWindows();
       if (action === "settings:status") {
         return { attempts, syncs, holds, locked, received, warnings, initial, active: [...active.keys()],
+          reconciliationPaused, skippedReconciliations,
           requests: requests.size, listeners: qa.subscriptions.get(project)?.listeners.size ?? 0,
           windows: windows.map(win => ({ visible: win.isVisible(), focused: win.isFocused() })) };
       }
       if (action === "settings:arm") {
         armed = true;
+        return true;
+      }
+      if (action === "settings:pauseReconciliation" || action === "settings:resumeReconciliation") {
+        assert.ok(reconciliationGateInstalled, "settings fixture must gate the background reconciliation call");
+        reconciliationPaused = action === "settings:pauseReconciliation";
         return true;
       }
       if (action === "settings:limits") {
