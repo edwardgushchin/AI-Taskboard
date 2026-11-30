@@ -365,9 +365,14 @@ test("stop interrupts the discussion without saving a completed reply", async ()
   assert.equal((await f.runtime.stopChat("project-a", "T-0001")).ok, true);
   assert.equal((await pending).result.ok, true);
   assert.equal(f.writes.filter(write => write.actor === "agent").length, 0);
+  const writeCount = f.writes.length;
+  const noOp = await f.runtime.stopChat("project-a", "T-0001");
+  assert.equal(noOp.ok, true);
+  assert.equal(noOp.data, null);
+  assert.equal(f.writes.length, writeCount);
   assert.deepEqual(f.active(), []);
-  assert.equal((await f.runtime.stopChat("project-a", "T-0001")).error.code, "CHAT_NOT_RUNNING");
   assert.equal(f.runtime.chatRuns.size, 0);
+  assert.equal(f.runtime.replyingTasks.size, 0);
   assert.equal(f.runtime.activeAgents.size, 0);
   assert.deepEqual(f.removed, ["scratch/chat"]);
 });
@@ -424,7 +429,11 @@ test("messages and stop target a board execution in the same project and task", 
   assert.deepEqual(f.delivered, ["Discuss"]);
   assert.deepEqual(f.active(), []);
   assert.deepEqual(Array.from(f.runtime.frame(f.windows[0].state).runningTasks), ["T-0001"]);
-  assert.equal((await f.runtime.stopChat("project-b", "T-0001")).error.code, "CHAT_NOT_RUNNING");
+  const noOp = await f.runtime.stopChat("project-b", "T-0001");
+  assert.equal(noOp.ok, true);
+  assert.equal(noOp.data, null);
+  assert.equal(interrupted, false);
+  assert.deepEqual(Array.from(f.runtime.frame(f.windows[0].state).runningTasks), ["T-0001"]);
   assert.equal((await f.runtime.stopChat("project-a", "T-0001")).ok, true);
   assert.equal(interrupted, true);
   for (const release of occupied) release?.();
