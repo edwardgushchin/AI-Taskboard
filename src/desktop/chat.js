@@ -1135,12 +1135,15 @@ function stageWork(task) {
         const begin = starts[index - 1];
         const dated = entries.findIndex((item, position) => position >= begin && item.at && item.at >= attempt.at);
         const earliest = dated < 0 ? entries.length : dated;
-        const prompt = entries.findLastIndex((item, position) => {
-          if (position <= begin || position >= earliest || item.type !== "userMessage" || !boundary) return false;
-          if (item.at) return item.at >= boundary;
-          // A provider may omit the assignment time while dating the first reply of the new attempt.
-          return dated >= 0 && entries.slice(position, earliest).every(entry => !entry.at || entry.at >= boundary);
-        });
+        let prompt = -1;
+        for (let position = begin + 1; position < earliest; position++) {
+          const item = entries[position];
+          if (boundary && item.at && item.at < boundary) {
+            prompt = -1;
+          } else if (item.type === "userMessage" && (prompt < 0 || dated >= 0)) {
+            prompt = position;
+          }
+        }
         starts.push(prompt < 0 ? earliest : prompt);
       }
       for (const [index, attempt] of bindings.entries()) {

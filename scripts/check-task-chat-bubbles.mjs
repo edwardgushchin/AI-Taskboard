@@ -208,6 +208,14 @@ void (async () => {
       const log = cli(["show", activeCard.id]).history.at(-1);
       assert.ok(!log.run.some(item => item.type === "imageView" || item.inputImages));
       const at = Date.parse(log.at) - 5000;
+      const turnId = "00000000-0000-4000-8000-000000000416";
+      const calls = ["first-call", "second-call"].map((id, index) => ({
+        turnId,
+        item: {
+          id, type: "mcpToolCall", server: "fixture", tool: id, arguments: { index },
+          result: { content: [{ type: "text", text: "Result " + index }] },
+        },
+      }));
       let requests = 0;
       globalThis.restoreFixtureServer = async (_profile, _project, collect) => collect({
         refreshTimeout() {},
@@ -215,16 +223,31 @@ void (async () => {
           assert.equal(method, "thread/items/list");
           assert.equal(args.threadId, threadId);
           requests++;
+          if (args.cursor === null) {
+            return {
+              data: [
+                {
+                  turnId,
+                  item: {
+                    id: "assignment",
+                    type: "userMessage",
+                    content: [
+                      { type: "text", text: "Восстановленное задание" },
+                      { type: "localImage", path: localInput },
+                    ],
+                  },
+                },
+                calls[0],
+              ],
+              nextCursor: "second-page",
+            };
+          }
+          assert.equal(args.cursor, "second-page");
           return {
             data: [
-              {
-                item: { id: "assignment", type: "userMessage", content: [
-                  { type: "text", text: "Восстановленное задание" },
-                  { type: "localImage", path: localInput },
-                ] },
-                startedAtMs: at,
-              },
-              { item: { id: "view", type: "imageView", path: file }, startedAtMs: at + 1 },
+              { ...calls[1], startedAtMs: at },
+              { turnId, item: { id: "view", type: "imageView", path: file } },
+              { turnId, item: { id: "answer", type: "agentMessage", text: "Восстановленный ответ" } },
             ],
             nextCursor: null,
           };
@@ -250,7 +273,24 @@ void (async () => {
         const visible = await evaluate("document.querySelector('.task-work')?.innerText");
         throw new Error("Could not render recovered history. Provider pages: " + requests + "\n" + visible, { cause: error });
       }
-      assert.equal(requests, 1, "the real history IPC must request the source page");
+      assert.equal(requests, 2, "the real history IPC must request both source pages");
+      const records = await evaluate(`(() => {
+        const prompt = document.querySelector('.task-work [data-item="message:assignment"]');
+        const block = prompt.closest('.chat-run');
+        const group = block.querySelector(':scope > .chat-run-group');
+        group.querySelector('summary').click();
+        return {
+          messages: [...block.querySelectorAll(':scope > [data-item^="message:"]')].map(node => node.dataset.item),
+          calls: [...group.querySelectorAll('.chat-run-children > [data-item]')].map(node => node.dataset.item),
+          open: group.open,
+        };
+      })()`);
+      assert.deepEqual(records, {
+        messages: ["message:assignment", "message:answer"],
+        calls: ["item:first-call", "item:second-call"],
+        open: true,
+      });
+      report.restoredRecords = records;
       assert.equal(await preview(file), expected, "the real preview IPC must authorize the restored image");
       await evaluate("document.querySelector('.task-work .chat-run-images button').click()");
       await until(() => evaluate("document.querySelector('dialog.image-preview[open] .image-preview-stage img')?.naturalWidth === 1"), "restored image shown");
@@ -258,9 +298,10 @@ void (async () => {
       assert.equal(await preview(unlisted), null);
       assert.equal(await preview(file, JSON.stringify(otherCard.id)), null);
       assert.equal(await preview(file, id, true), null);
-      assert.equal(requests, 1);
+      assert.equal(requests, 2);
       report.fixture = "Electron renderer, preload, IPC and CLI are real. The Codex app-server page is deterministic.";
       check("Restored executor history opens local images through normal preload and main-process IPC. Unlisted paths, other cards and review remain denied.");
+      check("Both provider pages preserve undated messages and group both neighboring tool calls in their original order and turn.");
       return;
     }
     await openBoard();

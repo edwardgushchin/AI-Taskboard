@@ -796,9 +796,22 @@ export function readLastTaskTurn(profile: string, project: string, threadId: str
 
 export function readTaskRunHistory(profile: string, project: string,
   task: Pick<Task, "codexThreadId" | "codexServiceThreads" | "history">): Promise<Record<number, RunActivity[]>> {
-  type Run = { index: number; start: number; end: number; items: Map<string, RunActivity> };
+  type Run = {
+    index: number;
+    start: number;
+    end: number;
+    saved: RunActivity[];
+    restore: boolean;
+    items: Map<string, RunActivity>;
+  };
+  type Item = {
+    item: Record<string, unknown>;
+    turnId?: string;
+    startedAtMs?: number | null;
+    completedAtMs?: number | null;
+  };
   type Page = {
-    data: { item: Record<string, unknown>; startedAtMs?: number | null; completedAtMs?: number | null }[];
+    data: Item[];
     nextCursor: string | null;
   };
   const byThread = new Map<string, Run[]>();
@@ -810,31 +823,30 @@ export function readTaskRunHistory(profile: string, project: string,
         id !== task.codexThreadId && event.text?.endsWith("`" + id + "`")) ?? historyThread;
     }
     const threadId = event.runThreadId ?? historyThread;
-    if (event.action !== "run-log" || event.actor !== "agent" || event.run?.some(item => item.type === "userMessage") ||
+    if (event.action !== "run-log" || event.actor !== "agent" ||
       event.durationMs === undefined || !threadId || !codexThreadPattern.test(threadId)) continue;
     const end = Date.parse(event.at);
     if (!Number.isFinite(end)) continue;
     const runs = byThread.get(threadId) ?? [];
-    runs.push({ index, start: end - event.durationMs, end, items: new Map() });
+    const saved = event.run ?? [];
+    const restore = !saved.some(item => item.type === "userMessage");
+    runs.push({ index, start: end - event.durationMs, end, saved, restore, items: new Map() });
     byThread.set(threadId, runs);
+  }
+  for (const [threadId, runs] of byThread) {
+    if (!runs.some(run => run.restore)) byThread.delete(threadId);
   }
   if (!byThread.size) return Promise.resolve({});
   return withServer(profile, project, async ({ request, refreshTimeout }) => {
     const restored: Record<number, RunActivity[]> = {};
     for (const [threadId, runs] of byThread) {
+      const rows: Item[] = [];
       try {
         let cursor: string | null = null;
         do {
           refreshTimeout();
           const page: Page = await request("thread/items/list", { threadId, cursor, limit: 100, sortDirection: "asc" });
-          for (const { item, startedAtMs, completedAtMs } of page.data) {
-            const at = startedAtMs ?? completedAtMs;
-            if (typeof at !== "number" || !Number.isFinite(at)) continue;
-            const run = runs.find(entry => at >= entry.start && at <= entry.end);
-            if (!run) continue;
-            const activity = runActivity(run.items, "item/completed", { item, threadId }, new Date(at).toISOString(), true);
-            if (activity) run.items.set(activity.id, activity);
-          }
+          rows.push(...page.data);
           cursor = page.nextCursor;
         } while (cursor);
       } catch (error) {
@@ -842,7 +854,38 @@ export function readTaskRunHistory(profile: string, project: string,
         // Return a thread's runs only after all its pages have loaded.
         continue;
       }
-      for (const run of runs) restored[run.index] = runLog(run.items, Infinity, true);
+      const runByItem = new Map<string, Run>();
+      const runByTurn = new Map<string, Run | null>();
+      function bindTurn(turnId: string | undefined, run: Run) {
+        if (!turnId) return;
+        const previous = runByTurn.get(turnId);
+        runByTurn.set(turnId, previous === undefined || previous === run ? run : null);
+      }
+      for (const run of runs) {
+        for (const item of run.saved) {
+          if (item.stageChild) continue;
+          runByItem.set(item.id, run);
+          bindTurn(item.providerTurnId, run);
+        }
+      }
+      const located = rows.map(({ item, turnId, startedAtMs, completedAtMs }) => {
+        const time = startedAtMs ?? completedAtMs;
+        const at = typeof time === "number" && Number.isFinite(time) ? time : undefined;
+        const saved = typeof item.id === "string" ? runByItem.get(item.id) : undefined;
+        const run = saved ?? (at === undefined ? undefined : runs.find(entry => at >= entry.start && at <= entry.end));
+        if (run) bindTurn(turnId, run);
+        return { item, turnId, at, run };
+      });
+      for (const { item, turnId, at, run: locatedRun } of located) {
+        const run = locatedRun ?? (at === undefined && turnId ? runByTurn.get(turnId) : undefined);
+        if (!run?.restore) continue;
+        const timestamp = at === undefined ? undefined : new Date(at).toISOString();
+        const activity = runActivity(run.items, "item/completed", { item, threadId, turnId }, timestamp, true);
+        if (activity) run.items.set(activity.id, activity);
+      }
+      for (const run of runs) {
+        if (run.restore) restored[run.index] = runLog(run.items, Infinity, true);
+      }
     }
     return restored;
   }, async () => undefined, undefined, { providerTools: false });

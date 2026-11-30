@@ -125,6 +125,48 @@ test("a specialist attempt follows its confirmed session across executor threads
   const repeated = track(events(retry), [before, after, item(5, "new attempt", retry.sessionId)]);
   assert.equal(repeated.attempts.length, 2);
   assert.deepEqual(repeated.groups, [["before", "after"], ["new attempt"]]);
+
+  const attemptItems = [
+    { ...before, id: "prompt-1", type: "userMessage" },
+    before,
+    { ...after, id: "prompt-2", type: "userMessage" },
+    after,
+  ];
+  const sameSession = [
+    stage(1, run, start),
+    stage(3, { ...run, state: "done" }),
+    stage(4, run, start),
+    stage(6, { ...run, state: "done" }),
+  ];
+  for (const items of [
+    attemptItems,
+    attemptItems.map(item => ({ ...item, at: undefined })),
+    attemptItems.map(item => item.type === "userMessage" ? { ...item, at: undefined } : item),
+  ]) {
+    assert.deepEqual(track(sameSession, items).groups, [["prompt-1", "before"], ["prompt-2", "after"]]);
+  }
+});
+
+test("the specialist journal keeps local notifications between provider records after reopening", t => {
+  const project = mkdtempSync(join(tmpdir(), "taskboard-stage-notice-"));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  mkdirSync(join(project, ".tasks"));
+  const task = "T-0001";
+  const threadId = randomUUID();
+  const journal = stageRunJournal(project, task, "work", randomUUID());
+  const record = (id: string, type: string) => journal.record({
+    id, type, title: "", text: id, threadId, status: type === "error" ? "failed" : "completed",
+  });
+  record("first", "agentMessage");
+  record("notice", "error");
+  record("second", "agentMessage");
+  const ids = () => readStageRunHistory(project, task).work.map(item => item.id);
+  assert.deepEqual(ids(), ["first", "notice", "second"]);
+  journal.order(threadId, ["prompt", "first", "second"]);
+  record("prompt", "userMessage");
+  assert.deepEqual(ids(), ["prompt", "first", "notice", "second"]);
+  journal.close();
+  assert.deepEqual(ids(), ["prompt", "first", "notice", "second"]);
 });
 
 test("finishing the parent review refreshes the matching specialist log without new messages", () => {

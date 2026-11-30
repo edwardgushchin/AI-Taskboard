@@ -17,19 +17,27 @@ export function stageRunJournal(project: string, id: string, phase: Phase, sessi
   function snapshot() {
     const placed = new Set<string>();
     const result: RunActivity[] = [];
+    const provider = new Map([...ordered].map(([threadId, keys]) => [threadId, {
+      indices: new Map(keys.map((key, index) => [key, index])),
+      keys,
+      next: 0,
+    }]));
     for (const [key, item] of entries) {
       if (placed.has(key)) continue;
-      const sourceOrder = item.threadId && ordered.get(item.threadId);
-      if (sourceOrder) {
-        for (const providerKey of sourceOrder) {
-          if (placed.has(providerKey)) continue;
+      const source = item.threadId ? provider.get(item.threadId) : undefined;
+      const index = source?.indices.get(key);
+      if (source && index !== undefined) {
+        // Fill the provider order only up to this arrival. Local notices keep their place between arrivals.
+        while (source.next <= index) {
+          const providerKey = source.keys[source.next++];
           const entry = entries.get(providerKey);
-          if (entry) result.push(entry);
+          if (entry && !placed.has(providerKey)) result.push(entry);
           placed.add(providerKey);
         }
+      } else {
+        result.push(item);
+        placed.add(key);
       }
-      if (!placed.has(key)) result.push(item);
-      placed.add(key);
     }
     return result;
   }
