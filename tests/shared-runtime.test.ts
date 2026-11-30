@@ -98,7 +98,7 @@ test("comments and priority changes retain saved manual executor requests", t =>
   assert.deepEqual(continuation.restart, { threadId: codexThreadId, cwd: project });
 
   const slots = createAgentSlots(true);
-  const lease = slots.acquire(project, "executor", undefined, id);
+  const lease = slots.acquire(project, "executor", undefined, id, continuation.revision);
   assert.ok(lease);
   const turn = prepareQueuedTurn(project, commented, codexThreadId);
   assert.ok(turn);
@@ -130,7 +130,7 @@ test("stopping an executor before dispatch discards its unsent request", t => {
   const slots = createAgentSlots(true);
   const task = { id: "T-0001", revision: 4, status: "in_progress" as const };
   slots.defer(project, task.id, { revision: task.revision });
-  const lease = slots.acquire(project, "executor", undefined, task.id);
+  const lease = slots.acquire(project, "executor", undefined, task.id, task.revision);
   assert.ok(lease);
   assert.ok(prepareQueuedTurn(project, task, "thread"));
   assert.equal(forgetExecutor(project, task.id, true), undefined);
