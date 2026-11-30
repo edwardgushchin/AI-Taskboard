@@ -57,11 +57,13 @@ function fixture(options: { writeFailure?: boolean; attachmentFailure?: boolean;
   let publish: (items: RunActivity[]) => void;
   const corrections: string[] = [];
   const slots = createAgentSlots();
+  const claimedWriters = new Set<string>();
   const sharedRuns = new Map<string, RuntimeEntry[]>();
   const subscriptions = new Map();
   const launches: number[] = [];
   const runtime = runInNewContext(stripTypeScriptTypes(activitySource.replace("function scheduleAgentWork() {", "function scheduleAgentWork() { if (!subscriptions.size) { noteSchedule(); return; }")) +
-    "\n({ sendChat, stopChat, returnTaskToDraft, activeAgents, frame, windowStates, runningTasks, launchingTasks, notifyRunChange, chatRuns, replyingTasks, scheduleAgentWork })", {
+    `\n({ sendChat, stopChat, returnTaskToDraft, activeAgents, frame, windowStates, runningTasks, launchingTasks,
+      notifyRunChange, chatRuns, replyingTasks, taskOperations, projectOperations, scheduleAgentWork })`, {
     currentActiveGoal: activeManagerGoal,
     currentManagerGoal: managerGoalState,
     reviewsAcceptanceRepair, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer,
@@ -74,7 +76,18 @@ function fixture(options: { writeFailure?: boolean; attachmentFailure?: boolean;
     clearTimeout,
     applicationUpdates: { installing: false },
     ownerNotifications: undefined, closeToTray: false,
-    agentSlots: { ...slots, entries: (project: string) => sharedRuns.get(project) ?? [] },
+    agentSlots: {
+      ...slots,
+      claim(project: string, task: string) {
+        const key = project + "\0" + task;
+        if (claimedWriters.has(key)) return;
+        claimedWriters.add(key);
+        return Object.assign(() => {
+          claimedWriters.delete(key);
+        }, { run: <T>(callback: () => T) => callback() });
+      },
+      entries: (project: string) => sharedRuns.get(project) ?? [],
+    },
     registerRuntime: () => () => {}, matchesQueuedExecutor, activeRunSummary, basename, extname, join, performance, projectLabels, AbortController, AbortSignal, wait, subscriptions,
     isManual: () => options.manual, runtimeLocation: (project: string) => project, readBoardSettings: () => ({}),
     noteSchedule: () => scheduled.push(true), setImmediate: (callback: () => void) => callback(), reserveAgent: slots.acquire,
@@ -181,7 +194,7 @@ function fixture(options: { writeFailure?: boolean; attachmentFailure?: boolean;
   const run = (retry = false) => runtime.sendChat("project-a", task.id,
     { ...request, ...(retry ? { retryAt: task.history.length - 1 } : {}) }, () => {});
   const active = (index = 0): string[] => Array.from(runtime.frame(windows[index].state).replyingTasks);
-  return { task, runtime, sharedRuns, windows, run, active, request, response, delivered, writes, slots, removed, scheduled, corrections,
+  return { task, runtime, sharedRuns, windows, run, active, request, response, delivered, writes, slots, claimedWriters, removed, scheduled, corrections,
     action: (args: unknown, name = "task_request_changes") => action(name, args),
     publish: (items: RunActivity[]) => publish(items), started: started.promise, launches, subscriptions };
 }
@@ -360,13 +373,23 @@ test("a second message reaches the in-flight reply before it completes and becom
 
 test("stop interrupts the discussion without saving a completed reply", async () => {
   const f = fixture({ controlled: true });
+  const project = "project-a";
+  const key = project + "\0" + f.task.id;
   const pending = f.run();
   await f.started;
-  assert.equal((await f.runtime.stopChat("project-a", "T-0001")).ok, true);
+  const operation = f.runtime.taskOperations.get(key);
+  assert.ok(operation);
+  assert.equal(f.runtime.projectOperations.get(project)?.has(operation), true);
+  assert.equal(f.claimedWriters.has(key), true);
+
+  assert.equal((await f.runtime.stopChat(project, f.task.id)).ok, true);
   assert.equal((await pending).result.ok, true);
+  assert.equal(f.runtime.taskOperations.has(key), false);
+  assert.equal(f.runtime.projectOperations.has(project), false);
+  assert.equal(f.claimedWriters.has(key), false);
   assert.equal(f.writes.filter(write => write.actor === "agent").length, 0);
   const writeCount = f.writes.length;
-  const noOp = await f.runtime.stopChat("project-a", "T-0001");
+  const noOp = await f.runtime.stopChat(project, f.task.id);
   assert.equal(noOp.ok, true);
   assert.equal(noOp.data, null);
   assert.equal(f.writes.length, writeCount);
