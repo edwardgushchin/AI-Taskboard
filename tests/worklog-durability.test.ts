@@ -586,17 +586,20 @@ test("mixed daily diaries keep dates and exact text for timestamped and historic
     "\n### Internal section\n\nOriginal text after the entry marker.\n";
   const third = legacy("c".repeat(24), "Quarterly plan").split("\n\n").slice(1).join("\n\n")
     .replace("## 2026-11-12 19:48 +03:00 — Quarterly plan", "## 2026 - Q1 - QA");
-  const contents = first + "\n" + second + "\n" + third;
+  const fourth = legacy("d".repeat(24), "Export notes").split("\n\n").slice(1).join("\n\n")
+    .replace("## 2026-11-12 19:48 +03:00 — Export notes", "## 2026_11_13 — export notes");
+  const contents = [first, second, third, fourth].join("\n");
   mkdirSync(directory, { recursive: true });
   writeFileSync(file, contents);
   const initial = migrateWorklog(project);
   assert.equal(initial.complete, true);
-  assert.equal(initial.months[0]?.added, 3);
+  assert.equal(initial.months[0]?.added, 4);
   assert.equal(existsSync(file), false);
   const entries = [
     { id: "a".repeat(24), day, text: first.slice(first.indexOf("\n\n") + 2) },
     { id: "b".repeat(24), day, text: second },
     { id: "c".repeat(24), day, text: third },
+    { id: "d".repeat(24), day, text: fourth },
   ];
   assert.deepEqual(readProjectWorklog(project), entries);
 
@@ -629,6 +632,9 @@ test("an invalid daily timestamp or incomplete historical markers preserve the w
     ["timestamp", second.replace(original, "## 2026-1l-13 19.48 +03:00 — Damaged date and clock")],
     ["timestamp", second.replace(original, "## 2026-1l-13_19.48 +03:00 — Combined damage")],
     ["timestamp", second.replace(original, "## 2026-1l-1319:48 +03:00 — Damaged month and missing space")],
+    ["timestamp", second.replace(original, "## 2026-11_13 19:48 +03:00 — Underscore before day")],
+    ["timestamp", second.replace(original, "## 2026_11-13 19:48 +03:00 — Underscore before month")],
+    ["timestamp", second.replace(original, "## 2026_1l_1319.48 +03:00 — Mixed separator and field damage")],
     ["timestamp", second.replace(original, "## 2026–1l–1319.48 +03:00 — Damaged date and clock separators")],
     ["timestamp", second.replace(original, "## 2026–11–1219:48 +03:00 — Mixed defects")],
     ["timestamp", second.replace(original, "## 2026 — 11 − 12 19:48 +03:00 — Mixed separators")],
