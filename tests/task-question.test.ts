@@ -782,6 +782,22 @@ test("discussion streaming decodes JSON strings and saves the first reply timest
   assert.equal(result.text, text);
 });
 
+test("a manager handoff waits for the saved dialogue reply and keeps its source timestamp", async () => {
+  const at = "2026-11-19T12:34:56.789Z";
+  const summary = "Ready for approval.";
+  const encoded = JSON.stringify({ text: summary, awaitingAnswer: false });
+  const snapshots: any[][] = [];
+  const fixture = providerResult({ text: encoded }, "handoff", items => snapshots.push(Array.from(items)));
+  const progress = { id: "private-note", type: "agentMessage", phase: "commentary", text: "The manager wrote…" };
+  const final = { id: "reply", type: "agentMessage", phase: "final_answer", text: encoded, at };
+  fixture.options().onActivity([progress, final]);
+
+  assert.deepEqual(snapshots, [[]]);
+  const result = await fixture.pending;
+  assert.equal(result.at, at);
+  assert.equal(result.text, summary);
+});
+
 test("agent reply timestamps reject malformed input before saving and accept a corrected value", t => {
   const root = mkdtempSync(join(tmpdir(), "task-chat-time-"));
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));

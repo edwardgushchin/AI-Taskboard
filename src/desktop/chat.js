@@ -93,7 +93,7 @@ function showChatPreview(tile, src) {
 function renderChatTurn(list, draft, items, taskId) {
   const turn = list.querySelector(".chat-turn");
   turn.hidden = items === undefined;
-  const visible = (items ?? []).filter(item => !collaborationItem(item) && item.type !== "reasoning" &&
+  const visible = (items ?? []).filter(item => taskWorkItem(item) && !item.messagesOnly && item.type !== "reasoning" &&
     (item.type !== "agentMessage" || item.text.trim()));
   if (visible.length) {
     renderRunActivity(turn, visible, false, undefined, taskId, { taskId, taskDiscussion: true });
@@ -602,7 +602,7 @@ function renderRunActivity(container, items, completed = false, durationMs, task
       nodes.push(entry);
       continue;
     }
-    if (item.messages?.length) {
+    if (!context?.taskDiscussion && item.messages?.length) {
       for (const message of item.messages) {
         const key = message.id + "/" + message.sequence;
         if (seen.has(key)) continue;
@@ -1442,12 +1442,26 @@ function taskChat(task, stages = stageWork(task), discussionHandoff, previousWor
   let latestOwnerQuestion;
   let notificationQuestion;
   const openOwnerQuestions = new Set(task.openOwnerQuestionSequences);
+  let managerQuestions = [];
   for (const { event, index } of events) {
     const returned = event.actor === "reviewer" && event.action === "request-changes";
-    const selectedQuestion = index + 1 === questionSequence && Boolean(event.text?.trim()) &&
-      (event.ownerQuestion || (event.action === "coordination" && event.messageKind === "question" &&
-        event.expertMessage?.to === "owner" && event.expertMessage.from !== "owner"));
-    const ownerQuestion = openOwnerQuestions.has(index + 1) || selectedQuestion;
+    const questionMail = event.action === "coordination" && event.messageKind === "question"
+      ? event.expertMessage : undefined;
+    const ownerQuestion = event.ownerQuestion || (questionMail?.to === "owner" && questionMail.from !== "owner");
+    const selectedQuestion = ownerQuestion && index + 1 === questionSequence && Boolean(event.text?.trim());
+    if (event.action === "draft-discussion-running" || (event.action === "chat" && event.actor === "user")) {
+      managerQuestions = [];
+    }
+    if (questionMail?.to === "manager" && questionMail.from === task.id && event.actor === "agent") {
+      managerQuestions.push(event.text);
+    }
+    let repeatedManagerQuestion = false;
+    if (event.action === "chat" && event.actor === "agent") {
+      // Older discussion replies can paraphrase the question in the preceding team mail.
+      repeatedManagerQuestion = !ownerQuestion && managerQuestions.length > 0 &&
+        (/[?？]/u.test(event.text ?? "") || managerQuestions.some(text => text && event.text?.includes(text)));
+      managerQuestions = [];
+    }
     const conversation = ["chat", "comment", "questions"].includes(event.action) || returned || ownerQuestion;
     if (event.expertMessage && !ownerQuestion) continue;
 
@@ -1494,6 +1508,7 @@ function taskChat(task, stages = stageWork(task), discussionHandoff, previousWor
       lastMessage = event;
       lastMessageIndex = index;
     }
+    if (repeatedManagerQuestion) continue;
     const timestamp = new Date(event.at);
     const eventDay = !event.at || Number.isNaN(+timestamp) ? "" : dayFormat.format(timestamp);
     if (conversation && eventDay && eventDay !== day) {
@@ -1548,7 +1563,7 @@ function taskChat(task, stages = stageWork(task), discussionHandoff, previousWor
     }
     appendChatTime(entry, event.at);
     list.append(entry);
-    if (ownerQuestion) latestOwnerQuestion = entry;
+    if (openOwnerQuestions.has(index + 1) || selectedQuestion) latestOwnerQuestion = entry;
     if (selectedQuestion) {
       entry.classList.add("chat-notification-source");
       entry.tabIndex = -1;
