@@ -1186,6 +1186,7 @@ function stageWork(task) {
   }
   const tracker = {
     attempts,
+    refresh,
     saved: () => saved,
     restoreSaved(history) {
       if (history) saved = history;
@@ -1978,6 +1979,7 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
       view.control.setAttribute("aria-pressed", String(!view.panel.hidden));
     }
     if (name === "work") {
+      const wasDetached = !area.isConnected;
       for (const render of savedWork.splice(0)) render();
       renderReviews();
       renderLiveStageWork();
@@ -1985,6 +1987,7 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
       void refreshReview();
       requestAnimationFrame(() => {
         if (work.hidden || !work.isConnected) return;
+        if (wasDetached) stages.refresh();
         if (pendingViewport) {
           workViewport.restoreSnapshot(pendingViewport);
           pendingViewport = undefined;
