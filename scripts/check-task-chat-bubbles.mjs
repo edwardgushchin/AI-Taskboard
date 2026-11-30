@@ -193,9 +193,12 @@ void (async () => {
       const unlisted = "unlisted.png";
       const pixel = nativeImage.createFromBitmap(Buffer.from([0, 0, 255, 255]), { width: 1, height: 1 }).toPNG();
       const expected = "data:image/png;base64," + pixel.toString("base64");
-      for (const name of [file, localInput, unlisted]) writeFileSync(join(project, name), pixel);
       cli(["start", activeCard.id], { revision: activeCard.revision });
-      cli(["update", activeCard.id], { actor: "agent", codexThreadId: threadId });
+      const task = cli(["update", activeCard.id], { actor: "agent", codexThreadId: threadId });
+      const runtimeDirectory = task.git?.worktree ?? project;
+      for (const name of [file, localInput, unlisted]) {
+        writeFileSync(join(runtimeDirectory, name), pixel);
+      }
       const activity = {
         id: "preview-only", type: "agentMessage", title: "", text: "Сохранённый фрагмент", status: "completed",
       };

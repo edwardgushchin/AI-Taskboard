@@ -187,7 +187,7 @@ export function phaseStageReporter(project: string, phase: "work" | "review", id
     if (!provider || closed || !codexThreadPattern.test(child)) return;
     let cursor: string | null = null;
     const seen = new Set<string>();
-    const items: { item: Record<string, unknown>; at?: number }[] = [];
+    const items: { item: Record<string, unknown>; at?: number; turnId?: string }[] = [];
     const previousLatest = final ? undefined : latestChildItem.get(child);
     let latest: string | undefined;
     let complete = false;
@@ -195,7 +195,7 @@ export function phaseStageReporter(project: string, phase: "work" | "review", id
       // Ask the same provider session for persisted items even if it did not notify the lead of child activity.
       while (!closed) {
         const page: {
-          data: { item: Record<string, unknown>; startedAtMs?: number | null; completedAtMs?: number | null }[];
+          data: { item: Record<string, unknown>; startedAtMs?: number | null; completedAtMs?: number | null; turnId?: string }[];
           nextCursor: string | null;
         } = await provider("thread/items/list", { threadId: child, cursor, limit: 100, sortDirection: "desc" });
         latest ??= typeof page.data[0]?.item.id === "string" ? page.data[0].item.id : undefined;
@@ -206,10 +206,10 @@ export function phaseStageReporter(project: string, phase: "work" | "review", id
           if (entry.item.id === previousLatest) reachedPrevious = true;
           if (typeof at !== "number" || !Number.isFinite(at)) {
             reachedStart = false;
-            items.push({ item: entry.item });
+            items.push({ item: entry.item, turnId: entry.turnId });
           } else if (at >= startedAt || activity.get(child)?.has(String(entry.item.id))) {
             reachedStart = false;
-            items.push({ item: entry.item, at });
+            items.push({ item: entry.item, at, turnId: entry.turnId });
           }
         }
         if (reachedStart || reachedPrevious || !page.nextCursor) {
@@ -229,7 +229,7 @@ export function phaseStageReporter(project: string, phase: "work" | "review", id
       const ids = items.flatMap(({ item }) => typeof item.id === "string" ? [child + ":" + item.id] : []);
       if (ids.length) journal([...taskIds][0]).order(child, ids);
     }
-    for (const { item, at } of items) {
+    for (const { item, at, turnId } of items) {
       const running = item.status === "inProgress";
       const previous = typeof item.id === "string" ? activity.get(child)?.get(item.id) : undefined;
       if (running && previous && previous.status !== "inProgress") {
@@ -243,7 +243,7 @@ export function phaseStageReporter(project: string, phase: "work" | "review", id
         continue;
       }
       const method = running ? "item/started" : "item/completed";
-      childItem(child, method, { item, threadId: child }, at === undefined ? undefined : new Date(at).toISOString(), true);
+      childItem(child, method, { item, threadId: child, turnId }, at === undefined ? undefined : new Date(at).toISOString(), true);
     }
     if (complete && latest) latestChildItem.set(child, latest);
   }

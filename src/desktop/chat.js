@@ -509,6 +509,7 @@ function renderRunActivity(container, items, completed = false, durationMs, task
   }
   let operations = [];
   const workTimeline = context?.taskWork;
+  const groupReviewCalls = workTimeline && context.reviewer;
   function operation(item) {
     const kind = activityKind(item);
     const labels = {
@@ -614,23 +615,24 @@ function renderRunActivity(container, items, completed = false, durationMs, task
     return detail;
   }
   function flush() {
-    if (!operations.length) return;
-    if (operations.length === 1) nodes.push(operation(operations[0]));
+    const batch = operations;
+    operations = [];
+    if (!batch.length) return;
+    if (batch.length === 1) nodes.push(operation(batch[0]));
     else {
       const group = element("details", undefined, "chat-run-group");
-      nodeActivities.set(group, operations);
-      group.dataset.item = "group:" + operations[0].id;
-      group.open = previous.get(group.dataset.item) ?? operations.some(item => previous.get("item:" + item.id));
-      const kinds = [...new Set(operations.map(activityKind))];
-      const counts = () => kinds.map(kind => activityCount(operations.filter(item => activityKind(item) === kind).length, kind)).join(" · ");
-      const label = () => activityCount(operations.length, "action");
-      activitySummary(group, label, () => "· " + counts(), kinds.length === 1 ? kinds[0] : "tool", activityState(operations));
+      nodeActivities.set(group, batch);
+      group.dataset.item = "group:" + batch[0].id;
+      group.open = previous.get(group.dataset.item) ?? batch.some(item => previous.get("item:" + item.id));
+      const kinds = [...new Set(batch.map(activityKind))];
+      const counts = () => kinds.map(kind => activityCount(batch.filter(item => activityKind(item) === kind).length, kind)).join(" · ");
+      const label = () => activityCount(batch.length, "action");
+      activitySummary(group, label, () => "· " + counts(), kinds.length === 1 ? kinds[0] : "tool", activityState(batch));
       const children = element("div", undefined, "chat-run-children");
-      children.append(...operations.map(operation));
+      children.append(...batch.map(operation));
       group.append(children);
       nodes.push(group);
     }
-    operations = [];
   }
   function appendUnansweredImages(turnId) {
     const series = managerImages.get(turnId);
@@ -649,7 +651,7 @@ function renderRunActivity(container, items, completed = false, durationMs, task
       if (!context?.managerWork || lastByTurn.get(previousTurnId) === previousItem) {
         appendUnansweredImages(previousTurnId);
       }
-      if (context?.managerWork) flush();
+      if (context?.managerWork || groupReviewCalls) flush();
       previousTurnId = item.providerTurnId;
     }
     previousItem = item;
@@ -731,7 +733,9 @@ function renderRunActivity(container, items, completed = false, durationMs, task
       const row = operation(item);
       nodes.push(row);
       taskEventRows.add(row);
-    } else if (workTimeline) {
+    } else if (workTimeline && !(groupReviewCalls && item.providerTurnId &&
+        ["mcpToolCall", "dynamicToolCall"].includes(item.type))) {
+      flush();
       nodes.push(operation(item));
     } else {
       operations.push(item);

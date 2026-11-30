@@ -25,6 +25,8 @@ export function runActivity(entries: Map<string, RunActivity>, method: string, p
     if (firstAt !== undefined) item.at = firstAt;
     const threadId = previous?.threadId ?? params.threadId;
     if (typeof threadId === "string" && threadId) item.threadId = threadId;
+    const turnId = string(params.turnId) || previous?.providerTurnId;
+    if (full && turnId) item.providerTurnId = turnId;
   }
   return item;
 }
@@ -110,7 +112,10 @@ function parseRunActivity(entries: Map<string, RunActivity>, method: string, par
         value != null || !prior?.details || !Object.hasOwn(prior.details, key));
       const snapshot = { ...prior?.details, ...Object.fromEntries(available) };
       const title = [string(snapshot.server), string(snapshot.tool)].filter(Boolean).join(" / ") || string(snapshot.query);
-      return toolResult({ id, type, title: limit(title), text: "", status }, { details: snapshot, progress: prior?.progress }, limit);
+      const result = snapshot.result as { isError?: boolean } | undefined;
+      const failed = full && status !== "inProgress" && (snapshot.error != null || result?.isError === true || snapshot.success === false);
+      return toolResult({ id, type, title: limit(title), text: "", status: failed ? "failed" : status },
+        { details: snapshot, progress: prior?.progress }, limit);
     }
     const title = [string(item.server), string(item.tool)].filter(Boolean).join(" / ") || string(item.query);
     const result = JSON.stringify(details, null, 2);

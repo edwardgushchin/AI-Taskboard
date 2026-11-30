@@ -98,6 +98,7 @@ export interface RunActivity {
   at?: string;
   threadId?: string;
   stageSessionId?: string;
+  providerTurnId?: string;
   stageChild?: true;
   inputImages?: Array<{ path: string } | { url: string }>;
   id: string;

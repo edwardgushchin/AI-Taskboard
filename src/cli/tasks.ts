@@ -196,6 +196,7 @@ export function parseRunEntries(value: unknown) {
     }
     return {
       ...(inputImages?.length ? { inputImages } : {}),
+      ...(item.providerTurnId === undefined ? {} : { providerTurnId: text(item.providerTurnId, "provider turn ID", true) }),
       ...(item.at === undefined ? {} : { at: item.at as string }),
       ...(typeof item.threadId === "string" ? { threadId: item.threadId } : {}),
       ...(typeof item.stageSessionId === "string" ? { stageSessionId: item.stageSessionId } : {}),

@@ -75,6 +75,40 @@ const auxiliary = transcript("ПОМОЩНИК", uuid(3), 4, { stageSessionId: s
 const retry = transcript("ПОВТОР", uuid(1), 29, { stageSessionId: retrySession });
 const specialistRetry = transcript("ПОВТОР СПЕЦИАЛИСТА", uuid(2), 22, { stageSessionId: session, stageChild: true });
 const reviewer = transcript("РЕВЬЮЕР", uuid(4), 40);
+const reviewTurn = uuid(13);
+const nextReviewTurn = uuid(14);
+
+function diffCall(id, providerTurnId, minute, failed = false, threadId = uuid(4)) {
+  const payload = {
+    id,
+    type: "mcpToolCall",
+    status: "completed",
+    server: "ai_taskboard",
+    tool: "task_review_diff",
+    arguments: { paths: [`src/${id}.ts`] },
+    result: failed ? { isError: true, message: "Файл изменился" } : { diff: `Полный результат ${id}` },
+  };
+  const item = runActivity(new Map(), "item/completed", { item: payload, threadId, turnId: providerTurnId }, at(minute), true);
+  assert.ok(item);
+  assert.equal(item.providerTurnId, providerTurnId);
+  assert.equal(item.status, failed ? "failed" : "completed");
+  return item;
+}
+
+const firstDiffGroup = [
+  diffCall("diff-1", reviewTurn, 41),
+  diffCall("diff-2", reviewTurn, 41, true),
+];
+const secondDiffGroup = [
+  diffCall("diff-3", reviewTurn, 42),
+  diffCall("diff-4", reviewTurn, 42),
+];
+const thirdDiffGroup = [
+  diffCall("diff-5", nextReviewTurn, 42),
+  diffCall("diff-6", nextReviewTurn, 42),
+];
+reviewer.splice(1, 1, ...firstDiffGroup, { ...reviewer[1], providerTurnId: reviewTurn },
+  ...secondDiffGroup, ...thirdDiffGroup);
 const stage = {
   key: "verify", expertId: "desktop-qa", title: "Оценка результата", inputs: [], criteria: [],
   outputs: Object.keys(stageOutputs), artifactOutputs: { "Протокол": "text" }, dependsOn: [],
@@ -231,7 +265,8 @@ app.whenReady().then(async () => {
         };
       }
       return [...document.querySelectorAll("${work} > .chat-run:not([hidden])")].map(row => {
-        const items = [...row.querySelectorAll(":scope > [data-item]")];
+        const items = [...row.querySelectorAll(":scope > [data-item]")].flatMap(node =>
+          node.matches(".chat-run-group") ? [...node.querySelectorAll(":scope > .chat-run-children > [data-item]")] : [node]);
         const stageFallback = items.filter(node => node.matches(".chat-stage-result-saved"));
         return {
           author: row.querySelector(":scope > .chat-author")?.textContent,
@@ -259,6 +294,34 @@ app.whenReady().then(async () => {
       })),
     }));
     report.chats[sample] = { source: summary(expected), dom: summary(rows) };
+  }
+  async function verifyReviewDiffGroups(activeReview, oldReviews, sample) {
+    const idFor = (item, attempt = activeReview) => recordForDom(item, attempt.id).id;
+    const expected = [firstDiffGroup, secondDiffGroup, thirdDiffGroup].map(group => group.map(item => idFor(item)));
+    const actual = await evaluate(`[...document.querySelectorAll("${work} > .chat-run[data-actor=reviewer] > .chat-run-group")].map(group => ({
+      ids: [...group.querySelectorAll(":scope > .chat-run-children > [data-item]")].map(item => item.dataset.item),
+      summary: group.querySelector(":scope > summary > .chat-run-label").textContent,
+      state: group.dataset.state,
+      status: group.querySelector(":scope > summary > .chat-run-state")?.textContent ?? "",
+    }))`);
+    assert.deepEqual(actual.map(group => group.ids), expected, `${sample}: diff groups respect message, turn and chat boundaries`);
+    for (const [index, group] of actual.entries()) {
+      assert.equal(group.summary, "2 действия · 2 вызова инструмента");
+      assert.equal(group.state, index === 0 ? "failed" : "completed");
+      assert.equal(group.status, index === 0 ? "Ошибок: 1" : "");
+    }
+    for (const attempt of oldReviews.slice(-2)) {
+      const itemId = idFor(attempt.items[0], attempt);
+      assert.equal(await evaluate(`[...document.querySelectorAll("${work} > .chat-run > [data-item]")]
+        .some(node => node.dataset.item === ${JSON.stringify(itemId)} && node.matches(".chat-run-item"))`), true,
+      `${sample}: same-turn calls across review chats stay independent`);
+    }
+    const firstSelector = work + " > .chat-run[data-actor=reviewer] > .chat-run-group";
+    await evaluate(`document.querySelector("${firstSelector} > summary").click()`);
+    assert.equal(await evaluate(`document.querySelector("${firstSelector}").open`), true);
+    await evaluate(`document.querySelector("${firstSelector} > summary").click()`);
+    assert.equal(await evaluate(`document.querySelector("${firstSelector}").open`), false);
+    (report.diffGroups ??= {})[sample] = { sourceIds: expected, dom: actual };
   }
   try {
     const page = join(scratch, "fixture.html");
@@ -370,7 +433,10 @@ app.whenReady().then(async () => {
     );
     const oldReviewItems = [];
     for (let index = 0; index < 10; index++) {
-      const item = { ...reviewer[1], id: "old-review-" + index, text: "Старый отчёт " + index };
+      const earlierMessage = reviewer.find(item => item.type === "agentMessage" && item.phase === "commentary");
+      const item = index < 8
+        ? { ...earlierMessage, id: "old-review-" + index, text: "Старый отчёт " + index }
+        : diffCall("isolated-diff-" + index, reviewTurn, 41 + index, false, uuid(15 + index));
       oldReviewItems.push(item);
       await withReviewerChat(project, taskId, () => {}, update => Promise.resolve(update([item])),
         undefined, card.history.length, undefined, Date.parse(at(41 + index)));
@@ -399,6 +465,7 @@ app.whenReady().then(async () => {
     ];
     await evaluate(`window.card = ${JSON.stringify(card)}; frame.runActivity = {}; showTask(card.id)`);
     await wait(inWork("Итог РЕВЬЮЕР"), "Live reviewer");
+    await verifyReviewDiffGroups(activeReview, oldReviews, "live");
     await verifyBlocks(expectedSaved, "withReviewer");
     finishReview();
     await review;
@@ -410,7 +477,9 @@ app.whenReady().then(async () => {
     await settle();
     await evaluate("showTask(card.id)");
     await wait(inWork("Итог РЕВЬЮЕР"), "Saved reviewer");
+    await verifyReviewDiffGroups(activeReview, oldReviews, "reopened");
     await verifyBlocks(expectedSaved, "saved");
+    pass("Соседние вызовы просмотра diff объединены по ходу ревьюера, ошибка учтена. Сообщение, другой ход и отдельный чат разрывают группу. Раскрытие и сворачивание работают до и после переоткрытия.");
     assert.deepEqual(report.chats.saved, report.chats.withReviewer);
     for (const [index, liveChat] of report.chats.liveRetrySameSpecialist.dom.entries()) {
       const savedChat = report.chats.saved.dom[index];
@@ -454,10 +523,19 @@ app.whenReady().then(async () => {
     await wait(`Boolean(document.activeElement.closest("details[open]"))`, "Keyboard details");
     const geometry = await evaluate(`(() => {
       const log = document.querySelector("${work}");
-      return [innerWidth, log.clientWidth, log.scrollWidth];
+      const prompt = log.querySelector('[data-item="message:СПЕЦИАЛИСТ-0"] .chat-text');
+      const command = log.querySelector('[data-item="item:СПЕЦИАЛИСТ-3"]');
+      command.open = true;
+      command.renderOpenRunOutput?.();
+      const output = command.querySelector(".chat-run-output");
+      const dimensions = [log, prompt, output].map(node => ({ visible: node.clientWidth, full: node.scrollWidth }));
+      command.open = false;
+      return { window: innerWidth, dimensions };
     })()`);
-    assert.equal(geometry[0], 900);
-    assert.ok(geometry[2] <= geometry[1] + 1, `Horizontal overflow: ${geometry}`);
+    assert.equal(geometry.window, 900);
+    for (const { visible, full } of geometry.dimensions) {
+      assert.ok(visible > 0 && full <= visible + 1, `Horizontal overflow: ${JSON.stringify(geometry)}`);
+    }
     for (const selector of [".chat-attachment[data-path]", '[data-actor="user"] .chat-attachment']) {
       await evaluate(`document.querySelector(${JSON.stringify(work + " " + selector)}).click()`);
       await wait('document.querySelector("dialog.image-preview[open] img")?.naturalWidth === 1', "Attachment preview");
@@ -466,7 +544,10 @@ app.whenReady().then(async () => {
     }
     await evaluate(`(() => {
       const log = document.querySelector("${work}");
-      const row = [...log.querySelectorAll(".chat-run")].find(node => node.textContent.includes("Задание СПЕЦИАЛИСТ"));
+      const group = log.querySelector(".chat-run[data-actor=reviewer] .chat-run-group");
+      group.open = true;
+      group.querySelector(":scope > summary").focus({ preventScroll: true });
+      const row = group.closest(".chat-run");
       log.scrollTop += row.getBoundingClientRect().top - log.getBoundingClientRect().top;
       sheet.scrollTop = 0;
     })()`);
