@@ -144,7 +144,8 @@ test("blocked executor retry uses the saved directory and checks authorization a
   assert.equal(queue().length, 0);
 
   command(["unblock", id], { reason: "Remove the dependency", dependencies: [] });
-  const stage = { key: "verify", phase: "work", actor: "agent" };
+  const { task: beforeRetry } = command(["start", id]);
+  const stage = { key: "verify", phase: "work", actor: "agent", revision: beforeRetry.revision };
   command(["expert-stage", id], { ...stage, state: "running" });
   command(["expert-stage", id], {
     ...stage,
