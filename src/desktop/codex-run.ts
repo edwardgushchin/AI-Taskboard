@@ -370,6 +370,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     rpc.close();
   }, 60_000);
   const close = async (startupError?: unknown) => {
+    if (!signal?.aborted && !rpc.failed) await stages.finish();
     stages.close();
     stopMail?.();
     clearTimeout(timeout);
@@ -432,8 +433,8 @@ export async function startCodexRun(client: Client, project: string, cwd: string
           item.server === "ai_taskboard" && item.tool === accessTool.name && item.status === "completed") {
         accessChange = "ready";
       }
-      if (onActivity && message.method?.startsWith("item/")) {
-        const item = runActivity(activity, message.method, params, new Date().toISOString());
+      if (onActivity && (message.method?.startsWith("item/") || message.method === "error")) {
+        const item = runActivity(activity, message.method, params, new Date().toISOString(), true);
         if (item) {
           item.stageSessionId = stages.sessionId;
           activity.set(item.id, item);

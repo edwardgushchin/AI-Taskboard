@@ -717,6 +717,7 @@ test("a resumed native specialist must complete in the current lead run", async 
     status: "completed", aggregatedOutput: "", exitCode: 0,
   };
   const late = { ...command, id: "late-command" };
+  const assignment = { id: "assignment", type: "userMessage", content: [{ type: "text", text: "Verify the worktree" }] };
   const items = new Map<string, RunActivity>();
   let commandAt = 0;
   let historyAvailable = true;
@@ -728,7 +729,7 @@ test("a resumed native specialist must complete in the current lead run", async 
     if (!historyAvailable) throw new Error("Thread history unavailable");
     const offset = "cursor" in params && params.cursor ? Number(params.cursor) : 0;
     pages.add(offset);
-    const history = [...additionalHistory, { item: command, startedAtMs: commandAt }];
+    const history = [...additionalHistory, { item: command, startedAtMs: commandAt }, { item: assignment }];
     const next = offset + 100;
     return { data: history.slice(offset, next), nextCursor: next < history.length ? String(next) : null } as T;
   }, lead);
@@ -835,7 +836,7 @@ test("a resumed native specialist must complete in the current lead run", async 
   assert.ok((await reporter.report({ ...result, agentId: "/root/qa" })).ok);
   const afterPoll = readStageRunHistory(f.root, id).work.find(item => item.id === child + ":" + pending.id);
   observe(child, { ...pending, status: "completed", exitCode: 7 });
-  assert.equal(items.has(child + ":" + late.id), false);
+  assert.equal(items.get(child + ":" + late.id)?.text, "\nExit code: 0");
   assert.equal(items.get(child + ":" + command.id)?.text, "\nExit code: 0");
   const legacySample = [items.get(child + ":" + command.id), items.get(child + ":" + commentary.id)];
   const saved = await callCli<Task>(f.root, ["run-log", id], { entries: legacySample, runThreadId: lead });
@@ -849,7 +850,10 @@ test("a resumed native specialist must complete in the current lead run", async 
   const beforeClose = readStageRunHistory(f.root, id).work;
   assert.ok(beforeClose.some(item => item.id === child + ":" + command.id));
   assert.ok(beforeClose.some(item => item.id === child + ":" + commentary.id));
-  assert.ok(!beforeClose.some(item => item.id === child + ":" + late.id));
+  assert.ok(beforeClose.some(item => item.id === child + ":" + late.id));
+  const childEntries = beforeClose.filter(item => item.threadId === child);
+  assert.equal(childEntries[0]?.id, child + ":" + assignment.id);
+  assert.equal(childEntries[0]?.text, "Verify the worktree");
   assert.deepEqual([...pages].sort((a, b) => a - b), [0, 100, 200, 300, 400]);
   assert.deepEqual(
     beforeClose.filter(item => item.id.startsWith(child + ":paged-")).map(item => item.id),
