@@ -690,6 +690,11 @@ async function verifyMixedDaily({ window, close, open, frame, notice, read }) {
     day + " 17:31 +03:00 — Repaired year and month separator",
     "Anonymized entry with the hyphen between the year and month restored.",
   );
+  const joinedYearMonth = makeRecord(
+    "f3".repeat(12),
+    day + " 18:32 +03:00 — Restored year and month separator",
+    "Anonymized entry with the missing hyphen between the year and month added.",
+  );
   const mixed = heading + stamped.text + "\n" + historical.text;
   const joinedDateTime = mixed.replace(day + " 10:17", "2025-10-1610:17");
   const wrongSeparator = heading + part.text.replace("##\t", "##\u00a0");
@@ -734,6 +739,13 @@ async function verifyMixedDaily({ window, close, open, frame, notice, read }) {
       repair: heading + spacedYearMonth.text,
       diagnostic: "A space between the year and month gets the Russian timestamp notice. The diary part stays byte for byte and its ID is absent from SQLite.",
     },
+    {
+      path: join(folder, day + ".part-9.md"),
+      contents: heading + joinedYearMonth.text.replace(day + " 18:32", "202510-16 18:32"),
+      repair: heading + joinedYearMonth.text,
+      diagnostic: "A missing separator between the year and month gets the Russian timestamp notice. The diary part stays byte for byte and its ID is absent from SQLite.",
+      screenshot: "worklog-daily-joined-year-month.png",
+    },
   ];
   const records = [
     stamped,
@@ -745,6 +757,7 @@ async function verifyMixedDaily({ window, close, open, frame, notice, read }) {
     underscoredDate,
     spacedMonthDay,
     spacedYearMonth,
+    joinedYearMonth,
   ];
   const ids = new Set(records.map(record => record.id));
   const stored = () => read(first, calendarMonth).filter(record => ids.has(record.id));
@@ -814,7 +827,7 @@ async function verifyMixedDaily({ window, close, open, frame, notice, read }) {
   const monthReport = migrationStatus(first).months.find(entry => entry.month === calendarMonth);
   assert.equal(monthReport?.added, 0);
   assert.equal(monthReport?.verified, records.length);
-  check(true, "Reopening a board with the same mixed daily Markdown verifies all nine records, removes all eight files and creates no duplicates.");
+  check(true, "Reopening a board with the same mixed daily Markdown verifies all ten records, removes all nine files and creates no duplicates.");
 }
 
 async function verifyLegacyBackups(fixture, { window, evaluate, frame, notice, open, errors }) {

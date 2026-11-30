@@ -590,12 +590,14 @@ test("mixed daily diaries keep dates and exact text for timestamped and historic
     .replace("## 2026-11-12 19:48 +03:00 — Export notes", "## 2026_11_13 — export notes");
   const fifth = legacy("e".repeat(24), "Release notes").split("\n\n").slice(1).join("\n\n")
     .replace("## 2026-11-12 19:48 +03:00 — Release notes", "## 2026 11 tasks for the 19:48 release");
-  const contents = [first, second, third, fourth, fifth].join("\n");
+  const sixth = legacy("f".repeat(24), "Export reference").split("\n\n").slice(1).join("\n\n")
+    .replace("## 2026-11-12 19:48 +03:00 — Export reference", "## 202611-13 — export reference");
+  const contents = [first, second, third, fourth, fifth, sixth].join("\n");
   mkdirSync(directory, { recursive: true });
   writeFileSync(file, contents);
   const initial = migrateWorklog(project);
   assert.equal(initial.complete, true);
-  assert.equal(initial.months[0]?.added, 5);
+  assert.equal(initial.months[0]?.added, 6);
   assert.equal(existsSync(file), false);
   const entries = [
     { id: "a".repeat(24), day, text: first.slice(first.indexOf("\n\n") + 2) },
@@ -603,6 +605,7 @@ test("mixed daily diaries keep dates and exact text for timestamped and historic
     { id: "c".repeat(24), day, text: third },
     { id: "d".repeat(24), day, text: fourth },
     { id: "e".repeat(24), day, text: fifth },
+    { id: "f".repeat(24), day, text: sixth },
   ];
   assert.deepEqual(readProjectWorklog(project), entries);
 
@@ -638,6 +641,10 @@ test("an invalid daily timestamp or incomplete historical markers preserve the w
     ["timestamp", second.replace(original, "## 2026-11_13 19:48 +03:00 — Underscore before day")],
     ["timestamp", second.replace(original, "## 2026-11 13 19:48 +03:00 — Space before day")],
     ["timestamp", second.replace(original, "## 2026 11-13 19:48 +03:00 — Space before month")],
+    ["timestamp", second.replace(original, "## 202611-13 19:48 +03:00 — Joined year and month")],
+    ["timestamp", second.replace(original, "## 2026-1113 19:48 +03:00 — Joined month and day")],
+    ["timestamp", second.replace(original, "## 20261113 19:48 +03:00 — Joined date fields")],
+    ["timestamp", second.replace(original, "## 2026111319.48 +03:00 — Joined date and clock")],
     ["timestamp", second.replace(original, "## 2026 1l\t1319.48 +03:00 — Mixed missing separators")],
     ["timestamp", second.replace(original, "## 2026_11-13 19:48 +03:00 — Underscore before month")],
     ["timestamp", second.replace(original, "## 2026_1l_1319.48 +03:00 — Mixed separator and field damage")],
