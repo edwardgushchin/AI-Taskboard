@@ -294,7 +294,12 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   }, executorToolTimeoutSeconds);
   let browser: Awaited<ReturnType<typeof openComputerUse>>;
   const closeTools = async () => {
-    try { await browser?.close(); } finally { await mcp.close(); }
+    const closingMcp = mcp.close();
+    try {
+      await browser?.close();
+    } finally {
+      await closingMcp;
+    }
   };
   let child: ChildProcessWithoutNullStreams;
   let runTemp: string | undefined;

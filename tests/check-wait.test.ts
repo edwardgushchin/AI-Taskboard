@@ -5,6 +5,7 @@ import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { openBoardMcp } from "../src/desktop/board-mcp.ts";
 import { checkWaitTool, waitForCheck } from "../src/desktop/check-wait.ts";
 
@@ -102,4 +103,47 @@ test("an MCP cancellation notification aborts only its matching call", { timeout
   }
   const result = await (await response).json();
   assert.equal(JSON.parse(result.result.content[0].text).data.cancelled, true);
+});
+
+test("MCP shutdown waits for accepted handlers even after their clients disconnect", { timeout: 5_000 }, async () => {
+  for (const fails of [false, true]) {
+    const started = Promise.withResolvers<AbortSignal>();
+    const release = Promise.withResolvers<void>();
+    const mcp = await openBoardMcp([checkWaitTool], async (_name, _args, signal) => {
+      started.resolve(signal);
+      await release.promise;
+      if (fails) {
+        throw new Error("Write failed");
+      }
+      return { ok: true, data: {} };
+    });
+    const url = /http[^"]+/.exec(mcp.config)![0];
+    const request = fetch(url, {
+      method: "POST",
+      headers: { authorization: "Bearer " + mcp.env.AI_TASKBOARD_MCP_TOKEN },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: checkWaitTool.name, arguments: {} },
+      }),
+    });
+    const disconnected = assert.rejects(request);
+    void disconnected.catch(() => {});
+    try {
+      const signal = await started.promise;
+      const closing = mcp.close();
+      assert.equal(mcp.close(), closing);
+      await disconnected;
+      assert.equal(signal.aborted, true);
+      const state = await Promise.race([
+        closing.then(() => "closed"),
+        delay(30, "waiting"),
+      ]);
+      assert.equal(state, "waiting");
+    } finally {
+      release.resolve();
+      await mcp.close();
+    }
+  }
 });
