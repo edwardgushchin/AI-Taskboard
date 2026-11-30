@@ -1009,7 +1009,7 @@ function mergeRestoredRun(restored, saved, keyOf) {
         before.set(key, pending);
         pending = [];
       }
-    } else if (item.type !== "truncated") {
+    } else {
       pending.push(item);
     }
   }
@@ -1391,9 +1391,9 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
     const session = preview.find(item => item.stageSessionId)?.stageSessionId;
     const journal = sequence === undefined ? undefined : executorJournal.get(session);
     const fullJournal = journal?.some(item => item.type === "userMessage");
-    const journalIds = new Set(journal?.map(item => item.id));
-    const tail = preview.filter(item => !journalIds.has(item.id) && !(fullJournal && item.type === "truncated"));
-    const records = journal?.length ? [...journal, ...tail] : preview;
+    const thread = journal?.find(item => item.threadId)?.threadId;
+    const saved = fullJournal ? preview.filter(item => item.type !== "truncated") : preview;
+    const records = journal?.length ? mergeRestoredRun(journal, saved, item => itemKey(item, thread)) : preview;
     const incomplete = sequence !== undefined && !records.some(item => item.type === "userMessage");
     const stageTitles = stages.attempts
       .filter(attempt => session && attempt.run.sessionId === session && !attempt.agentId)
@@ -1627,7 +1627,8 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
       renderedRestoredRuns.add(index);
       if (stages) savedStageItems.set(index, restoredItems);
       const thread = runThreads.get(index);
-      const items = mergeRestoredRun(restoredItems, preview, item => itemKey(item, thread)).filter(item => !item.stageChild);
+      const saved = preview.filter(item => item.type !== "truncated");
+      const items = mergeRestoredRun(restoredItems, saved, item => itemKey(item, thread)).filter(item => !item.stageChild);
       for (const item of items) savedItems.add(itemKey(item, thread));
       if (!items.length) continue;
       registerExecutorLog(log, "run:" + historyKey(index), items, at, index + 1, durationMs);
