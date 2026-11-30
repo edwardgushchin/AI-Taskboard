@@ -348,15 +348,34 @@ export type ReviewedSubmission = Pick<TaskReview, "targetHead" | "submitted" | "
 type ReviewRunner = (settings: BoardAgentSettings | null | undefined, context: string,
   runAction: (name: string, args: unknown) => Promise<CliReply>, signal: AbortSignal, submissionSequence: number) => Promise<unknown>;
 
+export function reviewReportProblem(value: unknown, criteriaCount: number): string | undefined {
+  const nonblank = (entry: unknown) => typeof entry === "string" && Boolean(entry.trim());
+  if (!value || typeof value !== "object" || Array.isArray(value)) return "Return a JSON object.";
+  const report = value as Partial<ReviewReport>;
+  const problems: string[] = [];
+  if (!nonblank(report.summary)) problems.push("summary must be a nonblank string.");
+  if (typeof report.needsHuman !== "boolean") problems.push("needsHuman must be a boolean.");
+  if (report.verifyRisk !== undefined && typeof report.verifyRisk !== "boolean") problems.push("verifyRisk must be a boolean.");
+  if (report.ownerQuestion != null && (!nonblank(report.ownerQuestion) || report.ownerQuestion.trim().length > 4000)) {
+    problems.push("ownerQuestion must be null or a nonblank string of at most 4000 characters.");
+  }
+  if (!Array.isArray(report.findings) || !report.findings.every(nonblank)) {
+    problems.push("findings must be an array of nonblank strings.");
+  }
+  if (!Array.isArray(report.evidence) || report.evidence.length !== criteriaCount) {
+    problems.push(`evidence must contain exactly ${criteriaCount} entries, in criterion order.`);
+  } else {
+    for (const [index, entry] of report.evidence.entries()) {
+      if (entry !== null && !nonblank(entry)) {
+        problems.push(`evidence[${index}] (criterion ${index + 1}) must contain independently verified evidence or null.`);
+      }
+    }
+  }
+  return problems.length ? problems.join(" ") : undefined;
+}
+
 function validReviewReport(value: unknown, criteriaCount: number): value is ReviewReport {
-  const report = value as Partial<ReviewReport> | null;
-  return Boolean(report && typeof report.summary === "string" && report.summary.trim() &&
-    (report.ownerQuestion == null || (typeof report.ownerQuestion === "string" &&
-      report.ownerQuestion.trim().length > 0 && report.ownerQuestion.trim().length <= 4000)) &&
-    typeof report.needsHuman === "boolean" && Array.isArray(report.findings) && report.findings.every(entry =>
-      typeof entry === "string" && Boolean(entry.trim())) && Array.isArray(report.evidence) &&
-    report.evidence.length === criteriaCount && report.evidence.every(entry =>
-      entry === null || (typeof entry === "string" && Boolean(entry.trim()))));
+  return reviewReportProblem(value, criteriaCount) === undefined;
 }
 type TaskActionResult = TaskLink & Pick<Task, "git" | "acceptanceWait"> & {
   acceptedTreeMatchesSubmission?: boolean; localChangesWarning?: unknown;
@@ -808,9 +827,8 @@ export function boardActions(project: string, attachments: { path: string; name:
           return { ok: true, data: current };
         }
         try {
-          const { revision: _revision, ...evidence } = data;
           const verification = settings.reviewer?.model === defaultBoardAgents.reviewer.model ? [reviewVerifier] : [];
-          const snapshot = submitted && data.submissionSequence > 0 ? JSON.stringify([evidence, settings.reviewer, ...verification]) : undefined;
+          const snapshot = submitted && data.submissionSequence > 0 ? JSON.stringify([data, settings.reviewer, ...verification]) : undefined;
           if (snapshot && prior?.snapshot === snapshot) {
             return { ok: true, data: { ...data, reviewer: prior.report, executorRunning: isTaskRunning(id), reviewerRunning } };
           }
@@ -863,7 +881,10 @@ export function boardActions(project: string, attachments: { path: string; name:
           reviewReports.set(id, { targetHead, submitted, mergeBase, description, criteria, artifacts, snapshot, report: reviewer });
           return { ok: true, data: { ...data, reviewer, executorRunning: isTaskRunning(id), reviewerRunning } };
         } catch (error) {
-          if (error instanceof TaskboardError && error.code === "REVIEW_MODE_CHANGED") return cliFailure(error.code, error.message);
+          if (error instanceof TaskboardError &&
+              ["REVIEW_MODE_CHANGED", "REVISION_CONFLICT", "INVALID_TRANSITION", "REVIEW_REPORT_INVALID"].includes(error.code)) {
+            return cliFailure(error.code, error.message);
+          }
           if (error instanceof CodexRoutingRetry) return cliFailure("CODEX_ROUTING_RETRY", error.message);
           if ((error as { code?: string }).code === "CODEX_START_UNCONFIRMED") {
             return cliFailure("CODEX_START_UNCONFIRMED", (error as Error).message);

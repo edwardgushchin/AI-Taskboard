@@ -212,9 +212,12 @@ test("task discussion streams task usage before success, provider failure, or a 
         send({ method: "turn/started", params: { threadId: "child", turn: { id: "child-turn" } } });
         if (outcome !== "unknown") send({ method: "thread/tokenUsage/updated", params: { threadId: "child", turnId: "child-turn", tokenUsage: { total: counts, last: counts } } });
         send({ method: "turn/completed", params: { threadId: "child", turn: { id: "child-turn", status: "completed" } } });
-        const text = outcome.startsWith("review") ?
-          JSON.stringify({ summary: "Verified", findings: [], evidence: ["Checked"], needsHuman: false, verifyRisk: false }) :
-          JSON.stringify({ text: "Reply", awaitingAnswer: false });
+        let text = JSON.stringify({ text: "Reply", awaitingAnswer: false });
+        if (outcome === "review-malformed") {
+          text = '{"evidence": [';
+        } else if (outcome.startsWith("review")) {
+          text = JSON.stringify({ summary: "Verified", findings: [], evidence: ["Checked"], needsHuman: false, verifyRisk: false });
+        }
         send({ method: "item/completed", params: { threadId: thread, item: { id: "final", type: "agentMessage", phase: "final_answer", text } } });
         send({ method: "turn/completed", params: { threadId: thread, turn: { id: "turn-1", status: outcome === "failed" ? "failed" : "completed", error: { message: "Provider failed" } } } });
         return;
@@ -226,7 +229,7 @@ test("task discussion streams task usage before success, provider failure, or a 
     .replace(/^import[\s\S]*?;\r?\n/gm, "").replace(/^export /gm, "");
   let discussionThreadId: string | undefined;
   for (const outcome of [
-    "ok", "unknown", "failed", "closed", "storage-failed", "review", "review-resume", "review-storage-failed",
+    "ok", "unknown", "failed", "closed", "storage-failed", "review", "review-resume", "review-storage-failed", "review-malformed",
     "quota-failed", "quota-interrupted", "quota-resume",
   ]) {
     const reports: TokenUsageReport[] = [];
@@ -267,8 +270,13 @@ test("task discussion streams task usage before success, provider failure, or a 
         [clientId, undefined],
         [clientId, "turn-1"],
       ]);
-      assert.equal(review.summary, "Verified");
-      assert.equal(review.verifyRisk, false);
+      if (outcome === "review-malformed") {
+        assert.equal(review, '{"evidence": [');
+        assert.equal(activity.find(item => item.id === "final")?.text, review);
+      } else {
+        assert.equal(review.summary, "Verified");
+        assert.equal(review.verifyRisk, false);
+      }
       assert.deepEqual(Array.from(activity, item => item.id), ["commentary", "tool", "final"]);
       assert.equal(activity[1]?.title, "task_review_diff");
       if (outcome === "review") {

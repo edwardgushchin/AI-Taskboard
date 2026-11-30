@@ -1477,6 +1477,7 @@
   "ui.write_probe_retry_timed_out": "コードックスの書き込みチェックは、両方の試みで15秒を超えました。",
   "ui.waiting_for_codex_retry": "コードをリリースするのを待つ",
   "ui.retry_review": "Retry レビュー",
+  "ui.review_report_retry_exhausted": "レビュアーから不完全なレポート、または形式が正しくないレポートが2回送信されました。",
   "ui.write_probe_retry_interrupted": "コードックスの書き込みチェックの自動撤回が中断されました。",
   "ui.write_probe_retry_access_changed": "完全なアクセスは、Codexの書き込みチェックが撤回される前に撤回されました。",
   "ui.write_probe_recovery_thread_missing": "オリジナルのCodexチャットは欠けています 会議は回転が始まったかどうかを確認できません。",

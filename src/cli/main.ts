@@ -138,7 +138,8 @@ function compactTask(task: Task) {
     expertPlanPending: task.expertPlanReview ? true : undefined,
     expertPlanMissing: task.expertPlanReview?.missing,
     expertLaunchRequested: task.expertLaunchRequested,
-    ...(status === "review" && task.git?.submission && !task.result?.noChanges ? { reviewHasCommit: true } : {}),
+    ...(status === "review" && task.git?.submission && !task.result?.noChanges
+      ? { reviewHasCommit: true, reviewSubmitted: task.git.submission.sha } : {}),
     ...(currentReviewApproval(task) ? { reviewApproved: true } : {}),
     ...(isMergeRepair(task) ? { mergeRepair: true as const } : {}),
     initialAttachments: attachments.length - task.history.reduce((total, event) =>
@@ -241,11 +242,13 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
       }
       const checkReviewTarget = mode === "reviewer-human" ||
         (mode === "reviewer" && (note || (approval && (!header.settings.autoMode || !task.expertReviewPlanned))));
-      if (task.status === "review" && checkReviewTarget) {
+      if (task.status === "review" && usesIndependentReviewer(mode)) {
         if (target && !targetHeads.has(target)) {
           targetHeads.set(target, store.location.repository && resolveCommit(store.location.repository.root, target) || undefined);
         }
         reviewTargetHead = target ? targetHeads.get(target) : null;
+      }
+      if (task.status === "review" && checkReviewTarget) {
         task = { ...task, reviewApproved: Boolean(approval &&
           approval.reviewModeVersion === taskReviewModeVersion(task, header.settings) && approval.targetHead === reviewTargetHead) };
       } else if (approval && approval.reviewModeVersion !== taskReviewModeVersion(task, header.settings)) {
