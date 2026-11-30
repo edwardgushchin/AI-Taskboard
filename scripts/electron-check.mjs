@@ -17,6 +17,7 @@ const windows = process.platform === "win32";
 const launcher = fileURLToPath(import.meta.url);
 const workerFlag = "--electron-check-worker";
 const cleanupFlag = "--electron-check-cleanup";
+const supervisorFlag = "--electron-check-supervisor";
 
 async function removeScratch(scratch) {
   if (!scratch || dirname(scratch) !== realpathSync(tmpdir()) || !basename(scratch).startsWith("ai-taskboard-")) {
@@ -154,6 +155,19 @@ async function runPhase({ electron, script, args, timeout, controller, stdout, s
   }
 }
 
+async function superviseWindows() {
+  const program = join(process.env.SystemRoot ?? "C:\\Windows",
+    "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const source = readFileSync(new URL("./electron-check-windows.ps1", import.meta.url), "utf8");
+  const encoded = Buffer.from(source, "utf16le").toString("base64");
+  const child = spawn(program, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], {
+    windowsHide: true,
+    stdio: "inherit",
+  });
+  const { status } = await waitForChild(child, "exit");
+  return status ?? 1;
+}
+
 async function launchCheck(script, name, timeout, phases) {
   const electron = createRequire(script)("electron");
   const args = process.argv.slice(2);
@@ -161,12 +175,6 @@ async function launchCheck(script, name, timeout, phases) {
   const output = args[outputIndex + 1];
   if (outputIndex >= 0 && output && !output.startsWith("--")) args[outputIndex + 1] = resolve(output);
   const temp = realpathSync(tmpdir());
-  const supervisor = windows ? join(process.env.SystemRoot ?? "C:\\Windows",
-    "System32", "WindowsPowerShell", "v1.0", "powershell.exe") : process.execPath;
-  const supervisorArgs = windows
-    ? ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand",
-      Buffer.from(readFileSync(new URL("./electron-check-windows.ps1", import.meta.url), "utf8"), "utf16le").toString("base64")]
-    : [launcher, workerFlag];
   const scratch = mkdtempSync(join(temp, "ai-taskboard-" + name + "-"));
   const launch = { electron, script: fileURLToPath(script), args, phases, timeout, temp, scratch };
   const env = {
@@ -177,8 +185,10 @@ async function launchCheck(script, name, timeout, phases) {
     TASKBOARD_CHECK_LAUNCHER: launcher,
   };
   delete env.ELECTRON_RUN_AS_NODE;
-  const child = spawn(supervisor, supervisorArgs, {
-    cwd: temp, detached: !windows, windowsHide: true, env, stdio: ["pipe", "pipe", "pipe"],
+  // On Windows, libuv puts attached children in a job tied to this process.
+  // A detached Node process can keep PowerShell alive for cleanup after the wrapper dies.
+  const child = spawn(process.execPath, [launcher, windows ? supervisorFlag : workerFlag], {
+    cwd: temp, detached: true, windowsHide: true, env, stdio: ["pipe", "pipe", "pipe"],
   });
   let interrupted;
   const stop = status => {
@@ -215,10 +225,12 @@ async function launchCheck(script, name, timeout, phases) {
   }
 }
 
-if (process.argv[1] === launcher && [workerFlag, cleanupFlag].includes(process.argv[2])) {
+if (process.argv[1] === launcher && [workerFlag, cleanupFlag, supervisorFlag].includes(process.argv[2])) {
   try {
     if (process.argv[2] === workerFlag) {
       process.exitCode = await runWorker();
+    } else if (process.argv[2] === supervisorFlag) {
+      process.exitCode = await superviseWindows();
     } else {
       await removeScratch(process.env.TASKBOARD_CHECK_DIR);
     }
