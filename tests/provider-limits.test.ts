@@ -105,6 +105,40 @@ test('reconnection during a pending read discards old account; failed reads allo
  await assert.rejects(retry());fail=false;assert.deepEqual(await retry(),[]);
 });
 
+test('quota cache rereads at a reset and briefly caches repeated expired windows', async () => {
+  let now = 10_000;
+  let reads = 0;
+  const snapshot = (reset: number, remaining: number): ProviderLimits => ({
+    provider: 'Codex', state: 'ready', observedAt: now,
+    windows: [
+      { name: 'Secondary', remaining: 80, resetsAt: 100_000 },
+      { name: 'Primary', remaining, resetsAt: reset },
+    ],
+  });
+  const source = providerLimitSource(async () => {
+    reads++;
+    return reads <= 2 ? snapshot(15_000, 0) : snapshot(110_000, 100);
+  }, () => now);
+  assert.deepEqual(confirmedQuota((await source())[0], now), { resetsAt: 15_000 });
+  now = 14_999;
+  await source();
+  assert.equal(reads, 1);
+
+  now = 15_000;
+  const results = await Promise.all([source(), source(), source()]);
+  assert.equal(reads, 2);
+  assert.equal(confirmedQuota(results[0][0], now), undefined);
+  now = 19_999;
+  await source();
+  assert.equal(reads, 2);
+  now = 20_000;
+  assert.equal(confirmedQuota((await source())[0], now), 'available');
+  assert.equal(reads, 3);
+  now = 79_999;
+  await source();
+  assert.equal(reads, 3);
+});
+
 test('RPC error snapshots share a short cooldown and recover through a single read', async () => {
   let now = 1000;
   const error: ProviderLimits = { provider: 'Codex', state: 'error', plan: 'pro', windows: [] };

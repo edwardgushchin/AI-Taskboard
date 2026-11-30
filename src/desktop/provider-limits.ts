@@ -197,8 +197,14 @@ export function providerLimitSource(read: () => Promise<ProviderLimits | undefin
     const request: Promise<ProviderLimits[]> = read().then(value => {
       if (started !== generation) { pending = undefined; return get(); }
       cached = value ? [value] : [];
-      // Throttle repeat failures across windows without keeping a transient error for a full poll.
-      expires = now() + (value?.state === "error" ? 5_000 : 60_000);
+      const receivedAt = now();
+      expires = receivedAt + (value?.state === "error" ? 5_000 : 60_000);
+      for (const { resetsAt } of value?.windows ?? []) {
+        if (resetsAt === undefined) continue;
+        // A late provider snapshot can still describe the previous window.
+        const nextRead = resetsAt > receivedAt ? resetsAt : receivedAt + 5_000;
+        expires = Math.min(expires, nextRead);
+      }
       return cached;
     }).finally(() => { if (pending === request) pending = undefined; });
     pending = request;

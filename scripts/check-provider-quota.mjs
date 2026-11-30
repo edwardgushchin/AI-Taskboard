@@ -75,8 +75,10 @@ const threadFor = id => "10000000-0000-0000-0000-" + id.slice(2).padStart(12, "0
 const reviewerThread = "20000000-0000-0000-0000-000000000001";
 let state = pausing || statusOnly ? "available" : "error";
 let resetsAt = Date.now() + 87_000_000;
+let limitReads = 0;
 const { codexLimitSnapshot } = require("../src/desktop/provider-limits.ts");
 const limits = async () => {
+  limitReads++;
   if (state === "error") return { provider: "Codex", state: "error", windows: [] };
   const resetSeconds = resetsAt / 1000;
   const primary = {
@@ -247,6 +249,7 @@ async function run() {
     .replace("codexStatus, configuredCodex,", "codexStatus, configuredCodex as unusedConfiguredCodex,")
     .replace("replyToBoard, replyToTask", "replyToBoard as unusedReplyToBoard, replyToTask")
     .replace(", reviewWithCodex,", ", reviewWithCodex as unusedReviewWithCodex,")
+    .replace("    width: 1380, height: 900", "    show: false, width: 1380, height: 900")
     .replace("      contextIsolation: true, sandbox: true", "      offscreen: true, contextIsolation: true, sandbox: true");
   const entry = join(scratch, "quota-main.mjs");
   const substitutions = `
@@ -261,7 +264,7 @@ async function run() {
   `;
   const exposed = `
     globalThis.quotaApp = { createWindow, scheduleRecurringTasks,
-      refresh: () => { readProviderLimits.invalidate(); return refreshQuota(); } };
+      read: refreshQuota, refresh: () => { readProviderLimits.invalidate(); return refreshQuota(); } };
   `;
   writeFileSync(entry, transformSync(substitutions + source + exposed, { loader: "ts", format: "esm" }).code);
   require(entry);
@@ -283,6 +286,7 @@ async function run() {
   });
   const second = statusOnly ? undefined : quotaApp.createWindow([project]).window;
   if (second) await until("second window", () => loaded(second));
+  for (const window of BrowserWindow.getAllWindows()) assert.equal(window.isVisible(), false);
 
   const render = (window, js) => window.webContents.executeJavaScript(js);
   const frame = window => render(window, "taskboard.bootstrap()");
@@ -374,6 +378,22 @@ async function run() {
     assert.equal((await frame(first)).quotaWait, undefined);
     assert.equal((await frame(first)).board.settings.autoMode, true);
     assert.equal(providerCalls.length, 0);
+    const boundary = Date.now() + 2_000;
+    state = "exhausted";
+    resetsAt = boundary;
+    await quotaApp.refresh();
+    assert.equal((await frame(first)).quotaWait?.resetsAt, boundary);
+    const readsBeforeReset = limitReads;
+    state = "available";
+    resetsAt = Date.now() + 87_000_000;
+    await quotaApp.read();
+    assert.equal(limitReads, readsBeforeReset);
+    await delay(Math.max(0, boundary - Date.now() + 20));
+    await Promise.all([quotaApp.read(), quotaApp.read(), quotaApp.read()]);
+    assert.equal(limitReads, readsBeforeReset + 1);
+    assert.equal((await frame(first)).quotaWait, undefined);
+    assert.equal(first.isVisible(), false);
+    pass("One shared provider read at the reset boundary resumed the queue after fresh confirmation.");
     pass("Windows Electron: incomplete and failed readings did not create a pause. Confirmed zero paused auto-mode, kept unrelated card statuses and showed the short Limits label.");
     pass("Limits displayed 0%, no countdown for unknown resets, and countdowns of one day and under an hour. The open panel advanced from 30 to 29 minutes and confirmed recovery restored 60% and spinning auto-mode.");
     const files = ["scripts/check-provider-quota.mjs", "scripts/electron-check.mjs", "src/desktop/main.ts",
