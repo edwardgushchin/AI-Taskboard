@@ -103,7 +103,23 @@ test("blocked executor retry uses the saved directory and checks authorization a
   };
   const draft = (title: string): Task => command(["create"], plannedDraft({ title, workingDirectory: project }));
   const dependency = draft("Unfinished dependency");
-  const { id } = draft("Retry saved executor");
+  const retryDraft = plannedDraft({ title: "Retry saved executor", workingDirectory: project });
+  const { id } = command(["create"], {
+    ...retryDraft,
+    expertTeam: {
+      ...retryDraft.expertTeam,
+      work: {
+        ...retryDraft.expertTeam.work,
+        stages: [{
+          key: "verify",
+          expertId: "qa-engineer",
+          title: "Verification",
+          criteria: ["A completed action is recorded."],
+          outputs: ["evidence"],
+        }],
+      },
+    },
+  });
   confirmFixtureDraft(project, id);
   command(["approve", id]);
   command(["start", id]);
@@ -128,6 +144,15 @@ test("blocked executor retry uses the saved directory and checks authorization a
   assert.equal(queue().length, 0);
 
   command(["unblock", id], { reason: "Remove the dependency", dependencies: [] });
+  const { task: beforeRetry } = command(["start", id]);
+  const stage = { key: "verify", phase: "work", actor: "agent", revision: beforeRetry.revision };
+  command(["expert-stage", id], { ...stage, state: "running" });
+  command(["expert-stage", id], {
+    ...stage,
+    state: "done",
+    result: "Saved before retry",
+    outputs: { evidence: "One completed action" },
+  });
   const current = command(["block", id], { ...block, retryExecutor: true, allowUnstarted: true });
   command(start, { ...retry, actor: "agent", revision: current.revision }, "INVALID_INPUT");
   command(start, { actor: "user", queueExecutor: true, revision: current.revision }, "INVALID_TRANSITION");
@@ -147,8 +172,11 @@ test("blocked executor retry uses the saved directory and checks authorization a
   setDependencies([]);
   const started = command(start, { actor: "agent", queuedExecutor: true, revision: edited.revision });
   assert.equal(started.cwd, project);
-  assert.equal(command(["show", id]).codexThreadId, codexThreadId);
-  assert.ok(command(["show", id]).history.some((event: Task["history"][number]) => event.text === block.reason));
+  const resumed = command(["show", id]);
+  assert.equal(resumed.codexThreadId, codexThreadId);
+  assert.ok(resumed.history.some((event: Task["history"][number]) => event.text === block.reason));
+  assert.equal(resumed.expertStageStatus.work[0].state, "done");
+  assert.deepEqual(resumed.expertStageStatus.work[0].run.outputs, { evidence: "One completed action" });
   forgetExecutor(project, id);
   command(start, { actor: "agent", queuedExecutor: true, revision: edited.revision }, "INVALID_TRANSITION");
 });

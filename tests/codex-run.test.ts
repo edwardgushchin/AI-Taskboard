@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { startCodexRun, writeProbeTimeoutCode } from "../src/desktop/codex-run.ts";
 import { executorFullAccess } from "../src/desktop/codex.ts";
-import { CodexRpcRejection, codexRpc, stopCodexProcess, watchCodexQuotaExceeded } from "../src/desktop/codex-rpc.ts";
+import { CodexMalformedMessage, CodexRpcRejection, codexRpc, stopCodexProcess, watchCodexQuotaExceeded } from "../src/desktop/codex-rpc.ts";
 import { russianWriting } from "../src/desktop/russian-writing.ts";
 import { createTask } from "../src/cli/tasks.ts";
 import { readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
@@ -114,6 +114,41 @@ test("Windows Codex shutdown terminates detached descendants", { skip: process.p
       child.kill();
       await exited;
     }
+  }
+});
+
+test("App Server JSON decoding preserves valid content and rejects pending operations on a damaged frame", { timeout: 10_000 }, async () => {
+  const child = spawn(process.execPath, ["-e", `
+    require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+      const { id, params } = JSON.parse(line);
+      if (params.damage) {
+        process.stdout.write('{"result":"synthetic private text\\n');
+        return;
+      }
+      const bytes = Buffer.from(JSON.stringify({ id, result: params.text }) + "\\r\\n");
+      const split = bytes.indexOf(Buffer.from("🧪")) + 1;
+      process.stdout.write(bytes.subarray(0, split));
+      setImmediate(() => process.stdout.write(bytes.subarray(split)));
+    });
+  `], { stdio: "pipe", windowsHide: true });
+  const closed = once(child, "close");
+  const rpc = codexRpc(child, () => {});
+  try {
+    const text = "Строка 🧪\r\n\"\\";
+    assert.equal(await rpc.request("fixture", { text }), text);
+    const check = (error: unknown) => {
+      assert.ok(error instanceof CodexMalformedMessage);
+      assert.equal(error.message, "Codex App Server stdout contained invalid JSON (33 bytes).");
+      return true;
+    };
+    await Promise.all([
+      assert.rejects(rpc.receive(), check),
+      assert.rejects(rpc.request("fixture", { damage: true }), check),
+    ]);
+  } finally {
+    rpc.close();
+    child.kill();
+    await closed;
   }
 });
 
@@ -336,6 +371,10 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
     '      return;',
     '    }',
     '    if (outcome === "closed") { console.error(JSON.stringify({ level: "WARN", message: "example diagnostic" })); process.stdin.destroy(); return; }',
+    '    if (outcome === "malformed") {',
+    '      process.stdout.write(\'{"method":"item/completed","params":{"text":"broken\\n\');',
+    '      return;',
+    '    }',
     '    if (outcome.startsWith("usage")) {',
     '      send({ method: "turn/started", params: { threadId: thread, turn: { id: "turn-1" } } });',
     '      const counts = { totalTokens: 120, inputTokens: 100, cachedInputTokens: 50, cacheWriteInputTokens: 0, outputTokens: 20, reasoningOutputTokens: 10 };',
@@ -384,8 +423,8 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
     env: { ...process.env, CODEX_HOME: codexHome },
   });
   const activity: RunActivity[] = [];
-  const launch = (outcome: string) => startCodexRun(client(outcome), folder, worktree, task, item => activity.push(item),
-    undefined, undefined, undefined, folder);
+  const launch = (outcome: string, writeUsage?: (report: TokenUsageReport) => Promise<void>) =>
+    startCodexRun(client(outcome), folder, worktree, task, item => activity.push(item), writeUsage, undefined, undefined, folder);
   const run = await launch("authored-worklog");
   assert.equal(run.threadId, thread);
   assert.equal(await run.completion, undefined);
@@ -586,6 +625,35 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
   assert.deepEqual(await (await launch("failed")).completion, { reason: "Provider disconnected" });
   const closed = await (await launch("closed")).completion;
   assert.deepEqual(closed, { reason: "The Codex process closed.", disconnected: true, unconfirmed: true });
+  const usageStarted = Promise.withResolvers<void>();
+  const releaseUsage = Promise.withResolvers<void>();
+  const usageFinished = Promise.withResolvers<void>();
+  const recoveryDeadline = new AbortController();
+  try {
+    const run = await launch("malformed", async () => {
+      usageStarted.resolve();
+      await releaseUsage.promise;
+      usageFinished.resolve();
+    });
+    const recovery = Promise.all([run.completion, usageStarted.promise]);
+    const [malformed] = await Promise.race([
+      recovery,
+      delay(10_000, undefined, { signal: recoveryDeadline.signal }).then(() => {
+        throw new Error("A delayed usage write prevented malformed JSON recovery.");
+      }),
+    ]);
+    assert.deepEqual(malformed, {
+      reason: "Codex App Server stdout contained invalid JSON (51 bytes).",
+      malformedMessage: true,
+      disconnected: false,
+      unconfirmed: true,
+    });
+    assert.equal(activeRunSummary().total, 0);
+  } finally {
+    recoveryDeadline.abort();
+    releaseUsage.resolve();
+  }
+  await usageFinished.promise;
   const receivedMessages: string[] = [];
   const controlled = await startCodexRun(client("control"), folder, worktree, task, item => activity.push(item),
     undefined, undefined, undefined, undefined, undefined, false,
