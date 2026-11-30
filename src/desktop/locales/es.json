@@ -195,7 +195,7 @@
   "ui.statistics_current_project": "Proyecto actual",
   "ui.statistics_all_projects_scope": "Todos los proyectos",
   "ui.statistics_all_projects": "Estadísticas de todos los proyectos",
-  "ui.statistics_all_projects_help": "El resumen del perfil reúne los informes del administrador y de las tareas de todo el historial disponible de proyectos abiertos y recientes, incluidas las tareas cerradas y archivadas. El uso registrado sigue en el resumen al cerrar un proyecto.",
+  "ui.statistics_all_projects_help": "El resumen del perfil reúne los informes del gerente y de las tareas de todo el historial disponible de proyectos abiertos y recientes, incluidas las tareas cerradas y archivadas. El uso registrado sigue en el resumen al cerrar un proyecto.",
   "ui.statistics_by_project": "Por proyecto",
   "ui.statistics_project_unavailable": "Proyecto no disponible",
   "ui.statistics_reopens_to_refresh": "Los datos se actualizarán cuando se abra el proyecto.",

@@ -195,7 +195,7 @@
   "ui.statistics_current_project": "Progetto corrente",
   "ui.statistics_all_projects_scope": "Tutti i progetti",
   "ui.statistics_all_projects": "Statistiche di tutti i progetti",
-  "ui.statistics_all_projects_help": "Il riepilogo del profilo raccoglie i report del manager e delle attività da tutta la cronologia disponibile dei progetti aperti e recenti, comprese le attività chiuse e archiviate. L’utilizzo registrato resta nel riepilogo anche dopo la chiusura di un progetto.",
+  "ui.statistics_all_projects_help": "Il riepilogo del profilo raccoglie i report del direttore e delle attività da tutta la cronologia disponibile dei progetti aperti e recenti, comprese le attività chiuse e archiviate. L’utilizzo registrato resta nel riepilogo anche dopo la chiusura di un progetto.",
   "ui.statistics_by_project": "Per progetto",
   "ui.statistics_project_unavailable": "Progetto non disponibile",
   "ui.statistics_reopens_to_refresh": "I dati si aggiorneranno all’apertura del progetto.",

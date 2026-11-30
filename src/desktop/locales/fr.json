@@ -195,7 +195,7 @@
   "ui.statistics_current_project": "Projet en cours",
   "ui.statistics_all_projects_scope": "Tous les projets",
   "ui.statistics_all_projects": "Statistiques de tous les projets",
-  "ui.statistics_all_projects_help": "Le récapitulatif du profil regroupe les rapports du responsable et des tâches sur tout l’historique disponible des projets ouverts et récents, y compris les tâches fermées et archivées. L’utilisation enregistrée reste dans le récapitulatif après la fermeture d’un projet.",
+  "ui.statistics_all_projects_help": "Le récapitulatif du profil regroupe les rapports du gestionnaire et des tâches sur tout l’historique disponible des projets ouverts et récents, y compris les tâches fermées et archivées. L’utilisation enregistrée reste dans le récapitulatif après la fermeture d’un projet.",
   "ui.statistics_by_project": "Par projet",
   "ui.statistics_project_unavailable": "Projet indisponible",
   "ui.statistics_reopens_to_refresh": "Les données seront actualisées à l’ouverture du projet.",

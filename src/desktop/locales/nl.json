@@ -195,7 +195,7 @@
   "ui.statistics_current_project": "Huidig project",
   "ui.statistics_all_projects_scope": "Alle projecten",
   "ui.statistics_all_projects": "Statistieken voor alle projecten",
-  "ui.statistics_all_projects_help": "Het profieloverzicht bevat de rapporten van de manager en de taken uit de volledige beschikbare geschiedenis van open en recente projecten, inclusief gesloten en gearchiveerde taken. Het geregistreerde gebruik blijft in het overzicht staan nadat een project is gesloten.",
+  "ui.statistics_all_projects_help": "Het profieloverzicht bevat de rapporten van de beheerder en de taken uit de volledige beschikbare geschiedenis van open en recente projecten, inclusief gesloten en gearchiveerde taken. Het geregistreerde gebruik blijft in het overzicht staan nadat een project is gesloten.",
   "ui.statistics_by_project": "Per project",
   "ui.statistics_project_unavailable": "Project niet beschikbaar",
   "ui.statistics_reopens_to_refresh": "De gegevens worden bijgewerkt wanneer je het project opent.",
