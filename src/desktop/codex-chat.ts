@@ -186,11 +186,17 @@ export function chatModels(profile: string, project: string) {
   })));
 }
 
+export type ReviewTurn = {
+  clientId: string;
+  turnId?: string;
+  skillAttempt?: ReviewSkillAttempt;
+};
+
 type ReviewThread = {
   id?: string;
   save: (id: string) => void;
-  turn?: { clientId: string; turnId?: string };
-  saveTurn?: (turn?: { clientId: string; turnId?: string }) => void;
+  turn?: ReviewTurn;
+  saveTurn?: (turn?: ReviewTurn) => void;
 };
 
 export async function reviewWithCodex(profile: string, project: string, settings: ChatSettings | null | undefined,
@@ -218,14 +224,15 @@ export async function reviewWithCodex(profile: string, project: string, settings
     specialistDelegation: Boolean(plan?.stages.length),
     onControl: taskId ? (control: AgentControl) => { stopMail = watchTeamMail(project, taskId, control, "reviewer", submissionSequence); } : undefined,
     observeProvider: stages?.observe,
-    onProviderReady: stages && ((request: Parameters<typeof stages.bind>[0], agentId: string) => {
-      stages.bind(request, agentId);
-      if (taskId && plan?.skills?.length) {
-        attempt = { agentId, sessionId: stages.sessionId };
-        registerReviewSkillAttempt(project, taskId, targetHead ?? null, attempt);
-      }
-    }),
+    onProviderReady: stages?.bind,
     stageReporter: stages, reviewThread,
+    reviewSkill: taskId && stages && plan?.skills?.length ? {
+      sessionId: stages.sessionId,
+      select: (selected: ReviewSkillAttempt, recovered: boolean) => {
+        if (!recovered) registerReviewSkillAttempt(project, taskId, targetHead ?? null, selected);
+        attempt = selected;
+      },
+    } : undefined,
     onTokenUsage: Object.assign(async (report: TokenUsageReport) => { usage = report; }, {
       observe: onTokenUsage.observe,
       recover: onTokenUsage.recover,
@@ -992,6 +999,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
   onControl?: (control: AgentControl) => void; signal?: AbortSignal; imageDirectory?: string; imageLimit?: number;
   session?: BoardSession;
   reviewThread?: ReviewThread;
+  reviewSkill?: { sessionId: string; select: (attempt: ReviewSkillAttempt, recovered: boolean) => void };
   finalAnswerSchema?: object;
   webSearch?: boolean;
   mcp?: BoardMcpConnection;
@@ -1287,6 +1295,13 @@ function reply(profile: string, project: string, prompt: string, images: string[
           tokens.save(await tokens.recoverRollout(thread.path, thread.id, saved) ?? recovered, onTokenUsage);
           if (isRoutingDiscoveryFailure(saved)) throw new CodexRoutingRetry(saved.error!.message!);
           if (saved.status !== "completed") throw new Error(saved.error?.message ?? "Codex did not complete the review.");
+          if (options.reviewSkill) {
+            const attempt = reviewThread.turn.skillAttempt;
+            if (attempt?.agentId !== thread.id || !attempt.sessionId) {
+              throw new Error("The saved reviewer turn has no matching skill attempt.");
+            }
+            options.reviewSkill.select(attempt, true);
+          }
           turn = saved;
           for (const item of saved.items) {
             if (item.type === "agentMessage" && item.phase !== "commentary" && item.text) {
@@ -1303,7 +1318,9 @@ function reply(profile: string, project: string, prompt: string, images: string[
         const projectRules = options.role === "reviewer" || session ? boardProjectRulesPrompt(project) : "";
         session?.onTurnStarting?.();
         const reviewClientId = reviewThread?.saveTurn ? randomUUID() : undefined;
-        if (reviewClientId) reviewThread?.saveTurn?.({ clientId: reviewClientId });
+        const skillAttempt = options.reviewSkill && { agentId: thread.id, sessionId: options.reviewSkill.sessionId };
+        if (reviewClientId) reviewThread?.saveTurn?.({ clientId: reviewClientId, skillAttempt });
+        if (skillAttempt) options.reviewSkill?.select(skillAttempt, false);
         options.beforeStart?.();
         const response = await request<{ turn: NonNullable<TurnNotification["turn"]> }>("turn/start", {
           threadId: thread.id, effort,
@@ -1353,7 +1370,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
           session?.onGoalSet?.();
         }
         if (needsBudgetTurn && stopping) await interruptBudgetTurn();
-        if (reviewClientId) reviewThread?.saveTurn?.({ clientId: reviewClientId, turnId: turn.id });
+        if (reviewClientId) reviewThread?.saveTurn?.({ clientId: reviewClientId, turnId: turn.id, skillAttempt });
         options.worklog?.start(thread.id, turn.id);
         refreshTimeout(currentGoal?.status === "active" ? goalIdleTimeoutMs : idleTimeoutMs);
         tokens.save(tokens.begin(thread.id, turn.id), onTokenUsage);

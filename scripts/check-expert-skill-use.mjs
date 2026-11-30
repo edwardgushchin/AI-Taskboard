@@ -32,6 +32,7 @@ const checkedSources = [
   "src/desktop/board-actions.ts",
   "src/desktop/board-mcp.ts",
   "src/desktop/codex-chat.ts",
+  "src/desktop/codex-queued-turn.ts",
   "src/desktop/codex-run.ts",
   "src/desktop/expert-tools.ts",
   "src/desktop/main.ts",
@@ -233,7 +234,6 @@ app.whenReady().then(async () => {
     confirmFixtureDraft(project, reassessed.id);
     const approved = await cli("approve", { revision: reassessed.revision }, reassessed.id);
     const task = (await cli("start", { revision: approved.revision }, reassessed.id)).task;
-    const { id, revision } = task;
     const [{ startCodexRun }, { openBoardMcp }, reviewWithCodex] = await Promise.all([
       load("src/desktop/codex-run.ts"),
       load("src/desktop/board-mcp.ts"),
@@ -255,58 +255,108 @@ app.whenReady().then(async () => {
       if (role === "stage" && attempt === 2) writeFileSync(join(project, evidencePath), actual);
       return { ok: true, data: actual };
     }, 15, "desktop_fixture");
-    const makeClient = (role, revision) => ({
+    const makeClient = (role, { id, revision }) => ({
       path: nodeExecutable,
       args: [providerPath, JSON.stringify({
         role, revision, taskId: id, project, cli: join(source, "src/cli/main.ts"), log: providerLog, evidencePath,
+        reviewHistory: join(scratch, `provider-review-history-${id}.json`),
         renderer: { url: renderer.config.match(/https?:[^"]+/)[0], token: renderer.env.DESKTOP_FIXTURE_MCP_TOKEN },
       })],
       windowsSandbox: "mxc",
     });
-    const executor = await startCodexRun(makeClient("lead", revision), project, task.workingDirectory, {
+    const executor = await startCodexRun(makeClient("lead", task), project, task.workingDirectory, {
       ...task, toolGrants: [{ server: "desktop_fixture", tool: "inspect_window" }],
     }, undefined, undefined, signal);
     assert.equal(await executor.completion, undefined);
-    const submitted = await cli("show", undefined, id);
+    const submitted = await cli("show", undefined, task.id);
     assert.equal(submitted.status, "review");
 
-    let reviewerThread;
-    const runReview = async role => {
-      const profile = join(scratch, "profile");
-      reviewerClients.set(profile, makeClient(role, submitted.revision));
-      let attempt;
-      const report = await reviewWithCodex(profile, project, undefined, JSON.stringify({
-        id, revision: submitted.revision, targetHead: null, criteria: submitted.criteria,
-      }), reviewerTools, (name, args) => {
-        assert.equal(name, "project_sha256");
-        return manager(name, args);
-      }, signal, async () => {}, id, undefined,
-        submitted.expertTeam.review, null, 0,
-        { id: reviewerThread, save: value => { reviewerThread = value; } },
-        value => { attempt = value; });
-      assert.deepEqual(report.findings, []);
-      assert.ok(attempt);
-      return attempt;
+    const reviewRunner = target => {
+      const checkpointPath = join(scratch, `taskboard-review-checkpoint-${target.id}.json`);
+      const initialCheckpointPath = join(scratch, `taskboard-review-initial-checkpoint-${target.id}.json`);
+      let threadId;
+      return async role => {
+        const profile = join(scratch, "profile");
+        reviewerClients.set(profile, makeClient(role, target));
+        const recovering = role.startsWith("review-recover");
+        const recoveryPath = role === "review-recover-client" ? initialCheckpointPath : checkpointPath;
+        const checkpoint = recovering ? JSON.parse(readFileSync(recoveryPath, "utf8")) : undefined;
+        let attempt;
+        const report = await reviewWithCodex(profile, project, undefined, JSON.stringify({
+          id: target.id, revision: target.revision, targetHead: null, criteria: target.criteria,
+        }), reviewerTools, (name, args) => {
+          assert.equal(name, "project_sha256");
+          assert.equal(recovering, false, "The completed turn must be recovered without running the action again");
+          return manager(name, args);
+        }, signal, async () => {}, target.id, undefined,
+          target.expertTeam.review, null, 0, {
+            id: checkpoint?.threadId ?? threadId,
+            turn: checkpoint?.turn,
+            save: value => { threadId = value; },
+            saveTurn: turn => {
+              assert.equal(recovering, false, "Recovery must retain the original checkpoint");
+              assert.ok(threadId);
+              const destination = turn.turnId ? checkpointPath : initialCheckpointPath;
+              writeFileSync(destination, JSON.stringify({ threadId, turn }));
+            },
+          }, value => { attempt = value; });
+        assert.deepEqual(report.findings, []);
+        assert.ok(attempt);
+        return { attempt, checkpoint: JSON.parse(readFileSync(recoveryPath, "utf8")) };
+      };
     };
-    const first = await runReview("review");
-    const second = await runReview("review-without-action");
+    const approvalFor = target => ({
+      revision: target.revision, targetHead: null, summary: "Verified", evidence: ["Read renderer output."],
+    });
+    const proofsFor = async id => {
+      const history = (await cli("show", { historyLimit: 200 }, id)).history;
+      return history.filter(item => item.expertSkillProof).map(item => item.expertSkillProof);
+    };
+    const runOriginalReview = reviewRunner(submitted);
+    const original = await runOriginalReview("review");
+    assert.ok(original.checkpoint.turn.clientId && original.checkpoint.turn.turnId);
+    const beforeRecovery = await proofsFor(submitted.id);
+    assert.equal(beforeRecovery.length, 3);
+    const recoveredByClientId = await runOriginalReview("review-recover-client");
+    assert.equal(recoveredByClientId.checkpoint.turn.clientId, original.checkpoint.turn.clientId);
+    assert.equal(recoveredByClientId.checkpoint.turn.turnId, undefined);
+    const recovered = await runOriginalReview("review-recover");
+    assert.deepEqual(recovered.checkpoint, original.checkpoint);
+    assert.deepEqual(await proofsFor(submitted.id), beforeRecovery);
+    await cli("review-approve", { ...approvalFor(submitted), reviewAttempt: recovered.attempt }, submitted.id);
+    assert.deepEqual(original.checkpoint.turn.skillAttempt, original.attempt);
+    assert.deepEqual(recoveredByClientId.checkpoint.turn.skillAttempt, original.attempt);
+    assert.deepEqual(recoveredByClientId.attempt, original.attempt);
+    assert.deepEqual(recovered.attempt, original.attempt);
+    pass(`Reviewer recovered completed turn ${original.checkpoint.turn.turnId} by client ID and by turn ID, then approved with the unchanged proof from session ${beforeRecovery.at(-1).sessionId}.`);
+    for (const proof of beforeRecovery) pass("Persisted skill evidence: " + JSON.stringify(proof));
+
+    const retryDraft = ok(await manager("task_create", draft("Review attempt isolation", phase("general"), review)));
+    confirmFixtureDraft(project, retryDraft.id);
+    const retryApproved = await cli("approve", { revision: retryDraft.revision }, retryDraft.id);
+    await cli("start", { revision: retryApproved.revision }, retryDraft.id);
+    const retryPreview = await cli("preview", undefined, retryDraft.id);
+    await cli("submit", {
+      token: retryPreview.token, noChanges: true, summary: "Observed", checks: ["Renderer capture to review"],
+    }, retryDraft.id);
+    const retrySubmitted = await cli("show", undefined, retryDraft.id);
+    const runRetryReview = reviewRunner(retrySubmitted);
+    const { attempt: first } = await runRetryReview("review");
+    const { attempt: second } = await runRetryReview("review-without-action");
     assert.equal(second.agentId, first.agentId);
     assert.notEqual(second.sessionId, first.sessionId);
-    const approval = {
-      revision: submitted.revision, targetHead: null, summary: "Verified", evidence: ["Read renderer output."],
-    };
-    error(await callCli(project, ["review-approve", id], { ...approval, reviewAttempt: second }), "SKILL_USE_REQUIRED");
+    const approval = approvalFor(retrySubmitted);
+    error(await callCli(project, ["review-approve", retrySubmitted.id], { ...approval, reviewAttempt: second }), "SKILL_USE_REQUIRED");
     pass(`Reviewer resumed the same thread without an action; approval rejected in attempt ${second.sessionId} despite proof in ${first.sessionId}.`);
-    const third = await runReview("review");
+    const { attempt: third } = await runRetryReview("review");
     assert.equal(third.agentId, first.agentId);
     assert.notEqual(third.sessionId, first.sessionId);
     assert.notEqual(third.sessionId, second.sessionId);
-    await cli("review-approve", { ...approval, reviewAttempt: third }, id);
+    await cli("review-approve", { ...approval, reviewAttempt: third }, retrySubmitted.id);
     pass(`Reviewer repeated the action. Approval accepted with current attempt ${third.sessionId}.`);
 
-    const history = (await cli("show", { historyLimit: 200 }, id)).history;
-    const proofs = history.filter(item => item.expertSkillProof).map(item => item.expertSkillProof);
-    assert.equal(proofs.length, 4);
+    const proofs = await proofsFor(retrySubmitted.id);
+    assert.equal(proofs.length, 2);
     for (const proof of proofs) pass("Persisted skill evidence: " + JSON.stringify(proof));
   }
   process.exitCode = 0;

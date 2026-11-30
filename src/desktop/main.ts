@@ -39,7 +39,7 @@ import { TokenUsageQueue } from "./token-usage-queue.ts";
 import { githubReadTool, readBoardGitHub } from "./github-read.ts";
 import { codexAuthMode, codexStatus, configuredCodex, executorFullAccess, isManagerAccess, managerAccess, setCodexAuth, setCodexExecutable, setCodexWindowsSandbox, setTaskExecutorAccess, withAccountServer } from "./codex.ts";
 import { chatModels, CodexResponseTimeout, readBoardHistory, readLastTaskTurn, readManagerTurn, readTaskRunHistory, replyToBoard, replyToTask, reviewWithCodex, updateBoardGoal } from "./codex-chat.ts";
-import type { BoardActivity, BoardGoal, BoardGoalAction } from "./codex-chat.ts";
+import type { BoardActivity, BoardGoal, BoardGoalAction, ReviewTurn } from "./codex-chat.ts";
 import { boardReviewModeTool, reviewModeCardReply, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
   reviewModeReplyTarget, setReviewModeFromChat, taskChatActions } from "./chat-actions.ts";
 import { autoReviewInstructions, autoReviewReadTools, autoReviewTaskTools, boardActions, boardInstructions, boardMcpTools, boardTools, manualReviewInstructions, reviewerTools, reviewReportProblem } from "./board-actions.ts";
@@ -5377,10 +5377,14 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
           ...(retry?.manual ? ["manual"] : []),
         ]);
         let checkpoint: { binding: string; threadId?: string; candidate?: Partial<ReviewReport>; correctionUsed?: true;
-          turn?: { clientId: string; turnId?: string } } = { binding };
+          turn?: ReviewTurn } = { binding };
         try {
           const saved = readJson(path) as typeof checkpoint;
-          if (saved.binding === binding) checkpoint = saved;
+          const attempt = saved.turn?.skillAttempt;
+          const canRecover = !saved.turn || !evidence.reviewTeam?.skills?.length ||
+            (attempt && typeof saved.threadId === "string" && attempt.agentId === saved.threadId &&
+              typeof attempt.sessionId === "string" && attempt.sessionId.length > 0);
+          if (saved.binding === binding && canRecover) checkpoint = saved;
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
         }

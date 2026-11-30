@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 
 const [fixtureJson, ...flags] = process.argv.slice(2);
 const fixture = JSON.parse(fixtureJson);
-const { role, revision, taskId, project, cli, renderer, log, evidencePath } = fixture;
+const { role, revision, taskId, project, cli, renderer, log, evidencePath, reviewHistory } = fixture;
 const skillId = "inspect-window";
 const childId = randomUUID();
 const turnId = randomUUID();
@@ -158,7 +158,8 @@ async function runExecutor() {
   } });
 }
 
-async function runReviewer() {
+async function runReviewer(clientUserMessageId) {
+  assert.ok(clientUserMessageId, "The application must assign a client ID to the checkpointed reviewer turn");
   await board("expert_verify_skills", { revision }, "SKILL_USE_REQUIRED");
   if (role === "review") {
     const item = {
@@ -184,7 +185,7 @@ async function runReviewer() {
   } else {
     record(`Reviewer through reviewWithCodex did not perform the action; thread ${threadId}.`);
   }
-  event("completed", {
+  const answer = {
     id: randomUUID(), type: "agentMessage", phase: "final_answer", text: JSON.stringify({
       summary: "Verified",
       findings: [],
@@ -193,7 +194,12 @@ async function runReviewer() {
       verifyRisk: false,
       ownerQuestion: null,
     }),
-  });
+  };
+  event("completed", answer);
+  writeFileSync(reviewHistory, JSON.stringify({
+    threadId, id: turnId, status: "completed", completedAt: Date.now() / 1000, itemsView: "full",
+    items: [{ type: "userMessage", clientId: clientUserMessageId }, answer],
+  }));
 }
 
 async function reply({ id, method, params }) {
@@ -220,7 +226,7 @@ async function reply({ id, method, params }) {
     assert.match(instructions, /Loaded board skill inspect-window/);
     assert.match(instructions, /desktop_fixture\.inspect_window/);
     assert.ok(instructions.includes(role.startsWith("review") ? "fixture-review" : "fixture-lead"));
-    record(`${role}: ${method} delivered the exact loaded procedure to thread ${threadId}.`);
+    record(`${role}: ${method} delivered the exact loaded procedure to thread ${threadId} in provider process ${process.pid}.`);
     result = {
       thread: { id: threadId },
       approvalPolicy: params.approvalPolicy,
@@ -240,11 +246,20 @@ async function reply({ id, method, params }) {
   } else if (method === "thread/items/list") {
     assert.equal(params.threadId, childId);
     result = { data: [...childItems.values()].reverse(), nextCursor: null };
+  } else if (method === "thread/turns/list") {
+    assert.match(role, /^review-recover/);
+    assert.equal(params.threadId, threadId);
+    assert.equal(params.itemsView, "full");
+    const saved = JSON.parse(readFileSync(reviewHistory, "utf8"));
+    assert.equal(saved.threadId, threadId);
+    record(`${role}: thread/turns/list returned completed turn ${saved.id} in provider process ${process.pid}.`);
+    result = { data: [saved], nextCursor: null };
   } else if (method === "turn/start") {
+    assert.ok(!role.startsWith("review-recover"), "A completed checkpoint must be recovered without starting a turn");
     send({ id, result: { turn: { id: turnId, status: "inProgress" } } });
     send({ method: "turn/started", params: { threadId, turn: { id: turnId, status: "inProgress" } } });
     if (role === "lead") await runExecutor();
-    else await runReviewer();
+    else await runReviewer(params.clientUserMessageId);
     send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed" } } });
     return;
   }
