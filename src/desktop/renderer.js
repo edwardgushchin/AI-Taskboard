@@ -1508,8 +1508,8 @@ function codexTaskAction(task) {
   const newThread = task.status === "blocked" && /already has an active writer/i.test(task.blocked?.reason ?? "");
   const missingThread = task.status === "blocked" && task.codexThreadId &&
     task.blocked?.reason === "no rollout found for thread id " + task.codexThreadId;
-  const resumeWithFullAccess = task.status === "blocked" && task.executorFullAccess && !newThread && !missingThread;
   const retryExecutor = task.status === "blocked" && task.blocked?.retryExecutor;
+  const resumeWithFullAccess = task.status === "blocked" && task.executorFullAccess && !newThread && !missingThread && !retryExecutor;
   if (task.status !== "ready" && task.status !== "in_progress" && !newThread && !missingThread && !resumeWithFullAccess && !retryExecutor) return null;
   const label = resumeWithFullAccess ? t("ui.continue_with_full_access_18d73ae8")
     : newThread ? t("ui.continue_in_a_new_chat_7364ce62") : retryExecutor ? t("ui.retry_executor_launch") : missingThread || task.status === "in_progress" || task.git
@@ -1602,6 +1602,13 @@ function scheduleLaneFit() {
     laneFitFrame = undefined;
     fitLanes(boardLanes.values());
   });
+}
+
+function activeLaneTasks(snapshot, state) {
+  return new Set([
+    ...(snapshot.runningTasks ?? []),
+    ...(state === "review" ? Object.keys(snapshot.reviewingTasks ?? {}) : []),
+  ]);
 }
 
 function laneTools(state, title, tasks, total, count, content) {
@@ -1718,8 +1725,7 @@ function laneTools(state, title, tasks, total, count, content) {
       (!selected.size || task.tags.some(name => selected.has(tagKey(name)))));
     activeCount = 0;
     if (!manualBoard() && (state === "in_progress" || state === "review")) {
-      const active = new Set([...(frame.runningTasks ?? []),
-        ...(state === "review" ? Object.keys(frame.reviewingTasks ?? {}) : [])]);
+      const active = activeLaneTasks(frame, state);
       matching.sort((a, b) => Number(active.has(b.id)) - Number(active.has(a.id)));
       activeCount = matching.filter(task => active.has(task.id)).length;
     }
@@ -1836,17 +1842,31 @@ function recentlyUpdatedFirst(a, b) {
     b.id.localeCompare(a.id, "en", { numeric: true });
 }
 
-function cardLayoutChanges(previousBoard, tasks) {
-  const previousTasks = new Map(previousBoard.tasks.map(task => [task.id, task]));
-  const archivedIds = new Set(previousBoard.archived.map(task => task.id));
+function cardLayoutChanges(previousFrame, nextFrame) {
+  const previousTasks = new Map(previousFrame.board.tasks.map(task => [task.id, task]));
+  const archivedIds = new Set(previousFrame.board.archived.map(task => task.id));
+  const activity = new Map();
+  if (!manualBoard()) {
+    for (const state of ["in_progress", "review"]) {
+      activity.set(state, {
+        before: activeLaneTasks(previousFrame, state),
+        after: activeLaneTasks(nextFrame, state),
+      });
+    }
+  }
   const affected = new Set();
   const added = [];
-  for (const task of tasks) {
+  for (const task of nextFrame.board.tasks) {
     const previous = previousTasks.get(task.id);
     const from = previous?.status;
     const to = task.status;
     if (from === to) {
-      if (taskChangeTime(previous) !== taskChangeTime(task)) affected.add(to);
+      const active = activity.get(to);
+      if (taskChangeTime(previous) !== taskChangeTime(task) ||
+          Boolean(previous.schedule) !== Boolean(task.schedule) ||
+          active?.before.has(task.id) !== active?.after.has(task.id)) {
+        affected.add(to);
+      }
       continue;
     }
     if (from !== undefined) affected.add(from);
@@ -7083,7 +7103,7 @@ function update(next) {
   if (projectChanged) byId("board-composer").firstChild?.suspendBoardView?.();
   let cardLayout;
   if (!projectChanged && frame.board && next.board && !archiveView && !reducedMotion.matches && !document.hidden) {
-    cardLayout = cardLayoutChanges(frame.board, next.board.tasks);
+    cardLayout = cardLayoutChanges(frame, next);
     // Read old card positions before status, chat, and board updates change the DOM.
     cardLayout.moves = captureCardMoves(cardLayout.affectedLanes);
   }
@@ -7126,10 +7146,20 @@ function update(next) {
   }
   if (Array.isArray(next.tabs)) {
     const openProjects = new Map(next.tabs.map(tab => [tab.path, tab.expertCatalogVersion]));
+    const dialogueBusyByProject = new Map(next.activeAgents?.details?.map(board => [board.path, board.managerBusy]));
     for (const [project, view] of boardViews) {
-      if (openProjects.has(project)) continue;
-      view.composer[0]?.dispose?.();
-      boardViews.delete(project);
+      const composer = view.composer[0];
+      if (!openProjects.has(project)) {
+        composer?.dispose?.();
+        boardViews.delete(project);
+        continue;
+      }
+      if (project === next.project) continue;
+      const busy = dialogueBusyByProject.get(project);
+      if (busy === undefined || !composer) continue;
+      // A writer in another process may release the dialogue while this tab is hidden.
+      composer.updateManagerBusy(busy);
+      if (!busy) composer.updateManagerRun(null);
     }
     let refreshExpertNames = false;
     for (const [project, catalog] of taskExpertCatalog) {

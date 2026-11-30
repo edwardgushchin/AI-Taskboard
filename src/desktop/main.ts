@@ -435,7 +435,7 @@ function frame(state: ProjectTab) {
       const failedRevision = subscriptions.get(state.project ?? "")?.failedDiscussionStarts?.get(task.id);
       return task.status === "in_progress" && ((task.discussionReturn !== undefined && (failedRevision ?? -1) < task.revision) ||
         sharedRuns.some(entry => matchesQueuedExecutor(entry, task) &&
-          (!entry.quotaPaused || entry.reviewReturn || entry.earlyLaunch || entry.writeProbeRetry ||
+          (!entry.quotaPaused || entry.reviewReturn || entry.earlyLaunch || entry.manualRetry || entry.writeProbeRetry ||
             entry.routingRetryAt || quotaWait || state.board?.settings.autoMode))) &&
         !runningTasks.has(key) && !replyingTasks.has(key) && !sharedRuns.some(entry => entry.kind === "slot" && entry.task === task.id);
     }).map(task => task.id),
@@ -2468,7 +2468,7 @@ function nextDeferredExecutor(board: Board, watch: BoardWatch, available: { exec
   const candidates: DeferredCandidate[] = [];
   const now = Date.now();
   for (const entry of agentSlots.entries(project)) {
-    const { task: id, revision, quotaPaused, reviewReturn, earlyLaunch, writeProbeRetry, routingRetryAt } = entry;
+    const { task: id, revision, quotaPaused, reviewReturn, earlyLaunch, manualRetry, writeProbeRetry, routingRetryAt } = entry;
     if (entry.kind !== "queue" || !id || revision === undefined || attempted.has(id)) continue;
     const task = tasks.find(task => task.id === id);
     // The queue can be saved before the snapshot sees the new card revision.
@@ -2478,7 +2478,7 @@ function nextDeferredExecutor(board: Board, watch: BoardWatch, available: { exec
       notifyRunChange(project);
       continue;
     }
-    if (task.expertPlanPending || (quotaPaused && !settings.autoMode && !reviewReturn && !earlyLaunch && !writeProbeRetry && !routingRetryAt) ||
+    if (task.expertPlanPending || (quotaPaused && !settings.autoMode && !reviewReturn && !earlyLaunch && !manualRetry && !writeProbeRetry && !routingRetryAt) ||
         Math.max(writeProbeRetry?.notBefore ?? 0, routingRetryAt ?? 0) > now ||
         queuedRecoveryDelay.has(project + "\0" + id) ||
         !available[task.mergeRepair ? "reviewer" : "executor"] || executorBusy(project, id)) continue;
@@ -6397,10 +6397,12 @@ function notifyRunChange(project: string, sharedActivityChanged = false) {
   }
 }
 
-async function recordRunFailure(project: string, id: string, reason: string, condition?: string, revision?: number) {
+async function recordRunFailure(project: string, id: string, reason: string, condition?: string, revision?: number,
+  retryExecutor?: true) {
   const result = await callCli<Task>(project, ["block", id], {
     reason,
     revision,
+    retryExecutor,
     condition: condition ?? t("ui.resolve_the_reported_issue_and_resume_the_task_2b49bf6d"),
   });
   if (!result.ok && result.error.code !== "INVALID_TRANSITION" && result.error.code !== "REVISION_CONFLICT") return result.error.message;
@@ -6448,6 +6450,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
   let restart: import("./board-runtime.ts").RuntimeEntry["restart"];
   let earlyLaunch = false;
   let earlyThreadId: string | undefined;
+  let manualRetry: RuntimeEntry["manualRetry"];
   let writeProbeRetry: RuntimeEntry["writeProbeRetry"];
   let routingRetryAt: number | undefined;
   let rejectedWriteProbeTurn: { revision: number; reason: string } | undefined;
@@ -6580,6 +6583,16 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     }
     const role = current.data.mergeRepair || (resolveConflicts && current.data.status === "review") ? "reviewer" : "executor";
     signal.throwIfAborted();
+    if (manual && !newThread && !resumeWithFullAccess && role === "executor" &&
+        current.data.status === "blocked" && current.data.blocked?.retryExecutor) {
+      const pending = await callCli<{ task: LaunchState }>(project, ["start", id, "--compact"], {
+        revision: revision ?? current.data.revision, actor: "user", launchDetails: true,
+        queueExecutor: true, retryExecutor: true,
+      });
+      if (!pending.ok) return pending;
+      scheduleAgentWork();
+      return { ok: true, data: pending.data.task };
+    }
     const releaseSlot = reserveAgent(project, role, id, queuedRevision, undefined, role === "reviewer" ? "mergeRepair" : undefined);
     release = releaseSlot;
     if (!releaseSlot) {
@@ -6603,6 +6616,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       if (pending.reviewReturn) returnedRevision = task.revision;
       recoveringThreadId = pending.turnRequest?.threadId;
       restart = pending.restart;
+      manualRetry = pending.manualRetry;
       earlyLaunch = Boolean(pending.earlyLaunch);
       earlyThreadId = pending.earlyLaunch
         ? current.data.codexThreadId ?? pending.linkedThread?.codexThreadId : undefined;
@@ -6639,7 +6653,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     let client = await configuredCodex(app.getPath("userData"));
     if (!client) {
       const reason = t("ui.choose_the_codex_executable_in_settings_06a08a7e");
-      if (prepared || recoveringThreadId || restart || earlyLaunch || returnedRevision !== undefined) throw new Error(reason);
+      if (prepared || recoveringThreadId || restart || earlyLaunch || manualRetry || returnedRevision !== undefined) throw new Error(reason);
       await failDiscussionStart("CODEX_UNAVAILABLE", reason);
       return cliFailure("CODEX_UNAVAILABLE", reason);
     }
@@ -6714,7 +6728,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         ...(process.platform === "win32" && client.windowsSandbox === "elevated" ? { isolatedWorktree: true } : {}) });
     if (!started.ok) {
       if (queued && ["BOARD_BUSY", "REVISION_CONFLICT", "INVALID_TRANSITION"].includes(started.error.code)) return started;
-      if (restart || earlyLaunch || returnedRevision !== undefined || writeProbeRetry) {
+      if (restart || earlyLaunch || manualRetry || returnedRevision !== undefined || writeProbeRetry) {
         throw new Error(started.error.code + ": " + started.error.message);
       }
       if (prepared && started.error.code !== "BOARD_BUSY") throw new Error(started.error.message);
@@ -6881,7 +6895,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       if (routingRetryAt !== undefined && !signal.aborted) {
         agentSlots.defer(project, id, undefined, queuedRevision);
       }
-      if (outcome?.routingDiscoveryFailure && routingRetryAt === undefined && role === "executor" &&
+      if (outcome?.routingDiscoveryFailure && !manualRetry && routingRetryAt === undefined && role === "executor" &&
           slotId && !stopRequested && !signal.aborted && !returningDrafts.has(key)) {
         const current = await callCli<LaunchState>(project, ["show", id, "--compact"], { launchDetails: true });
         if (current.ok && current.data.status === "in_progress" && current.data.codexThreadId === codexThreadId &&
@@ -6970,7 +6984,8 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       const diagnostic = stopRequested ? t("ui.the_user_stopped_the_agent_b9949d62") : rejected ? [
         [reviewOutcome, rejected.title.slice(0, 1000)].filter(Boolean).join(" — "), rejected.text.slice(0, 1500), reason, summary,
       ].filter(Boolean).join("\n\n") : reason ?? [incomplete, summary].filter(Boolean).join("\n\n");
-      const failure = await recordRunFailure(project, id, diagnostic, condition, unfinishedRevision);
+      const failure = await recordRunFailure(project, id, diagnostic, condition, unfinishedRevision,
+        manualRetry && reason && !stopRequested ? true : undefined);
       if (failure) publishRunActivity(project, id, [
         { id: "block-error", type: "error", title: "", text: failure, status: "failed" },
       ]);
@@ -7071,12 +7086,12 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     const reason = busy ? t("ui.this_codex_chat_is_already_open_in_another_proce_9d6a0201") + "\n\n" + (error as Error).message : (error as Error).message;
     await saveActivity();
     const condition = busy ? t("ui.continue_in_the_existing_chat_or_stop_work_there_635dd251") : undefined;
-    const failedRevision = returnedRevision ?? (earlyLaunch || writeProbeRetry ? currentRevisionAfterStart : undefined);
+    const failedRevision = returnedRevision ?? (earlyLaunch || manualRetry || writeProbeRetry ? currentRevisionAfterStart : undefined);
     if (failedRevision !== undefined && !signal.aborted) {
       const blocked = await callCli<LaunchState>(project, ["block", id, "--compact"], {
         revision: failedRevision,
         reason,
-        ...(earlyLaunch || writeProbeRetry ? { retryExecutor: true } : {}),
+        ...(earlyLaunch || manualRetry || writeProbeRetry ? { retryExecutor: true } : {}),
         condition: condition ?? t("ui.resolve_the_reported_issue_and_resume_the_task_2b49bf6d"),
       });
       if (blocked.ok) return blocked;
