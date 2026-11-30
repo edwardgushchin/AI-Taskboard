@@ -1257,6 +1257,24 @@ function run(
     updated.reviewReturn = updated.revision;
     deferExecutor(store.location.root, id, { revision: updated.reviewReturn, reviewReturn: true });
   }
+  if (command === "resume" && input.queueExecutor === true) {
+    requireRevision(task, input.revision, true);
+    if (input.actor !== "user" || !task.blocked?.executorStopped || updated.status !== "in_progress") {
+      throw new TaskboardError("INVALID_TRANSITION", "Only a confirmed executor stop can be resumed through this queue.");
+    }
+    if (!deferExecutor(store.location.root, id, { revision: updated.revision }, undefined, true)) {
+      throw new TaskboardError("CHAT_BUSY", "This task already has an active writer.");
+    }
+  }
+  if (command === "block" && updated.blocked?.executorStopped) {
+    const blocked = updated.history.at(-1)!;
+    const interrupted = expertStagesStatus(task, "work").flatMap(({ run }) =>
+      run?.state === "running" ? [{
+        at: blocked.at, action: "expert-stage", actor: "agent" as const,
+        expertStageRun: { ...run, state: "interrupted" as const, result: updated.blocked!.reason },
+      }] : []);
+    updated = { ...updated, history: [...task.history, ...interrupted, blocked] };
+  }
   if (command === "comment") preserveLegacyFirstLaunch(store.location.root, task);
   const saved = store.save(command === "request-changes" && input.actor === "reviewer" ? withReviewerUsage(updated) :
     command === "update" && input.tags !== undefined ? assignTags(store, updated) : updated);

@@ -348,6 +348,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   let rolloutPath: string | null | undefined;
   let control: AgentControl | undefined;
   let stopMail: (() => void) | undefined;
+  let stopRequested = false;
   let interruptTimeout: NodeJS.Timeout | undefined;
   let rolloutCheck: NodeJS.Timeout | undefined;
   const rolloutRead = new AbortController();
@@ -424,6 +425,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   });
   const { request, send } = rpc;
   function interrupt() {
+    if (interruptTimeout) return;
     const reason = signal?.reason instanceof Error ? signal.reason : new Error("The task run was interrupted.");
     const path = rolloutPath;
     const threadId = activeThreadId;
@@ -450,7 +452,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     }
     if (control) {
       void control.interrupt().catch(error => {
-        if (!checkRollout) {
+        if (!checkRollout && !stopRequested && (!turnId || !turns.has(turnId))) {
           rpc.fail(error);
           void stop();
         }
@@ -493,7 +495,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     const budgetStopped = signal?.reason === dailyBudgetInterruption;
     let terminal = turns.get(turnId);
     const threadId = activeThreadId!;
-    if (!terminal && budgetStopped && rolloutPath) {
+    if (!terminal && (budgetStopped || stopRequested) && rolloutPath) {
       terminal = await interruptedTurnInRollout(rolloutPath, threadId, turnId, AbortSignal.timeout(2_000));
     }
     if (terminal) {
@@ -516,7 +518,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
       await worklog.drain();
       await saveUsage();
     }
-    if (failure && signal?.aborted) {
+    if (failure && signal?.aborted && !stopRequested) {
       return {
         reason: signal.reason instanceof Error ? signal.reason.message : "The task run was interrupted.",
         ...(signal.reason === dailyBudgetInterruption && failure.interrupted ? { interrupted: true } : {}),
@@ -701,8 +703,18 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     tokens.save(completedUsage ?? startedUsage, onTokenUsage);
     clearTimeout(timeout);
     if (turn.status !== "inProgress") turns.set(turn.id, turn);
-    return { threadId, completion: releaseProvider.run(() => monitor(turn.id)), ...control,
-      ...(recovered ? { recovered: true as const } : {}) };
+    const completion = releaseProvider.run(() => monitor(turn.id));
+    return {
+      threadId, completion, steer: control.steer,
+      async interrupt() {
+        if (!turns.has(turn.id) && !stopRequested) {
+          stopRequested = true;
+          interrupt();
+        }
+        await completion;
+      },
+      ...(recovered ? { recovered: true as const } : {}),
+    };
   } catch (error) {
     try { worklog.finish(); }
     finally {

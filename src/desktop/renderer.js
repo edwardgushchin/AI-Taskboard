@@ -1510,8 +1510,11 @@ function codexTaskAction(task) {
     task.blocked?.reason === "no rollout found for thread id " + task.codexThreadId;
   const resumeWithFullAccess = task.status === "blocked" && task.executorFullAccess && !newThread && !missingThread;
   const retryExecutor = task.status === "blocked" && task.blocked?.retryExecutor;
-  if (task.status !== "ready" && task.status !== "in_progress" && !newThread && !missingThread && !resumeWithFullAccess && !retryExecutor) return null;
-  const label = resumeWithFullAccess ? t("ui.continue_with_full_access_18d73ae8")
+  const executorStopped = task.status === "blocked" && task.blocked?.executorStopped;
+  if (task.status !== "ready" && task.status !== "in_progress" && !newThread && !missingThread &&
+      !resumeWithFullAccess && !retryExecutor && !executorStopped) return null;
+  const label = executorStopped ? t("ui.continue_06e52fca")
+    : resumeWithFullAccess ? t("ui.continue_with_full_access_18d73ae8")
     : newThread ? t("ui.continue_in_a_new_chat_7364ce62") : retryExecutor ? t("ui.retry_executor_launch") : missingThread || task.status === "in_progress" || task.git
     ? t("ui.continue_06e52fca")
     : t("ui.send_to_work_1c1a04e6");

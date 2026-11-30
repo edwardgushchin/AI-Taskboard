@@ -255,8 +255,10 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
     '    }',
     '    setTimeout(() => send({ id, result: { turnId: params.expectedTurnId } }), params.input[0].text === "first" ? 20 : 0); return;',
     '  }',
-    '  send({ id, result });',
-    '  if (method === "turn/interrupt") send({ method: "turn/completed", params: { threadId: thread, turn: { id: params.turnId, status: "interrupted", error: { message: "Turn interrupted" } } } });',
+    '  if (method !== "turn/interrupt" || outcome !== "interrupt-terminal-only") send({ id, result });',
+    '  if (method === "turn/interrupt" && outcome !== "interrupt-ack-only") {',
+    '    send({ method: "turn/completed", params: { threadId: thread, turn: { id: params.turnId, status: "interrupted", error: { message: "Turn interrupted" } } } });',
+    '  }',
 
     '  if (method === "turn/start") {',
     '    if (outcome === "authored-worklog" || outcome === "resumed") {',
@@ -303,7 +305,7 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
     '        params: { name: "check_wait", arguments: { path: "check-finished.marker", timeoutSeconds: 3 } } }) });',
     '      fs.writeFileSync(capture + ".check", (await response.json()).result.content[0].text);',
     '    }',
-    '    if (outcome === "control") return;',
+    '    if (outcome === "control" || outcome.startsWith("interrupt-")) return;',
     '    if (outcome === "access-switch") {',
     '      const url = flags.find(flag => flag.startsWith("mcp_servers.ai_taskboard=")).match(/http[^"]+/)[0];',
     '      const headers = { authorization: "Bearer " + process.env.AI_TASKBOARD_MCP_TOKEN };',
@@ -545,6 +547,14 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
   assert.equal(controls[1].params.clientUserMessageId, "owner-reply");
   assert.deepEqual(controls[1].params.input[1], { type: "localImage", path: "extra.png" });
   assert.deepEqual(controls.at(-1).params, { threadId: thread, turnId: "turn-1" });
+  const terminalOnly = await launch("interrupt-terminal-only");
+  await terminalOnly.interrupt();
+  assert.equal((await terminalOnly.completion)?.interrupted, true);
+  const ackOnly = await launch("interrupt-ack-only");
+  await Promise.all([ackOnly.interrupt(), ackOnly.interrupt()]);
+  assert.equal((await ackOnly.completion)?.unconfirmed, true);
+  const ackRequests = JSON.parse(readFileSync(capture, "utf8")).requests;
+  assert.equal(ackRequests.filter(({ method }: { method: string }) => method === "turn/interrupt").length, 1);
   assert.equal((await callCli(folder, ["settings"], { reviewMode: "human" })).ok, true);
   const resumed = await startCodexRun({ ...client("resumed"), windowsSandbox: "elevated" }, folder, worktree, {
     ...task, codexThreadId: thread, feedback: "Check the CSV header.", summary: "Created the report.", nextStep: "Verify the report.",
@@ -761,10 +771,10 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
         { reason: "The Codex process closed.", disconnected: true, unconfirmed: true });
   }
   const interrupted = await launch("control");
-  await interrupted.interrupt();
   assert.equal(activeRunSummary().total, 1);
-  assert.deepEqual(await interrupted.completion, { reason: "Turn interrupted", interrupted: true });
+  await interrupted.interrupt();
   assert.equal(activeRunSummary().total, 0);
+  assert.deepEqual(await interrupted.completion, { reason: "Turn interrupted", interrupted: true });
   const card = await callCli<{ id: string; createdAt: string }>(folder, ["create"], plannedDraft({
     title: "Verify UI", criteria: ["Run the required UI check."], workingDirectory: folder,
   }));

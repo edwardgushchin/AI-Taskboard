@@ -1280,6 +1280,7 @@ async function stopChat(project: string, id: string) {
   if (!active) return cliFailure("CHAT_NOT_RUNNING", t("ui.the_agent_is_no_longer_running_72c32478"));
   try {
     await active.control.interrupt();
+    if (launch && runningTasks.has(key)) await launch.done;
     return { ok: true as const, data: null };
   } catch (error) {
     return cliFailure("CHAT_STOP_FAILED", (error as Error).message);
@@ -6538,6 +6539,14 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     if (current.data.status === "blocked" && current.data.blocked?.unconfirmedTurn) {
       return cliFailure("INVALID_TRANSITION", current.data.blocked.condition);
     }
+    if (manual && !newThread && current.data.status === "blocked" && current.data.blocked?.executorStopped) {
+      const resumed = await callCli<LaunchState>(project, ["resume", id, "--compact"], {
+        revision: revision ?? current.data.revision, actor: "user", queueExecutor: true,
+        reason: t("ui.resume_the_task_to_continue_the_interrupted_run_f31481d2"),
+      });
+      if (resumed.ok) scheduleAgentWork();
+      return resumed;
+    }
     currentRevisionAfterStart = current.data.revision;
     if (revisionRequest) {
       const task = current.data;
@@ -6901,6 +6910,29 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         await saveActivity();
         return;
       }
+      if (stopRequested || outcome?.unconfirmed) {
+        const confirmedStop = stopRequested && !outcome?.unconfirmed;
+        const reason = confirmedStop ? t("ui.the_user_stopped_the_agent_b9949d62") :
+          [t("ui.executor_turn_unconfirmed"), outcome?.reason].filter(Boolean).join("\n\n");
+        activity.set("executor-stop", {
+          id: "executor-stop", type: "error", status: confirmedStop ? "interrupted" : "failed", title: "", text: reason,
+        });
+        await saveActivity(confirmedStop);
+        if (!returningDrafts.has(key) && (stopRequested || !signal.aborted)) {
+          const result = await callCli<LaunchState>(project, ["block", id, "--compact"], {
+            reason,
+            condition: t(confirmedStop ? "ui.resume_the_task_to_continue_the_interrupted_run_f31481d2" :
+              "ui.write_probe_recovery_condition"),
+            ...(confirmedStop ? { executorStopped: true } : { unconfirmedTurn: true }),
+          });
+          if (!result.ok && result.error.code !== "INVALID_TRANSITION") {
+            publishRunActivity(project, id, [
+              { id: "block-error", type: "error", title: "", text: result.error.message, status: "failed" },
+            ]);
+          }
+        }
+        return;
+      }
       const reason = outcome?.reason;
       const items = [...activity.values()];
       // Some tool rejections reach the agent's reply but do not fail the App Server turn.
@@ -6911,10 +6943,9 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       const timedOut = rejected?.status === "timedOut";
       const reviewOutcome = timedOut ? t("ui.access_review_timed_out_f75f5c3b") :
         t("ui.access_denied_by_auto_review_31f82227");
-      const reconnect = outcome?.disconnected && !continuation.afterDisconnect;
       const accessGranted = !task.fullAccess && !signal.aborted && !stopRequested && executorFullAccess(desktopProfile, project, task);
       let unfinishedRevision: number | undefined;
-      if ((!run.recovered || (restart && !recoveringWriteProbeTurn)) && (accessGranted || reconnect || (!outcome && !task.schedule)) &&
+      if ((!run.recovered || (restart && !recoveringWriteProbeTurn)) && (accessGranted || (!outcome && !task.schedule)) &&
           !signal.aborted && !stopRequested && (!rejected || accessGranted)) {
         const current = await callCli<LaunchState>(project, ["show", id, "--compact"], { launchDetails: true });
         if (current.ok) {
@@ -6929,18 +6960,11 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
           }
           unfinishedRevision = current.data.revision;
           const progressed = current.data.summary !== task.summary || current.data.nextStep !== task.nextStep;
-          if (!stopRequested && !signal.aborted && (accessGranted || reconnect || progressed || !continuation.withoutProgress)) {
-            const nextContinuation = accessGranted ? {} : reconnect
-              ? { ...continuation, afterDisconnect: true } : { withoutProgress: !progressed };
+          if (!stopRequested && !signal.aborted && (accessGranted || progressed || !continuation.withoutProgress)) {
+            const nextContinuation = accessGranted ? {} : { withoutProgress: !progressed };
             retry = { revision: unfinishedRevision, continuation: nextContinuation,
               reason: accessGranted ? t("ui.continuing_with_access_granted_by_the_board_2a1188f9") : reason ?? incomplete };
           }
-        }
-        if (retry && reconnect && !accessGranted) {
-          activity.set("connection-lost", {
-            id: "connection-lost", type: "error", status: "failed", title: "",
-            text: t("ui.the_codex_connection_closed_the_board_will_try_t_29d2f180"),
-          });
         }
       }
       if (outcome?.interrupted && !accessGranted && !signal.aborted && !stopRequested && !rejected) {

@@ -55,7 +55,7 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
   const subscriptions = new Map<string, any>();
   const savedSettings = new Map<string, Partial<import("../src/cli/model.ts").BoardSettings>>();
   const previousTurn = { status: "completed", completedAt: 1 as number | null, reads: 0 };
-  type Completion = { reason: string; disconnected?: boolean; interrupted?: boolean } | undefined;
+  type Completion = { reason: string; disconnected?: boolean; interrupted?: boolean; unconfirmed?: boolean } | undefined;
   const completion = Promise.withResolvers<Completion>();
   const retryCompletion = Promise.withResolvers<Completion>();
   const finalCompletion = Promise.withResolvers<Completion>();
@@ -236,7 +236,7 @@ test("launch uses saved limits when the watch still has the previous value", asy
   }
 });
 
-test("merge conflict repair and its reconnect use reviewer capacity while the executor pool is full", async () => {
+test("merge conflict repair and its next turn use reviewer capacity while the executor pool is full", async () => {
   const f = fixture("disconnect");
   const taskLimits = { executor: 1, reviewer: 1 };
   f.savedSettings.set("project", { taskLimits });
@@ -250,7 +250,7 @@ test("merge conflict repair and its reconnect use reviewer capacity while the ex
   assert.equal((await repair()).ok, true);
   assert.equal(f.slots.available("project", "reviewer", taskLimits), 0);
   assert.equal(f.slots.available("project", "executor", taskLimits), 0);
-  f.completion.resolve({ disconnected: true, reason: "Connection lost" });
+  f.completion.resolve(undefined);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(f.launched.length, 2);
   assert.equal(f.slots.available("project", "reviewer", taskLimits), 0);
@@ -580,20 +580,21 @@ test("a recovered turn keeps its result without starting another turn", async ()
   }
 });
 
-test("an executor reconnects once to the same chat after the App Server closes", async () => {
-  const disconnected = { reason: "The Codex process closed.", disconnected: true };
+test("an unconfirmed App Server disconnect blocks duplicate launches and releases the slot", async () => {
+  const disconnected = { reason: "The Codex process closed.", disconnected: true, unconfirmed: true };
   const f = fixture("disconnect");
   f.task.status = "in_progress";
   assert.equal((await f.runtime.launchTask("project", f.task.id)).ok, true);
   f.completion.resolve(disconnected);
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(f.launched.length, 2);
-  assert.ok(f.launched.every(task => task.codexThreadId === previousThread && task.git.worktree === "worktree"));
-  assert.equal(f.task.status, "in_progress");
-  f.retryCompletion.resolve(disconnected);
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(f.launched.length, 2);
+  assert.equal(f.launched.length, 1);
   assert.equal(f.task.status, "blocked");
+  assert.equal(f.task.blocked?.unconfirmedTurn, true);
+  assert.equal(f.task.codexThreadId, previousThread);
+  assert.equal(f.task.git?.worktree, "worktree");
+  assert.equal(f.slots.entries("project").length, 0);
+  assert.equal((await f.runtime.launchTask("project", f.task.id)).error.code, "INVALID_TRANSITION");
+  assert.equal(f.launched.length, 1);
   assert.equal(f.runtime.projectOperations.size, 0);
 });
 
@@ -616,10 +617,11 @@ test("the board leaves submitted or explicitly stopped work alone after a discon
     assert.equal((await f.runtime.launchTask("project", f.task.id)).ok, true);
     if (stop) await f.runtime.activeAgents.get("project\0" + f.task.id).control.interrupt();
     else f.task.status = "review";
-    f.completion.resolve({ reason: "The Codex process closed.", disconnected: true });
+    f.completion.resolve({ reason: "The Codex process closed.", disconnected: true, unconfirmed: true });
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(f.launched.length, 1);
     assert.equal(f.task.status, stop ? "blocked" : "review");
+    assert.equal(f.task.blocked?.unconfirmedTurn, stop ? true : undefined);
     assert.equal(f.runtime.projectOperations.size, 0);
   }
 });
@@ -671,11 +673,11 @@ test("closing a project leaves its tasks resumable during launch and execution",
   }
 });
 
-test("closing a project during reconnection does not turn the aborted retry into a blocker", async () => {
+test("closing a project during continuation does not turn the aborted launch into a blocker", async () => {
   const f = fixture("closing-on-retry");
   f.task.status = "in_progress";
   assert.equal((await f.runtime.launchTask("project", f.task.id)).ok, true);
-  f.completion.resolve({ reason: "The Codex process closed.", disconnected: true });
+  f.completion.resolve(undefined);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(f.launched.length, 2);
   assert.equal(await f.runtime.confirmProjectClose({ window: {} }, [{ project: "project" }]), true);
