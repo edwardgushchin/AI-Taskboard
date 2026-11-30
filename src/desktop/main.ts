@@ -1871,7 +1871,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
         awaitingOwnerAnswer: task.awaitingOwnerAnswer, tags: task.tags, priority: task.priority,
         subtasks: task.subtasks, dependencies: task.dependencies, milestone: task.milestone, dueDate: task.dueDate,
         schedule: task.schedule, workingDirectory: task.workingDirectory, execution: task.execution, expertTeam: task.expertTeam,
-        summary: task.summary, nextStep: task.nextStep },
+        expertPlanReview: task.expertPlanReview, summary: task.summary, nextStep: task.nextStep },
       dependencyContext: context,
       managerReplies,
       history: (automatic ? task.history : task.history.slice(0, last)).map((event, index) => ({

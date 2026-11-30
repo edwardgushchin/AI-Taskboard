@@ -2594,6 +2594,68 @@ test("the exact reset-list clarification updates the brief in draft, work and re
   }
 });
 
+test("a draft plan wait survives an incomplete reassessment and queues a fresh confirmation after success", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const draft: Task = cli(root, ["create"], { title: "Export report" });
+  const id = draft.id;
+  const edited: Task = cli(root, ["update", id], { description: "Export the weekly report." });
+  const start = (task: Task): Task => cli(root, ["draft-discussion", id], {
+    revision: task.revision,
+    phase: "running",
+  });
+  const reply = {
+    actor: "agent",
+    model: "fixture",
+    effort: "low",
+    text: "Waiting for the expert plan.",
+    draftDiscussion: true,
+    awaitingAnswer: true,
+    awaitingOwnerAnswer: false,
+  };
+  const running = start(edited);
+  cli(root, ["chat", id], {
+    ...reply,
+    revision: running.revision,
+    awaitingExpertPlan: "true",
+  }, "INVALID_INPUT");
+  const waiting: Task = cli(root, ["chat", id], {
+    ...reply,
+    revision: running.revision,
+    awaitingExpertPlan: true,
+  });
+  assert.equal(waiting.expertPlanReview?.awaitingDraftDiscussion, true);
+  assert.equal(waiting.draftDiscussion, undefined);
+  assert.equal(cli(root, ["show", id, "--compact"]).questionAudience, "manager");
+  const reassess = ["expert-reassess", id];
+  const missing: Task = cli(root, reassess, {
+    revision: waiting.revision,
+    outcome: "missing",
+    reason: "Still waiting for a reviewer.",
+  });
+  assert.equal(missing.expertPlanReview?.awaitingDraftDiscussion, true);
+  assert.equal(missing.draftDiscussion, undefined);
+
+  const decision = { outcome: "editorial", reason: "The existing plans already cover the weekly report." };
+  cli(root, reassess, { ...decision, revision: waiting.revision }, "REVISION_CONFLICT");
+  const queued: Task = cli(root, reassess, { ...decision, revision: missing.revision });
+  assert.equal(queued.expertPlanReview, undefined);
+  assert.equal(queued.draftDiscussion?.phase, "queued");
+  cli(root, ["approve", id], { revision: queued.revision }, "TASK_AWAITING_ANSWER");
+  cli(root, reassess, { ...decision, revision: queued.revision }, "INVALID_TRANSITION");
+  const current = start(queued);
+  const confirmed: Task = cli(root, ["chat", id], {
+    ...reply,
+    revision: current.revision,
+    text: "Ready to approve the weekly report.",
+    awaitingAnswer: false,
+  });
+  assert.equal(confirmed.status, "draft");
+  assert.equal(confirmed.draftConfirmed, true);
+  assert.equal(confirmed.draftDiscussion, undefined);
+  assert.equal(cli(root, ["approve", id], { revision: confirmed.revision }).status, "ready");
+});
+
 test("expert reassessment waits for the current brief and applies new assignments at the next start", async t => {
   const root = fixture(t);
   cli(root, ["init"]);

@@ -1,4 +1,4 @@
-import { taskReviewMode, member, object, strings, text, number, record, requireRevision, requireState, reviewsAcceptanceRepair, TaskboardError, usesIndependentReviewer } from "./model.ts";
+import { taskReviewMode, invalidateDraftDiscussion, member, object, strings, text, number, record, requireRevision, requireState, reviewsAcceptanceRepair, TaskboardError, usesIndependentReviewer } from "./model.ts";
 import type { BoardSettings, ExpertPhase, ReviewSkillAttempt, SkillCheck, StageOutputSchema, Task, TaskEvent } from "./model.ts";
 import type { BoardStore } from "./storage.ts";
 import { exists } from "./storage.ts";
@@ -7,7 +7,7 @@ import { isManual } from "./manual-board.ts";
 import { readExpert } from "./experts.ts";
 import { readTask } from "./archive.ts";
 import { artifactSource } from "./artifacts.ts";
-import { activeManagerQuestion, currentReviewApproval, draftDependencyDecision, draftDependencySubject, draftManagerQuestion, draftManagerReply, pendingDraftDependency } from "./task-messages.ts";
+import { activeManagerQuestion, currentReviewApproval, draftDependencyDecision, draftDependencySubject, draftManagerQuestion, draftManagerReply, pendingDraftDependency, taskQuestionAudience } from "./task-messages.ts";
 import { runtimeEntries } from "../desktop/board-runtime.ts";
 import { changeTask } from "./tasks.ts";
 import { isDeepStrictEqual } from "node:util";
@@ -293,6 +293,19 @@ export function reassessExpertPlan(store: BoardStore, id: string, input: Record<
     expertTeam: { ...candidate, work: deferWork ? current?.work : candidate.work },
     nextExpertWork: deferWork ? candidate.work : undefined,
   }, "expert-plan-reviewed", "manager", task.status, reason);
+  if (task.status === "draft") {
+    const audience = taskQuestionAudience(task);
+    // Older replies used the general waiting flag without a dedicated plan marker.
+    const legacyPlanWait = task.awaitingAnswer === true && task.awaitingOwnerAnswer === false && !audience;
+    if (audience !== "owner" && (task.expertPlanReview.awaitingDraftDiscussion || legacyPlanWait ||
+        (task.awaitingAnswer !== true && !audience))) {
+      // An active writer still owns its slot, but can no longer save an answer for the old plan.
+      updated = invalidateDraftDiscussion({
+        ...updated,
+        draftDiscussion: { phase: "queued", managerReply: task.draftDiscussion?.managerReply },
+      });
+    }
+  }
   if (outcome === "reviewed" && !deferWork) {
     updated.history.at(-1)!.expertWorkRecheck = true;
   }

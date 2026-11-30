@@ -18,15 +18,17 @@ const revisionOnly = process.argv.includes("--revision-only");
 const approvalOnly = process.argv.includes("--approval-only");
 const handoffOnly = process.argv.includes("--handoff-only");
 const handoffBaseline = process.argv.includes("--expect-handoff-gap");
+const planOnly = process.argv.includes("--plan-only");
+const planBaseline = process.argv.includes("--expect-plan-gap");
 const { scratch, artifacts } = electronCheck(import.meta.url, "draft-discussion", clarificationComparison ? 1200000 : 240000,
-  live || creationOnly || revisionOnly || handoffOnly ? [[]] : [["--first-pass"], ["--restart"]]);
+  live || creationOnly || revisionOnly || handoffOnly || planBaseline ? [[]] : [["--first-pass"], ["--restart"]]);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog, ipcMain } = require("electron");
 const restart = process.argv.includes("--restart");
 const project = join(scratch, "board");
 const manual = join(scratch, "personal");
 const profile = join(scratch, "profile");
-const evidence = join(approvalOnly ? scratch : artifacts, "draft-discussion.json");
+const evidence = join(approvalOnly || planOnly ? scratch : artifacts, "draft-discussion.json");
 const cliPath = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
 const cli = (args, input, root = project, error, { nodeArgs = [], env } = {}) => {
   const result = spawnSync(process.env.TASKBOARD_CHECK_NODE, [
@@ -95,6 +97,12 @@ const legacyTitle = "Черновик с подтверждением в ста�
 let releaseLegacyNeutral;
 const handoffTurns = new Map();
 const historyGates = new Map();
+const planGates = new Map();
+const planWait = "Жду, пока менеджер пересмотрит экспертный план.";
+const planOwnerQuestion = "Куда сохранить отчёт?";
+const planRevisedBrief = "Подготовить итоговый отчёт в указанном каталоге.";
+const planOwnerTitle = "Черновик с вопросом о каталоге";
+const planRaceTitle = "Черновик с параллельной правкой";
 globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images, _commentary, action, _scratch,
   _limit, _usage, onControl, _signal, id, _activity, mode) => {
   const context = JSON.parse(prompt);
@@ -114,6 +122,25 @@ globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images,
   calls.push({ context, configured, mode, images: images.map(path => readFileSync(path).toString("base64")),
     documents: context.attachments.filter(file => file.path && file.name.endsWith(".txt")).map(file => readFileSync(file.path, "utf8")) });
   const request = context.latestUserMessage?.text;
+  if (planOnly) {
+    assert.equal(mode, "initial");
+    const { task } = context;
+    const revised = task.description === planRevisedBrief;
+    if (!revised) return { text: JSON.stringify({ questions: "", awaitingOwnerAnswer: false }) };
+    const ownerQuestion = task.title === planOwnerTitle;
+    const reassessed = task.expertTeam.work.lead === "desktop-qa";
+    if (!reassessed) {
+      const questions = ownerQuestion ? planOwnerQuestion : planWait;
+      return { text: JSON.stringify({ questions, awaitingOwnerAnswer: ownerQuestion, awaitingExpertPlan: true }) };
+    }
+    if (task.title === planRaceTitle && task.priority !== "high") {
+      const gate = Promise.withResolvers();
+      planGates.set(id, gate);
+      await gate.promise;
+      return { text: JSON.stringify({ questions: "Устаревший вопрос из прежней ревизии", awaitingOwnerAnswer: true }) };
+    }
+    return { text: JSON.stringify({ questions: "", awaitingOwnerAnswer: false }) };
+  }
   if (handoffOnly) {
     const finish = Promise.withResolvers();
     const turn = { finish, mode, request, activity: _activity };
@@ -266,7 +293,7 @@ try {
   require(entry);
   await until(() => BrowserWindow.getAllWindows().length > 0, "window");
   const window = BrowserWindow.getAllWindows()[0];
-  const viewport = handoffOnly ? [1440, 900] : [1280, approvalOnly ? 900 : 800];
+  const viewport = handoffOnly || planOnly ? [1440, 900] : [1280, approvalOnly ? 900 : 800];
   window.setContentSize(...viewport);
   const evaluate = code => window.webContents.executeJavaScript(code);
   await until(() => evaluate("Boolean(window.taskboard && document.querySelector('#app-menu button'))"), "renderer");
@@ -318,11 +345,187 @@ try {
     await evaluate("document.fonts.ready.then(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))))");
     const image = await window.webContents.capturePage();
     assert.deepEqual(window.getContentSize(), viewport);
-    if (handoffOnly) {
+    if (handoffOnly || planOnly) {
       assert.deepEqual(image.getSize(), { width: viewport[0], height: viewport[1] });
     }
     writeFileSync(join(artifacts, name), image.toPNG());
   };
+  if (planOnly) {
+    const { registerRuntime, runtimeEntries } = await import("../src/desktop/board-runtime.ts");
+    const approvedLabel = localization.text("ui.approve_535c27a7", {}, "ru");
+    const approvalButton = `[...document.querySelectorAll('#sheet[open] button')]
+      .find(button => button.textContent.trim() === ${JSON.stringify(approvedLabel)} &&
+        !button.disabled && button.checkVisibility())`;
+    const available = (run = evaluate) => run(`Boolean(${approvalButton})`);
+    const visibleReply = (text, run = evaluate) => run(`[...document.querySelectorAll('#sheet[open] .chat-entry')]
+      .some(entry => entry.checkVisibility() && entry.textContent.includes(${JSON.stringify(text)}))`);
+    const attempts = id => calls.filter(call => call.context.task.id === id);
+    const awaiting = async title => {
+      const draft = cli(["create"], plannedDraft({ title, execution: settings }));
+      await waitReady(draft.id);
+      cli(["update", draft.id], { revision: show(draft.id).revision, description: planRevisedBrief });
+      await waitReply(draft.id, 2);
+      const waiting = show(draft.id);
+      assert.equal(waiting.awaitingAnswer, true);
+      assert.equal(waiting.awaitingOwnerAnswer, title === planOwnerTitle);
+      assert.equal(waiting.draftDiscussion, undefined);
+      assert.equal(messages(waiting).at(-1).text, title === planOwnerTitle ? planOwnerQuestion : planWait);
+      if (!planBaseline) assert.equal(waiting.expertPlanReview.awaitingDraftDiscussion, true);
+      return waiting;
+    };
+    const reassess = (task, revision = task.revision, error) => {
+      const phase = { lead: "desktop-qa", reason: "Проверить работу с итоговым отчётом.", skills: [], stages: [] };
+      return cli(["expert-reassess", task.id], {
+        revision, outcome: "reviewed", reason: "Новая постановка проверена для обеих фаз.",
+        work: phase, review: phase,
+      }, project, error);
+    };
+    const confirm = async (id, count) => {
+      await waitReply(id, 3);
+      await waitReady(id, 3);
+      await until(() => !runtimeEntries(project).some(entry => entry.task === id), "release draft writer " + id);
+      assert.equal(attempts(id).length, count);
+      assert.equal(attempts(id).at(-1).context.task.expertTeam.work.lead, "desktop-qa");
+      assert.equal(attempts(id).at(-1).context.task.expertTeam.review.lead, "desktop-qa");
+    };
+    const testedPaths = [
+      "src/cli/archive.ts", "src/cli/expert-team.ts", "src/cli/main.ts", "src/cli/model.ts", "src/cli/task-messages.ts",
+      "src/desktop/main.ts", "src/desktop/chat-actions.ts", "src/desktop/codex-chat.ts", "src/desktop/renderer.js",
+      "scripts/check-draft-discussion.mjs", "scripts/electron-check.mjs", "tests/fixtures/planned-draft.ts",
+    ];
+    const testedSources = () => [
+      "Git HEAD: " + execFileSync("git", ["rev-parse", "HEAD"], {
+        cwd: fileURLToPath(new URL("../", import.meta.url)), encoding: "utf8", windowsHide: true,
+      }).trim(),
+      "SHA-256 исходников рабочего дерева (UTF-8, CRLF приведены к LF):",
+      ...testedPaths.map(path => {
+        const source = readFileSync(new URL("../" + path, import.meta.url), "utf8").replaceAll("\r\n", "\n");
+        return createHash("sha256").update(source).digest("hex") + "  " + path;
+      }),
+    ];
+    const baselinePath = join(artifacts, "plan-baseline.txt");
+    const environment = [
+      `ОС: ${process.platform}; Electron: ${process.versions.electron}; Chromium: ${process.versions.chrome}; область содержимого: ${viewport.join("×")}.`,
+      "Настоящие Electron, рендерер и CLI. Ответы модели задаёт фикстура на границе провайдера.",
+    ];
+    if (restart) {
+      const pending = report.planPending;
+      await confirm(pending, 1);
+      assert.deepEqual(messages(show(report.planConfirmed)), report.planConfirmedMessages);
+      assert.equal(attempts(report.planConfirmed).length, 0);
+      assert.equal(show(report.planOwner).awaitingOwnerAnswer, true);
+      assert.equal(attempts(report.planOwner).length, 0);
+      await display(pending);
+      await until(available, "approval after starting queued review on restart");
+      assert.equal(await visibleReply(readyText), true);
+      check("После перезапуска сохранённая очередь дала один разбор. Подтверждённый черновик и открытый вопрос сохранились без новых ходов.");
+      await evaluate(`(${approvalButton}).click()`);
+      await until(() => show(pending).status === "ready", "separate approval action");
+      check("Нажатие кнопки после подтверждения перевело ту же карточку в «Готово к запуску».");
+      writeFileSync(join(artifacts, "plan-resumption-check.txt"), [
+        "Пересмотр экспертного плана и подтверждение черновика",
+        "Команда: node scripts/check-draft-discussion.mjs --plan-only --artifacts .tasks/qa/T-0424",
+        ...environment, ...testedSources(),
+        ...report.checks.map(line => "PASS " + line),
+        "Снимок plan-resumption-ready.png сделан в первом окне до закрытия карточки и перезапуска.",
+        "Linux и macOS не запускались. Упаковка приложения в этом сценарии не менялась.",
+        ...(existsSync(baselinePath) ? ["", readFileSync(baselinePath, "utf8").trimEnd()] : []),
+        "",
+      ].join("\n"));
+      if (existsSync(baselinePath)) unlinkSync(baselinePath);
+      return;
+    }
+    const waiting = await awaiting("Итоговый отчёт после пересмотра плана");
+    await display(waiting.id);
+    await until(() => visibleReply(planWait), "visible waiting for plan");
+    assert.equal(await available(), false);
+    cli(["approve", waiting.id], { revision: waiting.revision }, project, "TASK_AWAITING_ANSWER");
+    if (planBaseline) {
+      const saved = reassess(waiting);
+      assert.equal(saved.expertPlanReview, undefined);
+      assert.equal(saved.awaitingAnswer, true);
+      assert.equal(saved.draftDiscussion, undefined);
+      await delay(2000);
+      assert.equal(attempts(waiting.id).length, 2);
+      assert.equal(await available(), false);
+      cli(["approve", waiting.id], { revision: saved.revision }, project, "TASK_AWAITING_ANSWER");
+      check("На базовой версии обе фазы сохранены. За 2 секунды не начался новый ход, разбор отсутствует, утверждение отклонено с TASK_AWAITING_ANSWER.");
+      writeFileSync(baselinePath, [
+        "Воспроизведение на базовой версии",
+        "Команда: node scripts/check-draft-discussion.mjs --plan-only --expect-plan-gap --artifacts <каталог с отчётом>",
+        ...environment, ...testedSources(), ...report.checks.map(line => "PASS " + line), "",
+      ].join("\n"));
+      return;
+    }
+    await evaluate("window.taskboard.menuAction('new-window')");
+    const second = BrowserWindow.getAllWindows().find(candidate => candidate !== window);
+    assert.ok(second);
+    const other = code => second.webContents.executeJavaScript(code);
+    await until(() => other("Boolean(window.taskboard && typeof showTask === 'function')"), "second renderer");
+    await open(project, other);
+    await other(`showTask(${JSON.stringify(waiting.id)})`);
+    await until(() => visibleReply(planWait, other), "plan wait in both windows");
+    assert.equal(await available(other), false);
+
+    const saved = reassess(waiting);
+    assert.equal(saved.expertPlanReview, undefined);
+    assert.equal(saved.draftDiscussion?.phase, "queued");
+    reassess(waiting, waiting.revision, "REVISION_CONFLICT");
+    reassess(waiting, show(waiting.id).revision, "INVALID_TRANSITION");
+    await confirm(waiting.id, 3);
+    for (const run of [evaluate, other]) {
+      await until(async () => await available(run) && await visibleReply(readyText, run), "confirmed draft in both windows");
+    }
+    assert.equal(show(waiting.id).status, "draft");
+    await capture("plan-resumption-ready.png");
+    check("Сохранение обеих фаз и повторные запросы дали один актуальный ход. В двух открытых карточках видны итог и доступная кнопка без правок и повторного открытия.");
+
+    const owner = await awaiting(planOwnerTitle);
+    await display(owner.id);
+    await until(() => visibleReply(planOwnerQuestion), "visible owner question");
+    reassess(owner);
+    const ownerAfter = show(owner.id);
+    assert.equal(ownerAfter.awaitingOwnerAnswer, true);
+    assert.equal(ownerAfter.awaitingAnswer, true);
+    assert.equal(ownerAfter.draftDiscussion, undefined);
+    cli(["approve", owner.id], { revision: ownerAfter.revision }, project, "TASK_AWAITING_ANSWER");
+    assert.equal(await available(), false);
+    assert.ok(await visibleReply(planOwnerQuestion));
+    check("Сохранение плана оставило вопрос владельцу в диалоге и не разблокировало утверждение.");
+
+    const race = await awaiting(planRaceTitle);
+    await display(race.id);
+    reassess(race);
+    await until(() => planGates.has(race.id), "hold the agent answer for the prior revision");
+    const running = show(race.id);
+    assert.equal(running.draftDiscussion?.phase, "running");
+    cli(["approve", race.id], { revision: running.revision }, project, "TASK_AWAITING_ANSWER");
+    const changed = cli(["update", race.id], { revision: running.revision, priority: "high" });
+    cli(["approve", race.id], { revision: changed.revision }, project, "TASK_AWAITING_ANSWER");
+    await evaluate("document.querySelector('#close-sheet').click()");
+    planGates.get(race.id).resolve();
+    await confirm(race.id, 4);
+    assert.equal(planGates.size, 1);
+    assert.equal(attempts(race.id).at(-1).context.task.priority, "high");
+    second.destroy();
+    await until(() => second.isDestroyed() && BrowserWindow.getAllWindows().length === 1, "second window releases");
+    check("Параллельная правка и закрытие карточки отбросили ответ прежней ревизии. Сохранилось одно актуальное подтверждение.");
+
+    const pending = await awaiting("Черновик с сохранённой очередью");
+    writer = registerRuntime(project, { kind: "task", task: pending.id });
+    assert.ok(writer);
+    assert.equal(reassess(pending).draftDiscussion?.phase, "queued");
+    assert.equal(show(pending.id).draftDiscussion?.phase, "queued");
+    assert.equal(attempts(owner.id).length, 2);
+    assert.equal(attempts(pending.id).length, 2);
+    await until(() => !readdirSync(staging).some(name => name.startsWith("ai-taskboard-chat-")), "staging cleanup");
+    report.planPending = pending.id;
+    report.planConfirmed = waiting.id;
+    report.planConfirmedMessages = messages(show(waiting.id));
+    report.planOwner = owner.id;
+    writeFileSync(evidence, JSON.stringify(report));
+    return;
+  }
   if (handoffOnly) {
     const { runtimeEntries } = await import("../src/desktop/board-runtime.ts");
     const create = title => cli(["create"], plannedDraft({ title, execution: settings }));

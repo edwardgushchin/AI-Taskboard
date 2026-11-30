@@ -283,6 +283,12 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
         (awaitingOwnerAnswer && !input.awaitingAnswer))) {
     throw new TaskboardError("INVALID_INPUT", "Only an agent reply can identify an open owner question.");
   }
+  const awaitingExpertPlan = input.awaitingExpertPlan;
+  if (awaitingExpertPlan !== undefined && (awaitingExpertPlan !== true ||
+      actor !== "agent" || task.status !== "draft" || input.awaitingAnswer !== true ||
+      typeof awaitingOwnerAnswer !== "boolean")) {
+    throw new TaskboardError("INVALID_INPUT", "Only a draft agent reply can report waiting for a pending expert plan.");
+  }
   if (input.confirmsDraft !== undefined && (actor !== "agent" || task.status !== "draft" || draftDiscussion ||
       typeof input.confirmsDraft !== "boolean" || typeof input.awaitingAnswer !== "boolean" ||
       (input.confirmsDraft && input.awaitingAnswer))) {
@@ -313,7 +319,10 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
   }
   if (!queuedDuringReply) {
     const revisableDraftReply = !draftDiscussion && actor === "agent" && task.status === "draft" && input.awaitingAnswer === false;
-    requireRevision(task, input.revision, draftDiscussion || revisableDraftReply);
+    requireRevision(task, input.revision, draftDiscussion || revisableDraftReply || awaitingExpertPlan === true);
+  }
+  if (awaitingExpertPlan && !task.expertPlanReview) {
+    throw new TaskboardError("CHAT_CHANGED", "The expert plan no longer awaits reassessment.");
   }
   const requiresChoice = managerReply !== undefined && task.history[managerReply - 1].draftDependencyRequiresChoice;
   const awaitingAnswer = requiresChoice ? true : input.awaitingAnswer;
@@ -353,6 +362,9 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
       current.awaitingOwnerAnswer = requiresChoice ? true : awaitingOwnerAnswer;
     }
     if (draftReply) {
+      if (current.expertPlanReview && (awaitingExpertPlan || current.expertPlanReview.awaitingDraftDiscussion)) {
+        current.expertPlanReview = { ...current.expertPlanReview, awaitingDraftDiscussion: awaitingExpertPlan };
+      }
       current.draftConfirmed = confirmsDraft || (!draftDiscussion && awaitingAnswer === false &&
         current.draftConfirmed === true);
       if (draftDiscussion) {

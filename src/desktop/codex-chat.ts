@@ -407,13 +407,14 @@ export function replyToTask(
   const worklog = boardWorklog(project, "executor", taskId);
   const draftDialogue = draft && mode === undefined;
   const manual = readBoardSettings(locateBoard(project)).boardType === "manual";
+  const tracksExpertPlan = draft && !manual;
   let replyAt: string | undefined;
   const discussionActivity = (items: RunActivity[]) => {
     onActivity?.(items.map(item => {
       if (item.type !== "agentMessage" || item.phase !== "final_answer") return item;
       replyAt ??= item.at;
       // Decode only complete JSON string tokens; an unfinished escape waits for the next delta.
-      const match = /^\s*\{\s*(?:"(?:awaitingAnswer|awaitingOwnerAnswer|confirmsDraft)"\s*:\s*(?:true|false)\s*,\s*)*"text"\s*:\s*"((?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[\da-fA-F]{4}))*)/.exec(item.text);
+      const match = /^\s*\{\s*(?:"(?:awaitingAnswer|awaitingOwnerAnswer|awaitingExpertPlan|confirmsDraft)"\s*:\s*(?:true|false)\s*,\s*)*"text"\s*:\s*"((?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[\da-fA-F]{4}))*)/.exec(item.text);
       const text = match ? JSON.parse('"' + match[1] + '"') as string : "";
       return { ...item, text: text.trim() };
     }));
@@ -449,6 +450,9 @@ export function replyToTask(
       "For a normal reply, return text and awaitingAnswer. Set awaitingAnswer to true when a concrete clarification from the owner or manager is still needed.",
       "Keep it true if any such question remains, including a follow-up after a partial answer. Set it false when the clarification is sufficient or you explicitly close the last question as no longer needed. Reading the chat or receiving a user message alone does not close a question.",
       "In every result set awaitingOwnerAnswer to true only if a concrete question for the user remains open in the task dialogue, including when a separate manager question is open. Set it to false when waiting only for the manager or when all questions are resolved.",
+      ...(tracksExpertPlan ? [
+        "Set awaitingExpertPlan to true only if the supplied task has expertPlanReview or your task_update returned expertPlanPending, and the manager needs to complete that reassessment before you can confirm the draft. State the reason in questions on automatic review and in text otherwise. Report any separate owner question through awaitingOwnerAnswer. Set awaitingExpertPlan to false once the reassessment is complete or when waiting for a different reason.",
+      ] : []),
       ...(draftDialogue ? [
         "Also return confirmsDraft. Set it to true only after reviewing the current saved brief and explicitly confirming it is ready for approval. Set it to false for greetings, acknowledgements, unrelated replies, and whenever you still need clarification. Absence of a question does not establish readiness.",
         "When you save a change with task_update, confirm readiness only if you have reviewed the resulting brief in this turn.",
@@ -476,8 +480,12 @@ export function replyToTask(
     imageDirectory: mode === "initial" ? undefined : imageDirectory, imageLimit,
     finalAnswerSchema: mode === "initial" ? {
       type: "object",
-      properties: { questions: { type: "string" }, awaitingOwnerAnswer: { type: "boolean" } },
-      required: ["questions", "awaitingOwnerAnswer"],
+      properties: {
+        questions: { type: "string" },
+        awaitingOwnerAnswer: { type: "boolean" },
+        ...(tracksExpertPlan ? { awaitingExpertPlan: { type: "boolean" } } : {}),
+      },
+      required: ["questions", "awaitingOwnerAnswer", ...(tracksExpertPlan ? ["awaitingExpertPlan"] : [])],
       additionalProperties: false,
     } : {
       type: "object",
@@ -485,9 +493,11 @@ export function replyToTask(
         text: { type: "string" },
         awaitingAnswer: { type: "boolean" },
         awaitingOwnerAnswer: { type: "boolean" },
+        ...(tracksExpertPlan ? { awaitingExpertPlan: { type: "boolean" } } : {}),
         ...(draftDialogue ? { confirmsDraft: { type: "boolean" } } : {}),
       },
-      required: ["text", "awaitingAnswer", "awaitingOwnerAnswer", ...(draftDialogue ? ["confirmsDraft"] : [])],
+      required: ["text", "awaitingAnswer", "awaitingOwnerAnswer",
+        ...(tracksExpertPlan ? ["awaitingExpertPlan"] : []), ...(draftDialogue ? ["confirmsDraft"] : [])],
       additionalProperties: false,
     },
   };
@@ -506,21 +516,29 @@ export function replyToTask(
       return result;
     }
     const output = JSON.parse(result.text) as {
-      questions?: unknown; text?: unknown; awaitingAnswer?: unknown; awaitingOwnerAnswer?: unknown; confirmsDraft?: unknown;
+      questions?: unknown; text?: unknown; awaitingAnswer?: unknown; awaitingOwnerAnswer?: unknown;
+      awaitingExpertPlan?: unknown; confirmsDraft?: unknown;
     } | null;
     const owner = output?.awaitingOwnerAnswer;
     if (owner !== undefined && typeof owner !== "boolean") {
       throw new Error("Codex returned an invalid question audience.");
     }
+    const planWait = output?.awaitingExpertPlan;
+    if (planWait !== undefined && (!tracksExpertPlan || typeof planWait !== "boolean" ||
+        (planWait && typeof owner !== "boolean"))) {
+      throw new Error("Codex returned an invalid expert plan wait.");
+    }
+    const expertPlanWait = planWait ? { awaitingExpertPlan: true } : {};
     if (mode === "initial") {
       if (typeof output?.questions !== "string") {
         throw new Error("Codex returned an invalid draft discussion result.");
       }
       const text = output.questions.trim();
-      if (owner && !text) throw new Error("Codex did not provide the owner question.");
-      return { ...result, text, awaitingAnswer: Boolean(text), awaitingOwnerAnswer: owner, commentary: [] };
+      if ((owner || planWait) && !text) throw new Error("Codex did not provide the reason for waiting.");
+      return { ...result, text, awaitingAnswer: Boolean(text), awaitingOwnerAnswer: owner, ...expertPlanWait, commentary: [] };
     }
-    if (typeof output?.text !== "string" || typeof output.awaitingAnswer !== "boolean" || (owner && !output.awaitingAnswer) ||
+    if (typeof output?.text !== "string" || typeof output.awaitingAnswer !== "boolean" ||
+        ((owner || planWait) && !output.awaitingAnswer) || (planWait && !output.text.trim()) ||
         (mode === "handoff" && !output.text.trim()) ||
         (draftDialogue && (typeof output.confirmsDraft !== "boolean" || (output.confirmsDraft && output.awaitingAnswer)))) {
       throw new Error("Codex returned an invalid task discussion result.");
@@ -530,6 +548,7 @@ export function replyToTask(
       text: output.text.trim(),
       awaitingAnswer: output.awaitingAnswer,
       awaitingOwnerAnswer: owner,
+      ...expertPlanWait,
       ...(draftDialogue ? { confirmsDraft: output.confirmsDraft === true } : {}),
       ...(replyAt ? { at: replyAt } : {}),
     };
