@@ -231,10 +231,12 @@ test("restoring clears pending Codex archival for completed cards and archive en
   const root = join(profile, "board-backups");
   const archivedThread = randomUUID();
   const completedThread = randomUUID();
+  const retry = { notBefore: now + backupHour, delay: backupHour };
   const archived = record({
     ...createTask("T-0001", { title: "Archived" }),
     codexThreadId: randomUUID(),
     codexArchivePending: [archivedThread],
+    codexArchiveRetry: { [archivedThread]: retry },
   }, "accept", "user", "done");
   store.create(archived);
   store.index.settings.archiveAfterDays = 0;
@@ -244,6 +246,7 @@ test("restoring clears pending Codex archival for completed cards and archive en
     ...createTask("T-0002", { title: "Completed" }),
     codexThreadId: randomUUID(),
     codexArchivePending: [completedThread],
+    codexArchiveRetry: { [completedThread]: retry },
   }, "accept", "user", "done");
   store.create(completed);
 
@@ -252,6 +255,8 @@ test("restoring clears pending Codex archival for completed cards and archive en
   const restored = new BoardStore(locateBoard(destination));
   assert.equal(restored.index.archive[archived.id].codexArchivePending, undefined);
   assert.equal(restored.card(completed.id).codexArchivePending, undefined);
+  assert.equal(readTask(restored, archived.id).codexArchiveRetry, undefined);
+  assert.equal(restored.card(completed.id).codexArchiveRetry, undefined);
   assert.deepEqual(readTask(restored, archived.id).history, archived.history);
   assert.deepEqual(restored.card(completed.id).history, completed.history);
 
@@ -270,7 +275,7 @@ test("restoring clears pending Codex archival for completed cards and archive en
   const source = locateBoard(project);
   for (const task of [archived, completed]) {
     assert.deepEqual(readTask(new BoardStore(source), task.id).codexArchivePending, task.codexArchivePending);
-    await archiveAcceptedCodexChats(profile, source.root, task.id, archive);
+    await archiveAcceptedCodexChats(profile, source.root, task.id, archive, () => now + backupHour);
   }
   assert.deepEqual(calls, [archivedThread, completedThread]);
 });

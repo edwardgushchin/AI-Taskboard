@@ -9,7 +9,9 @@ import { fileURLToPath } from "node:url";
 import { codexLimitSnapshot } from "../src/desktop/provider-limits.ts";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "manager-quota-queue", 120_000, [["save"], ["resume"]]);
+const restartOnly = process.argv.includes("--restart-only");
+const { scratch, artifacts } = electronCheck(import.meta.url, "manager-quota-queue",
+  restartOnly ? 180_000 : 120_000, [["save"], ["resume"]]);
 const saving = process.argv.at(-1) === "save";
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog } = require("electron");
@@ -34,6 +36,7 @@ const failedText = "Окончательный отказ";
 const refusal = "Fixture rejected the manager request";
 const unacceptedActivity = "Fixture output from unconfirmed turn";
 const quotaLabel = "Ожидает сброса лимита";
+const restartDrafts = [initialText, "Вторая реплика в очереди", "Третья реплика в очереди"];
 const calls = [];
 const accepted = [];
 const steerReplies = [];
@@ -55,8 +58,8 @@ function cli(args, input) {
   return result.data;
 }
 
-async function eventually(label, probe) {
-  const deadline = Date.now() + 25_000;
+async function eventually(label, probe, timeout = 25_000) {
+  const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
     const value = await probe();
     if (value) return value;
@@ -266,8 +269,9 @@ function loadFixture() {
     .replaceAll("import.meta.url", JSON.stringify(sourceUrl.href))
     .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, sourceUrl).href))
     .replace("readCodexLimits(app.getPath(\"userData\"))", "globalThis.managerQuotaFixture.limits()")
-    .replace("replyToBoard, replyToTask", "replyToBoard as unusedReplyToBoard, replyToTask")
-    .replace("      contextIsolation: true, sandbox: true", "      offscreen: true, contextIsolation: true, sandbox: true");
+    .replace("replyToBoard, replyToTask", "replyToBoard as unusedReplyToBoard, replyToTask");
+  const windowSource = restartOnly ? source : source.replace("      contextIsolation: true, sandbox: true",
+    "      offscreen: true, contextIsolation: true, sandbox: true");
   const exposed = `
     globalThis.managerQuotaApp = {
       createWindow,
@@ -278,7 +282,7 @@ function loadFixture() {
     };
   `;
   const entry = join(scratch, "manager-quota-main.mjs");
-  writeFileSync(entry, transformSync("const replyToBoard = globalThis.managerQuotaFixture.manager;\n" + source + exposed,
+  writeFileSync(entry, transformSync("const replyToBoard = globalThis.managerQuotaFixture.manager;\n" + windowSource + exposed,
     { loader: "ts", format: "esm" }).code);
   require(entry);
 }
@@ -288,7 +292,7 @@ async function verifySave(first, second) {
   await globalThis.managerQuotaApp.refresh();
   await eventually("both windows show zero Codex quota", async () =>
     (await Promise.all(windows.map(window => render(window, "document.querySelector('#status-limits span').textContent"))))
-      .every(label => label === "Лимиты 0%"));
+      .every(label => label === "Лимиты закончились"));
   await Promise.all(windows.map(monitorTurn));
   await submit(first, initialText, true);
   await expectWaiting(windows, initialText);
@@ -296,13 +300,30 @@ async function verifySave(first, second) {
   assert.equal(saved.draft, initialText);
   assert.deepEqual(Buffer.from(saved.files[0].bytes), Buffer.from(picture, "base64"));
   await eventually("attachment thumbnail", async () => (await rows(first))[0]?.image);
+  if (restartOnly) {
+    for (const [index, draft] of restartDrafts.entries()) {
+      if (index === 0) continue;
+      await submit(windows[index % windows.length], draft);
+      await expectWaiting(windows, ...restartDrafts.slice(0, index + 1));
+    }
+    const pending = await queue(first);
+    assert.deepEqual(pending.map(job => job.draft), restartDrafts);
+    assert.ok(pending.every(job => !job.inFlight && !job.failed));
+    assert.deepEqual(calls, []);
+    await expectQuiet(windows);
+    await capture(first);
+    writeFileSync(receipt, JSON.stringify(queueEvidence(pending)));
+    pass("Нулевая квота: три реплики с PNG в первом сообщении ждут в двух окнах. Запросов к провайдеру нет.");
+    pass("ID до перезапуска, по порядку: " + pending.map(job => job.id).join(", "));
+    return;
+  }
   await action(first, initialText, "Отправить сейчас");
   await expectWaiting(windows, initialText);
   await delay(1200);
   assert.deepEqual(calls, []);
   assert.deepEqual((await queue(first)).map(job => job.id), [saved.id]);
   await capture(first);
-  pass("Лимиты 0%, одна запись с PNG и отметкой ожидания в двух окнах. «Отправить сейчас» сохраняет тот же ID. Снимок 1440×900.");
+  pass("Лимиты исчерпаны, одна запись с PNG и отметкой ожидания в двух окнах. «Отправить сейчас» сохраняет тот же ID. Снимок 1440×900.");
 
   await submit(first, "Удаляемая реплика");
   await expectWaiting(windows, initialText, "Удаляемая реплика");
@@ -325,10 +346,51 @@ async function verifySave(first, second) {
   writeFileSync(receipt, JSON.stringify({ id: saved.id, created: saved.created }));
 }
 
+function queueEvidence(jobs) {
+  return jobs.map(({ id, draft, created, files }) => ({
+    id,
+    draft,
+    created,
+    files: files.map(({ name, type, bytes }) => ({ name, type, bytes: Buffer.from(bytes).toString("base64") })),
+  }));
+}
+
+async function verifyRestart(windows, saved) {
+  const [first, second] = windows;
+  await globalThis.managerQuotaApp.refresh();
+  await expectWaiting(windows, ...restartDrafts);
+  for (const window of windows) {
+    assert.equal((await boardFrame(window)).managerQuotaWaiting, true);
+    assert.deepEqual(queueEvidence(await queue(window)), saved);
+  }
+  assert.deepEqual(calls, []);
+  pass("После выхода и нового запуска Electron источник квоты недоступен. Оба окна сохраняют ожидание, порядок, ID, время записи и исходные байты PNG.");
+
+  quota = 60;
+  await globalThis.managerQuotaApp.refresh();
+  await eventually("ordered delivery after quota reset", async () =>
+    accepted.length === saved.length && (await queue(first)).length === 0 && (await queue(second)).length === 0,
+  90_000);
+  await eventually("both windows idle", async () =>
+    (await Promise.all(windows.map(boardFrame))).every(({ managerRun, managerBusy }) => !managerRun && !managerBusy));
+  const expectedIds = saved.map(({ id }) => id);
+  assert.deepEqual(calls.map(({ id }) => id), expectedIds);
+  assert.deepEqual(accepted.map(({ id }) => id), expectedIds);
+  assert.deepEqual(accepted.map(({ prompt }) => prompt), restartDrafts);
+  assert.deepEqual(accepted.map(({ images }) => images), [[expectedImage], [], []]);
+  pass("После подтверждения 60% тестовый провайдер получил три записи ровно по одному разу, в исходном порядке. PNG совпал побайтно, диалог свободен.");
+  pass("ID на входе провайдера: " + calls.map(job => job.id).join(", "));
+  pass("SHA-256 принятых байтов PNG: " + createHash("sha256").update(Buffer.from(picture, "base64")).digest("hex"));
+}
+
 async function verifyResume(first, second) {
   const windows = [first, second];
   const saved = JSON.parse(readFileSync(receipt, "utf8"));
   assert.equal((await boardFrame(first)).board.settings.autoMode, false);
+  if (restartOnly) {
+    await verifyRestart(windows, saved);
+    return;
+  }
   await expectWaiting(windows, editedText);
   assert.deepEqual(calls, []);
   const [restored] = await queue(first);
@@ -480,14 +542,23 @@ async function run() {
     "src/desktop/main.ts", "src/desktop/renderer.js", "src/desktop/chat.js",
     "scripts/check-manager-quota-queue.mjs", "scripts/electron-check.mjs",
   ];
-  const sha256 = file => createHash("sha256").update(readFileSync(file)).digest("hex");
+  const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
+  const head = git(root, "rev-parse", "HEAD");
+  const sourceHashes = files.map(path => {
+    const checkedOut = readFileSync(join(root, path));
+    if (!restartOnly) return sha256(checkedOut) + "  " + path;
+    const committed = execFileSync("git", ["cat-file", "blob", head + ":" + path], { cwd: root, windowsHide: true });
+    const normalized = Buffer.from(checkedOut.toString("utf8").replaceAll("\r\n", "\n"));
+    assert.ok(checkedOut.equals(committed) || normalized.equals(committed), "Checkout differs from Git blob: " + path);
+    return sha256(committed) + "  " + path + "  (checkout SHA-256: " + sha256(checkedOut) + ")";
+  });
   const header = [
     `Windows Electron ${process.versions.electron}, Node ${process.versions.node}, ${process.platform}/${process.arch}`,
-    "Command: node scripts/check-manager-quota-queue.mjs --artifacts .tasks/qa",
-    "Git HEAD before submission: " + git(root, "rev-parse", "HEAD"),
-    "SHA-256 (working-tree file bytes):",
-    ...files.map(path => sha256(join(root, path)) + "  " + path),
-    "SHA-256 (captured PNG): " + sha256(join(artifacts, pngName)),
+    "Command: node scripts/check-manager-quota-queue.mjs" + (restartOnly ? " --restart-only" : "") + " --artifacts .tasks/qa",
+    "Git HEAD: " + head,
+    restartOnly ? "SHA-256 (Git blob bytes; verified checkout after CRLF to LF):" : "SHA-256 (working-tree file bytes):",
+    ...sourceHashes,
+    "SHA-256 (captured PNG): " + sha256(readFileSync(join(artifacts, pngName))),
     "",
   ].join("\n");
   const previous = saving ? header : readFileSync(report, "utf8");

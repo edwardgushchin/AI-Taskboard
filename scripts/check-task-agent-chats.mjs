@@ -25,6 +25,9 @@ const session = uuid(10);
 const retrySession = uuid(11);
 const pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZ5sAAAAASUVORK5CYII=";
 const longLine = "длиннаястрокабезпробелов".repeat(80);
+const artifactPath = ".tasks/qa/Протокол проверки.md";
+const stageOutputs = { "Итог": "Итог СПЕЦИАЛИСТ", "Протокол": artifactPath };
+const rawStageResult = JSON.stringify({ outputs: stageOutputs }, null, 2);
 
 function transcript(name, threadId, started, extras = {}) {
   const source = [
@@ -38,6 +41,7 @@ function transcript(name, threadId, started, extras = {}) {
   ];
   if (name === "СПЕЦИАЛИСТ") {
     source.splice(4, 0, { type: "imageView", path: "evidence.png" });
+    source.at(-1).text = rawStageResult;
   }
   if (name === "ИСПОЛНИТЕЛЬ") {
     source[0].content.push({ type: "image", url: "data:image/png;base64," + pixel });
@@ -58,12 +62,14 @@ const auxiliary = transcript("ПОМОЩНИК", uuid(3), 4, { stageSessionId: s
 const retry = transcript("ПОВТОР", uuid(1), 29, { stageSessionId: retrySession });
 const reviewer = transcript("РЕВЬЮЕР", uuid(4), 40);
 const stage = {
-  key: "verify", expertId: "desktop-qa", title: "Оценка результата", inputs: [], criteria: [], outputs: [], dependsOn: [],
+  key: "verify", expertId: "desktop-qa", title: "Оценка результата", inputs: [], criteria: [],
+  outputs: Object.keys(stageOutputs), artifactOutputs: { "Протокол": "text" }, dependsOn: [],
 };
 const activeStage = {
   at: at(6), actor: "agent", action: "expert-stage",
   expertStageRun: { phase: "work", key: stage.key, state: "running", threadId: uuid(1), agentId: uuid(2), sessionId: session },
-  expertStageStart: { expertName: "Специалист QA", stageTitle: stage.title },
+  expertStageStart: { expertName: "Специалист QA", stageTitle: stage.title,
+    outputSchema: { names: Object.keys(stageOutputs), artifacts: ["Протокол"] } },
 };
 const card = {
   id: taskId, title: "Единый ход работы", description: "Проверка полного чата в карточке.",
@@ -170,7 +176,7 @@ app.whenReady().then(async () => {
       for (const marker of markers) {
         const position = row.text.indexOf(marker);
         assert.ok(position > prior, `${sample}: ${name}, missing or out of order: ${marker}`);
-        if (marker !== "evidence.png") {
+        if (marker !== "evidence.png" && marker !== "Итог СПЕЦИАЛИСТ") {
           assert.equal(row.text.indexOf(marker, position + marker.length), -1, `${sample}: duplicate record ${marker}`);
         }
         assert.ok(rows.every((item, rowIndex) => rowIndex === index || !item.text.includes(marker)),
@@ -199,6 +205,12 @@ app.whenReady().then(async () => {
         stageRunHistory: async () => ({ ok: true, data: stageHistory }),
         reviewerChat: async (_id, before) => ({ ok: true, data: reviewPages[before ?? "latest"] }),
         runImagePreview: async () => "data:image/png;base64,${pixel}",
+        readMarkdown: async (id, href, source) => {
+          window.openedArtifact = { id, href, source };
+          return { ok: true, data: {
+            name: "Протокол проверки.md", path: ${JSON.stringify(artifactPath)}, text: "Содержимое протокола.",
+          } };
+        },
       };
       ${readFileSync(require.resolve("markdown-it/browser"), "utf8")}
       ${["image-preview.js", "keyboard-focus.js", "source-files.cjs", "markdown.js", "chat.js", "review-diff.js"].map(read).join("\n")}
@@ -222,6 +234,9 @@ app.whenReady().then(async () => {
     assert.equal(await evaluate(inWork("Отдельный вопрос владельца")), false);
     assert.equal(await evaluate('document.querySelector("#task-chat-dialogue").textContent.includes("Отдельный вопрос владельца")'), true);
     await verifyBlocks(["ИСПОЛНИТЕЛЬ", "СПЕЦИАЛИСТ", "ПОМОЩНИК"], "live");
+    const rawSelector = work + " .chat-stage-result .chat-stage-result-raw";
+    assert.equal(await evaluate(inWork("Ожидается подтверждение результата")), true);
+    assert.equal(await evaluate(`document.querySelector(${JSON.stringify(rawSelector + " pre")}).textContent`), rawStageResult);
     assert.equal(await evaluate(`(() => {
       const log = document.querySelector("${work}");
       const plan = document.querySelector(".expert-team");
@@ -244,7 +259,7 @@ app.whenReady().then(async () => {
     card.revision += 1;
     card.expertStageStatus.work[0].state = "done";
     card.history.push(
-      { ...activeStage, at: at(20), expertStageRun: { ...activeStage.expertStageRun, state: "done" } },
+      { ...activeStage, at: at(20), expertStageRun: { ...activeStage.expertStageRun, state: "done", outputs: stageOutputs } },
       persist([...executor, ...specialist, ...auxiliary], uuid(1), 26),
       persist(retry, uuid(1), 43),
       { at: at(39), actor: "agent", action: "submit" },
@@ -278,6 +293,22 @@ app.whenReady().then(async () => {
       assert.equal(savedChat.author.split(" · ")[0], liveChat.author.split(" · ")[0]);
       assert.deepEqual(savedChat.orderedSourceItems, liveChat.orderedSourceItems);
     }
+    const structured = work + " .chat-stage-result-outputs";
+    assert.equal(await evaluate(inWork("Ожидается подтверждение результата")), false);
+    assert.equal(await evaluate(`document.querySelector("${structured}").textContent.includes("Итог СПЕЦИАЛИСТ")`), true);
+    assert.equal(await evaluate(`document.querySelector(${JSON.stringify(rawSelector + " pre")}).textContent`), rawStageResult);
+    const rawDetails = `document.querySelector(${JSON.stringify(rawSelector)})`;
+    await evaluate(`${rawDetails}.querySelector("summary").click()`);
+    assert.equal(await evaluate(`${rawDetails}.open`), true);
+    await evaluate(`${rawDetails}.querySelector("summary").click()`);
+    await evaluate(`document.querySelector("${structured} a").click()`);
+    await wait('document.querySelector("dialog.markdown-preview[open]")?.textContent.includes("Содержимое протокола.")',
+      "Structured stage artifact preview");
+    assert.deepEqual(await evaluate("({ id: openedArtifact.id, path: decodeURIComponent(openedArtifact.href) })"),
+      { id: taskId, path: artifactPath });
+    await evaluate('document.querySelector("dialog.markdown-preview[open]").close()');
+    await wait('!document.querySelector("dialog.markdown-preview")', "Structured stage artifact preview closed");
+    pass("Структурированный итог специалиста ждёт подтверждения, затем показывает значение и открывает файл с пробелом. Исходный JSON раскрывается отдельным действием.");
     assert.equal(await evaluate(inWork("Доступный фрагмент старой попытки")), true);
     assert.match(await evaluate(`document.querySelector("${work}").textContent`), /утрачен|неполна|превысил.*лимит|сохранившиеся/i);
     pass("Сохранённые чаты, повтор на той же ветке и журнал ревью. Состав, авторы и исходный порядок совпали после повторного открытия. У старой попытки есть предупреждение.");

@@ -264,6 +264,83 @@ function finalRunMessages(items) {
   return finalItems;
 }
 
+function canonicalStageArtifactPath(value) {
+  const parts = value.replace(/[\\/]$/, "").split(/[\\/]/);
+  if (parts.some((part, index) =>
+    !part || part === "." || part === ".." || /[\x00-\x1f:]/.test(part) ||
+    (api.isWindows && (/[. ]$|[<>"|?*]/.test(part) ||
+      /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(part))) ||
+    /^\.git$/i.test(part) || (/^\.tasks$/i.test(part) && (index !== 0 || parts[1] !== "qa")))) {
+    return;
+  }
+  return parts.join("/");
+}
+
+function stageResultMessage(item, attempt, context) {
+  if (!attempt || !item.stageChild || item.type !== "agentMessage" ||
+      item.phase !== "final_answer" || item.status !== "completed") {
+    return;
+  }
+  const confirmed = attempt.finish?.run.outputs;
+  const schema = attempt.start?.outputSchema ?? attempt.previousOutputSchema;
+  const names = confirmed ? Object.keys(confirmed) : schema?.names ?? attempt.definition?.outputs;
+  if (!names?.length) return;
+
+  let packet;
+  try {
+    packet = JSON.parse(item.text);
+  } catch {
+    return;
+  }
+  const outputs = packet?.outputs;
+  if (!outputs || typeof outputs !== "object" || Array.isArray(outputs) || Object.keys(packet).length !== 1) {
+    return;
+  }
+  if (Object.keys(outputs).length !== names.length || names.some(name => !Object.hasOwn(outputs, name) ||
+      typeof outputs[name] !== "string" || !outputs[name].trim() || outputs[name].length > 4000)) {
+    return;
+  }
+
+  const declaredArtifacts = schema?.artifacts ??
+    (attempt.definition && Object.keys(attempt.definition.artifactOutputs ?? {}));
+  const artifactPaths = new Map();
+  const matches = confirmed && names.every(name => {
+    const value = outputs[name].trim();
+    if (declaredArtifacts?.includes(name) || (!declaredArtifacts && /[\\/]/.test(value))) {
+      const path = canonicalStageArtifactPath(value);
+      // In older histories the paired, canonical value is the only evidence of path normalization.
+      if (path !== undefined && path === confirmed[name]) {
+        artifactPaths.set(name, path);
+        return true;
+      }
+    }
+    return value === confirmed[name];
+  });
+  const message = element("div", undefined, "chat-stage-result");
+  if (matches) {
+    const results = element("dl", undefined, "chat-stage-result-outputs");
+    for (const [name, value] of Object.entries(outputs)) {
+      const entry = element("div");
+      const description = element("dd");
+      const path = artifactPaths.get(name);
+      description.append(path ? chatArtifactPath(path, context) : chatText(value, context));
+      entry.append(element("dt", name), description);
+      results.append(entry);
+    }
+    message.append(results);
+  } else {
+    const label = attempt.finish || attempt.until || attempt.runEnded
+      ? "work.stage_result_unconfirmed" : "work.stage_result_pending";
+    message.append(element("p", () => t(label), "muted"));
+  }
+  const raw = element("details", undefined, "chat-report-details chat-stage-result-raw");
+  const body = element("div", undefined, "chat-report-body");
+  body.append(element("pre", item.text));
+  raw.append(element("summary", () => t("work.stage_result_details")), body);
+  message.append(raw);
+  return message;
+}
+
 function renderRunActivity(container, items, completed = false, durationMs, taskId, context) {
   const messageContext = { ...(context ?? { taskId: taskId ?? taskInSheet?.id }), agent: true };
   const previous = new Map([...container.querySelectorAll("details")].map(entry => [entry.dataset.item, entry.open]));
@@ -584,7 +661,8 @@ function renderRunActivity(container, items, completed = false, durationMs, task
     if (["userMessage", "agentMessage", "plan", "truncated", "error", "reasoning"].includes(item.type)) {
       flush();
       if (item.type === "userMessage" || item.type === "agentMessage" || item.type === "plan") {
-        const message = chatText(item.text, messageContext);
+        const attempt = context?.stageAttemptFor?.(item);
+        const message = stageResultMessage(item, attempt, messageContext) ?? chatText(item.text, messageContext);
         let entry = message;
         if (item.type === "userMessage") {
           entry = element("div", undefined, "chat-entry");
@@ -635,13 +713,9 @@ function renderRunActivity(container, items, completed = false, durationMs, task
     const work = element("details", undefined, "chat-work");
     const first = batch.find(node => node.dataset.item)?.dataset.item;
     if (context?.managerWork && first) key = "work:" + activityRowKey(first);
-    if (context?.taskRunSequence !== undefined) {
-      key += ":run:" + context.taskRunSequence;
-      if (context.taskRunSegment) key += ":" + context.taskRunSegment;
-    }
     work.dataset.item = key;
     if (first) work.dataset.chatAnchor = "work:" + first;
-    work.open = previous.get(key) ?? (context?.taskRunSequence !== undefined);
+    work.open = previous.get(key) ?? false;
     if (context?.managerWork && !previous.has(key)) {
       const actions = batch.flatMap(node => nodeActivities.get(node) ?? []);
       const previousState = actions.map(item => previousFolds.get("item:" + item.id)).find(open => open !== undefined);
@@ -656,7 +730,7 @@ function renderRunActivity(container, items, completed = false, durationMs, task
   }
   if (completed && nodes.length && !context?.taskWork) {
     let label = () => {
-      if (context?.managerWork || context?.taskRunSegment || context?.managerIncomplete) return t("ui.work_details_e9890a2e");
+      if (context?.managerWork || context?.managerIncomplete) return t("ui.work_details_e9890a2e");
       if (!Number.isSafeInteger(durationMs) || durationMs < 0) return t("ui.completed_a863c619");
       const seconds = Math.floor(durationMs / 1000), minutes = Math.floor(seconds / 60);
       const unit = (value, name) => new Intl.NumberFormat(localization.locale, {style:"unit",unit:name,unitDisplay:"short"}).format(value);
@@ -725,7 +799,7 @@ function renderRunActivity(container, items, completed = false, durationMs, task
   }
 }
 
-function updateChat({ project, id, type, text, items, requestId, savedRevision, savedRun, runThreadId, goal, goalId, goalRunning, goalResuming, goalResumeWaiting, error, errorCode, question, managerRun, managerWork, at }) {
+function updateChat({ project, id, type, text, items, requestId, savedRevision, savedRun, runThreadId, goal, goalId, goalRunning, goalResuming, goalResumeWaiting, error, errorCode, question, managerRun, managerBusy, managerWork, at }) {
   if (type === "orchestrator-question") {
     if (frame.project === project) {
       frame.managerQuestion = question;
@@ -737,6 +811,10 @@ function updateChat({ project, id, type, text, items, requestId, savedRevision, 
     const composer = frame.project === project ? byId("board-composer").firstChild : boardViews.get(project)?.composer[0];
     if (type === "orchestrator") composer?.updateActivity?.(items);
     else if (type === "orchestrator-run") {
+      if (managerBusy !== undefined) {
+        if (frame.project === project) frame.managerBusy = managerBusy;
+        composer?.updateManagerBusy(managerBusy);
+      }
       if (managerRun !== undefined) {
         if (frame.project === project) frame.managerRun = managerRun;
         composer?.updateManagerRun(managerRun);
@@ -774,17 +852,23 @@ function updateChat({ project, id, type, text, items, requestId, savedRevision, 
     return;
   }
   if (type === "discussion" && frame.project === project) {
+    const draft = chatDrafts.get(project + "\0" + id);
+    if (savedRevision !== undefined && draft) {
+      if (savedRevision <= (draft.discussionRevision ?? -1)) return;
+      draft.discussionRevision = savedRevision;
+    }
     const activity = frame.discussionActivity ??= {};
     const previousItems = activity[id];
     if (items) activity[id] = items;
     else delete activity[id];
     const panel = open && byId("task-side").firstElementChild;
     if (panel) {
-      // The save receipt can arrive before the open panel has loaded that revision.
-      panel.discussionHandoff = savedRevision > taskInSheet.revision
-        ? { revision: savedRevision, items: previousItems ?? [] } : undefined;
+      // The receipt can arrive before the panel has loaded the saved history.
+      if (savedRevision > taskInSheet.revision) {
+        panel.discussionHandoff = { revision: savedRevision, items: previousItems ?? panel.discussionHandoff?.items ?? [] };
+      }
       panel.updateDiscussion();
-      if (panel.discussionHandoff) void protect(() => showTask(id))();
+      if (savedRevision > taskInSheet.revision) void protect(() => showTask(id))();
     }
     return;
   }
@@ -882,6 +966,15 @@ function reviewReportText(report) {
   return [report.summary, notes, checks].filter(Boolean).join("\n\n");
 }
 
+function reviewFinishedAt(attempt) {
+  if (attempt.durationMs === undefined && !attempt.interrupted) return;
+  if (attempt.finishedAt) return attempt.finishedAt;
+  if (attempt.durationMs !== undefined) {
+    return new Date(Date.parse(attempt.at) + attempt.durationMs).toISOString();
+  }
+  return attempt.items.reduce((latest, item) => item.at > latest ? item.at : latest, attempt.at);
+}
+
 function stageWork(task) {
   const attempts = [];
   const active = new Map();
@@ -892,6 +985,10 @@ function stageWork(task) {
       // An open stage from an interrupted run cannot claim later activity.
       for (const [address, attempt] of active) {
         const phase = attempt.run.phase;
+        if (event.action === "run-log" && event.actor === "agent" && phase === "work" &&
+            attempt.threadIds.has(event.runThreadId ?? task.codexThreadId)) {
+          attempt.runEnded = true;
+        }
         const planChanged = event.action === "expert-plan" && (!event.expertPhase || event.expertPhase === phase);
         if (planChanged || (event.action === "progress" && event.to === "ready") ||
             ["start", "submit", "pause", "resume", "block", "cancel",
@@ -905,7 +1002,12 @@ function stageWork(task) {
       }
       if (event.action === "expert-plan") {
         for (const attempt of attempts) {
-          if (!event.expertPhase || event.expertPhase === attempt.run.phase) attempt.previousPlan = true;
+          if (attempt.previousPlan || (event.expertPhase && event.expertPhase !== attempt.run.phase)) continue;
+          attempt.previousPlan = true;
+          const schemas = event.previousStageOutputs;
+          if (schemas && Object.hasOwn(schemas, attempt.run.key)) {
+            attempt.previousOutputSchema = schemas[attempt.run.key];
+          }
         }
       }
       continue;
@@ -921,6 +1023,7 @@ function stageWork(task) {
       attempt.agentId ??= run.agentId;
       attempt.start ??= event.expertStageStart;
       attempt.until = undefined;
+      attempt.runEnded = false;
       continue;
     }
     if (attempt) {
@@ -994,11 +1097,24 @@ function stageWork(task) {
   }
   const tracker = {
     attempts,
+    saved: () => saved,
+    restoreSaved(history) {
+      if (history) saved = history;
+    },
     update(phase, items) {
       recent[phase] = items;
       dirty = true;
       render();
       refresh();
+    },
+    updateReview(reviews) {
+      const runs = reviews.map(run => ({ at: run.at, until: reviewFinishedAt(run) }));
+      for (const attempt of attempts) {
+        if (attempt.run.phase !== "review") continue;
+        const run = runs.findLast(run => run.at <= attempt.at);
+        attempt.runEnded = Boolean(run?.until && attempt.at <= run.until);
+      }
+      tracker.update("review", reviews.flatMap(run => run.items));
     },
   };
   return tracker;
@@ -1083,16 +1199,18 @@ function taskChat(task, discussionHandoff, previousWork) {
   };
   area.snapshotWork = () => ({
     viewport: pendingViewport ?? workViewport.snapshot(),
+    stageHistory: stages?.saved(),
     focusedFold: work.contains(document.activeElement) && document.activeElement.matches("summary")
       ? document.activeElement.parentElement.dataset.item
       : undefined,
   });
-  function registerWorkLog(row, key, items, order, render) {
+  function registerWorkLog(row, key, items, order, render, version) {
     row.dataset.chatAnchor = key;
     const state = workLogs.get(row);
-    if (!state || state.items.length !== items.length || items.some((item, index) => item !== state.items[index])) {
+    if (!state || state.version !== version || state.items.length !== items.length ||
+        items.some((item, index) => item !== state.items[index])) {
       render(row, items);
-      workLogs.set(row, { items });
+      workLogs.set(row, { items, version });
     }
     workRows.set(row, order);
   }
@@ -1165,16 +1283,23 @@ function taskChat(task, discussionHandoff, previousWork) {
         ...new Set(attempts.map(attempt => attempt.start?.stageTitle ?? attempt.definition?.title ?? attempt.run.key)),
         attempts.length ? "#" + attempts[0].sequence : first.threadId,
       ].join(" · ");
-      const group = runHistoryItems(entries, first.type !== "userMessage" && Boolean(attempts[0]?.until || attempts[0]?.finish));
+      const ended = attempts.some(attempt => attempt.runEnded || attempt.until || attempt.finish);
+      const group = runHistoryItems(entries, first.type !== "userMessage" && ended);
+      const stageAttemptFor = item => {
+        if (attempts.length === 1) return attempts[0];
+        return attempts.findLast(attempt => item.at >= attempt.at && (!attempt.until || item.at <= attempt.until));
+      };
+      const version = attempts.map(attempt => Boolean(attempt.runEnded)).join(",");
       registerWorkLog(log, "stage-run:" + key, group, rank(start), (row, activity) => {
         renderRunActivity(row, activity, false, undefined, task.id, {
           taskId: task.id,
           taskWork: true,
           reviewer: phase === "review",
           workAuthor: author,
+          stageAttemptFor,
           taskRunImages: viewedRunImages(activity),
         });
-      });
+      }, version);
     }
     if (!work.hidden) workViewport.update(() => {
       for (const [log, source] of executorLogs) renderExecutorLog(log, source);
@@ -1453,10 +1578,8 @@ function taskChat(task, discussionHandoff, previousWork) {
         });
       });
 
-      if ((attempt.durationMs === undefined && !attempt.interrupted) || node.finish) continue;
-      const finishedAt = attempt.finishedAt ?? (attempt.durationMs === undefined
-        ? attempt.items.reduce((latest, item) => item.at > latest ? item.at : latest, attempt.at)
-        : new Date(Date.parse(attempt.at) + attempt.durationMs).toISOString());
+      const finishedAt = reviewFinishedAt(attempt);
+      if (!finishedAt || node.finish) continue;
       const outcome = attempt.error ? "review_failed" : attempt.interrupted ? "review_interrupted" :
         attempt.report?.needsHuman ? "review_needs_human" : attempt.report?.findings.length ? "review_findings" : "review_finished";
       node.finish = marker(rowKey + "2:" + key, reviewRank(finishedAt, 2), finishedAt, "reviewer",
@@ -1526,10 +1649,7 @@ function taskChat(task, discussionHandoff, previousWork) {
       review.boundaries = result.data.boundaries;
       if (before !== undefined || !overlaps) review.before = result.data.before;
       reviewStatus.textContent = "";
-      if (stages) {
-        stages.update("review", [...review.attempts.values()]
-        .sort((left, right) => left.at.localeCompare(right.at)).flatMap(attempt => attempt.items));
-      }
+      stages.updateReview([...review.attempts.values()].sort((left, right) => left.at.localeCompare(right.at)));
       if (!work.hidden) workViewport.update(renderReviews, true);
     } catch (error) {
       if (!area.isConnected || frame.project !== project) return;
@@ -1651,6 +1771,7 @@ function taskChat(task, discussionHandoff, previousWork) {
     }
     renderChatTurn(list, draft, savedReply ? undefined : items, task.id);
   };
+  stages?.restoreSaved(previousWork?.stageHistory);
   area.updateRun(frame.runActivity?.[task.id]);
   renderOutgoing();
   area.updateDiscussion();

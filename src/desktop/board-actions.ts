@@ -259,7 +259,7 @@ export const boardInstructions = [
   "Use board_list with activeOnly: true when you only need the open queue. Use the revision already returned by a board tool for the next action on that card. Use task_show when you need card details or after a revision conflict. task_review provides the revision for acceptance and requesting changes.",
   "Decide whether a board change is useful from the user's feedback, decisions, and the conversation. Act on clear implications without waiting for a direct command or confirmation. Answer informational questions and discuss tentative options without changing the board unless the conversation establishes a reason to act.",
   "Use task_approve when a draft has clear scope and acceptance criteria and the conversation or active plan establishes that work should proceed. While a goal is paused, continue handling the user's messages and the relevant cards, including approving and starting tasks when appropriate. Resume the goal only when the user asks.",
-  "For each new agent-board draft, choose a work lead and stage specialists with expert_list and expert_context. Choose a review lead for a task without a schedule in manager, reviewer, and reviewer-human modes. Supply skillChecks with the specific action for every explicitly assigned skill in skills. The general workflow is delivered implicitly. Pass expertTeam in task_create with a concrete reason for each composition. For an existing draft, fill missing phases with expert_plan and reread task_show. Complete scope, criteria and assignments before approval.",
+  "For each new agent-board draft, choose the work lead and stage specialists with expert_list and expert_context. Choose a review lead for a task without a schedule in manager, reviewer, and reviewer-human modes. Before saving the plan, match each lead and stage's result to its available skills. Load a relevant procedure with expert_skill and record the exact applicable action in skillChecks alongside its ID in skills. If the role has specialized skills but none supplies an applicable action, use skills: []. The general workflow is delivered implicitly. Pass expertTeam in task_create with a concrete reason for each composition. For an existing draft, fill missing phases with expert_plan and reread task_show. Complete scope, criteria and assignments before approval.",
   "When the user explicitly asks to divide work among specialists, include that delegation instruction and its scope in each affected card before starting it. State which accepted files or artifacts a dependent specialist should reuse. If a later task needs the same verification environment, pass on confirmed tool limits and the successful setup. Reuse a checked implementation or prototype where it meets the later scope.",
   "When the task creates a new public-facing offer, landing page, or positioning, plan a proportionate comparison before UX and copy. Assign it to a relevant specialist and make offline verification a first-submission criterion. Require a short dated excerpt or an inspectable board artifact for each material claim, including the exact price, unit, qualification and meaningful contradiction. Specify the evidence register in the work plan. Use short text extracts when sufficient. When claims rely on screenshots, register the relevant cropped PNGs under submission artifacts. Unstated details remain unknown. Leave unsupported details out of the comparison. Check that the reviewer can read all of it from the submitted files. Distinguish visible content from extracted text and published claims from independently verified facts. Replace persistently inaccessible sources when the scope allows it. If the market is unspecified, label comparable examples and state the assumption.",
   "Keep work with a material dependency gated until the input is accepted or a stable, readable revision and its evidence are available to both the executor and reviewer. Give reviewers literal repository paths or artifact references and the relevant Git revisions. Ask the responsible executor to supply missing evidence on its existing card when possible. Reserve ask_user for a decision or information only the user has.",
@@ -338,25 +338,46 @@ export type PendingReviewDecision = {
   reviewModeVersion?: number;
   reviewDecision: number;
   retryAfter: number;
+  reviewAttempt?: import("../cli/model.ts").ReviewSkillAttempt;
   reviewerUsage?: import("../cli/token-usage.ts").TokenUsageReport;
 };
 export type ReviewedSubmission = Pick<TaskReview, "targetHead" | "submitted" | "mergeBase" | "description" | "criteria" | "artifacts"> & {
   snapshot?: string;
   report: ReviewReport;
+  reviewAttempt?: PendingReviewDecision["reviewAttempt"];
   pendingDecision?: PendingReviewDecision;
 };
 type ReviewRunner = (settings: BoardAgentSettings | null | undefined, context: string,
   runAction: (name: string, args: unknown) => Promise<CliReply>, signal: AbortSignal, submissionSequence: number) => Promise<unknown>;
 
+export function reviewReportProblem(value: unknown, criteriaCount: number): string | undefined {
+  const nonblank = (entry: unknown) => typeof entry === "string" && Boolean(entry.trim());
+  if (!value || typeof value !== "object" || Array.isArray(value)) return "Return a JSON object.";
+  const report = value as Partial<ReviewReport>;
+  const problems: string[] = [];
+  if (!nonblank(report.summary)) problems.push("summary must be a nonblank string.");
+  if (typeof report.needsHuman !== "boolean") problems.push("needsHuman must be a boolean.");
+  if (report.verifyRisk !== undefined && typeof report.verifyRisk !== "boolean") problems.push("verifyRisk must be a boolean.");
+  if (report.ownerQuestion != null && (!nonblank(report.ownerQuestion) || report.ownerQuestion.trim().length > 4000)) {
+    problems.push("ownerQuestion must be null or a nonblank string of at most 4000 characters.");
+  }
+  if (!Array.isArray(report.findings) || !report.findings.every(nonblank)) {
+    problems.push("findings must be an array of nonblank strings.");
+  }
+  if (!Array.isArray(report.evidence) || report.evidence.length !== criteriaCount) {
+    problems.push(`evidence must contain exactly ${criteriaCount} entries, in criterion order.`);
+  } else {
+    for (const [index, entry] of report.evidence.entries()) {
+      if (entry !== null && !nonblank(entry)) {
+        problems.push(`evidence[${index}] (criterion ${index + 1}) must contain independently verified evidence or null.`);
+      }
+    }
+  }
+  return problems.length ? problems.join(" ") : undefined;
+}
+
 function validReviewReport(value: unknown, criteriaCount: number): value is ReviewReport {
-  const report = value as Partial<ReviewReport> | null;
-  return Boolean(report && typeof report.summary === "string" && report.summary.trim() &&
-    (report.ownerQuestion == null || (typeof report.ownerQuestion === "string" &&
-      report.ownerQuestion.trim().length > 0 && report.ownerQuestion.trim().length <= 4000)) &&
-    typeof report.needsHuman === "boolean" && Array.isArray(report.findings) && report.findings.every(entry =>
-      typeof entry === "string" && Boolean(entry.trim())) && Array.isArray(report.evidence) &&
-    report.evidence.length === criteriaCount && report.evidence.every(entry =>
-      entry === null || (typeof entry === "string" && Boolean(entry.trim()))));
+  return reviewReportProblem(value, criteriaCount) === undefined;
 }
 type TaskActionResult = TaskLink & Pick<Task, "git" | "acceptanceWait"> & {
   acceptedTreeMatchesSubmission?: boolean; localChangesWarning?: unknown;
@@ -463,6 +484,8 @@ export function boardActions(project: string, attachments: { path: string; name:
   const reviewSnapshots = new Map<string, Pick<TaskReview, "revision" | "targetHead" | "artifacts"> & {
     mode: ReviewMode; reviewModeVersion?: number; criteriaCount: number; reviewerApproved: boolean;
   }>();
+  const skillReads = new Map<string, number>();
+  const loadedSkillRevisions = () => Object.fromEntries(skillReads);
   const deliverInbox = (messages: Inbox, replay = false) => summarizeInbox(messages.filter(({ id, sequence }) => {
     const key = id + "\0" + sequence;
     if (!replay && deliveredMessages?.has(key)) return false;
@@ -507,8 +530,17 @@ export function boardActions(project: string, attachments: { path: string; name:
     if (action === "expert_reassess" || Object.hasOwn(expertCommands, action)) {
       const { id, ...fields } = input;
       const command = action === "expert_reassess" ? "expert-reassess" : expertCommands[action];
+      if (action === "expert_skill") {
+        const loaded = await callCli<{ expertId: string; skillId: string; expertRevision: number }>(project, [command], fields);
+        if (loaded.ok) {
+          const { expertId, skillId, expertRevision } = loaded.data;
+          skillReads.set(expertId + "/" + skillId, expertRevision);
+        }
+        return loaded;
+      }
       return callCli(project, [command, ...(typeof id === "string" ? [id] : [])],
         { ...fields, ...(action === "expert_stage" ? { phase: "review" } : {}),
+          ...(action === "expert_plan" || action === "expert_reassess" ? { skillReads: loadedSkillRevisions() } : {}),
           ...(action === "expert_list" ? { catalogOnly: true } : {}), actor: "manager" });
     }
     if (input.execution != null) {
@@ -760,7 +792,7 @@ export function boardActions(project: string, attachments: { path: string; name:
         return { path, name, ...(link ? { link } : {}) };
       });
       result = await callCli<Task>(project, ["create"], {
-        ...fields, actor: "manager", attachmentSources: sources,
+        ...fields, actor: "manager", attachmentSources: sources, skillReads: loadedSkillRevisions(),
         ...(goal ? { goalThreadId: goal.threadId, ...(goal.id ? { managerGoalId: goal.id } : {}) } : {}),
       });
     } else {
@@ -808,9 +840,8 @@ export function boardActions(project: string, attachments: { path: string; name:
           return { ok: true, data: current };
         }
         try {
-          const { revision: _revision, ...evidence } = data;
           const verification = settings.reviewer?.model === defaultBoardAgents.reviewer.model ? [reviewVerifier] : [];
-          const snapshot = submitted && data.submissionSequence > 0 ? JSON.stringify([evidence, settings.reviewer, ...verification]) : undefined;
+          const snapshot = submitted && data.submissionSequence > 0 ? JSON.stringify([data, settings.reviewer, ...verification]) : undefined;
           if (snapshot && prior?.snapshot === snapshot) {
             return { ok: true, data: { ...data, reviewer: prior.report, executorRunning: isTaskRunning(id), reviewerRunning } };
           }
@@ -863,7 +894,10 @@ export function boardActions(project: string, attachments: { path: string; name:
           reviewReports.set(id, { targetHead, submitted, mergeBase, description, criteria, artifacts, snapshot, report: reviewer });
           return { ok: true, data: { ...data, reviewer, executorRunning: isTaskRunning(id), reviewerRunning } };
         } catch (error) {
-          if (error instanceof TaskboardError && error.code === "REVIEW_MODE_CHANGED") return cliFailure(error.code, error.message);
+          if (error instanceof TaskboardError &&
+              ["REVIEW_MODE_CHANGED", "REVISION_CONFLICT", "INVALID_TRANSITION", "REVIEW_REPORT_INVALID"].includes(error.code)) {
+            return cliFailure(error.code, error.message);
+          }
           if (error instanceof CodexRoutingRetry) return cliFailure("CODEX_ROUTING_RETRY", error.message);
           if ((error as { code?: string }).code === "CODEX_START_UNCONFIRMED") {
             return cliFailure("CODEX_START_UNCONFIRMED", (error as Error).message);
@@ -949,7 +983,7 @@ export function boardActions(project: string, attachments: { path: string; name:
       acceptanceWait: result.data.acceptanceWait ? { paths: result.data.acceptanceWait.paths } : undefined,
     } : data };
   };
-  return run;
+  return Object.assign(run, { loadedSkillRevisions });
 }
 
 // Scoped to the current recurring executor by codex-run, never a manager action.

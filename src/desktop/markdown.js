@@ -589,6 +589,30 @@ function chatText(text, context = { taskId: taskInSheet?.id }) {
   return block;
 }
 
+function chatArtifactPath(path, context) {
+  const block = element("div", undefined, "chat-text");
+  const parts = path.split("/");
+  const href = path.isWellFormed() ? parts.map(part => encodeURIComponent(part)).join("/") : "";
+  const image = localPngPath(href);
+  if (!image && !localDocumentLink(href)) {
+    block.textContent = path;
+    return block;
+  }
+  const link = element("a", parts.at(-1));
+  link.setAttribute("href", href);
+  link.title = path;
+  block.append(link);
+  if (image) {
+    showArtifactThumbnail(link, image);
+  } else {
+    link.addEventListener("click", event => {
+      event.preventDefault();
+      void protect(() => openMarkdownPreview(href, context))();
+    });
+  }
+  return block;
+}
+
 async function openMarkdownPreview(value, context) {
   const focus = document.activeElement;
   const dialog = element("dialog", undefined, "markdown-preview");
@@ -607,6 +631,7 @@ async function openMarkdownPreview(value, context) {
   content.append(status);
   dialog.append(header, content);
   dialog.addEventListener("close", () => {
+    releaseLocalizedTree(dialog);
     dialog.remove();
     if (focus?.isConnected) focus.focus();
   });
@@ -636,6 +661,7 @@ async function openMarkdownPreview(value, context) {
       preview.append(pre);
     }
     dialog.setAttribute("aria-label", title.textContent);
+    releaseLocalizedTree(status);
     content.replaceChildren(path, preview);
     target?.scrollIntoView({ block: "center", inline: "nearest" });
   } catch (error) {

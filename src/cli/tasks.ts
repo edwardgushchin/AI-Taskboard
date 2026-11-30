@@ -255,6 +255,7 @@ export function changeTask(task: Task, action: string, input: Record<string, unk
     if (task.status === "done") {
       delete draft.git;
       delete draft.codexArchivePending;
+      delete draft.codexArchiveRetry;
     }
     return draft;
   }

@@ -99,16 +99,18 @@ export function readStageRunHistory(project: string, id: string) {
     for (const file of active.keys()) {
       if (dirname(file) === path) saved.add(file);
     }
+    const attempts: RunActivity[][] = [];
     for (const file of saved) {
       try {
         const items = active.get(file)?.() ?? readJson(file);
-        if (Array.isArray(items)) {
-          for (const item of items) history[phase].push(item);
-        }
+        if (Array.isArray(items)) attempts.push(items);
       } catch {
         // Keep readable attempts even when a different journal cannot be loaded.
       }
     }
+    const start = (items: RunActivity[]) => items.find(item => item.at)?.at ?? "";
+    attempts.sort((left, right) => start(left).localeCompare(start(right)));
+    history[phase] = attempts.flat();
   }
   return history;
 }

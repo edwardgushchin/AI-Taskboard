@@ -93,8 +93,8 @@ test("a specialist attempt follows its confirmed session across executor threads
       history,
     });
     const groups: string[][] = [];
-    tracker.onChange = (changes: [unknown, RunActivity[]][]) => {
-      for (const [, entries] of changes) groups.push(Array.from(entries, entry => entry.id));
+    tracker.onChange = (changes: Map<string, { items: Map<string, RunActivity> }>) => {
+      for (const { items } of changes.values()) groups.push(Array.from(items.keys()));
     };
     tracker.update("work", items);
     return { attempts: tracker.attempts, groups };
@@ -104,7 +104,7 @@ test("a specialist attempt follows its confirmed session across executor threads
   assert.equal(bridged.attempts.length, 1);
   assert.equal(bridged.attempts[0].start, start);
   assert.equal(bridged.attempts[0].finish.at, time(6));
-  assert.deepEqual(bridged.groups, [["before", "after"]]);
+  assert.deepEqual(bridged.groups, [["before", "after", "after-done"]]);
 
   const legacyReplacement = {
     action: "update", actor: "user", at: time(3), text: "Previous chat: `" + oldThread + "`",
@@ -119,10 +119,49 @@ test("a specialist attempt follows its confirmed session across executor threads
   assert.deepEqual(finishedAfterRebind.groups, [["before", "after"]]);
 
   const interrupted = track([stage(1, run, start), replacement], [before, after]);
-  assert.deepEqual(interrupted.groups, [["before"]]);
+  assert.deepEqual(interrupted.groups, [["before", "after"]]);
 
   const retry = { ...rebound, sessionId: randomUUID() };
   const repeated = track(events(retry), [before, after, item(5, "new attempt", retry.sessionId)]);
   assert.equal(repeated.attempts.length, 2);
-  assert.deepEqual(repeated.groups, [["before"], ["new attempt"]]);
+  assert.deepEqual(repeated.groups, [["before", "after"], ["new attempt"]]);
+});
+
+test("finishing the parent review refreshes the matching specialist log without new messages", () => {
+  const source = readFileSync(new URL("../src/desktop/chat.js", import.meta.url), "utf8");
+  const stageWork = runInNewContext(source + "\nstageWork", {
+    IntersectionObserver: class {},
+    frame: { project: "fixture" },
+    api: {},
+  });
+  const at = (seconds: number) => new Date(seconds * 1000).toISOString();
+  const sessionId = randomUUID();
+  const agentId = randomUUID();
+  const tracker = stageWork({
+    id: "T-0001",
+    history: [{
+      action: "expert-stage",
+      actor: "reviewer",
+      at: at(3),
+      expertStageRun: { phase: "review", key: "verify", state: "running", sessionId, agentId },
+    }],
+  });
+  const updates: boolean[] = [];
+  tracker.onChange = (changes: Map<string, { items: Map<string, RunActivity> }>) => {
+    assert.equal(changes.size, 1);
+    for (const { items } of changes.values()) {
+      assert.deepEqual(Array.from(items.keys()), ["answer"]);
+    }
+    updates.push(tracker.attempts[0].runEnded);
+  };
+  const answer: RunActivity = {
+    id: "answer", at: at(4), stageChild: true, stageSessionId: sessionId, threadId: agentId,
+    type: "agentMessage", title: "", text: '{"outputs":{"Report":"Done"}}', phase: "final_answer", status: "completed",
+  };
+  const olderReview = { at: at(1), finishedAt: at(2), durationMs: 1000, items: [] };
+  const review = { at: at(2), items: [answer] };
+  tracker.updateReview([olderReview, review]);
+  tracker.updateReview([olderReview, { ...review, interrupted: true }]);
+  tracker.updateReview([olderReview, { ...review, interrupted: true }]);
+  assert.deepEqual(updates, [false, true, true]);
 });

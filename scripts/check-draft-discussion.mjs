@@ -223,10 +223,26 @@ try {
       "globalThis.draftFixtureReply(profile, project, settings, prompt, images, options.onCommentary, runAction, options.imageDirectory, imageLimit, onTokenUsage, onControl, signal, taskId, options.onActivity, mode)")));
     source = source.replace(chatUrl.href, pathToFileURL(chatEntry).href);
   }
+  if (handoffOnly) {
+    const readLimits = 'readCodexLimits(app.getPath("userData"))';
+    assert.equal(source.split(readLimits).length, 2);
+    source = source.replace(readLimits, "Promise.resolve(undefined)") + `
+      globalThis.handoffApp = {
+        quota: updateQuota,
+        isIdle: project => !projectOperations.get(project)?.size,
+      };
+    `;
+  }
   const entry = join(scratch, "main-under-test.mjs");
   writeFileSync(entry, compile(source));
   process.on("unhandledRejection", error => { console.error(error); app.exit(1); });
-  app.on("web-contents-created", (_event, contents) => contents.setBackgroundThrottling(false));
+  app.on("web-contents-created", (_event, contents) => {
+    contents.setBackgroundThrottling(false);
+    contents.on("preload-error", (_event, file, error) => console.error(file, error.message));
+    contents.on("console-message", details => {
+      if (details.level === "error") console.error(details.message);
+    });
+  });
   if (handoffOnly) {
     const handle = ipcMain.handle.bind(ipcMain);
     ipcMain.handle = (channel, handler) => {
@@ -234,7 +250,8 @@ try {
       return handle(channel, async (event, command, id, input) => {
         const result = await handler(event, command, id, input);
         const gate = historyGates.get(id);
-        if (command === "show" && gate && result.ok && result.data.revision > gate.revision) {
+        if (command === "show" && gate && (gate.sender === undefined || gate.sender === event.sender.id) &&
+            result.ok && result.data.revision > gate.revision) {
           if (gate.failure) {
             gate.failures++;
             return { ok: false, error: { code: "BOARD_BUSY", message: gate.failure } };
@@ -249,7 +266,7 @@ try {
   require(entry);
   await until(() => BrowserWindow.getAllWindows().length > 0, "window");
   const window = BrowserWindow.getAllWindows()[0];
-  const viewport = [1280, approvalOnly || handoffOnly ? 900 : 800];
+  const viewport = handoffOnly ? [1440, 900] : [1280, approvalOnly ? 900 : 800];
   window.setContentSize(...viewport);
   const evaluate = code => window.webContents.executeJavaScript(code);
   await until(() => evaluate("Boolean(window.taskboard && document.querySelector('#app-menu button'))"), "renderer");
@@ -301,6 +318,9 @@ try {
     await evaluate("document.fonts.ready.then(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))))");
     const image = await window.webContents.capturePage();
     assert.deepEqual(window.getContentSize(), viewport);
+    if (handoffOnly) {
+      assert.deepEqual(image.getSize(), { width: viewport[0], height: viewport[1] });
+    }
     writeFileSync(join(artifacts, name), image.toPNG());
   };
   if (handoffOnly) {
@@ -425,6 +445,155 @@ try {
     check("Automatic draft error appears when the saved failed phase is delivered and releases the active turn");
 
     if (!handoffBaseline) {
+      const confirmation = create("Подготовить отчёт по экспорту");
+      const question = "Какой формат нужен для отчёта?";
+      const request = "Сохранить отчёт в CSV.";
+      const final = "Формат CSV подтверждён. Черновик готов к утверждению.";
+      const pendingLabel = localization.text("task_chat.waiting_for_limit", {}, "ru");
+      const questionLabel = localization.text("task_question.needs_answer", {}, "ru");
+      const approvedLabel = localization.text("ui.approve_535c27a7", {}, "ru");
+      const confirmInitial = await waitTurn(confirmation.id);
+      confirmInitial.finish.resolve({ text: JSON.stringify({ questions: question, awaitingOwnerAnswer: true }) });
+      await released(confirmation.id);
+      await display(confirmation.id);
+      await until(async () => await count(question) === 1, "draft question visible");
+
+      await evaluate("window.taskboard.menuAction('new-window')");
+      const second = BrowserWindow.getAllWindows().find(candidate => candidate !== window);
+      assert.ok(second);
+      second.setContentSize(...viewport);
+      const evaluateSecond = code => second.webContents.executeJavaScript(code);
+      await until(() => evaluateSecond("Boolean(window.taskboard && typeof showTask === 'function')"), "second renderer");
+      await open(project, evaluateSecond);
+      await evaluateSecond(`showTask(${JSON.stringify(confirmation.id)}, true)`);
+
+      const cardState = run => run(`(() => {
+        const sheet = document.querySelector('#sheet[open]');
+        const rows = [...sheet.querySelectorAll('.task-dialogue > .chat-entry')];
+        const card = [...document.querySelectorAll('.task-card')].find(candidate =>
+          candidate.querySelector('.task-id')?.textContent === ${JSON.stringify(confirmation.id)});
+        return {
+          replies: rows.filter(row => row.dataset.actor === 'agent' && row.textContent.includes(${JSON.stringify(final)})).length,
+          liveFinal: sheet.querySelector('.chat-turn:not([hidden])')?.textContent.includes(${JSON.stringify(final)}) ?? false,
+          waiting: rows.filter(row => row.textContent.includes(${JSON.stringify(pendingLabel)})).length,
+          question: taskInSheet.questionAudience ?? null,
+          questionBadge: card ? card.querySelector('.task-question')?.textContent.trim() ?? '' : null,
+          stop: Boolean(sheet.querySelector('.task-chat .chat-send[data-action="stop"]')),
+          approval: [...sheet.querySelectorAll('button:enabled')].some(button => button.textContent.trim() === ${JSON.stringify(approvedLabel)}),
+          errors: [...sheet.querySelectorAll('.chat-status:not([hidden])')].map(row => row.textContent).filter(Boolean),
+        };
+      })()`);
+      const corrected = { replies: 1, liveFinal: false, waiting: 0, question: null, questionBadge: "", stop: false, approval: true, errors: [] };
+      const finalIsVisible = async run => {
+        const state = await cardState(run);
+        return Object.keys(corrected).every(key => JSON.stringify(state[key]) === JSON.stringify(corrected[key]));
+      };
+      globalThis.handoffApp.quota({});
+      await until(() => evaluate("Boolean(frame.quotaWait)"), "fixture quota visible");
+      await send(request);
+      await until(async () => (await cardState(evaluate)).waiting === 1 && (await cardState(evaluateSecond)).waiting === 1,
+        "persisted quota badge in both windows");
+      const queued = show(confirmation.id);
+      assert.equal(queued.pendingLimitChat.length, 1);
+      assert.equal(handoffTurns.has(confirmation.id), false);
+      for (const run of [evaluate, evaluateSecond]) {
+        assert.deepEqual(await cardState(run), {
+          replies: 0, liveFinal: false, waiting: 1, question: "owner", questionBadge: questionLabel,
+          stop: false, approval: false, errors: [pendingLabel],
+        });
+      }
+      check("Подлинная квота сохраняет отметку у реплики в двух окнах и не запускает ответ до сброса.");
+      globalThis.handoffApp.quota(undefined);
+      const confirmTurn = await waitTurn(confirmation.id);
+      await until(async () => (await cardState(evaluate)).stop && (await cardState(evaluateSecond)).stop,
+        "active retry can be stopped in both windows");
+      const response = JSON.stringify({ text: final, awaitingAnswer: false, awaitingOwnerAnswer: false, confirmsDraft: true });
+      confirmTurn.activity([{
+        id: "export-confirmation", type: "agentMessage", status: "completed", phase: "final_answer",
+        title: "", text: response, at: new Date().toISOString(),
+      }]);
+      await until(async () => (await cardState(evaluate)).liveFinal && (await cardState(evaluateSecond)).liveFinal,
+        "provider final visible in both windows before writing the history");
+
+      const contents = second.webContents;
+      const originalSend = contents.send;
+      const delayedUpdates = [];
+      const history = { revision: queued.revision, release: Promise.withResolvers(), sender: window.webContents.id };
+      historyGates.set(confirmation.id, history);
+      contents.send = function (channel, ...args) {
+        if (channel === "board:changed" || channel === "chat:update" && args[0]?.id === confirmation.id) {
+          delayedUpdates.push([channel, ...args]);
+        } else {
+          originalSend.call(this, channel, ...args);
+        }
+      };
+      try {
+        confirmTurn.finish.resolve({ text: response });
+        await released(confirmation.id).catch(async error => {
+          const saved = show(confirmation.id);
+          const activity = await evaluate(`window.taskboard.bootstrap().then(frame => ({
+            replying: frame.replyingTasks?.includes(${JSON.stringify(confirmation.id)}),
+            activity: Object.hasOwn(frame.discussionActivity ?? {}, ${JSON.stringify(confirmation.id)}),
+          }))`);
+          console.error("Pending discussion after completion", {
+            ...activity,
+            runtime: runtimeEntries(project).filter(entry => entry.task === confirmation.id).map(entry => entry.kind),
+            idle: globalThis.handoffApp.isIdle(project),
+            revision: saved.revision,
+            pending: saved.pendingLimitChat,
+            replies: messages(saved).filter(event => event.actor === "agent" && event.text === final).length,
+            startedAgain: handoffTurns.has(confirmation.id),
+          });
+          throw error;
+        });
+        await until(() => history.waiting, "saved confirmation held before rendering");
+        const saved = show(confirmation.id);
+        assert.equal(messages(saved).filter(event => event.actor === "agent" && event.text === final).length, 1);
+        assert.equal(saved.pendingLimitChat, undefined);
+        assert.equal(saved.awaitingAnswer, false);
+        assert.equal(saved.draftConfirmed, true);
+        assert.deepEqual(saved.approvalRequirements, []);
+        const firstWhileHeld = await cardState(evaluate);
+        assert.equal(firstWhileHeld.replies, 0);
+        assert.equal(firstWhileHeld.liveFinal, true);
+        assert.deepEqual(await cardState(evaluateSecond), {
+          replies: 0, liveFinal: true, waiting: 1, question: "owner", questionBadge: questionLabel,
+          stop: true, approval: false, errors: [pendingLabel],
+        });
+
+        await evaluateSecond(`document.querySelector('.task-chat .chat-send[data-action="stop"]:enabled').click()`);
+        await until(async () => (await cardState(evaluateSecond)).replies === 1, "late stop reads saved confirmation");
+        assert.deepEqual((await cardState(evaluateSecond)).errors, [], "late stop is successful after runtime release");
+
+        const terminal = delayedUpdates.find(([channel, update]) => channel === "chat:update" && update.savedRevision);
+        assert.ok(terminal, "terminal discussion event includes the saved revision");
+        window.webContents.send(...terminal);
+        await evaluate("new Promise(requestAnimationFrame)");
+        assert.equal((await cardState(evaluate)).liveFinal, true, "repeated receipt retains the live reply until history loads");
+      } finally {
+        historyGates.delete(confirmation.id);
+        history.release.resolve();
+        contents.send = originalSend;
+        for (const args of delayedUpdates) {
+          originalSend.call(contents, ...args);
+        }
+      }
+      await until(async () => await finalIsVisible(evaluate) && await finalIsVisible(evaluateSecond),
+        "the open windows reconcile the confirmation, quota, and stop button");
+      assert.equal(messages(show(confirmation.id)).filter(event => event.actor === "agent" && event.text === final).length, 1);
+      await capture("card-terminal-state.png");
+      await reopen(confirmation.id);
+      assert.deepEqual(await cardState(evaluate), corrected);
+      second.close();
+      await until(() => second.isDestroyed() && contents.isDestroyed() && BrowserWindow.getAllWindows().length === 1,
+        "second window and web contents released");
+      await until(() => globalThis.handoffApp.isIdle(project) &&
+        !readdirSync(staging).some(name => name.startsWith("ai-taskboard-chat-")),
+        "discussion operations and staged files released");
+      assert.equal(runtimeEntries(project).some(entry => entry.task === confirmation.id), false);
+      check("Сохранение ответа снимает ожидание и открывает утверждение. Поздняя остановка, повтор события, два окна и повторное открытие оставляют один ответ.");
+      check("Второе окно закрылось, операции, слот ответа и временные файлы освобождены.");
+
       const retryButton = "#task-retry-load";
       const failure = "Fixture history unavailable";
       const notice = () => evaluate("document.querySelector('#sheet-notice:not([hidden])')?.textContent ?? ''");
@@ -494,7 +663,8 @@ try {
     }
 
     const testedFiles = ["src/desktop/main.ts", "src/desktop/renderer.js", "src/desktop/chat.js",
-      "src/desktop/codex-chat.ts", "docs/explanation/architecture.md", "scripts/check-draft-discussion.mjs"];
+      "src/desktop/codex-chat.ts", "src/desktop/codex-rpc.ts", "docs/explanation/architecture.md", "docs/reference/board.md",
+      "scripts/check-draft-discussion.mjs"];
     const base = execFileSync("git", ["rev-parse", "HEAD"], {
       cwd: fileURLToPath(new URL("../", import.meta.url)), encoding: "utf8", windowsHide: true,
     }).trim();
@@ -504,15 +674,19 @@ try {
     });
     writeFileSync(join(artifacts, "task-chat-handoff-check.txt"), [
       "Windows Electron task dialogue handoff",
-      `Platform: ${process.platform}; Electron: ${process.versions.electron}; Chromium: ${process.versions.chrome}; viewport: 1280×900`,
-      "Command: node scripts/check-draft-discussion.mjs --handoff-only --artifacts .tasks/qa" +
+      `Platform: ${process.platform}; Electron: ${process.versions.electron}; Chromium: ${process.versions.chrome}; viewport: ${viewport.join("×")}`,
+      "Command: node scripts/check-draft-discussion.mjs --handoff-only --artifacts .tasks/qa/T-0423" +
         (handoffBaseline ? " --expect-handoff-gap" : ""),
       "Git HEAD of the tested worktree: " + base,
       "Tested source SHA-256 (UTF-8, LF):", ...hashes,
       "Ordering: provider held → provider final → CLI saves → show result gated → live runtime cleared → eight observations → history delivered → one persisted reply.",
+      ...(!handoffBaseline ? [
+        "Порядок в двух окнах: вопрос → квота → сохранённая реплика ждёт → сброс → активный ответ → финал записан и слот освобождён → поздняя остановка во втором окне → доставка задержанных событий и повтор финального события → один ответ в обоих окнах → повторное открытие.",
+        "Снимок `card-terminal-state.png` сделан до повторного открытия карточки.",
+      ] : []),
       ...report.checks,
       "Architecture help: docs/explanation/architecture.md describes the hold through rendering the saved history.",
-      "Scope: Windows with a fixture provider. Linux, macOS, a reply steered into an active executor and streaming final text were not run.",
+      "Платформы: Windows — Electron с заглушкой провайдера. Linux и macOS — сценарий не запускался. Запуск установщика и ответ через активного исполнителя вне этого прогона.",
     ].join("\n") + "\n");
     return;
   }
