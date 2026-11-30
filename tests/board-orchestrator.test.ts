@@ -773,6 +773,18 @@ test("a goal controls the persistent automatic queue and receives live board cha
   const saved = (await f.cli(["auto-queue"])).data;
   assert.equal(saved.paused, true);
   assert.deepEqual(saved.order, [second.id, first.id]);
+  const third = (await f.cli(["create"], plannedDraft({ title: "Third slice", criteria: ["Third result"] }))).data;
+  assert.equal((await f.cli(["approve", third.id])).ok, true);
+  const order = [...saved.order, third.id];
+  const extended = await f.cli(["auto-queue"], { revision: saved.revision, order });
+  assert.equal(extended.ok, true, JSON.stringify(extended));
+  assert.deepEqual(extended.data.order, order);
+  assert.deepEqual(extended.data.held, [first.id]);
+  assert.equal((await f.cli(["auto-queue"], { revision: saved.revision, order })).error.code, "REVISION_CONFLICT");
+  assert.equal((await f.cli(["auto-queue"], { revision: extended.data.revision, hold: [second.id] })).error.code, "INVALID_TRANSITION");
+  const trimmed = await f.cli(["auto-queue"], { revision: extended.data.revision, order: [first.id, third.id] });
+  assert.equal(trimmed.ok, true, JSON.stringify(trimmed));
+  assert.equal((await f.cli(["auto-queue"], { revision: trimmed.data.revision, order })).error.code, "INVALID_TRANSITION");
   const before = notifications.length;
   await f.pushBoard(); await wait(400);
   assert.equal(notifications.length, before, "the completed turn removes its live subscription");
