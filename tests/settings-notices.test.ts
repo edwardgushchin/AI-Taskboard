@@ -5,10 +5,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { settingsDelivery, syncSettingsNotices } from "../src/desktop/settings-notices.ts";
+import { setTimeout as wait } from "node:timers/promises";
+import { readSettingsNotices, reconcileSettingsDefaults, settingsDelivery, syncSettingsNotices } from "../src/desktop/settings-notices.ts";
 import { inheritedLimits, recordSettings, settingsContext } from "../src/cli/settings-notices.ts";
 import { createAgentSlots } from "../src/desktop/agent-limits.ts";
-import { TaskboardError } from "../src/cli/model.ts";
+import { withLock } from "../src/cli/storage.ts";
+import { runtimeLocation } from "../src/desktop/board-runtime.ts";
 
 process.env.GIT_CEILING_DIRECTORIES = tmpdir();
 process.env.GIT_CONFIG_NOSYSTEM = "1";
@@ -84,20 +86,45 @@ test("settings writes survive coalesced watches, inactive manager and restart; l
   assert.match(received.at(-2)!, /без ограничений → 2/);
   assert.match(received.at(-1)!, /2 → 3/);
 
-  let reads = 0;
-  const busy = settingsDelivery(a, "background", () => {
-    if (reads++ === 0) throw new TaskboardError("BOARD_BUSY", "Board is temporarily busy.");
-    return current();
+  cli(a, ["settings"], { taskLimits: {} });
+  const background = settingsDelivery(a, "background", () => readSettingsNotices(a));
+  background.acknowledge(background.initial().sequence);
+  const errors: unknown[] = [];
+  const reconcile = reconcileSettingsDefaults(a, error => errors.push(error));
+  reconcile(defaults);
+  const changed = { ...defaults, executor: 5 };
+  const before = received.length;
+  t.mock.timers.enable({ apis: ["Date"] });
+  await withLock(runtimeLocation(a).directory, async () => {
+    assert.deepEqual(syncSettingsNotices(a, defaults), readSettingsNotices(a));
+    reconcile(changed);
+    await wait(550);
+    reconcile(changed);
+    await background.flush(send);
+    assert.equal(received.length, before);
+    assert.equal(readSettingsNotices(a).effective["Лимит задач в работе"], 8);
+    assert.deepEqual(errors, []);
+    t.mock.timers.tick(5000);
+    reconcile(changed);
+    reconcile(changed);
+    assert.equal(errors.length, 1);
+    assert.equal((errors[0] as { code: string }).code, "BOARD_BUSY");
   });
-  const beforeRetry = received.length;
-  await busy.flush(send);
-  assert.equal(reads, 2);
-  assert.equal(received.length, beforeRetry + 1);
-  await busy.flush(send);
-  assert.equal(received.length, beforeRetry + 1);
-  const stopped = AbortSignal.abort();
-  await assert.rejects(busy.flush(send, stopped), { name: "AbortError" });
-  assert.equal(reads, 3);
+  reconcile(changed);
+  await Promise.all([background.flush(send), background.flush(send)]);
+  assert.equal(received.length, before + 1);
+  assert.match(received.at(-1)!, /Лимит задач в работе: 8 → 5/);
+  let readsAfterStop = 0;
+  const stopped = settingsDelivery(a, "background", () => {
+    readsAfterStop++;
+    return readSettingsNotices(a);
+  });
+  const controller = new AbortController();
+  const queued = stopped.flush(send, controller.signal);
+  controller.abort();
+  await assert.rejects(queued, { name: "AbortError" });
+  assert.equal(readsAfterStop, 0);
+  assert.equal(received.length, before + 1);
 });
 
 test("effective projection omits unknown fields, normalizes aliases and tracks all supported fields", () => {

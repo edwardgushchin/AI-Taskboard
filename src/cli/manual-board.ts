@@ -3,6 +3,7 @@ import { TaskboardError, record, requireRevision, object, text, hexTagColor, reg
 import type { BoardSettings, ManualColumn, Task } from "./model.ts";
 import type { BoardStore } from "./storage.ts";
 import { changeTask } from "./tasks.ts";
+import { recordSettings } from "./settings-notices.ts";
 
 export const isManual = (settings: Pick<BoardSettings, "boardType"> | undefined) => settings?.boardType === "manual";
 export function manualError(): never {
@@ -56,7 +57,9 @@ export function manualAction(store: BoardStore, command: string, id: string | un
       else delete updated.closedAt;
       store.save(updated);
     }
+    const journal = store.index.managerSettings ?? recordSettings(store.index.settings);
     store.index.settings.manualColumns = next;
+    store.index.managerSettings = recordSettings(store.index.settings, journal);
     store.saveIndex();
     return store.index.settings;
   }

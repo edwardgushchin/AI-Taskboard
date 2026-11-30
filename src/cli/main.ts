@@ -501,7 +501,10 @@ function watchBoard(location: BoardLocation, compact: boolean): void {
         const repo = discoverRepository(location.root);
         if (repo?.root === location.root) location.repository = repo;
       }
-      return snapshotBoard(store, compact, cards);
+      return {
+        ...snapshotBoard(store, compact, cards),
+        managerSettingsSequence: store.index.managerSettings?.events.at(-1)?.sequence ?? 0,
+      };
     });
     if (previousRepository !== location.repository) observeGit();
     if (Date.now() >= nextCleanup) {

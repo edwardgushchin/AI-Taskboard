@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 import { checkMemoryCycles, memoryWindowAction } from "./memory-cycles.mjs";
+import { checkSettingsDelivery, settingsDeliveryFixture } from "./settings-delivery-check.mjs";
 import { registerRuntime } from "../src/desktop/board-runtime.ts";
 const require = createRequire(import.meta.url);
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -41,6 +42,8 @@ if (!process.versions.electron) {
   const earlyOnly = process.argv.includes("--early-launch-only");
   const returnOnly = process.argv.includes("--review-return-only");
   const memoryOnly = process.argv.includes("--memory-only");
+  const settingsOnly = process.argv.includes("--settings-delivery-only");
+  const settingsBaseline = process.argv.includes("--expect-settings-contention");
   const failedReviewLaunch = join(scratch, "failed-review-launch");
   const outputIndex = process.argv.indexOf("--artifacts");
   const output = outputIndex < 0 ? undefined : resolve(process.argv[outputIndex + 1]);
@@ -53,7 +56,8 @@ if (!process.versions.electron) {
   const record = text => { results.push(text); console.log(text); };
   const start = async name => {
     const child = spawn(require("electron"), [script, "--worker", scratch, name,
-      ...(hybridOnly ? ["--reviewer-human-only"] : []), ...(restartOnly ? ["--task-restart-only"] : [])],
+      ...(hybridOnly ? ["--reviewer-human-only"] : []), ...(restartOnly ? ["--task-restart-only"] : []),
+      ...(settingsOnly ? ["--settings-delivery-only"] : [])],
     { cwd: scratch, env: { ...env, ELECTRON_LOG_FILE: join(scratch, name + "-electron.log") }, windowsHide: true, stdio: ["ignore", "pipe", "pipe", "ipc"] });
     let logs = "", sequence = 0;
     const pending = new Map();
@@ -86,6 +90,10 @@ if (!process.versions.electron) {
   };
   checks: try {
     symlinkSync(dirname(dirname(require.resolve("electron/package.json"))), join(scratch, "node_modules"), process.platform === "win32" ? "junction" : "dir");
+    if (settingsOnly) {
+      await checkSettingsDelivery({ project, other, cli, start, exitWorker, wait, output, settingsBaseline });
+      break checks;
+    }
     if (memoryOnly) {
       assert.equal(process.platform, "win32", "Memory check requires Windows private bytes");
       for (const board of [project, other]) {
@@ -1101,6 +1109,7 @@ if (!process.versions.electron) {
   const reviewBindings = new Map();
   let gitWindow;
   const active = await import(new URL("../src/desktop/active-runs.ts", import.meta.url));
+  const settingsFixture = process.argv.includes("--settings-delivery-only") ? settingsDeliveryFixture(project) : undefined;
   let managerCalls = 0, maintenanceCalls = 0, goalClearCalls = 0, goalCalls = 0, heldTurn, goalDone, goalRequest, goalMode;
   globalThis.runtimeCheckUpdateGoal = async (_profile, _project, _thread, action) => {
     assert.equal(action.kind, "clear");
@@ -1109,6 +1118,7 @@ if (!process.versions.electron) {
   };
   const maintenanceDone = Promise.withResolvers();
   globalThis.runtimeCheckReply = async (_profile, _project, text, _images, _action, _tools, _instructions, _signal, hooks) => {
+    if (settingsFixture) return settingsFixture.reply(_project, _instructions, hooks, _signal);
     if (hooks.goal || hooks.resumeGoal) {
       goalCalls++;
       goalDone = Promise.withResolvers();
@@ -1194,6 +1204,7 @@ if (!process.versions.electron) {
     .replace('replyToBoard, replyToTask', 'replyToBoard as unusedReplyToBoard, replyToTask')
     .replace('reviewWithCodex, updateBoardGoal', 'reviewWithCodex, updateBoardGoal as unusedUpdateBoardGoal');
   source = 'const configuredCodex = async () => ({}); const startCodexRun = globalThis.runtimeCheckStart; const replyToBoard = globalThis.runtimeCheckReply; const updateBoardGoal = globalThis.runtimeCheckUpdateGoal;\n' + source;
+  if (settingsFixture) source = settingsFixture.instrument(source);
   let reviews = 0, confirmations = 0, pendingConfirmation, quotaExhausted = false;
   if (process.argv.includes("--reviewer-human-only")) {
     globalThis.runtimeCheckLimits = async () => [{
@@ -1236,6 +1247,9 @@ if (!process.versions.electron) {
     try {
       await ready;
       const qa = globalThis.sharedCheck; let data;
+      if (settingsFixture && command.action.startsWith("settings:")) {
+        data = await settingsFixture.command(command, qa, BrowserWindow);
+      }
       const board = command.other ? other : project, key = command.role + (command.other ? ":other" : "") + (command.task ?? "");
       if (command.action === "ready") data = true;
       if (command.action.startsWith("memory")) {

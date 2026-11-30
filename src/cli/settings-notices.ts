@@ -46,9 +46,15 @@ export function recordSettings(settings: BoardSettings, journal?: SettingsJourna
     changes[key] = effective[key];
     previous[key] = journal.effective[key];
   }
-  const events = Object.keys(changes).length ? [...journal.events, {
+  if (!Object.keys(changes).length) {
+    if (Object.keys(effective).length === Object.keys(journal.effective).length &&
+        defaults.executor === journal.defaults?.executor && defaults.reviewer === journal.defaults?.reviewer &&
+        defaults.manager === journal.defaults?.manager) return journal;
+    return { defaults, effective, events: journal.events };
+  }
+  const events = [...journal.events, {
     sequence: (journal.events.at(-1)?.sequence ?? 0) + 1, changes, previous, effective,
-  }] : journal.events;
+  }];
   return { defaults, effective, events };
 }
 
