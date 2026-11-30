@@ -30,12 +30,20 @@ const dailyDateCandidate = new RegExp(
 );
 // Underscores in a date, incomplete dates and alphanumeric fields require clock evidence.
 const clockDateSeparator = "\\s*[\\p{Dash}/._]\\s*";
-const separatedDailyClock = "(?:" + clockDateSeparator + "[\\da-z]+)?(?:[\\s_]+|T)";
+const clockSeparator = "(?:[\\s_]+|T)";
+const separatedDailyClock = "(?:" + clockDateSeparator + "[\\da-z]+)?" + clockSeparator;
 // An attached clock needs a third date field with at least one digit.
-const attachedDailyClock = clockDateSeparator + "(?:\\d[\\da-z]?|[a-z]\\d)";
+const shortDateField = "(?:\\d[\\da-z]?|[a-z]\\d)";
+const attachedDailyClock = clockDateSeparator + shortDateField;
+const punctuatedClockDate = clockDateSeparator + "[\\da-z]+" +
+  "(?:" + separatedDailyClock + "|" + attachedDailyClock + ")";
+// Whitespace alone separates date fields only when both resemble month and day numbers.
+const looseDateSeparator = "(?:" + clockDateSeparator + "|\\s+)";
+const spacedClockDate = looseDateSeparator + shortDateField + looseDateSeparator +
+  shortDateField + clockSeparator + "?";
 const damagedDailyDateCandidate = new RegExp(
-  "^(?=[\\da-z]{0,3}\\d)[\\da-z]{4}" + clockDateSeparator + "[\\da-z]+" +
-    "(?:" + separatedDailyClock + "|" + attachedDailyClock + ")\\d{1,2}\\s*(?::|\\.(?=\\s*\\d))", "iu",
+  "^(?=[\\da-z]{0,3}\\d)[\\da-z]{4}(?:" + punctuatedClockDate + "|" + spacedClockDate +
+    ")\\d{1,2}\\s*(?::|\\.(?=\\s*\\d))", "iu",
 );
 const dailyClockCandidate = /^\d{1,2}\s*:/;
 const sessionStart = new RegExp(
