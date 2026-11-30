@@ -126,6 +126,8 @@
   "worklog.migration_checksum": "De controlesom van de back-up komt niet overeen met de SHA-256 in de bestandsnaam.",
   "worklog.migration_conflict": "De datum of tekst van item {id} wijkt af.",
   "worklog.migration_failed": "Een migratiestap is mislukt. Open het bord opnieuw om het nogmaals te proberen.",
+  "worklog.migration_verification": "De verificatie van item {id} in SQLite is mislukt.",
+  "worklog.migration_orphaned_backup": "De tijdelijke back-up heeft geen geverifieerde bron.",
   "ui.opening_project_bc49a4b5": "Openingsproject",
   "ui.creating_board_b832d368": "Bord maken",
   "ui.saving_tabs_30c5a2ed": "Tabbladen opslaan",

@@ -126,6 +126,8 @@
   "worklog.migration_checksum": "La copia di backup non corrisponde al valore SHA-256 nel nome del file.",
   "worklog.migration_conflict": "La data o il testo della voce {id} differiscono.",
   "worklog.migration_failed": "Un passaggio della migrazione non è riuscito. Riapri la bacheca per riprovare.",
+  "worklog.migration_verification": "La verifica della voce {id} in SQLite non è riuscita.",
+  "worklog.migration_orphaned_backup": "La copia temporanea non ha una fonte verificata.",
   "ui.opening_project_bc49a4b5": "Progetto di apertura",
   "ui.creating_board_b832d368": "Creazione della tavola",
   "ui.saving_tabs_30c5a2ed": "Salvataggio delle schede",

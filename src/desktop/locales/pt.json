@@ -126,6 +126,8 @@
   "worklog.migration_checksum": "A soma de verificação da cópia não corresponde ao SHA-256 no nome do arquivo.",
   "worklog.migration_conflict": "A data ou o texto do registro {id} é diferente.",
   "worklog.migration_failed": "Uma etapa da migração falhou. Abra o quadro novamente para tentar de novo.",
+  "worklog.migration_verification": "Não foi possível verificar o registro {id} no SQLite.",
+  "worklog.migration_orphaned_backup": "A cópia temporária não tem uma origem verificada.",
   "ui.opening_project_bc49a4b5": "Projeto de abertura",
   "ui.creating_board_b832d368": "Criando quadro",
   "ui.saving_tabs_30c5a2ed": "Salvando guias",

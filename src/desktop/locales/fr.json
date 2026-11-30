@@ -126,6 +126,8 @@
   "worklog.migration_checksum": "La somme de contrôle de la copie diffère du SHA-256 indiqué dans son nom.",
   "worklog.migration_conflict": "La date ou le texte de l’entrée {id} diffère.",
   "worklog.migration_failed": "Une étape de la migration a échoué. Rouvrez le tableau pour réessayer.",
+  "worklog.migration_verification": "La vérification de l’entrée {id} dans SQLite a échoué.",
+  "worklog.migration_orphaned_backup": "La copie temporaire n’a pas de source vérifiée.",
   "ui.opening_project_bc49a4b5": "Projet d'ouverture",
   "ui.creating_board_b832d368": "Création d'un tableau",
   "ui.saving_tabs_30c5a2ed": "Enregistrer les onglets",

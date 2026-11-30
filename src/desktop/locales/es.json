@@ -126,6 +126,8 @@
   "worklog.migration_checksum": "La copia de seguridad no coincide con el SHA-256 de su nombre.",
   "worklog.migration_conflict": "La fecha o el texto de la entrada {id} difieren.",
   "worklog.migration_failed": "Falló un paso de la migración. Vuelve a abrir el tablero para reintentar.",
+  "worklog.migration_verification": "No se pudo verificar la entrada {id} en SQLite.",
+  "worklog.migration_orphaned_backup": "La copia temporal no tiene un origen verificado.",
   "ui.opening_project_bc49a4b5": "Proyecto de apertura",
   "ui.creating_board_b832d368": "Creando tablero",
   "ui.saving_tabs_30c5a2ed": "Guardar pestañas",

@@ -4,12 +4,12 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { release } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { gunzipSync } from "node:zlib";
-import { writeWorklogBlocks } from "../src/cli/worklog-sqlite.ts";
+import { worklogMonth, writeWorklogBlocks } from "../src/cli/worklog-sqlite.ts";
 import { worklogStorage } from "../src/desktop/board-worklog.ts";
 import { runtimeEntries } from "../src/desktop/board-runtime.ts";
 import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
@@ -497,6 +497,39 @@ function sessionCopy(project, day, time, suffix, turns) {
   return { path, records, contents: records.map(record => record.text).join("\n") };
 }
 
+function replaceStoredText(path, id, expected, replacement) {
+  const database = new DatabaseSync(path);
+  try {
+    const update = database.prepare("UPDATE blocks SET text = ? WHERE id = ? AND text = ?");
+    assert.equal(Number(update.run(replacement, id, expected).changes), 1);
+  } finally {
+    database.close();
+  }
+}
+
+function seedDiagnosticBackups() {
+  const day = worklogMonth() + "-01";
+  const verification = sessionCopy(first, day, "13:00:00", "abcdefabcdef", [
+    { id: "8".repeat(16), stamp: day + "T13:01+03:00", title: "Stored row for verification" },
+  ]);
+  const original = verification.records[0];
+  const damagedText = original.text.replace("Stored row for verification", "Damaged SQLite row");
+  const database = writeWorklogBlocks(join(first, ".tasks", "worklog"), [original]).path;
+  replaceStoredText(database, original.id, original.text, damagedText);
+  put(verification.path, verification.contents);
+
+  const complete = sessionCopy(first, day, "14:00:00", "abcdefabcdef", [
+    { id: "9".repeat(16), stamp: day + "T14:01+03:00", title: "Turn recovered from a verified source" },
+  ]);
+  const hash = createHash("sha256").update(complete.contents).digest("hex");
+  const temporary = {
+    path: join(dirname(complete.path), "." + hash + ".md.01234567-89ab-4cde-8f01-23456789abcd.tmp"),
+    contents: Buffer.from(complete.contents).subarray(0, 100),
+  };
+  put(temporary.path, temporary.contents);
+  return { verification, database, damagedText, complete, temporary };
+}
+
 function seedLegacyBackups() {
   seedBoards();
   const firstCard = ready(first, "Готовая карточка первой доски");
@@ -549,8 +582,40 @@ function seedLegacyBackups() {
     put(file.path, file.contents);
   }
   writeWorklogBlocks(join(first, ".tasks", "worklog"), [mixed.records[0], savedConflict]);
+  const diagnostics = seedDiagnosticBackups();
   return { firstCard, secondCard, mixed, conflict, savedConflict, unknown, single, hashed, badHash, impediment,
-    hashedRecord: { id: "7".repeat(24), day: date, text: hashedText } };
+    hashedRecord: { id: "7".repeat(24), day: date, text: hashedText }, diagnostics };
+}
+
+async function verifyDiagnosticBackups(fixture, { window, frame, notice, expectNotice, read }) {
+  const { verification, database, damagedText, complete, temporary } = fixture;
+  const original = verification.records[0];
+  const diagnosticMonth = original.day.slice(0, 7);
+  const expectedRecords = [original, ...complete.records];
+  const expectedIds = new Set(expectedRecords.map(block => block.id));
+  const readFixture = () => read(first, diagnosticMonth).filter(block => expectedIds.has(block.id));
+  await expectNotice("Проверка записи " + original.id + " в SQLite не пройдена.");
+  assert.ok((await notice()).includes(basename(verification.path)));
+  assert.equal((await frame()).board.worklogMigrationIssue.reason, "verification");
+  assert.deepEqual(readFileSync(verification.path), Buffer.from(verification.contents));
+  assert.deepEqual(readFixture(), [{ ...original, text: damagedText }]);
+  await saveEvidence(window, "worklog-legacy-verification.png");
+  check(true, "The Russian SQLite verification notice identifies the record and backup. The backup stays byte for byte and the damaged row is not overwritten.");
+  replaceStoredText(database, original.id, damagedText, original.text);
+
+  await expectNotice("У временной копии нет подтверждённого источника.");
+  assert.ok((await notice()).includes(basename(temporary.path)));
+  assert.equal((await frame()).board.worklogMigrationIssue.reason, "orphaned_backup");
+  assert.equal(existsSync(verification.path), false);
+  assert.deepEqual(readFixture(), [original]);
+  assert.deepEqual(readFileSync(temporary.path), temporary.contents);
+  await saveEvidence(window, "worklog-legacy-orphaned-backup.png");
+  check(true, "After repairing SQLite, automatic retry verifies and removes its backup without duplicating the row. The distinct Russian notice identifies the orphaned temporary copy and its bytes are preserved.");
+  put(complete.path, complete.contents);
+  await until(async () => !(await notice()) && !existsSync(temporary.path) &&
+    !existsSync(complete.path) && migrationStatus(first).complete, "automatic retry after the verified source appears");
+  assert.deepEqual(readFixture(), expectedRecords);
+  check(true, "After the matching complete source appears, automatic retry saves its exact SQLite record, removes both verified copies and clears the warning.");
 }
 
 async function verifyLegacyBackups(fixture, { window, evaluate, frame, notice, open, errors }) {
@@ -586,7 +651,7 @@ async function verifyLegacyBackups(fixture, { window, evaluate, frame, notice, o
   assert.deepEqual(read(first), firstHistory);
   check(true, "The Russian conflict notice names the ID. The conflicting copy and the verified SQLite rows keep their original content.");
   renameSync(conflict.path, join(scratch, "preserved-conflicting-backup.md"));
-  await until(async () => !(await notice()) && migrationStatus(first).complete, "automatic first-board cleanup retry");
+  await verifyDiagnosticBackups(fixture.diagnostics, { window, frame, notice, expectNotice, read });
   await verifyBoard(first, firstCard, firstHistory, [firstCard.id]);
   await open(second);
   await expectNotice("Контрольная сумма копии не совпадает с SHA-256 в имени файла.");

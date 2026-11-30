@@ -6,7 +6,7 @@ import { TaskboardError } from "./model.ts";
 import { directory, exists, locateBoard, readBinary, readJson, removeFile, withLock, writeAtomic, writeJson } from "./storage.ts";
 import {
   writeWorklogBlocks, readWorklogBlocks, sameWorklogMigrationText, scheduleWorklogArchive,
-  worklogEmptySessionId, worklogHash, WorklogConflict,
+  worklogEmptySessionId, worklogHash, WorklogConflict, WorklogVerificationError,
 } from "./worklog-sqlite.ts";
 import type { WorklogBlock } from "./worklog-sqlite.ts";
 
@@ -34,7 +34,7 @@ type Source = Diary & { blocks: WorklogBlock[]; sha256: string; failed?: true };
 export type WorklogMigrationIssue = {
   source: string;
   message: string;
-  reason: "filename" | "format" | "checksum" | "conflict" | "failed";
+  reason: "filename" | "format" | "checksum" | "conflict" | "verification" | "orphaned_backup" | "failed";
   id?: string;
   code?: string;
 };
@@ -215,6 +215,8 @@ function migrateLocked(project: string, root: string, selected?: string[]) {
       const { message, code } = error as NodeJS.ErrnoException;
       if (error instanceof WorklogConflict) {
         issues.push({ source, message, reason: "conflict", id: error.id });
+      } else if (error instanceof WorklogVerificationError) {
+        issues.push({ source, message, reason: "verification", id: error.id });
       } else {
         issues.push({ source, message, reason, code });
       }
@@ -428,7 +430,11 @@ function migrateLocked(project: string, root: string, selected?: string[]) {
 
   for (const paths of temporaryBackups.values()) {
     for (const path of paths) {
-      issues.push({ source: relative(project, path), message: "Worklog backup has no verified original", reason: "failed" });
+      issues.push({
+        source: relative(project, path),
+        message: "Worklog backup has no verified original",
+        reason: "orphaned_backup",
+      });
     }
   }
   for (const [path, day] of diaryLocks) {

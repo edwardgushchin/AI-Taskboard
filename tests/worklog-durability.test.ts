@@ -518,13 +518,17 @@ test("session-named backups survive format, identity and SQLite failures until a
   writeFileSync(source, text);
   {
     using db = new DatabaseSync(database);
-    db.prepare("UPDATE blocks SET text = ? WHERE id = ?").run("Damaged row", id);
-    const failed = migrateWorklog(project);
-    assert.equal(failed.complete, false);
-    assert.equal(failed.issues[0]?.reason, "failed");
-    assert.match(failed.issues[0]!.message, /verification failed/);
-    assert.equal(readFileSync(source, "utf8"), text);
-    db.prepare("UPDATE blocks SET text = ? WHERE id = ?").run(text, id);
+    for (const [day, body] of [[block.day, "Damaged row"], ["2026-11-13", text]] as const) {
+      db.prepare("UPDATE blocks SET day = ?, text = ? WHERE id = ?").run(day, body, id);
+      const failed = migrateWorklog(project);
+      assert.equal(failed.complete, false);
+      assert.equal(failed.issues[0]?.reason, "verification");
+      assert.equal(failed.issues[0]?.id, id);
+      assert.match(failed.issues[0]!.message, /verification failed/);
+      assert.equal(readFileSync(source, "utf8"), text);
+      assert.deepEqual(readProjectWorklog(project), [{ id, day, text: body }]);
+    }
+    db.prepare("UPDATE blocks SET day = ?, text = ? WHERE id = ?").run(block.day, text, id);
   }
   const retry = migrateWorklog(project);
   assert.equal(retry.complete, true);
@@ -542,6 +546,32 @@ test("session-named backups survive format, identity and SQLite failures until a
   assert.equal(migrateWorklog(project).months[0]?.added, 1);
   assert.equal(existsSync(source), false);
   assert.deepEqual(readProjectWorklog(project), [block, sole]);
+});
+
+test("a partial backup without a verified source is reported and preserved until a matching source is verified", t => {
+  const project = fixture(t);
+  const journal = join(project, ".tasks", "worklog");
+  const backups = join(journal, "markdown-backup");
+  mkdirSync(backups, { recursive: true });
+  const id = "1".repeat(16);
+  const text = oldSessionHeader + oldSessionTurn(id, "Restored turn");
+  const partial = Buffer.from(text).subarray(0, 40);
+  const temporary = join(backups, "." + worklogHash(text) + ".md.01234567-0123-4123-8123-0123456789ab.tmp");
+  writeFileSync(temporary, partial);
+  const failed = migrateWorklog(project);
+  assert.equal(failed.complete, false);
+  assert.equal(failed.issues[0]?.reason, "orphaned_backup");
+  assert.equal(join(project, failed.issues[0]!.source), temporary);
+  assert.deepEqual(readFileSync(temporary), partial);
+  assert.deepEqual(readProjectWorklog(project), []);
+
+  const source = join(backups, oldSessionName);
+  writeFileSync(source, text);
+  const retry = migrateWorklog(project);
+  assert.equal(retry.complete, true);
+  assert.equal(existsSync(temporary), false);
+  assert.equal(existsSync(source), false);
+  assert.deepEqual(readProjectWorklog(project), [{ id, day: "2026-11-12", text }]);
 });
 
 test("operation facts survive interruption, missing card, restart and delivery failures without raw data", async t => {

@@ -248,6 +248,8 @@
   "worklog.migration_checksum": "The backup does not match the SHA-256 in its filename.",
   "worklog.migration_conflict": "The date or text differs for entry {id}.",
   "worklog.migration_failed": "A migration step failed. Reopen the board to retry.",
+  "worklog.migration_verification": "Verification of entry {id} in SQLite failed.",
+  "worklog.migration_orphaned_backup": "The temporary backup has no verified source.",
   "ui.opening_project_bc49a4b5": "Opening project",
   "ui.creating_board_b832d368": "Creating board",
   "ui.saving_tabs_30c5a2ed": "Saving tabs",
