@@ -138,6 +138,46 @@ test("stopping an executor before dispatch discards its unsent request", t => {
   assert.equal(runtimeEntries(project).some(entry => entry.task === task.id), false);
 });
 
+test("an orphaned executor keeps its request until the old turn is confirmed", t => {
+  const project = mkdtempSync(join(tmpdir(), "taskboard-orphaned-executor-"));
+  t.after(() => rmSync(project, { recursive: true, maxRetries: 5 }));
+  initializeInheritingBoard(project);
+  const exited = spawnSync(process.execPath, ["-e", ""], { windowsHide: true });
+  assert.equal(exited.status, 0);
+  assert.throws(() => process.kill(exited.pid, 0), { code: "ESRCH" });
+  const threadId = "01234567-1234-5678-1234-123456789012";
+  const task = { id: "T-0001", revision: 4, status: "in_progress" as const, codexThreadId: threadId };
+  const turnRequest = { threadId, clientId: "sent-request", turnId: "known-turn" };
+  const restart = { threadId, cwd: project };
+  const entries = () => runtimeEntries(project).filter(entry => entry.task === task.id);
+
+  for (const existingQueue of [false, true]) {
+    runtimeTransaction(project, runtime => {
+      runtime.push({
+        id: "old-slot", owner: exited.pid, kind: "slot", role: "executor",
+        task: task.id, revision: task.revision, restart, turnRequest,
+      });
+      runtime.push({ id: "old-provider", owner: exited.pid, kind: "provider", pid: process.pid, parent: "old-slot" });
+      if (existingQueue) {
+        runtime.push({ id: "queue:" + task.id, owner: 0, kind: "queue", task: task.id, revision: task.revision, restart });
+      }
+    });
+    assert.ok(entries().some(entry => entry.id === "old-slot"));
+    runtimeTransaction(project, runtime => {
+      const provider = runtime.find(entry => entry.id === "old-provider");
+      assert.ok(provider);
+      provider.pid = exited.pid;
+    });
+    const [pending, extra] = entries();
+    assert.equal(extra, undefined);
+    assert.ok(pending && matchesQueuedExecutor(pending, task));
+    assert.equal(pending.confirmPreviousTurn, true);
+    assert.deepEqual(pending.turnRequest, turnRequest);
+    assert.deepEqual(prepareQueuedTurn(project, task, threadId), { ...turnRequest, recover: true });
+    forgetExecutor(project, task.id);
+  }
+});
+
 test("blocked executor retry uses the saved directory and checks authorization and dependencies", t => {
   const project = mkdtempSync(join(tmpdir(), "taskboard-manual-retry-"));
   t.after(() => rmSync(project, { recursive: true, maxRetries: 5 }));

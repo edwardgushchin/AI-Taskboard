@@ -48,6 +48,7 @@ type QueuedTurn = {
   recover: boolean;
   turnId?: string;
   requireCompletion?: boolean;
+  requireTerminal?: boolean;
   accepted: (turnId: string) => void;
   rejected?: (reason: string) => void;
 };
@@ -186,7 +187,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   beforeTurn?: (threadId: string, created: boolean) => Promise<void | QueuedTurn>, desktopProfile?: string,
   recoveringThreadId?: string, requireSavedThread = false, onUserMessage?: (clientId: string) => void,
   linkBeforeTools = false, recoverWriteProbeTurn = false,
-  onTurnStarting?: (request: { threadId: string; clientId: string }) => void): Promise<Run> {
+  onTurnRequest?: (request: { threadId: string; clientId: string; turnId?: string }) => void): Promise<Run> {
   signal?.throwIfAborted();
   const fullAccess = task.fullAccess === true;
   const profile = fullAccess ? ":danger-full-access" : taskProfile;
@@ -666,14 +667,17 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     if (onActivity) stages.listen(item => onActivity(item, false));
     tokens.track(threadId, started.model ?? started.thread.model ?? null, true);
     const recovered = queued?.recover ? await findQueuedTurn(request, threadId, queued, recoverWriteProbeTurn) : undefined;
-    if ((recoverWriteProbeTurn || queued?.recover && queued.requireCompletion) && !recovered) {
+    const missingTurn = (recoverWriteProbeTurn || queued?.recover && queued.requireCompletion) && !recovered;
+    const waitingForTerminal = queued?.requireTerminal && (!recovered || !Number.isFinite(recovered.completedAt) ||
+      !["completed", "failed", "interrupted"].includes(recovered.status));
+    if (missingTurn || waitingForTerminal) {
       throw Object.assign(new Error("Codex has not confirmed the queued turn in history."),
         { code: "CODEX_START_UNCONFIRMED" });
     }
     signal?.throwIfAborted();
     const projectRules = recovered ? "" : boardProjectRulesPrompt(project);
-    const clientId = queued?.clientId ?? (onTurnStarting ? randomUUID() : undefined);
-    if (!recovered && clientId) onTurnStarting?.({ threadId, clientId });
+    const clientId = queued?.clientId ?? (onTurnRequest ? randomUUID() : undefined);
+    if (!recovered && clientId) onTurnRequest?.({ threadId, clientId });
     const { turn } = recovered ? { turn: recovered } : await request<{ turn: Turn }>("turn/start", {
       threadId, effort: task.execution?.effort,
       input: [{ type: "text", text: prompt, text_elements: [] }],
@@ -690,9 +694,11 @@ export async function startCodexRun(client: Client, project: string, cwd: string
       if (queued && rpc.failed) throw Object.assign(error as Error, { code: "CODEX_START_UNCONFIRMED" });
       throw error;
     });
-    if (queued) {
-      try { queued.accepted(turn.id); }
-      catch (error) {
+    if (clientId) {
+      try {
+        if (!recovered) onTurnRequest?.({ threadId, clientId, turnId: turn.id });
+        queued?.accepted(turn.id);
+      } catch (error) {
         throw Object.assign(error as Error, { code: "CODEX_START_UNCONFIRMED" });
       }
     }

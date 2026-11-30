@@ -241,6 +241,10 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
     '      activePermissionProfile: { id: outcome === "readonly" ? ":read-only" : params.permissions } };',
     '  } else if (method === "thread/turns/list" && outcome === "recover-usage") {',
     '    result = { data: [{ id: "turn-1", status: "completed", completedAt: 1730000000, items: [] }] };',
+    '  } else if (method === "thread/turns/list" && outcome.startsWith("orphan-")) {',
+    '    const status = outcome === "orphan-live" ? "inProgress" : "interrupted";',
+    '    const turn = { id: "turn-1", status, items: [{ type: "userMessage", clientId: "orphan-request" }] };',
+    '    result = { data: outcome === "orphan-missing" ? [] : [turn] };',
     '  } else if (method === "turn/start") {',
     '    const turnId = outcome === "resumed" || outcome === "legacy-worklog" ? outcome + "-turn" : "turn-1";',
     '    result = { turn: { id: turnId, status: "inProgress" } };',
@@ -762,6 +766,29 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
   const recoveredRecord = recoveredReports.at(-1)!.records[0];
   assert.equal(recoveredRecord.completedAt, 1730000000000);
   assert.equal(recoveredRecord.dailyTokens, null);
+  const expectNoTurnStart = () => {
+    const requests = JSON.parse(readFileSync(capture, "utf8")).requests as { method: string }[];
+    assert.ok(requests.some(({ method }) => method === "thread/turns/list"));
+    assert.ok(requests.every(({ method }) => method !== "turn/start"));
+  };
+  const recoverOrphan = (mode: string, turnId?: string) => startCodexRun(
+    client(mode), folder, worktree, { ...task, codexThreadId: thread }, undefined, undefined, undefined,
+    async () => ({
+      clientId: "orphan-request",
+      turnId,
+      recover: true,
+      requireCompletion: true,
+      requireTerminal: true,
+      accepted: id => { assert.equal(id, "turn-1"); },
+    }));
+  for (const mode of ["orphan-missing", "orphan-live", "orphan-no-timestamp"]) {
+    await assert.rejects(recoverOrphan(mode), { code: "CODEX_START_UNCONFIRMED" });
+    expectNoTurnStart();
+  }
+  const settledOrphan = await recoverOrphan("recover-usage", "turn-1");
+  assert.equal(settledOrphan.recovered, true);
+  assert.equal(await settledOrphan.completion, undefined);
+  expectNoTurnStart();
   for (const outcome of ["usage", "usage-failed", "usage-closed"]) {
     const measured = await startCodexRun(client(outcome), folder, worktree, task, undefined, async () => {
       throw new Error("Usage storage denied");

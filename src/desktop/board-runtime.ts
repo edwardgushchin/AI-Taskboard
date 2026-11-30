@@ -24,6 +24,7 @@ export interface RuntimeEntry {
   linkedThread?: { revision: number; codexThreadId: string };
   turnRequest?: { threadId: string; clientId: string; turnId?: string };
   turnDispatched?: boolean;
+  confirmPreviousTurn?: true;
   stoppedTurn?: true;
   restart?: { threadId: string; cwd: string };
   routingRetryAt?: number;
@@ -105,14 +106,31 @@ function liveEntries(entries: RuntimeEntry[]) {
     return isAlive(entry.owner) || protectedIds.has(entry.id) || (entry.parent && protectedIds.has(entry.parent));
   });
   const retained = new Set(live);
-  for (const entry of entries) if (!retained.has(entry)) queueRestart(live, entry);
+  for (const entry of entries) {
+    if (!retained.has(entry)) queueRestart(live, entry, undefined, false, true);
+  }
   return live;
 }
 
-function queueRestart(entries: RuntimeEntry[], slot: RuntimeEntry, limit?: "quota" | "budget", budgetPaused = false) {
+function queueRestart(entries: RuntimeEntry[], slot: RuntimeEntry, limit?: "quota" | "budget", budgetPaused = false, orphaned = false) {
   const { task, revision, restart, continuation, newThread } = slot;
-  if (slot.kind !== "slot" || !task || revision === undefined || (!restart && !limit) ||
-      entries.some(entry => entry.kind === "queue" && entry.task === task)) return;
+  if (slot.kind !== "slot" || !task || revision === undefined || (!restart && !limit)) return;
+  const pending = entries.find(entry => entry.kind === "queue" && entry.task === task);
+  if (orphaned) {
+    const turnRequest = slot.turnRequest ?? (pending?.turnDispatched !== false ? pending?.turnRequest : undefined);
+    if (turnRequest) {
+      const queue: RuntimeEntry = pending ?? { id: slot.id, kind: "queue", owner: 0, task, revision, restart, continuation };
+      if (!pending) entries.push(queue);
+      if (!queue.stoppedTurn) {
+        const saved = queue.turnRequest;
+        queue.turnRequest = saved?.clientId === turnRequest.clientId && saved.turnId ? saved : turnRequest;
+        queue.turnDispatched = true;
+        queue.confirmPreviousTurn = true;
+      }
+      return;
+    }
+  }
+  if (pending) return;
   entries.push({ id: slot.id, kind: "queue", owner: 0, task, revision, restart, continuation,
     quotaPaused: limit === "quota" || undefined, budgetPaused: budgetPaused || undefined, newThread });
 }
@@ -150,6 +168,7 @@ export function forgetExecutor(project: string, task: string, preserveTurnReques
       if (entry.kind !== "slot" || entry.task !== task) continue;
       turnRequest ??= entry.turnRequest;
       entry.launchStopped = true;
+      delete entry.turnRequest;
       delete entry.restart;
       delete entry.revision;
       delete entry.newThread;
@@ -395,7 +414,7 @@ export function registerRuntime(project: string, value: Omit<RuntimeEntry, "id" 
         if (queued) {
           queued.quotaPaused = limit === "quota" || undefined;
           if (budgetPaused) queued.budgetPaused = true;
-          if (!queued.writeProbeRetry) delete queued.turnRequest;
+          if (!queued.writeProbeRetry && !queued.confirmPreviousTurn) delete queued.turnRequest;
         }
       }
       if (restart) queueRestart(entries, entry, limit, budgetPaused);

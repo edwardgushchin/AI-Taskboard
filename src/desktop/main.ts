@@ -435,7 +435,7 @@ function frame(state: ProjectTab) {
       const failedRevision = subscriptions.get(state.project ?? "")?.failedDiscussionStarts?.get(task.id);
       return task.status === "in_progress" && ((task.discussionReturn !== undefined && (failedRevision ?? -1) < task.revision) ||
         sharedRuns.some(entry => matchesQueuedExecutor(entry, task) &&
-          (!entry.quotaPaused || entry.reviewReturn || entry.earlyLaunch || entry.manualRetry || entry.writeProbeRetry ||
+          (!entry.quotaPaused || entry.reviewReturn || entry.earlyLaunch || entry.manualRetry || entry.writeProbeRetry || entry.confirmPreviousTurn ||
             entry.routingRetryAt || quotaWait || state.board?.settings.autoMode))) &&
         !runningTasks.has(key) && !replyingTasks.has(key) && !sharedRuns.some(entry => entry.kind === "slot" && entry.task === task.id);
     }).map(task => task.id),
@@ -2499,7 +2499,8 @@ function nextDeferredExecutor(board: Board, watch: BoardWatch, available: { exec
       notifyRunChange(project);
       continue;
     }
-    if (task.expertPlanPending || (quotaPaused && !settings.autoMode && !reviewReturn && !earlyLaunch && !manualRetry && !writeProbeRetry && !routingRetryAt) ||
+    if (task.expertPlanPending || (quotaPaused && !settings.autoMode && !reviewReturn && !earlyLaunch && !manualRetry &&
+        !writeProbeRetry && !routingRetryAt && !entry.confirmPreviousTurn) ||
         Math.max(writeProbeRetry?.notBefore ?? 0, routingRetryAt ?? 0) > now ||
         queuedRecoveryDelay.has(project + "\0" + id) ||
         !available[task.mergeRepair ? "reviewer" : "executor"] || executorBusy(project, id)) continue;
@@ -6468,6 +6469,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
   let returnedRevision: number | undefined;
   let monitoring = false;
   let recoveringThreadId: string | undefined;
+  let confirmPreviousTurn = false;
   let restart: import("./board-runtime.ts").RuntimeEntry["restart"];
   let earlyLaunch = false;
   let earlyThreadId: string | undefined;
@@ -6651,6 +6653,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       if (!pending) return cliFailure("INVALID_TRANSITION", "The queued start is no longer pending.");
       if (pending.reviewReturn) returnedRevision = task.revision;
       recoveringThreadId = pending.turnRequest?.threadId;
+      confirmPreviousTurn = pending.confirmPreviousTurn === true;
       restart = pending.restart;
       manualRetry = pending.manualRetry;
       earlyLaunch = Boolean(pending.earlyLaunch);
@@ -6844,7 +6847,8 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       if (writeProbeRetry) recoveringThreadId = pending.threadId;
       return {
         ...pending,
-        requireCompletion: routingRetryAt !== undefined,
+        requireCompletion: routingRetryAt !== undefined || confirmPreviousTurn,
+        requireTerminal: confirmPreviousTurn,
         accepted: (turnId: string) => recordQueuedTurn(project, id, pending.clientId, turnId),
         rejected: writeProbeRetry && slotId ? (reason: string) => {
           // An explicit RPC rejection settles this request even if the server closes next.
@@ -6865,7 +6869,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     const directories = new Set<string>();
     let stopRequested = false;
     activeAgents.set(key, { control: { ...run, interrupt: () => {
-      forgetExecutor(project, id);
+      forgetExecutor(project, id, true);
       stopRequested = true;
       return run.interrupt();
     } }, directories, async steerMessage(text, images, index) {
@@ -7100,7 +7104,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     if (code === "BOARD_BUSY" || (queued && (code === "INVALID_TRANSITION" || code === "REVISION_CONFLICT"))) {
       return cliFailure(code, (error as Error).message);
     }
-    if (writeProbeRetry && recoveringThreadId && probeLaunch && !signal.aborted) {
+    if (!confirmPreviousTurn && writeProbeRetry && recoveringThreadId && probeLaunch && !signal.aborted) {
       const missingThread = error instanceof CodexRpcRejection && missingCodexThread(error.message, recoveringThreadId);
       if (missingThread || code === "CODEX_WRITE_PROBE_ACCESS_REVOKED") {
         const { task, slotId } = probeLaunch;
@@ -7111,7 +7115,8 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         return await blockUnconfirmedTurn(task.revision, reason);
       }
     }
-    if ((recoveringThreadId && (routingRetryAt !== undefined || writeProbeRetry || (!restart && !missingCodexThread((error as Error).message, earlyThreadId)))) ||
+    if (confirmPreviousTurn ||
+        (recoveringThreadId && (routingRetryAt !== undefined || writeProbeRetry || (!restart && !missingCodexThread((error as Error).message, earlyThreadId)))) ||
         code === "CODEX_START_UNCONFIRMED") {
       queuedRecoveryDelay.add(key);
       setTimeout(() => queuedRecoveryDelay.delete(key), 5_000).unref();
