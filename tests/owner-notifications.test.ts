@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { TaskEvent } from "../src/cli/model.ts";
 import { taskNoticeHistory } from "../src/cli/task-messages.ts";
-import { boardIsVisible, OwnerNotifications } from "../src/desktop/owner-notifications.ts";
+import { boardIsVisible, OwnerNotifications, windowsOwnerNoticeId, windowsOwnerToast } from "../src/desktop/owner-notifications.ts";
 import { codexLimitSnapshot } from "../src/desktop/provider-limits.ts";
 
 function profile(t: TestContext) {
@@ -13,6 +13,37 @@ function profile(t: TestContext) {
   t.after(() => rmSync(folder, { recursive: true }));
   return () => new OwnerNotifications(join(folder, "notifications.json"));
 }
+
+test("a Windows toast binds native activation to the saved notice and escapes XML text", () => {
+  const id = "a7c3a320-8eb4-4bb2-bf02-fd08996b2592";
+  const title = 'Доска "А & Б"';
+  const body = "T-0001 · <вопрос>\n emoji 🙂 &amp;\u0000";
+  const toast = windowsOwnerToast(id, title, body);
+
+  assert.equal(toast.id, id);
+  assert.equal(toast.title, title);
+  assert.equal(toast.body, body);
+  assert.ok(toast.toastXml.startsWith(`<toast launch="type=click&amp;tag=${id}">`));
+  assert.ok(toast.toastXml.includes("<text>Доска &quot;А &amp; Б&quot;</text>"));
+  assert.ok(toast.toastXml.includes("<text>T-0001 · &lt;вопрос&gt;\n emoji 🙂 &amp;amp;</text>"));
+});
+
+test("Windows activation accepts only a complete saved notice ID on a body click", () => {
+  const id = "a7c3a320-8eb4-4bb2-bf02-fd08996b2592";
+  const args = "type=click&tag=" + id;
+  assert.equal(windowsOwnerNoticeId({ type: "click", arguments: args }), id);
+  assert.equal(windowsOwnerNoticeId({ type: "action", arguments: args }), undefined);
+  for (const malformed of [
+    "",
+    "type=click&tag=transient-" + id,
+    "type=click&tag=z" + id.slice(1),
+    args + "\n",
+    args + "&tag=" + id,
+  ]) {
+    assert.equal(windowsOwnerNoticeId({ type: "click", arguments: malformed }), undefined);
+  }
+  assert.equal(windowsOwnerNoticeId({ type: "click", arguments: args }), id);
+});
 
 test("confirmed resets persist across restart and detect new IDs at any balance", t => {
   const open = profile(t);
@@ -88,13 +119,44 @@ test("board snapshots baseline history, preserve offline events, and deduplicate
   };
   const entries = observe([completed, historical]);
   assert.deepEqual(entries.map(item => item.kind), ["done", "taskQuestion", "taskQuestion"]);
+  assert.deepEqual(entries.map(item => item.questionSequence), [undefined, 4, 3]);
   assert.ok(entries.every(item => item.task?.id === reviewer.id && item.task.title === reviewer.title && item.board === "Board name"));
-  notices.boardQuestion("manager-question", "project", "Board name");
+  assert.deepEqual(open().unread.slice(0, 3), entries);
+  notices.boardQuestion("manager-question", "project", "Board name", "Which board should open?");
+  assert.equal(open().source("manager-question")?.boardQuestionText, "Which board should open?");
   assert.equal(notices.markRead("manager-question"), true);
   assert.equal(notices.markRead("manager-question"), false);
   notices = open();
   assert.deepEqual(observe([completed, historical]), []);
   assert.equal(notices.unread.length, 5);
+});
+
+test("legacy question notices resolve only when a single history key identifies the question", t => {
+  const folder = mkdtempSync(join(tmpdir(), "owner-notifications-legacy-"));
+  t.after(() => rmSync(folder, { recursive: true }));
+  const file = join(folder, "notifications.json");
+  const first = { id: "first", project: "project", kind: "taskQuestion", task: { id: "T-0001", title: "First" } };
+  const second = { id: "second", project: "project", kind: "taskQuestion", task: { id: "T-0002", title: "Second" } };
+  const createdAt = "2026-01-01";
+  writeFileSync(file, JSON.stringify({
+    boards: {
+      board: [
+        ["T-0001", createdAt, "taskQuestion", 21],
+        ["T-0002", createdAt, "taskQuestion", 23],
+        ["T-0002", createdAt, "taskQuestion", 26],
+      ].map(event => JSON.stringify(event)),
+    },
+    unread: [first, second],
+  }));
+  const notices = new OwnerNotifications(file);
+  assert.deepEqual(notices.source("first", "board"), {
+    ...first, task: { ...first.task, createdAt }, questionSequence: 21,
+  });
+  assert.deepEqual(notices.source("second", "board"), second);
+  assert.deepEqual(notices.source("first", "unavailable"), first);
+  assert.equal(notices.markRead("first"), true);
+  assert.equal(notices.markRead("first"), false);
+  assert.deepEqual(new OwnerNotifications(file).unread, [second]);
 });
 
 test("only a focused, visible window showing the relevant active board suppresses the toast", () => {

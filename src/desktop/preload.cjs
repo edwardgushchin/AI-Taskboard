@@ -19,7 +19,10 @@ contextBridge.exposeInMainWorld("taskboard", {
   boardRequest: (request, files, project, goal, immediate, id) => ipcRenderer.invoke("board:request", request, files, project, goal, immediate, id),
   boardHistory: (project, cursor, view) => ipcRenderer.invoke("board:history", project, cursor, view),
   readManagerMessages: (project, ids) => ipcRenderer.invoke("board:readManagerMessages", project, ids),
-  readNotification: id => ipcRenderer.invoke("notifications:read", id),
+  openNotification: id => ipcRenderer.invoke("notifications:open", id),
+  onNotificationSource: listener => {
+    ipcRenderer.on("notifications:open-source", (_event, target) => listener(target));
+  },
   taskRunHistory: id => ipcRenderer.invoke("board:taskRunHistory", id),
   stageRunHistory: id => ipcRenderer.invoke("board:stageRunHistory", id),
   reviewerChat: (id, before) => ipcRenderer.invoke("board:reviewerChat", id, before),

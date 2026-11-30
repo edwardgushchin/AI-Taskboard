@@ -1186,7 +1186,7 @@ function stageWork(task, panels = new Map()) {
   return tracker;
 }
 
-function taskChat(task, stages = stageWork(task), discussionHandoff, previousWork, hasReviewStages) {
+function taskChat(task, stages = stageWork(task), discussionHandoff, previousWork, hasReviewStages, questionSequence) {
   const project = frame.project;
   const key = project + "\0" + task.id;
   const latestReply = task.history.findLast(event => event.chat && event.actor === "agent")?.chat;
@@ -1440,10 +1440,14 @@ function taskChat(task, stages = stageWork(task), discussionHandoff, previousWor
   let lastMessage;
   let lastMessageIndex = -1;
   let latestOwnerQuestion;
+  let notificationQuestion;
   const openOwnerQuestions = new Set(task.openOwnerQuestionSequences);
   for (const { event, index } of events) {
     const returned = event.actor === "reviewer" && event.action === "request-changes";
-    const ownerQuestion = openOwnerQuestions.has(index + 1);
+    const selectedQuestion = index + 1 === questionSequence && Boolean(event.text?.trim()) &&
+      (event.ownerQuestion || (event.action === "coordination" && event.messageKind === "question" &&
+        event.expertMessage?.to === "owner" && event.expertMessage.from !== "owner"));
+    const ownerQuestion = openOwnerQuestions.has(index + 1) || selectedQuestion;
     const conversation = ["chat", "comment", "questions"].includes(event.action) || returned || ownerQuestion;
     if (event.expertMessage && !ownerQuestion) continue;
 
@@ -1545,6 +1549,11 @@ function taskChat(task, stages = stageWork(task), discussionHandoff, previousWor
     appendChatTime(entry, event.at);
     list.append(entry);
     if (ownerQuestion) latestOwnerQuestion = entry;
+    if (selectedQuestion) {
+      entry.classList.add("chat-notification-source");
+      entry.tabIndex = -1;
+      notificationQuestion = entry;
+    }
   }
   const renderedRestoredRuns = new Set();
   function renderRestoredRuns(itemsAt) {
@@ -1993,15 +2002,18 @@ function taskChat(task, stages = stageWork(task), discussionHandoff, previousWor
   if (hasReviewStages) queueMicrotask(() => {
     if (area.isConnected && !reviewRequest) void refreshReview();
   });
-  area.openDialogue = () => {
+  area.openDialogue = (fromNotification = false) => {
     selectView("dialogue");
-    if (latestOwnerQuestion) {
+    const target = fromNotification ? notificationQuestion : latestOwnerQuestion;
+    if (target) {
       requestAnimationFrame(() => {
         if (list.hidden || !list.isConnected) return;
-        const questionTop = latestOwnerQuestion.getBoundingClientRect().top;
+        const questionTop = target.getBoundingClientRect().top;
         list.scrollTop += questionTop - list.getBoundingClientRect().top;
+        if (fromNotification) target.focus({ preventScroll: true });
       });
     }
+    return Boolean(fromNotification && target);
   };
   selectView(draft.view === "team" || draft.view === "work" ? "work" : "dialogue");
 

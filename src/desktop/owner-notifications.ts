@@ -15,7 +15,9 @@ export interface OwnerNotice {
   kind: TaskNotice["kind"] | "acceptance" | "boardQuestion" | "codexReset";
   project?: string;
   board?: string;
-  task?: { id: string; title: string };
+  task?: { id: string; title: string; createdAt?: string };
+  questionSequence?: number;
+  boardQuestionText?: string;
 }
 
 interface ResetSnapshot {
@@ -28,6 +30,46 @@ interface SavedNotices {
   boards: Record<string, string[]>;
   reset?: ResetSnapshot;
   unread: OwnerNotice[];
+}
+
+const windowsClickPrefix = "type=click&tag=";
+
+function escapeToastXml(value: string) {
+  return value
+    .replace(/[^\u0009\u000a\u000d\u0020-\ud7ff\ue000-\ufffd\u{10000}-\u{10ffff}]/gu, "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+export function windowsOwnerToast(id: string, title: string, body: string) {
+  const launch = escapeToastXml(windowsClickPrefix + id);
+  return {
+    id,
+    title,
+    body,
+    toastXml: [
+      `<toast launch="${launch}">`,
+      '  <visual>',
+      '    <binding template="ToastGeneric">',
+      `      <text>${escapeToastXml(title)}</text>`,
+      `      <text>${escapeToastXml(body)}</text>`,
+      '    </binding>',
+      '  </visual>',
+      '</toast>',
+    ].join("\n"),
+  };
+}
+
+export function windowsOwnerNoticeId(activation: { type: string; arguments: string }) {
+  if (activation.type !== "click" || !activation.arguments.startsWith(windowsClickPrefix)) {
+    return;
+  }
+  const id = activation.arguments.slice(windowsClickPrefix.length);
+  if (id.length === 36 && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)) {
+    return id;
+  }
 }
 
 export function boardIsVisible(windows: Iterable<{
@@ -81,7 +123,14 @@ export class OwnerNotifications {
         if (seen.has(eventKey)) continue;
         seen.add(eventKey);
         if (previous) {
-          added.push({ id: randomUUID(), kind, project, board, task: { id: task.id, title: task.title } });
+          added.push({
+            id: randomUUID(),
+            kind,
+            project,
+            board,
+            task: { id: task.id, title: task.title, createdAt: task.createdAt },
+            ...(kind === "taskQuestion" ? { questionSequence: sequence } : {}),
+          });
         }
       }
     }
@@ -116,10 +165,23 @@ export class OwnerNotifications {
     return notice;
   }
 
-  boardQuestion(id: string, project: string, board: string): OwnerNotice {
-    const notice = { id, project, board, kind: "boardQuestion" as const };
+  boardQuestion(id: string, project: string, board: string, text?: string): OwnerNotice {
+    const notice = { id, project, board, kind: "boardQuestion" as const, boardQuestionText: text };
     this.save({ ...this.state, unread: [notice, ...this.state.unread] });
     return notice;
+  }
+
+  source(id: string, boardKey?: string): OwnerNotice | undefined {
+    const notice = this.state.unread.find(item => item.id === id);
+    if (!notice?.task || notice.kind !== "taskQuestion" || notice.questionSequence || !boardKey) return notice;
+    // Older records did not link their UUID to a deduplication key. Only a
+    // single candidate across the board's history establishes that link.
+    const candidates = (this.state.boards[boardKey] ?? []).map(key => JSON.parse(key) as unknown[])
+      .filter(event => event[0] === notice.task?.id && event[2] === "taskQuestion");
+    const [candidate] = candidates;
+    if (candidates.length !== 1 || typeof candidate[1] !== "string" ||
+        typeof candidate[3] !== "number" || !Number.isSafeInteger(candidate[3]) || candidate[3] < 1) return notice;
+    return { ...notice, task: { ...notice.task, createdAt: candidate[1] }, questionSequence: candidate[3] };
   }
 
   markRead(id: string) {
