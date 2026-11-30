@@ -81,6 +81,7 @@ const specialist = transcript("СПЕЦИАЛИСТ", uuid(2), 3, { stageSession
 const auxiliary = transcript("ПОМОЩНИК", uuid(3), 4, { stageSessionId: session, stageChild: true });
 const retry = transcript("ПОВТОР", uuid(1), 29, { stageSessionId: retrySession });
 const specialistRetry = transcript("ПОВТОР СПЕЦИАЛИСТА", uuid(2), 22, { stageSessionId: session, stageChild: true });
+delete specialistRetry[0].at;
 const reviewer = transcript("РЕВЬЮЕР", uuid(4), 40);
 const reviewTurn = uuid(13);
 const nextReviewTurn = uuid(14);
@@ -372,6 +373,86 @@ app.whenReady().then(async () => {
     }, `${sample}: adjacent executor calls group only within one turn`);
     (report.executorToolGroup ??= {})[sample] = actual;
   }
+  async function verifyUndatedSpecialist() {
+    const id = "T-0002";
+    const child = uuid(25);
+    const undatedSession = uuid(26);
+    const first = {
+      ...activeStage,
+      expertStageRun: { ...activeStage.expertStageRun, agentId: child, sessionId: undatedSession },
+    };
+    const finish = { ...first, at: at(20), expertStageRun: { ...first.expertStageRun, state: "done" } };
+    const second = { ...first, at: at(23) };
+    const undatedCard = {
+      ...card,
+      id,
+      status: "in_progress",
+      expertStageStatus: { work: [{ ...stage, state: "running" }] },
+      history: [first, finish, second],
+    };
+    const providerPage = [
+      { id: "assignment-1", turnId: uuid(27), type: "userMessage", text: "Первое задание без даты" },
+      { id: "before-error", turnId: uuid(27), type: "agentMessage", text: "Сообщение до отдельной ошибки" },
+      { id: "after-error", turnId: uuid(27), type: "agentMessage", text: "Сообщение после отдельной ошибки" },
+      { id: "assignment-2", turnId: uuid(28), type: "userMessage", text: "Повторное задание без даты" },
+      { id: "retry-answer", turnId: uuid(28), type: "agentMessage", text: "Ответ повторной попытки без даты" },
+    ];
+    const entries = new Map();
+    const asStageEntry = item => ({ ...item, id: child + ":" + item.id, stageChild: true, stageSessionId: undatedSession });
+    const pageItems = providerPage.map(({ turnId, type, id: recordId, text }) => {
+      const item = type === "userMessage"
+        ? { id: recordId, type, content: [{ type: "text", text }] }
+        : { id: recordId, type, text };
+      const record = runActivity(entries, "item/completed", { item, threadId: child, turnId }, undefined, true);
+      assert.ok(record);
+      entries.set(record.id, record);
+      return asStageEntry(record);
+    });
+    assert.ok(pageItems.every(item => !Object.hasOwn(item, "at")));
+    const preceding = new Map(providerPage.slice(0, 2).map(({ id: recordId }) => [recordId, entries.get(recordId)]));
+    const error = runActivity(
+      preceding,
+      "error",
+      { threadId: child, error: { message: "Отдельная ошибка между сообщениями" } },
+      undefined,
+      true,
+    );
+    assert.ok(error);
+    const firstAttempt = [...pageItems.slice(0, 2), asStageEntry(error), pageItems[2]];
+    const secondAttempt = pageItems.slice(3);
+    const expected = [
+      block(names.specialist + " · #1", firstAttempt),
+      block(names.specialist + " · #3", secondAttempt),
+    ];
+    const expectedRecords = [...firstAttempt, ...secondAttempt];
+    const undatedJournal = stageRunJournal(project, id, "work", undatedSession);
+    try {
+      for (const record of expectedRecords) {
+        undatedJournal.record(record);
+      }
+      undatedJournal.order(child, pageItems.map(item => item.id));
+      const live = readStageRunHistory(project, id);
+      assert.deepEqual(live.work, expectedRecords, "Live journal order matches provider items and local error arrival");
+      await evaluate(`window.card = ${JSON.stringify(undatedCard)}; window.stageHistory = ${JSON.stringify(live)};
+        window.reviewPages = { latest: { attempts: [], boundaries: [] } };
+        frame.runActivity = {};
+        chatDrafts.set(frame.project + "\\0" + card.id, { view: "work", text: "", files: [] });
+        showTask(card.id);`);
+      await publish("run", [...live.work, secondAttempt[0]]);
+      await wait(inWork("Ответ повторной попытки без даты"), "Live undated specialist retry");
+      await verifyBlocks(expected, "undatedSpecialistLive");
+    } finally {
+      undatedJournal.close();
+    }
+    const saved = readStageRunHistory(project, id);
+    assert.deepEqual(saved.work, expectedRecords, "Saved journal order matches source including the local error");
+    await evaluate(`byId("close-sheet").click(); frame.runActivity = {};
+      window.stageHistory = ${JSON.stringify(saved)}; showTask(card.id);`);
+    await wait(inWork("Ответ повторной попытки без даты"), "Saved undated specialist retry");
+    await verifyBlocks(expected, "undatedSpecialistReopened");
+    assert.deepEqual(report.chats.undatedSpecialistLive, report.chats.undatedSpecialistReopened);
+    pass("Полностью недатированная страница сохранила два отдельных блока назначений в одном чате специалиста. Живая и сохранённая лента совпали, отдельная ошибка осталась между сообщениями.");
+  }
   try {
     const page = join(scratch, "fixture.html");
     const html = read("index.html").replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, "").replace(/<link\b[^>]*>/g, "")
@@ -647,6 +728,7 @@ app.whenReady().then(async () => {
     }
     report.memory = { rendererPid, samples };
     pass("Освобождение ресурсов. Восемь циклов с GC, одно окно и тот же renderer PID. Удержание положительного контроля обнаружено в девятом цикле и исчезло после удаления ссылки.");
+    await verifyUndatedSpecialist();
     report.environment = { os: process.platform, arch: process.arch, electron: process.versions.electron, node: process.versions.node };
     report.command = "node scripts/check-task-agent-chats.mjs --artifacts .tasks/qa/T-0415";
     report.environment.launcherNode = execFileSync(process.env.TASKBOARD_CHECK_NODE, ["-p", "process.version"], { encoding: "utf8" }).trim();
