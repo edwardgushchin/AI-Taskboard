@@ -12,9 +12,9 @@ import { readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-
 import { locateBoard, withProjectRulesLock } from "../src/cli/storage.ts";
 
 const live = process.argv.includes("--live");
-const { scratch, artifacts } = electronCheck(import.meta.url, "project-rules-append", live ? 300_000 : 90_000);
+const { scratch, artifacts } = electronCheck(import.meta.url, "project-rules-append", live ? 420_000 : 90_000);
 const require = createRequire(import.meta.url);
-const { app, BrowserWindow } = require("electron");
+const { app, BrowserWindow, Notification } = require("electron");
 const { transformSync } = require("esbuild");
 const project = join(scratch, "Rules board");
 const other = join(scratch, "Other board");
@@ -22,20 +22,22 @@ const root = fileURLToPath(new URL("..", import.meta.url));
 const report = join(artifacts, live ? "project-rule-append-live.txt" : "project-rule-append.txt");
 const tool = "board_append_project_rule";
 const agentsFile = board => join(board, "AGENTS.md");
+const rulesFile = board => join(board, ".tasks", "project-rules.json");
 const previous = [
   { text: "### Навигация\n\n- Сохраняйте [порядок действий](./guide.md).", enabled: true },
   { text: "### Черновик\n\n- Сверьте терминологию.", enabled: false },
 ];
 const headings = ["Содержание", "Навигация", "Типографика", "Формы", "Состояния", "Доступность", "Адаптация"];
 let number = 0;
-const markdown = headings.map((heading, index) => {
+const sections = headings.map((heading, index) => {
   const rules = Array.from({ length: index < 5 ? 6 : 5 }, () => {
     number += 1;
     if (number === 40) return "40. Контрольное слово для этого правила — «луногорск» [пример](./guide.md#example-40).";
     return number + ". Проверяйте [пример " + number + "](./guide.md#example-" + number + ").";
   });
   return ["### " + heading + " интерфейса", "", ...rules].join("\n");
-}).join("\n\n");
+});
+const markdown = sections.join("\n\n");
 const retryMarkdown = "### Проверка формы\n\n- Сверяйте текст ошибки с полем.";
 const request = "Запиши этот материал одним блоком в правила текущего проекта.\n\n" + markdown;
 const retryRequest = "Пополни правила этой доски следующим фрагментом.\n\n" + retryMarkdown;
@@ -67,7 +69,7 @@ function log(message) {
 }
 
 async function waitFor(probe, label) {
-  const until = Date.now() + (live ? 65_000 : 12_000);
+  const until = Date.now() + (live ? 90_000 : 12_000);
   while (Date.now() < until) {
     const result = await probe();
     if (result) return result;
@@ -94,15 +96,56 @@ const readEditor = window => evaluate(window, selector => Array.from(document.qu
   enabled: row.querySelector("input[type=checkbox]").checked,
 })), rows);
 
-async function send(window, message) {
+async function answerApproval(window, decision, before, responseIndex) {
+  const dialog = "dialog.manager-question[open]";
+  await waitFor(() => {
+    if (responses[responseIndex]) {
+      throw new Error("Manager replied before requesting project rule approval: " + responses[responseIndex].text.slice(0, 450));
+    }
+    return evaluate(window, selector => {
+      if (document.querySelector(selector)) return true;
+      const trigger = document.querySelector(".manager-question-trigger:not([hidden])");
+      trigger?.click();
+      return Boolean(document.querySelector(selector));
+    }, dialog);
+  }, "project rule approval dialog");
+  assert.equal(await evaluate(window, selector => {
+    const prompt = document.querySelector(selector + " #manager-question-text")?.textContent;
+    return /сохранить.*markdown|save.*markdown/i.test(prompt ?? "");
+  }, dialog), true);
+  assert.deepEqual(readBoardProjectRules(project), before.rules);
+  assert.deepEqual(readFileSync(agentsFile(project)), before.agents);
+  assert.deepEqual(readFileSync(rulesFile(project)), before.storage);
+  await evaluate(window, (selector, decision) => {
+    const buttons = document.querySelectorAll(selector + " .manager-question-options button");
+    const caption = decision === "allow" ? /^(?:Разрешить один раз|Allow once)$/ : /^(?:Отклонить|Deny)$/;
+    const choice = Array.from(buttons).find(button => caption.test(button.textContent.trim()));
+    if (!choice) throw new Error("Expected owner approval option: " + decision);
+    choice.click();
+  }, dialog, decision);
+}
+
+async function send(window, message, approval) {
   const index = responses.length;
+  const before = approval && {
+    rules: readBoardProjectRules(project),
+    agents: readFileSync(agentsFile(project)),
+    storage: readFileSync(rulesFile(project)),
+  };
   await evaluate(window, message => {
     const input = document.querySelector("#board-draft textarea[name=request]");
     input.value = message;
     input.dispatchEvent(new Event("input", { bubbles: true }));
     input.form.requestSubmit();
   }, message);
-  const response = await waitFor(() => responses[index], "manager response for " + message.split("\n")[0]);
+  if (approval) await answerApproval(window, approval, before, index);
+  const response = await waitFor(async () => {
+    if (!approval) {
+      const prompt = await evaluate(window, () => document.querySelector("dialog.manager-question[open] #manager-question-text")?.textContent);
+      assert.doesNotMatch(prompt ?? "", /сохранить.*markdown|save.*markdown/i, "Unexpected project rule approval");
+    }
+    return responses[index];
+  }, "manager response for " + message.split("\n")[0]);
   if (!live) {
     const firstLine = response.text.split("\n")[0].slice(0, 26);
     await waitFor(() => evaluate(window, prefix => {
@@ -142,7 +185,10 @@ async function fixtureReply(cwd, prompt, action, session) {
   if (!session.id) session.save(randomUUID());
   if (prompt === discussion || prompt === fileQuestion) {
     assert.equal((await action(tool, { authorization: request, markdown })).error.code, "USER_DIRECTION_REQUIRED");
-    if (prompt === fileQuestion) {
+    if (prompt === discussion) {
+      const denied = await action(tool, { authorization: prompt, markdown });
+      assert.equal(denied.error.code, "USER_DIRECTION_REQUIRED");
+    } else {
       assert.equal((await action(tool, { authorization: prompt, markdown })).error.code, "INVALID_INPUT");
     }
     return { text: "Материал для обсуждения:\n\n" + markdown, model: "Fixture manager" };
@@ -151,7 +197,19 @@ async function fixtureReply(cwd, prompt, action, session) {
   const block = prompt === request ? markdown : retryMarkdown;
   const bad = await action(tool, { authorization: prompt, markdown: block + "\nНесуществующая строка" });
   assert.equal(bad.error.code, "INVALID_INPUT");
-  const result = await action(tool, { authorization: prompt, markdown: block });
+  if (prompt === request) {
+    const state = readBoardProjectRules(project);
+    const agents = readFileSync(agentsFile(project));
+    const storage = readFileSync(rulesFile(project));
+    const partial = await action(tool, { authorization: prompt, markdown: sections[0] });
+    assert.equal(partial.error.code, "INVALID_INPUT");
+    assert.deepEqual(readBoardProjectRules(project), state);
+    assert.deepEqual(readFileSync(agentsFile(project)), agents);
+    assert.deepEqual(readFileSync(rulesFile(project)), storage);
+  }
+  const result = await action(tool, prompt === request
+    ? { authorization: prompt, markdown: block }
+    : { authorization: prompt });
   const answer = result.ok
     ? result.data.added ? "Правило добавлено." : "Запрос уже выполнен."
     : "Не удалось сохранить правило. " + result.error.message;
@@ -162,6 +220,7 @@ function startApp() {
   app.setPath("userData", join(scratch, "profile"));
   app.setPath("appData", join(scratch, "app-data"));
   app.requestSingleInstanceLock = () => true;
+  Notification.isSupported = () => false;
   app.disableHardwareAcceleration();
   app.on("web-contents-created", (_event, contents) => contents.setBackgroundThrottling(false));
   app.on("browser-window-created", (_event, window) => {
@@ -176,7 +235,10 @@ function startApp() {
     const [, cwd, prompt, , action, , , , session] = args;
     const observed = async (name, input, ...options) => {
       const result = await action(name, input, ...options);
-      if (name === tool) actions.push({ cwd, input, result });
+      if (name === tool) {
+        actions.push({ cwd, input, result });
+        if (live && !result.ok) log(tool + " returned " + result.error.code + ": " + result.error.message);
+      }
       return result;
     };
     const response = live
@@ -241,6 +303,30 @@ async function preventWrite(check) {
   }
 }
 
+async function captureSettings(window) {
+  const probe = await evaluate(window, selector => {
+    const settings = document.querySelector(selector);
+    settings.scrollIntoView({ block: "start" });
+    const save = settings.querySelector(":scope > button.primary");
+    const { left, top, height } = save.getBoundingClientRect();
+    const [red, green, blue] = getComputedStyle(save).backgroundColor.match(/\d+/g).map(Number);
+    return { x: left + 12, y: top + height / 2, width: innerWidth, height: innerHeight, red, green, blue };
+  }, form);
+  // A hidden window can return the previous composited frame after the settings DOM is ready.
+  return waitFor(async () => {
+    const image = await window.webContents.capturePage(undefined, { stayHidden: true });
+    assert.equal(window.isVisible(), false);
+    if (image.isEmpty()) return;
+    const { width, height } = image.getSize();
+    const x = Math.floor(probe.x * width / probe.width);
+    const y = Math.floor(probe.y * height / probe.height);
+    const offset = (y * width + x) * 4;
+    const [blue, green, red] = image.toBitmap().subarray(offset, offset + 3);
+    const close = (actual, expected) => Math.abs(actual - expected) <= 8;
+    if (close(red, probe.red) && close(green, probe.green) && close(blue, probe.blue)) return image;
+  }, "composited project rules settings");
+}
+
 async function run() {
   writeFileSync(report, "");
   const base = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8", windowsHide: true }).trim();
@@ -252,7 +338,7 @@ async function run() {
   for (const path of [
     "scripts/check-project-rules-append.mjs", "scripts/electron-check.mjs", "src/cli/board-agents.ts",
     "src/cli/storage.ts", "src/desktop/main.ts", "src/desktop/codex-chat.ts", "src/desktop/preload.cjs",
-    "src/desktop/renderer.js", "src/desktop/styles.css",
+    "src/desktop/renderer.js", "src/desktop/styles.css", "src/desktop/locales/en.json", "src/desktop/locales/ru.json",
   ]) {
     log(createHash("sha256").update(readFileSync(join(root, path))).digest("hex") + "  " + path);
   }
@@ -269,16 +355,20 @@ async function run() {
     assert.equal(readFileSync(agentsFile(project), "utf8"), source);
     log("Background: action unavailable and a forced invocation was denied.");
   }
+  const originalStorage = readFileSync(rulesFile(project));
   for (const message of [discussion, fileQuestion]) {
-    await send(window, message);
+    await send(window, message, !live && message === discussion ? "deny" : undefined);
     assert.equal(readFileSync(agentsFile(project), "utf8"), source);
+    assert.deepEqual(readFileSync(rulesFile(project)), originalStorage);
+    assert.deepEqual(readBoardProjectRules(project).rules, previous);
   }
   log("Discussion, an agent reply containing Markdown and a local file did not change the rules.");
+  if (!live) log("A forced call with the exact discussion message and full Markdown requested owner approval. The owner denied it in the native chat UI and neither storage file changed.");
 
   const mirror = globalThis.openRulesWindow(project);
   await openSettings(mirror);
   assert.deepEqual(await readEditor(mirror), previous);
-  await send(window, request);
+  await send(window, request, "allow");
   assert.deepEqual(actions.findLast(action => action.result.ok)?.result.data, { added: true });
   const sent = await evaluate(window, request => {
     const messages = document.querySelectorAll("#board-chat .chat-entry[data-actor=user] .chat-text");
@@ -292,6 +382,7 @@ async function run() {
   assert.ok(readFileSync(agentsFile(project), "utf8").replaceAll("\r\n", "\n").includes(published));
   assert.equal(markdown.match(/^### /gm).length, 7);
   assert.equal(markdown.match(/^\d+\. /gm).length, 40);
+  if (!live) log("The first section alone returned INVALID_INPUT before confirmation and left both files byte-identical. The full block with the same message saved after confirmation.");
   log("Owner message, rules state and managed AGENTS.md agree exactly on the seven headings, 40 items and their links.");
 
   await send(window, request);
@@ -316,14 +407,7 @@ async function run() {
   }
   await openSettings(window);
   assert.deepEqual(await readEditor(window), expected);
-  await evaluate(window, async selector => {
-    document.querySelector(selector).scrollIntoView({ block: "start" });
-    await document.fonts.ready;
-    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-  }, form);
-  const screenshot = await window.webContents.capturePage(undefined, { stayHidden: true });
-  assert.equal(screenshot.isEmpty(), false);
-  assert.equal(window.isVisible(), false);
+  const screenshot = await captureSettings(window);
   if (!live) writeFileSync(join(artifacts, "project-rule-appended.png"), screenshot.toPNG());
   log("Settings show both older entries, their enabled states, and the exact new enabled Markdown. Viewport: " +
     screenshot.getSize().width + "×" + screenshot.getSize().height + ".");
@@ -332,7 +416,7 @@ async function run() {
     await click(window, "#close-sheet");
     const beforeError = readFileSync(agentsFile(project), "utf8");
     await preventWrite(async expectedError => {
-      const result = await send(window, retryRequest);
+      const result = await send(window, retryRequest, "allow");
       assert.equal(result.receipt.ok, false);
       assert.match(result.text, /Не удалось сохранить правило/);
       assert.match(result.text, expectedError);
@@ -340,10 +424,10 @@ async function run() {
       assert.deepEqual(readBoardProjectRules(project).rules, expected);
       log("Save error reported to the chat: " + result.text.replaceAll(scratch, "<temporary QA directory>"));
     });
-    const retry = await send(window, retryRequest);
+    const retry = await send(window, retryRequest, "allow");
     assert.deepEqual(retry.receipt.data, { added: true });
     assert.deepEqual(readBoardProjectRules(project).rules, [...expected, { text: retryMarkdown, enabled: true }]);
-    log("The same request succeeded once after removing the storage error.");
+    log("The same request succeeded once after removing the storage error. The host extracted the full block from the owner message without a model-supplied Markdown argument.");
   }
   const second = globalThis.openRulesWindow(other);
   await openSettings(second);

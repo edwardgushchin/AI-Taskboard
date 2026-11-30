@@ -1379,6 +1379,7 @@
   "projectRules.remove": "Remova a regra",
   "projectRules.reorder": "Regra de reordenação",
   "projectRules.save": "Salve as regras",
+  "projectRules.confirmChat": "Salvar todo o Markdown após o primeiro parágrafo da sua última mensagem como uma única regra ativa neste quadro?",
   "projectRules.saved": "As regras são salvas.",
   "projectRules.conflict": "O ficheiro AGENTS.md foi alterado. Compare as regras atuais com o seu rascunho e volte a selecionar «Guardar regras» para aplicar a sua versão.",
   "projectRules.load": "Tentar carregar novamente",

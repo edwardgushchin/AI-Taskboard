@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { appendBoardProjectRule, boardProjectRulesPrompt, migrateBoardProjectRules, readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
+import { appendBoardProjectRule, boardProjectRuleRequestApplied, boardProjectRulesPrompt, migrateBoardProjectRules,
+  projectRuleBlockFromMessage, readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
 import { initializeBoard, locateBoard, withProjectRulesLock } from "../src/cli/storage.ts";
 
 test("initialization preserves CRLF Markdown and groups nested content with its rule", t => {
@@ -236,6 +237,17 @@ test("saves ordered rules and keeps a disabled rule out of the file and role con
   assert.equal(save(enabled.revision, rules.filter(rule => rule.enabled)).text, "Second\n\nFirst");
 });
 
+test("the chat rule includes every block after the introductory paragraph", () => {
+  const block = "### First section\n\n1. Read [the guide](./guide.md).  \n   Keep the list.\n\n### Last section\n\n> Keep the quote.";
+  const intro = "Please add the following to this project's rules.\nKeep it together.";
+  const message = (intro + "\n \t\n\n" + block).replaceAll("\n", "\r\n");
+  assert.equal(projectRuleBlockFromMessage(message), block);
+  assert.equal(projectRuleBlockFromMessage(intro + "\n" + block), block);
+  assert.equal(projectRuleBlockFromMessage(intro + "\n\n    Keep this code."), "    Keep this code.");
+  assert.equal(projectRuleBlockFromMessage(intro + "\n\n"), undefined);
+  assert.equal(projectRuleBlockFromMessage(block), undefined);
+});
+
 test("chat append publishes one Markdown block and remembers the request across settings saves", t => {
   const root = mkdtempSync(join(tmpdir(), "taskboard-append-rule-"));
   t.after(() => rmSync(root, { recursive: true }));
@@ -252,7 +264,10 @@ test("chat append publishes one Markdown block and remembers the request across 
   const request = "Сохрани эти правила проекта.\r\n\r\n" + markdown;
   const append = (text = markdown) =>
     withProjectRulesLock(location, () => appendBoardProjectRule(root, text, request));
+  const applied = () => withProjectRulesLock(location, () => boardProjectRuleRequestApplied(root, request));
+  assert.equal(applied(), false);
   assert.deepEqual(append(), { added: true });
+  assert.equal(applied(), true);
   const published = readBoardProjectRules(root);
   const block = markdown.replaceAll("\r\n", "\n");
   assert.deepEqual(published.rules, [...rules, { text: block, enabled: true }]);
@@ -266,6 +281,7 @@ test("chat append publishes one Markdown block and remembers the request across 
   assert.deepEqual(readBoardProjectRules(root), published);
 
   const cleared = save({ revision: published.revision, rules: [] });
+  assert.equal(applied(), true);
   assert.deepEqual(append(), { added: false });
   assert.deepEqual(readBoardProjectRules(root), cleared);
 });

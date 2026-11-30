@@ -79,6 +79,15 @@ function normalize(text: string) {
   return text.replace(/\r\n?/g, "\n");
 }
 
+/** The introductory paragraph is the request. The rest is the rule as supplied by the owner. */
+export function projectRuleBlockFromMessage(message: string) {
+  const source = normalize(message);
+  const [intro] = markdown.parse(source, {});
+  if (intro?.type !== "paragraph_open" || !intro.map) return undefined;
+  const block = source.split("\n").slice(intro.map[1]).join("\n").replace(/^(?:[ \t]*\n)+/, "");
+  return block.trim() ? block : undefined;
+}
+
 function splitRules(text: string): ProjectRule[] {
   if (!text.trim()) return [];
   const env: Parameters<typeof markdown.parse>[1] = {};
@@ -217,13 +226,23 @@ export function writeBoardProjectRules(root: string, input?: ProjectRulesInput) 
   return writeRules(root, current, rules, false, false, Array.isArray(input.rules) || !current.link);
 }
 
+function publicationIncludesRequest(publication: RulesPublication | undefined, request: string) {
+  return !Array.isArray(publication) && publication?.requests.includes(request) === true;
+}
+
+/** Call under the same project rules lock as settings saves. */
+export function boardProjectRuleRequestApplied(root: string, authorization: string) {
+  const publication = publishedRules(root, versionOf(load(root).source));
+  return publicationIncludesRequest(publication, sha256(Buffer.from(normalize(authorization))));
+}
+
 /** Call under the same project rules lock as settings saves. */
 export function appendBoardProjectRule(root: string, text: string, authorization: string) {
   const current = load(root);
   const version = versionOf(current.source);
   const publication = publishedRules(root, version);
   const request = sha256(Buffer.from(normalize(authorization)));
-  if (!Array.isArray(publication) && publication?.requests.includes(request)) {
+  if (publicationIncludesRequest(publication, request)) {
     return { added: false };
   }
   const rules = savedRules(readRules(current.source) ?? "", publication);
