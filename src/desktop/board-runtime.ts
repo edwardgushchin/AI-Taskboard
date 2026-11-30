@@ -5,6 +5,7 @@ import { directory, exists, locateBoard, readJson, withRuntimeLock, writeJson } 
 import { TaskboardError } from "../cli/model.ts";
 import type { BoardLocation } from "../cli/storage.ts";
 import type { AgentLimits, RunActivity, Task } from "../cli/model.ts";
+import type { PendingLimitChange } from "../cli/settings-notices.ts";
 import type { BoardActivity } from "./codex-chat.ts";
 
 const context = new AsyncLocalStorage<string>();
@@ -20,9 +21,13 @@ export interface RuntimeEntry {
   parent?: string;
   limits?: AgentLimits;
   limitsSavedAt?: number;
+  pendingLimits?: PendingLimitChange[];
   revision?: number;
   linkedThread?: { revision: number; codexThreadId: string };
   turnRequest?: { threadId: string; clientId: string; turnId?: string };
+  turnDispatched?: boolean;
+  confirmPreviousTurn?: true;
+  stoppedTurn?: true;
   restart?: { threadId: string; cwd: string };
   routingRetryAt?: number;
   routingRetryFailure?: string;
@@ -39,7 +44,7 @@ export interface RuntimeEntry {
     unconfirmedTurn?: true;
   };
   launchStopped?: true;
-  continuation?: { afterDisconnect?: boolean; withoutProgress?: boolean };
+  continuation?: { afterDisconnect?: boolean; afterMalformedMessage?: boolean; withoutProgress?: boolean };
   quotaPaused?: boolean;
   budgetPaused?: true;
   reviewReturn?: true;
@@ -103,16 +108,42 @@ function liveEntries(entries: RuntimeEntry[]) {
     return isAlive(entry.owner) || protectedIds.has(entry.id) || (entry.parent && protectedIds.has(entry.parent));
   });
   const retained = new Set(live);
-  for (const entry of entries) if (!retained.has(entry)) queueRestart(live, entry);
+  for (const entry of entries) {
+    if (!retained.has(entry)) queueRestart(live, entry);
+  }
   return live;
 }
 
-function queueRestart(entries: RuntimeEntry[], slot: RuntimeEntry, limit?: "quota" | "budget", budgetPaused = false) {
+function queueRestart(entries: RuntimeEntry[], slot: RuntimeEntry, limit?: "quota" | "budget",
+  budgetPaused = false, turnSettled = false) {
   const { task, revision, restart, continuation, newThread } = slot;
-  if (slot.kind !== "slot" || !task || revision === undefined || (!restart && !limit) ||
-      entries.some(entry => entry.kind === "queue" && entry.task === task)) return;
-  entries.push({ id: slot.id, kind: "queue", owner: 0, task, revision, restart, continuation,
-    quotaPaused: limit === "quota" || undefined, budgetPaused: budgetPaused || undefined, newThread });
+  if (slot.kind !== "slot" || !task || revision === undefined || (!restart && !limit)) return;
+  let queue = entries.find(entry => entry.kind === "queue" && entry.task === task);
+  if (queue?.stoppedTurn) return;
+  if (!queue) {
+    queue = { id: slot.id, kind: "queue", owner: 0, task, revision, restart, continuation, newThread };
+    entries.push(queue);
+  }
+  if (limit) {
+    queue.quotaPaused = limit === "quota" || undefined;
+    if (budgetPaused) queue.budgetPaused = true;
+  }
+  if (turnSettled) {
+    if (slot.turnRequest && queue.turnRequest?.clientId === slot.turnRequest.clientId) {
+      delete queue.turnRequest;
+      delete queue.turnDispatched;
+      delete queue.confirmPreviousTurn;
+    }
+    return;
+  }
+  const saved = queue.turnDispatched !== false ? queue.turnRequest : undefined;
+  const turnRequest = slot.turnRequest ?? saved;
+  if (turnRequest) {
+    queue.restart ??= restart;
+    queue.turnRequest = saved?.clientId === turnRequest.clientId && saved.turnId ? saved : turnRequest;
+    queue.turnDispatched = true;
+    queue.confirmPreviousTurn = true;
+  }
 }
 
 export function rememberExecutor(project: string, task: QueuedTask, cwd: string,
@@ -138,17 +169,44 @@ export function rememberExecutor(project: string, task: QueuedTask, cwd: string,
   });
 }
 
-export function forgetExecutor(project: string, task: string) {
-  runtimeTransaction(project, entries => {
+export function forgetExecutor(project: string, task: string, preserveTurnRequest = false) {
+  return runtimeTransaction(project, entries => {
+    if (preserveTurnRequest && entries.some(entry => entry.kind === "slot" && entry.task === task && entry.owner !== process.pid)) {
+      throw new TaskboardError("CHAT_BUSY", "Another process owns this task's executor slot.");
+    }
+    let turnRequest: RuntimeEntry["turnRequest"];
     for (const entry of entries) {
       if (entry.kind !== "slot" || entry.task !== task) continue;
+      turnRequest ??= entry.turnRequest;
       entry.launchStopped = true;
+      delete entry.turnRequest;
       delete entry.restart;
       delete entry.revision;
       delete entry.newThread;
     }
     const index = entries.findIndex(entry => entry.kind === "queue" && entry.task === task);
+    const queued = entries[index];
+    if (queued?.turnRequest && queued.turnDispatched !== false) {
+      if (!turnRequest || (queued.turnRequest.clientId === turnRequest.clientId && queued.turnRequest.turnId)) {
+        turnRequest = queued.turnRequest;
+      }
+    }
     if (index >= 0) entries.splice(index, 1);
+    if (preserveTurnRequest && turnRequest) {
+      entries.push({ id: "queue:" + task, kind: "queue", owner: 0, task, stoppedTurn: true, turnRequest });
+      return turnRequest;
+    }
+  });
+}
+
+export function rememberExecutorTurn(project: string, task: string, turnRequest: NonNullable<RuntimeEntry["turnRequest"]>) {
+  runtimeTransaction(project, entries => {
+    const slot = entries.find(entry => entry.id === context.getStore() && entry.kind === "slot" && entry.task === task);
+    if (slot?.launchStopped) throw new TaskboardError("INVALID_TRANSITION", "The executor launch was stopped.");
+    if (slot) slot.turnRequest = turnRequest;
+    const queued = entries.find(entry => entry.kind === "queue" && entry.task === task &&
+      entry.turnRequest?.clientId === turnRequest.clientId);
+    if (queued) queued.turnDispatched = true;
   });
 }
 
@@ -164,7 +222,7 @@ export function queueEarlyExecutor(project: string, task: QueuedTask, slotId: st
   });
 }
 
-export function runtimeTransaction<T>(project: string, action: (entries: RuntimeEntry[]) => T): T {
+export function runtimeTransaction<T>(project: string, action: (entries: RuntimeEntry[]) => T, timeoutMs: 0 | 15_000 = 15_000): T {
   const { directory } = runtimeLocation(project);
   const path = join(directory, "runtime.json");
   return withRuntimeLock(directory, () => {
@@ -174,7 +232,7 @@ export function runtimeTransaction<T>(project: string, action: (entries: Runtime
     const result = action(kept);
     if (JSON.stringify(kept) !== before) writeJson(path, kept);
     return result;
-  });
+  }, timeoutMs);
 }
 
 export function runtimeEntries(project: string) {
@@ -182,12 +240,13 @@ export function runtimeEntries(project: string) {
   return liveEntries(readEntries(join(runtimeLocation(project).directory, "runtime.json")));
 }
 
-export type DeferredExecutor = Pick<RuntimeEntry, "continuation" | "quotaPaused" | "newThread" | "reviewReturn" | "earlyLaunch" | "manualRetry"> & { revision: number };
+export type DeferredExecutor = Pick<RuntimeEntry,
+  "continuation" | "quotaPaused" | "newThread" | "reviewReturn" | "earlyLaunch" | "restart" | "manualRetry"> & { revision: number };
 
 type QueuedTask = Pick<Task, "id" | "revision" | "status" | "codexThreadId" | "reviewReturn">;
 
 export function matchesQueuedExecutor(entry: RuntimeEntry, task: QueuedTask) {
-  if (entry.kind !== "queue" || entry.task !== task.id || task.status !== "in_progress") return false;
+  if (entry.kind !== "queue" || entry.stoppedTurn || entry.task !== task.id || task.status !== "in_progress") return false;
   if (entry.reviewReturn) return task.reviewReturn !== undefined && entry.revision === task.reviewReturn;
   if (entry.restart) return entry.restart.threadId === task.codexThreadId && (entry.revision ?? Infinity) <= task.revision;
   if (entry.writeProbeRetry) {
@@ -306,8 +365,10 @@ export function prepareQueuedTurn(project: string, task: QueuedTask, threadId: s
     const entry = entries.find(entry => matchesQueuedExecutor(entry, task));
     if (!entry) return;
     const previous = entry.turnRequest;
+    const requireTerminal = previous && (entry.confirmPreviousTurn || entry.turnDispatched === true);
     entry.turnRequest ??= { threadId, clientId: randomUUID() };
-    return { ...entry.turnRequest, recover: Boolean(previous) };
+    if (!previous) entry.turnDispatched = false;
+    return { ...entry.turnRequest, recover: Boolean(previous), ...(requireTerminal ? { requireTerminal: true } : {}) };
   });
 }
 
@@ -322,6 +383,7 @@ export function deferExecutor(project: string, task: string, pending?: DeferredE
   return runtimeTransaction(project, entries => {
     const index = entries.findIndex(entry => entry.kind === "queue" && entry.task === task);
     const existing = entries[index];
+    if (existing?.stoppedTurn) return false;
     if (pending && existing?.revision === pending.revision) return true;
     if (expectedRevision !== undefined && existing?.revision !== expectedRevision) return false;
     if (onlyIfIdle && entries.some(entry => entry.kind !== "queue" && taskWriterId(entry.task) === task)) return false;
@@ -348,7 +410,7 @@ export function registerRuntime(project: string, value: Omit<RuntimeEntry, "id" 
     return true;
   });
   if (!accepted) return;
-  const release = (restart: boolean | "quota" | "budget" = false, budgetPaused = false) => runtimeTransaction(project, entries => {
+  const release = (restart: boolean | "quota" | "budget" = false, budgetPaused = false, turnSettled = false) => runtimeTransaction(project, entries => {
     const index = entries.findIndex(entry => entry.id === id);
     if (index >= 0) {
       const [entry] = entries.splice(index, 1);
@@ -359,15 +421,7 @@ export function registerRuntime(project: string, value: Omit<RuntimeEntry, "id" 
         entries.push({ id: "executor-release:" + entry.id, owner: 0, kind: "executor-release", releasedAt: Date.now() });
       }
       const limit = typeof restart === "string" ? restart : undefined;
-      if (limit) {
-        const queued = entries.find(candidate => candidate.kind === "queue" && candidate.task === entry.task);
-        if (queued) {
-          queued.quotaPaused = limit === "quota" || undefined;
-          if (budgetPaused) queued.budgetPaused = true;
-          if (!queued.writeProbeRetry) delete queued.turnRequest;
-        }
-      }
-      if (restart) queueRestart(entries, entry, limit, budgetPaused);
+      if (restart) queueRestart(entries, entry, limit, budgetPaused, turnSettled);
     }
   });
   return Object.assign(release, { id, run: <T>(callback: () => T) => context.run(id, callback) });

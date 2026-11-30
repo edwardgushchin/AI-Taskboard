@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { callCli, cliFailure } from "./cli.ts";
 import { skillEvidence } from "./skill-evidence.ts";
-import { previewRunActivity, runActivity } from "./run-activity.ts";
+import { runActivity } from "./run-activity.ts";
 import { stageRunJournal } from "./stage-run-history.ts";
 import type { AgentControl, RpcMessage } from "./codex-rpc.ts";
 import type { claimTeamMailNotification } from "../cli/expert-team.ts";
@@ -45,7 +45,12 @@ export const expertActions = {
       properties: { symptom: s, environment: s, cause: s, verification: s },
       required: ["symptom", "environment", "cause", "verification"], additionalProperties: false } }, required: [] },
   team_message: { description: "Send persistent mail up to 4000 characters to a stage like work:verify, a legacy stage card, manager, owner, or team. Summarize the relevant part and reference large documents by path, revision or artifact instead of pasting them. Use stage for the lead's own phase, question for an answer and replyTo to keep the conversation.",
-    properties: { ...task, to: s, stage: s, text: { ...s, maxLength: 4000 }, kind: { type: "string", enum: ["update", "question", "decision"] }, replyTo: { type: "integer", minimum: 1 } },
+    properties: {
+      ...task, to: s, stage: s, text: { ...s, maxLength: 4000 },
+      kind: { type: "string", enum: ["update", "question", "decision"] },
+      replyTo: { type: "integer", minimum: 1 },
+      expertPlanQuestion: { type: "boolean", description: "Set true only for a draft agent's question to the manager about the card's pending expert plan reassessment." },
+    },
     required: ["id", "to", "text"] },
 };
 export const expertCommands: Record<string, string> = { expert_list: "experts", expert_context: "expert-context", expert_skill: "expert-skill",
@@ -99,9 +104,16 @@ function assignedSkillIds(expert: Expert, skills: string[] = []) {
 export const expertInstructions = "Board experts are internal instruction packages, never Codex/Claude plugins. Apply these instructions when the corresponding expert/team tools are provided. " +
   "Before working or reviewing as an assigned expert, match the main action in the brief to the skills in the supplied expert package. Choose the most specific match for the requested result, such as writing new copy or editing a supplied draft. Load another skill only when it is needed for a distinct part of the brief. For each selected skill whose instructions you have not received, call expert_skill with that expert's ID and the exact skill ID before doing the work. Follow the returned procedure. " +
   "The plan defines the actions that count toward phase completion. Consult additional relevant procedures when needed, including on older plans, and tell the manager if an assigned action no longer fits. If no specialized procedure applies, use the general workflow. " +
-  "As manager, before planning a sprint or doing domain work, use expert_list to choose the necessary specializations yourself, then expert_context " +
+  "Each specialization is one shared package, with no expert-specific model or permanent agent identity. " +
+  "Use team_inbox/team_message for peer coordination and questions to manager or owner. A question to owner needs a human answer; do not invent it. " +
+  "Use team_findings to reuse confirmed diagnoses across cards. Check the stated environment before applying a finding to a new task. " +
+  "Do not globally install skills or enable provider plugins. Read only the skills relevant to this phase and use their returned board paths.";
+
+export const managerExpertDiscovery = "As manager, before planning a sprint or doing domain work, use expert_list to choose the necessary specializations yourself, then expert_context " +
   "(for example business-analyst and product-owner) and expert_skill for the relevant methods. Load at most six distinct IDs per expert_context call. Choose the roles needed now and load later roles when their phase begins; " +
-  "they never change your process authority or tool permissions. Before launching or queuing work, save the expert_plan for work and review on the same card. " +
+  "they never change your process authority or tool permissions.";
+
+export const managerExpertPlanning = "Before launching or queuing work, save the expert_plan for work and review on the same card. " +
   "Use one responsible specialization for a simple phase, with stages only where another distinct deliverable or expertise is needed. " +
   "Run ready cards in parallel when their worktrees, write scopes and exclusive resources allow it. Use card dependencies for required results and queue holds for temporary resource contention. Run the final integration check after its prerequisites. " +
   "The responsible agent completes stages of its own specialization directly. Expect a native subagent for a different specialization when the provider supports it. " +
@@ -109,11 +121,7 @@ export const expertInstructions = "Board experts are internal instruction packag
   "When a brief depends on external facts, make collection of primary excerpts an output of the research stage and an input to the stage that interprets them. Require a compact set of claims that can be checked against the saved evidence from the first submission. " +
   "Assign a skill explicitly in skills only with a concrete action in skillChecks for its ID. Choose the exact command or tool with any required arguments from the skill's actual procedure. The general workflow is already delivered by default. " +
   "For a visible UI change, plan a verification work stage with PNG outputs for relevant viewports or window sizes and a text report of the key interaction. Specify the screens, sizes, states, and visible outcomes to verify. Let the review phase inspect these materials against those criteria. " +
-  "Each specialization is one shared package, with no expert-specific model or permanent agent identity. " +
-  "Use team_inbox/team_message for peer coordination and questions to manager or owner. A question to owner needs a human answer; do not invent it. " +
-  "Use team_findings to reuse confirmed diagnoses across cards. Check the stated environment before applying a finding to a new task. " +
-  "When an owner decision unblocks the card, resume its responsible lead through the normal board lifecycle. " +
-  "Do not globally install skills or enable provider plugins. Read only the skills relevant to this phase and use their returned board paths.";
+  "When an owner decision unblocks the card, resume its responsible lead through the normal board lifecycle.";
 
 export const leadInstructions = "You are responsible for this card's current phase and its final result. Apply the assigned lead specialization and read your team inbox before delegating or reporting a decision. " +
   "After spawning a specialist, repeat expert_stage with state running and the provider agent ID before waiting. For a reused specialist, bind that ID to the new stage before sending the next assignment. " +
@@ -129,6 +137,8 @@ export const leadInstructions = "You are responsible for this card's current pha
 export function phaseStageReporter(project: string, phase: "work" | "review", id?: string, targetHead?: string | null) {
   const children = new Map<string, string>();
   const completed = new Set<string>();
+  const spawned = new Set<string>();
+  const childTasks = new Map<string, Set<string>>();
   const sessionId = randomUUID();
   const startedAt = Date.now();
   const evidence = skillEvidence(project, phase, sessionId, id, targetHead);
@@ -143,7 +153,7 @@ export function phaseStageReporter(project: string, phase: "work" | "review", id
   const leadActivity = new Map<string, RunActivity>();
   const latestChildItem = new Map<string, string>();
   let timer: NodeJS.Timeout | undefined;
-  let polling = false;
+  let polling: Promise<void> | undefined;
   let closed = false;
 
   function journal(taskId: string) {
@@ -170,23 +180,22 @@ export function phaseStageReporter(project: string, phase: "work" | "review", id
     const entries = activity.get(child) ?? new Map<string, RunActivity>();
     activity.set(child, entries);
     const item = runActivity(entries, method, params, at, true);
-    // A completion or delta without a confirmed start may belong to an earlier assignment.
-    if (!item?.at) return;
+    if (!item || (!item.at && !restored && !spawned.has(child))) return;
     if (restored && at) item.at = at;
     const previous = entries.get(item.id);
     entries.set(item.id, item);
     if (JSON.stringify(previous) === JSON.stringify(item)) return;
     const entry = { ...item, id: child + ":" + item.id, stageSessionId: sessionId, stageChild: true as const };
-    const taskIds = new Set([...open].filter(([key]) => assigned.get(key) === child).map(([, taskId]) => taskId));
+    const taskIds = childTasks.get(child) ?? new Set<string>();
     saveActivity(entry, taskIds);
-    onActivity?.(previewRunActivity(entry));
+    onActivity?.(entry);
   }
 
   async function readChild(child: string, final = false) {
     if (!provider || closed || !codexThreadPattern.test(child)) return;
     let cursor: string | null = null;
     const seen = new Set<string>();
-    const items: { item: Record<string, unknown>; at?: number }[] = [];
+    const items: { item: Record<string, unknown>; at?: number; turnId?: string }[] = [];
     const previousLatest = final ? undefined : latestChildItem.get(child);
     let latest: string | undefined;
     let complete = false;
@@ -194,21 +203,21 @@ export function phaseStageReporter(project: string, phase: "work" | "review", id
       // Ask the same provider session for persisted items even if it did not notify the lead of child activity.
       while (!closed) {
         const page: {
-          data: { item: Record<string, unknown>; startedAtMs?: number | null; completedAtMs?: number | null }[];
+          data: { item: Record<string, unknown>; startedAtMs?: number | null; completedAtMs?: number | null; turnId?: string }[];
           nextCursor: string | null;
         } = await provider("thread/items/list", { threadId: child, cursor, limit: 100, sortDirection: "desc" });
         latest ??= typeof page.data[0]?.item.id === "string" ? page.data[0].item.id : undefined;
         let reachedStart = page.data.length > 0;
         let reachedPrevious = false;
         for (const entry of page.data) {
-          const at = entry.startedAtMs;
+          const at = entry.startedAtMs ?? entry.completedAtMs;
           if (entry.item.id === previousLatest) reachedPrevious = true;
           if (typeof at !== "number" || !Number.isFinite(at)) {
             reachedStart = false;
-            items.push({ item: entry.item });
-          } else if (at >= startedAt) {
+            items.push({ item: entry.item, turnId: entry.turnId });
+          } else if (at >= startedAt || activity.get(child)?.has(String(entry.item.id))) {
             reachedStart = false;
-            items.push({ item: entry.item, at });
+            items.push({ item: entry.item, at, turnId: entry.turnId });
           }
         }
         if (reachedStart || reachedPrevious || !page.nextCursor) {
@@ -222,7 +231,13 @@ export function phaseStageReporter(project: string, phase: "work" | "review", id
     } catch {
       // Some providers expose child notifications but do not support listing their threads.
     }
-    for (const { item, at } of items.reverse()) {
+    items.reverse();
+    const taskIds = childTasks.get(child);
+    if (complete && taskIds?.size === 1) {
+      const ids = items.flatMap(({ item }) => typeof item.id === "string" ? [child + ":" + item.id] : []);
+      if (ids.length) journal([...taskIds][0]).order(child, ids);
+    }
+    for (const { item, at, turnId } of items) {
       const running = item.status === "inProgress";
       const previous = typeof item.id === "string" ? activity.get(child)?.get(item.id) : undefined;
       if (running && previous && previous.status !== "inProgress") {
@@ -236,24 +251,23 @@ export function phaseStageReporter(project: string, phase: "work" | "review", id
         continue;
       }
       const method = running ? "item/started" : "item/completed";
-      childItem(child, method, { item, threadId: child }, at === undefined ? undefined : new Date(at).toISOString(), true);
+      childItem(child, method, { item, threadId: child, turnId }, at === undefined ? undefined : new Date(at).toISOString(), true);
     }
     if (complete && latest) latestChildItem.set(child, latest);
   }
 
   function schedule() {
-    if (timer || polling || closed || !assigned.size) return;
-    timer = setTimeout(async () => {
+    if (timer || polling || closed) return;
+    const pending = [...childTasks.keys()].filter(child => !completed.has(child) || !latestChildItem.has(child));
+    if (!pending.length) return;
+    timer = setTimeout(() => {
       timer = undefined;
-      polling = true;
-      try {
-        await Promise.all([...new Set(assigned.values())].map(child => readChild(child)));
-      } finally {
-        polling = false;
+      polling = Promise.all(pending.map(child => readChild(child))).then(() => {});
+      void polling.finally(() => {
+        polling = undefined;
         schedule();
-      }
-    }, 700);
-    timer.unref();
+      });
+    }, 700).unref();
   }
 
   return {
@@ -267,11 +281,37 @@ export function phaseStageReporter(project: string, phase: "work" | "review", id
       onActivity = listener;
       schedule();
     },
+    async finish() {
+      clearTimeout(timer);
+      let timeout: NodeJS.Timeout | undefined;
+      const expired = new Promise<void>(resolve => { timeout = setTimeout(resolve, 2000).unref(); });
+      try {
+        await Promise.race([
+          expired,
+          (async () => {
+            await polling;
+            await Promise.all([...childTasks.keys()].map(child => readChild(child, true)));
+          })(),
+        ]);
+      } finally {
+        clearTimeout(timeout);
+      }
+    },
     close() {
       closed = true;
       clearTimeout(timer);
       assigned.clear();
+      childTasks.clear();
+      children.clear();
+      completed.clear();
+      spawned.clear();
+      activity.clear();
+      leadActivity.clear();
+      owners.clear();
+      latestChildItem.clear();
+      onActivity = undefined;
       for (const value of journals.values()) value.close();
+      journals.clear();
     },
     verify(args: unknown) { return evidence.verify(args as Record<string, unknown>); },
     observe(message: RpcMessage, lead: string | undefined) {
@@ -282,8 +322,8 @@ export function phaseStageReporter(project: string, phase: "work" | "review", id
         kind?: string; agentThreadId?: string; agentPath?: string } } | undefined;
       const item = event?.item;
       const child = event?.threadId;
-      if (lead && event && child === lead && message.method?.startsWith("item/")) {
-        const taskIds = new Set(open.values());
+      if (lead && event && child === lead && (message.method?.startsWith("item/") || message.method === "error")) {
+        const taskIds = new Set(id && phase === "work" ? [id] : open.values());
         const entry = runActivity(leadActivity, message.method, event, new Date().toISOString(), true);
         if (entry) {
           const seen = leadActivity.has(entry.id);
@@ -293,16 +333,24 @@ export function phaseStageReporter(project: string, phase: "work" | "review", id
       }
       if (child && child !== lead && codexThreadPattern.test(child) &&
           ([...assigned.values()].includes(child) || activity.has(child) || children.has(child)) &&
-          message.method?.startsWith("item/")) {
-        const started = message.method === "item/started" || message.method === "item/autoApprovalReview/started";
+          (message.method?.startsWith("item/") || message.method === "error")) {
+        const started = message.method === "error" || message.method === "item/started" || message.method === "item/autoApprovalReview/started";
         childItem(child, message.method, event, started ? new Date().toISOString() : undefined);
       }
-      if (!lead || event?.threadId !== lead || !item) return;
+      const parentTasks = child === lead ? (id ? new Set([id]) : undefined) : child && childTasks.get(child);
+      function bindChild(childId: string) {
+        children.set(childId, childId);
+        if (!codexThreadPattern.test(childId)) return;
+        if (parentTasks && !childTasks.has(childId)) childTasks.set(childId, new Set(parentTasks));
+        schedule();
+      }
+      if (!lead || (child !== lead && !parentTasks) || !item) return;
       if (message.method === "item/completed" && item.type === "collabAgentToolCall" &&
           item.status === "completed" && ["spawnAgent", "resumeAgent", "followupTask"].includes(item.tool ?? "")) {
         for (const child of item.receiverThreadIds ?? []) {
-          children.set(child, child);
-          if (item.tool !== "spawnAgent") completed.delete(child);
+          bindChild(child);
+          if (item.tool === "spawnAgent") spawned.add(child);
+          else completed.delete(child);
         }
       }
       if (message.method === "item/completed" && item.type === "collabAgentToolCall" && item.tool === "wait") {
@@ -312,7 +360,7 @@ export function phaseStageReporter(project: string, phase: "work" | "review", id
       }
       if ((message.method === "item/started" || message.method === "item/completed") && item.type === "subAgentActivity" &&
           item.agentThreadId) {
-        children.set(item.agentThreadId, item.agentThreadId);
+        bindChild(item.agentThreadId);
         if (item.agentPath) children.set(item.agentPath, item.agentThreadId);
         if (item.kind === "completed") completed.add(item.agentThreadId);
         else if (item.kind === "started" || item.kind === "interrupted") completed.delete(item.agentThreadId);
@@ -340,6 +388,11 @@ export function phaseStageReporter(project: string, phase: "work" | "review", id
       if (input.state === "running" && updated.data.run?.agentId) {
         assigned.set(key, updated.data.run.agentId);
         const child = updated.data.run.agentId;
+        if (codexThreadPattern.test(child)) {
+          const tasks = childTasks.get(child) ?? new Set<string>();
+          tasks.add(taskId);
+          childTasks.set(child, tasks);
+        }
         for (const item of activity.get(child)?.values() ?? []) {
           saveActivity({ ...item, id: child + ":" + item.id, stageChild: true }, new Set([taskId]));
         }

@@ -15,7 +15,7 @@ const legacy = {
 const phases = [[], ["--restart", "dark"], ["--restart", "light"], ["--restart", "system"],
   ...Object.entries(legacy).map(([saved, expected]) => ["--legacy", saved, "--expected", expected])];
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const { scratch, artifacts } = electronCheck(import.meta.url, "themes", 120_000, phases);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "themes", 120_000, phases);
 const { app, BrowserWindow, dialog, nativeImage, nativeTheme, screen } = await import("electron");
 const argument = name => process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : undefined;
 const restart = argument("--restart");

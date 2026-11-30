@@ -98,7 +98,9 @@ export interface RunActivity {
   at?: string;
   threadId?: string;
   stageSessionId?: string;
+  providerTurnId?: string;
   stageChild?: true;
+  inputImages?: Array<{ path: string } | { url: string }>;
   id: string;
   type: string;
   title: string;
@@ -132,7 +134,7 @@ export interface TaskEvent {
   expertWorkRecheck?: true;
   previousStageOutputs?: Record<string, StageOutputSchema>;
   expertStageStart?: { expertName: string; stageTitle: string; outputSchema?: StageOutputSchema };
-  expertStageRun?: { phase: "work" | "review"; key: string; state: "running" | "blocked" | "done";
+  expertStageRun?: { phase: "work" | "review"; key: string; state: "running" | "blocked" | "done" | "interrupted";
     result?: string; outputs?: Record<string, string>; agentId?: string; sessionId?: string; threadId?: string;
     fallback?: string; targetHead?: string | null };
   at: string;
@@ -245,7 +247,12 @@ export interface Task {
   draftManagerReplyThrough?: number;
   expertId?: string;
   expertTeam?: { work?: ExpertPhase; review?: ExpertPhase };
-  expertPlanReview?: { previous: NonNullable<TaskEvent["submissionBrief"]>; missing?: string };
+  expertPlanReview?: {
+    previous: NonNullable<TaskEvent["submissionBrief"]>;
+    missing?: string;
+    awaitingDraftDiscussion?: true;
+    question?: number;
+  };
   expertLaunchRequested?: true;
   nextExpertWork?: ExpertPhase;
   expertStage?: { parentId: string; key: string; inputs: string[]; outputs: string[] };
@@ -295,7 +302,8 @@ export interface Task {
   discussionReturn?: number;
   reviewReturn?: number;
   childWork?: { key: string; basis: string; id: string }[];
-  blocked?: { reason: string; condition: string; previousStatus?: "draft" | "ready"; retryExecutor?: true; unconfirmedTurn?: true };
+  blocked?: { reason: string; condition: string; previousStatus?: "draft" | "ready"; retryExecutor?: true; unconfirmedTurn?: true; executorStopped?: true;
+    turnRequest?: { threadId: string; clientId: string; turnId?: string } };
   result?: { summary: string; checks: string[]; limitations: string[]; noChanges?: { head: string | null };
     artifactEvidence?: { stage: string; output: string; kind: ArtifactKind; source: string; sha256: string }[];
     qaArtifacts?: { source: string; sha256: string; reused?: true }[] };

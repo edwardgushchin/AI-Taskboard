@@ -1,3 +1,4 @@
+import type { RunActivity } from "./model.ts";
 import { isDeepStrictEqual } from "node:util";
 import {
   member, nextScheduledRun, number, object, priorities, reasoningEffortPattern, record, requireRevision, requireState, scheduleTimePattern, strings, taskIdPattern,
@@ -177,7 +178,25 @@ export function parseRunEntries(value: unknown) {
     if (item.stageChild !== undefined && (item.stageChild !== true || !item.threadId || !item.stageSessionId)) {
       throw new TaskboardError("INVALID_INPUT", "A specialist activity item requires a thread and stage session.");
     }
+    let inputImages: RunActivity["inputImages"];
+    if (item.inputImages !== undefined) {
+      if (item.type !== "userMessage" || !Array.isArray(item.inputImages)) {
+        throw new TaskboardError("INVALID_INPUT", "Expected images attached to a user message.");
+      }
+      inputImages = item.inputImages.map(value => {
+        const image = object(value);
+        if (typeof image.url === "string" && /^data:image\/(png|jpeg|webp|gif);base64,/.test(image.url)) {
+          return { url: image.url };
+        }
+        if (typeof image.path === "string" && image.path.trim() && !image.path.includes("\0")) {
+          return { path: image.path };
+        }
+        throw new TaskboardError("INVALID_INPUT", "Expected a supported image attachment.");
+      });
+    }
     return {
+      ...(inputImages?.length ? { inputImages } : {}),
+      ...(item.providerTurnId === undefined ? {} : { providerTurnId: text(item.providerTurnId, "provider turn ID", true) }),
       ...(item.at === undefined ? {} : { at: item.at as string }),
       ...(typeof item.threadId === "string" ? { threadId: item.threadId } : {}),
       ...(typeof item.stageSessionId === "string" ? { stageSessionId: item.stageSessionId } : {}),
@@ -305,7 +324,9 @@ export function changeTask(task: Task, action: string, input: Record<string, unk
       const previousStatus = task.status === "draft" || task.status === "ready" ? task.status : undefined;
       const retryExecutor = input.retryExecutor === true ? true : undefined;
       const unconfirmedTurn = input.unconfirmedTurn === true ? true : undefined;
-      return record({ ...task, blocked: { reason, condition, previousStatus, retryExecutor, unconfirmedTurn } }, action, boardActor(input), "blocked", reason);
+      const executorStopped = input.executorStopped === true && !unconfirmedTurn ? true : undefined;
+      return record({ ...task, blocked: { reason, condition, previousStatus, retryExecutor, unconfirmedTurn, executorStopped } },
+        action, boardActor(input), "blocked", reason);
     }
     case "resume":
     case "unblock": {

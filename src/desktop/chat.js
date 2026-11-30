@@ -35,6 +35,7 @@ function confirmTaskChatMessage(draft, message) {
 }
 
 let lastTaskReview;
+let lastTaskRuns;
 let chatCatalog;
 const chatPreviews = new IntersectionObserver(entries => {
   for (const { isIntersecting, target } of entries) {
@@ -93,7 +94,7 @@ function showChatPreview(tile, src) {
 function renderChatTurn(list, draft, items, taskId) {
   const turn = list.querySelector(".chat-turn");
   turn.hidden = items === undefined;
-  const visible = (items ?? []).filter(item => taskWorkItem(item) && !item.messagesOnly && item.type !== "reasoning" &&
+  const visible = (items ?? []).filter(item => taskDialogueItem(item) && !item.messagesOnly && item.type !== "reasoning" &&
     (item.type !== "agentMessage" || item.text.trim()));
   if (visible.length) {
     renderRunActivity(turn, visible, false, undefined, taskId, { taskId, taskDiscussion: true });
@@ -275,7 +276,7 @@ function canonicalStageArtifactPath(value) {
   return parts.join("/");
 }
 
-function stageResultMessage(item, attempt, context) {
+function stageResultPacket(item, attempt) {
   if (!attempt || !item.stageChild || item.type !== "agentMessage" ||
       item.phase !== "final_answer" || item.status !== "completed") {
     return;
@@ -315,18 +316,53 @@ function stageResultMessage(item, attempt, context) {
     }
     return value === confirmed[name];
   });
-  const message = element("div", undefined, "chat-stage-result");
-  if (matches) {
-    const results = element("dl", undefined, "chat-stage-result-outputs");
+  return { outputs, artifactPaths, matches };
+}
+
+function stageOutputs(outputs, artifactPaths, context) {
+  const results = element("dl", undefined, "chat-stage-result-outputs");
+  for (const [name, value] of Object.entries(outputs)) {
+    const entry = element("div");
+    const description = element("dd");
+    const path = artifactPaths.get(name);
+    description.append(path ? chatArtifactPath(path, context) : chatText(value, context));
+    entry.append(element("dt", name), description);
+    results.append(entry);
+  }
+  return results;
+}
+
+function savedStageResult(items, attempt, context) {
+  const { result, outputs } = attempt?.finish?.run ?? {};
+  const missingResult = result && !items.some(item => item.type === "agentMessage" && item.text.trim() === result.trim());
+  const missingOutputs = outputs && Object.keys(outputs).length &&
+    !items.some(item => stageResultPacket(item, attempt)?.matches);
+  if (!missingResult && !missingOutputs) return;
+  const message = element("div", undefined, "chat-stage-result chat-stage-result-saved");
+  message.dataset.item = "stage-result:" + attempt.sequence;
+  message.append(element("span", () => t("work.stage_result_saved"), "chat-action"));
+  if (missingResult) message.append(chatText(result, context));
+  if (missingOutputs) {
+    const schema = attempt.start?.outputSchema ?? attempt.previousOutputSchema;
+    const declared = schema?.artifacts ?? (attempt.definition && Object.keys(attempt.definition.artifactOutputs ?? {}));
+    const paths = new Map();
     for (const [name, value] of Object.entries(outputs)) {
-      const entry = element("div");
-      const description = element("dd");
-      const path = artifactPaths.get(name);
-      description.append(path ? chatArtifactPath(path, context) : chatText(value, context));
-      entry.append(element("dt", name), description);
-      results.append(entry);
+      if (declared?.includes(name) || (!declared && /[\\/]/.test(value))) {
+        const path = canonicalStageArtifactPath(value);
+        if (path) paths.set(name, path);
+      }
     }
-    message.append(results);
+    message.append(stageOutputs(outputs, paths, context));
+  }
+  return message;
+}
+
+function stageResultMessage(item, attempt, context) {
+  const packet = stageResultPacket(item, attempt);
+  if (!packet) return;
+  const message = element("div", undefined, "chat-stage-result");
+  if (packet.matches) {
+    message.append(stageOutputs(packet.outputs, packet.artifactPaths, context));
   } else {
     const label = attempt.finish || attempt.until || attempt.runEnded
       ? "work.stage_result_unconfirmed" : "work.stage_result_pending";
@@ -437,14 +473,42 @@ function renderRunActivity(container, items, completed = false, durationMs, task
       entry.dataset.generatedAnswer = item.id;
     }
   }
+  function appendInputImages(entry, inputImages) {
+    if (!inputImages?.length) return;
+    const files = inputImages.map((image, index) => ({
+      file: image.path,
+      url: image.url,
+      name: image.path?.replaceAll("\\", "/").split("/").pop() ||
+        (index + 1) + "." + (image.url?.match(/^data:image\/([a-z]+);base64,/)?.[1] ?? "png"),
+    }));
+    const source = {
+      preview: file => file.url ?? api.runImagePreview(taskId, file.file, context?.reviewer),
+      save: file => {
+        if (!file.url) return api.saveRunImage(taskId, file.file, context?.reviewer);
+        const link = element("a");
+        link.href = file.url;
+        link.download = file.name;
+        link.click();
+        return { ok: true };
+      },
+    };
+    const tiles = element("div", undefined, "chat-attachments");
+    for (const [index, file] of files.entries()) {
+      const tile = button("", () => openImagePreview(taskId, files, index, file.url, source), "quiet chat-attachment");
+      controlLabelForIcon(tile, () => t("ui.view_7aa05de3") + file.name);
+      tile.append(icon("images"), element("span", file.name));
+      tiles.append(tile);
+    }
+    entry.append(tiles);
+  }
   let finalItems = new Set();
-  if (completed && !context?.managerWork) {
+  if (completed && !context?.managerWork && !context?.taskWork) {
     finalItems = context?.taskRunFinalItems
       ? new Set(items.filter(item => context.taskRunFinalItems.has(item)))
       : finalRunMessages(items);
   }
   let operations = [];
-  const reviewTimeline = context?.reviewer && context?.taskWork;
+  const workTimeline = context?.taskWork;
   function operation(item) {
     const kind = activityKind(item);
     const labels = {
@@ -506,7 +570,7 @@ function renderRunActivity(container, items, completed = false, durationMs, task
       tile.imageIndex = images.indexOf(image);
       tiles.append(tile);
       detail.append(tiles);
-      return detail;
+      if (!context?.taskWork) return detail;
     }
     if (taskChanges.length) {
       const links = element("div", undefined, "chat-run-task-links");
@@ -531,11 +595,11 @@ function renderRunActivity(container, items, completed = false, durationMs, task
       detail.insertBefore(element("pre", () => item.text || t("ui.no_output_868de65b"), "chat-run-output"), original);
       if (original) {
         const source = element("pre", item.title);
-        if (reviewTimeline) source.dataset.chatAnchor = original.dataset.item + "/text";
+        if (workTimeline) source.dataset.chatAnchor = original.dataset.item + "/text";
         original.append(source);
       }
     };
-    if (reviewTimeline && !detail.open) {
+    if (workTimeline && !detail.open) {
       const openOutput = () => {
         if (!detail.open || !detail.isConnected) return;
         detail.removeEventListener("toggle", openOutput);
@@ -550,23 +614,24 @@ function renderRunActivity(container, items, completed = false, durationMs, task
     return detail;
   }
   function flush() {
-    if (!operations.length) return;
-    if (operations.length === 1) nodes.push(operation(operations[0]));
+    const batch = operations;
+    operations = [];
+    if (!batch.length) return;
+    if (batch.length === 1) nodes.push(operation(batch[0]));
     else {
       const group = element("details", undefined, "chat-run-group");
-      nodeActivities.set(group, operations);
-      group.dataset.item = "group:" + operations[0].id;
-      group.open = previous.get(group.dataset.item) ?? operations.some(item => previous.get("item:" + item.id));
-      const kinds = [...new Set(operations.map(activityKind))];
-      const counts = () => kinds.map(kind => activityCount(operations.filter(item => activityKind(item) === kind).length, kind)).join(" · ");
-      const label = () => activityCount(operations.length, "action");
-      activitySummary(group, label, () => "· " + counts(), kinds.length === 1 ? kinds[0] : "tool", activityState(operations));
+      nodeActivities.set(group, batch);
+      group.dataset.item = "group:" + batch[0].id;
+      group.open = previous.get(group.dataset.item) ?? batch.some(item => previous.get("item:" + item.id));
+      const kinds = [...new Set(batch.map(activityKind))];
+      const counts = () => kinds.map(kind => activityCount(batch.filter(item => activityKind(item) === kind).length, kind)).join(" · ");
+      const label = () => activityCount(batch.length, "action");
+      activitySummary(group, label, () => "· " + counts(), kinds.length === 1 ? kinds[0] : "tool", activityState(batch));
       const children = element("div", undefined, "chat-run-children");
-      children.append(...operations.map(operation));
+      children.append(...batch.map(operation));
       group.append(children);
       nodes.push(group);
     }
-    operations = [];
   }
   function appendUnansweredImages(turnId) {
     const series = managerImages.get(turnId);
@@ -585,7 +650,7 @@ function renderRunActivity(container, items, completed = false, durationMs, task
       if (!context?.managerWork || lastByTurn.get(previousTurnId) === previousItem) {
         appendUnansweredImages(previousTurnId);
       }
-      if (context?.managerWork) flush();
+      if (context?.managerWork || workTimeline) flush();
       previousTurnId = item.providerTurnId;
     }
     previousItem = item;
@@ -593,8 +658,8 @@ function renderRunActivity(container, items, completed = false, durationMs, task
     if (context?.dialogue && item.type === "imageGeneration") {
       continue;
     }
-    if (item.type === "reasoning" && !item.text.trim()) continue;
-    if (item.userMessage?.text?.startsWith("AI Taskboard queue: handle these addressed notices without a goal. [")) continue;
+    if (!context?.taskWork && item.type === "reasoning" && !item.text.trim()) continue;
+    if (!context?.taskWork && item.userMessage?.text?.startsWith("AI Taskboard queue: handle these addressed notices without a goal. [")) continue;
     if (item.userMessage && context?.userMessage) {
       flush();
       const entry = context.userMessage(item.userMessage, item.id);
@@ -629,12 +694,18 @@ function renderRunActivity(container, items, completed = false, durationMs, task
     if (item.messagesOnly) continue;
     const showTaskEvent = item.taskChanges?.some(({ action }) =>
       visibleTaskActions.has(action) && !(context?.managerWork && statusNoticeActions.has(action)));
-    if (["agentMessage", "plan", "truncated", "error", "reasoning"].includes(item.type)) {
+    if (["userMessage", "agentMessage", "plan", "truncated", "error", "reasoning"].includes(item.type)) {
       flush();
-      if (item.type === "agentMessage" || item.type === "plan") {
-        const message = stageResultMessage(item, context?.stageAttempt, messageContext) ?? chatText(item.text, messageContext);
+      if (item.type === "userMessage" || item.type === "agentMessage" || item.type === "plan") {
+        const attempt = context?.stageAttemptFor?.(item);
+        const message = stageResultMessage(item, attempt, messageContext) ?? chatText(item.text, messageContext);
         let entry = message;
-        if (context?.taskDiscussion && item.type === "agentMessage") {
+        if (item.type === "userMessage") {
+          entry = element("div", undefined, "chat-entry");
+          entry.dataset.actor = "user";
+          entry.append(element("span", () => t("work.assignment"), "chat-author"), message);
+          appendInputImages(entry, item.inputImages);
+        } else if (context?.taskDiscussion && item.type === "agentMessage") {
           entry = element("div", undefined, "chat-entry");
           entry.dataset.actor = "agent";
           entry.append(element("span", () => t("ui.agent_262834de"), "chat-author"), message);
@@ -643,7 +714,7 @@ function renderRunActivity(container, items, completed = false, durationMs, task
           entry.append(message);
         }
         appendAnswerImages(entry, item);
-        if (item.type === "agentMessage") appendChatTime(entry, item.at);
+        if (item.type === "userMessage" || item.type === "agentMessage") appendChatTime(entry, item.at);
         entry.dataset.item = "message:" + item.id;
         if (context?.dialogue && item.type === "agentMessage" && item.phase === "final_answer" &&
             item.status === "completed" && item.text.trim()) entry.dataset.messageId = item.id;
@@ -651,7 +722,7 @@ function renderRunActivity(container, items, completed = false, durationMs, task
       }
       else if (item.type === "reasoning") nodes.push(operation(item));
       else {
-        const label = context?.reviewer ? "work.review_history_incomplete" : "ui.earlier_activity_exceeded_the_log_limit_030e2178";
+        const label = context?.taskWork ? "work.history_incomplete" : "ui.earlier_activity_exceeded_the_log_limit_030e2178";
         const notice = element("p", () => item.type === "error" ? item.text : t(label), item.type === "error" ? "chat-run-error" : "muted");
         notice.dataset.item = "item:" + item.id;
         nodes.push(notice);
@@ -661,7 +732,9 @@ function renderRunActivity(container, items, completed = false, durationMs, task
       const row = operation(item);
       nodes.push(row);
       taskEventRows.add(row);
-    } else if (reviewTimeline) {
+    } else if (workTimeline && !(item.providerTurnId &&
+        ["mcpToolCall", "dynamicToolCall"].includes(item.type))) {
+      flush();
       nodes.push(operation(item));
     } else {
       operations.push(item);
@@ -674,36 +747,28 @@ function renderRunActivity(container, items, completed = false, durationMs, task
     (context?.managerWork && node.dataset.item?.startsWith("message:") ? node.dataset.item : undefined) ||
     (node.dataset.actor === "user" || taskEventRows.has(node) ? node.dataset.item : undefined);
   const hasBoundaries = nodes.some(boundaryKey);
-  let authorInFold = false;
   function foldWork(batch, key, label) {
     const work = element("details", undefined, "chat-work");
     const first = batch.find(node => node.dataset.item)?.dataset.item;
     if (context?.managerWork && first) key = "work:" + activityRowKey(first);
-    if (context?.taskRunSequence !== undefined) {
-      key += ":run:" + context.taskRunSequence;
-      if (context.taskRunSegment) key += ":" + context.taskRunSegment;
-    }
     work.dataset.item = key;
     if (first) work.dataset.chatAnchor = "work:" + first;
-    work.open = previous.get(key) ?? (context?.taskRunSequence !== undefined);
+    work.open = previous.get(key) ?? false;
     if (context?.managerWork && !previous.has(key)) {
       const actions = batch.flatMap(node => nodeActivities.get(node) ?? []);
       const previousState = actions.map(item => previousFolds.get("item:" + item.id)).find(open => open !== undefined);
       work.open = previousState ?? actions.some(item => context.liveIds.has(item.id));
     }
-    const showAuthor = context?.taskRunSegment && context.workAuthor && nodes.length === 0;
-    if (showAuthor) authorInFold = true;
-    const heading = showAuthor ? context.workAuthor : label;
-    activitySummary(work, heading, "", "reasoning", activityState(
+    activitySummary(work, label, "", "reasoning", activityState(
       hasBoundaries ? batch.flatMap(node => nodeActivities.get(node) ?? []) : items));
     const chronology = element("div", undefined, "chat-run-body");
     chronology.append(...batch);
     work.append(chronology);
     return work;
   }
-  if (completed && nodes.length) {
+  if (completed && nodes.length && !context?.taskWork) {
     let label = () => {
-      if (context?.managerWork || context?.taskRunSegment || context?.managerIncomplete) return t("ui.work_details_e9890a2e");
+      if (context?.managerWork || context?.managerIncomplete) return t("ui.work_details_e9890a2e");
       if (!Number.isSafeInteger(durationMs) || durationMs < 0) return t("ui.completed_a863c619");
       const seconds = Math.floor(durationMs / 1000), minutes = Math.floor(seconds / 60);
       const unit = (value, name) => new Intl.NumberFormat(localization.locale, {style:"unit",unit:name,unitDisplay:"short"}).format(value);
@@ -747,8 +812,10 @@ function renderRunActivity(container, items, completed = false, durationMs, task
       detail.open = previous.get(detail.dataset.item) ?? false;
     }
   }
+  const savedResult = savedStageResult(items, context?.savedStageAttempt, messageContext);
+  if (savedResult) nodes.push(savedResult);
   const discarded = context?.taskWork ? [...container.children] : [];
-  if (nodes.length && context?.workAuthor && !authorInFold) {
+  if (nodes.length && context?.workAuthor) {
     nodes.unshift(element("div", context.workAuthor, "chat-author"));
   }
   container.replaceChildren(...nodes);
@@ -914,8 +981,8 @@ function repeatsLegacyManagerQuestion(text, managerQuestions) {
   return asksManager.test(message) || (waitsForManager.test(message) && /[?？](?=\s|$)/u.test(message));
 }
 
-function taskWorkItem(item, specialist = false) {
-  if (!specialist && (item.stageChild || collaborationItem(item))) return false;
+function taskDialogueItem(item) {
+  if (item.stageChild || collaborationItem(item)) return false;
   if (item.type === "error" && ["project-closed", "save-error", "discussion-launch-error", "schedule-error", "block-error"].includes(item.id)) {
     return false;
   }
@@ -932,26 +999,42 @@ function previousTaskChatThread(event, task) {
 }
 
 function reviewerItems(attempt) {
-  const seen = new Set();
-  return attempt.items.flatMap(item => {
-    if (item.stageChild || collaborationItem(item)) return [];
-    if (!item.text && !item.title && item.type !== "truncated") return [];
-    const id = JSON.stringify([item.threadId, item.id]);
-    if (seen.has(id)) return [];
-    seen.add(id);
-    const entry = { ...item, id: attempt.id + ":" + encodeURIComponent(item.threadId ?? "") + ":" + item.id };
-    if (item.type !== "agentMessage" || item.phase === "commentary") return [entry];
-    if (item.status !== "completed") return [];
-    try {
-      const { summary, findings, evidence } = JSON.parse(item.text);
-      if (typeof summary !== "string") return [entry];
-      const notes = Array.isArray(findings) ? findings.filter(text => typeof text === "string") : [];
-      const checks = Array.isArray(evidence) ? evidence : [];
-      return [{ ...entry, text: reviewReportText({ summary, findings: notes, evidence: checks }) }];
-    } catch {
-      return [entry];
+  return uniqueRunItems(attempt.items.filter(item => !item.stageChild)).map(item => ({
+    ...item,
+    id: attempt.id + ":" + encodeURIComponent(item.threadId ?? "") + ":" + item.id,
+  }));
+}
+
+function uniqueRunItems(items) {
+  const entries = new Map();
+  for (const item of items) {
+    entries.set(JSON.stringify([item.threadId, item.id]), item);
+  }
+  return [...entries.values()];
+}
+
+function runHistoryItems(items, incomplete) {
+  if (!incomplete || items.some(item => item.type === "truncated")) return items;
+  return [{ id: "incomplete-history", type: "truncated", title: "", text: "", status: "" }, ...items];
+}
+
+function mergeRestoredRun(restored, saved, keyOf) {
+  const restoredKeys = new Set(restored.map(keyOf));
+  const before = new Map();
+  let pending = [];
+  for (const item of saved) {
+    const key = keyOf(item);
+    if (restoredKeys.has(key)) {
+      if (pending.length) {
+        before.set(key, pending);
+        pending = [];
+      }
+    } else {
+      pending.push(item);
     }
-  });
+  }
+  // Use the next shared record as an anchor, keeping the provider's own order and full payloads.
+  return [...restored.flatMap(item => [...(before.get(keyOf(item)) ?? []), item]), ...pending];
 }
 
 function reviewReportText(report) {
@@ -960,10 +1043,6 @@ function reviewReportText(report) {
   const checks = report.evidence.flatMap((text, index) =>
     typeof text === "string" ? [(index + 1) + "\\. " + text] : []).join("\n\n");
   return [report.summary, notes, checks].filter(Boolean).join("\n\n");
-}
-
-function collaborationData(item) {
-  try { return JSON.parse(item.text) ?? {}; } catch { return {}; }
 }
 
 function reviewFinishedAt(attempt) {
@@ -975,8 +1054,7 @@ function reviewFinishedAt(attempt) {
   return attempt.items.reduce((latest, item) => item.at > latest ? item.at : latest, attempt.at);
 }
 
-function stageWork(task, panels = new Map()) {
-  if (!panels.size && !task.history.some(event => event.expertStageRun)) return;
+function stageWork(task) {
   const attempts = [];
   const active = new Map();
   for (const [index, event] of task.history.entries()) {
@@ -1057,114 +1135,129 @@ function stageWork(task, panels = new Map()) {
   for (const attempt of attempts) {
     const plan = !attempt.previousPlan && task.expertTeam?.[attempt.run.phase];
     attempt.definition = plan ? plan.stages.find(stage => stage.key === attempt.run.key) : undefined;
-    attempt.local = (attempt.definition && attempt.definition.expertId === plan.lead) || Boolean(attempt.finish?.run.fallback);
   }
 
-  function statusRow(run, at) {
-    const row = element("div", undefined, "chat-entry chat-event");
-    row.append(element("span", () => t("experts.stage_" + run.state), "chat-action"));
-    appendChatTime(row, at);
-    return row;
-  }
-
-  for (const [address, panel] of panels) {
-    for (const attempt of attempts) {
-      if (attempt.address !== address || attempt.previousPlan) continue;
-      const { run, finish } = attempt;
-      if (run.state === "running") {
-        attempt.activity = element("div", undefined, "chat-run");
-        panel.append(statusRow(run, attempt.at), attempt.activity);
+  function render() {
+    const groups = new Map();
+    const assignments = new Map();
+    const executor = Map.groupBy((saved.work ?? []).filter(item => !item.stageChild), item => item.stageSessionId);
+    for (const phase of ["work", "review"]) {
+      for (const item of [...(saved[phase] ?? []), ...(recent[phase] ?? [])]) {
+        if (!item.stageChild && item.type === "collabAgentToolCall" && item.status === "completed" && item.at) {
+          let data;
+          try {
+            data = JSON.parse(item.text);
+          } catch {
+            continue;
+          }
+          if (["followupTask", "resumeAgent", "sendInput"].includes(data?.tool ?? item.title) &&
+              typeof data?.prompt === "string" && data.prompt.trim() && Array.isArray(data.receiverThreadIds)) {
+            for (const child of data.receiverThreadIds) {
+              const key = JSON.stringify([phase, child]);
+              const calls = assignments.get(key) ?? new Map();
+              calls.set(JSON.stringify([item.threadId, item.id]), { item, prompt: data.prompt.trim() });
+              assignments.set(key, calls);
+            }
+          }
+        }
+        if (!item.stageChild || !item.threadId) continue;
+        const key = JSON.stringify([phase, item.stageSessionId, item.threadId]);
+        const group = groups.get(key) ?? { phase, items: new Map() };
+        const previous = group.items.get(item.id);
+        if (!previous || (previous.status === "inProgress" && item.status !== "inProgress")) {
+          group.items.set(item.id, item);
+        }
+        groups.set(key, group);
       }
-      if (!finish) continue;
-      panel.append(statusRow(finish.run, finish.at));
-      if (finish.run.result) panel.append(chatText(finish.run.result, { taskId: task.id, agent: true }));
-      if (finish.run.fallback) panel.append(element("p", () => t("experts.local_execution") + " · " + finish.run.fallback, "muted"));
-      for (const [name, evidence] of Object.entries(finish.run.outputs ?? {})) {
-        const context = { taskId: task.id, agent: true };
-        if (Object.hasOwn(attempt.definition?.artifactOutputs ?? {}, name)) {
-          const result = chatArtifactPath(evidence, context);
-          result.prepend(name + " · ");
-          panel.append(result);
+    }
+    const blocks = new Map();
+    const byAgent = Map.groupBy(attempts.filter(attempt => attempt.agentId), attempt =>
+      JSON.stringify([attempt.run.phase, attempt.run.sessionId, attempt.agentId]));
+    for (const [key, group] of groups) {
+      const entries = [...group.items.values()];
+      const first = entries[0];
+      const bindings = byAgent.get(key) ?? attempts.filter(attempt => !first.stageSessionId &&
+        attempt.run.phase === group.phase && attempt.agentId === first.threadId);
+      if (!bindings.length) {
+        blocks.set(key, group);
+        continue;
+      }
+      // In provider order, a new assignment can arrive before the board records the binding.
+      // Keep its following messages with that attempt, even when a provider omits timestamps.
+      const starts = [0];
+      let incomplete = false;
+      const calls = assignments.get(JSON.stringify([group.phase, first.threadId]));
+      for (let index = 1; index < bindings.length; index++) {
+        const attempt = bindings[index];
+        const previous = bindings[index - 1];
+        const boundary = previous.finish?.at ?? previous.until;
+        const begin = starts[index - 1];
+        const dated = entries.findIndex((item, position) => position >= begin && item.at && item.at >= attempt.at);
+        const earliest = dated < 0 ? entries.length : dated;
+        const prompts = [];
+        for (let position = begin + 1; position < earliest; position++) {
+          const item = entries[position];
+          if (boundary && item.at && item.at < boundary) {
+            prompts.length = 0;
+          } else if (item.type === "userMessage") {
+            prompts.push(position);
+          }
+        }
+        const upper = attempt.finish?.at ?? attempt.until ?? bindings[index + 1]?.at;
+        const assignment = [...(calls?.values() ?? [])].filter(({ item }) =>
+          boundary && item.at >= boundary && (!upper || item.at <= upper) &&
+          (!attempt.threadIds.size || attempt.threadIds.has(item.threadId)) &&
+          (!item.stageSessionId || item.stageSessionId === attempt.run.sessionId))
+          .sort((left, right) => left.item.at.localeCompare(right.item.at))[0];
+        const matches = assignment ? prompts.filter(position => entries[position].text.trim() === assignment.prompt) : [];
+        if (matches.length === 1) {
+          starts.push(matches[0]);
+        } else if (dated >= 0) {
+          const turnId = entries[dated].providerTurnId;
+          starts.push(prompts.findLast(position => turnId && entries[position].providerTurnId === turnId) ??
+            prompts.at(-1) ?? earliest);
+        } else if (!prompts.length) {
+          starts.push(earliest);
         } else {
-          panel.append(chatText(name + " · " + evidence, context));
+          incomplete = true;
+          break;
         }
       }
-    }
-    if (!panel.hasChildNodes()) panel.append(element("p", () => t("experts.no_stage_activity"), "muted"));
-  }
-
-  function render(phase, items, saved = []) {
-    const byAttempt = new Map();
-    const unique = new Map();
-    const savedItems = new Set(saved.filter(item => item.stageSessionId).map(item => item.threadId + "\0" + item.id));
-    for (const item of [...saved, ...items]) {
-      if (!item.stageSessionId && savedItems.has(item.threadId + "\0" + item.id)) continue;
-      const key = item.stageSessionId + "\0" + item.threadId + "\0" + item.id;
-      if (!item.threadId || !item.at) continue;
-      const previous = unique.get(key);
-      // The journal retains full specialist output. A live preview can fill the gap before it arrives.
-      if (!previous || previous.status === "inProgress") unique.set(key, item);
-    }
-    const running = attemptsByPhase.get(phase) ?? [];
-    const ordered = [...unique.values()].sort((first, second) => first.at.localeCompare(second.at));
-    for (const item of ordered) {
-      if (item.type === "truncated") continue;
-      let matches = running.filter(({ run, agentId, threadIds, at, until }) =>
-        (item.stageChild ? agentId === item.threadId && Boolean(item.stageSessionId) : threadIds.has(item.threadId)) &&
-        (item.stageSessionId ? item.stageSessionId === run.sessionId : Boolean(until)) &&
-        item.at >= at && (!until || item.at < until));
-      const collaboration = collaborationItem(item);
-      if (collaboration && !item.stageChild) {
-        const data = collaborationData(item);
-        const receivers = Array.isArray(data.receiverThreadIds) ? data.receiverThreadIds : [];
-        const ids = new Set([...receivers, ...Object.keys(data.agentsStates ?? {}),
-          ...(data.agentThreadId ? [data.agentThreadId] : [])]);
-        if (ids.size !== 1) continue;
-        const [id] = ids;
-        matches = matches.filter(attempt => attempt.agentId === id);
+      if (incomplete) {
+        blocks.set(key, { ...group, incomplete });
+        continue;
       }
-      if (matches.length !== 1) continue;
-      const [attempt] = matches;
-      if (!item.stageChild && !collaboration && (!attempt.local || attempt.agentId)) continue;
-      const log = byAttempt.get(attempt) ?? [];
-      log.push(item);
-      byAttempt.set(attempt, log);
-    }
-    const changed = [];
-    for (const attempt of running) {
-      const log = byAttempt.get(attempt) ?? [];
-      const snapshot = JSON.stringify(log);
-      if (attempt.snapshot === snapshot && attempt.renderedRunEnded === attempt.runEnded) continue;
-      attempt.snapshot = snapshot;
-      attempt.renderedRunEnded = attempt.runEnded;
-      if (attempt.activity) {
-        renderRunActivity(attempt.activity, log, false, undefined, task.id, {
-          taskId: task.id,
-          taskWork: true,
-          reviewer: phase === "review",
-          stageAttempt: attempt,
+      for (const [index, attempt] of bindings.entries()) {
+        const records = entries.slice(starts[index], starts[index + 1]);
+        blocks.set("attempt:" + attempt.sequence, {
+          phase: group.phase,
+          attempt,
+          items: new Map(records.map(item => [item.id, item])),
         });
       }
-      if (attempt.agentId) changed.push([attempt, log.filter(item => item.stageChild && taskWorkItem(item, true))]);
     }
-    if (changed.length) tracker.onChange?.(changed);
+    for (const attempt of attempts) {
+      const key = "attempt:" + attempt.sequence;
+      const savedResult = attempt.finish?.run;
+      if (!blocks.has(key) && (savedResult?.result || Object.keys(savedResult?.outputs ?? {}).length)) {
+        blocks.set(key, { phase: attempt.run.phase, attempt, items: new Map() });
+      }
+    }
+    tracker.onChange?.(blocks, executor);
   }
 
-  const attemptsByPhase = Map.groupBy(attempts.filter(attempt => attempt.run.state === "running"), attempt => attempt.run.phase);
   const project = frame.project;
   const recent = {};
   let saved = {};
   let request;
   let dirty = false;
   function refresh() {
-    if (!api.stageRunHistory || !attemptsByPhase.size || request) return;
+    if (!api.stageRunHistory || request || !tracker.isConnected?.()) return;
     dirty = false;
     request = api.stageRunHistory(task.id).then(result => {
       if (!result.ok || project !== frame.project || !tracker.isConnected?.()) return;
       saved = result.data;
-      for (const phase of ["work", "review"]) {
-        render(phase, recent[phase] ?? [], saved[phase]);
-      }
+      render();
     }).catch(() => {
       // Keep available entries and the stage result if the journal cannot be read.
     }).finally(() => {
@@ -1174,19 +1267,21 @@ function stageWork(task, panels = new Map()) {
   }
   const tracker = {
     attempts,
+    refresh,
     saved: () => saved,
     restoreSaved(history) {
       if (history) saved = history;
     },
     update(phase, items) {
       recent[phase] = items;
-      render(phase, items, saved[phase]);
       dirty = true;
+      render();
       refresh();
     },
     updateReview(reviews) {
       const runs = reviews.map(run => ({ at: run.at, until: reviewFinishedAt(run) }));
-      for (const attempt of attemptsByPhase.get("review") ?? []) {
+      for (const attempt of attempts) {
+        if (attempt.run.phase !== "review") continue;
         const run = runs.findLast(run => run.at <= attempt.at);
         attempt.runEnded = Boolean(run?.until && attempt.at <= run.until);
       }
@@ -1196,7 +1291,8 @@ function stageWork(task, panels = new Map()) {
   return tracker;
 }
 
-function taskChat(task, stages = stageWork(task), discussionHandoff, previousWork, hasReviewStages, questionSequence) {
+function taskChat(task, discussionHandoff, previousWork, questionSequence) {
+  const stages = stageWork(task);
   const project = frame.project;
   const key = project + "\0" + task.id;
   const latestReply = task.history.findLast(event => event.chat && event.actor === "agent")?.chat;
@@ -1261,17 +1357,16 @@ function taskChat(task, stages = stageWork(task), discussionHandoff, previousWor
     placeWork(row, key, order);
     return row;
   }
-  const workHistory = draft.workHistory ??= { restoredRuns: new Map() };
-  const { restoredRuns } = workHistory;
+  const workHistory = draft.workHistory ??= {};
+  if (lastTaskRuns?.key !== key) lastTaskRuns = { key, restoredRuns: new Map() };
+  const { restoredRuns } = lastTaskRuns;
   let pendingViewport = previousWork?.viewport;
   if (!pendingViewport && workHistory.position) pendingViewport = { position: workHistory.position };
   area.disposeWork = () => {
     workHistory.position = pendingViewport?.position ?? workViewport.snapshotPosition();
     workViewport.dispose();
-    if (stages) {
-      stages.isConnected = undefined;
-      stages.onChange = undefined;
-    }
+    stages.isConnected = undefined;
+    stages.onChange = undefined;
   };
   area.snapshotWork = () => ({
     viewport: pendingViewport ?? workViewport.snapshot(),
@@ -1280,72 +1375,19 @@ function taskChat(task, stages = stageWork(task), discussionHandoff, previousWor
       ? document.activeElement.parentElement.dataset.item
       : undefined,
   });
-  function registerWorkLog(log, key, items, order, render) {
-    const state = workLogs.get(log) ?? { segments: [] };
-    Object.assign(state, { log, key, items, order, render });
-    workLogs.set(log, state);
+  function registerWorkLog(row, key, items, order, render, version) {
+    row.dataset.chatAnchor = key;
+    const state = workLogs.get(row);
+    if (!state || state.version !== version || state.items.length !== items.length ||
+        items.some((item, index) => item !== state.items[index])) {
+      render(row, items);
+      workLogs.set(row, { items, version });
+    }
+    workRows.set(row, order);
   }
 
   function layoutWork() {
-    const entries = [...workRows].map(([row, order]) => ({ row, order }));
-    for (const state of workLogs.values()) {
-      state.segmentCount = 0;
-      state.items.forEach((item, index) => {
-        entries.push({ item, state, order: state.order(item, index) });
-      });
-    }
-    entries.sort((left, right) => compareRank(left.order, right.order));
-    const rows = [];
-    for (let index = 0; index < entries.length;) {
-      const previous = entries[index - 1];
-      const entry = entries[index++];
-      if (entry.row) {
-        rows.push(entry.row);
-        continue;
-      }
-      const { state } = entry;
-      const items = [entry.item];
-      while (entries[index]?.state === state) {
-        items.push(entries[index++].item);
-      }
-      const number = state.segmentCount++;
-      let segment = state.segments[number];
-      if (!segment) {
-        const row = number === 0 ? state.log : element("li", undefined, state.log.className);
-        row.dataset.actor = state.log.dataset.actor ?? "agent";
-        segment = { row };
-        state.segments[number] = segment;
-      }
-      // Use the separator so an earlier item added to this segment keeps its fold key.
-      let boundary;
-      if (number > 0) {
-        boundary = previous.row
-          ? JSON.stringify(["marker", previous.row.dataset.chatAnchor])
-          : JSON.stringify(["activity", previous.state.key, previous.item.id]);
-      }
-      segment.row.dataset.chatAnchor = boundary ? state.key + ":" + boundary : state.key;
-      const followsStart = state.startAnchor !== undefined && previous?.row?.dataset.chatAnchor === state.startAnchor;
-      if (segment.render !== state.render || segment.boundary !== boundary || segment.followsStart !== followsStart ||
-          segment.items.length !== items.length || items.some((item, position) => item !== segment.items[position])) {
-        state.render(segment.row, items, boundary, followsStart);
-        segment.items = items;
-        segment.render = state.render;
-        segment.boundary = boundary;
-        segment.followsStart = followsStart;
-      }
-      rows.push(segment.row);
-    }
-    for (const state of workLogs.values()) {
-      for (const segment of state.segments.splice(state.segmentCount)) {
-        segment.row.remove();
-        releaseLocalizedTree(segment.row);
-      }
-      if (!state.segmentCount && state.log === liveRun) {
-        state.log.replaceChildren();
-        state.log.hidden = true;
-        rows.push(state.log);
-      }
-    }
+    const rows = [...workRows.keys()].sort((left, right) => compareRank(workRows.get(left), workRows.get(right)));
     let next = emptyWork;
     for (let index = rows.length - 1; index >= 0; index--) {
       const row = rows[index];
@@ -1357,65 +1399,87 @@ function taskChat(task, stages = stageWork(task), discussionHandoff, previousWor
     emptyWork.hidden = rows.some(row => !row.hidden);
   }
 
+  const executorLogs = new Map();
+  let executorJournal = new Map();
   function registerExecutorLog(log, key, items, at, sequence, durationMs) {
-    const order = (item, index) => rank(item.at ?? at, sequence ?? task.history.length + 1, 0, index);
-    const taskRunImages = viewedRunImages(items);
-    registerWorkLog(log, key, items, order, (row, group, boundary) => {
-      renderRunActivity(row, group, sequence !== undefined, boundary ? undefined : durationMs, task.id, {
+    const source = { key, items, at, sequence, durationMs };
+    executorLogs.set(log, source);
+    renderExecutorLog(log, source);
+  }
+
+  function renderExecutorLog(log, { key, items: preview, at, sequence, durationMs }) {
+    const session = preview.find(item => item.stageSessionId)?.stageSessionId;
+    const journal = sequence === undefined ? undefined : executorJournal.get(session);
+    const fullJournal = journal?.some(item => item.type === "userMessage");
+    const thread = journal?.find(item => item.threadId)?.threadId;
+    const saved = fullJournal ? preview.filter(item => item.type !== "truncated") : preview;
+    const records = journal?.length ? mergeRestoredRun(journal, saved, item => itemKey(item, thread)) : preview;
+    const incomplete = sequence !== undefined && !records.some(item => item.type === "userMessage");
+    const stageTitles = stages.attempts
+      .filter(attempt => session && attempt.run.sessionId === session && !attempt.agentId)
+      .map(attempt => attempt.start?.stageTitle ?? attempt.definition?.title ?? attempt.run.key);
+    const items = runHistoryItems(records, incomplete);
+    const start = items.find(item => item.at)?.at ??
+      (durationMs === undefined ? at : new Date(Date.parse(at) - durationMs).toISOString());
+    registerWorkLog(log, key, items, rank(start, sequence ?? task.history.length + 1), (row, group) => {
+      renderRunActivity(row, group, false, durationMs, task.id, {
         taskId: task.id,
         taskWork: true,
-        workAuthor: () => t("ui.executor_92197b27"),
-        taskRunSequence: sequence,
-        taskRunSegment: boundary,
-        taskRunImages,
+        workAuthor: () => [
+          t("ui.executor_92197b27"),
+          ...new Set(stageTitles),
+          sequence === undefined ? "" : "#" + sequence,
+        ].filter(Boolean).join(" · "),
+        taskRunImages: viewedRunImages(group),
       });
     });
   }
   const savedWork = [];
   const stageLogs = new Map();
-  if (stages) {
-    stages.isConnected = () => area.isConnected;
-    for (const attempt of stages.attempts) {
-      const { agentId, at, run, sequence, actor, start, definition, finish } = attempt;
-      if (run.state !== "running" || !(start || agentId || (run.sessionId && attempt.local))) continue;
-      const author = () => [
-        start?.expertName ?? definition?.expertId ?? agentId,
-        start?.stageTitle ?? definition?.title ?? run.key,
-      ].filter(Boolean).join(" · ");
-      if (agentId) {
-        const log = element("li", undefined, "chat-run");
-        log.dataset.actor = "expert";
-        stageLogs.set(attempt, { author, log });
-      }
-      savedWork.push(() => {
-        marker("stage:" + historyKey(sequence - 1), rank(at, sequence, 0), at, actor,
-          () => t("work.expert_started") + " · " + author());
-        if (finish && agentId) {
-          marker("stage-end:" + historyKey(finish.sequence - 1), rank(finish.at, finish.sequence, 0), finish.at, actor,
-            () => t("experts.stage_" + finish.run.state) + " · " + author());
-        }
-      });
+  stages.isConnected = () => area.isConnected && !work.hidden;
+  stages.onChange = (groups, journals) => {
+    executorJournal = journals;
+    for (const [key, row] of stageLogs) {
+      if (groups.has(key)) continue;
+      stageLogs.delete(key);
+      workLogs.delete(row);
+      workRows.delete(row);
+      for (const tile of row.querySelectorAll(".chat-attachment")) chatPreviews.unobserve(tile);
+      releaseLocalizedTree(row);
+      row.remove();
     }
-    stages.onChange = changed => {
-      for (const [attempt, items] of changed) {
-        const { author, log } = stageLogs.get(attempt);
-        const sequence = attempt.sequence;
-        const taskRunImages = viewedRunImages(items);
-        registerWorkLog(log, "stage-run:" + historyKey(sequence - 1), items,
-          (item, index) => rank(item.at, sequence, 1, index),
-          (row, group, _boundary, followsStart) => renderRunActivity(row, group, false, undefined, task.id, {
-            taskId: task.id,
-            taskWork: true,
-            reviewer: attempt.run.phase === "review",
-            workAuthor: followsStart ? undefined : author,
-            stageAttempt: attempt,
-            taskRunImages,
-          }));
-        workLogs.get(log).startAnchor = "stage:" + historyKey(sequence - 1);
-      }
-      if (!work.hidden) workViewport.update(layoutWork, true);
-    };
-  }
+    for (const [key, { phase, items, attempt, incomplete }] of groups) {
+      const entries = [...items.values()];
+      const first = entries[0];
+      if (!first && !attempt?.finish) continue;
+      const log = stageLogs.get(key) ?? element("li", undefined, "chat-run");
+      log.dataset.actor = "expert";
+      stageLogs.set(key, log);
+      const start = first?.at ?? entries.find(item => item.at)?.at ?? attempt?.at ?? task.createdAt;
+      const author = () => [
+        attempt?.start?.expertName ?? attempt?.definition?.expertId ?? t("ui.agent_262834de"),
+        attempt && (attempt.start?.stageTitle ?? attempt.definition?.title ?? attempt.run.key),
+        attempt ? "#" + attempt.sequence : first?.threadId,
+      ].filter(Boolean).join(" · ");
+      const ended = attempt?.runEnded || attempt?.until || attempt?.finish;
+      const group = runHistoryItems(entries, incomplete || (first?.type !== "userMessage" && Boolean(ended)));
+      registerWorkLog(log, "stage-run:" + key, group, rank(start), (row, activity) => {
+        renderRunActivity(row, activity, false, undefined, task.id, {
+          taskId: task.id,
+          taskWork: true,
+          reviewer: phase === "review",
+          workAuthor: author,
+          stageAttemptFor: () => attempt,
+          savedStageAttempt: attempt,
+          taskRunImages: viewedRunImages(activity),
+        });
+      }, Boolean(attempt?.runEnded));
+    }
+    if (!work.hidden) workViewport.update(() => {
+      for (const [log, source] of executorLogs) renderExecutorLog(log, source);
+      layoutWork();
+    }, true);
+  };
   const savedStageItems = new Map();
   const files = new Map(task.attachments.map(file => [file.file, file]));
   const events = task.history.map((event, index) => ({ event, index }));
@@ -1426,7 +1490,11 @@ function taskChat(task, stages = stageWork(task), discussionHandoff, previousWor
   const locale = localization.locale;
   const dayFormat = new Intl.DateTimeFormat(locale, { dateStyle: "medium" });
   const historyKey = index => String(index + 1).padStart(12, "0");
-  const itemKey = (item, threadId) => JSON.stringify([item.threadId ?? threadId, item.id]);
+  const itemKey = (item, threadId) => {
+    // App Server item IDs belong to a thread. Local error counters restart with the session.
+    const scope = item.id.startsWith("provider-error:") ? item.stageSessionId : undefined;
+    return JSON.stringify([item.threadId ?? threadId, item.id, scope]);
+  };
   const savedItems = new Set();
   const runThreads = new Map();
   let historyThread = task.codexThreadId;
@@ -1439,7 +1507,7 @@ function taskChat(task, stages = stageWork(task), discussionHandoff, previousWor
   const submissions = [];
   let submissionSequence = 0;
   const addSavedItems = (items, threadId) => items.filter(item => {
-    if (!taskWorkItem(item)) return false;
+    if (item.stageChild) return false;
     if (item.type === "truncated") return true;
     const key = itemKey(item, threadId);
     if (savedItems.has(key)) return false;
@@ -1503,6 +1571,9 @@ function taskChat(task, stages = stageWork(task), discussionHandoff, previousWor
       log.hidden = true;
       if (event.run?.length) {
         const items = addSavedItems(event.run, runThreads.get(index));
+        if (!items.some(item => item.type === "userMessage") && runThreads.get(index) && event.durationMs !== undefined) {
+          missingRuns.set(index, { log, at: event.at, durationMs: event.durationMs, preview: items });
+        }
         if (items.length) {
           savedWork.push(() => registerExecutorLog(
             log, "run:" + eventKey, items, event.at, index + 1, event.durationMs,
@@ -1510,6 +1581,7 @@ function taskChat(task, stages = stageWork(task), discussionHandoff, previousWor
         }
       } else if (runThreads.get(index) && event.durationMs !== undefined) {
         missingRuns.set(index, { log, at: event.at, durationMs: event.durationMs });
+        savedWork.push(() => registerExecutorLog(log, "run:" + eventKey, [], event.at, index + 1, event.durationMs));
       }
     }
     if (!conversation) continue;
@@ -1582,13 +1654,16 @@ function taskChat(task, stages = stageWork(task), discussionHandoff, previousWor
   const renderedRestoredRuns = new Set();
   function renderRestoredRuns(itemsAt) {
     let lastRestored;
-    for (const [index, { log, at, durationMs }] of missingRuns) {
+    for (const [index, { log, at, durationMs, preview = [] }] of missingRuns) {
       const restoredItems = itemsAt(index) ?? [];
       if (renderedRestoredRuns.has(index) || !restoredItems.length) continue;
       restoredRuns.set(index, { at, durationMs, items: restoredItems });
       renderedRestoredRuns.add(index);
       if (stages) savedStageItems.set(index, restoredItems);
-      const items = addSavedItems(restoredItems, runThreads.get(index));
+      const thread = runThreads.get(index);
+      const saved = preview.filter(item => item.type !== "truncated");
+      const items = mergeRestoredRun(restoredItems, saved, item => itemKey(item, thread)).filter(item => !item.stageChild);
+      for (const item of items) savedItems.add(itemKey(item, thread));
       if (!items.length) continue;
       registerExecutorLog(log, "run:" + historyKey(index), items, at, index + 1, durationMs);
       lastRestored = log;
@@ -1626,7 +1701,7 @@ function taskChat(task, stages = stageWork(task), discussionHandoff, previousWor
         bindLocalized(status, "textContent", () => restored === missingRuns.size ? "" : restored
           ? t("ui.some_runs_are_unavailable_in_the_saved_codex_cha_7d8bfad3")
           : t("ui.no_activity_for_these_runs_in_the_saved_codex_ch_261837a1"));
-        lastRestored?.querySelector(".chat-work > summary")?.focus({ preventScroll: true });
+        lastRestored?.querySelector("summary")?.focus({ preventScroll: true });
       } catch (error) {
         if (area.isConnected && frame.project === project) {
           bindLocalized(status, "textContent", () => t("ui.could_not_load_the_codex_activity_5cf03362") + error.message);
@@ -1674,7 +1749,8 @@ function taskChat(task, stages = stageWork(task), discussionHandoff, previousWor
       }
       if (node.attempt === attempt) continue;
       node.attempt = attempt;
-      const items = reviewerItems(attempt);
+      const entries = reviewerItems(attempt);
+      const items = runHistoryItems(entries, node.attempt.durationMs !== undefined && !entries.some(item => item.type === "userMessage"));
       node.report = attempt.report;
       if (!node.report) {
         const answer = attempt.items.findLast(item => item.type === "agentMessage" &&
@@ -1688,19 +1764,14 @@ function taskChat(task, stages = stageWork(task), discussionHandoff, previousWor
       }
       const report = attempt.report && reviewReportText(attempt.report);
       const reported = report && items.some(item => item.type === "agentMessage" &&
-        item.phase !== "commentary" && item.text === report);
-      // Keep early provider timestamps inside the attempt, with source order as the tie-breaker.
+        item.phase !== "commentary" && item.status === "completed");
       const taskRunImages = viewedRunImages(items);
-      const itemRank = (item, index) => {
-        const at = item.at > attempt.at ? item.at : attempt.at;
-        return reviewRank(at, 1, Date.parse(item.at ?? attempt.at) || 0, index);
-      };
-      registerWorkLog(node.log, rowKey + "1:" + key, items, itemRank, (row, group) => {
+      registerWorkLog(node.log, rowKey + "1:" + key, items, reviewRank(attempt.at, 1), (row, group) => {
         renderRunActivity(row, group, false, undefined, task.id, {
           taskId: task.id,
           taskWork: true,
           reviewer: true,
-          workAuthor: () => t("ui.reviewer_50c42665"),
+          workAuthor: () => t("ui.reviewer_50c42665") + " · #" + order,
           taskRunImages,
         });
       });
@@ -1745,7 +1816,7 @@ function taskChat(task, stages = stageWork(task), discussionHandoff, previousWor
         const endedAt = new Date(startedAtMs + durationMs).toISOString();
         olderBoundaries.set(key, [
           marker(key + ":0", rank(startedAt, submissionSequence, 2, 0, 0), startedAt,
-            "reviewer", () => t("work.review_started")),
+            "reviewer", () => t("work.review_started"), t("work.history_incomplete")),
           marker(key + ":1", rank(endedAt, submissionSequence, 2, 0, 1), endedAt,
             "reviewer", () => t("work.review_finished")),
         ]);
@@ -1757,7 +1828,7 @@ function taskChat(task, stages = stageWork(task), discussionHandoff, previousWor
   }
 
   async function refreshReview(before) {
-    if (!hasReviewHistory || !api.reviewerChat || (work.hidden && !hasReviewStages)) return;
+    if (!hasReviewHistory || !api.reviewerChat || work.hidden) return;
     if (reviewRequest) {
       reviewDirty = true;
       return;
@@ -1776,9 +1847,7 @@ function taskChat(task, stages = stageWork(task), discussionHandoff, previousWor
       review.boundaries = result.data.boundaries;
       if (before !== undefined || !overlaps) review.before = result.data.before;
       reviewStatus.textContent = "";
-      if (stages && (hasReviewStages || stages.attempts.some(attempt => attempt.run.phase === "review"))) {
-        stages.updateReview([...review.attempts.values()].sort((left, right) => left.at.localeCompare(right.at)));
-      }
+      stages.updateReview([...review.attempts.values()].sort((left, right) => left.at.localeCompare(right.at)));
       if (!work.hidden) workViewport.update(renderReviews, true);
     } catch (error) {
       if (!area.isConnected || frame.project !== project) return;
@@ -1858,7 +1927,7 @@ function taskChat(task, stages = stageWork(task), discussionHandoff, previousWor
     const seen = new Set();
     const visible = (source, sourceThread) => source.filter(item => {
       const key = itemKey(item, sourceThread);
-      if (!taskWorkItem(item) || savedItems.has(key) || seen.has(key)) return false;
+      if (item.stageChild || savedItems.has(key) || seen.has(key)) return false;
       seen.add(key);
       return true;
     });
@@ -2002,12 +2071,15 @@ function taskChat(task, stages = stageWork(task), discussionHandoff, previousWor
       view.control.setAttribute("aria-pressed", String(!view.panel.hidden));
     }
     if (name === "work") {
+      const wasDetached = !area.isConnected;
       for (const render of savedWork.splice(0)) render();
       renderReviews();
+      renderLiveStageWork();
       renderLiveWork();
       void refreshReview();
       requestAnimationFrame(() => {
         if (work.hidden || !work.isConnected) return;
+        if (wasDetached) stages.refresh();
         if (pendingViewport) {
           workViewport.restoreSnapshot(pendingViewport);
           pendingViewport = undefined;
@@ -2023,9 +2095,6 @@ function taskChat(task, stages = stageWork(task), discussionHandoff, previousWor
       if (!list.hidden) list.scrollTop = draft.scroll ?? list.scrollHeight;
     });
   }
-  if (hasReviewStages) queueMicrotask(() => {
-    if (area.isConnected && !reviewRequest) void refreshReview();
-  });
   area.openDialogue = (fromNotification = false) => {
     selectView("dialogue");
     const target = fromNotification ? notificationQuestion : latestOwnerQuestion;

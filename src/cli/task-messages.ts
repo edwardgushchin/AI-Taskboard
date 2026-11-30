@@ -120,7 +120,10 @@ export function taskQuestionState(task: Task): {
   if (openOwnerQuestionSequences.length || task.awaitingAnswer === true && task.awaitingOwnerAnswer === true) {
     return { questionAudience: "owner", openOwnerQuestionSequences };
   }
-  if (waitingForManager) return { questionAudience: "manager", openOwnerQuestionSequences };
+  if (waitingForManager || (task.status === "draft" && task.awaitingAnswer === true &&
+      task.expertPlanReview?.awaitingDraftDiscussion)) {
+    return { questionAudience: "manager", openOwnerQuestionSequences };
+  }
   // Older replies recorded one flag for both audiences.
   if (task.awaitingAnswer === true && task.awaitingOwnerAnswer === undefined) {
     return { questionAudience: "owner", openOwnerQuestionSequences };

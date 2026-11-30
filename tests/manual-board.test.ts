@@ -10,6 +10,7 @@ import { createInterface } from "node:readline";
 import { manualContext } from "../src/cli/manual-board.ts";
 import { effectiveSettings, inheritedLimits } from "../src/cli/settings-notices.ts";
 import { taskChatActions } from "../src/desktop/chat-actions.ts";
+import { readSettingsNotices } from "../src/desktop/settings-notices.ts";
 
 test("weekly manual board: public CLI, reloads, transitions, columns and neighbouring agent board", async () => {
   const root = mkdtempSync(join(tmpdir(), "taskboard-manual-"));
@@ -68,6 +69,9 @@ test("weekly manual board: public CLI, reloads, transitions, columns and neighbo
     assert.deepEqual(board.settings.manualColumns, next);
     assert.ok(manualContext(board.settings).includes("All set"));
     assert.ok(String(effectiveSettings(board.settings, inheritedLimits)["Статусы"]).includes("This week"));
+    const columnChange = readSettingsNotices(manual).events.at(-1);
+    assert.equal(columnChange?.sequence, 1);
+    assert.equal(columnChange.changes["Статусы"], JSON.stringify(next));
     assert.equal(cli(manual, "show", second.id).status, work.id);
     card = cli(manual, "show", card.id);
     assert.equal(card.history.filter((e: {action: string}) => e.action === "manual-move").length, 4);

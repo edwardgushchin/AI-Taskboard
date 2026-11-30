@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts, keepArtifacts } = electronCheck(import.meta.url, "reviewer-images", 60_000);
+const { scratch, artifacts, keepArtifacts } = await electronCheck(import.meta.url, "reviewer-images", 60_000);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, nativeImage } = require("electron");
 const project = join(scratch, "board");

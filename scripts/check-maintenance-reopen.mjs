@@ -12,7 +12,7 @@ import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-dra
 import { withRuntimeLock } from "../src/cli/storage.ts";
 import { registerRuntime, runtimeEntries } from "../src/desktop/board-runtime.ts";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "maintenance-reopen", 180_000,
+const { scratch, artifacts } = await electronCheck(import.meta.url, "maintenance-reopen", 180_000,
   [["initial"], ["restart"]]);
 const restart = process.argv.at(-1) === "restart";
 const require = createRequire(import.meta.url);

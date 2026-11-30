@@ -13,24 +13,28 @@ import { electronCheck } from "./electron-check.mjs";
 import { checkTaskChatSend } from "./check-task-chat-send.mjs";
 
 const sendCheck = process.argv.includes("--send-check");
-const { scratch, artifacts } = electronCheck(import.meta.url, "task-bubbles", 120000,
-  sendCheck ? [[]] : [["--first"], ["--restart"]]);
+const restoredImageCheck = process.argv.includes("--restored-image");
+const { scratch, artifacts } = await electronCheck(import.meta.url, "task-bubbles", 120000,
+  sendCheck || restoredImageCheck ? [[]] : [["--first"], ["--restart"]]);
 const require = createRequire(import.meta.url);
-const { app, BrowserWindow, dialog, nativeTheme } = require("electron");
+const { app, BrowserWindow, dialog, nativeImage, nativeTheme } = require("electron");
 const restart = process.argv.includes("--restart");
 const root = fileURLToPath(new URL("../", import.meta.url));
 const project = join(scratch, "board");
 const staging = join(scratch, "staging");
 if (!restart) mkdirSync(staging);
 process.env.TMPDIR = process.env.TEMP = process.env.TMP = staging;
-const reportPath = join(artifacts, sendCheck ? "card-chat-send-check.txt" : "card-reply-activity-check.txt");
+const reportName = restoredImageCheck ? "restored-image-ipc.json" :
+  sendCheck ? "card-chat-send-check.txt" : "card-reply-activity-check.txt";
+const reportPath = join(artifacts, reportName);
 const statePath = join(scratch, "saved.json");
 const settings = { model: "fixture", effort: "low" };
 const question = "Если карточку отменили через CLI при закрытом Electron и без запущенного watch, должна ли рабочая копия удалиться автоматически после завершения сеанса или достаточно убрать её при следующем открытии доски или запуске watch?";
 const answer = "должна удаляться";
 const reply = "Рабочая копия должна удалиться автоматически после отмены карточки. Уточнение записано.";
 const report = restart ? JSON.parse(readFileSync(statePath, "utf8")).report : {
-  command: sendCheck ? "node scripts/check-task-chat-bubbles.mjs --send-check --artifacts .tasks/qa/T-0344"
+  command: restoredImageCheck ? "node scripts/check-task-chat-bubbles.mjs --restored-image --artifacts .tasks/qa/T-0415" :
+    sendCheck ? "node scripts/check-task-chat-bubbles.mjs --send-check --artifacts .tasks/qa/T-0344"
     : "node scripts/check-task-chat-bubbles.mjs --artifacts .tasks/qa/T-0255",
   revision: execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8", windowsHide: true }).trim(),
   representation: "SHA-256 of UTF-8 source with CRLF normalized to LF (Git text representation)",
@@ -44,6 +48,7 @@ const report = restart ? JSON.parse(readFileSync(statePath, "utf8")).report : {
       "scripts/check-task-chat-send.mjs", "docs/reference/board.md",
       "src/desktop/locales/ru.json", "src/desktop/locales/en.json",
     ] : []),
+    ...(restoredImageCheck ? ["src/desktop/run-images.ts"] : []),
   ].map(path => [path, createHash("sha256").update(readFileSync(join(root, path), "utf8").replaceAll("\r\n", "\n")).digest("hex")])),
   environment: { platform: process.platform, node: process.versions.node, electron: process.versions.electron, chromium: process.versions.chrome },
   matrix: { Windows: "Electron runtime checked", Linux: "Not run; shared renderer, no process/path/packaging changes", macOS: "Not run; shared renderer, no process/path/packaging changes" },
@@ -139,7 +144,8 @@ void (async () => {
       symlinkSync(dirname(dirname(require.resolve("electron/package.json"))), join(scratch, "node_modules"),
         process.platform === "win32" ? "junction" : "dir");
     }
-    const readSource = url => readFileSync(url, "utf8").replaceAll("import.meta.url", JSON.stringify(url.href))
+    const readSource = url => readFileSync(url, "utf8").replaceAll("\r\n", "\n")
+      .replaceAll("import.meta.url", JSON.stringify(url.href))
       .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, url).href));
     const compile = source => require("esbuild").transformSync(source, { loader: "ts", format: "esm" }).code;
     const mainUrl = new URL("../src/desktop/main.ts", import.meta.url);
@@ -148,7 +154,13 @@ void (async () => {
     const chatSource = readSource(chatUrl);
     assert.equal(chatSource.split(providerCall).length, 2);
     const chatEntry = join(scratch, "chat-under-test.mjs");
-    writeFileSync(chatEntry, compile(chatSource.replace(providerCall, "globalThis.taskBubbleProvider(options, mode)")));
+    let chatFixture = chatSource.replace(providerCall, "globalThis.taskBubbleProvider(options, mode)");
+    if (restoredImageCheck) {
+      const openHistory = "return withServer(profile, project, async ({ request, refreshTimeout }) => {\n    const restored:";
+      assert.equal(chatFixture.split(openHistory).length, 2);
+      chatFixture = chatFixture.replace(openHistory, openHistory.replace("withServer(", "globalThis.restoreFixtureServer("));
+    }
+    writeFileSync(chatEntry, compile(chatFixture));
     const entry = join(scratch, "main-under-test.mjs");
     const mainSource = readSource(mainUrl)
       .replace(chatUrl.href, pathToFileURL(chatEntry).href)
@@ -172,8 +184,140 @@ void (async () => {
     assert.equal(preferences.contextIsolation, true);
     await evaluate("window.taskboard.setLanguage('ru')");
     await until(() => evaluate("localization.locale === 'ru'"), "Russian localization");
-    await evaluate("window.taskboard.menuAction('open-project')");
-    await until(() => evaluate(`window.taskboard.bootstrap().then(f => !f.loading && f.board?.project === ${JSON.stringify(project)})`), "board");
+    const openBoard = async () => {
+      await evaluate("window.taskboard.menuAction('open-project')");
+      await until(() => evaluate(`window.taskboard.bootstrap().then(f => !f.loading && f.board?.project === ${JSON.stringify(project)})`), "board");
+    };
+    if (restoredImageCheck) {
+      const threadId = "00000000-0000-4000-8000-000000000415";
+      const file = "restored evidence.png";
+      const localInput = "restored input.png";
+      const unlisted = "unlisted.png";
+      const pixel = nativeImage.createFromBitmap(Buffer.from([0, 0, 255, 255]), { width: 1, height: 1 }).toPNG();
+      const expected = "data:image/png;base64," + pixel.toString("base64");
+      cli(["start", activeCard.id], { revision: activeCard.revision });
+      const task = cli(["update", activeCard.id], { actor: "agent", codexThreadId: threadId });
+      const runtimeDirectory = task.git?.worktree ?? project;
+      for (const name of [file, localInput, unlisted]) {
+        writeFileSync(join(runtimeDirectory, name), pixel);
+      }
+      const activity = {
+        id: "answer", type: "agentMessage", title: "", text: "Сохранённый фрагмент", status: "completed",
+      };
+      const progress = {
+        id: "progress", type: "agentMessage", title: "", text: "Начал проверку", status: "completed",
+      };
+      const error = {
+        id: "local-error", type: "error", title: "", text: "Ошибка между сообщениями", status: "failed",
+      };
+      cli(["run-log", activeCard.id], { entries: [progress, error, activity], durationMs: 10000, runThreadId: threadId });
+      const log = cli(["show", activeCard.id]).history.at(-1);
+      assert.ok(!log.run.some(item => item.type === "imageView" || item.inputImages));
+      const at = Date.parse(log.at) - 5000;
+      const turnId = "00000000-0000-4000-8000-000000000416";
+      const calls = ["first-call", "second-call"].map((id, index) => ({
+        turnId,
+        item: {
+          id, type: "mcpToolCall", server: "fixture", tool: id, arguments: { index },
+          result: { content: [{ type: "text", text: "Result " + index }] },
+        },
+      }));
+      let requests = 0;
+      globalThis.restoreFixtureServer = async (_profile, _project, collect) => collect({
+        refreshTimeout() {},
+        async request(method, args) {
+          assert.equal(method, "thread/items/list");
+          assert.equal(args.threadId, threadId);
+          requests++;
+          if (args.cursor === null) {
+            return {
+              data: [
+                {
+                  turnId,
+                  item: {
+                    id: "assignment",
+                    type: "userMessage",
+                    content: [
+                      { type: "text", text: "Восстановленное задание" },
+                      { type: "localImage", path: localInput },
+                    ],
+                  },
+                },
+                calls[0],
+              ],
+              nextCursor: "second-page",
+            };
+          }
+          assert.equal(args.cursor, "second-page");
+          return {
+            data: [
+              { ...calls[1], startedAtMs: at },
+              { turnId, item: { id: "view", type: "imageView", path: file } },
+              { turnId, item: { id: "progress", type: "agentMessage", text: progress.text } },
+              { turnId, item: { id: "answer", type: "agentMessage", text: "Восстановленный ответ" } },
+            ],
+            nextCursor: null,
+          };
+        },
+      });
+      const otherCard = cli(["create"], plannedDraft({
+        title: "Другая карточка",
+        description: "Контроль доступа к восстановленному изображению.",
+        execution: settings,
+      }));
+      await openBoard();
+      const id = JSON.stringify(activeCard.id);
+      const preview = (name, task = id, isReviewer) => evaluate(
+        "window.taskboard.runImagePreview(" + task + "," + JSON.stringify(name) + "," + Boolean(isReviewer) + ")",
+      );
+      assert.equal(await preview(file), null);
+      await evaluate("showTask(" + id + ")");
+      await evaluate("document.querySelector('[aria-controls=task-chat-work]').click()");
+      await evaluate("document.querySelector('.task-work-controls:not([hidden]) button:not([hidden])').click()");
+      try {
+        await until(() => evaluate("Boolean(document.querySelector('.task-work .chat-run-images button'))"), "restored image tile");
+      } catch (error) {
+        const visible = await evaluate("document.querySelector('.task-work')?.innerText");
+        throw new Error("Could not render recovered history. Provider pages: " + requests + "\n" + visible, { cause: error });
+      }
+      assert.equal(requests, 2, "the real history IPC must request both source pages");
+      const records = await evaluate(`(() => {
+        const prompt = document.querySelector('.task-work [data-item="message:assignment"]');
+        const block = prompt.closest('.chat-run');
+        const group = block.querySelector(':scope > .chat-run-group');
+        group.querySelector('summary').click();
+        return {
+          records: [...block.children].map(node => node.dataset.item).filter(item =>
+            item?.startsWith("message:") || item === "item:local-error"),
+          error: block.querySelector('[data-item="item:local-error"]')?.textContent,
+          answer: block.querySelector('[data-item="message:answer"] p')?.textContent,
+          calls: [...group.querySelectorAll('.chat-run-children > [data-item]')].map(node => node.dataset.item),
+          open: group.open,
+        };
+      })()`);
+      assert.deepEqual(records, {
+        records: ["message:assignment", "message:progress", "item:local-error", "message:answer"],
+        error: error.text,
+        answer: "Восстановленный ответ",
+        calls: ["item:first-call", "item:second-call"],
+        open: true,
+      });
+      report.restoredRecords = records;
+      assert.equal(await preview(file), expected, "the real preview IPC must authorize the restored image");
+      await evaluate("document.querySelector('.task-work .chat-run-images button').click()");
+      await until(() => evaluate("document.querySelector('dialog.image-preview[open] .image-preview-stage img')?.naturalWidth === 1"), "restored image shown");
+      assert.equal(await preview(localInput), expected);
+      assert.equal(await preview(unlisted), null);
+      assert.equal(await preview(file, JSON.stringify(otherCard.id)), null);
+      assert.equal(await preview(file, id, true), null);
+      assert.equal(requests, 2);
+      report.fixture = "Electron renderer, preload, IPC and CLI are real. The Codex app-server page is deterministic.";
+      check("Restored executor history opens local images through normal preload and main-process IPC. Unlisted paths, other cards and review remain denied.");
+      check("Both provider pages preserve undated messages and group both neighboring tool calls in their original order and turn.");
+      check("The saved local error stays between its two recovered messages.");
+      return;
+    }
+    await openBoard();
     if (sendCheck) {
       await checkTaskChatSend({
         window, evaluate, artifacts, cli, until, check, report, settings, control, activeCard, getProvider: () => provider,

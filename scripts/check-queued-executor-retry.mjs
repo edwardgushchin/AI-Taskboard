@@ -10,7 +10,7 @@ import { runtimeEntries } from "../src/desktop/board-runtime.ts";
 import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "queued-executor-retry", 300_000,
+const { scratch, artifacts } = await electronCheck(import.meta.url, "queued-executor-retry", 300_000,
   [["--queue"], ["--restart"]]);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow } = require("electron");

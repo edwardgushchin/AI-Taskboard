@@ -407,6 +407,7 @@ export function replyToTask(
   const worklog = boardWorklog(project, "executor", taskId);
   const draftDialogue = draft && mode === undefined;
   const manual = readBoardSettings(locateBoard(project)).boardType === "manual";
+  const tracksExpertPlan = draft && !manual;
   const specialistTools = mode ? (manual || !taskId ? [] :
     executorExpertTools.filter(tool => tool.name === "team_inbox" || tool.name === "team_message")) :
     executorExpertTools.filter(tool => !["expert_stage", "expert_verify_skills"].includes(tool.name) &&
@@ -422,7 +423,7 @@ export function replyToTask(
       if (deferDialogueText) return [];
       if (item.phase !== "final_answer") return [item];
       // Decode only complete JSON string tokens; an unfinished escape waits for the next delta.
-      const match = /^\s*\{\s*(?:(?:"(?:awaitingAnswer|awaitingOwnerAnswer|confirmsDraft)"\s*:\s*(?:true|false)|"dialogueAudience"\s*:\s*"(?:owner|manager)")\s*,\s*)*"text"\s*:\s*"((?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[\da-fA-F]{4}))*)/.exec(item.text);
+      const match = /^\s*\{\s*(?:(?:"(?:awaitingAnswer|awaitingOwnerAnswer|awaitingExpertPlan|confirmsDraft)"\s*:\s*(?:true|false)|"dialogueAudience"\s*:\s*"(?:owner|manager)")\s*,\s*)*"text"\s*:\s*"((?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[\da-fA-F]{4}))*)/.exec(item.text);
       const text = match ? JSON.parse('"' + match[1] + '"') as string : "";
       return [{ ...item, text: text.trim() }];
     }));
@@ -447,6 +448,7 @@ export function replyToTask(
       ] : []),
       ...(!manual ? [
         "For a draft, use team_message with to manager and kind question for a material gap the manager can resolve from board context. " +
+        "When asking the manager to complete a pending expert plan reassessment, set expertPlanQuestion to true on that message. Send other questions separately without this flag. " +
         "For a separate required prerequisite, ask a specific question in the owner's language. Use 'Вынести «TITLE» в отдельную обязательную зависимость?' or 'Make \"TITLE\" a separate required dependency?'. If you already know the existing card, use its ID in place of TITLE. Ask whether to use a separate card or work in this task. " +
         "Treat a clear choice in the answer to that question as the owner's decision, including an answer on a separate line that also resolves another question. A direct owner instruction such as 'Сделать T-1234 обязательной зависимостью' or 'Make T-1234 a required dependency' also counts. " +
         "For an unambiguous separate requirement, send team_message to manager with kind question and text 'Обязательная зависимость: TITLE' or 'Required dependency: TITLE'. Prefer the ID when the owner names it or selects the option that identifies it. Use this handoff for draft dependencies, not task_update. Wait for the saved ID before confirming the draft. " +
@@ -458,6 +460,9 @@ export function replyToTask(
       "For a normal reply, return text and awaitingAnswer. Set awaitingAnswer to true when a concrete clarification from the owner or manager is still needed.",
       "Keep it true if any such question remains, including a follow-up after a partial answer. Set it false when the clarification is sufficient or you explicitly close the last question as no longer needed. Reading the chat or receiving a user message alone does not close a question.",
       "In every result set awaitingOwnerAnswer to true only if a concrete question for the user remains open in the task dialogue, including when a separate manager question is open. Set it to false when waiting only for the manager or when all questions are resolved.",
+      ...(tracksExpertPlan ? [
+        "Set awaitingExpertPlan to true only if the supplied task has expertPlanReview or your task_update returned expertPlanPending, and the manager needs to complete that reassessment before you can confirm the draft. State the reason in questions on automatic review and in text otherwise. Report any separate owner question through awaitingOwnerAnswer. Set awaitingExpertPlan to false once the reassessment is complete or when waiting for a different reason.",
+      ] : []),
       ...(draftDialogue ? [
         "Also return confirmsDraft. Set it to true only after reviewing the current saved brief and explicitly confirming it is ready for approval. Set it to false for greetings, acknowledgements, unrelated replies, and whenever you still need clarification. Absence of a question does not establish readiness.",
         "When you save a change with task_update, confirm readiness only if you have reviewed the resulting brief in this turn.",
@@ -489,8 +494,9 @@ export function replyToTask(
         questions: { type: "string" },
         awaitingOwnerAnswer: { type: "boolean" },
         dialogueAudience: { type: "string", enum: ["owner", "manager"] },
+        ...(tracksExpertPlan ? { awaitingExpertPlan: { type: "boolean" } } : {}),
       },
-      required: ["questions", "awaitingOwnerAnswer", "dialogueAudience"],
+      required: ["questions", "awaitingOwnerAnswer", "dialogueAudience", ...(tracksExpertPlan ? ["awaitingExpertPlan"] : [])],
       additionalProperties: false,
     } : {
       type: "object",
@@ -499,10 +505,11 @@ export function replyToTask(
         awaitingAnswer: { type: "boolean" },
         awaitingOwnerAnswer: { type: "boolean" },
         dialogueAudience: { type: "string", enum: ["owner", "manager"] },
+        ...(tracksExpertPlan ? { awaitingExpertPlan: { type: "boolean" } } : {}),
         ...(draftDialogue ? { confirmsDraft: { type: "boolean" } } : {}),
       },
       required: ["text", "awaitingAnswer", "awaitingOwnerAnswer", "dialogueAudience",
-        ...(draftDialogue ? ["confirmsDraft"] : [])],
+        ...(tracksExpertPlan ? ["awaitingExpertPlan"] : []), ...(draftDialogue ? ["confirmsDraft"] : [])],
       additionalProperties: false,
     },
   };
@@ -525,7 +532,7 @@ export function replyToTask(
     }
     const output = JSON.parse(result.text) as {
       questions?: unknown; text?: unknown; awaitingAnswer?: unknown; awaitingOwnerAnswer?: unknown;
-      confirmsDraft?: unknown; dialogueAudience?: unknown;
+      awaitingExpertPlan?: unknown; confirmsDraft?: unknown; dialogueAudience?: unknown;
     } | null;
     const owner = output?.awaitingOwnerAnswer;
     if (owner !== undefined && typeof owner !== "boolean") {
@@ -537,16 +544,23 @@ export function replyToTask(
     }
     const dialogueAudience = audience ??
       (sentManagerQuestion && !owner && (mode === "initial" || output?.awaitingAnswer === true) ? "manager" : "owner");
+    const planWait = output?.awaitingExpertPlan;
+    if (planWait !== undefined && (!tracksExpertPlan || typeof planWait !== "boolean" ||
+        (planWait && typeof owner !== "boolean"))) {
+      throw new Error("Codex returned an invalid expert plan wait.");
+    }
+    const expertPlanWait = planWait ? { awaitingExpertPlan: true } : {};
     if (mode === "initial") {
       if (typeof output?.questions !== "string") {
         throw new Error("Codex returned an invalid draft discussion result.");
       }
       const text = output.questions.trim();
-      if (owner && !text) throw new Error("Codex did not provide the owner question.");
+      if ((owner || planWait) && !text) throw new Error("Codex did not provide the reason for waiting.");
       return { ...result, text, awaitingAnswer: Boolean(text) || sentManagerQuestion, awaitingOwnerAnswer: owner,
-        dialogueAudience, commentary: [] };
+        dialogueAudience, ...expertPlanWait, commentary: [] };
     }
-    if (typeof output?.text !== "string" || typeof output.awaitingAnswer !== "boolean" || (owner && !output.awaitingAnswer) ||
+    if (typeof output?.text !== "string" || typeof output.awaitingAnswer !== "boolean" ||
+        ((owner || planWait) && !output.awaitingAnswer) || (planWait && !output.text.trim()) ||
         (mode === "handoff" && !output.text.trim()) ||
         (draftDialogue && (typeof output.confirmsDraft !== "boolean" || (output.confirmsDraft && output.awaitingAnswer)))) {
       throw new Error("Codex returned an invalid task discussion result.");
@@ -557,6 +571,7 @@ export function replyToTask(
       awaitingAnswer: output.awaitingAnswer,
       awaitingOwnerAnswer: owner,
       dialogueAudience,
+      ...expertPlanWait,
       ...(draftDialogue ? { confirmsDraft: output.confirmsDraft === true } : {}),
       ...(replyAt ? { at: replyAt } : {}),
     };
@@ -821,10 +836,24 @@ export function readLastTaskTurn(profile: string, project: string, threadId: str
   }, async () => undefined, signal);
 }
 
-export function readTaskRunHistory(profile: string, project: string, task: Pick<Task, "codexThreadId" | "codexServiceThreads" | "history">) {
-  type Run = { index: number; start: number; end: number; items: Map<string, RunActivity> };
+export function readTaskRunHistory(profile: string, project: string,
+  task: Pick<Task, "codexThreadId" | "codexServiceThreads" | "history">): Promise<Record<number, RunActivity[]>> {
+  type Run = {
+    index: number;
+    start: number;
+    end: number;
+    saved: RunActivity[];
+    restore: boolean;
+    items: Map<string, RunActivity>;
+  };
+  type Item = {
+    item: Record<string, unknown>;
+    turnId?: string;
+    startedAtMs?: number | null;
+    completedAtMs?: number | null;
+  };
   type Page = {
-    data: { item: Record<string, unknown>; startedAtMs?: number | null; completedAtMs?: number | null }[];
+    data: Item[];
     nextCursor: string | null;
   };
   const byThread = new Map<string, Run[]>();
@@ -836,31 +865,30 @@ export function readTaskRunHistory(profile: string, project: string, task: Pick<
         id !== task.codexThreadId && event.text?.endsWith("`" + id + "`")) ?? historyThread;
     }
     const threadId = event.runThreadId ?? historyThread;
-    if (event.action !== "run-log" || event.actor !== "agent" || event.run?.length ||
+    if (event.action !== "run-log" || event.actor !== "agent" ||
       event.durationMs === undefined || !threadId || !codexThreadPattern.test(threadId)) continue;
     const end = Date.parse(event.at);
     if (!Number.isFinite(end)) continue;
     const runs = byThread.get(threadId) ?? [];
-    runs.push({ index, start: end - event.durationMs, end, items: new Map() });
+    const saved = event.run ?? [];
+    const restore = !saved.some(item => item.type === "userMessage");
+    runs.push({ index, start: end - event.durationMs, end, saved, restore, items: new Map() });
     byThread.set(threadId, runs);
+  }
+  for (const [threadId, runs] of byThread) {
+    if (!runs.some(run => run.restore)) byThread.delete(threadId);
   }
   if (!byThread.size) return Promise.resolve({});
   return withServer(profile, project, async ({ request, refreshTimeout }) => {
     const restored: Record<number, RunActivity[]> = {};
     for (const [threadId, runs] of byThread) {
+      const rows: Item[] = [];
       try {
         let cursor: string | null = null;
         do {
           refreshTimeout();
           const page: Page = await request("thread/items/list", { threadId, cursor, limit: 100, sortDirection: "asc" });
-          for (const { item, startedAtMs, completedAtMs } of page.data) {
-            const at = startedAtMs ?? completedAtMs;
-            if (typeof at !== "number" || !Number.isFinite(at) || item.type === "userMessage") continue;
-            const run = runs.find(entry => at >= entry.start && at <= entry.end);
-            if (!run) continue;
-            const activity = runActivity(run.items, "item/completed", { item, threadId }, new Date(at).toISOString());
-            if (activity) run.items.set(activity.id, activity);
-          }
+          rows.push(...page.data);
           cursor = page.nextCursor;
         } while (cursor);
       } catch (error) {
@@ -868,7 +896,38 @@ export function readTaskRunHistory(profile: string, project: string, task: Pick<
         // Return a thread's runs only after all its pages have loaded.
         continue;
       }
-      for (const run of runs) restored[run.index] = runLog(run.items);
+      const runByItem = new Map<string, Run>();
+      const runByTurn = new Map<string, Run | null>();
+      function bindTurn(turnId: string | undefined, run: Run) {
+        if (!turnId) return;
+        const previous = runByTurn.get(turnId);
+        runByTurn.set(turnId, previous === undefined || previous === run ? run : null);
+      }
+      for (const run of runs) {
+        for (const item of run.saved) {
+          if (item.stageChild) continue;
+          runByItem.set(item.id, run);
+          bindTurn(item.providerTurnId, run);
+        }
+      }
+      const located = rows.map(({ item, turnId, startedAtMs, completedAtMs }) => {
+        const time = startedAtMs ?? completedAtMs;
+        const at = typeof time === "number" && Number.isFinite(time) ? time : undefined;
+        const saved = typeof item.id === "string" ? runByItem.get(item.id) : undefined;
+        const run = saved ?? (at === undefined ? undefined : runs.find(entry => at >= entry.start && at <= entry.end));
+        if (run) bindTurn(turnId, run);
+        return { item, turnId, at, run };
+      });
+      for (const { item, turnId, at, run: locatedRun } of located) {
+        const run = locatedRun ?? (at === undefined && turnId ? runByTurn.get(turnId) : undefined);
+        if (!run?.restore) continue;
+        const timestamp = at === undefined ? undefined : new Date(at).toISOString();
+        const activity = runActivity(run.items, "item/completed", { item, threadId, turnId }, timestamp, true);
+        if (activity) run.items.set(activity.id, activity);
+      }
+      for (const run of runs) {
+        if (run.restore) restored[run.index] = runLog(run.items, Infinity, true);
+      }
     }
     return restored;
   }, async () => undefined, undefined, { providerTools: false });
@@ -1235,7 +1294,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
       }
       const itemMethod = message.method;
       let activityItem: BoardActivity | undefined;
-      if (itemMethod?.startsWith("item/") && (session || onActivity)) {
+      if (itemMethod && (itemMethod.startsWith("item/") || (reviewer && itemMethod === "error")) && (session || onActivity)) {
         const params = message.params as Record<string, unknown>;
         const at = new Date().toISOString();
         activityItem = session
@@ -1538,6 +1597,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
       if (launchChange) await recoverGoalChange(request, project, thread.id, notify, launchChange).catch(() => {});
       throw error;
     } finally {
+      if (!signal?.aborted) await options.stageReporter?.finish();
       options.stageReporter?.close();
       clearTimeout(activityTimer);
       if (activityTimer) publish();

@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "expert-skill-use", 300_000);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "expert-skill-use", 300_000);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow } = require("electron");
 const sourceOption = process.argv.indexOf("--sources");

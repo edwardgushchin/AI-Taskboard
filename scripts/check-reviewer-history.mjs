@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "reviewer-history", 150_000,
+const { scratch, artifacts } = await electronCheck(import.meta.url, "reviewer-history", 150_000,
   [["--live"], ["--crash"], ["--restart"]]);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow } = require("electron");

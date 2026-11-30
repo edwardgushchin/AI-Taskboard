@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { boardProjectRulesPrompt, migrateBoardProjectRules, readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
+import { appendBoardProjectRule, boardProjectRuleRequestApplied, boardProjectRulesPrompt, migrateBoardProjectRules,
+  projectRuleBlockFromMessage, readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
 import { initializeBoard, locateBoard, withProjectRulesLock } from "../src/cli/storage.ts";
 
 test("initialization preserves CRLF Markdown and groups nested content with its rule", t => {
@@ -234,6 +235,87 @@ test("saves ordered rules and keeps a disabled rule out of the file and role con
   const enabled = save(saved.revision, rules.map(rule => ({ ...rule, enabled: true })));
   assert.equal(enabled.text, "Second\n\nDisabled\n\nFirst");
   assert.equal(save(enabled.revision, rules.filter(rule => rule.enabled)).text, "Second\n\nFirst");
+});
+
+test("the chat rule includes every block after the introductory paragraph", () => {
+  const block = "### First section\n\n1. Read [the guide](./guide.md).  \n   Keep the list.\n\n### Last section\n\n> Keep the quote.";
+  const intro = "Please add the following to this project's rules.\nKeep it together.";
+  const message = (intro + "\n \t\n\n" + block).replaceAll("\n", "\r\n");
+  assert.equal(projectRuleBlockFromMessage(message), block);
+  assert.equal(projectRuleBlockFromMessage(intro + "\n" + block), block);
+  assert.equal(projectRuleBlockFromMessage(intro + "\n\n    Keep this code."), "    Keep this code.");
+  assert.equal(projectRuleBlockFromMessage(intro + "\n\n"), undefined);
+  assert.equal(projectRuleBlockFromMessage(block), undefined);
+});
+
+test("chat append publishes one Markdown block and remembers the request across settings saves", t => {
+  const root = mkdtempSync(join(tmpdir(), "taskboard-append-rule-"));
+  t.after(() => rmSync(root, { recursive: true }));
+  const location = locateBoard(root, true, false, true);
+  initializeBoard(location, () => {}, "manual");
+  const save = (input: Parameters<typeof writeBoardProjectRules>[1]) =>
+    withProjectRulesLock(location, () => writeBoardProjectRules(root, input));
+  const rules = [
+    { text: "First", enabled: true },
+    { text: "Disabled", enabled: false },
+  ];
+  const opened = save({ revision: readBoardProjectRules(root).revision, rules });
+  const markdown = "## Редактор\r\n\r\n1. Откройте [справку](./guide.md).  \r\n   Проверьте пример.";
+  const request = "Сохрани эти правила проекта.\r\n\r\n" + markdown;
+  const append = (text = markdown) =>
+    withProjectRulesLock(location, () => appendBoardProjectRule(root, text, request));
+  const applied = () => withProjectRulesLock(location, () => boardProjectRuleRequestApplied(root, request));
+  assert.equal(applied(), false);
+  assert.deepEqual(append(), { added: true });
+  assert.equal(applied(), true);
+  const published = readBoardProjectRules(root);
+  const block = markdown.replaceAll("\r\n", "\n");
+  assert.deepEqual(published.rules, [...rules, { text: block, enabled: true }]);
+  assert.equal(published.text, "First\n\n" + block);
+  assert.ok(boardProjectRulesPrompt(root).includes(published.text));
+  assert.throws(() => save({ revision: opened.revision, rules: [] }), {
+    code: "PROJECT_RULES_CONFLICT",
+    details: published,
+  });
+  assert.deepEqual(append("## Редактор"), { added: false });
+  assert.deepEqual(readBoardProjectRules(root), published);
+
+  const cleared = save({ revision: published.revision, rules: [] });
+  assert.equal(applied(), true);
+  assert.deepEqual(append(), { added: false });
+  assert.deepEqual(readBoardProjectRules(root), cleared);
+});
+
+test("a conflict while publishing a chat rule preserves the file and allows the same request to retry", t => {
+  const root = mkdtempSync(join(tmpdir(), "taskboard-append-conflict-"));
+  t.after(() => rmSync(root, { recursive: true }));
+  const location = locateBoard(root, true, false, true);
+  initializeBoard(location, () => {}, "manual");
+  const file = join(root, "AGENTS.md");
+  const before = readBoardProjectRules(root);
+  const external = "Manual note\n\n" + readFileSync(file, "utf8");
+  const rename = renameSync;
+  const intercepted = t.mock.method(fs, "renameSync", (...[from, to]: Parameters<typeof renameSync>) => {
+    rename(from, to);
+    if (to === join(location.directory, "project-rules.json")) {
+      writeFileSync(file, external);
+    }
+  });
+  syncBuiltinESMExports();
+  const append = () => withProjectRulesLock(location, () =>
+    appendBoardProjectRule(root, "New rule", "Add to project rules: New rule"));
+  try {
+    assert.throws(append, { code: "PROJECT_RULES_CONFLICT" });
+    assert.equal(readFileSync(file, "utf8"), external);
+    assert.deepEqual(readBoardProjectRules(root).rules, before.rules);
+  } finally {
+    intercepted.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.deepEqual(append(), { added: true });
+  assert.match(readFileSync(file, "utf8"), /^Manual note\n\n/);
+  assert.equal(readBoardProjectRules(root).text, "New rule");
+  assert.deepEqual(append(), { added: false });
 });
 
 test("opening a board does not migrate it and a failed import can be retried", t => {

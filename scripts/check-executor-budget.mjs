@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { electronCheck } from "./electron-check.mjs";
 import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "executor-budget", 210_000);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "executor-budget", 210_000);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog } = require("electron");
 const { transformSync } = require("esbuild");

@@ -12,7 +12,7 @@ import { runtimeEntries } from "../src/desktop/board-runtime.ts";
 import { goalMessages, saveManagerHistory } from "../src/desktop/manager-history.ts";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "manager-parallel", 120_000, [[], ["--reopen"]]);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "manager-parallel", 120_000, [[], ["--reopen"]]);
 const { app, BrowserWindow } = await import("electron");
 const require = createRequire(import.meta.url);
 const root = fileURLToPath(new URL("../", import.meta.url));

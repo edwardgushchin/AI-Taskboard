@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "auto-mode", 120_000);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "auto-mode", 120_000);
 void (async () => {
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog } = require("electron");

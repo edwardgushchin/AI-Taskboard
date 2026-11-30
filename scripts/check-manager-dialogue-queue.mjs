@@ -13,7 +13,7 @@ import { readManagerHistory } from "../src/desktop/manager-history.ts";
 import { codexLimitSnapshot } from "../src/desktop/provider-limits.ts";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "manager-dialogue-queue", 240_000);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "manager-dialogue-queue", 240_000);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow } = require("electron");
 const { transformSync } = require("esbuild");
