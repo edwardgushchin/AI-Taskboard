@@ -1508,8 +1508,8 @@ function codexTaskAction(task) {
   const newThread = task.status === "blocked" && /already has an active writer/i.test(task.blocked?.reason ?? "");
   const missingThread = task.status === "blocked" && task.codexThreadId &&
     task.blocked?.reason === "no rollout found for thread id " + task.codexThreadId;
-  const resumeWithFullAccess = task.status === "blocked" && task.executorFullAccess && !newThread && !missingThread;
   const retryExecutor = task.status === "blocked" && task.blocked?.retryExecutor;
+  const resumeWithFullAccess = task.status === "blocked" && task.executorFullAccess && !newThread && !missingThread && !retryExecutor;
   if (task.status !== "ready" && task.status !== "in_progress" && !newThread && !missingThread && !resumeWithFullAccess && !retryExecutor) return null;
   const label = resumeWithFullAccess ? t("ui.continue_with_full_access_18d73ae8")
     : newThread ? t("ui.continue_in_a_new_chat_7364ce62") : retryExecutor ? t("ui.retry_executor_launch") : missingThread || task.status === "in_progress" || task.git
@@ -1602,6 +1602,13 @@ function scheduleLaneFit() {
     laneFitFrame = undefined;
     fitLanes(boardLanes.values());
   });
+}
+
+function activeLaneTasks(snapshot, state) {
+  return new Set([
+    ...(snapshot.runningTasks ?? []),
+    ...(state === "review" ? Object.keys(snapshot.reviewingTasks ?? {}) : []),
+  ]);
 }
 
 function laneTools(state, title, tasks, total, count, content) {
@@ -1718,8 +1725,7 @@ function laneTools(state, title, tasks, total, count, content) {
       (!selected.size || task.tags.some(name => selected.has(tagKey(name)))));
     activeCount = 0;
     if (!manualBoard() && (state === "in_progress" || state === "review")) {
-      const active = new Set([...(frame.runningTasks ?? []),
-        ...(state === "review" ? Object.keys(frame.reviewingTasks ?? {}) : [])]);
+      const active = activeLaneTasks(frame, state);
       matching.sort((a, b) => Number(active.has(b.id)) - Number(active.has(a.id)));
       activeCount = matching.filter(task => active.has(task.id)).length;
     }
@@ -1836,17 +1842,31 @@ function recentlyUpdatedFirst(a, b) {
     b.id.localeCompare(a.id, "en", { numeric: true });
 }
 
-function cardLayoutChanges(previousBoard, tasks) {
-  const previousTasks = new Map(previousBoard.tasks.map(task => [task.id, task]));
-  const archivedIds = new Set(previousBoard.archived.map(task => task.id));
+function cardLayoutChanges(previousFrame, nextFrame) {
+  const previousTasks = new Map(previousFrame.board.tasks.map(task => [task.id, task]));
+  const archivedIds = new Set(previousFrame.board.archived.map(task => task.id));
+  const activity = new Map();
+  if (!manualBoard()) {
+    for (const state of ["in_progress", "review"]) {
+      activity.set(state, {
+        before: activeLaneTasks(previousFrame, state),
+        after: activeLaneTasks(nextFrame, state),
+      });
+    }
+  }
   const affected = new Set();
   const added = [];
-  for (const task of tasks) {
+  for (const task of nextFrame.board.tasks) {
     const previous = previousTasks.get(task.id);
     const from = previous?.status;
     const to = task.status;
     if (from === to) {
-      if (taskChangeTime(previous) !== taskChangeTime(task)) affected.add(to);
+      const active = activity.get(to);
+      if (taskChangeTime(previous) !== taskChangeTime(task) ||
+          Boolean(previous.schedule) !== Boolean(task.schedule) ||
+          active?.before.has(task.id) !== active?.after.has(task.id)) {
+        affected.add(to);
+      }
       continue;
     }
     if (from !== undefined) affected.add(from);
@@ -2347,10 +2367,11 @@ function draftComposer() {
   let managerRun;
   let startingDialogue;
   let managerQuotaWaiting = Boolean(frame.managerQuotaWaiting);
-  let managerBusy = false;
+  let managerBusy = Boolean(frame.managerBusy);
   let queueRetry;
+  let queueRetryForBusy = false;
   let recoveryTimer;
-  let workBudgetRetry;
+  let workQueueRetry;
   let managerWork;
   let startingWork = false;
   let disposed = false;
@@ -2569,6 +2590,9 @@ function draftComposer() {
     }
   }
   const log = element("div", undefined, "board-chat-log");
+  const savedQuestion = element("section", undefined, "chat-entry chat-coordination board-notification-question");
+  savedQuestion.hidden = true;
+  savedQuestion.tabIndex = -1;
   const dialogueViewport = chatViewport(log);
   log.setAttribute("role", "log");
   log.setAttribute("aria-live", "polite");
@@ -2794,6 +2818,7 @@ function draftComposer() {
     workViewport.remember();
     workPanel.hidden = !show;
     log.hidden = show;
+    savedQuestion.hidden = show || !savedQuestion.hasChildNodes();
     dialogueToggle.setAttribute("aria-pressed", String(!show));
     workToggle.setAttribute("aria-pressed", String(show));
     if (!show) {
@@ -2877,7 +2902,7 @@ function draftComposer() {
   const queue = element("div", undefined, "board-chat-queue");
   queue.setAttribute("role", "list");
   log.append(olderHistory, greeting);
-  chat.append(bar, goalPanel, log, workPanel, queue);
+  chat.append(bar, goalPanel, savedQuestion, log, workPanel, queue);
   const input = element("textarea");
   input.name = "request";
   input.rows = 1;
@@ -3313,6 +3338,23 @@ function draftComposer() {
     }
   };
   editor.updateQuestion(undefined);
+  editor.openNotificationQuestion = (activeQuestion, text) => {
+    openChat();
+    showWork(false);
+    releaseLocalizedTree(savedQuestion);
+    savedQuestion.replaceChildren();
+    savedQuestion.hidden = true;
+    if (activeQuestion) {
+      if (question?.id === activeQuestion.id && questionDialog?.open) return;
+      editor.closeQuestion();
+      questionDialog = managerQuestionDialog(activeQuestion, answer);
+    } else if (text) {
+      editor.closeQuestion();
+      savedQuestion.append(element("span", () => t("notifications.boardQuestion"), "chat-author"), chatText(text, {}));
+      savedQuestion.hidden = false;
+      savedQuestion.focus();
+    }
+  };
   const inputArea = element("div", undefined, "draft-input");
   inputArea.append(input, prompt);
   field.append(quoteDraft.root, add, inputArea, controls, voiceRow, menu, mentions, picker, hint, goalChip, attachments, voiceStatus, progress);
@@ -3544,7 +3586,7 @@ function draftComposer() {
     clearTimeout(readRetry);
     clearTimeout(queueRetry);
     clearTimeout(recoveryTimer);
-    clearTimeout(workBudgetRetry);
+    clearTimeout(workQueueRetry);
     clearTimeout(workStatusTimer);
     cancelAnimationFrame(readFrame);
     readObserver.disconnect();
@@ -3857,7 +3899,6 @@ function draftComposer() {
       dialogueViewport.restore();
       dialogueViewport.update(updateUnreadMessages);
     }
-    void restoreQueue().catch(() => {});
     void loadHistory()?.catch(error => message(error.message));
     if (active?.shared && !active.items.length) refreshDialogue(active);
   };
@@ -4387,9 +4428,16 @@ function draftComposer() {
     syncAction();
   };
   editor.updateManagerBusy = busy => {
-    if (managerBusy === Boolean(busy)) return;
-    managerBusy = Boolean(busy);
-    if (!managerBusy) sendNext();
+    if (disposed || managerBusy === busy) return;
+    managerBusy = busy;
+    if (busy) return;
+    if (queueRetryForBusy) {
+      clearTimeout(queueRetry);
+      queueRetry = undefined;
+      queueRetryForBusy = false;
+    }
+    // The released writer may have removed or deferred the in-flight entry.
+    editor.refreshQueue();
   };
   editor.acceptDialogue = id => {
     if (startingDialogue?.id === id) startingDialogue.show();
@@ -4408,11 +4456,11 @@ function draftComposer() {
     workToggle.classList.toggle("working", Boolean(managerWork));
     syncPrompt();
     syncGoal();
-    if (!managerWork) sendNext();
+    if (!managerWork) sendWorkNext();
   };
   function sendWorkNext() {
     const next = queued.find(job => job.goal);
-    if (disposed || refreshingQueue || movingQueue || queueRetry || workBudgetRetry || managerQuotaWaiting ||
+    if (disposed || refreshingQueue || movingQueue || workQueueRetry || managerQuotaWaiting ||
         managerBusy || active || startingDialogue || startingWork ||
         !next || next.failed || next.editing || next.sending || next.inFlight) return;
     startingWork = true;
@@ -4428,18 +4476,15 @@ function draftComposer() {
         editor.refreshQueue();
         return;
       }
-      if (!result.ok && result.error.code === "BOARD_REQUEST_IN_PROGRESS") {
+      if (!result.ok && ["BOARD_REQUEST_IN_PROGRESS", "BOARD_CODEX_BUDGET", "PROVIDER_QUOTA"].includes(result.error.code)) {
+        next.waitForBudget = result.error.code !== "BOARD_REQUEST_IN_PROGRESS";
         renderQueuedActions(next);
-        retryQueue();
-        return;
-      }
-      if (!result.ok && ["BOARD_CODEX_BUDGET", "PROVIDER_QUOTA"].includes(result.error.code)) {
-        next.waitForBudget = true;
-        renderQueuedActions(next);
-        workBudgetRetry = setTimeout(() => {
-          workBudgetRetry = undefined;
-          sendWorkNext();
-        }, 1000);
+        if (!disposed) {
+          workQueueRetry = setTimeout(() => {
+            workQueueRetry = undefined;
+            sendWorkNext();
+          }, 1000);
+        }
         return;
       }
       if (!result.ok) throw new Error(boardError(result.error));
@@ -4471,10 +4516,12 @@ function draftComposer() {
     const job = queued.find(job => job.goal && job.id === id);
     if (job) removeWork(job);
   };
-  function retryQueue() {
+  function retryQueue(busy) {
     if (disposed || queueRetry) return;
+    queueRetryForBusy = busy;
     queueRetry = setTimeout(() => {
       queueRetry = undefined;
+      queueRetryForBusy = false;
       sendNext();
     }, 1000);
   }
@@ -4525,7 +4572,7 @@ function draftComposer() {
       }
       if (!result.ok && ["BOARD_REQUEST_IN_PROGRESS", "BOARD_CODEX_BUDGET", "PROVIDER_QUOTA"].includes(result.error.code)) {
         deferred = true;
-        retryQueue();
+        retryQueue(result.error.code === "BOARD_REQUEST_IN_PROGRESS");
         return;
       }
       if (!result.ok && result.error.code === "BOARD_QUEUE_QUOTA") {
@@ -4783,6 +4830,7 @@ function draftComposer() {
       else editor.requestSubmit();
     }
   });
+  editor.refreshQueue();
   return editor;
 }
 
@@ -4934,12 +4982,12 @@ async function showBoardTask(board, id) {
   }
 }
 
-async function showTask(id, dialogue = false) {
+async function showTask(id, dialogue = false, source) {
   const request = ++taskSheetRequest;
   const project = frame.project;
   const refresh = sheet.open && sheetKind === "task" && taskInSheet?.id === id;
   let loading;
-  if (!refresh) {
+  if (!refresh && !source) {
     const preview = frame.board?.tasks.find(task => task.id === id) ??
       frame.board?.archived?.find(task => task.id === id) ?? { id };
     taskInSheet = undefined;
@@ -4951,7 +4999,12 @@ async function showTask(id, dialogue = false) {
     body.scrollTop = 0;
   }
   const result = await api.command("show", id).catch(error => ({ ok: false, error }));
-  if (request !== taskSheetRequest || project !== frame.project || !sheet.open) return;
+  if (request !== taskSheetRequest || project !== frame.project || (!source && !sheet.open)) return;
+  if (source && (!result.ok || (source.task.createdAt && result.data.createdAt !== source.task.createdAt))) {
+    if (sheet.open) sheet.close();
+    windowNotice(t("notifications.taskUnavailable", { id }), "AI Taskboard");
+    return;
+  }
   if (!result.ok) {
     notice(boardError(result.error));
     if (loading) {
@@ -4972,6 +5025,7 @@ async function showTask(id, dialogue = false) {
     return;
   }
   const task = result.data;
+  if (refresh && task.revision < taskInSheet.revision) return;
   const scroll = refresh ? body.scrollTop : 0;
   const previousMail = refresh ? byId("expert-team-mail") : undefined;
   const focusedMail = previousMail?.firstElementChild === document.activeElement;
@@ -5153,11 +5207,16 @@ async function showTask(id, dialogue = false) {
   if (codexAction) actions.append(codexAction);
   body.append(actions);
   const side = byId("task-side");
-  replaceTaskSide(taskChat(task, renderStageWork, discussionHandoff, previousWork, hasReviewStages));
+  const questionSource = source?.kind === "taskQuestion";
+  const sequence = questionSource ? source.questionSequence : undefined;
+  replaceTaskSide(taskChat(task, renderStageWork, discussionHandoff, previousWork, hasReviewStages, sequence));
   side.hidden = false;
   if (dialogue) {
-    side.firstChild.openDialogue();
-    side.querySelector(".task-dialogue").focus({ preventScroll: true });
+    const found = side.firstChild.openDialogue(questionSource);
+    if (!found) {
+      side.querySelector(".task-dialogue").focus({ preventScroll: true });
+      if (questionSource) notice(t("notifications.questionUnavailable"));
+    }
   }
   body.scrollTop = scroll;
   if (focusedMail && !dialogue) {
@@ -6792,6 +6851,31 @@ async function publishToGitHub() {
 
 let notificationRenderKey;
 
+function openNotificationSource({ source, project, boardUnavailable, question }) {
+  const menu = byId("notifications");
+  if (menu.matches(":popover-open")) menu.hidePopover();
+  if (boardUnavailable) {
+    notice(t("notifications.boardUnavailable"));
+    return;
+  }
+  if (project !== frame.project) return;
+  if (source.task) {
+    void showTask(source.task.id, source.kind === "taskQuestion", source);
+    return;
+  }
+  if (sheet.open) sheet.close();
+  if (source.kind === "codexReset") {
+    byId("provider-limits").showPopover({ source: byId("status-limits") });
+  } else if (source.kind === "boardQuestion") {
+    if (archiveView) {
+      archiveView = false;
+      render();
+    }
+    byId("board-composer").firstChild?.openNotificationQuestion(question, source.boardQuestionText);
+    if (!question && !source.boardQuestionText) notice(t("notifications.questionUnavailable"));
+  }
+}
+
 function renderNotifications() {
   const menu = byId("notifications");
   const bell = byId("status-notifications");
@@ -6814,13 +6898,16 @@ function renderNotifications() {
     const label = t("notifications." + notice.kind);
     const title = notice.task ? notice.task.id + " · " + notice.task.title : notice.board ?? label;
     const detail = notice.task ? notice.board + " · " + label : notice.board ? label : "";
-    const read = button("", () => api.readNotification(notice.id), "quiet notification-entry");
-    read.dataset.noticeId = notice.id;
-    read.setAttribute("aria-label", t("notifications.markRead", { title, detail }));
-    read.append(element("strong", title));
-    if (detail) read.append(element("span", detail));
-    read.append(element("span", t("notifications.read")));
-    return read;
+    const row = button("", () => {
+      menu.hidePopover();
+      return api.openNotification(notice.id);
+    }, "quiet notification-entry");
+    row.dataset.noticeId = notice.id;
+    row.setAttribute("aria-label", t("notifications.openSource") + ". " + [title, detail].filter(Boolean).join(". "));
+    row.append(element("strong", title));
+    if (detail) row.append(element("span", detail));
+    row.append(element("span", t("notifications.openSource")));
+    return row;
   });
 
   if (!rows.length) {
@@ -7076,7 +7163,7 @@ function update(next) {
   if (projectChanged) byId("board-composer").firstChild?.suspendBoardView?.();
   let cardLayout;
   if (!projectChanged && frame.board && next.board && !archiveView && !reducedMotion.matches && !document.hidden) {
-    cardLayout = cardLayoutChanges(frame.board, next.board.tasks);
+    cardLayout = cardLayoutChanges(frame, next);
     // Read old card positions before status, chat, and board updates change the DOM.
     cardLayout.moves = captureCardMoves(cardLayout.affectedLanes);
   }
@@ -7119,10 +7206,20 @@ function update(next) {
   }
   if (Array.isArray(next.tabs)) {
     const openProjects = new Map(next.tabs.map(tab => [tab.path, tab.expertCatalogVersion]));
+    const dialogueBusyByProject = new Map(next.activeAgents?.details?.map(board => [board.path, board.managerBusy]));
     for (const [project, view] of boardViews) {
-      if (openProjects.has(project)) continue;
-      view.composer[0]?.dispose?.();
-      boardViews.delete(project);
+      const composer = view.composer[0];
+      if (!openProjects.has(project)) {
+        composer?.dispose?.();
+        boardViews.delete(project);
+        continue;
+      }
+      if (project === next.project) continue;
+      const busy = dialogueBusyByProject.get(project);
+      if (busy === undefined || !composer) continue;
+      // A writer in another process may release the dialogue while this tab is hidden.
+      composer.updateManagerBusy(busy);
+      if (!busy) composer.updateManagerRun(null);
     }
     let refreshExpertNames = false;
     for (const [project, catalog] of taskExpertCatalog) {
@@ -7198,8 +7295,9 @@ function update(next) {
         (task?.acceptanceWaitUnchanged === true && task.acceptanceWait?.fingerprint !== taskInSheet.acceptanceWait?.fingerprint) ||
         Boolean(byId("task-stop-waiting")) !== Boolean(frame.waitingTasks?.includes(taskInSheet.id)) ||
         previousBoard?.settings.reviewMode !== frame.board?.settings.reviewMode ||
-        JSON.stringify(previousBoard?.settings.manualColumns) !== JSON.stringify(frame.board?.settings.manualColumns) || cleaned || (task && (task.revision !== taskInSheet.revision ||
-        (task.historyLength ?? task.history?.length) !== taskInSheet.history.length ||
+        JSON.stringify(previousBoard?.settings.manualColumns) !== JSON.stringify(frame.board?.settings.manualColumns) || cleaned || (task && (
+        task.revision > taskInSheet.revision ||
+        (task.revision === taskInSheet.revision && (task.historyLength ?? task.history?.length) !== taskInSheet.history.length) ||
         String(task.unfinishedDependencies) !== String(taskInSheet.unfinishedDependencies))) ||
         (archived && !task && (archived.status !== taskInSheet.status ||
           (archived.tags && JSON.stringify(archived.tags) !== JSON.stringify(taskInSheet.tags))))) {
@@ -7409,6 +7507,7 @@ sheet.addEventListener("close", () => {
   focusBeforeSheet = undefined;
 });
 api.subscribe(update);
+api.onNotificationSource?.(openNotificationSource);
 api.onChatUpdate(updateChat);
 window.addEventListener("focus", () => {
   const composer = byId("board-composer").firstChild;

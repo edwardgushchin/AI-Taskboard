@@ -41,7 +41,7 @@ import packageInfo from "../../package.json" with { type: "json" };
 import { grantTaskTool, requestTaskTool } from "./task-tools.ts";
 import { recoverTestData } from "./test-recovery.ts";
 import { expertContext, expertSkill, listExperts, migrateExperts, readExpert, saveExpert } from "./experts.ts";
-import { approvalRequirements, claimTeamMailNotification, createExpertPlan, expertStagesStatus, planNewTask, reassessExpertPlan, requireApprovalPlan, requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, reviewDecisionSequence, sendTeamMessage, taskExpertPhase, teamInbox, updateExpertStage } from "./expert-team.ts";
+import { approvalRequirements, claimTeamMailNotification, createExpertPlan, expertStagesStatus, planNewTask, reassessExpertPlan, requireApprovalPlan, requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, requireIndependentReviewResults, reviewDecisionSequence, sendTeamMessage, taskExpertPhase, teamInbox, updateExpertStage } from "./expert-team.ts";
 import { syncTaskStatusNotices } from "../desktop/manager-history.ts";
 import { syncSettingsNotices } from "../desktop/settings-notices.ts";
 import { cachedTaskLimits, readProfileTaskLimits } from "../desktop/agent-limits.ts";
@@ -126,6 +126,7 @@ function compactTask(task: Task) {
     acceptanceRepair: task.acceptanceRepair, acceptanceWait: task.acceptanceWait,
     id, title, description: description.slice(0, 512), status, revision, tags, priority, attachments,
     coverAttachment, codexThreadId, codexArchivePending: task.codexArchivePending, createdAt, updatedAt, blocked, subtasks, criteria: task.criteria, goalThreadId, managerGoalId, summary, nextStep,
+    codexArchiveRetry: task.codexArchiveRetry,
     dependencies, milestone, dueDate: task.dueDate, workingDirectory, schedule, origin, launchRequested, discussionReturn: task.discussionReturn,
     awaitingAnswer: task.awaitingAnswer, draftConfirmed: task.draftConfirmed, reviewReturn: task.reviewReturn,
     questionAudience: taskQuestionAudience(task),
@@ -138,7 +139,8 @@ function compactTask(task: Task) {
     expertPlanPending: task.expertPlanReview ? true : undefined,
     expertPlanMissing: task.expertPlanReview?.missing,
     expertLaunchRequested: task.expertLaunchRequested,
-    ...(status === "review" && task.git?.submission && !task.result?.noChanges ? { reviewHasCommit: true } : {}),
+    ...(status === "review" && task.git?.submission && !task.result?.noChanges
+      ? { reviewHasCommit: true, reviewSubmitted: task.git.submission.sha } : {}),
     ...(currentReviewApproval(task) ? { reviewApproved: true } : {}),
     ...(isMergeRepair(task) ? { mergeRepair: true as const } : {}),
     initialAttachments: attachments.length - task.history.reduce((total, event) =>
@@ -241,11 +243,13 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
       }
       const checkReviewTarget = mode === "reviewer-human" ||
         (mode === "reviewer" && (note || (approval && (!header.settings.autoMode || !task.expertReviewPlanned))));
-      if (task.status === "review" && checkReviewTarget) {
+      if (task.status === "review" && usesIndependentReviewer(mode)) {
         if (target && !targetHeads.has(target)) {
           targetHeads.set(target, store.location.repository && resolveCommit(store.location.repository.root, target) || undefined);
         }
         reviewTargetHead = target ? targetHeads.get(target) : null;
+      }
+      if (task.status === "review" && checkReviewTarget) {
         task = { ...task, reviewApproved: Boolean(approval &&
           approval.reviewModeVersion === taskReviewModeVersion(task, header.settings) && approval.targetHead === reviewTargetHead) };
       } else if (approval && approval.reviewModeVersion !== taskReviewModeVersion(task, header.settings)) {
@@ -313,7 +317,7 @@ function draftDependency(store: BoardStore, id: string, input: Record<string, un
     }
     const task = createTask(store.allocateId(), { title: draft.title, description, criteria, tags, actor: "manager" });
     task.draftDiscussion = { phase: "queued" };
-    planNewTask(store, task, draft.expertTeam);
+    planNewTask(store, task, draft.expertTeam, input.skillReads);
     task.history[0].draftDependencySource = { id, question };
     return task;
   };
@@ -764,7 +768,7 @@ function run(
       if (column.terminal) task.closedAt = task.updatedAt;
     } else if (input.initialStatus !== undefined) throw new TaskboardError("INVALID_INPUT", "Выбор начальной колонки доступен только на обычной доске.");
     else task.draftDiscussion = { phase: "queued" };
-    planNewTask(store, task, input.expertTeam);
+    planNewTask(store, task, input.expertTeam, input.skillReads);
     validateDependencies(store, task);
     return createWithAttachments(store, task.tags.length ? assignTags(store, task) : task, input.attachmentSources);
   }
@@ -1053,7 +1057,8 @@ function run(
       decisionTiming = { lockWaitMs, verificationMs: Math.round(performance.now() - verificationStarted) };
       if (command === "request-changes" && mode !== "human" && input.actor === (usesIndependentReviewer(mode) ? "reviewer" : mode)) {
         requireExpertPlan(task, "review");
-        requireExpertResults(task, "review", targetHead);
+        if (usesIndependentReviewer(mode)) requireIndependentReviewResults(task, targetHead, input.reviewAttempt);
+        else requireExpertResults(task, "review", targetHead);
       }
       if (reviewerReport) {
         if (hasPending(store, task)) throw new TaskboardError("PENDING_OPERATION", "Retry the interrupted Git operation first.");
@@ -1061,7 +1066,7 @@ function run(
         if (command === "review-approve") {
           requireCurrentExpertPlan(task);
           requireExpertPlan(task, "review");
-          requireExpertResults(task, "review", targetHead);
+          requireIndependentReviewResults(task, targetHead, input.reviewAttempt);
           const evidence = input.evidence;
           if (!Array.isArray(evidence) || !evidence.length || evidence.length !== task.criteria.length ||
               evidence.some(entry => typeof entry !== "string" || !entry.trim())) {
@@ -1269,9 +1274,18 @@ function run(
 
 function startTask(location: BoardLocation, id: string, input: Record<string, unknown>, compact: boolean) {
   const launchSlot = typeof input.launchSlot === "string" ? input.launchSlot : undefined;
+  const retry = input.retryExecutor === true;
+  if (retry && (input.queueExecutor !== true || input.queuedExecutor === true)) {
+    throw new TaskboardError("INVALID_INPUT", "A manual executor retry must be queued.");
+  }
   const enqueue = input.queueExecutor === true ? (task: Task) => {
     const cwd = task.git?.worktree ?? task.workingDirectory;
-    const pending = { revision: task.revision, earlyLaunch: !task.codexThreadId && cwd ? { cwd } : undefined };
+    if (retry && !cwd) throw new TaskboardError("CORRUPT_STORAGE", "The executor has no assigned directory.");
+    const pending = {
+      revision: task.revision,
+      earlyLaunch: !task.codexThreadId && cwd ? { cwd } : undefined,
+      manualRetry: retry && cwd ? { cwd, threadId: task.codexThreadId } : undefined,
+    };
     if (!deferExecutor(location.root, id, pending, undefined, true)) {
       throw new TaskboardError("CHAT_BUSY", "This task already has an active writer.");
     }
@@ -1314,11 +1328,18 @@ function startTask(location: BoardLocation, id: string, input: Record<string, un
       }
       const queued = (enqueue || input.queuedExecutor === true)
         ? runtimeEntries(location.root).find(entry => matchesQueuedExecutor(entry, task)) : undefined;
-      if (input.queueExecutor === true && queued) {
+      if (input.queueExecutor === true && queued && (!retry || queued.manualRetry)) {
         return { started: { task: taskLaunchState(task) } };
       }
       if (input.queuedExecutor === true && !queued) {
         throw new TaskboardError("INVALID_TRANSITION", "The queued start is no longer pending.");
+      }
+      if (retry) {
+        requireRevision(task, input.revision, true);
+        requireState(task, ["blocked"]);
+        if (!task.blocked?.retryExecutor || task.blocked.unconfirmedTurn || task.blocked.previousStatus === "draft") {
+          throw new TaskboardError("INVALID_TRANSITION", "This task does not allow a manual executor retry.");
+        }
       }
       checkAutomaticStart(store, task);
       if ((input.scheduled === true || input.autoMode === true) && task.schedule?.paused) {
@@ -1334,8 +1355,9 @@ function startTask(location: BoardLocation, id: string, input: Record<string, un
       if (task.status !== "in_progress" && input.resolveConflicts === true) {
         return { started: reply(store, reopenConflictingReview(store, task, input)) };
       }
-      const result = prepareTaskStart(store, task, input, startLockWaitMs + lockWaitMs, enqueue,
-        queued?.writeProbeRetry?.cwd ?? queued?.restart?.cwd ?? queued?.earlyLaunch?.cwd);
+      const result = prepareTaskStart(store, task, queued?.manualRetry ? { ...input, actor: "user" } : input,
+        startLockWaitMs + lockWaitMs, enqueue,
+        queued?.manualRetry?.cwd ?? queued?.writeProbeRetry?.cwd ?? queued?.restart?.cwd ?? queued?.earlyLaunch?.cwd);
       if ("task" in result && task.status === "in_progress") enqueue?.(result.task);
       return "task" in result ? { started: reply(store, result) } : { checkout: result };
     });
@@ -1344,7 +1366,7 @@ function startTask(location: BoardLocation, id: string, input: Record<string, un
     const worktree = checkoutTaskWorktree(plan);
     return onBoard(location, (store, lockWaitMs) => {
       if (input.autoMode === true) checkAutomaticStart(store, store.card(id));
-      return reply(store, finishTaskStart(store, plan, worktree, lockWaitMs, input.isolatedWorktree === true, enqueue));
+      return reply(store, finishTaskStart(store, plan, worktree, lockWaitMs, input.isolatedWorktree === true, enqueue, retry));
     });
   });
 }

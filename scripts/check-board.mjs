@@ -65,6 +65,7 @@ app.whenReady().then(async () => {
     const savedQueue = new Map();
     window.taskboard = {
       subscribe(callback) { window.pushBoard = next => { window.taskboardLocalization.select(next.russian === false ? 'en' : 'ru'); callback({...next, localization: window.taskboardLocalization.state()}); }; }, onChatUpdate(callback) { window.pushChat = callback; }, onTheme() {},
+      onNotificationSource() {},
       boardHistory: async (_project, _cursor, view) => ({ ok: true, data: view === 'live'
         ? { work: [], chat: [] } : { turns: [], model: "gpt-board-test" } }),
       taskLimits: async () => ({ ok: true, data: { executor: 3, manager: 1, reviewer: 1 } }),
@@ -120,6 +121,15 @@ app.whenReady().then(async () => {
     window.pushBoard({ russian: true, restoring: true });
     void 0;
   `);
+  if (process.argv.includes("--card-movement-only")) {
+    window.setContentSize(1440, 900);
+    await evaluate(`push(); waitFor(() => findCard('T-0001')?.querySelector('img')?.naturalWidth > 0).then(settle)`);
+    await checkCardMovement({ window, evaluate, check });
+    const { checkCardReorder } = await import("./check-card-reorder.mjs");
+    await checkCardReorder({ window, evaluate, check, capture, artifacts, root, checks });
+    console.log("Card movement Chromium checks passed: " + checks);
+    return;
+  }
   if (process.argv.includes("--goal-order-only")) {
     const { checkGoalOrder } = await import("./check-goal-order.mjs");
     await checkGoalOrder({ window, evaluate, capture, artifacts, root });
@@ -1577,134 +1587,7 @@ app.whenReady().then(async () => {
     console.log("Git status Chromium checks passed: " + checks);
     return;
   }
-  window.webContents.debugger.attach();
-  const emulateMotion = value => window.webContents.debugger.sendCommand("Emulation.setEmulatedMedia", {
-    features: value ? [{ name: "prefers-reduced-motion", value }] : [],
-  });
-  await emulateMotion("no-preference");
-  await check(`!byId('lanes').getAnimations({ subtree: true }).some(animation => animation.id === 'task-card-enter')`,
-    "restoring a board shows its existing cards immediately");
-  await evaluate(`
-    fixture.board.tasks.push(
-      task('T-0096', 'В работе', { status: 'in_progress' }),
-      task('T-0097', 'Завершено', { status: 'done' })
-    );
-    push();
-    settle();
-  `);
-  await evaluate(`
-    const movingCard = findCard('T-0002');
-    const sourceNeighbor = findCard('T-0001');
-    const destinationNeighbor = findCard('T-0096');
-    const unrelatedCard = findCard('T-0097');
-    const cardMove = (node = movingCard) => node.getAnimations().find(animation => animation.id === 'task-card-move');
-    const near = (a, b) => Math.abs(a.left - b.left) < 1 && Math.abs(a.top - b.top) < 1;
-    const pauseAtStart = animation => {
-      if (animation) {
-        animation.pause();
-        animation.currentTime = 0;
-      }
-      return animation;
-    };
-    const moveCard = status => {
-      fixture.board.tasks[1].status = status;
-      push();
-      return pauseAtStart(cardMove());
-    };
-    const origin = movingCard.getBoundingClientRect();
-    const sourceOrigin = sourceNeighbor.getBoundingClientRect();
-    const destinationOrigin = destinationNeighbor.getBoundingClientRect();
-    const firstMove = moveCard('in_progress');
-    const sourceShift = pauseAtStart(cardMove(sourceNeighbor));
-    const destinationShift = pauseAtStart(cardMove(destinationNeighbor));
-    void 0;
-  `);
-  await check(`Boolean(firstMove && lane('in_progress').contains(movingCard) && near(movingCard.getBoundingClientRect(), origin))`,
-    "a status update moves the same card into its new column and animates from its previous position");
-  await check(`Boolean(sourceShift && destinationShift &&
-    near(sourceNeighbor.getBoundingClientRect(), sourceOrigin) && near(destinationNeighbor.getBoundingClientRect(), destinationOrigin))`,
-    "neighbors in the source and destination columns start at their old positions");
-  await check(`(() => {
-    firstMove.currentTime = 120;
-    sourceShift.currentTime = 120;
-    destinationShift.currentTime = 120;
-    const midway = movingCard.getBoundingClientRect();
-    push();
-    return midway.left > origin.left && midway.left < lane('in_progress').getBoundingClientRect().left &&
-      sourceNeighbor.getBoundingClientRect().top < sourceOrigin.top &&
-      destinationNeighbor.getBoundingClientRect().top > destinationOrigin.top &&
-      cardMove() === firstMove && cardMove(sourceNeighbor) === sourceShift &&
-      cardMove(destinationNeighbor) === destinationShift && !cardMove(unrelatedCard);
-  })()`, "an ordinary refresh preserves live movement and leaves unrelated cards still");
-  await check(`(() => {
-    const midway = movingCard.getBoundingClientRect();
-    const neighborMidway = destinationNeighbor.getBoundingClientRect();
-    const nextMove = moveCard('review');
-    const nextShift = pauseAtStart(cardMove(destinationNeighbor));
-    return firstMove.playState === 'idle' && nextMove && lane('review').contains(movingCard) &&
-      near(movingCard.getBoundingClientRect(), midway) && destinationShift.playState === 'idle' &&
-      nextShift && near(destinationNeighbor.getBoundingClientRect(), neighborMidway);
-  })() === true`, "a second status update continues both the card and its neighbor from their current positions");
-  await check(`(() => {
-    cardMove().finish();
-    cardMove(destinationNeighbor).finish();
-    cardMove(sourceNeighbor).finish();
-    return !cardMove() && !cardMove(sourceNeighbor) && !cardMove(destinationNeighbor) &&
-      near(destinationNeighbor.getBoundingClientRect(), destinationOrigin) &&
-      Math.abs(movingCard.getBoundingClientRect().left - lane('review').getBoundingClientRect().left) < 1;
-  })()`, "the animated card and its neighbors reach their new layout without lingering transforms");
-  await evaluate(`moveCard('done'); void 0`);
-  await emulateMotion("reduce");
-  await evaluate(`settle()`);
-  await check(`!cardMove() && !cardMove(unrelatedCard) && lane('done').contains(movingCard)`,
-    "enabling reduced motion ends card and neighbor movement already in flight");
-  await check(`moveCard('ready') === undefined && !cardMove(sourceNeighbor) && lane('ready').contains(movingCard)`,
-    "reduced motion moves the card and its neighbors immediately");
-  await emulateMotion("no-preference");
-  await evaluate(`
-    const enter = node => node.getAnimations().find(animation => animation.id === 'task-card-enter');
-    const addReady = id => {
-      fixture.board.tasks.push(task(id, 'Новая карточка', { createdAt: '2026-11-15T12:00:00.000Z' }));
-      push();
-      return findCard(id);
-    };
-    const readyOrigin = movingCard.getBoundingClientRect();
-    const newCard = addReady('T-0098');
-    const appearance = pauseAtStart(enter(newCard));
-    const readyShift = pauseAtStart(cardMove());
-    void 0;
-  `);
-  await check(`Boolean(appearance && getComputedStyle(newCard).opacity === '0' &&
-    readyShift && lane('ready').contains(newCard) && near(movingCard.getBoundingClientRect(), readyOrigin) &&
-    !cardMove(unrelatedCard) && !enter(unrelatedCard))`,
-    "a new task fades in while existing cards start moving from their old positions");
-  await check(`(() => {
-    appearance.currentTime = 140;
-    readyShift.currentTime = 140;
-    push();
-    const opacity = Number(getComputedStyle(newCard).opacity);
-    return enter(newCard) === appearance && cardMove() === readyShift &&
-      opacity > 0 && opacity < 1 && movingCard.getBoundingClientRect().top > readyOrigin.top;
-  })()`, "a refresh preserves the card entrance and neighbors' movement mid-animation");
-  await check(`(() => {
-    appearance.finish();
-    readyShift.finish();
-    return !enter(newCard) && getComputedStyle(newCard).opacity === '1' && !cardMove();
-  })()`, "the card is fully visible and its neighbor reaches the new position");
-  await evaluate(`const nextEntrance = pauseAtStart(enter(addReady('T-0099'))); void 0`);
-  await check(`Boolean(nextEntrance)`, "a subsequent creation starts a new entrance animation");
-  await emulateMotion("reduce");
-  await evaluate(`settle()`);
-  await check(`nextEntrance.playState === 'idle' && !enter(addReady('T-0100')) &&
-    getComputedStyle(findCard('T-0100')).opacity === '1'`,
-    "reduced motion cancels an entrance in flight and shows later cards immediately");
-  await emulateMotion();
-  await evaluate(`fixture.board.tasks.splice(2); push(); settle()`);
-  window.webContents.debugger.detach();
-  if (process.argv.includes("--card-movement-only")) {
-    console.log("Card movement Chromium checks passed: " + checks);
-    return;
-  }
+  await checkCardMovement({ window, evaluate, check });
   if (process.argv.includes("--working-directory-only")) {
     await evaluate(`
       const selectedTask = fixture.board.tasks[0];
@@ -2446,7 +2329,7 @@ app.whenReady().then(async () => {
   await check(`lane('ready').querySelector('.task-id').textContent === 'T-0002'`, "initial board shows the newest task first");
   await evaluate(`
     const baselineTasks = fixture.board.tasks;
-    const baselineReadNotification = window.taskboard.readNotification;
+    const baselineOpenNotification = window.taskboard.openNotification;
     fixture.board.tasks = [...baselineTasks,
       task('T-0003', 'На ревью', { status: 'review' }),
     ];
@@ -2454,7 +2337,9 @@ app.whenReady().then(async () => {
       { id: 'reset', kind: 'codexReset' },
       { id: 'completed', kind: 'done', board: 'Тестовая доска', task: { id: 'T-0004', title: 'Задача' } },
     ];
-    window.taskboard.readNotification = async id => {
+    const openedNotices = [];
+    window.taskboard.openNotification = async id => {
+      openedNotices.push({ id, menuOpen: byId('notifications').matches(':popover-open') });
       fixture.notifications = fixture.notifications.filter(notice => notice.id !== id);
       push();
     };
@@ -2473,13 +2358,19 @@ app.whenReady().then(async () => {
       rows[1].textContent.includes('Тестовая доска · Завершено');
   })()`, "the bell labels unread events and their origin");
   await evaluate(`byId('notifications').querySelector('[data-notice-id="reset"]').click();
-    waitFor(() => !byId('notifications').querySelector('[data-notice-id="reset"]'))`);
-  await check(`byId('status-notifications').getAttribute('aria-label') === 'Уведомления · 1'`,
-    "marking a notice read updates the badge");
+    waitFor(() => byId('status-notifications').getAttribute('aria-label') === 'Уведомления · 1')`);
+  await check(`openedNotices.length === 1 && openedNotices[0].id === 'reset' && !openedNotices[0].menuOpen`,
+    "opening the reset notice closes the bell and updates the badge");
+  await evaluate(`byId('notifications').showPopover();
+    waitFor(() => byId('notifications').querySelectorAll('[data-notice-id]').length === 1)`);
   await evaluate(`byId('notifications').querySelector('[data-notice-id="completed"]').click();
+    waitFor(() => byId('status-notifications').querySelector('.count').hidden)`);
+  await evaluate(`byId('notifications').showPopover();
     waitFor(() => byId('notifications').textContent.includes('Нет новых уведомлений'))`);
   await check(`byId('status-notifications').querySelector('.count').hidden && findCard('T-0003') &&
-    !byId('notifications').querySelector('[data-notice-id]')`, "the bell stays empty with a card still in review");
+    !byId('notifications').querySelector('[data-notice-id]') && openedNotices.length === 2 &&
+    openedNotices[1].id === 'completed' && !openedNotices[1].menuOpen`,
+    "the bell opens only the selected notice and stays empty with a card still in review");
   if (process.argv.includes("--notifications-only") || process.argv.includes("--review-queue-only")) {
     console.log("Notifications Chromium checks passed: " + checks);
     return;
@@ -2488,7 +2379,7 @@ app.whenReady().then(async () => {
     byId('notifications').hidePopover();
     fixture.board.tasks = baselineTasks;
     fixture.notifications = [];
-    window.taskboard.readNotification = baselineReadNotification;
+    window.taskboard.openNotification = baselineOpenNotification;
     push();
     void 0;
   `);
@@ -3760,3 +3651,130 @@ app.whenReady().then(async () => {
   window?.destroy();
   app.exit(process.exitCode ?? 0);
 });
+
+async function checkCardMovement({ window, evaluate, check }) {
+  window.webContents.debugger.attach();
+  const emulateMotion = value => window.webContents.debugger.sendCommand("Emulation.setEmulatedMedia", {
+    features: value ? [{ name: "prefers-reduced-motion", value }] : [],
+  });
+  await emulateMotion("no-preference");
+  await check(`!byId('lanes').getAnimations({ subtree: true }).some(animation => animation.id === 'task-card-enter')`,
+    "restoring a board shows its existing cards immediately");
+  await evaluate(`
+    fixture.board.tasks.push(
+      task('T-0096', 'В работе', { status: 'in_progress' }),
+      task('T-0097', 'Завершено', { status: 'done' })
+    );
+    push();
+    settle();
+  `);
+  await evaluate(`
+    const movingCard = findCard('T-0002');
+    const sourceNeighbor = findCard('T-0001');
+    const destinationNeighbor = findCard('T-0096');
+    const unrelatedCard = findCard('T-0097');
+    const cardMove = (node = movingCard) => node.getAnimations().find(animation => animation.id === 'task-card-move');
+    const near = (a, b) => Math.abs(a.left - b.left) < 1 && Math.abs(a.top - b.top) < 1;
+    const pauseAtStart = animation => {
+      if (animation) {
+        animation.pause();
+        animation.currentTime = 0;
+      }
+      return animation;
+    };
+    const moveCard = status => {
+      fixture.board.tasks[1].status = status;
+      push();
+      return pauseAtStart(cardMove());
+    };
+    const origin = movingCard.getBoundingClientRect();
+    const sourceOrigin = sourceNeighbor.getBoundingClientRect();
+    const destinationOrigin = destinationNeighbor.getBoundingClientRect();
+    const firstMove = moveCard('in_progress');
+    const sourceShift = pauseAtStart(cardMove(sourceNeighbor));
+    const destinationShift = pauseAtStart(cardMove(destinationNeighbor));
+    void 0;
+  `);
+  await check(`Boolean(firstMove && lane('in_progress').contains(movingCard) && near(movingCard.getBoundingClientRect(), origin))`,
+    "a status update moves the same card into its new column and animates from its previous position");
+  await check(`Boolean(sourceShift && destinationShift &&
+    near(sourceNeighbor.getBoundingClientRect(), sourceOrigin) && near(destinationNeighbor.getBoundingClientRect(), destinationOrigin))`,
+    "neighbors in the source and destination columns start at their old positions");
+  await check(`(() => {
+    firstMove.currentTime = 120;
+    sourceShift.currentTime = 120;
+    destinationShift.currentTime = 120;
+    const midway = movingCard.getBoundingClientRect();
+    push();
+    return midway.left > origin.left && midway.left < lane('in_progress').getBoundingClientRect().left &&
+      sourceNeighbor.getBoundingClientRect().top < sourceOrigin.top &&
+      destinationNeighbor.getBoundingClientRect().top > destinationOrigin.top &&
+      cardMove() === firstMove && cardMove(sourceNeighbor) === sourceShift &&
+      cardMove(destinationNeighbor) === destinationShift && !cardMove(unrelatedCard);
+  })()`, "an ordinary refresh preserves live movement and leaves unrelated cards still");
+  await check(`(() => {
+    const midway = movingCard.getBoundingClientRect();
+    const neighborMidway = destinationNeighbor.getBoundingClientRect();
+    const nextMove = moveCard('review');
+    const nextShift = pauseAtStart(cardMove(destinationNeighbor));
+    return firstMove.playState === 'idle' && nextMove && lane('review').contains(movingCard) &&
+      near(movingCard.getBoundingClientRect(), midway) && destinationShift.playState === 'idle' &&
+      nextShift && near(destinationNeighbor.getBoundingClientRect(), neighborMidway);
+  })() === true`, "a second status update continues both the card and its neighbor from their current positions");
+  await check(`(() => {
+    cardMove().finish();
+    cardMove(destinationNeighbor).finish();
+    cardMove(sourceNeighbor).finish();
+    return !cardMove() && !cardMove(sourceNeighbor) && !cardMove(destinationNeighbor) &&
+      near(destinationNeighbor.getBoundingClientRect(), destinationOrigin) &&
+      Math.abs(movingCard.getBoundingClientRect().left - lane('review').getBoundingClientRect().left) < 1;
+  })()`, "the animated card and its neighbors reach their new layout without lingering transforms");
+  await evaluate(`moveCard('done'); void 0`);
+  await emulateMotion("reduce");
+  await evaluate(`settle()`);
+  await check(`!cardMove() && !cardMove(unrelatedCard) && lane('done').contains(movingCard)`,
+    "enabling reduced motion ends card and neighbor movement already in flight");
+  await check(`moveCard('ready') === undefined && !cardMove(sourceNeighbor) && lane('ready').contains(movingCard)`,
+    "reduced motion moves the card and its neighbors immediately");
+  await emulateMotion("no-preference");
+  await evaluate(`
+    const enter = node => node.getAnimations().find(animation => animation.id === 'task-card-enter');
+    const addReady = id => {
+      fixture.board.tasks.push(task(id, 'Новая карточка', { createdAt: '2026-11-15T12:00:00.000Z' }));
+      push();
+      return findCard(id);
+    };
+    const readyOrigin = movingCard.getBoundingClientRect();
+    const newCard = addReady('T-0098');
+    const appearance = pauseAtStart(enter(newCard));
+    const readyShift = pauseAtStart(cardMove());
+    void 0;
+  `);
+  await check(`Boolean(appearance && getComputedStyle(newCard).opacity === '0' &&
+    readyShift && lane('ready').contains(newCard) && near(movingCard.getBoundingClientRect(), readyOrigin) &&
+    !cardMove(unrelatedCard) && !enter(unrelatedCard))`,
+    "a new task fades in while existing cards start moving from their old positions");
+  await check(`(() => {
+    appearance.currentTime = 140;
+    readyShift.currentTime = 140;
+    push();
+    const opacity = Number(getComputedStyle(newCard).opacity);
+    return enter(newCard) === appearance && cardMove() === readyShift &&
+      opacity > 0 && opacity < 1 && movingCard.getBoundingClientRect().top > readyOrigin.top;
+  })()`, "a refresh preserves the card entrance and neighbors' movement mid-animation");
+  await check(`(() => {
+    appearance.finish();
+    readyShift.finish();
+    return !enter(newCard) && getComputedStyle(newCard).opacity === '1' && !cardMove();
+  })()`, "the card is fully visible and its neighbor reaches the new position");
+  await evaluate(`const nextEntrance = pauseAtStart(enter(addReady('T-0099'))); void 0`);
+  await check(`Boolean(nextEntrance)`, "a subsequent creation starts a new entrance animation");
+  await emulateMotion("reduce");
+  await evaluate(`settle()`);
+  await check(`nextEntrance.playState === 'idle' && !enter(addReady('T-0100')) &&
+    getComputedStyle(findCard('T-0100')).opacity === '1'`,
+    "reduced motion cancels an entrance in flight and shows later cards immediately");
+  await emulateMotion();
+  await evaluate(`fixture.board.tasks.splice(2); push(); settle()`);
+  window.webContents.debugger.detach();
+}

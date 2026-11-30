@@ -518,6 +518,13 @@ body:has(> .project-tabs:not([hidden]))::before {
 .board-chat-log {
   margin-bottom: 8px; padding-inline: var(--board-chat-inset) calc(var(--board-chat-inset) + 10px);
 }
+.board-chat > .board-notification-question {
+  width: auto;
+  align-self: stretch;
+  max-height: 45%;
+  overflow: auto;
+  margin-inline: var(--board-chat-inset);
+}
 .board-work-panel { position: relative; display: flex; flex: 1; min-height: 0; margin-bottom: 8px; }
 .board-work-panel > .board-work { margin-bottom: 0; }
 .board-work-error {
@@ -970,6 +977,10 @@ body:has(.sheet[open])::after { position: fixed; inset: 0; z-index: 4; content: 
   padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px;
   background: color-mix(in srgb, var(--text) 4%, transparent);
 }
+.chat-entry.chat-notification-source {
+  outline: 1px solid var(--focus);
+  outline-offset: -1px;
+}
 .chat-coordination .chat-author, .chat-coordination-header {
   display: flex; align-items: center; flex-wrap: wrap; gap: 5px 10px;
   margin-block-end: 9px; color: var(--muted); font-size: 12px; font-weight: 600;
@@ -1024,6 +1035,10 @@ body:has(.sheet[open])::after { position: fixed; inset: 0; z-index: 4; content: 
 .chat-report-details > summary:is(:hover, :focus-visible) { color: var(--text); }
 .chat-report-body { margin-block-start: .5em; }
 .chat-report-body > * + * { margin-block-start: .6em; }
+.chat-stage-result { display: grid; gap: 8px; min-width: 0; }
+.chat-stage-result-outputs { display: grid; gap: 10px; margin: 0; }
+.chat-stage-result-outputs dt { font-weight: 650; }
+.chat-stage-result-outputs dd { margin: 3px 0 0; }
 .chat-text a {
   color: var(--blue); text-decoration: underline transparent; text-underline-offset: 2px;
   transition: text-decoration-color var(--hover-time) ease;
@@ -1134,10 +1149,11 @@ body:has(.sheet[open])::after { position: fixed; inset: 0; z-index: 4; content: 
   --chat-preview-width: 160px;
   --chat-preview-height: 100px;
 }
-.chat-run-item pre {
+:is(.chat-run-item, .chat-stage-result-raw) pre {
   margin: 6px 0 8px 20px; padding: 10px 12px; border-radius: 6px; background: var(--lane); color: var(--text);
   overflow: auto; max-height: 240px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; line-height: 1.5; user-select: text;
 }
+.chat-stage-result-raw pre { margin-inline-start: 0; }
 :is(.task-work, .expert-stage-work) .chat-run-item pre {
   white-space: pre;
   overflow-wrap: normal;
