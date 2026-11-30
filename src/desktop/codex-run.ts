@@ -29,7 +29,7 @@ import type { configuredCodex } from "./codex.ts";
 import { requestExecutorAccess } from "./codex-chat.ts";
 import { windowsGuiEvidence } from "./windows-gui.ts";
 import type { CliReply } from "./cli.ts";
-import { CodexRpcRejection, codexRpc, dailyBudgetInterruption, stopCodexProcess, turnControl } from "./codex-rpc.ts";
+import { CodexMalformedMessage, CodexRpcRejection, codexRpc, dailyBudgetInterruption, stopCodexProcess, turnControl } from "./codex-rpc.ts";
 import type { AgentControl } from "./codex-rpc.ts";
 import { CodexTokenUsage, type UsageWriter } from "./codex-token-usage.ts";
 import type { TokenUsageReport } from "../cli/token-usage.ts";
@@ -41,7 +41,14 @@ import { isRoutingDiscoveryFailure } from "./codex-routing-retry.ts";
 
 type Client = NonNullable<Awaited<ReturnType<typeof configuredCodex>>>;
 type Turn = { id: string; status: string; completedAt?: number | null; error?: { message?: string } | null };
-type RunFailure = { reason: string; disconnected?: boolean; interrupted?: boolean; routingDiscoveryFailure?: boolean; unconfirmed?: boolean };
+type RunFailure = {
+  reason: string;
+  malformedMessage?: true;
+  disconnected?: boolean;
+  interrupted?: boolean;
+  routingDiscoveryFailure?: boolean;
+  unconfirmed?: boolean;
+};
 type Run = AgentControl & { threadId: string; completion: Promise<RunFailure | undefined>; recovered?: true };
 type QueuedTurn = {
   clientId: string;
@@ -151,7 +158,7 @@ function writeProbeDetail(output: string): string {
 }
 
 export type ExecutorTask = Pick<Task, "expertId" | "expertTeam" | "expertStage" | "expertStages" | "acceptanceRepair" | "id" | "title" | "description" | "criteria" | "dueDate" | "summary" | "nextStep" | "execution" | "git" | "codexThreadId" | "codexServiceThreads" | "workingDirectory" | "schedule" | "toolGrants"> &
-  { feedback?: string; fullAccess?: boolean };
+  { feedback?: string; fullAccess?: boolean; requireIdleSavedChat?: boolean | "confirmed" };
 
 export { missingCodexThread } from "./codex-queued-turn.ts";
 
@@ -209,8 +216,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   const specialization = lead ? await callCli<Expert[]>(project, ["expert-context"], { ids: [lead] }) : undefined;
   if (specialization && !specialization.ok) throw new Error(specialization.error.message);
   const skills = specialization?.ok
-    ? await leadSkillInstructions(project, task.id, specialization.data[0], plan, "agent",
-      [task.title, task.description, ...task.criteria, task.summary, task.nextStep].join("\n")) : [];
+    ? await leadSkillInstructions(project, task.id, specialization.data[0], plan, "agent") : [];
   const developerInstructions = executorInstructions() + (specialization?.ok ? "\nAssigned expert package for this run:\n" + JSON.stringify(specialization.data) : "") +
     (skills.length ? "\n" + skills.join("\n\n") : "") +
     (plan ? "\n" + leadInstructions + "\nAssigned work plan: " + JSON.stringify(plan) : "") +
@@ -289,7 +295,12 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   }, executorToolTimeoutSeconds);
   let browser: Awaited<ReturnType<typeof openComputerUse>>;
   const closeTools = async () => {
-    try { await browser?.close(); } finally { await mcp.close(); }
+    const closingMcp = mcp.close();
+    try {
+      await browser?.close();
+    } finally {
+      await closingMcp;
+    }
   };
   let child: ChildProcessWithoutNullStreams;
   let runTemp: string | undefined;
@@ -361,7 +372,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     void stop();
     rpc.close();
   }, 60_000);
-  const close = async () => {
+  const close = async (startupError?: unknown) => {
     stages.close();
     stopMail?.();
     clearTimeout(timeout);
@@ -375,6 +386,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     await exited;
     try {
       if (probePending) {
+        const cleanupErrors: Error[] = [];
         for (const root of paths) {
           const directory = join(root, probeDirectory);
           try {
@@ -383,10 +395,19 @@ export async function startCodexRun(client: Client, project: string, cwd: string
             });
             await rmdir(directory);
           } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-              throw new Error("Could not clean up the Codex write probe in " + directory + ".", { cause: error });
+            const cleanupError = error as NodeJS.ErrnoException;
+            if (cleanupError.code !== "ENOENT") {
+              cleanupErrors.push(new Error("Could not clean up the Codex write probe in " + JSON.stringify(directory) +
+                "." + writeProbeDetail(cleanupError.message), { cause: cleanupError }));
             }
           }
+        }
+        if (cleanupErrors.length) {
+          if (startupError instanceof Error) {
+            cleanupErrors.unshift(startupError);
+          }
+          throw new AggregateError(cleanupErrors, cleanupErrors.map(error => error.message).join(" "),
+            { cause: startupError });
         }
       }
     } finally {
@@ -486,6 +507,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
         reason: message,
         unconfirmed: true,
         disconnected: !signal?.aborted && message === "The Codex process closed.",
+        ...(error instanceof CodexMalformedMessage ? { malformedMessage: true } : {}),
       };
     }
     try {
@@ -513,11 +535,13 @@ export async function startCodexRun(client: Client, project: string, cwd: string
       const usage = await tokens.recoverRollout(rolloutPath, threadId, terminal ?? { id: turnId, status: "inProgress" });
       await tokens.save(usage, onTokenUsage);
     };
-    if (budgetStopped) {
+    if (!budgetStopped) {
+      await worklog.drain();
+    }
+    if (budgetStopped || failure?.malformedMessage) {
       // The child and tools have closed. A delayed journal or statistics write must not retain the executor slot.
       void saveUsage().catch(error => console.warn("Could not finish Codex usage reconciliation.", error));
     } else {
-      await worklog.drain();
       await saveUsage();
     }
     if (failure && signal?.aborted && !stopRequested) {
@@ -544,15 +568,25 @@ export async function startCodexRun(client: Client, project: string, cwd: string
       }).catch((error: Error) => {
         throw new Error("Codex could not run the write probe." + writeProbeDetail(error.message));
       });
-      // command/exec uses 124 for its deadline. The helper only sets 0 or 1.
-      if (probe.exitCode === 124) {
+      signal?.throwIfAborted();
+      // Windows MXC can hit the command deadline after the helper has finished and cleaned up.
+      const lateMxcResult = probe.exitCode === 124 && !probe.stderr?.trim() &&
+        process.platform === "win32" && !fullAccess && (client.windowsSandbox ?? "mxc") === "mxc";
+      const confirmed = probe.stdout?.trim().split(/\r?\n/).at(-1) === "taskboard-write-probe ok";
+      if (probe.exitCode === 1 || lateMxcResult) {
+        const failure = writeProbeFileFailure(probe.stdout ?? "", paths);
+        if (failure) {
+          probePending = lateMxcResult;
+          throw new Error(failure);
+        }
+      }
+      const completedDespiteTimeout = lateMxcResult && confirmed;
+      if (probe.exitCode === 124 && !completedDespiteTimeout) {
         throw Object.assign(new Error("Codex write probe timed out after " + writeProbeTimeoutMs / 1000 + " seconds."),
           { code: writeProbeTimeoutCode });
       }
       probePending = false;
-      if (probe.exitCode !== 0) {
-        const failure = probe.exitCode === 1 && writeProbeFileFailure(probe.stdout ?? "", paths);
-        if (failure) throw new Error(failure);
+      if (probe.exitCode !== 0 && !completedDespiteTimeout) {
         const detail = writeProbeDetail(probe.stderr?.trim() || probe.stdout || "");
         if (probe.stderr?.startsWith("MXC launcher: CreateProcessW failed with error code ")) {
           throw new Error("Codex could not start the write probe (launcher exit code " + probe.exitCode + ")." + detail);
@@ -561,7 +595,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
           ? " (0x" + (probe.exitCode >>> 0).toString(16).toUpperCase() + ")" : "";
         throw new Error("Codex write probe process exited with code " + probe.exitCode + windowsCode + "." + detail);
       }
-      if (probe.stdout?.trim().split(/\r?\n/).at(-1) !== "taskboard-write-probe ok") {
+      if (!confirmed) {
         throw new Error("Codex write probe process exited with code 0 without confirming the write check." +
           writeProbeDetail(probe.stderr || probe.stdout || ""));
       }
@@ -571,7 +605,8 @@ export async function startCodexRun(client: Client, project: string, cwd: string
       throw Object.assign(new Error("The queued start belongs to another Codex thread."), { code: "CODEX_START_UNCONFIRMED" });
     }
     type ThreadReply = {
-      thread: { id: string; model?: string; path?: string | null }; model?: string; activePermissionProfile?: { id: string };
+      thread: { id: string; model?: string; path?: string | null; status?: { type: string } };
+      model?: string; activePermissionProfile?: { id: string };
       approvalPolicy?: string; approvalsReviewer?: string;
     };
     const threadOptions = {
@@ -600,6 +635,13 @@ export async function startCodexRun(client: Client, project: string, cwd: string
       }
     }
     started ??= await request<ThreadReply>("thread/start", threadOptions);
+    const savedChatStatus = started.thread.status?.type;
+    if (task.requireIdleSavedChat === "confirmed" && savedChatStatus !== "idle" && savedChatStatus !== "active") {
+      throw new Error("Codex did not confirm that the saved chat is idle.");
+    }
+    if (task.requireIdleSavedChat && savedChatStatus === "active") {
+      throw new Error("The previous Codex turn is still active.");
+    }
     if (started.activePermissionProfile?.id !== profile) {
       throw new Error(fullAccess ? "Codex did not apply full access for this task." : "Codex did not apply the write permissions for this task.");
     }
@@ -632,6 +674,9 @@ export async function startCodexRun(client: Client, project: string, cwd: string
         "У задачи нет отдельной ветки или worktree. Используй сценарий сдачи результата вне Git из инструкции.",
       ] : []),
       "Прочитай актуальную карточку через show " + task.id + " --compact.",
+      ...(existing ? [
+        "При продолжении сверяй сохранённый этап и изменения в рабочей копии. Если исход начатого действия неизвестен, установи его перед повтором.",
+      ] : []),
       ...(localTools.includes(accessTool.name) ? [
         "Если обязательный шаг требует полного доступа ОС, вызови mcp__ai_taskboard__task_request_executor_access и укажи, какую операцию нужно повторить. При одобрении доска сразу применяет доступ к текущему выполнению и продолжает в том же чате.",
         "При отказе запуска обязательного GUI-теста приложи команду и код выхода к запросу доступа. На Windows MXC доска сама проверит создание оконной станции. После отказа повтори запрос только с новыми сведениями.",
@@ -728,7 +773,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   } catch (error) {
     try { worklog.finish(); }
     finally {
-      await close();
+      await close(error);
       await worklog.drain();
       await tokens.save(tokens.finish(true), onTokenUsage);
     }

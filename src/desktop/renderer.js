@@ -239,7 +239,10 @@ function syncBoardNotice(projectChanged) {
   }
   dismissedBoardErrors.delete(project);
   if (!error) {
-    windowNotice(t("worklog.migration_incomplete", migration), ["Worklog", projectName()].filter(Boolean).join(" · "), key);
+    const detail = t("worklog.migration_" + migration.reason, migration);
+    const message = migration.reason === "failed" && migration.code ? detail + " (" + migration.code + ")" : detail;
+    windowNotice(t("worklog.migration_incomplete", { source: migration.source, message }),
+      ["Worklog", projectName()].filter(Boolean).join(" · "), key);
     return;
   }
   const operations = {
@@ -2594,6 +2597,9 @@ function draftComposer() {
     }
   }
   const log = element("div", undefined, "board-chat-log");
+  const savedQuestion = element("section", undefined, "chat-entry chat-coordination board-notification-question");
+  savedQuestion.hidden = true;
+  savedQuestion.tabIndex = -1;
   const dialogueViewport = chatViewport(log);
   log.setAttribute("role", "log");
   log.setAttribute("aria-live", "polite");
@@ -2819,6 +2825,7 @@ function draftComposer() {
     workViewport.remember();
     workPanel.hidden = !show;
     log.hidden = show;
+    savedQuestion.hidden = show || !savedQuestion.hasChildNodes();
     dialogueToggle.setAttribute("aria-pressed", String(!show));
     workToggle.setAttribute("aria-pressed", String(show));
     if (!show) {
@@ -2902,7 +2909,7 @@ function draftComposer() {
   const queue = element("div", undefined, "board-chat-queue");
   queue.setAttribute("role", "list");
   log.append(olderHistory, greeting);
-  chat.append(bar, goalPanel, log, workPanel, queue);
+  chat.append(bar, goalPanel, savedQuestion, log, workPanel, queue);
   const input = element("textarea");
   input.name = "request";
   input.rows = 1;
@@ -3338,6 +3345,23 @@ function draftComposer() {
     }
   };
   editor.updateQuestion(undefined);
+  editor.openNotificationQuestion = (activeQuestion, text) => {
+    openChat();
+    showWork(false);
+    releaseLocalizedTree(savedQuestion);
+    savedQuestion.replaceChildren();
+    savedQuestion.hidden = true;
+    if (activeQuestion) {
+      if (question?.id === activeQuestion.id && questionDialog?.open) return;
+      editor.closeQuestion();
+      questionDialog = managerQuestionDialog(activeQuestion, answer);
+    } else if (text) {
+      editor.closeQuestion();
+      savedQuestion.append(element("span", () => t("notifications.boardQuestion"), "chat-author"), chatText(text, {}));
+      savedQuestion.hidden = false;
+      savedQuestion.focus();
+    }
+  };
   const inputArea = element("div", undefined, "draft-input");
   inputArea.append(input, prompt);
   field.append(quoteDraft.root, add, inputArea, controls, voiceRow, menu, mentions, picker, hint, goalChip, attachments, voiceStatus, progress);
@@ -4965,12 +4989,12 @@ async function showBoardTask(board, id) {
   }
 }
 
-async function showTask(id, dialogue = false) {
+async function showTask(id, dialogue = false, source) {
   const request = ++taskSheetRequest;
   const project = frame.project;
   const refresh = sheet.open && sheetKind === "task" && taskInSheet?.id === id;
   let loading;
-  if (!refresh) {
+  if (!refresh && !source) {
     const preview = frame.board?.tasks.find(task => task.id === id) ??
       frame.board?.archived?.find(task => task.id === id) ?? { id };
     taskInSheet = undefined;
@@ -4982,7 +5006,12 @@ async function showTask(id, dialogue = false) {
     body.scrollTop = 0;
   }
   const result = await api.command("show", id).catch(error => ({ ok: false, error }));
-  if (request !== taskSheetRequest || project !== frame.project || !sheet.open) return;
+  if (request !== taskSheetRequest || project !== frame.project || (!source && !sheet.open)) return;
+  if (source && (!result.ok || (source.task.createdAt && result.data.createdAt !== source.task.createdAt))) {
+    if (sheet.open) sheet.close();
+    windowNotice(t("notifications.taskUnavailable", { id }), "AI Taskboard");
+    return;
+  }
   if (!result.ok) {
     notice(boardError(result.error));
     if (loading) {
@@ -5003,6 +5032,7 @@ async function showTask(id, dialogue = false) {
     return;
   }
   const task = result.data;
+  if (refresh && task.revision < taskInSheet.revision) return;
   const scroll = refresh ? body.scrollTop : 0;
   const previousMail = refresh ? byId("expert-team-mail") : undefined;
   const focusedMail = previousMail?.firstElementChild === document.activeElement;
@@ -5184,11 +5214,16 @@ async function showTask(id, dialogue = false) {
   if (codexAction) actions.append(codexAction);
   body.append(actions);
   const side = byId("task-side");
-  replaceTaskSide(taskChat(task, renderStageWork, discussionHandoff, previousWork, hasReviewStages));
+  const questionSource = source?.kind === "taskQuestion";
+  const sequence = questionSource ? source.questionSequence : undefined;
+  replaceTaskSide(taskChat(task, renderStageWork, discussionHandoff, previousWork, hasReviewStages, sequence));
   side.hidden = false;
   if (dialogue) {
-    side.firstChild.openDialogue();
-    side.querySelector(".task-dialogue").focus({ preventScroll: true });
+    const found = side.firstChild.openDialogue(questionSource);
+    if (!found) {
+      side.querySelector(".task-dialogue").focus({ preventScroll: true });
+      if (questionSource) notice(t("notifications.questionUnavailable"));
+    }
   }
   body.scrollTop = scroll;
   if (focusedMail && !dialogue) {
@@ -6823,6 +6858,31 @@ async function publishToGitHub() {
 
 let notificationRenderKey;
 
+function openNotificationSource({ source, project, boardUnavailable, question }) {
+  const menu = byId("notifications");
+  if (menu.matches(":popover-open")) menu.hidePopover();
+  if (boardUnavailable) {
+    notice(t("notifications.boardUnavailable"));
+    return;
+  }
+  if (project !== frame.project) return;
+  if (source.task) {
+    void showTask(source.task.id, source.kind === "taskQuestion", source);
+    return;
+  }
+  if (sheet.open) sheet.close();
+  if (source.kind === "codexReset") {
+    byId("provider-limits").showPopover({ source: byId("status-limits") });
+  } else if (source.kind === "boardQuestion") {
+    if (archiveView) {
+      archiveView = false;
+      render();
+    }
+    byId("board-composer").firstChild?.openNotificationQuestion(question, source.boardQuestionText);
+    if (!question && !source.boardQuestionText) notice(t("notifications.questionUnavailable"));
+  }
+}
+
 function renderNotifications() {
   const menu = byId("notifications");
   const bell = byId("status-notifications");
@@ -6845,13 +6905,16 @@ function renderNotifications() {
     const label = t("notifications." + notice.kind);
     const title = notice.task ? notice.task.id + " · " + notice.task.title : notice.board ?? label;
     const detail = notice.task ? notice.board + " · " + label : notice.board ? label : "";
-    const read = button("", () => api.readNotification(notice.id), "quiet notification-entry");
-    read.dataset.noticeId = notice.id;
-    read.setAttribute("aria-label", t("notifications.markRead", { title, detail }));
-    read.append(element("strong", title));
-    if (detail) read.append(element("span", detail));
-    read.append(element("span", t("notifications.read")));
-    return read;
+    const row = button("", () => {
+      menu.hidePopover();
+      return api.openNotification(notice.id);
+    }, "quiet notification-entry");
+    row.dataset.noticeId = notice.id;
+    row.setAttribute("aria-label", t("notifications.openSource") + ". " + [title, detail].filter(Boolean).join(". "));
+    row.append(element("strong", title));
+    if (detail) row.append(element("span", detail));
+    row.append(element("span", t("notifications.openSource")));
+    return row;
   });
 
   if (!rows.length) {
@@ -7239,8 +7302,9 @@ function update(next) {
         (task?.acceptanceWaitUnchanged === true && task.acceptanceWait?.fingerprint !== taskInSheet.acceptanceWait?.fingerprint) ||
         Boolean(byId("task-stop-waiting")) !== Boolean(frame.waitingTasks?.includes(taskInSheet.id)) ||
         previousBoard?.settings.reviewMode !== frame.board?.settings.reviewMode ||
-        JSON.stringify(previousBoard?.settings.manualColumns) !== JSON.stringify(frame.board?.settings.manualColumns) || cleaned || (task && (task.revision !== taskInSheet.revision ||
-        (task.historyLength ?? task.history?.length) !== taskInSheet.history.length ||
+        JSON.stringify(previousBoard?.settings.manualColumns) !== JSON.stringify(frame.board?.settings.manualColumns) || cleaned || (task && (
+        task.revision > taskInSheet.revision ||
+        (task.revision === taskInSheet.revision && (task.historyLength ?? task.history?.length) !== taskInSheet.history.length) ||
         String(task.unfinishedDependencies) !== String(taskInSheet.unfinishedDependencies))) ||
         (archived && !task && (archived.status !== taskInSheet.status ||
           (archived.tags && JSON.stringify(archived.tags) !== JSON.stringify(taskInSheet.tags))))) {
@@ -7450,6 +7514,7 @@ sheet.addEventListener("close", () => {
   focusBeforeSheet = undefined;
 });
 api.subscribe(update);
+api.onNotificationSource?.(openNotificationSource);
 api.onChatUpdate(updateChat);
 window.addEventListener("focus", () => {
   const composer = byId("board-composer").firstChild;

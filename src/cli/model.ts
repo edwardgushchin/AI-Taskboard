@@ -21,6 +21,7 @@ export function validDueDate(value: unknown): value is string {
     Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value;
 }
 export type Actor = "agent" | "user" | "manager" | "reviewer";
+export type ReviewSkillAttempt = { agentId: string; sessionId: string };
 export type IntegrationMode = "merge" | "squash";
 export interface BoardTag {
   name: string;
@@ -126,6 +127,7 @@ export interface TaskEvent {
   expertSkillProof?: { phase: "work" | "review"; key?: string; targetHead?: string | null;
     agentId: string; sessionId: string; expertId: string; expertRevision: number; items: Record<string, string>;
     outputs?: Record<string, string> };
+  expertReviewAttempt?: ReviewSkillAttempt & { revision: number; targetHead: string | null };
   expertPhase?: "work" | "review";
   expertWorkRecheck?: true;
   previousStageOutputs?: Record<string, StageOutputSchema>;
@@ -269,6 +271,7 @@ export interface Task {
   codexThreadId?: string;
   codexServiceThreads?: string[];
   codexArchivePending?: string[];
+  codexArchiveRetry?: Record<string, CodexArchiveRetry>;
   goalThreadId?: string;
   managerGoalId?: string;
   managerReadThrough?: number;
@@ -351,9 +354,16 @@ export function boardReviewMode(settings: Pick<BoardSettings, "reviewMode" | "au
   return settings.reviewMode ?? (settings.autoReview === true ? "reviewer" : "human");
 }
 
+export interface CodexArchiveRetry {
+  notBefore: number;
+  delay: number;
+  failure?: string;
+}
+
 export interface ArchiveLink {
   ownerNotices?: { createdAt: string; events: import("./task-messages.ts").TaskNotice[] };
   codexArchivePending?: string[];
+  codexArchiveRetry?: Record<string, CodexArchiveRetry>;
   path: string;
   title: string;
   status: "done" | "cancelled";

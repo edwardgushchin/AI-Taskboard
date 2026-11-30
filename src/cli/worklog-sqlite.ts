@@ -19,12 +19,24 @@ export const worklogMonth = (date = new Date()) => new Intl.DateTimeFormat("sv-S
 }).format(date);
 
 export class WorklogConflict extends Error {
+  readonly id: string;
+
   constructor(id: string) {
     super("WORKLOG_ID_CONFLICT: " + id);
+    this.id = id;
   }
 }
 
 export class WorklogCorrectionError extends Error {}
+
+export class WorklogVerificationError extends Error {
+  readonly id: string;
+
+  constructor(id: string) {
+    super("Worklog migration verification failed: " + id);
+    this.id = id;
+  }
+}
 
 function paths(root: string, month: string) {
   if (!monthPattern.test(month)) throw new Error("Invalid Worklog month.");
@@ -205,15 +217,18 @@ function insertWorklogBlocks(root: string, incoming: WorklogBlock[], options: Wo
     }
   }
   const verifyBlock = (block: WorklogBlock, saved: Record<string, unknown> | undefined) => {
-    const invalid = () => new Error("Worklog migration verification failed: " + block.id);
-    if (typeof saved?.day !== "string" || typeof saved.text !== "string") throw invalid();
+    if (typeof saved?.day !== "string" || typeof saved.text !== "string") {
+      throw new WorklogVerificationError(block.id);
+    }
     if (alternateDigests.has(block.id)) {
-      if (worklogHash(saved.day + "\0" + saved.text) !== alternateDigests.get(block.id)) throw invalid();
+      if (worklogHash(saved.day + "\0" + saved.text) !== alternateDigests.get(block.id)) {
+        throw new WorklogVerificationError(block.id);
+      }
       if (saved.day !== block.day || !sameWorklogMigrationText(saved.text, block.text)) {
         throw new WorklogConflict(block.id);
       }
     } else if (saved.day !== block.day || saved.text !== block.text) {
-      throw invalid();
+      throw new WorklogVerificationError(block.id);
     }
   };
   if (options.replay && missing.length && missing.length !== blocks.length) {

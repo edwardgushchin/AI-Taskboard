@@ -6,7 +6,7 @@ import { TaskboardError } from "./model.ts";
 import { directory, exists, locateBoard, readBinary, readJson, removeFile, withLock, writeAtomic, writeJson } from "./storage.ts";
 import {
   writeWorklogBlocks, readWorklogBlocks, sameWorklogMigrationText, scheduleWorklogArchive,
-  worklogEmptySessionId, worklogHash, WorklogConflict,
+  worklogEmptySessionId, worklogHash, WorklogConflict, WorklogVerificationError,
 } from "./worklog-sqlite.ts";
 import type { WorklogBlock } from "./worklog-sqlite.ts";
 
@@ -14,13 +14,43 @@ const decoder = new TextDecoder("utf-8", { fatal: true });
 const dailyName = /^(\d{4}-\d{2}-\d{2})(?:\.part-([2-9]|[1-9]\d+))?\.md$/;
 const sessionName = /^(\d{4}-\d{2}-\d{2})--((?:[01]\d|2[0-3])[0-5]\d[0-5]\d)--([0-9a-f]{12})\.md$/;
 const dailyMarker = /^<!-- codex-worklog-entry:([0-9a-f]{24}) -->\r?$/gm;
+const dailySessionMarker = /^<!-- codex-worklog-session:[^\s<>]+ turn:[^\s<>]+ -->\r?$/gm;
 const turnMarker = /^<!-- codex-worklog-turn:([0-9a-f]{16}) -->\r?$/gm;
 const snapshotName = "2026-11-17.before-cleanup.md.gz";
 const backupName = /^([0-9a-f]{64})\.md(?:\.gz)?$/;
 const temporaryBackupName = /^\.([0-9a-f]{64}\.md(?:\.gz)?)\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.tmp$/;
 const diaryLockName = /^\.(\d{4}-\d{2}-\d{2})\.lock$/;
 const times = "(?:[01]\\d|2[0-3]):[0-5]\\d";
-const dailyTime = new RegExp("^## (\\d{4}-\\d{2}-\\d{2}) " + times + " [+-]" + times + " — ");
+const dailyHeading = /^##([^\S\r\n\u2028\u2029]+)([^\r\n\u2028\u2029]*)/gm;
+const dailyTime = new RegExp("^(\\d{4}-\\d{2}-\\d{2}) " + times + " [+-]" + times + " — ");
+const plausibleDateSeparator = "\\s*[\\p{Dash}/.]\\s*";
+// These candidates diagnose damaged stamps. Only dailyTime permits an explicit stamp.
+const dailyDateCandidate = new RegExp(
+  "^\\d{4}" + plausibleDateSeparator + "\\d+" + plausibleDateSeparator + "\\d+(?:\\b|(?=_|T\\d))", "iu",
+);
+// Underscores in a date, incomplete dates and alphanumeric fields require clock evidence.
+const clockDateSeparator = "\\s*[\\p{Dash}/._]\\s*";
+const clockSeparator = "(?:[\\s_]+|T)";
+const separatedDailyClock = "(?:" + clockDateSeparator + "[\\da-z]+)?" + clockSeparator;
+// An attached clock needs a third date field with at least one digit.
+const shortDateField = "(?:\\d[\\da-z]?|[a-z]\\d)";
+const attachedDailyClock = clockDateSeparator + shortDateField;
+const punctuatedClockDate = clockDateSeparator + "[\\da-z]+" +
+  "(?:" + separatedDailyClock + "|" + attachedDailyClock + ")";
+// Whitespace alone separates date fields only when both resemble month and day numbers.
+const looseDateSeparator = "(?:" + clockDateSeparator + "|\\s+)";
+const spacedClockDate = looseDateSeparator + shortDateField + looseDateSeparator +
+  shortDateField + clockSeparator + "?";
+// Without separators, use fixed-width numeric fields and require a clock.
+const compactClockDate = looseDateSeparator + "?\\d{2}" + looseDateSeparator +
+  "?\\d{2}" + clockSeparator + "?";
+const fourCharacterYear = "(?=[\\da-z]{0,3}\\d)[\\da-z]{4}";
+const delimitedYear = "(?:\\d+|(?=[\\da-z]{0,3}\\d)[\\da-z]{3,4})";
+const damagedDailyDateCandidate = new RegExp(
+  "^(?:" + delimitedYear + "(?:" + punctuatedClockDate + "|" + spacedClockDate + ")|" +
+    fourCharacterYear + compactClockDate + ")\\d{1,2}\\s*(?::|\\.(?=\\s*\\d))", "iu",
+);
+const dailyClockCandidate = /^\d{1,2}\s*:/;
 const sessionStart = new RegExp(
   "^# Codex Worklog\\r?\\n\\r?\\n- (?:Started|Начат): (\\d{4}-\\d{2}-\\d{2})T(" +
   times + "):([0-5]\\d)(?:[+-]" + times + "|Z)\\r?$", "m",
@@ -29,8 +59,18 @@ const turnTime = new RegExp(
   "^### (?:(\\d{4}-\\d{2}-\\d{2})T" + times + "(?:[+-]" + times + "|Z)|" + times + ") — ",
 );
 
-type Diary = { path: string; day?: string; part?: number; session?: RegExpExecArray; backup?: string };
+type Diary = { path: string; day?: string; part?: number; session?: RegExpExecArray; backup?: { checksum?: string } };
 type Source = Diary & { blocks: WorklogBlock[]; sha256: string; failed?: true };
+export type WorklogMigrationIssue = {
+  source: string;
+  message: string;
+  reason: "filename" | "format" | "timestamp" | "checksum" | "conflict" | "verification" |
+    "orphaned_backup" | "database_invalid" | "database_failed" | "failed";
+  id?: string;
+  code?: string;
+  month?: string;
+};
+class InvalidDailyTimestamp extends Error {}
 const worktreeRoots = [".worktrees", ".taskboard-worktrees", ".tasks/worktrees"];
 
 function removalKey(project: string, path: string) {
@@ -110,9 +150,18 @@ function parseDiary(bytes: Buffer, diary: Diary): WorklogBlock[] {
   const header = /^# Codex Worklog — (\d{4}-\d{2}-\d{2})\r?\n/.exec(text);
   const date = header?.[1];
   if (!diary.session && date && validDay(date) && (!diary.day || date === diary.day)) {
-    return parseBlocks(text, header![0].length, /^## /gm, dailyMarker, block => {
-      const stamp = dailyTime.exec(block);
-      if (stamp?.[1] !== date) throw new Error("Invalid Worklog entry timestamp");
+    return parseBlocks(text, header![0].length, dailyHeading, dailyMarker, (block, heading) => {
+      const [, separator, title] = heading;
+      const allowedSeparator = /^[ \t]+$/.test(separator!);
+      const stamp = dailyTime.exec(title!);
+      if (allowedSeparator && stamp?.[1] === date) return date;
+      if (stamp || dailyDateCandidate.test(title!) || damagedDailyDateCandidate.test(title!) ||
+          dailyClockCandidate.test(title!)) {
+        throw new InvalidDailyTimestamp("Invalid Worklog entry timestamp");
+      }
+      if (!allowedSeparator || !title || [...block.matchAll(dailySessionMarker)].length !== 1) {
+        throw new Error("Unrecognized Worklog entry without a timestamp");
+      }
       return date;
     }, diary.path);
   }
@@ -143,7 +192,7 @@ function parseDiary(bytes: Buffer, diary: Diary): WorklogBlock[] {
 }
 
 function parseBlocks(text: string, headerEnd: number, heading: RegExp, marker: RegExp,
-  dateOf: (block: string) => string, path: string): WorklogBlock[] {
+  dateOf: (block: string, heading: RegExpMatchArray) => string, path: string): WorklogBlock[] {
   heading.lastIndex = headerEnd;
   const headings = text.matchAll(heading);
   let current = headings.next().value;
@@ -152,12 +201,13 @@ function parseBlocks(text: string, headerEnd: number, heading: RegExp, marker: R
   }
   const blocks: WorklogBlock[] = [];
   while (current) {
-    const start = current.index;
+    const matchedHeading = current;
+    const start = matchedHeading.index;
     current = headings.next().value;
     // Trailing blank lines are diary separators. Preserve all other block text.
     const block = text.slice(start, current?.index ?? text.length).replace(/(?<=\n)(?:[ \t]*\r?\n)+$/, "");
     const identities = [...block.matchAll(marker)];
-    const day = dateOf(block);
+    const day = dateOf(block, matchedHeading);
     if (identities.length !== 1 || !validDay(day)) {
       throw new Error("Unrecognized Worklog block in " + basename(path));
     }
@@ -199,12 +249,22 @@ function removeEmpty(path: string) {
 }
 
 function migrateLocked(project: string, root: string, selected?: string[]) {
-  const issues: { source: string; message: string }[] = [];
-  const attempt = (path: string, action: () => void) => {
+  const issues: WorklogMigrationIssue[] = [];
+  const attempt = <T>(path: string, action: () => T, reason: WorklogMigrationIssue["reason"] = "failed") => {
     try {
-      action();
+      return action();
     } catch (error) {
-      issues.push({ source: relative(project, path), message: (error as Error).message });
+      const source = relative(project, path);
+      const { message, code } = error as NodeJS.ErrnoException;
+      if (error instanceof WorklogConflict) {
+        issues.push({ source, message, reason: "conflict", id: error.id });
+      } else if (error instanceof WorklogVerificationError) {
+        issues.push({ source, message, reason: "verification", id: error.id });
+      } else if (error instanceof InvalidDailyTimestamp) {
+        issues.push({ source, message, reason: "timestamp" });
+      } else {
+        issues.push({ source, message, reason, code });
+      }
     }
   };
   const backupRoot = join(root, "markdown-backup");
@@ -247,7 +307,7 @@ function migrateLocked(project: string, root: string, selected?: string[]) {
                     throw new Error("Unrecognized Worklog diary filename");
                   }
                   diaries.push({ path, day, part: Number(daily?.[2] ?? 1), session });
-                });
+                }, "filename");
               }
             });
           }
@@ -265,10 +325,16 @@ function migrateLocked(project: string, root: string, selected?: string[]) {
     if (!exists(backupRoot)) return;
     directory(backupRoot);
     for (const name of readdirSync(backupRoot)) {
-      const backup = backupName.exec(name)?.[1];
+      const checksum = backupName.exec(name)?.[1];
       const path = join(backupRoot, name);
-      if (backup) {
-        diaries.push({ path, backup });
+      if (checksum) {
+        diaries.push({ path, backup: { checksum } });
+        continue;
+      }
+      const session = sessionName.exec(name);
+      const day = session?.[1];
+      if (session && day && validDay(day)) {
+        diaries.push({ path, day, session, backup: {} });
         continue;
       }
       const target = temporaryBackupName.exec(name)?.[1];
@@ -278,7 +344,7 @@ function migrateLocked(project: string, root: string, selected?: string[]) {
         paths.push(path);
         temporaryBackups.set(sha256, paths);
       } else if (/\.md(?:\.gz)?$/i.test(name)) {
-        issues.push({ source: relative(project, path), message: "Unrecognized Worklog backup filename" });
+        issues.push({ source: relative(project, path), message: "Unrecognized Worklog backup filename", reason: "filename" });
       }
     }
   });
@@ -290,13 +356,19 @@ function migrateLocked(project: string, root: string, selected?: string[]) {
     attempt(diary.path, () => {
       const bytes = readBinary(diary.path);
       const sha256 = worklogHash(bytes);
-      if (diary.backup && diary.backup !== sha256) throw new Error("Worklog backup checksum mismatch");
-      // When the original exists it is the authoritative description of this copy.
-      if (diary.backup && sourcesByHash.has(sha256)) return;
-      const blocks = parseDiary(diary.path.endsWith(".gz") ? gunzipSync(bytes) : bytes, diary);
+      const checksum = diary.backup?.checksum;
+      if (checksum && checksum !== sha256) {
+        issues.push({ source: relative(project, diary.path), message: "Worklog backup checksum mismatch", reason: "checksum" });
+        return;
+      }
+      // A checksum copy of an original is cleaned up with that original.
+      if (checksum && sourcesByHash.has(sha256)) return;
+      const blocks = attempt(diary.path, () =>
+        parseDiary(diary.path.endsWith(".gz") ? gunzipSync(bytes) : bytes, diary), "format");
+      if (!blocks) return;
       const source: Source = { ...diary, blocks, sha256 };
       sources.push(source);
-      sourcesByHash.add(sha256);
+      if (!diary.backup) sourcesByHash.add(sha256);
       for (const block of blocks) {
         const prior = seen.get(block.id);
         if (!prior) {
@@ -312,7 +384,7 @@ function migrateLocked(project: string, root: string, selected?: string[]) {
     if (!entry.conflict) continue;
     for (const source of entry.owners) {
       source.failed = true;
-      issues.push({ source: relative(project, source.path), message: new WorklogConflict(id).message });
+      issues.push({ source: relative(project, source.path), message: new WorklogConflict(id).message, reason: "conflict", id });
     }
   }
   const report: { source: string; sha256: string; verified: number; removed: boolean }[] = [];
@@ -341,13 +413,15 @@ function migrateLocked(project: string, root: string, selected?: string[]) {
   }
 
   for (const source of sources) {
-    const copy = backups.get(source.sha256);
+    const copy = source.backup ? undefined : backups.get(source.sha256);
     if (source.failed || (!source.backup && !copy?.originals.has(source.path))) continue;
     attempt(source.path, () => {
       if (worklogHash(readBinary(source.path)) !== source.sha256) throw new Error("Worklog diary changed during migration");
       const groups = Map.groupBy(source.blocks, block => block.day.slice(0, 7));
+      let writingMonth: string | undefined;
       try {
         for (const [month, rows] of groups) {
+          writingMonth = month;
           const blocks = [...new Map(rows.map(block => [block.id, block])).values()];
           const { path: destination, added } = writeWorklogBlocks(root, blocks, {
             verifyIntegrity: true,
@@ -365,6 +439,20 @@ function migrateLocked(project: string, root: string, selected?: string[]) {
         if (error instanceof WorklogConflict && copy && worklogHash(readBinary(source.path)) === source.sha256) {
           copy.originals.delete(source.path);
           if (!copy.originals.size) removeFile(copy.path);
+        }
+        if (writingMonth && !(error instanceof WorklogConflict) && !(error instanceof WorklogVerificationError)) {
+          const { message, code, errcode } = error as NodeJS.ErrnoException & { errcode?: number };
+          // SQLite keeps the primary result code in the low byte of an extended result code.
+          const primaryCode = errcode === undefined ? undefined : errcode & 0xff;
+          const invalid = primaryCode === 11 || primaryCode === 26; // SQLITE_CORRUPT or SQLITE_NOTADB
+          issues.push({
+            source: relative(project, source.path),
+            message,
+            code,
+            month: writingMonth,
+            reason: invalid ? "database_invalid" : "database_failed",
+          });
+          return;
         }
         throw error;
       }
@@ -403,7 +491,11 @@ function migrateLocked(project: string, root: string, selected?: string[]) {
 
   for (const paths of temporaryBackups.values()) {
     for (const path of paths) {
-      issues.push({ source: relative(project, path), message: "Worklog backup has no verified original" });
+      issues.push({
+        source: relative(project, path),
+        message: "Worklog backup has no verified original",
+        reason: "orphaned_backup",
+      });
     }
   }
   for (const [path, day] of diaryLocks) {
