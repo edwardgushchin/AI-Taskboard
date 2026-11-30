@@ -614,7 +614,8 @@ test("manager inbox keeps read team questions replyable and delivers one linked 
   assert.equal(taskQuestionAudience(read()), undefined);
 });
 
-function providerResult(result: object, mode?: "initial" | "handoff", onActivity?: (items: any[]) => void, draft = false, prompt = "{}") {
+function providerResult(result: object, mode?: "initial" | "handoff", onActivity?: (items: any[]) => void,
+  draft = false, prompt = "{}", withTeamMail = true) {
   let options: any;
   let tools: { name: string }[] = [];
   const replyToTask = runInNewContext(stripTypeScriptTypes(source.slice(start, end).replace("export ", "")) + "\nreplyToTask", {
@@ -638,7 +639,7 @@ function providerResult(result: object, mode?: "initial" | "handoff", onActivity
     },
   });
   const pending = replyToTask("profile", "project", {}, prompt, [], () => {}, () => {}, "scratch", 1024,
-    undefined, undefined, undefined, "T-0001", onActivity, mode, false, false, draft);
+    undefined, undefined, undefined, withTeamMail ? "T-0001" : undefined, onActivity, mode, false, false, draft);
   return { pending, options: () => options, tools: () => tools.map(tool => tool.name).filter(Boolean) };
 }
 
@@ -763,7 +764,7 @@ test("discussion streaming decodes JSON strings and saves the first reply timest
   let visible: any[] = [];
   const text = 'Принято: "узкое окно".\nПуть C:\\temp\\new, цвет #FFFFFF.';
   const encoded = JSON.stringify({ text, awaitingAnswer: false });
-  const f = providerResult({ text: encoded }, undefined, items => { visible = items; });
+  const f = providerResult({ text: encoded }, undefined, items => { visible = items; }, false, "{}", false);
   const publish = (value: string) => f.options().onActivity([
     { id: "reply", type: "agentMessage", phase: "final_answer", text: value, at, status: "inProgress" },
   ]);
@@ -775,7 +776,7 @@ test("discussion streaming decodes JSON strings and saves the first reply timest
   assert.equal(visible[0].text, text);
   publish(String.raw`{"text":"Уже видно\u04`);
   assert.equal(visible[0].text, "Уже видно");
-  publish(String.raw`{"awaitingAnswer":false,"text":"Уже видно\u0434"}`);
+  publish(String.raw`{"awaitingAnswer":false,"dialogueAudience":"owner","text":"Уже видно\u0434"}`);
   assert.equal(visible[0].text, "Уже виднод");
   const result = await f.pending;
   assert.equal(result.at, at);
@@ -796,6 +797,52 @@ test("a manager handoff waits for the saved dialogue reply and keeps its source 
   const result = await fixture.pending;
   assert.equal(result.at, at);
   assert.equal(result.text, summary);
+});
+
+test("a normal discussion with team mail holds text before the first tool call", async () => {
+  const at = "2026-11-19T12:34:56.789Z";
+  const text = "Уточните у менеджера, сколько мест предусмотрено для сенсоров.";
+  const encoded = JSON.stringify({
+    text,
+    dialogueAudience: "manager",
+    awaitingAnswer: true,
+    awaitingOwnerAnswer: false,
+    confirmsDraft: false,
+  });
+  let itemsPublished: number | undefined;
+  const fixture = providerResult({ text: encoded }, undefined, items => {
+    itemsPublished = items.length;
+  }, true);
+  assert.equal(fixture.options().onCommentary, undefined);
+  fixture.options().onActivity([
+    { type: "agentMessage", phase: "commentary", text, at },
+    { type: "agentMessage", phase: "final_answer", text: encoded, at },
+  ]);
+  assert.equal(itemsPublished, 0);
+  assert.equal((await fixture.pending).dialogueAudience, "manager");
+});
+
+test("a saved agent reply keeps its dialogue audience independent of the text", t => {
+  const root = mkdtempSync(join(tmpdir(), "task-chat-audience-"));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const store = initializeBoard({ root, directory: join(root, ".tasks"), repository: null }, store => store);
+  const model = "fixture";
+  const effort = "low";
+  let task = store.create(createTask("T-0001", { title: "Dialogue audience" }));
+  for (const [dialogueAudience, text] of [
+    ["manager", "Уточните у менеджера, сколько мест предусмотрено для сенсоров."],
+    ["owner", "Итог: см. https://example.invalid/spec?size=1"],
+  ] as const) {
+    task = addChatMessage(store, task, { text: "Продолжи разбор.", model, effort });
+    const reply = { text, model, effort, actor: "agent", replyTo: task.history.length - 1 };
+    for (const invalid of [" manager", "owner2", null, 1]) {
+      assert.throws(() => addChatMessage(store, task, { ...reply, dialogueAudience: invalid }), { code: "INVALID_INPUT" });
+    }
+    task = addChatMessage(store, task, { ...reply, dialogueAudience });
+    const saved = readTask(store, task.id).history.at(-1);
+    assert.equal(saved?.chat?.dialogueAudience, dialogueAudience);
+    assert.equal(saved?.text, text);
+  }
 });
 
 test("agent reply timestamps reject malformed input before saving and accept a corrected value", t => {

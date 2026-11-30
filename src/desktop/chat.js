@@ -1442,7 +1442,7 @@ function taskChat(task, stages = stageWork(task), discussionHandoff, previousWor
   let latestOwnerQuestion;
   let notificationQuestion;
   const openOwnerQuestions = new Set(task.openOwnerQuestionSequences);
-  let managerQuestions = [];
+  let askedManagerInTurn = false;
   for (const { event, index } of events) {
     const returned = event.actor === "reviewer" && event.action === "request-changes";
     const questionMail = event.action === "coordination" && event.messageKind === "question"
@@ -1450,17 +1450,17 @@ function taskChat(task, stages = stageWork(task), discussionHandoff, previousWor
     const ownerQuestion = event.ownerQuestion || (questionMail?.to === "owner" && questionMail.from !== "owner");
     const selectedQuestion = ownerQuestion && index + 1 === questionSequence && Boolean(event.text?.trim());
     if (event.action === "draft-discussion-running" || (event.action === "chat" && event.actor === "user")) {
-      managerQuestions = [];
+      askedManagerInTurn = false;
     }
     if (questionMail?.to === "manager" && questionMail.from === task.id && event.actor === "agent") {
-      managerQuestions.push(event.text);
+      askedManagerInTurn = true;
     }
-    let repeatedManagerQuestion = false;
+    let managerReply = false;
     if (event.action === "chat" && event.actor === "agent") {
-      // Older discussion replies can paraphrase the question in the preceding team mail.
-      repeatedManagerQuestion = !ownerQuestion && managerQuestions.length > 0 &&
-        (/[?？]/u.test(event.text ?? "") || managerQuestions.some(text => text && event.text?.includes(text)));
-      managerQuestions = [];
+      // Old records have no audience field. The outgoing letter identifies the request turn.
+      const audience = event.chat?.dialogueAudience;
+      managerReply = audience === "manager" || (audience === undefined && !ownerQuestion && askedManagerInTurn);
+      askedManagerInTurn = false;
     }
     const conversation = ["chat", "comment", "questions"].includes(event.action) || returned || ownerQuestion;
     if (event.expertMessage && !ownerQuestion) continue;
@@ -1508,7 +1508,7 @@ function taskChat(task, stages = stageWork(task), discussionHandoff, previousWor
       lastMessage = event;
       lastMessageIndex = index;
     }
-    if (repeatedManagerQuestion) continue;
+    if (managerReply) continue;
     const timestamp = new Date(event.at);
     const eventDay = !event.at || Number.isNaN(+timestamp) ? "" : dayFormat.format(timestamp);
     if (conversation && eventDay && eventDay !== day) {

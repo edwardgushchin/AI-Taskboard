@@ -149,7 +149,9 @@ export interface TaskEvent {
   attachment?: string;
   from?: TaskState;
   to?: TaskState;
-  chat?: ChatSettings & { files?: string[]; usage?: ChatUsage; commentary?: string[]; requestId?: string };
+  chat?: ChatSettings & {
+    files?: string[]; usage?: ChatUsage; commentary?: string[]; requestId?: string; dialogueAudience?: "owner" | "manager";
+  };
   previousCodexThreadId?: string;
   runThreadId?: string;
   run?: RunActivity[];

@@ -278,6 +278,11 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
     throw new TaskboardError("INVALID_INPUT", "Only an agent reply can set a boolean awaitingAnswer state.");
   }
   const awaitingOwnerAnswer = input.awaitingOwnerAnswer;
+  const dialogueAudience = input.dialogueAudience;
+  if (dialogueAudience !== undefined &&
+      (actor !== "agent" || (dialogueAudience !== "owner" && dialogueAudience !== "manager"))) {
+    throw new TaskboardError("INVALID_INPUT", "Only an agent reply can set a dialogue audience.");
+  }
   if (awaitingOwnerAnswer !== undefined &&
       (typeof awaitingOwnerAnswer !== "boolean" || typeof input.awaitingAnswer !== "boolean" ||
         (awaitingOwnerAnswer && !input.awaitingAnswer))) {
@@ -366,9 +371,10 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
     }
     const updated = record(current, "chat", actor, task.status, message);
     const event = updated.history.at(-1)!;
-    if (awaitingOwnerAnswer || requiresChoice) event.ownerQuestion = true;
+    if ((awaitingOwnerAnswer || requiresChoice) && dialogueAudience !== "manager") event.ownerQuestion = true;
     event.chat = {
       ...chat,
+      ...(dialogueAudience !== undefined ? { dialogueAudience } : {}),
       ...(actor === "user" || attachments.length ? { files: attachments.map(attachment => attachment.file) } : {}),
     };
     if (typeof at === "string") event.at = at;
