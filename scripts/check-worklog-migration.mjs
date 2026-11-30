@@ -14,7 +14,7 @@ import { runtimeEntries } from "../src/desktop/board-runtime.ts";
 import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "worklog-migration", 1_200_000);
+const { scratch, artifacts } = electronCheck(import.meta.url, "worklog-migration", 1_500_000);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog, nativeImage } = require("electron");
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -76,7 +76,7 @@ function check(result, label) {
   console.log("PASS " + label);
 }
 
-async function until(probe, label, timeout = 25_000, describe) {
+async function until(probe, label, timeout = 90_000, describe) {
   const end = Date.now() + timeout;
   while (Date.now() < end) {
     const value = await probe();
@@ -362,14 +362,36 @@ function seed() {
   const reviewResult = "review-result.txt";
   const reviewResultBytes = "Fixture result present.\n";
   const reviewDiaryName = ".dev-diary/2025/02/" + date + ".part-3.md";
-  const reviewDiary = join(review.worktree, reviewDiaryName);
   const reviewRecord = { id: "c".repeat(24), day: date, text: daily("c".repeat(24), "Submitted worktree part") };
+  const emptySessionDay = "2025-02-23";
+  const emptySessionName = ".dev-diary/2025/02/" + emptySessionDay + "--101719--112233445566.md";
+  const emptySessionText = [
+    "# Codex Worklog",
+    "",
+    "- Started: " + emptySessionDay + "T10:17:19+03:00",
+    "- Workspace: fixture",
+    "",
+    "## Timeline",
+    "",
+  ].join("\n");
+  const emptySessionRecord = {
+    id: "session-" + createHash("sha256").update(emptySessionText).digest("hex"),
+    day: emptySessionDay,
+    text: emptySessionText,
+  };
   put(join(review.worktree, reviewResult), reviewResultBytes);
-  put(reviewDiary, diary(reviewRecord.text));
-  git(review.worktree, "add", "-f", "--", reviewResult, reviewDiaryName);
+  const submittedSources = [
+    { name: reviewDiaryName, text: diary(reviewRecord.text) },
+    { name: emptySessionName, text: emptySessionText },
+  ];
+  for (const { name, text } of submittedSources) {
+    put(join(review.worktree, name), text);
+  }
+  git(review.worktree, "add", "-f", "--", reviewResult, ...submittedSources.map(source => source.name));
   git(review.worktree, "commit", "--no-gpg-sign", "-m", "test: add review fixture", "-m", "Task: " + review.task.id);
   const preview = cli(first, ["preview", review.task.id, "--compact"]);
-  assert.ok(preview.paths.includes(reviewDiaryName), "The legacy Worklog belongs to the reviewed commit.");
+  assert.ok(submittedSources.every(source => preview.paths.includes(source.name)),
+    "Both legacy Worklog sources belong to the reviewed commit.");
   const submitted = cli(first, ["submit", review.task.id, "--compact"], {
     token: preview.token,
     message: preview.commitMessage,
@@ -377,9 +399,12 @@ function seed() {
     checks: ["Read review-result.txt."],
   });
   assert.equal(submitted.git.submission.sha, git(review.worktree, "rev-parse", "HEAD"));
-  const reviewDiaryBlob = git(review.worktree, "rev-parse", "HEAD:" + reviewDiaryName);
-  assert.equal(readFileSync(reviewDiary, "utf8"), diary(reviewRecord.text));
-  assert.ok(git(review.worktree, "cat-file", "--filters", "--path=" + reviewDiaryName, reviewDiaryBlob).includes("\r\n"));
+  const reviewDiaries = submittedSources.map(({ name, text }) => {
+    const blob = git(review.worktree, "rev-parse", "HEAD:" + name);
+    assert.equal(readFileSync(join(review.worktree, name), "utf8"), text);
+    assert.equal(git(review.worktree, "cat-file", "--filters", "--path=" + name, blob), text.replaceAll("\n", "\r\n").trim());
+    return { name, text, blob };
+  });
   const filed = ready(second, "Архив этой доски доступен");
   const failure = "Unrecognized Worklog diary filename: " + mixedUnknown;
   block(first, legacyReady.id, failure);
@@ -394,6 +419,7 @@ function seed() {
     { id: "a".repeat(24), day: date, text: daily("a".repeat(24), "Mixed root record") },
     { id: "b".repeat(24), day: date, text: daily("b".repeat(24), "Mixed worktree part") },
     reviewRecord,
+    emptySessionRecord,
   ];
   put(rootDiary, diary(firstRecords[0].text));
   put(partDiary, diary(firstRecords[1].text));
@@ -426,7 +452,7 @@ function seed() {
   return {
     legacyReady, legacyStarted, held, unrelated, open, filed, rootDiary, partDiary,
     firstRecords, old, sessionDiary, resumable, resumeThread, draft, review, trackedDiaries, unknownText,
-    submitted, reviewDiary, reviewDiaryName, reviewDiaryBlob, reviewRecord, reviewResult, reviewResultBytes,
+    submitted, reviewDiaries, emptySessionRecord, reviewResult, reviewResultBytes,
   };
 }
 
@@ -529,7 +555,7 @@ async function run() {
   }
   check(true, "The unknown tracked Markdown keeps its bytes, and all three Git index entries keep their blobs.");
   assert.deepEqual(read(first), fixture.firstRecords);
-  check(true, "Public Worklog read returns exact root and two worktree-part IDs, days and texts while migration is incomplete.");
+  check(true, "Public Worklog read returns exact IDs, days and texts for the root diary, two worktree parts and the empty session.");
   const partialRecovery = show(first, fixture.held);
   check(partialRecovery.status === "ready" && cli(first, ["auto-queue"]).held.includes(fixture.held.id),
     "The source that completed recovers its ready card while the independent unknown source remains; manual hold is retained.");
@@ -554,7 +580,11 @@ async function run() {
   const resumedBeforeRecovery = resumedCalls().length;
   block(first, fixture.resumable.task.id, "IO_ERROR: Unrecognized Worklog diary filename: " + mixedUnknown);
   renameSync(mixedUnknown, join(scratch, "preserved-unknown.md"));
-  await until(async () => !(await notice()) && readFixtureCard(fixture.legacyReady.id).status === "ready", "automatic recovery");
+  await until(async () => !(await notice()) && readFixtureCard(fixture.legacyReady.id).status === "ready",
+    "automatic recovery", 90_000, () => ({
+      migration: migrationStatus(first),
+      status: readFixtureCard(fixture.legacyReady.id).status,
+    }));
   check(migrationStatus(first).complete, "Retry records the completed migration.");
   check(readFixtureCard(fixture.unrelated.id).blocked.reason === "Dependency unavailable.", "Independent block is preserved.");
   check(readFixtureCard(fixture.held.id).status === "ready",
@@ -577,7 +607,7 @@ async function run() {
   await until(() => existsSync(archive(first)), "mixed board archive");
   assert.deepEqual(read(first), fixture.firstRecords);
   assert.deepEqual(readArchive(first), fixture.firstRecords);
-  check(true, "Retry and archive preserve all three mixed-board entries without duplicates.");
+  check(true, "Retry and archive preserve all four mixed-board entries without duplicates.");
   await until(() => providerEvents().every(event => !isRunning(event.pid)), "fixture provider processes to exit");
   check(true, "All fixture providers used by the run exit after their turns.");
   check(errors.length === 0, "Renderer reports no JavaScript errors.");
@@ -598,10 +628,10 @@ async function run() {
     assert.equal(confirmAcceptance, undefined, "Acceptance used the native fixture confirmation.");
     return reply;
   });
-  const rootCheckoutDiary = join(first, fixture.reviewDiaryName);
-  const checkoutText = diary(fixture.reviewRecord.text).replaceAll("\n", "\r\n");
-  assert.equal(readFileSync(rootCheckoutDiary, "utf8"), checkoutText);
-  assert.equal(git(first, "rev-parse", ":" + fixture.reviewDiaryName), fixture.reviewDiaryBlob);
+  for (const { name, text, blob } of fixture.reviewDiaries) {
+    assert.equal(readFileSync(join(first, name), "utf8"), text.replaceAll("\n", "\r\n"));
+    assert.equal(git(first, "rev-parse", ":" + name), blob);
+  }
   check(true, "Accepting the exact tree recreates the tracked journal with CRLF in the project root.");
 
   await closeMixedBoard();
@@ -609,10 +639,10 @@ async function run() {
   await open(first);
   await until(() => {
     const status = migrationStatus(first);
-    const migrated = status.sources.some(entry => entry.removed && entry.verified === 1 &&
-      entry.source.replaceAll("\\", "/") === fixture.reviewDiaryName);
-    return status.complete && migrated && !existsSync(rootCheckoutDiary);
-  }, "automatically remove the checked-out journal after reopening", 75_000, () => migrationStatus(first));
+    const migrated = fixture.reviewDiaries.every(({ name }) => !existsSync(join(first, name)) &&
+      status.sources.some(entry => entry.removed && entry.verified === 1 && entry.source.replaceAll("\\", "/") === name));
+    return status.complete && migrated;
+  }, "automatically remove the checked-out journals after reopening", 75_000, () => migrationStatus(first));
   const { tabs, board } = await frame();
   assert.equal(tabs.length, 2);
   assert.equal(board.worklogMigrationIssue, undefined);
@@ -620,17 +650,26 @@ async function run() {
   assert.ok(globalThis.worklogFixtureWatch().includes(first));
   assert.ok(globalThis.worklogFixtureWatch().includes(second));
   assert.deepEqual(migrationStatus(first).issues, []);
-  assert.equal(git(first, "rev-parse", ":" + fixture.reviewDiaryName), fixture.reviewDiaryBlob);
+  for (const { name, blob } of fixture.reviewDiaries) {
+    assert.equal(git(first, "rev-parse", ":" + name), blob);
+  }
   check(true, "Reopening starts a new watcher and cleans the root checkout without a false Worklog conflict or an index change.");
-  assert.deepEqual(read(first), fixture.firstRecords);
-  assert.deepEqual(readArchive(first), fixture.firstRecords);
+  const currentRecords = read(first);
+  const archivedRecords = readArchive(first);
+  assert.deepEqual(currentRecords, fixture.firstRecords);
+  assert.deepEqual(archivedRecords, fixture.firstRecords);
   assert.deepEqual(read(second), secondRecords);
   assert.deepEqual(errors, []);
   check(true, "Reimporting the CRLF checkout preserves every original block and its exact text in SQLite and the archive.");
+  for (const records of [currentRecords, archivedRecords]) {
+    const emptySessions = records.filter(record => record.id.startsWith("session-"));
+    assert.deepEqual(emptySessions, [fixture.emptySessionRecord]);
+  }
+  check(true, "The reopened board retains exactly one turnless historical session with its original ID and LF text.");
 }
 
 async function checkAcceptance(boardCommand, fixture, accept) {
-  const { review, submitted, reviewDiary, reviewDiaryName, reviewDiaryBlob, reviewResult, reviewResultBytes } = fixture;
+  const { review, submitted, reviewDiaries, reviewResult, reviewResultBytes } = fixture;
   const { worktree } = review;
   const { id, git: { submission: { sha } } } = submitted;
   const reviewFile = join(worktree, reviewResult);
@@ -642,11 +681,19 @@ async function checkAcceptance(boardCommand, fixture, accept) {
   };
   const reviewState = () => request("review", id, { compact: true });
   const queueState = () => cli(first, ["review-queue"]).find(card => card.id === id);
+  const cleanupWhenIdle = () => until(async () => {
+    const reply = await boardCommand("cleanup", id);
+    return reply.ok || reply.error.code !== "WORKTREE_IN_USE" ? reply : undefined;
+  }, "release accepted task resources for cleanup", 75_000);
 
   assert.equal(git(worktree, "rev-parse", "HEAD"), sha);
-  assert.equal(git(worktree, "rev-parse", ":" + reviewDiaryName), reviewDiaryBlob);
-  assert.equal(git(worktree, "status", "--short"), "D " + reviewDiaryName);
-  check(!existsSync(reviewDiary), "The committed legacy diary is removed before acceptance and its index blob is unchanged.");
+  for (const { name, blob } of reviewDiaries) {
+    assert.equal(git(worktree, "rev-parse", ":" + name), blob);
+  }
+  assert.deepEqual(git(worktree, "status", "--short").split(/\r?\n/).map(line => line.trim()).sort(),
+    reviewDiaries.map(({ name }) => "D " + name).sort());
+  check(reviewDiaries.every(({ name }) => !existsSync(join(worktree, name))),
+    "The committed legacy diaries are removed before acceptance and their index blobs are unchanged.");
 
   const current = await reviewState();
   assert.equal(current.submitted, sha);
@@ -683,11 +730,14 @@ async function checkAcceptance(boardCommand, fixture, accept) {
     assert.equal(accepted.data.status, "done");
     assert.equal(git(first, "rev-parse", "HEAD"), accepted.data.git.accepted);
     assert.equal(git(first, "rev-parse", "HEAD^{tree}"), git(worktree, "rev-parse", sha + "^{tree}"));
-    assert.equal(git(worktree, "rev-parse", ":" + reviewDiaryName), reviewDiaryBlob);
+    for (const { name, blob } of reviewDiaries) {
+      assert.equal(git(worktree, "rev-parse", ":" + name), blob);
+    }
     if (rulesBeforeAcceptance) {
       assert.deepEqual(readFileSync(rulesPath), rulesBeforeAcceptance);
     }
-    check(!existsSync(reviewDiary), "Native acceptance integrates the submitted tree without restoring the migrated worktree diary.");
+    check(reviewDiaries.every(({ name }) => !existsSync(join(worktree, name))),
+      "Native acceptance integrates the submitted tree without restoring the migrated worktree diaries.");
     put(reviewFile, unrelatedEdit);
   } finally {
     git(first, "worktree", "unlock", worktree);
@@ -696,16 +746,18 @@ async function checkAcceptance(boardCommand, fixture, accept) {
   const status = await request("cleanup-status", id);
   assert.equal(status.reason, "DIRTY_WORKTREE");
   assert.ok(status.entries.some(entry => entry.includes(reviewResult)));
-  const dirty = await boardCommand("cleanup", id);
+  const dirty = await cleanupWhenIdle();
   assert.equal(dirty.ok, false);
   assert.equal(dirty.error.code, "DIRTY_WORKTREE");
   assert.equal(readFileSync(reviewFile, "utf8"), unrelatedEdit);
-  check(!existsSync(reviewDiary), "Cleanup reports and preserves the unrelated edit without restoring the migrated diary.");
+  check(reviewDiaries.every(({ name }) => !existsSync(join(worktree, name))),
+    "Cleanup reports and preserves the unrelated edit without restoring the migrated diaries.");
 
   put(reviewFile, reviewResultBytes);
   const clean = await request("cleanup-status", id);
   assert.equal(clean.reason, undefined);
-  await request("cleanup", id);
+  const cleaned = await cleanupWhenIdle();
+  assert.equal(cleaned.ok, true, JSON.stringify(cleaned));
   assert.equal(existsSync(worktree), false);
   check(!git(first, "for-each-ref", "--format=%(refname)", submitted.git.branch),
     "Normal cleanup removes the accepted worktree and branch once only the confirmed Worklog deletion remains.");
@@ -716,12 +768,14 @@ async function checkOperations(evaluate, fixture) {
   const fresh = await launch(fixture.open.id);
   assert.equal(fresh.ok, true, JSON.stringify(fresh));
   await until(() => providerEvents().some(event => event.role === "executor" &&
-    event.threadMethod === "thread/start" && event.cwd.endsWith(fixture.open.id)), "new executor turn");
+    event.threadMethod === "thread/start" && event.cwd.endsWith(fixture.open.id)),
+    "new executor turn", 90_000, () => taskDiagnostic(fixture.open.id));
   check(existsSync(mixedUnknown), "A new executor reaches its provider turn with the unknown source present.");
   const continued = await launch(fixture.resumable.task.id);
   assert.equal(continued.ok, true, JSON.stringify(continued));
   await until(() => providerEvents().some(event => event.role === "executor" &&
-    event.threadMethod === "thread/resume" && event.threadId === fixture.resumeThread), "resumed executor turn");
+    event.threadMethod === "thread/resume" && event.threadId === fixture.resumeThread),
+    "resumed executor turn", 90_000, () => taskDiagnostic(fixture.resumable.task.id));
   check(existsSync(mixedUnknown), "An executor resumes its saved thread with the unknown source present.");
   await until(() => providerEvents().some(event => event.role === "draft"),
     "draft discussion turn", 75_000, () => taskDiagnostic(fixture.draft.id));

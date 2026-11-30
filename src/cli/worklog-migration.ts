@@ -4,7 +4,10 @@ import { gunzipSync } from "node:zlib";
 import { gitBlob } from "./git.ts";
 import { TaskboardError } from "./model.ts";
 import { directory, exists, locateBoard, readBinary, readJson, removeFile, withLock, writeAtomic, writeJson } from "./storage.ts";
-import { writeWorklogBlocks, readWorklogBlocks, sameWorklogMigrationText, scheduleWorklogArchive, worklogHash, WorklogConflict } from "./worklog-sqlite.ts";
+import {
+  writeWorklogBlocks, readWorklogBlocks, sameWorklogMigrationText, scheduleWorklogArchive,
+  worklogEmptySessionId, worklogHash, WorklogConflict,
+} from "./worklog-sqlite.ts";
 import type { WorklogBlock } from "./worklog-sqlite.ts";
 
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -133,7 +136,7 @@ function parseDiary(bytes: Buffer, diary: Diary): WorklogBlock[] {
     first.text = text.slice(0, text.indexOf(first.text, end)) + first.text;
   } else {
     // A session could be initialized and closed before writing any turns.
-    blocks.push({ id: "session-" + worklogHash(text), day, text });
+    blocks.push({ id: worklogEmptySessionId(text), day, text });
   }
   return blocks;
 }

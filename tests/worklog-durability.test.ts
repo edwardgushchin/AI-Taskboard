@@ -10,7 +10,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { boardWorklog, worklogStorage } from "../src/desktop/board-worklog.ts";
 import { migrateWorklog, readProjectWorklog, removeMigratedWorklog } from "../src/cli/worklog-migration.ts";
-import { archiveWorklog, readWorklogBlocks, worklogHash, worklogMonth } from "../src/cli/worklog-sqlite.ts";
+import { archiveWorklog, readWorklogBlocks, worklogHash, worklogMonth, writeWorklogBlocks } from "../src/cli/worklog-sqlite.ts";
 import { backgroundWorklog } from "../src/desktop/worklog-background.ts";
 
 function fixture(t: TestContext) {
@@ -167,6 +167,58 @@ test("migration preserves the first stored line endings and rejects genuine conf
   assert.equal(migrateWorklog(root).complete, true);
   assert.equal(existsSync(dir), false);
   assert.deepEqual(readWorklogBlocks(journal), [original, { id: secondId, day: "2026-11-12", text: second }]);
+});
+
+test("legacy sessions without turns keep one identity across checkout line endings", async t => {
+  const day = "2026-11-12";
+  const filename = day + "--194800--1234567890ab.md";
+  const lf = [
+    "# Codex Worklog",
+    "",
+    "- Started: 2026-11-12T19:48:00+03:00",
+    "- Workspace: `fixture`",
+    "",
+    "## Timeline",
+    "",
+  ].join("\n");
+  const crlf = lf.replaceAll("\n", "\r\n");
+  const stableId = "session-" + worklogHash(lf);
+  const oldId = "session-" + worklogHash(crlf);
+  const cases = [
+    { first: lf, checkout: crlf, id: stableId, previousMigration: false },
+    { first: crlf, checkout: lf, id: stableId, previousMigration: false },
+    { first: crlf, checkout: lf, id: oldId, previousMigration: true },
+  ];
+  for (const { first, checkout, id, previousMigration } of cases) {
+    const root = fixture(t);
+    const journal = join(root, ".tasks", "worklog");
+    const month = join(root, ".dev-diary", "2026", "11");
+    const source = join(month, filename);
+    const expected = [{ id, day, text: first }];
+    if (previousMigration) {
+      mkdirSync(journal);
+      writeWorklogBlocks(journal, expected);
+      await archiveWorklog(journal, "2026-12");
+      assert.equal(existsSync(join(journal, "2026-11.sqlite.gz")), true);
+    } else {
+      mkdirSync(month, { recursive: true });
+      writeFileSync(source, first);
+      const imported = migrateWorklog(root);
+      assert.deepEqual(imported.issues, []);
+      assert.equal(imported.months[0]?.added, 1);
+      assert.equal(existsSync(source), false);
+    }
+    assert.deepEqual(readWorklogBlocks(journal), expected);
+
+    mkdirSync(month, { recursive: true });
+    writeFileSync(source, checkout);
+    const repeated = migrateWorklog(root);
+    assert.equal(repeated.complete, true);
+    assert.deepEqual(repeated.issues, []);
+    assert.equal(repeated.months[0]?.added, 0);
+    assert.equal(existsSync(source), false);
+    assert.deepEqual(readWorklogBlocks(journal), expected);
+  }
 });
 
 test("mixed migration keeps rejected sources and imports historical turn formats across months", async t => {

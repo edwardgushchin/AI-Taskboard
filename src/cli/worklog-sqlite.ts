@@ -144,8 +144,20 @@ type WorklogInsertOptions = {
   allowCheckoutLineEndings?: boolean;
 };
 
+function normalizeWorklogLineEndings(text: string) {
+  return text.replaceAll("\r\n", "\n");
+}
+
 export function sameWorklogMigrationText(left: string, right: string) {
-  return left === right || left.replaceAll("\r\n", "\n") === right.replaceAll("\r\n", "\n");
+  return left === right || normalizeWorklogLineEndings(left) === normalizeWorklogLineEndings(right);
+}
+
+function rawEmptySessionId(text: string) {
+  return "session-" + worklogHash(text);
+}
+
+export function worklogEmptySessionId(text: string) {
+  return rawEmptySessionId(normalizeWorklogLineEndings(text));
 }
 
 // Ignore the delivery time on a retry. Keep the original bytes in the monthly database.
@@ -154,14 +166,25 @@ function identityDigest(text: string) {
 }
 
 // Caller holds the journal lock. The catalog and monthly writes commit together.
-function insertWorklogBlocks(root: string, blocks: WorklogBlock[], options: WorklogInsertOptions, prepared?: PreparedMonth) {
-  const month = blocks[0]?.day.slice(0, 7);
-  if (!month || blocks.some(block => block.day.slice(0, 7) !== month)) {
+function insertWorklogBlocks(root: string, incoming: WorklogBlock[], options: WorklogInsertOptions, prepared?: PreparedMonth) {
+  const month = incoming[0]?.day.slice(0, 7);
+  if (!month || incoming.some(block => block.day.slice(0, 7) !== month)) {
     throw new Error("Expected one Worklog month per transaction.");
   }
   const { live, archive } = paths(root, month);
   using db = catalog(root);
   const find = db.prepare("SELECT month, digest, exact_digest FROM identities WHERE id = ?");
+  const blocks = incoming.map(block => {
+    if (!options.allowCheckoutLineEndings || !block.id.startsWith("session-") ||
+        block.id !== worklogEmptySessionId(block.text) || find.get(block.id)) return block;
+    // A previous migration may have registered the ID from the original
+    // checkout bytes. Verify the existing row without rewriting its ID or text.
+    const crlf = normalizeWorklogLineEndings(block.text).replaceAll("\n", "\r\n");
+    for (const id of new Set([rawEmptySessionId(block.text), rawEmptySessionId(crlf)])) {
+      if (id !== block.id && find.get(id)) return { ...block, id };
+    }
+    return block;
+  });
   const missing: WorklogBlock[] = [];
   const alternateDigests = new Map<string, unknown>();
   let previousMonth = month;
