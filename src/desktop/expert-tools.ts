@@ -331,8 +331,8 @@ export function phaseStageReporter(project: string, phase: "work" | "review", id
       }
       const parentTasks = child === lead ? (id ? new Set([id]) : undefined) : child && childTasks.get(child);
       function bindChild(childId: string) {
-        if (!codexThreadPattern.test(childId)) return;
         children.set(childId, childId);
+        if (!codexThreadPattern.test(childId)) return;
         if (parentTasks && !childTasks.has(childId)) childTasks.set(childId, new Set(parentTasks));
         schedule();
       }
@@ -380,9 +380,11 @@ export function phaseStageReporter(project: string, phase: "work" | "review", id
       if (input.state === "running" && updated.data.run?.agentId) {
         assigned.set(key, updated.data.run.agentId);
         const child = updated.data.run.agentId;
-        const tasks = childTasks.get(child) ?? new Set<string>();
-        tasks.add(taskId);
-        childTasks.set(child, tasks);
+        if (codexThreadPattern.test(child)) {
+          const tasks = childTasks.get(child) ?? new Set<string>();
+          tasks.add(taskId);
+          childTasks.set(child, tasks);
+        }
         for (const item of activity.get(child)?.values() ?? []) {
           saveActivity({ ...item, id: child + ":" + item.id, stageChild: true }, new Set([taskId]));
         }
