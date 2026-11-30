@@ -10,7 +10,7 @@ import { electronCheck } from "./electron-check.mjs";
 import { readBoardProjectRules } from "../src/cli/board-agents.ts";
 
 const live = process.argv.includes("--live");
-const { scratch, artifacts } = electronCheck(import.meta.url, "project-rules-manager", live ? 300_000 : 90_000);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "project-rules-manager", live ? 300_000 : 90_000);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow } = require("electron");
 const { transformSync } = require("esbuild");

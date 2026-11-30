@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { readReviewerChatPage, withReviewerChat } from "../src/desktop/reviewer-chat.ts";
 import { electronCheck, localizationFixture } from "./electron-check.mjs";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "task-work", 90_000, [[], ["--restart"]]);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "task-work", 90_000, [[], ["--restart"]]);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, nativeTheme } = require("electron");
 const root = fileURLToPath(new URL("../", import.meta.url));

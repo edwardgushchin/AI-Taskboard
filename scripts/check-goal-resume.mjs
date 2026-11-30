@@ -12,7 +12,7 @@ import { goalMessages, saveManagerHistory, sendGoalMessage } from "../src/deskto
 import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "goal-resume", 90_000, [[], ["--restart"]]);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "goal-resume", 90_000, [[], ["--restart"]]);
 const { app, BrowserWindow, ipcMain } = await import("electron");
 const require = createRequire(import.meta.url);
 const { transformSync } = require("esbuild");

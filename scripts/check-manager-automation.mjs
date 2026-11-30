@@ -11,7 +11,7 @@ import { electronCheck } from "./electron-check.mjs";
 import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import { registerRuntime } from "../src/desktop/board-runtime.ts";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "manager-automation", 120_000);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "manager-automation", 120_000);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow } = require("electron");
 const { transformSync } = require("esbuild");

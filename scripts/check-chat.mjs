@@ -16,7 +16,7 @@ const script = fileURLToPath(import.meta.url);
 const root = resolve(dirname(script), "..");
 const noticesCheck = process.argv.includes("--manager-notices");
 const phases = noticesCheck ? [[], ["--reopen-dialogue"]] : process.argv.includes("--artifact-links") ? [["--live-artifacts"], ["--reopen-artifacts"]] : [[]];
-const { scratch, artifacts, keepArtifacts } = electronCheck(import.meta.url, "chat", 150_000, phases);
+const { scratch, artifacts, keepArtifacts } = await electronCheck(import.meta.url, "chat", 150_000, phases);
 const { app, BrowserWindow, nativeTheme, ipcMain } = await import("electron");
 const option = name => { const index = process.argv.indexOf(name); return index < 0 ? undefined : process.argv[index + 1]; };
 const profile = join(scratch, "profile");

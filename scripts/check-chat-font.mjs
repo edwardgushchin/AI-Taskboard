@@ -4,7 +4,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts, keepArtifacts } = electronCheck(import.meta.url, "chat-font", 60_000);
+const { scratch, artifacts, keepArtifacts } = await electronCheck(import.meta.url, "chat-font", 60_000);
 assert.equal(process.platform, "win32", "Run this check on Windows to verify Segoe UI");
 const { app, nativeTheme } = await import("electron");
 const profile = join(scratch, "profile");

@@ -13,7 +13,7 @@ import { electronCheck } from "./electron-check.mjs";
 
 const baseline = process.argv.includes("--baseline");
 const phases = baseline ? [["--first"]] : [["--first"], ["--restart"]];
-const { scratch, artifacts } = electronCheck(import.meta.url, "manager-recovery", 110_000, phases);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "manager-recovery", 110_000, phases);
 const { app, BrowserWindow, nativeImage } = await import("electron");
 const require = createRequire(import.meta.url);
 const node = process.env.TASKBOARD_CHECK_NODE;

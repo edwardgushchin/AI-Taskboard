@@ -14,7 +14,7 @@ import { checkTaskChatSend } from "./check-task-chat-send.mjs";
 
 const sendCheck = process.argv.includes("--send-check");
 const restoredImageCheck = process.argv.includes("--restored-image");
-const { scratch, artifacts } = electronCheck(import.meta.url, "task-bubbles", 120000,
+const { scratch, artifacts } = await electronCheck(import.meta.url, "task-bubbles", 120000,
   sendCheck || restoredImageCheck ? [[]] : [["--first"], ["--restart"]]);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog, nativeImage, nativeTheme } = require("electron");

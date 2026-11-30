@@ -16,7 +16,7 @@ import { registerRuntime, runtimeEntries } from "../src/desktop/board-runtime.ts
 const returnCheck = process.argv.includes("--return-to-draft-only");
 const slotsCheck = process.argv.includes("--board-slots-only");
 const restart = process.argv.includes("--verify-return-restart");
-const { scratch, artifacts } = electronCheck(import.meta.url, "active-agents", 120_000,
+const { scratch, artifacts } = await electronCheck(import.meta.url, "active-agents", 120_000,
   returnCheck ? [[], ["--verify-return-restart"]] : [[]]);
 void (async () => {
 const require = createRequire(import.meta.url);

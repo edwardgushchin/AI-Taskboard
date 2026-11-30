@@ -19,7 +19,7 @@ const checks = ["push-review", "push-accept", "approval", "advanced-target", "hu
   "report-recovered-invalid", "report-recovered-valid"];
 const requested = process.argv.find(arg => arg.startsWith("--scenario="))?.slice("--scenario=".length);
 if (requested && ![...checks, "report-baseline"].includes(requested)) throw new Error("Unknown review queue scenario: " + requested);
-const { scratch, artifacts } = electronCheck(import.meta.url, "reviewer-queue", requested?.startsWith("report-") ? 360_000 : 240_000,
+const { scratch, artifacts } = await electronCheck(import.meta.url, "reviewer-queue", requested?.startsWith("report-") ? 360_000 : 240_000,
   (requested ? [requested] : checks).map(name => [name]));
 const scenario = process.argv.at(-1);
 const ownerScenario = scenario === "owner-requirements";

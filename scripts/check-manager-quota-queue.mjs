@@ -10,7 +10,7 @@ import { codexLimitSnapshot } from "../src/desktop/provider-limits.ts";
 import { electronCheck } from "./electron-check.mjs";
 
 const restartOnly = process.argv.includes("--restart-only");
-const { scratch, artifacts } = electronCheck(import.meta.url, "manager-quota-queue",
+const { scratch, artifacts } = await electronCheck(import.meta.url, "manager-quota-queue",
   restartOnly ? 180_000 : 120_000, [["save"], ["resume"]]);
 const saving = process.argv.at(-1) === "save";
 const require = createRequire(import.meta.url);

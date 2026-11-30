@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { electronCheck } from './electron-check.mjs';
 
-const { scratch, artifacts } = electronCheck(import.meta.url, 'chat-digests', 180_000);
+const { scratch, artifacts } = await electronCheck(import.meta.url, 'chat-digests', 180_000);
 const { app, clipboard, nativeTheme } = await import('electron');
 mkdirSync(join(scratch, 'profile'));
 app.setPath('userData', join(scratch, 'profile'));

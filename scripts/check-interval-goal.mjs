@@ -12,7 +12,7 @@ import { sendGoalMessage } from "../src/desktop/manager-history.ts";
 import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "interval-goal", 180_000, [[], ["--restart"]]);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "interval-goal", 180_000, [[], ["--restart"]]);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog } = require("electron");
 const { transformSync } = require("esbuild");
