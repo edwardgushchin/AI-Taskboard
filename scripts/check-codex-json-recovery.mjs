@@ -11,21 +11,25 @@ import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-dra
 import { electronCheck } from "./electron-check.mjs";
 
 const baseline = "9448d5d36d27f231088497c91103f5e4ef542eed";
-const { scratch, artifacts } = electronCheck(import.meta.url, "codex-json-recovery", 780_000, [
-  ["--baseline"], ["--patched"],
-]);
+const scenarios = ["baseline", "valid", "temporary", "persistent", "saved-stage", "missing-chat", "active-turn"];
+const { scratch, artifacts } = electronCheck(
+  import.meta.url, "codex-json-recovery", 420_000,
+  scenarios.map(scenario => ["--fixture=" + scenario]),
+);
 const { app, BrowserWindow, nativeImage } = await import("electron");
-const initial = process.argv.includes("--baseline");
+const scenario = process.argv.find(arg => arg.startsWith("--fixture="))?.slice("--fixture=".length);
+assert.ok(scenarios.includes(scenario));
+const initial = scenario === "baseline";
 const require = createRequire(import.meta.url);
 const node = process.env.TASKBOARD_CHECK_NODE;
 const sourceRoot = fileURLToPath(new URL("..", import.meta.url));
 const cliPath = join(sourceRoot, "src", "cli", "main.ts");
-const project = join(scratch, initial ? "board-before" : "board-after");
-const profile = join(scratch, initial ? "profile-before" : "profile-after");
-const providerFile = join(scratch, "json-provider.cjs");
+const project = join(scratch, "board-" + scenario);
+const profile = join(scratch, "profile-" + scenario);
+const providerFile = join(project, "json-provider.cjs");
 const trace = join(project, "provider-trace.jsonl");
 const fixtureFile = join(project, "fixtures.json");
-const baselineResult = join(scratch, "baseline-result.txt");
+const resultPath = scenario => join(scratch, scenario + "-result.json");
 const oldFailure = "Unterminated string in JSON at position 2711 (line 1 column 2712)";
 const savedText = "Сохранено один раз. \"Кавычки\", обратная косая черта \\ и 🚀.\n";
 const completedFixture = "Проверка стенда завершена.";
@@ -56,7 +60,7 @@ function provider() {
   const { join } = require("node:path");
   const { createInterface } = require("node:readline");
   const [trace, fixtureFile, cliPath, project, ...flags] = process.argv.slice(2);
-  const { cases, savedText, completedFixture } = JSON.parse(readFileSync(fixtureFile, "utf8"));
+  const { target, savedText, completedFixture } = JSON.parse(readFileSync(fixtureFile, "utf8"));
   let cwd;
   let threadId;
 
@@ -75,32 +79,33 @@ function provider() {
     process.stdout.write(JSON.stringify(message) + "\n");
   }
 
-  function cli(command, id, input) {
+  function cli(command, id, input, expectedError) {
     const args = [cliPath, "--project", project, "--json", command, id, "--stdin"];
     const result = spawnSync(process.execPath, args, {
       input: JSON.stringify(input), encoding: "utf8", windowsHide: true, timeout: 15_000,
       env: { ...process.env, NODE_NO_WARNINGS: "1" },
     });
-    assert.equal(result.status, 0, result.stderr || result.stdout);
     const reply = JSON.parse(result.stdout);
+    if (expectedError) {
+      assert.equal(reply.ok, false, result.stdout);
+      assert.equal(reply.error.code, expectedError, reply.error.message);
+      return reply.error;
+    }
+    assert.equal(result.status, 0, result.stderr || result.stdout);
     assert.equal(reply.ok, true, result.stdout);
     return reply.data;
   }
 
-  async function mcp(method, params) {
+  function advertisedTools() {
     const config = flags.find(value => value.startsWith("mcp_servers.ai_taskboard="));
-    const url = config.match(/http[^"]+/)[0];
-    const reply = await fetch(url, {
-      method: "POST",
-      headers: { authorization: "Bearer " + process.env.AI_TASKBOARD_MCP_TOKEN },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-    });
-    assert.equal(reply.status, 200);
-    return (await reply.json()).result;
+    assert.ok(config, "The board advertises its MCP tools to the provider");
+    const names = [...config.matchAll(/(\w+)=\{approval_mode="approve"\}/g)].map(([, name]) => name);
+    assert.ok(names.includes("expert_stage"));
+    return Object.fromEntries(names.map(name => [name, { name }]));
   }
 
   function expertStage(card, input) {
-    const data = cli("expert-stage", card, { key: "verify", phase: "work", actor: "agent", threadId, ...input });
+    const data = cli("expert-stage", card, { key: target.stage, phase: "work", actor: "agent", threadId, ...input });
     return { content: [{ type: "text", text: JSON.stringify({ ok: true, data }) }], isError: false };
   }
 
@@ -114,9 +119,14 @@ function provider() {
     }
   }
 
+  function finishTurn(turnId) {
+    // The test has no deliverable to submit. Stop the card once the stage result is saved.
+    cli("block", target.id, { reason: completedFixture, condition: "Завершить работу стенда." });
+    send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed" } } });
+  }
+
   function runTurn(id, params) {
-    const testCase = cases.find(entry => entry.cwd === cwd);
-    assert.ok(testCase, "The provider receives the assigned worktree");
+    assert.equal(cwd, target.cwd, "The provider receives the assigned worktree");
     const previous = readTrace().filter(event => event.method === "turn/start" && event.cwd === cwd);
     assert.ok(previous.every(event => !providerRunning(event.pid)), "Previous provider exited before turn/start");
     const number = previous.length + 1;
@@ -126,54 +136,69 @@ function provider() {
     record("turn/start", { number, previousExited: true });
     send({ id, result: { turn: { id: turnId, status: "inProgress" } } });
 
-    const saved = cli("show", testCase.id, { launchDetails: true });
-    const steps = saved.expertStageStatus.work;
+    const saved = cli("show", target.id, { launchDetails: true });
+    const savedStage = saved.expertStageStatus.work.find(step => step.key === target.stage);
     if (number === 1) {
       assert.ok(!existsSync(file));
       writeFileSync(file, savedText, { flag: "wx" });
       record("write");
-      expertStage(testCase.id, { revision: saved.revision, state: "running" });
+      expertStage(target.id, { revision: saved.revision, state: "running" });
     } else {
       assert.equal(threadId, previous[0].threadId);
       assert.equal(readFileSync(file, "utf8"), savedText);
-      assert.equal(steps.find(step => step.key === "verify").state, "running");
       assert.match(params.input[0].text, /При продолжении сверяй сохранённый этап/);
+      if (target.scenario === "saved-stage") {
+        assert.equal(savedStage.state, "done");
+        assert.equal(savedStage.run.outputs.evidence, savedText.trim());
+        const protectedResult = cli("expert-stage", target.id, {
+          key: target.stage, phase: "work", actor: "agent", threadId, revision: saved.revision,
+          state: "done", result: "Чужое обновление.", outputs: { evidence: "Подмена" },
+          fallback: "Изолированная проверка.",
+        }, "EXPERT_STAGE_COMPLETE");
+        record("stage-reconciled", { errorCode: protectedResult.code });
+        finishTurn(turnId);
+        return;
+      }
+      assert.equal(savedStage.state, "running");
     }
 
     send({ method: "item/started", params: { threadId, turnId, item: { ...stage, status: "inProgress" } } });
-    const shouldBreak = testCase.scenario === "persistent" && number <= 2 ||
-      ["temporary", "baseline", "missing-chat", "active-turn"].includes(testCase.scenario) && number === 1;
+    const stageResult = {
+      revision: saved.revision, state: "done", result: "Проверка выполнена.",
+      outputs: { evidence: savedText.trim() }, fallback: "Изолированная проверка.",
+    };
+    const shouldBreak = target.scenario === "persistent" && number <= 2 ||
+      ["temporary", "baseline", "saved-stage", "missing-chat", "active-turn"].includes(target.scenario) && number === 1;
     if (shouldBreak) {
+      const result = { content: [] };
+      if (target.scenario === "saved-stage") {
+        const persisted = expertStage(target.id, stageResult);
+        result.content.push(...persisted.content);
+        record("stage-saved", { text: persisted.content[0].text });
+      }
+      const tail = "a".repeat(3000);
+      result.content.push({ type: "text", text: tail });
       const complete = JSON.stringify({
         method: "item/completed", params: {
-          threadId, turnId, item: { ...stage, result: { content: [{ type: "text", text: "a".repeat(3000) }] } },
+          threadId, turnId, item: { ...stage, result },
         },
       });
-      const frame = complete.slice(0, 2711);
-      assert.equal(Buffer.byteLength(frame), 2711);
-      assert.throws(() => JSON.parse(frame), /Unterminated string in JSON at position 2711/);
+      const frame = complete.slice(0, target.scenario === "saved-stage" ? complete.indexOf(tail) + 20 : 2711);
+      assert.throws(() => JSON.parse(frame), /Unterminated string in JSON/);
       record("malformed", { bytes: Buffer.byteLength(frame) });
       process.stdout.write(frame + "\n");
       return;
     }
 
-    const current = cli("show", testCase.id, { launchDetails: true });
-    const result = expertStage(testCase.id, {
-      revision: current.revision, state: "done", result: "Проверка выполнена.",
-      outputs: { evidence: savedText.trim() }, fallback: "Изолированная проверка.",
-    });
+    const result = expertStage(target.id, stageResult);
     record("completed-item", { text: result.content[0].text });
     send({ method: "item/completed", params: {
       threadId, turnId, item: { ...stage, status: "completed", result },
     } });
-    // The test has no deliverable to submit. Stop the card once the stage result is saved.
-    cli("block", testCase.id, {
-      reason: completedFixture, condition: "Завершить работу стенда.",
-    });
-    send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed" } } });
+    finishTurn(turnId);
   }
 
-  async function reply(line) {
+  function reply(line) {
     const { id, method, params } = JSON.parse(line);
     if (id === undefined) return;
     let result = {};
@@ -194,12 +219,11 @@ function provider() {
         const prefix = createHash("sha256").update(cwd).digest("hex").slice(0, 12);
         threadId = params.threadId ?? "81234567-1234-5678-1234-" + prefix;
         record(method);
-        const scenario = cases.find(entry => entry.cwd === cwd)?.scenario;
-        if (method === "thread/resume" && scenario === "missing-chat") {
+        if (method === "thread/resume" && target.scenario === "missing-chat") {
           send({ id, error: { code: -32602, message: "no rollout found for thread id " + threadId } });
           return;
         }
-        const status = method === "thread/resume" && scenario === "active-turn" ? "active" : "idle";
+        const status = method === "thread/resume" && target.scenario === "active-turn" ? "active" : "idle";
         result = {
           thread: { id: threadId, status: { type: status } },
           activePermissionProfile: { id: params.permissions }, approvalPolicy: params.approvalPolicy,
@@ -211,8 +235,7 @@ function provider() {
         result = { config: { mcp_servers: { ai_taskboard: { url: "http://127.0.0.1/mcp" } } } };
         break;
       case "mcpServerStatus/list": {
-        const { tools } = await mcp("tools/list");
-        result = { data: [{ name: "ai_taskboard", tools: Object.fromEntries(tools.map(tool => [tool.name, tool])) }] };
+        result = { data: [{ name: "ai_taskboard", tools: advertisedTools() }] };
         break;
       }
       case "model/list":
@@ -233,11 +256,13 @@ function provider() {
   }
 
   createInterface({ input: process.stdin }).on("line", line => {
-    void reply(line).catch(error => {
+    try {
+      reply(line);
+    } catch (error) {
       record("fixture-error", { error: error.message });
       process.exitCode = 1;
       process.stdin.destroy();
-    });
+    }
   });
 }
 
@@ -251,13 +276,13 @@ git("config", "user.email", "taskboard@example.invalid");
 git("commit", "--allow-empty", "-m", "Initial commit");
 cli("init");
 cli("settings", null, { reviewMode: "human", autoMode: false, taskLimits: { executor: 1, reviewer: 1 } });
-const scenarios = initial ? ["baseline"] : ["temporary", "persistent", "valid", "missing-chat", "active-turn"];
-const cases = scenarios.map(scenario => {
+function createFixture(scenario) {
   const titles = {
     baseline: "Исходная ошибка разбора JSON",
     valid: "Корректное сообщение Codex",
     temporary: "Однократное повреждение сообщения Codex",
     persistent: "Повторное повреждение сообщения Codex",
+    "saved-stage": "Ответ о сохранённом этапе потерян",
     "missing-chat": "Сохранённый чат недоступен",
     "active-turn": "Предыдущий ход ещё активен",
   };
@@ -265,15 +290,17 @@ const cases = scenarios.map(scenario => {
     title: titles[scenario], description: "Проверить повреждение JSON на изолированной доске.",
     criteria: ["Рабочая папка и сохранённый этап остаются доступны."],
   });
+  const stage = scenario === "saved-stage" ? "visual-check" : "verify";
   draft.expertTeam.work.stages = [
-    { key: "verify", expertId: "desktop-qa", title: "Проверка", criteria: ["Правка сохранена."], outputs: ["evidence"] },
+    { key: stage, expertId: "desktop-qa", title: "Проверка", criteria: ["Правка сохранена."], outputs: ["evidence"] },
   ];
   const { id } = cli("create", null, draft);
   confirmFixtureDraft(project, id);
   cli("approve", id);
-  return { id, scenario, cwd: join(realpathSync(project), ".worktrees", id) };
-});
-writeFileSync(fixtureFile, JSON.stringify({ cases, savedText, completedFixture }));
+  return { id, scenario, stage, cwd: join(realpathSync(project), ".worktrees", id) };
+}
+const target = createFixture(scenario);
+writeFileSync(fixtureFile, JSON.stringify({ target, savedText, completedFixture }));
 writeFileSync(providerFile, "(" + provider.toString() + ")();\n");
 
 process.env.TEMP = scratch;
@@ -295,7 +322,7 @@ function instrument(name, transform = text => text) {
     .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => {
       return "from " + JSON.stringify(overrides.get(path) ?? new URL(path, source).href);
     });
-  const output = join(scratch, (initial ? "before-" : "after-") + name + ".mjs");
+  const output = join(project, name + ".mjs");
   writeFileSync(output, require("esbuild").transformSync(code, { loader: "ts", format: "esm" }).code);
   overrides.set("./" + name + ".ts", pathToFileURL(output).href);
   return output;
@@ -382,7 +409,11 @@ function checkRuns(target, number, damaged, resumes = number - 1) {
   const resumed = events.filter(event => event.method === "thread/resume");
   assert.equal(resumed.length, resumes);
   assert.ok(resumed.every(event => event.threadId === starts[0].threadId));
-  assert.deepEqual(events.filter(event => event.method === "malformed").map(event => event.bytes), Array(damaged).fill(2711));
+  const frames = events.filter(event => event.method === "malformed");
+  assert.equal(frames.length, damaged);
+  if (target.scenario !== "saved-stage") {
+    assert.deepEqual(frames.map(event => event.bytes), Array(damaged).fill(2711));
+  }
   assert.equal(events.filter(event => event.method === "write").length, 1);
   assert.equal(readFileSync(join(target.cwd, "saved-change.txt"), "utf8"), savedText);
   return events;
@@ -392,11 +423,21 @@ function verifyResult(target, number, damaged) {
   const events = checkRuns(target, number, damaged);
   const task = cli("show", target.id);
   assert.equal(task.history.filter(item => item.action === "block" && item.text === completedFixture).length, 1);
-  const stages = task.history.filter(item => item.expertStageRun?.phase === "work");
-  assert.equal(stages.filter(item => item.expertStageRun.key === "verify" && item.expertStageRun.state === "running").length, 1);
-  assert.equal(stages.filter(item => item.expertStageRun.key === "verify" && item.expertStageRun.state === "done").length, 1);
+  const stages = task.history.map(item => item.expertStageRun)
+    .filter(run => run?.phase === "work" && run.key === target.stage);
+  assert.deepEqual(stages.map(run => run.state), ["running", "done"]);
+  assert.equal(stages[1].outputs.evidence, savedText.trim());
   const tools = task.history.flatMap(item => item.run ?? [])
     .filter(item => item.id === "fixture-stage" && item.status === "completed");
+  if (target.scenario === "saved-stage") {
+    assert.equal(tools.length, 0, "The interrupted MCP reply was not delivered");
+    const saved = events.find(event => event.method === "stage-saved");
+    const malformed = events.find(event => event.method === "malformed");
+    assert.ok(saved && malformed && events.indexOf(saved) < events.indexOf(malformed));
+    assert.equal(JSON.parse(saved.text).data.run.outputs.evidence, savedText.trim());
+    assert.equal(events.find(event => event.method === "stage-reconciled")?.errorCode, "EXPERT_STAGE_COMPLETE");
+    return;
+  }
   assert.equal(tools.length, 1);
   const before = events.find(event => event.method === "completed-item").text;
   assert.equal(JSON.parse(tools[0].text).result.content[0].text, before);
@@ -406,24 +447,37 @@ function verifyResult(target, number, damaged) {
 async function visibleBlocker(window, target) {
   await window.webContents.executeJavaScript("showTask(" + JSON.stringify(target.id) + ")");
   const viewport = await until(() => window.webContents.executeJavaScript(`(() => {
-    const blocker = document.querySelector(".task-blocker");
-    const retry = [...document.querySelectorAll("button")].find(button =>
-      button.textContent.trim() === "Повторить запуск" && button.checkVisibility());
-    if (!blocker?.checkVisibility() || !retry || retry.disabled) return null;
+    const blocker = document.querySelector("#sheet[open] .task-blocker");
+    const retry = document.querySelector("#sheet[open] #task-launch");
+    if (!blocker?.checkVisibility() || !retry?.checkVisibility() || retry.disabled) return null;
     return { text: blocker.innerText, action: retry.textContent.trim(), width: innerWidth, height: innerHeight };
   })()`), "diagnosis and retry on the card");
   assert.match(viewport.text, /повреждённое сообщение JSON/);
   assert.match(viewport.text, /Проверьте в журнале и рабочей копии/);
+  assert.equal(viewport.action, "Повторить запуск");
   return viewport;
 }
 
 async function clickRetry(window) {
-  await window.webContents.executeJavaScript(`[...document.querySelectorAll("button")].find(button =>
-    button.textContent.trim() === "Повторить запуск" && button.checkVisibility()).click()`);
+  await window.webContents.executeJavaScript('document.querySelector("#sheet[open] #task-launch").click()');
 }
 
 async function screenshot(window, target) {
+  window.setContentSize(1280, 1000);
+  window.webContents.setZoomFactor(0.8);
   const viewport = await visibleBlocker(window, target);
+  await until(() => window.webContents.executeJavaScript(`(() => {
+    const elements = [
+      document.querySelector("#sheet[open] .task-blocker"),
+      document.querySelector("#sheet[open] #task-launch"),
+    ];
+    return elements.every(element => {
+      if (!element) return false;
+      const { top, bottom, left, width } = element.getBoundingClientRect();
+      return top >= 0 && bottom <= innerHeight &&
+        element.contains(document.elementFromPoint(left + width / 2, (top + bottom) / 2));
+    });
+  })()`), "reason and retry button fit in the captured viewport");
   await window.webContents.capturePage();
   await wait(150);
   const image = await window.webContents.capturePage();
@@ -438,18 +492,22 @@ async function screenshot(window, target) {
 }
 
 function sourceSnapshot() {
-  const changed = hostGit("diff", "--name-only", "HEAD").split(/\r?\n/);
-  const untracked = hostGit("ls-files", "--others", "--exclude-standard").split(/\r?\n/);
+  const revision = hostGit("rev-parse", "HEAD");
+  const tree = hostGit("rev-parse", "HEAD^{tree}");
+  const changed = hostGit("diff", "--name-only", baseline, revision).split(/\r?\n/);
   const paths = new Set([
     "scripts/check-codex-json-recovery.mjs", "scripts/electron-check.mjs", "src/desktop/main.ts",
     "src/desktop/codex-rpc.ts", "src/desktop/codex-run.ts", "src/desktop/board-runtime.ts",
     "src/desktop/renderer.js", "src/desktop/locales/en.json", "src/desktop/locales/ru.json", "tests/codex-run.test.ts",
-    "docs/explanation/architecture.md", "docs/reference/agents.md", ...changed, ...untracked,
+    "docs/explanation/architecture.md", "docs/reference/agents.md", ...changed,
   ]);
-  return [...paths].filter(path => path && existsSync(join(sourceRoot, path))).sort().map(path => {
-    const sha = createHash("sha256").update(readFileSync(join(sourceRoot, path))).digest("hex");
-    return sha + "  " + path;
+  const hashes = [...paths].filter(Boolean).sort().map(path => {
+    const blob = hostGit("rev-parse", revision + ":" + path);
+    assert.equal(hostGit("hash-object", "--path=" + path, path), blob, path + " matches the checked-out source");
+    const bytes = execFileSync("git", ["cat-file", "blob", blob], { cwd: sourceRoot, windowsHide: true });
+    return createHash("sha256").update(bytes).digest("hex") + "  " + path;
   });
+  return { revision, tree, hashes };
 }
 
 void app.whenReady().then(async () => {
@@ -461,73 +519,73 @@ void app.whenReady().then(async () => {
   window.webContents.setZoomFactor(1);
   window.webContents.setBackgroundThrottling(false);
   assert.equal(app.commandLine.hasSwitch("no-sandbox"), false);
-  const hashes = sourceSnapshot();
+  const sources = sourceSnapshot();
+  const started = await launch(window, target.id);
+  assert.equal(started.ok, true, JSON.stringify(started));
+  const outcome = { scenario };
   if (initial) {
-    const [target] = cases;
-    const started = await launch(window, target.id);
-    assert.equal(started.ok, true, JSON.stringify(started));
     const blocked = await cardState(window, target, "blocked");
     assert.equal(blocked.blocked.reason, oldFailure);
     await released();
     const events = checkRuns(target, 1, 1);
-    const result = {
+    outcome.baseline = {
       base: baseline, reason: blocked.blocked.reason,
       method: "item/completed", bytes: events.find(event => event.method === "malformed").bytes,
     };
-    writeFileSync(baselineResult, JSON.stringify(result));
-    console.log("PASS baseline:", result);
-    app.exit(0);
-    return;
-  }
-  let viewport;
-  for (const target of cases) {
-    const started = await launch(window, target.id);
-    assert.equal(started.ok, true, JSON.stringify(started));
-    if (["missing-chat", "active-turn"].includes(target.scenario)) {
-      const blocked = await cardState(window, target, "blocked");
-      const diagnostic = target.scenario === "missing-chat" ? /no rollout found/ : /previous Codex turn is still active/i;
-      assert.match(blocked.blocked.reason, diagnostic);
-      assert.equal(blocked.blocked.retryExecutor, true);
+  } else if (scenario === "missing-chat" || scenario === "active-turn") {
+    const blocked = await cardState(window, target, "blocked");
+    const diagnostic = scenario === "missing-chat" ? /no rollout found/ : /previous Codex turn is still active/i;
+    assert.match(blocked.blocked.reason, diagnostic);
+    assert.equal(blocked.blocked.retryExecutor, true);
+    await released();
+    const events = checkRuns(target, 1, 1, 1);
+    assert.equal(blocked.codexThreadId, events.find(event => event.method === "turn/start").threadId);
+    const stages = cli("show", target.id).expertStageStatus.work;
+    assert.equal(stages.find(step => step.key === target.stage).state, "running");
+    await visibleBlocker(window, target);
+    if (scenario === "active-turn") {
+      await clickRetry(window);
+      await until(() => records().filter(event => event.method === "thread/resume").length === 2,
+        "manual attempt opens the same chat");
       await released();
-      const events = checkRuns(target, 1, 1, 1);
-      assert.equal(blocked.codexThreadId, events.find(event => event.method === "turn/start").threadId);
-      const stages = cli("show", target.id).expertStageStatus.work;
-      assert.equal(stages.find(step => step.key === "verify").state, "running");
-      await visibleBlocker(window, target);
-      if (target.scenario === "active-turn") {
-        await clickRetry(window);
-        await until(() => records().filter(event => event.cwd === target.cwd && event.method === "thread/resume").length === 2,
-          "manual attempt opens the same chat");
-        await released();
-        const afterManual = await cardState(window, target, "blocked");
-        assert.match(afterManual.blocked.reason, diagnostic);
-        assert.equal(afterManual.blocked.retryExecutor, true);
-        checkRuns(target, 1, 1, 2);
-      }
-      console.log("PASS:", target.scenario);
-      continue;
+      const afterManual = await cardState(window, target, "blocked");
+      assert.match(afterManual.blocked.reason, diagnostic);
+      assert.equal(afterManual.blocked.retryExecutor, true);
+      checkRuns(target, 1, 1, 2);
     }
-    if (target.scenario !== "persistent") {
-      await cardState(window, target, "blocked", completedFixture);
-      await released();
-      const temporary = target.scenario === "temporary";
-      verifyResult(target, temporary ? 2 : 1, temporary ? 1 : 0);
-      console.log("PASS:", target.scenario);
-      continue;
-    }
+  } else if (scenario === "persistent") {
     const blocked = await cardState(window, target, "blocked");
     assert.match(blocked.blocked.reason, /App Server stdout.*2711 bytes/);
     await released();
     checkRuns(target, 2, 2);
-    viewport = await screenshot(window, target);
+    outcome.viewport = await screenshot(window, target);
     await clickRetry(window);
     await cardState(window, target, "blocked", completedFixture);
     await released();
     verifyResult(target, 3, 2);
-    console.log("PASS:", target.scenario, viewport);
+  } else {
+    await cardState(window, target, "blocked", completedFixture);
+    await released();
+    verifyResult(target, scenario === "valid" ? 1 : 2, scenario === "valid" ? 0 : 1);
   }
-  assert.deepEqual(sourceSnapshot(), hashes, "Sources stayed unchanged during the run");
-  const before = JSON.parse(readFileSync(baselineResult, "utf8"));
+  assert.equal(hostGit("status", "--porcelain"), "", "The verification left the clean checkout unchanged");
+  writeFileSync(resultPath(scenario), JSON.stringify({ ...outcome, sources }));
+  console.log("PASS:", scenario, outcome);
+  if (scenario === scenarios.at(-1)) writeReport(sources);
+  app.exit(0);
+}).catch(error => {
+  console.error(error);
+  app.exit(1);
+});
+
+function writeReport(sources) {
+  const confirmed = Object.fromEntries(scenarios.map(name => {
+    const result = JSON.parse(readFileSync(resultPath(name), "utf8"));
+    assert.deepEqual(result.sources, sources, "Each case used the same snapshot");
+    return [name, result];
+  }));
+  const { baseline: before } = confirmed.baseline;
+  const { viewport } = confirmed.persistent;
   const version = execFileSync(node, ["--version"], { encoding: "utf8", windowsHide: true }).trim();
   writeFileSync(join(artifacts, "T-0410-reproduction.txt"), [
       "Восстановление после повреждения JSON в stdout Codex App Server — Windows Electron",
@@ -544,16 +602,14 @@ void app.whenReady().then(async () => {
       "Провайдер не нашёл сохранённый чат или сообщил об активном ходе: доска сохранила чат и этап, показала повтор и остановилась перед новым turn/start. Ручная попытка при всё ещё активном ходе также остановилась.",
       "Постоянный сбой: ровно два автоматических запуска, затем блокировка. На карточке видны причина, инструкция и действие «" + viewport.action + "».",
       "Ручное нажатие запустило третий ход в том же чате. Правка, запуск и результат этапа проверки записаны по одному разу.",
+      "Ответ после сохранения visual-check/done: первый ход записал правку и результат, повреждённый item/completed не доставлен. Второй ход прочитал done с исходными данными; изменение результата получило EXPERT_STAGE_COMPLETE. В истории одна правка и один done.",
       "Окончание каждого сценария: процессы App Server, слоты и временные папки запуска освобождены.",
       "Окно " + viewport.width + "×" + viewport.height + " CSS, снимок " + viewport.pixels.width + "×" + viewport.pixels.height + " PNG.",
       "Windows: пройдено с синтетическим провайдером и отдельным профилем. Проба записи имитирована, запись в ту же рабочую папку проверена. Linux/macOS, установщики и исходный провайдер не запускались.",
       "Воспроизведение подтверждает границу синтетического отказа.",
       "",
-      "Git HEAD исправленного прогона — " + hostGit("rev-parse", "HEAD") + ". SHA-256 точных байтов рабочего дерева:",
-      ...hashes, "",
+      "Git HEAD проверенного снимка — " + sources.revision + ", дерево " + sources.tree + ".",
+      "SHA-256 сырых байтов содержимого Git blob (git cat-file blob, без преобразования окончаний строк):",
+      ...sources.hashes, "",
   ].join("\n"));
-  app.exit(0);
-}).catch(error => {
-  console.error(error);
-  app.exit(1);
-});
+}
