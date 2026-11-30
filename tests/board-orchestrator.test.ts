@@ -22,6 +22,7 @@ import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { boardReviewMode, taskReviewMode, taskReviewModeVersion, codexThreadPattern, defaultBoardAgents, hexTagColor, maxAttachmentBytes, reviewVerifier, TaskboardError, taskIdPattern, reviewsAcceptanceRepair, usesIndependentReviewer } from "../src/cli/model.ts";
 import { managerInbox, matchesDraftDependency, needsManagerAttention } from "../src/cli/task-messages.ts";
+import { reviewSkillActionIssue } from "../src/cli/expert-team.ts";
 import { usageKey } from "../src/cli/token-usage.ts";
 import type { RunActivity, Task } from "../src/cli/model.ts";
 import type { ChatSettings } from "../src/cli/model.ts";
@@ -196,7 +197,7 @@ function fixture(t: TestContext) {
     autoReviewInstructions, autoReviewReadTools, autoReviewTaskTools, manualReviewInstructions, boardReviewMode, taskReviewMode, taskReviewModeVersion,
     boardReviewModeTool, reviewModeCardReply, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
     reviewModeReplyTarget, setReviewModeFromChat,
-    reviewsAcceptanceRepair, usesIndependentReviewer, defaultBoardAgents, reviewVerifier, reviewReportProblem,
+    reviewsAcceptanceRepair, usesIndependentReviewer, defaultBoardAgents, reviewVerifier, reviewReportProblem, reviewSkillActionIssue,
     existsSync, storageDirectory, readdirSync, rmSync, hash, randomUUID, readJson, writeJson, saveReviewReports, withReviewerChat, reviewerActivity,
     backgroundDialogueHistory, backgroundGoalHistory, completedManagerAnswer, goalActivityItems, goalMessages, hasGoalHistory, hasManagerMessage, managerChatItems, managerHistoryFile, managerUnread, managerUnreadSnapshot,
     managerWorkItems, readDialogueReference, readManagerHistory, readManagerMessages, readManagerProviderHistory, readManagerRecovery, readManagerView,
@@ -879,7 +880,7 @@ test("acceptance of a converted queue hold dispatches once when a slot opens", {
         const watch = { board, tabs: new Set(windows.map(window => ({ window }))), reviewerRuns: new Map() };
         const runtime = runInNewContext(dispatcherSource + "\n({ scheduleAutoBoard, autoBoards })", {
           quotaWait: undefined, boardBudgetFailure: () => undefined, applicationUpdates: { installing: false }, closingProjects: new Set(),
-          subscriptions: new Map([[f.project, watch]]), isManual, taskReviewMode, usesIndependentReviewer,
+          subscriptions: new Map([[f.project, watch]]), isManual, taskReviewMode, usesIndependentReviewer, reviewSkillActionIssue,
           launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals, matchesQueuedExecutor,
           agentSlots: slots, projectIdentity: (project: string) => project,
           currentActiveGoal: activeManagerGoal, readBoardThread: () => goalId ? { id: goalId } : undefined,
@@ -978,7 +979,7 @@ test("release dispatch rechecks the queue and milestone under the start lock", {
   const watch = { board: await cli(["list", "--compact"]), tabs: new Set(windows), reviewerRuns: new Map() };
   const runtime = runInNewContext(dispatcherSource + "\n({ scheduleAutoBoard, autoBoards })", {
     quotaWait: undefined, boardBudgetFailure: () => undefined, applicationUpdates: { installing: false }, closingProjects: new Set(),
-    subscriptions: new Map([[f.project, watch]]), isManual, taskReviewMode, usesIndependentReviewer,
+    subscriptions: new Map([[f.project, watch]]), isManual, taskReviewMode, usesIndependentReviewer, reviewSkillActionIssue,
     launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals, matchesQueuedExecutor,
     agentSlots: slots, projectIdentity: (project: string) => project,
     chatRuns: new Set(),
@@ -1112,7 +1113,7 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
   const goalWork = new Map();
   const runtime = runInNewContext(dispatcherSource + "\n({ scheduleAutoBoard, autoBoards })", {
     applicationUpdates: { installing: false }, quotaWait: undefined, boardBudgetFailure: () => undefined, closingProjects: new Set(),
-    subscriptions: new Map([[project, watch]]), isManual, taskReviewMode, usesIndependentReviewer,
+    subscriptions: new Map([[project, watch]]), isManual, taskReviewMode, usesIndependentReviewer, reviewSkillActionIssue,
     launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals, matchesQueuedExecutor,
     projectIdentity: (key: string) => key,
     agentSlots: {
@@ -1234,6 +1235,74 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
   state = JSON.parse(JSON.stringify(state));
   await tick();
   assert.equal(turns.length, 6, "reading the saved receipt suppresses repeat delivery");
+});
+
+test("the queue requests one repair and waits for a compatible independent review plan", async () => {
+  const project = "legacy-review-plan";
+  const check = { command: "node --test tests/experts.test.ts" };
+  const task = {
+    id: "T-0001", revision: 3, status: "review", expertReviewPlanned: true, reviewSubmissionSequence: 3,
+    reviewHasCommit: true,
+    expertTeam: { review: {
+      lead: "independent-reviewer", reason: "Review the submitted test result.",
+      skills: ["workflow"], skillChecks: { workflow: check }, stages: [],
+    } },
+  };
+  const board = { project, tasks: [task], settings: { autoMode: false, reviewMode: "reviewer-human" } };
+  const watch = {
+    board, reviewerRuns: new Map(), reviewAttempts: new Map(), reviewReports: new Map(),
+    tabs: new Set([{ window: { isDestroyed: () => false, webContents: {} } }]),
+  };
+  const reviewerFunctions = ["reviewAttempt", "reviewRetryBinding", "reviewRetryFor", "readyReviews"];
+  const reviewerSource = stripTypeScriptTypes(main.statements.map(node => node.getText(main)).filter(text =>
+    reviewerFunctions.some(name => text.startsWith("function " + name + "("))).join("\n"));
+  const prompts: string[] = [];
+  const errors: string[] = [];
+  const runtime = runInNewContext(dispatcherSource + "\n" + reviewerSource + "\n({ scheduleAutoBoard, readyReviews, autoBoards })", {
+    quotaWait: undefined, applicationUpdates: { installing: false }, boardBudgetFailure: () => undefined,
+    closingProjects: new Set(), subscriptions: new Map([[project, watch]]),
+    isManual, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer, reviewSkillActionIssue, reviewsAcceptanceRepair,
+    launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
+    autoReviewTab: () => [...watch.tabs][0], currentActiveGoal: () => undefined,
+    agentSlots: { entries: () => [], available: () => 1 }, projectIdentity: (key: string) => key,
+    boardRequests: new Map(), boardWorkRequests: new Map(), backgroundManagerRequests: new Map(), chatRuns: new Map(),
+    executorBusy: () => false,
+    callCli: (_project: string, args: string[]) => {
+      assert.deepEqual([...args], ["list", "--compact"]);
+      return { ok: true, data: board };
+    },
+    runBoardRequest: async (_sender: unknown, _board: unknown, prompt: string) => {
+      prompts.push(prompt);
+      return { ok: true };
+    },
+    broadcastBoardChat: (_project: string, _event: string, { error }: { error: string }) => errors.push(error),
+  });
+  const tick = async () => {
+    runtime.scheduleAutoBoard(watch);
+    while (runtime.autoBoards.get(watch)?.running) await wait(1);
+    assert.deepEqual(errors, []);
+  };
+
+  await tick();
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /reviewSkillActionIssue.*node --test.*task_review_diff/);
+  assert.equal(runtime.readyReviews(watch).length, 0);
+  await tick();
+  task.revision++;
+  board.settings.autoMode = true;
+  await tick();
+  assert.equal(prompts.length, 1);
+  assert.equal(runtime.readyReviews(watch).length, 0);
+
+  task.revision++;
+  Object.assign(task.expertTeam.review, {
+    reason: "Use the submitted diff to check the updated criterion.",
+    skillChecks: { workflow: { tool: "task_review_diff" } },
+  });
+  await tick();
+  assert.equal(prompts.length, 1);
+  assert.equal(runtime.readyReviews(watch)[0], task);
+  assert.equal(task.reviewSubmissionSequence, 3);
 });
 
 test("internal queue wakes preserve sequential questions through the manager inbox", async t => {

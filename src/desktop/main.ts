@@ -71,7 +71,7 @@ import { startWindowsDictation } from "./windows-dictation.ts";
 import { linkedDraftManagerReply, matchesDraftDependency, needsManagerAttention } from "../cli/task-messages.ts";
 import { readReviewReports, saveReviewReports } from "./review-history.ts";
 import { routingRetryDelayMs } from "./codex-routing-retry.ts";
-import { reviewDecisionSequence } from "../cli/expert-team.ts";
+import { reviewDecisionSequence, reviewSkillActionIssue } from "../cli/expert-team.ts";
 import { readReviewerChatPage, reviewerActivity, withReviewerChat } from "./reviewer-chat.ts";
 import { readStageRunHistory } from "./stage-run-history.ts";
 import { completedManagerAnswer, goalActivityItems, goalMessages, hasManagerImageView, hasManagerMessage, managerChatItems, managerHistoryFile, managerUnread, managerUnreadSnapshot, managerWorkItems, normalizeManagerUnread, readDialogueReference, readManagerHistory, readManagerMessages, readManagerProviderHistory, readManagerRecovery, saveManagerHistory, sendGoalMessage, stopManagerRecovery } from "./manager-history.ts";
@@ -2199,9 +2199,13 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
   const missingPlan = (task: Board["tasks"][number], settings: BoardSettings) => {
     if (task.expertPlanPending) return false;
     const mode = taskReviewMode(task, settings);
-    if (task.status === "review") return (settings.autoMode || usesIndependentReviewer(mode)) && mode !== "human" && !task.expertReviewPlanned &&
-      !task.reviewPending && !task.reviewApproved && !task.acceptanceWaitUnchanged &&
-      (!task.acceptanceRepair || reviewsAcceptanceRepair(task, settings));
+    if (task.status === "review") {
+      const approved = task.reviewApproved && task.reviewApprovalTargetHead === task.reviewTargetHead;
+      return (settings.autoMode || usesIndependentReviewer(mode)) && mode !== "human" &&
+        (!task.expertReviewPlanned || Boolean(reviewSkillActionIssue(task, settings))) &&
+        !task.reviewPending && !approved && !task.acceptanceWaitUnchanged &&
+        (!task.acceptanceRepair || reviewsAcceptanceRepair(task, settings));
+    }
     const controls = settings.autoMode ? settings.autoQueue : undefined;
     return task.status === "ready" && !controls?.paused && !controls?.held.includes(task.id) &&
       !task.unfinishedDependencies?.length && !planned(task, settings) &&
@@ -2310,7 +2314,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           const attempt = integrationKey(task);
           queue.integrations.add(attempt);
           const review = await callCli<{ revision: number; targetHead: string | null; message?: string; stale: boolean; reviewMode: ReviewMode; reviewModeVersion?: number;
-            reviewerApproval?: { targetHead: string | null } }>(project, ["review", task.id, "--compact"]);
+            reviewerApproval?: { targetHead: string | null }; reviewSkillActionIssue?: string }>(project, ["review", task.id, "--compact"]);
           if (!review.ok) {
             // The card may have left review after the queue snapshot.
             const details = review.error.details as { id?: string; status?: string } | undefined;
@@ -2323,6 +2327,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           if (review.data.reviewMode !== "reviewer" || review.data.revision !== task.revision) continue;
           if (review.data.stale) { failed(task.id + ": submission changed"); continue; }
           if (review.data.reviewerApproval?.targetHead !== review.data.targetHead) {
+            if (review.data.reviewSkillActionIssue) continue;
             if (!task.expertReviewPlanned) { queue.integrations.delete(attempt); return; }
             const release = reserveAgent(project, "reviewer", "review:" + task.id, undefined, { id: task.id, mode: "reviewer" });
             if (!release) { queue.integrations.delete(attempt); return; }
@@ -2422,11 +2427,15 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
       }
       const planning = board.tasks.filter(task => missingPlan(task, board.settings) ||
         reassessmentDue(task, board, Date.now()));
-      const planNotices = new Set(planning.map(planNoticeKey));
+      const planningKey = (task: Board["tasks"][number]) => {
+        const issue = task.status === "review" && !task.expertPlanPending && reviewSkillActionIssue(task, board.settings);
+        return issue ? "expert-plan:" + task.id + ":review:" + task.reviewSubmissionSequence + ":" + issue : planNoticeKey(task);
+      };
+      const planNotices = new Set(planning.map(planningKey));
       for (const notice of queue.notices) {
         if (notice.startsWith("expert-plan:") && !planNotices.has(notice)) queue.notices.delete(notice);
       }
-      const unplanned = planning.filter(task => !queue.notices.has(planNoticeKey(task)));
+      const unplanned = planning.filter(task => !queue.notices.has(planningKey(task)));
       const activeSlots = new Set(unplanned.length
         ? agentSlots.entries(project).filter(entry => entry.kind === "slot").map(entry => entry.task)
         : []);
@@ -2532,12 +2541,15 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           !backgroundManagerRequests.has(key) && agentSlots.available(key, "manager", board.settings.taskLimits)) {
         const reassessments = new Set(needsPlan.filter(task => task.status === "review" && task.expertPlanPending).map(planNoticeKey));
         const noticeKeys = [...addressed.map(notice => notice.id + ":" + notice.sequence),
-          ...needsPlan.map(planNoticeKey).filter(plan => !reassessments.has(plan))];
+          ...needsPlan.map(planningKey).filter(plan => !reassessments.has(plan))];
         for (const notice of noticeKeys) queue.notices.add(notice);
         for (const plan of reassessments) queue.expertReassessmentRetries.set(plan, { notBefore: Infinity });
         const prompt = "AI Taskboard queue: handle these addressed notices without a goal. " + JSON.stringify(addressed) +
-          (needsPlan.length ? "\nRead each assigned card. If expertPlanReview is present, compare the briefs, check both applicable phases, and use expert_reassess. If a responsibility is missing, record outcome missing with the reason in the language of the card. Otherwise, for cards without expertPlanReview, use expert_plan for the missing phase. On revision conflict reread the card and reassess the latest requirements. Do not approve, start or accept a card in this planning request. " +
-            JSON.stringify(needsPlan.map(({ id, status, revision }) => ({ id, status, revision }))) : "");
+          (needsPlan.length ? "\nRead each assigned card. If expertPlanReview is present, compare the briefs, check both applicable phases, and use expert_reassess. If a responsibility is missing, record outcome missing with the reason in the language of the card. Otherwise use expert_plan for the missing phase or to repair the incompatible review actions listed below. Preserve all required review stages and their dependencies, using replace when changing an existing stage. Keep the existing submission in review. On revision conflict reread the card and reassess the latest requirements. Do not approve, start or accept a card in this planning request. " +
+            JSON.stringify(needsPlan.map(task => ({
+              id: task.id, status: task.status, revision: task.revision,
+              reviewSkillActionIssue: reviewSkillActionIssue(task, board.settings),
+            }))) : "");
         void runBoardRequest(tab.window.webContents, board, prompt, [], false, false, undefined, undefined, undefined, true)
           .then(result => {
             if (!result.ok && ["BOARD_REQUEST_IN_PROGRESS", "MANAGER_LIMIT", "BOARD_BUSY", "AUTO_MODE_DISABLED", "PROVIDER_QUOTA", "BOARD_CODEX_BUDGET"].includes(result.error.code)) {
@@ -5392,7 +5404,8 @@ function readyReviews(watch: BoardWatch) {
     return (settings.autoMode || independent) && mode !== "human" && (!task.reviewPending || pending) &&
       !task.acceptanceWaitUnchanged &&
       (!task.acceptanceRepair || reviewsAcceptanceRepair(task, settings)) && !watch.reviewerRuns.has(task.id) &&
-      task.expertReviewPlanned && (!independent || (!task.reviewApproved && !task.reviewNoted)) &&
+      task.expertReviewPlanned && (!independent ||
+        (!task.reviewApproved && !task.reviewNoted && !reviewSkillActionIssue(task, settings))) &&
       (pending
         ? pending.retryAfter <= Date.now()
         : attempt) &&

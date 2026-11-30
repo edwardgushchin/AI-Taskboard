@@ -26,6 +26,9 @@ assert.ok(nodeExecutable);
 process.execPath = nodeExecutable;
 
 const checkedSources = [
+  "scripts/check-expert-skill-use.mjs",
+  "scripts/fixtures/expert-skill-provider.mjs",
+  "src/cli/acceptance.ts",
   "src/cli/expert-team.ts",
   "src/cli/experts.ts",
   "src/cli/main.ts",
@@ -53,7 +56,7 @@ const lines = [
     : "Exercised the production manager tool gateway, startCodexRun and reviewWithCodex inside Electron. A scripted Codex App Server used JSON-RPC over stdio, the production board MCP server, and a separate MCP tool to read a real sandboxed renderer. No live model was called.",
   baseline
     ? "Command: node scripts/check-expert-skill-use.mjs --baseline --sources <checkout-of-base> --artifacts .tasks/qa/T-0419"
-    : "Command: node scripts/check-expert-skill-use.mjs --artifacts .tasks/qa/T-0419",
+    : "Command: node scripts/check-expert-skill-use.mjs --artifacts .tasks/qa/expert-skill-use",
 ];
 
 function pass(message) {
@@ -75,7 +78,7 @@ const workflow = { id: "workflow", name: "General workflow", content: "# General
 const skill = {
   id: "inspect-window",
   name: "Inspect isolated Electron window",
-  content: "# Inspect isolated Electron window\nFor work, call desktop_fixture.inspect_window with your assigned role. Read the displayed role and attempt from the sandboxed window. For review, use project_sha256 on renderer-output.json to verify the capture.",
+  content: "# Inspect isolated Electron window\nFor work, call desktop_fixture.inspect_window with your assigned role. Read the displayed role and attempt from the sandboxed window. For review, open the saved renderer-output.json capture with task_review_artifact.",
 };
 const roles = {
   lead: "fixture-lead",
@@ -86,7 +89,7 @@ const roles = {
 const evidencePath = "renderer-output.json";
 const check = role => ({
   [skill.id]: role === "review"
-    ? { tool: "project_sha256", arguments: { path: evidencePath } }
+    ? { tool: "task_review_artifact", arguments: { source: evidencePath } }
     : { server: "desktop_fixture", tool: "inspect_window", arguments: { role } },
 });
 const assignment = role => ({ skills: [skill.id], skillChecks: check(role) });
@@ -182,7 +185,7 @@ app.whenReady().then(async () => {
     assert.deepEqual(card.expertTeam.work.skillChecks, check("lead"));
     assert.deepEqual(card.expertTeam.work.stages[0].skillChecks, check("stage"));
     assert.deepEqual(card.expertTeam.review.skillChecks, check("review"));
-    pass("Manager/new discussion: task_create saved inspect_window for work and stage, and project_sha256 for the reviewer.");
+    pass("Manager/new discussion: task_create saved inspect_window for work and stage, and task_review_artifact for the reviewer.");
 
     const continued = newManager(boardActions, signal);
     const replacement = { id: card.id, revision: card.revision, phase: "work", ...work,
@@ -255,10 +258,11 @@ app.whenReady().then(async () => {
       if (role === "stage" && attempt === 2) writeFileSync(join(project, evidencePath), actual);
       return { ok: true, data: actual };
     }, 15, "desktop_fixture");
-    const makeClient = (role, { id, revision }) => ({
+    const makeClient = (role, { id, revision }, capture) => ({
       path: nodeExecutable,
       args: [providerPath, JSON.stringify({
         role, revision, taskId: id, project, cli: join(source, "src/cli/main.ts"), log: providerLog, evidencePath,
+        capture,
         reviewHistory: join(scratch, `provider-review-history-${id}.json`),
         renderer: { url: renderer.config.match(/https?:[^"]+/)[0], token: renderer.env.DESKTOP_FIXTURE_MCP_TOKEN },
       })],
@@ -277,7 +281,10 @@ app.whenReady().then(async () => {
       let threadId;
       return async role => {
         const profile = join(scratch, "profile");
-        reviewerClients.set(profile, makeClient(role, target));
+        const { artifacts } = await cli("review", { compact: true }, target.id);
+        const capture = artifacts.find(artifact => artifact.source === evidencePath);
+        assert.ok(capture);
+        reviewerClients.set(profile, makeClient(role, target, capture));
         const recovering = role.startsWith("review-recover");
         const recoveryPath = role === "review-recover-client" ? initialCheckpointPath : checkpointPath;
         const checkpoint = recovering ? JSON.parse(readFileSync(recoveryPath, "utf8")) : undefined;
@@ -285,9 +292,10 @@ app.whenReady().then(async () => {
         const report = await reviewWithCodex(profile, project, undefined, JSON.stringify({
           id: target.id, revision: target.revision, targetHead: null, criteria: target.criteria,
         }), reviewerTools, (name, args) => {
-          assert.equal(name, "project_sha256");
+          assert.equal(name, "task_review_artifact");
           assert.equal(recovering, false, "The completed turn must be recovered without running the action again");
-          return manager(name, args);
+          assert.equal(args.id, target.id);
+          return callCli(project, ["review-artifact", target.id], args);
         }, signal, async () => {}, target.id, undefined,
           target.expertTeam.review, null, 0, {
             id: checkpoint?.threadId ?? threadId,
@@ -338,6 +346,7 @@ app.whenReady().then(async () => {
     const retryPreview = await cli("preview", undefined, retryDraft.id);
     await cli("submit", {
       token: retryPreview.token, noChanges: true, summary: "Observed", checks: ["Renderer capture to review"],
+      artifacts: [evidencePath],
     }, retryDraft.id);
     const retrySubmitted = await cli("show", undefined, retryDraft.id);
     const runRetryReview = reviewRunner(retrySubmitted);
