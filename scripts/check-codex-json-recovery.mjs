@@ -16,7 +16,7 @@ const scenarios = [
 ];
 const selected = process.argv.find(arg => arg.startsWith("--case="))?.slice("--case=".length);
 if (selected !== undefined) assert.ok(scenarios.includes(selected), "Unknown verification case: " + selected);
-const { scratch, artifacts } = electronCheck(
+const { scratch, artifacts } = await electronCheck(
   import.meta.url, "codex-json-recovery", 420_000,
   (selected ? [selected] : scenarios).map(scenario => ["--fixture=" + scenario]),
 );

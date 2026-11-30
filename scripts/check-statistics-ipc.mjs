@@ -12,7 +12,7 @@ import { readRecentBoards } from "../src/desktop/recent-boards.ts";
 import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "statistics-ipc", 120_000, [
+const { scratch, artifacts } = await electronCheck(import.meta.url, "statistics-ipc", 120_000, [
   [], ["--restart-recent"], ["--restart-evicted"],
 ]);
 const root = new URL("../", import.meta.url);

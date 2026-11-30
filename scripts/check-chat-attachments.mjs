@@ -13,7 +13,7 @@ import { electronCheck, localizationFixture } from "./electron-check.mjs";
 const script = fileURLToPath(import.meta.url);
 const root = resolve(dirname(script), "..");
 const require = createRequire(import.meta.url);
-const { scratch, artifacts, keepArtifacts } = electronCheck(import.meta.url, "chat-attachments", 90_000);
+const { scratch, artifacts, keepArtifacts } = await electronCheck(import.meta.url, "chat-attachments", 90_000);
 const { app, BrowserWindow } = await import("electron");
 const option = name => { const at = process.argv.indexOf(name); return at < 0 ? undefined : process.argv[at + 1]; };
 const project = resolve(option("--project") ?? root);

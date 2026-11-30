@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { electronCheck } from './electron-check.mjs';
 
-const { scratch, artifacts } = electronCheck(import.meta.url, 'task-references', 60_000);
+const { scratch, artifacts } = await electronCheck(import.meta.url, 'task-references', 60_000);
 const { app, BrowserWindow } = await import('electron');
 const read = name => readFileSync(new URL('../src/desktop/' + name, import.meta.url), 'utf8');
 const require = createRequire(import.meta.url);

@@ -13,7 +13,7 @@ import { electronCheck } from "./electron-check.mjs";
 
 const statusOnly = process.argv.includes("--status-only");
 const phases = statusOnly ? [[]] : [["--pause"], ["--resume"]];
-const { scratch, artifacts } = electronCheck(import.meta.url, "provider-quota", 240_000, phases);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "provider-quota", 240_000, phases);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog } = require("electron");
 const { transformSync } = require("esbuild");

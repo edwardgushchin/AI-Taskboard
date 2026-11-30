@@ -18,7 +18,7 @@ const revisionOnly = process.argv.includes("--revision-only");
 const approvalOnly = process.argv.includes("--approval-only");
 const handoffOnly = process.argv.includes("--handoff-only");
 const handoffBaseline = process.argv.includes("--expect-handoff-gap");
-const { scratch, artifacts } = electronCheck(import.meta.url, "draft-discussion", clarificationComparison ? 1200000 : 240000,
+const { scratch, artifacts } = await electronCheck(import.meta.url, "draft-discussion", clarificationComparison ? 1200000 : 240000,
   live || creationOnly || revisionOnly || handoffOnly ? [[]] : [["--first-pass"], ["--restart"]]);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog, ipcMain } = require("electron");

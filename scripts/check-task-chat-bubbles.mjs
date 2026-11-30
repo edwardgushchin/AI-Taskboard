@@ -13,7 +13,7 @@ import { electronCheck } from "./electron-check.mjs";
 import { checkTaskChatSend } from "./check-task-chat-send.mjs";
 
 const sendCheck = process.argv.includes("--send-check");
-const { scratch, artifacts } = electronCheck(import.meta.url, "task-bubbles", 120000,
+const { scratch, artifacts } = await electronCheck(import.meta.url, "task-bubbles", 120000,
   sendCheck ? [[]] : [["--first"], ["--restart"]]);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog, nativeTheme } = require("electron");

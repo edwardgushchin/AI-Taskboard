@@ -11,7 +11,7 @@ const script = fileURLToPath(import.meta.url);
 const root = resolve(dirname(script), "..");
 const require = createRequire(import.meta.url);
 const cardSpacingOnly = process.argv.includes("--card-spacing");
-const { scratch, artifacts, keepArtifacts } = electronCheck(import.meta.url, "board",
+const { scratch, artifacts, keepArtifacts } = await electronCheck(import.meta.url, "board",
   process.argv.includes("--settings-only") ? 300_000 : 180_000);
 const { app, BrowserWindow, nativeTheme } = await import("electron");
 const profile = join(scratch, "profile");
