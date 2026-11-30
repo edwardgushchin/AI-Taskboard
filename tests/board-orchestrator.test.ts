@@ -46,7 +46,7 @@ import { acknowledgeInterval, advanceInterval, goalQueueCondition, intervalDeadl
   readIterativeGoal, saveIterativeGoal } from "../src/desktop/iterative-goal.ts";
 import { automationDelivery, pendingReviewApprovals } from "../src/desktop/automation-delivery.ts";
 import { createAgentSlots } from "../src/desktop/agent-limits.ts";
-import { settingsDelivery, syncSettingsNotices } from "../src/desktop/settings-notices.ts";
+import { readSettingsNotices, settingsDelivery, syncSettingsNotices } from "../src/desktop/settings-notices.ts";
 import { githubReadTool } from "../src/desktop/github-read.ts";
 import { ApplicationUpdates, applicationUpdateTools } from "../src/desktop/installation-updates.ts";
 import { expertActions, expertCommands, leadInstructions, phaseStageReporter } from "../src/desktop/expert-tools.ts";
@@ -235,7 +235,8 @@ function fixture(t: TestContext) {
     },
     launchingTasks: new Set(), runningTasks, chatRuns: new Map(), activeAgents, managerInbox, needsManagerAttention, subscriptions, reviewerTools,
     process, closingProjects: new Set(), setImmediate, setTimeout, clearTimeout, performance, console, agentSlots, wait,
-    russianWriting, isManual, manualContext, runtimeLocation, runtimeTransaction, onBoard, readBoardSettings, TaskboardError, settingsDelivery, syncSettingsNotices, automationDelivery,
+    russianWriting, isManual, manualContext, runtimeLocation, runtimeTransaction, onBoard, readBoardSettings, TaskboardError,
+    readSettingsNotices, settingsDelivery, syncSettingsNotices, automationDelivery,
     reviewWithCodex: async (_profile: string, cwd: string, settings: ChatSettings | null, context: string,
       tools: { name: string }[], call: RunAction, _signal: AbortSignal,
       onUsage: (report: import("../src/cli/token-usage.ts").TokenUsageReport) => Promise<void>) => {
@@ -352,7 +353,8 @@ function fixture(t: TestContext) {
             : ["goal_read", "goal_send", "goal_edit"])
           : []),
         ...(!reviewTurn && !cleanupTurn && !instructions.includes("This turn repairs") && !session.goal && !session.resumeGoal &&
-          !prompt.startsWith("AI Taskboard queue:") ? ["app_check_updates", "app_install_update", "board_import_project_rules"] : []),
+          !prompt.startsWith("AI Taskboard queue:") ?
+            ["app_check_updates", "app_install_update", "board_import_project_rules", "board_append_project_rule"] : []),
         ...(!reviewTurn && !manualTurn && !cleanupTurn && !session.goal && !session.resumeGoal &&
           !instructions.includes("This turn repairs") && session.role === "manager" && !prompt.startsWith("AI Taskboard queue:") ?
           ["task_set_review_mode"] : []),
