@@ -1,6 +1,5 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { copyFileSync } from "node:fs";
-import { join } from "node:path";
 import { git, isAncestor, mergeTree, requireRepository, resolveCommit, skipAutoMaintenance } from "./git.ts";
 import { number, object, record, requireRevision, requireState, strings, TaskboardError, text } from "./model.ts";
 import type { Task, TaskGit } from "./model.ts";
@@ -9,6 +8,7 @@ import type { BoardStore } from "./storage.ts";
 import { findTaskWorktree, gitStatus, hasTrackedSubmissionChanges, requireNoGitOperation, usableWorktree } from "./worktree.ts";
 import { artifactSource, artifactSourceExists, inspectRequiredArtifact, isQaArtifact, saveArtifacts, verifySavedArtifact } from "./artifacts.ts";
 import { expertStagesStatus, requireCurrentExpertPlan, requireExpertResults } from "./expert-team.ts";
+import { temporarySubmissionIndex } from "./submission-index.ts";
 
 interface Snapshot {
   head: string;
@@ -45,7 +45,7 @@ function capture(store: BoardStore, task: Task, path: string, includeDiff: boole
   const head = resolveCommit(path, "HEAD");
   if (!head) throw new TaskboardError("GIT_FAILED", "The task branch has no commit.");
   const index = git(path, ["rev-parse", "--path-format=absolute", "--git-path", "index"]).trimEnd();
-  const temporary = join(store.subdirectory("pending"), ".index-" + randomUUID());
+  const temporary = temporarySubmissionIndex(store);
   const env = { GIT_INDEX_FILE: temporary };
   try {
     if (exists(index)) copyFileSync(index, temporary);

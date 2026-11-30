@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import childProcess, { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 import { syncBuiltinESMExports } from "node:module";
 import { promisify } from "node:util";
 import { createInterface } from "node:readline";
@@ -3765,6 +3765,7 @@ test("submission commits the confirmed snapshot and rejects changed or incomplet
   assert.deepEqual(cli(root, ["review", task.id]).result, submitted.result);
   assert.equal(git(worktree, "rev-parse", "HEAD"), submitted.git.submission.sha);
   assert.equal(git(worktree, "log", "-1", "--format=%B"), "feat: update the source\n\nTask: " + task.id);
+  assert.deepEqual(readdirSync(join(root, ".tasks", "pending")).filter(name => name.startsWith(".index-")), []);
   assert.ok(!existsSync(join(root, "new [report].csv")));
   assert.equal(git(worktree, "ls-files", "--", "ignored.local"), "");
   const requirements = { actor: "user", criteria: ["Review the updated source and CSV."], note: "Add CSV to acceptance" };
@@ -3865,6 +3866,109 @@ test("submission preview pages reconstruct a long diff for an existing commit", 
   });
   assert.equal(changed.status, 1, changed.stdout + changed.stderr);
   assert.equal(JSON.parse(changed.stdout).error.code, "REVISION_CONFLICT");
+});
+
+test("maintenance removes interrupted submission indexes and preserves live and unknown files", { timeout: 90_000 }, async t => {
+  const root = fixture(t, true);
+  cli(root, ["init"]);
+  const card = cli(root, ["create"], { title: "Exercise submission index cleanup" });
+  approveFixture(root, ["approve", card.id]);
+  const { worktree } = cli(root, ["start", card.id]);
+  writeFileSync(join(worktree, "source.txt"), "changed\n");
+
+  const pending = join(root, ".tasks", "pending");
+  const index = readFileSync(join(root, ".git", "index"));
+  const old = new Date(Date.now() - 48 * 60 * 60 * 1000);
+  const seed = (name: string, data: Buffer | string, stale = true) => {
+    const path = join(pending, name);
+    writeFileSync(path, data);
+    if (stale) {
+      utimesSync(path, old, old);
+    }
+    return path;
+  };
+  const legacy = ".index-" + randomUUID();
+  const recent = ".index-" + randomUUID();
+  const legacyIndex = seed(legacy, index);
+  const legacyLock = seed(legacy + ".lock", "");
+  const legacyLockOnly = seed(".index-" + randomUUID() + ".lock", "DI");
+  const preserved = new Map([
+    [seed(recent, index), index],
+    [seed(recent + ".lock", "", false), Buffer.alloc(0)],
+    [seed(".index-1e3-" + randomUUID(), index), index],
+    [seed(".index-2147483648-" + randomUUID(), index), index],
+    [seed(".index-" + randomUUID(), "unknown content"), Buffer.from("unknown content")],
+    [seed("unknown.index", index), index],
+    [seed("T-9999.json.saved", "saved changes"), Buffer.from("saved changes")],
+  ]);
+
+  const preload = `
+    import childProcess from "node:child_process";
+    import { writeFileSync } from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    const spawnSync = childProcess.spawnSync;
+    childProcess.spawnSync = (command, args, options) => {
+      const index = options?.env?.GIT_INDEX_FILE;
+      if (index && args[0] === "add") {
+        writeFileSync(index + ".lock", "");
+        writeFileSync(1, index + "\\n");
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60_000);
+      }
+      return spawnSync(command, args, options);
+    };
+    syncBuiltinESMExports();
+  `;
+  const child = spawn(process.execPath, [
+    "--import", "data:text/javascript," + encodeURIComponent(preload),
+    ...commandArgs(root, ["preview", card.id, "--compact"]),
+  ], { env, stdio: ["ignore", "pipe", "inherit"], windowsHide: true });
+  const closed = once(child, "close");
+  const reader = createInterface({ input: child.stdout });
+  t.signal.addEventListener("abort", () => child.kill(), { once: true });
+  let active: string;
+  try {
+    const line = await reader[Symbol.asyncIterator]().next();
+    assert.equal(line.done, false, "preview exited before creating an index");
+    active = line.value!;
+    assert.equal(dirname(active), pending);
+    assert.ok(basename(active).startsWith(".index-" + child.pid + "-"));
+    const activeBytes = readFileSync(active);
+    assert.equal(activeBytes.subarray(0, 4).toString(), "DIRC");
+    const intent = JSON.stringify({ action: "submit", revision: 1 });
+    preserved.set(seed(card.id + ".json", intent), Buffer.from(intent));
+    utimesSync(active, old, old);
+    utimesSync(active + ".lock", old, old);
+
+    cli(root, ["maintain"]);
+    for (const path of [legacyIndex, legacyLock, legacyLockOnly]) {
+      assert.equal(existsSync(path), false, path);
+    }
+    assert.deepEqual(readFileSync(active), activeBytes);
+    assert.deepEqual(readFileSync(active + ".lock"), Buffer.alloc(0));
+    for (const [path, bytes] of preserved) {
+      assert.deepEqual(readFileSync(path), bytes, path);
+    }
+  } finally {
+    reader.close();
+    child.kill();
+    await closed;
+  }
+
+  const lockOnly = seed(".index-" + child.pid + "-" + randomUUID() + ".lock", "");
+  const freshLock = seed(".index-" + child.pid + "-" + randomUUID() + ".lock", "", false);
+  cli(root, ["maintain"]);
+  assert.deepEqual(readFileSync(freshLock), Buffer.alloc(0));
+  utimesSync(freshLock, old, old);
+  for (let pass = 0; pass < 2; pass++) {
+    cli(root, ["maintain"]);
+    for (const path of [active, active + ".lock", lockOnly, freshLock]) {
+      assert.equal(existsSync(path), false, path);
+    }
+    for (const [path, bytes] of preserved) {
+      assert.deepEqual(readFileSync(path), bytes, path);
+    }
+  }
+  assert.deepEqual(readFileSync(join(root, ".git", "index")), index);
 });
 
 test("maintenance migrates idle legacy worktrees and repeatedly removes only project legacy attachments", t => {
@@ -4501,6 +4605,8 @@ test("interrupted start and submit recover the existing worktree and commit", t 
   const base = git(root, "rev-parse", "HEAD");
   writeFileSync(pending, JSON.stringify({ action: "start", revision: ready.revision, target: "refs/heads/main", base }));
   git(root, "worktree", "add", "-b", "ai-taskboard/" + ready.id, worktree, base);
+  cli(root, ["maintain"]);
+  assert.equal(JSON.parse(readFileSync(pending, "utf8")).action, "start");
   cli(root, ["cancel", ready.id], { reason: "Check that partial Git state is preserved" }, "PENDING_OPERATION");
 
   const started = cli(root, ["start", ready.id]);
