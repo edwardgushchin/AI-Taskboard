@@ -718,6 +718,7 @@
   "ui.write_probe_retry_timed_out": "The Codex write check exceeded 15 seconds on both attempts.",
   "ui.waiting_for_codex_retry": "Waiting to retry Codex",
   "ui.retry_review": "Retry review",
+  "ui.retry_executor_recovery": "Recheck Codex history",
   "ui.review_report_retry_exhausted": "The reviewer sent an incomplete or incorrectly formatted report twice.",
   "ui.write_probe_retry_interrupted": "The automatic retry of the Codex write check was interrupted.",
   "ui.write_probe_retry_access_changed": "Full access was revoked before the Codex write check could retry.",

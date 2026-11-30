@@ -12,7 +12,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { startCodexRun, writeProbeTimeoutCode } from "../src/desktop/codex-run.ts";
-import { executorFullAccess } from "../src/desktop/codex.ts";
+import { confirmExecutorTurn } from "../src/desktop/codex-queued-turn.ts";
+import { readExecutorRecovery } from "../src/desktop/codex-chat.ts";
+import { executorFullAccess, setCodexExecutable } from "../src/desktop/codex.ts";
+import { beginTurnRecovery, registerRuntime, runtimeEntries, runtimeTransaction, settleCrashedExecutorTurn } from "../src/desktop/board-runtime.ts";
+import { initializeBoard } from "../src/cli/storage.ts";
 import { CodexMalformedMessage, CodexRpcRejection, codexRpc, dailyBudgetInterruption,
   stopCodexProcess, watchCodexQuotaExceeded } from "../src/desktop/codex-rpc.ts";
 import { russianWriting } from "../src/desktop/russian-writing.ts";
@@ -21,6 +25,145 @@ import { readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-
 import { readProjectWorklog } from "../src/cli/worklog-migration.ts";
 import type { RunActivity } from "../src/cli/model.ts";
 import type { TokenUsageReport } from "../src/cli/token-usage.ts";
+
+test("crash recovery requires the latest exact turn, matching rollout and exclusive idle chat", async t => {
+  const home = mkdtempSync(join(tmpdir(), "taskboard-crash-history-"));
+  t.after(() => rmSync(home, { recursive: true, maxRetries: 5 }));
+  const path = join(home, "rollout.jsonl");
+  const reference = { threadId: "saved-thread", turnId: "saved-turn", clientId: "saved-client" };
+  const original = [
+    { type: "session_meta", payload: { id: reference.threadId } },
+    { type: "event_msg", payload: { type: "task_started", turn_id: reference.turnId } },
+  ].map(item => JSON.stringify(item)).join("\n") + "\n";
+  const candidate = { id: reference.turnId, status: "interrupted", completedAt: null, itemsView: "full", items: [] };
+  for (const scenario of ["crash", "terminal", "writer", "active", "wrong-thread", "other-rollout", "other-latest",
+    "other-client", "missing-rollout", "missing-turn-id", "missing-time-field", "changed-after-resume", "incomplete"]) {
+    writeFileSync(path, scenario === "other-rollout" ? original.replace(reference.threadId, "other-thread") : original);
+    if (scenario === "missing-rollout") rmSync(path);
+    const calls: string[] = [];
+    const thread = { id: reference.threadId, path };
+    const request = async <R>(method: string, params: object): Promise<R> => {
+      calls.push(method);
+      switch (method) {
+        case "thread/read":
+          return { thread: scenario === "wrong-thread" ? { ...thread, id: "another" } : thread } as R;
+        case "thread/resume":
+          if (scenario === "writer") throw new Error("already has an active writer");
+          return { thread: { ...thread, status: { type: "idle" } } } as R;
+        case "thread/turns/list": {
+          const newest = scenario === "other-latest" ||
+            (scenario === "changed-after-resume" && calls.includes("thread/resume"));
+          const turn = {
+            ...candidate,
+            completedAt: scenario === "terminal" ? 123 : scenario === "missing-time-field" ? undefined : null,
+            status: scenario === "active" ? "inProgress" : "interrupted",
+            itemsView: scenario === "incomplete" ? "summary" : "full",
+            items: scenario === "other-client" ? [{ type: "userMessage", clientId: "another" }] : [],
+          };
+          const data = newest ? [{ ...candidate, id: "another" }, turn] : [turn];
+          return { data: data.slice(0, (params as { limit: number }).limit) } as R;
+        }
+        default:
+          throw new Error("Unexpected RPC: " + method);
+      }
+    };
+    const saved = scenario === "missing-turn-id" ? { ...reference, turnId: undefined } : reference;
+    const result = confirmExecutorTurn(request, saved, AbortSignal.timeout(2000), () => {}, true);
+    if (scenario === "crash" || scenario === "terminal") {
+      assert.equal(await result, scenario === "crash" ? "crashed" : "terminal", scenario);
+      assert.equal(readFileSync(path, "utf8"), original);
+    } else {
+      await assert.rejects(result, Error, scenario);
+    }
+    assert.equal(calls.includes("thread/resume"), ["crash", "writer", "changed-after-resume"].includes(scenario), scenario);
+    assert.ok(calls.every(method => method !== "turn/start"), scenario);
+  }
+});
+
+const nativeCodex = process.env.TASKBOARD_TEST_CODEX;
+test("native app-server preserves history through two owner crashes", { skip: !nativeCodex, timeout: 45_000 }, async t => {
+  const project = mkdtempSync(join(tmpdir(), "taskboard-native-crash-"));
+  const home = join(project, "codex");
+  const profile = join(project, "profile");
+  const sessions = join(home, "sessions", "2025", "12", "01");
+  mkdirSync(sessions, { recursive: true });
+  const previousHome = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = home;
+  t.after(() => {
+    if (previousHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = previousHome;
+    rmSync(project, { recursive: true, maxRetries: 5 });
+  });
+  initializeBoard({ root: project, directory: join(project, ".tasks"), repository: null }, () => {});
+  setCodexExecutable(profile, nativeCodex);
+  const threadId = "019ad9cf-733e-7c36-ba6d-582a25a47c99";
+  const path = join(sessions, "rollout-2025-12-01T09-00-00-" + threadId + ".jsonl");
+  const task = { id: "T-0001", revision: 4, status: "in_progress" as const, codexThreadId: threadId };
+  const restart = { threadId, cwd: project };
+  const timestamp = "2025-12-01T09:00:00.000Z";
+  writeFileSync(path, JSON.stringify({
+    timestamp, type: "session_meta", payload: {
+      id: threadId, timestamp, cwd: project, originator: "codex_cli_rs",
+      cli_version: "0.125.0", source: "cli", model_provider: "openai",
+    },
+  }) + "\n");
+  async function releaseProcess(child: ReturnType<typeof spawn>, closed: Promise<unknown>) {
+    child.kill();
+    await closed;
+    if (child.pid) assert.throws(() => process.kill(child.pid!, 0), { code: "ESRCH" });
+  }
+  for (const [index, turnId] of ["019ad9cf-733f-7c36-ba6d-582a25a47c99", "019ad9cf-7340-7c36-ba6d-582a25a47c99"].entries()) {
+    const reference = { threadId, clientId: "request-" + index, turnId };
+    writeFileSync(path, JSON.stringify({
+      timestamp, type: "event_msg",
+      payload: { type: "task_started", turn_id: turnId, model_context_window: 1000, collaboration_mode_kind: "default" },
+    }) + "\n", { flag: "a" });
+    const original = readFileSync(path, "utf8");
+    const owner = spawn(process.execPath, ["-e", "process.stdin.resume()"], { windowsHide: true, stdio: ["pipe", "ignore", "ignore"] });
+    const ownerClosed = once(owner, "close");
+    const provider = spawn(nativeCodex!, ["app-server", "-c", "mcp_servers={}"],
+      { cwd: project, windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
+    const providerClosed = once(provider, "close");
+    const rpc = codexRpc(provider, () => {});
+    try {
+      await rpc.request("initialize", { clientInfo: { name: "recovery-test", version: "1" } });
+      rpc.send({ method: "initialized" });
+      await rpc.request("thread/resume", { threadId, excludeTurns: true });
+      runtimeTransaction(project, entries => {
+        entries.push({ id: "old-slot", kind: "slot", task: task.id, owner: owner.pid!,
+          revision: task.revision, restart, turnRequest: reference, role: "executor" });
+        entries.push({ id: "old-provider", kind: "provider", owner: owner.pid!, parent: "old-slot", pid: provider.pid });
+      });
+      const turn = await rpc.request<{ data: { id: string; status: string; completedAt: number | null }[] }>(
+        "thread/turns/list", { threadId, limit: 1, itemsView: "full", sortDirection: "desc" });
+      assert.equal(turn.data[0]?.id, turnId);
+      assert.equal(turn.data[0]?.status, "interrupted");
+      assert.equal(turn.data[0]?.completedAt, null);
+      await releaseProcess(owner, ownerClosed);
+      assert.ok(runtimeEntries(project).some(entry => entry.id === "old-slot"));
+      await assert.rejects(readExecutorRecovery(profile, project, reference, AbortSignal.timeout(8000), () => {}, true), /active writer/);
+    } finally {
+      rpc.close();
+      await releaseProcess(owner, ownerClosed);
+      await releaseProcess(provider, providerClosed);
+    }
+    const checkpoint = runtimeEntries(project).find(entry => entry.kind === "queue")!;
+    assert.deepEqual(checkpoint.turnRequest, reference);
+    assert.equal(checkpoint.confirmPreviousTurn, true);
+    const release = registerRuntime(project, { kind: "slot", role: "executor", task: task.id });
+    assert.ok(release);
+    try {
+      assert.equal(beginTurnRecovery(project, release.id, task, reference, false), true);
+      assert.equal(await readExecutorRecovery(profile, project, reference, AbortSignal.timeout(8000), () => {}, true), "crashed");
+      assert.equal(settleCrashedExecutorTurn(project, release.id, task, reference), true);
+      assert.equal(settleCrashedExecutorTurn(project, release.id, task, reference), false);
+    } finally {
+      release();
+    }
+    assert.ok(readFileSync(path, "utf8").startsWith(original));
+    assert.ok(runtimeEntries(project).every(entry => entry.kind !== "slot" && entry.kind !== "provider"));
+  }
+});
 
 test("executor full access is saved for the selected board and card only", t => {
   const folder = realpathSync(mkdtempSync(join(tmpdir(), "ai-taskboard-executor-access-")));

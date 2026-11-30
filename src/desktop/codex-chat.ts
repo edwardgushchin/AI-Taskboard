@@ -5,7 +5,8 @@ import { responseLanguageInstructions } from "./board-agent-hooks.ts";
 import { trackActiveRun, trackProvider } from "./active-runs.ts";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { findQueuedTurn } from "./codex-queued-turn.ts";
+import { confirmExecutorTurn, findQueuedTurn } from "./codex-queued-turn.ts";
+import type { RolloutEvidence, TurnReference } from "./codex-queued-turn.ts";
 import { CodexRoutingRetry, isRoutingDiscoveryFailure } from "./codex-routing-retry.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { CodexQuotaExceeded, CodexRpcRejection, codexRpc, dailyBudgetInterruption, isCodexQuotaError, stopCodexProcess, turnControl } from "./codex-rpc.ts";
@@ -916,6 +917,14 @@ export function readManagerTurn(profile: string, project: string, reference: { t
   const timeout = AbortSignal.timeout(5000);
   return withServer(profile, project, ({ request }) => findQueuedTurn(request, reference.threadId, { ...reference, requireCompletion }),
     undefined, signal ? AbortSignal.any([signal, timeout]) : timeout, { providerTools: false });
+}
+
+export function readExecutorRecovery(profile: string, project: string, reference: TurnReference,
+  signal: AbortSignal, observeRollout: (evidence: RolloutEvidence) => void, allowCrashRecovery: boolean) {
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
+  return withServer(profile, project,
+    ({ request }) => confirmExecutorTurn(request, reference, deadline, observeRollout, allowCrashRecovery),
+    async () => undefined, deadline, { providerTools: false });
 }
 
 export function readBoardHistory(profile: string, project: string, threadId: string, cursor: string | null = null) {

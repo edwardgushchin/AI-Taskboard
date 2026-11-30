@@ -9,8 +9,11 @@ import type { Task } from "../src/cli/model.ts";
 import { initializeBoard, locateBoard, onBoard, withLock } from "../src/cli/storage.ts";
 import { cachedTaskLimits, createAgentSlots, readProfileTaskLimits } from "../src/desktop/agent-limits.ts";
 import { projectIdentity } from "../src/desktop/project-tabs.ts";
-import { forgetExecutor, matchesQueuedExecutor, prepareQueuedTurn, queueWriteProbeRetry, recordWriteProbeRetryFailure, rememberExecutorTurn,
-  registerRuntime, runtimeEntries, runtimeTransaction } from "../src/desktop/board-runtime.ts";
+import { beginTurnRecovery, forgetExecutor, matchesQueuedExecutor, prepareQueuedTurn, queueWriteProbeRetry,
+  recordQueuedTurn, recordTurnRecoveryFailure, recordWriteProbeRetryFailure, rememberExecutorTurn,
+  registerRuntime, runtimeEntries, runtimeTransaction, settleCrashedExecutorTurn, turnRecoveryDue,
+  turnRecoveryExhausted } from "../src/desktop/board-runtime.ts";
+import { rolloutStamp } from "../src/desktop/codex-queued-turn.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 
 function initializeInheritingBoard(project: string) {
@@ -175,6 +178,68 @@ test("an orphaned executor keeps its request until the old turn is confirmed", t
     assert.deepEqual(pending.turnRequest, turnRequest);
     assert.deepEqual(prepareQueuedTurn(project, task, threadId), { ...turnRequest, recover: true, requireTerminal: true });
     forgetExecutor(project, task.id);
+  }
+});
+
+test("unconfirmed recovery backs off, releases the executor slot and rechecks new evidence", t => {
+  const project = mkdtempSync(join(tmpdir(), "taskboard-recovery-retries-"));
+  t.after(() => rmSync(project, { recursive: true, maxRetries: 5 }));
+  initializeBoard({ root: project, directory: join(project, ".tasks"), repository: null }, store => {
+    store.index.settings.taskLimits = { executor: 1, manager: 0, reviewer: 1 };
+    store.saveIndex();
+  });
+  const slots = createAgentSlots(true);
+  const threadId = "01234567-1234-5678-1234-123456789012";
+  const task = { id: "T-0001", revision: 4, status: "in_progress" as const, codexThreadId: threadId };
+  const previous = { threadId, clientId: "old-request", turnId: "old-turn" };
+  const path = join(project, "rollout.jsonl");
+  writeFileSync(path, "old");
+  runtimeTransaction(project, entries => {
+    entries.push({ id: "queue:" + task.id, kind: "queue", owner: 0, task: task.id, revision: task.revision,
+      restart: { threadId, cwd: project }, turnRequest: previous, confirmPreviousTurn: true });
+  });
+  const pending = () => runtimeEntries(project).find(entry => entry.kind === "queue" && entry.task === task.id)!;
+  let now = 0;
+  for (const pause of [15000, 60000, 300000, undefined]) {
+    assert.equal(turnRecoveryDue(pending(), now), true);
+    const release = slots.acquire(project, "executor", undefined, task.id, task.revision)!;
+    try {
+      assert.equal(slots.acquire(project, "executor", undefined, task.id, task.revision), undefined);
+      assert.equal(beginTurnRecovery(project, release.id, task, previous, false, now), true);
+      assert.equal(recordTurnRecoveryFailure(project, release.id, task, previous, "Unconfirmed",
+        { path, stamp: rolloutStamp(path) }), true);
+      assert.deepEqual(pending().turnRequest, previous);
+      assert.equal(turnRecoveryDue(pending(), pause === undefined ? Number.MAX_SAFE_INTEGER : now + pause - 1), false);
+    } finally {
+      release();
+    }
+    const other = slots.acquire(project, "executor", undefined, "T-0002");
+    assert.ok(other);
+    other();
+    now += pause ?? 0;
+  }
+  assert.equal(turnRecoveryExhausted(pending()), true);
+  const release = slots.acquire(project, "executor", undefined, task.id, task.revision)!;
+  try {
+    assert.equal(beginTurnRecovery(project, release.id, task, previous, false, now), false);
+    assert.equal(beginTurnRecovery(project, release.id, task, previous, true, now), true);
+    assert.equal(turnRecoveryDue(pending(), now), false);
+    writeFileSync(path, "new history");
+    assert.equal(turnRecoveryDue(pending(), now), true);
+    assert.equal(beginTurnRecovery(project, release.id, task, previous, false, now), true);
+    assert.equal(pending().turnRecovery?.attempts, 1);
+    assert.equal(settleCrashedExecutorTurn(project, release.id, task, previous), true);
+    const next = prepareQueuedTurn(project, task, threadId)!;
+    assert.notEqual(next.clientId, previous.clientId);
+    assert.equal(next.recover, false);
+    recordQueuedTurn(project, task.id, previous.clientId, "late-old-ack");
+    assert.equal(pending().turnRequest?.turnId, undefined);
+    recordQueuedTurn(project, task.id, next.clientId, "new-turn");
+    recordQueuedTurn(project, task.id, next.clientId, "late-conflicting-ack");
+    assert.equal(pending().turnRequest?.turnId, "new-turn");
+    assert.equal(settleCrashedExecutorTurn(project, release.id, task, previous), false);
+  } finally {
+    release();
   }
 });
 
