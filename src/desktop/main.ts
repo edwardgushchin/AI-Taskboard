@@ -1277,7 +1277,8 @@ async function stopChat(project: string, id: string) {
     notifyRunChange(project);
     return { ok: true as const, data: null };
   }
-  if (!active) return cliFailure("CHAT_NOT_RUNNING", t("ui.the_agent_is_no_longer_running_72c32478"));
+  // The stop control may have been clicked from a frame sent before cleanup.
+  if (!active) return { ok: true as const, data: null };
   try {
     await active.control.interrupt();
     return { ok: true as const, data: null };
@@ -1933,6 +1934,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
         deferAt: interruptedIndex,
         ...(discussionThreadId ? { threadId: discussionThreadId } : {}),
       });
+      if (result.ok) savedDiscussionRevision = result.data.revision;
       return { saved, result };
     }
     if (signal.reason === dailyBudgetInterruption) {
@@ -1957,19 +1959,17 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
         }
       } catch (error) { console.warn("Could not save the draft discussion failure.", error); }
     }
+    let wasReplying = false;
     if (persistOnly) {
       if (scratch) await rm(scratch, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
       if (saved) scheduleAgentWork();
     } else if (!active) {
       activeAgents.delete(key);
-      const wasReplying = replyingTasks.delete(key);
-      if (wasReplying) publishDiscussionActivity(project, id, undefined, savedDiscussionRevision);
+      wasReplying = replyingTasks.delete(key);
       for (const directory of directories) await rm(directory, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
       chatRuns.delete(key);
       taskOperations.delete(key);
       writer?.();
-      if (!automatic) scheduleAgentWork();
-      if (wasReplying) notifyRunChange(project);
     } else {
       if (scratch && directories.has(scratch)) {
         await rm(scratch, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
@@ -1980,6 +1980,11 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
     }
     operation.finish();
     finishOwnerDiscussion?.resolve();
+    if (wasReplying || savedDiscussionRevision !== undefined) {
+      publishDiscussionActivity(project, id, undefined, savedDiscussionRevision);
+      notifyRunChange(project);
+    }
+    if (!persistOnly && !active && !automatic) scheduleAgentWork();
   }
 }
 
