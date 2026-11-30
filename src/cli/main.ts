@@ -1209,9 +1209,15 @@ function run(
   }
   if (command === "update" && !isManual(store.index.settings) && !task.expertStage && task.expertTeam &&
       (task.title !== updated.title || task.description !== updated.description || !isDeepStrictEqual(task.criteria, updated.criteria))) {
-    updated.expertPlanReview = { previous: task.expertPlanReview?.previous ?? {
-      title: task.title, description: task.description, criteria: task.criteria,
-    } };
+    updated.expertPlanReview = {
+      awaitingDraftDiscussion: task.expertPlanReview?.awaitingDraftDiscussion,
+      question: task.expertPlanReview?.question,
+      previous: task.expertPlanReview?.previous ?? {
+        title: task.title,
+        description: task.description,
+        criteria: task.criteria,
+      },
+    };
     if (task.status === "in_progress") {
       updated.history.push({ action: "coordination", actor: "manager", at: updated.updatedAt, messageKind: "update",
         text: "The card requirements changed. Read the current description and criteria. Continue the work and save your changes while the expert plan is reassessed.",

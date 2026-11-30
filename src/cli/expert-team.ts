@@ -1,4 +1,4 @@
-import { taskReviewMode, member, object, strings, text, number, record, requireRevision, requireState, reviewsAcceptanceRepair, TaskboardError, usesIndependentReviewer } from "./model.ts";
+import { taskReviewMode, invalidateDraftDiscussion, member, object, strings, text, number, record, requireRevision, requireState, reviewsAcceptanceRepair, TaskboardError, usesIndependentReviewer } from "./model.ts";
 import type { BoardSettings, ExpertPhase, ReviewSkillAttempt, SkillCheck, StageOutputSchema, Task, TaskEvent } from "./model.ts";
 import type { BoardStore } from "./storage.ts";
 import { exists } from "./storage.ts";
@@ -7,7 +7,7 @@ import { isManual } from "./manual-board.ts";
 import { readExpert } from "./experts.ts";
 import { readTask } from "./archive.ts";
 import { artifactSource } from "./artifacts.ts";
-import { activeManagerQuestion, currentReviewApproval, draftDependencyDecision, draftDependencySubject, draftManagerQuestion, draftManagerReply, pendingDraftDependency } from "./task-messages.ts";
+import { activeManagerQuestion, currentReviewApproval, draftDependencyDecision, draftDependencySubject, draftManagerQuestion, draftManagerReply, pendingDraftDependency, taskQuestionAudience } from "./task-messages.ts";
 import { runtimeEntries } from "../desktop/board-runtime.ts";
 import { changeTask } from "./tasks.ts";
 import { isDeepStrictEqual } from "node:util";
@@ -293,6 +293,20 @@ export function reassessExpertPlan(store: BoardStore, id: string, input: Record<
     expertTeam: { ...candidate, work: deferWork ? current?.work : candidate.work },
     nextExpertWork: deferWork ? candidate.work : undefined,
   }, "expert-plan-reviewed", "manager", task.status, reason);
+  if (task.status === "draft") {
+    const audience = taskQuestionAudience(task);
+    const planQuestion = task.expertPlanReview.question;
+    // Older replies used the general waiting flag without a dedicated plan marker.
+    const legacyPlanWait = task.awaitingAnswer === true && task.awaitingOwnerAnswer === false && !audience;
+    if (audience !== "owner" && (planQuestion !== undefined || task.expertPlanReview.awaitingDraftDiscussion || legacyPlanWait ||
+        (task.awaitingAnswer !== true && !audience))) {
+      // An active writer still owns its slot, but can no longer save an answer for the old plan.
+      updated = invalidateDraftDiscussion({
+        ...updated,
+        draftDiscussion: { phase: "queued", managerReply: task.draftDiscussion?.managerReply },
+      });
+    }
+  }
   if (outcome === "reviewed" && !deferWork) {
     updated.history.at(-1)!.expertWorkRecheck = true;
   }
@@ -300,6 +314,17 @@ export function reassessExpertPlan(store: BoardStore, id: string, input: Record<
     if (phase === "work" && deferWork) continue;
     updated.history.push({ at: updated.updatedAt, action: "expert-plan", actor: "manager", ...expertPlanHistory(task, phase),
       text: candidate[phase]?.reason });
+  }
+  const planQuestion = task.expertPlanReview.question;
+  if (planQuestion !== undefined && !draftManagerReply(task, planQuestion, task.id)) {
+    updated.history.push({
+      at: updated.updatedAt,
+      action: "coordination",
+      actor: "manager",
+      text: reason,
+      messageKind: "decision",
+      expertMessage: { from: "manager", to: task.id, replyTo: planQuestion },
+    });
   }
   if (task.status === "review" && outcome === "reviewed") {
     updated = changeTask(updated, "request-changes", { actor: "agent", reason });
@@ -540,7 +565,20 @@ export function sendTeamMessage(store: BoardStore, taskId: string, sender: strin
     ? parent.history[replyTo - 1]?.expertMessage
     : teamInbox(store, taskId, sender).messages.some(m => m.sequence === replyTo)))
     throw new TaskboardError("INVALID_INPUT", "Reply to a team message available to you.");
-  if (parent.status === "draft" && sender === parent.id && to === "manager" && kind === "question") {
+  const planQuestion = input.expertPlanQuestion;
+  if (planQuestion !== undefined && typeof planQuestion !== "boolean") {
+    throw new TaskboardError("INVALID_INPUT", "expertPlanQuestion must be a boolean.");
+  }
+  const planReview = planQuestion ? parent.expertPlanReview : undefined;
+  if (planQuestion && (!planReview || parent.status !== "draft" || sender !== parent.id || to !== "manager" ||
+      kind !== "question" || replyTo !== undefined || isManual(store.index.settings))) {
+    throw new TaskboardError("INVALID_INPUT", "A draft agent can link a new manager question to a pending expert plan reassessment.");
+  }
+  if (planReview?.question !== undefined) {
+    const sequence = planReview.question;
+    return { parentId: parent.id, sequence, at: parent.history[sequence - 1].at };
+  }
+  if (!planQuestion && parent.status === "draft" && sender === parent.id && to === "manager" && kind === "question") {
     const subject = draftDependencySubject(message);
     if (subject && !isManual(store.index.settings)) {
       const decision = draftDependencyDecision(parent, subject);
@@ -582,7 +620,8 @@ export function sendTeamMessage(store: BoardStore, taskId: string, sender: strin
   const sequence = parent.history.length + 1;
   store.save({
     ...parent,
-    ...(answersDraft ? { draftDiscussion: {
+    ...(planReview ? { expertPlanReview: { ...planReview, question: sequence } } : {}),
+    ...(answersDraft && replyTo !== parent.expertPlanReview?.question ? { draftDiscussion: {
       phase: parent.draftDiscussion?.phase === "running" ? "running" : "queued",
       managerReply: sequence,
     } } : {}),

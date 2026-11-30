@@ -240,6 +240,7 @@ export function taskChatActions(project: string, initial: Task, userText: string
     const changed = task.revision !== revision;
     if (changed) onChange(task.revision);
     return { ok: true as const, data: { id: task.id, title: task.title, status: task.status, revision: task.revision,
-      changed, summary: task.summary, nextStep: task.nextStep, git: task.git, result: task.result } };
+      changed, summary: task.summary, nextStep: task.nextStep, git: task.git, result: task.result,
+      ...(task.status === "draft" && task.expertPlanReview ? { expertPlanPending: true } : {}) } };
   };
 }

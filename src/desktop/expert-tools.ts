@@ -45,7 +45,12 @@ export const expertActions = {
       properties: { symptom: s, environment: s, cause: s, verification: s },
       required: ["symptom", "environment", "cause", "verification"], additionalProperties: false } }, required: [] },
   team_message: { description: "Send persistent mail up to 4000 characters to a stage like work:verify, a legacy stage card, manager, owner, or team. Summarize the relevant part and reference large documents by path, revision or artifact instead of pasting them. Use stage for the lead's own phase, question for an answer and replyTo to keep the conversation.",
-    properties: { ...task, to: s, stage: s, text: { ...s, maxLength: 4000 }, kind: { type: "string", enum: ["update", "question", "decision"] }, replyTo: { type: "integer", minimum: 1 } },
+    properties: {
+      ...task, to: s, stage: s, text: { ...s, maxLength: 4000 },
+      kind: { type: "string", enum: ["update", "question", "decision"] },
+      replyTo: { type: "integer", minimum: 1 },
+      expertPlanQuestion: { type: "boolean", description: "Set true only for a draft agent's question to the manager about the card's pending expert plan reassessment." },
+    },
     required: ["id", "to", "text"] },
 };
 export const expertCommands: Record<string, string> = { expert_list: "experts", expert_context: "expert-context", expert_skill: "expert-skill",

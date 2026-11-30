@@ -245,7 +245,12 @@ export interface Task {
   draftManagerReplyThrough?: number;
   expertId?: string;
   expertTeam?: { work?: ExpertPhase; review?: ExpertPhase };
-  expertPlanReview?: { previous: NonNullable<TaskEvent["submissionBrief"]>; missing?: string };
+  expertPlanReview?: {
+    previous: NonNullable<TaskEvent["submissionBrief"]>;
+    missing?: string;
+    awaitingDraftDiscussion?: true;
+    question?: number;
+  };
   expertLaunchRequested?: true;
   nextExpertWork?: ExpertPhase;
   expertStage?: { parentId: string; key: string; inputs: string[]; outputs: string[] };
