@@ -794,7 +794,8 @@ export function readLastTaskTurn(profile: string, project: string, threadId: str
   }, async () => undefined, signal);
 }
 
-export function readTaskRunHistory(profile: string, project: string, task: Pick<Task, "codexThreadId" | "codexServiceThreads" | "history">) {
+export function readTaskRunHistory(profile: string, project: string,
+  task: Pick<Task, "codexThreadId" | "codexServiceThreads" | "history">): Promise<Record<number, RunActivity[]>> {
   type Run = { index: number; start: number; end: number; items: Map<string, RunActivity> };
   type Page = {
     data: { item: Record<string, unknown>; startedAtMs?: number | null; completedAtMs?: number | null }[];

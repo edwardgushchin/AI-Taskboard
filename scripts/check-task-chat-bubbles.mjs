@@ -17,7 +17,7 @@ const restoredImageCheck = process.argv.includes("--restored-image");
 const { scratch, artifacts } = electronCheck(import.meta.url, "task-bubbles", 120000,
   sendCheck || restoredImageCheck ? [[]] : [["--first"], ["--restart"]]);
 const require = createRequire(import.meta.url);
-const { app, BrowserWindow, dialog, nativeTheme } = require("electron");
+const { app, BrowserWindow, dialog, nativeImage, nativeTheme } = require("electron");
 const restart = process.argv.includes("--restart");
 const root = fileURLToPath(new URL("../", import.meta.url));
 const project = join(scratch, "board");
@@ -191,7 +191,7 @@ void (async () => {
       const file = "restored evidence.png";
       const localInput = "restored input.png";
       const unlisted = "unlisted.png";
-      const pixel = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZ5sAAAAASUVORK5CYII=", "base64");
+      const pixel = nativeImage.createFromBitmap(Buffer.from([0, 0, 255, 255]), { width: 1, height: 1 }).toPNG();
       const expected = "data:image/png;base64," + pixel.toString("base64");
       for (const name of [file, localInput, unlisted]) writeFileSync(join(project, name), pixel);
       cli(["start", activeCard.id], { revision: activeCard.revision });
@@ -239,9 +239,10 @@ void (async () => {
       await evaluate("document.querySelector('[aria-controls=task-chat-work]').click()");
       await evaluate("document.querySelector('.task-work-controls:not([hidden]) button:not([hidden])').click()");
       await until(() => evaluate("Boolean(document.querySelector('.task-work .chat-run-images button'))"), "restored image tile");
+      assert.equal(requests, 1, "the real history IPC must request the source page");
+      assert.equal(await preview(file), expected, "the real preview IPC must authorize the restored image");
       await evaluate("document.querySelector('.task-work .chat-run-images button').click()");
       await until(() => evaluate("document.querySelector('dialog.image-preview[open] .image-preview-stage img')?.naturalWidth === 1"), "restored image shown");
-      assert.equal(await preview(file), expected);
       assert.equal(await preview(localInput), expected);
       assert.equal(await preview(unlisted), null);
       assert.equal(await preview(file, JSON.stringify(otherCard.id)), null);
