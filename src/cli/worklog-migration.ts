@@ -23,7 +23,9 @@ const diaryLockName = /^\.(\d{4}-\d{2}-\d{2})\.lock$/;
 const times = "(?:[01]\\d|2[0-3]):[0-5]\\d";
 const dailyHeading = /^##([^\S\r\n\u2028\u2029]+)([^\r\n\u2028\u2029]*)/gm;
 const dailyTime = new RegExp("^(\\d{4}-\\d{2}-\\d{2}) " + times + " [+-]" + times + " — ");
-const dailyTimePrefix = /^(?:\d{4}[-/](?:\d|[\da-z]{1,2}[-/])|[\da-z]{4}[-/]\d{1,2}[-/]\d{1,2}\b|\d{1,2}:)/i;
+// Detect the structure of a date or clock even when its spelling is invalid.
+const dailyDateCandidate = /^(?=[\da-z]{0,3}\d)[\da-z]{4}\s*[\p{Dash}/.]\s*[\da-z]{1,3}(?:\s*[\p{Dash}/.]\s*[\da-z]{1,3}(?:\b|(?=T\d))|\s+\d{1,2}\s*:)/iu;
+const dailyClockCandidate = /^\d{1,2}\s*:/;
 const sessionStart = new RegExp(
   "^# Codex Worklog\\r?\\n\\r?\\n- (?:Started|Начат): (\\d{4}-\\d{2}-\\d{2})T(" +
   times + "):([0-5]\\d)(?:[+-]" + times + "|Z)\\r?$", "m",
@@ -128,9 +130,7 @@ function parseDiary(bytes: Buffer, diary: Diary): WorklogBlock[] {
       const allowedSeparator = /^[ \t]+$/.test(separator!);
       const stamp = dailyTime.exec(title!);
       if (allowedSeparator && stamp?.[1] === date) return date;
-      // Ignore spaces around punctuation only when detecting a possible timestamp.
-      const candidate = title!.replace(/\s*([-/:])\s*/g, "$1");
-      if (stamp || dailyTimePrefix.test(candidate)) {
+      if (stamp || dailyDateCandidate.test(title!) || dailyClockCandidate.test(title!)) {
         throw new InvalidDailyTimestamp("Invalid Worklog entry timestamp");
       }
       if (!allowedSeparator || !title || [...block.matchAll(dailySessionMarker)].length !== 1) {

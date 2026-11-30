@@ -582,7 +582,7 @@ test("mixed daily diaries keep dates and exact text for timestamped and historic
   const file = join(directory, day + ".md");
   const first = legacy("a".repeat(24), "Timestamped entry");
   const second = legacy("b".repeat(24), "Historical entry").split("\n\n").slice(1).join("\n\n")
-    .replace("## 2026-11-12 19:48 +03:00 — Historical entry", "## Board turn · completed") +
+    .replace("## 2026-11-12 19:48 +03:00 — Historical entry", "## 2026 - 3 задачи") +
     "\n### Internal section\n\nOriginal text after the entry marker.\n";
   const contents = first + "\n" + second;
   mkdirSync(directory, { recursive: true });
@@ -620,6 +620,11 @@ test("an invalid daily timestamp or incomplete historical markers preserve the w
     ["timestamp", second.replace(original, "##  2026-11-13 19:48 +03:00 — Wrong date")],
     ["timestamp", second.replace(original, "## 2026- 11-13 19:48 +03:00 — Wrong date")],
     ["timestamp", second.replace(original, "## 2026 -11 - 13 19:48 +03:00 — Wrong date")],
+    ["timestamp", second.replace(original, "## 2026–11–13 19:48 +03:00 — Typographic dashes")],
+    ["timestamp", second.replace(original, "## 2026 — 11 − 12 19:48 +03:00 — Mixed separators")],
+    ["timestamp", second.replace(original, "## 2026.11.13 19:48 +03:00 — Dots in date")],
+    ["timestamp", second.replace(original, "## 2026-11 19:48 +03:00 — Missing day")],
+    ["timestamp", second.replace(original, "## 19:xx +03:00 — Missing date and damaged time")],
     ["timestamp", second.replace(original, "##\u00a02026-11-12 19:48 +03:00 — Invalid separator")],
     ["timestamp", second.replace(original, "##\u00a02026- 11-13 19:48 +03:00 — Both defects")],
     ["timestamp", second.replace(original, "##\t2026-11-13 19:48 +03:00 — Wrong date")],

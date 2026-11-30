@@ -644,12 +644,12 @@ async function verifyMixedDaily({ window, close, open, frame, notice, read }) {
   const stamped = makeRecord(
     "a".repeat(24), day + " 10:17 +03:00 — Explicit stamp", "Anonymized stamped entry.", "  ",
   );
-  const historical = makeRecord("b".repeat(24), "Board turn · completed", "Anonymized entry without a time.");
+  const historical = makeRecord("b".repeat(24), "2026 - 3 задачи", "Anonymized entry without a time.");
   const part = makeRecord(
     "c".repeat(24), day + " 11:25 +03:00 — Diary part", "Anonymized entry in a diary part.", "\t",
   );
   const mixed = heading + stamped.text + "\n" + historical.text;
-  const wrongDate = mixed.replace("##  " + day + " ", "##  2025- 10-16 ");
+  const wrongDate = mixed.replace("##  " + day + " ", "##  2025–10–16 ");
   const wrongSeparator = heading + part.text.replace("##\t", "##\u00a0");
   const records = [stamped, historical, part];
   const ids = new Set(records.map(record => record.id));
@@ -673,14 +673,14 @@ async function verifyMixedDaily({ window, close, open, frame, notice, read }) {
   assert.deepEqual(readFileSync(partPath), Buffer.from(wrongSeparator));
   assert.deepEqual(stored(), []);
   await saveEvidence(window, "worklog-daily-timestamp.png");
-  check(true, "A timestamp with a space inside the wrong date is diagnosed in Russian. The mixed diary and its part stay byte for byte.");
+  check(true, "A timestamp with en dashes inside the wrong date is diagnosed in Russian. The mixed diary and its part stay byte for byte.");
 
   put(diaryPath, mixed);
   await expectTimestamp(partPath);
   assert.equal(existsSync(diaryPath), false);
   assert.deepEqual(readFileSync(partPath), Buffer.from(wrongSeparator));
   assert.deepEqual(stored(), [stamped, historical]);
-  check(true, "Automatic retry imports both headings with exact ID, day and text, including the doubled space. A non-breaking space alone after ## gets a timestamp notice and preserves the diary part.");
+  check(true, "Automatic retry imports the timestamped entry and the historical heading 2026 - 3 задачи with exact ID, day and text. A non-breaking space alone after ## gets a timestamp notice and preserves the diary part.");
 
   put(partPath, heading + part.text);
   await until(async () => !existsSync(partPath) && migrationStatus(first).complete &&
