@@ -358,7 +358,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     void stop();
     rpc.close();
   }, 60_000);
-  const close = async () => {
+  const close = async (startupError?: unknown) => {
     stages.close();
     stopMail?.();
     clearTimeout(timeout);
@@ -372,6 +372,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     await exited;
     try {
       if (probePending) {
+        const cleanupErrors: Error[] = [];
         for (const root of paths) {
           const directory = join(root, probeDirectory);
           try {
@@ -380,10 +381,19 @@ export async function startCodexRun(client: Client, project: string, cwd: string
             });
             await rmdir(directory);
           } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-              throw new Error("Could not clean up the Codex write probe in " + directory + ".", { cause: error });
+            const cleanupError = error as NodeJS.ErrnoException;
+            if (cleanupError.code !== "ENOENT") {
+              cleanupErrors.push(new Error("Could not clean up the Codex write probe in " + JSON.stringify(directory) +
+                "." + writeProbeDetail(cleanupError.message), { cause: cleanupError }));
             }
           }
+        }
+        if (cleanupErrors.length) {
+          if (startupError instanceof Error) {
+            cleanupErrors.unshift(startupError);
+          }
+          throw new AggregateError(cleanupErrors, cleanupErrors.map(error => error.message).join(" "),
+            { cause: startupError });
         }
       }
     } finally {
@@ -539,15 +549,25 @@ export async function startCodexRun(client: Client, project: string, cwd: string
       }).catch((error: Error) => {
         throw new Error("Codex could not run the write probe." + writeProbeDetail(error.message));
       });
-      // command/exec uses 124 for its deadline. The helper only sets 0 or 1.
-      if (probe.exitCode === 124) {
+      signal?.throwIfAborted();
+      // Windows MXC can hit the command deadline after the helper has finished and cleaned up.
+      const lateMxcResult = probe.exitCode === 124 && !probe.stderr?.trim() &&
+        process.platform === "win32" && !fullAccess && (client.windowsSandbox ?? "mxc") === "mxc";
+      const confirmed = probe.stdout?.trim().split(/\r?\n/).at(-1) === "taskboard-write-probe ok";
+      if (probe.exitCode === 1 || lateMxcResult) {
+        const failure = writeProbeFileFailure(probe.stdout ?? "", paths);
+        if (failure) {
+          probePending = lateMxcResult;
+          throw new Error(failure);
+        }
+      }
+      const completedDespiteTimeout = lateMxcResult && confirmed;
+      if (probe.exitCode === 124 && !completedDespiteTimeout) {
         throw Object.assign(new Error("Codex write probe timed out after " + writeProbeTimeoutMs / 1000 + " seconds."),
           { code: writeProbeTimeoutCode });
       }
       probePending = false;
-      if (probe.exitCode !== 0) {
-        const failure = probe.exitCode === 1 && writeProbeFileFailure(probe.stdout ?? "", paths);
-        if (failure) throw new Error(failure);
+      if (probe.exitCode !== 0 && !completedDespiteTimeout) {
         const detail = writeProbeDetail(probe.stderr?.trim() || probe.stdout || "");
         if (probe.stderr?.startsWith("MXC launcher: CreateProcessW failed with error code ")) {
           throw new Error("Codex could not start the write probe (launcher exit code " + probe.exitCode + ")." + detail);
@@ -556,7 +576,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
           ? " (0x" + (probe.exitCode >>> 0).toString(16).toUpperCase() + ")" : "";
         throw new Error("Codex write probe process exited with code " + probe.exitCode + windowsCode + "." + detail);
       }
-      if (probe.stdout?.trim().split(/\r?\n/).at(-1) !== "taskboard-write-probe ok") {
+      if (!confirmed) {
         throw new Error("Codex write probe process exited with code 0 without confirming the write check." +
           writeProbeDetail(probe.stderr || probe.stdout || ""));
       }
@@ -706,7 +726,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   } catch (error) {
     try { worklog.finish(); }
     finally {
-      await close();
+      await close(error);
       await worklog.drain();
       await tokens.save(tokens.finish(true), onTokenUsage);
     }

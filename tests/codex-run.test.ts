@@ -193,7 +193,7 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
     '      return;',
     '    }',
     '    const [exe, flag, script, ...roots] = params.command;',
-    '    const fault = outcome === "denied" ? `',
+    '    const fault = outcome === "denied" || outcome === "denied-timeout" ? `',
     '      const write = require("node:fs").writeFileSync;',
     '      require("node:fs").writeFileSync = (file, data, options) => {',
     '        if (data === "1") throw Object.assign(new Error("injected"), { code: "EACCES" });',
@@ -210,13 +210,32 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
     '      fs.mkdirSync(dir);',
     '      fs.writeFileSync(path.join(dir, "probe"), "0");',
     '      result = { exitCode: 124, stdout: "", stderr: "" };',
+    '    } else if (outcome === "denied-cleanup") {',
+    '      const { join } = require("node:path");',
+    '      const [name, workspace, board] = roots;',
+    '      const workspaceProbe = join(workspace, name);',
+    '      const boardProbe = join(board, name);',
+    '      fs.mkdirSync(workspaceProbe);',
+    '      fs.writeFileSync(join(workspaceProbe, "retained"), "0");',
+    '      fs.mkdirSync(boardProbe);',
+    '      fs.writeFileSync(join(boardProbe, "probe"), "0");',
+    '      const failure = { index: 0, failures: [{ operation: "rmdir", code: "EPERM" }] };',
+    '      result = { exitCode: 124, stdout: "taskboard-write-probe " + JSON.stringify(failure), stderr: "" };',
     '    } else if (outcome === "missing-confirmation") {',
     '      result = { exitCode: 0, stdout: "", stderr: "" };',
-    '    } else if (outcome === "denied") {',
+    '    } else if (["denied", "denied-timeout", "completed-timeout"].includes(outcome)) {',
     '      const child = require("node:child_process").spawnSync(exe, [flag, fault + script, ...roots], {',
     '        cwd: params.cwd, env: { ...process.env, ...params.env }, encoding: "utf8", windowsHide: true,',
     '      });',
     '      result = { exitCode: child.status, stdout: child.stdout, stderr: child.stderr };',
+    '      if ((outcome === "completed-timeout" && child.status === 0) ||',
+    '          (outcome === "denied-timeout" && child.status === 1)) {',
+    '        result.exitCode = 124;',
+    '      }',
+    '    } else if (outcome === "timeout-with-error") {',
+    '      result = { exitCode: 124, stdout: "taskboard-write-probe ok", stderr: "runner error" };',
+    '    } else if (outcome === "failed-after-confirmation") {',
+    '      result = { exitCode: 7, stdout: "taskboard-write-probe ok", stderr: "" };',
     '    } else {',
     '      result = { exitCode: 0, stdout: "taskboard-write-probe ok" };',
     '    }',
@@ -467,6 +486,28 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
   const timedOut = JSON.parse(readFileSync(capture, "utf8"));
   assert.equal(timedOut.requests.at(-1).method, "command/exec");
   if (process.platform === "win32") assert.ok(!existsSync(timedOut.temp));
+  const completedTimeout = client("completed-timeout");
+  if (process.platform === "win32") {
+    const completed = await launch("completed-timeout");
+    assert.equal(await completed.completion, undefined);
+    const { requests, temp } = JSON.parse(readFileSync(capture, "utf8")) as {
+      requests: Array<{ method: string; params: { cwd?: string } }>;
+      temp: string;
+    };
+    assert.equal(requests.filter(request => request.method === "turn/start").length, 1);
+    assert.deepEqual(requests.filter(request => request.method === "command/exec")
+      .map(request => request.params.cwd), [worktree]);
+    assert.ok(!existsSync(temp));
+    assert.ok(!readdirSync(worktree).some(name => name.startsWith(".taskboard-access-")));
+  } else {
+    await assert.rejects(launch("completed-timeout"), { code: writeProbeTimeoutCode });
+  }
+  await assert.rejects(startCodexRun({ ...completedTimeout, windowsSandbox: "elevated" }, folder, worktree, task),
+    { code: writeProbeTimeoutCode });
+  await assert.rejects(startCodexRun(completedTimeout, folder, worktree, { ...task, fullAccess: true }),
+    { code: writeProbeTimeoutCode });
+  await assert.rejects(launch("timeout-with-error"), { code: writeProbeTimeoutCode });
+  await assert.rejects(launch("failed-after-confirmation"), /process exited with code 7/);
   await assert.rejects(launch("missing-confirmation"), /code 0 without confirming the write check/);
   await assert.rejects(launch("denied"), error => {
     assert.ok(error instanceof Error);
@@ -480,6 +521,26 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
   if (process.platform === "win32") {
     assert.notEqual(denied.temp, launched.temp);
     assert.ok(!existsSync(denied.temp));
+    await assert.rejects(launch("denied-timeout"), /overwrite \(EACCES\)/);
+    const rejectedAfterTimeout = JSON.parse(readFileSync(capture, "utf8"));
+    assert.equal(rejectedAfterTimeout.requests.at(-1).method, "command/exec");
+    assert.ok(!existsSync(rejectedAfterTimeout.temp));
+    assert.ok(!readdirSync(worktree).some(name => name.startsWith(".taskboard-access-")));
+    await assert.rejects(launch("denied-cleanup"), error => {
+      assert.ok(error instanceof AggregateError);
+      assert.ok(error.message.startsWith("Codex write probe failed in " + JSON.stringify(worktree) + ": rmdir (EPERM)."));
+      assert.match(error.message, /Could not clean up the Codex write probe.*ENOTEMPTY/);
+      return true;
+    });
+    const cleanup = JSON.parse(readFileSync(capture, "utf8"));
+    const request = cleanup.requests.at(-1);
+    assert.equal(request.method, "command/exec");
+    const [, , , name, workspace, board] = request.params.command;
+    const retained = join(workspace, name);
+    assert.ok(existsSync(join(retained, "retained")));
+    assert.ok(!existsSync(join(board, name)));
+    assert.ok(!existsSync(cleanup.temp));
+    rmSync(retained, { recursive: true });
   }
   await assert.rejects(launch("readonly"), /did not apply the write permissions/);
   assert.equal(JSON.parse(readFileSync(capture, "utf8")).requests.at(-1).method, "thread/start");
