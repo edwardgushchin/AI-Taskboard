@@ -59,7 +59,7 @@ import { applyDesktopAcceptance } from "../cli/acceptance.ts";
 import { missingCodexThread, startCodexRun, writeProbeTimeoutCode } from "./codex-run.ts";
 import type { ExecutorTask } from "./codex-run.ts";
 import { runLog } from "./run-activity.ts";
-import { hasRunImage, imageViewPath, readReviewerImage, readRunImage, readViewedImage } from "./run-images.ts";
+import { hasRunImage, imageViewPath, runImagePaths, readReviewerImage, readRunImage, readViewedImage } from "./run-images.ts";
 import { projectIdentity, projectLabels, projectPath, savedWindows } from "./project-tabs.ts";
 import { readMarkdownFile } from "./markdown-files.ts";
 import { readSavedPng } from "../cli/artifacts.ts";
@@ -3228,13 +3228,28 @@ ipcMain.handle("board:readManagerMessages", (event, project: unknown, ids: unkno
   }
 });
 
+// Only paths returned by history recovery may authorize a restored attachment.
+const restoredRunImages = new WeakMap<Electron.WebContents, { project: string; id: string; paths: Set<string> }>();
+
 ipcMain.handle("board:taskRunHistory", async (event, id: unknown) => {
   const { project } = stateOf(event);
   if (!project || typeof id !== "string" || !taskIdPattern.test(id)) return cliFailure("INVALID_INPUT", t("errors.f6cce3ef8b13aaf9"));
+  const previous = restoredRunImages.get(event.sender);
+  const paths = previous?.project === project && previous.id === id ? previous.paths : new Set<string>();
+  const restored = { project, id, paths };
+  restoredRunImages.set(event.sender, restored);
   const task = await callCli<Task>(project, ["show", id]);
   if (!task.ok) return task;
   try {
-    return { ok: true, data: await readTaskRunHistory(app.getPath("userData"), project, task.data) };
+    const data = await readTaskRunHistory(app.getPath("userData"), project, task.data);
+    if (restoredRunImages.get(event.sender)?.paths === paths && stateOf(event).project === project) {
+      for (const items of Object.values(data)) {
+        for (const item of items) {
+          for (const path of runImagePaths(item)) paths.add(path);
+        }
+      }
+    }
+    return { ok: true, data };
   } catch (error) {
     return cliFailure("TASK_HISTORY_FAILED", (error as Error).message);
   }
@@ -6276,9 +6291,11 @@ async function runImage(event: IpcMainInvokeEvent, id: unknown, path: unknown, r
   if (!task.ok) return null;
   const key = project + "\0" + id;
   const items = [...(runActivityByTask.get(key)?.items ?? []), ...(discussionActivityByTask.get(key) ?? [])];
+  const restored = restoredRunImages.get(event.sender);
+  const allowed = restored?.project === project && restored.id === id ? restored.paths : undefined;
   const image = reviewer === true
     ? await readReviewerImage(project, task.data.id, path)
-    : await readRunImage(project, task.data, items, path);
+    : await readRunImage(project, task.data, items, path, allowed);
   if (image) return image;
   try {
     const journal = readStageRunHistory(project, id);

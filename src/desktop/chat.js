@@ -276,7 +276,7 @@ function canonicalStageArtifactPath(value) {
   return parts.join("/");
 }
 
-function stageResultMessage(item, attempt, context) {
+function stageResultPacket(item, attempt) {
   if (!attempt || !item.stageChild || item.type !== "agentMessage" ||
       item.phase !== "final_answer" || item.status !== "completed") {
     return;
@@ -316,18 +316,53 @@ function stageResultMessage(item, attempt, context) {
     }
     return value === confirmed[name];
   });
-  const message = element("div", undefined, "chat-stage-result");
-  if (matches) {
-    const results = element("dl", undefined, "chat-stage-result-outputs");
+  return { outputs, artifactPaths, matches };
+}
+
+function stageOutputs(outputs, artifactPaths, context) {
+  const results = element("dl", undefined, "chat-stage-result-outputs");
+  for (const [name, value] of Object.entries(outputs)) {
+    const entry = element("div");
+    const description = element("dd");
+    const path = artifactPaths.get(name);
+    description.append(path ? chatArtifactPath(path, context) : chatText(value, context));
+    entry.append(element("dt", name), description);
+    results.append(entry);
+  }
+  return results;
+}
+
+function savedStageResult(items, attempt, context) {
+  const { result, outputs } = attempt?.finish?.run ?? {};
+  const missingResult = result && !items.some(item => item.type === "agentMessage" && item.text.trim() === result.trim());
+  const missingOutputs = outputs && Object.keys(outputs).length &&
+    !items.some(item => stageResultPacket(item, attempt)?.matches);
+  if (!missingResult && !missingOutputs) return;
+  const message = element("div", undefined, "chat-stage-result chat-stage-result-saved");
+  message.dataset.item = "stage-result:" + attempt.sequence;
+  message.append(element("span", () => t("work.stage_result_saved"), "chat-action"));
+  if (missingResult) message.append(chatText(result, context));
+  if (missingOutputs) {
+    const schema = attempt.start?.outputSchema ?? attempt.previousOutputSchema;
+    const declared = schema?.artifacts ?? (attempt.definition && Object.keys(attempt.definition.artifactOutputs ?? {}));
+    const paths = new Map();
     for (const [name, value] of Object.entries(outputs)) {
-      const entry = element("div");
-      const description = element("dd");
-      const path = artifactPaths.get(name);
-      description.append(path ? chatArtifactPath(path, context) : chatText(value, context));
-      entry.append(element("dt", name), description);
-      results.append(entry);
+      if (declared?.includes(name) || (!declared && /[\\/]/.test(value))) {
+        const path = canonicalStageArtifactPath(value);
+        if (path) paths.set(name, path);
+      }
     }
-    message.append(results);
+    message.append(stageOutputs(outputs, paths, context));
+  }
+  return message;
+}
+
+function stageResultMessage(item, attempt, context) {
+  const packet = stageResultPacket(item, attempt);
+  if (!packet) return;
+  const message = element("div", undefined, "chat-stage-result");
+  if (packet.matches) {
+    message.append(stageOutputs(packet.outputs, packet.artifactPaths, context));
   } else {
     const label = attempt.finish || attempt.until || attempt.runEnded
       ? "work.stage_result_unconfirmed" : "work.stage_result_pending";
@@ -774,6 +809,8 @@ function renderRunActivity(container, items, completed = false, durationMs, task
       detail.open = previous.get(detail.dataset.item) ?? false;
     }
   }
+  const savedResult = savedStageResult(items, context?.savedStageAttempt, messageContext);
+  if (savedResult) nodes.push(savedResult);
   const discarded = context?.taskWork ? [...container.children] : [];
   if (nodes.length && context?.workAuthor) {
     nodes.unshift(element("div", context.workAuthor, "chat-author"));
@@ -1073,7 +1110,53 @@ function stageWork(task) {
         groups.set(key, group);
       }
     }
-    tracker.onChange?.(groups, executor);
+    const blocks = new Map();
+    const byAgent = Map.groupBy(attempts.filter(attempt => attempt.agentId), attempt =>
+      JSON.stringify([attempt.run.phase, attempt.run.sessionId, attempt.agentId]));
+    for (const [key, group] of groups) {
+      const entries = [...group.items.values()];
+      const first = entries[0];
+      const bindings = byAgent.get(key) ?? attempts.filter(attempt => !first.stageSessionId &&
+        attempt.run.phase === group.phase && attempt.agentId === first.threadId);
+      if (!bindings.length) {
+        blocks.set(key, group);
+        continue;
+      }
+      // In provider order, a new assignment can arrive before the board records the binding.
+      // Keep its following messages with that attempt, even when a provider omits timestamps.
+      const starts = [0];
+      for (let index = 1; index < bindings.length; index++) {
+        const attempt = bindings[index];
+        const previous = bindings[index - 1];
+        const boundary = previous.finish?.at ?? previous.until;
+        const begin = starts[index - 1];
+        const dated = entries.findIndex((item, position) => position >= begin && item.at && item.at >= attempt.at);
+        const earliest = dated < 0 ? entries.length : dated;
+        const prompt = entries.findLastIndex((item, position) => {
+          if (position <= begin || position >= earliest || item.type !== "userMessage" || !boundary) return false;
+          if (item.at) return item.at >= boundary;
+          // A provider may omit the assignment time while dating the first reply of the new attempt.
+          return dated >= 0 && entries.slice(position, earliest).every(entry => !entry.at || entry.at >= boundary);
+        });
+        starts.push(prompt < 0 ? earliest : prompt);
+      }
+      for (const [index, attempt] of bindings.entries()) {
+        const records = entries.slice(starts[index], starts[index + 1]);
+        blocks.set("attempt:" + attempt.sequence, {
+          phase: group.phase,
+          attempt,
+          items: new Map(records.map(item => [item.id, item])),
+        });
+      }
+    }
+    for (const attempt of attempts) {
+      const key = "attempt:" + attempt.sequence;
+      const savedResult = attempt.finish?.run;
+      if (!blocks.has(key) && (savedResult?.result || Object.keys(savedResult?.outputs ?? {}).length)) {
+        blocks.set(key, { phase: attempt.run.phase, attempt, items: new Map() });
+      }
+    }
+    tracker.onChange?.(blocks, executor);
   }
 
   const project = frame.project;
@@ -1268,38 +1351,41 @@ function taskChat(task, discussionHandoff, previousWork) {
   stages.isConnected = () => area.isConnected && !work.hidden;
   stages.onChange = (groups, journals) => {
     executorJournal = journals;
-    for (const [key, { phase, items }] of groups) {
+    for (const [key, row] of stageLogs) {
+      if (groups.has(key)) continue;
+      stageLogs.delete(key);
+      workLogs.delete(row);
+      workRows.delete(row);
+      for (const tile of row.querySelectorAll(".chat-attachment")) chatPreviews.unobserve(tile);
+      releaseLocalizedTree(row);
+      row.remove();
+    }
+    for (const [key, { phase, items, attempt }] of groups) {
       const entries = [...items.values()];
       const first = entries[0];
-      if (!first) continue;
-      const attempts = stages.attempts.filter(attempt => attempt.run.phase === phase && attempt.agentId === first.threadId &&
-        (!first.stageSessionId || attempt.run.sessionId === first.stageSessionId));
+      if (!first && !attempt?.finish) continue;
       const log = stageLogs.get(key) ?? element("li", undefined, "chat-run");
       log.dataset.actor = "expert";
       stageLogs.set(key, log);
-      const start = first.at ?? entries.find(item => item.at)?.at ?? attempts[0]?.at ?? task.createdAt;
+      const start = first?.at ?? entries.find(item => item.at)?.at ?? attempt?.at ?? task.createdAt;
       const author = () => [
-        attempts[0]?.start?.expertName ?? attempts[0]?.definition?.expertId ?? t("ui.agent_262834de"),
-        ...new Set(attempts.map(attempt => attempt.start?.stageTitle ?? attempt.definition?.title ?? attempt.run.key)),
-        attempts.length ? "#" + attempts[0].sequence : first.threadId,
-      ].join(" · ");
-      const ended = attempts.some(attempt => attempt.runEnded || attempt.until || attempt.finish);
-      const group = runHistoryItems(entries, first.type !== "userMessage" && ended);
-      const stageAttemptFor = item => {
-        if (attempts.length === 1) return attempts[0];
-        return attempts.findLast(attempt => item.at >= attempt.at && (!attempt.until || item.at <= attempt.until));
-      };
-      const version = attempts.map(attempt => Boolean(attempt.runEnded)).join(",");
+        attempt?.start?.expertName ?? attempt?.definition?.expertId ?? t("ui.agent_262834de"),
+        attempt && (attempt.start?.stageTitle ?? attempt.definition?.title ?? attempt.run.key),
+        attempt ? "#" + attempt.sequence : first?.threadId,
+      ].filter(Boolean).join(" · ");
+      const ended = attempt?.runEnded || attempt?.until || attempt?.finish;
+      const group = runHistoryItems(entries, first?.type !== "userMessage" && Boolean(ended));
       registerWorkLog(log, "stage-run:" + key, group, rank(start), (row, activity) => {
         renderRunActivity(row, activity, false, undefined, task.id, {
           taskId: task.id,
           taskWork: true,
           reviewer: phase === "review",
           workAuthor: author,
-          stageAttemptFor,
+          stageAttemptFor: () => attempt,
+          savedStageAttempt: attempt,
           taskRunImages: viewedRunImages(activity),
         });
-      }, version);
+      }, Boolean(attempt?.runEnded));
     }
     if (!work.hidden) workViewport.update(() => {
       for (const [log, source] of executorLogs) renderExecutorLog(log, source);
@@ -1316,7 +1402,11 @@ function taskChat(task, discussionHandoff, previousWork) {
   const locale = localization.locale;
   const dayFormat = new Intl.DateTimeFormat(locale, { dateStyle: "medium" });
   const historyKey = index => String(index + 1).padStart(12, "0");
-  const itemKey = (item, threadId) => JSON.stringify([item.threadId ?? threadId, item.id]);
+  const itemKey = (item, threadId) => {
+    // App Server item IDs belong to a thread. Local error counters restart with the session.
+    const scope = item.id.startsWith("provider-error:") ? item.stageSessionId : undefined;
+    return JSON.stringify([item.threadId ?? threadId, item.id, scope]);
+  };
   const savedItems = new Set();
   const runThreads = new Map();
   let historyThread = task.codexThreadId;

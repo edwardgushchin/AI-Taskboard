@@ -1591,6 +1591,7 @@
   "work.assignment": "Задание",
   "work.history_incomplete": "Часть событий этой попытки недоступна. В журнале показаны сохранившиеся записи.",
   "work.expert_started": "Эксперт начал работу",
+  "work.stage_result_saved": "Сохранённый результат этапа",
   "work.stage_result_pending": "Ожидается подтверждение результата",
   "work.stage_result_unconfirmed": "Результат не подтверждён",
   "work.stage_result_details": "Технические подробности",

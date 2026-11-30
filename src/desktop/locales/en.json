@@ -1575,6 +1575,7 @@
   "work.assignment": "Assignment",
   "work.history_incomplete": "Some events from this attempt are unavailable. The log shows the entries that remain.",
   "work.expert_started": "Expert started",
+  "work.stage_result_saved": "Saved stage result",
   "work.stage_result_pending": "Waiting for result confirmation",
   "work.stage_result_unconfirmed": "Result not confirmed",
   "work.stage_result_details": "Technical details",
