@@ -311,10 +311,12 @@ export function reassessExpertPlan(store: BoardStore, id: string, input: Record<
 }
 
 export function stageEpoch(task: Task, phase: Phase) {
+  // A queued retry records start from blocked but continues the same work phase.
   const boundary = task.history.findLastIndex(event =>
     (event.action === "expert-plan" && (event.expertPhase === phase || !event.expertPhase)) ||
     (phase === "review" ? event.action === "submit" || event.action === "request-changes" :
-      event.expertWorkRecheck || event.action === "start" || event.action === "request-changes" || event.action === "return-to-draft" ||
+      event.expertWorkRecheck || (event.action === "start" && event.from !== "blocked") ||
+      event.action === "request-changes" || event.action === "return-to-draft" ||
       (event.action === "progress" && event.to === "ready")));
   return phase === "review" ? Math.max(boundary, reviewDecisionSequence(task) - 1) : boundary;
 }
