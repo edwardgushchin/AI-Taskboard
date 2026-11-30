@@ -38,9 +38,10 @@ const providerLog = join(scratch, "provider.jsonl");
 const providerPath = join(scratch, "provider.cjs");
 const launchTrace = [];
 const testedPaths = [
-  "src/cli/acceptance.ts", "src/cli/main.ts", "src/cli/submission.ts", "src/cli/worklog-migration.ts",
+  "src/cli/acceptance.ts", "src/cli/main.ts", "src/cli/model.ts", "src/cli/submission.ts", "src/cli/worklog-migration.ts",
   "src/cli/worklog-sqlite.ts", "src/cli/worktree.ts",
-  "src/desktop/board-worklog.ts", "src/desktop/codex-chat.ts", "src/desktop/codex-run.ts", "src/desktop/main.ts",
+  "src/desktop/board-actions.ts", "src/desktop/board-runtime.ts", "src/desktop/board-worklog.ts",
+  "src/desktop/codex-chat.ts", "src/desktop/codex-run.ts", "src/desktop/main.ts",
   "src/desktop/renderer.js", "src/desktop/locales/ru.json", "scripts/check-worklog-migration.mjs",
   "src/desktop/localization.cjs", "scripts/electron-check.mjs",
 ];
@@ -59,6 +60,21 @@ function git(project, ...args) {
   const result = command("git", args, project);
   assert.equal(result.status, 0, result.stderr);
   return result.stdout.trim();
+}
+
+function testedGitSnapshot() {
+  assert.equal(git(root, "status", "--porcelain"), "", "Use a clean checkout for the legacy backup check.");
+  const head = git(root, "rev-parse", "HEAD");
+  const tree = git(root, "rev-parse", "HEAD^{tree}");
+  const parents = git(root, "show", "-s", "--format=%P", head);
+  const objectFormat = git(root, "rev-parse", "--show-object-format");
+  const blobs = testedPaths.map(file => {
+    const blob = git(root, "rev-parse", head + ":" + file);
+    const fromCheckout = git(root, "hash-object", "--path=" + file, file);
+    assert.equal(fromCheckout, blob, "Checkout differs from its Git blob after Git filters: " + file);
+    return blob + "  " + file;
+  });
+  return { head, tree, parents, objectFormat, blobs };
 }
 
 function cli(project, args, input) {
@@ -644,12 +660,12 @@ async function verifyMixedDaily({ window, close, open, frame, notice, read }) {
   const stamped = makeRecord(
     "a".repeat(24), day + " 10:17 +03:00 — Explicit stamp", "Anonymized stamped entry.", "  ",
   );
-  const historical = makeRecord("b".repeat(24), "2026 - 3 задачи", "Anonymized entry without a time.");
+  const historical = makeRecord("b".repeat(24), "2026 - Q1 - QA", "Anonymized entry without a time.");
   const part = makeRecord(
     "c".repeat(24), day + " 11:25 +03:00 — Diary part", "Anonymized entry in a diary part.", "\t",
   );
   const mixed = heading + stamped.text + "\n" + historical.text;
-  const wrongDate = mixed.replace("##  " + day + " ", "##  2025–10–16 ");
+  const joinedDateTime = mixed.replace(day + " 10:17", "2025-10-1610:17");
   const wrongSeparator = heading + part.text.replace("##\t", "##\u00a0");
   const records = [stamped, historical, part];
   const ids = new Set(records.map(record => record.id));
@@ -665,22 +681,22 @@ async function verifyMixedDaily({ window, close, open, frame, notice, read }) {
   }
 
   await close(first);
-  put(diaryPath, wrongDate);
+  put(diaryPath, joinedDateTime);
   put(partPath, wrongSeparator);
   await open(first);
   await expectTimestamp(diaryPath);
-  assert.deepEqual(readFileSync(diaryPath), Buffer.from(wrongDate));
+  assert.deepEqual(readFileSync(diaryPath), Buffer.from(joinedDateTime));
   assert.deepEqual(readFileSync(partPath), Buffer.from(wrongSeparator));
   assert.deepEqual(stored(), []);
   await saveEvidence(window, "worklog-daily-timestamp.png");
-  check(true, "A timestamp with en dashes inside the wrong date is diagnosed in Russian. The mixed diary and its part stay byte for byte.");
+  check(true, "The wrong date joined to its clock is diagnosed in Russian. The mixed diary and its part stay byte for byte.");
 
   put(diaryPath, mixed);
   await expectTimestamp(partPath);
   assert.equal(existsSync(diaryPath), false);
   assert.deepEqual(readFileSync(partPath), Buffer.from(wrongSeparator));
   assert.deepEqual(stored(), [stamped, historical]);
-  check(true, "Automatic retry imports the timestamped entry and the historical heading 2026 - 3 задачи with exact ID, day and text. A non-breaking space alone after ## gets a timestamp notice and preserves the diary part.");
+  check(true, "Automatic retry imports the timestamped entry and the historical heading 2026 - Q1 - QA with exact ID, day and text. A non-breaking space alone after ## gets a timestamp notice and preserves the diary part.");
 
   put(partPath, heading + part.text);
   await until(async () => !existsSync(partPath) && migrationStatus(first).complete &&
@@ -1120,17 +1136,29 @@ function verifyWriteFailure() {
 }
 
 const testedHashes = sourceHashes();
+const testedGit = legacyBackups ? testedGitSnapshot() : undefined;
 void run().then(() => {
   assert.deepEqual(sourceHashes(), testedHashes, "The tested files changed while Electron was running.");
+  if (testedGit) {
+    assert.deepEqual(testedGitSnapshot(), testedGit, "The tested Git snapshot changed while Electron was running.");
+  }
   const task = legacyBackups ? "T-0407" : "T-0405";
   const mode = legacyBackups ? " --legacy-backup" : "";
+  const gitEvidence = testedGit ? [
+    "Test checkout HEAD: " + testedGit.head,
+    "Test Git tree: " + testedGit.tree,
+    "Test Git parents: " + testedGit.parents,
+    "Git status --porcelain empty at start and completion.",
+    "Raw Git blob OIDs (" + testedGit.objectFormat + "), verified against the checkout after Git filters:",
+    ...testedGit.blobs,
+  ] : ["Test checkout HEAD: " + git(root, "rev-parse", "HEAD")];
   writeFileSync(join(artifacts, legacyBackups ? "worklog-legacy-backup.txt" : "worklog-electron.txt"), [
     task + " / Windows Electron",
     "Command: node scripts/check-worklog-migration.mjs" + mode + " --artifacts .tasks/qa/" + task,
     "Windows " + release() + " / Node host " + command(node, ["--version"], scratch).stdout.trim() +
       " / Electron Node " + process.version + " / Electron " + process.versions.electron + " / Chromium " + process.versions.chrome,
     "Task base: " + (legacyBackups ? "9448d5d36d27f231088497c91103f5e4ef542eed" : "3c709aed8553a5442b0cac8e22d9ea357122caf4"),
-    "Test checkout HEAD: " + git(root, "rev-parse", "HEAD"),
+    ...gitEvidence,
     "SHA-256 of checked-out source bytes at start and completion:",
     ...testedHashes,
     "Снимки Chromium CDP с фактическим размером области 1440×900, sandbox включён.",

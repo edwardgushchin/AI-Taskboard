@@ -584,16 +584,19 @@ test("mixed daily diaries keep dates and exact text for timestamped and historic
   const second = legacy("b".repeat(24), "Historical entry").split("\n\n").slice(1).join("\n\n")
     .replace("## 2026-11-12 19:48 +03:00 — Historical entry", "## 2026 - 3 задачи") +
     "\n### Internal section\n\nOriginal text after the entry marker.\n";
-  const contents = first + "\n" + second;
+  const third = legacy("c".repeat(24), "Quarterly plan").split("\n\n").slice(1).join("\n\n")
+    .replace("## 2026-11-12 19:48 +03:00 — Quarterly plan", "## 2026 - Q1 - QA");
+  const contents = first + "\n" + second + "\n" + third;
   mkdirSync(directory, { recursive: true });
   writeFileSync(file, contents);
   const initial = migrateWorklog(project);
   assert.equal(initial.complete, true);
-  assert.equal(initial.months[0]?.added, 2);
+  assert.equal(initial.months[0]?.added, 3);
   assert.equal(existsSync(file), false);
   const entries = [
     { id: "a".repeat(24), day, text: first.slice(first.indexOf("\n\n") + 2) },
     { id: "b".repeat(24), day, text: second },
+    { id: "c".repeat(24), day, text: third },
   ];
   assert.deepEqual(readProjectWorklog(project), entries);
 
@@ -621,6 +624,8 @@ test("an invalid daily timestamp or incomplete historical markers preserve the w
     ["timestamp", second.replace(original, "## 2026- 11-13 19:48 +03:00 — Wrong date")],
     ["timestamp", second.replace(original, "## 2026 -11 - 13 19:48 +03:00 — Wrong date")],
     ["timestamp", second.replace(original, "## 2026–11–13 19:48 +03:00 — Typographic dashes")],
+    ["timestamp", second.replace(original, "## 2026-11-1319:48 +03:00 — Missing space")],
+    ["timestamp", second.replace(original, "## 2026–11–1219:48 +03:00 — Mixed defects")],
     ["timestamp", second.replace(original, "## 2026 — 11 − 12 19:48 +03:00 — Mixed separators")],
     ["timestamp", second.replace(original, "## 2026.11.13 19:48 +03:00 — Dots in date")],
     ["timestamp", second.replace(original, "## 2026-11 19:48 +03:00 — Missing day")],

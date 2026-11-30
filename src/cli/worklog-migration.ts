@@ -23,8 +23,15 @@ const diaryLockName = /^\.(\d{4}-\d{2}-\d{2})\.lock$/;
 const times = "(?:[01]\\d|2[0-3]):[0-5]\\d";
 const dailyHeading = /^##([^\S\r\n\u2028\u2029]+)([^\r\n\u2028\u2029]*)/gm;
 const dailyTime = new RegExp("^(\\d{4}-\\d{2}-\\d{2}) " + times + " [+-]" + times + " — ");
-// Detect the structure of a date or clock even when its spelling is invalid.
-const dailyDateCandidate = /^(?=[\da-z]{0,3}\d)[\da-z]{4}\s*[\p{Dash}/.]\s*[\da-z]{1,3}(?:\s*[\p{Dash}/.]\s*[\da-z]{1,3}(?:\b|(?=T\d))|\s+\d{1,2}\s*:)/iu;
+const plausibleDateSeparator = "\\s*[\\p{Dash}/.]\\s*";
+const dailyDateCandidate = new RegExp(
+  "^\\d{4}" + plausibleDateSeparator + "\\d+" + plausibleDateSeparator + "\\d+(?:\\b|(?=T\\d))", "iu",
+);
+// Incomplete or alphanumeric date fields require a following clock to count as a timestamp.
+const damagedDailyDateCandidate = new RegExp(
+  "^(?=[\\da-z]{0,3}\\d)[\\da-z]{4}" + plausibleDateSeparator + "[\\da-z]+" +
+    "(?:" + plausibleDateSeparator + "[\\da-z]+)?(?:\\s+|T)\\d{1,2}\\s*:", "iu",
+);
 const dailyClockCandidate = /^\d{1,2}\s*:/;
 const sessionStart = new RegExp(
   "^# Codex Worklog\\r?\\n\\r?\\n- (?:Started|Начат): (\\d{4}-\\d{2}-\\d{2})T(" +
@@ -130,7 +137,8 @@ function parseDiary(bytes: Buffer, diary: Diary): WorklogBlock[] {
       const allowedSeparator = /^[ \t]+$/.test(separator!);
       const stamp = dailyTime.exec(title!);
       if (allowedSeparator && stamp?.[1] === date) return date;
-      if (stamp || dailyDateCandidate.test(title!) || dailyClockCandidate.test(title!)) {
+      if (stamp || dailyDateCandidate.test(title!) || damagedDailyDateCandidate.test(title!) ||
+          dailyClockCandidate.test(title!)) {
         throw new InvalidDailyTimestamp("Invalid Worklog entry timestamp");
       }
       if (!allowedSeparator || !title || [...block.matchAll(dailySessionMarker)].length !== 1) {
