@@ -1604,6 +1604,13 @@ function scheduleLaneFit() {
   });
 }
 
+function activeLaneTasks(snapshot, state) {
+  return new Set([
+    ...(snapshot.runningTasks ?? []),
+    ...(state === "review" ? Object.keys(snapshot.reviewingTasks ?? {}) : []),
+  ]);
+}
+
 function laneTools(state, title, tasks, total, count, content) {
   const saved = lanePreferences[state];
   const selected = new Set(Array.isArray(saved?.tags) ? saved.tags.filter(key => boardTags.has(key)) : []);
@@ -1718,8 +1725,7 @@ function laneTools(state, title, tasks, total, count, content) {
       (!selected.size || task.tags.some(name => selected.has(tagKey(name)))));
     activeCount = 0;
     if (!manualBoard() && (state === "in_progress" || state === "review")) {
-      const active = new Set([...(frame.runningTasks ?? []),
-        ...(state === "review" ? Object.keys(frame.reviewingTasks ?? {}) : [])]);
+      const active = activeLaneTasks(frame, state);
       matching.sort((a, b) => Number(active.has(b.id)) - Number(active.has(a.id)));
       activeCount = matching.filter(task => active.has(task.id)).length;
     }
@@ -1836,17 +1842,31 @@ function recentlyUpdatedFirst(a, b) {
     b.id.localeCompare(a.id, "en", { numeric: true });
 }
 
-function cardLayoutChanges(previousBoard, tasks) {
-  const previousTasks = new Map(previousBoard.tasks.map(task => [task.id, task]));
-  const archivedIds = new Set(previousBoard.archived.map(task => task.id));
+function cardLayoutChanges(previousFrame, nextFrame) {
+  const previousTasks = new Map(previousFrame.board.tasks.map(task => [task.id, task]));
+  const archivedIds = new Set(previousFrame.board.archived.map(task => task.id));
+  const activity = new Map();
+  if (!manualBoard()) {
+    for (const state of ["in_progress", "review"]) {
+      activity.set(state, {
+        before: activeLaneTasks(previousFrame, state),
+        after: activeLaneTasks(nextFrame, state),
+      });
+    }
+  }
   const affected = new Set();
   const added = [];
-  for (const task of tasks) {
+  for (const task of nextFrame.board.tasks) {
     const previous = previousTasks.get(task.id);
     const from = previous?.status;
     const to = task.status;
     if (from === to) {
-      if (taskChangeTime(previous) !== taskChangeTime(task)) affected.add(to);
+      const active = activity.get(to);
+      if (taskChangeTime(previous) !== taskChangeTime(task) ||
+          Boolean(previous.schedule) !== Boolean(task.schedule) ||
+          active?.before.has(task.id) !== active?.after.has(task.id)) {
+        affected.add(to);
+      }
       continue;
     }
     if (from !== undefined) affected.add(from);
@@ -7083,7 +7103,7 @@ function update(next) {
   if (projectChanged) byId("board-composer").firstChild?.suspendBoardView?.();
   let cardLayout;
   if (!projectChanged && frame.board && next.board && !archiveView && !reducedMotion.matches && !document.hidden) {
-    cardLayout = cardLayoutChanges(frame.board, next.board.tasks);
+    cardLayout = cardLayoutChanges(frame, next);
     // Read old card positions before status, chat, and board updates change the DOM.
     cardLayout.moves = captureCardMoves(cardLayout.affectedLanes);
   }
