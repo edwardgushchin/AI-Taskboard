@@ -628,6 +628,8 @@ test("an invalid daily timestamp or incomplete historical markers preserve the w
     ["timestamp", second.replace(original, "## 2026-11-13_19:48 +03:00 — Underscore between date and time")],
     ["timestamp", second.replace(original, "## 2026-1l-13 19.48 +03:00 — Damaged date and clock")],
     ["timestamp", second.replace(original, "## 2026-1l-13_19.48 +03:00 — Combined damage")],
+    ["timestamp", second.replace(original, "## 2026-1l-1319:48 +03:00 — Damaged month and missing space")],
+    ["timestamp", second.replace(original, "## 2026–1l–1319.48 +03:00 — Damaged date and clock separators")],
     ["timestamp", second.replace(original, "## 2026–11–1219:48 +03:00 — Mixed defects")],
     ["timestamp", second.replace(original, "## 2026 — 11 − 12 19:48 +03:00 — Mixed separators")],
     ["timestamp", second.replace(original, "## 2026.11.13 19:48 +03:00 — Dots in date")],

@@ -670,6 +670,11 @@ async function verifyMixedDaily({ window, close, open, frame, notice, read }) {
   const misspelled = makeRecord(
     "e".repeat(24), day + " 13:27 +03:00 — Repaired digits", "Anonymized entry with repaired date and time.",
   );
+  const misspelledJoined = makeRecord(
+    "f".repeat(24),
+    day + " 14:28 +03:00 — Repaired month and separator",
+    "Anonymized entry with a repaired month and a restored space before its clock.",
+  );
   const mixed = heading + stamped.text + "\n" + historical.text;
   const joinedDateTime = mixed.replace(day + " 10:17", "2025-10-1610:17");
   const wrongSeparator = heading + part.text.replace("##\t", "##\u00a0");
@@ -679,6 +684,7 @@ async function verifyMixedDaily({ window, close, open, frame, notice, read }) {
       contents: heading + underscored.text.replace(day + " 12:26", "2025-10-16_12:26"),
       repair: heading + underscored.text,
       diagnostic: "An underscore between the date and clock gets the Russian timestamp notice. The diary part stays byte for byte and its ID is absent from SQLite.",
+      screenshot: "worklog-daily-underscore.png",
     },
     {
       path: join(folder, day + ".part-4.md"),
@@ -686,8 +692,15 @@ async function verifyMixedDaily({ window, close, open, frame, notice, read }) {
       repair: heading + misspelled.text,
       diagnostic: "A letter in the month and a dot in the clock get the Russian timestamp notice. The diary part stays byte for byte and its ID is absent from SQLite.",
     },
+    {
+      path: join(folder, day + ".part-5.md"),
+      contents: heading + misspelledJoined.text.replace(day + " 14:28", "2025-1l-1614:28"),
+      repair: heading + misspelledJoined.text,
+      diagnostic: "A letter in the month and a clock joined to the date get the Russian timestamp notice. The diary part stays byte for byte and its ID is absent from SQLite.",
+      screenshot: "worklog-daily-letter-joined.png",
+    },
   ];
-  const records = [stamped, historical, part, underscored, misspelled];
+  const records = [stamped, historical, part, underscored, misspelled, misspelledJoined];
   const ids = new Set(records.map(record => record.id));
   const stored = () => read(first, calendarMonth).filter(record => ids.has(record.id));
 
@@ -730,8 +743,8 @@ async function verifyMixedDaily({ window, close, open, frame, notice, read }) {
     }
     assert.deepEqual(readFileSync(damaged.path), Buffer.from(damaged.contents));
     assert.deepEqual(stored(), records.slice(0, 3 + index));
-    if (index === 0) {
-      await saveEvidence(window, "worklog-daily-underscore.png");
+    if (damaged.screenshot) {
+      await saveEvidence(window, damaged.screenshot);
     }
     check(true, damaged.diagnostic);
     put(damaged.path, damaged.repair);
@@ -756,7 +769,7 @@ async function verifyMixedDaily({ window, close, open, frame, notice, read }) {
   const monthReport = migrationStatus(first).months.find(entry => entry.month === calendarMonth);
   assert.equal(monthReport?.added, 0);
   assert.equal(monthReport?.verified, records.length);
-  check(true, "Reopening a board with the same mixed daily Markdown verifies all five records, removes all four files and creates no duplicates.");
+  check(true, "Reopening a board with the same mixed daily Markdown verifies all six records, removes all five files and creates no duplicates.");
 }
 
 async function verifyLegacyBackups(fixture, { window, evaluate, frame, notice, open, errors }) {

@@ -29,9 +29,12 @@ const dailyDateCandidate = new RegExp(
   "^\\d{4}" + plausibleDateSeparator + "\\d+" + plausibleDateSeparator + "\\d+(?:\\b|(?=_|T\\d))", "iu",
 );
 // Incomplete or alphanumeric date fields require a following clock to count as a timestamp.
+const separatedDailyClock = "(?:" + plausibleDateSeparator + "[\\da-z]+)?(?:[\\s_]+|T)";
+// An attached clock needs a third date field with at least one digit.
+const attachedDailyClock = plausibleDateSeparator + "(?:\\d[\\da-z]?|[a-z]\\d)";
 const damagedDailyDateCandidate = new RegExp(
   "^(?=[\\da-z]{0,3}\\d)[\\da-z]{4}" + plausibleDateSeparator + "[\\da-z]+" +
-    "(?:" + plausibleDateSeparator + "[\\da-z]+)?(?:[\\s_]+|T)\\d{1,2}\\s*(?::|\\.(?=\\s*\\d))", "iu",
+    "(?:" + separatedDailyClock + "|" + attachedDailyClock + ")\\d{1,2}\\s*(?::|\\.(?=\\s*\\d))", "iu",
 );
 const dailyClockCandidate = /^\d{1,2}\s*:/;
 const sessionStart = new RegExp(
