@@ -2374,7 +2374,12 @@ test("task chat records a clarification once, with its sources and lifecycle int
   const first = await edit("task_update", update);
   assert.ok(first.ok && (first.data as { changed: boolean }).changed);
   const edited = show();
-  const { draftDiscussion, ...editedBrief } = edited;
+  const { draftDiscussion, expertPlanReview, ...editedBrief } = edited;
+  assert.deepEqual(expertPlanReview?.previous, {
+    title: sent.title,
+    description: sent.description,
+    criteria: sent.criteria,
+  });
   assert.deepEqual({ ...editedBrief, description: sent.description, history: sent.history,
     revision: sent.revision, updatedAt: sent.updatedAt }, sent);
   assert.equal(edited.description, description);
@@ -2419,8 +2424,14 @@ test("task chat records a clarification once, with its sources and lifecycle int
     awaitingAnswer: false,
     confirmsDraft: true,
   });
-  cli(root, ["approve", draft.id]);
-  cli(root, ["start", draft.id]);
+  const approved: Task = cli(root, ["approve", draft.id]);
+  cli(root, ["start", draft.id], { revision: approved.revision }, "EXPERT_PLAN_STALE");
+  const reassessed: Task = cli(root, ["expert-reassess", draft.id], {
+    revision: approved.revision,
+    outcome: "reviewed",
+    reason: "The same roles can verify the clarified column widths and layout.",
+  });
+  cli(root, ["start", draft.id], { revision: reassessed.revision });
   const token = cli(root, ["preview", draft.id]).token;
   cli(root, ["submit", draft.id], { token, noChanges: true, summary: "Layout checked", checks: ["Checked"] });
   for (const status of ["review", "done"]) {
@@ -3609,7 +3620,17 @@ test("submission commits the confirmed snapshot and rejects changed or incomplet
   });
   assert.equal(returned.status, "in_progress");
   assert.equal(returned.history, undefined);
-  const launched = cli(root, ["start", task.id, "--compact"], { revision: returned.revision, launchDetails: true });
+  const resumedStart = { revision: returned.revision, launchDetails: true };
+  cli(root, ["start", task.id, "--compact"], resumedStart, "EXPERT_PLAN_STALE");
+  const reassessed: Task = cli(root, ["expert-reassess", task.id], {
+    revision: returned.revision,
+    outcome: "editorial",
+    reason: "The title changed while the source and CSV requirements remained the same.",
+  });
+  const launched = cli(root, ["start", task.id, "--compact"], {
+    ...resumedStart,
+    revision: reassessed.revision,
+  });
   assert.equal(launched.worktree, worktree);
   assert.deepEqual(launched.task.criteria, task.criteria);
   assert.equal(launched.task.feedback, "Verify the CSV header");
@@ -3617,9 +3638,15 @@ test("submission commits the confirmed snapshot and rejects changed or incomplet
   assert.equal(launched.task.tokenUsage, undefined);
   const again = cli(worktree, ["preview", task.id, "--compact"]);
   cli(worktree, ["submit", task.id, "--compact"], { ...input, token: again.token, message: again.commitMessage });
-  const updated = cli(root, ["update", task.id], requirements);
+  const updated: Task = cli(root, ["update", task.id], requirements);
   assert.equal(updated.status, "ready");
-  assert.equal(cli(root, ["start", task.id]).worktree, worktree);
+  cli(root, ["start", task.id], { revision: updated.revision }, "EXPERT_PLAN_STALE");
+  const rechecked: Task = cli(root, ["expert-reassess", task.id], {
+    revision: updated.revision,
+    outcome: "reviewed",
+    reason: "The assigned roles can verify both the source and the CSV header.",
+  });
+  assert.equal(cli(root, ["start", task.id], { revision: rechecked.revision }).worktree, worktree);
 });
 
 test("submission preview pages reconstruct a long diff for an existing commit", t => {
@@ -5485,9 +5512,14 @@ test("accept discards Crashpad and temporary worktree attachments and preserves 
   const done = cli(root, ["accept", task.id], { revision: attached.revision });
   assert.equal(done.status, "done");
   assert.equal(done.cleanupWarning, undefined);
-  assert.equal(existsSync(worktree), false, existsSync(join(root, ".tasks", "maintenance.json")) ? readFileSync(join(root, ".tasks", "maintenance.json"), "utf8") : "");
+  assert.equal(readFileSync(join(worktree, qa, "check.log"), "utf8"), "Temporary check output\n");
+  assert.equal(readFileSync(join(worktree, qa, "linked-diary", "2026-11-12.md"), "utf8"), "Project diary\n");
+  cli(root, ["cleanup", task.id], undefined, "DIRTY_WORKTREE");
+  rmSync(join(worktree, qa, "check.log"));
+  rmdirSync(join(worktree, qa, "linked-diary"));
+  cli(root, ["cleanup", task.id]);
+  assert.equal(existsSync(worktree), false);
   assert.equal(git(root, "branch", "--list", "ai-taskboard/" + task.id), "");
-  assert.ok(existsSync(join(root, ".tasks", "artifacts")));
   assert.equal(readFileSync(projectDiary, "utf8"), "Project diary\n");
   assert.match(worklogText(root), /Task diary/);
   const file = done.attachments[0].file;

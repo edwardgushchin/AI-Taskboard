@@ -2297,13 +2297,13 @@ test("manager recovery uses the selected saved reply and protects applied change
     const created = await act("task_create", plannedDraft({ title: "Cache", tags: ["Performance"] }));
     assert.equal(created.ok, true, created.error?.message);
     session!.retrying!("Selected model is at capacity.");
-    throw new Error("Codex did not respond in time.");
+    throw new Error("Connection closed before Codex replied.");
   }, [], false, id);
   assert.equal(result.ok, true, result.error?.message);
   const readTurns = () => readManagerHistory(f.project, null, "chat")!.turns;
   const [original] = readTurns();
   assert.equal(original.outcome?.status, "interrupted");
-  assert.match(original.outcome?.reason ?? "", /did not respond in time.*at capacity/s);
+  assert.match(original.outcome?.reason ?? "", /Connection closed before Codex replied.*at capacity/s);
   assert.ok(original.recovery);
   for (const invalid of ["../" + original.recovery, original.recovery + ".json"]) {
     assert.equal((await f.queue("recover", undefined, invalid)).data, null);
@@ -2447,12 +2447,12 @@ for (const savedTurnId of ["original-turn", "recovery-turn"]) {
 
     const answer = "Saved answer restored from " + savedTurnId;
     f.setSavedTurn({ items: [{ type: "agentMessage", phase: "final_answer", text: answer }] }, savedTurnId);
+    const readsBeforeRecovery = f.managerTurnReads.length;
     const recover = await f.queue("recover", undefined, pending.recovery);
-    const restored = await f.run(text, async () => assert.fail("Use the original saved answer"), [], false, recover.data);
+    const restored = await f.run(text, async () => assert.fail("Use the saved answer"), [], false, recover.data);
     assert.equal(restored.data.answer, answer);
-    const expected = ["original-turn", "original-turn", "recovery-turn", "original-turn"];
-    if (savedTurnId === "recovery-turn") expected.push("recovery-turn");
-    assert.deepEqual(f.managerTurnReads, expected);
+    const expected = savedTurnId === "recovery-turn" ? ["recovery-turn"] : ["recovery-turn", "original-turn"];
+    assert.deepEqual(f.managerTurnReads.slice(readsBeforeRecovery), expected);
     const { turns } = readManagerHistory(f.project, null, "chat")!;
     assert.equal(turns.length, 1);
     assert.equal(turns[0].messages.length, 1);
