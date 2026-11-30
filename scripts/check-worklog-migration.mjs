@@ -664,10 +664,30 @@ async function verifyMixedDaily({ window, close, open, frame, notice, read }) {
   const part = makeRecord(
     "c".repeat(24), day + " 11:25 +03:00 — Diary part", "Anonymized entry in a diary part.", "\t",
   );
+  const underscored = makeRecord(
+    "d".repeat(24), day + " 12:26 +03:00 — Repaired separator", "Anonymized entry with a repaired separator.",
+  );
+  const misspelled = makeRecord(
+    "e".repeat(24), day + " 13:27 +03:00 — Repaired digits", "Anonymized entry with repaired date and time.",
+  );
   const mixed = heading + stamped.text + "\n" + historical.text;
   const joinedDateTime = mixed.replace(day + " 10:17", "2025-10-1610:17");
   const wrongSeparator = heading + part.text.replace("##\t", "##\u00a0");
-  const records = [stamped, historical, part];
+  const damagedParts = [
+    {
+      path: join(folder, day + ".part-3.md"),
+      contents: heading + underscored.text.replace(day + " 12:26", "2025-10-16_12:26"),
+      repair: heading + underscored.text,
+      diagnostic: "An underscore between the date and clock gets the Russian timestamp notice. The diary part stays byte for byte and its ID is absent from SQLite.",
+    },
+    {
+      path: join(folder, day + ".part-4.md"),
+      contents: heading + misspelled.text.replace(day + " 13:27", "2025-1l-16 13.27"),
+      repair: heading + misspelled.text,
+      diagnostic: "A letter in the month and a dot in the clock get the Russian timestamp notice. The diary part stays byte for byte and its ID is absent from SQLite.",
+    },
+  ];
+  const records = [stamped, historical, part, underscored, misspelled];
   const ids = new Set(records.map(record => record.id));
   const stored = () => read(first, calendarMonth).filter(record => ids.has(record.id));
 
@@ -683,6 +703,9 @@ async function verifyMixedDaily({ window, close, open, frame, notice, read }) {
   await close(first);
   put(diaryPath, joinedDateTime);
   put(partPath, wrongSeparator);
+  for (const damaged of damagedParts) {
+    put(damaged.path, damaged.contents);
+  }
   await open(first);
   await expectTimestamp(diaryPath);
   assert.deepEqual(readFileSync(diaryPath), Buffer.from(joinedDateTime));
@@ -699,22 +722,41 @@ async function verifyMixedDaily({ window, close, open, frame, notice, read }) {
   check(true, "Automatic retry imports the timestamped entry and the historical heading 2026 - Q1 - QA with exact ID, day and text. A non-breaking space alone after ## gets a timestamp notice and preserves the diary part.");
 
   put(partPath, heading + part.text);
-  await until(async () => !existsSync(partPath) && migrationStatus(first).complete &&
+  const repairedPaths = [diaryPath, partPath];
+  for (const [index, damaged] of damagedParts.entries()) {
+    await expectTimestamp(damaged.path);
+    for (const repairedPath of repairedPaths) {
+      assert.equal(existsSync(repairedPath), false);
+    }
+    assert.deepEqual(readFileSync(damaged.path), Buffer.from(damaged.contents));
+    assert.deepEqual(stored(), records.slice(0, 3 + index));
+    if (index === 0) {
+      await saveEvidence(window, "worklog-daily-underscore.png");
+    }
+    check(true, damaged.diagnostic);
+    put(damaged.path, damaged.repair);
+    repairedPaths.push(damaged.path);
+  }
+
+  await until(async () => repairedPaths.every(path => !existsSync(path)) && migrationStatus(first).complete &&
     !(await notice()), "automatic mixed daily cleanup");
   assert.deepEqual(stored(), records);
-  check(true, "Automatic retry clears the warning after verifying the corrected diary part without rewriting any stored daily entry.");
+  check(true, "Automatic retry saves all corrected diary parts with exact ID, day and text, removes the verified sources, and clears the warning.");
 
   await close(first);
   put(diaryPath, mixed);
   put(partPath, heading + part.text);
+  for (const damaged of damagedParts) {
+    put(damaged.path, damaged.repair);
+  }
   await open(first);
-  await until(async () => !existsSync(diaryPath) && !existsSync(partPath) && migrationStatus(first).complete &&
+  await until(async () => repairedPaths.every(path => !existsSync(path)) && migrationStatus(first).complete &&
     !(await notice()), "replayed daily files are verified and removed");
   assert.deepEqual(stored(), records);
   const monthReport = migrationStatus(first).months.find(entry => entry.month === calendarMonth);
   assert.equal(monthReport?.added, 0);
-  assert.equal(monthReport?.verified, 3);
-  check(true, "Reopening a board with the same mixed daily Markdown verifies all three records, removes both files and creates no duplicates.");
+  assert.equal(monthReport?.verified, records.length);
+  check(true, "Reopening a board with the same mixed daily Markdown verifies all five records, removes all four files and creates no duplicates.");
 }
 
 async function verifyLegacyBackups(fixture, { window, evaluate, frame, notice, open, errors }) {

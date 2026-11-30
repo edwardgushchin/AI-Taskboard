@@ -24,13 +24,14 @@ const times = "(?:[01]\\d|2[0-3]):[0-5]\\d";
 const dailyHeading = /^##([^\S\r\n\u2028\u2029]+)([^\r\n\u2028\u2029]*)/gm;
 const dailyTime = new RegExp("^(\\d{4}-\\d{2}-\\d{2}) " + times + " [+-]" + times + " — ");
 const plausibleDateSeparator = "\\s*[\\p{Dash}/.]\\s*";
+// These candidates diagnose damaged stamps. Only dailyTime permits an explicit stamp.
 const dailyDateCandidate = new RegExp(
-  "^\\d{4}" + plausibleDateSeparator + "\\d+" + plausibleDateSeparator + "\\d+(?:\\b|(?=T\\d))", "iu",
+  "^\\d{4}" + plausibleDateSeparator + "\\d+" + plausibleDateSeparator + "\\d+(?:\\b|(?=_|T\\d))", "iu",
 );
 // Incomplete or alphanumeric date fields require a following clock to count as a timestamp.
 const damagedDailyDateCandidate = new RegExp(
   "^(?=[\\da-z]{0,3}\\d)[\\da-z]{4}" + plausibleDateSeparator + "[\\da-z]+" +
-    "(?:" + plausibleDateSeparator + "[\\da-z]+)?(?:\\s+|T)\\d{1,2}\\s*:", "iu",
+    "(?:" + plausibleDateSeparator + "[\\da-z]+)?(?:[\\s_]+|T)\\d{1,2}\\s*(?::|\\.(?=\\s*\\d))", "iu",
 );
 const dailyClockCandidate = /^\d{1,2}\s*:/;
 const sessionStart = new RegExp(
