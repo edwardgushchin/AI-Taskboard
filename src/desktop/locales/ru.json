@@ -1,4 +1,9 @@
 {
+  "ui.review_attempts": "Попытки проверки",
+  "ui.review_attempt_duration": "{duration} с",
+  "ui.review_attempt_tokens": "Токены: {tokens}",
+  "ui.review_attempt_tokens_uncertain": "Связь токенов с попыткой не подтверждена",
+  "ui.token_usage_conflict": "Отчёты о токенах расходятся",
   "server.chat": "Чат",
   "server.shared_chat": "Общий чат",
   "server.manager_chat_read": "Разрешить менеджеру читать общий чат",

@@ -1,14 +1,14 @@
 import { plannedDraft } from "./fixtures/planned-draft.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, realpathSync, rmSync, statSync, utimesSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { CodexTokenUsage } from "../src/desktop/codex-token-usage.ts";
 import { recordTokenUsage, taskMetrics, totalTokenUsage } from "../src/cli/token-usage.ts";
-import type { TokenUsageReport } from "../src/cli/token-usage.ts";
+import type { TokenUsageRecord, TokenUsageReport } from "../src/cli/token-usage.ts";
 import { createTask } from "../src/cli/tasks.ts";
 import { initializeBoard, validateCard } from "../src/cli/storage.ts";
 import { projectUsage } from "../src/cli/project-usage.ts";
@@ -82,8 +82,8 @@ test("review timings follow the submission across revisions and resubmissions", 
   assert.deepEqual(taskMetrics(saved).reviews, [{
     submissionSequence: 2, submittedAt: submitted, submissionToReviewerMs: 1_000,
     reviewerAttempts: [
-      { durationMs: 2_000, tokens: 120, tokensIncomplete: false },
-      { durationMs: 3_000, tokens: 120, tokensIncomplete: false },
+      { durationMs: 2_000, tokens: 120, tokensIncomplete: false, tokensAttributionUncertain: true },
+      { durationMs: 3_000, tokens: null, tokensIncomplete: false },
     ],
     submissionToApprovalMs: null, approvalToAcceptanceMs: null,
     decision: "request-changes", decisionActor: "reviewer", submissionToDecisionMs: 10_000,
@@ -93,6 +93,17 @@ test("review timings follow the submission across revisions and resubmissions", 
     reviewerAttempts: [], decision: null, decisionActor: null, submissionToDecisionMs: null,
   }]);
   assert.throws(() => recordTokenUsage(task, { ...report, reviewTiming: { ...report.reviewTiming, submissionSequence: 3 } }), /recorded submission/);
+  const completedAt = Date.parse(submitted) + 6_000;
+  const linked = recordTokenUsage(saved, {
+    ...report,
+    sequence: 2,
+    records: [{ ...records[0], dailyTerminal: true, completedAt }],
+  });
+  assert.deepEqual(taskMetrics(linked).reviews[0].reviewerAttempts, [
+    { durationMs: 2_000, tokens: null, tokensIncomplete: false },
+    { durationMs: 3_000, tokens: 120, tokensIncomplete: false },
+  ]);
+  assert.equal(linked.tokenUsage?.reports.length, 2);
 });
 
 test("review metrics track approval and acceptance even after an earlier review note", () => {
@@ -114,6 +125,75 @@ test("review metrics track approval and acceptance even after an earlier review 
   assert.equal(accepted.decision, "review-note");
   assert.equal(accepted.submissionToApprovalMs, 6_000);
   assert.equal(accepted.approvalToAcceptanceMs, 6_000);
+});
+
+test("task usage keeps one measurement per role, model and provider turn", () => {
+  const record = {
+    ...counts(100, 20, 50, 10),
+    model: "model-a",
+    threadId: "root",
+    turnId: "turn",
+    incomplete: false,
+  };
+  const first = { ...record, outputTokens: null, reasoningOutputTokens: null, incomplete: true };
+  const second = { ...record, inputTokens: 90, cachedInputTokens: null, incomplete: true };
+  let task = createTask("T-0001", { title: "Repeated turn" });
+  const save = (id: string, measurement: TokenUsageRecord = record, role: TokenUsageReport["role"] = "executor") => {
+    task = recordTokenUsage(task, { id, sequence: 1, role, records: [measurement] });
+  };
+  save("first", first);
+  save("second", second);
+  save("redelivery", second);
+  let [model] = taskMetrics(task).tokens.byRole.executor;
+  assert.equal(model.totalTokens, 120);
+  assert.equal(model.inputTokens, 100);
+  assert.equal(model.outputTokens, null);
+  assert.equal(model.conflict, true);
+  save("full");
+  save("different-full", { ...record, ...counts(130, 20) });
+  [model] = taskMetrics(task).tokens.byRole.executor;
+  assert.equal(model.totalTokens, 120);
+  assert.equal(model.incomplete, false);
+  assert.equal(model.conflict, true);
+  save("confirmed", { ...record, ...counts(140, 20), dailyTerminal: true });
+  save("late-partial", first);
+  [model] = taskMetrics(task).tokens.byRole.executor;
+  assert.equal(model.totalTokens, 160);
+  assert.equal(model.conflict, undefined);
+  save("other-role", record, "reviewer");
+  save("other-turn", { ...record, turnId: "next" });
+  save("other-model", { ...record, model: "model-b" });
+  save("other-thread", { ...record, threadId: "child" });
+  assert.equal(taskMetrics(task).tokens.total, 640);
+  assert.equal(task.tokenUsage?.reports.length, 11);
+});
+
+test("compatible partial reports prefer the most complete snapshot and retain unknown counters", () => {
+  const task = createTask("T-0001", { title: "Supplemented partial" });
+  const first = {
+    ...counts(100, 10),
+    model: "model-a",
+    threadId: "root",
+    turnId: "turn",
+    outputTokens: null,
+    reasoningOutputTokens: null,
+    cachedInputTokens: null,
+    incomplete: true,
+  };
+  const base = recordTokenUsage(task, { id: "initial", sequence: 1, records: [first] });
+  const supplemented = { ...first, outputTokens: 10, reasoningOutputTokens: 2 };
+  const next = recordTokenUsage(base, { id: "next", sequence: 1, records: [supplemented] });
+  const result = recordTokenUsage(next, {
+    id: "cache-only",
+    sequence: 1,
+    records: [{ ...first, cachedInputTokens: 20 }],
+  });
+  const [byModel] = result.tokenUsage!.byModel;
+  assert.equal(byModel.outputTokens, 10);
+  assert.equal(byModel.reasoningOutputTokens, 2);
+  assert.equal(byModel.cachedInputTokens, null);
+  assert.equal(byModel.incomplete, true);
+  assert.equal(byModel.conflict, undefined);
 });
 
 test("a slow usage write keeps only the latest pending snapshot", async () => {
@@ -314,9 +394,21 @@ test("CLI persists idempotent reports per task, validates counters and preserves
   corrupt.tokenUsage.byModel[0].totalTokens++;
   assert.throws(() => validateCard(corrupt, first.id), /Invalid token usage/);
   cli(["cancel", first.id], { reason: "Archive check", actor: "user" });
+  // A card generated by the previous version stores the sum of both reports.
+  const legacy = JSON.parse(readFileSync(cardPath, "utf8"));
+  const duplicate = { ...legacy.tokenUsage.reports[0], id: "legacy-duplicate" };
+  legacy.tokenUsage.reports.push(duplicate);
+  legacy.tokenUsage.byModel = totalTokenUsage(legacy.tokenUsage.reports.flatMap((entry: TokenUsageReport) => entry.records));
+  assert.equal(legacy.tokenUsage.byModel[0].totalTokens, 580);
+  const bytes = JSON.stringify(legacy);
+  writeFileSync(cardPath, bytes);
+  const expectedUsage = { reports: legacy.tokenUsage.reports, byModel: current.tokenUsage.byModel };
+  assert.deepEqual(cli(["show", first.id]).tokenUsage, expectedUsage);
+  assert.equal(cli(["metrics", first.id]).tokens.total, 350);
+  assert.equal(readFileSync(cardPath, "utf8"), bytes);
   cli(["settings"], { archiveAfterDays: 0 });
   cli(["archive", "sweep"]);
-  assert.deepEqual(cli(["show", first.id]).tokenUsage, current.tokenUsage);
+  assert.deepEqual(cli(["show", first.id]).tokenUsage, expectedUsage);
   assert.equal(cli(["metrics", first.id]).tokens.total, 350);
   const project = cli(["project-usage"]);
   assert.equal(project.total, 700);

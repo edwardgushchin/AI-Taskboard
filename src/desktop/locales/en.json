@@ -1,4 +1,9 @@
 {
+  "ui.review_attempts": "Review attempts",
+  "ui.review_attempt_duration": "{duration} s",
+  "ui.review_attempt_tokens": "Tokens: {tokens}",
+  "ui.review_attempt_tokens_uncertain": "Token attribution uncertain",
+  "ui.token_usage_conflict": "Conflicting token reports",
   "server.chat": "Chat",
   "server.shared_chat": "Shared chat",
   "server.manager_chat_read": "Allow the manager to read the shared chat",

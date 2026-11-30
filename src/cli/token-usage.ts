@@ -7,7 +7,7 @@ export const tokenFields = [
   "totalTokens", "inputTokens", "cachedInputTokens", "cacheWriteInputTokens", "outputTokens", "reasoningOutputTokens",
 ] as const;
 export type TokenCounts = Record<typeof tokenFields[number], number | null>;
-export type ModelTokenUsage = TokenCounts & { model: string | null; incomplete: boolean };
+export type ModelTokenUsage = TokenCounts & { model: string | null; incomplete: boolean; conflict?: true };
 export type TokenUsageRecord = ModelTokenUsage & {
   threadId: string;
   turnId: string;
@@ -23,6 +23,11 @@ export type ReviewDecisionTiming = { lockWaitMs: number; verificationMs: number 
 type ReviewTiming = { submissionSequence: number; startedAtMs: number; durationMs: number; decisionTiming?: ReviewDecisionTiming };
 export type TokenUsageReport = { id: string; sequence: number; records: TokenUsageRecord[]; role?: TaskUsageRole; reviewTiming?: ReviewTiming };
 export type TaskTokenUsage = { reports: TokenUsageReport[]; byModel: ModelTokenUsage[] };
+type SelectedRecord = TokenUsageRecord & { conflict?: true };
+type ReviewAttempt = ReviewTiming & {
+  records: SelectedRecord[];
+  tokensAttributionUncertain?: true;
+};
 
 export function emptyTokenCounts(): TokenCounts {
   return Object.fromEntries(tokenFields.map(key => [key, null])) as TokenCounts;
@@ -86,7 +91,7 @@ export function parseUsageReport(value: unknown): TokenUsageReport {
     ...(role ? { role } : {}), ...(reviewTiming ? { reviewTiming } : {}) };
 }
 
-export function totalTokenUsage(records: TokenUsageRecord[]): ModelTokenUsage[] {
+export function totalTokenUsage(records: ModelTokenUsage[]): ModelTokenUsage[] {
   const models = new Map<string | null, ModelTokenUsage>();
   for (const entry of records) {
     let total = models.get(entry.model);
@@ -95,12 +100,62 @@ export function totalTokenUsage(records: TokenUsageRecord[]): ModelTokenUsage[] 
       models.set(entry.model, total);
     }
     total.incomplete ||= entry.incomplete;
+    if (entry.conflict) total.conflict = true;
     for (const key of tokenFields) {
       if (entry[key] === null) continue;
       total[key] = number((total[key] ?? 0) + entry[key], key, 0);
     }
   }
   return [...models.values()];
+}
+
+export function selectTaskUsage(reports: TokenUsageReport[]): {
+  role: TaskUsageRole | "unattributed";
+  record: SelectedRecord;
+  reports: TokenUsageReport[];
+}[] {
+  const groups = new Map<string, { report: TokenUsageReport; record: TokenUsageRecord }[]>();
+  for (const report of reports) {
+    for (const record of report.records) {
+      const key = JSON.stringify([report.role, record.threadId, record.turnId, record.model]);
+      const group = groups.get(key) ?? [];
+      if (!group.length) groups.set(key, group);
+      group.push({ report, record });
+    }
+  }
+  return [...groups.values()].map(group => {
+    const first = group[0];
+    if (group.length === 1) {
+      return { role: first.report.role ?? "unattributed", record: first.record, reports: [first.report] };
+    }
+    const full = group.filter(({ record }) => !record.incomplete);
+    const confirmed = full.filter(({ record }) => record.dailyTerminal);
+    const comparable = confirmed.length ? confirmed : group;
+    const conflict = tokenFields.some(key => {
+      let known: number | null = null;
+      for (const { record } of comparable) {
+        const value = record[key];
+        if (value === null) continue;
+        if (known !== null && known !== value) return true;
+        known = value;
+      }
+      return false;
+    });
+    let selected = confirmed[0] ?? full[0] ?? first;
+    if (!full.length && !conflict) {
+      const coverage = (record: TokenUsageRecord) => tokenFields.filter(key => record[key] !== null).length;
+      // Use a real snapshot with more known counters, never a union of fields.
+      for (const entry of group) {
+        if (coverage(entry.record) > coverage(selected.record)) selected = entry;
+      }
+    }
+    const record: SelectedRecord = conflict ? { ...selected.record, conflict: true } : selected.record;
+    return { role: selected.report.role ?? "unattributed", record, reports: group.map(entry => entry.report) };
+  });
+}
+
+export function taskUsageByModel(reports: TokenUsageReport[]) {
+  return totalTokenUsage(selectTaskUsage(reports).map(entry => entry.record));
 }
 
 export function recordTokenUsage(task: Task, input: Record<string, unknown>): Task {
@@ -118,21 +173,39 @@ export function recordTokenUsage(task: Task, input: Record<string, unknown>): Ta
   reports.set(report.id, report);
   const entries = [...reports.values()];
   // Telemetry does not change the content revision or invalidate a submission preview.
-  return { ...task, tokenUsage: { reports: entries, byModel: totalTokenUsage(entries.flatMap(entry => entry.records)) } };
+  return { ...task, tokenUsage: { reports: entries, byModel: taskUsageByModel(entries) } };
 }
 
-function reviewMetrics(task: Task) {
-  const attempts = new Map<number, (ReviewTiming & { tokens: number | null; tokensIncomplete: boolean })[]>();
-  for (const { reviewTiming, records } of task.tokenUsage?.reports ?? []) {
+function reviewMetrics(task: Task, selected: ReturnType<typeof selectTaskUsage>) {
+  const attempts = new Map<number, ReviewAttempt[]>();
+  const byReport = new Map<TokenUsageReport, ReviewAttempt>();
+  for (const report of task.tokenUsage?.reports ?? []) {
+    const { reviewTiming } = report;
     if (!reviewTiming) continue;
-    const totals = records.flatMap(entry => entry.totalTokens === null ? [] : [entry.totalTokens]);
+    const attempt: ReviewAttempt = { ...reviewTiming, records: [] };
     const entries = attempts.get(reviewTiming.submissionSequence) ?? [];
-    entries.push({ ...reviewTiming, tokens: totals.length ? totals.reduce((sum, value) => sum + value, 0) : null,
-      tokensIncomplete: records.some(entry => entry.incomplete || entry.totalTokens === null) });
+    entries.push(attempt);
     attempts.set(reviewTiming.submissionSequence, entries);
+    byReport.set(report, attempt);
+  }
+  for (const { record, reports } of selected) {
+    const candidates = reports.flatMap(report => {
+      const attempt = byReport.get(report);
+      return attempt ? [attempt] : [];
+    });
+    if (!candidates.length) continue;
+    const ended = record.completedAt;
+    const matches = ended === undefined ? [] : candidates.filter(attempt =>
+      ended >= attempt.startedAtMs && ended <= attempt.startedAtMs + attempt.durationMs);
+    const unambiguous = candidates.length === 1 || matches.length === 1;
+    const attempt = matches.length === 1 ? matches[0] :
+      candidates.reduce((first, next) => next.startedAtMs < first.startedAtMs ? next : first);
+    attempt.records.push(record);
+    if (!unambiguous) attempt.tokensAttributionUncertain = true;
   }
   const rounds: { submissionSequence: number; submittedAt: string; submissionToReviewerMs: number | null;
-    reviewerAttempts: { durationMs: number; tokens: number | null; tokensIncomplete: boolean; decisionTiming?: ReviewDecisionTiming }[];
+    reviewerAttempts: { durationMs: number; tokens: number | null; tokensIncomplete: boolean;
+      tokensConflict?: true; tokensAttributionUncertain?: true; decisionTiming?: ReviewDecisionTiming }[];
     submissionToApprovalMs: number | null; approvalToAcceptanceMs: number | null;
     decision: string | null; decisionActor: string | null; submissionToDecisionMs: number | null }[] = [];
   let current: typeof rounds[number] | undefined;
@@ -143,8 +216,15 @@ function reviewMetrics(task: Task) {
       const untilReviewer = runs.length ? runs[0].startedAtMs - Date.parse(event.at) : null;
       current = { submissionSequence, submittedAt: event.at,
         submissionToReviewerMs: untilReviewer !== null && untilReviewer >= 0 ? untilReviewer : null,
-        reviewerAttempts: runs.map(({ durationMs, tokens, tokensIncomplete, decisionTiming }) =>
-          ({ durationMs, tokens, tokensIncomplete, ...(decisionTiming ? { decisionTiming } : {}) })),
+        reviewerAttempts: runs.map(({ durationMs, records, tokensAttributionUncertain, decisionTiming }) => {
+          const tokens = summarizeTokenUsage(totalTokenUsage(records));
+          return {
+            durationMs, tokens: tokens.total, tokensIncomplete: records.length > 0 && tokens.incomplete,
+            ...(tokens.conflict ? { tokensConflict: true } : {}),
+            ...(tokensAttributionUncertain ? { tokensAttributionUncertain } : {}),
+            ...(decisionTiming ? { decisionTiming } : {}),
+          };
+        }),
         submissionToApprovalMs: null, approvalToAcceptanceMs: null,
         decision: null, decisionActor: null, submissionToDecisionMs: null };
       rounds.push(current);
@@ -195,6 +275,7 @@ export function summarizeTokenUsage(models: ModelTokenUsage[]) {
   return {
     total: counted.length ? counted.reduce((sum, model) => sum + model.totalTokens!, 0) : null,
     incomplete: !models.length || models.some(model => model.incomplete || model.totalTokens === null),
+    ...(models.some(model => model.conflict) ? { conflict: true as const } : {}),
   };
 }
 
@@ -208,11 +289,10 @@ export function taskMetrics(task: Task, now = Date.now()) {
   const starts = task.history.flatMap(({ at, startTiming }) => startTiming ? [{ at, ...startTiming }] : []);
   const runLogs = task.history.filter(event => event.action === "run-log");
   const durations = runLogs.flatMap(({ durationMs }) => durationMs === undefined ? [] : [durationMs]);
+  const selected = selectTaskUsage(task.tokenUsage?.reports ?? []);
   const byRole: Record<string, ModelTokenUsage[]> = {};
   for (const role of [...taskUsageRoles, "unattributed"] as const) {
-    const records = (task.tokenUsage?.reports ?? [])
-      .filter(report => (report.role ?? "unattributed") === role)
-      .flatMap(report => report.records);
+    const records = selected.filter(entry => entry.role === role).map(entry => entry.record);
     if (records.length) byRole[role] = totalTokenUsage(records);
   }
   return {
@@ -233,9 +313,9 @@ export function taskMetrics(task: Task, now = Date.now()) {
       recorded: runLogs.length, timed: durations.length,
       durationMs: durations.length ? durations.reduce((total, duration) => total + duration, 0) : null,
     } } : {}),
-    reviews: reviewMetrics(task),
+    reviews: reviewMetrics(task, selected),
     tokens: {
-      ...summarizeTokenUsage(task.tokenUsage?.byModel ?? []),
+      ...summarizeTokenUsage(totalTokenUsage(selected.map(entry => entry.record))),
       byRole,
     },
   };

@@ -16,10 +16,6 @@ type SavedProject = {
 
 const projectKey = (path: string) => process.platform === "win32" ? path.toLowerCase() : path;
 
-function combine(models: ModelTokenUsage[]) {
-  return totalTokenUsage(models.map(model => ({ ...model, threadId: "", turnId: "" })));
-}
-
 export class ApplicationUsage {
   private readonly file: string;
   private readonly projects = new Map<string, SavedProject>();
@@ -89,8 +85,8 @@ export class ApplicationUsage {
         modelsByRole.set(role, group);
       }
     }
-    const byRole = Object.fromEntries([...modelsByRole].map(([role, models]) => [role, combine(models)]));
-    const byModel = combine(entries.flatMap(({ usage }) => usage?.byModel ?? []));
+    const byRole = Object.fromEntries([...modelsByRole].map(([role, models]) => [role, totalTokenUsage(models)]));
+    const byModel = totalTokenUsage(entries.flatMap(({ usage }) => usage?.byModel ?? []));
     const projects = entries.map(({ usage, unavailable }, index) => ({
       ...labels[index],
       total: usage?.total ?? null,
