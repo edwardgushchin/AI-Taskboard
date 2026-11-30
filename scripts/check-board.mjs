@@ -121,6 +121,39 @@ app.whenReady().then(async () => {
     window.pushBoard({ russian: true, restoring: true });
     void 0;
   `);
+  if (process.argv.includes("--review-loading-only")) {
+    assert.equal(window.isVisible(), false);
+    await evaluate(`
+      push();
+      const reviewed = { id: 'T-0096', title: 'Waiting on review', status: 'review', revision: 3, criteria: [], attachments: [], history: [] };
+      const reviewRequests = [];
+      api.command = (action, id) => {
+        if (action !== 'review' || id !== reviewed.id) throw Error('Unexpected command ' + action);
+        return new Promise(resolve => reviewRequests.push(resolve));
+      };
+      const loadReview = () => { void showReview(reviewed); };
+      loadReview();
+      void 0;
+    `);
+    await check(`sheet.open && sheetKind === 'review' && body.querySelector('[role=status]')?.textContent === t('ui.loading_2ad65fd8')`,
+      "Review displays loading before IPC replies");
+    await evaluate(`sheet.close(); reviewRequests.shift()({ ok: true, data: { noChanges: true, revision: 3, result: {} } }); settle()`);
+    await check(`!sheet.open`, "Late review data does not reopen a dismissed sheet");
+    await evaluate(`loadReview(); reviewRequests.shift()({ ok: false, error: { code: 'IO_ERROR', message: 'Fixture failure' } }); settle()`);
+    await check(`sheet.open && [...body.querySelectorAll('button')].some(button => button.textContent === t('ui.retry_loading_d44dbc69'))`,
+      "Failed review loading offers retry");
+    await evaluate(`
+      [...body.querySelectorAll('button')].find(button => button.textContent === t('ui.retry_loading_d44dbc69')).click();
+      waitFor(() => reviewRequests.length > 0).then(() => {
+        reviewRequests.shift()({ ok: true, data: { noChanges: true, revision: 3, result: {} } });
+        return settle();
+      });
+    `);
+    await check(`!!body.querySelector('form button[type=submit]')`, "Retry produces the normal acceptance form");
+    assert.equal(window.isVisible(), false);
+    console.log("Hidden review loading Chromium checks passed: " + checks);
+    return;
+  }
   if (process.argv.includes("--card-movement-only")) {
     window.setContentSize(1440, 900);
     await evaluate(`push(); waitFor(() => findCard('T-0001')?.querySelector('img')?.naturalWidth > 0).then(settle)`);

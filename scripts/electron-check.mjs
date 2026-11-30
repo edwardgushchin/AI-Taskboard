@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
-import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync } from "node:fs";
-import { rm } from "node:fs/promises";
+import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, write } from "node:fs";
 import { createRequire } from "node:module";
+import { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -19,21 +19,37 @@ const workerFlag = "--electron-check-worker";
 const cleanupFlag = "--electron-check-cleanup";
 const supervisorFlag = "--electron-check-supervisor";
 
-async function removeScratch(scratch) {
+function removeScratch(scratch) {
   if (!scratch || dirname(scratch) !== realpathSync(tmpdir()) || !basename(scratch).startsWith("ai-taskboard-")) {
     throw new Error("Unexpected Electron check directory: " + scratch);
   }
-  await rm(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 250 });
+  rmSync(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 250 });
 }
 
-function forwardOutput(destination, chunk, onError) {
+async function forwardOutput(destination, chunk, onError) {
   if (destination.destroyed) return;
-  return new Promise(resolveWrite => {
-    destination.write(chunk, error => {
-      if (error) onError(error);
-      resolveWrite();
+  if (windows && destination instanceof Socket && !destination.isTTY) {
+    // Node's stdio streams write synchronously to Windows pipes. Keep that
+    // blocking write off the thread that handles deadlines and cancellation.
+    let offset = 0;
+    while (offset < chunk.length) {
+      const bytes = await new Promise(resolveWrite => {
+        write(destination.fd, chunk, offset, chunk.length - offset, null, (error, written) => {
+          if (error) onError(error);
+          resolveWrite(error ? 0 : written);
+        });
+      });
+      if (!bytes) return;
+      offset += bytes;
+    }
+  } else {
+    await new Promise(resolveWrite => {
+      destination.write(chunk, error => {
+        if (error) onError(error);
+        resolveWrite();
+      });
     });
-  });
+  }
 }
 
 async function relay(source, destination, onError) {
@@ -42,15 +58,15 @@ async function relay(source, destination, onError) {
   }
 }
 
-async function followOutput(file, destination, finished, onError) {
+async function followOutput(file, destination, outputState, onError) {
   const buffer = Buffer.allocUnsafe(64 * 1024);
   let offset = 0;
-  while (finished.reason !== "discard") {
+  while (!outputState.discard) {
     const bytes = readSync(file, buffer, 0, buffer.length, offset);
     if (bytes) {
       offset += bytes;
       await forwardOutput(destination, buffer.subarray(0, bytes), onError);
-    } else if (finished.aborted) {
+    } else if (outputState.finished) {
       return;
     } else {
       await delay(25);
@@ -117,7 +133,7 @@ async function runWorker() {
     return 0;
   } finally {
     process.stdin.destroy();
-    if (!windows) await removeScratch(scratch);
+    if (!windows) removeScratch(scratch);
   }
 }
 
@@ -127,31 +143,39 @@ async function runPhase({ electron, script, args, timeout, controller, stdout, s
   });
   let requestStop;
   const interrupted = new Promise(resolveStop => { requestStop = resolveStop; });
-  const finished = new AbortController();
+  const outputState = { finished: false, discard: false };
   const onCancel = () => requestStop(1);
   const timer = setTimeout(() => {
-    console.error("Electron check timed out after " + timeout + " ms");
     requestStop(124);
   }, timeout);
   controller.signal.addEventListener("abort", onCancel, { once: true });
   const exited = waitForChild(child, "exit");
   const output = Promise.all([
-    followOutput(stdoutReader, process.stdout, finished.signal, onCancel),
-    followOutput(stderrReader, process.stderr, finished.signal, onCancel),
+    followOutput(stdoutReader, process.stdout, outputState, onCancel),
+    followOutput(stderrReader, process.stderr, outputState, onCancel),
   ]);
+  const processResult = exited.then(result => {
+    outputState.finished = true;
+    return result;
+  });
+  const completed = Promise.all([processResult, output]).then(async ([{ status, signal }]) => {
+    if (status !== 0) {
+      await forwardOutput(process.stderr, Buffer.from("Electron check failed: " + (signal ?? status) + "\n"), onCancel);
+    }
+    return status ?? 1;
+  });
   try {
-    const result = await Promise.race([exited, interrupted, output]);
-    if (typeof result === "number") return result;
-    if (result.status !== 0) console.error("Electron check failed: " + (result.signal ?? result.status));
-    return result.status ?? 1;
+    return await Promise.race([completed, interrupted]);
   } finally {
     clearTimeout(timer);
     controller.signal.removeEventListener("abort", onCancel);
+    outputState.discard = true;
     // The Windows job owner terminates any processes still running when this worker exits.
     if (windows) child.unref();
-    else stopPosixGroup(child.pid);
-    finished.abort(child.exitCode === null ? "discard" : "drain");
-    await output;
+    else {
+      stopPosixGroup(child.pid);
+      await exited.catch(() => {});
+    }
   }
 }
 
@@ -191,9 +215,12 @@ async function launchCheck(script, name, timeout, phases) {
     cwd: temp, detached: true, windowsHide: true, env, stdio: ["pipe", "pipe", "pipe"],
   });
   let interrupted;
+  let cancelOutput;
+  const cancelled = new Promise(resolveCancel => { cancelOutput = resolveCancel; });
   const stop = status => {
     interrupted ??= status;
     child.stdin.destroy();
+    cancelOutput();
   };
   const outputError = () => stop(1);
   const onInterrupt = () => stop(130);
@@ -205,34 +232,45 @@ async function launchCheck(script, name, timeout, phases) {
   process.on("SIGINT", onInterrupt);
   process.on("SIGTERM", onTerminate);
   if (windows) process.on("SIGBREAK", onBreak);
-  const supervisorExit = waitForChild(child, "close");
+  const supervisorExit = waitForChild(child, "exit");
+  const forwarding = Promise.all([
+    relay(child.stdout, process.stdout, outputError),
+    relay(child.stderr, process.stderr, outputError),
+  ]).catch(outputError);
   try {
-    const [{ status }] = await Promise.all([
-      supervisorExit,
-      relay(child.stdout, process.stdout, outputError),
-      relay(child.stderr, process.stderr, outputError),
-    ]);
+    const { status } = await supervisorExit;
+    if (status === 124) stop(124);
+    // The last chunk can still be stuck outside the supervisor's pipes.
+    const timer = setTimeout(() => stop(124), timeout);
+    try {
+      await Promise.race([forwarding, cancelled]);
+    } finally {
+      clearTimeout(timer);
+    }
     return interrupted ?? status ?? 1;
   } finally {
     process.removeListener("SIGINT", onInterrupt);
     process.removeListener("SIGTERM", onTerminate);
     if (windows) process.removeListener("SIGBREAK", onBreak);
     child.stdin.destroy();
+    child.stdout.destroy();
+    child.stderr.destroy();
     // The supervisor normally removes the profile, including when this process is killed.
     // Also cover launch failure before the supervisor could take ownership.
     await supervisorExit.catch(() => {});
-    await removeScratch(scratch);
+    removeScratch(scratch);
   }
 }
 
 if (process.argv[1] === launcher && [workerFlag, cleanupFlag, supervisorFlag].includes(process.argv[2])) {
   try {
     if (process.argv[2] === workerFlag) {
-      process.exitCode = await runWorker();
+      // A cancelled relay may still have a pending write to a non-reading pipe.
+      process.exit(await runWorker());
     } else if (process.argv[2] === supervisorFlag) {
       process.exitCode = await superviseWindows();
     } else {
-      await removeScratch(process.env.TASKBOARD_CHECK_DIR);
+      removeScratch(process.env.TASKBOARD_CHECK_DIR);
     }
   } catch (error) {
     console.error(error);

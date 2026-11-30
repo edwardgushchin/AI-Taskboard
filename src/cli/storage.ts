@@ -54,11 +54,12 @@ export function taskWorkingDirectory(path: string, pinned = false): string {
   }
 }
 
-function requireRegular(path: string): void {
+function requireRegular(path: string) {
   const entry = stat(path);
   if (entry && !entry.isFile()) {
     throw new TaskboardError("INVALID_STORAGE_PATH", "Expected a regular file at " + path + ".");
   }
+  return entry;
 }
 
 export function readBinary(path: string): Buffer {
@@ -480,6 +481,10 @@ function migrateImplicitWorkflow(task: Task): boolean {
 
 const lockedStores = new WeakSet<BoardStore>();
 
+function missingTaskFile(id: string) {
+  return new TaskboardError("CORRUPT_STORAGE", "The index points to a missing task file.", { id });
+}
+
 export class BoardStore {
   location: BoardLocation;
   index: BoardIndex;
@@ -507,9 +512,21 @@ export class BoardStore {
       return task;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        throw new TaskboardError("CORRUPT_STORAGE", "The index points to a missing task file.", { id });
+        throw missingTaskFile(id);
       }
       throw error;
+    }
+  }
+
+  *indexedCardStats() {
+    const ids = Object.keys(this.index.tasks);
+    if (!ids.length) return;
+    const directory = this.subdirectory("tasks");
+    // readIndex has already validated the IDs and their paths.
+    for (const id of ids) {
+      const file = requireRegular(join(directory, id + ".json"));
+      if (!file) throw missingTaskFile(id);
+      yield [id, file] as const;
     }
   }
 

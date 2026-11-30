@@ -13,7 +13,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { startCodexRun, writeProbeTimeoutCode } from "../src/desktop/codex-run.ts";
 import { executorFullAccess } from "../src/desktop/codex.ts";
-import { CodexMalformedMessage, CodexRpcRejection, codexRpc, stopCodexProcess, watchCodexQuotaExceeded } from "../src/desktop/codex-rpc.ts";
+import { CodexMalformedMessage, CodexRpcRejection, codexRpc, dailyBudgetInterruption,
+  stopCodexProcess, watchCodexQuotaExceeded } from "../src/desktop/codex-rpc.ts";
 import { russianWriting } from "../src/desktop/russian-writing.ts";
 import { createTask } from "../src/cli/tasks.ts";
 import { readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
@@ -295,7 +296,12 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
     '      activePermissionProfile: { id: outcome === "readonly" ? ":read-only" : params.permissions } };',
     '  } else if (method === "thread/turns/list" && outcome === "recover-usage") {',
     '    result = { data: [{ id: "turn-1", status: "completed", completedAt: 1730000000, items: [] }] };',
+    '  } else if (method === "thread/turns/list" && outcome.startsWith("orphan-")) {',
+    '    const status = outcome === "orphan-live" ? "inProgress" : "interrupted";',
+    '    const turn = { id: "turn-1", status, items: [{ type: "userMessage", clientId: "orphan-request" }] };',
+    '    result = { data: outcome === "orphan-missing" ? [] : [turn] };',
     '  } else if (method === "turn/start") {',
+    '    if (outcome === "disconnect-before-ack") process.exit(0);',
     '    const turnId = outcome === "resumed" || outcome === "legacy-worklog" ? outcome + "-turn" : "turn-1";',
     '    result = { turn: { id: turnId, status: "inProgress" } };',
     '  }',
@@ -309,8 +315,10 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
     '    }',
     '    setTimeout(() => send({ id, result: { turnId: params.expectedTurnId } }), params.input[0].text === "first" ? 20 : 0); return;',
     '  }',
-    '  send({ id, result });',
-    '  if (method === "turn/interrupt") send({ method: "turn/completed", params: { threadId: thread, turn: { id: params.turnId, status: "interrupted", error: { message: "Turn interrupted" } } } });',
+    '  if (method !== "turn/interrupt" || outcome !== "interrupt-terminal-only") send({ id, result });',
+    '  if (method === "turn/interrupt" && outcome !== "interrupt-ack-only") {',
+    '    send({ method: "turn/completed", params: { threadId: thread, turn: { id: params.turnId, status: "interrupted", error: { message: "Turn interrupted" } } } });',
+    '  }',
 
     '  if (method === "turn/start") {',
     '    if (outcome === "authored-worklog" || outcome === "resumed") {',
@@ -357,7 +365,7 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
     '        params: { name: "check_wait", arguments: { path: "check-finished.marker", timeoutSeconds: 3 } } }) });',
     '      fs.writeFileSync(capture + ".check", (await response.json()).result.content[0].text);',
     '    }',
-    '    if (outcome === "control") return;',
+    '    if (outcome === "control" || outcome.startsWith("interrupt-")) return;',
     '    if (outcome === "access-switch") {',
     '      const url = flags.find(flag => flag.startsWith("mcp_servers.ai_taskboard=")).match(/http[^"]+/)[0];',
     '      const headers = { authorization: "Bearer " + process.env.AI_TASKBOARD_MCP_TOKEN };',
@@ -674,6 +682,14 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
   assert.equal(controls[1].params.clientUserMessageId, "owner-reply");
   assert.deepEqual(controls[1].params.input[1], { type: "localImage", path: "extra.png" });
   assert.deepEqual(controls.at(-1).params, { threadId: thread, turnId: "turn-1" });
+  const terminalOnly = await launch("interrupt-terminal-only");
+  await terminalOnly.interrupt();
+  assert.equal((await terminalOnly.completion)?.interrupted, true);
+  const ackOnly = await launch("interrupt-ack-only");
+  await Promise.all([ackOnly.interrupt(), ackOnly.interrupt()]);
+  assert.equal((await ackOnly.completion)?.unconfirmed, true);
+  const ackRequests = JSON.parse(readFileSync(capture, "utf8")).requests;
+  assert.equal(ackRequests.filter(({ method }: { method: string }) => method === "turn/interrupt").length, 1);
   assert.equal((await callCli(folder, ["settings"], { reviewMode: "human" })).ok, true);
   const resumed = await startCodexRun({ ...client("resumed"), windowsSandbox: "elevated" }, folder, worktree, {
     ...task, codexThreadId: thread, feedback: "Check the CSV header.", summary: "Created the report.", nextStep: "Verify the report.",
@@ -881,6 +897,53 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
   const recoveredRecord = recoveredReports.at(-1)!.records[0];
   assert.equal(recoveredRecord.completedAt, 1730000000000);
   assert.equal(recoveredRecord.dailyTokens, null);
+  for (const queued of [false, true]) {
+    const sent: { threadId: string; clientId: string; turnId?: string }[] = [];
+    await assert.rejects(startCodexRun(
+      client("disconnect-before-ack"), folder, worktree, { ...task, codexThreadId: thread },
+      undefined, undefined, undefined,
+      queued ? async () => ({
+        clientId: "queued-before-ack",
+        recover: false,
+        accepted: () => assert.fail("The provider closed without ACK"),
+      }) : undefined,
+      undefined, undefined, false, undefined, false, false,
+      request => sent.push(request),
+    ), { code: "CODEX_START_UNCONFIRMED" });
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].threadId, thread);
+    assert.equal(sent[0].turnId, undefined);
+    const requests = JSON.parse(readFileSync(capture, "utf8")).requests as {
+      method: string;
+      params?: { clientUserMessageId?: string };
+    }[];
+    const starts = requests.filter(({ method }) => method === "turn/start");
+    assert.equal(starts.length, 1);
+    assert.equal(starts[0].params?.clientUserMessageId, sent[0].clientId);
+  }
+  const expectNoTurnStart = () => {
+    const requests = JSON.parse(readFileSync(capture, "utf8")).requests as { method: string }[];
+    assert.ok(requests.some(({ method }) => method === "thread/turns/list"));
+    assert.ok(requests.every(({ method }) => method !== "turn/start"));
+  };
+  const recoverOrphan = (mode: string, turnId?: string) => startCodexRun(
+    client(mode), folder, worktree, { ...task, codexThreadId: thread }, undefined, undefined, undefined,
+    async () => ({
+      clientId: "orphan-request",
+      turnId,
+      recover: true,
+      requireCompletion: true,
+      requireTerminal: true,
+      accepted: id => { assert.equal(id, "turn-1"); },
+    }));
+  for (const mode of ["orphan-missing", "orphan-live", "orphan-no-timestamp"]) {
+    await assert.rejects(recoverOrphan(mode), { code: "CODEX_START_UNCONFIRMED" });
+    expectNoTurnStart();
+  }
+  const settledOrphan = await recoverOrphan("recover-usage", "turn-1");
+  assert.equal(settledOrphan.recovered, true);
+  assert.equal(await settledOrphan.completion, undefined);
+  expectNoTurnStart();
   for (const outcome of ["usage", "usage-failed", "usage-closed"]) {
     const measured = await startCodexRun(client(outcome), folder, worktree, task, undefined, async () => {
       throw new Error("Usage storage denied");
@@ -890,10 +953,10 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
         { reason: "The Codex process closed.", disconnected: true, unconfirmed: true });
   }
   const interrupted = await launch("control");
-  await interrupted.interrupt();
   assert.equal(activeRunSummary().total, 1);
-  assert.deepEqual(await interrupted.completion, { reason: "Turn interrupted", interrupted: true });
+  await interrupted.interrupt();
   assert.equal(activeRunSummary().total, 0);
+  assert.deepEqual(await interrupted.completion, { reason: "Turn interrupted", interrupted: true });
   const card = await callCli<{ id: string; createdAt: string }>(folder, ["create"], plannedDraft({
     title: "Verify UI", criteria: ["Run the required UI check."], workingDirectory: folder,
   }));
@@ -918,9 +981,19 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
   const controller = new AbortController();
   const waiting = await startCodexRun(client("control"), folder, worktree, task, undefined, undefined, controller.signal);
   controller.abort();
-  assert.match((await waiting.completion)?.reason ?? "", /aborted/i);
+  const closedProject = await waiting.completion;
+  assert.match(closedProject?.reason ?? "", /aborted/i);
+  assert.equal(closedProject?.unconfirmed, undefined);
   assert.equal(JSON.parse(readFileSync(capture, "utf8")).requests.at(-1).method, "turn/interrupt");
   await assert.rejects(startCodexRun(client("ok"), folder, worktree, task, undefined, undefined, controller.signal), /aborted/i);
+  for (const reason of [new Error("The project was closed."), new Error("Provider quota exceeded."), dailyBudgetInterruption]) {
+    const stopping = new AbortController();
+    const ackOnly = await startCodexRun(
+      client("interrupt-ack-only"), folder, worktree, task, undefined, undefined, stopping.signal,
+    );
+    stopping.abort(reason);
+    assert.deepEqual(await ackOnly.completion, { reason: reason.message, unconfirmed: true });
+  }
   assert.equal(realpathSync(worktree), worktree);
   git("worktree", "remove", "--force", worktree);
   assert.deepEqual(readProjectWorklog(folder, { taskId: "T-0001", search: "Исполнитель записал результат" }), authored);

@@ -129,29 +129,46 @@ function openUpdateDialog() {
 
 const localizedBindings = new Set();
 const nodeBindings = new WeakMap();
+const collectedBindings = new FinalizationRegistry(ref => localizedBindings.delete(ref));
+function forgetLocalizedBinding(binding) {
+  localizedBindings.delete(binding.ref);
+  collectedBindings.unregister(binding.ref);
+}
 function bindLocalized(node, property, render, attribute = false) {
-  const bindings = nodeBindings.get(node) ?? new Map();
-  nodeBindings.set(node, bindings);
+  let bindings = nodeBindings.get(node);
+  if (!bindings) nodeBindings.set(node, bindings = new Map());
   const key = (attribute ? "@" : "") + property;
-  const previous = bindings.get(key);
-  if (previous) localizedBindings.delete(previous);
   const value = String(render());
   let target = node;
   if (property === "textContent" && !attribute) {
     node.textContent = value;
     target = node.firstChild ?? node.appendChild(document.createTextNode(""));
   } else if (attribute) node.setAttribute(property, value); else node[property] = value;
-  const binding = { node, target, property, render, attribute, value };
-  bindings.set(key, binding);
-  localizedBindings.add(binding);
+  let binding = bindings.get(key);
+  if (!binding) {
+    binding = { key, node, property, attribute };
+    binding.ref = new WeakRef(binding);
+    bindings.set(key, binding);
+    localizedBindings.add(binding.ref);
+    collectedBindings.register(binding, binding.ref, binding.ref);
+  }
+  binding.target = target;
+  binding.render = render;
+  binding.value = value;
   return value;
 }
 function refreshLocalizedBindings() {
-  for (const binding of localizedBindings) {
+  for (const ref of localizedBindings) {
+    const binding = ref.deref();
+    if (!binding) continue;
     const { node, target, property, render, attribute } = binding;
-    if (!node.isConnected || !target.isConnected) { localizedBindings.delete(binding); continue; }
+    if (!node.isConnected || !target.isConnected) continue;
     const current = target !== node ? target.textContent : attribute ? node.getAttribute(property) : node[property];
-    if (current !== binding.value) { localizedBindings.delete(binding); continue; }
+    if (current !== binding.value) {
+      forgetLocalizedBinding(binding);
+      nodeBindings.get(node).delete(binding.key);
+      continue;
+    }
     const value = String(render());
     if (target !== node) target.textContent = value; else if (attribute) node.setAttribute(property, value); else node[property] = value;
     binding.value = value;
@@ -161,7 +178,7 @@ function releaseLocalizedTree(root) {
   for (const node of [root, ...root.querySelectorAll("*")]) {
     const bindings = nodeBindings.get(node);
     if (!bindings) continue;
-    for (const binding of bindings.values()) localizedBindings.delete(binding);
+    for (const binding of bindings.values()) forgetLocalizedBinding(binding);
     nodeBindings.delete(node);
   }
 }
@@ -1512,9 +1529,13 @@ function codexTaskAction(task) {
   const missingThread = task.status === "blocked" && task.codexThreadId &&
     task.blocked?.reason === "no rollout found for thread id " + task.codexThreadId;
   const retryExecutor = task.status === "blocked" && task.blocked?.retryExecutor;
-  const resumeWithFullAccess = task.status === "blocked" && task.executorFullAccess && !newThread && !missingThread && !retryExecutor;
-  if (task.status !== "ready" && task.status !== "in_progress" && !newThread && !missingThread && !resumeWithFullAccess && !retryExecutor) return null;
-  const label = resumeWithFullAccess ? t("ui.continue_with_full_access_18d73ae8")
+  const executorStopped = task.status === "blocked" && task.blocked?.executorStopped;
+  const resumeWithFullAccess = task.status === "blocked" && task.executorFullAccess && !newThread && !missingThread &&
+    !retryExecutor && !executorStopped;
+  if (task.status !== "ready" && task.status !== "in_progress" && !newThread && !missingThread &&
+      !resumeWithFullAccess && !retryExecutor && !executorStopped) return null;
+  const label = executorStopped ? t("ui.continue_06e52fca")
+    : resumeWithFullAccess ? t("ui.continue_with_full_access_18d73ae8")
     : newThread ? t("ui.continue_in_a_new_chat_7364ce62") : retryExecutor ? t("ui.retry_executor_launch") : missingThread || task.status === "in_progress" || task.git
     ? t("ui.continue_06e52fca")
     : t("ui.send_to_work_1c1a04e6");
@@ -3683,19 +3704,9 @@ function draftComposer() {
     const page = document.createDocumentFragment();
     const delivered = new Set();
     const messages = new Set();
-    const bindings = new Set();
-    const saveBindings = () => {
-      // Board updates prune bindings on detached nodes while this page is still being built.
-      for (const binding of localizedBindings) {
-        if (binding.node.isConnected || !page.contains(binding.node)) continue;
-        localizedBindings.delete(binding);
-        bindings.add(binding);
-      }
-    };
     let deadline = performance.now() + 8;
     for (const _ of renderHistoryTurns(turns, page, delivered, messages, false, true)) {
       if (performance.now() >= deadline) {
-        saveBindings();
         await scheduler.yield();
         if (!canInstall() || active || locale !== localization.locale) {
           for (const tile of page.querySelectorAll(".chat-attachment")) chatPreviews.unobserve(tile);
@@ -3704,8 +3715,7 @@ function draftComposer() {
         deadline = performance.now() + 8;
       }
     }
-    saveBindings();
-    return { page, delivered, bindings };
+    return { page, delivered };
   }
   const atEndOfHistory = dialogueViewport.atEnd;
   const canBrowseHistory = () => editor.isConnected && editor.matches("[data-open], [data-pinned]");
@@ -3830,7 +3840,6 @@ function draftComposer() {
               if (!previousReplies.has(reply.dataset.messageId)) reply.setAttribute("data-enter", "");
             }
             log.replaceChildren(olderHistory, greeting, next.page);
-            for (const binding of prepared?.bindings ?? []) localizedBindings.add(binding);
             if (active?.entry) log.append(active.entry);
             if (active) log.append(active.container, active.thinking);
             updateOlderHistory();
@@ -3949,7 +3958,6 @@ function draftComposer() {
       for (const tile of node.querySelectorAll(".chat-attachment")) chatPreviews.unobserve(tile);
       node.remove();
     };
-    const removed = [...recentNodes, ...olderNodes, ...workTimeline.children];
     if (!log.hidden) {
       savedLogWidth = log.clientWidth;
       for (const node of [...recentNodes, ...olderNodes]) {
@@ -3970,9 +3978,6 @@ function draftComposer() {
     workViewport.suspend(() => {
       for (const node of [...workTimeline.children]) removeHistory(node);
     });
-    for (const binding of localizedBindings) {
-      if (!binding.node.isConnected && removed.some(node => node.contains(binding.node))) localizedBindings.delete(binding);
-    }
     editor.removeAttribute("data-open");
     editor.removeAttribute("data-chat-remount");
     syncPrompt();
@@ -5426,8 +5431,25 @@ async function showReview(task, messageDraft, acceptanceError) {
     return;
   }
   const generation = projectGeneration;
-  const review = await command("review", task.id);
-  if (!review || generation !== projectGeneration) return;
+  let loading;
+  if (!sheet.open || sheetKind !== "review" || taskInSheet?.id !== task.id) {
+    taskInSheet = undefined;
+    openSheet("review", () => t("ui.review_result_29ed25fb"));
+    loading = element("p", () => t("ui.loading_2ad65fd8"), "muted");
+    loading.setAttribute("role", "status");
+    body.append(loading);
+    body.scrollTop = 0;
+  }
+  const request = ++taskSheetRequest;
+  const result = await api.command("review", task.id).catch(error => ({ ok: false, error }));
+  if (generation !== projectGeneration || request !== taskSheetRequest || !sheet.open) return;
+  if (!result.ok) {
+    notice(boardError(result.error), [t("ui.reviewing_task_2b6829f2"), task.id, projectName()].join(" · "));
+    loading?.replaceWith(button(() => t("ui.retry_loading_d44dbc69"), () => showReview(task, messageDraft, acceptanceError)));
+    return;
+  }
+  notice();
+  const review = result.data;
   task = { ...task, revision: review.revision, result: review.result };
   taskInSheet = task;
   const hybrid = review.reviewMode === "reviewer-human";
@@ -7132,7 +7154,6 @@ function renderProjectTabs() {
 }
 
 function update(next) {
-  for (const binding of localizedBindings) if (!binding.node.isConnected) localizedBindings.delete(binding);
   const languageChanged = frame.localization?.locale !== next.localization?.locale;
   const previousProject = frame.project;
   const previousBoard = frame.board;

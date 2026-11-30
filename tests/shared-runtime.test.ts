@@ -9,8 +9,8 @@ import type { Task } from "../src/cli/model.ts";
 import { initializeBoard, locateBoard, onBoard, withLock } from "../src/cli/storage.ts";
 import { cachedTaskLimits, createAgentSlots, readProfileTaskLimits } from "../src/desktop/agent-limits.ts";
 import { projectIdentity } from "../src/desktop/project-tabs.ts";
-import { forgetExecutor, matchesQueuedExecutor, prepareQueuedTurn, queueWriteProbeRetry, recordWriteProbeRetryFailure,
-  runtimeEntries, runtimeTransaction } from "../src/desktop/board-runtime.ts";
+import { forgetExecutor, matchesQueuedExecutor, prepareQueuedTurn, queueWriteProbeRetry, recordWriteProbeRetryFailure, rememberExecutorTurn,
+  registerRuntime, runtimeEntries, runtimeTransaction } from "../src/desktop/board-runtime.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 
 function initializeInheritingBoard(project: string) {
@@ -85,6 +85,157 @@ test("comments and priority changes retain saved manual executor requests", t =>
   assert.equal(fresh.codexThreadId, codexThreadId);
   assert.equal(fresh.revision, promoted.revision);
   assert.deepEqual(queued(), preserved);
+
+  const stopped = taskCommand(["block", id], {
+    reason: "Executor stopped", condition: "Continue manually", executorStopped: true,
+  });
+  taskCommand(["resume", id], {
+    revision: stopped.revision, actor: "user", reason: "Continue", queueExecutor: true,
+  });
+  const commented = taskCommand(["comment", id], { text: "Comment while waiting for a free slot" });
+  const continuation = queued();
+  assert.ok(continuation && matchesQueuedExecutor(continuation, commented));
+  assert.deepEqual(continuation.restart, { threadId: codexThreadId, cwd: project });
+
+  const slots = createAgentSlots(true);
+  const lease = slots.acquire(project, "executor", undefined, id, continuation.revision);
+  assert.ok(lease);
+  const turn = prepareQueuedTurn(project, commented, codexThreadId);
+  assert.ok(turn);
+  const request = { threadId: codexThreadId, clientId: turn.clientId };
+  lease.run(() => rememberExecutorTurn(project, id, request));
+  assert.deepEqual(forgetExecutor(project, id, true), request);
+  lease();
+  assert.ok(queued()?.stoppedTurn);
+  assert.equal(matchesQueuedExecutor(queued()!, commented), false);
+
+  const blocked = taskCommand(["block", id], {
+    reason: "Turn outcome unconfirmed", condition: "Verify the previous turn", unconfirmedTurn: true,
+  });
+  assert.deepEqual(blocked.blocked?.turnRequest, request);
+  assert.equal(queued(), undefined);
+  const resumed = taskCommand(["resume", id], {
+    revision: blocked.revision, actor: "user", reason: "Codex confirmed the previous turn ended",
+  });
+  assert.equal(resumed.status, "in_progress");
+  assert.equal(resumed.blocked, undefined);
+  assert.equal(resumed.codexThreadId, codexThreadId);
+  assert.equal(resumed.workingDirectory, commented.workingDirectory);
+});
+
+test("stopping an executor before dispatch discards its unsent request", t => {
+  const project = mkdtempSync(join(tmpdir(), "taskboard-unsent-executor-"));
+  t.after(() => rmSync(project, { recursive: true, maxRetries: 5 }));
+  initializeInheritingBoard(project);
+  const slots = createAgentSlots(true);
+  const task = { id: "T-0001", revision: 4, status: "in_progress" as const };
+  slots.defer(project, task.id, { revision: task.revision });
+  const lease = slots.acquire(project, "executor", undefined, task.id, task.revision);
+  assert.ok(lease);
+  assert.ok(prepareQueuedTurn(project, task, "thread"));
+  assert.equal(forgetExecutor(project, task.id, true), undefined);
+  lease();
+  assert.equal(runtimeEntries(project).some(entry => entry.task === task.id), false);
+});
+
+test("an orphaned executor keeps its request until the old turn is confirmed", t => {
+  const project = mkdtempSync(join(tmpdir(), "taskboard-orphaned-executor-"));
+  t.after(() => rmSync(project, { recursive: true, maxRetries: 5 }));
+  initializeInheritingBoard(project);
+  const exited = spawnSync(process.execPath, ["-e", ""], { windowsHide: true });
+  assert.equal(exited.status, 0);
+  assert.throws(() => process.kill(exited.pid, 0), { code: "ESRCH" });
+  const threadId = "01234567-1234-5678-1234-123456789012";
+  const task = { id: "T-0001", revision: 4, status: "in_progress" as const, codexThreadId: threadId };
+  const turnRequest = { threadId, clientId: "sent-request", turnId: "known-turn" };
+  const restart = { threadId, cwd: project };
+  const entries = () => runtimeEntries(project).filter(entry => entry.task === task.id);
+
+  for (const existingQueue of [false, true]) {
+    runtimeTransaction(project, runtime => {
+      runtime.push({
+        id: "old-slot", owner: exited.pid, kind: "slot", role: "executor",
+        task: task.id, revision: task.revision, restart, turnRequest,
+      });
+      runtime.push({ id: "old-provider", owner: exited.pid, kind: "provider", pid: process.pid, parent: "old-slot" });
+      if (existingQueue) {
+        runtime.push({ id: "queue:" + task.id, owner: 0, kind: "queue", task: task.id, revision: task.revision, restart });
+      }
+    });
+    assert.ok(entries().some(entry => entry.id === "old-slot"));
+    runtimeTransaction(project, runtime => {
+      const provider = runtime.find(entry => entry.id === "old-provider");
+      assert.ok(provider);
+      provider.pid = exited.pid;
+    });
+    const [pending, extra] = entries();
+    assert.equal(extra, undefined);
+    assert.ok(pending && matchesQueuedExecutor(pending, task));
+    assert.equal(pending.confirmPreviousTurn, true);
+    assert.deepEqual(pending.turnRequest, turnRequest);
+    assert.deepEqual(prepareQueuedTurn(project, task, threadId), { ...turnRequest, recover: true, requireTerminal: true });
+    forgetExecutor(project, task.id);
+  }
+});
+
+test("releasing a slot carries only unsettled sent requests into restart reconciliation", t => {
+  const project = mkdtempSync(join(tmpdir(), "taskboard-release-executor-"));
+  t.after(() => rmSync(project, { recursive: true, maxRetries: 5 }));
+  initializeInheritingBoard(project);
+  const threadId = "01234567-1234-5678-1234-123456789012";
+  const task = { id: "T-0001", revision: 4, status: "in_progress" as const, codexThreadId: threadId };
+  const restart = { threadId, cwd: project };
+
+  for (const reason of [true, "quota", "budget"] as const) {
+    for (const outcome of ["unsent", "before-ack", "after-ack", "settled"] as const) {
+      const release = registerRuntime(project, {
+        kind: "slot", role: "executor", task: task.id, revision: task.revision, restart,
+      });
+      assert.ok(release);
+      // A queued launch already has its own copy of the request.
+      if (outcome !== "after-ack") {
+        runtimeTransaction(project, entries => {
+          entries.push({ id: "queue:" + task.id, kind: "queue", owner: 0, task: task.id,
+            revision: task.revision, earlyLaunch: { cwd: project },
+            linkedThread: { revision: task.revision, codexThreadId: threadId } });
+        });
+      }
+      const prepared = prepareQueuedTurn(project, task, threadId);
+      const clientId = prepared?.clientId ?? "active-direct-request";
+      const request = {
+        threadId, clientId,
+        ...(outcome === "after-ack" || outcome === "settled" ? { turnId: "accepted-turn" } : {}),
+      };
+      if (outcome !== "unsent") {
+        release.run(() => rememberExecutorTurn(project, task.id, request));
+      }
+      if (outcome === "before-ack") {
+        assert.deepEqual(prepareQueuedTurn(project, task, threadId), { ...request, recover: true, requireTerminal: true });
+      }
+
+      release(reason, reason === "budget" && outcome === "settled", outcome === "settled");
+
+      const [queue, extra] = runtimeEntries(project).filter(entry => entry.task === task.id);
+      assert.equal(extra, undefined);
+      assert.ok(queue && matchesQueuedExecutor(queue, task));
+      assert.equal(queue.quotaPaused, reason === "quota" ? true : undefined);
+      assert.equal(queue.budgetPaused, reason === "budget" && outcome === "settled" ? true : undefined);
+      if (outcome === "before-ack" || outcome === "after-ack") {
+        assert.equal(queue.confirmPreviousTurn, true);
+        assert.deepEqual(queue.restart, restart);
+        assert.deepEqual(queue.turnRequest, request);
+        assert.deepEqual(prepareQueuedTurn(project, task, threadId), { ...request, recover: true, requireTerminal: true });
+      } else {
+        assert.equal(queue.confirmPreviousTurn, undefined);
+        if (outcome === "unsent") {
+          assert.equal(queue.turnDispatched, false);
+        } else {
+          assert.equal(queue.turnRequest, undefined);
+        }
+      }
+      forgetExecutor(project, task.id);
+    }
+  }
 });
 
 test("blocked executor retry uses the saved directory and checks authorization and dependencies", t => {

@@ -12,7 +12,7 @@ import { runActivity } from "../src/desktop/run-activity.ts";
 import { readStageRunHistory, stageRunJournal } from "../src/desktop/stage-run-history.ts";
 import { electronCheck, localizationFixture } from "./electron-check.mjs";
 
-const { scratch, artifacts, keepArtifacts } = electronCheck(import.meta.url, "task-agent-chats", 90_000);
+const { scratch, artifacts, keepArtifacts } = await electronCheck(import.meta.url, "task-agent-chats", 90_000);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, nativeTheme } = require("electron");
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -181,8 +181,9 @@ app.whenReady().then(async () => {
     height: 900,
     useContentSize: true,
     frame: false,
-    show: true,
-    webPreferences: { sandbox: true, contextIsolation: true, backgroundThrottling: false },
+    show: false,
+    focusable: false,
+    webPreferences: { sandbox: true, contextIsolation: true, backgroundThrottling: false, offscreen: true },
   });
   const contents = window.webContents;
   contents.on("console-message", event => {
@@ -225,7 +226,7 @@ app.whenReady().then(async () => {
   }
   async function capture(name, width) {
     await settle();
-    const image = await contents.capturePage();
+    const image = await contents.capturePage(undefined, { stayHidden: true });
     assert.deepEqual(image.getSize(), { width, height: 900 });
     const bytes = image.toPNG();
     assert.ok(bytes.length > 20_000 && bytes.length <= 4 * 1024 * 1024);
@@ -688,10 +689,11 @@ app.whenReady().then(async () => {
       detail.querySelector("summary").scrollIntoView({ block: "center" });
       detail.querySelector("summary").focus({ preventScroll: true });
     })()`);
-    window.focus();
     contents.sendInputEvent({ type: "keyDown", keyCode: "Space" });
     contents.sendInputEvent({ type: "keyUp", keyCode: "Space" });
     await wait(`Boolean(document.activeElement.closest("details[open]"))`, "Keyboard details");
+    assert.equal(window.isVisible(), false);
+    assert.equal(window.isFocused(), false);
     const geometry = await evaluate(`(() => {
       const log = document.querySelector("${work}");
       const prompt = log.querySelector('[data-item="message:СПЕЦИАЛИСТ-0"] .chat-text');

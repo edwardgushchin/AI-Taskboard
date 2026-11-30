@@ -7,7 +7,7 @@ import { maintainBoard, removeLegacyAttachments } from "./maintenance.ts";
 import { reconcileTaskArtifacts } from "./artifact-lifecycle.ts";
 import { maintenanceQueue, claimMaintenance, releaseMaintenance, maintenanceFailure } from "./maintenance-state.ts";
 import { guardManual, manualAction, isManual } from "./manual-board.ts";
-import { existsSync, lstatSync, readFileSync, watch } from "node:fs";
+import { existsSync, readFileSync, watch } from "node:fs";
 import type { FSWatcher, Stats } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { isDeepStrictEqual, parseArgs } from "node:util";
@@ -183,7 +183,7 @@ function reviewWithSettings(store: BoardStore, task: Task, review: ReturnType<ty
 }
 
 type CachedCard = {
-  file: Stats;
+  file: Pick<Stats, "mtimeMs" | "ctimeMs" | "ino" | "size">;
   task: CompactTask;
   usageVersion?: string;
   review?: Parameters<typeof reviewSubmissionIsCurrent>[1];
@@ -201,20 +201,22 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
   const header = { project: store.location.root, settings: store.index.settings, tags: store.index.tags ?? [], archived,
     expertCatalogVersion: store.index.expertCatalogVersion };
   if (compact) {
-    const ids = Object.keys(store.index.tasks);
     for (const id of cache.keys()) if (!Object.hasOwn(store.index.tasks, id)) cache.delete(id);
-    const cards = ids.map(id => {
-      const file = lstatSync(store.cardPath(id));
+    const cards: CachedCard[] = [];
+    for (const [id, { mtimeMs, ctimeMs, ino, size }] of store.indexedCardStats()) {
       const saved = cache.get(id);
-      if (saved && saved.file.mtimeMs === file.mtimeMs && saved.file.ctimeMs === file.ctimeMs &&
-          saved.file.ino === file.ino && saved.file.size === file.size) return saved;
+      if (saved && saved.file.mtimeMs === mtimeMs && saved.file.ctimeMs === ctimeMs &&
+          saved.file.ino === ino && saved.file.size === size) {
+        cards.push(saved);
+        continue;
+      }
       const task = store.card(id);
       const reports = task.tokenUsage?.reports;
       const usageVersion = reports?.length ? JSON.stringify(reports.map(({ id, sequence }) => [id, sequence])) : undefined;
       const { git, id: taskId, workingDirectory, result } = task;
       const review = task.status === "review" ? { id: taskId, git, workingDirectory, result } : undefined;
       const card: CachedCard = {
-        file,
+        file: { mtimeMs, ctimeMs, ino, size },
         task: compactTask(task),
         usageVersion,
         review,
@@ -224,8 +226,8 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
         inbox: managerInbox([task]),
       };
       cache.set(id, card);
-      return card;
-    });
+      cards.push(card);
+    }
     const statuses = new Map([...cards.map(card => card.task), ...archived].map(task => [task.id, task.status]));
     const acceptanceWaits = new Map<string, boolean>();
     return { ...header, tasks: cards.map(({ task, review, target, approval, note }) => {
@@ -1207,9 +1209,15 @@ function run(
   }
   if (command === "update" && !isManual(store.index.settings) && !task.expertStage && task.expertTeam &&
       (task.title !== updated.title || task.description !== updated.description || !isDeepStrictEqual(task.criteria, updated.criteria))) {
-    updated.expertPlanReview = { previous: task.expertPlanReview?.previous ?? {
-      title: task.title, description: task.description, criteria: task.criteria,
-    } };
+    updated.expertPlanReview = {
+      awaitingDraftDiscussion: task.expertPlanReview?.awaitingDraftDiscussion,
+      question: task.expertPlanReview?.question,
+      previous: task.expertPlanReview?.previous ?? {
+        title: task.title,
+        description: task.description,
+        criteria: task.criteria,
+      },
+    };
     if (task.status === "in_progress") {
       updated.history.push({ action: "coordination", actor: "manager", at: updated.updatedAt, messageKind: "update",
         text: "The card requirements changed. Read the current description and criteria. Continue the work and save your changes while the expert plan is reassessed.",
@@ -1260,6 +1268,34 @@ function run(
     // Publish the request first. It becomes eligible only when the matching return is saved.
     updated.reviewReturn = updated.revision;
     deferExecutor(store.location.root, id, { revision: updated.reviewReturn, reviewReturn: true });
+  }
+  if (command === "resume" && input.queueExecutor === true) {
+    requireRevision(task, input.revision, true);
+    if (input.actor !== "user" || !task.blocked?.executorStopped || updated.status !== "in_progress") {
+      throw new TaskboardError("INVALID_TRANSITION", "Only a confirmed executor stop can be resumed through this queue.");
+    }
+    const cwd = task.git?.worktree ?? task.workingDirectory;
+    const pending = {
+      revision: updated.revision,
+      restart: cwd && task.codexThreadId ? { cwd, threadId: task.codexThreadId } : undefined,
+      earlyLaunch: cwd && !task.codexThreadId ? { cwd } : undefined,
+    };
+    if (!deferExecutor(store.location.root, id, pending, undefined, true)) {
+      throw new TaskboardError("CHAT_BUSY", "This task already has an active writer.");
+    }
+  }
+  if (command === "block" && updated.blocked?.unconfirmedTurn) {
+    const stopped = runtimeEntries(store.location.root).find(entry => entry.task === id && entry.stoppedTurn);
+    if (stopped?.turnRequest) updated.blocked.turnRequest = stopped.turnRequest;
+  }
+  if (command === "block" && updated.blocked?.executorStopped) {
+    const blocked = updated.history.at(-1)!;
+    const interrupted = expertStagesStatus(task, "work").flatMap(({ run }) =>
+      run?.state === "running" ? [{
+        at: blocked.at, action: "expert-stage", actor: "agent" as const,
+        expertStageRun: { ...run, state: "interrupted" as const, result: updated.blocked!.reason },
+      }] : []);
+    updated = { ...updated, history: [...task.history, ...interrupted, blocked] };
   }
   if (command === "comment") preserveLegacyFirstLaunch(store.location.root, task);
   const saved = store.save(command === "request-changes" && input.actor === "reviewer" ? withReviewerUsage(updated) :
@@ -1312,6 +1348,9 @@ function startTask(location: BoardLocation, id: string, input: Record<string, un
   return withTaskStartLock(location, id, startLockWaitMs => {
     const prepared = onBoard(location, (store, lockWaitMs) => {
       const task = store.card(id);
+      if (runtimeEntries(location.root).some(entry => entry.task === id && entry.stoppedTurn)) {
+        throw new TaskboardError("INVALID_TRANSITION", "The stopped Codex turn must be checked before continuing.");
+      }
       if (input.queueExpertPlan === true) {
         const actor = boardActor(input);
         requireState(task, ["ready", "in_progress"]);
