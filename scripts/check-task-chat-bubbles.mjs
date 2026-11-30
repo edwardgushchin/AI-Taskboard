@@ -184,8 +184,10 @@ void (async () => {
     assert.equal(preferences.contextIsolation, true);
     await evaluate("window.taskboard.setLanguage('ru')");
     await until(() => evaluate("localization.locale === 'ru'"), "Russian localization");
-    await evaluate("window.taskboard.menuAction('open-project')");
-    await until(() => evaluate(`window.taskboard.bootstrap().then(f => !f.loading && f.board?.project === ${JSON.stringify(project)})`), "board");
+    const openBoard = async () => {
+      await evaluate("window.taskboard.menuAction('open-project')");
+      await until(() => evaluate(`window.taskboard.bootstrap().then(f => !f.loading && f.board?.project === ${JSON.stringify(project)})`), "board");
+    };
     if (restoredImageCheck) {
       const threadId = "00000000-0000-4000-8000-000000000415";
       const file = "restored evidence.png";
@@ -233,6 +235,7 @@ void (async () => {
         description: "Контроль доступа к восстановленному изображению.",
         execution: settings,
       }));
+      await openBoard();
       const id = JSON.stringify(activeCard.id);
       const preview = (name, task = id, isReviewer) => evaluate(
         "window.taskboard.runImagePreview(" + task + "," + JSON.stringify(name) + "," + Boolean(isReviewer) + ")",
@@ -241,7 +244,12 @@ void (async () => {
       await evaluate("showTask(" + id + ")");
       await evaluate("document.querySelector('[aria-controls=task-chat-work]').click()");
       await evaluate("document.querySelector('.task-work-controls:not([hidden]) button:not([hidden])').click()");
-      await until(() => evaluate("Boolean(document.querySelector('.task-work .chat-run-images button'))"), "restored image tile");
+      try {
+        await until(() => evaluate("Boolean(document.querySelector('.task-work .chat-run-images button'))"), "restored image tile");
+      } catch (error) {
+        const visible = await evaluate("document.querySelector('.task-work')?.innerText");
+        throw new Error("Could not render recovered history. Provider pages: " + requests + "\n" + visible, { cause: error });
+      }
       assert.equal(requests, 1, "the real history IPC must request the source page");
       assert.equal(await preview(file), expected, "the real preview IPC must authorize the restored image");
       await evaluate("document.querySelector('.task-work .chat-run-images button').click()");
@@ -255,6 +263,7 @@ void (async () => {
       check("Restored executor history opens local images through normal preload and main-process IPC. Unlisted paths, other cards and review remain denied.");
       return;
     }
+    await openBoard();
     if (sendCheck) {
       await checkTaskChatSend({
         window, evaluate, artifacts, cli, until, check, report, settings, control, activeCard, getProvider: () => provider,
