@@ -195,9 +195,10 @@ async function launchCheck(script, name, timeout, phases) {
   process.on("SIGINT", onInterrupt);
   process.on("SIGTERM", onTerminate);
   if (windows) process.on("SIGBREAK", onBreak);
+  const supervisorExit = waitForChild(child, "close");
   try {
     const [{ status }] = await Promise.all([
-      waitForChild(child, "close"),
+      supervisorExit,
       relay(child.stdout, process.stdout, outputError),
       relay(child.stderr, process.stderr, outputError),
     ]);
@@ -209,6 +210,7 @@ async function launchCheck(script, name, timeout, phases) {
     child.stdin.destroy();
     // The supervisor normally removes the profile, including when this process is killed.
     // Also cover launch failure before the supervisor could take ownership.
+    await supervisorExit.catch(() => {});
     await removeScratch(scratch);
   }
 }

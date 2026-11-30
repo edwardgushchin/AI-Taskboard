@@ -172,8 +172,29 @@ public static class ElectronCheckJob
             $worker.WaitForExit()
             $worker.Dispose()
         }
-        # Keep the cleanup outside the job. Node also handles read-only Git fixture files.
-        & $env:TASKBOARD_CHECK_NODE $env:TASKBOARD_CHECK_LAUNCHER --electron-check-cleanup
-        if ($LASTEXITCODE -ne 0) { exit 1 }
+        # Cleanup outlives the wrapper and its console pipes. Node handles read-only Git fixture files.
+        $cleanupStart = [Diagnostics.ProcessStartInfo]::new()
+        $cleanupStart.FileName = $env:TASKBOARD_CHECK_NODE
+        $cleanupStart.Arguments = '"' + $env:TASKBOARD_CHECK_LAUNCHER + '" --electron-check-cleanup'
+        $cleanupStart.UseShellExecute = $false
+        $cleanupStart.CreateNoWindow = $true
+        $cleanupStart.RedirectStandardInput = $true
+        $cleanupStart.RedirectStandardOutput = $true
+        $cleanupStart.RedirectStandardError = $true
+        $cleanup = [Diagnostics.Process]::Start($cleanupStart)
+        try {
+            $cleanup.StandardInput.Close()
+            $errorOutput = $cleanup.StandardError.ReadToEndAsync()
+            $null = $cleanup.StandardOutput.ReadToEnd()
+            $cleanup.WaitForExit()
+            if ($cleanup.ExitCode -ne 0) {
+                if ($lease -and -not $lease.IsCompleted) {
+                    [Console]::Error.WriteLine($errorOutput.GetAwaiter().GetResult())
+                }
+                exit 1
+            }
+        } finally {
+            $cleanup.Dispose()
+        }
     }
 }
