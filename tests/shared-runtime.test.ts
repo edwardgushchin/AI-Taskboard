@@ -138,6 +138,72 @@ test("stopping an executor before dispatch discards its unsent request", t => {
   assert.equal(runtimeEntries(project).some(entry => entry.task === task.id), false);
 });
 
+test("blocked executor retry uses the saved directory and checks authorization and dependencies", t => {
+  const project = mkdtempSync(join(tmpdir(), "taskboard-manual-retry-"));
+  t.after(() => rmSync(project, { recursive: true, maxRetries: 5 }));
+  initializeBoard(locateBoard(project, true), () => {});
+  const cliPath = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
+  const command = (args: string[], input?: Record<string, unknown>, errorCode?: string) => {
+    const result = spawnSync(process.execPath, [
+      cliPath, "--project", project, "--json", ...args, ...(input ? ["--stdin"] : []),
+    ], { encoding: "utf8", input: input && JSON.stringify(input), windowsHide: true });
+    const reply = JSON.parse(result.stdout);
+    assert.equal(result.status, errorCode ? 1 : 0, result.stdout || result.stderr);
+    if (errorCode) assert.equal(reply.error.code, errorCode, result.stdout);
+    return reply.data;
+  };
+  const draft = (title: string): Task => command(["create"], plannedDraft({ title, workingDirectory: project }));
+  const dependency = draft("Unfinished dependency");
+  const { id } = draft("Retry saved executor");
+  confirmFixtureDraft(project, id);
+  command(["approve", id]);
+  command(["start", id]);
+  const codexThreadId = "01234567-1234-5678-1234-123456789012";
+  command(["update", id], { codexThreadId });
+  const start = ["start", id, "--compact"];
+  const retry = { actor: "user", queueExecutor: true, retryExecutor: true };
+  const block = { reason: "Original executor error", condition: "Fix the cause and retry" };
+  const queue = () => runtimeEntries(project).filter(entry => entry.kind === "queue" && entry.task === id);
+
+  const blocked = command(["block", id], block);
+  command(start, { ...retry, revision: blocked.revision }, "INVALID_TRANSITION");
+  assert.equal(queue().length, 0);
+  command(["resume", id], { reason: "Prepare another block" });
+  const uncertain = command(["block", id], { ...block, retryExecutor: true, unconfirmedTurn: true });
+  command(start, { ...retry, revision: uncertain.revision }, "INVALID_TRANSITION");
+  assert.equal(queue().length, 0);
+  command(["unblock", id], { reason: "Prepare a retryable block", dependencies: [dependency.id] });
+  const withDependency = command(["block", id], { ...block, retryExecutor: true, allowUnstarted: true });
+  command(start, { ...retry, revision: withDependency.revision }, "DEPENDENCIES_INCOMPLETE");
+  assert.equal(command(["show", id]).status, "blocked");
+  assert.equal(queue().length, 0);
+
+  command(["unblock", id], { reason: "Remove the dependency", dependencies: [] });
+  const current = command(["block", id], { ...block, retryExecutor: true, allowUnstarted: true });
+  command(start, { ...retry, actor: "agent", revision: current.revision }, "INVALID_INPUT");
+  command(start, { actor: "user", queueExecutor: true, revision: current.revision }, "INVALID_TRANSITION");
+  const pending = command(start, { ...retry, revision: current.revision }).task;
+  assert.equal(pending.status, "in_progress");
+  assert.equal(pending.revision, current.revision + 1);
+  assert.deepEqual(queue().map(entry => entry.manualRetry), [{ cwd: project, threadId: codexThreadId }]);
+  assert.equal(command(start, { ...retry, revision: current.revision }).task.revision, pending.revision);
+  const edited = command(["comment", id], { text: "Keep the manual retry after edits" });
+  assert.equal(queue().length, 1);
+  assert.ok(matchesQueuedExecutor(queue()[0], edited));
+  const setDependencies = (dependencies: string[]) => onBoard(locateBoard(project), store => {
+    store.save({ ...store.card(id), dependencies });
+  });
+  setDependencies([dependency.id]);
+  command(start, { actor: "agent", queuedExecutor: true, revision: edited.revision }, "DEPENDENCIES_INCOMPLETE");
+  setDependencies([]);
+  const started = command(start, { actor: "agent", queuedExecutor: true, revision: edited.revision });
+  assert.equal(started.cwd, project);
+  assert.equal(command(["show", id]).codexThreadId, codexThreadId);
+  assert.ok(command(["show", id]).history.some((event: Task["history"][number]) => event.text === block.reason));
+  forgetExecutor(project, id);
+  command(start, { actor: "agent", queuedExecutor: true, revision: edited.revision }, "INVALID_TRANSITION");
+});
+
 test("write probe retry persists its delay and respects shared slots and cancellation", t => {
   const project = mkdtempSync(join(tmpdir(), "taskboard-write-probe-retry-"));
   t.after(() => rmSync(project, { recursive: true, maxRetries: 5 }));

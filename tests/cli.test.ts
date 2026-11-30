@@ -1945,10 +1945,21 @@ test("manual start respects the next scheduled time for both worktrees and exist
       title: "Scheduled task", criteria: ["Verified"], schedule: { everyMinutes: 60 },
       ...(existingDirectory ? { workingDirectory: root } : {}),
     });
-    const ready = approveFixture(root, ["approve", task.id]);
+    let ready = approveFixture(root, ["approve", task.id]);
     cli(root, ["start", task.id], { revision: ready.revision }, "INVALID_TRANSITION");
     assert.equal(cli(root, ["show", task.id]).status, "ready");
     assert.ok(!existsSync(join(root, ".worktrees", task.id)));
+
+    const blocked = cli(root, ["block", task.id], {
+      reason: "Previous launch error", condition: "Retry after the scheduled time",
+      allowUnstarted: true, retryExecutor: true,
+    });
+    cli(root, ["start", task.id], {
+      revision: blocked.revision, actor: "user", queueExecutor: true, retryExecutor: true,
+    }, "INVALID_TRANSITION");
+    assert.equal(cli(root, ["show", task.id]).status, "blocked");
+    assert.ok(!existsSync(join(root, ".worktrees", task.id)));
+    ready = cli(root, ["unblock", task.id], { reason: "Resume the schedule" });
     ready.schedule.nextAt = "2000-01-01T00:00:00.000Z";
     writeFileSync(join(root, ".tasks", "tasks", task.id + ".json"), JSON.stringify(ready));
     const started = cli(root, ["start", task.id], { revision: ready.revision });

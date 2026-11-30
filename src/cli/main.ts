@@ -1300,9 +1300,18 @@ function run(
 
 function startTask(location: BoardLocation, id: string, input: Record<string, unknown>, compact: boolean) {
   const launchSlot = typeof input.launchSlot === "string" ? input.launchSlot : undefined;
+  const retry = input.retryExecutor === true;
+  if (retry && (input.queueExecutor !== true || input.queuedExecutor === true)) {
+    throw new TaskboardError("INVALID_INPUT", "A manual executor retry must be queued.");
+  }
   const enqueue = input.queueExecutor === true ? (task: Task) => {
     const cwd = task.git?.worktree ?? task.workingDirectory;
-    const pending = { revision: task.revision, earlyLaunch: !task.codexThreadId && cwd ? { cwd } : undefined };
+    if (retry && !cwd) throw new TaskboardError("CORRUPT_STORAGE", "The executor has no assigned directory.");
+    const pending = {
+      revision: task.revision,
+      earlyLaunch: !task.codexThreadId && cwd ? { cwd } : undefined,
+      manualRetry: retry && cwd ? { cwd, threadId: task.codexThreadId } : undefined,
+    };
     if (!deferExecutor(location.root, id, pending, undefined, true)) {
       throw new TaskboardError("CHAT_BUSY", "This task already has an active writer.");
     }
@@ -1348,11 +1357,18 @@ function startTask(location: BoardLocation, id: string, input: Record<string, un
       }
       const queued = (enqueue || input.queuedExecutor === true)
         ? runtimeEntries(location.root).find(entry => matchesQueuedExecutor(entry, task)) : undefined;
-      if (input.queueExecutor === true && queued) {
+      if (input.queueExecutor === true && queued && (!retry || queued.manualRetry)) {
         return { started: { task: taskLaunchState(task) } };
       }
       if (input.queuedExecutor === true && !queued) {
         throw new TaskboardError("INVALID_TRANSITION", "The queued start is no longer pending.");
+      }
+      if (retry) {
+        requireRevision(task, input.revision, true);
+        requireState(task, ["blocked"]);
+        if (!task.blocked?.retryExecutor || task.blocked.unconfirmedTurn || task.blocked.previousStatus === "draft") {
+          throw new TaskboardError("INVALID_TRANSITION", "This task does not allow a manual executor retry.");
+        }
       }
       checkAutomaticStart(store, task);
       if ((input.scheduled === true || input.autoMode === true) && task.schedule?.paused) {
@@ -1368,8 +1384,9 @@ function startTask(location: BoardLocation, id: string, input: Record<string, un
       if (task.status !== "in_progress" && input.resolveConflicts === true) {
         return { started: reply(store, reopenConflictingReview(store, task, input)) };
       }
-      const result = prepareTaskStart(store, task, input, startLockWaitMs + lockWaitMs, enqueue,
-        queued?.writeProbeRetry?.cwd ?? queued?.restart?.cwd ?? queued?.earlyLaunch?.cwd);
+      const result = prepareTaskStart(store, task, queued?.manualRetry ? { ...input, actor: "user" } : input,
+        startLockWaitMs + lockWaitMs, enqueue,
+        queued?.manualRetry?.cwd ?? queued?.writeProbeRetry?.cwd ?? queued?.restart?.cwd ?? queued?.earlyLaunch?.cwd);
       if ("task" in result && task.status === "in_progress") enqueue?.(result.task);
       return "task" in result ? { started: reply(store, result) } : { checkout: result };
     });
@@ -1378,7 +1395,7 @@ function startTask(location: BoardLocation, id: string, input: Record<string, un
     const worktree = checkoutTaskWorktree(plan);
     return onBoard(location, (store, lockWaitMs) => {
       if (input.autoMode === true) checkAutomaticStart(store, store.card(id));
-      return reply(store, finishTaskStart(store, plan, worktree, lockWaitMs, input.isolatedWorktree === true, enqueue));
+      return reply(store, finishTaskStart(store, plan, worktree, lockWaitMs, input.isolatedWorktree === true, enqueue, retry));
     });
   });
 }

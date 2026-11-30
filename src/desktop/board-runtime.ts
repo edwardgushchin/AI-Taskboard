@@ -30,6 +30,7 @@ export interface RuntimeEntry {
   routingRetryFailure?: string;
   reviewRetry?: { binding: string; reason: string; notBefore: number; exhausted?: true; manual?: true; reportBinding?: string };
   earlyLaunch?: { cwd: string };
+  manualRetry?: { cwd: string; threadId?: string };
   writeProbeRetry?: {
     cwd: string;
     fullAccess: boolean;
@@ -141,6 +142,9 @@ export function rememberExecutor(project: string, task: QueuedTask, cwd: string,
 
 export function forgetExecutor(project: string, task: string, preserveTurnRequest = false) {
   return runtimeTransaction(project, entries => {
+    if (preserveTurnRequest && entries.some(entry => entry.kind === "slot" && entry.task === task && entry.owner !== process.pid)) {
+      throw new TaskboardError("CHAT_BUSY", "Another process owns this task's executor slot.");
+    }
     let turnRequest: RuntimeEntry["turnRequest"];
     for (const entry of entries) {
       if (entry.kind !== "slot" || entry.task !== task) continue;
@@ -206,7 +210,8 @@ export function runtimeEntries(project: string) {
   return liveEntries(readEntries(join(runtimeLocation(project).directory, "runtime.json")));
 }
 
-export type DeferredExecutor = Pick<RuntimeEntry, "continuation" | "quotaPaused" | "newThread" | "reviewReturn" | "earlyLaunch" | "restart"> & { revision: number };
+export type DeferredExecutor = Pick<RuntimeEntry,
+  "continuation" | "quotaPaused" | "newThread" | "reviewReturn" | "earlyLaunch" | "restart" | "manualRetry"> & { revision: number };
 
 type QueuedTask = Pick<Task, "id" | "revision" | "status" | "codexThreadId" | "reviewReturn">;
 
@@ -218,6 +223,11 @@ export function matchesQueuedExecutor(entry: RuntimeEntry, task: QueuedTask) {
     return entry.revision !== undefined && entry.revision <= task.revision &&
       (entry.writeProbeRetry.threadId === task.codexThreadId || entry.linkedThread?.codexThreadId === task.codexThreadId &&
         entry.linkedThread !== undefined);
+  }
+  if (entry.manualRetry) {
+    return entry.revision !== undefined && entry.revision <= task.revision &&
+      (task.codexThreadId === entry.manualRetry.threadId ||
+        (entry.linkedThread !== undefined && task.codexThreadId === entry.linkedThread.codexThreadId));
   }
   if (entry.earlyLaunch) {
     // The revision is the first card snapshot covered by this launch.
@@ -313,7 +323,7 @@ export function linkQueuedExecutor(project: string, task: QueuedTask, updated: Q
     if (!entry) return false;
     // Publish the chat binding before saving the card, so either snapshot survives a crash.
     if (!entry.reviewReturn && updated.revision !== task.revision && updated.codexThreadId) {
-      if (!entry.earlyLaunch) entry.revision = task.revision;
+      if (!entry.earlyLaunch && !entry.manualRetry) entry.revision = task.revision;
       entry.linkedThread = { revision: updated.revision, codexThreadId: updated.codexThreadId };
     }
     return true;
