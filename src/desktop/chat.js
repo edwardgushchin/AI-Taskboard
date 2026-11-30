@@ -691,7 +691,7 @@ function renderRunActivity(container, items, completed = false, durationMs, task
   }
 }
 
-function updateChat({ project, id, type, text, items, requestId, savedRevision, savedRun, runThreadId, goal, goalId, goalRunning, goalResuming, goalResumeWaiting, error, errorCode, question, managerRun, managerWork, at }) {
+function updateChat({ project, id, type, text, items, requestId, savedRevision, savedRun, runThreadId, goal, goalId, goalRunning, goalResuming, goalResumeWaiting, error, errorCode, question, managerRun, managerBusy, managerWork, at }) {
   if (type === "orchestrator-question") {
     if (frame.project === project) {
       frame.managerQuestion = question;
@@ -703,6 +703,10 @@ function updateChat({ project, id, type, text, items, requestId, savedRevision, 
     const composer = frame.project === project ? byId("board-composer").firstChild : boardViews.get(project)?.composer[0];
     if (type === "orchestrator") composer?.updateActivity?.(items);
     else if (type === "orchestrator-run") {
+      if (managerBusy !== undefined) {
+        if (frame.project === project) frame.managerBusy = managerBusy;
+        composer?.updateManagerBusy(managerBusy);
+      }
       if (managerRun !== undefined) {
         if (frame.project === project) frame.managerRun = managerRun;
         composer?.updateManagerRun(managerRun);

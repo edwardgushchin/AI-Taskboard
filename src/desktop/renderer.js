@@ -2347,10 +2347,11 @@ function draftComposer() {
   let managerRun;
   let startingDialogue;
   let managerQuotaWaiting = Boolean(frame.managerQuotaWaiting);
-  let managerBusy = false;
+  let managerBusy = Boolean(frame.managerBusy);
   let queueRetry;
+  let queueRetryForBusy = false;
   let recoveryTimer;
-  let workBudgetRetry;
+  let workQueueRetry;
   let managerWork;
   let startingWork = false;
   let disposed = false;
@@ -3544,7 +3545,7 @@ function draftComposer() {
     clearTimeout(readRetry);
     clearTimeout(queueRetry);
     clearTimeout(recoveryTimer);
-    clearTimeout(workBudgetRetry);
+    clearTimeout(workQueueRetry);
     clearTimeout(workStatusTimer);
     cancelAnimationFrame(readFrame);
     readObserver.disconnect();
@@ -3857,7 +3858,6 @@ function draftComposer() {
       dialogueViewport.restore();
       dialogueViewport.update(updateUnreadMessages);
     }
-    void restoreQueue().catch(() => {});
     void loadHistory()?.catch(error => message(error.message));
     if (active?.shared && !active.items.length) refreshDialogue(active);
   };
@@ -4387,9 +4387,16 @@ function draftComposer() {
     syncAction();
   };
   editor.updateManagerBusy = busy => {
-    if (managerBusy === Boolean(busy)) return;
-    managerBusy = Boolean(busy);
-    if (!managerBusy) sendNext();
+    if (disposed || managerBusy === busy) return;
+    managerBusy = busy;
+    if (busy) return;
+    if (queueRetryForBusy) {
+      clearTimeout(queueRetry);
+      queueRetry = undefined;
+      queueRetryForBusy = false;
+    }
+    // The released writer may have removed or deferred the in-flight entry.
+    editor.refreshQueue();
   };
   editor.acceptDialogue = id => {
     if (startingDialogue?.id === id) startingDialogue.show();
@@ -4408,11 +4415,11 @@ function draftComposer() {
     workToggle.classList.toggle("working", Boolean(managerWork));
     syncPrompt();
     syncGoal();
-    if (!managerWork) sendNext();
+    if (!managerWork) sendWorkNext();
   };
   function sendWorkNext() {
     const next = queued.find(job => job.goal);
-    if (disposed || refreshingQueue || movingQueue || queueRetry || workBudgetRetry || managerQuotaWaiting ||
+    if (disposed || refreshingQueue || movingQueue || workQueueRetry || managerQuotaWaiting ||
         managerBusy || active || startingDialogue || startingWork ||
         !next || next.failed || next.editing || next.sending || next.inFlight) return;
     startingWork = true;
@@ -4428,18 +4435,15 @@ function draftComposer() {
         editor.refreshQueue();
         return;
       }
-      if (!result.ok && result.error.code === "BOARD_REQUEST_IN_PROGRESS") {
+      if (!result.ok && ["BOARD_REQUEST_IN_PROGRESS", "BOARD_CODEX_BUDGET", "PROVIDER_QUOTA"].includes(result.error.code)) {
+        next.waitForBudget = result.error.code !== "BOARD_REQUEST_IN_PROGRESS";
         renderQueuedActions(next);
-        retryQueue();
-        return;
-      }
-      if (!result.ok && ["BOARD_CODEX_BUDGET", "PROVIDER_QUOTA"].includes(result.error.code)) {
-        next.waitForBudget = true;
-        renderQueuedActions(next);
-        workBudgetRetry = setTimeout(() => {
-          workBudgetRetry = undefined;
-          sendWorkNext();
-        }, 1000);
+        if (!disposed) {
+          workQueueRetry = setTimeout(() => {
+            workQueueRetry = undefined;
+            sendWorkNext();
+          }, 1000);
+        }
         return;
       }
       if (!result.ok) throw new Error(boardError(result.error));
@@ -4471,10 +4475,12 @@ function draftComposer() {
     const job = queued.find(job => job.goal && job.id === id);
     if (job) removeWork(job);
   };
-  function retryQueue() {
+  function retryQueue(busy) {
     if (disposed || queueRetry) return;
+    queueRetryForBusy = busy;
     queueRetry = setTimeout(() => {
       queueRetry = undefined;
+      queueRetryForBusy = false;
       sendNext();
     }, 1000);
   }
@@ -4525,7 +4531,7 @@ function draftComposer() {
       }
       if (!result.ok && ["BOARD_REQUEST_IN_PROGRESS", "BOARD_CODEX_BUDGET", "PROVIDER_QUOTA"].includes(result.error.code)) {
         deferred = true;
-        retryQueue();
+        retryQueue(result.error.code === "BOARD_REQUEST_IN_PROGRESS");
         return;
       }
       if (!result.ok && result.error.code === "BOARD_QUEUE_QUOTA") {
@@ -4783,6 +4789,7 @@ function draftComposer() {
       else editor.requestSubmit();
     }
   });
+  editor.refreshQueue();
   return editor;
 }
 
