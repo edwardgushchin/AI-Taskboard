@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -88,13 +88,44 @@ test("board snapshots baseline history, preserve offline events, and deduplicate
   };
   const entries = observe([completed, historical]);
   assert.deepEqual(entries.map(item => item.kind), ["done", "taskQuestion", "taskQuestion"]);
+  assert.deepEqual(entries.map(item => item.questionSequence), [undefined, 4, 3]);
   assert.ok(entries.every(item => item.task?.id === reviewer.id && item.task.title === reviewer.title && item.board === "Board name"));
-  notices.boardQuestion("manager-question", "project", "Board name");
+  assert.deepEqual(open().unread.slice(0, 3), entries);
+  notices.boardQuestion("manager-question", "project", "Board name", "Which board should open?");
+  assert.equal(open().source("manager-question")?.boardQuestionText, "Which board should open?");
   assert.equal(notices.markRead("manager-question"), true);
   assert.equal(notices.markRead("manager-question"), false);
   notices = open();
   assert.deepEqual(observe([completed, historical]), []);
   assert.equal(notices.unread.length, 5);
+});
+
+test("legacy question notices resolve only when a single history key identifies the question", t => {
+  const folder = mkdtempSync(join(tmpdir(), "owner-notifications-legacy-"));
+  t.after(() => rmSync(folder, { recursive: true }));
+  const file = join(folder, "notifications.json");
+  const first = { id: "first", project: "project", kind: "taskQuestion", task: { id: "T-0001", title: "First" } };
+  const second = { id: "second", project: "project", kind: "taskQuestion", task: { id: "T-0002", title: "Second" } };
+  const createdAt = "2026-01-01";
+  writeFileSync(file, JSON.stringify({
+    boards: {
+      board: [
+        ["T-0001", createdAt, "taskQuestion", 21],
+        ["T-0002", createdAt, "taskQuestion", 23],
+        ["T-0002", createdAt, "taskQuestion", 26],
+      ].map(event => JSON.stringify(event)),
+    },
+    unread: [first, second],
+  }));
+  const notices = new OwnerNotifications(file);
+  assert.deepEqual(notices.source("first", "board"), {
+    ...first, task: { ...first.task, createdAt }, questionSequence: 21,
+  });
+  assert.deepEqual(notices.source("second", "board"), second);
+  assert.deepEqual(notices.source("first", "unavailable"), first);
+  assert.equal(notices.markRead("first"), true);
+  assert.equal(notices.markRead("first"), false);
+  assert.deepEqual(new OwnerNotifications(file).unread, [second]);
 });
 
 test("only a focused, visible window showing the relevant active board suppresses the toast", () => {

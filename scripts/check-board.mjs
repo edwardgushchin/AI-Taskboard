@@ -65,6 +65,7 @@ app.whenReady().then(async () => {
     const savedQueue = new Map();
     window.taskboard = {
       subscribe(callback) { window.pushBoard = next => { window.taskboardLocalization.select(next.russian === false ? 'en' : 'ru'); callback({...next, localization: window.taskboardLocalization.state()}); }; }, onChatUpdate(callback) { window.pushChat = callback; }, onTheme() {},
+      onNotificationSource() {},
       boardHistory: async (_project, _cursor, view) => ({ ok: true, data: view === 'live'
         ? { work: [], chat: [] } : { turns: [], model: "gpt-board-test" } }),
       taskLimits: async () => ({ ok: true, data: { executor: 3, manager: 1, reviewer: 1 } }),
@@ -2446,7 +2447,7 @@ app.whenReady().then(async () => {
   await check(`lane('ready').querySelector('.task-id').textContent === 'T-0002'`, "initial board shows the newest task first");
   await evaluate(`
     const baselineTasks = fixture.board.tasks;
-    const baselineReadNotification = window.taskboard.readNotification;
+    const baselineOpenNotification = window.taskboard.openNotification;
     fixture.board.tasks = [...baselineTasks,
       task('T-0003', 'На ревью', { status: 'review' }),
     ];
@@ -2454,7 +2455,9 @@ app.whenReady().then(async () => {
       { id: 'reset', kind: 'codexReset' },
       { id: 'completed', kind: 'done', board: 'Тестовая доска', task: { id: 'T-0004', title: 'Задача' } },
     ];
-    window.taskboard.readNotification = async id => {
+    const openedNotices = [];
+    window.taskboard.openNotification = async id => {
+      openedNotices.push({ id, menuOpen: byId('notifications').matches(':popover-open') });
       fixture.notifications = fixture.notifications.filter(notice => notice.id !== id);
       push();
     };
@@ -2473,13 +2476,19 @@ app.whenReady().then(async () => {
       rows[1].textContent.includes('Тестовая доска · Завершено');
   })()`, "the bell labels unread events and their origin");
   await evaluate(`byId('notifications').querySelector('[data-notice-id="reset"]').click();
-    waitFor(() => !byId('notifications').querySelector('[data-notice-id="reset"]'))`);
-  await check(`byId('status-notifications').getAttribute('aria-label') === 'Уведомления · 1'`,
-    "marking a notice read updates the badge");
+    waitFor(() => byId('status-notifications').getAttribute('aria-label') === 'Уведомления · 1')`);
+  await check(`openedNotices.length === 1 && openedNotices[0].id === 'reset' && !openedNotices[0].menuOpen`,
+    "opening the reset notice closes the bell and updates the badge");
+  await evaluate(`byId('notifications').showPopover();
+    waitFor(() => byId('notifications').querySelectorAll('[data-notice-id]').length === 1)`);
   await evaluate(`byId('notifications').querySelector('[data-notice-id="completed"]').click();
+    waitFor(() => byId('status-notifications').querySelector('.count').hidden)`);
+  await evaluate(`byId('notifications').showPopover();
     waitFor(() => byId('notifications').textContent.includes('Нет новых уведомлений'))`);
   await check(`byId('status-notifications').querySelector('.count').hidden && findCard('T-0003') &&
-    !byId('notifications').querySelector('[data-notice-id]')`, "the bell stays empty with a card still in review");
+    !byId('notifications').querySelector('[data-notice-id]') && openedNotices.length === 2 &&
+    openedNotices[1].id === 'completed' && !openedNotices[1].menuOpen`,
+    "the bell opens only the selected notice and stays empty with a card still in review");
   if (process.argv.includes("--notifications-only") || process.argv.includes("--review-queue-only")) {
     console.log("Notifications Chromium checks passed: " + checks);
     return;
@@ -2488,7 +2497,7 @@ app.whenReady().then(async () => {
     byId('notifications').hidePopover();
     fixture.board.tasks = baselineTasks;
     fixture.notifications = [];
-    window.taskboard.readNotification = baselineReadNotification;
+    window.taskboard.openNotification = baselineOpenNotification;
     push();
     void 0;
   `);

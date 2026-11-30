@@ -112,6 +112,7 @@ interface ProjectTab {
   board?: Board;
   error?: { code: string; message: string; operation: "refresh" | "open" | "create" | "save-session" };
   loading?: boolean;
+  pendingLoad?: Promise<void>;
   selection: number;
 }
 
@@ -274,6 +275,7 @@ function stateOf(event: IpcMainInvokeEvent): ProjectTab {
 }
 
 let ownerNotifications: OwnerNotifications | undefined;
+const ownerToasts = new Set<Notification>();
 
 function ownerNotificationStore() {
   return ownerNotifications ??= new OwnerNotifications(join(app.getPath("userData"), "owner-notifications.json"));
@@ -284,7 +286,8 @@ function publishOwnerNotifications() {
 }
 
 function showOwnerNotification(notice: Pick<OwnerNotice, "project">, title: string, body: string,
-    onClick?: () => void) {
+    onClick?: () => void, retain = false) {
+  let notification: Notification | undefined;
   try {
     if (!Notification.isSupported()) return;
     const windows = [...windowStates.values()].filter(({ window }) => !window.isDestroyed()).map(({ window, active }) => ({
@@ -295,11 +298,21 @@ function showOwnerNotification(notice: Pick<OwnerNotice, "project">, title: stri
       codexBoard: Boolean(active.board && !isManual(active.board.settings)),
     }));
     if (boardIsVisible(windows, notice.project && projectIdentity(notice.project))) return;
-    const notification = new Notification({ title, body });
-    if (onClick) notification.on("click", onClick);
-    notification.show();
-    return notification;
+    const toast = new Notification({ title, body });
+    notification = toast;
+    if (retain) {
+      // Electron's Windows adapter holds a weak reference to the JS object.
+      ownerToasts.add(toast);
+      const release = () => { ownerToasts.delete(toast); };
+      toast.once("close", release);
+      toast.once("failed", release);
+      toast.once("click", release);
+    }
+    if (onClick) toast.on("click", onClick);
+    toast.show();
+    return toast;
   } catch (error) {
+    if (retain && notification) ownerToasts.delete(notification);
     console.warn("Could not show a system notification.", error);
   }
 }
@@ -309,7 +322,8 @@ function showNotice(notice: OwnerNotice) {
   const title = notice.board ?? "AI Taskboard";
   const event = t("notifications." + notice.kind);
   const body = notice.task ? notice.task.id + " · " + notice.task.title + "\n" + event : event;
-  showOwnerNotification(notice, title, body);
+  const id = notice.id;
+  showOwnerNotification(notice, title, body, () => void openOwnerNotice(id), true);
 }
 
 function observeBoardNotices(board: Board) {
@@ -327,10 +341,53 @@ function observeBoardNotices(board: Board) {
   }
 }
 
-ipcMain.handle("notifications:read", (event, id: unknown) => {
-  stateOf(event);
-  if (typeof id !== "string") return;
-  if (ownerNotificationStore().markRead(id)) publishOwnerNotifications();
+async function openOwnerNotice(id: string, origin?: WindowState) {
+  if (quitPending) return;
+  try {
+    const store = ownerNotificationStore();
+    const unread = store.unread.find(notice => notice.id === id);
+    if (!unread) return;
+    const key = unread.project && projectIdentity(unread.project);
+    const source = store.source(id, key) ?? unread;
+    if (!store.markRead(id)) return;
+    publishOwnerNotifications();
+
+    const windows = [...windowStates.values()].filter(({ window, closing }) => !closing && !window.isDestroyed());
+    const matches = (tab: ProjectTab) => Boolean(key && tab.project && projectIdentity(tab.project) === key);
+    const focused = windows.find(({ window }) => window.isFocused());
+    const showing = focused && matches(focused.active) ? focused : windows.find(({ active }) => matches(active));
+    const containing = windows.find(({ tabs }) => tabs.some(matches));
+    const owner = showing ?? containing ?? (origin && windows.includes(origin) ? origin : undefined) ??
+      focused ?? windows[0] ?? createWindow();
+    showWindow(owner);
+    syncTrayMenu();
+    await owner.ready;
+    if (quitPending || owner.closing || owner.window.isDestroyed()) return;
+
+    let project = owner.active.project;
+    let boardUnavailable = false;
+    if (source.project) {
+      const available = existsSync(join(source.project, ".tasks", "board.json"));
+      if (available) {
+        await openProject(owner.active, source.project);
+        if (quitPending || owner.closing || owner.window.isDestroyed()) return;
+        // A user can switch or close a tab while an unopened board loads.
+        if (!matches(owner.active)) return;
+        project = owner.active.board?.project;
+      }
+      boardUnavailable = !available || !project;
+    }
+    send(owner.active);
+    const question = source.kind === "boardQuestion" && key ? managerQuestion(key, id)?.view : undefined;
+    owner.window.webContents.send("notifications:open-source", { source, project, boardUnavailable, question });
+  } catch (error) {
+    console.warn("Could not open the notification source.", error);
+  }
+}
+
+ipcMain.handle("notifications:open", (event, id: unknown) => {
+  const state = stateOf(event);
+  if (typeof id === "string") return openOwnerNotice(id, windowStates.get(state.window.webContents.id));
 });
 
 function boardUnread(project?: string) {
@@ -715,7 +772,7 @@ async function openProject(current: ProjectTab, project: string, create: false |
   const existing = owner.tabs.find(tab => tab.project && projectIdentity(tab.project) === projectIdentity(project));
   if (existing) {
     activateTab(owner, existing);
-    if (existing.board || existing.loading) return;
+    if (existing.board || existing.pendingLoad) return existing.pendingLoad;
   }
   const state = existing ?? (owner.tabs.find(tab => !tab.project) || { window: owner.window, selection: 0 });
   if (!owner.tabs.includes(state)) owner.tabs.push(state);
@@ -726,7 +783,15 @@ async function openProject(current: ProjectTab, project: string, create: false |
   await loadProject(owner, state, project, create);
 }
 
-async function loadProject(owner: WindowState, state: ProjectTab, project: string, create: false | "agent" | "manual" = false): Promise<void> {
+function loadProject(owner: WindowState, state: ProjectTab, project: string, create: false | "agent" | "manual" = false): Promise<void> {
+  const pending = readProject(owner, state, project, create).finally(() => {
+    if (state.pendingLoad === pending) state.pendingLoad = undefined;
+  });
+  state.pendingLoad = pending;
+  return pending;
+}
+
+async function readProject(owner: WindowState, state: ProjectTab, project: string, create: false | "agent" | "manual"): Promise<void> {
   const selection = ++state.selection;
   state.project = project;
   state.error = undefined;
@@ -3993,7 +4058,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       let source: Pick<OwnerNotice, "project"> = { project };
       if (!approval) {
         try {
-          source = ownerNotificationStore().boardQuestion(view.id, project, boardName);
+          source = ownerNotificationStore().boardQuestion(view.id, project, boardName, view.text);
           publishOwnerNotifications();
         } catch (error) {
           console.warn("Could not save the board question notification.", error);
@@ -4001,6 +4066,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       }
       const body = view.text.length > 200 ? view.text.slice(0, 199) + "…" : view.text;
       notification = showOwnerNotification(source, t("ui.project_manager_ae7410e8") + boardName, body, () => {
+        if (!approval && "id" in source) return openOwnerNotice(view.id);
         if (running.question?.view !== view) return;
         const target = [...windowStates.values()].find(({ window, tabs }) => !window.isDestroyed() &&
           tabs.some(tab => tab.board?.project === project));

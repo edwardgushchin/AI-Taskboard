@@ -77,7 +77,8 @@ const dispatcherSource = stripTypeScriptTypes(main.statements.map(node => node.g
 const handlerDependencies = [
   "const managerNoticeKey =", "const managerRecoveryDelays =", "let ownerNotifications:", "let closeToTray =",
   "let quitPending =", "function ownerNotificationStore(", "function publishOwnerNotifications(",
-  "function showOwnerNotification(", "function showWindow(", "function quotaFailure(", "function queuedQuotaFailure(",
+  "function showOwnerNotification(", "async function openOwnerNotice(", "function showWindow(",
+  "function quotaFailure(", "function queuedQuotaFailure(",
 ];
 const handlerSource = stripTypeScriptTypes(main.statements.map(node => node.getText(main)).filter(text =>
   handlerDependencies.some(prefix => text.startsWith(prefix)) ||
@@ -157,7 +158,7 @@ function fixture(t: TestContext) {
   let clearGoalError: string | undefined;
   const executorNotifications: string[] = [];
   const managerNotifications: string[] = [];
-  const questionNotifications: { title: string; body: string; click?: () => void; closed?: boolean }[] = [];
+  const questionNotifications: { title: string; body: string; click?: () => void | Promise<void>; closed?: boolean }[] = [];
   const windowStates = new Map();
   let reviewSubmission = async (context: any, _call: RunAction, _settings?: ChatSettings | null): Promise<unknown> => ({
     summary: "Reviewed submission.", findings: [], needsHuman: false,
@@ -221,11 +222,16 @@ function fixture(t: TestContext) {
       static isSupported() { return true; }
       private view: (typeof questionNotifications)[number];
       constructor(view: (typeof questionNotifications)[number]) { this.view = view; }
-      on(_event: string, click: () => void) { this.view.click = click; }
+      on(_event: string, click: () => void | Promise<void>) { this.view.click = click; }
       show() { questionNotifications.push(this.view); }
       close() { this.view.closed = true; }
     },
     activateTab: (owner: { active: unknown }, tab: unknown) => { owner.active = tab; },
+    openProject: async (_current: unknown, path: string) => {
+      assert.equal(path, project);
+      const owner = windowStates.get(1);
+      owner.active = owner.tabs[0];
+    },
     launchingTasks: new Set(), runningTasks, chatRuns: new Map(), activeAgents, managerInbox, needsManagerAttention, subscriptions, reviewerTools,
     process, closingProjects: new Set(), setImmediate, setTimeout, clearTimeout, performance, console, agentSlots, wait,
     russianWriting, isManual, manualContext, runtimeLocation, runtimeTransaction, onBoard, readBoardSettings, TaskboardError, settingsDelivery, syncSettingsNotices, automationDelivery,
@@ -481,10 +487,19 @@ function fixture(t: TestContext) {
       const tab = { board: { project }, project };
       const goalActivity: boolean[] = [];
       const managerRuns: ({ phase: string; item?: Partial<RunActivity> } | null)[] = [];
+      const openedQuestions: string[] = [];
       const state = { tabs: [tab], active: {} as unknown, window: {
         isDestroyed: () => false, isMinimized: () => true, isFocused: () => false, isVisible: () => true,
         restore() {}, show() {}, focus() {}, webContents: {
-          send(channel: string, update: { type?: string; goalRunning?: boolean; managerWork?: typeof managerRuns[number] }) {
+          send(channel: string, update: {
+            type?: string;
+            goalRunning?: boolean;
+            managerWork?: typeof managerRuns[number];
+            question?: { id: string };
+          }) {
+            if (channel === "notifications:open-source" && update.question) {
+              openedQuestions.push(update.question.id);
+            }
             if (channel === "chat:update" && update.type === "orchestrator-goal" && update.goalRunning !== undefined) {
               goalActivity.push(update.goalRunning);
             }
@@ -496,7 +511,7 @@ function fixture(t: TestContext) {
       } };
       windowStates.set(1, state);
       const managerRun = () => runtime.frame({ project, board: { project, tasks: [], settings: {} }, window: { webContents: {} } }).managerWork;
-      return { state, tab, notifications: questionNotifications, goalActivity, managerRuns, managerRun };
+      return { state, tab, notifications: questionNotifications, openedQuestions, goalActivity, managerRuns, managerRun };
     },
     sendNow: (request: string, files: unknown[] = [], id?: string) =>
       handlers.get("board:request")!({ sender }, request, files, undefined, false, true, id),
@@ -1451,7 +1466,7 @@ test("GitHub read is routed to the board host on new and continued manager reque
 test("a manager question returns the user's answer to the active request exactly once", async t => {
   const f = fixture(t);
   await f.cli(["init"]);
-  const { state, tab, notifications } = f.backgroundWindow();
+  const { state, tab, notifications, openedQuestions } = f.backgroundWindow();
   const shown = Promise.withResolvers<void>();
   const request = f.run("Continue the goal", async act => {
     const reply = act("ask_user", { question: "Which session?", options: ["Windows", "Linux"] });
@@ -1466,8 +1481,11 @@ test("a manager question returns the user's answer to the active request exactly
   assert.deepEqual(Array.from(question.options), ["Windows", "Linux"]);
   assert.equal(notifications.length, 1);
   assert.equal(notifications[0].body, question.text);
-  notifications[0].click?.();
+  await notifications[0].click?.();
   assert.equal(state.active, tab);
+  assert.deepEqual(openedQuestions, [question.id]);
+  await notifications[0].click?.();
+  assert.deepEqual(openedQuestions, [question.id]);
   assert.equal((await f.answerQuestion("other", "Linux")).error.code, "QUESTION_CLOSED");
   assert.equal((await f.answerQuestion(question.id, " ")).error.code, "INVALID_INPUT");
   assert.equal((await f.answerQuestion(question.id, " Windows, but tomorrow ")).ok, true);
