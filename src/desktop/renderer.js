@@ -5431,8 +5431,25 @@ async function showReview(task, messageDraft, acceptanceError) {
     return;
   }
   const generation = projectGeneration;
-  const review = await command("review", task.id);
-  if (!review || generation !== projectGeneration) return;
+  let loading;
+  if (!sheet.open || sheetKind !== "review" || taskInSheet?.id !== task.id) {
+    taskInSheet = undefined;
+    openSheet("review", () => t("ui.review_result_29ed25fb"));
+    loading = element("p", () => t("ui.loading_2ad65fd8"), "muted");
+    loading.setAttribute("role", "status");
+    body.append(loading);
+    body.scrollTop = 0;
+  }
+  const request = ++taskSheetRequest;
+  const result = await api.command("review", task.id).catch(error => ({ ok: false, error }));
+  if (generation !== projectGeneration || request !== taskSheetRequest || !sheet.open) return;
+  if (!result.ok) {
+    notice(boardError(result.error), [t("ui.reviewing_task_2b6829f2"), task.id, projectName()].join(" · "));
+    loading?.replaceWith(button(() => t("ui.retry_loading_d44dbc69"), () => showReview(task, messageDraft, acceptanceError)));
+    return;
+  }
+  notice();
+  const review = result.data;
   task = { ...task, revision: review.revision, result: review.result };
   taskInSheet = task;
   const hybrid = review.reviewMode === "reviewer-human";
