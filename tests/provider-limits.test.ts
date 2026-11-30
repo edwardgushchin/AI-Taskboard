@@ -96,13 +96,58 @@ test('main-process source shares concurrent reads, TTL and replaces account data
  now=60000;assert.equal((await get())[0].windows[0].name,'account 2');
  get.invalidate();await get();assert.equal(calls,3);
 });
-test('reconnection during a pending read discards old account; failed reads allow retry',async()=>{
- let release!: (value:any)=>void;let calls=0;
- const get=providerLimitSource(()=>++calls===1?new Promise(r=>{release=r;}):Promise.resolve({provider:'Codex',state:'ready',windows:[{name:'new account',remaining:80}]}));
- const first=get();get.invalidate();release({provider:'Codex',state:'ready',windows:[{name:'old account',remaining:1}]});
- assert.equal((await first)[0].windows[0].name,'new account');assert.equal(calls,2);
- let fail=true;const retry=providerLimitSource(async()=>{if(fail)throw new Error('failed');return undefined;});
- await assert.rejects(retry());fail=false;assert.deepEqual(await retry(),[]);
+test('two account switches discard pending responses on the same source', async () => {
+  const snapshot = (name: string, remaining: number): ProviderLimits => ({
+    provider: 'Codex',
+    state: 'ready',
+    windows: [{ name, remaining }],
+  });
+  const firstAccount = snapshot('first account', 1);
+  const secondAccount = snapshot('second account', 80);
+  const thirdAccount = snapshot('third account', 95);
+  const pendingFirst = Promise.withResolvers<ProviderLimits>();
+  const pendingSecond = Promise.withResolvers<ProviderLimits>();
+  const responses = [
+    pendingFirst.promise,
+    Promise.resolve(secondAccount),
+    pendingSecond.promise,
+    Promise.resolve(thirdAccount),
+  ];
+  let calls = 0;
+  let now = 0;
+  const get = providerLimitSource(() => responses[calls++], () => now);
+
+  const first = get();
+  get.invalidate();
+  const afterFirstSwitch = get();
+  pendingFirst.resolve(firstAccount);
+  assert.deepEqual(await Promise.all([first, afterFirstSwitch, get()]), [
+    [secondAccount], [secondAccount], [secondAccount],
+  ]);
+  assert.deepEqual(await get(), [secondAccount]);
+  assert.equal(calls, 2);
+
+  now = 60_000;
+  const second = get();
+  get.invalidate();
+  const afterSecondSwitch = get();
+  pendingSecond.resolve(secondAccount);
+  assert.deepEqual(await Promise.all([second, afterSecondSwitch, get()]), [
+    [thirdAccount], [thirdAccount], [thirdAccount],
+  ]);
+  assert.deepEqual(await get(), [thirdAccount]);
+  assert.equal(calls, 4);
+});
+
+test('a rejected read allows the next call to retry', async () => {
+  let fail = true;
+  const get = providerLimitSource(async () => {
+    if (fail) throw new Error('failed');
+    return undefined;
+  });
+  await assert.rejects(get(), /failed/);
+  fail = false;
+  assert.deepEqual(await get(), []);
 });
 
 test('quota cache rereads at a reset and briefly caches repeated expired windows', async () => {
