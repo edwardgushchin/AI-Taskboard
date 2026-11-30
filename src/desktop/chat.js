@@ -509,7 +509,6 @@ function renderRunActivity(container, items, completed = false, durationMs, task
   }
   let operations = [];
   const workTimeline = context?.taskWork;
-  const groupReviewCalls = workTimeline && context.reviewer;
   function operation(item) {
     const kind = activityKind(item);
     const labels = {
@@ -651,7 +650,7 @@ function renderRunActivity(container, items, completed = false, durationMs, task
       if (!context?.managerWork || lastByTurn.get(previousTurnId) === previousItem) {
         appendUnansweredImages(previousTurnId);
       }
-      if (context?.managerWork || groupReviewCalls) flush();
+      if (context?.managerWork || workTimeline) flush();
       previousTurnId = item.providerTurnId;
     }
     previousItem = item;
@@ -733,7 +732,7 @@ function renderRunActivity(container, items, completed = false, durationMs, task
       const row = operation(item);
       nodes.push(row);
       taskEventRows.add(row);
-    } else if (workTimeline && !(groupReviewCalls && item.providerTurnId &&
+    } else if (workTimeline && !(item.providerTurnId &&
         ["mcpToolCall", "dynamicToolCall"].includes(item.type))) {
       flush();
       nodes.push(operation(item));
