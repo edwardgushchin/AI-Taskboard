@@ -381,16 +381,23 @@ async function runCheck() {
       var stageTitle = "Совместимость штатного загрузчика";
       var stageAuthor = "Специалист по совместимости";
       var resultName = "Материалы этапа «" + stageTitle + "»";
+      var rawReportPath = "docs" + String.fromCharCode(92) + "proof.md";
       var resultValues = {
         [resultName]: "Сверены параметры запуска.\\nСм. [протокол проверки](https://example.org/protocol).",
         "Версия загрузчика": "2026.11.30",
+        Report: rawReportPath,
       };
+      var stageSchema = { names: Object.keys(resultValues), artifacts: ["Report"] };
       var rawPacket = JSON.stringify({ outputs: resultValues }, null, 2);
       var sessionIds = [1, 2, 3, 4].map(index => "00000000-0000-4000-8000-00000000001" + index);
-      var stageStart = (second, index) => ({
-        ...stageEvent(second, "work", "analysis", "running", "executor", sessionIds[index], undefined, "worker"),
-        expertStageStart: { expertName: stageAuthor, stageTitle },
-      });
+      var stageStart = (second, index, schema = stageSchema) => {
+        const event = stageEvent(second, "work", "analysis", "running", "executor", sessionIds[index], undefined, "worker");
+        event.expertStageStart = { expertName: stageAuthor, stageTitle };
+        if (schema) {
+          event.expertStageStart.outputSchema = schema;
+        }
+        return event;
+      };
       var resultActivity = (second, id, index, text = rawPacket) => ({
         ...childActivity(second, id, text, "worker", sessionIds[index]), phase: "final_answer",
       });
@@ -400,7 +407,7 @@ async function runCheck() {
         { ...childActivity(4, "stage-command", "Подробный вывод команды", "worker", sessionIds[0]),
           phase: undefined, type: "commandExecution", title: "git status --short" },
         resultActivity(7, "fenced", 0, codeFence + "json\\n" + rawPacket + "\\n" + codeFence),
-        resultActivity(8, "numeric", 0, JSON.stringify({ outputs: { [resultName]: 7, "Версия загрузчика": "2e3" } })),
+        resultActivity(8, "numeric", 0, JSON.stringify({ outputs: { ...resultValues, [resultName]: 7, "Версия загрузчика": "2e3" } })),
         resultActivity(10, "confirmed", 0),
       ];
       var leadEntries = [
@@ -423,6 +430,13 @@ async function runCheck() {
           result.innerText.includes("Сверены параметры запуска.\\nСм.") &&
           link?.textContent === "протокол проверки" && link.href === "https://example.org/protocol" &&
           !result.textContent.includes('"outputs"') && !result.textContent.includes("\\\\n"));
+      };
+      var confirmedReportPath = () => {
+        const fields = [...(resultBody("confirmed")?.querySelectorAll("dt") ?? [])];
+        const report = fields.find(field => field.textContent === "Report");
+        const link = report?.nextElementSibling?.querySelector("a");
+        return link?.innerText === "proof.md" && link.getAttribute("href") === "docs/proof.md" &&
+          link.title === "docs/proof.md";
       };
       var rawMatches = id => rawResult(id)?.querySelector("pre")?.textContent === rawPacket;
       var shownInViewport = id => {
@@ -456,9 +470,17 @@ async function runCheck() {
     }
     async function verifySaved(label) {
       await verify("confirmedText()", label + " загрузил подтверждённый результат из журнала сохранённого запуска.");
+      await verify('confirmedReportPath() && rawMatches("confirmed")',
+        label + " показал канонический путь Report и сохранил исходные обратные косые черты.");
       for (const id of terminalIds) {
-        await verify(`resultRow("${id}")?.innerText.includes(${unconfirmed}) && rawMatches("${id}")`,
+        await verify(`resultRow("${id}")?.innerText.includes(${unconfirmed}) &&
+          !resultBody("${id}") && rawMatches("${id}")`,
           label + " восстановил исход и пакет попытки " + id + ".");
+        if (!(await evaluate(`rawResult("${id}").open`))) {
+          await toggleRaw(id);
+        }
+        await verify(`rawResult("${id}")?.open && rawMatches("${id}")`,
+          label + " позволяет раскрыть исходный пакет попытки " + id + ".");
       }
     }
     if (replay) {
@@ -481,6 +503,7 @@ async function runCheck() {
         fixture.title = "Проверка штатного загрузчика";
         fixture.expertTeam.work.stages[0].title = stageTitle;
         fixture.expertTeam.work.stages[0].outputs = Object.keys(resultValues);
+        fixture.expertTeam.work.stages[0].artifactOutputs = { Report: "text" };
         fixture.expertStageStatus.work[0].state = "running";
         fixture.history = [stageStart(2, 0)];
         fixture.revision += 1;
@@ -513,7 +536,7 @@ async function runCheck() {
       const top = await evaluate("actionRow().getBoundingClientRect().top - workLog().getBoundingClientRect().top");
       await refresh(`
         var confirmation = stageEvent(16, "work", "analysis", "done", "executor", sessionIds[0], "Сверка завершена.", "worker");
-        confirmation.expertStageRun.outputs = structuredClone(resultValues);
+        confirmation.expertStageRun.outputs = { ...resultValues, Report: "docs/proof.md" };
         fixture.history.push(confirmation, event(23, "run-log", { runThreadId: "executor", run: leadEntries }));
         fixture.expertStageStatus.work[0].state = "done";
         fixture.revision += 1;
@@ -521,6 +544,8 @@ async function runCheck() {
       await verify(`sheet.open && !workLog().hidden && confirmedText() &&
         !resultRow("confirmed").innerText.includes(${pending}) && !rawResult("confirmed").open`,
         width + " px. Подтверждение в открытой карточке заменило ожидание именованными значениями, ссылкой и переносом.");
+      await verify('confirmedReportPath() && rawMatches("confirmed")',
+        width + " px. Report показан ссылкой proof.md с путём docs/proof.md. Исходный пакет сохранил обратные разделители.");
       await verify(`actionRow()?.open && actionRow().innerText.includes("Подробный вывод команды") &&
         Math.abs(actionRow().getBoundingClientRect().top - workLog().getBoundingClientRect().top - ${top}) <= 2`,
         width + " px. После обновления команда раскрыта на прежней позиции чтения.");
@@ -555,7 +580,7 @@ async function runCheck() {
         (async () => {
           fixture.status = "in_progress";
           frame.runningTasks = [fixture.id];
-          fixture.history.push(stageStart(${start}, ${index}));
+          fixture.history.push(stageStart(${start}, ${index}, ${index === 1 ? "null" : "stageSchema"}));
           fixture.expertStageStatus.work[0].state = "running";
           fixture.revision += 1;
           const answer = resultActivity(${start + 1}, "${id}", ${index});
@@ -574,7 +599,7 @@ async function runCheck() {
         if ("${action}" === "expert-stage") {
           const different = stageEvent(atEnd, "work", "analysis", "done", "executor", sessionIds[${index}],
             "Принята другая редакция результата.", "worker");
-          different.expertStageRun.outputs = { ...resultValues, "Версия загрузчика": "2026.12.01" };
+          different.expertStageRun.outputs = { ...resultValues, "Версия загрузчика": "2026.12.01", Report: "docs/proof.md" };
           fixture.history.push(different);
         } else if ("${action}" === "run-log") {
           fixture.history.push(event(atEnd, "run-log", {
@@ -601,11 +626,26 @@ async function runCheck() {
     `,
     "Четыре попытки одного этапа имеют отдельные границы в общей хронологии.");
     const archive = resultArchive([...(await evaluate("firstSpecialist")), ...terminalItems]);
-    writeFileSync(cardFile, JSON.stringify(await evaluate("fixture")));
     await refresh(`
       archiveResult = ${JSON.stringify(archive)};
       frame.runActivity = {};
-    `, "reopenFixture");
+      fixture.history.push(event(61, "expert-plan", {
+        actor: "manager",
+        expertPhase: "work",
+        previousStageOutputs: { analysis: stageSchema },
+      }));
+      fixture.expertTeam.work.stages[0] = stageConfig("analysis", "Обновлённая сверка загрузчика");
+      fixture.expertStageStatus.work[0].state = "ready";
+      fixture.revision += 1;
+    `);
+    await verify(`sheet.open && !workLog().hidden &&
+      taskInSheet.expertTeam.work.stages[0].outputs[0] === "STATIC_OUTPUT" &&
+      resultRow("interrupted-without-result")?.innerText.includes(${unconfirmed}) &&
+      rawMatches("interrupted-without-result") &&
+      resultRow("finished-without-result")?.innerText.includes(${unconfirmed}) && rawMatches("finished-without-result")`,
+      "Замена плана в открытой ленте сохранила два прежних пакета. Проверены снимок схемы при старте и старый запуск без него.");
+    writeFileSync(cardFile, JSON.stringify(await evaluate("fixture")));
+    await refresh("", "reopenFixture");
     await verifySaved("Повторное открытие карточки");
   }
 
@@ -815,7 +855,7 @@ async function runCheck() {
 
     const head = git("rev-parse", "HEAD").toString().trim();
     const sources = [
-      "src/cli/expert-team.ts", "src/cli/model.ts", "src/cli/tasks.ts", "src/desktop/chat.js",
+      "src/cli/expert-team.ts", "src/cli/model.ts", "src/cli/tasks.ts", "src/cli/worktree.ts", "src/desktop/chat.js",
       "src/desktop/codex-chat.ts", "src/desktop/codex-run.ts", "src/desktop/expert-tools.ts",
       ...readdirSync(join(root, "src/desktop/locales")).map(name => "src/desktop/locales/" + name), "src/desktop/renderer.js",
       "src/desktop/reviewer-chat.ts", "src/desktop/run-activity.ts", "src/desktop/styles.css",

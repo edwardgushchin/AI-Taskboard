@@ -269,7 +269,8 @@ function stageResultMessage(item, attempt, context) {
     return;
   }
   const confirmed = attempt.finish?.run.outputs;
-  const names = confirmed ? Object.keys(confirmed) : attempt.definition?.outputs;
+  const schema = attempt.start?.outputSchema ?? attempt.previousOutputSchema;
+  const names = confirmed ? Object.keys(confirmed) : schema?.names ?? attempt.definition?.outputs;
   if (!names?.length) return;
 
   let packet;
@@ -287,13 +288,20 @@ function stageResultMessage(item, attempt, context) {
     return;
   }
 
+  const artifacts = new Set(schema?.artifacts ?? Object.keys(attempt.definition?.artifactOutputs ?? {}));
+  const matches = confirmed && names.every(name => {
+    const value = outputs[name].trim();
+    // The saved artifact path has already passed validation in artifactSource.
+    const comparable = artifacts.has(name) ? value.replace(/[\\/]$/, "").replaceAll("\\", "/") : value;
+    return comparable === confirmed[name];
+  });
   const message = element("div", undefined, "chat-stage-result");
-  if (confirmed && names.every(name => outputs[name].trim() === confirmed[name])) {
+  if (matches) {
     const results = element("dl", undefined, "chat-stage-result-outputs");
     for (const [name, value] of Object.entries(outputs)) {
       const entry = element("div");
       const description = element("dd");
-      description.append(chatText(value, context));
+      description.append(chatText(artifacts.has(name) ? confirmed[name] : value, context));
       entry.append(element("dt", name), description);
       results.append(entry);
     }
@@ -954,7 +962,12 @@ function stageWork(task, panels = new Map()) {
       }
       if (event.action === "expert-plan") {
         for (const attempt of attempts) {
-          if (!event.expertPhase || event.expertPhase === attempt.run.phase) attempt.previousPlan = true;
+          if (attempt.previousPlan || (event.expertPhase && event.expertPhase !== attempt.run.phase)) continue;
+          attempt.previousPlan = true;
+          const schemas = event.previousStageOutputs;
+          if (schemas && Object.hasOwn(schemas, attempt.run.key)) {
+            attempt.previousOutputSchema = schemas[attempt.run.key];
+          }
         }
       }
       continue;

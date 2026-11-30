@@ -1,5 +1,5 @@
 import { taskReviewMode, member, object, strings, text, number, record, requireRevision, requireState, reviewsAcceptanceRepair, TaskboardError, usesIndependentReviewer } from "./model.ts";
-import type { BoardSettings, ExpertPhase, SkillCheck, Task, TaskEvent } from "./model.ts";
+import type { BoardSettings, ExpertPhase, SkillCheck, StageOutputSchema, Task, TaskEvent } from "./model.ts";
 import type { BoardStore } from "./storage.ts";
 import { exists } from "./storage.ts";
 import { resolveCommit } from "./git.ts";
@@ -14,6 +14,20 @@ import { isDeepStrictEqual } from "node:util";
 
 type Phase = NonNullable<TaskEvent["expertPhase"]>;
 type StageRun = NonNullable<TaskEvent["expertStageRun"]>;
+
+function stageOutputSchema(stage: ExpertPhase["stages"][number]): StageOutputSchema {
+  return { names: stage.outputs, artifacts: Object.keys(stage.artifactOutputs ?? {}) };
+}
+
+export function expertPlanHistory(task: Task, phase: Phase) {
+  const stages = task.expertTeam?.[phase]?.stages;
+  return {
+    expertPhase: phase,
+    ...(stages?.length && {
+      previousStageOutputs: Object.fromEntries(stages.map(stage => [stage.key, stageOutputSchema(stage)])),
+    }),
+  };
+}
 
 export function taskExpertPhase(value: unknown): Phase {
   if (value === "work" || value === "review") return value;
@@ -193,7 +207,7 @@ export function createExpertPlan(store: BoardStore, parentId: string, input: Rec
       (parent.acceptanceRepair && !fillsMissingRepairPlan) || hasCurrentApproval))
     throw new TaskboardError("INVALID_TRANSITION", "The submission already has a review decision or is being integrated.");
   const updated = record({ ...parent, expertTeam: { ...parent.expertTeam, [phase]: plan } }, "expert-plan", "manager", parent.status, plan.reason);
-  updated.history.at(-1)!.expertPhase = phase;
+  Object.assign(updated.history.at(-1)!, expertPlanHistory(parent, phase));
   store.save(updated);
   return { parent: updated, phase, ...plan };
 }
@@ -245,6 +259,7 @@ export function reassessExpertPlan(store: BoardStore, id: string, input: Record<
   if (runningReview) throw new TaskboardError("EXPERT_PHASE_RUNNING", "Wait for the superseded review to release its slot.");
   const workChanged = candidate.work !== current?.work && Boolean(task.nextExpertWork || changed.has("work"));
   const deferWork = task.status === "in_progress" && workChanged;
+  if (workChanged && !deferWork) changed.add("work");
   let updated = record({ ...task, expertPlanReview: undefined,
     expertTeam: { ...candidate, work: deferWork ? current?.work : candidate.work },
     nextExpertWork: deferWork ? candidate.work : undefined,
@@ -254,7 +269,7 @@ export function reassessExpertPlan(store: BoardStore, id: string, input: Record<
   }
   for (const phase of changed) {
     if (phase === "work" && deferWork) continue;
-    updated.history.push({ at: updated.updatedAt, action: "expert-plan", actor: "manager", expertPhase: phase,
+    updated.history.push({ at: updated.updatedAt, action: "expert-plan", actor: "manager", ...expertPlanHistory(task, phase),
       text: candidate[phase]?.reason });
   }
   if (task.status === "review" && outcome === "reviewed") {
@@ -417,7 +432,7 @@ export function updateExpertStage(store: BoardStore, id: string, phase: Phase, i
     const event: TaskEvent = { at: new Date().toISOString(), action: "expert-stage", actor: phase === "review" ? "reviewer" : "agent", expertStageRun: run };
     const ownRole = stage.expertId === task.expertTeam?.[phase]?.lead;
     if (state === "running" && (ownRole || run.agentId) && (!active || (!ownRole && !active.agentId))) {
-      event.expertStageStart = { expertName: role.name, stageTitle: stage.title };
+      event.expertStageStart = { expertName: role.name, stageTitle: stage.title, outputSchema: stageOutputSchema(stage) };
     }
     store.save({ ...task, history: [...task.history, event] });
   }
