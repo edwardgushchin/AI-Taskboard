@@ -29,6 +29,10 @@ export async function checkSettingsDelivery({ project, other, cli, start, exitWo
   const report = { fixture: settingsBaseline ? "baseline" : "fixed", versions: { electron, chrome, node, sqlite } };
   await first.ask({ action: "newWindow" });
   assert.equal((await first.ask({ action: "frames" })).length, 2);
+  assert.deepEqual((await status()).windows, [
+    { visible: false, focused: false },
+    { visible: false, focused: false },
+  ]);
   const baselineListeners = (await status()).listeners;
   await startTurn("chat");
   await wait(async () => (await status()).syncs > 0, "initial notice sync");
@@ -60,33 +64,51 @@ export async function checkSettingsDelivery({ project, other, cli, start, exitWo
     const unchanged = latest();
     cli(other, ["settings"], { name: "Another board updated" });
     assert.equal(latest(), unchanged);
-    const saved = await ask("limits", { executor: 7, holdMs: 2100 });
-    assert.equal(saved.ok, true, JSON.stringify(saved));
+    const limit = "Лимит задач в работе";
+    assert.equal(journal().effective[limit], 3);
+    const holdMs = 2600;
+    const saves = await ask("limits", { executors: [7, 3], holdMs });
+    assert.deepEqual(saves.map(({ reply, locked }) => [reply.ok, reply.data?.executor, locked]), [
+      [true, 7, true],
+      [true, 3, true],
+    ]);
     await delay(600);
     assert.equal((await status()).locked, true);
     assert.equal(latest(), unchanged);
     const busy = await status();
     for (const lane of ["chat", "work"]) assert.deepEqual(deliveredTo(busy, lane), []);
-    await waitFor("chat", unchanged + 1);
-    await waitFor("work", unchanged + 1);
+    console.log(JSON.stringify({ acceptedUnderLock: saves.map(({ reply }) => reply.data.executor), deliveredBeforeRelease: 0 }));
+    const inheritedSequences = [unchanged + 1, unchanged + 2];
+    await waitFor("chat", unchanged + 2);
+    await waitFor("work", unchanged + 2);
     const inherited = await status();
+    const transitions = journal().events
+      .filter(event => event.sequence > unchanged)
+      .map(event => [event.previous[limit], event.changes[limit]]);
     report.inherited = {
-      value: journal().effective["Лимит задач в работе"],
-      holdMs: 2100,
+      value: journal().effective[limit],
+      holdMs,
+      acceptedUnderLock: saves.map(({ reply }) => reply.data.executor),
       lockAttempts: inherited.attempts - after.attempts,
+      transitions,
       chat: deliveredTo(inherited, "chat"),
       work: deliveredTo(inherited, "work"),
     };
-    assert.equal(report.inherited.value, 7);
+    assert.equal(report.inherited.value, 3);
     assert.ok(report.inherited.lockAttempts >= 2);
-    assert.deepEqual(report.inherited.chat, [unchanged + 1]);
-    assert.deepEqual(report.inherited.work, [unchanged + 1]);
+    assert.deepEqual(transitions, [[3, 7], [7, 3]]);
+    assert.deepEqual(report.inherited.chat, inheritedSequences);
+    assert.deepEqual(report.inherited.work, inheritedSequences);
+    for (const lane of ["chat", "work"]) {
+      const context = inherited.received.filter(row => row.lane === lane).map(row => row.text).join("\n");
+      assert.match(context, /Лимит задач в работе: 3 → 7[\s\S]*Лимит задач в работе: 7 → 3/);
+    }
 
     for (const executor of [4, 5, 4]) cli(project, ["settings"], { taskLimits: { executor } });
-    await waitFor("chat", unchanged + 4);
-    await waitFor("work", unchanged + 4);
+    await waitFor("chat", unchanged + 5);
+    await waitFor("work", unchanged + 5);
     const rapid = await status();
-    const ordered = [unchanged + 1, unchanged + 2, unchanged + 3, unchanged + 4];
+    const ordered = [...inheritedSequences, unchanged + 3, unchanged + 4, unchanged + 5];
     for (const lane of ["chat", "work"]) assert.deepEqual(deliveredTo(rapid, lane), ordered);
     report.orderedSequences = ordered;
 
@@ -113,7 +135,7 @@ export async function checkSettingsDelivery({ project, other, cli, start, exitWo
     const restarted = await start("settings-delivery");
     await startTurn("chat", restarted);
     const active = await restarted.ask({ action: "settings:status" });
-    assert.deepEqual(sequences(active.initial.chat), [unchanged + 5, unchanged + 6]);
+    assert.deepEqual(sequences(active.initial.chat), [unchanged + 6, unchanged + 7]);
     assert.equal(active.received.length, 0);
     await restarted.ask({ action: "settings:stop", lane: "chat" });
     await wait(async () => (await restarted.ask({ action: "settings:status" })).requests === 0, "restarted turn released");
@@ -135,7 +157,8 @@ export async function checkSettingsDelivery({ project, other, cli, start, exitWo
     await exitWorker(first);
   }
   report.sourceHashes = Object.fromEntries([
-    "../src/desktop/main.ts", "../src/desktop/settings-notices.ts", "../src/cli/main.ts",
+    "../src/desktop/main.ts", "../src/desktop/settings-notices.ts", "../src/desktop/agent-limits.ts",
+    "../src/desktop/board-runtime.ts", "../src/cli/main.ts",
     "../src/cli/settings-notices.ts", "../src/cli/manual-board.ts", "./check-shared-runtime.mjs", "./settings-delivery-check.mjs",
   ].map(path => [path.replace(/^\.\.\//, "").replace(/^\.\//, "scripts/"),
     createHash("sha256").update(readFileSync(new URL(path, import.meta.url))).digest("hex")]));
@@ -197,7 +220,12 @@ export function settingsDeliveryFixture(project) {
     instrument(source) {
       const anchor = /if \(result\.data\.changed\) \{\r?\n        broadcastBoardChat\(project,/;
       assert.match(source, anchor, "settings fixture must observe successful notice sync");
-      return source.replace(anchor, match => "globalThis.runtimeCheckNoticeSynced();\n      " + match);
+      const windowOptions = "new BrowserWindow({";
+      assert.ok(source.includes(windowOptions), "settings fixture must hide the desktop windows");
+      return source
+        .replace(anchor, match => "globalThis.runtimeCheckNoticeSynced();\n      " + match)
+        .replaceAll(windowOptions, windowOptions + "\n    show: false,")
+        .replace(/\bstate\.window\.(?:show|focus)\(\);/g, "");
     },
     async reply(board, instructions, hooks) {
       assert.equal(board, project);
@@ -231,7 +259,8 @@ export function settingsDeliveryFixture(project) {
       const windows = BrowserWindow.getAllWindows();
       if (action === "settings:status") {
         return { attempts, syncs, holds, locked, received, warnings, initial, active: [...active.keys()],
-          requests: requests.size, listeners: qa.subscriptions.get(project)?.listeners.size ?? 0 };
+          requests: requests.size, listeners: qa.subscriptions.get(project)?.listeners.size ?? 0,
+          windows: windows.map(win => ({ visible: win.isVisible(), focused: win.isFocused() })) };
       }
       if (action === "settings:arm") {
         armed = true;
@@ -239,8 +268,13 @@ export function settingsDeliveryFixture(project) {
       }
       if (action === "settings:limits") {
         hold(command.holdMs);
-        return windows[1].webContents.executeJavaScript("window.taskboard.taskLimits(" +
-          JSON.stringify({ executor: command.executor, reviewer: 2 }) + ")");
+        const saves = [];
+        for (const executor of command.executors) {
+          const reply = await windows[1].webContents.executeJavaScript("window.taskboard.taskLimits(" +
+            JSON.stringify({ executor, reviewer: 2 }) + ")");
+          saves.push({ reply, locked });
+        }
+        return saves;
       }
       if (action === "settings:start") {
         const win = windows[lane === "work" ? 1 : 0];

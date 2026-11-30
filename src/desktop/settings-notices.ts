@@ -1,22 +1,49 @@
 import { join } from "node:path";
 import { TaskboardError, type AgentLimits } from "../cli/model.ts";
 import { BoardStore, onBoard, readJson, exists, writeJson } from "../cli/storage.ts";
-import { runtimeLocation } from "./board-runtime.ts";
+import { runtimeEntries, runtimeLocation, runtimeTransaction, type RuntimeEntry } from "./board-runtime.ts";
+import { savedDefaults } from "./agent-limits.ts";
 import { recordSettings, settingsContext } from "../cli/settings-notices.ts";
 import type { SettingsJournal } from "../cli/settings-notices.ts";
 
-export function syncSettingsNotices(project: string, defaults: AgentLimits): SettingsJournal {
+export function syncSettingsNotices(project: string, defaults: AgentLimits, entries = runtimeEntries(project)): SettingsJournal {
   const location = runtimeLocation(project);
-  const { index } = new BoardStore(location);
-  const current = recordSettings(index.settings, index.managerSettings, defaults);
-  if (current === index.managerSettings) return current;
+  const saved = savedDefaults(entries);
+  if (!saved?.pendingLimits?.length) {
+    const { index } = new BoardStore(location);
+    const current = recordSettings(index.settings, index.managerSettings, saved?.limits ?? defaults);
+    if (current === index.managerSettings) return current;
+  }
 
-  return onBoard(location, store => {
-    const previous = store.index.managerSettings;
-    const journal = recordSettings(store.index.settings, previous, defaults);
-    if (previous !== journal) {
-      store.index.managerSettings = journal;
-      store.saveIndex();
+  // Re-read the queue under its lock. The board lock never waits while the queue is held.
+  return runtimeTransaction(project, live => {
+    const published = savedDefaults(live);
+    const pending = published?.pendingLimits ?? [];
+    const journal = onBoard(location, store => {
+      const previous = store.index.managerSettings;
+      const receipt = pending.at(-1)?.id;
+      let next: SettingsJournal;
+      if (receipt) {
+        // A committed receipt also covers a crash before the runtime queue was cleared.
+        const recorded = pending.findIndex(change => change.id === previous?.limitsReceipt);
+        next = previous ?? recordSettings(store.index.settings, undefined, pending[0].previous);
+        for (const change of pending.slice(recorded + 1)) {
+          next = recordSettings(store.index.settings, next, change.limits);
+        }
+        if (next.limitsReceipt !== receipt) {
+          next = { ...next, limitsReceipt: receipt };
+        }
+      } else {
+        next = recordSettings(store.index.settings, previous, published?.limits ?? defaults);
+      }
+      if (next !== previous) {
+        store.index.managerSettings = next;
+        store.saveIndex();
+      }
+      return next;
+    }, 0);
+    if (published) {
+      delete published.pendingLimits;
     }
     return journal;
   }, 0);
@@ -33,11 +60,11 @@ export function reconcileSettingsDefaults(project: string, report: (error: unkno
   let applied: string | undefined;
   let busySince: number | undefined;
   let reported: string | undefined;
-  return (defaults: AgentLimits) => {
+  return (defaults: AgentLimits, entries: RuntimeEntry[] = runtimeEntries(project)) => {
     const key = `${defaults.executor}:${defaults.manager}:${defaults.reviewer}`;
-    if (key === applied) return;
+    if (key === applied && !savedDefaults(entries)?.pendingLimits?.length) return;
     try {
-      syncSettingsNotices(project, defaults);
+      syncSettingsNotices(project, defaults, entries);
       applied = key;
       busySince = undefined;
       reported = undefined;

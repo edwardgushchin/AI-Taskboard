@@ -8,9 +8,9 @@ import { test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { readSettingsNotices, reconcileSettingsDefaults, settingsDelivery, syncSettingsNotices } from "../src/desktop/settings-notices.ts";
 import { inheritedLimits, recordSettings, settingsContext } from "../src/cli/settings-notices.ts";
-import { createAgentSlots } from "../src/desktop/agent-limits.ts";
-import { withLock } from "../src/cli/storage.ts";
-import { runtimeLocation } from "../src/desktop/board-runtime.ts";
+import { createAgentSlots, savedDefaults } from "../src/desktop/agent-limits.ts";
+import { initializeBoard, locateBoard, withLock } from "../src/cli/storage.ts";
+import { runtimeEntries, runtimeLocation, runtimeTransaction } from "../src/desktop/board-runtime.ts";
 
 process.env.GIT_CEILING_DIRECTORIES = tmpdir();
 process.env.GIT_CONFIG_NOSYSTEM = "1";
@@ -125,6 +125,47 @@ test("settings writes survive coalesced watches, inactive manager and restart; l
   await assert.rejects(queued, { name: "AbortError" });
   assert.equal(readsAfterStop, 0);
   assert.equal(received.length, before + 1);
+});
+
+test("shared inherited limits retain a round trip through contention and restart without replaying a committed batch", async t => {
+  const project = mkdtempSync(join(tmpdir(), "taskboard-inherited-settings-"));
+  t.after(() => {
+    rmSync(project, { recursive: true, force: true });
+    assert.equal(existsSync(project), false);
+  });
+  const location = locateBoard(project, true);
+  initializeBoard(location, store => {
+    store.index.settings.taskLimits = {};
+    store.saveIndex();
+  });
+  const slots = createAgentSlots(true);
+  slots.remember(project);
+  syncSettingsNotices(project, inheritedLimits);
+  const reconcile = reconcileSettingsDefaults(project, error => assert.fail(String(error)));
+  await withLock(location.directory, async () => {
+    slots.configure({ ...inheritedLimits, executor: 7 }, 1);
+    reconcile(slots.inherited(project));
+    slots.configure(inheritedLimits, 2);
+    reconcile(slots.inherited(project));
+    assert.equal(readSettingsNotices(project).events.length, 0);
+  });
+  const pending = savedDefaults(runtimeEntries(project))?.pendingLimits;
+  assert.deepEqual(pending?.map(change => change.limits.executor), [7, 3]);
+
+  const restarted = createAgentSlots(true);
+  restarted.remember(project);
+  const defaults = restarted.inherited(project);
+  const journal = syncSettingsNotices(project, defaults);
+  const label = "Лимит задач в работе";
+  assert.deepEqual(journal.events.map(event => [event.previous[label], event.changes[label]]), [[3, 7], [7, 3]]);
+  assert.equal(savedDefaults(runtimeEntries(project))?.pendingLimits, undefined);
+
+  // Model an interruption after the journal write and before clearing the runtime queue.
+  runtimeTransaction(project, entries => {
+    savedDefaults(entries)!.pendingLimits = pending;
+  });
+  assert.deepEqual(syncSettingsNotices(project, defaults), journal);
+  assert.equal(savedDefaults(runtimeEntries(project))?.pendingLimits, undefined);
 });
 
 test("effective projection omits unknown fields, normalizes aliases and tracks all supported fields", () => {

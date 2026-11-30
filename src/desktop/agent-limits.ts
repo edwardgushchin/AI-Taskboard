@@ -1,4 +1,5 @@
 import { closeSync, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import type { AgentLimits } from "../cli/model.ts";
@@ -15,7 +16,7 @@ export type AgentRole = keyof AgentLimits;
 const defaultsId = "task-defaults-v2";
 type TaskLimitsPreference = { limits: AgentLimits; savedAt?: number };
 
-const savedDefaults = (entries: RuntimeEntry[]) => entries.find(entry => entry.id === defaultsId);
+export const savedDefaults = (entries: RuntimeEntry[]) => entries.find(entry => entry.id === defaultsId);
 const isNewerPreference = (current: RuntimeEntry | undefined, preference?: TaskLimitsPreference) =>
   (preference?.savedAt ?? 0) > (current?.limitsSavedAt ?? 0);
 
@@ -86,6 +87,10 @@ export function createAgentSlots(shared = false) {
     const next = useProfile ? limits : cachedTaskLimits(entries, preference) ?? limits;
     const limitsSavedAt = useProfile ? preference?.savedAt : undefined;
     if (saved) {
+      const previous = saved.limits;
+      if (previous && (previous.executor !== next.executor || previous.reviewer !== next.reviewer)) {
+        (saved.pendingLimits ??= []).push({ id: randomUUID(), previous, limits: { ...next } });
+      }
       saved.limits = { ...next };
       saved.limitsSavedAt = limitsSavedAt;
     } else {

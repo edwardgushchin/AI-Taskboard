@@ -20,6 +20,7 @@ export interface RuntimeEntry {
   parent?: string;
   limits?: AgentLimits;
   limitsSavedAt?: number;
+  pendingLimits?: { id: string; previous: AgentLimits; limits: AgentLimits }[];
   revision?: number;
   linkedThread?: { revision: number; codexThreadId: string };
   turnRequest?: { threadId: string; clientId: string; turnId?: string };
@@ -164,7 +165,7 @@ export function queueEarlyExecutor(project: string, task: QueuedTask, slotId: st
   });
 }
 
-export function runtimeTransaction<T>(project: string, action: (entries: RuntimeEntry[]) => T): T {
+export function runtimeTransaction<T>(project: string, action: (entries: RuntimeEntry[]) => T, timeoutMs: 0 | 15_000 = 15_000): T {
   const { directory } = runtimeLocation(project);
   const path = join(directory, "runtime.json");
   return withRuntimeLock(directory, () => {
@@ -174,7 +175,7 @@ export function runtimeTransaction<T>(project: string, action: (entries: Runtime
     const result = action(kept);
     if (JSON.stringify(kept) !== before) writeJson(path, kept);
     return result;
-  });
+  }, timeoutMs);
 }
 
 export function runtimeEntries(project: string) {
