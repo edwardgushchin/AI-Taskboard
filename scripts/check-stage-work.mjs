@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -369,6 +369,17 @@ async function runCheck() {
 
   async function checkResultFormat() {
     const cardFile = join(scratch, "result-card.json");
+    const legacyCardFile = join(scratch, "legacy-result-card.json");
+    const project = join(scratch, "result-board");
+    const reportPath = "docs/QA report.md";
+    const reportName = "QA report.md";
+    const reportHeading = "Сверка файла отчёта с пробелом в имени";
+    if (!replay) {
+      mkdirSync(join(project, "docs"), { recursive: true });
+      writeFileSync(join(project, reportPath), "# " + reportHeading + "\n", "utf8");
+    }
+    const { readMarkdownFile } = await import("../src/desktop/markdown-files.ts");
+    const reportFile = await readMarkdownFile(project, encodeURI(reportPath));
     const pending = JSON.stringify("Ожидается подтверждение результата");
     const unconfirmed = JSON.stringify("Результат не подтверждён");
     const terminalIds = ["finished-without-result", "interrupted-without-result", "different-result"];
@@ -381,7 +392,8 @@ async function runCheck() {
       var stageTitle = "Совместимость штатного загрузчика";
       var stageAuthor = "Специалист по совместимости";
       var resultName = "Материалы этапа «" + stageTitle + "»";
-      var rawReportPath = "docs" + String.fromCharCode(92) + "proof.md";
+      var reportPath = ${JSON.stringify(reportPath)};
+      var rawReportPath = reportPath.replace("/", String.fromCharCode(92));
       var resultValues = {
         [resultName]: "Сверены параметры запуска.\\nСм. [протокол проверки](https://example.org/protocol).",
         "Версия загрузчика": "2026.11.30",
@@ -389,7 +401,7 @@ async function runCheck() {
       };
       var stageSchema = { names: Object.keys(resultValues), artifacts: ["Report"] };
       var rawPacket = JSON.stringify({ outputs: resultValues }, null, 2);
-      var sessionIds = [1, 2, 3, 4].map(index => "00000000-0000-4000-8000-00000000001" + index);
+      var sessionIds = [1, 2, 3, 4, 5].map(index => "00000000-0000-4000-8000-00000000001" + index);
       var stageStart = (second, index, schema = stageSchema) => {
         const event = stageEvent(second, "work", "analysis", "running", "executor", sessionIds[index], undefined, "worker");
         event.expertStageStart = { expertName: stageAuthor, stageTitle };
@@ -417,13 +429,21 @@ async function runCheck() {
       ];
       var archiveResult = { work: [], review: [] };
       window.taskboard.stageRunHistory = async () => ({ ok: true, data: structuredClone(archiveResult) });
+      var readMarkdownRequests = [];
+      window.taskboard.readMarkdown = async (id, href, source) => {
+        readMarkdownRequests.push({ id, href, source });
+        if (id !== fixture.id || decodeURIComponent(href) !== reportPath || source !== undefined) {
+          return { ok: false, error: { message: "Запрошен другой файл." } };
+        }
+        return { ok: true, data: ${JSON.stringify(reportFile)} };
+      };
       var openWork = () => {
         if (workLog().hidden) {
           document.querySelector('[aria-controls="task-chat-work"]').click();
         }
       };
-      var confirmedText = () => {
-        const result = resultBody("confirmed");
+      var confirmedText = (id = "confirmed") => {
+        const result = resultBody(id);
         const link = result?.querySelector("a");
         return Boolean(result && result.textContent.includes(resultName) &&
           result.textContent.includes("Версия загрузчика") && result.textContent.includes("2026.11.30") &&
@@ -431,12 +451,15 @@ async function runCheck() {
           link?.textContent === "протокол проверки" && link.href === "https://example.org/protocol" &&
           !result.textContent.includes('"outputs"') && !result.textContent.includes("\\\\n"));
       };
-      var confirmedReportPath = () => {
-        const fields = [...(resultBody("confirmed")?.querySelectorAll("dt") ?? [])];
+      var reportLink = id => {
+        const fields = [...(resultBody(id)?.querySelectorAll("dt") ?? [])];
         const report = fields.find(field => field.textContent === "Report");
-        const link = report?.nextElementSibling?.querySelector("a");
-        return link?.innerText === "proof.md" && link.getAttribute("href") === "docs/proof.md" &&
-          link.title === "docs/proof.md";
+        return report?.nextElementSibling?.querySelector("a");
+      };
+      var confirmedReportPath = (id = "confirmed") => {
+        const link = reportLink(id);
+        return link?.innerText === ${JSON.stringify(reportName)} &&
+          decodeURIComponent(link.getAttribute("href")) === reportPath;
       };
       var rawMatches = id => rawResult(id)?.querySelector("pre")?.textContent === rawPacket;
       var shownInViewport = id => {
@@ -459,6 +482,20 @@ async function runCheck() {
       await evaluate(`rawResult("${id}").querySelector("summary").focus(); void 0`);
       await enter();
     }
+    async function verifyReportPreview(label, id = "confirmed") {
+      const requests = await evaluate("readMarkdownRequests.length");
+      await evaluate(`reportLink("${id}").focus(); void 0`);
+      await enter();
+      await verify(`
+        readMarkdownRequests.length === ${requests + 1} &&
+        decodeURIComponent(readMarkdownRequests.at(-1).href) === reportPath &&
+        document.querySelector(".markdown-preview[open] h2")?.textContent === ${JSON.stringify(reportName)} &&
+        document.querySelector(".markdown-preview[open] .markdown-preview-content h1")?.textContent ===
+          ${JSON.stringify(reportHeading)}
+      `, label + " — ссылка Report открывает правильный Markdown-файл по полному пути.");
+      await evaluate('document.querySelector(".markdown-preview[open]").close(); void 0');
+      await verify('!document.querySelector(".markdown-preview")', label + " — предпросмотр закрывается.");
+    }
     function refresh(code, open = "openFixture") {
       return evaluate(`
         (async () => {
@@ -472,6 +509,7 @@ async function runCheck() {
       await verify("confirmedText()", label + " загрузил подтверждённый результат из журнала сохранённого запуска.");
       await verify('confirmedReportPath() && rawMatches("confirmed")',
         label + " показал канонический путь Report и сохранил исходные обратные косые черты.");
+      await verifyReportPreview(label);
       for (const id of terminalIds) {
         await verify(`resultRow("${id}")?.innerText.includes(${unconfirmed}) &&
           !resultBody("${id}") && rawMatches("${id}")`,
@@ -482,6 +520,17 @@ async function runCheck() {
         await verify(`rawResult("${id}")?.open && rawMatches("${id}")`,
           label + " позволяет раскрыть исходный пакет попытки " + id + ".");
       }
+    }
+    async function verifyLegacySaved(legacyCard, label) {
+      await refresh(`Object.assign(fixture, ${JSON.stringify(legacyCard)});`, "reopenFixture");
+      await verify('confirmedText("legacy-confirmed") && confirmedReportPath("legacy-confirmed")',
+        label + " показал подтверждённый артефакт старого запуска без снимка схемы после замены плана.");
+      await verifyReportPreview(label + ", старый запуск", "legacy-confirmed");
+      if (!(await evaluate('rawResult("legacy-confirmed").open'))) {
+        await toggleRaw("legacy-confirmed");
+      }
+      await verify('rawResult("legacy-confirmed")?.open && rawMatches("legacy-confirmed")',
+        label + " раскрыл прежний JSON старого запуска с обратным разделителем.");
     }
     if (replay) {
       const savedCard = JSON.parse(readFileSync(cardFile, "utf8"));
@@ -494,6 +543,7 @@ async function runCheck() {
         frame.runningTasks = [];
       `);
       await verifySaved("Новый процесс Electron");
+      await verifyLegacySaved(JSON.parse(readFileSync(legacyCardFile, "utf8")), "Новый процесс Electron");
       return;
     }
 
@@ -536,7 +586,7 @@ async function runCheck() {
       const top = await evaluate("actionRow().getBoundingClientRect().top - workLog().getBoundingClientRect().top");
       await refresh(`
         var confirmation = stageEvent(16, "work", "analysis", "done", "executor", sessionIds[0], "Сверка завершена.", "worker");
-        confirmation.expertStageRun.outputs = { ...resultValues, Report: "docs/proof.md" };
+        confirmation.expertStageRun.outputs = { ...resultValues, Report: reportPath };
         fixture.history.push(confirmation, event(23, "run-log", { runThreadId: "executor", run: leadEntries }));
         fixture.expertStageStatus.work[0].state = "done";
         fixture.revision += 1;
@@ -545,7 +595,7 @@ async function runCheck() {
         !resultRow("confirmed").innerText.includes(${pending}) && !rawResult("confirmed").open`,
         width + " px. Подтверждение в открытой карточке заменило ожидание именованными значениями, ссылкой и переносом.");
       await verify('confirmedReportPath() && rawMatches("confirmed")',
-        width + " px. Report показан ссылкой proof.md с путём docs/proof.md. Исходный пакет сохранил обратные разделители.");
+        width + " px. Ссылка Report сохранила полный путь docs/QA report.md, исходный пакет — обратные разделители.");
       await verify(`actionRow()?.open && actionRow().innerText.includes("Подробный вывод команды") &&
         Math.abs(actionRow().getBoundingClientRect().top - workLog().getBoundingClientRect().top - ${top}) <= 2`,
         width + " px. После обновления команда раскрыта на прежней позиции чтения.");
@@ -564,6 +614,16 @@ async function runCheck() {
       await evaluate("positionCapture()");
       await verify('shownInViewport("confirmed")', width + " px. Подтверждённые значения целиком видны перед снимком.");
       await capture("result-" + width + "-confirmed.png", width);
+      await verifyReportPreview(width + " px");
+      if (width === 1440) {
+        await evaluate('stageAt(0).open = true; void 0');
+        await verify(`
+          [...stageAt(0).querySelectorAll(".expert-stage-work a[href]")].some(link =>
+            visible(link) && link.textContent === ${JSON.stringify(reportName)} &&
+            decodeURIComponent(link.getAttribute("href")) === reportPath)
+        `, "В раскрытой панели этапа виден Report с полным путём артефакта.");
+        await evaluate('stageAt(0).open = false; void 0');
+      }
       await toggleRaw("confirmed");
       await verify('rawResult("confirmed")?.open && rawMatches("confirmed")',
         width + " px. Раскрытие подтверждённого пакета показывает исходный JSON без преобразований.");
@@ -599,7 +659,7 @@ async function runCheck() {
         if ("${action}" === "expert-stage") {
           const different = stageEvent(atEnd, "work", "analysis", "done", "executor", sessionIds[${index}],
             "Принята другая редакция результата.", "worker");
-          different.expertStageRun.outputs = { ...resultValues, "Версия загрузчика": "2026.12.01", Report: "docs/proof.md" };
+          different.expertStageRun.outputs = { ...resultValues, "Версия загрузчика": "2026.12.01", Report: reportPath };
           fixture.history.push(different);
         } else if ("${action}" === "run-log") {
           fixture.history.push(event(atEnd, "run-log", {
@@ -625,7 +685,8 @@ async function runCheck() {
         row.dataset.chatAnchor?.startsWith("stage:") && row.textContent.includes(stageTitle)).length === 4
     `,
     "Четыре попытки одного этапа имеют отдельные границы в общей хронологии.");
-    const archive = resultArchive([...(await evaluate("firstSpecialist")), ...terminalItems]);
+    const legacyAnswer = await evaluate('resultActivity(10, "legacy-confirmed", 4)');
+    const archive = resultArchive([...(await evaluate("firstSpecialist")), ...terminalItems, legacyAnswer]);
     await refresh(`
       archiveResult = ${JSON.stringify(archive)};
       frame.runActivity = {};
@@ -647,6 +708,23 @@ async function runCheck() {
     writeFileSync(cardFile, JSON.stringify(await evaluate("fixture")));
     await refresh("", "reopenFixture");
     await verifySaved("Повторное открытие карточки");
+    const legacyCard = await evaluate(`
+      (() => {
+        const done = stageEvent(16, "work", "analysis", "done", "executor", sessionIds[4], "Принят прежний отчёт.", "worker");
+        done.expertStageRun.outputs = { ...resultValues, Report: reportPath };
+        return {
+          ...fixture,
+          revision: fixture.revision + 1,
+          history: [
+            stageStart(2, 4, null),
+            done,
+            event(20, "expert-plan", { actor: "manager", expertPhase: "work" }),
+          ],
+        };
+      })()
+    `);
+    writeFileSync(legacyCardFile, JSON.stringify(legacyCard));
+    await verifyLegacySaved(legacyCard, "Повторное открытие карточки");
   }
 
   async function checkExistingBehavior() {
@@ -864,7 +942,7 @@ async function runCheck() {
     ];
     const docs = ["docs/reference/board.md", "docs/explanation/architecture.md"];
     if (resultFormat) {
-      sources.push("src/desktop/markdown.js", ...docs);
+      sources.push("src/desktop/markdown.js", "src/desktop/markdown-files.ts", ...docs);
       const output = execFileSync(process.env.TASKBOARD_CHECK_NODE, ["scripts/check-docs.mjs"], {
         cwd: root, encoding: "utf8", windowsHide: true,
       }).trim();

@@ -263,6 +263,18 @@ function finalRunMessages(items) {
   return finalItems;
 }
 
+function canonicalStageArtifactPath(value) {
+  const parts = value.replace(/[\\/]$/, "").split(/[\\/]/);
+  if (parts.some((part, index) =>
+    !part || part === "." || part === ".." || /[\x00-\x1f:]/.test(part) ||
+    (api.isWindows && (/[. ]$|[<>"|?*]/.test(part) ||
+      /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(part))) ||
+    /^\.git$/i.test(part) || (/^\.tasks$/i.test(part) && (index !== 0 || parts[1] !== "qa")))) {
+    return;
+  }
+  return parts.join("/");
+}
+
 function stageResultMessage(item, attempt, context) {
   if (!attempt || !item.stageChild || item.type !== "agentMessage" ||
       item.phase !== "final_answer" || item.status !== "completed") {
@@ -288,12 +300,20 @@ function stageResultMessage(item, attempt, context) {
     return;
   }
 
-  const artifacts = new Set(schema?.artifacts ?? Object.keys(attempt.definition?.artifactOutputs ?? {}));
+  const declaredArtifacts = schema?.artifacts ??
+    (attempt.definition && Object.keys(attempt.definition.artifactOutputs ?? {}));
+  const artifactPaths = new Map();
   const matches = confirmed && names.every(name => {
     const value = outputs[name].trim();
-    // The saved artifact path has already passed validation in artifactSource.
-    const comparable = artifacts.has(name) ? value.replace(/[\\/]$/, "").replaceAll("\\", "/") : value;
-    return comparable === confirmed[name];
+    if (declaredArtifacts?.includes(name) || (!declaredArtifacts && /[\\/]/.test(value))) {
+      const path = canonicalStageArtifactPath(value);
+      // In older histories the paired, canonical value is the only evidence of path normalization.
+      if (path !== undefined && path === confirmed[name]) {
+        artifactPaths.set(name, path);
+        return true;
+      }
+    }
+    return value === confirmed[name];
   });
   const message = element("div", undefined, "chat-stage-result");
   if (matches) {
@@ -301,7 +321,8 @@ function stageResultMessage(item, attempt, context) {
     for (const [name, value] of Object.entries(outputs)) {
       const entry = element("div");
       const description = element("dd");
-      description.append(chatText(artifacts.has(name) ? confirmed[name] : value, context));
+      const path = artifactPaths.get(name);
+      description.append(path ? chatArtifactPath(path, context) : chatText(value, context));
       entry.append(element("dt", name), description);
       results.append(entry);
     }
@@ -1039,7 +1060,14 @@ function stageWork(task, panels = new Map()) {
       if (finish.run.result) panel.append(chatText(finish.run.result, { taskId: task.id, agent: true }));
       if (finish.run.fallback) panel.append(element("p", () => t("experts.local_execution") + " · " + finish.run.fallback, "muted"));
       for (const [name, evidence] of Object.entries(finish.run.outputs ?? {})) {
-        panel.append(chatText(name + " · " + evidence, { taskId: task.id, agent: true }));
+        const context = { taskId: task.id, agent: true };
+        if (Object.hasOwn(attempt.definition?.artifactOutputs ?? {}, name)) {
+          const result = chatArtifactPath(evidence, context);
+          result.prepend(name + " · ");
+          panel.append(result);
+        } else {
+          panel.append(chatText(name + " · " + evidence, context));
+        }
       }
     }
     if (!panel.hasChildNodes()) panel.append(element("p", () => t("experts.no_stage_activity"), "muted"));

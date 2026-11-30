@@ -59,7 +59,8 @@ function fixture(russian = true) {
   const reads: string[] = [];
   const saves: string[] = [];
   const openedTasks: string[] = [];
-  const { renderRunActivity, boardWaitStatus } = runInNewContext(source + "\n" + rowKeySource + "\n({ renderRunActivity, boardWaitStatus })", {
+  const { renderRunActivity, boardWaitStatus, stageResultMessage } = runInNewContext(
+    source + "\n" + rowKeySource + "\n({ renderRunActivity, boardWaitStatus, stageResultMessage })", {
     window: {}, document, frame, taskInSheet: undefined,
     t: (key: string, parameters = {}) => localization.text(key, parameters, frame.russian ? "ru" : "en"), localization: { ...localization, get locale() { return frame.russian ? "ru" : "en"; } }, bindLocalized: (node: any, property: string, render: () => string, attribute = false) => { const value = render(); if (attribute) node.setAttribute(property, value); else node[property] = value; return value; },
     element: (tag: string, text?: string, className?: string) => new Node(tag, text, className),
@@ -67,12 +68,16 @@ function fixture(russian = true) {
     button: (text: string, click: () => unknown, className: string) => Object.assign(new Node("button", text, className), { click }),
     openImagePreview: (...args: unknown[]) => previews.push(args),
     showTask: (id: string) => openedTasks.push(id),
-    api: { runImagePreview: (_id: string, path: string) => reads.push(path), saveRunImage: (_id: string, path: string) => saves.push(path) },
+    api: { isWindows: true, runImagePreview: (_id: string, path: string) => reads.push(path), saveRunImage: (_id: string, path: string) => saves.push(path) },
     IntersectionObserver: class { observe() {} },
   }) as {
     renderRunActivity: (container: Node, items: RunActivity[], completed?: boolean, durationMs?: number, taskId?: string,
       context?: { dialogue?: boolean; managerWork?: boolean; liveIds?: Set<string> }) => void;
     boardWaitStatus: (item?: RunActivity) => string | undefined;
+    stageResultMessage: (item: RunActivity, attempt: {
+      definition?: { artifactOutputs?: Record<string, string> };
+      finish: { run: { outputs: Record<string, string> } };
+    }, context: { taskId: string }) => Node;
   };
   const container = new Node("li");
   const row = (id: string) => container.querySelectorAll("details").find(node => node.dataset.item === "item:" + id)!;
@@ -81,9 +86,38 @@ function fixture(russian = true) {
       context?: { dialogue?: boolean; managerWork?: boolean }) => {
       renderRunActivity(container, items, completed, durationMs, "T-0042", context && { ...context, liveIds: new Set<string>() });
     },
-    boardWaitStatus, container, document, row, frame, previews, reads, saves, openedTasks,
+    boardWaitStatus, container, document, row, frame, previews, reads, saves, openedTasks, stageResultMessage,
   };
 }
+
+test("legacy stage results recognize only matching relative artifact paths", () => {
+  const { stageResultMessage } = fixture();
+  function result(raw: string, confirmed: string, definition?: { artifactOutputs?: Record<string, string> }) {
+    const packet = JSON.stringify({ outputs: { Report: raw } });
+    const message = stageResultMessage({
+      ...action("final", "agentMessage", "completed", "", packet),
+      phase: "final_answer",
+      stageChild: true,
+    }, { definition, finish: { run: { outputs: { Report: confirmed } } } }, { taskId: "T-0042" });
+    assert.equal(message.querySelector("pre").textContent, packet);
+    return message;
+  }
+  const canonical = "docs/QA report.md";
+  const path = "docs\\QA report.md";
+  assert.equal(result(path, canonical).querySelector("a").textContent, "QA report.md");
+  for (const [raw, saved] of [
+    ["docs\\QA report.md", "docs/other.md"],
+    ["docs\\..\\QA report.md", "docs/../QA report.md"],
+    ["docs\\\\QA report.md", "docs/QA report.md"],
+    ["C:\\docs\\QA report.md", "C:/docs/QA report.md"],
+    ["docs\\NUL.md", "docs/NUL.md"],
+  ]) {
+    const message = result(raw, saved);
+    assert.equal(message.querySelector(".chat-stage-result-outputs"), undefined);
+    assert.equal(message.querySelector("p").textContent, "Результат не подтверждён");
+  }
+  assert.equal(result(path, canonical, {}).querySelector(".chat-stage-result-outputs"), undefined);
+});
 
 for (const lane of ["managerWork", "dialogue"] as const) {
   for (const firstAnswer of [false, true]) {
