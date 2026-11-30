@@ -220,23 +220,28 @@ function notice(message, context) {
 
 function syncBoardNotice(projectChanged) {
   const { project, error, tabs } = frame;
+  const migration = frame.board?.worklogMigrationIssue;
   if (Array.isArray(tabs)) {
     for (const path of dismissedBoardErrors.keys()) {
       if (path !== project && !tabs.some(tab => tab.path === path)) dismissedBoardErrors.delete(path);
     }
   }
-  if (!error) {
+  if (!error && !migration) {
     dismissedBoardErrors.delete(project);
     if (projectChanged || displayedBoardError) windowNotice();
     return;
   }
-  const key = JSON.stringify([project, error.operation, error.code, error.message, frame.localization?.locale]);
+  const key = JSON.stringify([project, error ?? migration, frame.localization?.locale]);
   if (key === displayedBoardError) return;
   if (key === dismissedBoardErrors.get(project)) {
     if (projectChanged || displayedBoardError) windowNotice();
     return;
   }
   dismissedBoardErrors.delete(project);
+  if (!error) {
+    windowNotice(t("worklog.migration_incomplete", migration), ["Worklog", projectName()].filter(Boolean).join(" · "), key);
+    return;
+  }
   const operations = {
     refresh: t("ui.board_refresh_4c949d36"),
     open: t("ui.opening_project_bc49a4b5"),

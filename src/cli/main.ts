@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { beginBoardOperation } from "../desktop/board-worklog.ts";
-import { migrateWorklog, readProjectWorklog } from "./worklog-migration.ts";
+import { legacyWorklogPath, migrateWorklog, readProjectWorklog } from "./worklog-migration.ts";
 import { boardFindings } from "./findings.ts";
 import { maintainBoard, removeLegacyAttachments } from "./maintenance.ts";
 import { reconcileTaskArtifacts } from "./artifact-lifecycle.ts";
@@ -8,7 +8,7 @@ import { maintenanceQueue, claimMaintenance, releaseMaintenance, maintenanceFail
 import { guardManual, manualAction, isManual } from "./manual-board.ts";
 import { existsSync, lstatSync, readFileSync, watch } from "node:fs";
 import type { FSWatcher, Stats } from "node:fs";
-import { join } from "node:path";
+import { join, relative, sep } from "node:path";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 import { acceptanceWaitUnchanged, applyAcceptance, cleanAcceptedTask, compareAcceptedTree, inspectReview, inspectReviewDiff, inspectReviewQueue, reopenConflictingReview, reviewDetails, reviewSubmissionIsCurrent, verifyReviewDecision } from "./acceptance.ts";
 import { describeSavedChanges, restoreSavedChanges } from "./saved-changes.ts";
@@ -82,7 +82,7 @@ const help = [
   "          milestone-batch --stdin (tasks: [{id, revision}], milestone: {repository, number} or null)",
   "          git refs, git inspect, git switch, git create, git detach, git publish --stdin, git push --stdin (branch and head)",
   "For init, pass git: true with --stdin to initialize Git in the chosen folder.",
-  "worklog-migrate (import and verify Markdown Worklog; sources remain unchanged)",
+  "worklog-migrate (import, verify and clean up legacy Markdown Worklog)",
   "worklog-read (JSON filters: month YYYY-MM, search, taskId)",
   "findings [TASK-ID] --stdin (query or finding with symptom, environment, cause and verification)",
   "recover-test-data --stdin (manifest, optional apply:true); explicit canonical --project required; defaults to dry-run.",
@@ -471,7 +471,24 @@ function watchBoard(location: BoardLocation, compact: boolean): void {
   let gitChanged = false;
   let gitWatched = false;
   let gitInfo: ReturnType<typeof boardGitInfo> = {};
+  let nextWorklogMigration = 0;
+  let worklogMigrationIssue: { source: string; message: string } | undefined;
   const read = (refreshGit: boolean) => {
+    if (refreshGit && Date.now() >= nextWorklogMigration) {
+      nextWorklogMigration = Date.now() + 15_000;
+      try {
+        const migration = migrateWorklog(location.root);
+        worklogMigrationIssue = migration.issues[0];
+        const recoveryPending = recoverWorklogQueue(location, migration);
+        if (migration.complete && !recoveryPending) {
+          nextWorklogMigration = Infinity;
+        }
+      } catch (error) {
+        if (!(error instanceof TaskboardError && error.code === "BOARD_BUSY")) {
+          worklogMigrationIssue = { source: ".tasks/worklog", message: describe(error).message };
+        }
+      }
+    }
     const previousRepository = location.repository;
     const board = onBoard(location, store => {
       if (!location.repository && existsSync(join(location.root, ".git"))) {
@@ -500,7 +517,7 @@ function watchBoard(location: BoardLocation, compact: boolean): void {
     const cardUsageStamp = compact ? sha256(Buffer.from(JSON.stringify([...cards]
       .filter(([, card]) => card.usageVersion !== undefined)
       .map(([id, card]) => [id, card.usageVersion])))) : undefined;
-    return { ok: true, data: { ...board, gitInfo, cleanedTasks: [...cleanedTasks], cardUsageStamp } };
+    return { ok: true, data: { ...board, gitInfo, cleanedTasks: [...cleanedTasks], cardUsageStamp, worklogMigrationIssue } };
   };
   let previous: string;
   let refreshTimer: NodeJS.Timeout | undefined;
@@ -565,6 +582,40 @@ function watchBoard(location: BoardLocation, compact: boolean): void {
   };
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
+}
+
+function recoverWorklogQueue(location: BoardLocation, migration: ReturnType<typeof migrateWorklog>) {
+  const reason = "The legacy Worklog source no longer prevents launch.";
+  const sourceKey = (path: string) => process.platform === "win32" ? path.toLowerCase() : path;
+  const verified = new Set(migration.sources.map(row => sourceKey(row.source)));
+  const rejected = migration.issues.map(row => sourceKey(row.source));
+  return onBoard(location, store => {
+    let pending = false;
+    for (const task of store.storedCards()) {
+      const blocked = task.blocked;
+      if (task.status !== "blocked" || !blocked || blocked.unconfirmedTurn) continue;
+      const event = task.history.findLast(event => event.to === "blocked");
+      if (event?.action !== "block" || event.actor !== "agent" || event.text !== blocked.reason) continue;
+      const path = /^(?:IO_ERROR: )?(?:Unrecognized Worklog diary (?:filename|content)|Invalid Worklog diary header|Unrecognized Worklog block): ([^\r\n]+\.md(?:\.gz)?)$/.exec(blocked.reason)?.[1];
+      if (!path || !legacyWorklogPath(location.root, path)) continue;
+      const source = sourceKey(relative(location.root, path));
+      if (rejected.some(dir => source === dir || source.startsWith(dir + sep))) continue;
+      if (!verified.has(source) && exists(path)) continue;
+
+      const controls = store.index.settings.autoQueue;
+      const held = controls?.paused || controls?.held.includes(task.id);
+      const continuing = event.from === "in_progress" && !held && !task.schedule?.paused;
+      const updated = changeTask(task, continuing ? "resume" : "unblock", { reason });
+      const cwd = updated.git?.worktree ?? updated.workingDirectory;
+      const retry = { revision: updated.revision, earlyLaunch: !updated.codexThreadId && cwd ? { cwd } : undefined };
+      if (continuing && !deferExecutor(location.root, task.id, retry, undefined, true)) {
+        pending = true;
+        continue;
+      }
+      store.save(updated);
+    }
+    return pending;
+  });
 }
 
 
@@ -1375,8 +1426,9 @@ async function main() {
             throw new TaskboardError("INVALID_INPUT", "Worklog migration takes no arguments.");
           }
           data = migrateWorklog(location.root);
+          recoverWorklogQueue(location, data);
           const finish = beginBoardOperation(location.root, command);
-          finish("completed");
+          finish(data.complete ? "completed" : "incomplete");
         } else if (command === "worklog-read") {
           const { month, search, taskId } = input;
           if (id !== undefined || Object.keys(input).some(key => !["month", "search", "taskId"].includes(key)) ||

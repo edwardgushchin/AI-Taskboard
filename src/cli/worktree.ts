@@ -1,5 +1,5 @@
 import { beginBoardOperation } from "../desktop/board-worklog.ts";
-import { migrateWorklog, removeMigratedWorklog } from "./worklog-migration.ts";
+import { confirmedWorklogDeletions, removeMigratedWorklog } from "./worklog-migration.ts";
 import { maintenanceFailure, maintenanceSuccess } from "./maintenance-state.ts";
 import { inspectLocalChanges, isRestoreAttemptId, restoredForStart, restoreChangesOnStart, saveLocalChanges } from "./saved-changes.ts";
 import { randomUUID } from "node:crypto";
@@ -106,6 +106,13 @@ export function gitStatus(path: string, files: "unignored" | "tracked" | "all" =
     files === "tracked" ? "--ignore-submodules=untracked" : "--ignore-submodules=none",
     files === "all" ? "--ignored=traditional" : "--ignored=no",
   ], { GIT_OPTIONAL_LOCKS: "0" });
+}
+
+export function hasTrackedSubmissionChanges(project: string, path: string): boolean {
+  const status = gitStatus(path, "tracked");
+  if (!status) return false;
+  const migrated = confirmedWorklogDeletions(project, path, status);
+  return status.split("\0").some(entry => entry && !migrated.has(entry));
 }
 
 export function collidingPaths(path: string, changed: string[], local: string[]): string[] {
@@ -539,7 +546,9 @@ export function inspectCleanup(store: BoardStore, task: Task) {
   const repo = store.location.repository;
   const item = repo && current.git ? findWorktree(repo, current.git.branch) : undefined;
   const submitted = task.git?.submission?.sha ?? task.result?.noChanges?.head;
-  const entries = path ? cleanupEntries(path) : [];
+  const entries = path ? cleanupEntries(path, [...confirmedWorklogDeletions(
+    store.location.root, path, gitStatus(path, "tracked"),
+  ).values()].map(source => source.name)) : [];
   const reason = !current.cleanupAvailable ? undefined
     : item?.locked ? "WORKTREE_LOCKED"
     : item && submitted && item.head !== submitted ? "TASK_BRANCH_CHANGED"
@@ -550,9 +559,18 @@ export function inspectCleanup(store: BoardStore, task: Task) {
   };
 }
 
-function cleanupEntries(path: string): string[] {
+function cleanupEntries(path: string, migrated: string[] = []): string[] {
+  const deletions = new Set(migrated.map(name => " D " + name));
   return git(path, ["-c", "core.quotepath=false", "status", "--short", "--no-renames",
-    "--untracked-files=normal", "--ignored=traditional", "--ignore-submodules=none"]).trimEnd().split("\n").filter(Boolean);
+    "--untracked-files=normal", "--ignored=traditional", "--ignore-submodules=none"])
+    .trimEnd().split("\n").filter(entry => entry && !deletions.has(entry));
+}
+
+function dirtyWorktree(path: string, entries: string[], migrated: string[] = []) {
+  return new TaskboardError("DIRTY_WORKTREE", "The task worktree still contains local files or changes.", {
+    path, changes: entries.slice(0, 30), count: entries.length,
+    output: cleanupEntries(path, migrated).slice(0, 30).join("\n"),
+  });
 }
 
 export function cleanTaskWorktree(store: BoardStore, task: Task, artifacts?: unknown) {
@@ -716,8 +734,7 @@ function removeTaskWorktree(store: BoardStore, task: Task, repo: Repository, ite
     }
   }
   if (exists(join(path, ".dev-diary"))) {
-    if (git(path, ["ls-files", "-z", "--", ".dev-diary"])) migrateWorklog(store.location.root, [join(path, ".dev-diary")]);
-    else removeMigratedWorklog(store.location.root, join(path, ".dev-diary"));
+    removeMigratedWorklog(store.location.root, join(path, ".dev-diary"));
   }
   if (task.status === "cancelled") {
     const head = resolveCommit(path, "HEAD")!;
@@ -755,22 +772,60 @@ function removeTaskWorktree(store: BoardStore, task: Task, repo: Repository, ite
       removeCrashpadDebugLog(path)) {
     changes = gitStatus(path, "all");
   }
-  if (accepted && changes && !retainedArtifacts.size && removeTaskOutput(path, task.id, changes.split("\0").filter(Boolean))) {
+  let migrated = confirmedWorklogDeletions(store.location.root, path, changes);
+  let entries = changes.split("\0").filter(entry => entry && !migrated.has(entry));
+  if (accepted && entries.length && !retainedArtifacts.size && removeTaskOutput(path, task.id, entries)) {
     changes = gitStatus(path, "all");
+    migrated = confirmedWorklogDeletions(store.location.root, path, changes);
+    entries = changes.split("\0").filter(entry => entry && !migrated.has(entry));
   }
-  if (changes.length) {
-    const entries = changes.split("\0").filter(Boolean);
-    throw new TaskboardError("DIRTY_WORKTREE", "The task worktree still contains local files or changes.", {
-      path, changes: entries.slice(0, 30), count: entries.length,
-      output: cleanupEntries(path).slice(0, 30).join("\n"),
-    });
+  if (entries.length) {
+    throw dirtyWorktree(path, entries, [...migrated.values()].map(source => source.name));
   }
   try {
-    git(repo.root, ["worktree", "remove", path]);
+    removeCleanWorktree(repo, path, [...migrated.values()]);
   } catch (error) {
     const details = error instanceof TaskboardError ? error.details as { output?: string } | undefined : undefined;
     if (process.platform === "win32" && details?.output && /permission denied|access is denied/i.test(details.output)) {
       throw worktreeAccessDenied(path, details.output);
+    }
+    throw error;
+  }
+}
+
+function removeCleanWorktree(repo: Repository, path: string, migrated: { name: string; bytes: Buffer }[]) {
+  const restored: { path: string; bytes: Buffer }[] = [];
+  const createdFolders = new Set<string>();
+  try {
+    // Recreate only the archived index contents. The normal, non-forced Git
+    // removal still checks the real index and rejects concurrent local changes.
+    for (const { name, bytes } of migrated) {
+      const file = join(path, name);
+      for (let folder = dirname(file); !exists(folder); folder = dirname(folder)) {
+        createdFolders.add(folder);
+      }
+      // Refresh only cached file stats. Checkout may convert an LF original to
+      // CRLF, so the old size must not make the recreated file look modified.
+      git(path, ["--literal-pathspecs", "checkout-index", "-u", "--", name]);
+      restored.push({ path: file, bytes });
+    }
+    if (restored.length) {
+      const changes = gitStatus(path, "all").split("\0").filter(Boolean);
+      if (changes.length) throw dirtyWorktree(path, changes);
+    }
+    git(repo.root, ["worktree", "remove", path]);
+  } catch (error) {
+    for (const source of restored) {
+      if (lstatSync(source.path, { throwIfNoEntry: false })?.isFile() && readBinary(source.path).equals(source.bytes)) {
+        removeFile(source.path);
+      }
+    }
+    for (const folder of [...createdFolders].sort((first, second) => second.length - first.length)) {
+      try {
+        rmdirSync(folder);
+      } catch (failure) {
+        if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes((failure as NodeJS.ErrnoException).code ?? "")) throw failure;
+      }
     }
     throw error;
   }

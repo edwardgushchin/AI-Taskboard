@@ -64,12 +64,16 @@ function withImage<T>(bytes: Buffer, action: (db: DatabaseSync) => T) {
   }
 }
 
+function verifyIntegrity(db: DatabaseSync, schema: "main" | "journal" = "main") {
+  const result = db.prepare("PRAGMA " + schema + ".integrity_check").all();
+  if (result.length !== 1 || result[0]?.integrity_check !== "ok") {
+    throw new Error("Worklog SQLite integrity check failed.");
+  }
+}
+
 function verifyImage(bytes: Buffer) {
   withImage(bytes, db => {
-    const result = db.prepare("PRAGMA integrity_check").all();
-    if (result.length !== 1 || result[0]?.integrity_check !== "ok") {
-      throw new Error("Worklog SQLite integrity check failed.");
-    }
+    verifyIntegrity(db);
     db.prepare("SELECT id, day, text FROM blocks LIMIT 0").all();
   });
 }
@@ -133,7 +137,28 @@ class RestoreWorklogMonth extends Error {
 }
 
 type PreparedMonth = { month: string; path: string; version: string };
-type WorklogInsertOptions = { replay?: boolean; supersedes?: readonly string[] };
+type WorklogInsertOptions = {
+  replay?: boolean;
+  supersedes?: readonly string[];
+  verifyIntegrity?: boolean;
+  allowCheckoutLineEndings?: boolean;
+};
+
+function normalizeWorklogLineEndings(text: string) {
+  return text.replaceAll("\r\n", "\n");
+}
+
+export function sameWorklogMigrationText(left: string, right: string) {
+  return left === right || normalizeWorklogLineEndings(left) === normalizeWorklogLineEndings(right);
+}
+
+function rawEmptySessionId(text: string) {
+  return "session-" + worklogHash(text);
+}
+
+export function worklogEmptySessionId(text: string) {
+  return rawEmptySessionId(normalizeWorklogLineEndings(text));
+}
 
 // Ignore the delivery time on a retry. Keep the original bytes in the monthly database.
 function identityDigest(text: string) {
@@ -141,15 +166,27 @@ function identityDigest(text: string) {
 }
 
 // Caller holds the journal lock. The catalog and monthly writes commit together.
-function insertWorklogBlocks(root: string, blocks: WorklogBlock[], options: WorklogInsertOptions, prepared?: PreparedMonth) {
-  const month = blocks[0]?.day.slice(0, 7);
-  if (!month || blocks.some(block => block.day.slice(0, 7) !== month)) {
+function insertWorklogBlocks(root: string, incoming: WorklogBlock[], options: WorklogInsertOptions, prepared?: PreparedMonth) {
+  const month = incoming[0]?.day.slice(0, 7);
+  if (!month || incoming.some(block => block.day.slice(0, 7) !== month)) {
     throw new Error("Expected one Worklog month per transaction.");
   }
   const { live, archive } = paths(root, month);
   using db = catalog(root);
   const find = db.prepare("SELECT month, digest, exact_digest FROM identities WHERE id = ?");
+  const blocks = incoming.map(block => {
+    if (!options.allowCheckoutLineEndings || !block.id.startsWith("session-") ||
+        block.id !== worklogEmptySessionId(block.text) || find.get(block.id)) return block;
+    // A previous migration may have registered the ID from the original
+    // checkout bytes. Verify the existing row without rewriting its ID or text.
+    const crlf = normalizeWorklogLineEndings(block.text).replaceAll("\n", "\r\n");
+    for (const id of new Set([rawEmptySessionId(block.text), rawEmptySessionId(crlf)])) {
+      if (id !== block.id && find.get(id)) return { ...block, id };
+    }
+    return block;
+  });
   const missing: WorklogBlock[] = [];
+  const alternateDigests = new Map<string, unknown>();
   let previousMonth = month;
   for (const block of blocks) {
     const previous = find.get(block.id);
@@ -160,10 +197,25 @@ function insertWorklogBlocks(root: string, blocks: WorklogBlock[], options: Work
     previousMonth = String(previous.month);
     if (options.replay) {
       if (previous.digest !== identityDigest(block.text)) throw new WorklogConflict(block.id);
-    } else if (previousMonth !== month || previous.exact_digest !== worklogHash(block.day + "\0" + block.text)) {
+    } else if (previousMonth !== month) {
       throw new WorklogConflict(block.id);
+    } else if (previous.exact_digest !== worklogHash(block.day + "\0" + block.text)) {
+      if (!options.allowCheckoutLineEndings) throw new WorklogConflict(block.id);
+      alternateDigests.set(block.id, previous.exact_digest);
     }
   }
+  const verifyBlock = (block: WorklogBlock, saved: Record<string, unknown> | undefined) => {
+    const invalid = () => new Error("Worklog migration verification failed: " + block.id);
+    if (typeof saved?.day !== "string" || typeof saved.text !== "string") throw invalid();
+    if (alternateDigests.has(block.id)) {
+      if (worklogHash(saved.day + "\0" + saved.text) !== alternateDigests.get(block.id)) throw invalid();
+      if (saved.day !== block.day || !sameWorklogMigrationText(saved.text, block.text)) {
+        throw new WorklogConflict(block.id);
+      }
+    } else if (saved.day !== block.day || saved.text !== block.text) {
+      throw invalid();
+    }
+  };
   if (options.replay && missing.length && missing.length !== blocks.length) {
     throw new WorklogConflict(blocks.find(block => find.get(block.id))!.id);
   }
@@ -172,12 +224,10 @@ function insertWorklogBlocks(root: string, blocks: WorklogBlock[], options: Work
     const path = version(destination.live) ? destination.live : destination.archive;
     if (!options.replay) {
       const verify = (image: DatabaseSync) => {
+        if (options.verifyIntegrity) verifyIntegrity(image);
         const findBlock = image.prepare("SELECT day, text FROM blocks WHERE id = ?");
         for (const block of blocks) {
-          const saved = findBlock.get(block.id);
-          if (saved?.day !== block.day || saved.text !== block.text) {
-            throw new Error("Worklog migration verification failed: " + block.id);
-          }
+          verifyBlock(block, findBlock.get(block.id));
         }
       };
       if (path === destination.live) {
@@ -228,12 +278,10 @@ function insertWorklogBlocks(root: string, blocks: WorklogBlock[], options: Work
   }
   if (!options.replay) {
     for (const block of blocks) {
-      const saved = stored.get(block.id);
-      if (saved?.day !== block.day || saved.text !== block.text) {
-        throw new Error("Worklog migration verification failed: " + block.id);
-      }
+      verifyBlock(block, stored.get(block.id));
     }
   }
+  if (options.verifyIntegrity) verifyIntegrity(db, "journal");
   db.exec("COMMIT");
   return { path: live, added: missing.length };
 }

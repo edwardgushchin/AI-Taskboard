@@ -3,13 +3,14 @@ import { test, type TestContext } from "node:test";
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, readdirSync, unlinkSync, existsSync, rmdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as wait } from "node:timers/promises";
+import { gzipSync } from "node:zlib";
 import { boardWorklog, worklogStorage } from "../src/desktop/board-worklog.ts";
-import { migrateWorklog, removeMigratedWorklog } from "../src/cli/worklog-migration.ts";
-import { archiveWorklog, readWorklogBlocks, worklogMonth } from "../src/cli/worklog-sqlite.ts";
+import { migrateWorklog, readProjectWorklog, removeMigratedWorklog } from "../src/cli/worklog-migration.ts";
+import { archiveWorklog, readWorklogBlocks, worklogHash, worklogMonth, writeWorklogBlocks } from "../src/cli/worklog-sqlite.ts";
 import { backgroundWorklog } from "../src/desktop/worklog-background.ts";
 
 function fixture(t: TestContext) {
@@ -32,6 +33,8 @@ test("daily parts migrate and preserve replay, corrections and later imports", t
   const original = legacy("a".repeat(24), "Old result");
   writeFileSync(day, original);
   writeFileSync(join(month, "2026-11-12.part-2.md"), legacy("c".repeat(24), "Part two"));
+  assert.equal(migrateWorklog(root).complete, true);
+  assert.equal(existsSync(day), false);
   const storage = worklogStorage(root);
   const base = {
     threadId: "thread", turnId: "turn_fact_test", stamp: "2026-11-12 19:50 +03:00", role: "executor" as const,
@@ -42,7 +45,6 @@ test("daily parts migrate and preserve replay, corrections and later imports", t
   };
   const saved = storage.persist(base);
   assert.equal(saved.path, join(root, ".tasks", "worklog", "2026-11.sqlite"));
-  assert.equal(readFileSync(day, "utf8"), original);
   assert.equal(storage.persist({ ...base, stamp: "2026-11-13 02:00 +03:00" }).path, saved.path);
   storage.persist({ ...base, turnId: "correction", stamp: "2026-11-13 02:00 +03:00",
     submission: { ...base.submission, entries: [{ ...base.submission.entries[0]!, supersedes: saved.entry_ids }] } });
@@ -51,7 +53,7 @@ test("daily parts migrate and preserve replay, corrections and later imports", t
   mkdirSync(join(root, ".dev-diary", "2026", "11"), { recursive: true });
   writeFileSync(source, legacy("b".repeat(24), "Migrated result"));
   assert.equal(migrateWorklog(root).months[0]?.destination, saved.path);
-  assert.equal(migrateWorklog(root).months[0]?.added, 0);
+  assert.deepEqual(migrateWorklog(root).months, []);
   assert.match(read(root), /Old result[\s\S]*Part two[\s\S]*New verified result[\s\S]*Migrated result/);
   assert.throws(() => storage.persist({ ...base,
     submission: { ...base.submission, entries: [{ ...base.submission.entries[0]!, title: "Same ID, changed text" }] } }), /Conflicting Worklog event identity/);
@@ -79,7 +81,7 @@ test("a blocked background Worklog writer leaves the event loop free and saves t
   assert.ok(!readdirSync(pending).some(name => name.startsWith("worklog-")));
 });
 
-test("migration preserves bytes of blocks, current entries and sources; repeat and conflict", async t => {
+test("migration keeps exact blocks in archives and retains a conflicting source", async t => {
   const root = fixture(t);
   const source = join(root, ".dev-diary");
   mkdirSync(join(source, "2026", "11"), { recursive: true });
@@ -89,7 +91,8 @@ test("migration preserves bytes of blocks, current entries and sources; repeat a
   const first = migrateWorklog(root);
   assert.equal(first.months[0]?.added, 1);
   assert.equal(read(root), text.slice(text.indexOf("\n\n") + 2));
-  assert.equal(migrateWorklog(root).months[0]?.added, 0);
+  assert.equal(existsSync(source), false);
+  assert.deepEqual(migrateWorklog(root).months, []);
   const journal = join(root, ".tasks", "worklog");
   await archiveWorklog(journal, "2026-12");
   const archivePath = join(journal, "2026-11.sqlite.gz");
@@ -98,14 +101,19 @@ test("migration preserves bytes of blocks, current entries and sources; repeat a
     await wait(20);
   }
   assert.equal(existsSync(archivePath), true);
+  mkdirSync(join(source, "2026", "11"), { recursive: true });
+  writeFileSync(path, text.replaceAll("\n", "\r\n"));
   const archived = migrateWorklog(root).months[0];
   assert.equal(archived?.added, 0);
   assert.equal(archived?.destination, archivePath);
-  assert.equal(archived?.sha256, first.months[0]?.sha256);
-  assert.equal(readFileSync(path, "utf8"), text);
+  assert.equal(existsSync(path), false);
   const previous = read(root);
+  assert.equal(previous, text.slice(text.indexOf("\n\n") + 2));
+  mkdirSync(join(source, "2026", "11"), { recursive: true });
   writeFileSync(path, text.replace("Original content", "Conflicting content"));
-  assert.throws(() => migrateWorklog(root), /WORKLOG_ID_CONFLICT/);
+  const conflict = migrateWorklog(root);
+  assert.equal(conflict.complete, false);
+  assert.match(conflict.issues[0]!.message, /WORKLOG_ID_CONFLICT/);
   assert.equal(read(root), previous);
   assert.match(readFileSync(path, "utf8"), /Conflicting content/);
   assert.throws(() => removeMigratedWorklog(root, source), /WORKLOG_ID_CONFLICT/);
@@ -115,6 +123,313 @@ test("migration preserves bytes of blocks, current entries and sources; repeat a
   removeMigratedWorklog(root, source);
   assert.equal(readFileSync(join(source, "unknown.txt"), "utf8"), "keep unknown data");
   assert.equal(read(root), previous);
+});
+
+test("migration preserves the first stored line endings and rejects genuine conflicts", t => {
+  const root = fixture(t);
+  const journal = join(root, ".tasks", "worklog");
+  const dir = join(root, ".dev-diary", "2026", "11");
+  const day = join(dir, "2026-11-12.md");
+  const part = join(dir, "2026-11-12.part-2.md");
+  const id = "a".repeat(24);
+  const secondId = "b".repeat(24);
+  const lf = legacy(id, "Historical result");
+  const crlf = lf.replaceAll("\n", "\r\n");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(day, crlf);
+  writeFileSync(part, lf);
+  const initial = migrateWorklog(root);
+  assert.deepEqual(initial.issues, []);
+  assert.equal(initial.months[0]?.added, 1);
+  assert.equal(existsSync(dir), false);
+  const original = readWorklogBlocks(journal)[0]!;
+  assert.equal(original.text, crlf.slice(crlf.indexOf("\r\n\r\n") + 4));
+
+  const second = legacy(secondId, "New part").split("\n\n").slice(1).join("\n\n");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(day, lf + "\n" + second);
+  const mixed = migrateWorklog(root);
+  assert.deepEqual(mixed.issues, []);
+  assert.equal(mixed.months[0]?.added, 1);
+  assert.deepEqual(readWorklogBlocks(journal), [original, { id: secondId, day: "2026-11-12", text: second }]);
+
+  const conflicting = lf.replace("Original content", "Changed content");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(day, crlf);
+  writeFileSync(part, conflicting);
+  const failed = migrateWorklog(root);
+  assert.equal(failed.complete, false);
+  assert.equal(failed.issues.length, 2);
+  assert.ok(failed.issues.every(issue => issue.message.includes("WORKLOG_ID_CONFLICT")));
+  assert.equal(readFileSync(day, "utf8"), crlf);
+  assert.equal(readFileSync(part, "utf8"), conflicting);
+  writeFileSync(part, lf);
+  assert.equal(migrateWorklog(root).complete, true);
+  assert.equal(existsSync(dir), false);
+  assert.deepEqual(readWorklogBlocks(journal), [original, { id: secondId, day: "2026-11-12", text: second }]);
+});
+
+test("legacy sessions without turns keep one identity across checkout line endings", async t => {
+  const day = "2026-11-12";
+  const filename = day + "--194800--1234567890ab.md";
+  const lf = [
+    "# Codex Worklog",
+    "",
+    "- Started: 2026-11-12T19:48:00+03:00",
+    "- Workspace: `fixture`",
+    "",
+    "## Timeline",
+    "",
+  ].join("\n");
+  const crlf = lf.replaceAll("\n", "\r\n");
+  const stableId = "session-" + worklogHash(lf);
+  const oldId = "session-" + worklogHash(crlf);
+  const cases = [
+    { first: lf, checkout: crlf, id: stableId, previousMigration: false },
+    { first: crlf, checkout: lf, id: stableId, previousMigration: false },
+    { first: crlf, checkout: lf, id: oldId, previousMigration: true },
+  ];
+  for (const { first, checkout, id, previousMigration } of cases) {
+    const root = fixture(t);
+    const journal = join(root, ".tasks", "worklog");
+    const month = join(root, ".dev-diary", "2026", "11");
+    const source = join(month, filename);
+    const expected = [{ id, day, text: first }];
+    if (previousMigration) {
+      mkdirSync(journal);
+      writeWorklogBlocks(journal, expected);
+      await archiveWorklog(journal, "2026-12");
+      assert.equal(existsSync(join(journal, "2026-11.sqlite.gz")), true);
+    } else {
+      mkdirSync(month, { recursive: true });
+      writeFileSync(source, first);
+      const imported = migrateWorklog(root);
+      assert.deepEqual(imported.issues, []);
+      assert.equal(imported.months[0]?.added, 1);
+      assert.equal(existsSync(source), false);
+    }
+    assert.deepEqual(readWorklogBlocks(journal), expected);
+
+    mkdirSync(month, { recursive: true });
+    writeFileSync(source, checkout);
+    const repeated = migrateWorklog(root);
+    assert.equal(repeated.complete, true);
+    assert.deepEqual(repeated.issues, []);
+    assert.equal(repeated.months[0]?.added, 0);
+    assert.equal(existsSync(source), false);
+    assert.deepEqual(readWorklogBlocks(journal), expected);
+  }
+});
+
+test("mixed migration keeps rejected sources and imports historical turn formats across months", async t => {
+  const project = fixture(t);
+  const journal = join(project, ".tasks", "worklog");
+  const worktree = join(project, ".worktrees", "T-0042");
+  const root = join(project, ".dev-diary", "2026", "11");
+  const legacyMonth = join(worktree, ".dev-diary", "2026", "10");
+  for (const dir of [root, legacyMonth]) mkdirSync(dir, { recursive: true });
+
+  const version02 = [
+    "# Codex Worklog", "", "- Начат: 2026-10-31T23:45:17+03:00", "- Проект: `Sample`", "",
+    "## Хронология", "", "### 2026-10-31T23:46+03:00 — Первый ход", "",
+    "- Результат: Пример.", "", "<!-- codex-worklog-turn:3456789abcde1234 -->", "",
+    "### 2026-11-01T00:07+03:00 — Второй ход", "", "- Результат: Ещё пример.", "",
+    "<!-- codex-worklog-turn:486709abcde12345 -->", "",
+  ].join("\n");
+  const version01 = [
+    "# Codex Worklog", "", "- Started: 2026-10-01T07:04:02+00:00", "- Workspace: `Example`", "",
+    "## Timeline", "", "### 07:05 — Older entry", "", "- Outcome: Sample.", "",
+    "<!-- codex-worklog-turn:123456789abcde12 -->", "",
+  ].join("\r\n");
+  writeFileSync(join(legacyMonth, "2026-10-31--234517--001122334455.md"), version02);
+  writeFileSync(join(legacyMonth, "2026-10-01--070402--112233445566.md"), version01);
+  const conflictRoot = join(root, "2026-11-12.md");
+  const conflictWorktree = join(worktree, ".dev-diary", "2026", "11", "2026-11-12.md");
+  mkdirSync(join(worktree, ".dev-diary", "2026", "11"), { recursive: true });
+  const conflictingId = "c".repeat(24);
+  const first = legacy(conflictingId, "First version");
+  const second = legacy(conflictingId, "Second version");
+  writeFileSync(conflictRoot, first);
+  writeFileSync(conflictWorktree, second);
+  const unknown = join(root, "2026-11-12--247000--001122334a55.md");
+  const invalidDay = join(root, "2026-11-31.md");
+  const damaged = join(root, "2026-11-13.md");
+  writeFileSync(unknown, "Unknown");
+  writeFileSync(invalidDay, "Invalid calendar date");
+  writeFileSync(damaged, Buffer.from([0xff]));
+  const valid = join(root, "2026-11-12.part-2.md");
+  const dailyText = legacy("a".repeat(24), "Daily part");
+  writeFileSync(valid, dailyText);
+
+  const result = migrateWorklog(project);
+  assert.equal(result.complete, false);
+  assert.equal(result.issues.length, 5);
+  assert.deepEqual(result.months.map(month => month.verified), [2, 2]);
+  assert.equal(existsSync(valid), false);
+  assert.equal(existsSync(legacyMonth), false);
+  assert.equal(readFileSync(unknown, "utf8"), "Unknown");
+  assert.equal(readFileSync(invalidDay, "utf8"), "Invalid calendar date");
+  assert.deepEqual(readFileSync(damaged), Buffer.from([0xff]));
+  assert.equal(readFileSync(conflictRoot, "utf8"), first);
+  assert.equal(readFileSync(conflictWorktree, "utf8"), second);
+  const secondTurn = version02.indexOf("\n### 2026-11-01") + 1;
+  assert.deepEqual(readProjectWorklog(project), [
+    { day: "2026-10-01", id: "123456789abcde12", text: version01 },
+    { day: "2026-10-31", id: "3456789abcde1234", text: version02.slice(0, secondTurn - 1) },
+    { day: "2026-11-01", id: "486709abcde12345", text: version02.slice(secondTurn) },
+    { day: "2026-11-12", id: "a".repeat(24), text: dailyText.slice(dailyText.indexOf("\n\n") + 2) },
+  ]);
+  const beforeArchive = readWorklogBlocks(journal);
+  await archiveWorklog(journal, "2026-12");
+  const deadline = Date.now() + 6000;
+  const packedMonths = ["2026-10", "2026-11"];
+  while (packedMonths.some(month => existsSync(join(journal, month + ".sqlite"))) && Date.now() < deadline) {
+    await wait(20);
+    await archiveWorklog(journal, "2026-12");
+  }
+  assert.ok(packedMonths.every(month => !existsSync(join(journal, month + ".sqlite"))));
+  assert.equal(existsSync(join(journal, "2026-10.sqlite.gz")), true);
+  assert.equal(existsSync(join(journal, "2026-11.sqlite.gz")), true);
+  assert.deepEqual(readWorklogBlocks(journal), beforeArchive);
+
+  // The operator resolves the conflict and moves the rejected files aside.
+  writeFileSync(conflictWorktree, first);
+  writeFileSync(damaged, legacy("b".repeat(24), "Repaired diary").replaceAll("2026-11-12", "2026-11-13"));
+  unlinkSync(unknown);
+  unlinkSync(invalidDay);
+  assert.equal(migrateWorklog(project).complete, true);
+  assert.equal(existsSync(join(project, ".dev-diary")), false);
+  assert.equal(existsSync(join(worktree, ".dev-diary")), false);
+  assert.equal(existsSync(join(journal, "markdown-backup")), false);
+  assert.equal(readWorklogBlocks(journal).length, 6);
+});
+
+test("migration removes verified Git-tracked Markdown from the root and linked worktrees", t => {
+  const project = fixture(t);
+  const worktree = join(project, ".worktrees", "tracked");
+  const journal = join(project, ".tasks", "worklog");
+  const directory = join(".dev-diary", "2026", "11");
+  const daily = join(directory, "2026-11-12.md");
+  const part = join(directory, "2026-11-12.part-2.md");
+  const unknown = join(directory, "unknown.md");
+  const rootText = legacy("a".repeat(24), "Tracked root");
+  const partText = legacy("b".repeat(24), "Tracked worktree part");
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", args, {
+    cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  git(project, "init", "-q");
+  git(project, "config", "user.name", "Worklog fixture");
+  git(project, "config", "user.email", "worklog@example.invalid");
+  git(project, "commit", "--no-gpg-sign", "--allow-empty", "-qm", "Fixture base");
+  git(project, "worktree", "add", "--detach", worktree, "HEAD");
+  mkdirSync(join(project, directory), { recursive: true });
+  mkdirSync(join(worktree, directory), { recursive: true });
+  writeFileSync(join(project, daily), rootText);
+  writeFileSync(join(worktree, part), partText);
+  writeFileSync(join(worktree, unknown), "Preserve tracked unknown Markdown.\n");
+  git(project, "add", "-f", "--", daily);
+  git(worktree, "add", "-f", "--", part, unknown);
+  git(project, "commit", "--no-gpg-sign", "-qm", "Tracked root diary");
+  git(worktree, "commit", "--no-gpg-sign", "-qm", "Tracked worktree diaries");
+
+  const result = migrateWorklog(project);
+  assert.equal(result.complete, false);
+  assert.deepEqual(result.issues.map(issue => issue.source), [join(".worktrees", "tracked", unknown)]);
+  assert.equal(result.sources.length, 2);
+  assert.ok(result.sources.every(source => source.removed));
+  assert.equal(existsSync(join(project, ".dev-diary")), false);
+  assert.equal(existsSync(join(worktree, part)), false);
+  assert.equal(readFileSync(join(worktree, unknown), "utf8"), "Preserve tracked unknown Markdown.\n");
+  assert.equal(existsSync(join(journal, "markdown-backup")), false);
+  assert.equal(git(project, "show", ":" + daily.replaceAll("\\", "/")).replaceAll("\r\n", "\n"), rootText);
+  assert.equal(git(worktree, "show", ":" + part.replaceAll("\\", "/")).replaceAll("\r\n", "\n"), partText);
+  assert.deepEqual(readProjectWorklog(project), [
+    { id: "a".repeat(24), day: "2026-11-12", text: rootText.slice(rootText.indexOf("\n\n") + 2) },
+    { id: "b".repeat(24), day: "2026-11-12", text: partText.slice(partText.indexOf("\n\n") + 2) },
+  ]);
+
+  const repaired = legacy("c".repeat(24), "Repaired tracked file");
+  const repairedPath = join(directory, "2026-11-12.part-3.md");
+  writeFileSync(join(worktree, repairedPath), repaired);
+  git(worktree, "add", "-f", "--", repairedPath);
+  unlinkSync(join(worktree, unknown));
+  assert.equal(migrateWorklog(project).complete, true);
+  assert.equal(existsSync(join(worktree, ".dev-diary")), false);
+  assert.equal(existsSync(worktree), true);
+  assert.deepEqual(migrateWorklog(project).months, []);
+  assert.equal(readProjectWorklog(project).length, 3);
+});
+
+test("interrupted migration retains its backup until verification and removes it on retry", t => {
+  const project = fixture(t);
+  const month = join(project, ".dev-diary", "2026", "11");
+  const journal = join(project, ".tasks", "worklog");
+  mkdirSync(month, { recursive: true });
+  const source = join(month, "2026-11-12.md");
+  const contents = legacy("1".repeat(24), "Interrupted");
+  writeFileSync(source, contents);
+  const diaryLock = join(month, ".2026-11-12.lock");
+  writeFileSync(diaryLock, "");
+  const backup = join(journal, "markdown-backup", worklogHash(contents) + ".md");
+
+  const migration = new URL("../src/cli/worklog-migration.ts", import.meta.url).href;
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", [
+    'import assert from "node:assert/strict";',
+    'import { readFileSync } from "node:fs";',
+    'import { DatabaseSync } from "node:sqlite";',
+    "const [project, source, backup] = process.argv.slice(1);",
+    "const exec = DatabaseSync.prototype.exec;",
+    "DatabaseSync.prototype.exec = function (sql) {",
+    "  if (sql === 'COMMIT') {",
+    "    assert.deepEqual(readFileSync(source), readFileSync(backup));",
+    "    exec.call(this, sql);",
+    "    process.exit(46);",
+    "  }",
+    "  return exec.call(this, sql);",
+    "};",
+    "const { migrateWorklog } = await import(" + JSON.stringify(migration) + ");",
+    "migrateWorklog(project);",
+  ].join("\n"), project, source, backup], { encoding: "utf8" });
+
+  assert.equal(child.status, 46, child.stderr);
+  assert.equal(readFileSync(source, "utf8"), contents);
+  assert.equal(readFileSync(backup, "utf8"), contents);
+  assert.equal(existsSync(diaryLock), true);
+  writeFileSync(join(journal, "markdown-backup", "." + worklogHash(contents) +
+    ".md.01234567-0123-4123-8123-0123456789ab.tmp"), Buffer.from(contents).subarray(0, 13));
+  const before = readWorklogBlocks(journal);
+  assert.equal(before.length, 1);
+  const result = migrateWorklog(project);
+  assert.equal(result.complete, true);
+  assert.equal(result.months[0]?.added, 0);
+  assert.deepEqual(readWorklogBlocks(journal), before);
+  assert.equal(existsSync(join(project, ".dev-diary")), false);
+  assert.equal(existsSync(join(journal, "markdown-backup")), false);
+});
+
+test("an older receipt does not skip the legacy snapshot and an orphaned migration backup", t => {
+  const project = fixture(t);
+  const journal = join(project, ".tasks", "worklog");
+  const backups = join(journal, "markdown-backup");
+  const snapshots = join(journal, "archive");
+  mkdirSync(backups, { recursive: true });
+  mkdirSync(snapshots);
+  writeFileSync(join(journal, "markdown-migration.json"), JSON.stringify({ version: 1 }));
+
+  const backedUp = legacy("1".repeat(24), "Copy whose original was removed");
+  const snapshot = legacy("2".repeat(24), "Legacy snapshot").replaceAll("2026-11-12", "2026-11-17");
+  writeFileSync(join(backups, worklogHash(backedUp) + ".md"), backedUp);
+  writeFileSync(join(snapshots, "2026-11-17.before-cleanup.md.gz"), gzipSync(snapshot));
+
+  const result = migrateWorklog(project);
+  assert.equal(result.complete, true);
+  assert.equal(existsSync(backups), false);
+  assert.equal(existsSync(snapshots), false);
+  assert.deepEqual(readProjectWorklog(project).map(({ id, day, text }) => [id, day, text]), [
+    ["1".repeat(24), "2026-11-12", backedUp.slice(backedUp.indexOf("\n\n") + 2)],
+    ["2".repeat(24), "2026-11-17", snapshot.slice(snapshot.indexOf("\n\n") + 2)],
+  ]);
 });
 
 test("operation facts survive interruption, missing card, restart and delivery failures without raw data", async t => {
