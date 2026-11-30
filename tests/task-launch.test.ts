@@ -663,6 +663,30 @@ test("the dispatcher rechecks a legacy crash checkpoint before preparing exactly
   assert.equal(f.launched.length, 1);
 });
 
+test("a delayed history recheck leaves an explicitly stopped executor blocked", async () => {
+  const f = fixture("started", undefined, true);
+  const task = f.task;
+  task.status = "blocked";
+  task.blocked = { reason: "Stopped", condition: "Resume explicitly", executorStopped: true };
+  const before = structuredClone(task);
+
+  const result = await f.runtime.launchTask("project", task.id, undefined, false, undefined, undefined,
+    false, false, false, false, { recovery: "stale-client" });
+
+  assert.equal(result.error?.code, "INVALID_TRANSITION");
+  assert.deepEqual(task, before);
+  assert.deepEqual(f.calls.map(({ args }) => args[0]), ["show"]);
+  assert.equal(f.recovery.reads, 0);
+  assert.equal(f.launched.length, 0);
+  assert.ok(f.slots.entries("project").every(entry => entry.kind !== "slot" && entry.kind !== "queue"));
+
+  const resumed = await f.runtime.launchTask("project", task.id, undefined, false, undefined, undefined,
+    false, false, false, false, true);
+  assert.equal(resumed.ok, true);
+  assert.equal(task.status, "in_progress");
+  assert.equal(f.calls.find(({ args }) => args[0] === "resume")?.input.queueExecutor, true);
+});
+
 test("an unconfirmed App Server disconnect blocks duplicate launches and releases the slot", async () => {
   const disconnected = { reason: "The Codex process closed.", disconnected: true, unconfirmed: true };
   const f = fixture("disconnect");

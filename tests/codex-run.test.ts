@@ -37,46 +37,61 @@ test("crash recovery requires the latest exact turn, matching rollout and exclus
   ].map(item => JSON.stringify(item)).join("\n") + "\n";
   const candidate = { id: reference.turnId, status: "interrupted", completedAt: null, itemsView: "full", items: [] };
   for (const scenario of ["crash", "terminal", "writer", "active", "wrong-thread", "other-rollout", "other-latest",
-    "other-client", "missing-rollout", "missing-turn-id", "missing-time-field", "changed-after-resume", "incomplete"]) {
-    writeFileSync(path, scenario === "other-rollout" ? original.replace(reference.threadId, "other-thread") : original);
-    if (scenario === "missing-rollout") rmSync(path);
-    const calls: string[] = [];
-    const thread = { id: reference.threadId, path };
-    const request = async <R>(method: string, params: object): Promise<R> => {
-      calls.push(method);
-      switch (method) {
-        case "thread/read":
-          return { thread: scenario === "wrong-thread" ? { ...thread, id: "another" } : thread } as R;
-        case "thread/resume":
-          if (scenario === "writer") throw new Error("already has an active writer");
-          return { thread: { ...thread, status: { type: "idle" } } } as R;
-        case "thread/turns/list": {
-          const newest = scenario === "other-latest" ||
-            (scenario === "changed-after-resume" && calls.includes("thread/resume"));
-          const turn = {
-            ...candidate,
-            completedAt: scenario === "terminal" ? 123 : scenario === "missing-time-field" ? undefined : null,
-            status: scenario === "active" ? "inProgress" : "interrupted",
-            itemsView: scenario === "incomplete" ? "summary" : "full",
-            items: scenario === "other-client" ? [{ type: "userMessage", clientId: "another" }] : [],
-          };
-          const data = newest ? [{ ...candidate, id: "another" }, turn] : [turn];
-          return { data: data.slice(0, (params as { limit: number }).limit) } as R;
+    "other-client", "missing-rollout", "missing-turn-id", "missing-time-field", "changed-after-resume", "incomplete",
+    "crash-with-steering", "terminal-with-steering", "terminal-foreign-origin", "crash-foreign-origin",
+    "crash-legacy-origin", "terminal-without-turn-id", "terminal-steering-without-turn-id"]) {
+    await t.test(scenario, async () => {
+      writeFileSync(path, scenario === "other-rollout" ? original.replace(reference.threadId, "other-thread") : original);
+      if (scenario === "missing-rollout") rmSync(path);
+      const calls: string[] = [];
+      const terminal = scenario.startsWith("terminal");
+      const foreign = scenario.includes("foreign-origin") || scenario === "other-client";
+      const withMessages = foreign || scenario.includes("steering") || scenario.endsWith("without-turn-id") ||
+        scenario === "crash-legacy-origin";
+      const originalClient = foreign || scenario === "terminal-steering-without-turn-id" ? "another" : reference.clientId;
+      const items = withMessages ? [
+        { type: "userMessage", clientId: scenario === "crash-legacy-origin" ? undefined : originalClient },
+        { type: "userMessage", clientId: foreign || scenario === "terminal-steering-without-turn-id" ? reference.clientId : "steering" },
+      ] : [];
+      const thread = { id: reference.threadId, path };
+      const request = async <R>(method: string, params: object): Promise<R> => {
+        calls.push(method);
+        switch (method) {
+          case "thread/read":
+            return { thread: scenario === "wrong-thread" ? { ...thread, id: "another" } : thread } as R;
+          case "thread/resume":
+            if (scenario === "writer") throw new Error("already has an active writer");
+            return { thread: { ...thread, status: { type: "idle" } } } as R;
+          case "thread/turns/list": {
+            const newest = scenario === "other-latest" ||
+              (scenario === "changed-after-resume" && calls.includes("thread/resume"));
+            const turn = {
+              ...candidate,
+              completedAt: terminal ? 123 : scenario === "missing-time-field" ? undefined : null,
+              status: scenario === "active" ? "inProgress" : "interrupted",
+              itemsView: scenario === "incomplete" ? "summary" : "full",
+              items,
+            };
+            const data = newest ? [{ ...candidate, id: "another" }, turn] : [turn];
+            return { data: data.slice(0, (params as { limit: number }).limit) } as R;
+          }
+          default:
+            throw new Error("Unexpected RPC: " + method);
         }
-        default:
-          throw new Error("Unexpected RPC: " + method);
+      };
+      const saved = scenario === "missing-turn-id" || scenario.endsWith("without-turn-id")
+        ? { ...reference, turnId: undefined } : reference;
+      const result = confirmExecutorTurn(request, saved, AbortSignal.timeout(2000), () => {}, true);
+      const crash = ["crash", "crash-with-steering", "crash-legacy-origin"].includes(scenario);
+      if (crash || ["terminal", "terminal-with-steering", "terminal-without-turn-id"].includes(scenario)) {
+        assert.equal(await result, crash ? "crashed" : "terminal", scenario);
+        assert.equal(readFileSync(path, "utf8"), original);
+      } else {
+        await assert.rejects(result, Error, scenario);
       }
-    };
-    const saved = scenario === "missing-turn-id" ? { ...reference, turnId: undefined } : reference;
-    const result = confirmExecutorTurn(request, saved, AbortSignal.timeout(2000), () => {}, true);
-    if (scenario === "crash" || scenario === "terminal") {
-      assert.equal(await result, scenario === "crash" ? "crashed" : "terminal", scenario);
-      assert.equal(readFileSync(path, "utf8"), original);
-    } else {
-      await assert.rejects(result, Error, scenario);
-    }
-    assert.equal(calls.includes("thread/resume"), ["crash", "writer", "changed-after-resume"].includes(scenario), scenario);
-    assert.ok(calls.every(method => method !== "turn/start"), scenario);
+      assert.equal(calls.includes("thread/resume"), crash || ["writer", "changed-after-resume"].includes(scenario), scenario);
+      assert.ok(calls.every(method => method !== "turn/start"), scenario);
+    });
   }
 });
 

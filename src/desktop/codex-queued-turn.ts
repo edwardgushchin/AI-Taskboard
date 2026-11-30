@@ -20,6 +20,17 @@ type Request = <R>(method: string, params: object) => Promise<R>;
 export type TurnReference = { threadId: string; clientId: string; turnId?: string };
 export type RolloutEvidence = { path: string; stamp: string | undefined };
 
+function matchesQueuedRequest(turn: SavedTurn, queued: Pick<TurnReference, "clientId" | "turnId">) {
+  if (queued.turnId && turn.id !== queued.turnId) return false;
+  // Later user messages in this turn can have their own IDs from turn/steer.
+  const origin = Array.isArray(turn.items) ? turn.items.find(item => item.type === "userMessage") : undefined;
+  if (!queued.turnId) return origin?.clientId === queued.clientId;
+  if (origin?.clientId && origin.clientId !== queued.clientId) {
+    throw new Error("The queued turn belongs to another client request.");
+  }
+  return true;
+}
+
 export function rolloutStamp(path: string) {
   const stat = statSync(path, { throwIfNoEntry: false });
   if (stat?.isFile()) return [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(":");
@@ -40,9 +51,7 @@ export async function findQueuedTurn(request: Request,
         if (!completeItems && (queued.requireCompletion || turn.id !== queued.turnId)) {
           throw new Error("Codex returned incomplete turn history.");
         }
-        const matches = queued.turnId ? turn.id === queued.turnId :
-          turn.items.some(item => item.type === "userMessage" && item.clientId === queued.clientId);
-        if (matches) {
+        if (matchesQueuedRequest(turn, queued)) {
           if (queued.requireCompletion && turn.status !== "inProgress" && !Number.isFinite(turn.completedAt)) {
             throw new Error("Codex has not confirmed the queued turn's completion.");
           }
@@ -102,9 +111,8 @@ export async function confirmExecutorTurn(request: Request, reference: TurnRefer
     return data[0];
   };
   const isCrash = (turn: SavedTurn | undefined) => Boolean(reference.turnId && turn &&
-    turn.id === reference.turnId && turn.itemsView === "full" && Array.isArray(turn.items) &&
-    turn.status === "interrupted" && turn.completedAt === null &&
-    !turn.items.some(item => item.type === "userMessage" && item.clientId && item.clientId !== reference.clientId));
+    turn.itemsView === "full" && Array.isArray(turn.items) && turn.status === "interrupted" &&
+    turn.completedAt === null && matchesQueuedRequest(turn, reference));
   if (allowCrashRecovery && path && isAbsolute(path) && isCrash(await latest()) &&
       await rolloutStartedTurn(path, reference, signal)) {
     // A separate, read-only App Server can report a live writer's turn as

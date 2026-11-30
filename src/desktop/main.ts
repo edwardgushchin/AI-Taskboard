@@ -6740,11 +6740,22 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       : known ? { ok: true, data: known }
         : await callCli<LaunchState>(project, ["show", id, "--compact"], { launchDetails: true });
     if (!current.ok) return current;
+    if (manual && !newThread && (queuedRevision === undefined || manualRecovery)) {
+      const task = current.data;
+      const pending = agentSlots.entries(project).find(entry => matchesQueuedExecutor(entry, task));
+      if (manualRecovery && (!pending || (pending.turnRequest?.clientId ?? pending.id) !== manualRecovery ||
+          !turnRecoveryExhausted(pending))) {
+        return cliFailure("INVALID_TRANSITION", t("ui.reopen_the_current_task_before_retrying_d2ee7142"));
+      }
+      queuedRevision = pending?.revision;
+      queued = queuedRevision !== undefined;
+    }
     if (current.data.status === "blocked" && current.data.blocked?.unconfirmedTurn) {
       return cliFailure("INVALID_TRANSITION", current.data.blocked.condition);
     }
     if (agentSlots.entries(project).some(entry => entry.task === id && entry.stoppedTurn)) {
       const condition = t("ui.write_probe_recovery_condition");
+      if (manualRecovery) return cliFailure("INVALID_TRANSITION", condition);
       const blocked = await callCli<LaunchState>(project, ["block", id, "--compact"], {
         revision: current.data.revision, reason: t("ui.executor_turn_unconfirmed"), condition, unconfirmedTurn: true,
       });
@@ -6771,16 +6782,6 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         });
       }
       if ((quotaWait || boardBudgetFailure(project)) && !signal.aborted) return current;
-    }
-    if (manual && !newThread && (queuedRevision === undefined || manualRecovery)) {
-      const task = current.data;
-      const pending = agentSlots.entries(project).find(entry => matchesQueuedExecutor(entry, task));
-      if (manualRecovery && (!pending || (pending.turnRequest?.clientId ?? pending.id) !== manualRecovery ||
-          !turnRecoveryExhausted(pending))) {
-        return cliFailure("INVALID_TRANSITION", t("ui.reopen_the_current_task_before_retrying_d2ee7142"));
-      }
-      queuedRevision = pending?.revision;
-      queued = queuedRevision !== undefined;
     }
     if (discussionReturn !== undefined && current.data.discussionReturn !== discussionReturn) {
       return cliFailure("INVALID_TRANSITION", "This discussion return is no longer waiting to launch.");
