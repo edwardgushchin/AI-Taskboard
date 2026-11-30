@@ -7,7 +7,7 @@ import { release } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { runtimeEntries, registerRuntime } from "../src/desktop/board-runtime.ts";
+import { runtimeEntries, registerRuntime, runtimeTransaction } from "../src/desktop/board-runtime.ts";
 import { CodexResponseTimeout } from "../src/desktop/codex-chat.ts";
 import { readManagerHistory } from "../src/desktop/manager-history.ts";
 import { codexLimitSnapshot } from "../src/desktop/provider-limits.ts";
@@ -462,6 +462,47 @@ async function run() {
   assert.equal(runtimeEntries(board).filter(entry => entry.task?.startsWith("manager:")).length, 0);
   assert.equal(BrowserWindow.getAllWindows().length, 1);
   pass("Ходы освободили блокировку диалога, закрытое окно освободило подписку, временные контексты сняты.");
+
+  await verifyExternalWriterRelease(wide);
+}
+
+async function verifyExternalWriterRelease(window) {
+  const writerId = "10000000-0000-4000-8000-000000000043";
+  const draft = "Реплика после освобождения диалога другим процессом";
+  const startedAt = Date.now();
+  // Keep the writer attributed to the live Node process that launched Electron.
+  const writer = { id: writerId, owner: process.ppid, kind: "task", task: "manager:dialogue", startedAt,
+    state: { id: writerId, phase: "running", startedAt, lane: "chat" } };
+  const releaseWriter = () => runtimeTransaction(board, entries => {
+    const index = entries.findIndex(entry => entry.id === writerId);
+    if (index >= 0) entries.splice(index, 1);
+  });
+  globalThis.suspendQueuePoll = false;
+  runtimeTransaction(board, entries => {
+    entries.push(writer);
+  });
+  try {
+    await eventually(() => evaluate(window, `frame.managerBusy && frame.managerRun?.id === ${JSON.stringify(writerId)}`),
+      "состояние внешнего писателя в окне");
+    await submit(window, draft);
+    const job = await eventually(async () => (await queue(window)).find(entry => entry.draft === draft),
+      "сохранение реплики при занятом диалоге");
+    await globalThis.queueFixture.openBoard(window, otherBoard);
+    await ready(window, otherBoard);
+    assert.ok(await evaluate(window, `boardViews.get(${JSON.stringify(board)})?.composer[0]` +
+      ` && frame.activeAgents.details.some(board => board.path === ${JSON.stringify(board)} && board.managerBusy)`));
+    assert.ok(!requests.some(request => request.id === job.id));
+    releaseWriter();
+    await eventually(() => requests.some(request => request.id === job.id),
+      "запуск сохранённой реплики " + job.id + " на неактивной вкладке без возврата к ней", 60_000);
+    await eventually(async () => !dialogueWriter() && !(await queue(window)).length,
+      "сохранение ответа и освобождение диалога на неактивной вкладке");
+    const messages = readManagerHistory(board, null, "chat").turns.flatMap(turn => turn.messages);
+    assert.equal(messages.filter(message => message.clientId === job.id).length, 1);
+    pass("Реплика " + job.id + " доставлена один раз на неактивной вкладке после освобождения внешнего писателя.");
+  } finally {
+    releaseWriter();
+  }
 }
 
 function saveReport() {
