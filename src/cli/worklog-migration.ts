@@ -21,9 +21,9 @@ const backupName = /^([0-9a-f]{64})\.md(?:\.gz)?$/;
 const temporaryBackupName = /^\.([0-9a-f]{64}\.md(?:\.gz)?)\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.tmp$/;
 const diaryLockName = /^\.(\d{4}-\d{2}-\d{2})\.lock$/;
 const times = "(?:[01]\\d|2[0-3]):[0-5]\\d";
-const dailyTime = new RegExp("^##[ \\t]+(\\d{4}-\\d{2}-\\d{2}) " + times + " [+-]" + times + " — ");
-// Recognize an attempted timestamp before allowing a historical title.
-const dailyTimePrefix = /^##[^\S\r\n]+(?:\d{4}[-/](?:\d|[\da-z]{1,2}[-/])|[\da-z]{4}[-/]\d{1,2}[-/]\d{1,2}\b|\d{1,2}:)/i;
+const dailyHeading = /^##([^\S\r\n\u2028\u2029]+)([^\r\n\u2028\u2029]*)/gm;
+const dailyTime = new RegExp("^(\\d{4}-\\d{2}-\\d{2}) " + times + " [+-]" + times + " — ");
+const dailyTimePrefix = /^(?:\d{4}[-/](?:\d|[\da-z]{1,2}[-/])|[\da-z]{4}[-/]\d{1,2}[-/]\d{1,2}\b|\d{1,2}:)/i;
 const sessionStart = new RegExp(
   "^# Codex Worklog\\r?\\n\\r?\\n- (?:Started|Начат): (\\d{4}-\\d{2}-\\d{2})T(" +
   times + "):([0-5]\\d)(?:[+-]" + times + "|Z)\\r?$", "m",
@@ -123,13 +123,17 @@ function parseDiary(bytes: Buffer, diary: Diary): WorklogBlock[] {
   const header = /^# Codex Worklog — (\d{4}-\d{2}-\d{2})\r?\n/.exec(text);
   const date = header?.[1];
   if (!diary.session && date && validDay(date) && (!diary.day || date === diary.day)) {
-    return parseBlocks(text, header![0].length, /^##[ \t]+/gm, dailyMarker, block => {
-      const stamp = dailyTime.exec(block);
-      if (stamp?.[1] === date) return date;
-      if (stamp || dailyTimePrefix.test(block)) {
+    return parseBlocks(text, header![0].length, dailyHeading, dailyMarker, (block, heading) => {
+      const [, separator, title] = heading;
+      const allowedSeparator = /^[ \t]+$/.test(separator!);
+      const stamp = dailyTime.exec(title!);
+      if (allowedSeparator && stamp?.[1] === date) return date;
+      // Ignore spaces around punctuation only when detecting a possible timestamp.
+      const candidate = title!.replace(/\s*([-/:])\s*/g, "$1");
+      if (stamp || dailyTimePrefix.test(candidate)) {
         throw new InvalidDailyTimestamp("Invalid Worklog entry timestamp");
       }
-      if (!/^##[ \t]+\S/.test(block) || [...block.matchAll(dailySessionMarker)].length !== 1) {
+      if (!allowedSeparator || !title || [...block.matchAll(dailySessionMarker)].length !== 1) {
         throw new Error("Unrecognized Worklog entry without a timestamp");
       }
       return date;
@@ -162,7 +166,7 @@ function parseDiary(bytes: Buffer, diary: Diary): WorklogBlock[] {
 }
 
 function parseBlocks(text: string, headerEnd: number, heading: RegExp, marker: RegExp,
-  dateOf: (block: string) => string, path: string): WorklogBlock[] {
+  dateOf: (block: string, heading: RegExpMatchArray) => string, path: string): WorklogBlock[] {
   heading.lastIndex = headerEnd;
   const headings = text.matchAll(heading);
   let current = headings.next().value;
@@ -171,12 +175,13 @@ function parseBlocks(text: string, headerEnd: number, heading: RegExp, marker: R
   }
   const blocks: WorklogBlock[] = [];
   while (current) {
-    const start = current.index;
+    const matchedHeading = current;
+    const start = matchedHeading.index;
     current = headings.next().value;
     // Trailing blank lines are diary separators. Preserve all other block text.
     const block = text.slice(start, current?.index ?? text.length).replace(/(?<=\n)(?:[ \t]*\r?\n)+$/, "");
     const identities = [...block.matchAll(marker)];
-    const day = dateOf(block);
+    const day = dateOf(block, matchedHeading);
     if (identities.length !== 1 || !validDay(day)) {
       throw new Error("Unrecognized Worklog block in " + basename(path));
     }

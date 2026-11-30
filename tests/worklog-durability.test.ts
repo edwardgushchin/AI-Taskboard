@@ -618,6 +618,10 @@ test("an invalid daily timestamp or incomplete historical markers preserve the w
   const cases = [
     ["timestamp", second.replace(original, "## 2026-11-13 19:48 +03:00 — Wrong date")],
     ["timestamp", second.replace(original, "##  2026-11-13 19:48 +03:00 — Wrong date")],
+    ["timestamp", second.replace(original, "## 2026- 11-13 19:48 +03:00 — Wrong date")],
+    ["timestamp", second.replace(original, "## 2026 -11 - 13 19:48 +03:00 — Wrong date")],
+    ["timestamp", second.replace(original, "##\u00a02026-11-12 19:48 +03:00 — Invalid separator")],
+    ["timestamp", second.replace(original, "##\u00a02026- 11-13 19:48 +03:00 — Both defects")],
     ["timestamp", second.replace(original, "##\t2026-11-13 19:48 +03:00 — Wrong date")],
     ["timestamp", second.replace(original, "## \u00a02026-11-13 19:48 +03:00 — Invalid separator")],
     ["timestamp", second.replace(original, "## 2026-11-12 19:4x +03:00 — Damaged time")],
@@ -632,8 +636,9 @@ test("an invalid daily timestamp or incomplete historical markers preserve the w
     const contents = Buffer.from((prefix + block).replaceAll("\n", "\r\n"));
     writeFileSync(file, contents);
     const result = migrateWorklog(project);
-    assert.equal(result.complete, false);
-    assert.equal(result.issues[0]?.reason, reason);
+    const heading = block.split("\n", 1)[0];
+    assert.equal(result.complete, false, heading);
+    assert.equal(result.issues[0]?.reason, reason, heading);
     assert.deepEqual(readFileSync(file), contents);
     assert.deepEqual(readProjectWorklog(project), []);
   }
