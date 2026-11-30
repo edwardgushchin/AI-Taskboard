@@ -22,6 +22,7 @@ const markdown = new MarkdownIt({ html: true });
 const rulesVersion = /^<!-- ai-taskboard:rules-version:([a-f0-9]{64}) -->$/m;
 type ProjectRule = { text: string; enabled: boolean; separator?: string };
 type ProjectRulesInput = { text?: unknown; rules?: unknown; revision: unknown };
+type RulesPublication = ProjectRule[] | { rules: ProjectRule[]; requests: string[] };
 
 function section(source: string, markers: typeof sections.rules) {
   const code = markdown.parse(source, {}).filter(token => token.type === "fence" || token.type === "code_block");
@@ -152,12 +153,15 @@ function rulesStorage(root: string) {
   return join(root, ".tasks", "project-rules.json");
 }
 
-function savedRules(root: string, source: string, text: string) {
-  const version = versionOf(source);
+function publishedRules(root: string, version: string | undefined): RulesPublication | undefined {
   const path = rulesStorage(root);
-  if (!version || !exists(path)) return splitRules(text);
+  if (!version || !exists(path)) return undefined;
   directory(join(root, ".tasks"));
-  const rules = (readJson(path) as Record<string, ProjectRule[]>)[version];
+  return (readJson(path) as Record<string, RulesPublication>)[version];
+}
+
+function savedRules(text: string, publication: RulesPublication | undefined) {
+  const rules = Array.isArray(publication) ? publication : publication?.rules;
   if (!rules) return splitRules(text);
   if (enabledText(rules) === text || enabledText(rules, true) === text) return rules;
   return [...splitRules(text), ...rules.filter(rule => !rule.enabled)];
@@ -165,7 +169,7 @@ function savedRules(root: string, source: string, text: string) {
 
 function rulesState(root: string, { source, revision }: ReturnType<typeof load>) {
   const text = readRules(source) ?? "";
-  return { text, revision, rules: savedRules(root, source, text) };
+  return { text, revision, rules: savedRules(text, publishedRules(root, versionOf(source))) };
 }
 
 export function readBoardProjectRules(root: string) {
@@ -214,11 +218,26 @@ export function writeBoardProjectRules(root: string, input?: ProjectRulesInput) 
 }
 
 /** Call under the same project rules lock as settings saves. */
+export function appendBoardProjectRule(root: string, text: string, authorization: string) {
+  const current = load(root);
+  const version = versionOf(current.source);
+  const publication = publishedRules(root, version);
+  const request = sha256(Buffer.from(normalize(authorization)));
+  if (!Array.isArray(publication) && publication?.requests.includes(request)) {
+    return { added: false };
+  }
+  const rules = savedRules(readRules(current.source) ?? "", publication);
+  rules.push({ text: normalize(text), enabled: true });
+  writeRules(root, current, rules, false, true, true, request);
+  return { added: true };
+}
+
+/** Call under the same project rules lock as settings saves. */
 export function migrateBoardProjectRules(root: string, detachLink = true) {
   const current = load(root);
   const { source, link } = current;
   const managed = readRules(source) ?? "";
-  const rules = savedRules(root, source, managed);
+  const rules = savedRules(managed, publishedRules(root, versionOf(source)));
   const existingRules = section(source, sections.rules);
   const blocks = [section(source, sections.workflow), existingRules]
     .filter(block => block !== undefined).sort((a, b) => a.start - b.start);
@@ -255,7 +274,7 @@ export function migrateBoardProjectRules(root: string, detachLink = true) {
 }
 
 function writeRules(root: string, current: ReturnType<typeof load>, rules: ProjectRule[],
-  migrate: boolean, detachLink: boolean, persistList: boolean) {
+  migrate: boolean, detachLink: boolean, persistList: boolean, request?: string) {
   const { entry, path, link, source, revision } = current;
   const workflowBlock = section(source, sections.workflow);
   const rulesBlock = section(source, sections.rules);
@@ -266,8 +285,14 @@ function writeRules(root: string, current: ReturnType<typeof load>, rules: Proje
   if (Object.values(sections).some(markers => section(text, markers))) {
     throw new TaskboardError("INVALID_INPUT", "Project rules cannot contain AI Taskboard section markers on their own lines.");
   }
-  const version = persistList && rules.length ? sha256(Buffer.from(JSON.stringify(rules))) : undefined;
   const previousVersion = versionOf(source);
+  const previous = publishedRules(root, previousVersion);
+  const previousRequests = Array.isArray(previous) ? [] : previous?.requests ?? [];
+  // Publish the receipt with the rules so a failed replacement never consumes the request.
+  const requests = request === undefined ? previousRequests : [...previousRequests, request];
+  const publication = requests.length ? { rules, requests } : rules;
+  const version = requests.length || (persistList && rules.length)
+    ? sha256(Buffer.from(JSON.stringify(publication))) : undefined;
   const newline = source.match(/\r\n|\n/)?.[0] ?? "\n";
   let updated = migrate ? "" : source;
   for (const [markers, content] of [
@@ -292,10 +317,9 @@ function writeRules(root: string, current: ReturnType<typeof load>, rules: Proje
   if (version && version !== previousVersion) {
     const storage = rulesStorage(root);
     directory(join(root, ".tasks"), true);
-    const previous = previousVersion && exists(storage)
-      ? (readJson(storage) as Record<string, ProjectRule[]>)[previousVersion] : undefined;
     // Keep the published version readable if replacing AGENTS.md fails or is interrupted.
-    writeJson(storage, { ...(previous && previousVersion ? { [previousVersion]: previous } : {}), [version]: rules });
+    writeJson(storage, { ...(previous && previousVersion ? { [previousVersion]: previous } : {}),
+      [version]: publication });
   }
 
   const bytes = Buffer.from(updated);
