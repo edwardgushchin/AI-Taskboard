@@ -1,5 +1,5 @@
 import { taskReviewMode, member, object, strings, text, number, record, requireRevision, requireState, reviewsAcceptanceRepair, TaskboardError, usesIndependentReviewer } from "./model.ts";
-import type { BoardSettings, ExpertPhase, SkillCheck, StageOutputSchema, Task, TaskEvent } from "./model.ts";
+import type { BoardSettings, ExpertPhase, ReviewSkillAttempt, SkillCheck, StageOutputSchema, Task, TaskEvent } from "./model.ts";
 import type { BoardStore } from "./storage.ts";
 import { exists } from "./storage.ts";
 import { resolveCommit } from "./git.ts";
@@ -332,11 +332,22 @@ export function expertStagesStatus(task: Task, phase: Phase, targetHead?: string
   });
 }
 
-export function requireExpertResults(task: Task, phase: Phase, targetHead?: string | null) {
-  requireSkillProof(task, phase, undefined, targetHead);
+export function requireExpertResults(task: Task, phase: Phase, targetHead?: string | null, attempt?: ReviewSkillAttempt) {
+  requireSkillProof(task, phase, undefined, targetHead, attempt?.agentId, attempt?.sessionId);
   const pending = expertStagesStatus(task, phase, targetHead).filter(stage => stage.state !== "done");
   if (pending.length) throw new TaskboardError("EXPERT_STAGES_INCOMPLETE",
     "Record the required results for " + pending.map(stage => stage.address).join(", ") + " before finishing this phase.");
+}
+
+export function requireIndependentReviewResults(task: Task, targetHead: string | null, input: unknown) {
+  if (!task.expertTeam?.review?.skills?.length) return requireExpertResults(task, "review", targetHead);
+  const attempt = task.history.slice(stageEpoch(task, "review") + 1).findLast(event => event.expertReviewAttempt)?.expertReviewAttempt;
+  const supplied = input as Partial<ReviewSkillAttempt> | null | undefined;
+  if (!attempt || attempt.revision !== task.revision || attempt.targetHead !== targetHead ||
+      supplied?.agentId !== attempt.agentId || supplied?.sessionId !== attempt.sessionId) {
+    throw new TaskboardError("SKILL_USE_REQUIRED", "Use the current independent review attempt to verify the assigned skill actions.");
+  }
+  requireExpertResults(task, "review", targetHead, attempt);
 }
 
 export function requireSkillProof(task: Task, phase: Phase, key?: string, targetHead?: string | null, agentId?: string, sessionId?: string) {

@@ -338,11 +338,13 @@ export type PendingReviewDecision = {
   reviewModeVersion?: number;
   reviewDecision: number;
   retryAfter: number;
+  reviewAttempt?: import("../cli/model.ts").ReviewSkillAttempt;
   reviewerUsage?: import("../cli/token-usage.ts").TokenUsageReport;
 };
 export type ReviewedSubmission = Pick<TaskReview, "targetHead" | "submitted" | "mergeBase" | "description" | "criteria" | "artifacts"> & {
   snapshot?: string;
   report: ReviewReport;
+  reviewAttempt?: PendingReviewDecision["reviewAttempt"];
   pendingDecision?: PendingReviewDecision;
 };
 type ReviewRunner = (settings: BoardAgentSettings | null | undefined, context: string,

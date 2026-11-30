@@ -16,6 +16,7 @@ import { managerInbox } from "../src/cli/task-messages.ts";
 import { callCli } from "../src/desktop/cli.ts";
 import { turnControl } from "../src/desktop/codex-rpc.ts";
 import { leadSkillInstructions, phaseStageReporter, watchTeamMail } from "../src/desktop/expert-tools.ts";
+import { registerReviewSkillAttempt } from "../src/desktop/skill-evidence.ts";
 import { readStageRunHistory } from "../src/desktop/stage-run-history.ts";
 import type { RunActivity, Task } from "../src/cli/model.ts";
 
@@ -1002,6 +1003,8 @@ for (const mode of ["reviewer", "manager"] as const) {
     await errorCode(callCli(f.root, ["accept", task.id], { revision: submitted.revision }), "SKILL_USE_REQUIRED");
     const reviewing = phaseStageReporter(f.root, "review", mode === "reviewer" ? task.id : undefined, null);
     const reviewerId = mode + "-thread";
+    const reviewAttempt = { agentId: reviewerId, sessionId: reviewing.sessionId };
+    if (mode === "reviewer") registerReviewSkillAttempt(f.root, task.id, null, reviewAttempt);
     if (mode === "manager") {
       observe(reviewing, reviewerId, { ...action("task_review", { id: "other" }, "read-other"), server: "ai_taskboard" }, reviewerId);
       await errorCode(reviewing.verify({ ...decision, id: task.id }), "REVIEW_REQUIRED");
@@ -1013,7 +1016,25 @@ for (const mode of ["reviewer", "manager"] as const) {
     begin(reviewing, reviewerId, reviewAction, reviewerId);
     observe(reviewing, reviewerId, reviewAction, reviewerId);
     assert.ok((await reviewing.verify({ ...decision, id: task.id })).ok);
-    await ready(finish, { ...decision, ...actor }, task.id);
+    if (mode === "reviewer") {
+      await errorCode(callCli(f.root, [finish, task.id], decision), "SKILL_USE_REQUIRED");
+      const rerun = phaseStageReporter(f.root, "review", task.id, null);
+      const currentAttempt = { agentId: reviewerId, sessionId: rerun.sessionId };
+      registerReviewSkillAttempt(f.root, task.id, null, currentAttempt);
+      await errorCode(callCli(f.root, [finish, task.id], { ...decision, reviewAttempt }), "SKILL_USE_REQUIRED");
+      await errorCode(callCli(f.root, [finish, task.id], { ...decision, reviewAttempt: currentAttempt }), "SKILL_USE_REQUIRED");
+      await errorCode(callCli(f.root, ["request-changes", task.id], {
+        ...decision, actor: "reviewer", reason: "Invalid reuse", reviewAttempt: currentAttempt,
+      }), "SKILL_USE_REQUIRED");
+      const repeated = { ...reviewAction, id: "reviewed-again" };
+      begin(rerun, reviewerId, repeated, reviewerId);
+      observe(rerun, reviewerId, repeated, reviewerId);
+      assert.ok((await rerun.verify({ revision: submitted.revision })).ok);
+      await ready(finish, { ...decision, reviewAttempt: currentAttempt }, task.id);
+      await ready(finish, { ...decision, reviewAttempt: currentAttempt }, task.id);
+    } else {
+      await ready(finish, { ...decision, ...actor }, task.id);
+    }
     const historyAfterReview = f.run(store => store.card(task.id).history);
     assert.deepEqual(historyAfterReview.flatMap(event => {
       const skill = event.expertSkill;
@@ -1030,6 +1051,7 @@ for (const mode of ["reviewer", "manager"] as const) {
       ["work", "verify", "qa-engineer", "child", { [stageSkill]: "command" }],
       ["work", undefined, work.lead, "lead", { [workSkill]: "correct" }],
       ["review", undefined, review.lead, reviewerId, { [reviewSkill]: "reviewed" }],
+      ...(mode === "reviewer" ? [["review", undefined, review.lead, reviewerId, { [reviewSkill]: "reviewed-again" }]] : []),
     ]);
   });
 }

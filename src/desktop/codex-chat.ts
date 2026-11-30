@@ -32,10 +32,11 @@ import type { ChatSettings, ChatUsage, ExpertPhase, Task } from "../cli/model.ts
 import type { Expert } from "../cli/experts.ts";
 import { CodexTokenUsage, type UsageWriter } from "./codex-token-usage.ts";
 import { runActivity, runLog } from "./run-activity.ts";
-import type { RunActivity } from "../cli/model.ts";
+import type { ReviewSkillAttempt, RunActivity } from "../cli/model.ts";
 import type { TokenUsageReport } from "../cli/token-usage.ts";
 import { managerCliContext, probeManagerCli } from "./manager-cli.ts";
 import { expertCommands, executorExpertTools, leadInstructions, leadSkillInstructions, phaseStageReporter, subagentInstructions, watchTeamMail } from "./expert-tools.ts";
+import { registerReviewSkillAttempt } from "./skill-evidence.ts";
 import type { WindowsGuiEvidence } from "./windows-gui.ts";
 
 interface ModelEntry {
@@ -196,9 +197,10 @@ export async function reviewWithCodex(profile: string, project: string, settings
   context: string, tools: object[], runAction: RunAction, signal: AbortSignal,
   onTokenUsage: UsageWriter, taskId?: string,
   onActivity?: (items: RunActivity[]) => void, plan?: ExpertPhase, targetHead?: string | null, submissionSequence = 0,
-  reviewThread?: ReviewThread) {
+  reviewThread?: ReviewThread, onAttempt?: (attempt: ReviewSkillAttempt) => void) {
   let usage: TokenUsageReport | undefined;
   let stopMail: (() => void) | undefined;
+  let attempt: ReviewSkillAttempt | undefined;
   const worklog = boardWorklog(project, "reviewer", taskId);
   const stages = taskId && plan ? phaseStageReporter(project, "review", taskId, targetHead) : undefined;
   const lead = plan?.lead ? await callCli<Expert[]>(project, ["expert-context"], { ids: [plan.lead] }) : undefined;
@@ -215,7 +217,15 @@ export async function reviewWithCodex(profile: string, project: string, settings
     role: "reviewer" as const, settings, tools, signal, onActivity,
     specialistDelegation: Boolean(plan?.stages.length),
     onControl: taskId ? (control: AgentControl) => { stopMail = watchTeamMail(project, taskId, control, "reviewer", submissionSequence); } : undefined,
-    observeProvider: stages?.observe, onProviderReady: stages?.bind, stageReporter: stages, reviewThread,
+    observeProvider: stages?.observe,
+    onProviderReady: stages && ((request: Parameters<typeof stages.bind>[0], agentId: string) => {
+      stages.bind(request, agentId);
+      if (taskId && plan?.skills?.length) {
+        attempt = { agentId, sessionId: stages.sessionId };
+        registerReviewSkillAttempt(project, taskId, targetHead ?? null, attempt);
+      }
+    }),
+    stageReporter: stages, reviewThread,
     onTokenUsage: Object.assign(async (report: TokenUsageReport) => { usage = report; }, {
       observe: onTokenUsage.observe,
       recover: onTokenUsage.recover,
@@ -273,6 +283,7 @@ export async function reviewWithCodex(profile: string, project: string, settings
     }
   });
   if ("interrupted" in result) throw new Error("The reviewer was interrupted.");
+  if (attempt) onAttempt?.(attempt);
   try {
     return JSON.parse(result.text) as unknown;
   } catch (error) {

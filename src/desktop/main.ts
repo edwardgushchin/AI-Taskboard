@@ -50,7 +50,7 @@ import type { TaskUsageRole, TokenUsageReport } from "../cli/token-usage.ts";
 import { usageKey } from "../cli/token-usage.ts";
 import type { CliError, CliReply } from "./cli.ts";
 import { executionModels } from "./codex-models.ts";
-import type { ArchiveLink, BoardSettings, BoardTag, ReviewMode, RunActivity, Task } from "../cli/model.ts";
+import type { ArchiveLink, BoardSettings, BoardTag, ReviewMode, ReviewSkillAttempt, RunActivity, Task } from "../cli/model.ts";
 import { boardReviewMode, taskReviewMode, taskReviewModeVersion, codexThreadPattern, defaultBoardAgents, maxAttachmentBytes, reviewsAcceptanceRepair, reviewVerifier, taskIdPattern, TaskboardError, usesIndependentReviewer } from "../cli/model.ts";
 import { managerGoalBinding, managerGoalState } from "../cli/manager-goal.ts";
 import { directory as storageDirectory, locateBoard, onBoard, readBoardSettings, readJson, withProjectRulesLock, writeJson } from "../cli/storage.ts";
@@ -5338,6 +5338,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
     }
   };
   let usage: TokenUsageReport | undefined;
+  let reviewAttempt: ReviewSkillAttempt | undefined;
   let checkpointToRemove: string | undefined;
   let invalidReportBinding: { binding: string; reportBinding: string } | undefined;
   const review = boardActions(project, [], [], signal, async () => cliFailure("INVALID_INPUT", t("errors.6c4fab5f39631a35")),
@@ -5419,7 +5420,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
                   writeJson(path, checkpoint);
                 },
               } : {}),
-            });
+            }, attempt => { reviewAttempt = attempt; });
 
         const reviewPass = async (model: Parameters<typeof reviewWithCodex>[2], prompt: string) => {
           let report = await runReviewPass(model, prompt);
@@ -5532,6 +5533,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
         broadcastBoardChat(project, "orchestrator-review-error", { id });
       } else {
         usage = pending.reviewerUsage;
+        if (!decided.ok && decided.error.code === "SKILL_USE_REQUIRED") delete saved.snapshot;
         if (decided.ok || transientChange.includes(decided.error.code)) {
           delete saved.snapshot;
           watch.reviewAttempts.delete(id);
@@ -5543,6 +5545,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
     for (let attempt = 0; attempt <= retryLimit; attempt++) {
       signal.throwIfAborted();
       const previous = reports.get(id);
+      reviewAttempt = undefined;
       const early = executorBusy(project, id);
       let result = await review("task_review", { id });
       if (early && result.ok && (result.data as { stale: boolean }).stale) {
@@ -5591,16 +5594,19 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
         return;
       }
       if (!reviewer) return;
-      if (reports.get(id) !== previous) saveReviewReports(project, reports);
+      const reviewed = reports.get(id)!;
+      if (reviewed !== previous) {
+        reviewed.reviewAttempt = reviewAttempt;
+        saveReviewReports(project, reports);
+      }
       if (!(await waitForExecutor(revision)) || executorBusy(project, id)) return;
       signal.throwIfAborted();
       const decision = {
         revision, targetHead, reviewMode, reviewModeVersion, reviewDecision: reviewDecision ?? 0,
-        retryAfter: 0, reviewerUsage: usage,
+        retryAfter: 0, reviewerUsage: usage, reviewAttempt: reviewed.reviewAttempt,
       };
       if (retry) {
-        const completed = reports.get(id)!;
-        completed.pendingDecision = decision;
+        reviewed.pendingDecision = decision;
         saveReviewReports(project, reports);
         setRetry();
         if (checkpointToRemove) rmSync(checkpointToRemove, { force: true });
@@ -5625,6 +5631,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
         usage = undefined;
         continue;
       }
+      if (decided.error.code === "SKILL_USE_REQUIRED") delete reviewed.snapshot;
       if (!transientChange.includes(decided.error.code)) {
         notify(decided.error.message);
       }

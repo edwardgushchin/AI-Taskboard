@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { release } from "node:os";
 import { join, resolve } from "node:path";
@@ -9,7 +9,8 @@ import { pathToFileURL } from "node:url";
 import { electronCheck } from "./electron-check.mjs";
 
 const { scratch, artifacts } = electronCheck(import.meta.url, "expert-skill-use", 300_000);
-const { app, BrowserWindow } = createRequire(import.meta.url)("electron");
+const require = createRequire(import.meta.url);
+const { app, BrowserWindow } = require("electron");
 const sourceOption = process.argv.indexOf("--sources");
 const source = sourceOption < 0 ? resolve(import.meta.dirname, "..") : resolve(process.argv[sourceOption + 1]);
 const baseline = process.argv.includes("--baseline");
@@ -29,6 +30,7 @@ const checkedSources = [
   "src/cli/experts.ts",
   "src/cli/main.ts",
   "src/desktop/board-actions.ts",
+  "src/desktop/board-mcp.ts",
   "src/desktop/codex-chat.ts",
   "src/desktop/codex-run.ts",
   "src/desktop/expert-tools.ts",
@@ -45,8 +47,9 @@ const lines = [
     const content = readFileSync(join(source, path), "utf8").replaceAll("\r\n", "\n");
     return `${createHash("sha256").update(content).digest("hex")}  ${path}`;
   }),
-  "Real sandboxed Electron renderer and board runtime. The fixture scripts the model's decisions and reports provider events around a real renderer action.",
-  "Exercised production boardActions, callCli, leadSkillInstructions and phaseStageReporter inside Electron. The fixture does not launch a live Codex model or call the startCodexRun/reviewWithCodex entry points.",
+  baseline
+    ? "Exercised the production manager tool gateway and CLI inside Electron."
+    : "Exercised the production manager tool gateway, startCodexRun and reviewWithCodex inside Electron. A scripted Codex App Server used JSON-RPC over stdio, the production board MCP server, and a separate MCP tool to read a real sandboxed renderer. No live model was called.",
   baseline
     ? "Command: node scripts/check-expert-skill-use.mjs --baseline --sources <checkout-of-base> --artifacts .tasks/qa/T-0419"
     : "Command: node scripts/check-expert-skill-use.mjs --artifacts .tasks/qa/T-0419",
@@ -71,7 +74,7 @@ const workflow = { id: "workflow", name: "General workflow", content: "# General
 const skill = {
   id: "inspect-window",
   name: "Inspect isolated Electron window",
-  content: "# Inspect isolated Electron window\nCall desktop_fixture.inspect_window with your assigned role. Read the displayed role and attempt from the sandboxed window.",
+  content: "# Inspect isolated Electron window\nFor work, call desktop_fixture.inspect_window with your assigned role. Read the displayed role and attempt from the sandboxed window. For review, use project_sha256 on renderer-output.json to verify the capture.",
 };
 const roles = {
   lead: "fixture-lead",
@@ -79,7 +82,12 @@ const roles = {
   review: "fixture-review",
   general: "fixture-general",
 };
-const check = role => ({ [skill.id]: { server: "desktop_fixture", tool: "inspect_window", arguments: { role } } });
+const evidencePath = "renderer-output.json";
+const check = role => ({
+  [skill.id]: role === "review"
+    ? { tool: "project_sha256", arguments: { path: evidencePath } }
+    : { server: "desktop_fixture", tool: "inspect_window", arguments: { role } },
+});
 const assignment = role => ({ skills: [skill.id], skillChecks: check(role) });
 const phase = role => ({ lead: roles[role], reason: "Check the displayed role in Electron", stages: [] });
 const stage = {
@@ -102,59 +110,35 @@ const newManager = (boardActions, signal) => boardActions(project, [], [], signa
   () => assert.fail("Unexpected task start"), () => undefined, () => false,
   () => () => {}, async () => false, undefined, () => signal);
 
-function event(reporter, lead, threadId, method, item) {
-  reporter.observe({ method: "item/" + method, params: { threadId, item } }, lead);
-}
+const providerLog = join(scratch, "provider-report.txt");
+const providerPath = resolve(import.meta.dirname, "fixtures/expert-skill-provider.mjs");
+const reviewerClients = new Map();
 
-function discoverSpecialist(reporter, lead, child) {
-  event(reporter, lead, lead, "completed", {
-    type: "collabAgentToolCall", tool: "spawnAgent", status: "completed", receiverThreadIds: [child],
-  });
-}
-
-function finishSpecialist(reporter, lead, child, outputs) {
-  event(reporter, lead, child, "completed", {
-    id: randomUUID(), type: "agentMessage", phase: "final_answer", text: JSON.stringify({ outputs }),
-  });
-  event(reporter, lead, lead, "completed", {
-    type: "collabAgentToolCall", tool: "wait", agentsStates: { [child]: { status: "completed" } },
-  });
-}
-
-function fixtureAction(window, reporter, lead, threadId, role, attempt) {
-  const item = {
-    id: `${role}-attempt-${attempt}-${randomUUID()}`,
-    type: "mcpToolCall",
-    server: "desktop_fixture",
-    tool: "inspect_window",
-    arguments: { role },
-  };
-  return {
-    item,
-    start() {
-      event(reporter, lead, threadId, "started", { ...item, status: "inProgress" });
-    },
-    async complete() {
-      const displayed = JSON.stringify({ role, attempt });
-      await window.loadURL("data:text/html," + encodeURIComponent(`<output>${displayed}</output>`));
-      const actual = await window.webContents.executeJavaScript("document.querySelector('output').textContent");
-      assert.equal(actual, displayed);
-      event(reporter, lead, threadId, "completed", {
-        ...item, status: "completed", result: { isError: false, displayed: actual },
-      });
-      return actual;
-    },
-  };
+async function loadReviewer() {
+  const chat = join(source, "src/desktop/codex-chat.ts");
+  const chatUrl = pathToFileURL(chat);
+  const text = readFileSync(chat, "utf8");
+  const discoveryImport = 'import { configuredCodex, executorFullAccess, setTaskExecutorAccess } from "./codex.ts";';
+  assert.equal(text.split(discoveryImport).length, 2, "Replace exactly the Codex client discovery import");
+  const input = text
+    .replace(discoveryImport, 'import { executorFullAccess, setTaskExecutorAccess } from "./codex.ts";')
+    .replaceAll("import.meta.url", JSON.stringify(chatUrl.href))
+    .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, chatUrl).href))
+    .concat("\nconst configuredCodex = profile => globalThis.expertSkillFixtureClients.get(profile);\n");
+  globalThis.expertSkillFixtureClients = reviewerClients;
+  const output = join(scratch, "review-with-fixture.mjs");
+  writeFileSync(output, require("esbuild").transformSync(input, { loader: "ts", format: "esm" }).code);
+  return (await import(pathToFileURL(output).href)).reviewWithCodex;
 }
 
 let window;
-const reporters = [];
+let renderer;
 app.whenReady().then(async () => {
   window = new BrowserWindow({
     show: false,
     webPreferences: { sandbox: true, contextIsolation: true },
   });
-  const [{ boardActions }, { callCli }, { leadSkillInstructions, phaseStageReporter }, { confirmFixtureDraft }] = await Promise.all([
+  const [{ boardActions, reviewerTools }, { callCli }, { leadSkillInstructions }, { confirmFixtureDraft }] = await Promise.all([
     load("src/desktop/board-actions.ts"),
     load("src/desktop/cli.ts"),
     load("src/desktop/expert-tools.ts"),
@@ -197,7 +181,7 @@ app.whenReady().then(async () => {
     assert.deepEqual(card.expertTeam.work.skillChecks, check("lead"));
     assert.deepEqual(card.expertTeam.work.stages[0].skillChecks, check("stage"));
     assert.deepEqual(card.expertTeam.review.skillChecks, check("review"));
-    pass("Manager/new discussion: task_create saved the exact inspect_window action for work, stage and review.");
+    pass("Manager/new discussion: task_create saved inspect_window for work and stage, and project_sha256 for the reviewer.");
 
     const continued = newManager(boardActions, signal);
     const replacement = { id: card.id, revision: card.revision, phase: "work", ...work,
@@ -250,74 +234,79 @@ app.whenReady().then(async () => {
     const approved = await cli("approve", { revision: reassessed.revision }, reassessed.id);
     const task = (await cli("start", { revision: approved.revision }, reassessed.id)).task;
     const { id, revision } = task;
-    const [leadExpert] = await cli("expert-context", { ids: [roles.lead] });
-    const instructions = await leadSkillInstructions(project, id, leadExpert, task.expertTeam.work, "agent");
-    assert.ok(instructions.some(text => /desktop_fixture\.inspect_window/.test(text)));
-    const executor = phaseStageReporter(project, "work", id);
-    reporters.push(executor);
-    const leadId = randomUUID();
-    const childId = randomUUID();
-    executor.bind(async method => {
-      assert.equal(method, "thread/items/list");
-      return { data: [], nextCursor: null };
-    }, leadId);
-    error(await executor.verify({ revision }), "SKILL_USE_REQUIRED");
-    const leadAction = fixtureAction(window, executor, leadId, leadId, "lead", 1);
-    leadAction.start();
-    error(await executor.verify({ revision }), "SKILL_USE_REQUIRED");
-    const leadResult = await leadAction.complete();
-    const leadProof = ok(await executor.verify({ revision }));
-    assert.equal(leadProof.skillItems[skill.id], leadAction.item.id);
-    pass(`Executor/1: load only and incomplete action rejected; ${leadResult}; proof ${leadProof.agentId} / ${leadAction.item.id}.`);
+    const [{ startCodexRun }, { openBoardMcp }, reviewWithCodex] = await Promise.all([
+      load("src/desktop/codex-run.ts"),
+      load("src/desktop/board-mcp.ts"),
+      loadReviewer(),
+    ]);
+    renderer = await openBoardMcp([{
+      name: "inspect_window",
+      description: "Read the role and attempt shown in the fixture's sandboxed Electron window.",
+      inputSchema: {
+        type: "object", required: ["role", "attempt"],
+        properties: { role: { enum: ["lead", "stage", "review"] }, attempt: { type: "integer", minimum: 1 } },
+      },
+    }], async (name, { role, attempt }) => {
+      assert.equal(name, "inspect_window");
+      const displayed = JSON.stringify({ role, attempt });
+      await window.loadURL("data:text/html," + encodeURIComponent(`<output>${displayed}</output>`));
+      const actual = await window.webContents.executeJavaScript("document.querySelector('output').textContent");
+      assert.equal(actual, displayed);
+      if (role === "stage" && attempt === 2) writeFileSync(join(project, evidencePath), actual);
+      return { ok: true, data: actual };
+    }, 15, "desktop_fixture");
+    const makeClient = (role, revision) => ({
+      path: nodeExecutable,
+      args: [providerPath, JSON.stringify({
+        role, revision, taskId: id, project, cli: join(source, "src/cli/main.ts"), log: providerLog, evidencePath,
+        renderer: { url: renderer.config.match(/https?:[^"]+/)[0], token: renderer.env.DESKTOP_FIXTURE_MCP_TOKEN },
+      })],
+      windowsSandbox: "mxc",
+    });
+    const executor = await startCodexRun(makeClient("lead", revision), project, task.workingDirectory, {
+      ...task, toolGrants: [{ server: "desktop_fixture", tool: "inspect_window" }],
+    }, undefined, undefined, signal);
+    assert.equal(await executor.completion, undefined);
+    const submitted = await cli("show", undefined, id);
+    assert.equal(submitted.status, "review");
 
-    const request = { revision, key: stage.key, state: "running" };
-    const opened = ok(await executor.report(request));
-    assert.ok(opened.assignedSkills.some(item => item.skillId === skill.id && /inspect_window/.test(item.content)));
-    assert.deepEqual(opened.skillChecks, check("stage"));
-    discoverSpecialist(executor, leadId, childId);
-    let bound = ok(await executor.report({ ...request, agentId: childId }));
-    const result = { revision, key: stage.key, state: "done", agentId: childId, result: "Verified", outputs: { displayed: "stage" } };
-    error(await executor.report(result), "EXPERT_AGENT_RUNNING");
-    const foreign = fixtureAction(window, executor, leadId, leadId, "stage", 1);
-    foreign.start();
-    await foreign.complete();
-    finishSpecialist(executor, leadId, childId, result.outputs);
-    error(await executor.report(result), "SKILL_USE_REQUIRED");
-    const interrupted = fixtureAction(window, executor, leadId, childId, "stage", 1);
-    interrupted.start();
-    ok(await executor.report({ ...request, state: "blocked", result: "Repeat the attempt." }));
-    bound = ok(await executor.report({ ...request, agentId: childId }));
-    await interrupted.complete();
-    error(await executor.report(result), "SKILL_USE_REQUIRED");
-    const stageAction = fixtureAction(window, executor, leadId, childId, "stage", 2);
-    stageAction.start();
-    result.outputs.displayed = await stageAction.complete();
-    finishSpecialist(executor, leadId, childId, result.outputs);
-    ok(await executor.report(result));
-    pass(`Specialist/2: running child, foreign agent and attempt 1 rejected; ${result.outputs.displayed}; ${bound.run.agentId} / ${stageAction.item.id}.`);
-
-    const preview = await cli("preview", undefined, id);
-    const submitted = await cli("submit", { token: preview.token, noChanges: true, summary: "Observed", checks: ["Renderer responses"] }, id);
-    const [reviewExpert] = await cli("expert-context", { ids: [roles.review] });
-    const reviewInstructions = await leadSkillInstructions(project, id, reviewExpert, submitted.expertTeam.review, "reviewer");
-    assert.ok(reviewInstructions.some(text => /desktop_fixture\.inspect_window/.test(text)));
-    const reviewing = phaseStageReporter(project, "review", id, null);
-    reporters.push(reviewing);
-    const reviewerId = randomUUID();
-    reviewing.bind(async () => assert.fail("Unexpected child lookup"), reviewerId);
-    error(await reviewing.verify({ revision: submitted.revision }), "SKILL_USE_REQUIRED");
-    const reviewerAction = fixtureAction(window, reviewing, reviewerId, reviewerId, "review", 1);
-    reviewerAction.start();
-    const reviewResult = await reviewerAction.complete();
-    const reviewProof = ok(await reviewing.verify({ revision: submitted.revision }));
-    assert.equal(reviewProof.skillItems[skill.id], reviewerAction.item.id);
-    await cli("review-approve", {
+    let reviewerThread;
+    const runReview = async role => {
+      const profile = join(scratch, "profile");
+      reviewerClients.set(profile, makeClient(role, submitted.revision));
+      let attempt;
+      const report = await reviewWithCodex(profile, project, undefined, JSON.stringify({
+        id, revision: submitted.revision, targetHead: null, criteria: submitted.criteria,
+      }), reviewerTools, (name, args) => {
+        assert.equal(name, "project_sha256");
+        return manager(name, args);
+      }, signal, async () => {}, id, undefined,
+        submitted.expertTeam.review, null, 0,
+        { id: reviewerThread, save: value => { reviewerThread = value; } },
+        value => { attempt = value; });
+      assert.deepEqual(report.findings, []);
+      assert.ok(attempt);
+      return attempt;
+    };
+    const first = await runReview("review");
+    const second = await runReview("review-without-action");
+    assert.equal(second.agentId, first.agentId);
+    assert.notEqual(second.sessionId, first.sessionId);
+    const approval = {
       revision: submitted.revision, targetHead: null, summary: "Verified", evidence: ["Read renderer output."],
-    }, id);
-    pass(`Reviewer/1: load only rejected; ${reviewResult}; approval accepted with proof ${reviewProof.agentId} / ${reviewerAction.item.id}.`);
+    };
+    error(await callCli(project, ["review-approve", id], { ...approval, reviewAttempt: second }), "SKILL_USE_REQUIRED");
+    pass(`Reviewer resumed the same thread without an action; approval rejected in attempt ${second.sessionId} despite proof in ${first.sessionId}.`);
+    const third = await runReview("review");
+    assert.equal(third.agentId, first.agentId);
+    assert.notEqual(third.sessionId, first.sessionId);
+    assert.notEqual(third.sessionId, second.sessionId);
+    await cli("review-approve", { ...approval, reviewAttempt: third }, id);
+    pass(`Reviewer repeated the action. Approval accepted with current attempt ${third.sessionId}.`);
+
     const history = (await cli("show", { historyLimit: 200 }, id)).history;
     const proofs = history.filter(item => item.expertSkillProof).map(item => item.expertSkillProof);
-    assert.equal(proofs.length, 3);
+    assert.equal(proofs.length, 4);
     for (const proof of proofs) pass("Persisted skill evidence: " + JSON.stringify(proof));
   }
   process.exitCode = 0;
@@ -325,11 +314,13 @@ app.whenReady().then(async () => {
   lines.push(String(error.stack ?? error));
   console.error(error);
   process.exitCode = 1;
-}).finally(() => {
-  for (const reporter of reporters) reporter.close();
+}).finally(async () => {
+  await renderer?.close();
   window?.destroy();
+  delete globalThis.expertSkillFixtureClients;
   process.execPath = electronExecutable;
   const output = join(artifacts, baseline ? "expert-skill-use-base.txt" : "expert-skill-use.txt");
+  if (existsSync(providerLog)) lines.push("Provider observations", readFileSync(providerLog, "utf8").trimEnd());
   writeFileSync(output, lines.join("\n") + "\n");
   app.exit(process.exitCode);
 });
