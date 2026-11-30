@@ -452,6 +452,7 @@ export function replyToTask(
     onCommentary: mode === "initial" ? undefined : onCommentary,
     onActivity: mode === "initial" || !onActivity ? undefined : discussionActivity,
     beforeStart,
+    taskDiscussion: true,
     discussionThread,
     onTokenUsage, onControl, signal,
     imageDirectory: mode === "initial" ? undefined : imageDirectory, imageLimit,
@@ -1000,6 +1001,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
   observeProvider?: (message: RpcMessage, threadId: string) => void;
   beforeStart?: () => void;
   sharedBoardTurn?: boolean;
+  taskDiscussion?: boolean;
   discussionThread?: { id?: string; accepted: (threadId: string) => void };
 }) {
   const { onCommentary, onTokenUsage, onControl, onActivity, signal, imageDirectory, imageLimit = 0, session } = options;
@@ -1395,6 +1397,19 @@ function reply(profile: string, project: string, prompt: string, images: string[
             await turnControl(request, thread.id, turn.id, Boolean(session)).steer(text, images, clientUserMessageId);
           },
           async interrupt() {
+            if (options.taskDiscussion) {
+              try {
+                await interrupt();
+              } catch (error) {
+                // Codex can finish before it processes the interrupt. The
+                // terminal notification determines whether to save the reply.
+                if (turn?.status === "completed") return;
+                if (!(error instanceof CodexRpcRejection) || !/^No active turn\.?$/i.test(error.message.trim())) {
+                  throw error;
+                }
+              }
+              return;
+            }
             stopping = true;
             try {
               if (currentGoal?.status === "active") await runGoalChange({ kind: "pause" });

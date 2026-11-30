@@ -7,7 +7,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CodexQuotaExceeded, codexRpc, isCodexQuotaError, stopCodexProcess } from "../src/desktop/codex-rpc.ts";
+import { CodexQuotaExceeded, CodexRpcRejection, codexRpc, isCodexQuotaError, stopCodexProcess, turnControl } from "../src/desktop/codex-rpc.ts";
 import { isRoutingDiscoveryFailure } from "../src/desktop/codex-routing-retry.ts";
 import { findQueuedTurn } from "../src/desktop/codex-queued-turn.ts";
 import { test } from "node:test";
@@ -23,6 +23,7 @@ import { executorExpertTools, expertCommands, leadInstructions, phaseStageReport
 import { githubReadTool } from "../src/desktop/github-read.ts";
 import { runActivity, runLog } from "../src/desktop/run-activity.ts";
 import type { RunActivity } from "../src/cli/model.ts";
+import type { AgentControl } from "../src/desktop/codex-rpc.ts";
 import type { TokenUsageReport } from "../src/cli/token-usage.ts";
 
 test("restores compact executor logs from their own Codex chats after all pages load", async () => {
@@ -211,6 +212,7 @@ test("task discussion streams task usage before success, provider failure, or a 
           require("node:fs").writeFileSync("worklog-receipt.json", JSON.stringify(reply.data));
         }
         if (outcome === "closed") { process.stdin.destroy(); return; }
+        if (outcome.startsWith("stop-")) return;
         if (outcome.startsWith("review")) {
           send({ method: "item/completed", params: { threadId: thread, item: {
             id: "commentary", type: "agentMessage", phase: "commentary", text: "Checking the criteria." } } });
@@ -231,6 +233,23 @@ test("task discussion streams task usage before success, provider failure, or a 
         send({ method: "turn/completed", params: { threadId: thread, turn: { id: "turn-1", status: outcome === "failed" ? "failed" : "completed", error: { message: "Provider failed" } } } });
         return;
       }
+      if (method === "turn/interrupt") {
+        if (outcome === "stop-finished") {
+          send({ id, error: { message: "No active turn" } });
+        } else if (outcome !== "stop-no-ack") {
+          send({ id, result });
+        }
+        if (outcome !== "stop-active") {
+          send({ method: "item/completed", params: { threadId: thread, item: {
+            id: "final", type: "agentMessage", phase: "final_answer",
+            text: JSON.stringify({ text: "Reply won the race", awaitingAnswer: false }),
+          } } });
+        }
+        send({ method: "turn/completed", params: { threadId: thread,
+          turn: { id: params.turnId, status: outcome === "stop-active" ? "interrupted" : "completed" },
+        } });
+        return;
+      }
       send({ id, result });
     });
   `);
@@ -240,11 +259,13 @@ test("task discussion streams task usage before success, provider failure, or a 
   for (const outcome of [
     "ok", "unknown", "failed", "closed", "storage-failed", "review", "review-resume", "review-storage-failed", "review-malformed",
     "review-recovered", "quota-failed", "quota-interrupted", "quota-resume",
+    "stop-active", "stop-finished", "stop-race", "stop-no-ack",
   ]) {
     const reports: TokenUsageReport[] = [];
     const runtime = runInNewContext(stripTypeScriptTypes(source) + "\n({ replyToTask, reviewWithCodex })", {
       boardProjectRulesPrompt, reviewModeInstruction,
-      randomUUID, stopCodexProcess, isRoutingDiscoveryFailure, findQueuedTurn, codexThreadPattern, CodexQuotaExceeded, isCodexQuotaError,
+      randomUUID, stopCodexProcess, isRoutingDiscoveryFailure, findQueuedTurn, codexThreadPattern,
+      CodexQuotaExceeded, CodexRpcRejection, isCodexQuotaError, turnControl,
       executorExpertTools, expertCommands, trackActiveRun, trackProvider, claimDiscussion, spawn, codexRpc, CodexTokenUsage, manualContext: () => "", readBoardSettings: () => ({}), locateBoard: (path: string) => path, responseLanguageInstructions, boardAgentInstructions, boardCodexArgs, managerCodexArgs, providerActions, boardWorklog, worklogReminder, worklogTool, withBoardMcp, process, setTimeout, clearTimeout, runActivity, runLog,
       githubReadTool, leadInstructions, phaseStageReporter, subagentInstructions,
       leadSkillInstructions: async () => [], watchTeamMail: () => () => {},
@@ -317,11 +338,22 @@ test("task discussion streams task usage before success, provider failure, or a 
       id: outcome === "quota-resume" ? discussionThreadId : undefined,
       accepted: (threadId: string) => { discussionThreadId = threadId; },
     } : undefined;
+    const control = Promise.withResolvers<AgentControl>();
     const reply = runtime.replyToTask("profile", folder, { model: "selected", effort: "low" }, "Prompt", [],
       () => {}, async () => ({ ok: true }), folder, 1024, async (report: TokenUsageReport) => {
         if (outcome === "storage-failed") throw new Error("Usage storage denied");
         reports.push(report);
-      }, undefined, undefined, undefined, undefined, undefined, false, false, false, undefined, discussionThread);
+      }, control.resolve, undefined, undefined, undefined, undefined, false, false, false, undefined, discussionThread);
+    if (outcome.startsWith("stop-")) {
+      const [answer] = await Promise.all([reply, control.promise.then(agent => agent.interrupt())]);
+      if (outcome === "stop-active") {
+        assert.equal(answer.interrupted, true, outcome);
+      } else {
+        assert.equal(answer.text, "Reply won the race", outcome);
+      }
+      assert.equal(activeRunSummary().total, 0, outcome);
+      continue;
+    }
     if (["failed", "closed"].includes(outcome)) {
       await assert.rejects(reply, /Provider failed|process closed/);
     } else if (outcome === "quota-failed" || outcome === "quota-interrupted") {

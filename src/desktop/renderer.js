@@ -4999,6 +4999,7 @@ async function showTask(id, dialogue = false) {
     return;
   }
   const task = result.data;
+  if (refresh && task.revision < taskInSheet.revision) return;
   const scroll = refresh ? body.scrollTop : 0;
   const previousMail = refresh ? byId("expert-team-mail") : undefined;
   const focusedMail = previousMail?.firstElementChild === document.activeElement;
@@ -7235,8 +7236,9 @@ function update(next) {
         (task?.acceptanceWaitUnchanged === true && task.acceptanceWait?.fingerprint !== taskInSheet.acceptanceWait?.fingerprint) ||
         Boolean(byId("task-stop-waiting")) !== Boolean(frame.waitingTasks?.includes(taskInSheet.id)) ||
         previousBoard?.settings.reviewMode !== frame.board?.settings.reviewMode ||
-        JSON.stringify(previousBoard?.settings.manualColumns) !== JSON.stringify(frame.board?.settings.manualColumns) || cleaned || (task && (task.revision !== taskInSheet.revision ||
-        (task.historyLength ?? task.history?.length) !== taskInSheet.history.length ||
+        JSON.stringify(previousBoard?.settings.manualColumns) !== JSON.stringify(frame.board?.settings.manualColumns) || cleaned || (task && (
+        task.revision > taskInSheet.revision ||
+        (task.revision === taskInSheet.revision && (task.historyLength ?? task.history?.length) !== taskInSheet.history.length) ||
         String(task.unfinishedDependencies) !== String(taskInSheet.unfinishedDependencies))) ||
         (archived && !task && (archived.status !== taskInSheet.status ||
           (archived.tags && JSON.stringify(archived.tags) !== JSON.stringify(taskInSheet.tags))))) {

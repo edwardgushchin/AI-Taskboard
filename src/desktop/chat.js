@@ -825,17 +825,23 @@ function updateChat({ project, id, type, text, items, requestId, savedRevision, 
     return;
   }
   if (type === "discussion" && frame.project === project) {
+    const draft = chatDrafts.get(project + "\0" + id);
+    if (savedRevision !== undefined && draft) {
+      if (savedRevision <= (draft.discussionRevision ?? -1)) return;
+      draft.discussionRevision = savedRevision;
+    }
     const activity = frame.discussionActivity ??= {};
     const previousItems = activity[id];
     if (items) activity[id] = items;
     else delete activity[id];
     const panel = open && byId("task-side").firstElementChild;
     if (panel) {
-      // The save receipt can arrive before the open panel has loaded that revision.
-      panel.discussionHandoff = savedRevision > taskInSheet.revision
-        ? { revision: savedRevision, items: previousItems ?? [] } : undefined;
+      // The receipt can arrive before the panel has loaded the saved history.
+      if (savedRevision > taskInSheet.revision) {
+        panel.discussionHandoff = { revision: savedRevision, items: previousItems ?? panel.discussionHandoff?.items ?? [] };
+      }
       panel.updateDiscussion();
-      if (panel.discussionHandoff) void protect(() => showTask(id))();
+      if (savedRevision > taskInSheet.revision) void protect(() => showTask(id))();
     }
     return;
   }
