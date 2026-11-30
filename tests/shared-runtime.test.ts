@@ -10,7 +10,7 @@ import { initializeBoard, locateBoard, onBoard, withLock } from "../src/cli/stor
 import { cachedTaskLimits, createAgentSlots, readProfileTaskLimits } from "../src/desktop/agent-limits.ts";
 import { projectIdentity } from "../src/desktop/project-tabs.ts";
 import { forgetExecutor, matchesQueuedExecutor, prepareQueuedTurn, queueWriteProbeRetry, recordWriteProbeRetryFailure, rememberExecutorTurn,
-  runtimeEntries, runtimeTransaction } from "../src/desktop/board-runtime.ts";
+  registerRuntime, runtimeEntries, runtimeTransaction } from "../src/desktop/board-runtime.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 
 function initializeInheritingBoard(project: string) {
@@ -175,6 +175,63 @@ test("an orphaned executor keeps its request until the old turn is confirmed", t
     assert.deepEqual(pending.turnRequest, turnRequest);
     assert.deepEqual(prepareQueuedTurn(project, task, threadId), { ...turnRequest, recover: true });
     forgetExecutor(project, task.id);
+  }
+});
+
+test("releasing a slot carries only unsettled sent requests into restart reconciliation", t => {
+  const project = mkdtempSync(join(tmpdir(), "taskboard-release-executor-"));
+  t.after(() => rmSync(project, { recursive: true, maxRetries: 5 }));
+  initializeInheritingBoard(project);
+  const threadId = "01234567-1234-5678-1234-123456789012";
+  const task = { id: "T-0001", revision: 4, status: "in_progress" as const, codexThreadId: threadId };
+  const restart = { threadId, cwd: project };
+
+  for (const reason of [true, "quota", "budget"] as const) {
+    for (const outcome of ["unsent", "before-ack", "after-ack", "settled"] as const) {
+      const release = registerRuntime(project, {
+        kind: "slot", role: "executor", task: task.id, revision: task.revision, restart,
+      });
+      assert.ok(release);
+      // A queued launch already has its own copy of the request.
+      if (outcome !== "after-ack") {
+        runtimeTransaction(project, entries => {
+          entries.push({ id: "queue:" + task.id, kind: "queue", owner: 0, task: task.id,
+            revision: task.revision, earlyLaunch: { cwd: project },
+            linkedThread: { revision: task.revision, codexThreadId: threadId } });
+        });
+      }
+      const prepared = prepareQueuedTurn(project, task, threadId);
+      const clientId = prepared?.clientId ?? "active-direct-request";
+      const request = {
+        threadId, clientId,
+        ...(outcome === "after-ack" || outcome === "settled" ? { turnId: "accepted-turn" } : {}),
+      };
+      if (outcome !== "unsent") {
+        release.run(() => rememberExecutorTurn(project, task.id, request));
+      }
+
+      release(reason, reason === "budget" && outcome === "settled", outcome === "settled");
+
+      const [queue, extra] = runtimeEntries(project).filter(entry => entry.task === task.id);
+      assert.equal(extra, undefined);
+      assert.ok(queue && matchesQueuedExecutor(queue, task));
+      assert.equal(queue.quotaPaused, reason === "quota" ? true : undefined);
+      assert.equal(queue.budgetPaused, reason === "budget" && outcome === "settled" ? true : undefined);
+      if (outcome === "before-ack" || outcome === "after-ack") {
+        assert.equal(queue.confirmPreviousTurn, true);
+        assert.deepEqual(queue.restart, restart);
+        assert.deepEqual(queue.turnRequest, request);
+        assert.deepEqual(prepareQueuedTurn(project, task, threadId), { ...request, recover: true });
+      } else {
+        assert.equal(queue.confirmPreviousTurn, undefined);
+        if (outcome === "unsent") {
+          assert.equal(queue.turnDispatched, false);
+        } else {
+          assert.equal(queue.turnRequest, undefined);
+        }
+      }
+      forgetExecutor(project, task.id);
+    }
   }
 });
 

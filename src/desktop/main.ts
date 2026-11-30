@@ -2645,8 +2645,8 @@ function reserveAgent(project: string, role: AgentRole, task?: string, queuedRev
     throw error;
   }
   if (!release) return;
-  return Object.assign((restart: boolean | "quota" | "budget" = false, budgetPaused = false) => {
-    release(restart, budgetPaused);
+  return Object.assign((restart: boolean | "quota" | "budget" = false, budgetPaused = false, turnSettled = false) => {
+    release(restart, budgetPaused, turnSettled);
     scheduleAgentWork();
     void callCli(project, ["maintain"]).catch(error => console.warn("Private lifecycle maintenance deferred", error));
   }, { id: release.id, run: release.run });
@@ -6476,6 +6476,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
   let manualRetry: RuntimeEntry["manualRetry"];
   let writeProbeRetry: RuntimeEntry["writeProbeRetry"];
   let routingRetryAt: number | undefined;
+  let turnStartRejected = false;
   let rejectedWriteProbeTurn: { revision: number; reason: string } | undefined;
   let probeLaunch: Pick<NonNullable<RuntimeEntry["writeProbeRetry"]>, "cwd" | "fullAccess" | "windowsSandbox"> &
     { task: LaunchState; slotId: string } | undefined;
@@ -6890,7 +6891,9 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     let retry: { revision: number; reason: string; continuation: ExecutorContinuation } | undefined;
     let requeueRecoveredTurn = false;
     let budgetPaused = false;
+    let turnSettled = false;
     void completion.then(async outcome => {
+      turnSettled = !outcome?.unconfirmed;
       const reply = steeredReply;
       steeredReply = undefined;
       pendingReplies.clear();
@@ -7052,7 +7055,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       runningTasks.delete(key);
       launchingTasks.delete(key);
       releaseSlot((!stopRequested && limitPause()) || requeueRecoveredTurn || (signal.aborted && closingProjects.has(project)),
-        !stopRequested && budgetPaused);
+        !stopRequested && budgetPaused, turnSettled);
       try {
         if (retry && !signal.aborted && !stopRequested && !closingProjects.has(project)) {
           const resumed = await launchTask(project, id, undefined, false, retry.revision, retry.continuation);
@@ -7086,7 +7089,9 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     }
     return { ok: true, data: linked };
   } catch (error) {
-    const code = (error as { code?: string }).code;
+    const launchError = error as { code?: string; turnStartRejected?: true };
+    const { code } = launchError;
+    turnStartRejected = launchError.turnStartRejected === true;
     if (rejectedWriteProbeTurn && (!signal.aborted || interruptedForLimit(signal))) {
       await saveActivity();
       return await callCli<LaunchState>(project, ["block", id, "--compact"], {
@@ -7164,7 +7169,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
   } finally {
     if (!monitoring) {
       launchingTasks.delete(key);
-      release?.(limitPause() || (signal.aborted && closingProjects.has(project)));
+      release?.(limitPause() || (signal.aborted && closingProjects.has(project)), false, turnStartRejected);
       notifyRunChange(project);
       operation.finish();
     }

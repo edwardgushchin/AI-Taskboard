@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { startCodexRun, writeProbeTimeoutCode } from "../src/desktop/codex-run.ts";
 import { executorFullAccess } from "../src/desktop/codex.ts";
-import { CodexRpcRejection, codexRpc, stopCodexProcess, watchCodexQuotaExceeded } from "../src/desktop/codex-rpc.ts";
+import { CodexRpcRejection, codexRpc, dailyBudgetInterruption, stopCodexProcess, watchCodexQuotaExceeded } from "../src/desktop/codex-rpc.ts";
 import { russianWriting } from "../src/desktop/russian-writing.ts";
 import { createTask } from "../src/cli/tasks.ts";
 import { readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
@@ -826,9 +826,19 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
   const controller = new AbortController();
   const waiting = await startCodexRun(client("control"), folder, worktree, task, undefined, undefined, controller.signal);
   controller.abort();
-  assert.match((await waiting.completion)?.reason ?? "", /aborted/i);
+  const closedProject = await waiting.completion;
+  assert.match(closedProject?.reason ?? "", /aborted/i);
+  assert.equal(closedProject?.unconfirmed, undefined);
   assert.equal(JSON.parse(readFileSync(capture, "utf8")).requests.at(-1).method, "turn/interrupt");
   await assert.rejects(startCodexRun(client("ok"), folder, worktree, task, undefined, undefined, controller.signal), /aborted/i);
+  for (const reason of [new Error("The project was closed."), new Error("Provider quota exceeded."), dailyBudgetInterruption]) {
+    const stopping = new AbortController();
+    const ackOnly = await startCodexRun(
+      client("interrupt-ack-only"), folder, worktree, task, undefined, undefined, stopping.signal,
+    );
+    stopping.abort(reason);
+    assert.deepEqual(await ackOnly.completion, { reason: reason.message, unconfirmed: true });
+  }
   assert.equal(realpathSync(worktree), worktree);
   git("worktree", "remove", "--force", worktree);
   assert.deepEqual(readProjectWorklog(folder, { taskId: "T-0001", search: "Исполнитель записал результат" }), authored);

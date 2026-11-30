@@ -523,6 +523,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     if (failure && signal?.aborted && !stopRequested) {
       return {
         reason: signal.reason instanceof Error ? signal.reason.message : "The task run was interrupted.",
+        ...(failure.unconfirmed ? { unconfirmed: true } : {}),
         ...(signal.reason === dailyBudgetInterruption && failure.interrupted ? { interrupted: true } : {}),
       };
     }
@@ -687,16 +688,16 @@ export async function startCodexRun(client: Client, project: string, cwd: string
         ...(projectRules ? { ai_taskboard_project_rules: { value: projectRules, kind: "application" } } : {}),
       },
     }).catch(error => {
-      if (error instanceof CodexRpcRejection && queued?.rejected) {
-        queued.rejected(error.message.trim() || "Codex rejected the turn start.");
-        throw error;
+      if (error instanceof CodexRpcRejection) {
+        queued?.rejected?.(error.message.trim() || "Codex rejected the turn start.");
+        throw Object.assign(error, { turnStartRejected: true });
       }
       if (queued && rpc.failed) throw Object.assign(error as Error, { code: "CODEX_START_UNCONFIRMED" });
       throw error;
     });
     if (clientId) {
       try {
-        if (!recovered) onTurnRequest?.({ threadId, clientId, turnId: turn.id });
+        onTurnRequest?.({ threadId, clientId, turnId: turn.id });
         queued?.accepted(turn.id);
       } catch (error) {
         throw Object.assign(error as Error, { code: "CODEX_START_UNCONFIRMED" });
