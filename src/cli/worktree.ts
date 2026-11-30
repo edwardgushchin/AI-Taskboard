@@ -255,7 +255,7 @@ function saveStart(store: BoardStore, task: Task, lockWaitMs: number, prepareMs:
     history: [...task.history, { at: new Date().toISOString(), action: "expert-plan", actor: "manager" as const,
       ...expertPlanHistory(task, "work"), text: work.reason }],
   } : task;
-  const updated = record({ ...planned, discussionReturn: undefined, expertLaunchRequested: undefined, nextExpertWork: undefined },
+  const updated = record({ ...planned, blocked: undefined, discussionReturn: undefined, expertLaunchRequested: undefined, nextExpertWork: undefined },
     "start", actor, "in_progress");
   updated.history.at(-1)!.startTiming = {
     lockWaitMs, prepareMs, ...(gitWorktreeAddMs !== undefined ? { gitWorktreeAddMs } : {}),
@@ -268,8 +268,9 @@ export function prepareTaskStart(store: BoardStore, task: Task, input: Record<st
   beforeSave?: (task: Task) => void, restartCwd?: string): StartedTask | TaskCheckout {
   const preparing = performance.now();
   const save = (card: Task) => saveStart(store, card, lockWaitMs, Math.round(performance.now() - preparing), undefined, boardActor(input), beforeSave);
-  requireState(task, ["ready", "in_progress"]);
+  requireState(task, input.retryExecutor === true ? ["blocked"] : ["ready", "in_progress"]);
   requireRevision(task, input.revision);
+  const ready = task.status === "ready" || (task.status === "blocked" && task.blocked?.previousStatus === "ready");
   requireCurrentExpertPlan(task);
   const planned = task.nextExpertWork ? { ...task, expertTeam: { ...task.expertTeam, work: task.nextExpertWork } } : task;
   skillProofScope(store, planned, "work");
@@ -280,12 +281,12 @@ export function prepareTaskStart(store: BoardStore, task: Task, input: Record<st
     requireExpertPlan(planned, "work");
     if (!task.schedule && taskReviewMode(task, store.index.settings) !== "human") requireExpertPlan(task, "review");
   }
-  if (task.status === "ready" || input.actor === "user") {
+  if (ready || input.actor === "user") {
     const dependencies = unfinishedDependencies(task, id => dependencyStatus(store, id));
     if (dependencies.length) {
       throw new TaskboardError("DEPENDENCIES_INCOMPLETE", "Complete the task dependencies before starting.", { dependencies });
     }
-    if (task.status === "ready" && task.schedule && !(Date.parse(task.schedule.nextAt) <= Date.now())) {
+    if (ready && task.schedule && !(Date.parse(task.schedule.nextAt) <= Date.now())) {
       throw new TaskboardError("INVALID_TRANSITION", "The task is not due to run.", { nextAt: task.schedule.nextAt });
     }
   }
@@ -316,7 +317,7 @@ export function prepareTaskStart(store: BoardStore, task: Task, input: Record<st
       throw new TaskboardError("CORRUPT_STORAGE", "The task has no matching Git branch.");
     }
     const repo = requireRepository(store.location.repository);
-    if (task.status === "ready") {
+    if (ready) {
       if (input.target !== undefined && localBranch(repo, text(input.target, "target", true)) !== task.git.target) {
         throw new TaskboardError("INVALID_INPUT", "Resume the task on its original target branch.");
       }
@@ -364,7 +365,7 @@ export function prepareTaskStart(store: BoardStore, task: Task, input: Record<st
       return { id: task.id, repo, branch, managedPath, intent, preparing, lockWaitMs };
     }
     const worktree = isolateTaskWorktree(store, repo, task.id, usableWorktree(existing));
-    if (task.status === "ready" && !relative(join(isolatedRoot(repo), task.id), worktree)) {
+    if (ready && !relative(join(isolatedRoot(repo), task.id), worktree)) {
       restoreChangesOnStart(store, task, worktree);
     }
     const updated = { ...task, git: { ...task.git, worktree } };
@@ -445,10 +446,10 @@ export function checkoutTaskWorktree({ id, repo, branch, managedPath, intent: { 
 }
 
 export function finishTaskStart(store: BoardStore, plan: TaskCheckout, checkout: ReturnType<typeof checkoutTaskWorktree>,
-  finalLockWaitMs: number, isolate: boolean, beforeSave?: (task: Task) => void) {
+  finalLockWaitMs: number, isolate: boolean, beforeSave?: (task: Task) => void, retry = false) {
   const { id, branch, intent, preparing, lockWaitMs } = plan;
   const task = store.card(id);
-  requireState(task, intent.restore ? ["ready", "in_progress"] : ["ready"]);
+  requireState(task, retry ? ["blocked"] : intent.restore ? ["ready", "in_progress"] : ["ready"]);
   requireRevision(task, intent.revision, true);
   const dependencies = unfinishedDependencies(task, id => dependencyStatus(store, id));
   if (dependencies.length) throw new TaskboardError("DEPENDENCIES_INCOMPLETE", "Complete the task dependencies before starting.", { dependencies });
