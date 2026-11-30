@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, write, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, write, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -21,42 +22,43 @@ const supervisorFlag = "--electron-check-supervisor";
 const outputFlag = "--electron-check-output";
 const timeoutMarker = ".electron-check-timeout";
 
-function removeScratch(scratch) {
+async function removeScratch(scratch) {
   if (!scratch || dirname(scratch) !== realpathSync(tmpdir()) || !basename(scratch).startsWith("ai-taskboard-")) {
     throw new Error("Unexpected Electron check directory: " + scratch);
   }
-  rmSync(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 250 });
+  await rm(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 250 });
 }
 
-async function forwardOutput(destination, chunk, onError, allowBlocking = false) {
+function writeStream(destination, chunk, onError) {
   if (destination.destroyed) return;
-  if (!allowBlocking && windows && destination instanceof Socket && !destination.isTTY && Number.isInteger(destination.fd)) {
-    // Node's stdio streams write synchronously to Windows pipes. Keep that
-    // blocking write off the thread that handles deadlines and cancellation.
-    let offset = 0;
-    while (offset < chunk.length) {
-      const bytes = await new Promise(resolveWrite => {
-        write(destination.fd, chunk, offset, chunk.length - offset, null, (error, written) => {
-          if (error) onError(error);
-          resolveWrite(error ? 0 : written);
-        });
-      });
-      if (!bytes) return;
-      offset += bytes;
-    }
-  } else {
-    await new Promise(resolveWrite => {
-      destination.write(chunk, error => {
+  return new Promise(resolveWrite => {
+    destination.write(chunk, error => {
+      if (error) onError(error);
+      resolveWrite();
+    });
+  });
+}
+
+async function writeWorkerOutput(destination, chunk, onError) {
+  if (!windows) return writeStream(destination, chunk, onError);
+  // The wrapper can close these private pipes when a phase is interrupted.
+  // Keep the Windows writes off the worker's deadline and cancellation thread.
+  let offset = 0;
+  while (offset < chunk.length) {
+    const bytes = await new Promise(resolveWrite => {
+      write(destination.fd, chunk, offset, chunk.length - offset, null, (error, written) => {
         if (error) onError(error);
-        resolveWrite();
+        resolveWrite(error ? 0 : written);
       });
     });
+    if (!bytes) return;
+    offset += bytes;
   }
 }
 
-async function relay(source, destination, onError, allowBlocking = false) {
+async function relay(source, destination, onError) {
   for await (const chunk of source) {
-    await forwardOutput(destination, chunk, onError, allowBlocking);
+    await writeStream(destination, chunk, onError);
   }
 }
 
@@ -67,7 +69,7 @@ async function followOutput(file, destination, outputState, onError) {
     const bytes = readSync(file, buffer, 0, buffer.length, offset);
     if (bytes) {
       offset += bytes;
-      await forwardOutput(destination, buffer.subarray(0, bytes), onError);
+      await writeWorkerOutput(destination, buffer.subarray(0, bytes), onError);
     } else if (outputState.finished) {
       return;
     } else {
@@ -135,7 +137,7 @@ async function runWorker() {
     return 0;
   } finally {
     process.stdin.destroy();
-    if (!windows) removeScratch(scratch);
+    if (!windows) await removeScratch(scratch);
   }
 }
 
@@ -165,7 +167,7 @@ async function runPhase({ electron, script, args, timeout, controller, stdout, s
   });
   const completed = Promise.all([processResult, output]).then(async ([{ status, signal }]) => {
     if (status !== 0) {
-      await forwardOutput(process.stderr, Buffer.from("Electron check failed: " + (signal ?? status) + "\n"), onCancel);
+      await writeWorkerOutput(process.stderr, Buffer.from("Electron check failed: " + (signal ?? status) + "\n"), onCancel);
     }
     return status ?? 1;
   });
@@ -299,7 +301,7 @@ async function launchCheck(script, name, timeout, phases) {
     // The supervisor normally removes the profile, including when this process is killed.
     // Also cover launch failure before the supervisor could take ownership.
     await supervisorExit.catch(() => {});
-    removeScratch(scratch);
+    await removeScratch(scratch);
   }
 }
 
@@ -315,9 +317,9 @@ if (process.argv[1] === launcher && [workerFlag, cleanupFlag, supervisorFlag, ou
       process.on("SIGINT", () => {});
       process.on("SIGBREAK", () => {});
       process.stdout.on("error", () => process.exit(1));
-      await relay(process.stdin, process.stdout, () => process.exit(1), true);
+      await relay(process.stdin, process.stdout, () => process.exit(1));
     } else {
-      removeScratch(process.env.TASKBOARD_CHECK_DIR);
+      await removeScratch(process.env.TASKBOARD_CHECK_DIR);
     }
   } catch (error) {
     console.error(error);
