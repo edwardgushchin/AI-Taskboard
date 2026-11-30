@@ -55,6 +55,7 @@ type QueuedTurn = {
   recover: boolean;
   turnId?: string;
   requireCompletion?: boolean;
+  requireTerminal?: boolean;
   accepted: (turnId: string) => void;
   rejected?: (reason: string) => void;
 };
@@ -157,7 +158,7 @@ function writeProbeDetail(output: string): string {
 }
 
 export type ExecutorTask = Pick<Task, "expertId" | "expertTeam" | "expertStage" | "expertStages" | "acceptanceRepair" | "id" | "title" | "description" | "criteria" | "dueDate" | "summary" | "nextStep" | "execution" | "git" | "codexThreadId" | "codexServiceThreads" | "workingDirectory" | "schedule" | "toolGrants"> &
-  { feedback?: string; fullAccess?: boolean; requireIdleSavedChat?: boolean };
+  { feedback?: string; fullAccess?: boolean; requireIdleSavedChat?: boolean | "confirmed" };
 
 export { missingCodexThread } from "./codex-queued-turn.ts";
 
@@ -192,7 +193,8 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   onActivity?: (item: RunActivity, currentTurn: boolean) => void, onTokenUsage?: UsageWriter, signal?: AbortSignal,
   beforeTurn?: (threadId: string, created: boolean) => Promise<void | QueuedTurn>, desktopProfile?: string,
   recoveringThreadId?: string, requireSavedThread = false, onUserMessage?: (clientId: string) => void,
-  linkBeforeTools = false, recoverWriteProbeTurn = false): Promise<Run> {
+  linkBeforeTools = false, recoverWriteProbeTurn = false,
+  onTurnRequest?: (request: { threadId: string; clientId: string; turnId?: string }) => void): Promise<Run> {
   signal?.throwIfAborted();
   const fullAccess = task.fullAccess === true;
   const profile = fullAccess ? ":danger-full-access" : taskProfile;
@@ -359,6 +361,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   let rolloutPath: string | null | undefined;
   let control: AgentControl | undefined;
   let stopMail: (() => void) | undefined;
+  let stopRequested = false;
   let interruptTimeout: NodeJS.Timeout | undefined;
   let rolloutCheck: NodeJS.Timeout | undefined;
   const rolloutRead = new AbortController();
@@ -446,6 +449,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   });
   const { request, send } = rpc;
   function interrupt() {
+    if (interruptTimeout) return;
     const reason = signal?.reason instanceof Error ? signal.reason : new Error("The task run was interrupted.");
     const path = rolloutPath;
     const threadId = activeThreadId;
@@ -472,7 +476,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     }
     if (control) {
       void control.interrupt().catch(error => {
-        if (!checkRollout) {
+        if (!checkRollout && !stopRequested && (!turnId || !turns.has(turnId))) {
           rpc.fail(error);
           void stop();
         }
@@ -516,7 +520,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     const budgetStopped = signal?.reason === dailyBudgetInterruption;
     let terminal = turns.get(turnId);
     const threadId = activeThreadId!;
-    if (!terminal && budgetStopped && rolloutPath) {
+    if (!terminal && (budgetStopped || stopRequested) && rolloutPath) {
       terminal = await interruptedTurnInRollout(rolloutPath, threadId, turnId, AbortSignal.timeout(2_000));
     }
     if (terminal) {
@@ -541,9 +545,10 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     } else {
       await saveUsage();
     }
-    if (failure && signal?.aborted) {
+    if (failure && signal?.aborted && !stopRequested) {
       return {
         reason: signal.reason instanceof Error ? signal.reason.message : "The task run was interrupted.",
+        ...(failure.unconfirmed ? { unconfirmed: true } : {}),
         ...(signal.reason === dailyBudgetInterruption && failure.interrupted ? { interrupted: true } : {}),
       };
     }
@@ -631,7 +636,11 @@ export async function startCodexRun(client: Client, project: string, cwd: string
       }
     }
     started ??= await request<ThreadReply>("thread/start", threadOptions);
-    if (task.requireIdleSavedChat && started.thread.status?.type === "active") {
+    const savedChatStatus = started.thread.status?.type;
+    if (task.requireIdleSavedChat === "confirmed" && savedChatStatus !== "idle" && savedChatStatus !== "active") {
+      throw new Error("Codex did not confirm that the saved chat is idle.");
+    }
+    if (task.requireIdleSavedChat && savedChatStatus === "active") {
       throw new Error("The previous Codex turn is still active.");
     }
     if (started.activePermissionProfile?.id !== profile) {
@@ -705,31 +714,40 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     if (onActivity) stages.listen(item => onActivity(item, false));
     tokens.track(threadId, started.model ?? started.thread.model ?? null, true);
     const recovered = queued?.recover ? await findQueuedTurn(request, threadId, queued, recoverWriteProbeTurn) : undefined;
-    if ((recoverWriteProbeTurn || queued?.recover && queued.requireCompletion) && !recovered) {
+    const missingTurn = (recoverWriteProbeTurn || queued?.recover && queued.requireCompletion) && !recovered;
+    const waitingForTerminal = queued?.requireTerminal && (!recovered || !Number.isFinite(recovered.completedAt) ||
+      !["completed", "failed", "interrupted"].includes(recovered.status));
+    if (missingTurn || waitingForTerminal) {
       throw Object.assign(new Error("Codex has not confirmed the queued turn in history."),
         { code: "CODEX_START_UNCONFIRMED" });
     }
     signal?.throwIfAborted();
     const projectRules = recovered ? "" : boardProjectRulesPrompt(project);
+    const clientId = queued?.clientId ?? (onTurnRequest ? randomUUID() : undefined);
+    if (!recovered && clientId) onTurnRequest?.({ threadId, clientId });
     const { turn } = recovered ? { turn: recovered } : await request<{ turn: Turn }>("turn/start", {
       threadId, effort: task.execution?.effort,
       input: [{ type: "text", text: prompt, text_elements: [] }],
-      ...(queued ? { clientUserMessageId: queued.clientId } : {}),
+      ...(clientId ? { clientUserMessageId: clientId } : {}),
       additionalContext: {
         ai_taskboard_worklog: { value: worklogReminder, kind: "application" },
         ...(projectRules ? { ai_taskboard_project_rules: { value: projectRules, kind: "application" } } : {}),
       },
     }).catch(error => {
-      if (error instanceof CodexRpcRejection && queued?.rejected) {
-        queued.rejected(error.message.trim() || "Codex rejected the turn start.");
-        throw error;
+      if (error instanceof CodexRpcRejection) {
+        queued?.rejected?.(error.message.trim() || "Codex rejected the turn start.");
+        throw Object.assign(error, { turnStartRejected: true });
       }
-      if (queued && rpc.failed) throw Object.assign(error as Error, { code: "CODEX_START_UNCONFIRMED" });
+      if (clientId && rpc.failed) {
+        throw Object.assign(error as Error, { code: "CODEX_START_UNCONFIRMED" });
+      }
       throw error;
     });
-    if (queued) {
-      try { queued.accepted(turn.id); }
-      catch (error) {
+    if (clientId) {
+      try {
+        onTurnRequest?.({ threadId, clientId, turnId: turn.id });
+        queued?.accepted(turn.id);
+      } catch (error) {
         throw Object.assign(error as Error, { code: "CODEX_START_UNCONFIRMED" });
       }
     }
@@ -743,8 +761,18 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     tokens.save(completedUsage ?? startedUsage, onTokenUsage);
     clearTimeout(timeout);
     if (turn.status !== "inProgress") turns.set(turn.id, turn);
-    return { threadId, completion: releaseProvider.run(() => monitor(turn.id)), ...control,
-      ...(recovered ? { recovered: true as const } : {}) };
+    const completion = releaseProvider.run(() => monitor(turn.id));
+    return {
+      threadId, completion, steer: control.steer,
+      async interrupt() {
+        if (!turns.has(turn.id) && !stopRequested) {
+          stopRequested = true;
+          interrupt();
+        }
+        await completion;
+      },
+      ...(recovered ? { recovered: true as const } : {}),
+    };
   } catch (error) {
     try { worklog.finish(); }
     finally {
