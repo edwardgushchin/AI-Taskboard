@@ -3364,6 +3364,17 @@ test("a recurring card starts only when due and approved and keeps its history f
   assert.equal(cli(root, ["update", task.id], { schedule: null }).schedule, undefined);
 });
 
+test("compact snapshots report an indexed missing card as corrupt storage", { timeout: 20000 }, t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const task = cli(root, ["create"], { title: "Indexed card", criteria: ["Read the saved card."] });
+  rmSync(join(root, ".tasks", "tasks", task.id + ".json"));
+  for (const args of [["list"], ["list", "--compact"], ["watch", "--compact"]]) {
+    const error = cli(root, args, undefined, "CORRUPT_STORAGE");
+    assert.deepEqual(error.details, { id: task.id });
+  }
+});
+
 test("watch streams compact cards and sees new messages without a revision change", { timeout: 45000 }, async t => {
   const root = fixture(t);
   cli(root, ["init"]);

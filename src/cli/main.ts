@@ -7,7 +7,7 @@ import { maintainBoard, removeLegacyAttachments } from "./maintenance.ts";
 import { reconcileTaskArtifacts } from "./artifact-lifecycle.ts";
 import { maintenanceQueue, claimMaintenance, releaseMaintenance, maintenanceFailure } from "./maintenance-state.ts";
 import { guardManual, manualAction, isManual } from "./manual-board.ts";
-import { existsSync, lstatSync, readFileSync, watch } from "node:fs";
+import { existsSync, readFileSync, watch } from "node:fs";
 import type { FSWatcher, Stats } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { isDeepStrictEqual, parseArgs } from "node:util";
@@ -183,7 +183,7 @@ function reviewWithSettings(store: BoardStore, task: Task, review: ReturnType<ty
 }
 
 type CachedCard = {
-  file: Stats;
+  file: Pick<Stats, "mtimeMs" | "ctimeMs" | "ino" | "size">;
   task: CompactTask;
   usageVersion?: string;
   review?: Parameters<typeof reviewSubmissionIsCurrent>[1];
@@ -201,20 +201,22 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
   const header = { project: store.location.root, settings: store.index.settings, tags: store.index.tags ?? [], archived,
     expertCatalogVersion: store.index.expertCatalogVersion };
   if (compact) {
-    const ids = Object.keys(store.index.tasks);
     for (const id of cache.keys()) if (!Object.hasOwn(store.index.tasks, id)) cache.delete(id);
-    const cards = ids.map(id => {
-      const file = lstatSync(store.cardPath(id));
+    const cards: CachedCard[] = [];
+    for (const [id, { mtimeMs, ctimeMs, ino, size }] of store.indexedCardStats()) {
       const saved = cache.get(id);
-      if (saved && saved.file.mtimeMs === file.mtimeMs && saved.file.ctimeMs === file.ctimeMs &&
-          saved.file.ino === file.ino && saved.file.size === file.size) return saved;
+      if (saved && saved.file.mtimeMs === mtimeMs && saved.file.ctimeMs === ctimeMs &&
+          saved.file.ino === ino && saved.file.size === size) {
+        cards.push(saved);
+        continue;
+      }
       const task = store.card(id);
       const reports = task.tokenUsage?.reports;
       const usageVersion = reports?.length ? JSON.stringify(reports.map(({ id, sequence }) => [id, sequence])) : undefined;
       const { git, id: taskId, workingDirectory, result } = task;
       const review = task.status === "review" ? { id: taskId, git, workingDirectory, result } : undefined;
       const card: CachedCard = {
-        file,
+        file: { mtimeMs, ctimeMs, ino, size },
         task: compactTask(task),
         usageVersion,
         review,
@@ -224,8 +226,8 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
         inbox: managerInbox([task]),
       };
       cache.set(id, card);
-      return card;
-    });
+      cards.push(card);
+    }
     const statuses = new Map([...cards.map(card => card.task), ...archived].map(task => [task.id, task.status]));
     const acceptanceWaits = new Map<string, boolean>();
     return { ...header, tasks: cards.map(({ task, review, target, approval, note }) => {
