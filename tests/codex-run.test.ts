@@ -210,6 +210,17 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
     '      fs.mkdirSync(dir);',
     '      fs.writeFileSync(path.join(dir, "probe"), "0");',
     '      result = { exitCode: 124, stdout: "", stderr: "" };',
+    '    } else if (outcome === "denied-cleanup") {',
+    '      const { join } = require("node:path");',
+    '      const [name, workspace, board] = roots;',
+    '      const workspaceProbe = join(workspace, name);',
+    '      const boardProbe = join(board, name);',
+    '      fs.mkdirSync(workspaceProbe);',
+    '      fs.writeFileSync(join(workspaceProbe, "retained"), "0");',
+    '      fs.mkdirSync(boardProbe);',
+    '      fs.writeFileSync(join(boardProbe, "probe"), "0");',
+    '      const failure = { index: 0, failures: [{ operation: "rmdir", code: "EPERM" }] };',
+    '      result = { exitCode: 124, stdout: "taskboard-write-probe " + JSON.stringify(failure), stderr: "" };',
     '    } else if (outcome === "missing-confirmation") {',
     '      result = { exitCode: 0, stdout: "", stderr: "" };',
     '    } else if (["denied", "denied-timeout", "completed-timeout"].includes(outcome)) {',
@@ -515,6 +526,21 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
     assert.equal(rejectedAfterTimeout.requests.at(-1).method, "command/exec");
     assert.ok(!existsSync(rejectedAfterTimeout.temp));
     assert.ok(!readdirSync(worktree).some(name => name.startsWith(".taskboard-access-")));
+    await assert.rejects(launch("denied-cleanup"), error => {
+      assert.ok(error instanceof AggregateError);
+      assert.ok(error.message.startsWith("Codex write probe failed in " + JSON.stringify(worktree) + ": rmdir (EPERM)."));
+      assert.match(error.message, /Could not clean up the Codex write probe.*ENOTEMPTY/);
+      return true;
+    });
+    const cleanup = JSON.parse(readFileSync(capture, "utf8"));
+    const request = cleanup.requests.at(-1);
+    assert.equal(request.method, "command/exec");
+    const [, , , name, workspace, board] = request.params.command;
+    const retained = join(workspace, name);
+    assert.ok(existsSync(join(retained, "retained")));
+    assert.ok(!existsSync(join(board, name)));
+    assert.ok(!existsSync(cleanup.temp));
+    rmSync(retained, { recursive: true });
   }
   await assert.rejects(launch("readonly"), /did not apply the write permissions/);
   assert.equal(JSON.parse(readFileSync(capture, "utf8")).requests.at(-1).method, "thread/start");

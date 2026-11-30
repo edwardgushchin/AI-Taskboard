@@ -358,7 +358,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     void stop();
     rpc.close();
   }, 60_000);
-  const close = async () => {
+  const close = async (startupError?: unknown) => {
     stages.close();
     stopMail?.();
     clearTimeout(timeout);
@@ -372,6 +372,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     await exited;
     try {
       if (probePending) {
+        const cleanupErrors: Error[] = [];
         for (const root of paths) {
           const directory = join(root, probeDirectory);
           try {
@@ -380,10 +381,19 @@ export async function startCodexRun(client: Client, project: string, cwd: string
             });
             await rmdir(directory);
           } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-              throw new Error("Could not clean up the Codex write probe in " + directory + ".", { cause: error });
+            const cleanupError = error as NodeJS.ErrnoException;
+            if (cleanupError.code !== "ENOENT") {
+              cleanupErrors.push(new Error("Could not clean up the Codex write probe in " + JSON.stringify(directory) +
+                "." + writeProbeDetail(cleanupError.message), { cause: cleanupError }));
             }
           }
+        }
+        if (cleanupErrors.length) {
+          if (startupError instanceof Error) {
+            cleanupErrors.unshift(startupError);
+          }
+          throw new AggregateError(cleanupErrors, cleanupErrors.map(error => error.message).join(" "),
+            { cause: startupError });
         }
       }
     } finally {
@@ -716,7 +726,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   } catch (error) {
     try { worklog.finish(); }
     finally {
-      await close();
+      await close(error);
       await worklog.drain();
       await tokens.save(tokens.finish(true), onTokenUsage);
     }
