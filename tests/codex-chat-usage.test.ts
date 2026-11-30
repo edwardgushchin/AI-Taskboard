@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CodexQuotaExceeded, codexRpc, isCodexQuotaError, stopCodexProcess } from "../src/desktop/codex-rpc.ts";
 import { isRoutingDiscoveryFailure } from "../src/desktop/codex-routing-retry.ts";
+import { findQueuedTurn } from "../src/desktop/codex-queued-turn.ts";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { boardProjectRulesPrompt, readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
@@ -154,14 +155,22 @@ test("task discussion streams task usage before success, provider failure, or a 
       }
       if (method === "thread/resume") {
         const assert = require("node:assert/strict");
-        assert.ok(["quota-resume", "review-resume"].includes(outcome));
+        assert.ok(["quota-resume", "review-resume", "review-recovered"].includes(outcome));
         assert.equal(params.threadId, thread);
         assert.match(params.developerInstructions, /You may mention skills and methods used when relevant to the work/);
         assert.doesNotMatch(params.developerInstructions, /Do not announce skill/i);
         assert.match(params.developerInstructions, /Internally verify recorded:true and staged:false/);
         result = { thread: { id: thread }, model: "actual" };
       }
+      if (method === "thread/turns/list" && outcome === "review-recovered") {
+        require("node:assert/strict").equal(params.threadId, thread);
+        result = { data: [{
+          id: "recovered-turn", status: "completed", completedAt: 1,
+          items: [{ id: "recovered-answer", type: "agentMessage", phase: "final_answer", text: '{"evidence": [' }],
+        }] };
+      }
       if (method === "turn/start") {
+        require("node:assert/strict").notEqual(outcome, "review-recovered");
         require("node:assert/strict").deepEqual(params.sandboxPolicy, { type: "readOnly", networkAccess: false });
         if (outcome.startsWith("review")) {
           const assert = require("node:assert/strict");
@@ -230,12 +239,12 @@ test("task discussion streams task usage before success, provider failure, or a 
   let discussionThreadId: string | undefined;
   for (const outcome of [
     "ok", "unknown", "failed", "closed", "storage-failed", "review", "review-resume", "review-storage-failed", "review-malformed",
-    "quota-failed", "quota-interrupted", "quota-resume",
+    "review-recovered", "quota-failed", "quota-interrupted", "quota-resume",
   ]) {
     const reports: TokenUsageReport[] = [];
     const runtime = runInNewContext(stripTypeScriptTypes(source) + "\n({ replyToTask, reviewWithCodex })", {
       boardProjectRulesPrompt, reviewModeInstruction,
-      randomUUID, stopCodexProcess, isRoutingDiscoveryFailure, codexThreadPattern, CodexQuotaExceeded, isCodexQuotaError,
+      randomUUID, stopCodexProcess, isRoutingDiscoveryFailure, findQueuedTurn, codexThreadPattern, CodexQuotaExceeded, isCodexQuotaError,
       executorExpertTools, expertCommands, trackActiveRun, trackProvider, claimDiscussion, spawn, codexRpc, CodexTokenUsage, manualContext: () => "", readBoardSettings: () => ({}), locateBoard: (path: string) => path, responseLanguageInstructions, boardAgentInstructions, boardCodexArgs, managerCodexArgs, providerActions, boardWorklog, worklogReminder, worklogTool, withBoardMcp, process, setTimeout, clearTimeout, runActivity, runLog,
       githubReadTool, leadInstructions, phaseStageReporter, subagentInstructions,
       leadSkillInstructions: async () => [], watchTeamMail: () => () => {},
@@ -250,6 +259,8 @@ test("task discussion streams task usage before success, provider failure, or a 
     if (outcome.startsWith("review")) {
       let activity: RunActivity[] = [];
       const checkpoints: { clientId: string; turnId?: string }[] = [];
+      const recovering = outcome === "review-recovered";
+      const resume = recovering || outcome === "review-resume";
       const review = await runtime.reviewWithCodex("profile", folder, { model: "selected", effort: "low" },
         "Review prompt", [], async () => ({ ok: true }), new AbortController().signal,
         async (report: TokenUsageReport) => {
@@ -259,12 +270,20 @@ test("task discussion streams task usage before success, provider failure, or a 
           lead: "qa-engineer", stages: [{ key: "check-api", expertId: "backend-developer", title: "Check API",
             description: "Verify the contract", criteria: ["Contract is compatible"], inputs: [], outputs: ["Evidence"], dependsOn: [] }],
         }, undefined, 0, {
-          id: outcome === "review-resume" ? "01234567-1234-5678-1234-123456789012" : undefined,
-          save: () => assert.notEqual(outcome, "review-resume"),
+          id: resume ? "01234567-1234-5678-1234-123456789012" : undefined,
+          turn: recovering ? { clientId: "recover-request", turnId: "recovered-turn" } : undefined,
+          save: () => assert.equal(resume, false),
           saveTurn: (turn?: { clientId: string; turnId?: string }) => {
             if (turn) checkpoints.push(turn);
           },
         });
+      if (recovering) {
+        assert.equal(review, '{"evidence": [');
+        assert.deepEqual(checkpoints, []);
+        assert.deepEqual(Array.from(activity, ({ id, text }) => [id, text]), [["recovered-answer", review]]);
+        assert.equal(activeRunSummary().total, 0);
+        continue;
+      }
       const clientId = readFileSync(join(folder, "review-client-id"), "utf8");
       assert.deepEqual(Array.from(checkpoints, ({ clientId, turnId }) => [clientId, turnId]), [
         [clientId, undefined],

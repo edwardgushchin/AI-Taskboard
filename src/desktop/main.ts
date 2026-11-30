@@ -5374,7 +5374,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
           expectedMode, evidence.reviewModeVersion, settings,
           ...(retry?.manual ? ["manual"] : []),
         ]);
-        let checkpoint: { binding: string; threadId?: string; candidate?: Partial<ReviewReport>;
+        let checkpoint: { binding: string; threadId?: string; candidate?: Partial<ReviewReport>; correctionUsed?: true;
           turn?: { clientId: string; turnId?: string } } = { binding };
         try {
           const saved = readJson(path) as typeof checkpoint;
@@ -5420,13 +5420,13 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
               } : {}),
             });
 
-        let correctionUsed = false;
         const reviewPass = async (model: Parameters<typeof reviewWithCodex>[2], prompt: string) => {
           let report = await runReviewPass(model, prompt);
           let problem = reviewReportProblem(report, evidence.criteria.length);
-          if (problem && !correctionUsed) {
+          if (problem && !checkpoint.correctionUsed) {
             await verifyCurrentSubmission();
-            correctionUsed = true;
+            // saveTurn persists this flag with the correcting turn before it is sent to Codex.
+            checkpoint.correctionUsed = true;
             const reportCorrection = "The previous report was invalid. " + problem +
               " Return the complete corrected report for this submission. Keep substantiated findings. Use null when evidence is missing. Do not invent evidence.";
             report = await runReviewPass(model, JSON.stringify({ ...JSON.parse(prompt), reportCorrection }), true);
@@ -5449,7 +5449,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
           if (settings?.model !== defaultBoardAgents.reviewer.model || candidate?.needsHuman !== false ||
               (!candidate.verifyRisk && !candidate.findings?.length)) return initial;
           if (!checkpoint.candidate) {
-            checkpoint = { binding, candidate };
+            checkpoint = { binding, candidate, correctionUsed: checkpoint.correctionUsed };
             writeJson(path, checkpoint);
           }
           reviewSignal.throwIfAborted();

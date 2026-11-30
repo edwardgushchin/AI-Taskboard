@@ -1278,7 +1278,12 @@ function reply(profile: string, project: string, prompt: string, images: string[
           if (saved.status !== "completed") throw new Error(saved.error?.message ?? "Codex did not complete the review.");
           turn = saved;
           for (const item of saved.items) {
-            if (item.type === "agentMessage" && item.phase !== "commentary" && item.text) answers.push(item.text);
+            if (item.type === "agentMessage" && item.phase !== "commentary" && item.text) {
+              answers.push(item.text);
+              const recoveredAnswer = runActivity(activity, "item/completed", { item, threadId: thread.id },
+                new Date().toISOString(), reviewer);
+              if (recoveredAnswer) recordActivity(recoveredAnswer);
+            }
           }
         }
       }

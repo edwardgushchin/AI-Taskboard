@@ -15,14 +15,17 @@ import { electronCheck } from "./electron-check.mjs";
 const checks = ["push-review", "push-accept", "approval", "advanced-target", "human", "note",
   "busy-approval", "busy-return", "busy-target", "busy-revision", "busy-mode", "busy-reopen",
   "busy-failure", "busy-failure-observed", "busy-failure-reopen", "owner-requirements",
-  "report-note", "report-exhausted", "report-return", "report-target", "report-revision", "report-mode"];
+  "report-note", "report-exhausted", "report-return", "report-target", "report-revision", "report-mode",
+  "report-recovered-invalid", "report-recovered-valid"];
 const requested = process.argv.find(arg => arg.startsWith("--scenario="))?.slice("--scenario=".length);
 if (requested && ![...checks, "report-baseline"].includes(requested)) throw new Error("Unknown review queue scenario: " + requested);
-const { scratch, artifacts } = electronCheck(import.meta.url, "reviewer-queue", 240_000,
+const { scratch, artifacts } = electronCheck(import.meta.url, "reviewer-queue", requested?.startsWith("report-") ? 360_000 : 240_000,
   (requested ? [requested] : checks).map(name => [name]));
 const scenario = process.argv.at(-1);
 const ownerScenario = scenario === "owner-requirements";
 const reportScenario = scenario.startsWith("report-");
+const recoveryScenario = scenario.startsWith("report-recovered-");
+const invalidRecovery = scenario === "report-recovered-invalid";
 const busyScenario = scenario.startsWith("busy-");
 const failureScenario = scenario.startsWith("busy-failure");
 const reopensBoard = scenario === "busy-reopen" || scenario === "busy-failure-reopen";
@@ -244,6 +247,10 @@ globalThis.reviewPendingInWatch = (project, id) =>
   const calls = [];
   const reportInputs = [];
   const releaseReport = Promise.withResolvers();
+  const recoveryThreadId = "20000000-0000-0000-0000-000000000002";
+  const recoveryTurn = { clientId: "report-correction-request", turnId: "report-correction-turn" };
+  let freshReportTurns = 0;
+  let recoveredReportTurns = 0;
   const finding = "The second criterion is not satisfied.";
   const partialReport = {
     ...report,
@@ -304,14 +311,16 @@ globalThis.reviewPendingInWatch = (project, id) =>
       return { threadId, completion, interrupt: async () => {} };
     };
   }
-  globalThis.reviewQueueProvider = async (_profile, board, _settings, context, _tools, _call, _signal, _usage, id, publish) => {
+  globalThis.reviewQueueProvider = async (_profile, board, _settings, context, _tools, _call, _signal, _usage, id,
+    publish, _plan, _targetHead, _submissionSequence, reviewThread) => {
     if (reportScenario) {
       const input = JSON.parse(context);
       const attempt = reportInputs.push(input);
       assert.equal(board, project);
       assert.equal(id, task.id);
       assert.deepEqual(input.criteria, criteria);
-      if (attempt === 2) {
+      if (!reviewThread?.turn) freshReportTurns++;
+      if (attempt === 2 || recoveryScenario && attempt === 4) {
         assert.match(input.reportCorrection, /evidence\[1\].*criterion 2/i);
         assert.match(input.reportCorrection, /null/);
         assert.equal(input.submitted, reportInputs[0].submitted);
@@ -319,10 +328,27 @@ globalThis.reviewPendingInWatch = (project, id) =>
         assert.equal(input.revision, reportInputs[0].revision);
         assert.equal(input.reviewModeVersion, reportInputs[0].reviewModeVersion);
         await releaseReport.promise;
-      } else {
+      } else if (!recoveryScenario || attempt < 5) {
         assert.equal(input.reportCorrection, undefined);
       }
-      const remainsInvalid = attempt === 1 || scenario === "report-exhausted" && attempt === 2;
+      if (recoveryScenario && attempt === 4) {
+        assert.equal(reviewThread.turn, undefined);
+        reviewThread.save(recoveryThreadId);
+        reviewThread.saveTurn({ clientId: recoveryTurn.clientId });
+        reviewThread.saveTurn(recoveryTurn);
+        throw Object.assign(new Error("Fixture lost the connection during report correction."), {
+          code: "CODEX_START_UNCONFIRMED",
+        });
+      }
+      if (recoveryScenario && attempt === 5) {
+        assert.equal(reviewThread.id, recoveryThreadId);
+        assert.deepEqual(reviewThread.turn, recoveryTurn);
+        assert.equal(input.submitted, reportInputs[0].submitted);
+        assert.equal(input.revision, reportInputs[0].revision);
+        recoveredReportTurns++;
+      }
+      const remainsInvalid = attempt === 1 || scenario === "report-exhausted" && attempt === 2 ||
+        recoveryScenario && (attempt === 2 || attempt === 3 || invalidRecovery && attempt === 5);
       const output = remainsInvalid ? partialReport :
         ["report-note", "report-return"].includes(scenario) ? correctedReport : completeReport;
       if (input.candidateReview) {
@@ -403,7 +429,7 @@ globalThis.reviewPendingInWatch = (project, id) =>
     const win = BrowserWindow.getAllWindows()[0];
     return win && !win.webContents.isLoading() && await win.webContents.executeJavaScript(
       "window.taskboard?.bootstrap().then(frame => Boolean(frame.board) && !frame.loading)") && win;
-  }, "the isolated board");
+  }, "the isolated board", reportScenario ? 90_000 : 30_000);
   if (reportScenario) {
     submitted = submit();
     const evaluate = code => window.webContents.executeJavaScript(code);
@@ -449,32 +475,42 @@ globalThis.reviewPendingInWatch = (project, id) =>
     }
     releaseReport.resolve();
 
-    if (scenario === "report-exhausted") {
+    if (scenario === "report-exhausted" || recoveryScenario) {
       const retryLabel = "Повторить ревью";
       const reason = "Ревьюер дважды прислал неполный или неверно оформленный отчёт.";
       window.setContentSize(1280, 800);
       window.webContents.setZoomFactor(1);
       await evaluate(`showTask(${taskId})`);
-      await waitFor(() => evaluate(`(() => {
+      const visibleRetry = () => evaluate(`(() => {
         const retry = [...document.querySelectorAll("button")].find(button => button.textContent === ${JSON.stringify(retryLabel)});
         return retry?.checkVisibility() && !retry.disabled && retry.parentElement.innerText.includes(${JSON.stringify(reason)}) &&
           innerWidth === 1280 && innerHeight === 800;
-      })()`), "the localized exhausted state and enabled retry button");
+      })()`);
+      await waitFor(visibleRetry, "the localized exhausted state and enabled retry button", 60_000);
       assert.equal(reportInputs.length, 2);
-      assert.equal(show().status, "review");
+      assert.equal(readFixtureCard().status, "review");
       assert.equal(actions(...decisions).length, 0);
       assert.equal(head(), initialHead);
       assert.ok(await journalContainsRawReport());
       assert.deepEqual(autoErrors, []);
-      const screenshot = await window.webContents.capturePage();
-      writeFileSync(join(artifacts, "review-report-exhausted.png"), screenshot.toPNG());
+      if (!recoveryScenario) {
+        const screenshot = await window.webContents.capturePage();
+        writeFileSync(join(artifacts, "review-report-exhausted.png"), screenshot.toPNG());
+      }
       await evaluate(`[...document.querySelectorAll("button")].find(button => button.textContent === ${JSON.stringify(retryLabel)}).click()`);
-      await waitFor(() => readFixtureCard().status === "done", "integration after clicking Retry review", 90_000).catch(async error => {
+      const retryFinished = async () => {
+        if (!recoveryScenario) return readFixtureCard().status === "done";
+        if (actions("review-approve").length > 0) return true;
+        return invalidRecovery && recoveredReportTurns === 1 && await visibleRetry();
+      };
+      await waitFor(retryFinished, "the result after clicking Retry review", 90_000).catch(async error => {
         const frame = await evaluate(`window.taskboard.bootstrap().then(frame => ({
           review: frame.reviewingTasks?.[${taskId}], retry: frame.routingRetries?.[${taskId}],
         }))`);
         console.error(JSON.stringify({
           attempts: reportInputs.length,
+          freshReportTurns,
+          recoveredReportTurns,
           status: readFixtureCard().status,
           actions: actions(...decisions).map(event => event.action),
           managerErrors: autoErrors,
@@ -482,17 +518,27 @@ globalThis.reviewPendingInWatch = (project, id) =>
         }));
         throw error;
       });
-      assert.equal(reportInputs.length, 3);
       assert.equal(reportInputs[2].submitted, reportInputs[0].submitted);
       assert.equal(reportInputs[2].revision, reportInputs[0].revision);
-      assert.equal(actions("review-approve").length, 1);
-      assert.equal(actions("accept").length, 1);
-      assert.equal(git("rev-list", "--count", "--first-parent", initialHead + "..HEAD"), "1");
+      if (recoveryScenario) {
+        await waitFor(reviewFinished, "the recovered review to release its slot");
+        assert.equal(recoveredReportTurns, 1);
+        assert.equal(freshReportTurns, 4, "the recovered corrective turn must not start another correction");
+        assert.equal(reportInputs.length, 5);
+        assert.deepEqual(actions(...decisions).map(event => event.action), invalidRecovery ? [] : ["review-approve"]);
+        assert.equal(readFixtureCard().status, "review");
+        assert.equal(head(), initialHead);
+      } else {
+        assert.equal(reportInputs.length, 3);
+        assert.equal(actions("review-approve").length, 1);
+        assert.equal(actions("accept").length, 1);
+        assert.equal(git("rev-list", "--count", "--first-parent", initialHead + "..HEAD"), "1");
+      }
     } else if (scenario === "report-note") {
       await waitFor(() => actions("review-note").length === 1, "the saved note with missing evidence");
       assert.equal(reportInputs.length, 2);
       assert.equal(actions(...decisions).length, 1);
-      assert.equal(show().status, "review");
+      assert.equal(readFixtureCard().status, "review");
       assert.equal(head(), initialHead);
       assert.ok(await journalContainsRawReport());
     } else if (scenario === "report-return") {
@@ -500,7 +546,7 @@ globalThis.reviewPendingInWatch = (project, id) =>
       assert.ok(reportInputs.length === 2 || reportInputs.length === 3 && reportInputs[2].candidateReview);
       assert.equal(actions(...decisions).length, 1);
       assert.equal(actions("request-changes")[0].text, finding);
-      assert.equal(show().status, "in_progress");
+      assert.equal(readFixtureCard().status, "in_progress");
       assert.equal(head(), initialHead);
       assert.ok(await journalContainsRawReport());
     } else if (scenario === "report-mode") {
@@ -531,7 +577,7 @@ globalThis.reviewPendingInWatch = (project, id) =>
         assert.equal(actions("review-approve")[0].reviewApproval.targetHead, head());
       } else {
         assert.notEqual(reportInputs[2].revision, reportInputs[0].revision);
-        assert.equal(actions("review-approve")[0].reviewApproval.revision, show().revision);
+        assert.equal(actions("review-approve")[0].reviewApproval.revision, readFixtureCard().revision);
       }
     }
     await waitFor(reviewFinished, "the reviewer slot to be released");
@@ -540,6 +586,7 @@ globalThis.reviewPendingInWatch = (project, id) =>
     assert.deepEqual(autoErrors, []);
     console.log(JSON.stringify({
       scenario, attempts: reportInputs.length, reviewDecisions: actions(...decisions).map(event => event.action),
+      ...(recoveryScenario ? { freshReportTurns, recoveredReportTurns } : {}),
       starts: actions("start").length, submissions: actions("submit").length, managerErrors: autoErrors.length,
     }));
     return;
