@@ -121,6 +121,19 @@ test("manual board instructions describe personal tasks without agent lifecycle 
   assert.doesNotMatch(instructions, /Managers create drafts|launch with task_start|delegate the smallest/);
 });
 
+test("expert planning instructions only accompany agent-board managers", () => {
+  assert.match(boardAgentInstructions("manager"), /save the expert_plan for work and review/);
+  for (const role of ["executor", "reviewer"] as const) {
+    const instructions = boardAgentInstructions(role);
+    assert.doesNotMatch(instructions, /save the expert_plan for work and review/);
+    assert.match(instructions, /call expert_skill with that expert's ID/);
+    assert.match(instructions, /Use team_inbox\/team_message for peer coordination/);
+  }
+  const manual = boardAgentInstructions("manager", "", { manual: true });
+  assert.doesNotMatch(manual, /save the expert_plan for work and review/);
+  assert.match(manual, /expert_context/);
+});
+
 
 test("board roles may mention skills while preserving supplied text and keeping Worklog internal", () => {
   const supplied = 'User asks: What is humanizer-ru? Quote: "Ponytail SKILL.md"';

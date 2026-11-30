@@ -99,9 +99,16 @@ function assignedSkillIds(expert: Expert, skills: string[] = []) {
 export const expertInstructions = "Board experts are internal instruction packages, never Codex/Claude plugins. Apply these instructions when the corresponding expert/team tools are provided. " +
   "Before working or reviewing as an assigned expert, match the main action in the brief to the skills in the supplied expert package. Choose the most specific match for the requested result, such as writing new copy or editing a supplied draft. Load another skill only when it is needed for a distinct part of the brief. For each selected skill whose instructions you have not received, call expert_skill with that expert's ID and the exact skill ID before doing the work. Follow the returned procedure. " +
   "The plan defines the actions that count toward phase completion. Consult additional relevant procedures when needed, including on older plans, and tell the manager if an assigned action no longer fits. If no specialized procedure applies, use the general workflow. " +
-  "As manager, before planning a sprint or doing domain work, use expert_list to choose the necessary specializations yourself, then expert_context " +
+  "Each specialization is one shared package, with no expert-specific model or permanent agent identity. " +
+  "Use team_inbox/team_message for peer coordination and questions to manager or owner. A question to owner needs a human answer; do not invent it. " +
+  "Use team_findings to reuse confirmed diagnoses across cards. Check the stated environment before applying a finding to a new task. " +
+  "Do not globally install skills or enable provider plugins. Read only the skills relevant to this phase and use their returned board paths.";
+
+export const managerExpertDiscovery = "As manager, before planning a sprint or doing domain work, use expert_list to choose the necessary specializations yourself, then expert_context " +
   "(for example business-analyst and product-owner) and expert_skill for the relevant methods. Load at most six distinct IDs per expert_context call. Choose the roles needed now and load later roles when their phase begins; " +
-  "they never change your process authority or tool permissions. Before launching or queuing work, save the expert_plan for work and review on the same card. " +
+  "they never change your process authority or tool permissions.";
+
+export const managerExpertPlanning = "Before launching or queuing work, save the expert_plan for work and review on the same card. " +
   "Use one responsible specialization for a simple phase, with stages only where another distinct deliverable or expertise is needed. " +
   "Run ready cards in parallel when their worktrees, write scopes and exclusive resources allow it. Use card dependencies for required results and queue holds for temporary resource contention. Run the final integration check after its prerequisites. " +
   "The responsible agent completes stages of its own specialization directly. Expect a native subagent for a different specialization when the provider supports it. " +
@@ -109,11 +116,7 @@ export const expertInstructions = "Board experts are internal instruction packag
   "When a brief depends on external facts, make collection of primary excerpts an output of the research stage and an input to the stage that interprets them. Require a compact set of claims that can be checked against the saved evidence from the first submission. " +
   "Assign a skill explicitly in skills only with a concrete action in skillChecks for its ID. Choose the exact command or tool with any required arguments from the skill's actual procedure. The general workflow is already delivered by default. " +
   "For a visible UI change, plan a verification work stage with PNG outputs for relevant viewports or window sizes and a text report of the key interaction. Specify the screens, sizes, states, and visible outcomes to verify. Let the review phase inspect these materials against those criteria. " +
-  "Each specialization is one shared package, with no expert-specific model or permanent agent identity. " +
-  "Use team_inbox/team_message for peer coordination and questions to manager or owner. A question to owner needs a human answer; do not invent it. " +
-  "Use team_findings to reuse confirmed diagnoses across cards. Check the stated environment before applying a finding to a new task. " +
-  "When an owner decision unblocks the card, resume its responsible lead through the normal board lifecycle. " +
-  "Do not globally install skills or enable provider plugins. Read only the skills relevant to this phase and use their returned board paths.";
+  "When an owner decision unblocks the card, resume its responsible lead through the normal board lifecycle.";
 
 export const leadInstructions = "You are responsible for this card's current phase and its final result. Apply the assigned lead specialization and read your team inbox before delegating or reporting a decision. " +
   "After spawning a specialist, repeat expert_stage with state running and the provider agent ID before waiting. For a reused specialist, bind that ID to the new stage before sending the next assignment. " +
