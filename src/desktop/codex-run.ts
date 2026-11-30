@@ -207,8 +207,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   const specialization = lead ? await callCli<Expert[]>(project, ["expert-context"], { ids: [lead] }) : undefined;
   if (specialization && !specialization.ok) throw new Error(specialization.error.message);
   const skills = specialization?.ok
-    ? await leadSkillInstructions(project, task.id, specialization.data[0], plan, "agent",
-      [task.title, task.description, ...task.criteria, task.summary, task.nextStep].join("\n")) : [];
+    ? await leadSkillInstructions(project, task.id, specialization.data[0], plan, "agent") : [];
   const developerInstructions = executorInstructions() + (specialization?.ok ? "\nAssigned expert package for this run:\n" + JSON.stringify(specialization.data) : "") +
     (skills.length ? "\n" + skills.join("\n\n") : "") +
     (plan ? "\n" + leadInstructions + "\nAssigned work plan: " + JSON.stringify(plan) : "") +

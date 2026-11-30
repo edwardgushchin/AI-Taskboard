@@ -32,10 +32,11 @@ import type { ChatSettings, ChatUsage, ExpertPhase, Task } from "../cli/model.ts
 import type { Expert } from "../cli/experts.ts";
 import { CodexTokenUsage, type UsageWriter } from "./codex-token-usage.ts";
 import { runActivity, runLog } from "./run-activity.ts";
-import type { RunActivity } from "../cli/model.ts";
+import type { ReviewSkillAttempt, RunActivity } from "../cli/model.ts";
 import type { TokenUsageReport } from "../cli/token-usage.ts";
 import { managerCliContext, probeManagerCli } from "./manager-cli.ts";
 import { expertCommands, executorExpertTools, leadInstructions, leadSkillInstructions, phaseStageReporter, subagentInstructions, watchTeamMail } from "./expert-tools.ts";
+import { registerReviewSkillAttempt } from "./skill-evidence.ts";
 import type { WindowsGuiEvidence } from "./windows-gui.ts";
 
 interface ModelEntry {
@@ -185,25 +186,32 @@ export function chatModels(profile: string, project: string) {
   })));
 }
 
+export type ReviewTurn = {
+  clientId: string;
+  turnId?: string;
+  skillAttempt?: ReviewSkillAttempt;
+};
+
 type ReviewThread = {
   id?: string;
   save: (id: string) => void;
-  turn?: { clientId: string; turnId?: string };
-  saveTurn?: (turn?: { clientId: string; turnId?: string }) => void;
+  turn?: ReviewTurn;
+  saveTurn?: (turn?: ReviewTurn) => void;
 };
 
 export async function reviewWithCodex(profile: string, project: string, settings: ChatSettings | null | undefined,
   context: string, tools: object[], runAction: RunAction, signal: AbortSignal,
   onTokenUsage: UsageWriter, taskId?: string,
   onActivity?: (items: RunActivity[]) => void, plan?: ExpertPhase, targetHead?: string | null, submissionSequence = 0,
-  reviewThread?: ReviewThread) {
+  reviewThread?: ReviewThread, onAttempt?: (attempt: ReviewSkillAttempt) => void) {
   let usage: TokenUsageReport | undefined;
   let stopMail: (() => void) | undefined;
+  let attempt: ReviewSkillAttempt | undefined;
   const worklog = boardWorklog(project, "reviewer", taskId);
   const stages = taskId && plan ? phaseStageReporter(project, "review", taskId, targetHead) : undefined;
   const lead = plan?.lead ? await callCli<Expert[]>(project, ["expert-context"], { ids: [plan.lead] }) : undefined;
   if (lead && !lead.ok) throw new Error(lead.error.message);
-  const skills = taskId && lead?.ok ? await leadSkillInstructions(project, taskId, lead.data[0], plan, "reviewer", context) : [];
+  const skills = taskId && lead?.ok ? await leadSkillInstructions(project, taskId, lead.data[0], plan, "reviewer") : [];
   const assignment = [
     ...(plan ? [leadInstructions, "Assigned review plan: " + JSON.stringify(plan)] : [
       "Select and apply suitable review specializations from the board catalogue when the evidence needs domain expertise.",
@@ -215,7 +223,16 @@ export async function reviewWithCodex(profile: string, project: string, settings
     role: "reviewer" as const, settings, tools, signal, onActivity,
     specialistDelegation: Boolean(plan?.stages.length),
     onControl: taskId ? (control: AgentControl) => { stopMail = watchTeamMail(project, taskId, control, "reviewer", submissionSequence); } : undefined,
-    observeProvider: stages?.observe, onProviderReady: stages?.bind, stageReporter: stages, reviewThread,
+    observeProvider: stages?.observe,
+    onProviderReady: stages?.bind,
+    stageReporter: stages, reviewThread,
+    reviewSkill: taskId && stages && plan?.skills?.length ? {
+      sessionId: stages.sessionId,
+      select: (selected: ReviewSkillAttempt, recovered: boolean) => {
+        if (!recovered) registerReviewSkillAttempt(project, taskId, targetHead ?? null, selected);
+        attempt = selected;
+      },
+    } : undefined,
     onTokenUsage: Object.assign(async (report: TokenUsageReport) => { usage = report; }, {
       observe: onTokenUsage.observe,
       recover: onTokenUsage.recover,
@@ -273,6 +290,7 @@ export async function reviewWithCodex(profile: string, project: string, settings
     }
   });
   if ("interrupted" in result) throw new Error("The reviewer was interrupted.");
+  if (attempt) onAttempt?.(attempt);
   try {
     return JSON.parse(result.text) as unknown;
   } catch (error) {
@@ -990,6 +1008,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
   onControl?: (control: AgentControl) => void; signal?: AbortSignal; imageDirectory?: string; imageLimit?: number;
   session?: BoardSession;
   reviewThread?: ReviewThread;
+  reviewSkill?: { sessionId: string; select: (attempt: ReviewSkillAttempt, recovered: boolean) => void };
   finalAnswerSchema?: object;
   webSearch?: boolean;
   mcp?: BoardMcpConnection;
@@ -1286,6 +1305,13 @@ function reply(profile: string, project: string, prompt: string, images: string[
           tokens.save(await tokens.recoverRollout(thread.path, thread.id, saved) ?? recovered, onTokenUsage);
           if (isRoutingDiscoveryFailure(saved)) throw new CodexRoutingRetry(saved.error!.message!);
           if (saved.status !== "completed") throw new Error(saved.error?.message ?? "Codex did not complete the review.");
+          if (options.reviewSkill) {
+            const attempt = reviewThread.turn.skillAttempt;
+            if (attempt?.agentId !== thread.id || !attempt.sessionId) {
+              throw new Error("The saved reviewer turn has no matching skill attempt.");
+            }
+            options.reviewSkill.select(attempt, true);
+          }
           turn = saved;
           for (const item of saved.items) {
             if (item.type === "agentMessage" && item.phase !== "commentary" && item.text) {
@@ -1302,7 +1328,9 @@ function reply(profile: string, project: string, prompt: string, images: string[
         const projectRules = options.role === "reviewer" || session ? boardProjectRulesPrompt(project) : "";
         session?.onTurnStarting?.();
         const reviewClientId = reviewThread?.saveTurn ? randomUUID() : undefined;
-        if (reviewClientId) reviewThread?.saveTurn?.({ clientId: reviewClientId });
+        const skillAttempt = options.reviewSkill && { agentId: thread.id, sessionId: options.reviewSkill.sessionId };
+        if (reviewClientId) reviewThread?.saveTurn?.({ clientId: reviewClientId, skillAttempt });
+        if (skillAttempt) options.reviewSkill?.select(skillAttempt, false);
         options.beforeStart?.();
         const response = await request<{ turn: NonNullable<TurnNotification["turn"]> }>("turn/start", {
           threadId: thread.id, effort,
@@ -1352,7 +1380,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
           session?.onGoalSet?.();
         }
         if (needsBudgetTurn && stopping) await interruptBudgetTurn();
-        if (reviewClientId) reviewThread?.saveTurn?.({ clientId: reviewClientId, turnId: turn.id });
+        if (reviewClientId) reviewThread?.saveTurn?.({ clientId: reviewClientId, turnId: turn.id, skillAttempt });
         options.worklog?.start(thread.id, turn.id);
         refreshTimeout(currentGoal?.status === "active" ? goalIdleTimeoutMs : idleTimeoutMs);
         tokens.save(tokens.begin(thread.id, turn.id), onTokenUsage);
