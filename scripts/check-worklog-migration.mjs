@@ -4,17 +4,19 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { release } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { gunzipSync } from "node:zlib";
+import { worklogMonth, writeWorklogBlocks } from "../src/cli/worklog-sqlite.ts";
 import { worklogStorage } from "../src/desktop/board-worklog.ts";
 import { runtimeEntries } from "../src/desktop/board-runtime.ts";
 import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import { electronCheck } from "./electron-check.mjs";
 
 const { scratch, artifacts } = electronCheck(import.meta.url, "worklog-migration", 1_500_000);
+const legacyBackups = process.argv.includes("--legacy-backup");
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog, nativeImage } = require("electron");
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -36,10 +38,12 @@ const providerLog = join(scratch, "provider.jsonl");
 const providerPath = join(scratch, "provider.cjs");
 const launchTrace = [];
 const testedPaths = [
-  "src/cli/acceptance.ts", "src/cli/main.ts", "src/cli/submission.ts", "src/cli/worklog-migration.ts",
+  "src/cli/acceptance.ts", "src/cli/main.ts", "src/cli/model.ts", "src/cli/submission.ts", "src/cli/worklog-migration.ts",
   "src/cli/worklog-sqlite.ts", "src/cli/worktree.ts",
-  "src/desktop/board-worklog.ts", "src/desktop/codex-chat.ts", "src/desktop/codex-run.ts", "src/desktop/main.ts",
+  "src/desktop/board-actions.ts", "src/desktop/board-runtime.ts", "src/desktop/board-worklog.ts",
+  "src/desktop/codex-chat.ts", "src/desktop/codex-run.ts", "src/desktop/main.ts",
   "src/desktop/renderer.js", "src/desktop/locales/ru.json", "scripts/check-worklog-migration.mjs",
+  "src/desktop/localization.cjs", "scripts/electron-check.mjs",
 ];
 
 function sourceHashes() {
@@ -56,6 +60,21 @@ function git(project, ...args) {
   const result = command("git", args, project);
   assert.equal(result.status, 0, result.stderr);
   return result.stdout.trim();
+}
+
+function testedGitSnapshot() {
+  assert.equal(git(root, "status", "--porcelain"), "", "Use a clean checkout for the legacy backup check.");
+  const head = git(root, "rev-parse", "HEAD");
+  const tree = git(root, "rev-parse", "HEAD^{tree}");
+  const parents = git(root, "show", "-s", "--format=%P", head);
+  const objectFormat = git(root, "rev-parse", "--show-object-format");
+  const blobs = testedPaths.map(file => {
+    const blob = git(root, "rev-parse", head + ":" + file);
+    const fromCheckout = git(root, "hash-object", "--path=" + file, file);
+    assert.equal(fromCheckout, blob, "Checkout differs from its Git blob after Git filters: " + file);
+    return blob + "  " + file;
+  });
+  return { head, tree, parents, objectFormat, blobs };
 }
 
 function cli(project, args, input) {
@@ -335,7 +354,7 @@ function diary(block) {
   return "# Codex Worklog — " + date + "\n\n" + block;
 }
 
-function seed() {
+function seedBoards() {
   for (const [project, name] of [[first, "Смешанная доска"], [second, "Архивная доска"]]) {
     mkdirSync(project, { recursive: true });
     git(project, "init", "--initial-branch=main");
@@ -349,6 +368,10 @@ function seed() {
     const agent = { provider: "codex", model: "worklog-fixture", effort: "medium" };
     cli(project, ["settings"], { name, autoMode: false, reviewMode: "human", executor: agent, reviewer: agent });
   }
+}
+
+function seed() {
+  seedBoards();
   const legacyReady = ready(first, "Восстановить очередь после переноса");
   const legacyStarted = started(first, "Восстановить задачу с рабочей копией");
   const held = ready(first, "Пауза владельца очереди");
@@ -477,6 +500,419 @@ async function saveEvidence(window, filename) {
   }
 }
 
+function sessionCopy(project, day, time, suffix, turns) {
+  const path = join(project, ".tasks", "worklog", "markdown-backup",
+    day + "--" + time.replaceAll(":", "") + "--" + suffix + ".md");
+  const header = "# Codex Worklog\n\n- Started: " + day + "T" + time + "+03:00\n\n## Timeline\n\n";
+  const records = turns.map(({ id, stamp, title }, index) => ({
+    id,
+    day: stamp.slice(0, 10),
+    text: (index === 0 ? header : "") + "### " + stamp + " — " + title + "\n\n" +
+      "An anonymized historical turn.\n\n<!-- codex-worklog-turn:" + id + " -->\n",
+  }));
+  return { path, records, contents: records.map(record => record.text).join("\n") };
+}
+
+function replaceStoredText(path, id, expected, replacement) {
+  const database = new DatabaseSync(path);
+  try {
+    const update = database.prepare("UPDATE blocks SET text = ? WHERE id = ? AND text = ?");
+    assert.equal(Number(update.run(replacement, id, expected).changes), 1);
+  } finally {
+    database.close();
+  }
+}
+
+function seedDiagnosticBackups() {
+  const day = worklogMonth() + "-01";
+  const verification = sessionCopy(first, day, "13:00:00", "abcdefabcdef", [
+    { id: "8".repeat(16), stamp: day + "T13:01+03:00", title: "Stored row for verification" },
+  ]);
+  const original = verification.records[0];
+  const damagedText = original.text.replace("Stored row for verification", "Damaged SQLite row");
+  const database = writeWorklogBlocks(join(first, ".tasks", "worklog"), [original]).path;
+  replaceStoredText(database, original.id, original.text, damagedText);
+  put(verification.path, verification.contents);
+
+  const complete = sessionCopy(first, day, "14:00:00", "abcdefabcdef", [
+    { id: "9".repeat(16), stamp: day + "T14:01+03:00", title: "Turn recovered from a verified source" },
+  ]);
+  const hash = createHash("sha256").update(complete.contents).digest("hex");
+  const temporary = {
+    path: join(dirname(complete.path), "." + hash + ".md.01234567-89ab-4cde-8f01-23456789abcd.tmp"),
+    contents: Buffer.from(complete.contents).subarray(0, 100),
+  };
+  put(temporary.path, temporary.contents);
+  return { verification, database, damagedText, complete, temporary };
+}
+
+function seedLegacyBackups() {
+  seedBoards();
+  const firstCard = ready(first, "Готовая карточка первой доски");
+  const secondCard = ready(second, "Готовая карточка второй доски");
+  cli(first, ["auto-queue"], { revision: 0, hold: [firstCard.id] });
+  const march = "2025-03-01";
+  const firstTurn = { id: "1".repeat(16), stamp: date + "T10:17+03:00", title: "Already in SQLite" };
+  const mixed = sessionCopy(first, date, "10:16:19", "abcdef123456", [
+    firstTurn,
+    { id: "2".repeat(16), stamp: date + "T10:18+03:00", title: "First missing turn" },
+    { id: "3".repeat(16), stamp: date + "T10:20+03:00", title: "Second missing turn" },
+  ]);
+  const conflict = sessionCopy(first, date, "11:16:19", "123456abcdef", [
+    { id: "4".repeat(16), stamp: date + "T11:17+03:00", title: "Mismatching copy" },
+  ]);
+  const savedConflict = { ...conflict.records[0], text: conflict.records[0].text.replace("Mismatching copy", "Saved version") };
+  const unknown = { path: join(first, ".tasks", "worklog", "markdown-backup", date + "--121719--abcdefabcdef.md"),
+    contents: "Unrecognized Markdown in a correctly named legacy copy.\n" };
+  const single = sessionCopy(second, date, "09:16:19", "fedcba123456", [
+    { id: "5".repeat(16), stamp: date + "T09:17+03:00", title: "Committed before interruption" },
+    { id: "6".repeat(16), stamp: march + "T09:18+03:00", title: "Only copy of the March turn" },
+  ]);
+  const hashedText = daily("7".repeat(24), "Record from a SHA-256 backup");
+  const hashedContents = diary(hashedText);
+  const backups = join(second, ".tasks", "worklog", "markdown-backup");
+  const hashed = { path: join(backups, createHash("sha256").update(hashedContents).digest("hex") + ".md"),
+    contents: hashedContents };
+  const badHash = { path: join(backups, "f".repeat(64) + ".md"), contents: hashedContents };
+  put(single.path, single.contents);
+  const migration = new URL("../src/cli/worklog-migration.ts", import.meta.url).href;
+  const interruption = command(node, ["--input-type=module", "-e", `
+    import { DatabaseSync } from "node:sqlite";
+    import { migrateWorklog } from ${JSON.stringify(migration)};
+    const exec = DatabaseSync.prototype.exec;
+    DatabaseSync.prototype.exec = function (sql) {
+      const result = exec.call(this, sql);
+      if (sql === "COMMIT") process.exit(46);
+      return result;
+    };
+    migrateWorklog(process.argv[1]);
+  `, second], scratch);
+  assert.equal(interruption.status, 46, interruption.stdout + interruption.stderr);
+  assert.equal(readFileSync(single.path, "utf8"), single.contents);
+  assert.deepEqual(cli(second, ["worklog-read"], { month }), [single.records[0]]);
+  assert.deepEqual(cli(second, ["worklog-read"], { month: march.slice(0, 7) }), []);
+  check(true, "Actual process interruption after February COMMIT preserves the only named copy and leaves March unwritten.");
+  const impediment = join(second, ".tasks", "worklog", march.slice(0, 7) + ".sqlite");
+  put(impediment, "The March database is temporarily unavailable.\n");
+  for (const file of [mixed, conflict, unknown, hashed, badHash]) {
+    put(file.path, file.contents);
+  }
+  writeWorklogBlocks(join(first, ".tasks", "worklog"), [mixed.records[0], savedConflict]);
+  const diagnostics = seedDiagnosticBackups();
+  return { firstCard, secondCard, mixed, conflict, savedConflict, unknown, single, hashed, badHash, impediment,
+    hashedRecord: { id: "7".repeat(24), day: date, text: hashedText }, diagnostics };
+}
+
+async function verifyDiagnosticBackups(fixture, { window, frame, notice, expectNotice, read }) {
+  const { verification, database, damagedText, complete, temporary } = fixture;
+  const original = verification.records[0];
+  const diagnosticMonth = original.day.slice(0, 7);
+  const expectedRecords = [original, ...complete.records];
+  const expectedIds = new Set(expectedRecords.map(block => block.id));
+  const readFixture = () => read(first, diagnosticMonth).filter(block => expectedIds.has(block.id));
+  await expectNotice("Проверка записи " + original.id + " в SQLite не пройдена.");
+  assert.ok((await notice()).includes(basename(verification.path)));
+  assert.equal((await frame()).board.worklogMigrationIssue.reason, "verification");
+  assert.deepEqual(readFileSync(verification.path), Buffer.from(verification.contents));
+  assert.deepEqual(readFixture(), [{ ...original, text: damagedText }]);
+  await saveEvidence(window, "worklog-legacy-verification.png");
+  check(true, "The Russian SQLite verification notice identifies the record and backup. The backup stays byte for byte and the damaged row is not overwritten.");
+  replaceStoredText(database, original.id, damagedText, original.text);
+
+  await expectNotice("У временной копии нет подтверждённого источника.");
+  assert.ok((await notice()).includes(basename(temporary.path)));
+  assert.equal((await frame()).board.worklogMigrationIssue.reason, "orphaned_backup");
+  assert.equal(existsSync(verification.path), false);
+  assert.deepEqual(readFixture(), [original]);
+  assert.deepEqual(readFileSync(temporary.path), temporary.contents);
+  await saveEvidence(window, "worklog-legacy-orphaned-backup.png");
+  check(true, "After repairing SQLite, automatic retry verifies and removes its backup without duplicating the row. The distinct Russian notice identifies the orphaned temporary copy and its bytes are preserved.");
+  put(complete.path, complete.contents);
+  await until(async () => !(await notice()) && !existsSync(temporary.path) &&
+    !existsSync(complete.path) && migrationStatus(first).complete, "automatic retry after the verified source appears");
+  assert.deepEqual(readFixture(), expectedRecords);
+  check(true, "After the matching complete source appears, automatic retry saves its exact SQLite record, removes both verified copies and clears the warning.");
+}
+
+async function verifyMixedDaily({ window, close, open, frame, notice, read }) {
+  const day = "2025-10-15";
+  const calendarMonth = "2025-10";
+  const folder = join(first, ".tasks", "worklog", "2025", "10");
+  const diaryPath = join(folder, day + ".md");
+  const partPath = join(folder, day + ".part-2.md");
+  const heading = "# Codex Worklog — " + day + "\n\n";
+  const makeRecord = (id, title, body, headingSeparator = " ") => ({
+    id,
+    day,
+    text: [
+      "##" + headingSeparator + title,
+      "",
+      "<!-- codex-worklog-session:fixture turn:fixture-" + id + " -->",
+      "",
+      "### Context",
+      "",
+      body,
+      "",
+      "<!-- codex-worklog-entry:" + id + " -->",
+      "",
+    ].join("\n"),
+  });
+  const stamped = makeRecord(
+    "a".repeat(24), day + " 10:17 +03:00 — Explicit stamp", "Anonymized stamped entry.", "  ",
+  );
+  const historical = makeRecord("b".repeat(24), "2026 - Q1 - QA", "Anonymized entry without a time.");
+  const part = makeRecord(
+    "c".repeat(24), day + " 11:25 +03:00 — Diary part", "Anonymized entry in a diary part.", "\t",
+  );
+  const underscored = makeRecord(
+    "d".repeat(24), day + " 12:26 +03:00 — Repaired separator", "Anonymized entry with a repaired separator.",
+  );
+  const misspelled = makeRecord(
+    "e".repeat(24), day + " 13:27 +03:00 — Repaired digits", "Anonymized entry with repaired date and time.",
+  );
+  const misspelledJoined = makeRecord(
+    "f".repeat(24),
+    day + " 14:28 +03:00 — Repaired month and separator",
+    "Anonymized entry with a repaired month and a restored space before its clock.",
+  );
+  const underscoredDate = makeRecord(
+    "f0".repeat(12),
+    day + " 15:29 +03:00 — Repaired date separator",
+    "Anonymized entry with the hyphen between the month and day restored.",
+  );
+  const spacedMonthDay = makeRecord(
+    "f1".repeat(12),
+    day + " 16:30 +03:00 — Repaired month and day separator",
+    "Anonymized entry with the hyphen between the month and day restored.",
+  );
+  const spacedYearMonth = makeRecord(
+    "f2".repeat(12),
+    day + " 17:31 +03:00 — Repaired year and month separator",
+    "Anonymized entry with the hyphen between the year and month restored.",
+  );
+  const joinedYearMonth = makeRecord(
+    "f3".repeat(12),
+    day + " 18:32 +03:00 — Restored year and month separator",
+    "Anonymized entry with the missing hyphen between the year and month added.",
+  );
+  const shortYear = makeRecord(
+    "f4".repeat(12),
+    day + " 19:33 +03:00 — Restored four-digit year",
+    "Anonymized entry with the missing first digit of its year restored.",
+  );
+  const mixed = heading + stamped.text + "\n" + historical.text;
+  const joinedDateTime = mixed.replace(day + " 10:17", "2025-10-1610:17");
+  const wrongSeparator = heading + part.text.replace("##\t", "##\u00a0");
+  const damagedParts = [
+    {
+      path: join(folder, day + ".part-3.md"),
+      contents: heading + underscored.text.replace(day + " 12:26", "2025-10-16_12:26"),
+      repair: heading + underscored.text,
+      diagnostic: "An underscore between the date and clock gets the Russian timestamp notice. The diary part stays byte for byte and its ID is absent from SQLite.",
+      screenshot: "worklog-daily-underscore.png",
+    },
+    {
+      path: join(folder, day + ".part-4.md"),
+      contents: heading + misspelled.text.replace(day + " 13:27", "2025-1l-16 13.27"),
+      repair: heading + misspelled.text,
+      diagnostic: "A letter in the month and a dot in the clock get the Russian timestamp notice. The diary part stays byte for byte and its ID is absent from SQLite.",
+    },
+    {
+      path: join(folder, day + ".part-5.md"),
+      contents: heading + misspelledJoined.text.replace(day + " 14:28", "2025-1l-1614:28"),
+      repair: heading + misspelledJoined.text,
+      diagnostic: "A letter in the month and a clock joined to the date get the Russian timestamp notice. The diary part stays byte for byte and its ID is absent from SQLite.",
+      screenshot: "worklog-daily-letter-joined.png",
+    },
+    {
+      path: join(folder, day + ".part-6.md"),
+      contents: heading + underscoredDate.text.replace(day + " 15:29", "2025-10_16 15:29"),
+      repair: heading + underscoredDate.text,
+      diagnostic: "An underscore between the month and day gets the Russian timestamp notice. The diary part stays byte for byte and its ID is absent from SQLite.",
+      screenshot: "worklog-daily-date-underscore.png",
+    },
+    {
+      path: join(folder, day + ".part-7.md"),
+      contents: heading + spacedMonthDay.text.replace(day + " 16:30", "2025-10 16 16:30"),
+      repair: heading + spacedMonthDay.text,
+      diagnostic: "A space between the month and day gets the Russian timestamp notice. The diary part stays byte for byte and its ID is absent from SQLite.",
+      screenshot: "worklog-daily-date-space.png",
+    },
+    {
+      path: join(folder, day + ".part-8.md"),
+      contents: heading + spacedYearMonth.text.replace(day + " 17:31", "2025 10-16 17:31"),
+      repair: heading + spacedYearMonth.text,
+      diagnostic: "A space between the year and month gets the Russian timestamp notice. The diary part stays byte for byte and its ID is absent from SQLite.",
+    },
+    {
+      path: join(folder, day + ".part-9.md"),
+      contents: heading + joinedYearMonth.text.replace(day + " 18:32", "202510-16 18:32"),
+      repair: heading + joinedYearMonth.text,
+      diagnostic: "A missing separator between the year and month gets the Russian timestamp notice. The diary part stays byte for byte and its ID is absent from SQLite.",
+      screenshot: "worklog-daily-joined-year-month.png",
+    },
+    {
+      path: join(folder, day + ".part-10.md"),
+      contents: heading + shortYear.text.replace(day + " 19:33", "025-10-16 19:33"),
+      repair: heading + shortYear.text,
+      diagnostic: "A three-digit year gets the Russian timestamp notice. The diary part stays byte for byte and its ID is absent from SQLite.",
+      screenshot: "worklog-daily-short-year.png",
+    },
+  ];
+  const records = [
+    stamped,
+    historical,
+    part,
+    underscored,
+    misspelled,
+    misspelledJoined,
+    underscoredDate,
+    spacedMonthDay,
+    spacedYearMonth,
+    joinedYearMonth,
+    shortYear,
+  ];
+  const ids = new Set(records.map(record => record.id));
+  const stored = () => read(first, calendarMonth).filter(record => ids.has(record.id));
+
+  async function expectTimestamp(path) {
+    await until(async () => {
+      const alert = await notice();
+      return alert.includes(basename(path)) &&
+        alert.includes("Метка даты или времени записи не соответствует формату или дате дневника.") &&
+        (await frame()).board.worklogMigrationIssue?.reason === "timestamp";
+    }, "localized timestamp notice for " + basename(path));
+  }
+
+  await close(first);
+  put(diaryPath, joinedDateTime);
+  put(partPath, wrongSeparator);
+  for (const damaged of damagedParts) {
+    put(damaged.path, damaged.contents);
+  }
+  await open(first);
+  await expectTimestamp(diaryPath);
+  assert.deepEqual(readFileSync(diaryPath), Buffer.from(joinedDateTime));
+  assert.deepEqual(readFileSync(partPath), Buffer.from(wrongSeparator));
+  assert.deepEqual(stored(), []);
+  await saveEvidence(window, "worklog-daily-timestamp.png");
+  check(true, "The wrong date joined to its clock is diagnosed in Russian. The mixed diary and its part stay byte for byte.");
+
+  put(diaryPath, mixed);
+  await expectTimestamp(partPath);
+  assert.equal(existsSync(diaryPath), false);
+  assert.deepEqual(readFileSync(partPath), Buffer.from(wrongSeparator));
+  assert.deepEqual(stored(), [stamped, historical]);
+  check(true, "Automatic retry imports the timestamped entry and the historical heading 2026 - Q1 - QA with exact ID, day and text. A non-breaking space alone after ## gets a timestamp notice and preserves the diary part.");
+
+  put(partPath, heading + part.text);
+  const repairedPaths = [diaryPath, partPath];
+  for (const [index, damaged] of damagedParts.entries()) {
+    await expectTimestamp(damaged.path);
+    for (const repairedPath of repairedPaths) {
+      assert.equal(existsSync(repairedPath), false);
+    }
+    assert.deepEqual(readFileSync(damaged.path), Buffer.from(damaged.contents));
+    assert.deepEqual(stored(), records.slice(0, 3 + index));
+    if (damaged.screenshot) {
+      await saveEvidence(window, damaged.screenshot);
+    }
+    check(true, damaged.diagnostic);
+    put(damaged.path, damaged.repair);
+    repairedPaths.push(damaged.path);
+  }
+
+  await until(async () => repairedPaths.every(path => !existsSync(path)) && migrationStatus(first).complete &&
+    !(await notice()), "automatic mixed daily cleanup");
+  assert.deepEqual(stored(), records);
+  check(true, "Automatic retry saves all corrected diary parts with exact ID, day and text, removes the verified sources, and clears the warning.");
+
+  await close(first);
+  put(diaryPath, mixed);
+  put(partPath, heading + part.text);
+  for (const damaged of damagedParts) {
+    put(damaged.path, damaged.repair);
+  }
+  await open(first);
+  await until(async () => repairedPaths.every(path => !existsSync(path)) && migrationStatus(first).complete &&
+    !(await notice()), "replayed daily files are verified and removed");
+  assert.deepEqual(stored(), records);
+  const monthReport = migrationStatus(first).months.find(entry => entry.month === calendarMonth);
+  assert.equal(monthReport?.added, 0);
+  assert.equal(monthReport?.verified, records.length);
+  check(true, "Reopening a board with the same mixed daily Markdown verifies all eleven records, removes all ten files and creates no duplicates.");
+}
+
+async function verifyLegacyBackups(fixture, { window, evaluate, frame, notice, open, errors }) {
+  const read = (project, value = month) => cli(project, ["worklog-read"], { month: value });
+  const expectNotice = phrase => until(async () => (await notice()).includes(phrase), "migration notice: " + phrase);
+  async function close(project) {
+    await evaluate("window.taskboard.closeTab(" + JSON.stringify(project) + ")");
+    await until(() => !globalThis.worklogFixtureWatch().includes(project), "release board watcher: " + project);
+  }
+  async function verifyBoard(project, card, expectedHistory, expectedHold) {
+    await until(async () => {
+      const { board } = await frame();
+      return board?.tasks.some(candidate => candidate.id === card.id && candidate.title === card.title && candidate.status === "ready");
+    }, "ready card on " + project);
+    assert.equal((await frame()).board.worklogMigrationIssue, undefined);
+    assert.equal(await notice(), "");
+    assert.deepEqual(cli(project, ["auto-queue"]).held, expectedHold);
+    assert.deepEqual(read(project), expectedHistory);
+  }
+  const { firstCard, secondCard, mixed, conflict, savedConflict, unknown, single, hashed, badHash, impediment, hashedRecord } = fixture;
+  const firstHistory = [mixed.records[0], savedConflict, ...mixed.records.slice(1)];
+  const secondHistory = [single.records[0], hashedRecord];
+  await open(first);
+  check(window.webContents.getLastWebPreferences().sandbox, "Electron renderer sandbox is enabled.");
+  await expectNotice("Содержимое файла не соответствует поддерживаемому формату Worklog.");
+  assert.equal(readFileSync(unknown.path, "utf8"), unknown.contents);
+  assert.equal(existsSync(mixed.path), false);
+  assert.deepEqual(read(first), firstHistory);
+  check(true, "A valid original-name backup adds both missing turns, preserves the pre-existing turn exactly once, and is removed only after SQLite ID/day/text verification. Unknown Markdown is preserved byte for byte.");
+  renameSync(unknown.path, join(scratch, "preserved-unknown-backup.md"));
+  await expectNotice("Дата или текст записи " + savedConflict.id + " отличаются.");
+  assert.equal(readFileSync(conflict.path, "utf8"), conflict.contents);
+  assert.deepEqual(read(first), firstHistory);
+  check(true, "The Russian conflict notice names the ID. The conflicting copy and the verified SQLite rows keep their original content.");
+  renameSync(conflict.path, join(scratch, "preserved-conflicting-backup.md"));
+  await verifyDiagnosticBackups(fixture.diagnostics, { window, frame, notice, expectNotice, read });
+  await verifyBoard(first, firstCard, firstHistory, [firstCard.id]);
+  await open(second);
+  await expectNotice("Контрольная сумма копии не совпадает с SHA-256 в имени файла.");
+  assert.equal(existsSync(hashed.path), false);
+  assert.equal(readFileSync(badHash.path, "utf8"), badHash.contents);
+  assert.deepEqual(read(second), secondHistory);
+  check(true, "The valid SHA-256 backup is verified and removed. A wrongly named SHA-256 copy keeps its bytes and gets a Russian checksum diagnostic.");
+  renameSync(badHash.path, join(scratch, "preserved-bad-checksum.md"));
+  const march = single.records[1].day.slice(0, 7);
+  await expectNotice("База Worklog за " + march + " повреждена или имеет неверный формат.");
+  const databaseIssue = (await frame()).board.worklogMigrationIssue;
+  assert.equal(databaseIssue.reason, "database_invalid");
+  assert.equal(databaseIssue.month, march);
+  assert.ok((await notice()).includes(basename(single.path)));
+  assert.equal(readFileSync(single.path, "utf8"), single.contents);
+  assert.deepEqual(read(second), secondHistory);
+  await saveEvidence(window, "worklog-database-invalid.png");
+  check(true, "Russian diagnostics identify the invalid SQLite format and the affected month while retaining the original backup and the committed February turn.");
+  unlinkSync(impediment);
+  await until(async () => !(await notice()) && !existsSync(single.path) && migrationStatus(second).complete,
+    "automatic second-board cleanup retry");
+  await verifyBoard(second, secondCard, secondHistory, []);
+  assert.deepEqual(read(second, march), [single.records[1]]);
+  check(true, "After retry the warning clears automatically and the only copy of the March turn is recovered with exact ID, day and text.");
+  await verifyMixedDaily({ window, close, open, frame, notice, read });
+  await verifyBoard(first, firstCard, firstHistory, [firstCard.id]);
+  await close(second);
+  await open(second);
+  await verifyBoard(second, secondCard, secondHistory, []);
+  assert.deepEqual(read(second, march), [single.records[1]]);
+  assert.deepEqual(errors, []);
+  assert.equal((await frame()).tabs.length, 2);
+  check(true, "Both boards reopen with distinct histories and ready cards, no duplicates, no renderer errors and their original queue states.");
+  await saveEvidence(window, "worklog-legacy-backup.png");
+}
+
 async function run() {
   mkdirSync(profile);
   mkdirSync(appData);
@@ -489,7 +925,7 @@ async function run() {
   app.commandLine.appendSwitch("force-device-scale-factor", "1");
   writeFileSync(join(profile, "appearance.json"), JSON.stringify({ language: "ru", theme: "light" }));
   console.log("Preparing anonymized Git boards.");
-  const fixture = seed();
+  const fixture = legacyBackups ? seedLegacyBackups() : seed();
   const chosen = [];
   let confirmAcceptance;
   dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [chosen.shift()] });
@@ -537,6 +973,10 @@ async function run() {
   await until(() => evaluate("Boolean(window.taskboard && document.querySelector('#app-menu button'))"), "board renderer");
   const viewport = await evaluate("[innerWidth, innerHeight]");
   assert.deepEqual(viewport, [1440, 900]);
+  if (legacyBackups) {
+    await verifyLegacyBackups(fixture, { window, evaluate, frame, notice, open, errors });
+    return;
+  }
   await open(first);
   await until(async () => (await notice()).includes("unknown.md"), "mixed worklog notice");
   check(window.webContents.getLastWebPreferences().sandbox, "Electron renderer sandbox is enabled.");
@@ -822,15 +1262,29 @@ function verifyWriteFailure() {
 }
 
 const testedHashes = sourceHashes();
+const testedGit = legacyBackups ? testedGitSnapshot() : undefined;
 void run().then(() => {
   assert.deepEqual(sourceHashes(), testedHashes, "The tested files changed while Electron was running.");
-  writeFileSync(join(artifacts, "worklog-electron.txt"), [
-    "T-0405 / Windows Electron",
-    "Command: node scripts/check-worklog-migration.mjs --artifacts .tasks/qa/T-0405",
+  if (testedGit) {
+    assert.deepEqual(testedGitSnapshot(), testedGit, "The tested Git snapshot changed while Electron was running.");
+  }
+  const task = legacyBackups ? "T-0407" : "T-0405";
+  const mode = legacyBackups ? " --legacy-backup" : "";
+  const gitEvidence = testedGit ? [
+    "Test checkout HEAD: " + testedGit.head,
+    "Test Git tree: " + testedGit.tree,
+    "Test Git parents: " + testedGit.parents,
+    "Git status --porcelain empty at start and completion.",
+    "Raw Git blob OIDs (" + testedGit.objectFormat + "), verified against the checkout after Git filters:",
+    ...testedGit.blobs,
+  ] : ["Test checkout HEAD: " + git(root, "rev-parse", "HEAD")];
+  writeFileSync(join(artifacts, legacyBackups ? "worklog-legacy-backup.txt" : "worklog-electron.txt"), [
+    task + " / Windows Electron",
+    "Command: node scripts/check-worklog-migration.mjs" + mode + " --artifacts .tasks/qa/" + task,
     "Windows " + release() + " / Node host " + command(node, ["--version"], scratch).stdout.trim() +
       " / Electron Node " + process.version + " / Electron " + process.versions.electron + " / Chromium " + process.versions.chrome,
-    "Task base: 3c709aed8553a5442b0cac8e22d9ea357122caf4",
-    "Test checkout HEAD: " + git(root, "rev-parse", "HEAD"),
+    "Task base: " + (legacyBackups ? "9448d5d36d27f231088497c91103f5e4ef542eed" : "3c709aed8553a5442b0cac8e22d9ea357122caf4"),
+    ...gitEvidence,
     "SHA-256 of checked-out source bytes at start and completion:",
     ...testedHashes,
     "Снимки Chromium CDP с фактическим размером области 1440×900, sandbox включён.",

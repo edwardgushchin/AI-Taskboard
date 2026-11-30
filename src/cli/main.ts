@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { beginBoardOperation } from "../desktop/board-worklog.ts";
 import { legacyWorklogPath, migrateWorklog, readProjectWorklog } from "./worklog-migration.ts";
+import type { WorklogMigrationIssue } from "./worklog-migration.ts";
 import { boardFindings } from "./findings.ts";
 import { maintainBoard, removeLegacyAttachments } from "./maintenance.ts";
 import { reconcileTaskArtifacts } from "./artifact-lifecycle.ts";
@@ -476,7 +477,7 @@ function watchBoard(location: BoardLocation, compact: boolean): void {
   let gitWatched = false;
   let gitInfo: ReturnType<typeof boardGitInfo> = {};
   let nextWorklogMigration = 0;
-  let worklogMigrationIssue: { source: string; message: string } | undefined;
+  let worklogMigrationIssue: WorklogMigrationIssue | undefined;
   const read = (refreshGit: boolean) => {
     if (refreshGit && Date.now() >= nextWorklogMigration) {
       nextWorklogMigration = Date.now() + 15_000;
@@ -489,7 +490,8 @@ function watchBoard(location: BoardLocation, compact: boolean): void {
         }
       } catch (error) {
         if (!(error instanceof TaskboardError && error.code === "BOARD_BUSY")) {
-          worklogMigrationIssue = { source: ".tasks/worklog", message: describe(error).message };
+          const { message, code } = describe(error);
+          worklogMigrationIssue = { source: ".tasks/worklog", message, reason: "failed", code };
         }
       }
     }

@@ -239,7 +239,10 @@ function syncBoardNotice(projectChanged) {
   }
   dismissedBoardErrors.delete(project);
   if (!error) {
-    windowNotice(t("worklog.migration_incomplete", migration), ["Worklog", projectName()].filter(Boolean).join(" · "), key);
+    const detail = t("worklog.migration_" + migration.reason, migration);
+    const message = migration.reason === "failed" && migration.code ? detail + " (" + migration.code + ")" : detail;
+    windowNotice(t("worklog.migration_incomplete", { source: migration.source, message }),
+      ["Worklog", projectName()].filter(Boolean).join(" · "), key);
     return;
   }
   const operations = {

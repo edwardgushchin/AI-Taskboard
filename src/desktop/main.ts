@@ -1,4 +1,5 @@
 import type { MaintenanceJob } from "../cli/maintenance-state.ts";
+import type { WorklogMigrationIssue } from "../cli/worklog-migration.ts";
 import { isManual, manualContext } from "../cli/manual-board.ts";
 import { russianWriting } from "./russian-writing.ts";
 import { showAbout } from "./about.ts";
@@ -103,7 +104,7 @@ interface Board {
   cleanedTasks?: string[];
   cardUsageStamp?: string;
   gitInfo?: ReturnType<typeof import("../cli/repository.ts").boardGitInfo>;
-  worklogMigrationIssue?: { source: string; message: string };
+  worklogMigrationIssue?: WorklogMigrationIssue;
 }
 
 interface ProjectTab {
