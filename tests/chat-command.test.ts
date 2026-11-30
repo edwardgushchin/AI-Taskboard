@@ -20,6 +20,16 @@ class Element {
   text: string;
   className: string;
   constructor(tag: string, text = "", className = "") { this.tag = tag; this.text = typeof text === "function" ? (text as () => string)() : text; this.className = className; }
+  get firstChild(): Element | null { return this.children[0] ?? null; }
+  insertBefore(child: Element, reference: Element | null): Element {
+    if (child === reference) return child;
+    const previous = this.children.indexOf(child);
+    if (previous >= 0) this.children.splice(previous, 1);
+    const index = reference ? this.children.indexOf(reference) : this.children.length;
+    assert.ok(index >= 0, "The reference must belong to the parent");
+    this.children.splice(index, 0, child);
+    return child;
+  }
   append(...children: Element[]) { this.children.push(...children); }
   replaceChildren(...children: Element[]) { this.children = children; }
   querySelectorAll(selector: string): Element[] {

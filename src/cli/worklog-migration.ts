@@ -58,7 +58,8 @@ function readReceipt(path: string): unknown {
 export function confirmedWorklogDeletions(project: string, worktree: string, status: string) {
   const verified = new Map<string, { name: string; bytes: Buffer }>();
   const root = join(project, ".tasks", "worklog");
-  let legacy: { version?: number; sources?: unknown } | undefined;
+  type LegacyMigrationReceipt = { version?: number; sources?: unknown };
+  let legacy: LegacyMigrationReceipt | undefined;
   for (const entry of status.split("\0")) {
     // Only an unstaged deletion of an ordinary, unchanged index entry qualifies.
     const match = /^1 \.D N\.\.\. (100(?:644|755)) \1 000000 ([a-f0-9]{40}|[a-f0-9]{64}) \2 (\.dev-diary\/[^\0]+)$/.exec(entry);
@@ -71,7 +72,7 @@ export function confirmedWorklogDeletions(project: string, worktree: string, sta
     const receipt = readReceipt(receiptPath) as { sha256?: unknown } | undefined;
     let digest = receipt?.sha256;
     if (!receipt && !exists(receiptPath)) {
-      legacy ??= (readReceipt(join(root, "markdown-migration.json")) ?? {}) as typeof legacy;
+      legacy ??= (readReceipt(join(root, "markdown-migration.json")) ?? {}) as LegacyMigrationReceipt;
       if (legacy?.version === 2 && Array.isArray(legacy.sources)) {
         const old = legacy.sources.find(row => row && typeof row.source === "string" &&
           row.removed === true && row.verified > 0 && removalKey(project, join(project, row.source)) === key);

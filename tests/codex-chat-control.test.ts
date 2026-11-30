@@ -105,6 +105,7 @@ test("an executor access request gets an independent manager decision scoped to 
 });
 
 test("task run history restores paginated activity in the empty run slots", async () => {
+  const threadId = "12345678-0000-4000-8000-000000000001";
   const row = (id: string, at: number, type = "commandExecution") => ({
     startedAtMs: at, item: { id, type, command: "git status" },
   });
@@ -114,21 +115,24 @@ test("task run history restores paginated activity in the empty run slots", asyn
   ];
   const cursors: unknown[] = [];
   const read = runInNewContext(stripTypeScriptTypes(source) + "\nwithServer = mockServer; readTaskRunHistory", {
-    runActivity, runLog,
+    runActivity, runLog, codexThreadPattern,
     mockServer: async (_profile: string, _project: string, callback: Function) => callback({
       refreshTimeout() {},
       async request(method: string, input: { threadId: string; cursor: string | null }) {
         assert.equal(method, "thread/items/list");
-        assert.equal(input.threadId, "executor");
+        assert.equal(input.threadId, threadId);
         cursors.push(input.cursor);
         return pages.shift();
       },
     }),
   });
   const log = (end: number, run?: object[]) => ({
-    action: "run-log", at: new Date(end).toISOString(), durationMs: 100, run,
+    actor: "agent", action: "run-log", at: new Date(end).toISOString(), durationMs: 100, run,
   });
-  const restored = await read("profile", "project", "executor", [log(200), log(300, [{}]), log(400)]);
+  const restored = await read("profile", "project", {
+    codexThreadId: threadId,
+    history: [log(200), log(300, [{}]), log(400)],
+  });
   assert.deepEqual(cursors, [null, "page-2"]);
   assert.equal(restored[0].find((item: { id: string }) => item.id === "command").at, new Date(120).toISOString());
   assert.equal(restored[0].find((item: { id: string }) => item.id === "tool").at, new Date(180).toISOString());
