@@ -202,7 +202,7 @@ void (async () => {
         writeFileSync(join(runtimeDirectory, name), pixel);
       }
       const activity = {
-        id: "preview-only", type: "agentMessage", title: "", text: "Сохранённый фрагмент", status: "completed",
+        id: "answer", type: "agentMessage", title: "", text: "Сохранённый фрагмент", status: "completed",
       };
       cli(["run-log", activeCard.id], { entries: [activity], durationMs: 10000, runThreadId: threadId });
       const log = cli(["show", activeCard.id]).history.at(-1);
@@ -281,12 +281,14 @@ void (async () => {
         group.querySelector('summary').click();
         return {
           messages: [...block.querySelectorAll(':scope > [data-item^="message:"]')].map(node => node.dataset.item),
+          answer: block.querySelector('[data-item="message:answer"] p')?.textContent,
           calls: [...group.querySelectorAll('.chat-run-children > [data-item]')].map(node => node.dataset.item),
           open: group.open,
         };
       })()`);
       assert.deepEqual(records, {
         messages: ["message:assignment", "message:answer"],
+        answer: "Восстановленный ответ",
         calls: ["item:first-call", "item:second-call"],
         open: true,
       });
