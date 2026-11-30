@@ -976,9 +976,11 @@ function repeatsLegacyManagerQuestion(text, managerQuestions) {
   const message = text.trim();
   if (managerQuestions.includes(message)) return true;
   // Old replies have no audience. Require wording that addresses or asks the manager.
-  const asksManager = /(?:^|\n)\s*(?:менеджер[,:]|(?:уточни(?:те)?|спроси(?:те)?) у менеджера|(?:dear )?manager[,:]|(?:ask|check with) (?:the )?manager\b)/iu;
-  const waitsForManager = /^(?:жду ответа менеджера|waiting for (?:the )?manager(?:'s (?:answer|reply))?)/iu;
-  return asksManager.test(message) || (waitsForManager.test(message) && /[?？](?=\s|$)/u.test(message));
+  const asksManager = /(?:^|[^\p{L}\p{N}_])(?:уточни(?:те)?|спроси(?:те)?)\s+у\s+менеджера(?![\p{L}\p{N}_])/iu;
+  const asksManagerInEnglish = /(?:^|\n)\s*(?:ask|check with) (?:the )?manager\b/iu;
+  if (asksManager.test(message) || asksManagerInEnglish.test(message)) return true;
+  const managerQuestion = /(?:^|\n)\s*(?:менеджер[,:]|жду ответа менеджера|(?:dear )?manager[,:]|waiting for (?:the )?manager(?:'s (?:answer|reply))?)/iu;
+  return managerQuestion.test(message) && /[?？](?=\s|$)/u.test(message);
 }
 
 function taskDialogueItem(item) {

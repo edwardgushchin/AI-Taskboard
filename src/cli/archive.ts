@@ -331,6 +331,8 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
   }
   const requiresChoice = managerReply !== undefined && task.history[managerReply - 1].draftDependencyRequiresChoice;
   const awaitingAnswer = requiresChoice ? true : input.awaitingAnswer;
+  const waitsForOwner = requiresChoice ? true : awaitingOwnerAnswer;
+  const savedAudience = requiresChoice ? "owner" : dialogueAudience;
   const draftReply = actor === "agent" && task.status === "draft" && typeof awaitingAnswer === "boolean";
   const confirmsDraft = awaitingAnswer === false && (draftDiscussion || input.confirmsDraft === true);
   const usage = actor === "agent" && input.usage !== undefined ? object(input.usage) : undefined;
@@ -364,7 +366,7 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
     }
     if (typeof awaitingAnswer === "boolean") {
       current.awaitingAnswer = awaitingAnswer;
-      current.awaitingOwnerAnswer = requiresChoice ? true : awaitingOwnerAnswer;
+      current.awaitingOwnerAnswer = waitsForOwner;
     }
     if (draftReply) {
       if (current.expertPlanReview && (awaitingExpertPlan || current.expertPlanReview.awaitingDraftDiscussion)) {
@@ -383,10 +385,10 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
     }
     const updated = record(current, "chat", actor, task.status, message);
     const event = updated.history.at(-1)!;
-    if ((awaitingOwnerAnswer || requiresChoice) && dialogueAudience !== "manager") event.ownerQuestion = true;
+    if (waitsForOwner && savedAudience !== "manager") event.ownerQuestion = true;
     event.chat = {
       ...chat,
-      ...(dialogueAudience !== undefined ? { dialogueAudience } : {}),
+      ...(savedAudience !== undefined ? { dialogueAudience: savedAudience } : {}),
       ...(actor === "user" || attachments.length ? { files: attachments.map(attachment => attachment.file) } : {}),
     };
     if (typeof at === "string") event.at = at;

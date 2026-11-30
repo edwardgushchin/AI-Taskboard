@@ -845,6 +845,36 @@ test("a saved agent reply keeps its dialogue audience independent of the text", 
   }
 });
 
+test("a dependency handoff that requires an owner choice saves a visible owner question", t => {
+  const root = mkdtempSync(join(tmpdir(), "task-chat-owner-choice-"));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const store = initializeBoard({ root, directory: join(root, ".tasks"), repository: null }, store => store);
+  const id = "T-0001";
+  const read = () => readTask(store, id);
+  store.create(createTask(id, { title: "Dependency choice" }));
+  const request = sendTeamMessage(store, id, id, {
+    to: "manager", kind: "question", text: "Can the chosen dependency be linked?",
+  });
+  const response = sendTeamMessage(store, id, "manager", {
+    to: id, replyTo: request.sequence, text: "The dependency is unavailable. Ask the owner to choose.",
+  }, { parent: read(), requiresChoice: true });
+  store.save({ ...read(), draftDiscussion: { phase: "running", managerReply: response.sequence } });
+
+  const question = "Which dependency should replace the unavailable one?";
+  addChatMessage(store, read(), {
+    actor: "agent", model: "fixture", effort: "low", draftDiscussion: true,
+    revision: read().revision, managerReply: response.sequence, text: question,
+    awaitingAnswer: false, awaitingOwnerAnswer: false, dialogueAudience: "manager",
+  });
+  const restored = read();
+  assert.equal(restored.awaitingOwnerAnswer, true);
+  assert.equal(taskQuestionAudience(restored), "owner");
+  assert.equal(restored.draftManagerReplyThrough, response.sequence);
+  assert.equal(restored.history.at(-1)?.ownerQuestion, true);
+  assert.equal(restored.history.at(-1)?.chat?.dialogueAudience, "owner");
+  assert.equal(restored.history.at(-1)?.text, question);
+});
+
 test("agent reply timestamps reject malformed input before saving and accept a corrected value", t => {
   const root = mkdtempSync(join(tmpdir(), "task-chat-time-"));
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
