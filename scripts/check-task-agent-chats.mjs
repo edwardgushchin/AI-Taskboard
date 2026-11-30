@@ -383,6 +383,29 @@ app.whenReady().then(async () => {
     };
     const finish = { ...first, at: at(20), expertStageRun: { ...first.expertStageRun, state: "done" } };
     const second = { ...first, at: at(23) };
+    const retryPrompt = "Повторное задание без даты";
+    const parent = first.expertStageRun.threadId;
+    const parentPrompt = runActivity(new Map(), "item/completed", {
+      threadId: parent,
+      item: {
+        id: "parent-prompt",
+        type: "userMessage",
+        content: [{ type: "text", text: "Задание ведущему исполнителю" }],
+      },
+    }, at(2), true);
+    const followup = runActivity(new Map(), "item/completed", {
+      threadId: parent,
+      item: {
+        id: "retry-followup",
+        type: "collabAgentToolCall",
+        tool: "followupTask",
+        status: "completed",
+        receiverThreadIds: [child],
+        prompt: retryPrompt,
+      },
+    }, at(22), true);
+    assert.ok(parentPrompt && followup);
+    const parentItems = [parentPrompt, followup].map(item => ({ ...item, stageSessionId: undatedSession }));
     const undatedCard = {
       ...card,
       id,
@@ -394,8 +417,10 @@ app.whenReady().then(async () => {
       { id: "assignment-1", turnId: uuid(27), type: "userMessage", text: "Первое задание без даты" },
       { id: "before-error", turnId: uuid(27), type: "agentMessage", text: "Сообщение до отдельной ошибки" },
       { id: "after-error", turnId: uuid(27), type: "agentMessage", text: "Сообщение после отдельной ошибки" },
-      { id: "assignment-2", turnId: uuid(28), type: "userMessage", text: "Повторное задание без даты" },
-      { id: "retry-answer", turnId: uuid(28), type: "agentMessage", text: "Ответ повторной попытки без даты" },
+      { id: "clarification", turnId: uuid(28), type: "userMessage", text: "Уточнение первой попытки без даты" },
+      { id: "clarification-answer", turnId: uuid(28), type: "agentMessage", text: "Ответ на уточнение первой попытки" },
+      { id: "assignment-2", turnId: uuid(29), type: "userMessage", text: retryPrompt },
+      { id: "retry-answer", turnId: uuid(29), type: "agentMessage", text: "Ответ повторной попытки без даты" },
     ];
     const entries = new Map();
     const asStageEntry = item => ({ ...item, id: child + ":" + item.id, stageChild: true, stageSessionId: undatedSession });
@@ -418,8 +443,8 @@ app.whenReady().then(async () => {
       true,
     );
     assert.ok(error);
-    const firstAttempt = [...pageItems.slice(0, 2), asStageEntry(error), pageItems[2]];
-    const secondAttempt = pageItems.slice(3);
+    const firstAttempt = [...pageItems.slice(0, 2), asStageEntry(error), ...pageItems.slice(2, 5)];
+    const secondAttempt = pageItems.slice(5);
     const expected = [
       block(names.specialist + " · #1", firstAttempt),
       block(names.specialist + " · #3", secondAttempt),
@@ -438,20 +463,38 @@ app.whenReady().then(async () => {
         frame.runActivity = {};
         chatDrafts.set(frame.project + "\\0" + card.id, { view: "work", text: "", files: [] });
         showTask(card.id);`);
-      await publish("run", [...live.work, secondAttempt[0]]);
+      await publish("run", [...parentItems, ...live.work, secondAttempt[0]]);
       await wait(inWork("Ответ повторной попытки без даты"), "Live undated specialist retry");
-      await verifyBlocks(expected, "undatedSpecialistLive");
+      await verifyBlocks([block(names.executor, parentItems), ...expected], "undatedSpecialistLive");
     } finally {
       undatedJournal.close();
     }
     const saved = readStageRunHistory(project, id);
     assert.deepEqual(saved.work, expectedRecords, "Saved journal order matches source including the local error");
+    const parentRun = {
+      at: at(30), actor: "agent", action: "run-log", runThreadId: parent, run: parseRunEntries(parentItems),
+    };
+    const reopened = { ...undatedCard, history: [...undatedCard.history, parentRun] };
     await evaluate(`byId("close-sheet").click(); frame.runActivity = {};
-      window.stageHistory = ${JSON.stringify(saved)}; showTask(card.id);`);
+      window.card = ${JSON.stringify(reopened)}; window.stageHistory = ${JSON.stringify(saved)}; showTask(card.id);`);
     await wait(inWork("Ответ повторной попытки без даты"), "Saved undated specialist retry");
-    await verifyBlocks(expected, "undatedSpecialistReopened");
-    assert.deepEqual(report.chats.undatedSpecialistLive, report.chats.undatedSpecialistReopened);
-    pass("Полностью недатированная страница сохранила два отдельных блока назначений в одном чате специалиста. Живая и сохранённая лента совпали, отдельная ошибка осталась между сообщениями.");
+    await verifyBlocks([block(names.executor + " · #4", parentItems), ...expected], "undatedSpecialistReopened");
+    const liveBlocks = report.chats.undatedSpecialistLive.dom;
+    const savedBlocks = report.chats.undatedSpecialistReopened.dom;
+    assert.deepEqual(liveBlocks.slice(1), savedBlocks.slice(1));
+    assert.deepEqual(liveBlocks[0].records, savedBlocks[0].records);
+    pass("На полностью недатированной странице уточнение с ответом осталось в первой попытке. Вызов followupTask ведущего подтвердил начало второй. Состав и порядок записей, включая отдельную ошибку, совпали до и после переоткрытия.");
+
+    const oldCard = { ...undatedCard, id: "T-0003" };
+    await evaluate(`byId("close-sheet").click();
+      window.card = ${JSON.stringify(oldCard)};
+      chatDrafts.set(frame.project + "\\0" + card.id, { view: "work", text: "", files: [] });
+      showTask(card.id);`);
+    await wait(inWork("Ответ повторной попытки без даты"), "Undated specialist history without a parent followup");
+    await verifyBlocks([
+      block(names.auxiliary + " · " + child, expectedRecords, { incomplete: true }),
+    ], "undatedSpecialistWithoutFollowup");
+    pass("В старой истории без подтверждения границы все записи остались в одном блоке без номера попытки и с предупреждением о неполноте.");
   }
   try {
     const page = join(scratch, "fixture.html");
