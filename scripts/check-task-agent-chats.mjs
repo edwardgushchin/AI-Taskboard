@@ -259,7 +259,7 @@ app.whenReady().then(async () => {
       id: (message ? "message:" : "item:") + (reviewId ? reviewId + ":" + item.threadId + ":" : "") + item.id,
       title: item.title,
       text: item.text,
-      at: ["userMessage", "agentMessage"].includes(item.type) ? item.at : null,
+      at: ["userMessage", "agentMessage"].includes(item.type) ? item.at ?? null : null,
       attachments: item.inputImages?.map((image, index) => image.path ?? `${index + 1}.png`) ??
         (item.type === "imageView" ? [JSON.parse(item.text).path] : []),
       state: message || item.type === "error" ? null : item.status,
