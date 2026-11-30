@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,6 +9,7 @@ import { electronCheck, localizationFixture } from "./electron-check.mjs";
 
 const { scratch, artifacts } = electronCheck(import.meta.url, "stage-work", 90_000, [["--record"], ["--replay"]]);
 const replay = process.argv.includes("--replay");
+const resultFormat = process.argv.includes("--result-format");
 const { app, BrowserWindow } = await import("electron");
 const require = createRequire(import.meta.url);
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -60,6 +61,35 @@ function archiveFixture() {
   return JSON.parse(execFileSync(process.env.TASKBOARD_CHECK_NODE, args, { encoding: "utf8", windowsHide: true }));
 }
 
+function resultArchive(items) {
+  const source = new URL("../src/desktop/stage-run-history.ts", import.meta.url).href;
+  const script = `
+    import { mkdirSync, readFileSync } from "node:fs";
+    import { join } from "node:path";
+    import { readStageRunHistory, stageRunJournal } from ${JSON.stringify(source)};
+
+    const [project] = process.argv.slice(1);
+    const items = JSON.parse(readFileSync(0, "utf8"));
+    if (items.length) {
+      mkdirSync(join(project, ".tasks"), { recursive: true });
+    }
+    for (const [session, entries] of Map.groupBy(items, item => item.stageSessionId)) {
+      const journal = stageRunJournal(project, "T-0081", "work", session);
+      for (const item of entries) {
+        journal.record(item);
+      }
+      journal.close();
+    }
+    console.log(JSON.stringify(readStageRunHistory(project, "T-0081")));
+  `;
+  const args = ["--input-type=module", "-e", script, join(scratch, "result-board")];
+  return JSON.parse(execFileSync(process.env.TASKBOARD_CHECK_NODE, args, {
+    encoding: "utf8",
+    input: JSON.stringify(items),
+    windowsHide: true,
+  }));
+}
+
 async function runCheck() {
   const window = new BrowserWindow({
     width: 1375, height: 900, useContentSize: true, show: false,
@@ -83,7 +113,11 @@ async function runCheck() {
   async function capture(name, width) {
     await evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
     const size = await evaluate("({ width: innerWidth, height: innerHeight, panel: body.clientWidth, dpr: devicePixelRatio })");
-    assert.ok(Math.abs(size.panel - width) <= 25, JSON.stringify(size));
+    if (resultFormat) {
+      assert.deepEqual([size.width, size.height], [width, 900]);
+    } else {
+      assert.ok(Math.abs(size.panel - width) <= 25, JSON.stringify(size));
+    }
     assert.equal(page.getZoomFactor(), 1);
     const image = await page.capturePage();
     assert.equal(image.isEmpty(), false);
@@ -92,7 +126,8 @@ async function runCheck() {
     writeFileSync(join(artifacts, name), bytes);
     const png = image.getSize();
     assert.ok(png.width * png.height <= 16_000_000);
-    captures.push("\`" + name + "\` — панель " + size.panel + " CSS px, область просмотра " + size.width + " × " +
+    captures.push("\`" + name + "\` — клиентская область окна " + window.getContentSize().join(" × ") +
+      ", панель " + size.panel + " CSS px, область просмотра " + size.width + " × " +
       size.height + " CSS px, PNG " + png.width + " × " + png.height + ", масштаб 1, DPR " + size.dpr + ".");
   }
   async function click(selector) {
@@ -332,6 +367,248 @@ async function runCheck() {
     `);
   }
 
+  async function checkResultFormat() {
+    const cardFile = join(scratch, "result-card.json");
+    const pending = JSON.stringify("Ожидается подтверждение результата");
+    const unconfirmed = JSON.stringify("Результат не подтверждён");
+    const terminalIds = ["finished-without-result", "interrupted-without-result", "different-result"];
+    await evaluate(`
+      var workLog = () => byId("task-chat-work");
+      var resultRow = id => workLog().querySelector('[data-item="message:' + id + '"]');
+      var resultBody = id => resultRow(id)?.querySelector(".chat-stage-result-outputs");
+      var rawResult = id => resultRow(id)?.querySelector(".chat-stage-result-raw");
+      var actionRow = () => workLog().querySelector('[data-item="item:stage-command"]');
+      var stageTitle = "Совместимость штатного загрузчика";
+      var stageAuthor = "Специалист по совместимости";
+      var resultName = "Материалы этапа «" + stageTitle + "»";
+      var resultValues = {
+        [resultName]: "Сверены параметры запуска.\\nСм. [протокол проверки](https://example.org/protocol).",
+        "Версия загрузчика": "2026.11.30",
+      };
+      var rawPacket = JSON.stringify({ outputs: resultValues }, null, 2);
+      var sessionIds = [1, 2, 3, 4].map(index => "00000000-0000-4000-8000-00000000001" + index);
+      var stageStart = (second, index) => ({
+        ...stageEvent(second, "work", "analysis", "running", "executor", sessionIds[index], undefined, "worker"),
+        expertStageStart: { expertName: stageAuthor, stageTitle },
+      });
+      var resultActivity = (second, id, index, text = rawPacket) => ({
+        ...childActivity(second, id, text, "worker", sessionIds[index]), phase: "final_answer",
+      });
+      var codeFence = String.fromCharCode(96).repeat(3);
+      var firstSpecialist = [
+        childActivity(3, "stage-intro", "Специалист начал сверку.", "worker", sessionIds[0]),
+        { ...childActivity(4, "stage-command", "Подробный вывод команды", "worker", sessionIds[0]),
+          phase: undefined, type: "commandExecution", title: "git status --short" },
+        resultActivity(7, "fenced", 0, codeFence + "json\\n" + rawPacket + "\\n" + codeFence),
+        resultActivity(8, "numeric", 0, JSON.stringify({ outputs: { [resultName]: 7, "Версия загрузчика": "2e3" } })),
+        resultActivity(10, "confirmed", 0),
+      ];
+      var leadEntries = [
+        activity(1, "lead-before", "**План исполнителя** с обычным Markdown."),
+        activity(9, "lead-between", "Исполнитель сверил входные данные."),
+        activity(19, "lead-after", "Исполнитель готовит следующие шаги."),
+      ];
+      var archiveResult = { work: [], review: [] };
+      window.taskboard.stageRunHistory = async () => ({ ok: true, data: structuredClone(archiveResult) });
+      var openWork = () => {
+        if (workLog().hidden) {
+          document.querySelector('[aria-controls="task-chat-work"]').click();
+        }
+      };
+      var confirmedText = () => {
+        const result = resultBody("confirmed");
+        const link = result?.querySelector("a");
+        return Boolean(result && result.textContent.includes(resultName) &&
+          result.textContent.includes("Версия загрузчика") && result.textContent.includes("2026.11.30") &&
+          result.innerText.includes("Сверены параметры запуска.\\nСм.") &&
+          link?.textContent === "протокол проверки" && link.href === "https://example.org/protocol" &&
+          !result.textContent.includes('"outputs"') && !result.textContent.includes("\\\\n"));
+      };
+      var rawMatches = id => rawResult(id)?.querySelector("pre")?.textContent === rawPacket;
+      var shownInViewport = id => {
+        const bounds = resultRow(id).getBoundingClientRect();
+        const list = workLog().getBoundingClientRect();
+        return bounds.top >= Math.max(list.top, 0) - 1 && bounds.bottom <= Math.min(list.bottom, innerHeight) + 1;
+      };
+      var positionCapture = () => {
+        const list = workLog();
+        list.focus({ preventScroll: true });
+        const lead = resultRow("lead-between").closest(".chat-run");
+        const bounds = list.getBoundingClientRect();
+        const result = resultRow("confirmed").getBoundingClientRect();
+        list.scrollTop += Math.max(lead.getBoundingClientRect().top - bounds.top - 4, result.bottom - bounds.bottom + 6);
+        return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      };
+      void 0;
+    `);
+    async function toggleRaw(id) {
+      await evaluate(`rawResult("${id}").querySelector("summary").focus(); void 0`);
+      await enter();
+    }
+    function refresh(code, open = "openFixture") {
+      return evaluate(`
+        (async () => {
+          ${code}
+          await ${open}();
+          openWork();
+        })()
+      `);
+    }
+    async function verifySaved(label) {
+      await verify("confirmedText()", label + " загрузил подтверждённый результат из журнала сохранённого запуска.");
+      for (const id of terminalIds) {
+        await verify(`resultRow("${id}")?.innerText.includes(${unconfirmed}) && rawMatches("${id}")`,
+          label + " восстановил исход и пакет попытки " + id + ".");
+      }
+    }
+    if (replay) {
+      const savedCard = JSON.parse(readFileSync(cardFile, "utf8"));
+      const archive = resultArchive([]);
+      assert.equal(archive.work.filter(item => item.id === "confirmed").length, 1);
+      await refresh(`
+        Object.assign(fixture, ${JSON.stringify(savedCard)});
+        archiveResult = ${JSON.stringify(archive)};
+        frame.runActivity = {};
+        frame.runningTasks = [];
+      `);
+      await verifySaved("Новый процесс Electron");
+      return;
+    }
+
+    for (const width of [1440, 740]) {
+      window.setContentSize(width, 900);
+      await refresh(`
+        fixture.title = "Проверка штатного загрузчика";
+        fixture.expertTeam.work.stages[0].title = stageTitle;
+        fixture.expertTeam.work.stages[0].outputs = Object.keys(resultValues);
+        fixture.expertStageStatus.work[0].state = "running";
+        fixture.history = [stageStart(2, 0)];
+        fixture.revision += 1;
+        update("run", [...leadEntries, ...firstSpecialist]);
+      `);
+      assert.deepEqual(window.getContentSize(), [width, 900]);
+      await verify(`innerWidth === ${width} && innerHeight === 900 &&
+        resultRow("confirmed")?.innerText.includes(${pending}) &&
+        !resultBody("confirmed") && !rawResult("confirmed")?.open && rawMatches("confirmed")`,
+        width + " px. Распознанный пакет ожидает подтверждения, исходный текст сверён в закрытых подробностях.");
+      await verify(`
+        resultRow("lead-before")?.querySelector("strong")?.textContent === "План исполнителя" &&
+        resultRow("fenced")?.querySelector("pre code")?.textContent.includes(rawPacket) &&
+        resultRow("numeric")?.textContent.includes('"2e3"') &&
+        !rawResult("fenced") && !rawResult("numeric")
+      `, width + " px. Markdown, явно оформленный JSON и JSON с неверным типом значения сохраняют обычное отображение.");
+      await evaluate("positionCapture()");
+      await verify('shownInViewport("confirmed")', width + " px. Строка ожидания целиком видна перед снимком.");
+      await capture("result-" + width + "-pending.png", width);
+
+      if (!(await evaluate("actionRow().open"))) {
+        await evaluate('actionRow().querySelector("summary").focus(); void 0');
+        await enter();
+      }
+      await verify("actionRow().open", width + " px. Действие раскрыто клавишей Enter.");
+      await evaluate(`
+        workLog().scrollTop += actionRow().getBoundingClientRect().top - workLog().getBoundingClientRect().top - 4;
+        new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      `);
+      const top = await evaluate("actionRow().getBoundingClientRect().top - workLog().getBoundingClientRect().top");
+      await refresh(`
+        var confirmation = stageEvent(16, "work", "analysis", "done", "executor", sessionIds[0], "Сверка завершена.", "worker");
+        confirmation.expertStageRun.outputs = structuredClone(resultValues);
+        fixture.history.push(confirmation, event(23, "run-log", { runThreadId: "executor", run: leadEntries }));
+        fixture.expertStageStatus.work[0].state = "done";
+        fixture.revision += 1;
+      `);
+      await verify(`sheet.open && !workLog().hidden && confirmedText() &&
+        !resultRow("confirmed").innerText.includes(${pending}) && !rawResult("confirmed").open`,
+        width + " px. Подтверждение в открытой карточке заменило ожидание именованными значениями, ссылкой и переносом.");
+      await verify(`actionRow()?.open && actionRow().innerText.includes("Подробный вывод команды") &&
+        Math.abs(actionRow().getBoundingClientRect().top - workLog().getBoundingClientRect().top - ${top}) <= 2`,
+        width + " px. После обновления команда раскрыта на прежней позиции чтения.");
+      await verify(`
+        [resultRow("lead-before"), workLog().querySelector('[data-chat-anchor^="stage:"]'),
+          resultRow("stage-intro"), actionRow(), resultRow("lead-between"), resultRow("confirmed"), resultRow("lead-after")]
+          .every((node, index, nodes) => Boolean(node &&
+            (index === 0 || nodes[index - 1].compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING))) &&
+        actionRow().closest(".chat-run").dataset.actor === "expert" &&
+        !actionRow().closest(".chat-run").querySelector(":scope > .chat-author") &&
+        resultRow("confirmed").closest(".chat-run").textContent.includes(stageAuthor) &&
+        !resultRow("lead-between").closest(".chat-run").querySelector(":scope > .chat-author") &&
+        resultRow("lead-between").closest(".chat-run").querySelector(".chat-work > summary .chat-run-label")
+          ?.textContent.trim() === "Исполнитель"
+      `, width + " px. Хронология и авторы сохранены. Сразу после старта подпись специалиста не дублируется, продолжение исполнителя имеет одну сводку.");
+      await evaluate("positionCapture()");
+      await verify('shownInViewport("confirmed")', width + " px. Подтверждённые значения целиком видны перед снимком.");
+      await capture("result-" + width + "-confirmed.png", width);
+      await toggleRaw("confirmed");
+      await verify('rawResult("confirmed")?.open && rawMatches("confirmed")',
+        width + " px. Раскрытие подтверждённого пакета показывает исходный JSON без преобразований.");
+      await toggleRaw("confirmed");
+    }
+
+    const terminalItems = [];
+    for (const [index, start, id, action, status] of [
+      [1, 31, terminalIds[0], "run-log", "in_progress"],
+      [2, 41, terminalIds[1], "pause", "paused"],
+      [3, 51, terminalIds[2], "expert-stage", "in_progress"],
+    ]) {
+      const answer = await evaluate(`
+        (async () => {
+          fixture.status = "in_progress";
+          frame.runningTasks = [fixture.id];
+          fixture.history.push(stageStart(${start}, ${index}));
+          fixture.expertStageStatus.work[0].state = "running";
+          fixture.revision += 1;
+          const answer = resultActivity(${start + 1}, "${id}", ${index});
+          update("run", [...firstSpecialist, answer]);
+          await openFixture();
+          return answer;
+        })()
+      `);
+      terminalItems.push(answer);
+      await verify(`resultRow("${id}")?.innerText.includes(${pending})`,
+        "Перед окончанием попытки " + id + " показано ожидание.");
+      await refresh(`
+        fixture.status = "${status}";
+        frame.runningTasks = [];
+        const atEnd = ${start + 2};
+        if ("${action}" === "expert-stage") {
+          const different = stageEvent(atEnd, "work", "analysis", "done", "executor", sessionIds[${index}],
+            "Принята другая редакция результата.", "worker");
+          different.expertStageRun.outputs = { ...resultValues, "Версия загрузчика": "2026.12.01" };
+          fixture.history.push(different);
+        } else if ("${action}" === "run-log") {
+          fixture.history.push(event(atEnd, "run-log", {
+            runThreadId: "executor",
+            run: [activity(atEnd, "terminal-lead", "Исполнитель завершил попытку.")],
+          }));
+        } else {
+          fixture.history.push(event(atEnd, "pause", { to: fixture.status }));
+        }
+        fixture.revision += 1;
+      `);
+      await verify(`sheet.open && !workLog().hidden && resultRow("${id}")?.innerText.includes(${unconfirmed}) &&
+        !resultBody("${id}") && !rawResult("${id}")?.open`,
+        "В открытой карточке попытка " + id + " больше не ожидает подтверждения.");
+      await toggleRaw(id);
+      await verify(`rawResult("${id}")?.open && rawMatches("${id}")`,
+        "В технических подробностях попытки " + id + " доступен исходный пакет.");
+    }
+    await verify(`
+      ordered(workLog().textContent, [
+        "Специалист начал сверку.", "Исполнитель готовит следующие шаги.", "Исполнитель завершил попытку.",
+      ]) && [...workLog().children].filter(row =>
+        row.dataset.chatAnchor?.startsWith("stage:") && row.textContent.includes(stageTitle)).length === 4
+    `,
+    "Четыре попытки одного этапа имеют отдельные границы в общей хронологии.");
+    const archive = resultArchive([...(await evaluate("firstSpecialist")), ...terminalItems]);
+    writeFileSync(cardFile, JSON.stringify(await evaluate("fixture")));
+    await refresh(`
+      archiveResult = ${JSON.stringify(archive)};
+      frame.runActivity = {};
+    `, "reopenFixture");
+    await verifySaved("Повторное открытие карточки");
+  }
+
   async function checkExistingBehavior() {
     await click(".expert-stage-row");
     await verify(`stageAt(0).open && visible(stageAt(0).querySelector("h5")) &&
@@ -488,9 +765,11 @@ async function runCheck() {
       !/ЧУЖОЙ РЕВЬЮЕР|Проверен журнал этапа исполнения|git diff --check/.test(byId("task-chat-work").querySelector(".chat-run[data-actor=reviewer]").textContent)`,
       "Полный журнал ревью показывает ведущего. Команда и пояснение дочернего потока остаются в журнале этапа.");
     await evaluate(`document.querySelector('[aria-controls="task-chat-work"]').click(); void 0`);
-    await verify(`visible(byId("task-chat-work")) && byId("task-chat-work").textContent.includes("ПОДГОТОВКА СЕАНСА") &&
-      !/ЧУЖОЙ ПОТОК|Проверен журнал этапа исполнения|Открыт журнал исполнения|git status --short|Данные подтверждены/.test(byId("task-chat-work").textContent)`,
-      "Правая вкладка показывает открытый сеанс ведущего. Записи ревью, дочернего потока и другого сеанса исключены.");
+    await verify(`visible(byId("task-chat-work")) && ordered(byId("task-chat-work").textContent, [
+      "ПОДГОТОВКА СЕАНСА", "Открыт журнал исполнения.", "git status --short",
+      "Данные подтверждены", "Ведущий открыл материалы ревью.", "Проверен журнал этапа исполнения.",
+    ]) && !/ЧУЖОЙ РЕВЬЮЕР|ЧУЖОЙ СПЕЦИАЛИСТ|СОБЫТИЕ СТАРОЙ ПОПЫТКИ/.test(byId("task-chat-work").textContent)`,
+      "В общей ленте перемежаются записи ведущих и назначенных специалистов исполнения и ревью. Несвязанные записи специалистов исключены.");
     await evaluate(`
       var rightSnapshot = byId("task-chat-work").textContent;
       stageAt(0).querySelector("summary").click();
@@ -518,8 +797,12 @@ async function runCheck() {
 
   try {
     await initialize();
-    if (!replay) await checkExistingBehavior();
-    await checkArchive();
+    if (resultFormat) {
+      await checkResultFormat();
+    } else {
+      if (!replay) await checkExistingBehavior();
+      await checkArchive();
+    }
     assert.deepEqual(errors, []);
     if (!replay) {
       writeFileSync(join(scratch, "first-checks.json"), JSON.stringify({ checks, captures }));
@@ -534,11 +817,19 @@ async function runCheck() {
     const sources = [
       "src/cli/expert-team.ts", "src/cli/model.ts", "src/cli/tasks.ts", "src/desktop/chat.js",
       "src/desktop/codex-chat.ts", "src/desktop/codex-run.ts", "src/desktop/expert-tools.ts",
-      "src/desktop/locales/en.json", "src/desktop/locales/ru.json", "src/desktop/renderer.js",
+      ...readdirSync(join(root, "src/desktop/locales")).map(name => "src/desktop/locales/" + name), "src/desktop/renderer.js",
       "src/desktop/reviewer-chat.ts", "src/desktop/run-activity.ts", "src/desktop/styles.css",
       "src/desktop/stage-run-history.ts", "src/desktop/themes.css", "src/desktop/index.html",
       "src/desktop/preload.cjs", "src/desktop/main.ts", "scripts/check-stage-work.mjs", "scripts/electron-check.mjs",
     ];
+    const docs = ["docs/reference/board.md", "docs/explanation/architecture.md"];
+    if (resultFormat) {
+      sources.push("src/desktop/markdown.js", ...docs);
+      const output = execFileSync(process.env.TASKBOARD_CHECK_NODE, ["scripts/check-docs.mjs"], {
+        cwd: root, encoding: "utf8", windowsHide: true,
+      }).trim();
+      checks.push("Проверка местных ссылок и структуры справки прошла. " + output);
+    }
     const hashes = sources.map(path => {
       const bytes = readFileSync(join(root, path), "utf8").replace(/\r\n/g, "\n");
       return path + " — " + createHash("sha256").update(bytes).digest("hex");
@@ -549,17 +840,22 @@ async function runCheck() {
       "Проверок пройдено — " + checks.length + ". Ошибок в консоли renderer нет.", "",
       "Windows " + process.getSystemVersion() + ", Electron " + process.versions.electron +
         ", Chromium " + process.versions.chrome + ", Node " + process.versions.node + " (Electron).", "",
-      fence + "powershell", "node scripts/check-stage-work.mjs --artifacts .tasks/qa/retry", fence, "",
+      fence + "powershell",
+      "node scripts/check-stage-work.mjs " + (resultFormat ? "--result-format " : "") + "--artifacts .tasks/qa/T-0409",
+      ...(resultFormat ? ["node scripts/check-docs.mjs"] : []), fence, "",
       "Рабочий интерфейс запущен в изолированных окнах двух отдельных процессов Electron. " +
         "Граница IPC заменена тестовым адаптером. Первый процесс создаёт архив через штатное хранилище, " +
-        "второй читает те же файлы из временной доски. Сохранённые идентификаторы сверены с DOM при обоих запусках. " +
-        "Провайдер заменён тестовыми записями. Чтение пяти страниц и поздний вывод покрывает тест в tests/experts.test.ts.", "",
+        "второй читает те же файлы из временной доски. Провайдер заменён синтетическими записями.", "",
+      ...(resultFormat ? [
+        "Изменённая справка — " + docs.join(", ") + ".",
+        "Проверена Windows. Linux, macOS, установка и проверка обновления из пакета вне этого прогона.", "",
+      ] : []),
       "## Результаты", "", ...checks.map(check => "- " + check), "",
       "## Снимки", "", ...captures.map(capture => "- " + capture), "",
       "## Проверенные исходники", "", "HEAD рабочей копии " + head + ". SHA-256 байтов UTF-8 с LF.", "",
       ...hashes.map(hash => "- " + hash), "",
     ].join("\n");
-    writeFileSync(join(artifacts, "stage-journal-check.md"), report);
+    writeFileSync(join(artifacts, resultFormat ? "stage-result-check.md" : "stage-journal-check.md"), report);
     console.log("Stage work checks:", checks.length);
   } catch (error) {
     console.error(error);

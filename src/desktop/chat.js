@@ -263,6 +263,54 @@ function finalRunMessages(items) {
   return finalItems;
 }
 
+function stageResultMessage(item, attempt, context) {
+  if (!attempt || !item.stageChild || item.type !== "agentMessage" ||
+      item.phase !== "final_answer" || item.status !== "completed") {
+    return;
+  }
+  const confirmed = attempt.finish?.run.outputs;
+  const names = confirmed ? Object.keys(confirmed) : attempt.definition?.outputs;
+  if (!names?.length) return;
+
+  let packet;
+  try {
+    packet = JSON.parse(item.text);
+  } catch {
+    return;
+  }
+  const outputs = packet?.outputs;
+  if (!outputs || typeof outputs !== "object" || Array.isArray(outputs) || Object.keys(packet).length !== 1) {
+    return;
+  }
+  if (Object.keys(outputs).length !== names.length || names.some(name => !Object.hasOwn(outputs, name) ||
+      typeof outputs[name] !== "string" || !outputs[name].trim() || outputs[name].length > 4000)) {
+    return;
+  }
+
+  const message = element("div", undefined, "chat-stage-result");
+  if (confirmed && names.every(name => outputs[name].trim() === confirmed[name])) {
+    const results = element("dl", undefined, "chat-stage-result-outputs");
+    for (const [name, value] of Object.entries(outputs)) {
+      const entry = element("div");
+      const description = element("dd");
+      description.append(chatText(value, context));
+      entry.append(element("dt", name), description);
+      results.append(entry);
+    }
+    message.append(results);
+  } else {
+    const label = attempt.finish || attempt.until || attempt.runEnded
+      ? "work.stage_result_unconfirmed" : "work.stage_result_pending";
+    message.append(element("p", () => t(label), "muted"));
+  }
+  const raw = element("details", undefined, "chat-report-details chat-stage-result-raw");
+  const body = element("div", undefined, "chat-report-body");
+  body.append(element("pre", item.text));
+  raw.append(element("summary", () => t("work.stage_result_details")), body);
+  message.append(raw);
+  return message;
+}
+
 function renderRunActivity(container, items, completed = false, durationMs, taskId, context) {
   const messageContext = { ...(context ?? { taskId: taskId ?? taskInSheet?.id }), agent: true };
   const previous = new Map([...container.querySelectorAll("details")].map(entry => [entry.dataset.item, entry.open]));
@@ -555,7 +603,7 @@ function renderRunActivity(container, items, completed = false, durationMs, task
     if (["agentMessage", "plan", "truncated", "error", "reasoning"].includes(item.type)) {
       flush();
       if (item.type === "agentMessage" || item.type === "plan") {
-        const message = chatText(item.text, messageContext);
+        const message = stageResultMessage(item, context?.stageAttempt, messageContext) ?? chatText(item.text, messageContext);
         let entry = message;
         if (context?.taskDiscussion && item.type === "agentMessage") {
           entry = element("div", undefined, "chat-entry");
@@ -597,6 +645,7 @@ function renderRunActivity(container, items, completed = false, durationMs, task
     (context?.managerWork && node.dataset.item?.startsWith("message:") ? node.dataset.item : undefined) ||
     (node.dataset.actor === "user" || taskEventRows.has(node) ? node.dataset.item : undefined);
   const hasBoundaries = nodes.some(boundaryKey);
+  let authorInFold = false;
   function foldWork(batch, key, label) {
     const work = element("details", undefined, "chat-work");
     const first = batch.find(node => node.dataset.item)?.dataset.item;
@@ -613,7 +662,10 @@ function renderRunActivity(container, items, completed = false, durationMs, task
       const previousState = actions.map(item => previousFolds.get("item:" + item.id)).find(open => open !== undefined);
       work.open = previousState ?? actions.some(item => context.liveIds.has(item.id));
     }
-    activitySummary(work, label, "", "reasoning", activityState(
+    const showAuthor = context?.taskRunSegment && context.workAuthor && nodes.length === 0;
+    if (showAuthor) authorInFold = true;
+    const heading = showAuthor ? context.workAuthor : label;
+    activitySummary(work, heading, "", "reasoning", activityState(
       hasBoundaries ? batch.flatMap(node => nodeActivities.get(node) ?? []) : items));
     const chronology = element("div", undefined, "chat-run-body");
     chronology.append(...batch);
@@ -667,7 +719,7 @@ function renderRunActivity(container, items, completed = false, durationMs, task
     }
   }
   const discarded = context?.taskWork ? [...container.children] : [];
-  if (nodes.length && context?.workAuthor) {
+  if (nodes.length && context?.workAuthor && !authorInFold) {
     nodes.unshift(element("div", context.workAuthor, "chat-author"));
   }
   container.replaceChildren(...nodes);
@@ -865,6 +917,15 @@ function collaborationData(item) {
   try { return JSON.parse(item.text) ?? {}; } catch { return {}; }
 }
 
+function reviewFinishedAt(attempt) {
+  if (attempt.durationMs === undefined && !attempt.interrupted) return;
+  if (attempt.finishedAt) return attempt.finishedAt;
+  if (attempt.durationMs !== undefined) {
+    return new Date(Date.parse(attempt.at) + attempt.durationMs).toISOString();
+  }
+  return attempt.items.reduce((latest, item) => item.at > latest ? item.at : latest, attempt.at);
+}
+
 function stageWork(task, panels = new Map()) {
   if (!panels.size && !task.history.some(event => event.expertStageRun)) return;
   const attempts = [];
@@ -876,6 +937,10 @@ function stageWork(task, panels = new Map()) {
       // An open stage from an interrupted run cannot claim later activity.
       for (const [address, attempt] of active) {
         const phase = attempt.run.phase;
+        if (event.action === "run-log" && event.actor === "agent" && phase === "work" &&
+            attempt.threadIds.has(event.runThreadId ?? task.codexThreadId)) {
+          attempt.runEnded = true;
+        }
         const planChanged = event.action === "expert-plan" && (!event.expertPhase || event.expertPhase === phase);
         if (planChanged || (event.action === "progress" && event.to === "ready") ||
             ["start", "submit", "pause", "resume", "block", "cancel",
@@ -905,6 +970,7 @@ function stageWork(task, panels = new Map()) {
       attempt.agentId ??= run.agentId;
       attempt.start ??= event.expertStageStart;
       attempt.until = undefined;
+      attempt.runEnded = false;
       continue;
     }
     if (attempt) {
@@ -1007,13 +1073,15 @@ function stageWork(task, panels = new Map()) {
     for (const attempt of running) {
       const log = byAttempt.get(attempt) ?? [];
       const snapshot = JSON.stringify(log);
-      if (attempt.snapshot === snapshot) continue;
+      if (attempt.snapshot === snapshot && attempt.renderedRunEnded === attempt.runEnded) continue;
       attempt.snapshot = snapshot;
+      attempt.renderedRunEnded = attempt.runEnded;
       if (attempt.activity) {
         renderRunActivity(attempt.activity, log, false, undefined, task.id, {
           taskId: task.id,
           taskWork: true,
           reviewer: phase === "review",
+          stageAttempt: attempt,
         });
       }
       if (attempt.agentId) changed.push([attempt, log.filter(item => item.stageChild && taskWorkItem(item, true))]);
@@ -1045,11 +1113,23 @@ function stageWork(task, panels = new Map()) {
   }
   const tracker = {
     attempts,
+    saved: () => saved,
+    restoreSaved(history) {
+      if (history) saved = history;
+    },
     update(phase, items) {
       recent[phase] = items;
       render(phase, items, saved[phase]);
       dirty = true;
       refresh();
+    },
+    updateReview(reviews) {
+      const runs = reviews.map(run => ({ at: run.at, until: reviewFinishedAt(run) }));
+      for (const attempt of attemptsByPhase.get("review") ?? []) {
+        const run = runs.findLast(run => run.at <= attempt.at);
+        attempt.runEnded = Boolean(run?.until && attempt.at <= run.until);
+      }
+      tracker.update("review", reviews.flatMap(run => run.items));
     },
   };
   return tracker;
@@ -1134,6 +1214,7 @@ function taskChat(task, stages = stageWork(task), discussionHandoff, previousWor
   };
   area.snapshotWork = () => ({
     viewport: pendingViewport ?? workViewport.snapshot(),
+    stageHistory: stages?.saved(),
     focusedFold: work.contains(document.activeElement) && document.activeElement.matches("summary")
       ? document.activeElement.parentElement.dataset.item
       : undefined,
@@ -1182,12 +1263,14 @@ function taskChat(task, stages = stageWork(task), discussionHandoff, previousWor
           : JSON.stringify(["activity", previous.state.key, previous.item.id]);
       }
       segment.row.dataset.chatAnchor = boundary ? state.key + ":" + boundary : state.key;
-      if (segment.render !== state.render || segment.boundary !== boundary ||
+      const followsStart = state.startAnchor !== undefined && previous?.row?.dataset.chatAnchor === state.startAnchor;
+      if (segment.render !== state.render || segment.boundary !== boundary || segment.followsStart !== followsStart ||
           segment.items.length !== items.length || items.some((item, position) => item !== segment.items[position])) {
-        state.render(segment.row, items, boundary);
+        state.render(segment.row, items, boundary, followsStart);
         segment.items = items;
         segment.render = state.render;
         segment.boundary = boundary;
+        segment.followsStart = followsStart;
       }
       rows.push(segment.row);
     }
@@ -1259,13 +1342,15 @@ function taskChat(task, stages = stageWork(task), discussionHandoff, previousWor
         const taskRunImages = viewedRunImages(items);
         registerWorkLog(log, "stage-run:" + historyKey(sequence - 1), items,
           (item, index) => rank(item.at, sequence, 1, index),
-          (row, group) => renderRunActivity(row, group, false, undefined, task.id, {
+          (row, group, _boundary, followsStart) => renderRunActivity(row, group, false, undefined, task.id, {
             taskId: task.id,
             taskWork: true,
             reviewer: attempt.run.phase === "review",
-            workAuthor: author,
+            workAuthor: followsStart ? undefined : author,
+            stageAttempt: attempt,
             taskRunImages,
           }));
+        workLogs.get(log).startAnchor = "stage:" + historyKey(sequence - 1);
       }
       if (!work.hidden) workViewport.update(layoutWork, true);
     };
@@ -1536,10 +1621,8 @@ function taskChat(task, stages = stageWork(task), discussionHandoff, previousWor
         });
       });
 
-      if ((attempt.durationMs === undefined && !attempt.interrupted) || node.finish) continue;
-      const finishedAt = attempt.finishedAt ?? (attempt.durationMs === undefined
-        ? attempt.items.reduce((latest, item) => item.at > latest ? item.at : latest, attempt.at)
-        : new Date(Date.parse(attempt.at) + attempt.durationMs).toISOString());
+      const finishedAt = reviewFinishedAt(attempt);
+      if (!finishedAt || node.finish) continue;
       const outcome = attempt.error ? "review_failed" : attempt.interrupted ? "review_interrupted" :
         attempt.report?.needsHuman ? "review_needs_human" : attempt.report?.findings.length ? "review_findings" : "review_finished";
       node.finish = marker(rowKey + "2:" + key, reviewRank(finishedAt, 2), finishedAt, "reviewer",
@@ -1610,8 +1693,7 @@ function taskChat(task, stages = stageWork(task), discussionHandoff, previousWor
       if (before !== undefined || !overlaps) review.before = result.data.before;
       reviewStatus.textContent = "";
       if (stages && (hasReviewStages || stages.attempts.some(attempt => attempt.run.phase === "review"))) {
-        stages.update("review", [...review.attempts.values()]
-        .sort((left, right) => left.at.localeCompare(right.at)).flatMap(attempt => attempt.items));
+        stages.updateReview([...review.attempts.values()].sort((left, right) => left.at.localeCompare(right.at)));
       }
       if (!work.hidden) workViewport.update(renderReviews, true);
     } catch (error) {
@@ -1734,6 +1816,7 @@ function taskChat(task, stages = stageWork(task), discussionHandoff, previousWor
     }
     renderChatTurn(list, draft, savedReply ? undefined : items, task.id);
   };
+  stages?.restoreSaved(previousWork?.stageHistory);
   area.updateRun(frame.runActivity?.[task.id]);
   renderOutgoing();
   area.updateDiscussion();
