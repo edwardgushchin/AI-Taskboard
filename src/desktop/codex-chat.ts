@@ -439,6 +439,7 @@ export function replyToTask(
       ] : []),
       ...(!manual ? [
         "For a draft, use team_message with to manager and kind question for a material gap the manager can resolve from board context. " +
+        "When asking the manager to complete a pending expert plan reassessment, set expertPlanQuestion to true on that message. Send other questions separately without this flag. " +
         "For a separate required prerequisite, ask a specific question in the owner's language. Use 'Вынести «TITLE» в отдельную обязательную зависимость?' or 'Make \"TITLE\" a separate required dependency?'. If you already know the existing card, use its ID in place of TITLE. Ask whether to use a separate card or work in this task. " +
         "Treat a clear choice in the answer to that question as the owner's decision, including an answer on a separate line that also resolves another question. A direct owner instruction such as 'Сделать T-1234 обязательной зависимостью' or 'Make T-1234 a required dependency' also counts. " +
         "For an unambiguous separate requirement, send team_message to manager with kind question and text 'Обязательная зависимость: TITLE' or 'Required dependency: TITLE'. Prefer the ID when the owner names it or selects the option that identifies it. Use this handoff for draft dependencies, not task_update. Wait for the saved ID before confirming the draft. " +

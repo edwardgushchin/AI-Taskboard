@@ -1209,6 +1209,7 @@ function run(
       (task.title !== updated.title || task.description !== updated.description || !isDeepStrictEqual(task.criteria, updated.criteria))) {
     updated.expertPlanReview = {
       awaitingDraftDiscussion: task.expertPlanReview?.awaitingDraftDiscussion,
+      question: task.expertPlanReview?.question,
       previous: task.expertPlanReview?.previous ?? {
         title: task.title,
         description: task.description,

@@ -2600,6 +2600,16 @@ test("a draft plan wait survives an incomplete reassessment and queues a fresh c
   const draft: Task = cli(root, ["create"], { title: "Export report" });
   const id = draft.id;
   const edited: Task = cli(root, ["update", id], { description: "Export the weekly report." });
+  const question = {
+    actor: "agent",
+    to: "manager",
+    kind: "question",
+    text: "Please reassess the expert plan for the weekly report.",
+  };
+  const ask = ["expert-message", id];
+  cli(root, ask, { ...question, expertPlanQuestion: "true" }, "INVALID_INPUT");
+  const linked = cli(root, ask, { ...question, expertPlanQuestion: true });
+  assert.deepEqual(cli(root, ask, { ...question, expertPlanQuestion: true }), linked);
   const start = (task: Task): Task => cli(root, ["draft-discussion", id], {
     revision: task.revision,
     phase: "running",
@@ -2625,6 +2635,7 @@ test("a draft plan wait survives an incomplete reassessment and queues a fresh c
     awaitingExpertPlan: true,
   });
   assert.equal(waiting.expertPlanReview?.awaitingDraftDiscussion, true);
+  assert.equal(waiting.expertPlanReview?.question, linked.sequence);
   assert.equal(waiting.draftDiscussion, undefined);
   assert.equal(cli(root, ["show", id, "--compact"]).questionAudience, "manager");
   const reassess = ["expert-reassess", id];
@@ -2634,6 +2645,8 @@ test("a draft plan wait survives an incomplete reassessment and queues a fresh c
     reason: "Still waiting for a reviewer.",
   });
   assert.equal(missing.expertPlanReview?.awaitingDraftDiscussion, true);
+  assert.equal(missing.expertPlanReview?.question, linked.sequence);
+  assert.equal(missing.history.some(event => event.expertMessage?.replyTo === linked.sequence), false);
   assert.equal(missing.draftDiscussion, undefined);
 
   const decision = { outcome: "editorial", reason: "The existing plans already cover the weekly report." };
@@ -2641,6 +2654,10 @@ test("a draft plan wait survives an incomplete reassessment and queues a fresh c
   const queued: Task = cli(root, reassess, { ...decision, revision: missing.revision });
   assert.equal(queued.expertPlanReview, undefined);
   assert.equal(queued.draftDiscussion?.phase, "queued");
+  const resolution = queued.history.filter(event => event.expertMessage?.replyTo === linked.sequence);
+  assert.equal(resolution.length, 1);
+  assert.equal(resolution[0].messageKind, "decision");
+  assert.deepEqual(resolution[0].expertMessage, { from: "manager", to: id, replyTo: linked.sequence });
   cli(root, ["approve", id], { revision: queued.revision }, "TASK_AWAITING_ANSWER");
   cli(root, reassess, { ...decision, revision: queued.revision }, "INVALID_TRANSITION");
   const current = start(queued);
@@ -2654,6 +2671,65 @@ test("a draft plan wait survives an incomplete reassessment and queues a fresh c
   assert.equal(confirmed.draftConfirmed, true);
   assert.equal(confirmed.draftDiscussion, undefined);
   assert.equal(cli(root, ["approve", id], { revision: confirmed.revision }).status, "ready");
+});
+
+test("a manager acknowledgement leaves plan review pending and an unrelated question still blocks approval", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const draft: Task = cli(root, ["create"], { title: "Export report" });
+  const id = draft.id;
+  const edited: Task = cli(root, ["update", id], { description: "Export the weekly report." });
+  const discuss = ["draft-discussion", id];
+  const running: Task = cli(root, discuss, { revision: edited.revision, phase: "running" });
+  const mail = ["expert-message", id];
+  const question = { actor: "agent", to: "manager", kind: "question" };
+  const other = cli(root, mail, { ...question, text: "Which report format is already supported?" });
+  cli(root, mail, {
+    ...question,
+    to: "owner",
+    text: "Please reassess the plan.",
+    expertPlanQuestion: true,
+  }, "INVALID_INPUT");
+  const linked = cli(root, mail, {
+    ...question,
+    text: "Please reassess the plan.",
+    expertPlanQuestion: true,
+  });
+  const acknowledged = cli(root, mail, {
+    actor: "manager",
+    to: id,
+    kind: "update",
+    text: "I will review it.",
+    replyTo: linked.sequence,
+  });
+  const waiting: Task = cli(root, ["show", id]);
+  assert.equal(waiting.expertPlanReview?.question, linked.sequence);
+  assert.equal(waiting.draftDiscussion?.phase, "running");
+  assert.equal(waiting.draftDiscussion?.managerReply, undefined);
+  const queued: Task = cli(root, ["expert-reassess", id], {
+    revision: waiting.revision,
+    outcome: "editorial",
+    reason: "The current plan covers the weekly report.",
+  });
+  assert.equal(queued.draftDiscussion?.phase, "queued");
+  assert.equal(queued.history.filter(event => event.expertMessage?.replyTo === linked.sequence).length, 1);
+  assert.equal(queued.history[acknowledged.sequence - 1].text, "I will review it.");
+  const reply = {
+    actor: "agent",
+    model: "fixture",
+    effort: "low",
+    text: "Reviewed the report brief.",
+    draftDiscussion: true,
+    awaitingAnswer: false,
+    awaitingOwnerAnswer: false,
+  };
+  cli(root, ["chat", id], { ...reply, revision: running.revision }, "CHAT_CHANGED");
+  const current: Task = cli(root, discuss, { revision: queued.revision, phase: "running" });
+  const confirmed: Task = cli(root, ["chat", id], { ...reply, revision: current.revision });
+  assert.equal(confirmed.draftConfirmed, true);
+  assert.equal(confirmed.history.some(event => event.expertMessage?.replyTo === other.sequence), false);
+  assert.equal(cli(root, ["show", id, "--compact"]).questionAudience, "manager");
+  cli(root, ["approve", id], { revision: confirmed.revision }, "TASK_AWAITING_ANSWER");
 });
 
 test("expert reassessment waits for the current brief and applies new assignments at the next start", async t => {

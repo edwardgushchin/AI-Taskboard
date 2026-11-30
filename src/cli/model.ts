@@ -247,6 +247,7 @@ export interface Task {
     previous: NonNullable<TaskEvent["submissionBrief"]>;
     missing?: string;
     awaitingDraftDiscussion?: true;
+    question?: number;
   };
   expertLaunchRequested?: true;
   nextExpertWork?: ExpertPhase;
