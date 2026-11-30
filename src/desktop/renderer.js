@@ -129,29 +129,46 @@ function openUpdateDialog() {
 
 const localizedBindings = new Set();
 const nodeBindings = new WeakMap();
+const collectedBindings = new FinalizationRegistry(ref => localizedBindings.delete(ref));
+function forgetLocalizedBinding(binding) {
+  localizedBindings.delete(binding.ref);
+  collectedBindings.unregister(binding.ref);
+}
 function bindLocalized(node, property, render, attribute = false) {
-  const bindings = nodeBindings.get(node) ?? new Map();
-  nodeBindings.set(node, bindings);
+  let bindings = nodeBindings.get(node);
+  if (!bindings) nodeBindings.set(node, bindings = new Map());
   const key = (attribute ? "@" : "") + property;
-  const previous = bindings.get(key);
-  if (previous) localizedBindings.delete(previous);
   const value = String(render());
   let target = node;
   if (property === "textContent" && !attribute) {
     node.textContent = value;
     target = node.firstChild ?? node.appendChild(document.createTextNode(""));
   } else if (attribute) node.setAttribute(property, value); else node[property] = value;
-  const binding = { node, target, property, render, attribute, value };
-  bindings.set(key, binding);
-  localizedBindings.add(binding);
+  let binding = bindings.get(key);
+  if (!binding) {
+    binding = { key, node, property, attribute };
+    binding.ref = new WeakRef(binding);
+    bindings.set(key, binding);
+    localizedBindings.add(binding.ref);
+    collectedBindings.register(binding, binding.ref, binding.ref);
+  }
+  binding.target = target;
+  binding.render = render;
+  binding.value = value;
   return value;
 }
 function refreshLocalizedBindings() {
-  for (const binding of localizedBindings) {
+  for (const ref of localizedBindings) {
+    const binding = ref.deref();
+    if (!binding) continue;
     const { node, target, property, render, attribute } = binding;
-    if (!node.isConnected || !target.isConnected) { localizedBindings.delete(binding); continue; }
+    if (!node.isConnected || !target.isConnected) continue;
     const current = target !== node ? target.textContent : attribute ? node.getAttribute(property) : node[property];
-    if (current !== binding.value) { localizedBindings.delete(binding); continue; }
+    if (current !== binding.value) {
+      forgetLocalizedBinding(binding);
+      nodeBindings.get(node).delete(binding.key);
+      continue;
+    }
     const value = String(render());
     if (target !== node) target.textContent = value; else if (attribute) node.setAttribute(property, value); else node[property] = value;
     binding.value = value;
@@ -161,7 +178,7 @@ function releaseLocalizedTree(root) {
   for (const node of [root, ...root.querySelectorAll("*")]) {
     const bindings = nodeBindings.get(node);
     if (!bindings) continue;
-    for (const binding of bindings.values()) localizedBindings.delete(binding);
+    for (const binding of bindings.values()) forgetLocalizedBinding(binding);
     nodeBindings.delete(node);
   }
 }
@@ -3683,19 +3700,9 @@ function draftComposer() {
     const page = document.createDocumentFragment();
     const delivered = new Set();
     const messages = new Set();
-    const bindings = new Set();
-    const saveBindings = () => {
-      // Board updates prune bindings on detached nodes while this page is still being built.
-      for (const binding of localizedBindings) {
-        if (binding.node.isConnected || !page.contains(binding.node)) continue;
-        localizedBindings.delete(binding);
-        bindings.add(binding);
-      }
-    };
     let deadline = performance.now() + 8;
     for (const _ of renderHistoryTurns(turns, page, delivered, messages, false, true)) {
       if (performance.now() >= deadline) {
-        saveBindings();
         await scheduler.yield();
         if (!canInstall() || active || locale !== localization.locale) {
           for (const tile of page.querySelectorAll(".chat-attachment")) chatPreviews.unobserve(tile);
@@ -3704,8 +3711,7 @@ function draftComposer() {
         deadline = performance.now() + 8;
       }
     }
-    saveBindings();
-    return { page, delivered, bindings };
+    return { page, delivered };
   }
   const atEndOfHistory = dialogueViewport.atEnd;
   const canBrowseHistory = () => editor.isConnected && editor.matches("[data-open], [data-pinned]");
@@ -3830,7 +3836,6 @@ function draftComposer() {
               if (!previousReplies.has(reply.dataset.messageId)) reply.setAttribute("data-enter", "");
             }
             log.replaceChildren(olderHistory, greeting, next.page);
-            for (const binding of prepared?.bindings ?? []) localizedBindings.add(binding);
             if (active?.entry) log.append(active.entry);
             if (active) log.append(active.container, active.thinking);
             updateOlderHistory();
@@ -3949,7 +3954,6 @@ function draftComposer() {
       for (const tile of node.querySelectorAll(".chat-attachment")) chatPreviews.unobserve(tile);
       node.remove();
     };
-    const removed = [...recentNodes, ...olderNodes, ...workTimeline.children];
     if (!log.hidden) {
       savedLogWidth = log.clientWidth;
       for (const node of [...recentNodes, ...olderNodes]) {
@@ -3970,9 +3974,6 @@ function draftComposer() {
     workViewport.suspend(() => {
       for (const node of [...workTimeline.children]) removeHistory(node);
     });
-    for (const binding of localizedBindings) {
-      if (!binding.node.isConnected && removed.some(node => node.contains(binding.node))) localizedBindings.delete(binding);
-    }
     editor.removeAttribute("data-open");
     editor.removeAttribute("data-chat-remount");
     syncPrompt();
@@ -7132,7 +7133,6 @@ function renderProjectTabs() {
 }
 
 function update(next) {
-  for (const binding of localizedBindings) if (!binding.node.isConnected) localizedBindings.delete(binding);
   const languageChanged = frame.localization?.locale !== next.localization?.locale;
   const previousProject = frame.project;
   const previousBoard = frame.board;

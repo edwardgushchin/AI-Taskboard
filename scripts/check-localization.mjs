@@ -66,6 +66,7 @@ app.whenReady().then(async () => {
       boardHistory: async (_project, _cursor, view) => ({ ok: true, data: view === 'live'
         ? { work: [], chat: [] } : { turns: [], model: "gpt-board-test" } }),
       taskLimits: async () => ({ ok: true, data: { executor: 3, manager: 1, reviewer: 1 } }),
+      codexBudget: async () => ({ ok: false }),
       boardQueue: async (project, action, id, draft, goal, files) => {
         const jobs = savedQueue.get(project) ?? new Map();
         savedQueue.set(project, jobs);
@@ -141,15 +142,36 @@ app.whenReady().then(async () => {
   `);
   await evaluate(`waitFor(() => input.value === '')`);
   await evaluate(`input.value = 'Queued Save 日本語'; composer.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true})); void 0`);
-  await evaluate(`waitFor(() => composer.querySelector('.board-queued-row'))`);
-  await evaluate(`window.queuedIdentity = composer.querySelector('.board-queued-row'); input.value='User content Save Русский 日本語'; settings(); window.limit=byId('agent-limits').querySelector('input'); window.limitIdentity=limit; void 0`);
+  await evaluate(`window.queuedMessage = () => [...composer.querySelectorAll('.board-queued-row')].find(row => row.textContent.includes('Queued Save 日本語')); waitFor(queuedMessage)`);
+  await evaluate(`window.queuedIdentity = queuedMessage(); input.value='User content Save Русский 日本語'; settings(); window.limit=byId('agent-limits').querySelector('input'); window.limitIdentity=limit; void 0`);
   await evaluate(`settle()`);
   await check(`byId('language-select').options.length === 11`, 'System and all ten native names are selectable');
+  window.webContents.debugger.attach();
+  try {
+    await evaluate(`
+      window.detachedTabButtons = [];
+      for (let cycle = 0; cycle < 8; cycle++) {
+        window.pushBoard({ ...frame, tabs: [...(frame.tabs ?? []), { path: 'temporary-tab', name: 'Temporary' }] });
+        detachedTabButtons.push(new WeakRef(document.querySelector('[data-project="temporary-tab"] .project-tab-close')));
+        window.pushBoard({ ...frame, tabs: frame.tabs.filter(tab => tab.path !== 'temporary-tab') });
+      }
+      void 0;
+    `);
+    await window.webContents.debugger.sendCommand("HeapProfiler.collectGarbage");
+    const retained = await evaluate(`detachedTabButtons.filter(ref => ref.deref()).length`);
+    assert.equal(retained, 0, 'closed tabs release localized buttons without another board update');
+    checks++;
+  } finally {
+    window.webContents.debugger.detach();
+  }
   await evaluate(`limit.value = '7'; limit.focus(); void 0`);
   for (const locale of ['es','de','ja','fr','pt','ru','it','nl','pl','en']) {
     await evaluate(`changeLanguage('${locale}'); settle()`);
     await check(`document.documentElement.lang === '${locale}' && byId('language-select').value === '${locale}'`, 'effective language and preference ' + locale);
-    await check(`byId('board-composer').firstChild === composer && input.value === 'User content Save Русский 日本語' && limit === limitIdentity && limit.value === '7' && frame.project === 'board-fixture' && composer.querySelector('.board-queued-row') === queuedIdentity && queuedIdentity.textContent.includes('Queued Save 日本語')`, 'switch keeps composer, inputs and project ' + locale);
+    await check(`byId('board-composer').firstChild === composer && frame.project === 'board-fixture'`, 'switch keeps composer and project ' + locale);
+    await check(`input.value === 'User content Save Русский 日本語'`, 'switch keeps the unsent message ' + locale);
+    await check(`byId('agent-limits').querySelector('input') === limitIdentity && limit.value === '7'`, 'switch keeps the in-progress limit edit ' + locale);
+    await check(`queuedMessage() === queuedIdentity`, 'switch keeps the queued message ' + locale);
     await check(`byId('sheet-title').textContent === t('ui.application_settings_b131bcd2') && byId('close-sheet').getAttribute('aria-label') === t('html.7d9eb7acb13e2462')`, 'open settings and accessibility labels update ' + locale);
   }
   await check(`(() => {
