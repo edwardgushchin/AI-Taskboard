@@ -45,6 +45,16 @@ catch { console.log(JSON.stringify({ok:false,error:{code:'MARKDOWN_UNAVAILABLE',
 });
 let window;
 app.whenReady().then(async () => {
+  const hiddenRun = !["--manager-board-position", "--dialogue-parity", "--hex-colors-only"]
+    .some(flag => process.argv.includes(flag));
+  const windowEvents = [];
+  const observeWindow = win => {
+    win.on("show", () => windowEvents.push("show"));
+    win.on("focus", () => windowEvents.push("focus"));
+    assert.equal(win.isVisible(), false);
+    assert.equal(win.isFocused(), false);
+  };
+  if (hiddenRun) app.on("browser-window-created", (_event, win) => observeWindow(win));
   window = new BrowserWindow({
     width: 850, height: 960, show: false,
     webPreferences: { preload: sourcePreload, sandbox: true, contextIsolation: true, backgroundThrottling: false },
@@ -63,7 +73,10 @@ app.whenReady().then(async () => {
   });
   const html = read("index.html").replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, "")
     .replace(/<link\b[^>]*>/g, "").replace(/<meta http-equiv="Content-Security-Policy"[^>]*>/, "");
-  await window.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(html));
+  // The production page uses a local file origin, including for crypto.randomUUID().
+  const rendererPage = join(scratch, "chat-renderer.html");
+  writeFileSync(rendererPage, html);
+  await window.loadFile(rendererPage);
   const codicon = readFileSync(join(root, "src/desktop/vendor/codicons/codicon.ttf")).toString("base64");
   const iconStyles = read("vendor/codicons/codicon.css").replace("./codicon.ttf", "data:font/ttf;base64," + codicon);
   await window.webContents.insertCSS(read("themes.css") + "\n" + iconStyles + "\n" + read("styles.css"));
@@ -91,9 +104,24 @@ app.whenReady().then(async () => {
     catch (error) { throw new Error("Renderer check failed: " + code.trim().slice(0, 180), { cause: error }); }
   };
   const check = async (code, message) => assert.equal(await evaluate(code), true, message);
+  const waitFor = (condition, label) => evaluate(`new Promise((resolve, reject) => {
+    const deadline = performance.now() + 5000;
+    const poll = () => {
+      if (${condition}) resolve();
+      else if (performance.now() >= deadline) reject(Error(${JSON.stringify(label)}));
+      else requestAnimationFrame(poll);
+    };
+    poll();
+  })`);
   const capture = async name => {
     await evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
     writeFileSync(join(artifacts, name), (await window.webContents.capturePage()).toPNG());
+  };
+  const checkHiddenWindows = () => {
+    assert.deepEqual(windowEvents, [], "hidden Electron checks never show or focus a native window");
+    assert.equal(window.isVisible(), false);
+    assert.equal(window.isFocused(), false);
+    console.log("Electron " + process.versions.electron + ": no native window show or focus events");
   };
   if (process.argv.includes("--manager-board-position")) {
     window.show();
@@ -1154,7 +1182,7 @@ app.whenReady().then(async () => {
       import { callCli } from ${JSON.stringify(new URL('../src/desktop/cli.ts', import.meta.url).href)};
       import { confirmFixtureDraft, plannedDraft } from ${JSON.stringify(new URL("../tests/fixtures/planned-draft.ts", import.meta.url).href)};
       import { recordExecutorResult } from ${JSON.stringify(new URL('../src/desktop/executor-results.ts', import.meta.url).href)};
-      import { saveManagerHistory, readManagerHistory } from ${JSON.stringify(new URL('../src/desktop/manager-history.ts', import.meta.url).href)};
+      import { hasGoalHistory, saveManagerHistory, readManagerHistory } from ${JSON.stringify(new URL('../src/desktop/manager-history.ts', import.meta.url).href)};
       const root = process.argv[1]; mkdirSync(root);
       const cli = async (args, input) => { const r = await callCli(root, args, input); if (!r.ok) throw Error(JSON.stringify(r)); return r.data; };
       await cli(['init']);
@@ -1168,38 +1196,77 @@ app.whenReady().then(async () => {
         token: preview.token, noChanges: true, summary: sample, checks: [sample], limitations: [sample] } });
       if (!r.ok) throw Error(JSON.stringify(r));
       const result = await cli(['show', task.id]);
-      saveManagerHistory(root, Date.now(), 'a0000000-0000-4000-8000-000000000001', { lane: 'work', items: [{
-        id: 'unicode-reply', type: 'agentMessage', status: 'completed', phase: 'final_answer', title: '', text: result.result.summary
-      }] });
-      console.log(JSON.stringify({ sample, history: readManagerHistory(root, null, 'work') }));
+      const runId = 'a0000000-0000-4000-8000-000000000001';
+      const goalId = 'a0000000-0000-4000-8000-000000000002';
+      saveManagerHistory(root, Date.now(), runId, {
+        lane: 'work', goalId, items: [{
+          id: 'unicode-reply', type: 'agentMessage', status: 'completed', phase: 'final_answer',
+          title: '', text: result.result.summary,
+        }],
+      });
+      console.log(JSON.stringify({
+        sample, result: result.result,
+        history: { ...readManagerHistory(root, null, 'work'), goalLogAvailable: hasGoalHistory(root) },
+      }));
     `, join(scratch, "unicode-board")], { encoding: "utf8", windowsHide: true });
     assert.equal(fixture.status, 0, fixture.stderr);
     const unicodeData = JSON.parse(fixture.stdout);
-    assert.ok(unicodeData.history.turns.some(turn => turn.items.some(item => item.text.includes(unicodeData.sample))), fixture.stdout);
-    await evaluate(`frame = { project: 'fixture', russian: true }; sheetKind = 'task'; sheet.showModal();
-      const unicodeFixture = ${fixture.stdout};
+    assert.equal(unicodeData.result.summary, unicodeData.sample);
+    assert.deepEqual(unicodeData.result.checks, [unicodeData.sample]);
+    assert.deepEqual(unicodeData.result.limitations, [unicodeData.sample]);
+    assert.equal(unicodeData.history.goalLogAvailable, true);
+    assert.equal(unicodeData.history.turns.flatMap(turn => turn.items)
+      .find(item => item.id === "unicode-reply")?.text, unicodeData.sample);
+    await evaluate(`
+      frame = { project: 'fixture', russian: true };
+      sheetKind = 'task';
+      sheet.showModal();
+      const unicodeHistory = ${JSON.stringify(unicodeData.history)};
       api.boardQueue = async () => ({ ok: true, data: [] });
       body.style.paddingTop = '410px';
-      api.boardHistory = async (_project, _cursor, view) => ({ ok: true, data: view === 'work' ? unicodeFixture.history :
-        view === 'live' ? { work: [], chat: [] } : { turns: [] } }); void 0;`);
+      let unicodeManager;
+      let unicodeReads = 0;
+      let readsBeforeOpen;
+      const unicodeToggle = () => unicodeManager.querySelector('.board-work-toggle');
+      const unicodeMessage = () => unicodeManager.querySelector('.board-work [data-item="message:unicode-reply"] p');
+      api.boardHistory = async (_project, _cursor, view) => {
+        if (view === 'goal-availability') return { ok: true, data: unicodeHistory.goalLogAvailable };
+        if (view === 'live') return { ok: true, data: { work: [], chat: [] } };
+        if (view === 'work') {
+          unicodeReads++;
+          return { ok: true, data: structuredClone(unicodeHistory) };
+        }
+        return { ok: true, data: { turns: [] } };
+      };
+      void 0;
+    `);
     for (const theme of ["light", "dark"]) {
       nativeTheme.themeSource = theme;
       for (const reopened of [false, true]) {
-        await evaluate(`window.unicodeManager?.dispose(); window.unicodeManager = draftComposer();
-          body.replaceChildren(window.unicodeManager);
-          if (!window.unicodeManager.hasAttribute('data-pinned')) window.unicodeManager.querySelector('.board-chat-pin').click();
-          window.unicodeManager.revealPinned(); window.unicodeManager.querySelector('.draft-input').click();
-          window.unicodeManager.querySelector('.board-work-toggle').click();
-          new Promise((resolve, reject) => { const started = performance.now(); const check = () => {
-            const log = window.unicodeManager.querySelector('.board-work');
-            if (log?.textContent.includes(unicodeFixture.sample) && log.getBoundingClientRect().height > 50) return resolve(true);
-            if (performance.now() - started > 5000) return reject(Error('Unicode work history differs: ' + log?.textContent));
-            requestAnimationFrame(check); }; check(); });`);
+        await evaluate(`
+          unicodeManager?.dispose();
+          unicodeManager = draftComposer();
+          body.replaceChildren(unicodeManager);
+          if (!unicodeManager.hasAttribute('data-pinned')) {
+            unicodeManager.querySelector('.board-chat-pin').click();
+          }
+          unicodeManager.revealPinned();
+          unicodeManager.querySelector('.draft-input').click();
+        `);
+        await waitFor("!unicodeToggle().closest('[hidden]')", "saved goal journal is available");
+        await evaluate(`
+          readsBeforeOpen = unicodeReads;
+          unicodeToggle().click();
+        `);
+        await waitFor("unicodeReads > readsBeforeOpen && unicodeMessage()?.getBoundingClientRect().height > 0",
+          "opening the goal journal loads the saved Unicode answer");
+        assert.equal(await evaluate("unicodeMessage().textContent"), unicodeData.sample);
         console.log(`Unicode work history ${theme}, reopened=${reopened}: exact text passed`);
       }
       await capture(`unicode-${theme}.png`);
     }
-    await evaluate(`window.unicodeManager.dispose()`);
+    await evaluate("unicodeManager.dispose()");
+    checkHiddenWindows();
     console.log("Unicode Chromium checks passed");
     return;
   }
@@ -1210,7 +1277,10 @@ app.whenReady().then(async () => {
     const action = (id, type, title = '', status = 'completed', text = 'Result') => ({ id, type, title, text, status,
       ...(type === 'agentMessage' ? { phase: 'commentary' } : {}) });
     const activity = [
-      action('intro', 'agentMessage', '', 'completed', 'Проверяю карточку и приложенные примеры. **Подробности действий** можно раскрыть.'),
+      {
+        ...action('intro', 'agentMessage', '', 'completed', 'Проверяю карточку и приложенные примеры. **Подробности действий** можно раскрыть.'),
+        at: '2026-11-12T13:00:31Z',
+      },
       action('cmd-1', 'commandExecution', longCommand),
       action('cmd-2', 'commandExecution', 'git status --short'),
       action('search', 'webSearch', 'Оформление чата'),
@@ -1229,14 +1299,10 @@ app.whenReady().then(async () => {
       attachments: window.testImages.map((_, index) => ({ file: String(index), name: 'reference-' + index + '.png', bytes: 100 })),
       history: [
         { at: '2026-11-12T13:00:00Z', action: 'chat', actor: 'user', text: 'Сделай чат компактнее, как в этих примерах.', chat: { model: 'test', effort: 'high', files: window.testImages.map((_, index) => String(index)) } },
-        { at: '2026-11-12T13:00:10Z', action: 'coordination', actor: 'agent', text: 'Вызов ReadNodePath() в src/Core/Foo.cs:25 возвращает null. Можно повторить проверку без GPU?' },
-        { at: '2026-11-12T13:00:20Z', action: 'coordination', actor: 'manager', text: 'Да, сначала проверь **CPU**.\\n\\n### Дальше\\nСверь Node.IsReady.' },
+        { at: '2026-11-12T13:00:10Z', action: 'comment', actor: 'agent', text: 'Вызов ReadNodePath() в src/Core/Foo.cs:25 возвращает null. Можно повторить проверку без GPU?' },
+        { at: '2026-11-12T13:00:20Z', action: 'comment', actor: 'manager', text: 'Да, сначала проверь **CPU**.\\n\\n### Дальше\\nСверь Node.IsReady.' },
         { at: '2026-11-12T13:00:30Z', action: 'request-changes', actor: 'manager', to: 'in_progress', text: 'Добавь независимый тест.' },
         { at: '2026-11-12T13:01:00Z', action: 'run-log', actor: 'agent', run: activity, durationMs: 433000 },
-        { at: '2026-11-12T13:01:10Z', action: 'block', actor: 'agent', to: 'blocked',
-          text: 'Could not save task token usage: Another command is working on this board. Retry shortly.\\n\\nuth_storage"}\\n{"level":"WARN","target":"codex_otel::auth_storage"}' },
-        { at: '2026-11-12T13:01:20Z', action: 'block', actor: 'agent', to: 'blocked',
-          text: 'Не удалось загрузить тестовый ресурс.' },
         { at: '2026-11-12T13:02:00Z', action: 'chat', actor: 'agent', text: 'Сообщения остаются легко читаемыми.\\n\\n- Действия объединены в группы.\\n- Изображения открываются в просмотре.', durationMs: 12000,
           chat: { model: 'test', effort: 'high', commentary: ['Проверяю оформление обсуждения.', 'Подготовил итоговый ответ.'] } }
       ] };
@@ -1249,11 +1315,9 @@ app.whenReady().then(async () => {
     showTaskChatView('work');
   `);
   await evaluate(`
-    const savedLog = log.querySelector('.chat-run');
-    const completedWork = savedLog.querySelector('.chat-work');
-    const saved = completedWork.querySelector('.chat-run-body');
-    const firstGroup = () => saved.querySelector('.chat-run-group');
-    const row = id => [...saved.querySelectorAll('details')].find(node => node.dataset.item === 'item:' + id);
+    const savedLog = log.querySelector('[data-chat-anchor="run:000000000005"]');
+    const row = id => savedLog.querySelector('[data-item="item:' + id + '"]');
+    const live = () => log.querySelector('.chat-run-live');
   `);
   if (process.argv.includes("--references-only")) {
     await evaluate(`
@@ -1405,16 +1469,22 @@ app.whenReady().then(async () => {
           { id: 'task', effort: 'low' }, { id: 'preferred', effort: 'high', default: true },
         ] };
       };
+      api.filePayload = async file => ({ name: file.name, type: file.type, bytes: await file.arrayBuffer() });
       api.chatSend = async (_id, request) => {
         chats.push(request);
         return { saved: true, result: { ok: true } };
       };
-      showTask = async () => { body.replaceChildren(taskChat(taskInSheet)); };
+      showTask = async () => {
+        const panel = taskChat(taskInSheet);
+        body.replaceChildren(panel);
+        panel.openDialogue();
+      };
       const composerForm = () => body.querySelector('.chat-composer');
       const composerInput = () => byId('task-chat-input');
       const waitForSend = () => new Promise((resolve, reject) => {
         const until = Date.now() + 5000;
-        const poll = () => !composerInput().readOnly ? resolve() : Date.now() > until ?
+        const draft = chatDrafts.get(frame.project + String.fromCharCode(0) + taskInSheet.id);
+        const poll = () => !draft.saving ? resolve() : Date.now() > until ?
           reject(new Error('Task chat did not finish sending')) : requestAnimationFrame(poll);
         poll();
       });
@@ -1450,13 +1520,18 @@ app.whenReady().then(async () => {
     await check(`chats[3].model === 'preferred' && chats[3].effort === 'high' && modelLoads === 1`, "the default model is used when no executor settings exist");
     await evaluate(`chatCatalog = undefined; modelFailure = true; sendText('Черновик останется')`);
     await check(`composerInput().value === 'Черновик останется' && chats.length === 4 &&
-      composerForm().querySelector('.chat-status').textContent.includes('Провайдер недоступен')`, "a catalog failure keeps the draft and shows the error");
+      composerForm().closest('.task-chat').querySelector('.chat-status').textContent.includes('Провайдер недоступен')`,
+      "a catalog failure keeps the draft and shows the error");
     await evaluate(`modelFailure = false; composerForm().requestSubmit(); waitForSend()`);
     await check(`chats[4].text === 'Черновик останется' && composerInput().value === ''`, "sending again retries catalog loading and clears the saved draft");
     await evaluate(`new Promise(resolve => setTimeout(resolve, 100))`);
     await evaluate(`
       frame.runningTasks = [];
       frame.replyingTasks = [taskInSheet.id];
+      frame.activeAgents = { total: 1, details: [{
+        name: 'Fixture', managerBusy: false, executor: { used: 0 }, reviewer: { used: 0 },
+        operations: [{ role: 'executor', kind: 'discussion', task: taskInSheet.id }],
+      }] };
       showTask();
       composerInput().value = '';
       composerInput().dispatchEvent(new Event('input'));
@@ -1464,12 +1539,19 @@ app.whenReady().then(async () => {
     `);
     await check(`!!composerForm().querySelector('.chat-send .codicon-stop-circle') &&
       byId('status-agents').querySelector('span').textContent === '1' &&
-      byId('status-agents').title.includes('Обсуждения задач: 1') && frame.runningTasks.length === 0`,
+      byId('agent-activity-boards').textContent.includes('Обсуждение задачи · ' + taskInSheet.id) &&
+      frame.runningTasks.length === 0`,
       "discussion has stop and a separate role in the total count without an executor");
     await evaluate(`new Promise(resolve => setTimeout(resolve, 200))`);
     window.setSize(850, 961);
     await capture('task-discussion.png');
-    await evaluate(`frame.replyingTasks = []; taskInSheet.status = 'done'; showTask(); renderActiveAgents()`);
+    await evaluate(`
+      frame.replyingTasks = [];
+      frame.activeAgents = { total: 0, details: [] };
+      taskInSheet.status = 'done';
+      showTask();
+      renderActiveAgents();
+    `);
     await check(`!!composerForm() && !!composerForm().querySelector('.chat-send .codicon-arrow-up') &&
       byId('status-agents').querySelector('span').textContent === '0'`,
       "finished discussion clears the count and a completed card keeps its composer");
@@ -1479,29 +1561,23 @@ app.whenReady().then(async () => {
     console.log("Executor composer Chromium checks passed: 10");
     return;
   }
-  await check(`completedWork.open && completedWork.querySelector('summary').textContent.includes('Выполнено за 7 мин 13 с')`, "completed chronology opens with its measured duration");
-  await check(`log.textContent.includes('Предыдущий запуск прервался при записи статистики токенов.') &&
-    !log.textContent.includes('auth_storage') && !log.textContent.includes('Another command is working') &&
-    log.textContent.includes('Не удалось загрузить тестовый ресурс.') &&
-    [...log.querySelectorAll('.chat-event')].filter(event => event.textContent.includes('Заблокировал задачу')).length === 2`,
-    "old token usage failures show a concise reason while preserving status events and other blockers");
-  await check(`savedLog.querySelector('.chat-run-final').textContent.includes('Готово.') && !completedWork.querySelector('.chat-run-final')`, "final answer is outside the folded chronology");
+  await check(`savedLog?.matches('.chat-run:not([hidden])') && !savedLog.querySelector('.chat-work') &&
+    savedLog.querySelector('.chat-author').textContent.includes('#5')`, "saved executor history opens as its own timeline");
+  await check(`savedLog.lastElementChild.matches('[data-item="message:final"]') &&
+    savedLog.lastElementChild.textContent.includes('Готово.')`, "final answer is visible after the saved actions");
   await check(`(() => {
-    const entries = [...log.querySelectorAll(':scope > .chat-coordination')];
-    return entries.length === 3 && entries[0].querySelector('.chat-author').textContent === 'Исполнитель' &&
-      entries[1].querySelector('.chat-author').textContent === 'Менеджер проекта' &&
-      getComputedStyle(entries[1].querySelector('.chat-author')).clipPath === 'none' &&
-      entries.every(entry => getComputedStyle(entry).borderTopLeftRadius === '10px' &&
-        getComputedStyle(entry.querySelector('.chat-text')).borderTopWidth === '1px') &&
-      entries[0].querySelector('a[href="src/Core/Foo.cs:25"] code').textContent === 'Foo.cs:25' &&
-      entries[0].querySelector('p > code').textContent === 'ReadNodePath()' &&
-      entries[1].querySelector('strong').textContent === 'CPU' &&
-      entries[1].querySelector('h3').textContent === 'Дальше' &&
-      getComputedStyle(entries[1].querySelector('h3')).borderTopWidth === '1px' &&
-      entries[1].querySelector('code').textContent === 'Node.IsReady' &&
-      entries[2].querySelector('.chat-text').textContent.includes('независимый тест') &&
-      entries[2].compareDocumentPosition(savedLog) === Node.DOCUMENT_POSITION_FOLLOWING;
-  })()`, "task chat keeps executor messages, manager replies and review feedback visible in sequence");
+    const comments = [...taskDialogue.querySelectorAll('.chat-entry[data-actor]')];
+    const executor = comments.find(entry => entry.textContent.includes('ReadNodePath()'));
+    const manager = comments.find(entry => entry.dataset.actor === 'manager');
+    const feedback = log.querySelector('[data-chat-anchor="review-decision:000000000004"]');
+    return executor?.textContent.includes('ReadNodePath()') &&
+      manager?.querySelector('strong')?.textContent === 'CPU' &&
+      manager.querySelector('h3')?.textContent === 'Дальше' &&
+      manager.querySelector('code')?.textContent === 'Node.IsReady' &&
+      executor.compareDocumentPosition(manager) === Node.DOCUMENT_POSITION_FOLLOWING &&
+      feedback?.textContent.includes('независимый тест') &&
+      feedback.compareDocumentPosition(savedLog) === Node.DOCUMENT_POSITION_FOLLOWING;
+  })()`, "legacy comments stay in Dialogue and review feedback precedes saved executor work");
   await check(`(() => {
     const manager = element('div', undefined, 'chat-run');
     const question = { id: 'T-0005', sequence: 21, actor: 'agent', text: 'Можно повторить проверку без GPU?' };
@@ -1704,49 +1780,49 @@ app.whenReady().then(async () => {
   await check(`(() => { const times = [...taskDialogue.querySelectorAll('.chat-entry > time'), ...log.querySelectorAll('.chat-entry > time')];
     return times.length > 2 && times.every(time => time.dateTime && /^\\d{2}:\\d{2}$/.test(time.textContent) && time.title === time.getAttribute('aria-label')) && !!taskDialogue.querySelector('.chat-day');
   })()`, 'task messages use compact accessible times and preserve date dividers');
-  await check(`log.querySelectorAll('.chat-work').length === 1 && !log.textContent.includes('Проверяю оформление обсуждения.')`, "separate discussion commentary stays out of executor work");
+  await check(`!log.textContent.includes('Проверяю оформление обсуждения.')`, "separate discussion commentary stays out of executor work");
   await check(`getComputedStyle(log).backgroundColor !== getComputedStyle(body).backgroundColor`, "chat restores its distinct theme background");
-  await evaluate(`completedWork.querySelector('summary').click()`);
-  await check(`!completedWork.open`, "the entire chronology can be collapsed");
-  await evaluate(`completedWork.querySelector('summary').click()`);
-  await check(`completedWork.open`, "the entire chronology can be reopened");
-  await check(`saved.querySelectorAll(':scope > .chat-run-group').length === 2 && !firstGroup().open`, "consecutive operations collapse into two groups separated by messages");
-  await check(`firstGroup().querySelector('.chat-run-label').textContent.includes('3 действия')`, "group count is localized");
+  await check(`['cmd-1', 'cmd-2', 'search', 'image', 'failed', 'running']
+    .every(id => row(id)?.matches('details:not([open])'))`, "saved operations have individual closed details");
+  await check(`!row('cmd-1').querySelector('pre')`, "closed operations defer rendering long output");
+  await evaluate(`row('cmd-1').querySelector('summary').click()`);
+  await waitFor("row('cmd-1').querySelector('.chat-run-command')", "opening the saved command loads its details");
   await check(`row('cmd-1').querySelector('.chat-run-command').textContent === longCommand`, "full long command is retained");
-  await check(`saved.querySelector('[data-state=failed] > summary').textContent.includes('Ошибок: 1') && saved.querySelector('[data-state=failed] > summary').textContent.includes('Выполняется: 1')`, "collapsed groups expose failed and running operations");
+  await check(`row('failed').dataset.state === 'failed' && row('running').dataset.state === 'running'`, "the timeline marks failed and running operations");
   await check(`!!row('image').querySelector('.codicon-files')`, "image operations have their own icon");
-  await check(`row('unknown').querySelector('script') === null && row('unknown').querySelector('pre').textContent.includes('<script>')`, "tool payloads are rendered as text");
-  await check(`saved.querySelector('.chat-run-error').textContent === 'Provider disconnected' && saved.lastChild.textContent.includes('журнал')`, "errors and truncation notices remain visible");
-  await evaluate(`log.scrollTop = 0`);
-  await evaluate(`firstGroup().querySelector('summary').click()`);
-  await check(`firstGroup().open`, "activating a native summary opens its group");
-  await evaluate(`row('cmd-1').open = true; row('cmd-1').querySelector('summary').focus(); activity[1].text = 'Updated output'; renderRunActivity(saved, activity)`);
-  await check(`firstGroup().open && row('cmd-1').open && row('cmd-1').querySelector('.chat-run-output').textContent === 'Updated output' && document.activeElement === row('cmd-1').querySelector('summary')`, "stream updates retain disclosures, keyboard focus and fresh output");
-  await evaluate(`firstGroup().open = false; renderRunActivity(saved, activity)`);
-  await check(`!firstGroup().open`, "an explicitly closed group stays closed even with an expanded child");
-  await evaluate(`renderRunActivity(log.querySelector('.chat-run-live'), [activity[1]]); const live = log.querySelector('.chat-run-live'); live.querySelector('details').open = true; renderRunActivity(live, [activity[1], activity[2]])`);
-  await check(`live.querySelector('.chat-run-group').open && live.querySelector('.chat-run-item').open`, "a newly formed live group keeps an already open operation visible");
-  await evaluate(`renderRunActivity(live, []); renderRunActivity(saved, activity.filter(item => item.phase !== 'final_answer')); const showActions = () => {
-    log.scrollTop += completedWork.getBoundingClientRect().top - log.getBoundingClientRect().top - 12;
-  }`);
-  await check(`live.hidden`, "empty live journals take no space");
+  await evaluate(`row('unknown').open = true`);
+  await waitFor("row('unknown').querySelector('pre')", "opening the saved tool loads its output");
+  await check(`row('unknown').querySelector('script') === null && row('unknown').querySelector('pre').textContent.includes('<script>')`,
+    "tool payloads are rendered as text");
+  await check(`row('error').textContent === 'Provider disconnected' && row('truncated').textContent.includes('журнал')`,
+    "errors and truncation notices remain visible");
+  await evaluate(`
+    row('unknown').open = false;
+    row('cmd-1').open = false;
+    const showActions = () => {
+      log.scrollTop += row('cmd-1').getBoundingClientRect().top - log.getBoundingClientRect().top - 12;
+    };
+  `);
   for (const theme of ["dark", "light"]) {
     nativeTheme.themeSource = theme;
     for (const width of [850, 390]) {
       window.setSize(width, 960);
-      await evaluate(`completedWork.open = false; showActions()`);
-      await check(`log.scrollWidth <= log.clientWidth + 1 && body.scrollWidth <= body.clientWidth + 1`, `${theme} at ${width}px has no horizontal overflow`);
-      await check(`!completedWork.open && completedWork.querySelector('summary').getBoundingClientRect().height <= ${width > 480 ? 34 : 64}`, `${theme} at ${width}px keeps completed work compact`);
-      await check(`completedWork.querySelector('.chat-run-label').scrollWidth <= completedWork.querySelector('.chat-run-label').clientWidth + 1`, `${theme} at ${width}px shows the full duration`);
+      await evaluate(`showActions()`);
+      await check(`log.scrollWidth <= log.clientWidth + 1 && body.scrollWidth <= body.clientWidth + 1`,
+        `${theme} at ${width}px has no horizontal overflow`);
+      await check(`!row('cmd-1').open && row('cmd-1').querySelector('summary').getBoundingClientRect().height <= ${width > 480 ? 34 : 64}`,
+        `${theme} at ${width}px keeps command summaries compact`);
       await capture(`chat-${theme}-${width}.png`);
     }
   }
   window.setSize(850, 960);
   nativeTheme.themeSource = "dark";
-  await evaluate(`completedWork.open = true; firstGroup().open = false; showActions()`);
-  await capture("chat-work-expanded.png");
-  await evaluate(`firstGroup().open = true; row('cmd-1').open = true; showActions()`);
-  await check(`log.scrollWidth <= log.clientWidth + 1 && row('cmd-1').querySelector('pre').scrollHeight > 0`, "expanded long commands stay inside the log");
+  await evaluate(`
+    row('cmd-1').open = true;
+    showActions();
+  `);
+  await check(`log.scrollWidth <= log.clientWidth + 1 && row('cmd-1').querySelector('pre').scrollHeight > 0`,
+    "expanded long commands stay inside the log");
   await capture("chat-expanded.png");
   // Open the actual attachment tile, using the existing viewer and supplied reference images.
   await evaluate(`showTaskChatView('dialogue'); taskDialogue.scrollTop = 0; taskDialogue.querySelector('.chat-attachment').click()`);
@@ -1760,17 +1836,52 @@ app.whenReady().then(async () => {
     await evaluate(`new Promise(resolve => { const poll = () => document.querySelector('.image-preview-header strong').textContent === 'reference-${index}.png' ? resolve() : requestAnimationFrame(poll); poll(); })`);
     await check(`document.querySelector('.image-preview-stage img').src === window.testImages[${index}]`, "reference images can be navigated in order");
   }
-  await evaluate(`document.querySelector('.image-preview').close(); localization.select("en"); renderRunActivity(saved, activity)`);
-  await check(`firstGroup().querySelector('.chat-run-label').textContent.includes('3 actions')`, "English activity labels are available");
-  await evaluate(`const testDraft = chatDrafts.get('fixture' + String.fromCharCode(0) + 'T-0032');
-    testDraft.pending = 'replying'; testDraft.commentary = ['Live discussion update']; body.querySelector('.task-chat').updateDiscussion()`);
-  await check(`!taskDialogue.querySelector('.chat-turn').hidden && log.textContent.includes('Live discussion update') &&
-    !taskDialogue.textContent.includes('Live discussion update')`, "the dialogue shows its pending state and commentary appears in Work");
-  await evaluate(`testDraft.pending = undefined; testDraft.commentary = []; body.querySelector('.task-chat').updateDiscussion(); showTaskChatView('work');
-    body.querySelector('.task-chat').updateRun(activity)`);
-  await check(`!live.hidden && !live.querySelector('.chat-work') && live.textContent.includes('Проверяю карточку')`, "live run chronology stays visible in Work");
-  await evaluate(`updateChat({ project: 'fixture', id: 'T-0032', type: 'run', items: [] }); body.replaceChildren(taskChat(taskInSheet))`);
-  await check(`body.querySelector('.chat-work').open && body.querySelector('.chat-run-final').textContent.includes('Готово.') && body.querySelector('.chat-run-live').hidden`, "reopening shows completed work and a visible final reply without duplicating the live log");
+  await evaluate(`
+    document.querySelector('.image-preview').close();
+    localization.select("en");
+    refreshLocalizedBindings();
+  `);
+  await check(`savedLog.querySelector('.chat-author').textContent.includes('Executor')`, "English work author is available");
+  await evaluate(`
+    const discussionUpdate = { project: 'fixture', id: 'T-0032', type: 'discussion' };
+    updateChat({ ...discussionUpdate, items: [
+      action('discussion-intro', 'agentMessage', '', 'inProgress', 'Live discussion update'),
+    ] });
+    body.querySelector('.task-chat').updateDiscussion();
+  `);
+  await check(`taskDialogue.querySelector('.chat-turn').textContent.includes('Live discussion update') &&
+    !log.textContent.includes('Live discussion update')`,
+    "an independent pending discussion stays out of executor Work");
+  await evaluate(`
+    updateChat(discussionUpdate);
+    body.querySelector('.task-chat').updateDiscussion();
+    showTaskChatView('work');
+    const liveComment = { ...activity[0], id: 'live-intro' };
+    const liveCommand = { ...activity[1], id: 'live-command' };
+    body.querySelector('.task-chat').updateRun([liveComment, liveCommand]);
+    const liveCommandRow = () => live()?.querySelector('[data-item="item:live-command"]');
+  `);
+  await check(`Boolean(liveCommandRow())`, "live executor command appears in Work");
+  await evaluate(`
+    liveCommandRow().open = true;
+    liveCommandRow().querySelector('summary').focus();
+    body.querySelector('.task-chat').updateRun([liveComment, { ...liveCommand, text: 'Updated output' }]);
+  `);
+  await check(`!live().hidden && live().textContent.includes('Проверяю карточку') && liveCommandRow().open &&
+    liveCommandRow().querySelector('.chat-run-output').textContent === 'Updated output' &&
+    document.activeElement === liveCommandRow().querySelector('summary')`,
+    "live updates retain disclosure, keyboard focus and fresh output");
+  await evaluate(`
+    updateChat({ project: 'fixture', id: 'T-0032', type: 'run', items: [] });
+    body.replaceChildren(taskChat(structuredClone(taskInSheet)));
+  `);
+  await check(`(() => {
+    const reopened = body.querySelector('[data-chat-anchor="run:000000000005"]');
+    return Boolean(reopened?.querySelector('[data-item="item:cmd-1"]')) &&
+      reopened.querySelector('[data-item="message:final"]')?.textContent.includes('Готово.') &&
+      body.querySelector('.chat-run-live').hidden;
+  })()`, "reopening preserves saved actions and final reply with an empty live log");
+  console.log("T-0032 saved actions, final response, legacy comments, and reopening passed");
 
   // Native imageView results, including old saved JSON, use the same viewer as attachments.
   await evaluate(`
@@ -1790,14 +1901,14 @@ app.whenReady().then(async () => {
     body.replaceChildren(taskChat(taskInSheet));
     showTaskChatView('work');
     const imageLog = body.querySelector('.task-work');
-    const imageWork = imageLog.querySelector('.chat-work');
-    imageWork.open = true;
-    imageWork.querySelector('.chat-run-group').open = true;
+    const imageWork = imageLog.querySelector('.chat-run:not(.chat-run-live)');
     imageLog.scrollTop = 0;
   `);
-  await evaluate(`new Promise(resolve => { const poll = () => imageWork.querySelectorAll('.has-preview img').length === window.testImages.length &&
-    [...imageWork.querySelectorAll('.chat-attachment span')].filter(node => node.textContent.includes('недоступно')).length === 2 ? resolve() : requestAnimationFrame(poll); poll(); })`);
-  await check(`!imageWork.querySelector('pre') && !imageWork.textContent.includes('startedAtMs')`, "image views replace service JSON with thumbnails");
+  await waitFor(`imageWork.querySelectorAll('.has-preview img').length === window.testImages.length &&
+    [...imageWork.querySelectorAll('.chat-attachment span')].filter(node => node.textContent.includes('недоступно')).length === 2`,
+    "saved image thumbnails and unavailable states load");
+  await check(`imageWork.querySelector('.chat-run-images img')?.naturalWidth > 0`,
+    "saved image views show decoded thumbnails");
   await check(`imageWork.querySelectorAll('.chat-run-images').length === viewedImages.length`, "every viewed image has its own tile");
   await check(`imageWork.textContent.includes('Изображение недоступно: missing.png') && imageWork.textContent.includes('Изображение недоступно: corrupt.png')`, "missing and corrupt image files have readable fallbacks");
   for (const theme of ['dark', 'light']) {
@@ -1811,31 +1922,39 @@ app.whenReady().then(async () => {
   window.setSize(850, 960);
   nativeTheme.themeSource = 'dark';
   await evaluate(`imageWork.querySelector('.chat-attachment').click()`);
-  await evaluate(`new Promise(resolve => { const poll = () => document.querySelector('.image-preview-stage img')?.naturalWidth > 0 ? resolve() : requestAnimationFrame(poll); poll(); })`);
+  await waitFor(`document.querySelector('.image-preview-stage img')?.naturalWidth > 0`, "saved image opens in the viewer");
   await check(`document.querySelector('.image-preview').open && document.querySelector('.image-preview-stage img').src === window.testImages[0]`, "clicking a viewed image opens the enlarged viewer");
   await capture('image-view-enlarged.png');
   await evaluate(`document.querySelector('[aria-label="Zoom in"], [aria-label="Увеличить"]').click()`);
   await check(`parseInt(document.querySelector('.image-preview-toolbar output').value) > 0`, "viewed images can be zoomed");
   for (let index = 1; index < images.length; index++) {
     await evaluate(`document.querySelector('.image-preview').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))`);
-    await evaluate(`new Promise(resolve => { const poll = () => document.querySelector('.image-preview-header strong').textContent === 'viewed-${index}.png' ? resolve() : requestAnimationFrame(poll); poll(); })`);
+    await waitFor(`document.querySelector('.image-preview-header strong').textContent === 'viewed-${index}.png'`,
+      `viewer advances to image ${index}`);
     await check(`document.querySelector('.image-preview-stage img').src === window.testImages[${index}]`, "all viewed images can be navigated in order");
   }
   await evaluate(`document.querySelector('.image-preview').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))`);
-  await evaluate(`new Promise(resolve => { const poll = () => document.querySelector('.image-preview-status').textContent.includes('missing.png') ? resolve() : requestAnimationFrame(poll); poll(); })`);
+  await waitFor(`document.querySelector('.image-preview-status').textContent.includes('missing.png')`,
+    "viewer reports the missing next image");
   await check(`document.querySelector('.image-preview-stage img').src === window.testImages[${images.length - 1}]`, "an unavailable next view retains the current image");
   await evaluate(`[...document.querySelectorAll('.image-preview button')].find(node => ['Save', 'Сохранить'].includes(node.textContent)).click()`);
   await check(`imageSaves.at(-1) === 'viewed-${images.length - 1}.png'`, "saving targets the visible image");
   await evaluate(`document.querySelector('.image-preview').close();
     body.replaceChildren(taskChat(taskInSheet));
-    const restoredImages = body.querySelector('.chat-work'); restoredImages.open = true; restoredImages.querySelector('.chat-run-group').open = true;
-    body.querySelector('.task-chat').updateRun(viewedImages);
-    const liveImages = body.querySelector('.chat-run-live'); liveImages.querySelector('.chat-run-group').open = true;
+    const restoredImages = body.querySelector('.task-work .chat-run:not(.chat-run-live)');
+    const liveImageItems = viewedImages.map(item => ({ ...item, id: 'live-' + item.id }));
+    body.querySelector('.task-chat').updateRun(liveImageItems);
+    const liveImages = body.querySelector('.chat-run-live');
   `);
-  await check(`body.querySelector('.chat-work').querySelectorAll('.chat-run-images').length === viewedImages.length && liveImages.querySelectorAll('.chat-run-images').length === viewedImages.length`, "reopening and live updates both retain every viewed image");
+  await check(`restoredImages.querySelectorAll('.chat-run-images').length === viewedImages.length &&
+    liveImages.querySelectorAll('.chat-run-images').length === viewedImages.length`, "reopening and live updates both retain every viewed image");
   await evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
-  await evaluate(`const retainedImageTile = liveImages.querySelector('.chat-attachment'); retainedImageTile.focus();
-    const readsBeforeUpdate = imageReads.length; body.querySelector('.task-chat').updateRun(viewedImages);`);
+  await evaluate(`
+    const retainedImageTile = liveImages.querySelector('.chat-attachment');
+    retainedImageTile.focus();
+    const readsBeforeUpdate = imageReads.length;
+    body.querySelector('.task-chat').updateRun(liveImageItems.map(item => ({ ...item })));
+  `);
   await check(`liveImages.querySelector('.chat-attachment') === retainedImageTile`, "stream updates retain image tiles");
   await check(`document.activeElement === retainedImageTile`, "stream updates retain image keyboard focus");
   await check(`imageReads.length === readsBeforeUpdate`, "stream updates do not repeat image reads");
@@ -1954,12 +2073,16 @@ app.whenReady().then(async () => {
     window.pendingReplies = [];
     window.stopCalls = 0;
     const originalShowTask = showTask;
-    showTask = async () => { body.replaceChildren(taskChat(taskInSheet)); };
+    const composerPanel = byId('task-side');
+    composerPanel.hidden = false;
+    showTask = async () => {
+      composerPanel.replaceChildren(taskChat(taskInSheet));
+    };
     api.chatSend = async (_id, request) => {
       window.sentMessages.push(request.text);
       taskInSheet.history.push({ at: new Date().toISOString(), action: 'chat', actor: 'user', text: request.text,
-        chat: { model: request.model, effort: request.effort, files: [] } });
-      updateChat({ project: 'fixture', id: taskInSheet.id, type: 'saved' });
+        chat: { model: request.model, effort: request.effort, files: [], requestId: request.requestId } });
+      updateChat({ project: 'fixture', id: taskInSheet.id, type: 'saved', requestId: request.requestId });
       if (window.sentMessages.length === 1) return new Promise(resolve => window.pendingReplies.push(resolve));
       return { saved: true, result: { ok: true, data: taskInSheet } };
     };
@@ -1968,35 +2091,35 @@ app.whenReady().then(async () => {
       window.pendingReplies.splice(0).forEach(resolve => resolve({ saved: true, result: { ok: true, data: taskInSheet } }));
       return { ok: true };
     };
-    body.replaceChildren(taskChat(taskInSheet));
+    composerPanel.replaceChildren(taskChat(taskInSheet));
     window.typeMessage = text => {
-      const input = body.querySelector('#task-chat-input');
+      const input = composerPanel.querySelector('#task-chat-input');
       input.value = text;
       input.dispatchEvent(new Event('input'));
     };
     void 0;
   `);
-  await check(`!!body.querySelector('.chat-send .codicon-arrow-up') && body.querySelector('.chat-send').disabled && !body.querySelector('.chat-send').textContent`, "idle composer uses an accessible send arrow");
-  await evaluate(`window.typeMessage('Первое сообщение'); body.querySelector('.chat-composer').requestSubmit()`);
-  await check(`body.querySelector('.chat-log').textContent.includes('Первое сообщение') && !!body.querySelector('.chat-send .codicon-stop-circle') && !body.querySelector('.chat-send').disabled`, "saved message is visible and empty input switches to stop before the reply");
+  await check(`!!composerPanel.querySelector('.chat-send .codicon-arrow-up') && composerPanel.querySelector('.chat-send').disabled && !composerPanel.querySelector('.chat-send').textContent`, "idle composer uses an accessible send arrow");
+  await evaluate(`window.typeMessage('Первое сообщение'); composerPanel.querySelector('.chat-composer').requestSubmit()`);
+  await check(`composerPanel.querySelector('.chat-log').textContent.includes('Первое сообщение') && !!composerPanel.querySelector('.chat-send .codicon-stop-circle') && !composerPanel.querySelector('.chat-send').disabled`, "saved message is visible and empty input switches to stop before the reply");
   await capture('chat-stop-thinking.png');
   await evaluate(`window.typeMessage('Новые данные во время размышления')`);
-  await check(`!!body.querySelector('.chat-send .codicon-arrow-up') && !body.querySelector('.chat-send').disabled`, "typing during a reply switches stop to enabled send");
+  await check(`!!composerPanel.querySelector('.chat-send .codicon-arrow-up') && !composerPanel.querySelector('.chat-send').disabled`, "typing during a reply switches stop to enabled send");
   await capture('chat-play-steering.png');
-  await evaluate(`body.querySelector('#task-chat-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true }))`);
-  await check(`window.sentMessages.length === 2 && window.pendingReplies.length === 1 && body.querySelector('.chat-log').textContent.includes('Новые данные во время размышления') && body.querySelector('#task-chat-input').value === '' && !!body.querySelector('.chat-send .codicon-stop-circle')`, "Ctrl+Enter sends new input immediately, shows it, and leaves the first reply running");
+  await evaluate(`composerPanel.querySelector('#task-chat-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))`);
+  await check(`window.sentMessages.length === 2 && window.pendingReplies.length === 1 && composerPanel.querySelector('.chat-log').textContent.includes('Новые данные во время размышления') && composerPanel.querySelector('#task-chat-input').value === '' && !!composerPanel.querySelector('.chat-send .codicon-stop-circle')`, "Enter sends new input immediately, shows it, and leaves the first reply running");
   await capture('chat-steering-saved.png');
-  await evaluate(`body.querySelector('.chat-send').click()`);
-  await check(`window.stopCalls === 1 && !!body.querySelector('.chat-send .codicon-arrow-up') && body.querySelector('.chat-send').disabled`, "stop interrupts the running reply and resets the composer");
+  await evaluate(`composerPanel.querySelector('.chat-send').click()`);
+  await check(`window.stopCalls === 1 && !!composerPanel.querySelector('.chat-send .codicon-arrow-up') && composerPanel.querySelector('.chat-send').disabled`, "stop interrupts the running reply and resets the composer");
   await evaluate(`
     frame.runningTasks = ['T-0032'];
-    body.querySelector('.task-chat').syncAgentState();
+    composerPanel.querySelector('.task-chat').syncAgentState();
   `);
-  await check(`!!body.querySelector('.chat-send .codicon-stop-circle') && !body.querySelector('.chat-send').disabled`, "activity from another window enables stop without a local pending reply");
-  await evaluate(`window.typeMessage('Сохранить черновик'); frame.runningTasks = []; body.querySelector('.task-chat').syncAgentState()`);
-  await check(`body.querySelector('#task-chat-input').value === 'Сохранить черновик' && !!body.querySelector('.chat-send .codicon-arrow-up')`, "completion retains a new draft");
-  await evaluate(`api.chatSend = async () => ({ saved: false, result: { ok: false, error: { message: 'Write failed' } } }); body.querySelector('.chat-composer').requestSubmit()`);
-  await check(`body.querySelector('#task-chat-input').value === 'Сохранить черновик' && body.querySelector('.chat-status').textContent.includes('Write failed')`, "a save failure retains the draft and displays the error");
+  await check(`!!composerPanel.querySelector('.chat-send .codicon-stop-circle') && !composerPanel.querySelector('.chat-send').disabled`, "activity from another window enables stop without a local pending reply");
+  await evaluate(`window.typeMessage('Сохранить черновик'); frame.runningTasks = []; composerPanel.querySelector('.task-chat').syncAgentState()`);
+  await check(`composerPanel.querySelector('#task-chat-input').value === 'Сохранить черновик' && !!composerPanel.querySelector('.chat-send .codicon-arrow-up')`, "completion retains a new draft");
+  await evaluate(`api.chatSend = async () => ({ saved: false, result: { ok: false, error: { message: 'Write failed' } } }); composerPanel.querySelector('.chat-composer').requestSubmit()`);
+  await check(`composerPanel.querySelector('#task-chat-input').value === 'Сохранить черновик' && composerPanel.querySelector('.chat-status').textContent.includes('Write failed')`, "a save failure retains the draft and displays the error");
   await evaluate(`
     sheet.close();
     showTask = originalShowTask;
@@ -2138,9 +2261,9 @@ app.whenReady().then(async () => {
   await evaluate(`
     const closedTask = { ...sourceTask, artifacts: [], codexThreadId: '01234567-1234-5678-1234-123456789012',
       questions: ['Уточнение к задаче'], history: [
-        { action: 'coordination', actor: 'manager', at: sourceTask.updatedAt, text: 'Перед запуском' },
+        { action: 'request-changes', actor: 'manager', at: new Date(Date.parse(sourceTask.updatedAt) - 9000).toISOString(), text: 'Перед запуском' },
         { action: 'run-log', actor: 'agent', at: sourceTask.updatedAt, durationMs: 8500 },
-        { action: 'coordination', actor: 'agent', at: sourceTask.updatedAt, text: 'После запуска' },
+        { action: 'request-changes', actor: 'manager', at: sourceTask.updatedAt, text: 'После запуска' },
       ],
     };
     let historyCalls = 0;
@@ -2154,28 +2277,53 @@ app.whenReady().then(async () => {
     api.command = async () => ({ ok: true, data: closedTask });
     showTask(closedTask.id).then(() => true);
   `);
-  await check(`historyCalls === 0 && !byId('task-side').querySelector('.chat-work')`, "a completed card reads Codex history only on request");
+  await check(`historyCalls === 0 && !byId('task-side').querySelector('[data-item="item:history-command"]')`,
+    "a completed card reads Codex history only on request");
   await evaluate(`const historyChat = byId('task-side'); historyChat.querySelector('[aria-controls="task-chat-work"]').click();`);
-  await evaluate(`const restoreRun = historyChat.querySelector('.task-work button'); restoreRun.click(); void 0`);
-  await check(`!restoreRun.disabled && historyChat.querySelector('.task-work [role=status]').textContent.includes('Codex unavailable')`,
+  await evaluate(`
+    const restoreRun = historyChat.querySelector('.task-work-controls:not([hidden]) > button:not([hidden])');
+    const restoreStatus = restoreRun.parentElement.querySelector('[role=status]');
+    restoreRun.click();
+    void 0;
+  `);
+  await check(`historyCalls === 1 && !restoreRun.disabled && restoreStatus.textContent.includes('Codex unavailable')`,
     "a history failure leaves the load action available");
   await evaluate(`restoreRun.click(); void 0`);
   await check(`(() => {
     const log = historyChat.querySelector('.task-work');
-    const entries = [...log.querySelectorAll('.chat-coordination')];
-    const run = log.querySelector('.chat-work');
-    return historyCalls === 2 && !restoreRun.isConnected && run.open &&
+    const entries = [...log.querySelectorAll('.chat-event[data-actor="manager"]')];
+    const run = log.querySelector('[data-chat-anchor="run:000000000002"]');
+    return historyCalls === 2 && !restoreRun.isConnected && Boolean(run) &&
       entries[0].compareDocumentPosition(run) === Node.DOCUMENT_POSITION_FOLLOWING &&
       run.compareDocumentPosition(entries[1]) === Node.DOCUMENT_POSITION_FOLLOWING &&
-      run.textContent.includes('Сверка проекта') && run.textContent.includes('git status');
-  })()`, "restored commands and summaries use the existing work disclosure between task messages");
+      run.querySelector('[data-item="item:history-reason"]')?.querySelector('.chat-run-label') &&
+      run.querySelector('[data-item="item:history-command"] > summary').textContent.includes('git status');
+  })()`, "restored commands and summaries appear between earlier and later review feedback");
+  await evaluate(`
+    byId('close-sheet').click();
+    showTask(closedTask.id).then(() => true);
+  `);
+  await check(`historyCalls === 2 && !byId('task-chat-work').hidden &&
+    !!byId('task-chat-work').querySelector('[data-item="item:history-command"]')`,
+    "reopening the card keeps restored history without another Codex request");
+  await evaluate(`
+    const restoredCommand = byId('task-chat-work').querySelector('[data-item="item:history-command"]');
+    restoredCommand.querySelector('summary').click();
+  `);
+  await waitFor("restoredCommand.querySelector('.chat-run-output')?.textContent === 'Clean'",
+    "the reopened timeline retains the original command output");
   await evaluate(`
     const turn = Promise.withResolvers();
     const ready = Promise.withResolvers();
     let stopCallsForManager = 0;
     api.boardHistory = async () => ({ ok: true, data: { turns: [] } });
     api.boardQueue = async (_project, action) => ({ ok: true, data: action === 'list' ? [] : 'request' });
-    api.boardRequest = () => { manager.enableStop(); ready.resolve(true); return turn.promise; };
+    api.boardRequest = (_text, _files, _project, _goal, _steer, id) => {
+      manager.acceptDialogue(id);
+      manager.enableStop();
+      ready.resolve(true);
+      return turn.promise;
+    };
     api.stopOrchestrator = async () => {
       stopCallsForManager++;
       turn.resolve({ ok: true, data: {} });
@@ -2237,6 +2385,8 @@ app.whenReady().then(async () => {
     return status.textContent === 'Думаю…' && !status.querySelector('.codicon-terminal');
   })()`, "manager status follows the current heading, readable command, tool and search without restarting on output");
   nativeTheme.themeSource = "dark";
+  await waitFor(`getComputedStyle(actionButton).backgroundColor === 'rgb(191, 189, 182)'`,
+    "the dark stop button finishes its color transition");
   assert.deepEqual(await evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => {
     const button = actionButton.getBoundingClientRect();
     const glyph = actionButton.querySelector('.codicon-stop-circle');
@@ -2252,17 +2402,9 @@ app.whenReady().then(async () => {
   "manager stop uses a filled circle and a centered Codicons glyph");
   await capture("manager-stop-dark.png");
   nativeTheme.themeSource = "light";
-  await evaluate(`new Promise(resolve => {
-    const scheme = matchMedia('(prefers-color-scheme: light)');
-    if (scheme.matches) resolve(true);
-    else scheme.addEventListener('change', () => resolve(true), { once: true });
-  })`);
-  assert.deepEqual(await evaluate(`new Promise(resolve => {
-    Promise.allSettled(actionButton.getAnimations().map(animation => animation.finished)).then(() => {
-      const style = getComputedStyle(actionButton);
-      resolve([style.backgroundColor, style.color]);
-    });
-  })`), ["rgb(61, 61, 58)", "rgb(255, 255, 255)"], "manager stop has an inverted high-contrast light theme");
+  await waitFor(`getComputedStyle(actionButton).backgroundColor === 'rgb(61, 61, 58)' &&
+    getComputedStyle(actionButton).color === 'rgb(255, 255, 255)'`,
+    "manager stop has an inverted high-contrast light theme");
   await evaluate(`actionButton.click(); turn.promise.then(() => new Promise(resolve => requestAnimationFrame(() => resolve(true))))`);
   await check(`stopCallsForManager === 1 && actionButton.matches('[data-action="send"]') && !!actionButton.querySelector('.codicon-arrow-up')`,
     "the same manager button stops the reply and returns to send");
@@ -2285,10 +2427,18 @@ app.whenReady().then(async () => {
     let finishCoordination = Promise.withResolvers();
     const coordinationReady = Promise.withResolvers();
     let savedCoordination = false;
-    api.boardRequest = () => { coordinationManager.enableStop(); coordinationReady.resolve(); return finishCoordination.promise; };
-    api.boardHistory = async (_project, _cursor, view) => ({ ok: true, data: view === 'live'
-      ? { work: [], chat: routed.raw } : { turns: view === 'work' && savedCoordination
-        ? [{ messages: [], items: routed.raw }] : [], nextCursor: null } });
+    api.boardRequest = (_text, _files, _project, _goal, _steer, id) => {
+      coordinationManager.acceptDialogue(id);
+      coordinationManager.enableStop();
+      coordinationReady.resolve();
+      return finishCoordination.promise;
+    };
+    api.boardHistory = async (_project, _cursor, view) => {
+      if (view === 'goal-availability') return { ok: true, data: true };
+      if (view === 'live') return { ok: true, data: { work: routed.raw, chat: [], dialogue: [] } };
+      const turns = view === 'work' && savedCoordination ? [{ messages: [], items: routed.raw }] : [];
+      return { ok: true, data: { turns, nextCursor: null, goalLogAvailable: true } };
+    };
     const coordinationManager = draftComposer();
     body.replaceChildren(coordinationManager);
     byId('sheet-title').textContent = 'T-0072 · Переписка агентов';
@@ -2332,18 +2482,35 @@ app.whenReady().then(async () => {
     'switching back preserves dialogue and never inserts coordination');
   await evaluate(`
     const lateWork = Promise.withResolvers();
-    api.boardHistory = async (_project, _cursor, view) => view === 'work' ? lateWork.promise :
-      { ok: true, data: view === 'live' ? { work: [], chat: [] } : { turns: [] } };
+    let lateRequested = false;
+    api.boardHistory = async (project, _cursor, view) => {
+      if (project === 'fixture' && view === 'work') {
+        lateRequested = true;
+        return lateWork.promise;
+      }
+      if (view === 'goal-availability') return { ok: true, data: false };
+      if (view === 'live') return { ok: true, data: { work: [], chat: [], dialogue: [] } };
+      return { ok: true, data: { turns: [] } };
+    };
     coordinationManager.querySelector('.board-work-toggle').click();
+    void 0;
+  `);
+  await waitFor("lateRequested", "the original board starts reading its goal history before disposal");
+  await evaluate(`
     coordinationManager.dispose();
     frame.project = 'other-fixture';
     const otherManager = draftComposer();
     body.replaceChildren(otherManager);
-    lateWork.resolve({ ok: true, data: { turns: [{ messages: [], items: routed.raw }], nextCursor: null } });
+    const lateItem = action('late-private', 'agentMessage', '', 'completed', 'PRIVATE LATE HISTORY');
+    lateWork.resolve({ ok: true, data: { turns: [{ messages: [], items: [lateItem] }], nextCursor: null } });
     lateWork.promise.then(() => new Promise(resolve => requestAnimationFrame(() => resolve(true))));
   `);
-  await check(`!otherManager.textContent.includes('PRIVATE') && !otherManager.querySelector('.chat-coordination') && leaks.length === 0`,
-    'late history after disposal and project switch cannot mix streams');
+  assert.deepEqual(await evaluate(`({
+    changedDisposedComposer: coordinationManager.textContent.includes('PRIVATE LATE HISTORY'),
+    changedOtherBoard: otherManager.textContent.includes('PRIVATE') || Boolean(otherManager.querySelector('[data-coordination-key]')),
+    leakedIntoDialogue: leaks.length,
+  })`), { changedDisposedComposer: false, changedOtherBoard: false, leakedIntoDialogue: 0 },
+  "late goal history stays out of the disposed composer, other board and Dialogue");
   await evaluate(`observer.disconnect(); otherManager.dispose()`);
   // Exercise reasons through the same live/history composer paths as real task actions.
   await evaluate(`
@@ -2357,10 +2524,17 @@ app.whenReady().then(async () => {
     const reasonFinish = Promise.withResolvers();
     const reasonReady = Promise.withResolvers();
     let reasonsSaved = false;
-    api.boardRequest = () => { reasonManager.enableStop(); reasonReady.resolve(); return reasonFinish.promise; };
+    api.boardRequest = (_text, _files, _project, _goal, _steer, id) => {
+      reasonManager.acceptDialogue(id);
+      reasonManager.enableStop();
+      reasonReady.resolve();
+      return reasonFinish.promise;
+    };
     api.boardHistory = async (_project, _cursor, view) => {
-      return { ok: true, data: view === 'live'
-        ? { work: [], chat: reasonItems } : { turns: reasonsSaved ? [{ messages: [], items: [...reasonItems, publicReply] }] : [], nextCursor: null } };
+      if (view === 'goal-availability') return { ok: true, data: true };
+      if (view === 'live') return { ok: true, data: { work: reasonItems, chat: [], dialogue: [] } };
+      const turns = reasonsSaved ? [{ messages: [], items: [...reasonItems, publicReply] }] : [];
+      return { ok: true, data: { turns, nextCursor: null, goalLogAvailable: true } };
     };
     const reasonManager = draftComposer();
     body.replaceChildren(reasonManager);
@@ -2389,7 +2563,9 @@ app.whenReady().then(async () => {
     reasonFinish.promise.then(() => new Promise(resolve => requestAnimationFrame(() => resolve(true))))`);
   await check(reasonsIntact, 'completion keeps audit reasons hidden');
   await evaluate(`reasonManager.querySelector('.board-work-toggle').click(); void 0`);
-  await check(`!reasonManager.querySelector('.board-work .board-manager-message') &&
+  await check(`reasonManager.querySelector('.board-work').checkVisibility() &&
+    !!reasonManager.querySelector('.board-work .chat-run-item') &&
+    !reasonManager.querySelector('.board-work .board-manager-message') &&
     reasonManager.querySelectorAll('.board-work p[data-item^="reason:"]').length === 0`, 'work view keeps audit reasons within tool details');
   await evaluate(`reasonManager.querySelector('.board-dialogue-toggle').click(); void 0`);
   await check(reasonsIntact, 'switching views preserves the dialogue reasons');
@@ -2423,12 +2599,27 @@ app.whenReady().then(async () => {
     const timedReply = { id: 'timed-answer', type: 'agentMessage', phase: 'final_answer', title: '', text: 'Ответ с сохранённым временем', status: 'inProgress', at: stamp };
     const timedReady = Promise.withResolvers(), timedFinish = Promise.withResolvers();
     let timedSaved = false;
-    api.boardHistory = async (_project, cursor) => ({ ok: true, data: {
-      turns: timedSaved ? [{ messages: [{ text: cursor ? 'Старое сообщение' : 'Новый запрос', files: [], at: stamp }],
-        items: [{ ...timedReply, status: 'completed' }], durationMs: 62000 }] : [],
-      nextCursor: cursor ? null : 'older-timed'
-    } });
-    api.boardRequest = () => { timedReady.resolve(); return timedFinish.promise; };
+    api.boardHistory = async (_project, cursor, view) => {
+      if (view === 'goal-availability') return { ok: true, data: false };
+      if (view === 'live') return { ok: true, data: { dialogue: [] } };
+      const older = cursor === 'older-timed';
+      const turns = timedSaved ? [{
+        messages: [{
+          clientId: older ? 'timed-older-request' : 'timed-request',
+          text: older ? 'Старое сообщение' : 'Новый запрос',
+          files: [],
+          at: stamp,
+        }],
+        items: [{ ...timedReply, id: older ? 'timed-older-answer' : timedReply.id, status: 'completed' }],
+        durationMs: 62000,
+      }] : [];
+      return { ok: true, data: { turns, nextCursor: timedSaved && !older ? 'older-timed' : null } };
+    };
+    api.boardRequest = (_text, _files, _project, _goal, _steer, id) => {
+      timedManager.acceptDialogue(id);
+      timedReady.resolve();
+      return timedFinish.promise;
+    };
     frame.managerUnread = ['timed-answer'];
     byId('sheet-title').textContent = 'T-0067 · Время сообщений';
     const timedManager = draftComposer(); body.replaceChildren(timedManager);
@@ -2453,10 +2644,15 @@ app.whenReady().then(async () => {
   await evaluate(`timedSaved = true; timedManager.invalidateHistory(); new Promise(resolve => setTimeout(() => resolve(true), 250))`);
   await check(validTimes, 'history reload preserves timestamps');
   await check(`timedManager.querySelector('.board-chat-unread')?.nextElementSibling?.dataset.messageId === 'timed-answer'`, 'unread divider remains before the incoming reply');
-  await evaluate(`timedManager.querySelector('.board-chat-log:not(.board-work)').dispatchEvent(new WheelEvent('wheel', { deltaY: -100 }));
-    new Promise(resolve => setTimeout(() => resolve(true), 250))`);
+  await evaluate(`timedManager.querySelector('.board-chat-log:not(.board-work) .board-chat-older').click()`);
+  await waitFor("timedManager.querySelector('[data-message-id=\"timed-older-answer\"]')", "the earlier dialogue page loads");
   await check(validTimes, 'older history preserves timestamps');
-  await check(`timedManager.querySelectorAll('.board-chat-log:not(.board-work) time').length === 4 && timedManager.textContent.includes('Старое сообщение')`, 'older messages are prepended in order');
+  await check(`(() => {
+    const log = timedManager.querySelector('.board-chat-log:not(.board-work)');
+    const ids = [...log.querySelectorAll('[data-message-id]')].map(row => row.dataset.messageId);
+    return log.querySelectorAll('time').length === 4 && log.textContent.includes('Старое сообщение') &&
+      ids.join() === 'timed-older-answer,timed-answer';
+  })()`, 'older messages are prepended in order');
   await check(`(() => { const entry = element('div'); for (const at of [undefined, null, '', 'invalid']) appendChatTime(entry, at); return !entry.children.length; })()`,
     'missing and invalid legacy times never receive a fabricated timestamp');
   for (const width of [850, 480]) {
@@ -2537,17 +2733,15 @@ app.whenReady().then(async () => {
   await evaluate("var beforeHandoffCommand = api.command");
   const captureHandoff = async name => {
     await evaluate(`
-      var handoffFeed = byId('task-chat-work');
-      handoffFeed.querySelector('.chat-work').open = true;
-      handoffFeed.scrollTop = 0;
+      byId('task-chat-work').scrollTop = 0;
     `);
     await capture(name);
   };
-  for (const times of [
+  for (const [index, times] of [
     ['10:20:00', '10:25:00', '10:29:57.639', '10:29:59', '10:30:34.597'],
     ['11:48:00', '11:52:00', '12:03:28.406', '12:03:30', '12:04:19.149'],
     ['11:48:00', '11:52:00', '12:03:28.406', '12:04:20', '12:04:19.149'],
-  ]) {
+  ].entries()) {
     await evaluate("var handoffTimes = " + JSON.stringify(times.map(time => '2026-11-18T' + time + 'Z')));
     await evaluate(`
       var [firstAt, secondAt, submissionAt, reviewAt, savedAt] = handoffTimes;
@@ -2556,9 +2750,9 @@ app.whenReady().then(async () => {
         ['later', secondAt, 'Second executor message', 'commentary'],
         ['final', savedAt, 'Final executor response', 'final_answer'],
       ].map(([id, at, text, phase]) => ({
-        id: 'handoff-' + id, at, text, phase, type: 'agentMessage', title: '', status: 'completed',
+        id: 'handoff-executor-' + id, at, text, phase, type: 'agentMessage', title: '', status: 'completed',
       }));
-      var handoff = { ...taskInSheet, title: 'Переход к ревью', status: 'review', tags: [], criteria: [], subtasks: [], questions: [], history: [
+      var handoff = { ...taskInSheet, id: 'T-008' + ${index}, title: 'Переход к ревью', status: 'review', tags: [], criteria: [], subtasks: [], questions: [], history: [
         { action: 'submit', actor: 'agent', at: submissionAt, to: 'review' },
       ], codexThreadId: '01234567-1234-5678-1234-123456789012' };
       var attempt = { id: 'handoff-review', at: reviewAt, items: [{
@@ -2578,7 +2772,7 @@ app.whenReady().then(async () => {
       };
       var handoffOrder = () => {
         const feed = byId('task-chat-work');
-        const rows = [...feed.querySelectorAll('[data-item^="message:handoff-"], [data-item^="final:handoff-"]')];
+        const rows = [...feed.querySelectorAll('[data-item^="message:handoff-executor-"]')];
         return Boolean(feed.querySelector('.chat-event')) && feed.textContent.includes('Reviewer preparation') &&
           rows.length === handoffItems.length && rows.every((row, index) =>
             row.dataset.item.endsWith(handoffItems[index].id) && row.querySelector('time').dateTime === handoffItems[index].at);
@@ -2610,7 +2804,8 @@ app.whenReady().then(async () => {
     await evaluate(`
       attempt.durationMs = 80000;
       delete savedRun.run;
-      mountHandoff().then(() => byId('task-chat-work').querySelector('.task-work-controls button').click());
+      mountHandoff().then(() => byId('task-chat-work')
+        .querySelector('.task-work-controls:not([hidden]) > button:not([hidden])').click());
     `);
     await check("handoffOrder()", "restored executor log stays ordered during review: " + times[2]);
     if (keepArtifacts && times[3] === '12:03:30') await captureHandoff('handoff-restored.png');
@@ -2649,7 +2844,9 @@ app.whenReady().then(async () => {
     await evaluate(`
       var workLog = workManager.querySelector('.board-work');
       workLog.scrollTop = 100;
-      var workAnchor = [...workLog.querySelectorAll('[data-chat-anchor], [data-item]')].find(row => row.getBoundingClientRect().top >= workLog.getBoundingClientRect().top);
+      var workAnchor = [...workLog.querySelectorAll('[data-item^="message:"]')]
+        .find(row => row.getBoundingClientRect().top >= workLog.getBoundingClientRect().top);
+      var workAnchorId = workAnchor.dataset.item;
       var workOffset = workAnchor.getBoundingClientRect().top - workLog.getBoundingClientRect().top;
       workFailure = true;
       workLog.querySelector('.board-chat-older').click();
@@ -2665,7 +2862,8 @@ app.whenReady().then(async () => {
     `);
     const workResult = await evaluate(`({ older: workLog.textContent.includes('older-work'), hidden: workLog.querySelector('.board-chat-older').hidden,
       count: workLog.querySelectorAll('[data-item^="message:"]').length,
-      offset: workAnchor.getBoundingClientRect().top - workLog.getBoundingClientRect().top - workOffset,
+      offset: workLog.querySelector('[data-item="' + workAnchorId + '"]').getBoundingClientRect().top -
+        workLog.getBoundingClientRect().top - workOffset,
       calls: workCalls })`);
     assert.ok(workResult.older && workResult.hidden && workResult.count === 31 && Math.abs(workResult.offset) <= 1,
       'older work preserves anchor, deduplicates items and reaches end: ' + JSON.stringify(workResult));
@@ -2693,6 +2891,7 @@ app.whenReady().then(async () => {
       return { ok: true, data: { turns: [], nextCursor: cursor === 'cycle-a' ? 'cycle-b' : 'cycle-a' } };
     };
     var cycleManager = draftComposer(); body.replaceChildren(cycleManager);
+    cycleManager.updateGoal({ objective: 'Сохранённая цель', status: 'paused' }, false);
     cycleManager.querySelector('.board-work-toggle').click();
     new Promise(resolve => setTimeout(resolve, 100));
   `);
@@ -2738,15 +2937,18 @@ app.whenReady().then(async () => {
         if (!anchor) throw new Error('No visible scroll anchor: ' + JSON.stringify({ rows: scrollLog.querySelectorAll('[data-chat-anchor]').length, height: scrollLog.clientHeight, text: scrollManager.textContent.slice(-1000) }));
         var anchorBefore = anchor.getBoundingClientRect().top - scrollLog.getBoundingClientRect().top;
         var heightBefore = scrollLog.scrollHeight;
-        scrollLog.dispatchEvent(new Event('scroll'));
+        scrollLog.querySelector('.board-chat-older').click();
         olderScroll.resolve({ ok: true, data: { turns: scrollRows('older-', 30), nextCursor: null } });
-        new Promise(resolve => setTimeout(() => resolve(true), 200));
+        void 0;
       `);
+      await waitFor("scrollCalls.includes('scroll-older') && scrollLog.querySelectorAll('time').length === 60",
+        "prepending the earlier dialogue page renders all timestamped rows");
       const result = await evaluate(`({ before: anchorBefore, after: anchor.getBoundingClientRect().top - scrollLog.getBoundingClientRect().top,
         heightBefore, heightAfter: scrollLog.scrollHeight, clientHeight: scrollLog.clientHeight,
         times: scrollLog.querySelectorAll('time').length, anchor: anchor.dataset.chatAnchor })`);
       assert.ok(result.heightBefore > result.clientHeight, 'chat overflows before prepend');
-      assert.ok(result.heightAfter > result.heightBefore && result.times === 60, 'older timestamped page loaded');
+      assert.ok(result.heightAfter > result.heightBefore && result.times === 60,
+        'older timestamped page loaded: ' + JSON.stringify(result));
       assert.ok(Math.abs(result.after - result.before) <= 1, 'visible message stays within 1 px after prepend: ' + JSON.stringify(result));
       scrollResults.push({ width, theme, ...result });
       await capture('scroll-' + width + '-' + theme + '.png');
@@ -2754,6 +2956,7 @@ app.whenReady().then(async () => {
     }
   }
   writeFileSync(join(artifacts, 'scroll-results.json'), JSON.stringify(scrollResults, null, 2));
+  checkHiddenWindows();
   console.log("Chat Chromium checks passed");
   if (keepArtifacts) console.log("Screenshots: " + artifacts);
 }).catch(error => {
