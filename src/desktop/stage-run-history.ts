@@ -1,11 +1,16 @@
 import { readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { gunzipSync } from "node:zlib";
 import { codexThreadPattern, taskIdPattern, type RunActivity } from "../cli/model.ts";
-import { directory, exists, readJson, writeJson } from "../cli/storage.ts";
+import { directory, exists, readBinary, readJson, writeJson } from "../cli/storage.ts";
 
 type Phase = "work" | "review";
 
 const active = new Map<string, () => RunActivity[]>();
+
+export function stageRunWriterPath(path: string) {
+  return path + ".writer";
+}
 
 export function stageRunJournal(project: string, id: string, phase: Phase, sessionId: string) {
   const path = join(project, ".tasks", "stage-run-history", id, phase, sessionId + ".json");
@@ -13,6 +18,8 @@ export function stageRunJournal(project: string, id: string, phase: Phase, sessi
   const ordered = new Map<string, string[]>();
   let timeout: NodeJS.Timeout | undefined;
   let changed = false;
+  let ownsFile = false;
+  let closed = false;
 
   function snapshot() {
     const placed = new Set<string>();
@@ -52,6 +59,10 @@ export function stageRunJournal(project: string, id: string, phase: Phase, sessi
       const root = dirname(task);
       directory(dirname(root));
       for (const dir of [root, task, folder]) directory(dir, true);
+      if (!ownsFile) {
+        writeJson(stageRunWriterPath(path), process.pid);
+        ownsFile = true;
+      }
       writeJson(path, snapshot());
       changed = false;
     } catch (error) {
@@ -66,6 +77,7 @@ export function stageRunJournal(project: string, id: string, phase: Phase, sessi
 
   return {
     order(threadId: string, ids: string[]) {
+      if (closed) return;
       const keys = ids.map(id => threadId + "\0" + id);
       const previous = ordered.get(threadId) ?? [];
       const overlap = previous.indexOf(keys[0]);
@@ -76,16 +88,48 @@ export function stageRunJournal(project: string, id: string, phase: Phase, sessi
       if (entries.size) scheduleSave();
     },
     record(item: RunActivity) {
+      if (closed) return;
       entries.set(item.threadId + "\0" + item.id, item);
       active.set(path, snapshot);
       scheduleSave();
     },
     flush,
     close() {
+      if (closed) return;
+      closed = true;
       flush();
+      changed = false;
       active.delete(path);
+      entries.clear();
+      ordered.clear();
+      if (ownsFile) {
+        try {
+          writeJson(stageRunWriterPath(path), "closed");
+        } catch (error) {
+          console.warn("Could not release specialist activity writer:", (error as Error).message);
+        }
+      }
     },
   };
+}
+
+function readAttempt(file: string, originalListed: boolean): RunActivity[] | undefined {
+  const open = active.get(file);
+  if (open) return open();
+  if (originalListed) {
+    try {
+      const items = readJson(file);
+      if (Array.isArray(items)) return items;
+    } catch {
+      // The original may have been removed after the directory was listed.
+    }
+  }
+  try {
+    const items = JSON.parse(gunzipSync(readBinary(file + ".gz")).toString("utf8"));
+    if (Array.isArray(items)) return items;
+  } catch {
+    // Keep readable attempts even when a different journal cannot be loaded.
+  }
 }
 
 export function readStageRunHistory(project: string, id: string) {
@@ -94,27 +138,27 @@ export function readStageRunHistory(project: string, id: string) {
   const task = join(project, ".tasks", "stage-run-history", id);
   for (const phase of ["work", "review"] as const) {
     const path = join(task, phase);
-    const saved = new Set<string>();
+    const saved = new Map<string, boolean>();
     if (exists(path)) {
       directory(dirname(dirname(task)));
       directory(dirname(task));
       directory(task);
       directory(path);
       for (const name of readdirSync(path)) {
-        if (name.endsWith(".json") && codexThreadPattern.test(name.slice(0, -5))) saved.add(join(path, name));
+        const original = name.endsWith(".json.gz") ? name.slice(0, -3) : name;
+        if (original.endsWith(".json") && codexThreadPattern.test(original.slice(0, -5))) {
+          const file = join(path, original);
+          if (name === original || !saved.has(file)) saved.set(file, name === original);
+        }
       }
     }
     for (const file of active.keys()) {
-      if (dirname(file) === path) saved.add(file);
+      if (dirname(file) === path) saved.set(file, true);
     }
     const attempts: RunActivity[][] = [];
-    for (const file of saved) {
-      try {
-        const items = active.get(file)?.() ?? readJson(file);
-        if (Array.isArray(items)) attempts.push(items);
-      } catch {
-        // Keep readable attempts even when a different journal cannot be loaded.
-      }
+    for (const [file, originalListed] of saved) {
+      const items = readAttempt(file, originalListed);
+      if (items) attempts.push(items);
     }
     const start = (items: RunActivity[]) => items.find(item => item.at)?.at ?? "";
     attempts.sort((left, right) => start(left).localeCompare(start(right)));
