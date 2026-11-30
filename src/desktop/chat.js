@@ -998,6 +998,25 @@ function runHistoryItems(items, incomplete) {
   return [{ id: "incomplete-history", type: "truncated", title: "", text: "", status: "" }, ...items];
 }
 
+function mergeRestoredRun(restored, saved, keyOf) {
+  const restoredKeys = new Set(restored.map(keyOf));
+  const before = new Map();
+  let pending = [];
+  for (const item of saved) {
+    const key = keyOf(item);
+    if (restoredKeys.has(key)) {
+      if (pending.length) {
+        before.set(key, pending);
+        pending = [];
+      }
+    } else if (item.type !== "truncated") {
+      pending.push(item);
+    }
+  }
+  // Use the next shared record as an anchor, keeping the provider's own order and full payloads.
+  return [...restored.flatMap(item => [...(before.get(keyOf(item)) ?? []), item]), ...pending];
+}
+
 function reviewReportText(report) {
   const notes = report.findings.map(text => "- " + text).join("\n");
   // Markdown ordered lists renumber entries. Keep the criterion numbers as text.
@@ -1100,9 +1119,27 @@ function stageWork(task) {
 
   function render() {
     const groups = new Map();
+    const assignments = new Map();
     const executor = Map.groupBy((saved.work ?? []).filter(item => !item.stageChild), item => item.stageSessionId);
     for (const phase of ["work", "review"]) {
       for (const item of [...(saved[phase] ?? []), ...(recent[phase] ?? [])]) {
+        if (!item.stageChild && item.type === "collabAgentToolCall" && item.status === "completed" && item.at) {
+          let data;
+          try {
+            data = JSON.parse(item.text);
+          } catch {
+            continue;
+          }
+          if (["followupTask", "resumeAgent", "sendInput"].includes(data?.tool ?? item.title) &&
+              typeof data?.prompt === "string" && data.prompt.trim() && Array.isArray(data.receiverThreadIds)) {
+            for (const child of data.receiverThreadIds) {
+              const key = JSON.stringify([phase, child]);
+              const calls = assignments.get(key) ?? new Map();
+              calls.set(JSON.stringify([item.threadId, item.id]), { item, prompt: data.prompt.trim() });
+              assignments.set(key, calls);
+            }
+          }
+        }
         if (!item.stageChild || !item.threadId) continue;
         const key = JSON.stringify([phase, item.stageSessionId, item.threadId]);
         const group = groups.get(key) ?? { phase, items: new Map() };
@@ -1128,6 +1165,8 @@ function stageWork(task) {
       // In provider order, a new assignment can arrive before the board records the binding.
       // Keep its following messages with that attempt, even when a provider omits timestamps.
       const starts = [0];
+      let incomplete = false;
+      const calls = assignments.get(JSON.stringify([group.phase, first.threadId]));
       for (let index = 1; index < bindings.length; index++) {
         const attempt = bindings[index];
         const previous = bindings[index - 1];
@@ -1135,16 +1174,38 @@ function stageWork(task) {
         const begin = starts[index - 1];
         const dated = entries.findIndex((item, position) => position >= begin && item.at && item.at >= attempt.at);
         const earliest = dated < 0 ? entries.length : dated;
-        let prompt = -1;
+        const prompts = [];
         for (let position = begin + 1; position < earliest; position++) {
           const item = entries[position];
           if (boundary && item.at && item.at < boundary) {
-            prompt = -1;
-          } else if (item.type === "userMessage" && (prompt < 0 || dated >= 0)) {
-            prompt = position;
+            prompts.length = 0;
+          } else if (item.type === "userMessage") {
+            prompts.push(position);
           }
         }
-        starts.push(prompt < 0 ? earliest : prompt);
+        const upper = attempt.finish?.at ?? attempt.until ?? bindings[index + 1]?.at;
+        const assignment = [...(calls?.values() ?? [])].filter(({ item }) =>
+          boundary && item.at >= boundary && (!upper || item.at <= upper) &&
+          (!attempt.threadIds.size || attempt.threadIds.has(item.threadId)) &&
+          (!item.stageSessionId || item.stageSessionId === attempt.run.sessionId))
+          .sort((left, right) => left.item.at.localeCompare(right.item.at))[0];
+        const matches = assignment ? prompts.filter(position => entries[position].text.trim() === assignment.prompt) : [];
+        if (matches.length === 1) {
+          starts.push(matches[0]);
+        } else if (dated >= 0) {
+          const turnId = entries[dated].providerTurnId;
+          starts.push(prompts.findLast(position => turnId && entries[position].providerTurnId === turnId) ??
+            prompts.at(-1) ?? earliest);
+        } else if (!prompts.length) {
+          starts.push(earliest);
+        } else {
+          incomplete = true;
+          break;
+        }
+      }
+      if (incomplete) {
+        blocks.set(key, { ...group, incomplete });
+        continue;
       }
       for (const [index, attempt] of bindings.entries()) {
         const records = entries.slice(starts[index], starts[index + 1]);
@@ -1367,7 +1428,7 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
       releaseLocalizedTree(row);
       row.remove();
     }
-    for (const [key, { phase, items, attempt }] of groups) {
+    for (const [key, { phase, items, attempt, incomplete }] of groups) {
       const entries = [...items.values()];
       const first = entries[0];
       if (!first && !attempt?.finish) continue;
@@ -1381,7 +1442,7 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
         attempt ? "#" + attempt.sequence : first?.threadId,
       ].filter(Boolean).join(" · ");
       const ended = attempt?.runEnded || attempt?.until || attempt?.finish;
-      const group = runHistoryItems(entries, first?.type !== "userMessage" && Boolean(ended));
+      const group = runHistoryItems(entries, incomplete || (first?.type !== "userMessage" && Boolean(ended)));
       registerWorkLog(log, "stage-run:" + key, group, rank(start), (row, activity) => {
         renderRunActivity(row, activity, false, undefined, task.id, {
           taskId: task.id,
@@ -1566,11 +1627,7 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
       renderedRestoredRuns.add(index);
       if (stages) savedStageItems.set(index, restoredItems);
       const thread = runThreads.get(index);
-      const available = new Set(restoredItems.map(item => itemKey(item, thread)));
-      const items = [
-        ...restoredItems,
-        ...preview.filter(item => item.type !== "truncated" && !available.has(itemKey(item, thread))),
-      ].filter(item => !item.stageChild);
+      const items = mergeRestoredRun(restoredItems, preview, item => itemKey(item, thread)).filter(item => !item.stageChild);
       for (const item of items) savedItems.add(itemKey(item, thread));
       if (!items.length) continue;
       registerExecutorLog(log, "run:" + historyKey(index), items, at, index + 1, durationMs);

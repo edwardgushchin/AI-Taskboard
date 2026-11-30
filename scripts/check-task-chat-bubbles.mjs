@@ -204,7 +204,13 @@ void (async () => {
       const activity = {
         id: "answer", type: "agentMessage", title: "", text: "Сохранённый фрагмент", status: "completed",
       };
-      cli(["run-log", activeCard.id], { entries: [activity], durationMs: 10000, runThreadId: threadId });
+      const progress = {
+        id: "progress", type: "agentMessage", title: "", text: "Начал проверку", status: "completed",
+      };
+      const error = {
+        id: "local-error", type: "error", title: "", text: "Ошибка между сообщениями", status: "failed",
+      };
+      cli(["run-log", activeCard.id], { entries: [progress, error, activity], durationMs: 10000, runThreadId: threadId });
       const log = cli(["show", activeCard.id]).history.at(-1);
       assert.ok(!log.run.some(item => item.type === "imageView" || item.inputImages));
       const at = Date.parse(log.at) - 5000;
@@ -247,6 +253,7 @@ void (async () => {
             data: [
               { ...calls[1], startedAtMs: at },
               { turnId, item: { id: "view", type: "imageView", path: file } },
+              { turnId, item: { id: "progress", type: "agentMessage", text: progress.text } },
               { turnId, item: { id: "answer", type: "agentMessage", text: "Восстановленный ответ" } },
             ],
             nextCursor: null,
@@ -280,14 +287,17 @@ void (async () => {
         const group = block.querySelector(':scope > .chat-run-group');
         group.querySelector('summary').click();
         return {
-          messages: [...block.querySelectorAll(':scope > [data-item^="message:"]')].map(node => node.dataset.item),
+          records: [...block.children].map(node => node.dataset.item).filter(item =>
+            item?.startsWith("message:") || item === "item:local-error"),
+          error: block.querySelector('[data-item="item:local-error"]')?.textContent,
           answer: block.querySelector('[data-item="message:answer"] p')?.textContent,
           calls: [...group.querySelectorAll('.chat-run-children > [data-item]')].map(node => node.dataset.item),
           open: group.open,
         };
       })()`);
       assert.deepEqual(records, {
-        messages: ["message:assignment", "message:answer"],
+        records: ["message:assignment", "message:progress", "item:local-error", "message:answer"],
+        error: error.text,
         answer: "Восстановленный ответ",
         calls: ["item:first-call", "item:second-call"],
         open: true,
@@ -304,6 +314,7 @@ void (async () => {
       report.fixture = "Electron renderer, preload, IPC and CLI are real. The Codex app-server page is deterministic.";
       check("Restored executor history opens local images through normal preload and main-process IPC. Unlisted paths, other cards and review remain denied.");
       check("Both provider pages preserve undated messages and group both neighboring tool calls in their original order and turn.");
+      check("The saved local error stays between its two recovered messages.");
       return;
     }
     await openBoard();

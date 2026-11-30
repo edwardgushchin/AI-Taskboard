@@ -138,13 +138,33 @@ test("a specialist attempt follows its confirmed session across executor threads
     stage(4, run, start),
     stage(6, { ...run, state: "done" }),
   ];
+  const assignment: RunActivity = {
+    id: "retry-assignment",
+    at: time(4),
+    threadId: oldThread,
+    stageSessionId: sessionId,
+    type: "collabAgentToolCall",
+    title: "followupTask",
+    status: "completed",
+    text: JSON.stringify({ tool: "followupTask", receiverThreadIds: [agentId], prompt: "Retry the verification" }),
+  };
+  attemptItems[2].text = "Retry the verification";
   for (const items of [
     attemptItems,
     attemptItems.map(item => ({ ...item, at: undefined })),
     attemptItems.map(item => item.type === "userMessage" ? { ...item, at: undefined } : item),
   ]) {
-    assert.deepEqual(track(sameSession, items).groups, [["prompt-1", "before"], ["prompt-2", "after"]]);
+    assert.deepEqual(track(sameSession, [...items, assignment]).groups, [["prompt-1", "before"], ["prompt-2", "after"]]);
   }
+  const clarification = { ...before, id: "clarification", type: "userMessage" };
+  const reply = { ...before, id: "clarification-reply" };
+  const undated = [...attemptItems.slice(0, 2), clarification, reply, ...attemptItems.slice(2)]
+    .map(item => ({ ...item, at: undefined }));
+  assert.deepEqual(track(sameSession, [...undated, assignment]).groups, [
+    ["prompt-1", "before", "clarification", "clarification-reply"],
+    ["prompt-2", "after"],
+  ]);
+  assert.deepEqual(track(sameSession, undated).groups, [undated.map(item => item.id)]);
 });
 
 test("the specialist journal keeps local notifications between provider records after reopening", t => {
