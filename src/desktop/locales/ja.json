@@ -72,7 +72,7 @@
   "notifications.read": "既読にする",
   "notifications.markRead": "既読にする。{title} {detail}",
   "notifications.codexReset": "Codex の利用上限をリセットできます",
-  "notifications.acceptance": "タスクは承認待ちです",
+  "notifications.acceptance": "タスクは受け入れ待ちです",
   "notifications.done": "完了",
   "notifications.taskQuestion": "あなたへの質問",
   "notifications.boardQuestion": "ボードのマネージャーからの質問",

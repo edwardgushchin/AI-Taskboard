@@ -72,7 +72,7 @@
   "notifications.read": "Oznacz jako przeczytane",
   "notifications.markRead": "Oznacz jako przeczytane. {title} {detail}",
   "notifications.codexReset": "Można zresetować limity Codex",
-  "notifications.acceptance": "Zadanie czeka na Twój odbiór",
+  "notifications.acceptance": "Zadanie czeka na Twoją akceptację",
   "notifications.done": "Zakończone",
   "notifications.taskQuestion": "Pytanie do Ciebie",
   "notifications.boardQuestion": "Pytanie od menedżera tablicy",

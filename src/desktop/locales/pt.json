@@ -75,7 +75,7 @@
   "notifications.acceptance": "A tarefa aguarda sua aceitação",
   "notifications.done": "Concluída",
   "notifications.taskQuestion": "Uma pergunta para você",
-  "notifications.boardQuestion": "Uma pergunta do gerente do quadro",
+  "notifications.boardQuestion": "Uma pergunta do gestor do quadro",
   "tray.close_to_tray": "Minimizar para a área de notificação ao fechar a janela",
   "tray.window": "Janela {number}",
   "tray.save_error": "Não foi possível salvar a configuração da área de notificação.",

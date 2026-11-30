@@ -75,7 +75,7 @@
   "notifications.acceptance": "De taak wacht op je acceptatie",
   "notifications.done": "Voltooid",
   "notifications.taskQuestion": "Een vraag voor jou",
-  "notifications.boardQuestion": "Een vraag van de bordmanager",
+  "notifications.boardQuestion": "Een vraag van de bordbeheerder",
   "tray.close_to_tray": "Bij sluiten van het venster minimaliseren naar het systeemvak",
   "tray.window": "Venster {number}",
   "tray.save_error": "De instelling voor het systeemvak kon niet worden opgeslagen.",

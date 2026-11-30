@@ -75,7 +75,7 @@
   "notifications.acceptance": "L’attività è in attesa della tua accettazione",
   "notifications.done": "Completata",
   "notifications.taskQuestion": "Una domanda per te",
-  "notifications.boardQuestion": "Una domanda del manager della bacheca",
+  "notifications.boardQuestion": "Una domanda del gestore della bacheca",
   "tray.close_to_tray": "Riduci a icona nell’area di notifica alla chiusura della finestra",
   "tray.window": "Finestra {number}",
   "tray.save_error": "Impossibile salvare l’impostazione dell’area di notifica.",

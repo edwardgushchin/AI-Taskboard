@@ -75,7 +75,7 @@
   "notifications.acceptance": "La tarea está pendiente de tu aceptación",
   "notifications.done": "Completada",
   "notifications.taskQuestion": "Una pregunta para ti",
-  "notifications.boardQuestion": "Una pregunta del administrador del tablero",
+  "notifications.boardQuestion": "Una pregunta del gestor del tablero",
   "tray.close_to_tray": "Minimizar a la bandeja al cerrar la ventana",
   "tray.window": "Ventana {number}",
   "tray.save_error": "No se pudo guardar el ajuste de la bandeja.",

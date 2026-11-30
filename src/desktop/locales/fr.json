@@ -75,7 +75,7 @@
   "notifications.acceptance": "La tâche attend votre acceptation",
   "notifications.done": "Terminée",
   "notifications.taskQuestion": "Une question pour vous",
-  "notifications.boardQuestion": "Une question du responsable du tableau",
+  "notifications.boardQuestion": "Une question du gestionnaire du tableau",
   "tray.close_to_tray": "Réduire dans la zone de notification à la fermeture de la fenêtre",
   "tray.window": "Fenêtre {number}",
   "tray.save_error": "Impossible d’enregistrer le réglage de la zone de notification.",
