@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as wait } from "node:timers/promises";
 import { applyAcceptance } from "../src/cli/acceptance.ts";
 import { readTask, sweepArchives } from "../src/cli/archive.ts";
 import { record } from "../src/cli/model.ts";
@@ -11,7 +12,7 @@ import { inheritedLimits } from "../src/cli/settings-notices.ts";
 import { initializeBoard, locateBoard, onBoard } from "../src/cli/storage.ts";
 import { createTask } from "../src/cli/tasks.ts";
 import { registerRuntime, runtimeEntries } from "../src/desktop/board-runtime.ts";
-import { archiveAcceptedCodexChats, hasDueCodexArchives, rememberTaskCodexThread } from "../src/desktop/codex-task-archive.ts";
+import { archiveAcceptedCodexChats, createCodexArchiveScheduler, hasDueCodexArchives, rememberTaskCodexThread } from "../src/desktop/codex-task-archive.ts";
 import { settingsDelivery, syncSettingsNotices } from "../src/desktop/settings-notices.ts";
 
 test("acceptance archives dedicated Codex threads after their writers release the card", async t => {
@@ -121,8 +122,12 @@ test("acceptance archives dedicated Codex threads after their writers release th
     const held = onBoard(location, () => boardWrite.promise);
     try {
       slow.resolve();
-      await Promise.resolve();
-      await Promise.resolve();
+      // Keep the lock past the entire previous retry window.
+      await wait(500);
+      await archiving;
+      assert.equal(existsSync(join(project, ".tasks", "codex-archive-" + id + ".json")), true);
+      await run();
+      assert.deepEqual(calls, [service, reviewer]);
     } finally {
       boardWrite.resolve();
       await held;
@@ -134,7 +139,6 @@ test("acceptance archives dedicated Codex threads after their writers release th
   assert.equal(card().revision, done.revision);
   assert.equal(runtimeEntries(project).length, 0);
   assert.equal(warnings.mock.callCount(), 1);
-  assert.ok(hasDueCodexArchives(card(), now + 60_000));
 
   onBoard(location, store => {
     store.index.settings.archiveAfterDays = 0;
@@ -144,9 +148,11 @@ test("acceptance archives dedicated Codex threads after their writers release th
   });
   for (let pass = 0; pass < 5; pass++) {
     now += 10_000;
-    assert.equal(hasDueCodexArchives(card(), now), false);
     await run();
+    assert.equal(hasDueCodexArchives(card(), now), false);
   }
+  assert.equal(existsSync(join(project, ".tasks", "codex-archive-" + id + ".json")), false);
+  assert.equal(card().codexArchiveRetry?.[service]?.notBefore, now + 10_000);
   assert.deepEqual(calls, [service, reviewer]);
   now += 10_000;
   await run();
@@ -166,4 +172,28 @@ test("acceptance archives dedicated Codex threads after their writers release th
   assert.deepEqual(card().history, done.history);
   assert.equal(card().result?.summary, "Checked");
   assert.equal(runtimeEntries(project).length, 0);
+});
+
+test("newly due cards use the free archive slot while an earlier provider call waits", async () => {
+  const dispatch = createCodexArchiveScheduler();
+  const releaseSlow = Promise.withResolvers<void>();
+  const firstFast = Promise.withResolvers<void>();
+  const nextFast = Promise.withResolvers<void>();
+  const started: string[] = [];
+  const run = async (id: string) => {
+    started.push(id);
+    if (id === "slow") await releaseSlow.promise;
+    if (id === "ready") firstFast.resolve();
+    if (id === "new") nextFast.resolve();
+  };
+  try {
+    dispatch("board", ["slow", "ready"], run);
+    await firstFast.promise;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    dispatch("board", ["slow", "new"], run);
+    await nextFast.promise;
+    assert.deepEqual(started, ["slow", "ready", "new"]);
+  } finally {
+    releaseSlow.resolve();
+  }
 });
