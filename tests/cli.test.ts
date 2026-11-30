@@ -4401,6 +4401,93 @@ test("resubmission verifies the actual Conventional Commit after an external reb
 
 const crashpadOutput = "[1116/134653.421:ERROR:third_party\\crashpad\\crashpad\\util\\win\\registration_protocol_win.cc:108] CreateFile: Access is denied. (0x5)\r\n";
 
+test("review and cleanup discount only the verified Worklog deletion in a submitted worktree", t => {
+  const root = fixture(t, true);
+  git(root, "config", "core.autocrlf", "true");
+  const diary = ".dev-diary/2025/02/2025-02-22.md";
+  const diaryPart = ".dev-diary/2025/02/2025-02-22.part-2.md";
+  const history = (id: string) => [
+    "# Codex Worklog — 2025-02-22",
+    "",
+    "## 2025-02-22 10:18 +03:00 — Fixture",
+    "",
+    "Historical text.",
+    "",
+    "<!-- codex-worklog-entry:" + id + " -->",
+    "",
+  ].join("\n");
+  cli(root, ["init"]);
+  const draft = cli(root, ["create"], { title: "Deliver result with a historical journal" });
+  approveFixture(root, ["approve", draft.id]);
+  const { worktree } = cli(root, ["start", draft.id]);
+  const file = join(worktree, diary);
+  const part = join(worktree, diaryPart);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, history("a".repeat(24)).replaceAll("\n", "\r\n"));
+  writeFileSync(part, history("b".repeat(24)));
+  writeFileSync(join(worktree, "result.txt"), "delivered\n");
+  git(worktree, "add", "-f", "--", diary, diaryPart, "result.txt");
+  git(worktree, "commit", "-m", "feat: include historical fixture", "-m", "Task: " + draft.id);
+  const preview = cli(worktree, ["preview", draft.id, "--compact"]);
+  const task = cli(worktree, ["submit", draft.id], {
+    token: preview.token, message: preview.commitMessage, summary: "Delivered", checks: ["Read the result"],
+  });
+  const blob = git(worktree, "rev-parse", ":" + diary);
+  const index = git(worktree, "write-tree");
+  const submitted = git(worktree, "rev-parse", "HEAD");
+  const review = () => cli(root, ["review", task.id, "--compact"]);
+  rmSync(file);
+  assert.equal(review().stale, true);
+  git(worktree, "checkout-index", "--", diary);
+  const result = cli(root, ["worklog-migrate"]);
+  assert.deepEqual(result.issues, []);
+  assert.equal(result.complete, true);
+  assert.equal(existsSync(file), false);
+  assert.equal(existsSync(part), false);
+  assert.equal(git(worktree, "rev-parse", ":" + diary), blob);
+  assert.equal(git(worktree, "write-tree"), index);
+  assert.equal(git(worktree, "rev-parse", "HEAD"), submitted);
+  assert.match(worklogText(root), /Historical text/);
+  assert.equal(review().stale, false);
+  assert.equal(cli(root, ["review-queue"])[0].status, "clean");
+
+  git(worktree, "add", "-u", "--", diary);
+  assert.equal(review().stale, true);
+  git(worktree, "reset", "HEAD", "--", diary);
+  assert.equal(git(worktree, "write-tree"), index);
+  assert.equal(review().stale, false);
+
+  const other = join(worktree, "result.txt");
+  writeFileSync(other, "local edit before acceptance\n");
+  assert.equal(review().stale, true);
+  cli(root, ["accept", task.id], { revision: task.revision }, "STALE_SUBMISSION");
+  assert.equal(readFileSync(other, "utf8"), "local edit before acceptance\n");
+  git(worktree, "restore", "--", "result.txt");
+
+  // Keep the accepted worktree available so a separate cleanup attempt sees the edit.
+  const retained = join(worktree, "retain.local");
+  writeFileSync(retained, "retain for a second cleanup\n");
+  const done = cli(root, ["accept", task.id], { revision: task.revision });
+  assert.equal(done.status, "done");
+  assert.equal(existsSync(file), false);
+  assert.equal(git(worktree, "write-tree"), index);
+  assert.match(readFileSync(join(root, "result.txt"), "utf8"), /^delivered\r?\n$/);
+  rmSync(retained);
+
+  writeFileSync(other, "local edit after acceptance\n");
+  const cleanupStatus = cli(root, ["cleanup-status", task.id]);
+  assert.equal(cleanupStatus.reason, "DIRTY_WORKTREE");
+  assert.deepEqual(cleanupStatus.entries, [" M result.txt"]);
+  const rejected = cli(root, ["cleanup", task.id], undefined, "DIRTY_WORKTREE");
+  assert.equal(rejected.details.count, 1);
+  assert.equal(readFileSync(other, "utf8"), "local edit after acceptance\n");
+  assert.equal(existsSync(file), false);
+  git(worktree, "restore", "--", "result.txt");
+  assert.deepEqual(cli(root, ["cleanup-status", task.id]).entries, []);
+  assert.equal(cli(root, ["cleanup", task.id]).removed, true);
+  assert.equal(existsSync(worktree), false);
+});
+
 test("review and acceptance preserve a local file that became untracked after submission", t => {
   const root = fixture(t, true);
   const exclude = join(root, ".git", "info", "exclude");

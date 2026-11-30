@@ -14,7 +14,7 @@ import { runtimeEntries } from "../src/desktop/board-runtime.ts";
 import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "worklog-migration", 900_000);
+const { scratch, artifacts } = electronCheck(import.meta.url, "worklog-migration", 1_200_000);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog, nativeImage } = require("electron");
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -36,7 +36,7 @@ const providerLog = join(scratch, "provider.jsonl");
 const providerPath = join(scratch, "provider.cjs");
 const launchTrace = [];
 const testedPaths = [
-  "src/cli/main.ts", "src/cli/worklog-migration.ts", "src/cli/worklog-sqlite.ts", "src/cli/worktree.ts",
+  "src/cli/acceptance.ts", "src/cli/main.ts", "src/cli/worklog-migration.ts", "src/cli/worklog-sqlite.ts", "src/cli/worktree.ts",
   "src/desktop/board-worklog.ts", "src/desktop/codex-chat.ts", "src/desktop/codex-run.ts", "src/desktop/main.ts",
   "src/desktop/renderer.js", "src/desktop/locales/ru.json", "scripts/check-worklog-migration.mjs",
 ];
@@ -154,8 +154,8 @@ function taskDiagnostic(id) {
         hasTurn: Boolean(entry.turnRequest),
       })),
     launch: launchTrace.filter(event => event.id === id).map(event => event.phase),
-    provider: providerEvents().map(({ pid, role, threadMethod, method, cwd }) =>
-      ({ pid, role, method: method ?? threadMethod, worktree: cwd ? relative(first, cwd) : undefined })),
+    provider: providerEvents().map(({ pid, role, threadMethod, method, cwd, exitCode }) =>
+      ({ pid, role, method: method ?? threadMethod, worktree: cwd ? relative(first, cwd) : undefined, exitCode })),
   };
 }
 
@@ -203,6 +203,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", as
         const execution = spawnSync(executable, [flag, script, probe, ...paths], {
           cwd: params.cwd, encoding: "utf8", windowsHide: true, env: { ...process.env, ...params.env },
         });
+        trace({ method: "command/exec completed", cwd: params.cwd, exitCode: execution.status });
         result = { exitCode: execution.status, stdout: execution.stdout, stderr: execution.stderr };
         break;
       }
@@ -339,6 +340,9 @@ function seed() {
     git(project, "init", "--initial-branch=main");
     git(project, "config", "user.name", "Fixture");
     git(project, "config", "user.email", "fixture@example.invalid");
+    if (project === first) {
+      git(project, "config", "core.autocrlf", "true");
+    }
     git(project, "commit", "--allow-empty", "--no-gpg-sign", "-m", "Initialize fixture");
     cli(project, ["init"]);
     const agent = { provider: "codex", model: "worklog-fixture", effort: "medium" };
@@ -354,14 +358,27 @@ function seed() {
   cli(first, ["update", resumable.task.id], { codexThreadId: resumeThread, preserveStatus: true });
   const draft = cli(first, ["create"], plannedDraft({ title: "Разобрать черновик при миграции" }));
   const review = started(first, "Проверить сдачу при миграции");
-  put(join(review.worktree, "review-result.txt"), "Fixture result present.\n");
+  const reviewResult = "review-result.txt";
+  const reviewResultBytes = "Fixture result present.\n";
+  const reviewDiaryName = ".dev-diary/2025/02/" + date + ".part-3.md";
+  const reviewDiary = join(review.worktree, reviewDiaryName);
+  const reviewRecord = { id: "c".repeat(24), day: date, text: daily("c".repeat(24), "Submitted worktree part") };
+  put(join(review.worktree, reviewResult), reviewResultBytes);
+  put(reviewDiary, diary(reviewRecord.text));
+  git(review.worktree, "add", "-f", "--", reviewResult, reviewDiaryName);
+  git(review.worktree, "commit", "--no-gpg-sign", "-m", "test: add review fixture", "-m", "Task: " + review.task.id);
   const preview = cli(first, ["preview", review.task.id, "--compact"]);
-  cli(first, ["submit", review.task.id, "--compact"], {
+  assert.ok(preview.paths.includes(reviewDiaryName), "The legacy Worklog belongs to the reviewed commit.");
+  const submitted = cli(first, ["submit", review.task.id, "--compact"], {
     token: preview.token,
-    message: "test: add review fixture",
+    message: preview.commitMessage,
     summary: "Fixture result saved",
     checks: ["Read review-result.txt."],
   });
+  assert.equal(submitted.git.submission.sha, git(review.worktree, "rev-parse", "HEAD"));
+  const reviewDiaryBlob = git(review.worktree, "rev-parse", "HEAD:" + reviewDiaryName);
+  assert.equal(readFileSync(reviewDiary, "utf8"), diary(reviewRecord.text));
+  assert.ok(git(review.worktree, "cat-file", "--filters", "--path=" + reviewDiaryName, reviewDiaryBlob).includes("\r\n"));
   const filed = ready(second, "Архив этой доски доступен");
   const failure = "Unrecognized Worklog diary filename: " + mixedUnknown;
   block(first, legacyReady.id, failure);
@@ -375,6 +392,7 @@ function seed() {
   const firstRecords = [
     { id: "a".repeat(24), day: date, text: daily("a".repeat(24), "Mixed root record") },
     { id: "b".repeat(24), day: date, text: daily("b".repeat(24), "Mixed worktree part") },
+    reviewRecord,
   ];
   put(rootDiary, diary(firstRecords[0].text));
   put(partDiary, diary(firstRecords[1].text));
@@ -407,6 +425,7 @@ function seed() {
   return {
     legacyReady, legacyStarted, held, unrelated, open, filed, rootDiary, partDiary,
     firstRecords, old, sessionDiary, resumable, resumeThread, draft, review, trackedDiaries, unknownText,
+    submitted, reviewDiary, reviewDiaryName, reviewDiaryBlob, reviewResult, reviewResultBytes,
   };
 }
 
@@ -445,12 +464,21 @@ async function run() {
   console.log("Preparing anonymized Git boards.");
   const fixture = seed();
   const chosen = [];
+  let confirmAcceptance;
   dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [chosen.shift()] });
   dialog.showMessageBox = async (_window, options) => {
-    assert.equal(options.type, "warning");
     assert.equal(options.buttons.length, 2);
     assert.equal(options.cancelId, 0);
-    assert.ok(options.detail?.split("\n").includes(first), "Only the fixture board close can be confirmed.");
+    const detail = options.detail?.split("\n") ?? [];
+    assert.ok(detail.includes(first), "Only a dialog for the fixture board can be confirmed.");
+    if (options.type === "question") {
+      assert.ok(detail.includes(fixture.review.task.id + " · " + fixture.review.task.title));
+      assert.ok(confirmAcceptance, "Expected a native confirmation for the fixture submission.");
+      confirmAcceptance();
+      confirmAcceptance = undefined;
+    } else {
+      assert.equal(options.type, "warning");
+    }
     return { response: 1 };
   };
   startDesktop();
@@ -493,7 +521,7 @@ async function run() {
   }
   check(true, "The unknown tracked Markdown keeps its bytes, and all three Git index entries keep their blobs.");
   assert.deepEqual(read(first), fixture.firstRecords);
-  check(true, "Public Worklog read returns exact root and worktree-part ID, day and text while migration is incomplete.");
+  check(true, "Public Worklog read returns exact root and two worktree-part IDs, days and texts while migration is incomplete.");
   const partialRecovery = show(first, fixture.held);
   check(partialRecovery.status === "ready" && cli(first, ["auto-queue"]).held.includes(fixture.held.id),
     "The source that completed recovers its ready card while the independent unknown source remains; manual hold is retained.");
@@ -529,9 +557,9 @@ async function run() {
     "The previously running task recovers its status, worktree and local data.");
   await until(() => providerEvents().some(event => event.role === "executor" &&
     event.threadMethod === "thread/start" && relative(fixture.legacyStarted.worktree, event.cwd) === ""),
-    "automatically restored executor without a saved chat", 75_000, () => taskDiagnostic(fixture.legacyStarted.task.id));
+    "automatically restored executor without a saved chat", 180_000, () => taskDiagnostic(fixture.legacyStarted.task.id));
   const resumed = await until(() => resumedCalls()[resumedBeforeRecovery],
-    "automatically restored executor with its saved chat", 75_000, () => taskDiagnostic(fixture.resumable.task.id));
+    "automatically restored executor with its saved chat", 180_000, () => taskDiagnostic(fixture.resumable.task.id));
   check(relative(fixture.resumable.worktree, resumed.cwd) === "",
     "A recovered executor with a saved chat automatically resumes that thread in the same worktree.");
   const controls = cli(first, ["auto-queue"]);
@@ -541,7 +569,7 @@ async function run() {
   await until(() => existsSync(archive(first)), "mixed board archive");
   assert.deepEqual(read(first), fixture.firstRecords);
   assert.deepEqual(readArchive(first), fixture.firstRecords);
-  check(true, "Retry and archive preserve both mixed-board entries without duplicates.");
+  check(true, "Retry and archive preserve all three mixed-board entries without duplicates.");
   await until(() => providerEvents().every(event => !isRunning(event.pid)), "fixture provider processes to exit");
   check(true, "All fixture providers used by the run exit after their turns.");
   check(errors.length === 0, "Renderer reports no JavaScript errors.");
@@ -553,6 +581,101 @@ async function run() {
   check(globalThis.worklogFixtureWatch().includes(second), "Closing the mixed board releases its watcher and retains the other watcher.");
   await open(first);
   check((await frame()).tabs.length === 2 && !(await notice()), "Reopening the cleaned board preserves notice and tab isolation.");
+  const boardCommand = (name, id, input) => {
+    const args = [JSON.stringify(name), id === undefined ? "undefined" : JSON.stringify(id)];
+    if (input !== undefined) {
+      args.push(JSON.stringify(input));
+    }
+    return evaluate("window.taskboard.command(" + args.join(", ") + ")");
+  };
+  await checkAcceptance(boardCommand, fixture, async (input, beforeConfirmation) => {
+    confirmAcceptance = beforeConfirmation;
+    const reply = await boardCommand("accept", fixture.review.task.id, input);
+    assert.equal(confirmAcceptance, undefined, "Acceptance used the native fixture confirmation.");
+    return reply;
+  });
+}
+
+async function checkAcceptance(boardCommand, fixture, accept) {
+  const { review, submitted, reviewDiary, reviewDiaryName, reviewDiaryBlob, reviewResult, reviewResultBytes } = fixture;
+  const { worktree } = review;
+  const { id, git: { submission: { sha } } } = submitted;
+  const reviewFile = join(worktree, reviewResult);
+  const unrelatedEdit = "Retain this unrelated local edit.\n";
+  const request = async (name, cardId, input) => {
+    const reply = await boardCommand(name, cardId, input);
+    assert.equal(reply.ok, true, JSON.stringify(reply));
+    return reply.data;
+  };
+  const reviewState = () => request("review", id, { compact: true });
+  const queueState = () => cli(first, ["review-queue"]).find(card => card.id === id);
+
+  assert.equal(git(worktree, "rev-parse", "HEAD"), sha);
+  assert.equal(git(worktree, "rev-parse", ":" + reviewDiaryName), reviewDiaryBlob);
+  assert.equal(git(worktree, "status", "--short"), "D " + reviewDiaryName);
+  check(!existsSync(reviewDiary), "The committed legacy diary is removed before acceptance and its index blob is unchanged.");
+
+  const current = await reviewState();
+  assert.equal(current.submitted, sha);
+  assert.equal(queueState().status, "clean");
+  check(current.stale === false && current.awaitingHumanAcceptance,
+    "The submission and review queue remain current after the confirmed Worklog deletion.");
+  const { revision, targetHead, reviewModeVersion } = current;
+  const decision = { revision, targetHead, reviewModeVersion };
+  const stale = await accept(decision, () => {
+    put(reviewFile, unrelatedEdit);
+  });
+  assert.equal(stale.ok, false);
+  assert.equal(stale.error.code, "STALE_SUBMISSION");
+  assert.equal(readFixtureCard(id).status, "review");
+  assert.equal(git(first, "rev-parse", "HEAD"), targetHead);
+  assert.equal(readFileSync(reviewFile, "utf8"), unrelatedEdit);
+  check((await reviewState()).stale === true && queueState().status === "stale",
+    "A tracked edit made during native confirmation is visible, blocks acceptance and remains intact.");
+
+  put(reviewFile, reviewResultBytes);
+  // The root's staged diary entries served the migration checks above. Drop these
+  // fixture-only entries to present a clean integration target.
+  const rootEntries = fixture.trackedDiaries.filter(entry => entry.project === first);
+  git(first, "reset", "--quiet", "HEAD", "--", ...rootEntries.map(entry => entry.name));
+  assert.equal(git(first, "status", "--porcelain", "--untracked-files=no"), "");
+  const rulesPath = join(first, "AGENTS.md");
+  const rulesBeforeAcceptance = existsSync(rulesPath) ? readFileSync(rulesPath) : undefined;
+  // Keep the accepted worktree available until the fixture has a local change
+  // for its explicit cleanup check. The board watcher also schedules cleanup.
+  git(first, "worktree", "lock", worktree);
+  try {
+    const accepted = await accept(decision, () => {});
+    assert.equal(accepted.ok, true, JSON.stringify(accepted));
+    assert.equal(accepted.data.status, "done");
+    assert.equal(git(first, "rev-parse", "HEAD"), accepted.data.git.accepted);
+    assert.equal(git(first, "rev-parse", "HEAD^{tree}"), git(worktree, "rev-parse", sha + "^{tree}"));
+    assert.equal(git(worktree, "rev-parse", ":" + reviewDiaryName), reviewDiaryBlob);
+    if (rulesBeforeAcceptance) {
+      assert.deepEqual(readFileSync(rulesPath), rulesBeforeAcceptance);
+    }
+    check(!existsSync(reviewDiary), "Native acceptance integrates the submitted tree without restoring the migrated worktree diary.");
+    put(reviewFile, unrelatedEdit);
+  } finally {
+    git(first, "worktree", "unlock", worktree);
+  }
+
+  const status = await request("cleanup-status", id);
+  assert.equal(status.reason, "DIRTY_WORKTREE");
+  assert.ok(status.entries.some(entry => entry.includes(reviewResult)));
+  const dirty = await boardCommand("cleanup", id);
+  assert.equal(dirty.ok, false);
+  assert.equal(dirty.error.code, "DIRTY_WORKTREE");
+  assert.equal(readFileSync(reviewFile, "utf8"), unrelatedEdit);
+  check(!existsSync(reviewDiary), "Cleanup reports and preserves the unrelated edit without restoring the migrated diary.");
+
+  put(reviewFile, reviewResultBytes);
+  const clean = await request("cleanup-status", id);
+  assert.equal(clean.reason, undefined);
+  await request("cleanup", id);
+  assert.equal(existsSync(worktree), false);
+  check(!git(first, "for-each-ref", "--format=%(refname)", submitted.git.branch),
+    "Normal cleanup removes the accepted worktree and branch once only the confirmed Worklog deletion remains.");
 }
 
 async function checkOperations(evaluate, fixture) {

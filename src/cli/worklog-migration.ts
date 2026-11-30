@@ -1,6 +1,7 @@
 import { lstatSync, readdirSync, rmdirSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { gunzipSync } from "node:zlib";
+import { gitBlob } from "./git.ts";
 import { TaskboardError } from "./model.ts";
 import { directory, exists, locateBoard, readBinary, readJson, removeFile, withLock, writeAtomic, writeJson } from "./storage.ts";
 import { writeWorklogBlocks, readWorklogBlocks, scheduleWorklogArchive, worklogHash, WorklogConflict } from "./worklog-sqlite.ts";
@@ -29,15 +30,71 @@ type Diary = { path: string; day?: string; part?: number; session?: RegExpExecAr
 type Source = Diary & { blocks: WorklogBlock[]; sha256: string; failed?: true };
 const worktreeRoots = [".worktrees", ".taskboard-worktrees", ".tasks/worktrees"];
 
+function removalKey(project: string, path: string) {
+  const name = relative(project, path).replaceAll(sep, "/");
+  return process.platform === "win32" ? name.toLowerCase() : name;
+}
+
+function isWorktreeDiary(key: string) {
+  return worktreeRoots.some(root => key.startsWith(root + "/") && /^[^/]+\/\.dev-diary\//.test(key.slice(root.length + 1)));
+}
+
+function removalReceipt(root: string, key: string) {
+  return join(root, "markdown-removals", worklogHash(key) + ".json");
+}
+
+function readReceipt(path: string): unknown {
+  try {
+    return exists(path) ? readJson(path) : undefined;
+  } catch (error) {
+    if (error instanceof TaskboardError && ["CORRUPT_STORAGE", "INVALID_STORAGE_PATH"].includes(error.code)) return undefined;
+    throw error;
+  }
+}
+
+export function confirmedWorklogDeletions(project: string, worktree: string, status: string) {
+  const verified = new Map<string, { name: string; bytes: Buffer }>();
+  const root = join(project, ".tasks", "worklog");
+  let legacy: { version?: number; sources?: unknown } | undefined;
+  for (const entry of status.split("\0")) {
+    // Only an unstaged deletion of an ordinary, unchanged index entry qualifies.
+    const match = /^1 \.D N\.\.\. (100(?:644|755)) \1 000000 ([a-f0-9]{40}|[a-f0-9]{64}) \2 (\.dev-diary\/[^\0]+)$/.exec(entry);
+    if (!match) continue;
+    const [, , oid, name] = match;
+    const path = join(worktree, name);
+    const key = removalKey(project, path);
+    if (!isWorktreeDiary(key) || exists(path)) continue;
+    const receiptPath = removalReceipt(root, key);
+    const receipt = readReceipt(receiptPath) as { sha256?: unknown } | undefined;
+    let digest = receipt?.sha256;
+    if (!receipt && !exists(receiptPath)) {
+      legacy ??= (readReceipt(join(root, "markdown-migration.json")) ?? {}) as typeof legacy;
+      if (legacy?.version === 2 && Array.isArray(legacy.sources)) {
+        const old = legacy.sources.find(row => row && typeof row.source === "string" &&
+          row.removed === true && row.verified > 0 && removalKey(project, join(project, row.source)) === key);
+        digest = old?.sha256;
+      }
+    }
+    if (typeof digest !== "string" || !/^[a-f0-9]{64}$/.test(digest)) continue;
+    const bytes = gitBlob(worktree, oid, name);
+    if (!bytes) continue;
+    if (worklogHash(bytes) !== digest) {
+      // The writer can leave raw LF bytes in place when Git stages a file
+      // with checkout conversion. Match either exact form, never a loose diff.
+      const raw = gitBlob(worktree, oid);
+      if (!raw || worklogHash(raw) !== digest) continue;
+    }
+    verified.set(entry, { name, bytes });
+  }
+  return verified;
+}
+
 export function legacyWorklogPath(project: string, path: string) {
   if (!isAbsolute(path)) return false;
   const relativePath = relative(project, path).replaceAll(sep, "/");
   const local = process.platform === "win32" ? relativePath.toLowerCase() : relativePath;
   if (local.startsWith(".tasks/worklog/") || local.startsWith(".dev-diary/")) return true;
-  return worktreeRoots.some(root => {
-    if (!local.startsWith(root + "/")) return false;
-    return /^[^/]+\/\.dev-diary\//.test(local.slice(root.length + 1));
-  });
+  return isWorktreeDiary(local);
 }
 
 function validDay(day: string) {
@@ -318,7 +375,17 @@ function migrateLocked(project: string, root: string, selected?: string[]) {
       }
       temporaryBackups.delete(source.sha256);
       const removed = mayClean(source.path);
-      if (removed) removeFile(source.path);
+      if (removed) {
+        const key = removalKey(project, source.path);
+        if (isWorktreeDiary(key)) {
+          const receipt = removalReceipt(root, key);
+          directory(dirname(receipt), true);
+          // Persist the verified digest before unlink, including for a scoped cleanup or interrupted migration.
+          writeJson(receipt, { sha256: source.sha256 });
+          if (worklogHash(readBinary(source.path)) !== source.sha256) throw new Error("Worklog diary changed before cleanup");
+        }
+        removeFile(source.path);
+      }
       report.push({ source: relative(project, source.path), sha256: source.sha256, verified: source.blocks.length, removed });
       if (copy) {
         copy.originals.delete(source.path);

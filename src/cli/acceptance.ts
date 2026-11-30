@@ -19,6 +19,7 @@ import { checkProtectedPaths, cleanTaskWorktree, collidingPaths, findWorktree, g
 import { withoutVerification } from "./tasks.ts";
 import { requireCurrentExpertPlan, requireExpertPlan, requireExpertResults } from "./expert-team.ts";
 import { currentReviewApproval, sendTaskMessage } from "./task-messages.ts";
+import { confirmedWorklogDeletions } from "./worklog-migration.ts";
 
 interface AcceptIntent {
   action: "accept";
@@ -106,9 +107,16 @@ export function acceptanceWaitUnchanged(repo: Repository | null, target: string,
   }
 }
 
-function submissionIsStale(item: Worktree | undefined, submitted: string): boolean {
+function hasTrackedSubmissionChanges(project: string, path: string): boolean {
+  const changes = splitPaths(gitStatus(path, "tracked"));
+  if (!changes.length) return false;
+  const migrated = confirmedWorklogDeletions(project, path, changes.join("\0"));
+  return changes.some(entry => !migrated.has(entry));
+}
+
+function submissionIsStale(project: string, item: Worktree | undefined, submitted: string): boolean {
   const path = item?.head === submitted ? reviewWorktreePath(item) : undefined;
-  return !path || Boolean(gitStatus(path, "tracked"));
+  return !path || hasTrackedSubmissionChanges(project, path);
 }
 
 function reviewMerge(path: string, base: string, head: string, submitted: string) {
@@ -145,7 +153,9 @@ export function inspectReviewQueue(store: BoardStore, tasks: Task[]) {
         targets.set(target, snapshot);
       }
       const gitEntry = { ...entry, target: snapshot.branch, targetHead: snapshot.head };
-      if (submissionIsStale(findWorktree(repository, branch, entries), sha)) return { ...gitEntry, status: "stale" as const };
+      if (submissionIsStale(store.location.root, findWorktree(repository, branch, entries), sha)) {
+        return { ...gitEntry, status: "stale" as const };
+      }
       const base = git(repository.root, ["merge-base", snapshot.head, sha]).trim();
       return { ...gitEntry, ...reviewStatus(snapshot.head), ...reviewMerge(snapshot.path, base, snapshot.head, sha) };
     } catch (error) {
@@ -174,7 +184,7 @@ function reviewGitState(store: BoardStore, task: Pick<Task, "id" | "git">) {
   const target = localBranch(repo, context.target);
   const head = targetHead(repo, target);
   const submitted = context.submission.sha;
-  const stale = submissionIsStale(findWorktree(repo, context.branch), submitted);
+  const stale = submissionIsStale(store.location.root, findWorktree(repo, context.branch), submitted);
   return { context, repo, target, head, submitted, stale };
 }
 
@@ -738,7 +748,7 @@ function integrateTask(store: BoardStore, task: Task, input: Record<string, unkn
 
   const source = usableWorktree(findWorktree(repo, context.branch));
   requireNoGitOperation(source);
-  if (resolveCommit(source, "HEAD") !== submitted || gitStatus(source, "tracked").length) {
+  if (resolveCommit(source, "HEAD") !== submitted || hasTrackedSubmissionChanges(store.location.root, source)) {
     throw new TaskboardError("STALE_SUBMISSION", "The task worktree changed. Submit the task again.", { path: source });
   }
   if (!intent && isAncestor(repo.root, submitted, head)) {

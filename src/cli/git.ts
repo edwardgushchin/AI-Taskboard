@@ -82,6 +82,16 @@ export function git(cwd: string, args: string[], overrides?: NodeJS.ProcessEnv):
   return result.stdout;
 }
 
+export function gitBlob(cwd: string, oid: string, checkoutPath?: string): Buffer | undefined {
+  const args = checkoutPath === undefined
+    ? ["cat-file", "blob", oid]
+    : ["cat-file", "--filters", "--path=" + checkoutPath, oid];
+  const result = spawnSync("git", args, {
+    cwd, env: gitEnvironment(), windowsHide: true, maxBuffer: 64 * 1024 * 1024,
+  });
+  return result.status === 0 ? result.stdout : undefined;
+}
+
 export function isAncestor(path: string, older: string, newer: string, env?: NodeJS.ProcessEnv): boolean {
   const result = invokeGit(path, ["merge-base", "--is-ancestor", older, newer], env);
   if (result.code === 0 || result.code === 1) return result.code === 0;
