@@ -30,6 +30,12 @@ export interface RpcMessage {
 
 export class CodexRpcRejection extends Error {}
 
+export class CodexMalformedMessage extends Error {
+  constructor(bytes: number) {
+    super("Codex App Server stdout contained invalid JSON (" + bytes + " bytes).");
+  }
+}
+
 export class CodexQuotaExceeded extends CodexRpcRejection {}
 
 export function isCodexQuotaError(value: unknown) {
@@ -87,8 +93,17 @@ export function codexRpc(child: ChildProcess,
   let processing = Promise.resolve();
   async function route(line: string, receivedAt: number) {
     if (failure) return;
+    let message: RpcMessage;
     try {
-      const message = JSON.parse(line) as RpcMessage;
+      message = JSON.parse(line) as RpcMessage;
+    } catch {
+      const bytes = Buffer.byteLength(line);
+      // The frame may contain credentials or agent data.
+      traceRpc("%j", { serverPid: child.pid, outcome: "malformed-json", bytes });
+      fail(new CodexMalformedMessage(bytes));
+      return;
+    }
+    try {
       const notification = message.params as { error?: unknown; turn?: { error?: unknown } } | undefined;
       const quotaExceeded = isCodexQuotaError(message.error ?? (message.method === "error" ? notification?.error :
         message.method === "turn/completed" ? notification?.turn?.error : undefined));

@@ -38,7 +38,7 @@ export interface RuntimeEntry {
     unconfirmedTurn?: true;
   };
   launchStopped?: true;
-  continuation?: { afterDisconnect?: boolean; withoutProgress?: boolean };
+  continuation?: { afterDisconnect?: boolean; afterMalformedMessage?: boolean; withoutProgress?: boolean };
   quotaPaused?: boolean;
   budgetPaused?: true;
   reviewReturn?: true;

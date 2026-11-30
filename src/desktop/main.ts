@@ -2050,7 +2050,7 @@ const boardWorkRequests = new Map<string, ManagerRequest>();
 const backgroundManagerRequests = new Map<string, ManagerRequest>();
 enableSharedRuns();
 const agentSlots = createAgentSlots(true);
-type ExecutorContinuation = { afterDisconnect?: boolean; withoutProgress?: boolean };
+type ExecutorContinuation = { afterDisconnect?: boolean; afterMalformedMessage?: boolean; withoutProgress?: boolean };
 type ManagerInbox = NonNullable<Board["managerInbox"]>;
 const managerNoticeKey = ({ id, sequence }: ManagerInbox[number]) => id + ":" + sequence;
 const planNoticeKey = (task: Pick<Task, "id" | "revision">) => "expert-plan:" + task.id + ":" + task.revision;
@@ -6341,10 +6341,12 @@ function notifyRunChange(project: string, sharedActivityChanged = false) {
   }
 }
 
-async function recordRunFailure(project: string, id: string, reason: string, condition?: string, revision?: number) {
+async function recordRunFailure(project: string, id: string, reason: string, condition?: string, revision?: number,
+  retryExecutor = false) {
   const result = await callCli<Task>(project, ["block", id], {
     reason,
     revision,
+    ...(retryExecutor ? { retryExecutor: true } : {}),
     condition: condition ?? t("ui.resolve_the_reported_issue_and_resume_the_task_2b49bf6d"),
   });
   if (!result.ok && result.error.code !== "INVALID_TRANSITION" && result.error.code !== "REVISION_CONFLICT") return result.error.message;
@@ -6388,6 +6390,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
   let prepared = false;
   let returnedRevision: number | undefined;
   let monitoring = false;
+  let retrySavedChat = false;
   let recoveringThreadId: string | undefined;
   let restart: import("./board-runtime.ts").RuntimeEntry["restart"];
   let earlyLaunch = false;
@@ -6623,6 +6626,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     }
     signal.throwIfAborted();
     const retryExecutor = manual && current.data.status === "blocked" && current.data.blocked?.retryExecutor;
+    retrySavedChat = Boolean(retryExecutor && !threadChoice && current.data.codexThreadId);
     if (newThread || missingThread || resumeWithFullAccess || retryExecutor) {
       current = await callCli<LaunchState>(project, [retryExecutor && !missingThread ? "unblock" : "resume", id, "--compact"], {
         launchDetails: true, actor: manual ? "user" : "agent",
@@ -6670,6 +6674,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     const desktopProfile = app.getPath("userData");
     const fullAccess = executorFullAccess(desktopProfile, project, started.data.task);
     const task = { ...started.data.task, fullAccess: writeProbeRetry?.fullAccess ?? fullAccess,
+      requireIdleSavedChat: continuation.afterMalformedMessage || retrySavedChat,
       ...(threadChoice ? { codexThreadId: undefined } : earlyThreadId ? { codexThreadId: earlyThreadId } : {}) };
     let linked: LaunchState = started.data.task;
     currentRevisionAfterStart = linked.revision;
@@ -6747,7 +6752,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
           }
         } : undefined,
       };
-    }, desktopProfile, recoveringThreadId, Boolean(restart || earlyThreadId), clientId => {
+    }, desktopProfile, recoveringThreadId, Boolean(restart || earlyThreadId || continuation.afterMalformedMessage || retrySavedChat), clientId => {
       const reply = pendingReplies.get(clientId);
       if (!reply) return;
       pendingReplies.delete(clientId);
@@ -6845,7 +6850,8 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         await saveActivity();
         return;
       }
-      const reason = outcome?.reason;
+      const malformedMessage = outcome?.malformedMessage === true;
+      const reason = malformedMessage ? t("ui.codex_malformed_message") + "\n\n" + outcome.reason : outcome?.reason;
       const items = [...activity.values()];
       // Some tool rejections reach the agent's reply but do not fail the App Server turn.
       const detail = items.findLast(item => item.type === "agentMessage" && item.status === "completed" && item.text.trim())?.text
@@ -6855,7 +6861,8 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       const timedOut = rejected?.status === "timedOut";
       const reviewOutcome = timedOut ? t("ui.access_review_timed_out_f75f5c3b") :
         t("ui.access_denied_by_auto_review_31f82227");
-      const reconnect = outcome?.disconnected && !continuation.afterDisconnect;
+      const recoverMessage = malformedMessage && !continuation.afterMalformedMessage;
+      const reconnect = recoverMessage || (outcome?.disconnected && !continuation.afterDisconnect && !continuation.afterMalformedMessage);
       const accessGranted = !task.fullAccess && !signal.aborted && !stopRequested && executorFullAccess(desktopProfile, project, task);
       let unfinishedRevision: number | undefined;
       if ((!run.recovered || (restart && !recoveringWriteProbeTurn)) && (accessGranted || reconnect || (!outcome && !task.schedule)) &&
@@ -6874,8 +6881,12 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
           unfinishedRevision = current.data.revision;
           const progressed = current.data.summary !== task.summary || current.data.nextStep !== task.nextStep;
           if (!stopRequested && !signal.aborted && (accessGranted || reconnect || progressed || !continuation.withoutProgress)) {
-            const nextContinuation = accessGranted ? {} : reconnect
-              ? { ...continuation, afterDisconnect: true } : { withoutProgress: !progressed };
+            const nextContinuation = accessGranted ? {} : recoverMessage
+              ? { ...continuation, afterMalformedMessage: true } : reconnect
+                ? { ...continuation, afterDisconnect: true } : {
+                  afterMalformedMessage: continuation.afterMalformedMessage,
+                  withoutProgress: !progressed,
+                };
             retry = { revision: unfinishedRevision, continuation: nextContinuation,
               reason: accessGranted ? t("ui.continuing_with_access_granted_by_the_board_2a1188f9") : reason ?? incomplete };
           }
@@ -6883,7 +6894,8 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         if (retry && reconnect && !accessGranted) {
           activity.set("connection-lost", {
             id: "connection-lost", type: "error", status: "failed", title: "",
-            text: t("ui.the_codex_connection_closed_the_board_will_try_t_29d2f180"),
+            text: t(recoverMessage ? "ui.codex_malformed_message_reconnecting" :
+              "ui.the_codex_connection_closed_the_board_will_try_t_29d2f180"),
           });
         }
       }
@@ -6910,11 +6922,13 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       }
       const condition = stopRequested ? t("ui.resume_the_task_to_continue_the_interrupted_run_f31481d2") : rejected && (timedOut ? t("ui.resume_the_task_to_retry_the_access_review_388c6653") :
         t("ui.provide_the_required_resource_in_an_allowed_loca_15b60720"));
+      const retryMessage = malformedMessage && !stopRequested && !rejected;
       const summary = detail?.trim().slice(0, 2000);
       const diagnostic = stopRequested ? t("ui.the_user_stopped_the_agent_b9949d62") : rejected ? [
         [reviewOutcome, rejected.title.slice(0, 1000)].filter(Boolean).join(" — "), rejected.text.slice(0, 1500), reason, summary,
       ].filter(Boolean).join("\n\n") : reason ?? [incomplete, summary].filter(Boolean).join("\n\n");
-      const failure = await recordRunFailure(project, id, diagnostic, condition, unfinishedRevision);
+      const failure = await recordRunFailure(project, id, diagnostic,
+        retryMessage ? t("ui.codex_malformed_message_retry") : condition, unfinishedRevision, retryMessage);
       if (failure) publishRunActivity(project, id, [
         { id: "block-error", type: "error", title: "", text: failure, status: "failed" },
       ]);
@@ -6936,7 +6950,9 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
                 quotaPaused: resumed.error.code === "PROVIDER_QUOTA" || undefined });
               scheduleAgentWork();
             } else if (!["REVISION_CONFLICT", "CHAT_BUSY", "LAUNCH_IN_PROGRESS", "BOARD_BUSY", "EXECUTOR_LIMIT", "REVIEWER_LIMIT"].includes(resumed.error.code)) {
-              await recordRunFailure(project, id, retry.reason + "\n\n" + resumed.error.message, undefined, retry.revision);
+              const retryMessage = retry.continuation.afterMalformedMessage;
+              await recordRunFailure(project, id, retry.reason + "\n\n" + resumed.error.message,
+                retryMessage ? t("ui.codex_malformed_message_retry") : undefined, retry.revision, retryMessage);
             }
           }
         } else if (retry && !signal.aborted && !returningDrafts.has(key)) {
@@ -7012,15 +7028,20 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       });
     }
     const busy = code === "CODEX_THREAD_BUSY";
-    const reason = busy ? t("ui.this_codex_chat_is_already_open_in_another_proce_9d6a0201") + "\n\n" + (error as Error).message : (error as Error).message;
+    const recoveryFailed = continuation.afterMalformedMessage === true;
+    const errorMessage = (error as Error).message;
+    const reason = busy ? t("ui.this_codex_chat_is_already_open_in_another_proce_9d6a0201") + "\n\n" + errorMessage
+      : recoveryFailed ? t("ui.codex_malformed_message") + "\n\n" + errorMessage : errorMessage;
     await saveActivity();
-    const condition = busy ? t("ui.continue_in_the_existing_chat_or_stop_work_there_635dd251") : undefined;
+    const canRetry = recoveryFailed || retrySavedChat;
+    const condition = busy ? t("ui.continue_in_the_existing_chat_or_stop_work_there_635dd251")
+      : canRetry ? t("ui.codex_malformed_message_retry") : undefined;
     const failedRevision = returnedRevision ?? (earlyLaunch || writeProbeRetry ? currentRevisionAfterStart : undefined);
     if (failedRevision !== undefined && !signal.aborted) {
       const blocked = await callCli<LaunchState>(project, ["block", id, "--compact"], {
         revision: failedRevision,
         reason,
-        ...(earlyLaunch || writeProbeRetry ? { retryExecutor: true } : {}),
+        ...(earlyLaunch || writeProbeRetry || canRetry ? { retryExecutor: true } : {}),
         condition: condition ?? t("ui.resolve_the_reported_issue_and_resume_the_task_2b49bf6d"),
       });
       if (blocked.ok) return blocked;
@@ -7028,7 +7049,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         cliFailure("CODEX_LAUNCH_FAILED", reason + "\n" + blocked.error.message);
     }
     const failure = (prepared || restart) && !signal.aborted
-      ? await recordRunFailure(project, id, reason, condition, restart ? revision : undefined) : undefined;
+      ? await recordRunFailure(project, id, reason, condition, restart ? revision : undefined, canRetry) : undefined;
     // The feedback was saved even when starting its follow-up run failed.
     if (revisionRequest && prepared && !failure) return callCli<LaunchState>(project, ["show", id, "--compact"], { launchDetails: true });
     return cliFailure(code === "CODEX_THREAD_BUSY" || code === "CODEX_LINK_FAILED" ? code : "CODEX_LAUNCH_FAILED",

@@ -29,7 +29,7 @@ import type { configuredCodex } from "./codex.ts";
 import { requestExecutorAccess } from "./codex-chat.ts";
 import { windowsGuiEvidence } from "./windows-gui.ts";
 import type { CliReply } from "./cli.ts";
-import { CodexRpcRejection, codexRpc, dailyBudgetInterruption, stopCodexProcess, turnControl } from "./codex-rpc.ts";
+import { CodexMalformedMessage, CodexRpcRejection, codexRpc, dailyBudgetInterruption, stopCodexProcess, turnControl } from "./codex-rpc.ts";
 import type { AgentControl } from "./codex-rpc.ts";
 import { CodexTokenUsage, type UsageWriter } from "./codex-token-usage.ts";
 import type { TokenUsageReport } from "../cli/token-usage.ts";
@@ -41,7 +41,14 @@ import { isRoutingDiscoveryFailure } from "./codex-routing-retry.ts";
 
 type Client = NonNullable<Awaited<ReturnType<typeof configuredCodex>>>;
 type Turn = { id: string; status: string; completedAt?: number | null; error?: { message?: string } | null };
-type RunFailure = { reason: string; disconnected?: boolean; interrupted?: boolean; routingDiscoveryFailure?: boolean; unconfirmed?: boolean };
+type RunFailure = {
+  reason: string;
+  malformedMessage?: true;
+  disconnected?: boolean;
+  interrupted?: boolean;
+  routingDiscoveryFailure?: boolean;
+  unconfirmed?: boolean;
+};
 type Run = AgentControl & { threadId: string; completion: Promise<RunFailure | undefined>; recovered?: true };
 type QueuedTurn = {
   clientId: string;
@@ -150,7 +157,7 @@ function writeProbeDetail(output: string): string {
 }
 
 export type ExecutorTask = Pick<Task, "expertId" | "expertTeam" | "expertStage" | "expertStages" | "acceptanceRepair" | "id" | "title" | "description" | "criteria" | "dueDate" | "summary" | "nextStep" | "execution" | "git" | "codexThreadId" | "codexServiceThreads" | "workingDirectory" | "schedule" | "toolGrants"> &
-  { feedback?: string; fullAccess?: boolean };
+  { feedback?: string; fullAccess?: boolean; requireIdleSavedChat?: boolean };
 
 export { missingCodexThread } from "./codex-queued-turn.ts";
 
@@ -482,6 +489,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
         reason: message,
         unconfirmed: true,
         disconnected: !signal?.aborted && message === "The Codex process closed.",
+        ...(error instanceof CodexMalformedMessage ? { malformedMessage: true } : {}),
       };
     }
     try {
@@ -509,11 +517,13 @@ export async function startCodexRun(client: Client, project: string, cwd: string
       const usage = await tokens.recoverRollout(rolloutPath, threadId, terminal ?? { id: turnId, status: "inProgress" });
       await tokens.save(usage, onTokenUsage);
     };
-    if (budgetStopped) {
+    if (!budgetStopped) {
+      await worklog.drain();
+    }
+    if (budgetStopped || failure?.malformedMessage) {
       // The child and tools have closed. A delayed journal or statistics write must not retain the executor slot.
       void saveUsage().catch(error => console.warn("Could not finish Codex usage reconciliation.", error));
     } else {
-      await worklog.drain();
       await saveUsage();
     }
     if (failure && signal?.aborted) {
@@ -566,7 +576,8 @@ export async function startCodexRun(client: Client, project: string, cwd: string
       throw Object.assign(new Error("The queued start belongs to another Codex thread."), { code: "CODEX_START_UNCONFIRMED" });
     }
     type ThreadReply = {
-      thread: { id: string; model?: string; path?: string | null }; model?: string; activePermissionProfile?: { id: string };
+      thread: { id: string; model?: string; path?: string | null; status?: { type: string } };
+      model?: string; activePermissionProfile?: { id: string };
       approvalPolicy?: string; approvalsReviewer?: string;
     };
     const threadOptions = {
@@ -595,6 +606,9 @@ export async function startCodexRun(client: Client, project: string, cwd: string
       }
     }
     started ??= await request<ThreadReply>("thread/start", threadOptions);
+    if (task.requireIdleSavedChat && started.thread.status?.type === "active") {
+      throw new Error("The previous Codex turn is still active.");
+    }
     if (started.activePermissionProfile?.id !== profile) {
       throw new Error(fullAccess ? "Codex did not apply full access for this task." : "Codex did not apply the write permissions for this task.");
     }
@@ -627,6 +641,9 @@ export async function startCodexRun(client: Client, project: string, cwd: string
         "У задачи нет отдельной ветки или worktree. Используй сценарий сдачи результата вне Git из инструкции.",
       ] : []),
       "Прочитай актуальную карточку через show " + task.id + " --compact.",
+      ...(existing ? [
+        "При продолжении сверяй сохранённый этап и изменения в рабочей копии. Если исход начатого действия неизвестен, установи его перед повтором.",
+      ] : []),
       ...(localTools.includes(accessTool.name) ? [
         "Если обязательный шаг требует полного доступа ОС, вызови mcp__ai_taskboard__task_request_executor_access и укажи, какую операцию нужно повторить. При одобрении доска сразу применяет доступ к текущему выполнению и продолжает в том же чате.",
         "При отказе запуска обязательного GUI-теста приложи команду и код выхода к запросу доступа. На Windows MXC доска сама проверит создание оконной станции. После отказа повтори запрос только с новыми сведениями.",
