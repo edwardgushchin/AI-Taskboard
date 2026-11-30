@@ -1383,6 +1383,7 @@
   "projectRules.remove": "Rimuovere la regola",
   "projectRules.reorder": "Regola di ritorno",
   "projectRules.save": "Salva le regole",
+  "projectRules.confirmChat": "Salvare tutto il Markdown dopo il primo paragrafo del tuo ultimo messaggio come un’unica regola attiva su questa bacheca?",
   "projectRules.saved": "Le regole sono salvate.",
   "projectRules.conflict": "AGENTS.md è cambiato. Confronta le regole correnti con la tua bozza e seleziona di nuovo «Salva regole» per applicare la tua versione.",
   "projectRules.load": "Riprovare a caricare",

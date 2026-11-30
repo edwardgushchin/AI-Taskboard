@@ -1399,6 +1399,7 @@
   "projectRules.remove": "usunięcie zasady",
   "projectRules.reorder": "Reguła reordowania",
   "projectRules.save": "zasady przechowywania",
+  "projectRules.confirmChat": "Zapisać cały Markdown po pierwszym akapicie ostatniej wiadomości jako jedną włączoną regułę na tej tablicy?",
   "projectRules.saved": "Zasady zostały uratowane.",
   "projectRules.conflict": "Plik AGENTS.md został zmieniony. Porównaj bieżące reguły ze swoim szkicem, a następnie ponownie wybierz „Zapisz reguły”, aby zastosować swoją wersję.",
   "projectRules.load": "Spróbuj ponownie załadować",
