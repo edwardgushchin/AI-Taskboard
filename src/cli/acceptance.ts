@@ -15,11 +15,10 @@ import { checkPreserveChanges, describeSavedChanges, inspectLocalChanges, restor
 import { directory, exists, onBoard, readJson, removeFile, writeJson } from "./storage.ts";
 import type { BoardLocation, BoardStore } from "./storage.ts";
 import { conventionalMessage, noChangesReviewIsStale } from "./submission.ts";
-import { checkProtectedPaths, cleanTaskWorktree, collidingPaths, findWorktree, gitStatus, isolateTaskWorktree, requireNoGitOperation, usableWorktree } from "./worktree.ts";
+import { checkProtectedPaths, cleanTaskWorktree, collidingPaths, findWorktree, gitStatus, hasTrackedSubmissionChanges, isolateTaskWorktree, requireNoGitOperation, usableWorktree } from "./worktree.ts";
 import { withoutVerification } from "./tasks.ts";
 import { requireCurrentExpertPlan, requireExpertPlan, requireExpertResults } from "./expert-team.ts";
 import { currentReviewApproval, sendTaskMessage } from "./task-messages.ts";
-import { confirmedWorklogDeletions } from "./worklog-migration.ts";
 
 interface AcceptIntent {
   action: "accept";
@@ -105,13 +104,6 @@ export function acceptanceWaitUnchanged(repo: Repository | null, target: string,
     if (error instanceof TaskboardError || (error as NodeJS.ErrnoException).syscall) return true;
     throw error;
   }
-}
-
-function hasTrackedSubmissionChanges(project: string, path: string): boolean {
-  const changes = splitPaths(gitStatus(path, "tracked"));
-  if (!changes.length) return false;
-  const migrated = confirmedWorklogDeletions(project, path, changes.join("\0"));
-  return changes.some(entry => !migrated.has(entry));
 }
 
 function submissionIsStale(project: string, item: Worktree | undefined, submitted: string): boolean {

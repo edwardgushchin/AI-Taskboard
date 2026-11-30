@@ -4,7 +4,7 @@ import { gunzipSync } from "node:zlib";
 import { gitBlob } from "./git.ts";
 import { TaskboardError } from "./model.ts";
 import { directory, exists, locateBoard, readBinary, readJson, removeFile, withLock, writeAtomic, writeJson } from "./storage.ts";
-import { writeWorklogBlocks, readWorklogBlocks, scheduleWorklogArchive, worklogHash, WorklogConflict } from "./worklog-sqlite.ts";
+import { writeWorklogBlocks, readWorklogBlocks, sameWorklogMigrationText, scheduleWorklogArchive, worklogHash, WorklogConflict } from "./worklog-sqlite.ts";
 import type { WorklogBlock } from "./worklog-sqlite.ts";
 
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -299,7 +299,7 @@ function migrateLocked(project: string, root: string, selected?: string[]) {
           seen.set(block.id, { block, owners: new Set([source]), conflict: false });
         } else {
           prior.owners.add(source);
-          prior.conflict ||= prior.block.day !== block.day || prior.block.text !== block.text;
+          prior.conflict ||= prior.block.day !== block.day || !sameWorklogMigrationText(prior.block.text, block.text);
         }
       }
     });
@@ -345,7 +345,10 @@ function migrateLocked(project: string, root: string, selected?: string[]) {
       try {
         for (const [month, rows] of groups) {
           const blocks = [...new Map(rows.map(block => [block.id, block])).values()];
-          const { path: destination, added } = writeWorklogBlocks(root, blocks, { verifyIntegrity: true });
+          const { path: destination, added } = writeWorklogBlocks(root, blocks, {
+            verifyIntegrity: true,
+            allowCheckoutLineEndings: true,
+          });
           const result = monthly.get(month) ?? { destination, added: 0, blocks: new Map() };
           result.destination = destination;
           result.added += added;

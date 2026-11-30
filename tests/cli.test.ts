@@ -4401,6 +4401,57 @@ test("resubmission verifies the actual Conventional Commit after an external reb
 
 const crashpadOutput = "[1116/134653.421:ERROR:third_party\\crashpad\\crashpad\\util\\win\\registration_protocol_win.cc:108] CreateFile: Access is denied. (0x5)\r\n";
 
+test("noChanges review and acceptance discount only verified Worklog deletions", t => {
+  const root = fixture(t, true);
+  const diary = ".dev-diary/2025/02/2025-02-22.md";
+  const path = join(root, diary);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, [
+    "# Codex Worklog — 2025-02-22",
+    "",
+    "## 2025-02-22 10:18 +03:00 — Fixture",
+    "",
+    "Historical text.",
+    "",
+    "<!-- codex-worklog-entry:" + "a".repeat(24) + " -->",
+    "",
+  ].join("\n"));
+  git(root, "add", "-f", "--", diary);
+  git(root, "commit", "-m", "test: add legacy journal to the base");
+  cli(root, ["init"]);
+  cli(root, ["settings"], { reviewMode: "human" });
+  const draft = cli(root, ["create"], { title: "Verify an external result" });
+  approveFixture(root, ["approve", draft.id]);
+  const { worktree } = cli(root, ["start", draft.id]);
+  const index = git(worktree, "write-tree");
+  const head = git(worktree, "rev-parse", "HEAD");
+  const preview = cli(worktree, ["preview", draft.id, "--compact"]);
+  const submitted = cli(worktree, ["submit", draft.id], {
+    token: preview.token, noChanges: true, summary: "Verified", checks: ["Check the external result"],
+  });
+  const review = () => cli(root, ["review", draft.id, "--compact"]);
+  assert.equal(review().stale, false);
+  const migration = cli(root, ["worklog-migrate"]);
+  assert.deepEqual(migration.issues, []);
+  assert.equal(existsSync(join(worktree, diary)), false);
+  assert.equal(git(worktree, "write-tree"), index);
+  assert.equal(review().stale, false);
+  assert.notEqual(cli(root, ["review-queue"])[0].status, "stale");
+
+  const source = join(worktree, "source.txt");
+  writeFileSync(source, "unrelated local edit\n");
+  assert.equal(review().stale, true);
+  assert.equal(cli(root, ["review-queue"])[0].status, "stale");
+  cli(root, ["accept", draft.id], { revision: submitted.revision }, "STALE_SUBMISSION");
+  assert.equal(readFileSync(source, "utf8"), "unrelated local edit\n");
+  git(worktree, "restore", "--", "source.txt");
+  assert.equal(review().stale, false);
+  const done = cli(root, ["accept", draft.id], { revision: submitted.revision });
+  assert.equal(done.status, "done");
+  assert.equal(git(root, "rev-parse", "HEAD"), head);
+  assert.equal(existsSync(worktree), false);
+});
+
 test("review and cleanup discount only the verified Worklog deletion in a submitted worktree", t => {
   const root = fixture(t, true);
   git(root, "config", "core.autocrlf", "true");

@@ -102,13 +102,13 @@ test("migration keeps exact blocks in archives and retains a conflicting source"
   }
   assert.equal(existsSync(archivePath), true);
   mkdirSync(join(source, "2026", "11"), { recursive: true });
-  writeFileSync(path, text);
+  writeFileSync(path, text.replaceAll("\n", "\r\n"));
   const archived = migrateWorklog(root).months[0];
   assert.equal(archived?.added, 0);
   assert.equal(archived?.destination, archivePath);
-  assert.equal(archived?.sha256, first.months[0]?.sha256);
   assert.equal(existsSync(path), false);
   const previous = read(root);
+  assert.equal(previous, text.slice(text.indexOf("\n\n") + 2));
   mkdirSync(join(source, "2026", "11"), { recursive: true });
   writeFileSync(path, text.replace("Original content", "Conflicting content"));
   const conflict = migrateWorklog(root);
@@ -123,6 +123,50 @@ test("migration keeps exact blocks in archives and retains a conflicting source"
   removeMigratedWorklog(root, source);
   assert.equal(readFileSync(join(source, "unknown.txt"), "utf8"), "keep unknown data");
   assert.equal(read(root), previous);
+});
+
+test("migration preserves the first stored line endings and rejects genuine conflicts", t => {
+  const root = fixture(t);
+  const journal = join(root, ".tasks", "worklog");
+  const dir = join(root, ".dev-diary", "2026", "11");
+  const day = join(dir, "2026-11-12.md");
+  const part = join(dir, "2026-11-12.part-2.md");
+  const id = "a".repeat(24);
+  const secondId = "b".repeat(24);
+  const lf = legacy(id, "Historical result");
+  const crlf = lf.replaceAll("\n", "\r\n");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(day, crlf);
+  writeFileSync(part, lf);
+  const initial = migrateWorklog(root);
+  assert.deepEqual(initial.issues, []);
+  assert.equal(initial.months[0]?.added, 1);
+  assert.equal(existsSync(dir), false);
+  const original = readWorklogBlocks(journal)[0]!;
+  assert.equal(original.text, crlf.slice(crlf.indexOf("\r\n\r\n") + 4));
+
+  const second = legacy(secondId, "New part").split("\n\n").slice(1).join("\n\n");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(day, lf + "\n" + second);
+  const mixed = migrateWorklog(root);
+  assert.deepEqual(mixed.issues, []);
+  assert.equal(mixed.months[0]?.added, 1);
+  assert.deepEqual(readWorklogBlocks(journal), [original, { id: secondId, day: "2026-11-12", text: second }]);
+
+  const conflicting = lf.replace("Original content", "Changed content");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(day, crlf);
+  writeFileSync(part, conflicting);
+  const failed = migrateWorklog(root);
+  assert.equal(failed.complete, false);
+  assert.equal(failed.issues.length, 2);
+  assert.ok(failed.issues.every(issue => issue.message.includes("WORKLOG_ID_CONFLICT")));
+  assert.equal(readFileSync(day, "utf8"), crlf);
+  assert.equal(readFileSync(part, "utf8"), conflicting);
+  writeFileSync(part, lf);
+  assert.equal(migrateWorklog(root).complete, true);
+  assert.equal(existsSync(dir), false);
+  assert.deepEqual(readWorklogBlocks(journal), [original, { id: secondId, day: "2026-11-12", text: second }]);
 });
 
 test("mixed migration keeps rejected sources and imports historical turn formats across months", async t => {

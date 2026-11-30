@@ -108,6 +108,13 @@ export function gitStatus(path: string, files: "unignored" | "tracked" | "all" =
   ], { GIT_OPTIONAL_LOCKS: "0" });
 }
 
+export function hasTrackedSubmissionChanges(project: string, path: string): boolean {
+  const status = gitStatus(path, "tracked");
+  if (!status) return false;
+  const migrated = confirmedWorklogDeletions(project, path, status);
+  return status.split("\0").some(entry => entry && !migrated.has(entry));
+}
+
 export function collidingPaths(path: string, changed: string[], local: string[]): string[] {
   const ignoreCase = invokeGit(path, ["config", "--bool", "core.ignorecase"]).stdout.trim();
   const normalize = (name: string) => ignoreCase === "true" || (!ignoreCase && process.platform === "win32")

@@ -6,7 +6,7 @@ import { number, object, record, requireRevision, requireState, strings, Taskboa
 import type { Task, TaskGit } from "./model.ts";
 import { exists, readJson, removeFile, taskWorkingDirectory, writeJson } from "./storage.ts";
 import type { BoardStore } from "./storage.ts";
-import { findTaskWorktree, gitStatus, requireNoGitOperation, usableWorktree } from "./worktree.ts";
+import { findTaskWorktree, gitStatus, hasTrackedSubmissionChanges, requireNoGitOperation, usableWorktree } from "./worktree.ts";
 import { artifactSource, artifactSourceExists, inspectRequiredArtifact, isQaArtifact, saveArtifacts, verifySavedArtifact } from "./artifacts.ts";
 import { expertStagesStatus, requireCurrentExpertPlan, requireExpertResults } from "./expert-team.ts";
 
@@ -398,7 +398,7 @@ export function noChangesReviewIsStale(store: BoardStore, task: Pick<Task, "id" 
   if (head === null) return !task.workingDirectory || Boolean(task.git);
   try {
     const { path } = taskCheckout(store, task);
-    return resolveCommit(path, "HEAD") !== head || Boolean(gitStatus(path, "tracked"));
+    return resolveCommit(path, "HEAD") !== head || hasTrackedSubmissionChanges(store.location.root, path);
   } catch (error) {
     if (error instanceof TaskboardError &&
         ["WORKTREE_MISSING", "WORKTREE_BRANCH_CHANGED", "GIT_OPERATION_IN_PROGRESS"].includes(error.code)) return true;

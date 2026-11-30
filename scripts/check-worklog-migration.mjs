@@ -36,7 +36,8 @@ const providerLog = join(scratch, "provider.jsonl");
 const providerPath = join(scratch, "provider.cjs");
 const launchTrace = [];
 const testedPaths = [
-  "src/cli/acceptance.ts", "src/cli/main.ts", "src/cli/worklog-migration.ts", "src/cli/worklog-sqlite.ts", "src/cli/worktree.ts",
+  "src/cli/acceptance.ts", "src/cli/main.ts", "src/cli/submission.ts", "src/cli/worklog-migration.ts",
+  "src/cli/worklog-sqlite.ts", "src/cli/worktree.ts",
   "src/desktop/board-worklog.ts", "src/desktop/codex-chat.ts", "src/desktop/codex-run.ts", "src/desktop/main.ts",
   "src/desktop/renderer.js", "src/desktop/locales/ru.json", "scripts/check-worklog-migration.mjs",
 ];
@@ -425,7 +426,7 @@ function seed() {
   return {
     legacyReady, legacyStarted, held, unrelated, open, filed, rootDiary, partDiary,
     firstRecords, old, sessionDiary, resumable, resumeThread, draft, review, trackedDiaries, unknownText,
-    submitted, reviewDiary, reviewDiaryName, reviewDiaryBlob, reviewResult, reviewResultBytes,
+    submitted, reviewDiary, reviewDiaryName, reviewDiaryBlob, reviewRecord, reviewResult, reviewResultBytes,
   };
 }
 
@@ -497,6 +498,13 @@ async function run() {
     chosen.push(project);
     await evaluate("window.taskboard.menuAction('open-project')");
     await until(async () => (await frame()).project === project, "active board " + project);
+  }
+  async function closeMixedBoard() {
+    await until(() => globalThis.worklogFixtureOperations(first) === 0, "finish mixed-board operations", 75_000,
+      () => ({ operations: globalThis.worklogFixtureOperations(first) }));
+    await evaluate("window.taskboard.closeTab(" + JSON.stringify(first) + ")");
+    await until(async () => (await frame()).tabs.length === 1, "close mixed tab");
+    await until(() => !globalThis.worklogFixtureWatch().includes(first), "release mixed-board subscription");
   }
   const show = (project, card) => cli(project, ["show", card.id]);
   const read = project => cli(project, ["worklog-read"], { month });
@@ -573,11 +581,7 @@ async function run() {
   await until(() => providerEvents().every(event => !isRunning(event.pid)), "fixture provider processes to exit");
   check(true, "All fixture providers used by the run exit after their turns.");
   check(errors.length === 0, "Renderer reports no JavaScript errors.");
-  await until(() => globalThis.worklogFixtureOperations(first) === 0, "finish mixed-board operations", 75_000,
-    () => ({ operations: globalThis.worklogFixtureOperations(first) }));
-  await evaluate("window.taskboard.closeTab(" + JSON.stringify(first) + ")");
-  await until(async () => (await frame()).tabs.length === 1, "close mixed tab");
-  await until(() => !globalThis.worklogFixtureWatch().includes(first), "release mixed-board subscription");
+  await closeMixedBoard();
   check(globalThis.worklogFixtureWatch().includes(second), "Closing the mixed board releases its watcher and retains the other watcher.");
   await open(first);
   check((await frame()).tabs.length === 2 && !(await notice()), "Reopening the cleaned board preserves notice and tab isolation.");
@@ -594,6 +598,35 @@ async function run() {
     assert.equal(confirmAcceptance, undefined, "Acceptance used the native fixture confirmation.");
     return reply;
   });
+  const rootCheckoutDiary = join(first, fixture.reviewDiaryName);
+  const checkoutText = diary(fixture.reviewRecord.text).replaceAll("\n", "\r\n");
+  assert.equal(readFileSync(rootCheckoutDiary, "utf8"), checkoutText);
+  assert.equal(git(first, "rev-parse", ":" + fixture.reviewDiaryName), fixture.reviewDiaryBlob);
+  check(true, "Accepting the exact tree recreates the tracked journal with CRLF in the project root.");
+
+  await closeMixedBoard();
+  assert.ok(globalThis.worklogFixtureWatch().includes(second));
+  await open(first);
+  await until(() => {
+    const status = migrationStatus(first);
+    const migrated = status.sources.some(entry => entry.removed && entry.verified === 1 &&
+      entry.source.replaceAll("\\", "/") === fixture.reviewDiaryName);
+    return status.complete && migrated && !existsSync(rootCheckoutDiary);
+  }, "automatically remove the checked-out journal after reopening", 75_000, () => migrationStatus(first));
+  const { tabs, board } = await frame();
+  assert.equal(tabs.length, 2);
+  assert.equal(board.worklogMigrationIssue, undefined);
+  assert.equal(await notice(), "");
+  assert.ok(globalThis.worklogFixtureWatch().includes(first));
+  assert.ok(globalThis.worklogFixtureWatch().includes(second));
+  assert.deepEqual(migrationStatus(first).issues, []);
+  assert.equal(git(first, "rev-parse", ":" + fixture.reviewDiaryName), fixture.reviewDiaryBlob);
+  check(true, "Reopening starts a new watcher and cleans the root checkout without a false Worklog conflict or an index change.");
+  assert.deepEqual(read(first), fixture.firstRecords);
+  assert.deepEqual(readArchive(first), fixture.firstRecords);
+  assert.deepEqual(read(second), secondRecords);
+  assert.deepEqual(errors, []);
+  check(true, "Reimporting the CRLF checkout preserves every original block and its exact text in SQLite and the archive.");
 }
 
 async function checkAcceptance(boardCommand, fixture, accept) {
