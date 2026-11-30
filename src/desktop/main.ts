@@ -2926,7 +2926,7 @@ async function prepareBoardAttachments(files: PastedFile[], scratch: Set<string>
 }
 
 function broadcastBoardChat(project: string, type: string, details: { id?: string; goalId?: string; goal?: BoardGoal | null; goalRunning?: boolean; goalResuming?: boolean; goalResumeWaiting?: boolean; error?: string;
-  question?: ManagerQuestion | null; managerRun?: ManagerRun | null;
+  question?: ManagerQuestion | null; managerRun?: ManagerRun | null; managerBusy?: boolean;
   managerWork?: ManagerRun | null; items?: RunActivity[] } = {}, except?: Electron.WebContents) {
   for (const { window, tabs } of windowStates.values()) {
     if (!window.isDestroyed() && window.webContents !== except && tabs.some(tab => tab.project === project)) {
@@ -3746,7 +3746,8 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   let takeAutomationErrors = (): { error: string }[] => [];
   const broadcastRun = () => {
     if (!background) broadcastBoardChat(project, "orchestrator-run", goal
-      ? { managerWork: running.managerRun ?? null } : { managerRun: running.managerRun ?? null });
+      ? { managerWork: running.managerRun ?? null }
+      : { managerRun: running.managerRun ?? null, managerBusy: requests.has(projectKey) });
     if (background || (goal && !running.managerRun)) {
       for (const { active, tabs } of windowStates.values()) {
         if (tabs.some(tab => tab.project === project)) send(active);
@@ -4024,6 +4025,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   }
   try {
     if (running.managerRun) publishRun();
+    else if (lane === "chat") broadcastRun();
     if (recovery) running.stop = async () => { operation.controller.abort(); };
     if (queued?.acceptedHistory) {
       // A provider already accepted this message. Retry only the local write.
@@ -5139,9 +5141,6 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     }
     requests.delete(projectKey);
     release?.();
-    if (deferredRecovery || waitingForQuota) {
-      broadcastMaintenanceSafe(project, "orchestrator-queue");
-    }
     if (managerReviewKey) managerReviewOperations.delete(managerReviewKey);
     if (running.goalRunning) publishGoal({ goalRunning: false });
     running.managerRun = undefined;
