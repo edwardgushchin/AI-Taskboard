@@ -21,26 +21,26 @@ import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { boardReviewMode, taskReviewMode, taskReviewModeVersion, codexThreadPattern, defaultBoardAgents, hexTagColor, maxAttachmentBytes, reviewVerifier, TaskboardError, taskIdPattern, reviewsAcceptanceRepair, usesIndependentReviewer } from "../src/cli/model.ts";
-import { managerInbox, needsManagerAttention } from "../src/cli/task-messages.ts";
+import { managerInbox, matchesDraftDependency, needsManagerAttention } from "../src/cli/task-messages.ts";
 import { usageKey } from "../src/cli/token-usage.ts";
 import type { RunActivity, Task } from "../src/cli/model.ts";
 import type { ChatSettings } from "../src/cli/model.ts";
-import { directory as storageDirectory, locateBoard, onBoard, readBoardSettings, readJson, writeJson } from "../src/cli/storage.ts";
-import { registerRuntime, runtimeEntries, runtimeLocation, runtimeTransaction } from "../src/desktop/board-runtime.ts";
-import type { BoardGoal, BoardGoalAction, readBoardHistory } from "../src/desktop/codex-chat.ts";
+import { directory as storageDirectory, locateBoard, onBoard, readBoardSettings, readJson, withProjectRulesLock, writeJson } from "../src/cli/storage.ts";
+import { matchesQueuedExecutor, registerRuntime, runtimeEntries, runtimeLocation, runtimeTransaction } from "../src/desktop/board-runtime.ts";
+import { CodexResponseTimeout, type BoardGoal, type BoardGoalAction, type readBoardHistory } from "../src/desktop/codex-chat.ts";
 import { commitFileHashes, inspectProjectPath, projectSha256 } from "../src/desktop/project-files.ts";
 import { readReviewReports, saveReviewReports } from "../src/desktop/review-history.ts";
 import { reviewerActivity, withReviewerChat } from "../src/desktop/reviewer-chat.ts";
 import {
   completedManagerAnswer, goalActivityItems, goalMessages, hasGoalHistory, hasManagerMessage, managerChatItems, managerHistoryFile, managerUnread, managerUnreadSnapshot, managerWorkItems,
-  readDialogueReference, readManagerHistory, readManagerMessages, readManagerProviderHistory, readManagerRecovery, readManagerView,
-  saveManagerHistory, sendGoalMessage,
+  normalizeManagerUnread, readDialogueReference, readManagerHistory, readManagerMessages, readManagerProviderHistory,
+  readManagerRecovery, readManagerView, saveManagerHistory, sendGoalMessage, stopManagerRecovery,
 } from "../src/desktop/manager-history.ts";
 import { backgroundDialogueHistory, backgroundGoalHistory } from "../src/desktop/goal-history-background.ts";
 import { goalActionTools, runGoalAction } from "../src/desktop/goal-actions.ts";
 import { russianWriting } from "../src/desktop/russian-writing.ts";
 import { autoQueueSettings, earliestOpenRelease, releaseWait, updateAutoQueue } from "../src/cli/auto-queue.ts";
-import { launchableTasks, nextReadyTask } from "../src/desktop/auto-queue.ts";
+import { launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
 import { acknowledgeInterval, advanceInterval, goalQueueCondition, intervalDeadline, iterativeEnabled, ownerIterationDirective,
   goalEventConditions, goalReserveTarget, iterationDirectiveAfterEdit, normalizeGoalRules,
   readIterativeGoal, saveIterativeGoal } from "../src/desktop/iterative-goal.ts";
@@ -51,11 +51,14 @@ import { githubReadTool } from "../src/desktop/github-read.ts";
 import { ApplicationUpdates, applicationUpdateTools } from "../src/desktop/installation-updates.ts";
 import { expertActions, expertCommands, leadInstructions, phaseStageReporter } from "../src/desktop/expert-tools.ts";
 import { executorFullAccess, managerAccess, setTaskExecutorAccess } from "../src/desktop/codex.ts";
-import { dailyBudgetInterruption } from "../src/desktop/codex-rpc.ts";
+import { CodexQuotaExceeded, dailyBudgetInterruption } from "../src/desktop/codex-rpc.ts";
+import { routingRetryDelayMs } from "../src/desktop/codex-routing-retry.ts";
+import { saveManagerImage } from "../src/desktop/manager-images.ts";
+import { boardIsVisible, OwnerNotifications } from "../src/desktop/owner-notifications.ts";
 import type { UsageWriter } from "../src/desktop/codex-token-usage.ts";
 import type { ManagerAccess } from "../src/desktop/codex.ts";
 import { rememberTaskCodexThread } from "../src/desktop/codex-task-archive.ts";
-import { writeBoardProjectRules } from "../src/cli/board-agents.ts";
+import { migrateBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
 
 process.env.GIT_CEILING_DIRECTORIES = realpathSync(tmpdir());
 process.env.GIT_CONFIG_NOSYSTEM = "1";
@@ -69,8 +72,15 @@ const dispatcherSource = stripTypeScriptTypes(main.statements.map(node => node.g
   text.startsWith("const planNoticeKey =") || text.startsWith("const expertReassessmentRetryDelay =") ||
   text.startsWith("function autoBoardState(") ||
   text.startsWith("const queuedRecoveryDelay =") || text.startsWith("function nextDeferredExecutor(") ||
+  text.startsWith("async function launchDeferredExecutor(") ||
   text.startsWith("function scheduleAutoBoard(")).join("\n"));
+const handlerDependencies = [
+  "const managerNoticeKey =", "const managerRecoveryDelays =", "let ownerNotifications:", "let closeToTray =",
+  "let quitPending =", "function ownerNotificationStore(", "function publishOwnerNotifications(",
+  "function showOwnerNotification(", "function showWindow(", "function quotaFailure(", "function queuedQuotaFailure(",
+];
 const handlerSource = stripTypeScriptTypes(main.statements.map(node => node.getText(main)).filter(text =>
+  handlerDependencies.some(prefix => text.startsWith(prefix)) ||
   text.startsWith("function reviewRetryBinding(") || text.startsWith("function reviewRetryFor(") ||
   text.startsWith("function interruptedForLimit(") || text.startsWith("function dailyBudgetFailure(") ||
   /^(?:(?:async )?function (?:frame|boardUnread|publishManagerUnread|managerQuestion|publishReviewActivity|isPastedFile|readBoardThread|saveBoardGoal|parseOwnerGoalEdit|goalIterationAuthority|changeBoardGoal|resumeBoardGoal|boardThreadPath|broadcastBoardChat|prepareBoardAttachments|runBoardRequest|executorBusy|canScheduleAutoReview|autoReviewTab|availableReviewSlots|reviewAttempt|readyReviews|scheduleAutoReview|reviewSubmission|saveTaskTokenUsage|reserveAgent|scheduleAgentWork|continueAcceptance|returnTaskToDraft|scheduleMaintenance|scheduleRecurringTasks|taskRunLimit|readQueuedMessage|queuedFiles|listQueuedMessages)\(|const (?:imageExtensions|imageTypes|boardRequests|boardGoalClears|boardGoalResumes|boardWorkRequests|backgroundManagerRequests|goalReadTool|goalChatTools|goalWorkTools|deferredExecutors|acceptanceWork|maintenanceWork|returningDrafts|reviewOperations|managerReviewOperations|taskOperations|steeringOperations) =|let schedulingAgentWork =|imageTypes\.set\(|ipcMain\.handle\("board:(?:queue|request|stopOrchestrator|answerQuestion|goal|history|readManagerMessages)",)/.test(text)).join("\n"));
@@ -168,7 +178,7 @@ function fixture(t: TestContext) {
     get quotaWait() { return quotaPaused ? {} : undefined; },
     boardBudgetFailure: () => undefined, boardCodexBudget: () => undefined, commonCodexBalance: () => undefined,
     saveDailyUsage: () => {},
-    dailyBudgetInterruption,
+    CodexQuotaExceeded, CodexResponseTimeout, dailyBudgetInterruption, routingRetryDelayMs,
     usageWriter: (_project: string, write: UsageWriter) => write,
     quotaInterruption: new Error("Fixture quota pause"), refreshQuota: async () => [],
     currentActiveGoal: activeManagerGoal, currentManagerGoal: managerGoalState, managerGoalBinding,
@@ -176,6 +186,7 @@ function fixture(t: TestContext) {
     normalizeGoalRules, readIterativeGoal, saveIterativeGoal,
     applicationUpdates, applicationUpdateTools, updateOwner: undefined, updateProject: undefined,
     scheduleAutoBoard: () => {}, scheduleDraftDiscussions: () => {}, scheduleLimitChat: () => {},
+    boardIsVisible, OwnerNotifications, syncTrayMenu: () => {},
     activeRunSummary, discussionActivityByTask: new Map(), runActivityByTask: new Map(), replyingTasks: new Set(), projectLabels: () => [], recentBoards: [], russian: true, theme: "dark",
     captureFileLink, isFileLink, verifyFileLink, AbortSignal, AbortController, ArrayBuffer, Buffer, Error, basename, dirname, extname, join, mkdtemp, rm, writeFile, maxAttachmentBytes, boardActions, boardInstructions, boardTools, callCli,
     githubReadTool, readBoardGitHub: (cwd: string, args: unknown) => callCli(cwd, ["github-read"], args),
@@ -194,7 +205,9 @@ function fixture(t: TestContext) {
     },
     send() {},
     notifyRunChange() {},
-    rememberTaskCodexThread,
+    rememberTaskCodexThread, matchesDraftDependency, matchesQueuedExecutor, pendingReviewApprovals,
+    migrateBoardProjectRules, locateBoard, withProjectRulesLock, recentBoardNames: new Map(),
+    saveManagerImage, normalizeManagerUnread, stopManagerRecovery, collectProjectUsage: async () => {},
     usageKey,
     tokenUsageQueue: () => ({
       enqueue: (cwd: string, id: string, report: unknown) => callCli(cwd, ["token-usage", id], report),
@@ -305,7 +318,8 @@ function fixture(t: TestContext) {
         "expert_list", "expert_context", "expert_skill", "team_inbox", "team_message", "team_findings",
         "task_review", "task_review_diff", "task_review_artifact", "task_accept", "task_request_changes", "project_git", "project_path", "project_sha256",
       ] : [
-        "expert_list", "expert_context", "expert_skill", "expert_plan", "team_inbox", "team_message", "team_findings",
+        "expert_list", "expert_context", "expert_skill", "expert_plan", "expert_reassess",
+        "team_inbox", "team_message", "team_findings",
         "board_archive_cancelled", "board_auto_queue", "task_cancel", "provider_tools", "task_tool_grant", "task_tool_revoke", "task_set_executor_access", "ask_user", "manager_inbox", "manager_ack", "task_message", "task_start", "task_start_batch", "task_approve", "task_wait", "task_review_queue", "task_review", "task_review_diff",
         "task_review_artifact", "task_accept", "task_request_changes",
         "task_cleanup_status", "task_cleanup", "project_git", "project_git_push",
@@ -466,8 +480,8 @@ function fixture(t: TestContext) {
       const tab = { board: { project }, project };
       const goalActivity: boolean[] = [];
       const managerRuns: ({ phase: string; item?: Partial<RunActivity> } | null)[] = [];
-      const state = { tabs: [tab], active: undefined as unknown, window: {
-        isDestroyed: () => false, isMinimized: () => true, isFocused: () => false,
+      const state = { tabs: [tab], active: {} as unknown, window: {
+        isDestroyed: () => false, isMinimized: () => true, isFocused: () => false, isVisible: () => true,
         restore() {}, show() {}, focus() {}, webContents: {
           send(channel: string, update: { type?: string; goalRunning?: boolean; managerWork?: typeof managerRuns[number] }) {
             if (channel === "chat:update" && update.type === "orchestrator-goal" && update.goalRunning !== undefined) {
@@ -835,11 +849,12 @@ test("acceptance of a converted queue hold dispatches once when a slot opens", {
         const runtime = runInNewContext(dispatcherSource + "\n({ scheduleAutoBoard, autoBoards })", {
           quotaWait: undefined, boardBudgetFailure: () => undefined, applicationUpdates: { installing: false }, closingProjects: new Set(),
           subscriptions: new Map([[f.project, watch]]), isManual, taskReviewMode, usesIndependentReviewer,
-          launchableTasks, nextReadyTask, pendingReviewApprovals, agentSlots: slots, projectIdentity: (project: string) => project,
+          launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals, matchesQueuedExecutor,
+          agentSlots: slots, projectIdentity: (project: string) => project,
           currentActiveGoal: activeManagerGoal, readBoardThread: () => goalId ? { id: goalId } : undefined,
           boardThreadPath: managerGoalBinding, goalMessages, goalQueueCondition, readIterativeGoal, intervalDeadline, iterativeEnabled,
           boardWorkRequests: new Map(), boardRequests: new Map(), backgroundManagerRequests: new Map(),
-          boardGoalResumes: new Set(), boardGoalClears: new Set(), executorBusy: () => false,
+          boardGoalResumes: new Map(), boardGoalClears: new Map(), chatRuns: new Set(), executorBusy: () => false,
           runBoardRequest: () => assert.fail("Dispatch must not need a manager or goal turn"),
           broadcastBoardChat: (_project: string, _event: string, { error }: { error: string }) => { errors.push(error); },
           callCli: (_project: string, args: string[], input: unknown) => f.cli(args, input),
@@ -933,7 +948,9 @@ test("release dispatch rechecks the queue and milestone under the start lock", {
   const runtime = runInNewContext(dispatcherSource + "\n({ scheduleAutoBoard, autoBoards })", {
     quotaWait: undefined, boardBudgetFailure: () => undefined, applicationUpdates: { installing: false }, closingProjects: new Set(),
     subscriptions: new Map([[f.project, watch]]), isManual, taskReviewMode, usesIndependentReviewer,
-    launchableTasks, nextReadyTask, pendingReviewApprovals, agentSlots: slots, projectIdentity: (project: string) => project,
+    launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals, matchesQueuedExecutor,
+    agentSlots: slots, projectIdentity: (project: string) => project,
+    chatRuns: new Set(),
     currentActiveGoal: () => undefined,
     boardWorkRequests: new Map(), boardRequests: new Map(), backgroundManagerRequests: new Map(),
     executorBusy: (_project: string, id: string) => release.has(id),
@@ -1065,7 +1082,8 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
   const runtime = runInNewContext(dispatcherSource + "\n({ scheduleAutoBoard, autoBoards })", {
     applicationUpdates: { installing: false }, quotaWait: undefined, boardBudgetFailure: () => undefined, closingProjects: new Set(),
     subscriptions: new Map([[project, watch]]), isManual, taskReviewMode, usesIndependentReviewer,
-    launchableTasks, nextReadyTask, pendingReviewApprovals, projectIdentity: (key: string) => key,
+    launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals, matchesQueuedExecutor,
+    projectIdentity: (key: string) => key,
     agentSlots: {
       entries: () => executorRelease ? [...slots, executorRelease] : slots,
       available: () => !automationPaused,
@@ -1075,7 +1093,7 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
     goalMessages: () => [], goalQueueCondition, goalEventConditions, goalReserveTarget, iterativeEnabled, intervalDeadline,
     readIterativeGoal: () => state, saveIterativeGoal: (_project: string, next: typeof state) => { state = next; },
     boardWorkRequests: goalWork, boardRequests: new Map(), backgroundManagerRequests: new Map(),
-    boardGoalResumes: new Set(), boardGoalClears: new Set(), executorBusy: () => false,
+    boardGoalResumes: new Map(), boardGoalClears: new Map(), chatRuns: new Set(), executorBusy: () => false,
     broadcastBoardChat: (_project: string, _event: string, { error }: { error: string }) => {
       errors.push(error);
     },
@@ -1352,11 +1370,12 @@ test("manager reveals milestone links before deletion and waits for native confi
     assert.equal(deletes, 0);
     previewSnapshot = result.data.previewSnapshot;
   };
-  assert.ok((await f.run("Delete owner/example milestone #7 and keep its links", async act => {
+  const initialPreview = await f.run("Delete owner/example milestone #7 and keep its links", async act => {
     await preview(act, { keepLinks: true });
     await preview(act, {});
     return { text: "The milestone is linked." };
-  })).ok);
+  });
+  assert.ok(initialPreview.ok, JSON.stringify(initialPreview));
   snapshot = "b".repeat(64);
   linkedCards[0] = { ...linkedCards[0], archived: false };
   assert.ok((await f.run("Keep its links", async act => {

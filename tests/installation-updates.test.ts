@@ -512,6 +512,9 @@ test("quit can retry a locked package and handles vetoes of a confirmed installa
       quitting: false,
       quitPending: false,
       boardUsage: new Map(),
+      collectClosingProjectUsage: async () => {},
+      clearTimeout,
+      commonBudgetPublication: undefined,
       updateBusy: () => scenario === "busy" || (scenario === "busy after close confirmation" && confirmCalls > 0),
       confirmProjectClose: async () => {
         confirmCalls++;
