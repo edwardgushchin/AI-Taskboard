@@ -7126,10 +7126,20 @@ function update(next) {
   }
   if (Array.isArray(next.tabs)) {
     const openProjects = new Map(next.tabs.map(tab => [tab.path, tab.expertCatalogVersion]));
+    const dialogueBusyByProject = new Map(next.activeAgents?.details?.map(board => [board.path, board.managerBusy]));
     for (const [project, view] of boardViews) {
-      if (openProjects.has(project)) continue;
-      view.composer[0]?.dispose?.();
-      boardViews.delete(project);
+      const composer = view.composer[0];
+      if (!openProjects.has(project)) {
+        composer?.dispose?.();
+        boardViews.delete(project);
+        continue;
+      }
+      if (project === next.project) continue;
+      const busy = dialogueBusyByProject.get(project);
+      if (busy === undefined || !composer) continue;
+      // A writer in another process may release the dialogue while this tab is hidden.
+      composer.updateManagerBusy(busy);
+      if (!busy) composer.updateManagerRun(null);
     }
     let refreshExpertNames = false;
     for (const [project, catalog] of taskExpertCatalog) {
