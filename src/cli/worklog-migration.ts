@@ -44,9 +44,11 @@ const spacedClockDate = looseDateSeparator + shortDateField + looseDateSeparator
 // Without separators, use fixed-width numeric fields and require a clock.
 const compactClockDate = looseDateSeparator + "?\\d{2}" + looseDateSeparator +
   "?\\d{2}" + clockSeparator + "?";
+const fourCharacterYear = "(?=[\\da-z]{0,3}\\d)[\\da-z]{4}";
+const delimitedYear = "(?:\\d+|(?=[\\da-z]{0,3}\\d)[\\da-z]{3,4})";
 const damagedDailyDateCandidate = new RegExp(
-  "^(?=[\\da-z]{0,3}\\d)[\\da-z]{4}(?:" + punctuatedClockDate + "|" + spacedClockDate + "|" + compactClockDate +
-    ")\\d{1,2}\\s*(?::|\\.(?=\\s*\\d))", "iu",
+  "^(?:" + delimitedYear + "(?:" + punctuatedClockDate + "|" + spacedClockDate + ")|" +
+    fourCharacterYear + compactClockDate + ")\\d{1,2}\\s*(?::|\\.(?=\\s*\\d))", "iu",
 );
 const dailyClockCandidate = /^\d{1,2}\s*:/;
 const sessionStart = new RegExp(
