@@ -50,6 +50,12 @@ function transcript(name, threadId, started, extras = {}) {
   }
   if (name === "ИСПОЛНИТЕЛЬ") {
     source[0].content.push({ type: "image", url: "data:image/png;base64," + pixel });
+    const turn = uuid(20);
+    source[2].turnId = turn;
+    source.splice(3, 0,
+      { ...source[2], tool: "second", arguments: { index: 2 } },
+      { ...source[2], tool: "third", arguments: { index: 3 }, turnId: uuid(21) },
+    );
   }
   if (name === "ПОМОЩНИК") {
     // Both records have the same text and phase, but each has its own provider ID.
@@ -57,7 +63,8 @@ function transcript(name, threadId, started, extras = {}) {
   }
   const parsed = new Map();
   const entries = source.map((entry, index) => {
-    const item = runActivity(parsed, "item/completed", { item: { ...entry, id: `${name}-${index}` }, threadId },
+    const { turnId, ...payload } = entry;
+    const item = runActivity(parsed, "item/completed", { item: { ...payload, id: `${name}-${index}` }, threadId, turnId },
       at(started + index), true);
     assert.ok(item, `Provider item ${name}/${index} was lost`);
     parsed.set(item.id, item);
@@ -222,6 +229,28 @@ app.whenReady().then(async () => {
     const bytes = image.toPNG();
     assert.ok(bytes.length > 20_000 && bytes.length <= 4 * 1024 * 1024);
     writeFileSync(join(artifacts, name), bytes);
+    return { bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };
+  }
+  async function captureReviewGroup(name, width, sample, open) {
+    await evaluate(`(() => {
+      const log = document.querySelector("${work}");
+      const group = log.querySelector(".chat-run[data-actor=reviewer] .chat-run-group");
+      group.open = ${open};
+      group.querySelector(":scope > summary").focus({ preventScroll: true });
+      const row = group.closest(".chat-run");
+      log.scrollTop += row.getBoundingClientRect().top - log.getBoundingClientRect().top;
+      sheet.scrollTop = 0;
+    })()`);
+    const groupInView = await evaluate(`(() => {
+      const log = document.querySelector("${work}");
+      const group = log.querySelector(".chat-run[data-actor=reviewer] .chat-run-group");
+      const bounds = group.getBoundingClientRect();
+      const viewport = log.getBoundingClientRect();
+      return group.open === ${open} && bounds.top >= viewport.top && bounds.bottom <= viewport.bottom;
+    })()`);
+    assert.equal(groupInView, true, `${sample}: review group is visible in the requested state`);
+    const file = await capture(name, width);
+    (report.artifacts ??= {})[name] = { ...file, width, height: 900, sample, open };
   }
   function recordForDom(item, reviewId) {
     const message = ["userMessage", "agentMessage", "plan"].includes(item.type);
@@ -323,6 +352,26 @@ app.whenReady().then(async () => {
     assert.equal(await evaluate(`document.querySelector("${firstSelector}").open`), false);
     (report.diffGroups ??= {})[sample] = { sourceIds: expected, dom: actual };
   }
+  async function verifyExecutorToolGroup(sample) {
+    const expected = executor.slice(2, 5).map(item => recordForDom(item).id);
+    const actual = await evaluate(`(() => {
+      const groups = [...document.querySelectorAll("${work} > .chat-run .chat-run-group")];
+      const firstId = ${JSON.stringify(expected[0])};
+      const group = groups.find(node => node.querySelector("[data-item]")?.dataset.item === firstId);
+      if (!group) return null;
+      return {
+        ids: [...group.querySelectorAll(":scope > .chat-run-children > [data-item]")].map(node => node.dataset.item),
+        following: group.nextElementSibling?.dataset.item,
+        followingGrouped: group.nextElementSibling?.matches(".chat-run-group"),
+      };
+    })()`);
+    assert.deepEqual(actual, {
+      ids: expected.slice(0, 2),
+      following: expected[2],
+      followingGrouped: false,
+    }, `${sample}: adjacent executor calls group only within one turn`);
+    (report.executorToolGroup ??= {})[sample] = actual;
+  }
   try {
     const page = join(scratch, "fixture.html");
     const html = read("index.html").replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, "").replace(/<link\b[^>]*>/g, "")
@@ -383,6 +432,7 @@ app.whenReady().then(async () => {
       block(names.auxiliary + " · " + uuid(3), auxiliary),
     ];
     await verifyBlocks([...legacyBlocks, ...initialBlocks], "live");
+    await verifyExecutorToolGroup("live");
     const rawSelector = work + " .chat-stage-result .chat-stage-result-raw";
     assert.equal(await evaluate(inWork("Ожидается подтверждение результата")), true);
     assert.equal(await evaluate(`document.querySelector(${JSON.stringify(rawSelector + " pre")}).textContent`), rawStageResult);
@@ -392,13 +442,6 @@ app.whenReady().then(async () => {
       return plan.getBoundingClientRect().right < log.getBoundingClientRect().left && log.scrollWidth <= log.clientWidth + 1;
     })()`), true);
     pass("Живые чаты исполнителя, этапа и помощника. Порядок записей сверён, повторная доставка не удвоила блок. План слева и диалог отдельно.");
-    await evaluate(`(() => {
-      const log = document.querySelector("${work}");
-      const row = [...log.querySelectorAll(".chat-run")].find(node => node.textContent.includes("Задание ИСПОЛНИТЕЛЬ"));
-      log.scrollTop += row.getBoundingClientRect().top - log.getBoundingClientRect().top;
-      sheet.scrollTop = 0;
-    })()`);
-    await capture("live.png", 1440);
 
     const persist = (run, runThreadId, minute) => ({
       at: at(minute), actor: "agent", action: "run-log", runThreadId, durationMs: 600_000, run: parseRunEntries(run),
@@ -467,6 +510,7 @@ app.whenReady().then(async () => {
     await wait(inWork("Итог РЕВЬЮЕР"), "Live reviewer");
     await verifyReviewDiffGroups(activeReview, oldReviews, "live");
     await verifyBlocks(expectedSaved, "withReviewer");
+    await captureReviewGroup("live.png", 1440, "live", false);
     finishReview();
     await review;
     const savedPages = await syncSources();
@@ -478,6 +522,9 @@ app.whenReady().then(async () => {
     await evaluate("showTask(card.id)");
     await wait(inWork("Итог РЕВЬЮЕР"), "Saved reviewer");
     await verifyReviewDiffGroups(activeReview, oldReviews, "reopened");
+    await verifyExecutorToolGroup("reopened");
+    assert.deepEqual(report.executorToolGroup.live, report.executorToolGroup.reopened);
+    pass("У исполнителя два соседних вызова одного хода сгруппированы до и после переоткрытия. Следующий ход показан отдельно.");
     await verifyBlocks(expectedSaved, "saved");
     pass("Соседние вызовы просмотра diff объединены по ходу ревьюера, ошибка учтена. Сообщение, другой ход и отдельный чат разрывают группу. Раскрытие и сворачивание работают до и после переоткрытия.");
     assert.deepEqual(report.chats.saved, report.chats.withReviewer);
@@ -542,17 +589,8 @@ app.whenReady().then(async () => {
       await evaluate('document.querySelector("dialog.image-preview[open]").close()');
       await wait('!document.querySelector("dialog.image-preview")', "Attachment closed");
     }
-    await evaluate(`(() => {
-      const log = document.querySelector("${work}");
-      const group = log.querySelector(".chat-run[data-actor=reviewer] .chat-run-group");
-      group.open = true;
-      group.querySelector(":scope > summary").focus({ preventScroll: true });
-      const row = group.closest(".chat-run");
-      log.scrollTop += row.getBoundingClientRect().top - log.getBoundingClientRect().top;
-      sheet.scrollTop = 0;
-    })()`);
     pass("900 px. Горизонтальной прокрутки карточки нет. Техническое действие раскрывается клавишей Space, вложения из задания и действия открываются из ленты.");
-    await capture("saved.png", 900);
+    await captureReviewGroup("saved.png", 900, "reopened", true);
 
     const anchor = `[...document.querySelectorAll("${work} .chat-run")].find(row => row.textContent.includes("Старый отчёт 4"))`;
     const measure = `${anchor}?.getBoundingClientRect().top - document.querySelector("${work}").getBoundingClientRect().top`;
