@@ -2728,6 +2728,12 @@ test("expert reassessment waits for the current brief and applies new assignment
   assert.equal(next.cwd, started.cwd);
   assert.equal(readFileSync(join(next.cwd, "work.txt"), "utf8"), "Saved during the previous run.");
   assert.equal(next.task.expertTeam.work.stages[0].key, "security-check");
+  const previousStage = assessed.expertTeam.work.stages[0];
+  const reopened: Task = cli(root, ["show", id]);
+  const appliedPlan = reopened.history.findLast(event => event.action === "expert-plan");
+  assert.deepEqual(appliedPlan?.previousStageOutputs, {
+    [previousStage.key]: { names: previousStage.outputs, artifacts: [] },
+  });
   assert.deepEqual(next.task.criteria, incident.criteria);
   assert.equal(next.task.nextExpertWork, undefined);
 });
@@ -5064,10 +5070,19 @@ test("required stage artifacts are pinned to the submitted snapshot and availabl
   const { task: active, worktree } = cli(root, ["start", task.id]);
   const args = { revision: active.revision, key: stage.key, phase: "work", actor: "agent" };
   cli(root, ["expert-stage", task.id], { ...args, state: "running" });
-  const record = { ...args, state: "done", result: "Checked", outputs: { Screen: "screen.local", Scenario: "scenario.local" } };
+  const startedStage = cli(root, ["show", task.id]).history.at(-1).expertStageStart;
+  assert.deepEqual(startedStage.outputSchema, { names: stage.outputs, artifacts: stage.outputs });
+  const scenarioSource = "docs/proof.md";
+  const record = {
+    ...args,
+    state: "done",
+    result: "Checked",
+    outputs: { Screen: "screen.local", Scenario: "docs\\proof.md" },
+  };
   cli(root, ["expert-stage", task.id], { ...record, outputs: { ...record.outputs, Screen: "../screen.png" } }, "INVALID_ARTIFACT_PATH");
-  cli(root, ["expert-stage", task.id], { ...record, outputs: { ...record.outputs, Screen: "scenario.local" } }, "ARTIFACT_OUTPUT_CONFLICT");
+  cli(root, ["expert-stage", task.id], { ...record, outputs: { ...record.outputs, Screen: scenarioSource } }, "ARTIFACT_OUTPUT_CONFLICT");
   cli(root, ["expert-stage", task.id], record);
+  assert.equal(cli(root, ["show", task.id]).history.at(-1).expertStageRun.outputs.Scenario, scenarioSource);
   writeFileSync(join(worktree, "source.txt"), "Visible change\n");
   const preview = () => cli(root, ["preview", task.id]);
   cli(root, ["preview", task.id], undefined, "ARTIFACT_NOT_FOUND");
@@ -5075,9 +5090,10 @@ test("required stage artifacts are pinned to the submitted snapshot and availabl
   cli(root, ["preview", task.id], undefined, "ARTIFACT_NOT_PNG");
   const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
   writeFileSync(join(worktree, "screen.local"), png);
-  writeFileSync(join(worktree, "scenario.local"), "Action produced the expected state");
+  mkdirSync(join(worktree, "docs"));
+  writeFileSync(join(worktree, scenarioSource), "Action produced the expected state");
   const stale = preview();
-  writeFileSync(join(worktree, "scenario.local"), "Action still passes after rechecking");
+  writeFileSync(join(worktree, scenarioSource), "Action still passes after rechecking");
   const submission = { token: stale.token, message: "feat: change visible result", summary: "Verified UI", checks: ["Action passed"] };
   cli(root, ["submit", task.id], submission, "STALE_SNAPSHOT");
   const fresh = preview();

@@ -128,7 +128,8 @@ export interface TaskEvent {
     outputs?: Record<string, string> };
   expertPhase?: "work" | "review";
   expertWorkRecheck?: true;
-  expertStageStart?: { expertName: string; stageTitle: string };
+  previousStageOutputs?: Record<string, StageOutputSchema>;
+  expertStageStart?: { expertName: string; stageTitle: string; outputSchema?: StageOutputSchema };
   expertStageRun?: { phase: "work" | "review"; key: string; state: "running" | "blocked" | "done";
     result?: string; outputs?: Record<string, string>; agentId?: string; sessionId?: string; threadId?: string;
     fallback?: string; targetHead?: string | null };
@@ -210,6 +211,11 @@ export function nextScheduledRun(rule: TaskScheduleRule, after: Date, previous?:
 }
 
 export type SkillCheck = { command: string } | { tool: string; server?: string; arguments?: Record<string, string | number | boolean | null> };
+
+export interface StageOutputSchema {
+  names: string[];
+  artifacts: string[];
+}
 
 export interface ExpertPhase {
   lead?: string | null;

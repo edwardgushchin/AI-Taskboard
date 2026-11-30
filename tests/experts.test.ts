@@ -554,6 +554,38 @@ test("planned work and review enforce stage order, evidence and independent mail
   assert.equal(command("review-approve", decision).history.at(-1).action, "review-approve");
 });
 
+test("replacing a stage keeps its previous output schema under the same key", t => {
+  const f = fixture(t);
+  const oldStage = {
+    ...brief("verify"),
+    outputs: ["Report", "Notes"],
+    artifactOutputs: { Report: "text" },
+  };
+  const newStage = { ...brief("verify"), outputs: ["New report"] };
+  const id = f.run(store => {
+    const task = store.create(createTask(store.allocateId(), { title: "Verify plan replacement" }));
+    const first = createExpertPlan(store, task.id, {
+      revision: task.revision,
+      lead: oldStage.expertId,
+      reason: "Review the original outputs.",
+      stages: [oldStage],
+    }).parent;
+    createExpertPlan(store, task.id, {
+      revision: first.revision,
+      lead: newStage.expertId,
+      reason: "Review the changed outputs.",
+      replace: true,
+      stages: [newStage],
+    });
+    return task.id;
+  });
+  const saved = f.run(store => store.card(id));
+  assert.deepEqual(saved.history.at(-1)?.previousStageOutputs, {
+    verify: { names: ["Report", "Notes"], artifacts: ["Report"] },
+  });
+  assert.deepEqual(saved.expertTeam?.work?.stages[0].outputs, ["New report"]);
+});
+
 test("one native specialist can finish multiple stages but cannot impersonate a different specialization", t => {
   const f = fixture(t);
   const task = f.run(store => {

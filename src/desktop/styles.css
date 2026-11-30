@@ -1024,6 +1024,10 @@ body:has(.sheet[open])::after { position: fixed; inset: 0; z-index: 4; content: 
 .chat-report-details > summary:is(:hover, :focus-visible) { color: var(--text); }
 .chat-report-body { margin-block-start: .5em; }
 .chat-report-body > * + * { margin-block-start: .6em; }
+.chat-stage-result { display: grid; gap: 8px; min-width: 0; }
+.chat-stage-result-outputs { display: grid; gap: 10px; margin: 0; }
+.chat-stage-result-outputs dt { font-weight: 650; }
+.chat-stage-result-outputs dd { margin: 3px 0 0; }
 .chat-text a {
   color: var(--blue); text-decoration: underline transparent; text-underline-offset: 2px;
   transition: text-decoration-color var(--hover-time) ease;
@@ -1134,10 +1138,11 @@ body:has(.sheet[open])::after { position: fixed; inset: 0; z-index: 4; content: 
   --chat-preview-width: 160px;
   --chat-preview-height: 100px;
 }
-.chat-run-item pre {
+:is(.chat-run-item, .chat-stage-result-raw) pre {
   margin: 6px 0 8px 20px; padding: 10px 12px; border-radius: 6px; background: var(--lane); color: var(--text);
   overflow: auto; max-height: 240px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; line-height: 1.5; user-select: text;
 }
+.chat-stage-result-raw pre { margin-inline-start: 0; }
 :is(.task-work, .expert-stage-work) .chat-run-item pre {
   white-space: pre;
   overflow-wrap: normal;

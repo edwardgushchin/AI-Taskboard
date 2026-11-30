@@ -15,7 +15,7 @@ import {
 import type { Repository, Worktree } from "./git.ts";
 import { taskReviewMode, object, record, requireRevision, requireState, taskIdPattern, TaskboardError, text } from "./model.ts";
 import { isManual } from "./manual-board.ts";
-import { requireCurrentExpertPlan, requireExpertPlan, skillProofScope } from "./expert-team.ts";
+import { expertPlanHistory, requireCurrentExpertPlan, requireExpertPlan, skillProofScope } from "./expert-team.ts";
 import { boardActor } from "./tasks.ts";
 import type { Task, TaskGit } from "./model.ts";
 import { directory, exists, locateBoard, readBinary, readJson, removeFile, taskStartInProgress, taskWorkingDirectory, writeJson } from "./storage.ts";
@@ -253,7 +253,7 @@ function saveStart(store: BoardStore, task: Task, lockWaitMs: number, prepareMs:
   const planned = work ? {
     ...task, expertTeam: { ...task.expertTeam, work },
     history: [...task.history, { at: new Date().toISOString(), action: "expert-plan", actor: "manager" as const,
-      expertPhase: "work" as const, text: work.reason }],
+      ...expertPlanHistory(task, "work"), text: work.reason }],
   } : task;
   const updated = record({ ...planned, discussionReturn: undefined, expertLaunchRequested: undefined, nextExpertWork: undefined },
     "start", actor, "in_progress");
