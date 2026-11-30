@@ -743,8 +743,16 @@ export function updateBoardGoal(profile: string, project: string, threadId: stri
 }
 
 export function archiveCodexThread(profile: string, project: string, threadId: string) {
-  return withServer(profile, project, async ({ request, refreshTimeout }) => {
+  return withServer(profile, project, async ({ request: rpc, refreshTimeout }) => {
     refreshTimeout(15_000);
+    async function request<T>(method: string, params: object): Promise<T> {
+      try {
+        return await rpc<T>(method, params);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        throw new Error(method + ": " + message, { cause: error });
+      }
+    }
     const { thread } = await request<{ thread: { id: string; path?: string | null; status?: { type: string } } }>("thread/read", {
       threadId, includeTurns: false,
     });

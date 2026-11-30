@@ -269,6 +269,7 @@ export interface Task {
   codexThreadId?: string;
   codexServiceThreads?: string[];
   codexArchivePending?: string[];
+  codexArchiveRetry?: Record<string, CodexArchiveRetry>;
   goalThreadId?: string;
   managerGoalId?: string;
   managerReadThrough?: number;
@@ -350,9 +351,16 @@ export function boardReviewMode(settings: Pick<BoardSettings, "reviewMode" | "au
   return settings.reviewMode ?? (settings.autoReview === true ? "reviewer" : "human");
 }
 
+export interface CodexArchiveRetry {
+  notBefore: number;
+  delay: number;
+  failure?: string;
+}
+
 export interface ArchiveLink {
   ownerNotices?: { createdAt: string; events: import("./task-messages.ts").TaskNotice[] };
   codexArchivePending?: string[];
+  codexArchiveRetry?: Record<string, CodexArchiveRetry>;
   path: string;
   title: string;
   status: "done" | "cancelled";

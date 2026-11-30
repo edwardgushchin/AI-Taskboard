@@ -5,7 +5,7 @@ import { showAbout } from "./about.ts";
 import { captureFileLink, isFileLink, verifyFileLink } from "../cli/attachment-links.ts";
 import type { FileLink } from "../cli/attachment-links.ts";
 import { CodexQuotaExceeded, CodexRpcRejection, dailyBudgetInterruption, watchCodexQuotaExceeded } from "./codex-rpc.ts";
-import { archiveAcceptedCodexChats, rememberTaskCodexThread } from "./codex-task-archive.ts";
+import { archiveAcceptedCodexChats, createCodexArchiveScheduler, hasDueCodexArchives, rememberTaskCodexThread } from "./codex-task-archive.ts";
 import { confirmedQuota, consumeCodexReset, providerLimitSource, readCodexLimits, type QuotaWait } from "./provider-limits.ts";
 import { BoardCodexUsage, dailyWindow, type CodexBudgetRole } from "./codex-daily-budget.ts";
 import { CommonCodexBudget, parseCommonCodexLimit, unavailableCommonBudget } from "./common-codex-budget.ts";
@@ -2735,28 +2735,21 @@ function scheduleRecurringTasks(now = Date.now()) {
   }
 }
 
-const codexArchiveWork = new Set<string>();
+const dispatchCodexArchives = createCodexArchiveScheduler();
 
 function scheduleCodexArchives() {
+  const now = Date.now();
   for (const [project, watch] of subscriptions) {
     if (closingProjects.has(project)) continue;
     backgroundWorklogArchive(project);
-    if (codexArchiveWork.has(project)) continue;
-    const cards = [...watch.board.tasks, ...watch.board.archived].filter(task =>
-      task.status === "done" && task.codexArchivePending?.length);
-    if (!cards.length) continue;
-    codexArchiveWork.add(project);
-    void (async () => {
-      for (const task of cards) {
-        if (closingProjects.has(project) || executorBusy(project, task.id) || watch.reviewerRuns.has(task.id)) continue;
-        try {
-          await archiveAcceptedCodexChats(app.getPath("userData"), project, task.id);
-        } catch (error) {
-          console.warn("Codex archive deferred for %s: %s", task.id, (error as Error).message);
-        }
-      }
-    })().catch(error => console.warn("Codex archive deferred: %s", (error as Error).message))
-      .finally(() => codexArchiveWork.delete(project));
+    const ids = [...watch.board.tasks, ...watch.board.archived]
+      .filter(task => hasDueCodexArchives(task, now) && !executorBusy(project, task.id) && !watch.reviewerRuns.has(task.id))
+      .map(task => task.id);
+    dispatchCodexArchives(project, ids, async id => {
+      if (subscriptions.get(project) !== watch || closingProjects.has(project) ||
+          executorBusy(project, id) || watch.reviewerRuns.has(id)) return;
+      await archiveAcceptedCodexChats(app.getPath("userData"), project, id);
+    });
   }
 }
 

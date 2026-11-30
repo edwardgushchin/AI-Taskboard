@@ -239,6 +239,7 @@ export function restoreBackup(root: string, id: string, parent: string, now: num
       // Archived cards take their outstanding Codex archive requests from the index.
       for (const entry of Object.values(store.index.archive)) {
         delete entry.codexArchivePending;
+        delete entry.codexArchiveRetry;
       }
       writeJson(join(board, "board.json"), store.index);
       for (const taskId of Object.keys(store.index.tasks)) {
@@ -247,6 +248,7 @@ export function restoreBackup(root: string, id: string, parent: string, now: num
         delete task.acceptanceRepair;
         delete task.discussionReturn;
         delete task.codexArchivePending;
+        delete task.codexArchiveRetry;
         if (task.draftDiscussion?.phase === "queued" || task.draftDiscussion?.phase === "running") {
           delete task.draftDiscussion;
         }
