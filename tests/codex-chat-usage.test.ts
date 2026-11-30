@@ -7,7 +7,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CodexQuotaExceeded, CodexRpcRejection, codexRpc, isCodexQuotaError, stopCodexProcess, turnControl } from "../src/desktop/codex-rpc.ts";
+import { CodexQuotaExceeded, CodexRpcRejection, codexRpc, dailyBudgetInterruption, DesktopRestartInterruption, isCodexQuotaError,
+  stopCodexProcess, turnControl } from "../src/desktop/codex-rpc.ts";
 import { isRoutingDiscoveryFailure } from "../src/desktop/codex-routing-retry.ts";
 import { findQueuedTurn } from "../src/desktop/codex-queued-turn.ts";
 import { test } from "node:test";
@@ -265,7 +266,7 @@ test("task discussion streams task usage before success, provider failure, or a 
     const runtime = runInNewContext(stripTypeScriptTypes(source) + "\n({ replyToTask, reviewWithCodex })", {
       boardProjectRulesPrompt, reviewModeInstruction,
       randomUUID, stopCodexProcess, isRoutingDiscoveryFailure, findQueuedTurn, codexThreadPattern,
-      CodexQuotaExceeded, CodexRpcRejection, isCodexQuotaError, turnControl,
+      CodexQuotaExceeded, CodexRpcRejection, dailyBudgetInterruption, DesktopRestartInterruption, isCodexQuotaError, turnControl,
       executorExpertTools, expertCommands, trackActiveRun, trackProvider, claimDiscussion, spawn, codexRpc, CodexTokenUsage, manualContext: () => "", readBoardSettings: () => ({}), locateBoard: (path: string) => path, responseLanguageInstructions, boardAgentInstructions, boardCodexArgs, managerCodexArgs, providerActions, boardWorklog, worklogReminder, worklogTool, withBoardMcp, process, setTimeout, clearTimeout, runActivity, runLog,
       githubReadTool, leadInstructions, phaseStageReporter, subagentInstructions,
       leadSkillInstructions: async () => [], watchTeamMail: () => () => {},

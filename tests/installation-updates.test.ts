@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { stripTypeScriptTypes } from "node:module";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { isRuntimeRecord, type RuntimeEntry } from "../src/desktop/board-runtime.ts";
@@ -456,7 +457,10 @@ test("quit can retry a locked package and handles vetoes of a confirmed installa
   const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), "utf8");
   const start = source.indexOf('  app.on("before-quit"');
   const end = source.indexOf('  app.on("window-all-closed"', start);
-  assert.ok(start >= 0 && end > start);
+  const shutdown = source.indexOf("async function shutDownDesktop(");
+  const shutdownEnd = source.indexOf("\nif (!app.requestSingleInstanceLock()", shutdown);
+  assert.ok(start >= 0 && end > start && shutdown >= 0 && shutdownEnd > shutdown);
+  const lifecycle = stripTypeScriptTypes(source.slice(shutdown, shutdownEnd)) + source.slice(start, end);
 
   context.mock.method(globalThis, "fetch", async () => Response.json([{ tag_name: candidate.tag }]));
   const scenarios = [
@@ -494,7 +498,7 @@ test("quit can retry a locked package and handles vetoes of a confirmed installa
       assert.equal((await applicationUpdates.install(version, signal())).ok, true);
     }
     let beforeQuit: (() => void) | undefined;
-    runInNewContext(source.slice(start, end), {
+    runInNewContext(lifecycle, {
       app: {
         on(name: string, handler: (event: { preventDefault(): void }) => void) {
           assert.equal(name, "before-quit");
@@ -511,6 +515,7 @@ test("quit can retry a locked package and handles vetoes of a confirmed installa
       ]),
       quitting: false,
       quitPending: false,
+      restartQuiescing: false,
       boardUsage: new Map(),
       collectClosingProjectUsage: async () => {},
       clearTimeout,

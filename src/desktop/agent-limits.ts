@@ -39,7 +39,7 @@ export function parseAgentLimits(value: unknown): AgentLimits | undefined {
   return { executor, manager, reviewer };
 }
 
-function defaultProfile() {
+export function defaultDesktopProfile() {
   const home = homedir();
   const xdg = process.env.XDG_CONFIG_HOME;
   const appData = process.platform === "win32" ? process.env.APPDATA || join(home, "AppData", "Roaming")
@@ -48,7 +48,7 @@ function defaultProfile() {
   return join(appData, desktopAppName);
 }
 
-export function readProfileTaskLimits(profile = defaultProfile()): TaskLimitsPreference | undefined {
+export function readProfileTaskLimits(profile = defaultDesktopProfile()): TaskLimitsPreference | undefined {
   const path = join(profile, "task-limits.json");
   try {
     if (!lstatSync(path).isFile()) return;

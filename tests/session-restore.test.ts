@@ -7,7 +7,7 @@ import ts from "typescript";
 
 const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), "utf8");
 const parsed = ts.createSourceFile("main.ts", source, ts.ScriptTarget.Latest, true);
-const names = new Set(["createWindow", "loadProject", "openProject", "activateTab", "closeTab"]);
+const names = new Set(["createWindow", "loadProject", "readProject", "openProject", "activateTab", "closeTab"]);
 const lifecycle = parsed.statements.filter(node => ts.isFunctionDeclaration(node) && node.name && names.has(node.name.text))
   .map(node => node.getText(parsed)).join("\n");
 
@@ -29,7 +29,7 @@ function fixture(projects = ["slow", "active", "broken"], selected = "active") {
     cliFailure: (code: string, message: string) => ({ ok: false, error: { code, message } }), lang: (v: string) => v,
     bind: (tab: any, board: any) => { tab.board = board; tab.project = board.project; bound.add(tab); },
     unbind: (tab: any) => bound.delete(tab), confirmProjectClose: async () => true, saveSession() {},
-    quitPending: false, collectClosingProjectUsage: async () => {},
+    quitPending: false, restartQuiescing: false, collectClosingProjectUsage: async () => {},
     send: (tab: any) => { const owner = windowStates.get(tab.window.webContents.id); frames.push({
       project: owner.active.project, loading: owner.active.loading, restoring: owner.restoring,
       error: owner.active.error, board: owner.active.board, tabs: Array.from(owner.tabs, (t: any) => t.project),

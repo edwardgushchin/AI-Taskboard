@@ -7,6 +7,14 @@ import { debuglog } from "node:util";
 let onQuotaExceeded: (() => void) | undefined;
 export const dailyBudgetInterruption = new Error("Board Codex budget exhausted");
 
+export class DesktopRestartInterruption extends Error {
+  readonly failures: string[] = [];
+
+  constructor() {
+    super("The desktop is restarting.");
+  }
+}
+
 export function watchCodexQuotaExceeded(listener: () => void) {
   onQuotaExceeded = listener;
 }

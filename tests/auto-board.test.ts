@@ -16,7 +16,7 @@ const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), 
 const parsed = ts.createSourceFile("main.ts", source, ts.ScriptTarget.Latest, true);
 const dispatcherFunctions = ["autoBoardState", "scheduleAutoBoard", "nextDeferredExecutor",
   "launchDeferredExecutor", "resumeDeferredBoardGoal"];
-const dispatcherState = ["autoBoards", "managerNoticeKey", "planNoticeKey", "expertReassessmentRetryDelay"];
+const dispatcherState = ["autoBoards", "managerNoticeKey", "planNoticeKey", "expertReassessmentRetryDelay", "projectClosing", "restartQuiescing"];
 const code = parsed.statements.filter(node => ts.isFunctionDeclaration(node) &&
   dispatcherFunctions.includes(node.name?.text ?? "") ||
   ts.isVariableStatement(node) && node.declarationList.declarations.some(d => ts.isIdentifier(d.name) &&

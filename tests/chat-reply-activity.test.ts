@@ -17,14 +17,14 @@ import { createAgentSlots } from "../src/desktop/agent-limits.ts";
 import type { RuntimeEntry } from "../src/desktop/board-runtime.ts";
 import { matchesQueuedExecutor } from "../src/desktop/board-runtime.ts";
 import { reviewModeConfirmation, reviewModeQuestion, taskChatActions } from "../src/desktop/chat-actions.ts";
-import { CodexQuotaExceeded, dailyBudgetInterruption } from "../src/desktop/codex-rpc.ts";
+import { CodexQuotaExceeded, dailyBudgetInterruption, DesktopRestartInterruption } from "../src/desktop/codex-rpc.ts";
 import { launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
 import { pendingReviewApprovals } from "../src/desktop/automation-delivery.ts";
 
 const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), "utf8");
 const parsed = ts.createSourceFile("main.ts", source, ts.ScriptTarget.Latest, true);
 const names = new Set([
-  "scheduleAgentWork", "schedulingAgentWork", "queuedRecoveryDelay",
+  "scheduleAgentWork", "schedulingAgentWork", "queuedRecoveryDelay", "projectClosing", "restartQuiescing",
   "activeAgents", "stopChat", "beginOperation", "projectOperations", "closingProjects", "frame", "send", "notifyRunChange", "sendChat", "saveTaskTokenUsage", "windowStates", "chatRuns", "replyingTasks",
   "launchingTasks", "runningTasks", "runActivityByTask", "imageExtensions", "imageTypes", "recentBoards", "russian", "theme",
   "discussionActivityByTask", "publishDiscussionActivity",
@@ -66,7 +66,7 @@ function fixture(options: { writeFailure?: boolean; attachmentFailure?: boolean;
     currentManagerGoal: managerGoalState,
     reviewsAcceptanceRepair, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer,
     reviewModeConfirmation, reviewModeQuestion,
-    CodexQuotaExceeded, dailyBudgetInterruption, serialize,
+    CodexQuotaExceeded, dailyBudgetInterruption, DesktopRestartInterruption, serialize,
     quotaWait: undefined, quotaInterruption: new Error("Fixture quota pause"), refreshQuota: async () => [],
     boardCodexBudget: () => undefined, boardBudgetFailure: () => undefined, commonCodexBalance: () => undefined,
     saveDailyUsage: () => {},

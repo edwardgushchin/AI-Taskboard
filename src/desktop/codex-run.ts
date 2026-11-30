@@ -29,7 +29,7 @@ import type { configuredCodex } from "./codex.ts";
 import { requestExecutorAccess } from "./codex-chat.ts";
 import { windowsGuiEvidence } from "./windows-gui.ts";
 import type { CliReply } from "./cli.ts";
-import { CodexMalformedMessage, CodexRpcRejection, codexRpc, dailyBudgetInterruption, stopCodexProcess, turnControl } from "./codex-rpc.ts";
+import { CodexMalformedMessage, CodexRpcRejection, codexRpc, dailyBudgetInterruption, DesktopRestartInterruption, stopCodexProcess, turnControl } from "./codex-rpc.ts";
 import type { AgentControl } from "./codex-rpc.ts";
 import { CodexTokenUsage, type UsageWriter } from "./codex-token-usage.ts";
 import type { TokenUsageReport } from "../cli/token-usage.ts";
@@ -518,10 +518,14 @@ export async function startCodexRun(client: Client, project: string, cwd: string
       await close();
     }
     const budgetStopped = signal?.reason === dailyBudgetInterruption;
+    const restart = signal?.reason instanceof DesktopRestartInterruption ? signal.reason : undefined;
     let terminal = turns.get(turnId);
     const threadId = activeThreadId!;
-    if (!terminal && (budgetStopped || stopRequested) && rolloutPath) {
+    if (!terminal && (budgetStopped || stopRequested || restart) && rolloutPath) {
       terminal = await interruptedTurnInRollout(rolloutPath, threadId, turnId, AbortSignal.timeout(2_000));
+    }
+    if (!terminal && restart) {
+      restart.failures.push("Codex did not confirm that executor turn " + turnId + " had stopped.");
     }
     if (terminal) {
       failure = terminal.status === "completed" ? undefined : {
