@@ -29,8 +29,15 @@ const turnTime = new RegExp(
   "^### (?:(\\d{4}-\\d{2}-\\d{2})T" + times + "(?:[+-]" + times + "|Z)|" + times + ") — ",
 );
 
-type Diary = { path: string; day?: string; part?: number; session?: RegExpExecArray; backup?: string };
+type Diary = { path: string; day?: string; part?: number; session?: RegExpExecArray; backup?: { checksum?: string } };
 type Source = Diary & { blocks: WorklogBlock[]; sha256: string; failed?: true };
+export type WorklogMigrationIssue = {
+  source: string;
+  message: string;
+  reason: "filename" | "format" | "checksum" | "conflict" | "failed";
+  id?: string;
+  code?: string;
+};
 const worktreeRoots = [".worktrees", ".taskboard-worktrees", ".tasks/worktrees"];
 
 function removalKey(project: string, path: string) {
@@ -199,12 +206,18 @@ function removeEmpty(path: string) {
 }
 
 function migrateLocked(project: string, root: string, selected?: string[]) {
-  const issues: { source: string; message: string }[] = [];
-  const attempt = (path: string, action: () => void) => {
+  const issues: WorklogMigrationIssue[] = [];
+  const attempt = <T>(path: string, action: () => T, reason: WorklogMigrationIssue["reason"] = "failed") => {
     try {
-      action();
+      return action();
     } catch (error) {
-      issues.push({ source: relative(project, path), message: (error as Error).message });
+      const source = relative(project, path);
+      const { message, code } = error as NodeJS.ErrnoException;
+      if (error instanceof WorklogConflict) {
+        issues.push({ source, message, reason: "conflict", id: error.id });
+      } else {
+        issues.push({ source, message, reason, code });
+      }
     }
   };
   const backupRoot = join(root, "markdown-backup");
@@ -247,7 +260,7 @@ function migrateLocked(project: string, root: string, selected?: string[]) {
                     throw new Error("Unrecognized Worklog diary filename");
                   }
                   diaries.push({ path, day, part: Number(daily?.[2] ?? 1), session });
-                });
+                }, "filename");
               }
             });
           }
@@ -265,10 +278,16 @@ function migrateLocked(project: string, root: string, selected?: string[]) {
     if (!exists(backupRoot)) return;
     directory(backupRoot);
     for (const name of readdirSync(backupRoot)) {
-      const backup = backupName.exec(name)?.[1];
+      const checksum = backupName.exec(name)?.[1];
       const path = join(backupRoot, name);
-      if (backup) {
-        diaries.push({ path, backup });
+      if (checksum) {
+        diaries.push({ path, backup: { checksum } });
+        continue;
+      }
+      const session = sessionName.exec(name);
+      const day = session?.[1];
+      if (session && day && validDay(day)) {
+        diaries.push({ path, day, session, backup: {} });
         continue;
       }
       const target = temporaryBackupName.exec(name)?.[1];
@@ -278,7 +297,7 @@ function migrateLocked(project: string, root: string, selected?: string[]) {
         paths.push(path);
         temporaryBackups.set(sha256, paths);
       } else if (/\.md(?:\.gz)?$/i.test(name)) {
-        issues.push({ source: relative(project, path), message: "Unrecognized Worklog backup filename" });
+        issues.push({ source: relative(project, path), message: "Unrecognized Worklog backup filename", reason: "filename" });
       }
     }
   });
@@ -290,13 +309,19 @@ function migrateLocked(project: string, root: string, selected?: string[]) {
     attempt(diary.path, () => {
       const bytes = readBinary(diary.path);
       const sha256 = worklogHash(bytes);
-      if (diary.backup && diary.backup !== sha256) throw new Error("Worklog backup checksum mismatch");
-      // When the original exists it is the authoritative description of this copy.
-      if (diary.backup && sourcesByHash.has(sha256)) return;
-      const blocks = parseDiary(diary.path.endsWith(".gz") ? gunzipSync(bytes) : bytes, diary);
+      const checksum = diary.backup?.checksum;
+      if (checksum && checksum !== sha256) {
+        issues.push({ source: relative(project, diary.path), message: "Worklog backup checksum mismatch", reason: "checksum" });
+        return;
+      }
+      // A checksum copy of an original is cleaned up with that original.
+      if (checksum && sourcesByHash.has(sha256)) return;
+      const blocks = attempt(diary.path, () =>
+        parseDiary(diary.path.endsWith(".gz") ? gunzipSync(bytes) : bytes, diary), "format");
+      if (!blocks) return;
       const source: Source = { ...diary, blocks, sha256 };
       sources.push(source);
-      sourcesByHash.add(sha256);
+      if (!diary.backup) sourcesByHash.add(sha256);
       for (const block of blocks) {
         const prior = seen.get(block.id);
         if (!prior) {
@@ -312,7 +337,7 @@ function migrateLocked(project: string, root: string, selected?: string[]) {
     if (!entry.conflict) continue;
     for (const source of entry.owners) {
       source.failed = true;
-      issues.push({ source: relative(project, source.path), message: new WorklogConflict(id).message });
+      issues.push({ source: relative(project, source.path), message: new WorklogConflict(id).message, reason: "conflict", id });
     }
   }
   const report: { source: string; sha256: string; verified: number; removed: boolean }[] = [];
@@ -341,7 +366,7 @@ function migrateLocked(project: string, root: string, selected?: string[]) {
   }
 
   for (const source of sources) {
-    const copy = backups.get(source.sha256);
+    const copy = source.backup ? undefined : backups.get(source.sha256);
     if (source.failed || (!source.backup && !copy?.originals.has(source.path))) continue;
     attempt(source.path, () => {
       if (worklogHash(readBinary(source.path)) !== source.sha256) throw new Error("Worklog diary changed during migration");
@@ -403,7 +428,7 @@ function migrateLocked(project: string, root: string, selected?: string[]) {
 
   for (const paths of temporaryBackups.values()) {
     for (const path of paths) {
-      issues.push({ source: relative(project, path), message: "Worklog backup has no verified original" });
+      issues.push({ source: relative(project, path), message: "Worklog backup has no verified original", reason: "failed" });
     }
   }
   for (const [path, day] of diaryLocks) {

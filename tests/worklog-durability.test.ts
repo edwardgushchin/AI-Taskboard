@@ -432,6 +432,118 @@ test("an older receipt does not skip the legacy snapshot and an orphaned migrati
   ]);
 });
 
+const oldSessionName = "2026-11-12--194800--0123456789ab.md";
+const oldSessionHeader = "# Codex Worklog\n\n- Started: 2026-11-12T19:48:00+03:00\n\n## Timeline\n\n";
+
+function oldSessionTurn(id: string, title: string, stamp = "19:48") {
+  return `### ${stamp} — ${title}\n\nFixture text\n\n<!-- codex-worklog-turn:${id} -->\n`;
+}
+
+test("session-named backups import missing turns and verify existing turns without duplicates", t => {
+  const project = fixture(t);
+  const journal = join(project, ".tasks", "worklog");
+  const backups = join(journal, "markdown-backup");
+  mkdirSync(backups, { recursive: true });
+  const source = join(backups, oldSessionName);
+  const blocks = [
+    { id: "1".repeat(16), day: "2026-11-12", text: oldSessionHeader + oldSessionTurn("1".repeat(16), "Existing turn") },
+    { id: "2".repeat(16), day: "2026-11-12", text: oldSessionTurn("2".repeat(16), "Missing turn") },
+    { id: "3".repeat(16), day: "2026-11-13", text: oldSessionTurn("3".repeat(16), "Dated turn", "2026-11-13T08:00+03:00") },
+  ];
+  const contents = blocks.map(row => row.text).join("\n");
+  writeWorklogBlocks(journal, [blocks[0]!]);
+  writeFileSync(source, contents);
+  writeFileSync(join(backups, worklogHash(contents) + ".md"), contents);
+
+  const result = migrateWorklog(project);
+  assert.equal(result.complete, true);
+  assert.equal(result.months[0]?.added, 2);
+  assert.equal(result.sources.length, 2);
+  assert.ok(result.sources.every(row => row.verified === 3 && row.removed));
+  assert.equal(existsSync(backups), false);
+  assert.deepEqual(readProjectWorklog(project), blocks);
+
+  mkdirSync(backups);
+  writeFileSync(source, contents.replaceAll("\n", "\r\n"));
+  const retry = migrateWorklog(project);
+  assert.equal(retry.complete, true);
+  assert.equal(retry.months[0]?.added, 0);
+  assert.equal(existsSync(source), false);
+  assert.deepEqual(readProjectWorklog(project), blocks);
+  assert.deepEqual(migrateWorklog(project).months, []);
+});
+
+test("session-named backups survive format, identity and SQLite failures until a verified retry", t => {
+  const project = fixture(t);
+  const journal = join(project, ".tasks", "worklog");
+  const backups = join(journal, "markdown-backup");
+  mkdirSync(backups, { recursive: true });
+  const source = join(backups, oldSessionName);
+  const id = "1".repeat(16);
+  const text = oldSessionHeader + oldSessionTurn(id, "Only turn");
+  const block = { id, day: "2026-11-12", text };
+  const invalidSources = [
+    { path: join(backups, oldSessionName.replace("194800", "19x800")), text, reason: "filename" },
+    { path: join(backups, oldSessionName.replace("11-12", "11-31")), text, reason: "filename" },
+    { path: source, text: text.replace("19:48:00", "19:49:00"), reason: "format" },
+    { path: source, text: text.replace(id, id + "x"), reason: "format" },
+    { path: join(backups, "f".repeat(64) + ".md"), text, reason: "checksum" },
+  ];
+  for (const invalid of invalidSources) {
+    writeFileSync(invalid.path, invalid.text);
+    const result = migrateWorklog(project);
+    assert.equal(result.complete, false);
+    assert.equal(result.issues[0]?.reason, invalid.reason);
+    assert.equal(readFileSync(invalid.path, "utf8"), invalid.text);
+    assert.deepEqual(readProjectWorklog(project), []);
+    unlinkSync(invalid.path);
+  }
+
+  const database = writeWorklogBlocks(journal, [block]).path;
+  const conflicts = [
+    text.replace("Fixture text", "Different text"),
+    text.replace("### 19:48", "### 2026-11-13T19:48+03:00"),
+    text.replace("### 19:48", "### 2026-12-01T19:48+03:00"),
+  ];
+  for (const conflict of conflicts) {
+    writeFileSync(source, conflict);
+    const result = migrateWorklog(project);
+    assert.equal(result.complete, false);
+    assert.equal(result.issues[0]?.reason, "conflict");
+    assert.equal(result.issues[0]?.id, id);
+    assert.equal(readFileSync(source, "utf8"), conflict);
+    assert.deepEqual(readProjectWorklog(project), [block]);
+  }
+
+  writeFileSync(source, text);
+  {
+    using db = new DatabaseSync(database);
+    db.prepare("UPDATE blocks SET text = ? WHERE id = ?").run("Damaged row", id);
+    const failed = migrateWorklog(project);
+    assert.equal(failed.complete, false);
+    assert.equal(failed.issues[0]?.reason, "failed");
+    assert.match(failed.issues[0]!.message, /verification failed/);
+    assert.equal(readFileSync(source, "utf8"), text);
+    db.prepare("UPDATE blocks SET text = ? WHERE id = ?").run(text, id);
+  }
+  const retry = migrateWorklog(project);
+  assert.equal(retry.complete, true);
+  assert.equal(retry.months[0]?.added, 0);
+  assert.equal(existsSync(source), false);
+  assert.deepEqual(readProjectWorklog(project), [block]);
+
+  mkdirSync(backups);
+  const sole = {
+    id: "2".repeat(16),
+    day: "2026-11-12",
+    text: oldSessionHeader + oldSessionTurn("2".repeat(16), "Backup is the only copy"),
+  };
+  writeFileSync(source, sole.text);
+  assert.equal(migrateWorklog(project).months[0]?.added, 1);
+  assert.equal(existsSync(source), false);
+  assert.deepEqual(readProjectWorklog(project), [block, sole]);
+});
+
 test("operation facts survive interruption, missing card, restart and delivery failures without raw data", async t => {
   const root = fixture(t);
   const log = boardWorklog(root, "executor", "T-0042");

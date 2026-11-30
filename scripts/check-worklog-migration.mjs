@@ -9,12 +9,14 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { gunzipSync } from "node:zlib";
+import { writeWorklogBlocks } from "../src/cli/worklog-sqlite.ts";
 import { worklogStorage } from "../src/desktop/board-worklog.ts";
 import { runtimeEntries } from "../src/desktop/board-runtime.ts";
 import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import { electronCheck } from "./electron-check.mjs";
 
 const { scratch, artifacts } = electronCheck(import.meta.url, "worklog-migration", 1_500_000);
+const legacyBackups = process.argv.includes("--legacy-backup");
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog, nativeImage } = require("electron");
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -40,6 +42,7 @@ const testedPaths = [
   "src/cli/worklog-sqlite.ts", "src/cli/worktree.ts",
   "src/desktop/board-worklog.ts", "src/desktop/codex-chat.ts", "src/desktop/codex-run.ts", "src/desktop/main.ts",
   "src/desktop/renderer.js", "src/desktop/locales/ru.json", "scripts/check-worklog-migration.mjs",
+  "src/desktop/localization.cjs", "scripts/electron-check.mjs",
 ];
 
 function sourceHashes() {
@@ -335,7 +338,7 @@ function diary(block) {
   return "# Codex Worklog — " + date + "\n\n" + block;
 }
 
-function seed() {
+function seedBoards() {
   for (const [project, name] of [[first, "Смешанная доска"], [second, "Архивная доска"]]) {
     mkdirSync(project, { recursive: true });
     git(project, "init", "--initial-branch=main");
@@ -349,6 +352,10 @@ function seed() {
     const agent = { provider: "codex", model: "worklog-fixture", effort: "medium" };
     cli(project, ["settings"], { name, autoMode: false, reviewMode: "human", executor: agent, reviewer: agent });
   }
+}
+
+function seed() {
+  seedBoards();
   const legacyReady = ready(first, "Восстановить очередь после переноса");
   const legacyStarted = started(first, "Восстановить задачу с рабочей копией");
   const held = ready(first, "Пауза владельца очереди");
@@ -477,6 +484,141 @@ async function saveEvidence(window, filename) {
   }
 }
 
+function sessionCopy(project, day, time, suffix, turns) {
+  const path = join(project, ".tasks", "worklog", "markdown-backup",
+    day + "--" + time.replaceAll(":", "") + "--" + suffix + ".md");
+  const header = "# Codex Worklog\n\n- Started: " + day + "T" + time + "+03:00\n\n## Timeline\n\n";
+  const records = turns.map(({ id, stamp, title }, index) => ({
+    id,
+    day: stamp.slice(0, 10),
+    text: (index === 0 ? header : "") + "### " + stamp + " — " + title + "\n\n" +
+      "An anonymized historical turn.\n\n<!-- codex-worklog-turn:" + id + " -->\n",
+  }));
+  return { path, records, contents: records.map(record => record.text).join("\n") };
+}
+
+function seedLegacyBackups() {
+  seedBoards();
+  const firstCard = ready(first, "Готовая карточка первой доски");
+  const secondCard = ready(second, "Готовая карточка второй доски");
+  cli(first, ["auto-queue"], { revision: 0, hold: [firstCard.id] });
+  const march = "2025-03-01";
+  const firstTurn = { id: "1".repeat(16), stamp: date + "T10:17+03:00", title: "Already in SQLite" };
+  const mixed = sessionCopy(first, date, "10:16:19", "abcdef123456", [
+    firstTurn,
+    { id: "2".repeat(16), stamp: date + "T10:18+03:00", title: "First missing turn" },
+    { id: "3".repeat(16), stamp: date + "T10:20+03:00", title: "Second missing turn" },
+  ]);
+  const conflict = sessionCopy(first, date, "11:16:19", "123456abcdef", [
+    { id: "4".repeat(16), stamp: date + "T11:17+03:00", title: "Mismatching copy" },
+  ]);
+  const savedConflict = { ...conflict.records[0], text: conflict.records[0].text.replace("Mismatching copy", "Saved version") };
+  const unknown = { path: join(first, ".tasks", "worklog", "markdown-backup", date + "--121719--abcdefabcdef.md"),
+    contents: "Unrecognized Markdown in a correctly named legacy copy.\n" };
+  const single = sessionCopy(second, date, "09:16:19", "fedcba123456", [
+    { id: "5".repeat(16), stamp: date + "T09:17+03:00", title: "Committed before interruption" },
+    { id: "6".repeat(16), stamp: march + "T09:18+03:00", title: "Only copy of the March turn" },
+  ]);
+  const hashedText = daily("7".repeat(24), "Record from a SHA-256 backup");
+  const hashedContents = diary(hashedText);
+  const backups = join(second, ".tasks", "worklog", "markdown-backup");
+  const hashed = { path: join(backups, createHash("sha256").update(hashedContents).digest("hex") + ".md"),
+    contents: hashedContents };
+  const badHash = { path: join(backups, "f".repeat(64) + ".md"), contents: hashedContents };
+  put(single.path, single.contents);
+  const migration = new URL("../src/cli/worklog-migration.ts", import.meta.url).href;
+  const interruption = command(node, ["--input-type=module", "-e", `
+    import { DatabaseSync } from "node:sqlite";
+    import { migrateWorklog } from ${JSON.stringify(migration)};
+    const exec = DatabaseSync.prototype.exec;
+    DatabaseSync.prototype.exec = function (sql) {
+      const result = exec.call(this, sql);
+      if (sql === "COMMIT") process.exit(46);
+      return result;
+    };
+    migrateWorklog(process.argv[1]);
+  `, second], scratch);
+  assert.equal(interruption.status, 46, interruption.stdout + interruption.stderr);
+  assert.equal(readFileSync(single.path, "utf8"), single.contents);
+  assert.deepEqual(cli(second, ["worklog-read"], { month }), [single.records[0]]);
+  assert.deepEqual(cli(second, ["worklog-read"], { month: march.slice(0, 7) }), []);
+  check(true, "Actual process interruption after February COMMIT preserves the only named copy and leaves March unwritten.");
+  const impediment = join(second, ".tasks", "worklog", march.slice(0, 7) + ".sqlite");
+  put(impediment, "The March database is temporarily unavailable.\n");
+  for (const file of [mixed, conflict, unknown, hashed, badHash]) {
+    put(file.path, file.contents);
+  }
+  writeWorklogBlocks(join(first, ".tasks", "worklog"), [mixed.records[0], savedConflict]);
+  return { firstCard, secondCard, mixed, conflict, savedConflict, unknown, single, hashed, badHash, impediment,
+    hashedRecord: { id: "7".repeat(24), day: date, text: hashedText } };
+}
+
+async function verifyLegacyBackups(fixture, { window, evaluate, frame, notice, open, errors }) {
+  const read = (project, value = month) => cli(project, ["worklog-read"], { month: value });
+  const expectNotice = phrase => until(async () => (await notice()).includes(phrase), "migration notice: " + phrase);
+  async function close(project) {
+    await evaluate("window.taskboard.closeTab(" + JSON.stringify(project) + ")");
+    await until(() => !globalThis.worklogFixtureWatch().includes(project), "release board watcher: " + project);
+  }
+  async function verifyBoard(project, card, expectedHistory, expectedHold) {
+    await until(async () => {
+      const { board } = await frame();
+      return board?.tasks.some(candidate => candidate.id === card.id && candidate.title === card.title && candidate.status === "ready");
+    }, "ready card on " + project);
+    assert.equal((await frame()).board.worklogMigrationIssue, undefined);
+    assert.equal(await notice(), "");
+    assert.deepEqual(cli(project, ["auto-queue"]).held, expectedHold);
+    assert.deepEqual(read(project), expectedHistory);
+  }
+  const { firstCard, secondCard, mixed, conflict, savedConflict, unknown, single, hashed, badHash, impediment, hashedRecord } = fixture;
+  const firstHistory = [mixed.records[0], savedConflict, ...mixed.records.slice(1)];
+  const secondHistory = [single.records[0], hashedRecord];
+  await open(first);
+  check(window.webContents.getLastWebPreferences().sandbox, "Electron renderer sandbox is enabled.");
+  await expectNotice("Содержимое файла не соответствует поддерживаемому формату Worklog.");
+  assert.equal(readFileSync(unknown.path, "utf8"), unknown.contents);
+  assert.equal(existsSync(mixed.path), false);
+  assert.deepEqual(read(first), firstHistory);
+  check(true, "A valid original-name backup adds both missing turns, preserves the pre-existing turn exactly once, and is removed only after SQLite ID/day/text verification. Unknown Markdown is preserved byte for byte.");
+  renameSync(unknown.path, join(scratch, "preserved-unknown-backup.md"));
+  await expectNotice("Дата или текст записи " + savedConflict.id + " отличаются.");
+  assert.equal(readFileSync(conflict.path, "utf8"), conflict.contents);
+  assert.deepEqual(read(first), firstHistory);
+  check(true, "The Russian conflict notice names the ID. The conflicting copy and the verified SQLite rows keep their original content.");
+  renameSync(conflict.path, join(scratch, "preserved-conflicting-backup.md"));
+  await until(async () => !(await notice()) && migrationStatus(first).complete, "automatic first-board cleanup retry");
+  await verifyBoard(first, firstCard, firstHistory, [firstCard.id]);
+  await open(second);
+  await expectNotice("Контрольная сумма копии не совпадает с SHA-256 в имени файла.");
+  assert.equal(existsSync(hashed.path), false);
+  assert.equal(readFileSync(badHash.path, "utf8"), badHash.contents);
+  assert.deepEqual(read(second), secondHistory);
+  check(true, "The valid SHA-256 backup is verified and removed. A wrongly named SHA-256 copy keeps its bytes and gets a Russian checksum diagnostic.");
+  renameSync(badHash.path, join(scratch, "preserved-bad-checksum.md"));
+  await expectNotice("Один из шагов переноса завершился с ошибкой.");
+  assert.equal(readFileSync(single.path, "utf8"), single.contents);
+  assert.deepEqual(read(second), secondHistory);
+  check(true, "A retry interrupted by an unavailable March database reports a localized failure and preserves the original backup while retaining the committed February turn.");
+  unlinkSync(impediment);
+  await until(async () => !(await notice()) && !existsSync(single.path) && migrationStatus(second).complete,
+    "automatic second-board cleanup retry");
+  await verifyBoard(second, secondCard, secondHistory, []);
+  const march = single.records[1].day.slice(0, 7);
+  assert.deepEqual(read(second, march), [single.records[1]]);
+  check(true, "After retry the warning clears automatically and the only copy of the March turn is recovered with exact ID, day and text.");
+  await close(first);
+  await open(first);
+  await verifyBoard(first, firstCard, firstHistory, [firstCard.id]);
+  await close(second);
+  await open(second);
+  await verifyBoard(second, secondCard, secondHistory, []);
+  assert.deepEqual(read(second, march), [single.records[1]]);
+  assert.deepEqual(errors, []);
+  assert.equal((await frame()).tabs.length, 2);
+  check(true, "Both boards reopen with distinct histories and ready cards, no duplicates, no renderer errors and their original queue states.");
+  await saveEvidence(window, "worklog-legacy-backup.png");
+}
+
 async function run() {
   mkdirSync(profile);
   mkdirSync(appData);
@@ -489,7 +631,7 @@ async function run() {
   app.commandLine.appendSwitch("force-device-scale-factor", "1");
   writeFileSync(join(profile, "appearance.json"), JSON.stringify({ language: "ru", theme: "light" }));
   console.log("Preparing anonymized Git boards.");
-  const fixture = seed();
+  const fixture = legacyBackups ? seedLegacyBackups() : seed();
   const chosen = [];
   let confirmAcceptance;
   dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [chosen.shift()] });
@@ -537,6 +679,10 @@ async function run() {
   await until(() => evaluate("Boolean(window.taskboard && document.querySelector('#app-menu button'))"), "board renderer");
   const viewport = await evaluate("[innerWidth, innerHeight]");
   assert.deepEqual(viewport, [1440, 900]);
+  if (legacyBackups) {
+    await verifyLegacyBackups(fixture, { window, evaluate, frame, notice, open, errors });
+    return;
+  }
   await open(first);
   await until(async () => (await notice()).includes("unknown.md"), "mixed worklog notice");
   check(window.webContents.getLastWebPreferences().sandbox, "Electron renderer sandbox is enabled.");
@@ -824,12 +970,14 @@ function verifyWriteFailure() {
 const testedHashes = sourceHashes();
 void run().then(() => {
   assert.deepEqual(sourceHashes(), testedHashes, "The tested files changed while Electron was running.");
-  writeFileSync(join(artifacts, "worklog-electron.txt"), [
-    "T-0405 / Windows Electron",
-    "Command: node scripts/check-worklog-migration.mjs --artifacts .tasks/qa/T-0405",
+  const task = legacyBackups ? "T-0407" : "T-0405";
+  const mode = legacyBackups ? " --legacy-backup" : "";
+  writeFileSync(join(artifacts, legacyBackups ? "worklog-legacy-backup.txt" : "worklog-electron.txt"), [
+    task + " / Windows Electron",
+    "Command: node scripts/check-worklog-migration.mjs" + mode + " --artifacts .tasks/qa/" + task,
     "Windows " + release() + " / Node host " + command(node, ["--version"], scratch).stdout.trim() +
       " / Electron Node " + process.version + " / Electron " + process.versions.electron + " / Chromium " + process.versions.chrome,
-    "Task base: 3c709aed8553a5442b0cac8e22d9ea357122caf4",
+    "Task base: " + (legacyBackups ? "9448d5d36d27f231088497c91103f5e4ef542eed" : "3c709aed8553a5442b0cac8e22d9ea357122caf4"),
     "Test checkout HEAD: " + git(root, "rev-parse", "HEAD"),
     "SHA-256 of checked-out source bytes at start and completion:",
     ...testedHashes,

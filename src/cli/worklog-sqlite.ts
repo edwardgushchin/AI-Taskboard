@@ -19,8 +19,11 @@ export const worklogMonth = (date = new Date()) => new Intl.DateTimeFormat("sv-S
 }).format(date);
 
 export class WorklogConflict extends Error {
+  readonly id: string;
+
   constructor(id: string) {
     super("WORKLOG_ID_CONFLICT: " + id);
+    this.id = id;
   }
 }
 
