@@ -87,7 +87,7 @@ import { automationDelivery, pendingReviewApprovals } from "./automation-deliver
 import type { AgentRole } from "./agent-limits.ts";
 import { ApplicationUpdates, applicationUpdateTools, prepareWindowsUpdate } from "./installation-updates.ts";
 import { settingsDelivery, syncSettingsNotices } from "./settings-notices.ts";
-import { boardIsVisible, OwnerNotifications, type OwnerNotice } from "./owner-notifications.ts";
+import { boardIsVisible, OwnerNotifications, windowsOwnerNoticeId, windowsOwnerToast, type OwnerNotice } from "./owner-notifications.ts";
 import type { TaskNotice } from "../cli/task-messages.ts";
 
 interface Board {
@@ -285,7 +285,7 @@ function publishOwnerNotifications() {
   for (const { active } of windowStates.values()) send(active);
 }
 
-function showOwnerNotification(notice: Pick<OwnerNotice, "project">, title: string, body: string,
+function showOwnerNotification(notice: { project?: string; id?: string }, title: string, body: string,
     onClick?: () => void, retain = false) {
   let notification: Notification | undefined;
   try {
@@ -298,7 +298,10 @@ function showOwnerNotification(notice: Pick<OwnerNotice, "project">, title: stri
       codexBoard: Boolean(active.board && !isManual(active.board.settings)),
     }));
     if (boardIsVisible(windows, notice.project && projectIdentity(notice.project))) return;
-    const toast = new Notification({ title, body });
+    const options = process.platform === "win32" && onClick
+      ? windowsOwnerToast(notice.id ?? "transient-" + randomUUID(), title, body)
+      : { title, body };
+    const toast = new Notification(options);
     notification = toast;
     if (retain) {
       // Electron's Windows adapter holds a weak reference to the JS object.
@@ -4055,7 +4058,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       if (goal && !approval) publishGoalNotice(t("ui.question_from_the_goal_8b2d2caf") + "\n\n" + view.text);
       broadcastMaintenanceSafe(project, "orchestrator-question", { question: managerQuestion(projectKey)?.view ?? null });
       const boardName = board?.settings.name?.trim() || basename(project);
-      let source: Pick<OwnerNotice, "project"> = { project };
+      let source: { project?: string; id?: string } = { project };
       if (!approval) {
         try {
           source = ownerNotificationStore().boardQuestion(view.id, project, boardName, view.text);
@@ -4066,7 +4069,9 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       }
       const body = view.text.length > 200 ? view.text.slice(0, 199) + "…" : view.text;
       notification = showOwnerNotification(source, t("ui.project_manager_ae7410e8") + boardName, body, () => {
-        if (!approval && "id" in source) return openOwnerNotice(view.id);
+        if (source.id) {
+          return openOwnerNotice(source.id);
+        }
         if (running.question?.view !== view) return;
         const target = [...windowStates.values()].find(({ window, tabs }) => !window.isDestroyed() &&
           tabs.some(tab => tab.board?.project === project));
@@ -7492,6 +7497,15 @@ else {
       void Promise.all(restored.map(state => state.ready)).finally(() => {
         restoringSession = false;
         saveSession();
+      });
+    }
+    if (process.platform === "win32") {
+      // The Start menu activator can dispatch the click without a live Notification object.
+      Notification.handleActivation(activation => {
+        const id = windowsOwnerNoticeId(activation);
+        if (id) {
+          void openOwnerNotice(id);
+        }
       });
     }
     app.on("activate", () => { if (!windowStates.size) createWindow(); });

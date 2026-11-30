@@ -32,6 +32,46 @@ interface SavedNotices {
   unread: OwnerNotice[];
 }
 
+const windowsClickPrefix = "type=click&tag=";
+
+function escapeToastXml(value: string) {
+  return value
+    .replace(/[^\u0009\u000a\u000d\u0020-\ud7ff\ue000-\ufffd\u{10000}-\u{10ffff}]/gu, "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+export function windowsOwnerToast(id: string, title: string, body: string) {
+  const launch = escapeToastXml(windowsClickPrefix + id);
+  return {
+    id,
+    title,
+    body,
+    toastXml: [
+      `<toast launch="${launch}">`,
+      '  <visual>',
+      '    <binding template="ToastGeneric">',
+      `      <text>${escapeToastXml(title)}</text>`,
+      `      <text>${escapeToastXml(body)}</text>`,
+      '    </binding>',
+      '  </visual>',
+      '</toast>',
+    ].join("\n"),
+  };
+}
+
+export function windowsOwnerNoticeId(activation: { type: string; arguments: string }) {
+  if (activation.type !== "click" || !activation.arguments.startsWith(windowsClickPrefix)) {
+    return;
+  }
+  const id = activation.arguments.slice(windowsClickPrefix.length);
+  if (id.length === 36 && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)) {
+    return id;
+  }
+}
+
 export function boardIsVisible(windows: Iterable<{
   focused: boolean;
   visible: boolean;

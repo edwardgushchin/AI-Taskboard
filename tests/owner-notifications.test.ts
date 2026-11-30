@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { TaskEvent } from "../src/cli/model.ts";
 import { taskNoticeHistory } from "../src/cli/task-messages.ts";
-import { boardIsVisible, OwnerNotifications } from "../src/desktop/owner-notifications.ts";
+import { boardIsVisible, OwnerNotifications, windowsOwnerNoticeId, windowsOwnerToast } from "../src/desktop/owner-notifications.ts";
 import { codexLimitSnapshot } from "../src/desktop/provider-limits.ts";
 
 function profile(t: TestContext) {
@@ -13,6 +13,37 @@ function profile(t: TestContext) {
   t.after(() => rmSync(folder, { recursive: true }));
   return () => new OwnerNotifications(join(folder, "notifications.json"));
 }
+
+test("a Windows toast binds native activation to the saved notice and escapes XML text", () => {
+  const id = "a7c3a320-8eb4-4bb2-bf02-fd08996b2592";
+  const title = 'Доска "А & Б"';
+  const body = "T-0001 · <вопрос>\n emoji 🙂 &amp;\u0000";
+  const toast = windowsOwnerToast(id, title, body);
+
+  assert.equal(toast.id, id);
+  assert.equal(toast.title, title);
+  assert.equal(toast.body, body);
+  assert.ok(toast.toastXml.startsWith(`<toast launch="type=click&amp;tag=${id}">`));
+  assert.ok(toast.toastXml.includes("<text>Доска &quot;А &amp; Б&quot;</text>"));
+  assert.ok(toast.toastXml.includes("<text>T-0001 · &lt;вопрос&gt;\n emoji 🙂 &amp;amp;</text>"));
+});
+
+test("Windows activation accepts only a complete saved notice ID on a body click", () => {
+  const id = "a7c3a320-8eb4-4bb2-bf02-fd08996b2592";
+  const args = "type=click&tag=" + id;
+  assert.equal(windowsOwnerNoticeId({ type: "click", arguments: args }), id);
+  assert.equal(windowsOwnerNoticeId({ type: "action", arguments: args }), undefined);
+  for (const malformed of [
+    "",
+    "type=click&tag=transient-" + id,
+    "type=click&tag=z" + id.slice(1),
+    args + "\n",
+    args + "&tag=" + id,
+  ]) {
+    assert.equal(windowsOwnerNoticeId({ type: "click", arguments: malformed }), undefined);
+  }
+  assert.equal(windowsOwnerNoticeId({ type: "click", arguments: args }), id);
+});
 
 test("confirmed resets persist across restart and detect new IDs at any balance", t => {
   const open = profile(t);
