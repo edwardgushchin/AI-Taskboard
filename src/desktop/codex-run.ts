@@ -185,7 +185,8 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   onActivity?: (item: RunActivity, currentTurn: boolean) => void, onTokenUsage?: UsageWriter, signal?: AbortSignal,
   beforeTurn?: (threadId: string, created: boolean) => Promise<void | QueuedTurn>, desktopProfile?: string,
   recoveringThreadId?: string, requireSavedThread = false, onUserMessage?: (clientId: string) => void,
-  linkBeforeTools = false, recoverWriteProbeTurn = false): Promise<Run> {
+  linkBeforeTools = false, recoverWriteProbeTurn = false,
+  onTurnStarting?: (request: { threadId: string; clientId: string }) => void): Promise<Run> {
   signal?.throwIfAborted();
   const fullAccess = task.fullAccess === true;
   const profile = fullAccess ? ":danger-full-access" : taskProfile;
@@ -671,10 +672,12 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     }
     signal?.throwIfAborted();
     const projectRules = recovered ? "" : boardProjectRulesPrompt(project);
+    const clientId = queued?.clientId ?? (onTurnStarting ? randomUUID() : undefined);
+    if (!recovered && clientId) onTurnStarting?.({ threadId, clientId });
     const { turn } = recovered ? { turn: recovered } : await request<{ turn: Turn }>("turn/start", {
       threadId, effort: task.execution?.effort,
       input: [{ type: "text", text: prompt, text_elements: [] }],
-      ...(queued ? { clientUserMessageId: queued.clientId } : {}),
+      ...(clientId ? { clientUserMessageId: clientId } : {}),
       additionalContext: {
         ai_taskboard_worklog: { value: worklogReminder, kind: "application" },
         ...(projectRules ? { ai_taskboard_project_rules: { value: projectRules, kind: "application" } } : {}),

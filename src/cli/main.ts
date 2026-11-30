@@ -1262,9 +1262,19 @@ function run(
     if (input.actor !== "user" || !task.blocked?.executorStopped || updated.status !== "in_progress") {
       throw new TaskboardError("INVALID_TRANSITION", "Only a confirmed executor stop can be resumed through this queue.");
     }
-    if (!deferExecutor(store.location.root, id, { revision: updated.revision }, undefined, true)) {
+    const cwd = task.git?.worktree ?? task.workingDirectory;
+    const pending = {
+      revision: updated.revision,
+      restart: cwd && task.codexThreadId ? { cwd, threadId: task.codexThreadId } : undefined,
+      earlyLaunch: cwd && !task.codexThreadId ? { cwd } : undefined,
+    };
+    if (!deferExecutor(store.location.root, id, pending, undefined, true)) {
       throw new TaskboardError("CHAT_BUSY", "This task already has an active writer.");
     }
+  }
+  if (command === "block" && updated.blocked?.unconfirmedTurn) {
+    const stopped = runtimeEntries(store.location.root).find(entry => entry.task === id && entry.stoppedTurn);
+    if (stopped?.turnRequest) updated.blocked.turnRequest = stopped.turnRequest;
   }
   if (command === "block" && updated.blocked?.executorStopped) {
     const blocked = updated.history.at(-1)!;
@@ -1317,6 +1327,9 @@ function startTask(location: BoardLocation, id: string, input: Record<string, un
   return withTaskStartLock(location, id, startLockWaitMs => {
     const prepared = onBoard(location, (store, lockWaitMs) => {
       const task = store.card(id);
+      if (runtimeEntries(location.root).some(entry => entry.task === id && entry.stoppedTurn)) {
+        throw new TaskboardError("INVALID_TRANSITION", "The stopped Codex turn must be checked before continuing.");
+      }
       if (input.queueExpertPlan === true) {
         const actor = boardActor(input);
         requireState(task, ["ready", "in_progress"]);

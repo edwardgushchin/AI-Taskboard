@@ -9,7 +9,7 @@ import type { Task } from "../src/cli/model.ts";
 import { initializeBoard, locateBoard, onBoard, withLock } from "../src/cli/storage.ts";
 import { cachedTaskLimits, createAgentSlots, readProfileTaskLimits } from "../src/desktop/agent-limits.ts";
 import { projectIdentity } from "../src/desktop/project-tabs.ts";
-import { forgetExecutor, matchesQueuedExecutor, prepareQueuedTurn, queueWriteProbeRetry, recordWriteProbeRetryFailure,
+import { forgetExecutor, matchesQueuedExecutor, prepareQueuedTurn, queueWriteProbeRetry, recordWriteProbeRetryFailure, rememberExecutorTurn,
   runtimeEntries, runtimeTransaction } from "../src/desktop/board-runtime.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 
@@ -85,6 +85,57 @@ test("comments and priority changes retain saved manual executor requests", t =>
   assert.equal(fresh.codexThreadId, codexThreadId);
   assert.equal(fresh.revision, promoted.revision);
   assert.deepEqual(queued(), preserved);
+
+  const stopped = taskCommand(["block", id], {
+    reason: "Executor stopped", condition: "Continue manually", executorStopped: true,
+  });
+  taskCommand(["resume", id], {
+    revision: stopped.revision, actor: "user", reason: "Continue", queueExecutor: true,
+  });
+  const commented = taskCommand(["comment", id], { text: "Comment while waiting for a free slot" });
+  const continuation = queued();
+  assert.ok(continuation && matchesQueuedExecutor(continuation, commented));
+  assert.deepEqual(continuation.restart, { threadId: codexThreadId, cwd: project });
+
+  const slots = createAgentSlots(true);
+  const lease = slots.acquire(project, "executor", undefined, id);
+  assert.ok(lease);
+  const turn = prepareQueuedTurn(project, commented, codexThreadId);
+  assert.ok(turn);
+  const request = { threadId: codexThreadId, clientId: turn.clientId };
+  lease.run(() => rememberExecutorTurn(project, id, request));
+  assert.deepEqual(forgetExecutor(project, id, true), request);
+  lease();
+  assert.ok(queued()?.stoppedTurn);
+  assert.equal(matchesQueuedExecutor(queued()!, commented), false);
+
+  const blocked = taskCommand(["block", id], {
+    reason: "Turn outcome unconfirmed", condition: "Verify the previous turn", unconfirmedTurn: true,
+  });
+  assert.deepEqual(blocked.blocked?.turnRequest, request);
+  assert.equal(queued(), undefined);
+  const resumed = taskCommand(["resume", id], {
+    revision: blocked.revision, actor: "user", reason: "Codex confirmed the previous turn ended",
+  });
+  assert.equal(resumed.status, "in_progress");
+  assert.equal(resumed.blocked, undefined);
+  assert.equal(resumed.codexThreadId, codexThreadId);
+  assert.equal(resumed.workingDirectory, commented.workingDirectory);
+});
+
+test("stopping an executor before dispatch discards its unsent request", t => {
+  const project = mkdtempSync(join(tmpdir(), "taskboard-unsent-executor-"));
+  t.after(() => rmSync(project, { recursive: true, maxRetries: 5 }));
+  initializeInheritingBoard(project);
+  const slots = createAgentSlots(true);
+  const task = { id: "T-0001", revision: 4, status: "in_progress" as const };
+  slots.defer(project, task.id, { revision: task.revision });
+  const lease = slots.acquire(project, "executor", undefined, task.id);
+  assert.ok(lease);
+  assert.ok(prepareQueuedTurn(project, task, "thread"));
+  assert.equal(forgetExecutor(project, task.id, true), undefined);
+  lease();
+  assert.equal(runtimeEntries(project).some(entry => entry.task === task.id), false);
 });
 
 test("write probe retry persists its delay and respects shared slots and cancellation", t => {

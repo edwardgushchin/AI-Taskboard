@@ -18,7 +18,7 @@ import { backgroundWorklogArchive } from "./worklog-background.ts";
 import { activeRunSummary, observeActiveRuns, enableSharedRuns } from "./active-runs.ts";
 import { exhaustExecutorRoutingRetry, forgetExecutor, isRuntimeRecord, matchesQueuedExecutor, prepareQueuedTurn,
   queueExecutorRoutingRetry, queueWriteProbeRetry, recordQueuedTurn, recordWriteProbeRetryFailure,
-  registerRuntime, rememberExecutor, runtimeLocation, runtimeTransaction } from "./board-runtime.ts";
+  registerRuntime, rememberExecutor, rememberExecutorTurn, runtimeLocation, runtimeTransaction } from "./board-runtime.ts";
 import type { RuntimeEntry } from "./board-runtime.ts";
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, Notification, protocol, session, shell, Tray } from "electron";
 import type { IpcMainInvokeEvent, MessageBoxOptions } from "electron";
@@ -1272,8 +1272,20 @@ async function stopChat(project: string, id: string) {
   const active = activeAgents.get(key);
   const launch = launchingTasks.has(key) ? taskOperations.get(key) : undefined;
   if (!active && (launch || agentSlots.entries(project).some(entry => entry.kind === "queue" && entry.task === id))) {
-    forgetExecutor(project, id);
+    if (!launch && executorBusy(project, id)) {
+      return cliFailure("CHAT_BUSY", t("ui.wait_for_the_chat_reply_or_stop_the_agent_first_22c53959"));
+    }
+    const pending = forgetExecutor(project, id, true);
     launch?.controller.abort();
+    if (pending) {
+      await launch?.done;
+      const stopped = await callCli<LaunchState>(project, ["block", id, "--compact"], {
+        unconfirmedTurn: true,
+        reason: t("ui.executor_turn_unconfirmed"),
+        condition: t("ui.write_probe_recovery_condition"),
+      });
+      if (!stopped.ok) return stopped;
+    }
     notifyRunChange(project);
     return { ok: true as const, data: null };
   }
@@ -6539,6 +6551,13 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     if (current.data.status === "blocked" && current.data.blocked?.unconfirmedTurn) {
       return cliFailure("INVALID_TRANSITION", current.data.blocked.condition);
     }
+    if (agentSlots.entries(project).some(entry => entry.task === id && entry.stoppedTurn)) {
+      const condition = t("ui.write_probe_recovery_condition");
+      const blocked = await callCli<LaunchState>(project, ["block", id, "--compact"], {
+        revision: current.data.revision, reason: t("ui.executor_turn_unconfirmed"), condition, unconfirmedTurn: true,
+      });
+      return blocked.ok ? cliFailure("INVALID_TRANSITION", condition) : blocked;
+    }
     if (manual && !newThread && current.data.status === "blocked" && current.data.blocked?.executorStopped) {
       const resumed = await callCli<LaunchState>(project, ["resume", id, "--compact"], {
         revision: revision ?? current.data.revision, actor: "user", queueExecutor: true,
@@ -6818,7 +6837,8 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       pendingReplies.delete(clientId);
       if (!steeredReply || reply.index > steeredReply.index) steeredReply = reply;
       publishReply();
-    }, earlyLaunch && !writeProbeRetry, recoveringWriteProbeTurn));
+    }, earlyLaunch && !writeProbeRetry, recoveringWriteProbeTurn,
+    turnRequest => rememberExecutorTurn(project, id, turnRequest)));
     const { threadId: codexThreadId, completion } = run;
     const directories = new Set<string>();
     let stopRequested = false;

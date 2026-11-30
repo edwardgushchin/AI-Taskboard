@@ -290,7 +290,8 @@ export interface Task {
   discussionReturn?: number;
   reviewReturn?: number;
   childWork?: { key: string; basis: string; id: string }[];
-  blocked?: { reason: string; condition: string; previousStatus?: "draft" | "ready"; retryExecutor?: true; unconfirmedTurn?: true; executorStopped?: true };
+  blocked?: { reason: string; condition: string; previousStatus?: "draft" | "ready"; retryExecutor?: true; unconfirmedTurn?: true; executorStopped?: true;
+    turnRequest?: { threadId: string; clientId: string; turnId?: string } };
   result?: { summary: string; checks: string[]; limitations: string[]; noChanges?: { head: string | null };
     artifactEvidence?: { stage: string; output: string; kind: ArtifactKind; source: string; sha256: string }[];
     qaArtifacts?: { source: string; sha256: string; reused?: true }[] };

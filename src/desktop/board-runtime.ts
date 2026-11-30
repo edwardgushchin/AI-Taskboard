@@ -23,6 +23,8 @@ export interface RuntimeEntry {
   revision?: number;
   linkedThread?: { revision: number; codexThreadId: string };
   turnRequest?: { threadId: string; clientId: string; turnId?: string };
+  turnDispatched?: boolean;
+  stoppedTurn?: true;
   restart?: { threadId: string; cwd: string };
   routingRetryAt?: number;
   routingRetryFailure?: string;
@@ -137,17 +139,40 @@ export function rememberExecutor(project: string, task: QueuedTask, cwd: string,
   });
 }
 
-export function forgetExecutor(project: string, task: string) {
-  runtimeTransaction(project, entries => {
+export function forgetExecutor(project: string, task: string, preserveTurnRequest = false) {
+  return runtimeTransaction(project, entries => {
+    let turnRequest: RuntimeEntry["turnRequest"];
     for (const entry of entries) {
       if (entry.kind !== "slot" || entry.task !== task) continue;
+      turnRequest ??= entry.turnRequest;
       entry.launchStopped = true;
       delete entry.restart;
       delete entry.revision;
       delete entry.newThread;
     }
     const index = entries.findIndex(entry => entry.kind === "queue" && entry.task === task);
+    const queued = entries[index];
+    if (queued?.turnRequest && queued.turnDispatched !== false) {
+      if (!turnRequest || (queued.turnRequest.clientId === turnRequest.clientId && queued.turnRequest.turnId)) {
+        turnRequest = queued.turnRequest;
+      }
+    }
     if (index >= 0) entries.splice(index, 1);
+    if (preserveTurnRequest && turnRequest) {
+      entries.push({ id: "queue:" + task, kind: "queue", owner: 0, task, stoppedTurn: true, turnRequest });
+      return turnRequest;
+    }
+  });
+}
+
+export function rememberExecutorTurn(project: string, task: string, turnRequest: NonNullable<RuntimeEntry["turnRequest"]>) {
+  runtimeTransaction(project, entries => {
+    const slot = entries.find(entry => entry.id === context.getStore() && entry.kind === "slot" && entry.task === task);
+    if (slot?.launchStopped) throw new TaskboardError("INVALID_TRANSITION", "The executor launch was stopped.");
+    if (slot) slot.turnRequest = turnRequest;
+    const queued = entries.find(entry => entry.kind === "queue" && entry.task === task &&
+      entry.turnRequest?.clientId === turnRequest.clientId);
+    if (queued) queued.turnDispatched = true;
   });
 }
 
@@ -181,12 +206,12 @@ export function runtimeEntries(project: string) {
   return liveEntries(readEntries(join(runtimeLocation(project).directory, "runtime.json")));
 }
 
-export type DeferredExecutor = Pick<RuntimeEntry, "continuation" | "quotaPaused" | "newThread" | "reviewReturn" | "earlyLaunch"> & { revision: number };
+export type DeferredExecutor = Pick<RuntimeEntry, "continuation" | "quotaPaused" | "newThread" | "reviewReturn" | "earlyLaunch" | "restart"> & { revision: number };
 
 type QueuedTask = Pick<Task, "id" | "revision" | "status" | "codexThreadId" | "reviewReturn">;
 
 export function matchesQueuedExecutor(entry: RuntimeEntry, task: QueuedTask) {
-  if (entry.kind !== "queue" || entry.task !== task.id || task.status !== "in_progress") return false;
+  if (entry.kind !== "queue" || entry.stoppedTurn || entry.task !== task.id || task.status !== "in_progress") return false;
   if (entry.reviewReturn) return task.reviewReturn !== undefined && entry.revision === task.reviewReturn;
   if (entry.restart) return entry.restart.threadId === task.codexThreadId && (entry.revision ?? Infinity) <= task.revision;
   if (entry.writeProbeRetry) {
@@ -301,6 +326,7 @@ export function prepareQueuedTurn(project: string, task: QueuedTask, threadId: s
     if (!entry) return;
     const previous = entry.turnRequest;
     entry.turnRequest ??= { threadId, clientId: randomUUID() };
+    if (!previous) entry.turnDispatched = false;
     return { ...entry.turnRequest, recover: Boolean(previous) };
   });
 }
@@ -316,6 +342,7 @@ export function deferExecutor(project: string, task: string, pending?: DeferredE
   return runtimeTransaction(project, entries => {
     const index = entries.findIndex(entry => entry.kind === "queue" && entry.task === task);
     const existing = entries[index];
+    if (existing?.stoppedTurn) return false;
     if (pending && existing?.revision === pending.revision) return true;
     if (expectedRevision !== undefined && existing?.revision !== expectedRevision) return false;
     if (onlyIfIdle && entries.some(entry => entry.kind !== "queue" && taskWriterId(entry.task) === task)) return false;
