@@ -225,6 +225,11 @@ void (async () => {
           };
         },
       });
+      const otherCard = cli(["create"], plannedDraft({
+        title: "Другая карточка",
+        description: "Контроль доступа к восстановленному изображению.",
+        execution: settings,
+      }));
       const id = JSON.stringify(activeCard.id);
       const preview = (name, task = id, isReviewer) => evaluate(
         "window.taskboard.runImagePreview(" + task + "," + JSON.stringify(name) + "," + Boolean(isReviewer) + ")",
@@ -232,14 +237,14 @@ void (async () => {
       assert.equal(await preview(file), null);
       await evaluate("showTask(" + id + ")");
       await evaluate("document.querySelector('[aria-controls=task-chat-work]').click()");
-      await evaluate("document.querySelector('.task-work-controls button').click()");
+      await evaluate("document.querySelector('.task-work-controls:not([hidden]) button:not([hidden])').click()");
       await until(() => evaluate("Boolean(document.querySelector('.task-work .chat-run-images button'))"), "restored image tile");
       await evaluate("document.querySelector('.task-work .chat-run-images button').click()");
       await until(() => evaluate("document.querySelector('dialog.image-preview[open] .image-preview-stage img')?.naturalWidth === 1"), "restored image shown");
       assert.equal(await preview(file), expected);
       assert.equal(await preview(localInput), expected);
       assert.equal(await preview(unlisted), null);
-      assert.equal(await preview(file, '"T-9999"'), null);
+      assert.equal(await preview(file, JSON.stringify(otherCard.id)), null);
       assert.equal(await preview(file, id, true), null);
       assert.equal(requests, 1);
       report.fixture = "Electron renderer, preload, IPC and CLI are real. The Codex app-server page is deterministic.";

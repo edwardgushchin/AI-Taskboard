@@ -23,6 +23,7 @@ const at = minute => new Date(Date.UTC(2026, 10, 1, 8, minute)).toISOString();
 const read = name => readFileSync(join(root, "src", "desktop", name), "utf8");
 const session = uuid(10);
 const retrySession = uuid(11);
+const legacySession = uuid(12);
 const pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZ5sAAAAASUVORK5CYII=";
 const longLine = "длиннаястрокабезпробелов".repeat(80);
 const artifactPath = ".tasks/qa/Протокол проверки.md";
@@ -35,8 +36,12 @@ function transcript(name, threadId, started, extras = {}) {
       type: "text", text: `Задание ${name}${name === "СПЕЦИАЛИСТ" ? "\n\n" + longLine.slice(0, 335) : ""}`,
     }] },
     { type: "agentMessage", text: `Первый ответ ${name}`, phase: "commentary" },
-    { type: "mcpToolCall", server: "fixture", tool: "sample", result: { text: `Результат инструмента ${name}` } },
+    { type: "mcpToolCall", server: "fixture", tool: "sample",
+      arguments: { scope: name, selectors: ["состав", "порядок"] },
+      result: { text: `Результат инструмента ${name}`, checks: [1, 2, 3] } },
     { type: "commandExecution", command: `check ${name}`, aggregatedOutput: `Ошибка команды ${name}\n${longLine}`, exitCode: 2 },
+    { type: "reasoning", summary: [`Сводка ${name}`, "Вторая строка сводки."] },
+    { type: "plan", text: `План ${name}` },
     { type: "agentMessage", text: `Итог ${name}`, phase: "final_answer" },
   ];
   if (name === "СПЕЦИАЛИСТ") {
@@ -46,30 +51,53 @@ function transcript(name, threadId, started, extras = {}) {
   if (name === "ИСПОЛНИТЕЛЬ") {
     source[0].content.push({ type: "image", url: "data:image/png;base64," + pixel });
   }
+  if (name === "ПОМОЩНИК") {
+    // Both records have the same text and phase, but each has its own provider ID.
+    source.splice(2, 0, { ...source[1] });
+  }
   const parsed = new Map();
-  return source.map((entry, index) => {
+  const entries = source.map((entry, index) => {
     const item = runActivity(parsed, "item/completed", { item: { ...entry, id: `${name}-${index}` }, threadId },
-      at(started + index * 3), true);
+      at(started + index), true);
     assert.ok(item, `Provider item ${name}/${index} was lost`);
     parsed.set(item.id, item);
     return { ...item, ...extras };
   });
+  const error = runActivity(parsed, "error", { threadId, error: { message: `Ошибка провайдера ${name}` } },
+    at(started + entries.length), true);
+  assert.ok(error);
+  return [...entries, { ...error, ...extras }];
 }
 
 const executor = transcript("ИСПОЛНИТЕЛЬ", uuid(1), 2, { stageSessionId: session });
 const specialist = transcript("СПЕЦИАЛИСТ", uuid(2), 3, { stageSessionId: session, stageChild: true });
 const auxiliary = transcript("ПОМОЩНИК", uuid(3), 4, { stageSessionId: session, stageChild: true });
 const retry = transcript("ПОВТОР", uuid(1), 29, { stageSessionId: retrySession });
+const specialistRetry = transcript("ПОВТОР СПЕЦИАЛИСТА", uuid(2), 22, { stageSessionId: session, stageChild: true });
 const reviewer = transcript("РЕВЬЮЕР", uuid(4), 40);
 const stage = {
   key: "verify", expertId: "desktop-qa", title: "Оценка результата", inputs: [], criteria: [],
   outputs: Object.keys(stageOutputs), artifactOutputs: { "Протокол": "text" }, dependsOn: [],
 };
 const activeStage = {
-  at: at(6), actor: "agent", action: "expert-stage",
+  at: at(4), actor: "agent", action: "expert-stage",
   expertStageRun: { phase: "work", key: stage.key, state: "running", threadId: uuid(1), agentId: uuid(2), sessionId: session },
   expertStageStart: { expertName: "Специалист QA", stageTitle: stage.title,
     outputSchema: { names: Object.keys(stageOutputs), artifacts: ["Протокол"] } },
+};
+const activeRetry = { ...activeStage, at: at(23) };
+const legacyStage = {
+  ...activeStage, at: at(-5),
+  expertStageRun: { ...activeStage.expertStageRun, agentId: uuid(6), sessionId: legacySession },
+};
+const legacyResult = "Архивный итог этапа сохранён в карточке.";
+const legacyOutput = "Архивное подтверждение сохранено дословно.";
+const legacyFinish = {
+  ...legacyStage, at: at(-3),
+  expertStageRun: { ...legacyStage.expertStageRun, state: "done", result: legacyResult, outputs: { "Итог": legacyOutput } },
+};
+const legacyItem = {
+  id: "legacy", type: "agentMessage", title: "", text: "Доступный фрагмент старой попытки", status: "completed", at: at(1),
 };
 const card = {
   id: taskId, title: "Единый ход работы", description: "Проверка полного чата в карточке.",
@@ -78,13 +106,23 @@ const card = {
   expertTeam: { work: { lead: "cross-desktop-developer", stages: [stage] } },
   expertStageStatus: { work: [{ ...stage, state: "running" }] },
   history: [
+    legacyStage,
+    legacyFinish,
     { at: at(0), actor: "agent", action: "start" },
     { at: at(1), actor: "agent", action: "run-log", runThreadId: uuid(5), durationMs: 3000,
-      run: [{ id: "legacy", type: "agentMessage", title: "", text: "Доступный фрагмент старой попытки", status: "completed", at: at(1) }] },
+      run: [legacyItem] },
     activeStage,
     { at: at(21), actor: "user", action: "chat", text: "Отдельный вопрос владельца" },
   ],
 };
+const names = {
+  specialist: "Специалист QA · Оценка результата",
+  executor: "Исполнитель",
+  auxiliary: "Агент",
+  reviewer: "Ревьюер",
+};
+const issue = "Часть событий этой попытки недоступна. В журнале показаны сохранившиеся записи.";
+const rowNumber = event => card.history.indexOf(event) + 1;
 const report = { results: [], chats: {} };
 function pass(result) {
   report.results.push(result);
@@ -137,6 +175,7 @@ app.whenReady().then(async () => {
     }
     await evaluate(`window.stageHistory = ${JSON.stringify(readStageRunHistory(project, taskId))};
       window.reviewPages = ${JSON.stringify(pages)}; void 0;`);
+    return pages;
   }
   async function publish(type, items) {
     await evaluate(`updateChat({ project: frame.project, id: card.id,
@@ -150,41 +189,76 @@ app.whenReady().then(async () => {
     assert.ok(bytes.length > 20_000 && bytes.length <= 4 * 1024 * 1024);
     writeFileSync(join(artifacts, name), bytes);
   }
-  const tokens = name => [
-    `Задание ${name}`, `Первый ответ ${name}`, `Результат инструмента ${name}`, `Ошибка команды ${name}`,
-    ...(name === "СПЕЦИАЛИСТ" ? ["evidence.png"] : []), `Итог ${name}`,
-  ];
-  async function verifyBlocks(names, sample) {
+  function recordForDom(item, reviewId) {
+    const message = ["userMessage", "agentMessage", "plan"].includes(item.type);
+    const metadata = {
+      id: (message ? "message:" : "item:") + (reviewId ? reviewId + ":" + item.threadId + ":" : "") + item.id,
+      title: item.title,
+      text: item.text,
+      at: ["userMessage", "agentMessage"].includes(item.type) ? item.at : null,
+      attachments: item.inputImages?.map((image, index) => image.path ?? `${index + 1}.png`) ??
+        (item.type === "imageView" ? [JSON.parse(item.text).path] : []),
+      state: message || item.type === "error" ? null : item.status,
+    };
+    return metadata;
+  }
+  function block(author, items, { incomplete = false, reviewId, fallback = [] } = {}) {
+    const records = items.map(item => recordForDom(item, reviewId));
+    if (incomplete) {
+      records.unshift({ id: "item:incomplete-history", title: "", text: issue, at: null, attachments: [], state: null });
+    }
+    return { author, records, fallback };
+  }
+  async function verifyBlocks(expected, sample) {
     await evaluate(`window.checkedDetails = [...document.querySelectorAll("${work} .chat-run details")].filter(detail => !detail.open);
       checkedDetails.forEach(detail => { detail.open = true; }); void 0;`);
     await settle();
-    const rows = await evaluate(`[...document.querySelectorAll("${work} > .chat-run:not([hidden])")].map(row => ({
-      text: row.textContent, author: row.querySelector(".chat-author")?.textContent
-    }))`);
-    await evaluate("checkedDetails.forEach(detail => { detail.open = false; }); delete window.checkedDetails; void 0");
-    let previousRow = -1;
-    for (const name of names) {
-      const markers = tokens(name);
-      const matches = rows.flatMap(({ text }, index) => text.includes(markers[0]) ? [index] : []);
-      assert.equal(matches.length, 1, `${sample}: prompt ${name} must appear once`);
-      const [index] = matches;
-      assert.ok(index > previousRow, `${sample}: chats must follow start time`);
-      previousRow = index;
-      const row = rows[index];
-      assert.ok(row.author?.trim(), `${sample}: missing author for ${name}`);
-      let prior = -1;
-      for (const marker of markers) {
-        const position = row.text.indexOf(marker);
-        assert.ok(position > prior, `${sample}: ${name}, missing or out of order: ${marker}`);
-        if (marker !== "evidence.png" && marker !== "Итог СПЕЦИАЛИСТ") {
-          assert.equal(row.text.indexOf(marker, position + marker.length), -1, `${sample}: duplicate record ${marker}`);
-        }
-        assert.ok(rows.every((item, rowIndex) => rowIndex === index || !item.text.includes(marker)),
-          `${sample}: mixed or duplicated item ${marker}`);
-        prior = position;
+    const rows = await evaluate(`(() => {
+      const paragraphs = node => [...node.querySelectorAll(":scope > p")].map(paragraph => paragraph.textContent).join("\\n\\n");
+      function record(node) {
+        const text = node.querySelector(".chat-stage-result-raw pre")?.textContent ??
+          node.querySelector(".chat-run-output")?.textContent ??
+          (node.matches(".chat-text") ? paragraphs(node) :
+            node.querySelector(":scope > .chat-text") ? paragraphs(node.querySelector(":scope > .chat-text")) : node.textContent);
+        const attachments = [...node.querySelectorAll(".chat-attachment")].map(button => button.dataset.path ?? button.textContent.trim());
+        return {
+          id: node.dataset.item,
+          title: node.querySelector(":scope > .chat-run-command")?.textContent ?? "",
+          text,
+          at: node.querySelector(":scope > time")?.dateTime ?? null,
+          attachments,
+          state: node.dataset.state ?? null,
+        };
       }
-      (report.chats[sample] ??= []).push({ name, author: row.author, orderedSourceItems: markers });
+      return [...document.querySelectorAll("${work} > .chat-run:not([hidden])")].map(row => {
+        const items = [...row.querySelectorAll(":scope > [data-item]")];
+        const stageFallback = items.filter(node => node.matches(".chat-stage-result-saved"));
+        return {
+          author: row.querySelector(":scope > .chat-author")?.textContent,
+          records: items.filter(node => !stageFallback.includes(node)).map(record),
+          fallback: stageFallback.flatMap(node => [...node.querySelectorAll("p, dt, dd")]
+            .filter(part => !part.querySelector("p, dt, dd")).map(part => part.textContent)),
+        };
+      });
+    })()`);
+    await evaluate("checkedDetails.forEach(detail => { detail.open = false; }); delete window.checkedDetails; void 0");
+    assert.deepEqual(rows.map(row => row.author), expected.map(row => row.author), `${sample}: exact author and chat order`);
+    for (const [index, row] of rows.entries()) {
+      const expectedRow = expected[index];
+      assert.deepEqual(row.records.map(item => item.id), expectedRow.records.map(item => item.id),
+        `${sample}: all record identities in ${row.author}`);
+      for (const [position, item] of row.records.entries()) {
+        assert.deepEqual(item, expectedRow.records[position], `${sample}: full content of ${item.id}`);
+      }
+      assert.deepEqual(row.fallback, expectedRow.fallback, `${sample}: archived result in ${row.author}`);
     }
+    const summary = blocks => blocks.map(row => ({
+      ...row,
+      records: row.records.map(({ text, ...record }) => ({
+        ...record, textLength: text.length, textSha256: createHash("sha256").update(text).digest("hex"),
+      })),
+    }));
+    report.chats[sample] = { source: summary(expected), dom: summary(rows) };
   }
   try {
     const page = join(scratch, "fixture.html");
@@ -233,7 +307,19 @@ app.whenReady().then(async () => {
       ["Диалог", "Ход работы"]);
     assert.equal(await evaluate(inWork("Отдельный вопрос владельца")), false);
     assert.equal(await evaluate('document.querySelector("#task-chat-dialogue").textContent.includes("Отдельный вопрос владельца")'), true);
-    await verifyBlocks(["ИСПОЛНИТЕЛЬ", "СПЕЦИАЛИСТ", "ПОМОЩНИК"], "live");
+    const legacyBlocks = [
+      block(names.specialist + " · #" + rowNumber(legacyStage), [], {
+        incomplete: true,
+        fallback: [legacyResult, "Итог", legacyOutput],
+      }),
+      block(names.executor + " · #4", [legacyItem], { incomplete: true }),
+    ];
+    const initialBlocks = [
+      block(names.executor, executor),
+      block(names.specialist + " · #" + rowNumber(activeStage), specialist),
+      block(names.auxiliary + " · " + uuid(3), auxiliary),
+    ];
+    await verifyBlocks([...legacyBlocks, ...initialBlocks], "live");
     const rawSelector = work + " .chat-stage-result .chat-stage-result-raw";
     assert.equal(await evaluate(inWork("Ожидается подтверждение результата")), true);
     assert.equal(await evaluate(`document.querySelector(${JSON.stringify(rawSelector + " pre")}).textContent`), rawStageResult);
@@ -251,21 +337,41 @@ app.whenReady().then(async () => {
     })()`);
     await capture("live.png", 1440);
 
-    journal.close();
     const persist = (run, runThreadId, minute) => ({
       at: at(minute), actor: "agent", action: "run-log", runThreadId, durationMs: 600_000, run: parseRunEntries(run),
     });
+    const firstRun = persist([...executor, ...specialist, ...auxiliary, ...specialistRetry], uuid(1), 33);
+    const retriedRun = persist(retry, uuid(1), 38);
+    const finish = { ...activeStage, at: at(20), expertStageRun: { ...activeStage.expertStageRun, state: "done", outputs: stageOutputs } };
+    for (const entry of [...specialistRetry, specialistRetry[2]]) journal.record(entry);
+    card.revision += 1;
+    card.history.push(finish, activeRetry);
+    await syncSources();
+    await evaluate(`window.card = ${JSON.stringify(card)}; showTask(card.id)`);
+    await publish("run", [...executor, ...specialist, ...auxiliary, ...specialistRetry, specialistRetry[2]]);
+    await wait(inWork("Итог ПОВТОР СПЕЦИАЛИСТА"), "Live repeat of the same specialist");
+    const secondStageBlock = block(names.specialist + " · #" + rowNumber(activeRetry), specialistRetry);
+    await verifyBlocks([...legacyBlocks, ...initialBlocks, secondStageBlock], "liveRetrySameSpecialist");
+    pass("Повтор этапа с тем же ID специалиста и сеанса показан отдельным блоком. Оба задания и все записи остались в своих попытках.");
+    journal.close();
+    const stored = readStageRunHistory(project, taskId).work;
+    assert.deepEqual(stored, [...executor, ...specialist, ...auxiliary, ...specialistRetry]);
+    const recordKey = record => JSON.stringify([record.threadId, record.id]);
+    const storedById = new Map(stored.map(record => [recordKey(record), record]));
+    const fromStored = items => items.map(item => storedById.get(recordKey(item)));
     card.status = "review";
     card.revision += 1;
     card.expertStageStatus.work[0].state = "done";
     card.history.push(
-      { ...activeStage, at: at(20), expertStageRun: { ...activeStage.expertStageRun, state: "done", outputs: stageOutputs } },
-      persist([...executor, ...specialist, ...auxiliary], uuid(1), 26),
-      persist(retry, uuid(1), 43),
+      { ...activeRetry, at: at(32), expertStageRun: { ...activeRetry.expertStageRun, state: "done" } },
+      firstRun,
+      retriedRun,
       { at: at(39), actor: "agent", action: "submit" },
     );
+    const oldReviewItems = [];
     for (let index = 0; index < 10; index++) {
       const item = { ...reviewer[1], id: "old-review-" + index, text: "Старый отчёт " + index };
+      oldReviewItems.push(item);
       await withReviewerChat(project, taskId, () => {}, update => Promise.resolve(update([item])),
         undefined, card.history.length, undefined, Date.parse(at(41 + index)));
     }
@@ -273,27 +379,46 @@ app.whenReady().then(async () => {
       update([...reviewer, reviewer[2]]);
       await new Promise(resolve => { finishReview = resolve; });
     }, undefined, card.history.length, undefined, Date.parse(at(52)));
-    await syncSources();
+    const livePages = await syncSources();
+    const activeReview = livePages.latest.attempts.at(-1);
+    assert.deepEqual(activeReview.items, reviewer);
+    const reviewNumber = livePages.latest.boundaries.findIndex(attempt => attempt.id === activeReview.id) + 1;
+    const oldReviews = livePages.latest.attempts.slice(0, -1);
+    assert.deepEqual(oldReviews.flatMap(attempt => attempt.items), oldReviewItems.slice(1));
+    const oldReviewBlocks = oldReviews.map((attempt, index) =>
+      block(names.reviewer + " · #" + (index + 2), [oldReviewItems[index + 1]], { reviewId: attempt.id, incomplete: true }));
+    const expectedSaved = [
+      ...legacyBlocks,
+      block(names.executor + " · #" + rowNumber(firstRun), fromStored(executor)),
+      block(names.specialist + " · #" + rowNumber(activeStage), fromStored(specialist)),
+      block(names.auxiliary + " · " + uuid(3), fromStored(auxiliary)),
+      block(names.specialist + " · #" + rowNumber(activeRetry), fromStored(specialistRetry)),
+      block(names.executor + " · #" + rowNumber(retriedRun), retriedRun.run),
+      ...oldReviewBlocks,
+      block(names.reviewer + " · #" + reviewNumber, reviewer, { reviewId: activeReview.id }),
+    ];
     await evaluate(`window.card = ${JSON.stringify(card)}; frame.runActivity = {}; showTask(card.id)`);
     await wait(inWork("Итог РЕВЬЮЕР"), "Live reviewer");
-    await verifyBlocks(["ИСПОЛНИТЕЛЬ", "СПЕЦИАЛИСТ", "ПОМОЩНИК", "ПОВТОР", "РЕВЬЮЕР"], "withReviewer");
+    await verifyBlocks(expectedSaved, "withReviewer");
     finishReview();
     await review;
-    await syncSources();
+    const savedPages = await syncSources();
+    assert.deepEqual(savedPages.latest.attempts.at(-1).items, reviewer);
     await publish("reviewer-chat");
     await settle();
     await evaluate('byId("close-sheet").click(); void 0');
     await settle();
     await evaluate("showTask(card.id)");
     await wait(inWork("Итог РЕВЬЮЕР"), "Saved reviewer");
-    await verifyBlocks(["ИСПОЛНИТЕЛЬ", "СПЕЦИАЛИСТ", "ПОМОЩНИК", "ПОВТОР", "РЕВЬЮЕР"], "saved");
+    await verifyBlocks(expectedSaved, "saved");
     assert.deepEqual(report.chats.saved, report.chats.withReviewer);
-    for (const [index, liveChat] of report.chats.live.entries()) {
-      const savedChat = report.chats.saved[index];
-      assert.equal(savedChat.author.split(" · ")[0], liveChat.author.split(" · ")[0]);
-      assert.deepEqual(savedChat.orderedSourceItems, liveChat.orderedSourceItems);
+    for (const [index, liveChat] of report.chats.liveRetrySameSpecialist.dom.entries()) {
+      const savedChat = report.chats.saved.dom[index];
+      const identity = author => author.replace(/ · #\d+$/, "");
+      assert.equal(identity(savedChat.author), identity(liveChat.author));
+      assert.deepEqual(savedChat.records, liveChat.records);
     }
-    const structured = work + " .chat-stage-result-outputs";
+    const structured = work + " .chat-stage-result:not(.chat-stage-result-saved) .chat-stage-result-outputs";
     assert.equal(await evaluate(inWork("Ожидается подтверждение результата")), false);
     assert.equal(await evaluate(`document.querySelector("${structured}").textContent.includes("Итог СПЕЦИАЛИСТ")`), true);
     assert.equal(await evaluate(`document.querySelector(${JSON.stringify(rawSelector + " pre")}).textContent`), rawStageResult);
@@ -311,7 +436,7 @@ app.whenReady().then(async () => {
     pass("Структурированный итог специалиста ждёт подтверждения, затем показывает значение и открывает файл с пробелом. Исходный JSON раскрывается отдельным действием.");
     assert.equal(await evaluate(inWork("Доступный фрагмент старой попытки")), true);
     assert.match(await evaluate(`document.querySelector("${work}").textContent`), /утрачен|неполна|превысил.*лимит|сохранившиеся/i);
-    pass("Сохранённые чаты, повтор на той же ветке и журнал ревью. Состав, авторы и исходный порядок совпали после повторного открытия. У старой попытки есть предупреждение.");
+    pass("Весь состав, авторство, идентификаторы и полное содержимое DOM сверены с журналами до и после переоткрытия. Старый этап показал уведомление о пробеле, сохранённый итог и выход.");
 
     window.setContentSize(900, 900);
     await settle();
@@ -357,6 +482,12 @@ app.whenReady().then(async () => {
     await wait(inWork("Старый отчёт 0"), "Earlier reviews");
     const after = await evaluate(measure);
     assert.ok(Math.abs(before - after) < 4, `Pagination shifted anchor: ${before} to ${after}`);
+    const olderReview = savedPages[savedPages.latest.before].attempts[0];
+    assert.deepEqual(olderReview.items, [oldReviewItems[0]]);
+    const allSavedBlocks = [...expectedSaved];
+    allSavedBlocks.splice(allSavedBlocks.length - oldReviewBlocks.length - 1, 0,
+      block(names.reviewer + " · #1", olderReview.items, { reviewId: olderReview.id, incomplete: true }));
+    await verifyBlocks(allSavedBlocks, "savedAfterPagination");
     pass(`Подгрузка более раннего ревью сохранила якорь чтения. Смещение ${Math.abs(before - after)} px.`);
 
     const rendererPid = contents.getOSProcessId();
@@ -413,7 +544,9 @@ app.whenReady().then(async () => {
       const hash = createHash("sha256").update(path.endsWith(".ttf") ? bytes : bytes.toString("utf8").replaceAll("\r\n", "\n"));
       return [path, hash.digest("hex")];
     }));
-    report.scope = "Windows Electron с sandbox. Источник провайдера и IPC подменены управляемой фикстурой; хранилища SQLite и этапа реальные. Linux, macOS и внешний провайдер не запускались.";
+    report.scope = "Windows Electron с sandbox. Управляемые записи провайдера, настоящий renderer, реальные хранилища SQLite и этапа. "
+      + "Локальное изображение восстановленного запуска через штатный IPC проверяется отдельным сценарием. "
+      + "Linux, macOS и внешний провайдер не запускались.";
     writeFileSync(join(artifacts, "report.json"), JSON.stringify(report, null, 2) + "\n");
     if (keepArtifacts) console.log("Saved live.png, saved.png, report.json");
     window.destroy();
