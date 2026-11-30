@@ -24,6 +24,7 @@ const report = [];
 const requests = [];
 const events = [];
 const inspections = [];
+const preparation = [];
 const time = () => performance.now();
 const picture = "iVBORw0KGgoAAAANSUhEUgAAABQAAAAUCAIAAAAC64paAAAALElEQVR4nGOQy5hFNmIYHJpv//hPEOHTjN+qYasZT1CNOnvU2RTlKlIRRZoBOXg/kxLBIeQAAAAASUVORK5CYII=";
 const screenshot = "manager-dialogue-queue.png";
@@ -36,6 +37,9 @@ const idle = "Вопрос в свободном диалоге";
 const interrupted = "Реплика с изображением перед временным сбоем";
 const recovered = "Ответ восстановлен из истории провайдера";
 const fixtureThread = "10000000-0000-4000-8000-000000000041";
+const goalThread = "10000000-0000-4000-8000-000000000042";
+const goalPrompt = "Активная цель для проверки очереди";
+let screenshotHash;
 const evaluate = (window, source) => window.webContents.executeJavaScript(source);
 
 function pass(message) {
@@ -105,13 +109,27 @@ function installFixture() {
   const providerImport = "readManagerTurn, readTaskRunHistory, replyToBoard, replyToTask";
   const providerLimits = 'readCodexLimits(app.getPath("userData"))';
   const pollBody = /setInterval\(\(\) => \{\r?\n      updateCommonBudget\(\);\r?\n      retryBudgetImport\(\);/;
+  const settingsRead = 'const settings = await callCli<BoardSettings>(board.project, ["settings"]);';
+  const prepareAttachments = "const attachments = await prepareBoardAttachments(queued ? queuedFiles(queued) : files, scratch);";
   assert.ok(original.includes(providerImport) && original.includes(providerLimits) && pollBody.test(original),
     "Найдены подменяемые границы стенда");
+  assert.ok(original.includes(settingsRead) && original.includes(prepareAttachments),
+    "Найдены границы подготовки запроса");
   const source = original
     .replace(providerImport, "readTaskRunHistory, replyToTask")
     .replace(providerLimits, "globalThis.queueProviderLimits()")
     .replace(pollBody, match => match.replace("updateCommonBudget();",
       "if (globalThis.suspendQueuePoll) return;\n      updateCommonBudget();"))
+    .replace(settingsRead, [
+      'globalThis.queuePreparation(queued?.id, "settings:start");',
+      settingsRead,
+      'globalThis.queuePreparation(queued?.id, "settings:end");',
+    ].join("\n"))
+    .replace(prepareAttachments, [
+      'globalThis.queuePreparation(queued?.id, "attachments:start");',
+      prepareAttachments,
+      'globalThis.queuePreparation(queued?.id, "attachments:end");',
+    ].join("\n"))
     .replaceAll("import.meta.url", JSON.stringify(sourceUrl.href))
     .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, sourceUrl).href));
   const instrumentation = `
@@ -163,6 +181,13 @@ async function releasedAfter(request) {
   "снятие блокировки после ответа «" + request.prompt + "»");
 }
 
+function preparationReport(id, since) {
+  return preparation
+    .filter(step => step.id === id && step.at >= since)
+    .map(step => step.phase + "=" + (step.at - since).toFixed(3) + " мс")
+    .join(", ");
+}
+
 async function measureTransition(window, previous, job, position) {
   const released = await releasedAfter(previous);
   let admitted;
@@ -177,14 +202,23 @@ async function measureTransition(window, previous, job, position) {
     throw error;
   }
   assert.equal(released.busy, false);
-  const next = await eventually(() => requests.find(request => request.id === job.id),
-    "поступление «" + job.draft + "» тестовому провайдеру", 40_000);
+  let next;
+  try {
+    next = await eventually(() => requests.find(request => request.id === job.id),
+      "поступление «" + job.draft + "» тестовому провайдеру", 40_000);
+  } catch (error) {
+    report.push("Запись " + job.id + " захвачена, входа провайдера нет. Подготовка после IPC: " +
+      preparationReport(job.id, released.at));
+    throw error;
+  }
+  assert.equal(next.goalRunning, true, "Цель оставалась активной при входе провайдера");
   const completed = await releasedAfter(next);
   assert.ok(next.at >= admitted.at);
   report.push([
     "Переход " + position + " к «" + job.draft + "».",
     "Предыдущий ответ готов " + previous.respondedAt.toFixed(3) + " мс, writer освобождён к IPC " + released.at.toFixed(3) + " мс.",
     "Захват следующей записи " + admitted.at.toFixed(3) + " мс, через " + (admitted.at - released.at).toFixed(3) + " мс после IPC.",
+    "Подготовка после IPC: " + preparationReport(job.id, released.at) + ".",
     "Вход провайдера " + next.at.toFixed(3) + " мс (" + next.wall + "), через " + (next.at - released.at).toFixed(3) + " мс после IPC.",
     "Ответ готов через " + (next.respondedAt - next.at).toFixed(3) + " мс после входа провайдера.",
     "После этого ответа writer освобождён к IPC за " + (completed.at - next.at).toFixed(3) + " мс от входа провайдера.",
@@ -240,9 +274,26 @@ async function run() {
   symlinkSync(dirname(dirname(require.resolve("electron/package.json"))), join(scratch, "node_modules"), "junction");
   const first = Promise.withResolvers();
   const firstAnswer = Promise.withResolvers();
+  const finishGoal = Promise.withResolvers();
+  let goalProviderPending = false;
 
+  globalThis.queuePreparation = (id, phase) => preparation.push({ id, phase, at: time() });
   globalThis.queueProvider = async (_profile, _project, prompt, images, _action, _tools, _instructions, _signal, session) => {
-    const request = { prompt, images, id: session.messageId, at: time(), wall: new Date().toISOString() };
+    if (session.goal === goalPrompt) {
+      session.save(goalThread);
+      session.onGoalSet();
+      session.onGoal({ objective: goalPrompt, status: "active" });
+      goalProviderPending = true;
+      await finishGoal.promise;
+      goalProviderPending = false;
+      session.onGoal({ objective: goalPrompt, status: "complete" });
+      return { text: "Цель завершена", model: "Queue fixture" };
+    }
+    const request = {
+      prompt, images, id: session.messageId, at: time(), wall: new Date().toISOString(),
+      goalRunning: goalProviderPending && runtimeEntries(board)
+        .some(entry => entry.task === "manager:context" && entry.state?.goalRunning),
+    };
     requests.push(request);
     session.onControl({ interrupt() {} }, "Queue fixture");
     if (prompt === interrupted) {
@@ -288,10 +339,18 @@ async function run() {
   const baselineObservers = globalThis.queueFixture.observerCount(board);
   assert.equal(baselineObservers, 2);
 
-  const goal = registerRuntime(board, { task: "manager:context", kind: "task" });
   const background = registerRuntime(board, { task: "manager:background", kind: "task" });
-  assert.ok(goal && background);
+  assert.ok(background);
+  let goalResult;
+  const goalTurn = evaluate(wide,
+    `window.taskboard.boardRequest(${JSON.stringify(goalPrompt)}, [], ${JSON.stringify(board)}, true)`)
+    .then(result => { goalResult = result; }, error => { goalResult = { ok: false, error: error.message }; });
   try {
+    await eventually(async () => {
+      assert.equal(goalResult, undefined, JSON.stringify(goalResult));
+      return goalProviderPending && await evaluate(wide, 'frame.managerWork?.lane === "work"');
+    }, "активный ход цели в провайдере и в окне", 45_000);
+    pass("Ход цели запущен через boardRequest, дошёл до провайдера и виден в frame.managerWork.");
     await submit(wide, initial);
     try {
       await eventually(() => requests[0]?.prompt === initial, "запуск на свободном диалоге", 40_000);
@@ -307,6 +366,7 @@ async function run() {
       report.push("Состояние первого запроса: " + JSON.stringify(summary));
       throw error;
     }
+    assert.equal(requests[0].goalRunning, true);
     assert.ok(dialogueWriter());
     for (const window of [wide, second]) {
       globalThis.queueFixture.refreshFrame(window);
@@ -327,14 +387,26 @@ async function run() {
     firstAnswer.resolve();
     wide.focus();
     await eventually(() => evaluate(wide, `
-      document.querySelector(".board-queued-thumbnail img")?.naturalWidth === 20 &&
-      document.querySelectorAll(".board-queued-row").length === 3 &&
-      document.querySelector("#board-draft").innerText.includes(${JSON.stringify("Ответ: " + initial)}) &&
-      Boolean(document.querySelector("#board-draft[data-open], #board-draft[data-pinned]"))
-    `), "три строки с миниатюрой под предыдущим ответом");
+      (() => {
+        const answer = Array.from(document.querySelectorAll(".board-manager-message, .chat-run-final"))
+          .find(node => node.innerText.includes(${JSON.stringify("Ответ: " + initial)}));
+        if (!answer) return false;
+        for (let node = answer; node; node = node.parentElement) {
+          if (Number(getComputedStyle(node).opacity) < 0.99) return false;
+        }
+        const bounds = answer.getBoundingClientRect();
+        const onScreen = document.elementFromPoint(bounds.left + bounds.width / 2, bounds.top + bounds.height / 2);
+        return Boolean(answer.contains(onScreen)) &&
+          document.querySelector(".board-queued-thumbnail img")?.naturalWidth === 20 &&
+          document.querySelectorAll(".board-queued-row").length === 3;
+      })()
+    `), "три строки с миниатюрой под видимым предыдущим ответом");
+    await evaluate(wide, "new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
     const image = await wide.webContents.capturePage();
     assert.deepEqual(image.getSize(), { width: 1440, height: 900 });
-    writeFileSync(join(artifacts, screenshot), image.toPNG());
+    const png = image.toPNG();
+    screenshotHash = createHash("sha256").update(png).digest("hex");
+    writeFileSync(join(artifacts, screenshot), png);
     pass("Три реплики видны под предыдущим ответом и сохранены в порядке подачи с исходными байтами PNG.");
 
     await globalThis.queueFixture.openBoard(second, otherBoard);
@@ -347,7 +419,7 @@ async function run() {
     }
     assert.deepEqual(requests[1].images, ["data:image/png;base64," + picture]);
     const held = runtimeEntries(board);
-    assert.ok(held.some(entry => entry.id === goal.id));
+    assert.ok(held.some(entry => entry.task === "manager:context" && entry.state?.goalRunning));
     assert.ok(held.some(entry => entry.id === background.id));
     pass("Три реплики стартовали по событиям освобождения диалога, пока цель и фоновый менеджер занимали свои контексты.");
 
@@ -374,13 +446,14 @@ async function run() {
     pass("Два окна, переключение досок и повторные сигналы не создали дублей; новый PNG также доставлен один раз.");
     await verifyRecovery(second);
     assert.deepEqual(requests.map(request => request.prompt), [initial, withImage, middle, tail, idle, interrupted]);
-  } catch (error) {
-    second.destroy();
-    throw error;
   } finally {
-    goal();
+    firstAnswer.resolve();
+    first.resolve();
+    finishGoal.resolve();
     background();
   }
+  await goalTurn;
+  assert.equal(goalResult?.ok, true, JSON.stringify(goalResult));
   const id = second.webContents.id;
   second.close();
   await eventually(() => second.isDestroyed(), "закрытие второго окна", 25_000);
@@ -394,13 +467,24 @@ async function run() {
 function saveReport() {
   const files = ["src/desktop/main.ts", "src/desktop/renderer.js", "src/desktop/chat.js",
     "scripts/electron-check.mjs", "scripts/check-manager-dialogue-queue.mjs"];
-  const sha256 = path => createHash("sha256").update(readFileSync(join(root, path))).digest("hex");
+  const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
+  const commit = git(root, "rev-parse", "HEAD");
+  const hashes = files.map(file => {
+    const checkout = readFileSync(join(root, file));
+    const blob = execFileSync("git", ["cat-file", "blob", commit + ":" + file], { cwd: root, windowsHide: true });
+    const normal = Buffer.from(checkout.toString("utf8").replaceAll("\r\n", "\n"), "utf8");
+    assert.ok(checkout.equals(blob) || normal.equals(blob), "Расходятся байты вне CRLF: " + file);
+    return `${file}: Git SHA-256 ${sha256(blob)}; рабочая копия SHA-256 ${sha256(checkout)}; ` +
+      (checkout.equals(blob) ? "байты совпадают" : "рабочая копия CRLF → Git LF");
+  });
   const head = [
     process.platform + " " + release() + " (" + process.arch + "), Electron " + process.versions.electron +
       ", Node " + process.versions.node,
-    "Git HEAD: " + git(root, "rev-parse", "HEAD"),
-    "SHA-256 сырых байтов файлов рабочей копии:",
-    ...files.map(file => sha256(file) + "  " + file),
+    "Git HEAD проверенного клона: " + commit,
+    "Git tree: " + git(root, "rev-parse", "HEAD^{tree}"),
+    "SHA-256 байтов Git и Windows checkout:",
+    ...hashes,
+    ...(screenshotHash ? ["SHA-256 снимка 1440×900: " + screenshotHash] : []),
     "Команда: node scripts/check-manager-dialogue-queue.mjs --artifacts .tasks/qa",
     "",
   ];
