@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, write } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, write, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -18,6 +18,8 @@ const launcher = fileURLToPath(import.meta.url);
 const workerFlag = "--electron-check-worker";
 const cleanupFlag = "--electron-check-cleanup";
 const supervisorFlag = "--electron-check-supervisor";
+const outputFlag = "--electron-check-output";
+const timeoutMarker = ".electron-check-timeout";
 
 function removeScratch(scratch) {
   if (!scratch || dirname(scratch) !== realpathSync(tmpdir()) || !basename(scratch).startsWith("ai-taskboard-")) {
@@ -26,9 +28,9 @@ function removeScratch(scratch) {
   rmSync(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 250 });
 }
 
-async function forwardOutput(destination, chunk, onError) {
+async function forwardOutput(destination, chunk, onError, allowBlocking = false) {
   if (destination.destroyed) return;
-  if (windows && destination instanceof Socket && !destination.isTTY) {
+  if (!allowBlocking && windows && destination instanceof Socket && !destination.isTTY && Number.isInteger(destination.fd)) {
     // Node's stdio streams write synchronously to Windows pipes. Keep that
     // blocking write off the thread that handles deadlines and cancellation.
     let offset = 0;
@@ -52,9 +54,9 @@ async function forwardOutput(destination, chunk, onError) {
   }
 }
 
-async function relay(source, destination, onError) {
+async function relay(source, destination, onError, allowBlocking = false) {
   for await (const chunk of source) {
-    await forwardOutput(destination, chunk, onError);
+    await forwardOutput(destination, chunk, onError, allowBlocking);
   }
 }
 
@@ -121,7 +123,7 @@ async function runWorker() {
         const [stdout, stdoutReader, stderr, stderrReader] = files;
         const status = await runPhase({
           electron, script, args: [...args, ...phase], timeout, controller,
-          stdout, stdoutReader, stderr, stderrReader,
+          stdout, stdoutReader, stderr, stderrReader, scratch,
           // Desktop helpers can briefly retain their inherited working directory after exit.
           cwd: windows || phases.length > 1 ? temp : scratch,
         });
@@ -137,7 +139,7 @@ async function runWorker() {
   }
 }
 
-async function runPhase({ electron, script, args, timeout, controller, stdout, stdoutReader, stderr, stderrReader, cwd }) {
+async function runPhase({ electron, script, args, timeout, controller, stdout, stdoutReader, stderr, stderrReader, scratch, cwd }) {
   const child = spawn(electron, [script, ...args], {
     cwd, detached: !windows, windowsHide: true, stdio: ["ignore", stdout, stderr],
   });
@@ -146,6 +148,9 @@ async function runPhase({ electron, script, args, timeout, controller, stdout, s
   const outputState = { finished: false, discard: false };
   const onCancel = () => requestStop(1);
   const timer = setTimeout(() => {
+    // On Windows even exiting Node may wait for a pending pipe write to return.
+    // Notify the wrapper independently of the output so it can close the pipes.
+    if (windows) writeFileSync(join(scratch, timeoutMarker), "");
     requestStop(124);
   }, timeout);
   controller.signal.addEventListener("abort", onCancel, { once: true });
@@ -192,6 +197,30 @@ async function superviseWindows() {
   return status ?? 1;
 }
 
+function openOutput(destination, onError) {
+  if (!windows || !(destination instanceof Socket) || destination.isTTY) {
+    return { destination };
+  }
+  // Keep the Windows console's blocking pipe writes out of the wrapper process.
+  const child = spawn(process.execPath, [launcher, outputFlag], {
+    windowsHide: true,
+    stdio: ["pipe", destination.fd, "ignore"],
+  });
+  const exited = waitForChild(child, "exit").then(({ status }) => {
+    if (status !== 0) onError();
+  }, onError);
+  child.stdin.on("error", onError);
+  return { destination: child.stdin, child, exited };
+}
+
+async function relayOutput(source, output, onError) {
+  await relay(source, output.destination, onError);
+  if (output.child) {
+    output.destination.end();
+    await output.exited;
+  }
+}
+
 async function launchCheck(script, name, timeout, phases) {
   const electron = createRequire(script)("electron");
   const args = process.argv.slice(2);
@@ -217,15 +246,21 @@ async function launchCheck(script, name, timeout, phases) {
   let interrupted;
   let cancelOutput;
   const cancelled = new Promise(resolveCancel => { cancelOutput = resolveCancel; });
+  const outputs = [];
   const stop = status => {
-    interrupted ??= status;
+    if (interrupted !== undefined) return;
+    interrupted = status;
     child.stdin.destroy();
+    child.stdout.destroy();
+    child.stderr.destroy();
+    for (const output of outputs) output.child?.kill();
     cancelOutput();
   };
   const outputError = () => stop(1);
   const onInterrupt = () => stop(130);
   const onTerminate = () => stop(143);
   const onBreak = () => stop(149);
+  outputs.push(openOutput(process.stdout, outputError), openOutput(process.stderr, outputError));
   child.stdin.on("error", outputError);
   process.stdout.on("error", outputError);
   process.stderr.on("error", outputError);
@@ -233,13 +268,16 @@ async function launchCheck(script, name, timeout, phases) {
   process.on("SIGTERM", onTerminate);
   if (windows) process.on("SIGBREAK", onBreak);
   const supervisorExit = waitForChild(child, "exit");
+  const watchTimeout = windows ? setInterval(() => {
+    if (existsSync(join(scratch, timeoutMarker))) stop(124);
+  }, 25) : undefined;
   const forwarding = Promise.all([
-    relay(child.stdout, process.stdout, outputError),
-    relay(child.stderr, process.stderr, outputError),
+    relayOutput(child.stdout, outputs[0], outputError),
+    relayOutput(child.stderr, outputs[1], outputError),
   ]).catch(outputError);
   try {
     const { status } = await supervisorExit;
-    if (status === 124) stop(124);
+    if (status === 124 && interrupted === undefined) stop(124);
     // The last chunk can still be stuck outside the supervisor's pipes.
     const timer = setTimeout(() => stop(124), timeout);
     try {
@@ -249,12 +287,15 @@ async function launchCheck(script, name, timeout, phases) {
     }
     return interrupted ?? status ?? 1;
   } finally {
+    clearInterval(watchTimeout);
     process.removeListener("SIGINT", onInterrupt);
     process.removeListener("SIGTERM", onTerminate);
     if (windows) process.removeListener("SIGBREAK", onBreak);
     child.stdin.destroy();
     child.stdout.destroy();
     child.stderr.destroy();
+    for (const output of outputs) output.child?.kill();
+    await Promise.all(outputs.map(output => output.exited));
     // The supervisor normally removes the profile, including when this process is killed.
     // Also cover launch failure before the supervisor could take ownership.
     await supervisorExit.catch(() => {});
@@ -262,13 +303,19 @@ async function launchCheck(script, name, timeout, phases) {
   }
 }
 
-if (process.argv[1] === launcher && [workerFlag, cleanupFlag, supervisorFlag].includes(process.argv[2])) {
+if (process.argv[1] === launcher && [workerFlag, cleanupFlag, supervisorFlag, outputFlag].includes(process.argv[2])) {
   try {
     if (process.argv[2] === workerFlag) {
       // A cancelled relay may still have a pending write to a non-reading pipe.
       process.exit(await runWorker());
     } else if (process.argv[2] === supervisorFlag) {
       process.exitCode = await superviseWindows();
+    } else if (process.argv[2] === outputFlag) {
+      // The wrapper translates console signals to status codes and stops its writers.
+      process.on("SIGINT", () => {});
+      process.on("SIGBREAK", () => {});
+      process.stdout.on("error", () => process.exit(1));
+      await relay(process.stdin, process.stdout, () => process.exit(1), true);
     } else {
       removeScratch(process.env.TASKBOARD_CHECK_DIR);
     }
