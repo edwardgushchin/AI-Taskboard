@@ -6561,6 +6561,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
   let writeProbeRetry: RuntimeEntry["writeProbeRetry"];
   let routingRetryAt: number | undefined;
   let turnStartRejected = false;
+  let turnStartUnconfirmed = false;
   let rejectedWriteProbeTurn: { revision: number; reason: string } | undefined;
   let probeLaunch: Pick<NonNullable<RuntimeEntry["writeProbeRetry"]>, "cwd" | "fullAccess" | "windowsSandbox"> &
     { task: LaunchState; slotId: string } | undefined;
@@ -6932,6 +6933,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         throw Object.assign(new Error("The queued start belongs to another Codex thread."), { code: "CODEX_START_UNCONFIRMED" });
       }
       if (writeProbeRetry) recoveringThreadId = pending.threadId;
+      confirmPreviousTurn ||= pending.requireTerminal === true;
       return {
         ...pending,
         requireCompletion: routingRetryAt !== undefined || confirmPreviousTurn,
@@ -7194,6 +7196,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     const launchError = error as { code?: string; turnStartRejected?: true };
     const { code } = launchError;
     turnStartRejected = launchError.turnStartRejected === true;
+    turnStartUnconfirmed = code === "CODEX_START_UNCONFIRMED";
     if (rejectedWriteProbeTurn && (!signal.aborted || interruptedForLimit(signal))) {
       await saveActivity();
       return await callCli<LaunchState>(project, ["block", id, "--compact"], {
@@ -7276,7 +7279,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
   } finally {
     if (!monitoring) {
       launchingTasks.delete(key);
-      release?.(limitPause() || (signal.aborted && closingProjects.has(project)), false, turnStartRejected);
+      release?.(limitPause() || turnStartUnconfirmed || (signal.aborted && closingProjects.has(project)), false, turnStartRejected);
       notifyRunChange(project);
       operation.finish();
     }

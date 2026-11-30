@@ -173,7 +173,7 @@ test("an orphaned executor keeps its request until the old turn is confirmed", t
     assert.ok(pending && matchesQueuedExecutor(pending, task));
     assert.equal(pending.confirmPreviousTurn, true);
     assert.deepEqual(pending.turnRequest, turnRequest);
-    assert.deepEqual(prepareQueuedTurn(project, task, threadId), { ...turnRequest, recover: true });
+    assert.deepEqual(prepareQueuedTurn(project, task, threadId), { ...turnRequest, recover: true, requireTerminal: true });
     forgetExecutor(project, task.id);
   }
 });
@@ -209,6 +209,9 @@ test("releasing a slot carries only unsettled sent requests into restart reconci
       if (outcome !== "unsent") {
         release.run(() => rememberExecutorTurn(project, task.id, request));
       }
+      if (outcome === "before-ack") {
+        assert.deepEqual(prepareQueuedTurn(project, task, threadId), { ...request, recover: true, requireTerminal: true });
+      }
 
       release(reason, reason === "budget" && outcome === "settled", outcome === "settled");
 
@@ -221,7 +224,7 @@ test("releasing a slot carries only unsettled sent requests into restart reconci
         assert.equal(queue.confirmPreviousTurn, true);
         assert.deepEqual(queue.restart, restart);
         assert.deepEqual(queue.turnRequest, request);
-        assert.deepEqual(prepareQueuedTurn(project, task, threadId), { ...request, recover: true });
+        assert.deepEqual(prepareQueuedTurn(project, task, threadId), { ...request, recover: true, requireTerminal: true });
       } else {
         assert.equal(queue.confirmPreviousTurn, undefined);
         if (outcome === "unsent") {

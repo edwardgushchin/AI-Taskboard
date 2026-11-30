@@ -737,7 +737,9 @@ export async function startCodexRun(client: Client, project: string, cwd: string
         queued?.rejected?.(error.message.trim() || "Codex rejected the turn start.");
         throw Object.assign(error, { turnStartRejected: true });
       }
-      if (queued && rpc.failed) throw Object.assign(error as Error, { code: "CODEX_START_UNCONFIRMED" });
+      if (clientId && rpc.failed) {
+        throw Object.assign(error as Error, { code: "CODEX_START_UNCONFIRMED" });
+      }
       throw error;
     });
     if (clientId) {

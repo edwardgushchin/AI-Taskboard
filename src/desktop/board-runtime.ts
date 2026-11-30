@@ -363,9 +363,10 @@ export function prepareQueuedTurn(project: string, task: QueuedTask, threadId: s
     const entry = entries.find(entry => matchesQueuedExecutor(entry, task));
     if (!entry) return;
     const previous = entry.turnRequest;
+    const requireTerminal = previous && (entry.confirmPreviousTurn || entry.turnDispatched === true);
     entry.turnRequest ??= { threadId, clientId: randomUUID() };
     if (!previous) entry.turnDispatched = false;
-    return { ...entry.turnRequest, recover: Boolean(previous) };
+    return { ...entry.turnRequest, recover: Boolean(previous), ...(requireTerminal ? { requireTerminal: true } : {}) };
   });
 }
 
