@@ -5,13 +5,34 @@ import { directory, exists, readJson, writeJson } from "../cli/storage.ts";
 
 type Phase = "work" | "review";
 
-const active = new Map<string, Map<string, RunActivity>>();
+const active = new Map<string, () => RunActivity[]>();
 
 export function stageRunJournal(project: string, id: string, phase: Phase, sessionId: string) {
   const path = join(project, ".tasks", "stage-run-history", id, phase, sessionId + ".json");
   const entries = new Map<string, RunActivity>();
+  const ordered = new Map<string, string[]>();
   let timeout: NodeJS.Timeout | undefined;
   let changed = false;
+
+  function snapshot() {
+    const placed = new Set<string>();
+    const result: RunActivity[] = [];
+    for (const [key, item] of entries) {
+      if (placed.has(key)) continue;
+      const sourceOrder = item.threadId && ordered.get(item.threadId);
+      if (sourceOrder) {
+        for (const providerKey of sourceOrder) {
+          if (placed.has(providerKey)) continue;
+          const entry = entries.get(providerKey);
+          if (entry) result.push(entry);
+          placed.add(providerKey);
+        }
+      }
+      if (!placed.has(key)) result.push(item);
+      placed.add(key);
+    }
+    return result;
+  }
 
   function flush() {
     clearTimeout(timeout);
@@ -23,19 +44,33 @@ export function stageRunJournal(project: string, id: string, phase: Phase, sessi
       const root = dirname(task);
       directory(dirname(root));
       for (const dir of [root, task, folder]) directory(dir, true);
-      writeJson(path, [...entries.values()]);
+      writeJson(path, snapshot());
       changed = false;
     } catch (error) {
       console.warn("Could not save specialist activity:", (error as Error).message);
     }
   }
 
+  function scheduleSave() {
+    changed = true;
+    timeout ??= setTimeout(flush, 2000).unref();
+  }
+
   return {
+    order(threadId: string, ids: string[]) {
+      const keys = ids.map(id => threadId + "\0" + id);
+      const previous = ordered.get(threadId) ?? [];
+      const overlap = previous.indexOf(keys[0]);
+      const prefix = overlap < 0 ? [] : previous.slice(0, overlap);
+      const sequence = [...prefix, ...keys];
+      if (previous.length === sequence.length && previous.every((key, i) => key === sequence[i])) return;
+      ordered.set(threadId, sequence);
+      if (entries.size) scheduleSave();
+    },
     record(item: RunActivity) {
       entries.set(item.threadId + "\0" + item.id, item);
-      active.set(path, entries);
-      changed = true;
-      timeout ??= setTimeout(flush, 2000).unref();
+      active.set(path, snapshot);
+      scheduleSave();
     },
     flush,
     close() {
@@ -65,12 +100,15 @@ export function readStageRunHistory(project: string, id: string) {
       if (dirname(file) === path) saved.add(file);
     }
     for (const file of saved) {
-      const entries = active.get(file);
-      for (const item of entries?.values() ?? readJson(file) as RunActivity[]) {
-        history[phase].push(item);
+      try {
+        const items = active.get(file)?.() ?? readJson(file);
+        if (Array.isArray(items)) {
+          for (const item of items) history[phase].push(item);
+        }
+      } catch {
+        // Keep readable attempts even when a different journal cannot be loaded.
       }
     }
-    history[phase].sort((a, b) => (a.at ?? "").localeCompare(b.at ?? ""));
   }
   return history;
 }

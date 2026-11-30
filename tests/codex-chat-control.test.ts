@@ -110,7 +110,7 @@ test("task run history restores paginated activity in the empty run slots", asyn
     startedAtMs: at, item: { id, type, command: "git status" },
   });
   const pages = [
-    { data: [row("before", 20), row("command", 120), row("user", 150, "userMessage")], nextCursor: "page-2" },
+    { data: [row("before", 20), row("command", 120), { startedAtMs: 150, item: { id: "user", type: "userMessage", content: [{ type: "text", text: "Run checks" }] } }], nextCursor: "page-2" },
     { data: [{ ...row("tool", 180, "mcpToolCall"), startedAtMs: null, completedAtMs: 180 }, row("already-saved", 230), row("last", 330)], nextCursor: null },
   ];
   const cursors: unknown[] = [];
@@ -131,13 +131,14 @@ test("task run history restores paginated activity in the empty run slots", asyn
   });
   const restored = await read("profile", "project", {
     codexThreadId: threadId,
-    history: [log(200), log(300, [{}]), log(400)],
+    history: [log(200), log(300, [{ type: "userMessage" }]), log(400)],
   });
   assert.deepEqual(cursors, [null, "page-2"]);
   assert.equal(restored[0].find((item: { id: string }) => item.id === "command").at, new Date(120).toISOString());
   assert.equal(restored[0].find((item: { id: string }) => item.id === "tool").at, new Date(180).toISOString());
+  assert.equal(restored[0][1].text, "Run checks");
   assert.deepEqual(JSON.parse(JSON.stringify(Object.entries(restored).map(([key, value]) =>
-    [key, (value as { id: string }[]).map(item => item.id)]))), [["0", ["command", "tool"]], ["2", ["last"]]]);
+    [key, (value as { id: string }[]).map(item => item.id)]))), [["0", ["command", "user", "tool"]], ["2", ["last"]]]);
 });
 
 test("board activity extracts actual coordination messages from successful calls and saved results", () => {

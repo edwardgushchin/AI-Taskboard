@@ -177,7 +177,13 @@ function openImagePreview(taskId, files, initialIndex, initialSrc, source = {
     viewport.classList.remove("dragging");
   });
   const observer = new ResizeObserver(() => { if (fitted) fit(); });
-  dialog.addEventListener("close", () => { request++; cache.clear(); observer.disconnect(); dialog.remove(); });
+  dialog.addEventListener("close", () => {
+    request++;
+    cache.clear();
+    observer.disconnect();
+    releaseLocalizedTree(dialog);
+    dialog.remove();
+  });
 
   function load(at, cached) {
     if (cache.has(at)) return cache.get(at);

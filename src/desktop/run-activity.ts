@@ -15,10 +15,6 @@ function bounded(value: string): string {
   return value.length > 24_000 ? value.slice(0, 24_000) + "\n[…]" : value;
 }
 
-export function previewRunActivity(item: RunActivity): RunActivity {
-  return { ...item, title: bounded(item.title), text: bounded(item.text) };
-}
-
 export function runActivity(entries: Map<string, RunActivity>, method: string, params: Record<string, unknown>, at?: string,
   full = false): RunActivity | undefined {
   const limit = full ? (value: string) => value : bounded;
@@ -35,6 +31,11 @@ export function runActivity(entries: Map<string, RunActivity>, method: string, p
 
 function parseRunActivity(entries: Map<string, RunActivity>, method: string, params: Record<string, unknown>,
   limit: (value: string) => string, full: boolean): RunActivity | undefined {
+  if (method === "error" && full) {
+    const details = JSON.stringify(params.error ?? params, null, 2);
+    const id = "provider-error:" + entries.size;
+    return { id, type: "error", title: "", text: details, status: params.willRetry ? "inProgress" : "failed" };
+  }
   if (method === "item/autoApprovalReview/started" || method === "item/autoApprovalReview/completed") {
     const reviewId = string(params.reviewId);
     const review = params.review as Record<string, unknown> | undefined;
@@ -50,11 +51,30 @@ function parseRunActivity(entries: Map<string, RunActivity>, method: string, par
     const item = params.item as Record<string, unknown> | undefined;
     const id = string(item?.id);
     const type = string(item?.type);
-    if (!item || !id || !type || type === "userMessage") return;
+    if (!item || !id || !type || (type === "userMessage" && !full)) return;
     const previous = entries.get(id);
     const reportedStatus = string(item.status) || (method === "item/completed" ? "completed" : "inProgress");
     const lateStart = full && reportedStatus === "inProgress" && previous && previous.status !== "inProgress";
     const status = lateStart ? previous.status : reportedStatus;
+    if (type === "userMessage") {
+      const content = Array.isArray(item.content) ? item.content : [];
+      const parts: string[] = [];
+      const inputImages: NonNullable<RunActivity["inputImages"]> = [];
+      for (const input of content) {
+        if (input?.type === "text" && typeof input.text === "string") {
+          parts.push(input.text);
+        } else if (input?.type === "image" && typeof input.url === "string" &&
+            /^data:image\/(png|jpeg|webp|gif);base64,/.test(input.url)) {
+          inputImages.push({ url: input.url });
+        } else if (input?.type === "localImage" && typeof input.path === "string" && input.path && !input.path.includes("\0")) {
+          inputImages.push({ path: input.path });
+        } else {
+          parts.push(JSON.stringify(input, null, 2));
+        }
+      }
+      return { id, type, title: "", text: parts.join("\n\n"), status,
+        ...(inputImages.length ? { inputImages } : {}) };
+    }
     if (type === "agentMessage" || type === "plan") {
       const phase = item.phase ?? previous?.phase;
       return { id, type, title: "", text: limit(string(item.text) || previous?.text || ""), status,
@@ -138,14 +158,15 @@ function toolResult(item: RunActivity, state: ToolResult, limit: (value: string)
   return item;
 }
 
-export function runLog(entries: Map<string, RunActivity>, maxBytes = 900_000): RunActivity[] {
+export function runLog(entries: Map<string, RunActivity>, maxBytes = 900_000, includeEmpty = false): RunActivity[] {
   const result: RunActivity[] = [];
-  const items = [...entries.values()].reverse().filter(item => item.text || item.title);
+  const items = [...entries.values()].reverse().filter(item => includeEmpty || item.text || item.title);
   let remaining = maxBytes;
   for (const item of items) {
     remaining -= Buffer.byteLength(JSON.stringify(item)) + 1;
     if (remaining < 0) {
-      result.push({ id: "truncated", type: "truncated", title: "", text: "", status: "" });
+      result.push({ id: "truncated", type: "truncated", title: "", text: "", status: "",
+        ...(item.stageSessionId ? { stageSessionId: item.stageSessionId } : {}) });
       break;
     }
     result.push(item);

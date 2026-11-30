@@ -775,7 +775,7 @@ export function readTaskRunHistory(profile: string, project: string, task: Pick<
         id !== task.codexThreadId && event.text?.endsWith("`" + id + "`")) ?? historyThread;
     }
     const threadId = event.runThreadId ?? historyThread;
-    if (event.action !== "run-log" || event.actor !== "agent" || event.run?.length ||
+    if (event.action !== "run-log" || event.actor !== "agent" || event.run?.some(item => item.type === "userMessage") ||
       event.durationMs === undefined || !threadId || !codexThreadPattern.test(threadId)) continue;
     const end = Date.parse(event.at);
     if (!Number.isFinite(end)) continue;
@@ -794,10 +794,10 @@ export function readTaskRunHistory(profile: string, project: string, task: Pick<
           const page: Page = await request("thread/items/list", { threadId, cursor, limit: 100, sortDirection: "asc" });
           for (const { item, startedAtMs, completedAtMs } of page.data) {
             const at = startedAtMs ?? completedAtMs;
-            if (typeof at !== "number" || !Number.isFinite(at) || item.type === "userMessage") continue;
+            if (typeof at !== "number" || !Number.isFinite(at)) continue;
             const run = runs.find(entry => at >= entry.start && at <= entry.end);
             if (!run) continue;
-            const activity = runActivity(run.items, "item/completed", { item, threadId }, new Date(at).toISOString());
+            const activity = runActivity(run.items, "item/completed", { item, threadId }, new Date(at).toISOString(), true);
             if (activity) run.items.set(activity.id, activity);
           }
           cursor = page.nextCursor;
@@ -807,7 +807,7 @@ export function readTaskRunHistory(profile: string, project: string, task: Pick<
         // Return a thread's runs only after all its pages have loaded.
         continue;
       }
-      for (const run of runs) restored[run.index] = runLog(run.items);
+      for (const run of runs) restored[run.index] = runLog(run.items, Infinity, true);
     }
     return restored;
   }, async () => undefined, undefined, { providerTools: false });
@@ -1172,7 +1172,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
       }
       const itemMethod = message.method;
       let activityItem: BoardActivity | undefined;
-      if (itemMethod?.startsWith("item/") && (session || onActivity)) {
+      if (itemMethod && (itemMethod.startsWith("item/") || (reviewer && itemMethod === "error")) && (session || onActivity)) {
         const params = message.params as Record<string, unknown>;
         const at = new Date().toISOString();
         activityItem = session
@@ -1448,6 +1448,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
       if (launchChange) await recoverGoalChange(request, project, thread.id, notify, launchChange).catch(() => {});
       throw error;
     } finally {
+      if (!signal?.aborted) await options.stageReporter?.finish();
       options.stageReporter?.close();
       clearTimeout(activityTimer);
       if (activityTimer) publish();

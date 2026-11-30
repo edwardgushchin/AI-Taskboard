@@ -59,7 +59,7 @@ import { applyDesktopAcceptance } from "../cli/acceptance.ts";
 import { missingCodexThread, startCodexRun, writeProbeTimeoutCode } from "./codex-run.ts";
 import type { ExecutorTask } from "./codex-run.ts";
 import { runLog } from "./run-activity.ts";
-import { imageViewPath, readReviewerImage, readRunImage, readViewedImage } from "./run-images.ts";
+import { hasRunImage, imageViewPath, readReviewerImage, readRunImage, readViewedImage } from "./run-images.ts";
 import { projectIdentity, projectLabels, projectPath, savedWindows } from "./project-tabs.ts";
 import { readMarkdownFile } from "./markdown-files.ts";
 import { readSavedPng } from "../cli/artifacts.ts";
@@ -6207,10 +6207,20 @@ async function runImage(event: IpcMainInvokeEvent, id: unknown, path: unknown, r
   if (typeof id !== "string" || !taskIdPattern.test(id)) return null;
   const task = await callCli<Task>(project, ["show", id]);
   if (!task.ok) return null;
-  if (reviewer === true) return readReviewerImage(project, task.data.id, path);
   const key = project + "\0" + id;
   const items = [...(runActivityByTask.get(key)?.items ?? []), ...(discussionActivityByTask.get(key) ?? [])];
-  return readRunImage(project, task.data, items, path);
+  const image = reviewer === true
+    ? await readReviewerImage(project, task.data.id, path)
+    : await readRunImage(project, task.data, items, path);
+  if (image) return image;
+  try {
+    const journal = readStageRunHistory(project, id);
+    const phase = reviewer === true ? "review" : "work";
+    if (!journal[phase].some(item => hasRunImage(item, path))) return null;
+    return readViewedImage(phase === "review" ? project : task.data.git?.worktree ?? project, path);
+  } catch {
+    return null;
+  }
 }
 
 ipcMain.handle("board:runImagePreview", async (event, id: unknown, path: unknown, reviewer: unknown) => {
@@ -6427,7 +6437,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
   };
   const publish = () => {
     updateTimer = undefined;
-    publishRunActivity(project, id, runLog(activity), undefined, runThreadId);
+    publishRunActivity(project, id, runLog(activity, Infinity, true), undefined, runThreadId);
     if (steeredReply && latestReply() === steeredReply) publishReply();
   };
   const saveActivity = async (interrupted = false) => {
@@ -6438,7 +6448,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         text: t("ui.the_project_was_closed_ef8bc05a"),
       });
     }
-    const items = runLog(activity);
+    const items = runLog(activity, 900_000, true);
     if (!items.length) return;
     const durationMs = Math.round(performance.now() - runStarted);
     const background = signal.reason === dailyBudgetInterruption;
