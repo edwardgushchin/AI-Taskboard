@@ -3868,6 +3868,56 @@ test("submission preview pages reconstruct a long diff for an existing commit", 
   assert.equal(JSON.parse(changed.stdout).error.code, "REVISION_CONFLICT");
 });
 
+test("maintenance preserves a legacy index while its writer is paused", { timeout: 30_000 }, async t => {
+  const root = fixture(t, true);
+  cli(root, ["init"]);
+  const source = join(root, ".git", "index");
+  const temporary = join(root, ".tasks", "pending", ".index-" + randomUUID());
+  const writer = `
+    const { copyFileSync, readFileSync, renameSync, utimesSync } = require("node:fs");
+    const [source, index] = process.argv.slice(1);
+    const lock = index + ".lock";
+    const old = new Date(Date.now() - 48 * 60 * 60 * 1000);
+    copyFileSync(source, index);
+    copyFileSync(source, lock);
+    utimesSync(index, old, old);
+    utimesSync(lock, old, old);
+    console.log("paused");
+    process.stdin.on("end", () => {
+      if (readFileSync(index).subarray(0, 4).toString() !== "DIRC") {
+        process.exitCode = 1;
+        return;
+      }
+      renameSync(lock, index);
+    });
+    process.stdin.resume();
+  `;
+  const child = spawn(process.execPath, ["-e", writer, source, temporary], {
+    env, stdio: ["pipe", "pipe", "inherit"], windowsHide: true,
+  });
+  const closed = once(child, "close");
+  const reader = createInterface({ input: child.stdout });
+  t.signal.addEventListener("abort", () => child.kill(), { once: true });
+  const index = readFileSync(source);
+  try {
+    const line = await reader[Symbol.asyncIterator]().next();
+    assert.equal(line.value, "paused");
+    cli(root, ["maintain"]);
+    assert.deepEqual(readFileSync(temporary), index);
+    assert.deepEqual(readFileSync(temporary + ".lock"), index);
+
+    child.stdin.end();
+    assert.deepEqual(await closed, [0, null]);
+    assert.equal(existsSync(temporary + ".lock"), false);
+    cli(root, ["maintain"]);
+    assert.deepEqual(readFileSync(temporary), index);
+  } finally {
+    reader.close();
+    child.kill();
+    await closed;
+  }
+});
+
 test("maintenance removes interrupted submission indexes and preserves live and unknown files", { timeout: 90_000 }, async t => {
   const root = fixture(t, true);
   cli(root, ["init"]);
@@ -3889,10 +3939,10 @@ test("maintenance removes interrupted submission indexes and preserves live and 
   };
   const legacy = ".index-" + randomUUID();
   const recent = ".index-" + randomUUID();
-  const legacyIndex = seed(legacy, index);
-  const legacyLock = seed(legacy + ".lock", "");
-  const legacyLockOnly = seed(".index-" + randomUUID() + ".lock", "DI");
   const preserved = new Map([
+    [seed(legacy, index), index],
+    [seed(legacy + ".lock", ""), Buffer.alloc(0)],
+    [seed(".index-" + randomUUID() + ".lock", "DI"), Buffer.from("DI")],
     [seed(recent, index), index],
     [seed(recent + ".lock", "", false), Buffer.alloc(0)],
     [seed(".index-1e3-" + randomUUID(), index), index],
@@ -3940,9 +3990,6 @@ test("maintenance removes interrupted submission indexes and preserves live and 
     utimesSync(active + ".lock", old, old);
 
     cli(root, ["maintain"]);
-    for (const path of [legacyIndex, legacyLock, legacyLockOnly]) {
-      assert.equal(existsSync(path), false, path);
-    }
     assert.deepEqual(readFileSync(active), activeBytes);
     assert.deepEqual(readFileSync(active + ".lock"), Buffer.alloc(0));
     for (const [path, bytes] of preserved) {
@@ -3954,8 +4001,10 @@ test("maintenance removes interrupted submission indexes and preserves live and 
     await closed;
   }
 
-  const lockOnly = seed(".index-" + child.pid + "-" + randomUUID() + ".lock", "");
+  const lockOnly = seed(".index-" + child.pid + "-" + randomUUID() + ".lock", "DI");
   const freshLock = seed(".index-" + child.pid + "-" + randomUUID() + ".lock", "", false);
+  const unknown = Buffer.from("unknown content");
+  preserved.set(seed(".index-" + child.pid + "-" + randomUUID(), unknown), unknown);
   cli(root, ["maintain"]);
   assert.deepEqual(readFileSync(freshLock), Buffer.alloc(0));
   utimesSync(freshLock, old, old);

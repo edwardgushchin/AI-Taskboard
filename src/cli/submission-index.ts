@@ -5,10 +5,9 @@ import { removeFile } from "./storage.ts";
 import type { BoardStore } from "./storage.ts";
 
 const prefix = ".index-";
-const indexName = /^\.index-(?:([1-9][0-9]{0,9})-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const indexName = /^\.index-([1-9][0-9]{0,9})-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const gitIndexHeader = Buffer.from("DIRC");
 const orphanQuietMs = 60_000;
-const legacyQuietMs = 24 * 60 * 60 * 1000;
 
 export function temporarySubmissionIndex(store: BoardStore): string {
   return join(store.subdirectory("pending"), prefix + process.pid + "-" + randomUUID());
@@ -56,7 +55,8 @@ export function cleanSubmissionIndexes(store: BoardStore): void {
     return;
   }
   const candidates = new Set<string>();
-  const now = Date.now();
+  // Git may outlive an interrupted CLI.
+  const cutoff = Date.now() - orphanQuietMs;
   for (const name of names) {
     if (!name.startsWith(prefix)) {
       continue;
@@ -70,12 +70,9 @@ export function cleanSubmissionIndexes(store: BoardStore): void {
       continue;
     }
     candidates.add(base);
-    const owner = match[1];
-    if (owner && !ownerExited(Number(owner))) {
+    if (!ownerExited(Number(match[1]))) {
       continue;
     }
-    // Git may outlive an interrupted CLI. Legacy names have no owner to probe.
-    const cutoff = now - (owner ? orphanQuietMs : legacyQuietMs);
     const index = join(pending, base);
     const lock = index + ".lock";
     try {
