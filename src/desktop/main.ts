@@ -2906,14 +2906,30 @@ function scheduleDraftDiscussionChecks() {
     if (!candidates.length) continue;
     const writers = new Set(agentSlots.entries(project).filter(entry => entry.kind !== "queue").map(entry => entry.task));
     const now = Date.now();
-    const available = candidates.filter(task => (checks.get(task.id) ?? 0) <= now && !writers.has(task.id));
-    const task = available.find(task => task.phase !== "recovering") ?? available[0];
+    let task: typeof candidates[number] | undefined;
+    let earliest = Infinity;
+    for (const candidate of candidates) {
+      const due = checks.get(candidate.id) ?? 0;
+      if (due > now || writers.has(candidate.id)) continue;
+      if (candidate.phase !== "recovering") {
+        task = candidate;
+        break;
+      }
+      if (due < earliest) {
+        task = candidate;
+        earliest = due;
+      }
+    }
     if (!task) continue;
-    if (task.phase === "recovering") checks.set(task.id, now + 10_000);
+    const { id, phase } = task;
+    if (phase === "recovering") checks.set(id, Infinity);
     checkingDraftDiscussions++;
-    void runDraftDiscussion(project, task.id, task.phase)
+    void runDraftDiscussion(project, id, phase)
       .catch(error => console.warn("Could not check the saved draft discussion", error))
-      .finally(() => { checkingDraftDiscussions--; });
+      .finally(() => {
+        checkingDraftDiscussions--;
+        if (checks.get(id) === Infinity) checks.set(id, Date.now() + 10_000);
+      });
   }
 }
 

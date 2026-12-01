@@ -106,6 +106,10 @@ const recoveryCalls = [];
 const verifiedEmpty = new Set();
 const emptyHistoryTrace = [];
 const closingProbes = new Map();
+const timedRecoveryThreads = new Set();
+const timedRecoveryResults = [];
+let recoveryClock;
+let recoveryPulse = false;
 globalThis.draftFixtureHistory = async (_profile, _project, work, _notify, signal) => {
   const resumed = new Set();
   return work({
@@ -133,6 +137,15 @@ globalThis.draftFixtureHistory = async (_profile, _project, work, _notify, signa
         await new Promise((_, reject) => {
           signal.addEventListener("abort", () => {
             closing.aborted = signal.reason;
+            reject(signal.reason);
+          }, { once: true });
+        });
+      }
+      if (timedRecoveryThreads.has(threadId)) {
+        assert.equal(method, "thread/turns/list");
+        await new Promise((_, reject) => {
+          signal.addEventListener("abort", () => {
+            timedRecoveryResults.push({ threadId, reason: signal.reason.name });
             reject(signal.reason);
           }, { once: true });
         });
@@ -498,6 +511,15 @@ try {
       const collectUsage = "async function collectClosingProjectUsage(tabs: ProjectTab[]): Promise<void> {";
       assert.equal(source.split(collectUsage).length, 2);
       source = source.replace(collectUsage, collectUsage + "\n  await globalThis.draftFixtureCloseUsage?.();");
+      globalThis.draftFixtureRecoveryClock = () => recoveryClock;
+      globalThis.draftFixtureHoldRecovery = () => recoveryClock !== undefined && !recoveryPulse;
+      const start = source.indexOf("function scheduleDraftDiscussionChecks() {");
+      const end = source.indexOf("\nfunction reserveAgent(", start);
+      assert.ok(start >= 0 && end > start);
+      const schedule = source.slice(start, end)
+        .replace("{", "{\n  if (globalThis.draftFixtureHoldRecovery()) return;")
+        .replaceAll("Date.now()", "(globalThis.draftFixtureRecoveryClock() ?? Date.now())");
+      source = source.slice(0, start) + schedule + source.slice(end);
     }
     source += `
       globalThis.draftFixtureLimits = ({ quota, budget }) => {
@@ -508,11 +530,17 @@ try {
       globalThis.draftFixtureState = project => ({
         quota: Boolean(quotaWait),
         budget: boardBudgetFailure(project),
+        checkingDrafts: checkingDraftDiscussions,
+        draftCheckTimes: [...subscriptions.get(project)?.draftDiscussionChecks ?? []],
         drafts: subscriptions.get(project)?.board.tasks.map(card => [card.id, card.draftDiscussion?.phase]),
         writers: agentSlots.entries(project).map(entry => [entry.kind, entry.task]),
       });
       globalThis.draftFixtureWakeRecovery = project => {
         subscriptions.get(project)?.draftDiscussionChecks?.clear();
+        scheduleDraftDiscussionChecks();
+        return checkingDraftDiscussions;
+      };
+      globalThis.draftFixturePulseRecovery = () => {
         scheduleDraftDiscussionChecks();
         return checkingDraftDiscussions;
       };`;
@@ -2096,6 +2124,76 @@ try {
 
   } else if (closeRecovery) {
     const { registerRuntime, runtimeEntries } = await import("../src/desktop/board-runtime.ts");
+    const startTime = 100_000;
+    recoveryClock = startTime;
+    const pending = [];
+    for (let index = 0; index < 5; index++) {
+      const card = cli(["create"], plannedDraft({ title: "Recovery queue card " + (index + 1), execution: settings }));
+      const running = cli(["draft-discussion", card.id], { revision: card.revision, phase: "running", checkpoints: true });
+      const reference = { threadId: randomUUID(), clientId: randomUUID() };
+      cli(["draft-discussion", card.id], {
+        revision: running.revision, request: { ...settings, ...reference },
+        snapshot: { prompt: "Check the saved request in queue order.", files: [], images: [] },
+      });
+      const saved = cli(["draft-discussion", card.id], {
+        revision: running.revision, phase: "recovering", reason: "unconfirmed",
+      });
+      pending.push({ card: saved, ...reference });
+      if (index < 4) timedRecoveryThreads.add(reference.threadId);
+    }
+    const threadIds = pending.map(entry => entry.threadId);
+    await until(() => {
+      const drafts = new Map(globalThis.draftFixtureState(project).drafts);
+      return pending.every(({ card }) => drafts.get(card.id) === "recovering");
+    }, "five recovering drafts in the board snapshot");
+    const pulse = () => {
+      recoveryPulse = true;
+      try {
+        return globalThis.draftFixturePulseRecovery();
+      } finally {
+        recoveryPulse = false;
+      }
+    };
+    for (const [wave, expected] of [[0, 2], [1, 4]]) {
+      assert.equal(pulse(), 1);
+      assert.equal(pulse(), 2);
+      await until(() => recoveryCalls.filter(call => threadIds.includes(call.threadId)).length === expected,
+        "pair of verification RPCs " + (wave + 1));
+      recoveryClock = startTime + (wave + 1) * 5_000;
+      await until(() => timedRecoveryResults.length === expected && globalThis.draftFixtureState(project).checkingDrafts === 0,
+        "pair of verification timeouts " + (wave + 1));
+    }
+    const [first, second, third, fourth, tail] = pending;
+    assert.deepEqual(timedRecoveryResults.map(result => result.threadId).sort(),
+      [first.threadId, second.threadId, third.threadId, fourth.threadId].sort());
+    assert.ok(timedRecoveryResults.every(result => result.reason === "TimeoutError"));
+    const retryTimes = new Map(globalThis.draftFixtureState(project).draftCheckTimes);
+    assert.deepEqual(pending.slice(0, 4).map(({ card }) => retryTimes.get(card.id)), [115_000, 115_000, 120_000, 120_000]);
+    recoveryClock = 120_000;
+    lateAnswers.set(tail.threadId, {
+      id: randomUUID(), status: "completed", completedAt: Date.now(), itemsView: "full",
+      items: [
+        { type: "userMessage", clientId: tail.clientId },
+        { type: "agentMessage", phase: "final_answer", text: JSON.stringify({ questions: "", awaitingOwnerAnswer: false }) },
+      ],
+    });
+    assert.equal(pulse(), 1);
+    await waitReady(tail.card.id);
+    await until(() => globalThis.draftFixtureState(project).checkingDrafts === 0,
+      "the late result releases the verification slot before any retry");
+    assert.deepEqual(recoveryCalls.filter(call => threadIds.includes(call.threadId)).map(call => call.threadId).sort(),
+      [...threadIds].sort());
+    assert.equal(messages(show(tail.card.id)).length, 1);
+    assert.equal(calls.some(call => pending.some(entry => entry.card.id === call.context.task.id)), false);
+    for (const entry of pending.slice(0, 4)) {
+      const card = show(entry.card.id);
+      assert.equal(card.revision, entry.card.revision);
+      assert.equal(card.draftDiscussion.phase, "recovering");
+      cli(["draft-discussion", card.id], { revision: card.revision, phase: "failed", reason: "End the timeout fixture." });
+    }
+    recoveryClock = undefined;
+    check("With two slots, four timed-out checks release their slots and the fifth saves its late result once before any retry");
+
     const closeCandidate = cli(["create"], plannedDraft({ title: "Close during outcome check", execution: settings }));
     const closeWriter = registerRuntime(project, { kind: "task", task: closeCandidate.id });
     assert.ok(closeWriter);
