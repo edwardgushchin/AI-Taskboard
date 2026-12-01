@@ -972,30 +972,38 @@ function collaborationItem(item) {
 }
 
 function repeatsLegacyManagerQuestion(text, managerQuestions) {
-  if (!text || !managerQuestions.length) return false;
+  if (!text) return false;
   const message = text.trim();
-  if (managerQuestions.includes(message)) return true;
   // Old replies have no audience. A quotation in a recap does not address the manager.
   const unquoted = message.replace(/«[^»\r\n]*»|„[^“\r\n]*“|“[^”\r\n]*”|"[^"\r\n]*"|`[^`\r\n]*`/gu, " ");
   const asksManager = /(?:^|[^\p{L}\p{N}_])(?:уточни(?:те)?|спроси(?:те)?)\s+у\s+менеджера(?![\p{L}\p{N}_])/iu;
-  const asksManagerInEnglish = /(?:^|\n)\s*(?:ask|check with) (?:the )?manager\b/iu;
-  const addressesManager = /^\s*менеджер[,:]\s*(?:пожалуйста[,\s]+)?(?:подтверди(?:те)?|уточни(?:те)?|скажи(?:те)?|сообщи(?:те)?|проверь(?:те)?|согласуй(?:те)?)(?![\p{L}\p{N}_])/imu;
-  const addressesManagerInEnglish = /^\s*(?:dear )?manager[,:]\s*(?:please[,\s]+)?(?:confirm|clarify|tell|check|approve)\b/imu;
-  if (asksManager.test(unquoted) || asksManagerInEnglish.test(unquoted) ||
-      addressesManager.test(unquoted) || addressesManagerInEnglish.test(unquoted)) {
-    return true;
-  }
+  const asksManagerInEnglish = /^(?:ask|check with) (?:the )?manager\b/iu;
+  const managerRequest = /^менеджер[,:]\s*(?:пожалуйста[,\s]+)?(?:подтверди(?:те)?|уточни(?:те)?|скажи(?:те)?|сообщи(?:те)?|проверь(?:те)?|согласуй(?:те)?)(?![\p{L}\p{N}_])/iu;
+  const managerRequestInEnglish = /^(?:dear )?manager[,:]\s*(?:please[,\s]+)?(?:confirm|clarify|tell|check|approve)\b/iu;
   const managerAddress = /^(?:менеджер|(?:dear )?manager)[,:]/iu;
   const ownerAddress = /^(?:владелец|(?:dear )?owner)[,:]/iu;
   const waitingForManager = /^(?:жду ответа менеджера|waiting for (?:the )?manager\b)/iu;
-  return unquoted.split(/\r?\n/u).some(line => {
-    const waiting = waitingForManager.test(line.trimStart());
-    return line.split(/(?<=[.!?。！？])\s+/u).some(part => {
+  let explicitlyAddressesOwner = false;
+  for (const line of unquoted.split(/\r?\n/u)) {
+    const waiting = managerQuestions.length > 0 && waitingForManager.test(line.trimStart());
+    for (const part of line.split(/(?<=[.!?。！？])\s+/u)) {
       const sentence = part.trim();
-      return /[?？]$/u.test(sentence) &&
-        (managerAddress.test(sentence) || (waiting && !ownerAddress.test(sentence)));
-    });
-  });
+      if (ownerAddress.test(sentence)) {
+        explicitlyAddressesOwner = true;
+        continue;
+      }
+      const question = /[?？]$/u.test(sentence);
+      if (managerRequest.test(sentence) || managerRequestInEnglish.test(sentence) ||
+          (question && managerAddress.test(sentence))) {
+        return true;
+      }
+      if (managerQuestions.length && ((question && waiting) ||
+          asksManager.test(sentence) || asksManagerInEnglish.test(sentence))) {
+        return true;
+      }
+    }
+  }
+  return !explicitlyAddressesOwner && managerQuestions.includes(message);
 }
 
 function taskDialogueTurnStart(event) {
