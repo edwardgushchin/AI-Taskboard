@@ -25,6 +25,24 @@ const sources = [
   "src/desktop/cli.ts", "src/desktop/main.ts", "src/desktop/preload.cjs", "src/desktop/renderer.js",
   "src/desktop/chat.js", "src/desktop/task-details-background.ts", "src/desktop/task-details-worker.ts",
 ];
+const series = [
+  { path: "cli", history: 8 },
+  { path: "worker", history: 480 },
+  { path: "worker", history: 8 },
+  { path: "cli", history: 480 },
+];
+
+function gitBlobSha256(path) {
+  const run = (args, input) => execFileSync("git", args, {
+    cwd: root, input, windowsHide: true, encoding: "utf8",
+  }).trim();
+  const expected = run(["hash-object", "--path=" + path, "--", path]);
+  const checkout = readFileSync(join(root, path));
+  const withoutCrlf = Buffer.from(checkout.toString("utf8").replaceAll("\r\n", "\n"), "utf8");
+  const blob = [checkout, withoutCrlf].find(bytes => run(["hash-object", "--no-filters", "--stdin"], bytes) === expected);
+  assert.ok(blob, "Cannot reproduce Git blob for " + path);
+  return createHash("sha256").update(blob).digest("hex");
+}
 
 function command(project, args) {
   return [
@@ -80,6 +98,8 @@ function report(samples) {
     sources: Object.fromEntries(sources.map(path => [
       path, createHash("sha256").update(readFileSync(join(root, path))).digest("hex"),
     ])),
+    rawGitBlobSha256: Object.fromEntries(["src/cli/main.ts", "src/desktop/main.ts", "src/desktop/renderer.js"]
+      .map(path => [path, gitBlobSha256(path)])),
     samples,
   };
 }
@@ -136,7 +156,10 @@ async function until(probe, label) {
   throw new Error("Timed out: " + label);
 }
 
-async function runElectron(scratch, artifacts) {
+async function runElectron(runDirectory, artifacts, seriesIndex) {
+  const scratch = join(runDirectory, "series-" + seriesIndex);
+  mkdirSync(scratch);
+  const plan = series[seriesIndex];
   const { app, BrowserWindow, dialog, ipcMain } = require("electron");
   const { transformSync } = require("esbuild");
   let startupError;
@@ -265,27 +288,36 @@ contextBridge.exposeInMainWorld("taskDetailsTiming", () => showTiming);
   });
 
   try {
-    for (const [card, baseline] of [[short, true], [long, false], [short, false], [long, true]]) {
-      globalThis.taskDetailsBaseline = baseline;
-      for (const scenario of ["first", "repeat", "repeat", "repeat", "writer"]) {
-        lastReply = undefined;
-        const open = async () => {
-          await click(card);
-          return verify(card);
-        };
-        const result = scenario === "writer" ? await withBackgroundWriter(project, open) : await open();
-        assert.equal(lastReply.id, card.id);
-        assert.equal(lastReply.reply.data.history.length, card.length);
-        assert.equal(result.fullAccess, card.id === long.id);
-        samples.push({
-          path: baseline ? "cli" : "worker", scenario, history: card.length, ...result,
-          ipcHandlerMs: lastReply.ipcHandlerMs,
-          ipcTransportMs: Math.max(0, result.ipcRoundTripMs - lastReply.ipcHandlerMs),
-        });
-        console.log(`${baseline ? "CLI" : "worker"} ${card.id} ${scenario}: ${result.clickToPaintMs} ms`);
-        await close();
+    const card = plan.history === short.length ? short : long;
+    globalThis.taskDetailsBaseline = plan.path === "cli";
+    for (const scenario of ["cold", "repeat", "repeat", "repeat", "writer"]) {
+      if (scenario === "cold") {
+        assert.equal(settled, 0);
+        assert.equal(lastReply, undefined);
       }
+      lastReply = undefined;
+      const open = async () => {
+        await click(card);
+        return verify(card);
+      };
+      const result = scenario === "writer" ? await withBackgroundWriter(project, open) : await open();
+      assert.equal(lastReply.id, card.id);
+      assert.equal(lastReply.reply.data.history.length, card.length);
+      assert.equal(result.fullAccess, card.id === long.id);
+      samples.push({
+        ...plan, scenario, ...result,
+        ipcHandlerMs: lastReply.ipcHandlerMs,
+        ipcTransportMs: Math.max(0, result.ipcRoundTripMs - lastReply.ipcHandlerMs),
+      });
+      console.log(`${plan.path} ${card.id} ${scenario}: ${result.clickToPaintMs} ms`);
+      await close();
     }
+    assert.equal(workerFallbacks, 0, "worker reads did not fall back to CLI");
+    writeFileSync(join(scratch, "samples.json"), JSON.stringify({
+      seriesIndex, profile: "series-" + seriesIndex, mainPid: process.pid,
+      rendererPid: window.webContents.getOSProcessId(), plan, samples,
+    }));
+    if (seriesIndex !== series.length - 1) return;
     globalThis.taskDetailsBaseline = false;
 
     let gate = Promise.withResolvers();
@@ -347,26 +379,93 @@ contextBridge.exposeInMainWorld("taskDetailsTiming", () => showTiming);
     assert.equal((await verify(short)).revision, updated.revision);
     await close();
 
+    const originalTag = "Архивная исходная метка";
+    const revisedTag = "Архивная новая метка";
+    const archived = writeBoard(project, ["create"], plannedDraft({ title: "Архивная карточка", tags: [originalTag] }));
+    writeBoard(project, ["cancel", archived.id], { reason: "Archive fixture." });
+    writeBoard(project, ["archive", "cancelled"], {});
+    const waitForTag = tag => until(() => evaluate((id, expected) =>
+      frame.board?.archived.some(item => item.id === id && item.tags?.includes(expected)), archived.id, tag),
+    "archive snapshot with " + tag);
+    const verifyArchive = async (fresh, previous, expected) => {
+      await until(() => evaluate(({ id, revision, history, fresh, previous }) => {
+        const tags = document.querySelector("#task-sheet-tags")?.textContent;
+        return taskInSheet?.id === id && taskInSheet.revision === revision &&
+          taskInSheet.history.length === history && tags?.includes(fresh) && !tags.includes(previous);
+      }, { id: archived.id, revision: expected.revision, history: expected.history.length, fresh, previous }),
+      "archived details, history and visible tag");
+    };
+    await waitForTag(originalTag);
+    const archiveGate = Promise.withResolvers();
+    const oldArchive = Promise.withResolvers();
+    intercept = async (_id, read) => {
+      const result = await read();
+      oldArchive.resolve(result.data);
+      await archiveGate.promise;
+      return result;
+    };
+    await evaluate(id => { void showTask(id); }, archived.id);
+    const beforeEdit = await oldArchive.promise;
+    assert.deepEqual(beforeEdit.tags, [originalTag]);
+    assert.equal(await evaluate(() => taskInSheet), undefined);
+    const edited = writeBoard(project, ["tag", "assign", archived.id], {
+      revision: beforeEdit.revision, tags: [revisedTag],
+    });
+    await waitForTag(revisedTag);
+    intercept = undefined;
+    archiveGate.resolve();
+    await verifyArchive(revisedTag, originalTag, edited);
+    await close();
+    const restored = writeBoard(project, ["tag", "assign", archived.id], {
+      revision: edited.revision, tags: [originalTag],
+    });
+    await waitForTag(originalTag);
+    await evaluate(id => { void showTask(id); }, archived.id);
+    await verifyArchive(originalTag, revisedTag, restored);
+    await close();
+
     window.webContents.debugger.attach("1.3");
-    for (let cycle = 0; cycle < 8; cycle++) {
-      const card = cycle % 2 ? short : long;
-      await click(card);
-      await verify(card);
-      await evaluate(() => {
-        (window.taskDetailsPanels ??= []).push(new WeakRef(document.querySelector(".task-chat")));
-      });
-      await close();
-      await until(() => evaluate(() => !document.querySelector(".task-chat") && !taskInSheet), "panel disposed");
-    }
-    await until(async () => {
+    const retainedCycles = async () => {
       await window.webContents.debugger.sendCommand("HeapProfiler.collectGarbage");
-      return evaluate(() => window.taskDetailsPanels.every(ref => !ref.deref()));
-    }, "all eight closed panels collected");
+      return evaluate(() => window.taskDetailsPanels.flatMap((ref, index) => ref.deref() ? [index + 1] : []));
+    };
+    const memory = [];
+    for (const retain of [false, true]) {
+      await evaluate(() => {
+        window.taskDetailsPanels = [];
+        window.memoryControl = [];
+      });
+      for (let cycle = 0; cycle < 8; cycle++) {
+        const card = cycle % 2 ? short : long;
+        await click(card);
+        await verify(card);
+        await evaluate(retain => {
+          const panel = document.querySelector(".task-chat");
+          window.taskDetailsPanels.push(new WeakRef(panel));
+          if (retain) window.memoryControl.push(panel);
+        }, retain);
+        await close();
+        await until(() => evaluate(() => !document.querySelector(".task-chat") && !taskInSheet), "panel disposed");
+      }
+      if (!retain) await until(async () => !(await retainedCycles()).length, "all eight closed panels collected");
+      const retained = await retainedCycles();
+      assert.deepEqual(retained, retain ? [1, 2, 3, 4, 5, 6, 7, 8] : []);
+      memory.push({ mode: retain ? "positive-control" : "normal", cycles: 8, retained });
+    }
+    await evaluate(() => { window.memoryControl = []; });
+    await until(async () => !(await retainedCycles()).length, "positive control released");
+    memory[1].retainedAfterRelease = await retainedCycles();
     assert.equal(workerFallbacks, 0, "worker reads did not fall back to CLI");
+    const sessions = series.map((_, index) =>
+      JSON.parse(readFileSync(join(runDirectory, "series-" + index, "samples.json"), "utf8")));
+    assert.equal(new Set(sessions.map(session => session.mainPid)).size, series.length);
     const result = {
-      ...report(samples),
+      ...report(sessions.flatMap(session => session.samples)),
+      sessions: sessions.map(({ samples: _, ...session }) => session),
+      memory,
       checks: ["late switch reply", "late close reply", "fresh retry", "newer snapshot while loading",
-        "eight collected panels", "1440×900 dialogue"],
+        "late archived reply after tag edit and tag restoration", "eight collected panels",
+        "eight intentionally retained panels detected and released", "1440×900 dialogue"],
     };
     writeFileSync(join(artifacts, "task-details-report.json"), JSON.stringify(result, null, 2));
     console.log(JSON.stringify(result, null, 2));
@@ -383,9 +482,11 @@ if (process.argv.includes("--cli-only")) {
     rmSync(scratch, { recursive: true, force: true, maxRetries: 8, retryDelay: 200 });
   }
 } else {
-  const { scratch, artifacts } = await electronCheck(import.meta.url, "task-details-loading", 720_000);
+  const phases = series.map((_, index) => ["--series", String(index)]);
+  const { scratch, artifacts } = await electronCheck(import.meta.url, "task-details-loading", 720_000, phases);
+  const seriesIndex = Number(process.argv[process.argv.indexOf("--series") + 1]);
   const { app } = require("electron");
-  void runElectron(scratch, artifacts).then(
+  void runElectron(scratch, artifacts, seriesIndex).then(
     () => app.exit(0),
     error => {
       console.error(error);

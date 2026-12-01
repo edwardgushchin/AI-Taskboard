@@ -5007,6 +5007,7 @@ async function showBoardTask(board, id) {
 async function showTask(id, dialogue = false, source) {
   const request = ++taskSheetRequest;
   const project = frame.project;
+  const archivedAtRequest = frame.board?.archived?.find(card => card.id === id);
   const refresh = sheet.open && sheetKind === "task" && taskInSheet?.id === id;
   let loading;
   if (!refresh && !source) {
@@ -5048,7 +5049,12 @@ async function showTask(id, dialogue = false, source) {
   }
   const task = result.data;
   const current = frame.board?.tasks.find(card => card.id === id);
-  if (current && current.createdAt === task.createdAt && current.revision > task.revision) {
+  const archived = frame.board?.archived?.find(card => card.id === id);
+  const archiveChanged = archived && (
+    archived.updatedAt !== archivedAtRequest?.updatedAt ||
+    JSON.stringify(archived.tags) !== JSON.stringify(archivedAtRequest?.tags)
+  );
+  if ((current && current.createdAt === task.createdAt && current.revision > task.revision) || archiveChanged) {
     return showTask(id, dialogue, source);
   }
   if (refresh && task.revision < taskInSheet.revision) return;
