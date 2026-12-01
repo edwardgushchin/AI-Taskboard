@@ -172,6 +172,7 @@ const commands = new Map<string, string[]>([
   ["create", ["create"]],
   ["manual-move", ["manual-move"]], ["manual-columns", ["manual-columns"]],
   ["project-usage", ["project-usage"]],
+  ["metrics", ["metrics"]],
   ["init", ["init", "--compact"]], ["list", ["list", "--compact"]], ["show", ["show"]], ["update", ["update"]],
   ["comment", ["comment"]],
   ["git-refs", ["git", "refs"]], ["git-switch", ["git", "switch"]],
@@ -6234,6 +6235,10 @@ ipcMain.handle("board:command", async (event, command: unknown, id: unknown, inp
       : await callCli<Task>(project, [...args, id], input);
     if (!result.ok) return result;
     return { ok: true, data: { ...result.data, executorFullAccess: executorFullAccess(app.getPath("userData"), project, result.data) } };
+  }
+  if (command === "metrics") {
+    if (typeof id !== "string" || input !== undefined) return cliFailure("INVALID_INPUT", t("errors.38d774058da8c2d9"));
+    return callCli(state.project, [...args, id]);
   }
   if (args[0] !== "git" && command !== "project-usage") {
     input = { ...(input as Record<string, unknown> ?? {}), actor: "user" };
