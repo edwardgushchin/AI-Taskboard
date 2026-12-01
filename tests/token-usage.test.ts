@@ -196,6 +196,82 @@ test("compatible partial reports prefer the most complete snapshot and retain un
   assert.equal(byModel.conflict, undefined);
 });
 
+test("first saved measurement follows the turn in a growing report, across storage reads", () => {
+  const partial: TokenUsageRecord = {
+    ...counts(100, 20),
+    threadId: "root",
+    turnId: "turn",
+    model: "model-a",
+    outputTokens: null,
+    reasoningOutputTokens: null,
+    incomplete: true,
+  };
+  let task = createTask("T-0001", { title: "Growing report" });
+  const save = (id: string, sequence: number, records: TokenUsageRecord[]) => {
+    task = recordTokenUsage(task, { id, sequence, role: "executor", records });
+    task = validateCard(JSON.parse(JSON.stringify(task)), task.id);
+  };
+  const earlierTurn = { ...partial, turnId: "earlier", model: "model-b" };
+  const latePartial = { ...partial, inputTokens: 90, totalTokens: 110 };
+  save("old-package", 1, [earlierTurn]);
+  save("first-turn-measurement", 1, [partial]);
+  save("old-package", 2, [latePartial, earlierTurn]);
+  save("old-package", 3, [earlierTurn, latePartial]);
+  save("redelivery", 1, [latePartial]);
+  const measurement = () => taskMetrics(task).tokens.byRole.executor.find(model => model.model === "model-a");
+  assert.equal(measurement()?.totalTokens, 120);
+  assert.equal(measurement()?.outputTokens, null);
+  assert.equal(measurement()?.conflict, true);
+  const positions = task.tokenUsage!.measurementOrder!;
+  const [lateKey] = Object.keys(positions);
+  for (const invalid of ["2x", "0x2", 0.5, 999]) {
+    const corrupt = structuredClone(task);
+    Object.assign(corrupt.tokenUsage!.measurementOrder!, { [lateKey]: [invalid, 1] });
+    assert.throws(() => validateCard(corrupt, task.id), /Invalid token usage/);
+  }
+  assert.equal(validateCard(task, task.id).tokenUsage!.byModel.find(model => model.model === "model-a")?.totalTokens, 120);
+  save("redelivery", 2, [{ ...latePartial, ...counts(110, 20), incomplete: false }]);
+  save("old-package", 4, [earlierTurn, { ...latePartial, ...counts(150, 20), incomplete: false }]);
+  assert.equal(measurement()?.totalTokens, 130);
+  save("old-package", 5, [earlierTurn, { ...latePartial, ...counts(150, 20), incomplete: false, dailyTerminal: true }]);
+  assert.equal(measurement()?.totalTokens, 170);
+  assert.equal(measurement()?.conflict, undefined);
+});
+
+test("another report's terminal time attributes the selected counters without replacing them", () => {
+  let task = createTask("T-0001", { title: "Cross-report time" });
+  const startedAtMs = Date.parse("2026-01-01T12:00:00.000Z");
+  task.history.push({ at: new Date(startedAtMs).toISOString(), action: "submit", actor: "agent", from: "in_progress", to: "review" });
+  const record = {
+    ...counts(100, 20),
+    threadId: "review",
+    turnId: "turn",
+    model: "model-a",
+    incomplete: true,
+  };
+  const save = (id: string, offset: number, measurement: TokenUsageRecord, sequence = 1) => {
+    task = recordTokenUsage(task, {
+      id, sequence, role: "reviewer", records: [measurement],
+      reviewTiming: { submissionSequence: 2, startedAtMs: startedAtMs + offset, durationMs: 3_000 },
+    });
+  };
+  const attempts = () => taskMetrics(task).reviews[0].reviewerAttempts;
+  save("first", 0, record);
+  const later = { ...record, ...counts(200, 20), completedAt: startedAtMs + 5_500 };
+  save("later", 5_000, later);
+  assert.equal(attempts()[0].tokensAttributionUncertain, true);
+  assert.equal(attempts()[0].tokens, 120);
+  save("later", 5_000, { ...later, dailyTerminal: true }, 2);
+  assert.equal(attempts()[0].tokens, null);
+  assert.equal(attempts()[1].tokens, 120);
+  assert.equal(attempts()[1].tokensConflict, true);
+  assert.equal(attempts()[1].tokensAttributionUncertain, undefined);
+  save("first", 0, { ...record, dailyTerminal: true, completedAt: startedAtMs + 1_000 }, 2);
+  assert.equal(attempts()[0].tokens, 120);
+  assert.equal(attempts()[0].tokensAttributionUncertain, true);
+  assert.equal(attempts()[1].tokens, null);
+});
+
 test("a slow usage write keeps only the latest pending snapshot", async () => {
   const collector = new CodexTokenUsage();
   collector.track("root", "model", true);

@@ -11,7 +11,7 @@ import { discoverRepository, excludeBoard, git } from "./git.ts";
 import type { Repository } from "./git.ts";
 import { boardAgentRoles, codexThreadPattern, defaultBoardAgents, defaultCodexDailyResetTime, githubRepositoryPattern, hexTagColor, legacyTagColors, reasoningEffortPattern, registerTags, reviewModes, scheduleTimePattern, tagKey, TaskboardError, taskIdPattern, taskStates, validAgentLimitOverrides, validDueDate, validScheduleDate } from "./model.ts";
 import type { BoardIndex, Task } from "./model.ts";
-import { parseUsageReport, taskUsageByModel, tokenFields, totalTokenUsage } from "./token-usage.ts";
+import { parseMeasurementOrder, parseUsageReport, taskUsageByModel, tokenFields, totalTokenUsage } from "./token-usage.ts";
 import type { ModelTokenUsage } from "./token-usage.ts";
 import { migrateBoardProjectRules } from "./board-agents.ts";
 
@@ -424,7 +424,8 @@ export function validateCard(value: unknown, id: string): Task {
       const usage = task.tokenUsage;
       if (!isRecord(usage) || !Array.isArray(usage.reports) || !Array.isArray(usage.byModel)) throw new Error();
       const reports = usage.reports.map(parseUsageReport);
-      const totals = taskUsageByModel(reports);
+      const measurementOrder = usage.measurementOrder === undefined ? undefined : parseMeasurementOrder(usage.measurementOrder, reports);
+      const totals = taskUsageByModel({ reports, measurementOrder });
       const matches = (models: ModelTokenUsage[]) =>
         usage.byModel.length === models.length && usage.byModel.every((entry, index) =>
           isRecord(entry) && (["model", "incomplete", "conflict", ...tokenFields] as const)
@@ -432,7 +433,7 @@ export function validateCard(value: unknown, id: string): Task {
       if (new Set(reports.map(report => report.id)).size !== reports.length) throw new Error();
       if (!matches(totals)) {
         const legacy = totalTokenUsage(reports.flatMap(report => report.records));
-        if (!matches(legacy)) throw new Error();
+        if (measurementOrder || !matches(legacy)) throw new Error();
         task.tokenUsage = { ...usage, byModel: totals };
       }
     } catch {

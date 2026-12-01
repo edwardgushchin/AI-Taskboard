@@ -11,7 +11,7 @@ export function projectUsage(store: BoardStore) {
   for (const task of tasks) {
     const reports = task.tokenUsage?.reports ?? [];
     if (!reports.length) missingTasks++;
-    for (const { role, record } of selectTaskUsage(reports)) {
+    for (const { role, record } of selectTaskUsage(task.tokenUsage)) {
       const group = roles.get(role) ?? [];
       if (!group.length) roles.set(role, group);
       group.push(record);

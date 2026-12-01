@@ -12,7 +12,7 @@ import { readRecentBoards } from "../src/desktop/recent-boards.ts";
 import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "statistics-ipc", 120_000, [
+const { scratch, artifacts } = electronCheck(import.meta.url, "statistics-ipc", 240_000, [
   [], ["--restart-recent"], ["--restart-evicted"],
 ]);
 const root = new URL("../", import.meta.url);
@@ -211,14 +211,60 @@ async function check() {
 
   const active = cli(project, ["create"], plannedDraft({ title: "Active statistics fixture" }));
   confirmFixtureDraft(project, active.id);
+  const activePath = join(project, ".tasks", "tasks", active.id + ".json");
+  const fixture = JSON.parse(readFileSync(activePath, "utf8"));
+  const submittedAt = Date.parse(fixture.updatedAt);
+  const submissionSequence = fixture.history.length + 1;
+  fixture.history.push({ at: fixture.updatedAt, action: "submit", actor: "agent", from: "in_progress", to: "review" });
+  writeFileSync(activePath, JSON.stringify(fixture));
   const reviewerReport = tokens("fixture-small", 60, 40);
+  const partial = { ...reviewerReport, reasoningOutputTokens: null, incomplete: true };
+  const zero = {
+    ...tokens("fixture-small", 0, 0),
+    turnId: "prior",
+    cachedInputTokens: 0,
+    cacheWriteInputTokens: 0,
+    reasoningOutputTokens: 0,
+  };
+  const early = { submissionSequence, startedAtMs: submittedAt + 1000, durationMs: 2000 };
+  const late = { submissionSequence, startedAtMs: submittedAt + 10_000, durationMs: 3000 };
+  const saveReviewer = (id, sequence, reviewTiming, records) => cli(project, ["token-usage", active.id], {
+    id, sequence, role: "reviewer", reviewTiming, records,
+  });
+  saveReviewer("older-package", 1, late, [zero]);
+  saveReviewer("active", 1, early, [partial]);
+  const conflict = { ...partial, inputTokens: 45, totalTokens: 65 };
+  saveReviewer("older-package", 2, late, [zero, conflict]);
+  await open(project);
+  const readAttempts = async () => {
+    const result = await evaluate(`window.taskboard.command('metrics', ${JSON.stringify(active.id)})`);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    return result.data.reviews[0].reviewerAttempts;
+  };
+  const beforeLink = await readAttempts();
+  assert.deepEqual(beforeLink.map(attempt => attempt.tokens), [60, 0]);
+  assert.equal(beforeLink[0].tokensAttributionUncertain, true);
+  saveReviewer("older-package", 3, late, [{
+    ...conflict,
+    completedAt: late.startedAtMs + 1000,
+    dailyTerminal: true,
+  }, zero]);
+  const partialUsage = await readUsage();
+  assert.equal(partialUsage.ok, true, JSON.stringify(partialUsage));
+  assert.equal(partialUsage.data.conflict, true);
+  assert.equal(partialUsage.data.byRole.reviewer[0].totalTokens, 60);
+  assert.equal(partialUsage.data.byRole.reviewer[0].inputTokens, 40);
+  const linked = await readAttempts();
+  assert.deepEqual(linked.map(attempt => attempt.durationMs), [2000, 3000]);
+  assert.deepEqual(linked.map(attempt => attempt.tokens), [null, 60]);
+  assert.equal(linked[1].tokensConflict, true);
+  assert.equal(linked[1].tokensAttributionUncertain, undefined);
   cli(project, ["token-usage", active.id], {
-    id: "active", sequence: 1, role: "reviewer", records: [reviewerReport],
+    id: "active", sequence: 2, role: "reviewer", records: [{ ...reviewerReport, dailyTerminal: true }],
   });
   const previousManagerReport = tokens("fixture-large", 40, 25);
   cli(project, ["manager-usage"], { id: managerId, sequence: 1, records: [previousManagerReport] });
 
-  await open(project);
   const result = await readUsage();
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.deepEqual(result.data, cli(project, ["project-usage"]));
@@ -416,7 +462,7 @@ async function check() {
   assert.equal(usageRequests, afterClose, "Closing statistics must stop polling both scopes");
 
   cli(project, ["token-usage", active.id], {
-    id: "active", sequence: 2, role: "reviewer", records: [tokens("fixture-small", 90, 65)],
+    id: "active", sequence: 3, role: "reviewer", records: [{ ...tokens("fixture-small", 90, 65), dailyTerminal: true }],
   });
   await waitUntil(() => savedProjectUsage(project)?.total === 390,
     "background collection saved a revision to an active card while statistics were closed");
@@ -511,6 +557,7 @@ function report(statsError, png, applicationPng) {
     "## Результат",
     "",
     "- Меню шестерёнки открывает статистику активного проекта. В интерфейсе и в CLI итог совпал с суммой исходных отчётов.",
+    "- Обновление старого пакета добавило конфликтующий замер. IPC project-usage сохранил 60 токенов первого замера и показал конфликт. IPC metrics вывел обе длительности и переместил 60 токенов к поздней попытке после получения подтверждённого времени из другого отчёта.",
     "- Архивная карточка, исполнитель, модель fixture-large: 120. Активная карточка, ревьюер, модель fixture-small: 60. Менеджер, модель fixture-large: 180. Итого 360. По моделям: fixture-large — 300, fixture-small — 60.",
     "- После обновления отчёта менеджера с 40 до 180 открытая статистика сама изменила итог с 220 до 360. Итог 360 также появился в профиле без запроса общей сводки. Старый отчёт не прибавился повторно.",
     `- Временно переместили файл архива внутри изолированной доски. Статистика показала «${statsError}». Вернули файл и нажали «Повторить». Итог снова 360, кнопка скрылась.`,

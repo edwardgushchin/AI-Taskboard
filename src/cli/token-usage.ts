@@ -22,8 +22,15 @@ export type TaskUsageRole = typeof taskUsageRoles[number];
 export type ReviewDecisionTiming = { lockWaitMs: number; verificationMs: number };
 type ReviewTiming = { submissionSequence: number; startedAtMs: number; durationMs: number; decisionTiming?: ReviewDecisionTiming };
 export type TokenUsageReport = { id: string; sequence: number; records: TokenUsageRecord[]; role?: TaskUsageRole; reviewTiming?: ReviewTiming };
-export type TaskTokenUsage = { reports: TokenUsageReport[]; byModel: ModelTokenUsage[] };
+type SavedPosition = [reportIndex: number, update: number];
+export type TaskTokenUsage = {
+  reports: TokenUsageReport[];
+  byModel: ModelTokenUsage[];
+  measurementOrder?: Record<string, SavedPosition>;
+};
+type TaskUsageSource = Pick<TaskTokenUsage, "reports" | "measurementOrder">;
 type SelectedRecord = TokenUsageRecord & { conflict?: true };
+type Measurement = { report: TokenUsageReport; record: TokenUsageRecord };
 type ReviewAttempt = ReviewTiming & {
   records: SelectedRecord[];
   tokensAttributionUncertain?: true;
@@ -58,6 +65,38 @@ export function parseTokenUsage(value: unknown): TokenUsageRecord {
 
 export function usageKey(entry: TokenUsageRecord): string {
   return JSON.stringify([entry.threadId, entry.turnId, entry.model]);
+}
+
+function measurementKey(report: TokenUsageReport, record: TokenUsageRecord): string {
+  return JSON.stringify([report.id, record.threadId, record.turnId, record.model]);
+}
+
+function measurementPriority(record: TokenUsageRecord): number {
+  if (record.incomplete) return 0;
+  return record.dailyTerminal ? 2 : 1;
+}
+
+export function parseMeasurementOrder(value: unknown, reports: TokenUsageReport[]) {
+  const positions = object(value);
+  const entries: [string, SavedPosition][] = [];
+  for (const [index, report] of reports.entries()) {
+    for (const record of report.records) {
+      const key = measurementKey(report, record);
+      if (!Object.hasOwn(positions, key)) continue;
+      const position = positions[key];
+      if (!Array.isArray(position) || position.length !== 2) {
+        throw new TaskboardError("INVALID_INPUT", "Invalid measurement order.");
+      }
+      const reportIndex = number(position[0], "reportIndex", index);
+      const update = number(position[1], "update", 1);
+      if (reportIndex >= reports.length) throw new TaskboardError("INVALID_INPUT", "Invalid measurement order.");
+      entries.push([key, [reportIndex, update]]);
+    }
+  }
+  if (entries.length !== Object.keys(positions).length) {
+    throw new TaskboardError("INVALID_INPUT", "Invalid measurement order.");
+  }
+  return Object.fromEntries(entries);
 }
 
 export function parseUsageReport(value: unknown): TokenUsageReport {
@@ -109,25 +148,29 @@ export function totalTokenUsage(records: ModelTokenUsage[]): ModelTokenUsage[] {
   return [...models.values()];
 }
 
-export function selectTaskUsage(reports: TokenUsageReport[]): {
+export function selectTaskUsage(usage?: TaskUsageSource): {
   role: TaskUsageRole | "unattributed";
   record: SelectedRecord;
-  reports: TokenUsageReport[];
+  selectedReport: TokenUsageReport;
+  measurements: Measurement[];
 }[] {
-  const groups = new Map<string, { report: TokenUsageReport; record: TokenUsageRecord }[]>();
-  for (const report of reports) {
+  const groups = new Map<string, (Measurement & { position: SavedPosition })[]>();
+  for (const [index, report] of (usage?.reports ?? []).entries()) {
     for (const record of report.records) {
       const key = JSON.stringify([report.role, record.threadId, record.turnId, record.model]);
       const group = groups.get(key) ?? [];
       if (!group.length) groups.set(key, group);
-      group.push({ report, record });
+      const position: SavedPosition = usage?.measurementOrder?.[measurementKey(report, record)] ?? [index, 0];
+      group.push({ report, record, position });
     }
   }
   return [...groups.values()].map(group => {
-    const first = group[0];
     if (group.length === 1) {
-      return { role: first.report.role ?? "unattributed", record: first.record, reports: [first.report] };
+      const { report, record } = group[0];
+      return { role: report.role ?? "unattributed", record, selectedReport: report, measurements: group };
     }
+    group.sort((a, b) => a.position[0] - b.position[0] || a.position[1] - b.position[1]);
+    const first = group[0];
     const full = group.filter(({ record }) => !record.incomplete);
     const confirmed = full.filter(({ record }) => record.dailyTerminal);
     const comparable = confirmed.length ? confirmed : group;
@@ -150,12 +193,12 @@ export function selectTaskUsage(reports: TokenUsageReport[]): {
       }
     }
     const record: SelectedRecord = conflict ? { ...selected.record, conflict: true } : selected.record;
-    return { role: selected.report.role ?? "unattributed", record, reports: group.map(entry => entry.report) };
+    return { role: selected.report.role ?? "unattributed", record, selectedReport: selected.report, measurements: group };
   });
 }
 
-export function taskUsageByModel(reports: TokenUsageReport[]) {
-  return totalTokenUsage(selectTaskUsage(reports).map(entry => entry.record));
+export function taskUsageByModel(usage: TaskUsageSource) {
+  return totalTokenUsage(selectTaskUsage(usage).map(entry => entry.record));
 }
 
 export function recordTokenUsage(task: Task, input: Record<string, unknown>): Task {
@@ -170,10 +213,31 @@ export function recordTokenUsage(task: Task, input: Record<string, unknown>): Ta
   // Retrying a write or delivering an older snapshot cannot count it twice.
   const previous = reports.get(report.id);
   if (previous && previous.sequence >= report.sequence) return task;
+  const measurementOrder = { ...task.tokenUsage?.measurementOrder };
+  if (previous) {
+    // A report can gain new turns or reach a new measurement tier in later snapshots.
+    // Place those records after all reports already saved and before any future report.
+    const reportIndex = reports.size - 1;
+    const update = 1 + Object.values(measurementOrder).reduce((latest, [index, order]) =>
+      index === reportIndex ? Math.max(latest, order) : latest, 0);
+    const previousRecords = new Map(previous.records.map(record => [usageKey(record), record]));
+    for (const record of report.records) {
+      const key = usageKey(record);
+      const earlier = previousRecords.get(key);
+      if (!earlier || report.role !== previous.role || measurementPriority(earlier) !== measurementPriority(record)) {
+        measurementOrder[measurementKey(report, record)] = [reportIndex, update];
+      }
+      previousRecords.delete(key);
+    }
+    for (const record of previousRecords.values()) delete measurementOrder[measurementKey(previous, record)];
+  }
   reports.set(report.id, report);
-  const entries = [...reports.values()];
+  const usage = {
+    reports: [...reports.values()],
+    ...(Object.keys(measurementOrder).length ? { measurementOrder } : {}),
+  };
   // Telemetry does not change the content revision or invalidate a submission preview.
-  return { ...task, tokenUsage: { reports: entries, byModel: taskUsageByModel(entries) } };
+  return { ...task, tokenUsage: { ...usage, byModel: taskUsageByModel(usage) } };
 }
 
 function reviewMetrics(task: Task, selected: ReturnType<typeof selectTaskUsage>) {
@@ -188,20 +252,29 @@ function reviewMetrics(task: Task, selected: ReturnType<typeof selectTaskUsage>)
     attempts.set(reviewTiming.submissionSequence, entries);
     byReport.set(report, attempt);
   }
-  for (const { record, reports } of selected) {
-    const candidates = reports.flatMap(report => {
+  for (const { record, measurements } of selected) {
+    const candidates = measurements.flatMap(({ report }) => {
       const attempt = byReport.get(report);
       return attempt ? [attempt] : [];
     });
     if (!candidates.length) continue;
-    const ended = record.completedAt;
-    const matches = ended === undefined ? [] : candidates.filter(attempt =>
-      ended >= attempt.startedAtMs && ended <= attempt.startedAtMs + attempt.durationMs);
-    const unambiguous = candidates.length === 1 || matches.length === 1;
-    const attempt = matches.length === 1 ? matches[0] :
-      candidates.reduce((first, next) => next.startedAtMs < first.startedAtMs ? next : first);
+    const terminalTimes = new Set(measurements.flatMap(({ record }) =>
+      record.dailyTerminal && record.completedAt !== undefined ? [record.completedAt] : []));
+    let linked = candidates.length === 1 ? candidates[0] : undefined;
+    if (candidates.length > 1) {
+      for (const ended of terminalTimes) {
+        const matches = candidates.filter(attempt =>
+          ended >= attempt.startedAtMs && ended <= attempt.startedAtMs + attempt.durationMs);
+        if (matches.length !== 1 || (linked && linked !== matches[0])) {
+          linked = undefined;
+          break;
+        }
+        linked = matches[0];
+      }
+    }
+    const attempt = linked ?? candidates.reduce((first, next) => next.startedAtMs < first.startedAtMs ? next : first);
     attempt.records.push(record);
-    if (!unambiguous) attempt.tokensAttributionUncertain = true;
+    if (!linked) attempt.tokensAttributionUncertain = true;
   }
   const rounds: { submissionSequence: number; submittedAt: string; submissionToReviewerMs: number | null;
     reviewerAttempts: { durationMs: number; tokens: number | null; tokensIncomplete: boolean;
@@ -289,7 +362,7 @@ export function taskMetrics(task: Task, now = Date.now()) {
   const starts = task.history.flatMap(({ at, startTiming }) => startTiming ? [{ at, ...startTiming }] : []);
   const runLogs = task.history.filter(event => event.action === "run-log");
   const durations = runLogs.flatMap(({ durationMs }) => durationMs === undefined ? [] : [durationMs]);
-  const selected = selectTaskUsage(task.tokenUsage?.reports ?? []);
+  const selected = selectTaskUsage(task.tokenUsage);
   const byRole: Record<string, ModelTokenUsage[]> = {};
   for (const role of [...taskUsageRoles, "unattributed"] as const) {
     const records = selected.filter(entry => entry.role === role).map(entry => entry.record);
