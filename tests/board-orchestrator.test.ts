@@ -41,6 +41,8 @@ import {
 import { backgroundDialogueHistory, backgroundGoalHistory } from "../src/desktop/goal-history-background.ts";
 import { backgroundManagerUnread } from "../src/desktop/manager-unread-background.ts";
 import { goalActionTools, runGoalAction } from "../src/desktop/goal-actions.ts";
+import { appendRuleTool, goalChatTools, goalWorkTools, managerRequestContext, managerRequestInstructions,
+  migrateRulesTool } from "../src/desktop/manager-request-context.ts";
 import { russianWriting } from "../src/desktop/russian-writing.ts";
 import { autoQueueSettings, earliestOpenRelease, releaseWait, updateAutoQueue } from "../src/cli/auto-queue.ts";
 import { launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
@@ -54,7 +56,7 @@ import { githubReadTool } from "../src/desktop/github-read.ts";
 import { ApplicationUpdates, applicationUpdateTools } from "../src/desktop/installation-updates.ts";
 import { expertActions, expertCommands, leadInstructions, phaseStageReporter } from "../src/desktop/expert-tools.ts";
 import { executorFullAccess, managerAccess, setTaskExecutorAccess } from "../src/desktop/codex.ts";
-import { CodexQuotaExceeded, dailyBudgetInterruption } from "../src/desktop/codex-rpc.ts";
+import { CodexQuotaExceeded, dailyBudgetInterruption, ProjectClosed } from "../src/desktop/codex-rpc.ts";
 import { routingRetryDelayMs } from "../src/desktop/codex-routing-retry.ts";
 import { saveManagerImage } from "../src/desktop/manager-images.ts";
 import { boardIsVisible, OwnerNotifications, windowsOwnerToast } from "../src/desktop/owner-notifications.ts";
@@ -62,8 +64,6 @@ import type { UsageWriter } from "../src/desktop/codex-token-usage.ts";
 import type { ManagerAccess } from "../src/desktop/codex.ts";
 import { rememberTaskCodexThread } from "../src/desktop/codex-task-archive.ts";
 import { migrateBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
-import { appendRuleTool, goalChatTools, goalWorkTools, managerRequestContext, managerRequestInstructions,
-  migrateRulesTool } from "../src/desktop/manager-request-context.ts";
 
 process.env.GIT_CEILING_DIRECTORIES = realpathSync(tmpdir());
 process.env.GIT_CONFIG_NOSYSTEM = "1";
@@ -84,6 +84,7 @@ const handlerDependencies = [
   "let quitPending =", "function ownerNotificationStore(", "function publishOwnerNotifications(",
   "function showOwnerNotification(", "async function openOwnerNotice(", "function showWindow(",
   "function quotaFailure(", "function queuedQuotaFailure(",
+  "function resumeWaitingBoardGoal(",
 ];
 const handlerSource = stripTypeScriptTypes(main.statements.map(node => node.getText(main)).filter(text =>
   handlerDependencies.some(prefix => text.startsWith(prefix)) ||
@@ -133,9 +134,11 @@ function fixture(t: TestContext) {
   );
   type RunAction = (name: string, args: unknown, toolSignal?: AbortSignal) => Promise<any>;
   type GoalControl = (action: BoardGoalAction) => Promise<BoardGoal | null>;
+  type TerminalGoalTurn = { id: string; status: "completed" | "interrupted" | "failed" };
   type GoalRequest = { objective?: string; resume?: boolean; accepted: () => void; delivered: (id: string) => void; controls: (control: GoalControl) => void;
     update: (goal: BoardGoal | null) => void; activity: (items: RunActivity[]) => void; settings?: ChatSettings | null;
-    enableNotifications: (steer?: (text: string, images: string[]) => Promise<void>) => void; endTurn: () => void;
+    enableNotifications: (steer?: (text: string, images: string[]) => Promise<void>) => void; endTurn: (turn?: TerminalGoalTurn) => void;
+    resumeExpectedObjective?: string;
     finishTurn?: () => boolean;
     acceptTurn?: (thread: string, turn: string) => void; retrying?: (reason: string) => void;
     role?: string; access?: ManagerAccess; confirmApproval?: (details: string) => Promise<boolean> };
@@ -181,19 +184,19 @@ function fixture(t: TestContext) {
     prepare: async () => ({ start: async () => {}, cancel: async () => {} }),
   });
   let quotaPaused = false;
-  const runtime = runInNewContext(handlerSource + "\n({ frame, scheduleAutoReview, boardRequests, boardWorkRequests, backgroundManagerRequests, acceptanceWork, managerQuestion, runBoardRequest, scheduleRecurringTasks })", {
+  const operations = new Set<AbortController>();
+  const runtime = runInNewContext(handlerSource + "\n({ frame, scheduleAutoReview, boardRequests, boardWorkRequests, backgroundManagerRequests, acceptanceWork, managerQuestion, runBoardRequest, scheduleRecurringTasks, resumeWaitingBoardGoal })", {
     MarkdownIt,
     get quotaWait() { return quotaPaused ? {} : undefined; },
     boardBudgetFailure: () => undefined, boardCodexBudget: () => undefined, commonCodexBalance: () => undefined,
     saveDailyUsage: () => {},
-    CodexQuotaExceeded, CodexResponseTimeout, dailyBudgetInterruption, routingRetryDelayMs,
+    CodexQuotaExceeded, CodexResponseTimeout, dailyBudgetInterruption, ProjectClosed, routingRetryDelayMs,
     usageWriter: (_project: string, write: UsageWriter) => write,
     quotaInterruption: new Error("Fixture quota pause"), refreshQuota: async () => [],
     currentActiveGoal: activeManagerGoal, currentManagerGoal: managerGoalState, managerGoalBinding,
     acknowledgeInterval, intervalDeadline, iterativeEnabled, ownerIterationDirective, iterationDirectiveAfterEdit,
     normalizeGoalRules, readIterativeGoal, saveIterativeGoal,
     applicationUpdates, applicationUpdateTools, updateOwner: undefined, updateProject: undefined,
-    appendRuleTool, goalChatTools, goalWorkTools, managerRequestContext, managerRequestInstructions, migrateRulesTool,
     scheduleAutoBoard: () => {}, scheduleDraftDiscussions: () => {}, scheduleLimitChat: () => {},
     boardIsVisible, OwnerNotifications, windowsOwnerToast, syncTrayMenu: () => {},
     activeRunSummary, discussionActivityByTask: new Map(), runActivityByTask: new Map(), replyingTasks: new Set(), projectLabels: () => [], recentBoards: [], russian: true, theme: "dark",
@@ -208,6 +211,7 @@ function fixture(t: TestContext) {
     backgroundDialogueHistory, backgroundGoalHistory, completedManagerAnswer, goalActivityItems, goalMessages, hasGoalHistory, hasManagerMessage, managerChatItems, managerHistoryFile, managerUnread, managerUnreadSnapshot,
     managerWorkItems, readDialogueReference, readManagerHistory, readManagerProviderHistory, readManagerRecovery, readManagerView,
     saveManagerHistory, sendGoalMessage, goalActionTools, runGoalAction,
+    appendRuleTool, goalChatTools, goalWorkTools, managerRequestContext, managerRequestInstructions, migrateRulesTool,
     readManagerTurn: async (_profile: string, _project: string, reference: { turnId?: string }) => {
       managerTurnReads.push(reference.turnId ?? "");
       return !savedTurnId || savedTurnId === reference.turnId ? savedTurn : undefined;
@@ -292,7 +296,11 @@ function fixture(t: TestContext) {
       return result.ok ? { ok: true, data: result.data.task } : result;
     },
     tmpdir: () => folder, stateOf: () => ({ project, board: { project, settings: {} } }), app: { getPath: () => folder }, cliFailure, t: (key: string, parameters = {}) => localization.text(key, parameters, "en"), localization,
-    beginOperation: () => ({ controller: new AbortController(), finish() {} }),
+    beginOperation: () => {
+      const controller = new AbortController();
+      operations.add(controller);
+      return { controller, finish: () => operations.delete(controller) };
+    },
     ipcMain: { handle: (name: string, callback: (...args: unknown[]) => Promise<any>) => { handlers.set(name, callback); } },
     replyToBoard: async (_profile: string, cwd: string, prompt: string, images: string[], action: RunAction,
       _tools: unknown, instructions: string, _signal: AbortSignal,
@@ -300,7 +308,8 @@ function fixture(t: TestContext) {
         role?: "manager" | "reviewer"; separateTurn?: boolean; readOnly?: boolean; recovery?: boolean;
         access?: ManagerAccess; confirmApproval?: (details: string) => Promise<boolean>;
         onTurnAccepted?: (thread: string, turn: string) => void; onProviderRetry?: (reason: string) => void;
-        onWaiting: (waiting: boolean) => void; onTurnEnded: () => void; goal?: string; resumeGoal?: boolean; onGoalSet: () => void;
+        onWaiting: (waiting: boolean) => void; onTurnEnded: (turn?: TerminalGoalTurn) => void;
+        goal?: string; resumeGoal?: boolean; resumeExpectedObjective?: string; onGoalSet: () => void;
         finishGoalTurn?: () => boolean;
         onControl: (control: { steer: (text: string, images: string[], id?: string) => Promise<void>; interrupt: () => Promise<void> }) => void;
         onMessage: (id: string) => void; onActivity: (items: RunActivity[]) => void;
@@ -384,6 +393,7 @@ function fixture(t: TestContext) {
             return updated;
           }), update: session.onGoal, activity: session.onActivity,
           role: session.role, settings: session.settings, endTurn: session.onTurnEnded, access: session.access,
+          resumeExpectedObjective: session.resumeExpectedObjective,
           confirmApproval: session.confirmApproval, finishTurn: session.finishGoalTurn,
           acceptTurn: session.onTurnAccepted, retrying: session.onProviderRetry,
           enableNotifications: steer => session.onControl({
@@ -480,6 +490,15 @@ function fixture(t: TestContext) {
     resume: (objective: string, reply: Reply) => {
       respond = reply;
       return handlers.get("board:goal")!({ sender }, "resume", objective);
+    },
+    interruptForClose: () => {
+      for (const controller of operations) controller.abort(new ProjectClosed("The project was closed."));
+    },
+    recoverGoal: (reply: Reply) => {
+      respond = reply;
+      const window = { isDestroyed: () => false, webContents: sender };
+      const board = { project, settings: readBoardSettings(runtimeLocation(project)), tasks: [] };
+      runtime.resumeWaitingBoardGoal({ board, tabs: new Set([{ window }]) });
     },
     stop: () => handlers.get("board:stopOrchestrator")!({ sender }),
     history: (cursor?: string, view?: string) => handlers.get("board:history")!({ sender }, project, cursor, view),
@@ -1150,6 +1169,7 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
         "executorReleaseId"> & { due?: number };
       state = {
         ...state, waitFor: receipt.waitFor, handled: receipt.handled,
+        reserveAttempt: reasons.some((reason: { kind: string }) => reason.kind === "reserve") ? "started" : state.reserveAttempt,
         freeExecutorSlots: receipt.freeExecutorSlots, reserveEpoch: receipt.reserveEpoch,
         executorReleaseId: receipt.executorReleaseId,
       };
@@ -4071,6 +4091,104 @@ test("goal actions use the running chat connection and resume requires an existi
   assert.equal(managerRun(), null);
   assert.equal((await f.goal("clear")).data, null);
   assert.equal(f.idleGoalActions[0]?.kind, "clear");
+});
+
+test("automatic goal recovery consumes only a confirmed close interruption", { timeout: 40_000 }, async t => {
+  const f = fixture(t);
+  assert.equal((await f.cli(["init"])).ok, true);
+  assert.equal((await f.cli(["settings"], { autoMode: false })).ok, true);
+  const goal = { objective: "Continue the original goal", status: "active" as const };
+  const binding = { provider: "codex", id: f.threadId, history: "local", goal };
+  writeJson(f.binding, binding);
+  for (const status of [undefined, "completed", "interrupted"] as const) {
+    const connected = Promise.withResolvers<void>();
+    const turn = { id: randomUUID(), status };
+    const running = f.resume(goal.objective, async (_act, _text, _images, _id, _context, _waiting, signal, session) => {
+      const stopped = Promise.withResolvers<void>();
+      signal?.addEventListener("abort", () => stopped.resolve(), { once: true });
+      session!.update(goal);
+      connected.resolve();
+      await stopped.promise;
+      if (turn.status) session!.endTurn({ id: turn.id, status: turn.status });
+      return { interrupted: true };
+    });
+    await Promise.race([connected.promise, running.then(result => assert.fail(JSON.stringify(result)))]);
+    f.interruptForClose();
+    await running;
+    const saved = readJson(f.binding) as typeof binding & { interruptedTurnId?: string };
+    assert.deepEqual(saved, { ...binding, ...(status === "interrupted" ? { interruptedTurnId: turn.id } : {}) });
+  }
+
+  const interrupted = readJson(f.binding);
+  let attempts = 0;
+  let launches = 0;
+  const continueGoal: Parameters<typeof f.recoverGoal>[0] = async (
+    _act, prompt, _images, id, _context, _waiting, _signal, session,
+  ) => {
+    assert.equal(prompt, "");
+    assert.equal(id, f.threadId);
+    assert.equal(session?.resumeExpectedObjective, goal.objective);
+    attempts++;
+    if (attempts === 1) {
+      f.setQuotaPaused(true);
+      throw new CodexQuotaExceeded("Quota rejected before the goal resumed.");
+    }
+    session!.accepted();
+    launches++;
+    return { text: "Continued." };
+  };
+  f.recoverGoal(continueGoal);
+  assert.equal(launches, 0, "Auto mode is off.");
+  assert.equal((await f.cli(["settings"], { autoMode: true })).ok, true);
+  f.setQuotaPaused(true);
+  f.recoverGoal(continueGoal);
+  assert.equal(launches, 0, "Provider quota is exhausted.");
+  f.setQuotaPaused(false);
+  const runtime = registerRuntime(f.project, { kind: "task", task: "manager:context" });
+  assert.ok(runtime);
+  try {
+    f.recoverGoal(continueGoal);
+    f.recoverGoal(continueGoal);
+    assert.equal(launches, 0, "The old writer still holds the context.");
+  } finally {
+    runtime();
+  }
+  for (let attempt = 0; attempt < 100 && attempts === 0; attempt++) await wait(20);
+  assert.equal(attempts, 1);
+  for (let attempt = 0; attempt < 100 && runtimeEntries(f.project).length; attempt++) await wait(20);
+  assert.equal(runtimeEntries(f.project).length, 0);
+  assert.equal(launches, 0);
+  assert.deepEqual(readJson(f.binding), interrupted, "A definite quota rejection preserves the confirmation.");
+  f.recoverGoal(continueGoal);
+  assert.equal(attempts, 1, "The recovery waits while quota is exhausted.");
+  f.setQuotaPaused(false);
+  f.recoverGoal(continueGoal);
+  f.recoverGoal(continueGoal);
+  for (let attempt = 0; attempt < 100 && launches === 0; attempt++) await wait(20);
+  assert.equal(launches, 1);
+  assert.deepEqual(readJson(f.binding), binding);
+  for (let attempt = 0; attempt < 100 && runtimeEntries(f.project).length; attempt++) await wait(20);
+  assert.equal(runtimeEntries(f.project).length, 0);
+  f.recoverGoal(continueGoal);
+  assert.equal(attempts, 2);
+  assert.equal(launches, 1, "A subsequent recovery tick cannot reuse the confirmation.");
+
+  for (const failure of ["uncertain", "accepted", "replaced"] as const) {
+    writeJson(f.binding, interrupted);
+    const returned = Promise.withResolvers<void>();
+    const replacement = { ...binding, goalId: randomUUID() };
+    f.recoverGoal(async (_act, _prompt, _images, _id, _context, _waiting, _signal, session) => {
+      if (failure === "accepted") session!.accepted();
+      if (failure === "replaced") writeJson(f.binding, replacement);
+      returned.resolve();
+      if (failure === "uncertain") throw new Error("Connection lost before receiving the resume result.");
+      throw new CodexQuotaExceeded("Quota exhausted.");
+    });
+    await returned.promise;
+    for (let attempt = 0; attempt < 100 && runtimeEntries(f.project).length; attempt++) await wait(20);
+    assert.equal(runtimeEntries(f.project).length, 0);
+    assert.deepEqual(readJson(f.binding), failure === "replaced" ? replacement : binding, failure);
+  }
 });
 
 test("clearing a paused goal is independent of dialogue and shares duplicate requests", async t => {

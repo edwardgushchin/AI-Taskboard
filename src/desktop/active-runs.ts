@@ -75,9 +75,9 @@ function boardOperations(entries: RuntimeEntry[], overrides?: Partial<AgentLimit
   };
 }
 
-export function activeRunSummary(projects: { path: string; name?: string; taskLimits?: Partial<AgentLimits> }[] = []) {
+export function activeRunSummary(projects: { path: string; name?: string; taskLimits?: Partial<AgentLimits>; entries?: RuntimeEntry[] }[] = []) {
   const boards = new Map<string, { path: string; name?: string; count: number; roles: Record<Role, number> }>();
-  const snapshots = shared ? projects.map(project => ({ ...project, entries: runtimeEntries(project.path) })) : [];
+  const snapshots = shared ? projects.map(project => ({ ...project, entries: project.entries ?? runtimeEntries(project.path) })) : [];
   const observed = shared ? snapshots.flatMap(project => project.entries
     .filter(entry => entry.kind === "turn").map(entry => ({ path: project.path, identity: projectIdentity(project.path), role: entry.role ?? "executor" }))) : [...runs.values()];
   for (const run of observed) {

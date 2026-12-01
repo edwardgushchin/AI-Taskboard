@@ -1,4 +1,9 @@
 {
+  "ui.review_attempts": "Review attempts",
+  "ui.review_attempt_duration": "{duration} s",
+  "ui.review_attempt_tokens": "Tokens: {tokens}",
+  "ui.review_attempt_tokens_uncertain": "Token attribution uncertain",
+  "ui.token_usage_conflict": "Conflicting token reports",
   "server.chat": "Chat",
   "server.shared_chat": "Shared chat",
   "server.manager_chat_read": "Allow the manager to read the shared chat",
@@ -248,6 +253,7 @@
   "worklog.migration_incomplete": "Worklog migration is incomplete. Verified history is available. Check {source}. {message}",
   "worklog.migration_filename": "Unrecognized Worklog filename.",
   "worklog.migration_format": "The file does not match a supported Worklog format.",
+  "worklog.migration_boundary": "A Worklog entry or marker has no uniquely verified boundary. The source was kept.",
   "worklog.migration_checksum": "The backup does not match the SHA-256 in its filename.",
   "worklog.migration_conflict": "The date or text differs for entry {id}.",
   "worklog.migration_failed": "A migration step failed. Reopen the board to retry.",
