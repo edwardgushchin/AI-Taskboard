@@ -78,7 +78,6 @@ const staging = join(scratch, "staging");
 const legacyTrace = join(scratch, "legacy-trace.jsonl");
 const legacyPeerReady = join(scratch, "legacy-peer.ready");
 const legacyGate = join(scratch, "legacy-checks.start");
-const legacyPeerStop = join(scratch, "legacy-peer.stop");
 if (!restart) mkdirSync(staging);
 process.env.TMPDIR = process.env.TEMP = process.env.TMP = staging;
 app.setPath("userData", profile);
@@ -509,10 +508,13 @@ try {
     await open(project);
   }
   if (legacyPeer) {
+    // The outer Electron check owns the deadline for both processes.
+    const stop = new Promise(resolve => process.stdin.once("end", resolve));
+    process.stdin.resume();
     writeFileSync(legacyPeerReady, String(process.pid));
     await until(() => existsSync(legacyGate), "primary process enables the legacy recovery checks");
     globalThis.draftFixtureWakeRecovery(project);
-    await until(() => existsSync(legacyPeerStop), "primary process verifies legacy outcomes");
+    await stop;
     assert.equal(await evaluate('Boolean(document.querySelector("#sheet[open]"))'), false);
     return;
   }
@@ -2049,13 +2051,14 @@ try {
     const { runtimeEntries } = await import("../src/desktop/board-runtime.ts");
     assert.equal(await evaluate('Boolean(document.querySelector("#sheet[open]"))'), false);
     peer = spawn(process.execPath, [fileURLToPath(import.meta.url), ...process.argv.slice(2), "--legacy-peer"], {
-      windowsHide: true, stdio: ["ignore", "inherit", "inherit"],
+      windowsHide: true, stdio: ["pipe", "inherit", "inherit"],
     });
     peerExit = new Promise((resolve, reject) => {
       peer.once("error", reject);
       peer.once("exit", code => resolve(code));
     });
     void peerExit.catch(() => {});
+    peer.stdin.on("error", () => {});
     await until(() => existsSync(legacyPeerReady), "second Electron process opens the same legacy snapshot");
     assert.notEqual(Number(readFileSync(legacyPeerReady, "utf8")), process.pid);
     for (const entry of report.legacyTurns) {
@@ -2182,7 +2185,7 @@ try {
       assert.equal(migrated.draftDiscussion.phase, "recovering");
     }
     assert.equal(await evaluate('Boolean(document.querySelector("#sheet[open]"))'), false);
-    writeFileSync(legacyPeerStop, "");
+    peer.stdin.end();
     assert.equal(await peerExit, 0);
     const trace = readFileSync(legacyTrace, "utf8").trim().split("\n").map(line => JSON.parse(line));
     for (const entry of report.legacyTurns) {
