@@ -9,7 +9,7 @@ import { confirmExecutorTurn, findQueuedTurn } from "./codex-queued-turn.ts";
 import type { RolloutEvidence, TurnReference } from "./codex-queued-turn.ts";
 import { CodexRoutingRetry, isRoutingDiscoveryFailure } from "./codex-routing-retry.ts";
 import { setTimeout as delay } from "node:timers/promises";
-import { CodexQuotaExceeded, CodexRpcRejection, codexRpc, dailyBudgetInterruption, isCodexQuotaError, stopCodexProcess, turnControl } from "./codex-rpc.ts";
+import { CodexQuotaExceeded, CodexRpcRejection, codexRpc, dailyBudgetInterruption, isCodexQuotaError, ProjectClosed, stopCodexProcess, turnControl } from "./codex-rpc.ts";
 import type { AgentControl, RpcMessage } from "./codex-rpc.ts";
 import { configuredCodex, executorFullAccess, setTaskExecutorAccess } from "./codex.ts";
 import type { ManagerAccess } from "./codex.ts";
@@ -76,8 +76,9 @@ async function withServer<T>(
     refreshTimeout: (ms?: number) => void;
     setBudgetInterrupt: (interrupt: () => Promise<void>) => void;
   }) => Promise<T>, onRequest?: ServerRequest, signal?: AbortSignal,
-  { mcp, research, fullAccess, webSearch = research, providerTools = true }: {
+  { mcp, research, fullAccess, webSearch = research, providerTools = true, confirmGoalInterruption }: {
     mcp?: BoardMcpConnection; research?: boolean; fullAccess?: boolean; webSearch?: boolean; providerTools?: boolean;
+    confirmGoalInterruption?: boolean;
   } = {},
 ): Promise<T> {
   const client = await configuredCodex(profile);
@@ -114,7 +115,8 @@ async function withServer<T>(
     void stop();
   };
   const abort = () => {
-    if (signal?.reason === dailyBudgetInterruption && budgetInterrupt) {
+    if (budgetInterrupt && (signal?.reason === dailyBudgetInterruption ||
+        (confirmGoalInterruption && signal?.reason instanceof ProjectClosed))) {
       interruptTimeout = setTimeout(forceAbort, 5_000);
       void budgetInterrupt().catch(forceAbort);
     } else {
@@ -797,6 +799,7 @@ interface BoardSession {
   saveGeneratedImage?: (image: ChatImage) => Promise<string | undefined>;
   goal?: string;
   resumeGoal?: boolean;
+  resumeExpectedObjective?: string;
   iterativeGoal?: boolean;
   finishGoalTurn?: () => boolean;
   separateTurn?: boolean;
@@ -813,7 +816,7 @@ interface BoardSession {
   onTurnAccepted?: (threadId: string, turnId: string) => void;
   onProviderRetry?: (reason: string) => void;
   onTurnRejected?: () => void;
-  onTurnEnded?: () => void;
+  onTurnEnded?: (turn: NonNullable<TurnNotification["turn"]>) => void;
   onTokenUsage?: UsageWriter;
   mcpTools: BoardMcpTool[];
 }
@@ -1416,6 +1419,11 @@ function reply(profile: string, project: string, prompt: string, images: string[
       }
       if (session?.resumeGoal) {
         const saved = await readGoal(request, thread.id, notify);
+        if (session.resumeExpectedObjective !== undefined && (!saved || saved.status !== "active" ||
+            displayGoal(project, thread.id, saved).objective !== session.resumeExpectedObjective)) {
+          throw new Error("The interrupted goal has changed.");
+        }
+        signal?.throwIfAborted();
         const goal = await changeGoal(request, project, thread.id, { kind: "resume" }, saved, notify);
         if (goal) updateGoal(goal);
         session.onGoalSet?.();
@@ -1624,7 +1632,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
           }
           finishRun?.();
           finishRun = undefined;
-          session?.onTurnEnded?.();
+          session?.onTurnEnded?.(turn);
         }
       }
       const goalStatus: GoalStatus | "cleared" | undefined = followingGoal ? currentGoal?.status ?? "cleared" : undefined;
@@ -1708,6 +1716,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
   }, signal, {
     mcp: options.mcp, research, fullAccess, webSearch: options.webSearch ?? Boolean(session && !session.recovery),
     providerTools: Boolean(session && !session.recovery),
+    confirmGoalInterruption: Boolean(session?.goal || session?.resumeGoal),
   }).catch(error => {
     if (threadId && (session?.goal || session?.resumeGoal || session?.iterativeGoal)) {
       return recoverAfterGoalFailure(profile, project, threadId, error);
