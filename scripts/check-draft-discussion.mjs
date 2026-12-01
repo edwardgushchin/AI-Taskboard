@@ -100,6 +100,8 @@ const calls = [];
 let mutableSources = [];
 let failProvider = true;
 const restartFirstTitle = "Restart first discussion";
+const restartManagerQuestion = "Which delivery date should the draft use?";
+const restartManagerAnswer = "Use the date already in the brief.";
 const restartHandoffTitle = "Restart manager handoff";
 const lateAnswers = new Map();
 const recoveryCalls = [];
@@ -253,7 +255,7 @@ globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images,
     draftTurn.settled();
     return { text: JSON.stringify({ questions: "", awaitingOwnerAnswer: false }) };
   }
-  if (defaultRun && (context.task.title === restartFirstTitle ||
+  if (defaultRun && ((context.task.title === restartFirstTitle && mode === "initial") ||
       (context.task.title === restartHandoffTitle && mode === "handoff"))) {
     assert.equal(restart, false, "A saved accepted turn must not be started again");
     const threadId = randomUUID();
@@ -268,7 +270,14 @@ globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images,
       assert.deepEqual(readFileSync(snapshot), readFileSync(source));
     }
     await draftTurn.accepted(clientId, randomUUID());
+    if (context.task.title === restartFirstTitle) {
+      await askPlanManager(mcp, { to: "manager", kind: "question", text: restartManagerQuestion });
+    }
     return new Promise(() => {});
+  }
+  if (restart && context.task.title === restartFirstTitle && mode === "handoff") {
+    assert.deepEqual(context.managerReplies.map(reply => reply.text), [restartManagerAnswer]);
+    return { text: JSON.stringify({ text: readyText, awaitingAnswer: false, awaitingOwnerAnswer: false }) };
   }
   if (planOnly) {
     assert.equal(mode, "initial");
@@ -707,6 +716,9 @@ try {
       "provider accepted " + id);
     await waitForAcceptance(handoff.id);
     await waitForAcceptance(first.id);
+    await until(() => show(first.id).history.some(event =>
+      event.messageKind === "question" && event.expertMessage?.to === "manager" && event.text === restartManagerQuestion),
+    "provider saved the first discussion's question before shutdown");
     report.requests = {};
     report.expertTeams = {};
     for (const id of [first.id, handoff.id]) {
@@ -2289,7 +2301,17 @@ try {
         ] });
     };
     offerCompletion(report.first);
-    await waitReady(report.first);
+    await until(() => !show(report.first).draftDiscussion, "saved first discussion applied");
+    const waiting = show(report.first);
+    assert.equal(waiting.awaitingAnswer, true);
+    assert.equal(waiting.draftConfirmed, false);
+    assert.equal(waiting.awaitingOwnerAnswer, false);
+    assert.equal(messages(waiting).at(-1).text, localization.text("task_question.waiting_for_manager", {}, "ru"));
+    const questions = card => card.history.flatMap((event, index) =>
+      event.messageKind === "question" && event.expertMessage?.to === "manager" ? [index + 1] : []);
+    assert.equal(questions(waiting).length, 1);
+    const [question] = questions(waiting);
+    assert.equal(waiting.history[question - 1].text, restartManagerQuestion);
     assert.equal(globalThis.draftFixtureState(project).quota, true);
     assert.equal(show(report.next).draftDiscussion.phase, "queued");
     check("The restored phase, waiting message and completed result are available with the provider quota exhausted");
@@ -2342,6 +2364,16 @@ try {
     check("An unloaded thread is resumed, its empty history is confirmed, and the queued draft starts once");
     assert.equal(retries[0].context.task.description, "Use the updated brief.");
     assert.equal(calls.some(call => requestIds.includes(call.context.task.id)), false);
+    const manager = cli(["expert-message", report.first], {
+      actor: "manager", to: report.first, replyTo: question, text: restartManagerAnswer,
+    });
+    await waitReady(report.first, 2);
+    const continued = show(report.first);
+    assert.equal(continued.draftConfirmed, true);
+    assert.equal(continued.draftManagerReplyThrough, manager.sequence);
+    assert.deepEqual(questions(continued), [question]);
+    assert.deepEqual(calls.filter(call => call.context.task.id === report.first).map(call => call.mode), ["handoff"]);
+    check("A recovered empty first reply keeps the saved manager question open; one answer continues the draft without sending the question again");
     const savedHandoff = show(report.handoff);
     assert.deepEqual(messages(savedHandoff).slice(0, -1), report.handoffMessages);
     assert.equal(savedHandoff.draftManagerReplyThrough, report.requests[report.handoff].managerReply);

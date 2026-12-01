@@ -1010,7 +1010,7 @@ export function readManagerTurn(profile: string, project: string, reference: { t
 }
 
 export async function readDraftDiscussion(profile: string, project: string, reference: TurnReference,
-  mode: "initial" | "handoff", signal: AbortSignal) {
+  mode: "initial" | "handoff", signal: AbortSignal, sentManagerQuestion: boolean) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
   const turn = await withServer(profile, project, async ({ request }) => {
     const find = () => findQueuedTurn(request, reference.threadId, { ...reference, requireCompletion: true });
@@ -1039,11 +1039,11 @@ export async function readDraftDiscussion(profile: string, project: string, refe
     return undefined;
   }, undefined, deadline, { providerTools: false });
   if (!turn) return { status: "not-started" as const };
-  return draftDiscussionOutcome(turn, mode);
+  return draftDiscussionOutcome(turn, mode, sentManagerQuestion);
 }
 
 export async function readLegacyDraftDiscussion(profile: string, project: string,
-  reference: { threadId: string; turnId: string }, mode: "initial" | "handoff", signal: AbortSignal) {
+  reference: { threadId: string; turnId: string }, mode: "initial" | "handoff", signal: AbortSignal, sentManagerQuestion: boolean) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
   return withServer(profile, project, async ({ request }) => {
     const find = () => findQueuedTurn(request, reference.threadId, { turnId: reference.turnId, requireCompletion: true });
@@ -1062,11 +1062,12 @@ export async function readLegacyDraftDiscussion(profile: string, project: string
       }
       turn = await find();
     }
-    return turn ? draftDiscussionOutcome(turn, mode) : { status: "pending" as const };
+    return turn ? draftDiscussionOutcome(turn, mode, sentManagerQuestion) : { status: "pending" as const };
   }, undefined, deadline, { providerTools: false });
 }
 
-function draftDiscussionOutcome(turn: NonNullable<Awaited<ReturnType<typeof findQueuedTurn>>>, mode: "initial" | "handoff") {
+function draftDiscussionOutcome(turn: NonNullable<Awaited<ReturnType<typeof findQueuedTurn>>>,
+  mode: "initial" | "handoff", sentManagerQuestion: boolean) {
   if (turn.status === "inProgress") return { status: "pending" as const };
   if (turn.status === "failed" || turn.status === "interrupted") {
     return { status: "failed" as const, reason: turn.error?.message ?? "Codex did not complete the reply." };
@@ -1075,7 +1076,8 @@ function draftDiscussionOutcome(turn: NonNullable<Awaited<ReturnType<typeof find
   try {
     const text = turn.items.filter(item => item.type === "agentMessage" && item.phase !== "commentary")
       .map(item => item.text).filter(Boolean).join("\n\n");
-    return { status: "completed" as const, answer: parseTaskDiscussion(text, mode, true) };
+    return { status: "completed" as const, answer: parseTaskDiscussion(text, mode, true, false, undefined,
+      mode === "initial" ? sentManagerQuestion : undefined) };
   } catch (error) {
     return { status: "failed" as const, reason: (error as Error).message };
   }

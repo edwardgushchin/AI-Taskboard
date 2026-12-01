@@ -71,7 +71,7 @@ import { readSavedPng } from "../cli/artifacts.ts";
 import { normalizeRecentBoards, readKnownRecentBoards, readRecentBoards, rememberRecentBoard } from "./recent-boards.ts";
 import { transcribeVoice } from "./voice-transcription.ts";
 import { startWindowsDictation } from "./windows-dictation.ts";
-import { linkedDraftManagerReply, matchesDraftDependency, needsManagerAttention } from "../cli/task-messages.ts";
+import { draftManagerQuestion, draftManagerReply, linkedDraftManagerReply, matchesDraftDependency, needsManagerAttention } from "../cli/task-messages.ts";
 import { readReviewReports, saveReviewReports } from "./review-history.ts";
 import { routingRetryDelayMs } from "./codex-routing-retry.ts";
 import { reviewDecisionSequence, reviewSkillActionIssue } from "../cli/expert-team.ts";
@@ -1761,6 +1761,21 @@ function legacyInterruptedDiscussion(discussion: Task["draftDiscussion"]) {
 
 type DraftDiscussionRun = NonNullable<Task["draftDiscussion"]>["phase"] | "unreviewed" | "interrupted";
 
+function savedDraftManagerQuestion(task: Task) {
+  const started = task.history.findLastIndex(event => event.action === "draft-discussion-running");
+  // A reply may already be queued. The first turn still asked the question and
+  // only the following handoff can confirm the draft.
+  return task.history.some((_, index) => {
+    const sequence = index + 1;
+    return draftManagerQuestion(task, sequence)?.from === task.id &&
+      ((started >= 0 && index > started) || !draftManagerReply(task, sequence, task.id));
+  });
+}
+
+function draftDiscussionReplyText(text: string, awaitingAnswer: boolean) {
+  return text || t(awaitingAnswer ? "task_question.waiting_for_manager" : "draft_discussion.ready");
+}
+
 async function sendChat(project: string, id: string, request: ChatRequest, notify: (update: ChatUpdate) => void,
   automatic?: DraftDiscussionRun, chatWindow?: number) {
   if (applicationUpdates.installing) {
@@ -1846,13 +1861,14 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
           const legacy = discussion.legacyTurn && legacyDraftTurn(task);
           if (!legacy) return { saved, result: current };
           const mode = discussion.managerReply === undefined ? "initial" : "handoff";
-          const outcome = await readLegacyDraftDiscussion(app.getPath("userData"), project, legacy, mode, signal)
+          const outcome = await readLegacyDraftDiscussion(app.getPath("userData"), project, legacy, mode, signal,
+            mode === "initial" && savedDraftManagerQuestion(task))
             .catch(() => undefined);
           signal.throwIfAborted();
           if (outcome?.status === "completed") {
             const result = await callCli<Task>(project, ["chat", id], {
               ...outcome.answer,
-              text: outcome.answer.text || t("draft_discussion.ready"),
+              text: draftDiscussionReplyText(outcome.answer.text, outcome.answer.awaitingAnswer),
               actor: "agent", model: legacy.model, effort: task.execution?.effort ?? "unknown",
               revision: task.revision, draftDiscussion: true, managerReply: discussion.managerReply,
               legacyDraftThreadId: legacy.threadId, legacyDraftTurnId: legacy.turnId,
@@ -1874,14 +1890,15 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
           return { saved, result: current };
         }
         const mode = request.managerReply === undefined ? "initial" : "handoff";
-        const outcome = await readDraftDiscussion(app.getPath("userData"), project, request, mode, signal)
+        const outcome = await readDraftDiscussion(app.getPath("userData"), project, request, mode, signal,
+          mode === "initial" && savedDraftManagerQuestion(task))
           .catch(() => undefined);
         signal.throwIfAborted();
         if (!outcome || outcome.status === "pending") return { saved, result: current };
         if (outcome.status === "completed") {
           const result = await callCli<Task>(project, ["chat", id], {
             ...outcome.answer,
-            text: outcome.answer.text || t("draft_discussion.ready"),
+            text: draftDiscussionReplyText(outcome.answer.text, outcome.answer.awaitingAnswer),
             actor: "agent", model: request.model, effort: request.effort,
             revision: request.revision, draftDiscussion: true, managerReply: request.managerReply,
             draftRequestId: request.clientId,
@@ -2158,7 +2175,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       ...answer,
       ...(replyTarget.reviewConfirmation ? { dialogueAudience: "owner" } : {}),
       text: replyTarget.reviewConfirmation ??
-        (emptyDraftReply ? t(waitingForManager ? "task_question.waiting_for_manager" : "draft_discussion.ready") : answer.text),
+        (emptyDraftReply ? draftDiscussionReplyText(answer.text, waitingForManager) : answer.text),
       actor: "agent", model, effort, replyTo: replyTarget.index, durationMs: Math.round(performance.now() - replyStarted),
       ...(ownerDiscussion ? { queueUnsteered: true } : {}),
       ...(inspectDraft ? { revision: replyTarget.revision } : {}),
