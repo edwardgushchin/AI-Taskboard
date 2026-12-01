@@ -11,7 +11,9 @@ import { TaskboardError } from "./model.ts";
 import { directory, exists, removeFile, writeJson } from "./storage.ts";
 import type { BoardStore } from "./storage.ts";
 import { gitStatus } from "./worktree.ts";
-import { jobExitedSuffix, jobGuardSuffix, jobReadySuffix, matchesSubmissionJobRecord, watchSubmissionJob } from "./submission-index-job.ts";
+import {
+  currentWindowsBootId, jobExitedSuffix, jobGuardSuffix, jobReadySuffix, submissionJobRegistration, watchSubmissionJob,
+} from "./submission-index-job.ts";
 
 const indexName = /^\.index-([1-9][0-9]{0,9})-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const receiptSuffix = ".finished";
@@ -173,24 +175,44 @@ function gitWritersExited(index: string, flight: string): boolean {
 }
 
 function submissionJobExited(index: string, name: string): boolean {
-  return matchesSubmissionJobRecord(readSmallFile(index + jobExitedSuffix, 256), name);
+  return submissionJobRegistration(readSmallFile(index + jobExitedSuffix, 256), name) !== undefined;
 }
 
-function removeUnusedIndex(pending: string, name: string): void {
+function jobFromPreviousBoot(index: string, name: string, currentBootId: () => string | undefined): boolean {
+  const ready = submissionJobRegistration(readSmallFile(index + jobReadySuffix, 256), name);
+  const guard = submissionJobRegistration(readSmallFile(index + jobGuardSuffix, 256), name);
+  if (!ready?.bootId || ready.bootId !== guard?.bootId) {
+    return false;
+  }
+  const current = currentBootId();
+  return current !== undefined && current !== ready.bootId;
+}
+
+function removeUnusedIndex(
+  pending: string, name: string, cliExited = true, currentBootId?: () => string | undefined,
+): void {
   const index = join(pending, name);
   const receipt = index + receiptSuffix;
   const expected = completionRecord(name);
   const finished = readSmallFile(receipt, Buffer.byteLength(expected)) === expected;
   const owner = indexOwner(index, name);
   const jobExited = owner?.job && submissionJobExited(index, name);
-  if (owner?.job && !jobExited) {
-    return;
-  }
-  if (!finished) {
-    if (!owner || !pidExited(owner.worker) ||
-        (!jobExited && owner.flight !== undefined && !gitWritersExited(index, owner.flight))) {
+  const previousBoot = owner?.job && currentBootId && (!jobExited || !cliExited) &&
+    jobFromPreviousBoot(index, name, currentBootId);
+  if (!previousBoot) {
+    if (!cliExited || (owner?.job && !jobExited)) {
       return;
     }
+    if (!finished) {
+      if (!owner || !pidExited(owner.worker)) {
+        return;
+      }
+      if (!jobExited && owner.flight !== undefined && !gitWritersExited(index, owner.flight)) {
+        return;
+      }
+    }
+  }
+  if (owner && (previousBoot || !finished)) {
     const latest = indexOwner(index, name);
     if (latest?.worker !== owner.worker || latest.flight !== owner.flight || latest.job !== owner.job) {
       return;
@@ -205,7 +227,7 @@ function removeUnusedIndex(pending: string, name: string): void {
       removeFile(index + traceSuffix);
       for (const suffix of [jobReadySuffix, jobGuardSuffix, jobExitedSuffix]) {
         const record = index + suffix;
-        if (matchesSubmissionJobRecord(readSmallFile(record, 256), name)) {
+        if (submissionJobRegistration(readSmallFile(record, 256), name)) {
           removeFile(record);
         }
       }
@@ -224,6 +246,15 @@ export function cleanSubmissionIndexes(store: BoardStore): void {
     // A temporarily inaccessible or unsafe directory is retried on the next pass.
     return;
   }
+  let bootId: string | undefined;
+  let checkedBoot = false;
+  const currentBootId = () => {
+    if (!checkedBoot) {
+      checkedBoot = true;
+      bootId = currentWindowsBootId();
+    }
+    return bootId;
+  };
   for (const receipt of names) {
     const suffix = receipt.endsWith(ownerSuffix) ? ownerSuffix : receiptSuffix;
     if (!receipt.endsWith(suffix)) {
@@ -234,11 +265,8 @@ export function cleanSubmissionIndexes(store: BoardStore): void {
     if (!owner || owner[0] !== name) {
       continue;
     }
-    if (!pidExited(Number(owner[1]))) {
-      continue;
-    }
     try {
-      removeUnusedIndex(pending, name);
+      removeUnusedIndex(pending, name, pidExited(Number(owner[1])), currentBootId);
     } catch {
       // Keep busy files for a later pass and continue with other candidates.
     }

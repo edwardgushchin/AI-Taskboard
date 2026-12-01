@@ -12,15 +12,87 @@ export const submissionJobCommand = "submission-index-job-watcher";
 const requestVariable = "TASKBOARD_SUBMISSION_JOB";
 const roleVariable = "TASKBOARD_SUBMISSION_JOB_ROLE";
 const startupTimeoutMs = 60_000;
+const uuidPattern = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 
 export function submissionJobRecord(name: string): string {
   return "taskboard submission job v1: " + name + "\n";
 }
 
-export function matchesSubmissionJobRecord(contents: string | undefined, name: string): boolean {
+function validBootId(value: string): boolean {
+  return uuidPattern.test(value) && value !== "00000000-0000-0000-0000-000000000000";
+}
+
+export function submissionJobRegistration(contents: string | undefined, name: string): { bootId?: string } | undefined {
   const record = submissionJobRecord(name);
-  return contents === record || Boolean(contents?.startsWith(record) &&
-    /^pid: [1-9][0-9]{0,9}\n$/.test(contents.slice(record.length)));
+  if (contents === record) {
+    return {};
+  }
+  if (!contents?.startsWith(record)) {
+    return;
+  }
+  const registration = contents.slice(record.length);
+  const match = /^pid: [1-9][0-9]{0,9}\n(?:boot: ([a-f0-9-]{36})\n)?$/.exec(registration);
+  if (match && match[0] === registration && (match[1] === undefined || validBootId(match[1]))) {
+    return { bootId: match[1] };
+  }
+}
+
+const bootApi = String.raw`
+public static class TaskboardWindowsBoot {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BootEnvironment {
+        public Guid BootIdentifier;
+        public int FirmwareType;
+        public ulong BootFlags;
+    }
+
+    [DllImport("ntdll.dll")]
+    private static extern int NtQuerySystemInformation(int informationClass,
+        out BootEnvironment environment, int length, out int returnedLength);
+
+    public static string Identifier() {
+        const int SystemBootEnvironmentInformation = 90;
+        BootEnvironment environment;
+        int returnedLength;
+        int status = NtQuerySystemInformation(SystemBootEnvironmentInformation, out environment,
+            Marshal.SizeOf(typeof(BootEnvironment)), out returnedLength);
+        if (status != 0 || returnedLength < 16 || environment.BootIdentifier == Guid.Empty) {
+            return null;
+        }
+        return environment.BootIdentifier.ToString("D");
+    }
+}
+`;
+
+const readBoot = String.raw`
+$ErrorActionPreference = 'Stop'
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+${bootApi}
+'@
+[TaskboardWindowsBoot]::Identifier()
+`;
+
+function windowsPowerShellCommand(script: string): [string, string[]] {
+  const executable = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  return [executable, [
+    "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64"),
+  ]];
+}
+
+export function currentWindowsBootId(): string | undefined {
+  if (process.platform !== "win32") {
+    return;
+  }
+  const [executable, args] = windowsPowerShellCommand(readBoot);
+  const result = spawnSync(executable, args, { encoding: "utf8", timeout: 30_000, windowsHide: true });
+  if (!result.error && result.status === 0) {
+    const value = result.stdout.trim();
+    if (validBootId(value)) {
+      return value;
+    }
+  }
 }
 
 const watchJob = String.raw`
@@ -33,6 +105,8 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+
+${bootApi}
 
 public static class TaskboardSubmissionJob {
     [StructLayout(LayoutKind.Sequential)]
@@ -104,8 +178,13 @@ public static class TaskboardSubmissionJob {
             job = Begin(jobName, worker);
         }
         try {
+            record += "pid: " + Process.GetCurrentProcess().Id + "\n";
+            string bootId = TaskboardWindowsBoot.Identifier();
+            if (bootId != null) {
+                record += "boot: " + bootId + "\n";
+            }
             using (var stream = new FileStream(registration, FileMode.CreateNew, FileAccess.Write, FileShare.Read)) {
-                byte[] bytes = Encoding.UTF8.GetBytes(record + "pid: " + Process.GetCurrentProcess().Id + "\n");
+                byte[] bytes = Encoding.UTF8.GetBytes(record);
                 stream.Write(bytes, 0, bytes.Length);
                 stream.Flush(true);
             }
@@ -153,10 +232,8 @@ export function runSubmissionJobWatcher(project: string): number {
   directory(board);
   directory(pending);
   const index = join(pending, name);
-  const executable = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-  const result = spawnSync(executable, [
-    "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(watchJob, "utf16le").toString("base64"),
-  ], {
+  const [executable, args] = windowsPowerShellCommand(watchJob);
+  const result = spawnSync(executable, args, {
     env: {
       ...process.env,
       [requestVariable]: JSON.stringify({
@@ -202,7 +279,7 @@ export async function watchSubmissionJob(project: string, index: string, name: s
         performance.now() < deadline) {
       if (registrations.every(path => {
         try {
-          return matchesSubmissionJobRecord(readFileSync(path, "utf8"), name);
+          return submissionJobRegistration(readFileSync(path, "utf8"), name) !== undefined;
         } catch (error) {
           if (!["ENOENT", "EPERM", "EACCES", "EBUSY"].includes((error as NodeJS.ErrnoException).code ?? "")) {
             throw error;
