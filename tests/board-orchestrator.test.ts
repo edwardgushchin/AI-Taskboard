@@ -2071,7 +2071,8 @@ test("an unfinished independent review keeps the submission and releases the man
   assert.equal(returned.ok, true, JSON.stringify(returned));
 });
 
-test("reviewers agree to submissions or return defects, and the manager controls integration", { timeout: 240_000 }, async t => {
+// The fixture launches separate CLI processes for submissions, review and integration.
+test("reviewers agree to submissions or return defects, and the manager controls integration", { timeout: 600_000 }, async t => {
   const f = fixture(t);
   const project = join(f.folder, "project");
   const git = (...args: string[]) => {
@@ -2168,6 +2169,7 @@ test("reviewers agree to submissions or return defects, and the manager controls
     if (title.startsWith("hold-")) await release.promise;
     if (title === "fail" && ++failReviews === 1) await releaseFailure.promise;
     if (title === "fail" && failReviews === 2) {
+      assert.notEqual(submitted, tasks[1].git?.submission?.sha);
       assert.deepEqual(previousReview.report.findings, ["Fix the missing content."]);
       assert.equal(previousReview.submitted, tasks[1].git?.submission?.sha);
       assert.deepEqual(previousReview.submissionChanges, { paths: ["fail.txt"], total: 1 });
@@ -2322,7 +2324,20 @@ test("reviewers agree to submissions or return defects, and the manager controls
   await watch.done();
   const repairedCard = (await f.cli(["show", repaired.id])).data;
   assert.equal(repairedCard.status, "review");
-  assert.equal(repairedCard.history.at(-1).action, "review-approve");
+  assert.equal(repairedCard.git.submission.sha, submitted.data.git.submission.sha);
+  const reviewHistory = repairedCard.history.filter((event: Task["history"][number]) =>
+    (event.action === "submit" && event.to === "review") ||
+    event.action === "request-changes" || event.action === "review-approve");
+  assert.deepEqual(reviewHistory.map((event: Task["history"][number]) => [event.action, event.actor, event.from, event.to]), [
+    ["submit", "agent", "in_progress", "review"],
+    ["request-changes", "reviewer", "review", "in_progress"],
+    ["submit", "agent", "in_progress", "review"],
+    ["review-approve", "reviewer", undefined, undefined],
+  ]);
+  assert.equal(reviewHistory[1].text, "Fix the missing content.");
+  assert.equal(reviewHistory[3].reviewApproval.revision, repairedCard.revision);
+  assert.equal(reviewHistory[3].reviewApproval.targetHead, git("rev-parse", "HEAD"));
+  assert.deepEqual(reviewHistory[3].reviewApproval.evidence, ["Fixed file inspected."]);
   assert.deepEqual((await f.cli(["manager-inbox"])).data
     .filter((message: { id: string }) => message.id === repaired.id)
     .map((message: { kind: string }) => message.kind), ["review-approve"]);
@@ -2362,6 +2377,53 @@ test("reviewers agree to submissions or return defects, and the manager controls
   assert.equal(git("rev-list", "--parents", "-n", "1", "HEAD").split(" ").length, 2);
   assert.equal((await f.cli(["show", repaired.id])).data.status, "review");
   assert.equal((await f.cli(["metrics", approved.id])).data.reviews[0].decisionActor, "manager");
+});
+
+test("a busy reviewer decision survives a tag update", { timeout: 150_000 }, async t => {
+  const f = fixture(t);
+  const git = (...args: string[]) => {
+    const result = spawnSync("git", ["-C", f.project, ...args], { encoding: "utf8", windowsHide: true });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  git("init", "-b", "main");
+  git("config", "user.name", "Taskboard");
+  git("config", "user.email", "taskboard@example.invalid");
+  git("commit", "--allow-empty", "-m", "Initial commit");
+  assert.equal((await f.cli(["init"])).ok, true);
+  assert.equal((await f.cli(["settings"], { reviewMode: "reviewer", autoMode: false })).ok, true);
+  const { data: task } = await f.cli(["create"], plannedDraft({ title: "Verify busy review", criteria: ["Checked"] }));
+  assert.equal((await f.cli(["approve", task.id])).ok, true);
+  const { data: started } = await f.cli(["start", task.id]);
+  await writeFile(join(started.worktree, "submission.txt"), "Reviewed\n");
+  const { data: preview } = await f.cli(["preview", task.id]);
+  const submission = await f.cli(["submit", task.id], {
+    token: preview.token, message: "test: supply review evidence", summary: "Ready", checks: ["Verified"],
+  });
+  assert.equal(submission.ok, true, JSON.stringify(submission));
+  let reviews = 0;
+  f.setReviewer(async () => {
+    reviews++;
+    return { summary: "Verified", needsHuman: false, findings: [], evidence: ["Read the submission"] };
+  });
+  const { data: board } = await f.cli(["list", "--compact"]);
+  const watch = f.schedule(board, async () => assert.fail("Unexpected manager run"));
+  f.busyDecisions.set("review-approve " + task.id, 1);
+  watch.tick();
+  await watch.done();
+  assert.equal(reviews, 1);
+  assert.ok(readReviewReports(f.folder, f.project).get(task.id)?.pendingDecision);
+  const retagged = await f.cli(["update", task.id], { revision: submission.data.revision, tags: ["reviewed"] });
+  assert.equal(retagged.ok, true, JSON.stringify(retagged));
+  await watch.refresh();
+  await wait(1000);
+  watch.tick();
+  await watch.done();
+  watch.tick();
+  await watch.done();
+  const { data: review } = await f.cli(["review", task.id, "--compact"]);
+  assert.equal(review.reviewerApproval?.revision, retagged.data.revision);
+  assert.deepEqual(review.reviewerApproval?.evidence, ["Read the submission"]);
+  assert.equal(reviews, 1);
 });
 
 const file = (name: string, type: string, content: string) => ({ name, type, bytes: new TextEncoder().encode(content).buffer });

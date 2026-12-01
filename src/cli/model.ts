@@ -129,7 +129,7 @@ export interface TaskEvent {
   expertSkillProof?: { phase: "work" | "review"; key?: string; targetHead?: string | null;
     agentId: string; sessionId: string; expertId: string; expertRevision: number; items: Record<string, string>;
     outputs?: Record<string, string> };
-  expertReviewAttempt?: ReviewSkillAttempt & { revision: number; targetHead: string | null };
+  expertReviewAttempt?: ReviewSkillAttempt & { revision: number; targetHead: string | null; binding?: string };
   expertPhase?: "work" | "review";
   expertWorkRecheck?: true;
   previousStageOutputs?: Record<string, StageOutputSchema>;

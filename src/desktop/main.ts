@@ -60,6 +60,7 @@ import { appendBoardProjectRule, boardProjectRuleRequestApplied, migrateBoardPro
   readBoardProjectRules, writeBoardProjectRules } from "../cli/board-agents.ts";
 import { applyDesktopAcceptance } from "../cli/acceptance.ts";
 import { missingCodexThread, startCodexRun, writeProbeTimeoutCode } from "./codex-run.ts";
+import { recoverExecutorTempsOnStartup } from "./executor-temp.ts";
 import type { ExecutorTask } from "./codex-run.ts";
 import { runLog } from "./run-activity.ts";
 import { hasRunImage, imageViewPath, runImagePaths, readReviewerImage, readRunImage, readViewedImage } from "./run-images.ts";
@@ -79,6 +80,7 @@ import { compactStageRunHistory } from "./stage-run-compaction.ts";
 import { completedManagerAnswer, goalActivityItems, goalMessages, hasManagerImageView, hasManagerMessage, managerChatItems, managerHistoryFile, managerUnreadSnapshot, managerWorkItems, readDialogueReference, readManagerHistory, readManagerProviderHistory, readManagerRecovery, saveManagerHistory, sendGoalMessage, stopManagerRecovery } from "./manager-history.ts";
 import { backgroundManagerUnread } from "./manager-unread-background.ts";
 import { backgroundDialogueHistory, backgroundGoalHistory } from "./goal-history-background.ts";
+import { backgroundTaskDetails } from "./task-details-background.ts";
 import { runGoalAction } from "./goal-actions.ts";
 import { appendRuleTool, goalChatTools, goalWorkTools, managerRequestContext, managerRequestInstructions,
   migrateRulesTool } from "./manager-request-context.ts";
@@ -130,6 +132,7 @@ interface WindowState {
   closing?: boolean;
   inTray?: boolean;
   ready?: Promise<void>;
+  rendererReady?: Promise<boolean>;
   restoring: boolean;
   restoredActive?: ProjectTab;
   lastFrame?: Buffer;
@@ -809,23 +812,38 @@ async function openProject(current: ProjectTab, project: string, create: false |
   await loadProject(owner, state, project, create);
 }
 
-function loadProject(owner: WindowState, state: ProjectTab, project: string, create: false | "agent" | "manual" = false): Promise<void> {
-  const pending = readProject(owner, state, project, create).finally(() => {
+function loadProject(owner: WindowState, state: ProjectTab, project: string, create: false | "agent" | "manual" = false,
+  waitForRenderer = false): Promise<void> {
+  const pending = readProject(owner, state, project, create, waitForRenderer).finally(() => {
     if (state.pendingLoad === pending) state.pendingLoad = undefined;
   });
   state.pendingLoad = pending;
   return pending;
 }
 
-async function readProject(owner: WindowState, state: ProjectTab, project: string, create: false | "agent" | "manual"): Promise<void> {
+async function readProject(owner: WindowState, state: ProjectTab, project: string, create: false | "agent" | "manual",
+  waitForRenderer: boolean): Promise<void> {
   const selection = ++state.selection;
+  const rendererReady = owner.rendererReady;
+  const current = () => state.selection === selection && !owner.window.isDestroyed() && owner.tabs.includes(state);
   state.project = project;
   state.error = undefined;
   state.loading = true;
+  if (waitForRenderer && rendererReady) {
+    const loaded = await rendererReady;
+    if (!current()) return;
+    if (!loaded) {
+      state.loading = false;
+      return;
+    }
+  }
   const result = existsSync(project) ? await callCli<Board>(project, [create ? "init" : "list", "--compact"], create ? { git: create !== "manual", boardType: create } : undefined)
     : cliFailure("PROJECT_UNAVAILABLE", t("ui.the_folder_is_unavailable_a85a1dc3"));
-  if (state.selection !== selection || owner.window.isDestroyed() || !owner.tabs.includes(state)) return;
+  // Reading a snapshot can overlap HTML. Binding starts watchers and agent work.
+  const canBind = !rendererReady || await rendererReady;
+  if (!current()) return;
   state.loading = false;
+  if (!canBind) return;
   if (result.ok) {
     const duplicate = owner.tabs.find(tab => tab !== state && tab.project &&
       projectIdentity(tab.project) === projectIdentity(result.data.project));
@@ -1166,7 +1184,10 @@ function createWindow(initial: string[] = [], selected?: string): WindowState {
     state.lastFrame = undefined;
   });
   window.webContents.on("did-finish-load", () => {
-    if (!state.restoring) send(state.active);
+    if (!state.restoring) {
+      state.rendererReady = undefined;
+      send(state.active);
+    }
   });
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   window.webContents.on("will-navigate", event => event.preventDefault());
@@ -1191,14 +1212,26 @@ function createWindow(initial: string[] = [], selected?: string): WindowState {
     if (state.inTray) syncTrayMenu();
     saveSession();
   });
-  state.ready = window.loadFile(fileURLToPath(html)).then(async () => {
+  const rendererReady = window.loadFile(fileURLToPath(html)).then(() => true, error => {
+    if (!window.isDestroyed()) console.error(error);
+    return false;
+  }).then(loaded => {
     state.restoring = false;
-    send(state.active);
-    await Promise.all(state.tabs.filter(tab => tab.project).map(tab => loadProject(state, tab, tab.project!)));
-    saveSession();
-  }).finally(() => {
-    state.restoring = false;
-    send(state.active);
+    if (loaded) {
+      state.rendererReady = undefined;
+      send(state.active);
+    }
+    return loaded;
+  });
+  state.rendererReady = rendererReady;
+  // Keep the saved active tab on the critical path. Start background CLI processes after navigation.
+  const projects = state.tabs.flatMap(tab => {
+    if (!tab.project) return [];
+    const background = tab !== state.active;
+    return [loadProject(state, tab, tab.project, false, background)];
+  });
+  state.ready = Promise.all([rendererReady, ...projects]).then(() => {
+    if (!window.isDestroyed()) saveSession();
   });
   return state;
 }
@@ -3978,8 +4011,10 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     }
   };
   const publishRun = running.publishRun = (updateWindows = true) => {
-    agentSlots.update(project, context, running.managerRun
-      ? { ...running.managerRun, goalRunning: running.goalRunning, reviewing: [...running.reviewing ?? []], live } : undefined);
+    const shared = running.managerRun
+      ? { ...running.managerRun, goalRunning: running.goalRunning, reviewing: [...running.reviewing ?? []], live }
+      : undefined;
+    agentSlots.update(project, context, shared, writer.id);
     if (updateWindows) broadcastRun();
   };
   const setRunPhase = (phase: ManagerRun["phase"]) => {
@@ -5284,6 +5319,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       }
     }
     requests.delete(projectKey);
+    agentSlots.discardUpdate(writer.id);
     release?.();
     if (managerReviewKey) managerReviewOperations.delete(managerReviewKey);
     if (running.goalRunning) publishGoal({ goalRunning: false });
@@ -5682,7 +5718,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
         usage = pending.reviewerUsage;
         if (!decided.ok && decided.error.code === "SKILL_USE_REQUIRED") delete saved.snapshot;
         if (decided.ok || transientChange.includes(decided.error.code)) {
-          delete saved.snapshot;
+          // Let the next pass compare the cached report with the fresh evidence.
           watch.reviewAttempts.delete(id);
         } else notify(decided.error.message);
       }
@@ -6289,7 +6325,9 @@ ipcMain.handle("board:command", async (event, command: unknown, id: unknown, inp
   }
   if (command === "show" && typeof id === "string") {
     const project = state.project;
-    const result = await callCli<Task>(project, [...args, id], input);
+    const result = input === undefined
+      ? await backgroundTaskDetails(project, id).catch(() => callCli<Task>(project, [...args, id]))
+      : await callCli<Task>(project, [...args, id], input);
     if (!result.ok) return result;
     return { ok: true, data: { ...result.data, executorFullAccess: executorFullAccess(app.getPath("userData"), project, result.data) } };
   }
@@ -7620,6 +7658,9 @@ else {
     else if (app.isReady()) createWindow();
   });
   void app.whenReady().then(() => {
+    if (process.platform === "win32") {
+      void recoverExecutorTempsOnStartup(join(app.getPath("userData"), "executor-temp-inventory.json"));
+    }
     try { tokenUsageQueue().restore(); }
     catch (error) {
       console.warn("Could not restore pending task token usage (%s).", (error as NodeJS.ErrnoException).code ?? "UNKNOWN");
