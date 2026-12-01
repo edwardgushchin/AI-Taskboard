@@ -2134,7 +2134,6 @@ try {
       .some(status => status.checkVisibility() && status.textContent.includes(${JSON.stringify(retryStatus)}) &&
         status.querySelector('button')?.disabled)`), "visible recovery reason and disabled retry");
     await capture("restart-draft-discussion.png");
-    await evaluate("document.querySelector('#close-sheet').click()");
     const offerCompletion = id => {
       const request = report.requests[id];
       const text = id === report.first ? JSON.stringify({ questions: "", awaitingOwnerAnswer: false }) :
@@ -2206,10 +2205,12 @@ try {
     check("Legacy running and previously interrupted failed records without a turn do not replay");
 
     const failure = cli(["create"], plannedDraft({ title: "Provider inactive", execution: settings }));
-    await until(() => show(failure.id).draftDiscussion?.phase === "failed", "confirmed provider failure after restart");
-    await display(failure.id);
-    await until(() => evaluate("Boolean(document.querySelector('#sheet[open] .task-chat .chat-status button:enabled'))"),
-      "retry visible for the confirmed failure");
+    await until(async () => (await watchCard(failure.id))?.draftDiscussion?.phase === "failed" &&
+      !runtimeEntries(project).some(entry => entry.task === failure.id), "confirmed failure in the board with no writer");
+    await until(async () => {
+      await display(failure.id);
+      return evaluate("Boolean(document.querySelector('#sheet[open] .task-chat .chat-status button:enabled'))");
+    }, "retry visible for the confirmed failure");
     const attemptCount = () => calls.filter(call => call.context.task.id === failure.id).length;
     assert.equal(attemptCount(), 1);
     failProvider = false;
