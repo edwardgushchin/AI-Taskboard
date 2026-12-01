@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { electronCheck } from "./electron-check.mjs";
 import { locateBoard, onBoard } from "../src/cli/storage.ts";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "card-review-mode", 240_000,
+const { scratch, artifacts } = await electronCheck(import.meta.url, "card-review-mode", 240_000,
   [["auto-on"], ["auto-off"], ["restart"]]);
 const phase = process.argv.at(-1);
 const autoMode = phase === "auto-on";

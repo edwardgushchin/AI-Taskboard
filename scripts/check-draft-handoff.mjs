@@ -10,7 +10,7 @@ import { plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import { electronCheck } from "./electron-check.mjs";
 
 const base = "0cfbaa0d97a2a2b22f2c3d87f81f16849bb8eb2e";
-const { scratch, artifacts } = electronCheck(import.meta.url, "draft-handoff", 180_000,
+const { scratch, artifacts } = await electronCheck(import.meta.url, "draft-handoff", 180_000,
   [["--baseline"], ["--fixed"], ["--restart"]]);
 const baseline = process.argv.includes("--baseline");
 const restart = process.argv.includes("--restart");

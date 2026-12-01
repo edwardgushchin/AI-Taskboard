@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { electronCheck, localizationFixture } from "./electron-check.mjs";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "provider-limits", 60_000);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "provider-limits", 60_000);
 const { app, BrowserWindow, nativeTheme } = await import("electron");
 const profile = join(scratch, "profile");
 mkdirSync(profile);

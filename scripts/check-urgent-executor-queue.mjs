@@ -14,7 +14,7 @@ import { electronCheck } from "./electron-check.mjs";
 const phases = ["new", "return", "release", "milestone-error-with-return", "milestone-error-without-return", "auto-off", "restart"];
 const selected = process.argv.find(arg => arg.startsWith("--scenario="))?.slice("--scenario=".length);
 assert.ok(!selected || phases.includes(selected), "Unknown scenario");
-const { scratch, artifacts, keepArtifacts } = electronCheck(import.meta.url, "urgent-executor-queue", 120_000,
+const { scratch, artifacts, keepArtifacts } = await electronCheck(import.meta.url, "urgent-executor-queue", 120_000,
   (selected === "restart" ? ["auto-off", "restart"] : selected ? [selected] : phases).map(name => [name]));
 const phase = process.argv.at(-1);
 const milestoneError = phase === "milestone-error-with-return" || phase === "milestone-error-without-return";

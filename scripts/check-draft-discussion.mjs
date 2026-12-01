@@ -23,7 +23,7 @@ const planPrimaryOnly = process.argv.includes("--plan-primary-only");
 const planBaseline = process.argv.includes("--expect-plan-gap");
 const planQuestionBaseline = process.argv.includes("--expect-plan-question-gap");
 const timeout = clarificationComparison ? 1200000 : planOnly ? 480000 : 240000;
-const { scratch, artifacts } = electronCheck(import.meta.url, "draft-discussion", timeout,
+const { scratch, artifacts } = await electronCheck(import.meta.url, "draft-discussion", timeout,
   live || creationOnly || revisionOnly || handoffOnly || planPrimaryOnly || planBaseline || planQuestionBaseline
     ? [[]] : [["--first-pass"], ["--restart"]]);
 const require = createRequire(import.meta.url);

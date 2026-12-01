@@ -7,7 +7,14 @@ import ts from "typescript";
 
 const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), "utf8");
 const parsed = ts.createSourceFile("main.ts", source, ts.ScriptTarget.Latest, true);
-const names = new Set(["createWindow", "loadProject", "openProject", "activateTab", "closeTab"]);
+const names = new Set([
+  "createWindow",
+  "loadProject",
+  "readProject",
+  "openProject",
+  "activateTab",
+  "closeTab",
+]);
 const lifecycle = parsed.statements.filter(node => ts.isFunctionDeclaration(node) && node.name && names.has(node.name.text))
   .map(node => node.getText(parsed)).join("\n");
 

@@ -12,7 +12,7 @@ import { readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-
 import { locateBoard, withProjectRulesLock } from "../src/cli/storage.ts";
 
 const live = process.argv.includes("--live");
-const { scratch, artifacts } = electronCheck(import.meta.url, "project-rules-append", live ? 420_000 : 90_000);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "project-rules-append", live ? 420_000 : 90_000);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, Notification } = require("electron");
 const { transformSync } = require("esbuild");

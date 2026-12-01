@@ -723,6 +723,7 @@
   "ui.write_probe_retry_timed_out": "Проверка записи Codex превысила лимит в 15 секунд в обеих попытках.",
   "ui.waiting_for_codex_retry": "Ожидание повтора Codex",
   "ui.retry_review": "Повторить ревью",
+  "ui.retry_executor_recovery": "Перепроверить историю Codex",
   "ui.review_report_retry_exhausted": "Ревьюер дважды прислал неполный или неверно оформленный отчёт.",
   "ui.write_probe_retry_interrupted": "Автоматический повтор проверки записи Codex прерван.",
   "ui.write_probe_retry_access_changed": "Полный доступ отозван до повтора проверки записи Codex.",

@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createRequire } from "node:module";
 import { electronCheck, localizationFixture } from "./electron-check.mjs";
-const { scratch, artifacts } = electronCheck(import.meta.url, "statistics", 90000);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "statistics", 90000);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow } = await import("electron");
 app.setPath("userData", join(scratch, "profile"));

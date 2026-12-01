@@ -13,7 +13,7 @@ import { electronCheck } from "./electron-check.mjs";
 
 const statusOnly = process.argv.includes("--status-only");
 const phases = statusOnly ? [[]] : [["--pause"], ["--resume"]];
-const { scratch, artifacts } = electronCheck(import.meta.url, "provider-quota", 240_000, phases);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "provider-quota", 240_000, phases);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog } = require("electron");
 const { transformSync } = require("esbuild");
@@ -23,6 +23,8 @@ const profile = join(scratch, "profile");
 const snapshot = join(scratch, "snapshot.json");
 const pausing = process.argv.includes("--pause");
 const providerCalls = [];
+const executorAttempts = [];
+let statusTurnSignal;
 const results = [];
 const beforeLink = Promise.withResolvers();
 const repairCalls = [];
@@ -75,8 +77,10 @@ const threadFor = id => "10000000-0000-0000-0000-" + id.slice(2).padStart(12, "0
 const reviewerThread = "20000000-0000-0000-0000-000000000001";
 let state = pausing || statusOnly ? "available" : "error";
 let resetsAt = Date.now() + 87_000_000;
+let limitReads = 0;
 const { codexLimitSnapshot } = require("../src/desktop/provider-limits.ts");
 const limits = async () => {
+  limitReads++;
   if (state === "error") return { provider: "Codex", state: "error", windows: [] };
   const resetSeconds = resetsAt / 1000;
   const primary = {
@@ -211,6 +215,10 @@ async function run() {
       await new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
     },
     async execute(_client, _board, cwd, task, _activity, _usage, signal, beforeTurn) {
+      if (statusOnly) {
+        executorAttempts.push(task.id);
+        statusTurnSignal = signal;
+      }
       if (pausing && newChatStarting.has(task.id)) {
         assert.equal(task.codexThreadId, undefined);
         newChatStarting.get(task.id).resolve(cwd);
@@ -247,6 +255,7 @@ async function run() {
     .replace("codexStatus, configuredCodex,", "codexStatus, configuredCodex as unusedConfiguredCodex,")
     .replace("replyToBoard, replyToTask", "replyToBoard as unusedReplyToBoard, replyToTask")
     .replace(", reviewWithCodex,", ", reviewWithCodex as unusedReviewWithCodex,")
+    .replace("    width: 1380, height: 900", "    show: false, width: 1380, height: 900")
     .replace("      contextIsolation: true, sandbox: true", "      offscreen: true, contextIsolation: true, sandbox: true");
   const entry = join(scratch, "quota-main.mjs");
   const substitutions = `
@@ -261,7 +270,7 @@ async function run() {
   `;
   const exposed = `
     globalThis.quotaApp = { createWindow, scheduleRecurringTasks,
-      refresh: () => { readProviderLimits.invalidate(); return refreshQuota(); } };
+      read: refreshQuota, refresh: () => { readProviderLimits.invalidate(); return refreshQuota(); } };
   `;
   writeFileSync(entry, transformSync(substitutions + source + exposed, { loader: "ts", format: "esm" }).code);
   require(entry);
@@ -283,6 +292,7 @@ async function run() {
   });
   const second = statusOnly ? undefined : quotaApp.createWindow([project]).window;
   if (second) await until("second window", () => loaded(second));
+  for (const window of BrowserWindow.getAllWindows()) assert.equal(window.isVisible(), false);
 
   const render = (window, js) => window.webContents.executeJavaScript(js);
   const frame = window => render(window, "taskboard.bootstrap()");
@@ -374,6 +384,83 @@ async function run() {
     assert.equal((await frame(first)).quotaWait, undefined);
     assert.equal((await frame(first)).board.settings.autoMode, true);
     assert.equal(providerCalls.length, 0);
+    state = "exhausted";
+    resetsAt = Date.now() + 87_000_000;
+    await quotaApp.refresh();
+    assert.ok((await frame(first)).quotaWait);
+    const { id: ready } = cli(["create"], plannedDraft({ title: "Готова к запуску после сброса квоты" }));
+    confirmFixtureDraft(project, ready);
+    cli(["approve", ready]);
+    await until("approved card reflected by the open auto-mode board", async () =>
+      (await frame(first)).board.tasks.some(task => task.id === ready && task.status === "ready"));
+
+    const expectPaused = async () => {
+      const view = await frame(first);
+      assert.ok(view.quotaWait);
+      assert.equal(view.board.settings.autoMode, true);
+      assert.equal(view.board.tasks.find(task => task.id === ready).status, "ready");
+      assert.deepEqual(executorAttempts, []);
+    };
+    const boundary = Date.now() + 3_000;
+    resetsAt = boundary;
+    await quotaApp.refresh();
+    assert.equal((await frame(first)).quotaWait?.resetsAt, boundary);
+    const readsBeforeReset = limitReads;
+    state = "available";
+    await quotaApp.read();
+    assert.equal(limitReads, readsBeforeReset);
+    await expectPaused();
+    pass("Before reset: 0 additional provider reads and 0 executor starts.");
+
+    await delay(Math.max(0, boundary - Date.now() + 20));
+    await Promise.all([quotaApp.read(), quotaApp.read(), quotaApp.read()]);
+    assert.equal(limitReads, readsBeforeReset + 1);
+    await expectPaused();
+    const staleReadCompletedAt = Date.now();
+    await Promise.all([quotaApp.read(), quotaApp.read(), quotaApp.read()]);
+    assert.equal(limitReads, readsBeforeReset + 1);
+    pass("After reset: 3 concurrent requests shared 1 read. The expired positive snapshot kept the card ready, and 3 immediate retries caused 0 more reads.");
+
+    state = "partial";
+    const partialBoundary = staleReadCompletedAt + 8_000;
+    resetsAt = partialBoundary;
+    await delay(Math.max(0, staleReadCompletedAt + 5_020 - Date.now()));
+    await quotaApp.read();
+    assert.equal(limitReads, readsBeforeReset + 2);
+    await expectPaused();
+    pass("After the stale cooldown: 1 read returned a partial snapshot, and 0 executors started.");
+
+    state = "available";
+    resetsAt = Date.now() + 87_000_000;
+    await quotaApp.read();
+    assert.equal(limitReads, readsBeforeReset + 2);
+    await expectPaused();
+    await delay(Math.max(0, partialBoundary - Date.now() + 20));
+    await Promise.all([quotaApp.read(), quotaApp.read(), quotaApp.read()]);
+    assert.equal(limitReads, readsBeforeReset + 3);
+    assert.equal((await frame(first)).quotaWait, undefined);
+    const slotForReady = () => runtimeEntries(project).find(entry => entry.kind === "slot" && entry.task === ready);
+    await until("the actual ready card starts via auto-mode", () =>
+      providerCalls.some(call => call.id === ready) && slotForReady());
+    const liveSlot = slotForReady();
+    const liveSignal = statusTurnSignal;
+    assert.equal(show(ready).status, "in_progress");
+    assert.deepEqual(executorAttempts, [ready]);
+    pass(`Fresh confirmation: 1 provider read started ready card ${ready} exactly once.`);
+
+    for (const snapshot of ["expired", "partial", "available"]) {
+      state = snapshot === "expired" ? "available" : snapshot;
+      resetsAt = snapshot === "expired" ? Date.now() - 1_000 : Date.now() + 87_000_000;
+      await quotaApp.refresh();
+      await quotaApp.read();
+      assert.equal((await frame(first)).quotaWait, undefined);
+      assert.deepEqual(executorAttempts, [ready]);
+      assert.equal(liveSignal.aborted, false);
+      assert.deepEqual(slotForReady(), liveSlot);
+    }
+    assert.deepEqual(providerCalls.map(call => call.id), [ready]);
+    assert.equal(first.isVisible(), false);
+    pass(`Expired, partial and fresh refreshes preserved the active slot for ${ready} and caused 0 additional starts.`);
     pass("Windows Electron: incomplete and failed readings did not create a pause. Confirmed zero paused auto-mode, kept unrelated card statuses and showed the short Limits label.");
     pass("Limits displayed 0%, no countdown for unknown resets, and countdowns of one day and under an hour. The open panel advanced from 30 to 29 minutes and confirmed recovery restored 60% and spinning auto-mode.");
     const files = ["scripts/check-provider-quota.mjs", "scripts/electron-check.mjs", "src/desktop/main.ts",
@@ -383,7 +470,7 @@ async function run() {
     const revision = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
     writeFileSync(join(artifacts, "quota-status-check.txt"), [
       `Git HEAD ${revision}, Windows ${process.arch}, Electron ${process.versions.electron}, Node ${process.versions.node}`,
-      "Command: node scripts/check-provider-quota.mjs --status-only --artifacts .tasks/qa/T-0380",
+      "Command: node scripts/check-provider-quota.mjs --status-only",
       "1440×900: quota-limits.png and quota-paused.png capture Chromium surfaces with context isolation and sandbox enabled.",
       ...results, "SHA-256 of tested checkout bytes:", ...hashes, "",
     ].join("\n"), "utf8");

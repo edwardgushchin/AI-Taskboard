@@ -10,7 +10,7 @@ import { plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import { electronCheck } from "./electron-check.mjs";
 
 // Keep Electron, replyToTask, IPC, the CLI, storage and renderer real; replace only the provider transport.
-const { scratch, artifacts } = electronCheck(import.meta.url, "task-question", 180_000,
+const { scratch, artifacts } = await electronCheck(import.meta.url, "task-question", 180_000,
   [["--first-pass"], ["--restart"]]);
 const restart = process.argv.includes("--restart");
 const require = createRequire(import.meta.url);

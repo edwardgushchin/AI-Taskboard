@@ -12,9 +12,9 @@ import { readRecentBoards } from "../src/desktop/recent-boards.ts";
 import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "statistics-ipc", 240_000, [
-  [], ["--restart-recent"], ["--restart-evicted"],
-]);
+const usageAttributionOnly = process.argv.includes("--usage-attribution-only");
+const phases = usageAttributionOnly ? [[]] : [[], ["--restart-recent"], ["--restart-evicted"]];
+const { scratch, artifacts } = await electronCheck(import.meta.url, "statistics-ipc", 240_000, phases);
 const root = new URL("../", import.meta.url);
 const sourceUrl = new URL("src/desktop/main.ts", root);
 const cliEntry = fileURLToPath(new URL("src/cli/main.ts", root));
@@ -259,6 +259,8 @@ async function check() {
   assert.deepEqual(linked.map(attempt => attempt.tokens), [null, 60]);
   assert.equal(linked[1].tokensConflict, true);
   assert.equal(linked[1].tokensAttributionUncertain, undefined);
+  console.log("Statistics attribution IPC passed: the first measurement kept 60 tokens, attributed once to the later attempt.");
+  if (usageAttributionOnly) return;
   cli(project, ["token-usage", active.id], {
     id: "active", sequence: 2, role: "reviewer", records: [{ ...reviewerReport, dailyTerminal: true }],
   });

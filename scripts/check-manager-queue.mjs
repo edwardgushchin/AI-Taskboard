@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { electronCheck } from "./electron-check.mjs";
 import { registerRuntime } from "../src/desktop/board-runtime.ts";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "manager-queue", 90_000, [["reorder"], ["deliver"]]);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "manager-queue", 90_000, [["reorder"], ["deliver"]]);
 const phase = process.argv.at(-1);
 const { app } = await import("electron");
 const require = createRequire(import.meta.url);

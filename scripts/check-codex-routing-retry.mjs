@@ -11,7 +11,7 @@ import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-dra
 import { electronCheck } from "./electron-check.mjs";
 
 const phases = [["--seed"], ["--review-crash"], ["--restore"], ["--reconcile"]];
-const { scratch, artifacts } = electronCheck(import.meta.url, "codex-routing-retry", 160_000, phases);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "codex-routing-retry", 160_000, phases);
 const { app, BrowserWindow } = await import("electron");
 const require = createRequire(import.meta.url);
 const node = process.env.TASKBOARD_CHECK_NODE;

@@ -8,7 +8,7 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { electronCheck } from "./electron-check.mjs";
-const { scratch, artifacts } = electronCheck(import.meta.url, "status-notices", 90_000);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "status-notices", 90_000);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog } = require("electron");
 const root = fileURLToPath(new URL("../", import.meta.url));

@@ -10,7 +10,7 @@ import { electronCheck, localizationFixture } from "./electron-check.mjs";
 
 const script = fileURLToPath(import.meta.url);
 const root = resolve(dirname(script), "..");
-const { scratch, artifacts, keepArtifacts } = electronCheck(import.meta.url, "unread", 90000);
+const { scratch, artifacts, keepArtifacts } = await electronCheck(import.meta.url, "unread", 90000);
 const { app, BrowserWindow } = await import("electron");
 const option = name => { const index = process.argv.indexOf(name); return index < 0 ? undefined : process.argv[index + 1]; };
 const profile = join(scratch, "profile");
