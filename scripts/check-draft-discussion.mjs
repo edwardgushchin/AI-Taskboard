@@ -1339,6 +1339,7 @@ try {
     await capture("draft-discussion-error.png");
     failProvider = false;
     await retry(failure.id);
+    await waitReply(failure.id);
     await waitReady(failure.id);
     check("Provider failure publishes no readiness until a successful retry");
 

@@ -294,6 +294,11 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
     throw new TaskboardError("INVALID_INPUT", "Only an agent reply can set a boolean awaitingAnswer state.");
   }
   const awaitingOwnerAnswer = input.awaitingOwnerAnswer;
+  const dialogueAudience = input.dialogueAudience;
+  if (dialogueAudience !== undefined &&
+      (actor !== "agent" || (dialogueAudience !== "owner" && dialogueAudience !== "manager"))) {
+    throw new TaskboardError("INVALID_INPUT", "Only an agent reply can set a dialogue audience.");
+  }
   if (awaitingOwnerAnswer !== undefined &&
       (typeof awaitingOwnerAnswer !== "boolean" || typeof input.awaitingAnswer !== "boolean" ||
         (awaitingOwnerAnswer && !input.awaitingAnswer))) {
@@ -342,6 +347,8 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
   }
   const requiresChoice = managerReply !== undefined && task.history[managerReply - 1].draftDependencyRequiresChoice;
   const awaitingAnswer = requiresChoice ? true : input.awaitingAnswer;
+  const waitsForOwner = requiresChoice ? true : awaitingOwnerAnswer;
+  const savedAudience = waitsForOwner ? "owner" : dialogueAudience;
   const draftReply = actor === "agent" && task.status === "draft" && typeof awaitingAnswer === "boolean";
   const confirmsDraft = awaitingAnswer === false && (draftDiscussion || input.confirmsDraft === true);
   const usage = actor === "agent" && input.usage !== undefined ? object(input.usage) : undefined;
@@ -377,7 +384,7 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
     }
     if (typeof awaitingAnswer === "boolean") {
       current.awaitingAnswer = awaitingAnswer;
-      current.awaitingOwnerAnswer = requiresChoice ? true : awaitingOwnerAnswer;
+      current.awaitingOwnerAnswer = waitsForOwner;
     }
     if (draftReply) {
       if (current.expertPlanReview && (awaitingExpertPlan || current.expertPlanReview.awaitingDraftDiscussion)) {
@@ -397,9 +404,12 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
     }
     const updated = record(current, "chat", actor, task.status, message);
     const event = updated.history.at(-1)!;
-    if (awaitingOwnerAnswer || requiresChoice) event.ownerQuestion = true;
+    if (waitsForOwner) {
+      event.ownerQuestion = true;
+    }
     event.chat = {
       ...chat,
+      ...(savedAudience !== undefined ? { dialogueAudience: savedAudience } : {}),
       ...(actor === "user" || attachments.length ? { files: attachments.map(attachment => attachment.file) } : {}),
     };
     if (typeof at === "string") event.at = at;
