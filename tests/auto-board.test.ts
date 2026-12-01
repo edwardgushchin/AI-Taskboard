@@ -15,7 +15,7 @@ import { reviewSkillActionIssue } from "../src/cli/expert-team.ts";
 
 const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), "utf8");
 const parsed = ts.createSourceFile("main.ts", source, ts.ScriptTarget.Latest, true);
-const dispatcherFunctions = ["autoBoardState", "scheduleAutoBoard", "nextDeferredExecutor",
+const dispatcherFunctions = ["autoBoardState", "scheduleAutoBoard", "scheduleAgentWork", "nextDeferredExecutor",
   "launchDeferredExecutor", "resumeWaitingBoardGoal"];
 const dispatcherState = ["autoBoards", "managerNoticeKey", "planNoticeKey", "expertReassessmentRetryDelay"];
 const code = parsed.statements.filter(node => ts.isFunctionDeclaration(node) &&
@@ -37,12 +37,19 @@ function fixture(mode = "human") {
   let afterLaunch: (() => void) | undefined, beforeAccept: (() => void) | undefined, afterReviewRead: (() => void) | undefined, launchError: string | undefined;
   let noticeError: string | undefined;
   let milestonesError: string | undefined;
-  let budgetWaiting = false;
+  let budgetFailure: string | undefined;
   const fail = (code: string) => ({ ok: false, error: { code, message: code } });
-  const runtime = runInNewContext(stripTypeScriptTypes(code) + "\n({scheduleAutoBoard, autoBoards})", {
+  const runtime = runInNewContext(stripTypeScriptTypes(code) +
+    "\n({scheduleAutoBoard, scheduleAgentWork, autoBoards, pauseQuota: () => { quotaWait = true; }})", {
     quotaWait: undefined,
-    boardBudgetFailure: () => budgetWaiting ? fail("BOARD_CODEX_BUDGET") : undefined,
+    boardBudgetFailure: () => budgetFailure ? fail("BOARD_CODEX_BUDGET") : undefined,
     applicationUpdates: { installing: false },
+    schedulingAgentWork: false,
+    setImmediate,
+    refreshQuota: async () => {},
+    scheduleLimitChat: () => assert.fail("limit chat dispatch while quota is paused"),
+    scheduleAutoReview: () => assert.fail("automatic review dispatch while quota is paused"),
+    scheduleDraftDiscussions: () => assert.fail("draft discussion dispatch while quota is paused"),
     subscriptions: new Map([["project", watch]]), closingProjects: new Set(), boardWorkRequests: managers, boardRequests: dialogues,
     backgroundManagerRequests: new Map(), boardGoalResumes: new Map(), chatRuns: new Set(),
     isManual, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
@@ -72,7 +79,7 @@ function fixture(mode = "human") {
       return { ok: true, data: {} };
     },
     callCli: async (_: string, args: string[], input: any) => {
-      calls.push(args);
+      calls.push([...args]);
       const task = board.tasks.find((task: any) => task.id === args[1]);
       if (args[0] === "list") {
         for (const task of board.tasks) task.unfinishedDependencies = (task.dependencies ?? []).filter((id: string) =>
@@ -92,7 +99,11 @@ function fixture(mode = "human") {
       if (args[0] === "accept") {
         beforeAccept?.();
         if (!board.settings.autoMode || board.settings.reviewMode !== "reviewer") return fail("AUTO_MODE_DISABLED");
-        assert.equal(input.actor, "manager"); assert.equal(input.autoMode, true);
+        assert.equal(input.actor, "manager");
+        assert.equal(input.autoMode, true);
+        assert.equal(input.revision, task.revision);
+        assert.equal(input.targetHead, "target");
+        assert.equal(input.reviewModeVersion, taskReviewModeVersion(task, board.settings));
         accepted.push(task.id); task.status = "done";
       }
       if (args[0] === "block") {
@@ -119,9 +130,13 @@ function fixture(mode = "human") {
       return { ok: true, data: {} };
     },
   });
-  const tick = async (now = Date.now()) => {
-    runtime.scheduleAutoBoard(watch, now);
-    runtime.scheduleAutoBoard(watch, now);
+  const tick = async (now = Date.now(), throughScheduler = false) => {
+    if (throughScheduler) {
+      runtime.scheduleAgentWork();
+    } else {
+      runtime.scheduleAutoBoard(watch, now);
+      runtime.scheduleAutoBoard(watch, now);
+    }
     for (let i = 0; i < 100; i++) {
       await new Promise(resolve => setImmediate(resolve));
       if (!runtime.autoBoards.get(watch)?.running) return;
@@ -140,7 +155,14 @@ function fixture(mode = "human") {
     failNotice: (code: string) => { noticeError = code; },
     setMilestonesError: (code?: string) => { milestonesError = code; },
     expireMilestones: () => { runtime.autoBoards.get(watch).milestonesAt = 0; },
-    waitForBudget: (value: boolean) => { budgetWaiting = value; },
+    waitForBudget: (value: boolean) => { budgetFailure = value ? "exhausted" : undefined; },
+    setLimit: (limit: "exhausted" | "accounting" | "quota") => {
+      if (limit === "quota") {
+        runtime.pauseQuota();
+      } else {
+        budgetFailure = limit;
+      }
+    },
     afterLaunch: (callback: () => void) => { afterLaunch = callback; }, beforeAccept: (callback: () => void) => { beforeAccept = callback; },
     afterReviewRead: (callback: () => void) => { afterReviewRead = callback; },
     failLaunch: (code: string) => { launchError = code; } };
@@ -509,6 +531,39 @@ test("queue pause preserves reviewer-mode integration while preventing fresh dis
   await f.tick();
   assert.deepEqual(f.launches, ["T-0002"]);
 });
+
+for (const limit of ["exhausted", "accounting", "quota", "during-review"] as const) {
+  test("local acceptance while provider turns are paused: " + limit, async () => {
+    const f = fixture("reviewer");
+    f.add("T-0001", { status: "review", reviewApproved: true, approvalTarget: "old-target" });
+    f.add("T-0002", { status: "review", reviewApproved: true });
+    f.add("T-0003", {
+      status: "review",
+      reviewApproved: true,
+      reviewModeOverride: { mode: "reviewer-human", version: 1 },
+    });
+    f.add("T-0004", { status: "review" });
+    f.add("T-0005", { priority: "urgent" });
+    f.board.managerInbox.push({ id: "T-0005", kind: "question", sequence: 1 });
+    if (limit === "during-review") {
+      f.afterReviewRead(() => f.setLimit("quota"));
+    } else {
+      f.setLimit(limit);
+    }
+
+    await f.tick(undefined, limit === "quota");
+
+    assert.deepEqual(f.accepted, ["T-0002"]);
+    assert.deepEqual(f.calls.filter(([command]) => command === "accept"),
+      [["accept", "T-0002", "--compact"]]);
+    assert.ok(f.calls.some(([command, id]) => command === "review" && id === "T-0002"));
+    assert.deepEqual(f.board.tasks.map((task: any) => task.status), ["review", "done", "review", "review", "ready"]);
+    assert.deepEqual(f.launches, []);
+    assert.deepEqual(f.reviews, []);
+    assert.deepEqual(f.notices, []);
+    assert.deepEqual(f.errors, []);
+  });
+}
 
 test("a review-mode change during integration leaves the submission for the human", async () => {
   const f = fixture("reviewer"); f.add("T-0001", { status: "review", reviewApproved: true });

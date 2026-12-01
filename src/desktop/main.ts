@@ -2234,10 +2234,15 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
   if (applicationUpdates.installing) {
     return;
   }
-  if (quotaWait) return;
   const { project } = watch.board;
-  if (boardBudgetFailure(project, watch.board.settings)) return;
   const queue = autoBoardState(watch);
+  const turnsPaused = (settings: BoardSettings) => quotaWait || boardBudgetFailure(project, settings);
+  const integrationKey = (task: Board["tasks"][number], settings: BoardSettings) =>
+    JSON.stringify([task.id, task.revision, taskReviewModeVersion(task, settings), task.reviewApprovalTargetHead]);
+  const canIntegrate = (task: Board["tasks"][number], settings: BoardSettings) =>
+    task.status === "review" && taskReviewMode(task, settings) === "reviewer" &&
+    !task.expertPlanPending && !task.acceptanceRepair && !task.acceptanceWaitUnchanged && task.reviewApproved &&
+    !executorBusy(project, task.id) && !watch.reviewerRuns.has(task.id) && !queue.integrations.has(integrationKey(task, settings));
   const reassessmentDue = (task: Board["tasks"][number], board: Board, at: number) => {
     if (!task.expertPlanPending || (task.status === "review" && task.reviewPending)) return false;
     const retry = queue.expertReassessmentRetries.get(planNoticeKey(task));
@@ -2272,6 +2277,8 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         !pendingReviewApprovals(watch.board).length &&
         !watch.board.managerInbox?.some(message => message.draftQuestion))) return;
   if (queue.running) return;
+  if (turnsPaused(watch.board.settings) && (!watch.board.settings.autoMode ||
+      !watch.board.tasks.some(task => canIntegrate(task, watch.board.settings)))) return;
   queue.running = true;
   const failed = (error: string) => {
     broadcastBoardChat(project, "orchestrator-review-error", { error });
@@ -2280,13 +2287,15 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
   };
   void (async () => {
     const attemptedDeferred = new Set<string>();
+    const deferredReviews = new Set<string>();
     // Read again before every decision; watch snapshots can lag a CLI write.
     for (;;) {
-      if (quotaWait || closingProjects.has(project) || subscriptions.get(project) !== watch) return;
+      if (closingProjects.has(project) || subscriptions.get(project) !== watch) return;
       const current = await callCli<Board>(project, ["list", "--compact"]);
       if (!current.ok) { failed(current.error.message); return; }
       const board = current.data;
-      if (quotaWait || isManual(board.settings) || boardBudgetFailure(project, board.settings)) return;
+      if (isManual(board.settings)) return;
+      const paused = turnsPaused(board.settings);
       const controls = board.settings.autoMode ? board.settings.autoQueue : undefined;
       const queued = board.settings.autoMode ? board.tasks : board.tasks.filter(task => task.launchRequested || task.schedule);
       const eligibleTasks = queued.filter(task => planned(task, board.settings));
@@ -2349,19 +2358,17 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         return true;
       };
       // Persisted continuations used to be dispatched ahead of the board work below.
-      const deferred = nextDeferredExecutor(board, watch, available, attemptedDeferred);
+      const deferred = paused ? undefined : nextDeferredExecutor(board, watch, available, attemptedDeferred);
       if (deferred) {
         if (await dispatch(deferred)) continue;
+        if (turnsPaused(board.settings)) continue;
         return;
       }
       if (board.settings.autoMode) {
-        const integrationKey = (task: Board["tasks"][number]) =>
-          JSON.stringify([task.id, task.revision, taskReviewModeVersion(task, board.settings), task.reviewApprovalTargetHead]);
-        const task = board.tasks.find(task => task.status === "review" && taskReviewMode(task, board.settings) === "reviewer" &&
-          !task.expertPlanPending && !task.acceptanceRepair && !task.acceptanceWaitUnchanged && task.reviewApproved && !executorBusy(project, task.id) &&
-          !watch.reviewerRuns.has(task.id) && !queue.integrations.has(integrationKey(task)));
+        const task = board.tasks.find(task => canIntegrate(task, board.settings) &&
+          !deferredReviews.has(integrationKey(task, board.settings)));
         if (task) {
-          const attempt = integrationKey(task);
+          const attempt = integrationKey(task, board.settings);
           queue.integrations.add(attempt);
           const review = await callCli<{ revision: number; targetHead: string | null; message?: string; stale: boolean; reviewMode: ReviewMode; reviewModeVersion?: number;
             reviewerApproval?: { targetHead: string | null }; reviewSkillActionIssue?: string }>(project, ["review", task.id, "--compact"]);
@@ -2378,6 +2385,11 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           if (review.data.stale) { failed(task.id + ": submission changed"); continue; }
           if (review.data.reviewerApproval?.targetHead !== review.data.targetHead) {
             if (review.data.reviewSkillActionIssue) continue;
+            if (turnsPaused(board.settings)) {
+              queue.integrations.delete(attempt);
+              deferredReviews.add(attempt);
+              continue;
+            }
             if (!task.expertReviewPlanned) { queue.integrations.delete(attempt); return; }
             const release = reserveAgent(project, "reviewer", "review:" + task.id, undefined, { id: task.id, mode: "reviewer" });
             if (!release) { queue.integrations.delete(attempt); return; }
@@ -2413,6 +2425,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           continue;
         }
       }
+      if (paused) return;
       // Address exceptions only. Routine dispatch and successful integration never need a manager turn.
       const inbox = board.managerInbox ?? [];
       const notices = inbox.filter(message => !message.draftQuestion && ["question", "decision", "block"].includes(message.kind) &&
@@ -2623,7 +2636,8 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
             }
           });
       }
-      if (!await dispatch(nextDeferredExecutor(board, watch, available, attemptedDeferred))) return;
+      if (!await dispatch(nextDeferredExecutor(board, watch, available, attemptedDeferred)) &&
+          !turnsPaused(board.settings)) return;
     }
   })().catch(error => failed((error as Error).message)).finally(() => { queue.running = false; });
 }
@@ -2688,14 +2702,15 @@ function scheduleAgentWork() {
   setImmediate(() => {
     schedulingAgentWork = false;
     if ([...subscriptions.values()].some(watch => !isManual(watch.board.settings))) void refreshQuota();
-    if (quotaWait) return;
     try {
       for (const watch of subscriptions.values()) {
-        scheduleLimitChat(watch);
-        scheduleAutoReview(watch);
+        if (!quotaWait) {
+          scheduleLimitChat(watch);
+          scheduleAutoReview(watch);
+        }
         scheduleAutoBoard(watch);
       }
-      scheduleDraftDiscussions();
+      if (!quotaWait) scheduleDraftDiscussions();
     } catch (error) { console.error(error); }
   });
 }
