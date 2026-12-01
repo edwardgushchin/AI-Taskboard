@@ -18,7 +18,7 @@ import { backgroundWorklogArchive } from "./worklog-background.ts";
 import { activeRunSummary, observeActiveRuns, enableSharedRuns } from "./active-runs.ts";
 import { beginTurnRecovery, exhaustExecutorRoutingRetry, forgetExecutor, isRuntimeRecord, matchesQueuedExecutor, prepareQueuedTurn,
   queueExecutorRoutingRetry, queueWriteProbeRetry, recordQueuedTurn, recordWriteProbeRetryFailure,
-  recordTurnRecoveryFailure, registerRuntime, rememberExecutor, rememberExecutorTurn, runtimeLocation, runtimeTransaction,
+  recordTurnRecoveryFailure, registerRuntime, rememberExecutor, rememberExecutorTurn, runtimeEntries, runtimeLocation, runtimeTransaction,
   settleCrashedExecutorTurn, turnRecoveryDue, turnRecoveryExhausted } from "./board-runtime.ts";
 import type { RuntimeEntry } from "./board-runtime.ts";
 import type { RolloutEvidence } from "./codex-queued-turn.ts";
@@ -75,6 +75,7 @@ import { readReviewReports, saveReviewReports } from "./review-history.ts";
 import { routingRetryDelayMs } from "./codex-routing-retry.ts";
 import { reviewDecisionSequence, reviewSkillActionIssue } from "../cli/expert-team.ts";
 import { readReviewerChatPage, reviewerActivity, withReviewerChat } from "./reviewer-chat.ts";
+import { reclaimReviewerChats } from "./reviewer-chat-reclaim.ts";
 import { readStageRunHistory } from "./stage-run-history.ts";
 import { compactStageRunHistory } from "./stage-run-compaction.ts";
 import { completedManagerAnswer, goalActivityItems, goalMessages, hasManagerImageView, hasManagerMessage, managerChatItems, managerHistoryFile, managerUnreadSnapshot, managerWorkItems, readDialogueReference, readManagerHistory, readManagerProviderHistory, readManagerRecovery, saveManagerHistory, sendGoalMessage, stopManagerRecovery } from "./manager-history.ts";
@@ -2898,6 +2899,28 @@ function scheduleRecurringTasks(now = Date.now()) {
 }
 
 const dispatchCodexArchives = createCodexArchiveScheduler();
+
+const reviewerReclaimDue = new WeakMap<BoardWatch, number>();
+let reviewerReclaimRunning = false;
+function scheduleReviewerChatReclaim() {
+  if (reviewerReclaimRunning || quitting || quitPending) return;
+  const now = Date.now();
+  for (const [project, watch] of subscriptions) {
+    if (closingProjects.has(project) || (reviewerReclaimDue.get(watch) ?? 0) > now) continue;
+    reviewerReclaimRunning = true;
+    const canContinue = () => !quitting && !quitPending && !closingProjects.has(project) && subscriptions.get(project) === watch;
+    const hasReviewer = (id: string) => runtimeEntries(project).some(entry =>
+      entry.kind === "slot" && entry.role === "reviewer" && entry.task === "review:" + id);
+    void reclaimReviewerChats(project, { canContinue, hasReviewer }).then(result => {
+      for (const error of result.errors) console.warn("Reviewer chat maintenance:", error);
+    }).catch(error => console.warn("Reviewer chat maintenance:", error))
+      .finally(() => {
+        reviewerReclaimDue.set(watch, Date.now() + 5 * 60_000);
+        reviewerReclaimRunning = false;
+      });
+    return;
+  }
+}
 
 function scheduleCodexArchives() {
   const now = Date.now();
@@ -7589,7 +7612,10 @@ else {
     }
     Menu.setApplicationMenu(null);
     setInterval(scheduleRecurringTasks, 10_000).unref();
-    setInterval(scheduleCodexArchives, 10_000).unref();
+    setInterval(() => {
+      scheduleCodexArchives();
+      scheduleReviewerChatReclaim();
+    }, 10_000).unref();
     // Runtime changes do not change card revisions. Poll as a fallback across
     // profiles and after owner death, then wake the ordinary queues.
     setInterval(() => {
