@@ -81,6 +81,13 @@ function installMain(scratch, boards, snapshots, ipc, frames) {
   globalThis.initialBoardSnapshot = project => ({ ok: true, data: snapshots.get(project) });
   globalThis.fixtureManagerReply = async (_profile, project, prompt, _images, _call, _tools, _instructions, _signal, options) => {
     assert.equal(project, boards[0]);
+    if (globalThis.fixtureReview) {
+      options.onControl({ steer: async () => {} }, "fixture");
+      const stopped = once(_signal, "abort");
+      globalThis.fixtureReview.resolve();
+      await stopped;
+      return { interrupted: true };
+    }
     await delay(35);
     const thread = "a1111111-1111-4111-8111-111111111111";
     options.save(thread);
@@ -110,7 +117,8 @@ function installMain(scratch, boards, snapshots, ipc, frames) {
   mkdirSync(app.getPath("userData"), { recursive: true });
   writeFileSync(join(app.getPath("userData"), "project-tabs.json"), JSON.stringify([{ projects: boards, active: boards[0] }]));
   const entry = join(scratch, "main-under-test.mjs");
-  const instrumented = source + "\nglobalThis.responsivenessCheck = { agentSlots, createWindow, windowStates };";
+  const instrumented = source +
+    "\nglobalThis.responsivenessCheck = { agentSlots, createWindow, windowStates, runBoardRequest, projectOperations };";
   writeFileSync(entry, transformSync(instrumented, { loader: "ts", format: "esm" }).code);
   require(entry);
 }
@@ -142,6 +150,66 @@ function setupBoards(scratch) {
   return { boards, background, snapshots };
 }
 
+async function checkCancelledReview(window, board) {
+  const { agentSlots, runBoardRequest, projectOperations } = globalThis.responsivenessCheck;
+  const project = board.project;
+  const activeTimers = new Set();
+  const startTimer = globalThis.setTimeout;
+  const stopTimer = globalThis.clearTimeout;
+  const update = agentSlots.update;
+  let schedulingUpdate = false;
+  let createdTimers = 0;
+  globalThis.setTimeout = (callback, ms, ...args) => {
+    if (!schedulingUpdate) return startTimer(callback, ms, ...args);
+    const timer = startTimer((...values) => {
+      activeTimers.delete(timer);
+      callback(...values);
+    }, ms, ...args);
+    activeTimers.add(timer);
+    createdTimers++;
+    return timer;
+  };
+  globalThis.clearTimeout = timer => {
+    activeTimers.delete(timer);
+    stopTimer(timer);
+  };
+  agentSlots.update = (...args) => {
+    schedulingUpdate = true;
+    try {
+      return update(...args);
+    } finally {
+      schedulingUpdate = false;
+    }
+  };
+  globalThis.fixtureReview = Promise.withResolvers();
+  const review = runBoardRequest(window.webContents, board, "Fixture review", [], false, false, undefined, ["T-0001"]);
+  try {
+    await Promise.race([
+      globalThis.fixtureReview.promise,
+      review.then(result => assert.fail("Review finished before starting: " + JSON.stringify(result))),
+    ]);
+    const [operation] = projectOperations.get(project);
+    const lock = await holdRuntime(project);
+    try {
+      operation.controller.abort();
+      await review;
+      assert.equal(createdTimers, 1, "Clearing review activity under lock must exercise the retry");
+      assert.equal(activeTimers.size, 0, "Review cancellation left a publication timer active");
+      assert.ok(!runtimeEntries(project).some(entry => entry.task === "manager:background"));
+      console.log("Cancelled active review while the runtime was locked: 1 retry timer created, 0 left.");
+      return { createdTimers, remainingTimers: activeTimers.size };
+    } finally {
+      await lock.worker.terminate();
+    }
+  } finally {
+    for (const timer of activeTimers) stopTimer(timer);
+    globalThis.setTimeout = startTimer;
+    globalThis.clearTimeout = stopTimer;
+    agentSlots.update = update;
+    delete globalThis.fixtureReview;
+  }
+}
+
 export async function checkMultiBoardResponsiveness({ scratch, artifacts }) {
   process.env.GIT_CEILING_DIRECTORIES = scratch;
   const { boards, background, snapshots } = setupBoards(scratch);
@@ -166,6 +234,8 @@ export async function checkMultiBoardResponsiveness({ scratch, artifacts }) {
     }
     assert.equal(window.isVisible(), false);
     assert.equal(window.webContents.getLastWebPreferences().sandbox, true);
+    const reviewCancellation = baseline ? undefined : await checkCancelledReview(window, snapshots.get(north));
+    if (process.argv.includes("--review-cancel-only")) return;
     const tab = project => "Array.from(document.querySelectorAll('.project-tab')).find(node => " +
       "node.dataset.project === " + JSON.stringify(project) + ").querySelector('.project-tab-button')";
     const metrics = [];
@@ -296,7 +366,8 @@ export async function checkMultiBoardResponsiveness({ scratch, artifacts }) {
       createHash("sha256").update(readFileSync(join(root, path), "utf8").replaceAll("\r\n", "\n")).digest("hex")]));
     const version = execFileSync(process.env.TASKBOARD_CHECK_NODE, ["--version"], { encoding: "utf8", windowsHide: true }).trim();
     const report = { baseline, version, electron: process.versions.electron, chromium: process.versions.chrome,
-      platform: process.platform + "/" + process.arch, holdMs, hashRepresentation: "UTF-8 source with LF", hashes, metrics };
+      platform: process.platform + "/" + process.arch, holdMs, hashRepresentation: "UTF-8 source with LF",
+      hashes, metrics, reviewCancellation };
     writeFileSync(join(artifacts, baseline ? "multi-board-before.json" : "multi-board-after.json"), JSON.stringify(report, null, 2) + "\n");
     console.log("Hidden three-board checks passed (" + metrics.length + " actions); independent IPC wait (ms): " +
       probe.map(sample => sample.ipcWaitMs).join(", "));

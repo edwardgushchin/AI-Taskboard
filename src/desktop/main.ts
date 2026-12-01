@@ -5118,7 +5118,6 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     settingsDeliveryController.abort();
     clearTimeout(liveTimer);
     clearTimeout(activityTimer);
-    agentSlots.discardUpdate(writer.id);
     stopAutomation();
     if (cleanupJob) {
       try { await callCli(project, ["maintenance"], { action: "release", id: cleanupJob.id, owner: process.pid }); }
@@ -5162,6 +5161,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       }
     }
     requests.delete(projectKey);
+    agentSlots.discardUpdate(writer.id);
     release?.();
     if (managerReviewKey) managerReviewOperations.delete(managerReviewKey);
     if (running.goalRunning) publishGoal({ goalRunning: false });
