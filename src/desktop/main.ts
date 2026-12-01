@@ -3853,8 +3853,10 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     }
   };
   const publishRun = running.publishRun = (updateWindows = true) => {
-    agentSlots.update(project, context, running.managerRun
-      ? { ...running.managerRun, goalRunning: running.goalRunning, reviewing: [...running.reviewing ?? []], live } : undefined);
+    const shared = running.managerRun
+      ? { ...running.managerRun, goalRunning: running.goalRunning, reviewing: [...running.reviewing ?? []], live }
+      : undefined;
+    agentSlots.update(project, context, shared, writer.id);
     if (updateWindows) broadcastRun();
   };
   const setRunPhase = (phase: ManagerRun["phase"]) => {
@@ -5116,6 +5118,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     settingsDeliveryController.abort();
     clearTimeout(liveTimer);
     clearTimeout(activityTimer);
+    agentSlots.discardUpdate(writer.id);
     stopAutomation();
     if (cleanupJob) {
       try { await callCli(project, ["maintenance"], { action: "release", id: cleanupJob.id, owner: process.pid }); }
