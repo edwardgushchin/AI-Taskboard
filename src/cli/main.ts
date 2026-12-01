@@ -1199,7 +1199,7 @@ function run(
     const canStart = input.phase === "running" && (phase === "queued" || phase === "failed" ||
       (phase === undefined && task.awaitingAnswer !== true && !hasDraftConfirmation(task)));
     const canFinish = phase === "running" && (input.phase === "failed" || input.phase === "completed" ||
-      (input.phase === "queued" && managerReply !== undefined));
+      (input.phase === "queued" && (managerReply !== undefined || input.retryBeforeStart === true)));
     if (isManual(store.index.settings) || task.status !== "draft" || !(canStart || canFinish)) {
       throw new TaskboardError("CHAT_CHANGED", "The draft discussion is no longer in this state.");
     }

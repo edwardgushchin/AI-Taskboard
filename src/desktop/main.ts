@@ -1772,6 +1772,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
   let scratch: string | undefined;
   let saved = request.retryAt !== undefined;
   let discussionStarted = false;
+  let draftTurnDispatched = false;
   let discussionFailure = t("draft_discussion.interrupted");
   let savedDiscussionRevision: number | undefined;
   let managerReply: number | undefined;
@@ -2023,7 +2024,10 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       control => ready.resolve(control), signal, id, items => publishDiscussionActivity(project, id, items),
       automatic === undefined ? undefined : managerReply === undefined ? "initial" : "handoff",
       task.status === "review", Boolean(task.closedAt), inspectDraft, () => {
-        if (!automatic && (quotaWait || boardBudgetFailure(project))) throw deferReply;
+        if (automatic) {
+          signal.throwIfAborted();
+          draftTurnDispatched = true;
+        } else if (quotaWait || boardBudgetFailure(project)) throw deferReply;
       }, automatic ? undefined : {
         id: continuation?.threadId,
         accepted: threadId => { discussionThreadId = threadId; },
@@ -2073,14 +2077,17 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
     discussionFailure = message;
     return { saved, result: cliFailure("CHAT_FAILED", message.slice(0, 1500)) };
   } finally {
-    if (discussionStarted && !interruptedForLimit(signal)) {
+    const limitInterrupted = interruptedForLimit(signal);
+    const retryBeforeStart = limitInterrupted && !draftTurnDispatched;
+    if (discussionStarted && (!limitInterrupted || retryBeforeStart)) {
       try {
         const current = await callCli<Task>(project, ["show", id, "--compact"]);
         if (current.ok && current.data.status === "draft" && current.data.draftDiscussion?.phase === "running") {
           const result = await callCli<Task>(project, ["draft-discussion", id], {
             revision: current.data.revision,
-            phase: current.data.draftDiscussion.managerReply !== undefined &&
-              current.data.draftDiscussion.managerReply !== managerReply ? "queued" : "failed",
+            phase: retryBeforeStart || (current.data.draftDiscussion.managerReply !== undefined &&
+              current.data.draftDiscussion.managerReply !== managerReply) ? "queued" : "failed",
+            ...(retryBeforeStart ? { retryBeforeStart: true } : {}),
             reason: discussionFailure || t("draft_discussion.interrupted"),
           });
           if (result.ok) savedDiscussionRevision = result.data.revision;
