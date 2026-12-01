@@ -4,7 +4,7 @@ import { legacyWorklogPath, migrateWorklog, readProjectWorklog } from "./worklog
 import type { WorklogMigrationIssue } from "./worklog-migration.ts";
 import { boardFindings } from "./findings.ts";
 import { maintainBoard, removeLegacyAttachments } from "./maintenance.ts";
-import { cleanConfirmedLegacyIndex } from "./submission-index.ts";
+import { runSubmissionIndexWorker, submissionIndexCommand } from "./submission-index.ts";
 import { reconcileTaskArtifacts } from "./artifact-lifecycle.ts";
 import { maintenanceQueue, claimMaintenance, releaseMaintenance, maintenanceFailure } from "./maintenance-state.ts";
 import { guardManual, manualAction, isManual } from "./manual-board.ts";
@@ -1458,6 +1458,10 @@ async function main() {
     if (values.archived && command !== "list") throw new TaskboardError("INVALID_INPUT", "Use --archived with list.");
     if (values.tag !== undefined && command !== "list") throw new TaskboardError("INVALID_INPUT", "Use --tag with list.");
     const input = readInput(values.stdin, values["input-file"]);
+    if (command === submissionIndexCommand && values.project !== undefined && id === undefined && values.stdin) {
+      send({ ok: true, data: runSubmissionIndexWorker(values.project, input) });
+      return;
+    }
     if (["server", "server-import", "server-import-chat", "server-run", "server-drain"].includes(command)) {
       if (!id || (command === "server-import" && Object.keys(input).length)) {
         throw new TaskboardError("INVALID_INPUT", "Provide the server route or destination board ID.");
@@ -1594,11 +1598,9 @@ async function main() {
           });
         } else if (command === "maintain") {
           if (Object.hasOwn(input, "legacySubmissionIndex")) {
-            if (id !== undefined || Object.keys(input).length !== 1) {
-              throw new TaskboardError("INVALID_INPUT", "Use legacySubmissionIndex on its own.");
-            }
-            data = onBoard(location, store => ({ removed: cleanConfirmedLegacyIndex(store, input.legacySubmissionIndex) }));
-          } else if (input.attachmentsOnly === true) {
+            throw new TaskboardError("INVALID_INPUT", "Legacy index cleanup requires a trusted record of the index and its writers.");
+          }
+          if (input.attachmentsOnly === true) {
             data = onBoard(location, store => {
               removeLegacyAttachments(store);
               return { attachmentsRemoved: true };

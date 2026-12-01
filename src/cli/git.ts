@@ -51,10 +51,13 @@ export function scheduleGitMaintenance(root: string): void {
   }
 }
 
-export function invokeGit(cwd: string, args: string[], overrides?: NodeJS.ProcessEnv): GitResult {
+export function invokeGit(cwd: string, args: string[], overrides?: NodeJS.ProcessEnv, uncertainExit?: () => void): GitResult {
   const result = spawnSync("git", args, {
     cwd, env: { ...gitEnvironment(), ...overrides }, encoding: "utf8", windowsHide: true, maxBuffer: 64 * 1024 * 1024,
   });
+  if (result.error || result.signal) {
+    uncertainExit?.();
+  }
   if (result.error) {
     if ((result.error as NodeJS.ErrnoException).code === "ENOENT" && existsSync(cwd)) {
       throw new TaskboardError("GIT_UNAVAILABLE", "Install Git 2.38 or newer, then reopen the project.");
@@ -70,8 +73,8 @@ export function invokeGit(cwd: string, args: string[], overrides?: NodeJS.Proces
   return { code: result.status ?? -1, stdout: result.stdout, stderr: result.stderr };
 }
 
-export function git(cwd: string, args: string[], overrides?: NodeJS.ProcessEnv): string {
-  const result = invokeGit(cwd, args, overrides);
+export function git(cwd: string, args: string[], overrides?: NodeJS.ProcessEnv, uncertainExit?: () => void): string {
+  const result = invokeGit(cwd, args, overrides, uncertainExit);
   if (result.code !== 0) {
     const command = args[0] === "-c" ? args[2] : args[0];
     throw new TaskboardError("GIT_FAILED", "Git failed while running " + command + ".", {

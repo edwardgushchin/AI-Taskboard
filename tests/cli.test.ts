@@ -3841,7 +3841,8 @@ test("submission preview pages reconstruct a long diff for an existing commit", 
     import { DatabaseSync } from "node:sqlite";
     const spawnSync = child.spawnSync;
     child.spawnSync = (command, args, options) => {
-      if (command === "git" && args[0] === "write-tree") {
+      const result = spawnSync(command, args, options);
+      if (args.includes("submission-index-worker")) {
         const lock = new DatabaseSync(${JSON.stringify(join(root, ".tasks", ".lock.sqlite"))});
         try { lock.exec("BEGIN IMMEDIATE"); }
         finally { lock.close(); }
@@ -3852,7 +3853,7 @@ test("submission preview pages reconstruct a long diff for an existing commit", 
           if (update.status !== 0) throw new Error(update.stdout + update.stderr);
         }
       }
-      return spawnSync(command, args, options);
+      return result;
     };
     syncBuiltinESMExports();
   `;
@@ -3868,7 +3869,7 @@ test("submission preview pages reconstruct a long diff for an existing commit", 
   assert.equal(JSON.parse(changed.stdout).error.code, "REVISION_CONFLICT");
 });
 
-test("maintenance removes a confirmed legacy index only after its writers exit", { timeout: 60_000 }, async t => {
+test("maintenance preserves a legacy index when given an unrelated exited PID", { timeout: 60_000 }, async t => {
   const root = fixture(t, true);
   cli(root, ["init"]);
   const source = join(root, ".git", "index");
@@ -3883,10 +3884,7 @@ test("maintenance removes a confirmed legacy index only after its writers exit",
     utimesSync(index, old, old);
     utimesSync(lock, old, old);
     console.log("paused");
-    process.stdin.on("end", () => {
-      copyFileSync(index, lock);
-      utimesSync(lock, old, old);
-    });
+    process.stdin.on("end", () => copyFileSync(index, lock));
     process.stdin.resume();
   `;
   const child = spawn(process.execPath, ["-e", writer, source, temporary], {
@@ -3894,16 +3892,16 @@ test("maintenance removes a confirmed legacy index only after its writers exit",
   });
   const closed = once(child, "close");
   const reader = createInterface({ input: child.stdout });
-  t.signal.addEventListener("abort", () => child.kill(), { once: true });
-  const index = readFileSync(source);
   try {
     const line = await reader[Symbol.asyncIterator]().next();
     assert.equal(line.value, "paused");
+    const unrelated = spawnSync(process.execPath, ["-e", ""], { windowsHide: true });
+    assert.equal(unrelated.status, 0);
     cli(root, ["maintain"]);
-    const confirmation = { name: basename(temporary), writerPids: [child.pid!] };
-    const maintain = (legacySubmissionIndex: unknown, expectedCode?: string) =>
-      cli(root, ["maintain"], { legacySubmissionIndex }, expectedCode);
-    assert.deepEqual(maintain(confirmation), { removed: false });
+    cli(root, ["maintain"], {
+      legacySubmissionIndex: { name: basename(temporary), writerPids: [unrelated.pid] },
+    }, "INVALID_INPUT");
+    const index = readFileSync(source);
     assert.deepEqual(readFileSync(temporary), index);
     assert.deepEqual(readFileSync(temporary + ".lock"), index);
 
@@ -3912,36 +3910,6 @@ test("maintenance removes a confirmed legacy index only after its writers exit",
     cli(root, ["maintain"]);
     assert.deepEqual(readFileSync(temporary), index);
     assert.deepEqual(readFileSync(temporary + ".lock"), index);
-    assert.deepEqual(maintain({ ...confirmation, writerPids: [child.pid!, process.pid] }), { removed: false });
-    for (const writerPids of [[], [0], [2_147_483_648], [child.pid + "x"], [child.pid + "e0"]]) {
-      maintain({ ...confirmation, writerPids }, "INVALID_INPUT");
-    }
-    maintain({ ...confirmation, name: "../" + confirmation.name }, "INVALID_INPUT");
-    maintain({ ...confirmation, name: confirmation.name + ".lock" }, "INVALID_INPUT");
-    maintain({ ...confirmation, name: confirmation.name + "\n" }, "INVALID_INPUT");
-    cli(root, ["maintain"], { legacySubmissionIndex: confirmation, attachmentsOnly: true }, "INVALID_INPUT");
-    assert.deepEqual(readFileSync(temporary), index);
-    assert.deepEqual(readFileSync(temporary + ".lock"), index);
-
-    const sibling = join(root, ".tasks", "pending", ".index-" + randomUUID());
-    writeFileSync(sibling, index);
-    assert.deepEqual(maintain(confirmation), { removed: true });
-    assert.equal(existsSync(temporary), false);
-    assert.equal(existsSync(temporary + ".lock"), false);
-    assert.deepEqual(readFileSync(sibling), index);
-    assert.deepEqual(maintain(confirmation), { removed: false });
-
-    const old = new Date(Date.now() - 48 * 60 * 60 * 1000);
-    writeFileSync(temporary, "unknown");
-    writeFileSync(temporary + ".lock", "DI");
-    utimesSync(temporary, old, old);
-    utimesSync(temporary + ".lock", old, old);
-    assert.deepEqual(maintain(confirmation), { removed: false });
-    assert.equal(readFileSync(temporary, "utf8"), "unknown");
-    assert.equal(readFileSync(temporary + ".lock", "utf8"), "DI");
-    rmSync(temporary);
-    assert.deepEqual(maintain(confirmation), { removed: true });
-    assert.equal(existsSync(temporary + ".lock"), false);
   } finally {
     reader.close();
     child.kill();
@@ -3949,103 +3917,117 @@ test("maintenance removes a confirmed legacy index only after its writers exit",
   }
 });
 
-test("maintenance removes interrupted submission indexes and preserves live and unknown files", { timeout: 90_000 }, async t => {
+test("maintenance protects the submission index while Git outlives the CLI", { timeout: 150_000 }, async t => {
   const root = fixture(t, true);
   cli(root, ["init"]);
   const card = cli(root, ["create"], { title: "Exercise submission index cleanup" });
   approveFixture(root, ["approve", card.id]);
   const { worktree } = cli(root, ["start", card.id]);
-  writeFileSync(join(worktree, "source.txt"), "changed\n");
-
   const pending = join(root, ".tasks", "pending");
   const index = readFileSync(join(root, ".git", "index"));
   const old = new Date(Date.now() - 48 * 60 * 60 * 1000);
-  const seed = (name: string, data: Buffer | string, stale = true) => {
-    const path = join(pending, name);
-    writeFileSync(path, data);
-    if (stale) {
-      utimesSync(path, old, old);
-    }
-    return path;
-  };
-  const legacy = ".index-" + randomUUID();
-  const recent = ".index-" + randomUUID();
-  const preserved = new Map([
-    [seed(legacy, index), index],
-    [seed(legacy + ".lock", ""), Buffer.alloc(0)],
-    [seed(".index-" + randomUUID() + ".lock", "DI"), Buffer.from("DI")],
-    [seed(recent, index), index],
-    [seed(recent + ".lock", "", false), Buffer.alloc(0)],
-    [seed(".index-1e3-" + randomUUID(), index), index],
-    [seed(".index-2147483648-" + randomUUID(), index), index],
-    [seed(".index-" + randomUUID(), "unknown content"), Buffer.from("unknown content")],
-    [seed("unknown.index", index), index],
-    [seed("T-9999.json.saved", "saved changes"), Buffer.from("saved changes")],
-  ]);
-
-  const preload = `
-    import childProcess from "node:child_process";
-    import { writeFileSync } from "node:fs";
-    import { syncBuiltinESMExports } from "node:module";
-    const spawnSync = childProcess.spawnSync;
-    childProcess.spawnSync = (command, args, options) => {
-      const index = options?.env?.GIT_INDEX_FILE;
-      if (index && args[0] === "add") {
-        writeFileSync(index + ".lock", "");
-        writeFileSync(1, index + "\\n");
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60_000);
+  const marker = join(root, "filter-ready.local");
+  const release = join(root, "filter-release.local");
+  // With no shell metacharacters in the filter command, Git executes Node
+  // directly. Node reads this fixture program from Git's filter input.
+  const filter = `
+    const { existsSync, writeFileSync } = require("node:fs");
+    const marker = process.env.TASKBOARD_TEST_FILTER_STARTED;
+    const release = process.env.TASKBOARD_TEST_FILTER_RELEASE;
+    const index = process.env.GIT_INDEX_FILE;
+    if (index) {
+      writeFileSync(marker, index);
+      const limit = Date.now() + 60_000;
+      const gate = new Int32Array(new SharedArrayBuffer(4));
+      while (!existsSync(release) && Date.now() < limit) {
+        Atomics.wait(gate, 0, 0, 25);
       }
-      return spawnSync(command, args, options);
-    };
-    syncBuiltinESMExports();
+      if (!existsSync(release)) process.exit(1);
+    }
+    process.stdout.write("changed\\n");
   `;
-  const child = spawn(process.execPath, [
-    "--import", "data:text/javascript," + encodeURIComponent(preload),
-    ...commandArgs(root, ["preview", card.id, "--compact"]),
-  ], { env, stdio: ["ignore", "pipe", "inherit"], windowsHide: true });
+  git(worktree, "config", "filter.taskboard-test.clean", "node");
+  git(worktree, "config", "filter.taskboard-test.required", "true");
+  writeFileSync(join(worktree, ".gitattributes"), "source.txt filter=taskboard-test\n");
+  writeFileSync(join(worktree, "source.txt"), filter);
+
+  const waitFor = async (predicate: () => boolean, message: string) => {
+    const limit = Date.now() + 40_000;
+    while (!predicate() && Date.now() < limit) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.ok(predicate(), message);
+  };
+  const child = spawn(process.execPath, commandArgs(root, ["preview", card.id, "--compact"]), {
+    env: { ...env, TASKBOARD_TEST_FILTER_STARTED: marker, TASKBOARD_TEST_FILTER_RELEASE: release },
+    stdio: ["ignore", "pipe", "inherit"], windowsHide: true,
+  });
+  let output = "";
+  child.stdout.setEncoding("utf8").on("data", data => {
+    output += data;
+  });
   const closed = once(child, "close");
-  const reader = createInterface({ input: child.stdout });
-  t.signal.addEventListener("abort", () => child.kill(), { once: true });
-  let active: string;
+  let active: string | undefined;
   try {
-    const line = await reader[Symbol.asyncIterator]().next();
-    assert.equal(line.done, false, "preview exited before creating an index");
-    active = line.value!;
+    await waitFor(() => child.exitCode !== null || existsSync(marker) && readFileSync(marker).length > 0,
+      "git add did not start the filter");
+    assert.equal(child.exitCode, null, output);
+    active = readFileSync(marker, "utf8");
+    const lock = active + ".lock";
     assert.equal(dirname(active), pending);
     assert.ok(basename(active).startsWith(".index-" + child.pid + "-"));
     const activeBytes = readFileSync(active);
+    const lockBytes = readFileSync(lock);
     assert.equal(activeBytes.subarray(0, 4).toString(), "DIRC");
-    const intent = JSON.stringify({ action: "submit", revision: 1 });
-    preserved.set(seed(card.id + ".json", intent), Buffer.from(intent));
+
+    child.kill();
+    await closed;
     utimesSync(active, old, old);
-    utimesSync(active + ".lock", old, old);
+    utimesSync(lock, old, old);
+    const intent = join(pending, card.id + ".json");
+    const saved = join(pending, "T-9999.json.saved");
+    const unknown = join(pending, ".index-" + child.pid + "-" + randomUUID());
+    const legacy = join(pending, ".index-" + randomUUID());
+    const preserved = new Map([
+      [intent, Buffer.from(JSON.stringify({ action: "submit", revision: 1 }))],
+      [saved, Buffer.from("saved changes")],
+      [unknown, index],
+      [legacy, index],
+    ]);
+    for (const [path, bytes] of preserved) {
+      writeFileSync(path, bytes);
+      utimesSync(path, old, old);
+    }
 
     cli(root, ["maintain"]);
     assert.deepEqual(readFileSync(active), activeBytes);
-    assert.deepEqual(readFileSync(active + ".lock"), Buffer.alloc(0));
-    for (const [path, bytes] of preserved) {
-      assert.deepEqual(readFileSync(path), bytes, path);
+    assert.deepEqual(readFileSync(lock), lockBytes);
+
+    writeFileSync(release, "");
+    const receipt = active + ".finished";
+    await waitFor(() => existsSync(receipt) && readFileSync(receipt, "utf8").endsWith("\n"), "Git did not finish the snapshot");
+    const mismatchedReceipt = unknown + ".finished";
+    const record = readFileSync(receipt);
+    writeFileSync(mismatchedReceipt, record);
+    preserved.set(mismatchedReceipt, record);
+    // Reproduce a lockfile left alongside the completed index.
+    writeFileSync(lock, "DI");
+    for (let pass = 0; pass < 2; pass++) {
+      cli(root, ["maintain"]);
+      for (const path of [active, lock, receipt]) {
+        assert.equal(existsSync(path), false, path);
+      }
+      for (const [path, bytes] of preserved) {
+        assert.deepEqual(readFileSync(path), bytes, path);
+      }
     }
   } finally {
-    reader.close();
+    writeFileSync(release, "");
     child.kill();
     await closed;
-  }
-
-  const lockOnly = seed(".index-" + child.pid + "-" + randomUUID() + ".lock", "DI");
-  const freshLock = seed(".index-" + child.pid + "-" + randomUUID() + ".lock", "", false);
-  const unknown = Buffer.from("unknown content");
-  preserved.set(seed(".index-" + child.pid + "-" + randomUUID(), unknown), unknown);
-  cli(root, ["maintain"]);
-  assert.deepEqual(readFileSync(freshLock), Buffer.alloc(0));
-  utimesSync(freshLock, old, old);
-  for (let pass = 0; pass < 2; pass++) {
-    cli(root, ["maintain"]);
-    for (const path of [active, active + ".lock", lockOnly, freshLock]) {
-      assert.equal(existsSync(path), false, path);
-    }
-    for (const [path, bytes] of preserved) {
-      assert.deepEqual(readFileSync(path), bytes, path);
+    if (active) {
+      const lock = active + ".lock";
+      await waitFor(() => !existsSync(lock) || existsSync(active + ".finished"), "git add did not release its lock");
     }
   }
   assert.deepEqual(readFileSync(join(root, ".git", "index")), index);
