@@ -375,7 +375,10 @@ test("Windows executor temp recovery waits for the job, preserves ownership boun
     }
     writeFileSync(recordPath, original);
 
-    const locked = join(crashed.folder, "fixture");
+    const nested = join(crashed.folder, "build", "win-unpacked", "resources", "package", "payload");
+    mkdirSync(nested, { recursive: true });
+    const locked = join(nested, "app.asar");
+    writeFileSync(locked, fixture);
     const ready = join(current, "lock-ready");
     const locker = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `
       $file = [IO.File]::Open($env:TASKBOARD_LOCK_PATH, 'Open', 'Read', 'None')
@@ -387,12 +390,15 @@ test("Windows executor temp recovery waits for the job, preserves ownership boun
       }
     `], { windowsHide: true, env: { ...process.env, TASKBOARD_LOCK_PATH: locked, TASKBOARD_LOCK_READY: ready } });
     const lockExit = once(locker, "close");
+    let blockedRecovery: ReturnType<typeof recoverExecutorTemps> | undefined;
     try {
       await waitForFixture(() => existsSync(ready));
       const messages: unknown[][] = [];
       const warn = t.mock.method(console, "warn", (...args: unknown[]) => { messages.push(args); });
       try {
-        const blocked = await recoverExecutorTemps(roots);
+        blockedRecovery = recoverExecutorTemps(roots);
+        const blocked = await Promise.race([blockedRecovery, delay(10_000, undefined, { ref: false })]);
+        assert.ok(blocked, "one locked file must not stall startup recovery for other directories");
         assert.deepEqual(blocked.retry, [crashed.folder]);
         assert.ok(messages.some(args => args.includes(crashed.folder) && args.some(value => String(value).includes(locked))));
       } finally {
@@ -403,6 +409,7 @@ test("Windows executor temp recovery waits for the job, preserves ownership boun
     } finally {
       locker.stdin.end("\n");
       assert.equal((await lockExit)[0], 0);
+      await blockedRecovery;
     }
 
     const sid = execFileSync("whoami.exe", ["/user", "/fo", "csv", "/nh"], {

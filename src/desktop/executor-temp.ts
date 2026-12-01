@@ -147,7 +147,8 @@ async function removeDrained(path: string, gone?: Set<string>): Promise<Recovery
     }
     if (receipt.phase === "A" && !gone?.has(owner.token)) return { token: owner.token };
     if (directory) {
-      await rm(path, { recursive: true, maxRetries: 2, retryDelay: 100 });
+      // Node retries at each level of the tree. Retry the directory on the next sweep instead.
+      await rm(path, { recursive: true });
     }
     for (const suffix of [".stop", ".owner"]) {
       await unlink(path + suffix).catch(error => {
