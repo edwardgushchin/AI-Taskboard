@@ -3154,12 +3154,17 @@ function contextualGoalEdit(request: string, sources: readonly (GoalEditSource |
   if (!eligible(previous)) return;
   if (parseOwnerGoalEdit(previous.text)) return previous;
   if (!ongoing(previous.text)) return;
-  const prior = sources.slice(0, -1).findLast(source => eligible(source) && ongoing(source.text));
-  if (prior) {
-    const before = goalDirectionSubject(goalDirectionClauses(prior.text).subject);
-    const after = goalDirectionSubject(goalDirectionClauses(previous.text).subject);
-    if (!after || before !== after) return;
-  }
+  const subject = goalDirectionSubject(goalDirectionClauses(previous.text).subject);
+  if (!subject) return;
+  const earlier = sources.slice(0, -1);
+  const lastExplicitEdit = earlier.findLastIndex(source => eligible(source) && Boolean(parseOwnerGoalEdit(source.text)));
+  // Repeating a direction does not resolve a topic change. Check the owner turns
+  // after the last explicit goal edit, not only the most recent matching turn.
+  const changedTopic = earlier.slice(lastExplicitEdit + 1).some(source => {
+    if (!eligible(source) || !ongoing(source.text)) return false;
+    return goalDirectionSubject(goalDirectionClauses(source.text).subject) !== subject;
+  });
+  if (changedTopic) return;
   return previous;
 }
 
