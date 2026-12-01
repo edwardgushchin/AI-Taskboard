@@ -118,9 +118,11 @@ function checkSkillAssignments(scope: Pick<ExpertPhase, "skills" | "skillChecks"
 
 export const reviewSkillTools = ["task_review_diff", "task_review_artifact"] as const;
 
-function isReviewRead(check: SkillCheck) {
+function isReviewRead(check: SkillCheck, taskId: string) {
   if (!("tool" in check) || check.server !== undefined) return false;
-  const selectors = Object.entries(check.arguments ?? {});
+  const { id, ...filters } = check.arguments ?? {};
+  if (id !== undefined && id !== taskId) return false;
+  const selectors = Object.entries(filters);
   if (check.tool === "task_review_artifact") {
     return selectors.every(([key, value]) =>
       (key === "source" && typeof value === "string" && Boolean(value.trim())) ||
@@ -133,25 +135,25 @@ function isReviewRead(check: SkillCheck) {
   return false;
 }
 
-function unavailableReviewAction(plan: ExpertPhase | undefined) {
+function unavailableReviewAction(plan: ExpertPhase | undefined, taskId: string) {
   if (!plan) return;
   for (const [name, scope] of [
     ["review lead", plan],
     ...plan.stages.map(stage => ["review:" + stage.key, stage] as const),
   ] as const) {
     for (const [skill, check] of Object.entries(scope.skillChecks ?? {})) {
-      if (isReviewRead(check)) continue;
+      if (isReviewRead(check, taskId)) continue;
       return name + " (" + skill + "): " + ("command" in check ? check.command : check.tool) +
         " is unavailable as skill evidence in independent review. Use task_review_diff or task_review_artifact " +
-        "without a server, with snapshot arguments taken from the current review. If neither fits the skill, " +
+        "without a server. Omit arguments.id or use " + taskId + ", and take snapshot arguments from the current review. If neither fits the skill, " +
         "record why and use skills: []. Project tests belong in the work phase.";
     }
   }
 }
 
-export function reviewSkillActionIssue(task: Pick<Task, "expertTeam" | "reviewModeOverride" | "schedule">, settings: BoardSettings) {
+export function reviewSkillActionIssue(task: Pick<Task, "id" | "expertTeam" | "reviewModeOverride" | "schedule">, settings: BoardSettings) {
   if (!task.schedule && usesIndependentReviewer(taskReviewMode(task, settings))) {
-    return unavailableReviewAction(task.expertTeam?.review);
+    return unavailableReviewAction(task.expertTeam?.review, task.id);
   }
 }
 
@@ -177,7 +179,7 @@ function checkSkillSelection(expert: ReturnType<typeof readExpert> | undefined, 
   }
 }
 
-function parseExpertPlan(store: BoardStore, task: Pick<Task, "schedule" | "reviewModeOverride">, phase: Phase, input: Record<string, unknown>,
+function parseExpertPlan(store: BoardStore, task: Pick<Task, "id" | "schedule" | "reviewModeOverride">, phase: Phase, input: Record<string, unknown>,
   previous?: ExpertPhase, skillReads?: unknown): ExpertPhase {
   const lead = input.lead === undefined ? previous?.lead : input.lead === null ? null : text(input.lead, "lead specialization", true);
   const expert = lead ? readExpert(store, lead) : undefined;

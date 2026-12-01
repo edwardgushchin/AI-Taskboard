@@ -11,7 +11,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { BoardStore, initializeBoard, onBoard, readJson, writeJson } from "../src/cli/storage.ts";
 import { expertAssets, expertContext, expertSkill, listExperts, readExpert, saveExpert } from "../src/cli/experts.ts";
 import { createTask } from "../src/cli/tasks.ts";
-import { createExpertPlan, expertStagesStatus, reviewDecisionSequence, sendTeamMessage, skillProofScope, teamInbox, updateExpertStage } from "../src/cli/expert-team.ts";
+import { createExpertPlan, expertStagesStatus, reviewDecisionSequence, reviewSkillActionIssue, sendTeamMessage, skillProofScope, teamInbox, updateExpertStage } from "../src/cli/expert-team.ts";
 import { managerInbox } from "../src/cli/task-messages.ts";
 import { callCli } from "../src/desktop/cli.ts";
 import { boardActions } from "../src/desktop/board-actions.ts";
@@ -929,6 +929,54 @@ test("independent review rejects executor commands on the lead and on specialist
   assert.deepEqual(accepted.skillChecks, { [skill]: { tool: "task_review_diff", arguments: { line: 2 } } });
 });
 
+test("scoped review reads accept their own card ID in both new and saved plans", t => {
+  const f = fixture(t);
+  f.run(store => {
+    const card = store.create({
+      ...createTask(store.allocateId(), { title: "Review the saved material" }),
+      reviewModeOverride: { mode: "reviewer-human", version: 1 },
+    });
+    const skill = "anthropics--skills--skills--webapp-testing";
+    for (const tool of ["task_review_diff", "task_review_artifact"]) {
+      const argumentsForRead: Record<string, string | number> = tool === "task_review_diff"
+        ? { contextLines: 0 }
+        : { source: "results.txt" };
+      const plan = (args: Record<string, string | number | null>) => ({
+        lead: "qa-engineer",
+        reason: "Read the submitted evidence.",
+        skills: [skill],
+        skillChecks: { [skill]: { tool, arguments: { ...argumentsForRead, ...args } } },
+        stages: [],
+      });
+      const review = plan({ id: card.id });
+      const rejected: Record<string, string | number | null>[] = [
+        { id: "T-9999" },
+        { id: card.id.toLowerCase() },
+        { id: card.id + " " },
+        { id: null },
+        { id: card.id, revision: 1 },
+        { id: card.id, targetHead: "0".repeat(40) },
+        { id: card.id, sha256: "0".repeat(64) },
+        { id: card.id, comparison: "previous-target" },
+      ];
+      for (const args of rejected) {
+        const invalid = plan(args);
+        assert.match(reviewSkillActionIssue({ ...card, expertTeam: { review: invalid } }, store.index.settings) ?? "", /unavailable/);
+        assert.throws(() => createExpertPlan(store, card.id, {
+          ...invalid, phase: "review", revision: store.card(card.id).revision,
+        }), { code: "SKILL_ACTION_UNAVAILABLE" });
+      }
+      const saved = { ...card, expertTeam: { review } };
+      assert.equal(reviewSkillActionIssue(saved, store.index.settings), undefined, tool);
+      const assigned = createExpertPlan(store, card.id, {
+        ...review, phase: "review", revision: store.card(card.id).revision,
+      });
+      assert.deepEqual(assigned.skillChecks, review.skillChecks);
+      assert.equal(reviewSkillActionIssue(store.card(card.id), store.index.settings), undefined);
+    }
+  });
+});
+
 test("a review specialist must read the submitted Git diff at the current target", { timeout: 120_000 }, async t => {
   const f = fixture(t);
   const git = (...args: string[]) => {
@@ -981,7 +1029,13 @@ test("a review specialist must read the submitted Git diff at the current target
   });
   assert.ok(!dropsOutput.ok);
   assert.equal(dropsOutput.error.code, "EXPERT_PLAN_REQUIRED");
-  const { parent: submitted } = await ready<{ parent: Task }>(["expert-plan", draft.id], { ...replacement, stages: [stage] });
+  const scopedStage = {
+    ...stage,
+    skillChecks: { [skill]: { tool: "task_review_diff", arguments: { id: draft.id, contextLines: 0 } } },
+  };
+  const { parent: submitted } = await ready<{ parent: Task }>(["expert-plan", draft.id], {
+    ...replacement, stages: [scopedStage],
+  });
   assert.equal(submitted.git?.submission?.sha, initial.git?.submission?.sha);
   assert.deepEqual(submitted.history.slice(0, -1), initial.history);
   git("commit", "--allow-empty", "-m", "Advanced target");
@@ -1164,6 +1218,9 @@ for (const mode of ["reviewer", "manager"] as const) {
       }), "SKILL_ACTION_UNAVAILABLE");
       const repaired = await ready<{ parent: Task }>("expert-plan", {
         ...review, phase: "review", revision: legacy.revision,
+        skillChecks: {
+          [reviewSkill]: { tool: "task_review_artifact", arguments: { id: task.id, source: "results.txt" } },
+        },
       }, task.id);
       submitted = repaired.parent;
       assert.equal(submitted.status, "review");
