@@ -20,6 +20,7 @@ import type { TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
+import MarkdownIt from "markdown-it";
 import { boardReviewMode, taskReviewMode, taskReviewModeVersion, codexThreadPattern, defaultBoardAgents, hexTagColor, maxAttachmentBytes, reviewVerifier, TaskboardError, taskIdPattern, reviewsAcceptanceRepair, usesIndependentReviewer } from "../src/cli/model.ts";
 import { managerInbox, matchesDraftDependency, needsManagerAttention } from "../src/cli/task-messages.ts";
 import { reviewSkillActionIssue } from "../src/cli/expert-team.ts";
@@ -88,7 +89,7 @@ const handlerSource = stripTypeScriptTypes(main.statements.map(node => node.getT
   handlerDependencies.some(prefix => text.startsWith(prefix)) ||
   text.startsWith("function reviewRetryBinding(") || text.startsWith("function reviewRetryFor(") ||
   text.startsWith("function interruptedForLimit(") || text.startsWith("function dailyBudgetFailure(") ||
-  /^(?:(?:async )?function (?:frame|boardUnread|publishManagerUnread|managerQuestion|publishReviewActivity|isPastedFile|readBoardThread|saveBoardGoal|parseOwnerGoalEdit|addToGoalPoint|goalDirectionTerms|goalDirectionClauses|namesGoalDirection|contextualGoalEdit|objectiveForGoalDirection|goalIterationAuthority|changeBoardGoal|resumeBoardGoal|boardThreadPath|broadcastBoardChat|prepareBoardAttachments|runBoardRequest|executorBusy|canScheduleAutoReview|autoReviewTab|availableReviewSlots|reviewAttempt|readyReviews|scheduleAutoReview|reviewSubmission|saveTaskTokenUsage|reserveAgent|scheduleAgentWork|continueAcceptance|returnTaskToDraft|scheduleMaintenance|scheduleRecurringTasks|taskRunLimit|readQueuedMessage|queuedFiles|listQueuedMessages)\(|const (?:imageExtensions|imageTypes|boardRequests|boardGoalClears|boardGoalResumes|boardWorkRequests|backgroundManagerRequests|goalReadTool|goalChatTools|goalWorkTools|deferredExecutors|acceptanceWork|maintenanceWork|returningDrafts|reviewOperations|managerReviewOperations|taskOperations|steeringOperations) =|let schedulingAgentWork =|imageTypes\.set\(|ipcMain\.handle\("board:(?:queue|request|stopOrchestrator|answerQuestion|goal|history|readManagerMessages)",)/.test(text)).join("\n"));
+  /^(?:(?:async )?function (?:frame|boardUnread|publishManagerUnread|managerQuestion|publishReviewActivity|isPastedFile|readBoardThread|saveBoardGoal|parseOwnerGoalEdit|addToGoalPoint|goalDirectionTerms|goalDirectionClauses|goalDirectionSubject|namesGoalDirection|contextualGoalEdit|objectiveForGoalDirection|goalIterationAuthority|changeBoardGoal|resumeBoardGoal|boardThreadPath|broadcastBoardChat|prepareBoardAttachments|runBoardRequest|executorBusy|canScheduleAutoReview|autoReviewTab|availableReviewSlots|reviewAttempt|readyReviews|scheduleAutoReview|reviewSubmission|saveTaskTokenUsage|reserveAgent|scheduleAgentWork|continueAcceptance|returnTaskToDraft|scheduleMaintenance|scheduleRecurringTasks|taskRunLimit|readQueuedMessage|queuedFiles|listQueuedMessages)\(|const (?:imageExtensions|imageTypes|boardRequests|boardGoalClears|boardGoalResumes|boardWorkRequests|backgroundManagerRequests|goalReadTool|goalChatTools|goalWorkTools|deferredExecutors|acceptanceWork|maintenanceWork|returningDrafts|reviewOperations|managerReviewOperations|taskOperations|steeringOperations) =|let schedulingAgentWork =|imageTypes\.set\(|ipcMain\.handle\("board:(?:queue|request|stopOrchestrator|answerQuestion|goal|history|readManagerMessages)",)/.test(text)).join("\n"));
 const entry = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
 const cliFailure = (code: string, message: string) => ({ ok: false, error: { code, message } });
 
@@ -181,6 +182,7 @@ function fixture(t: TestContext) {
   });
   let quotaPaused = false;
   const runtime = runInNewContext(handlerSource + "\n({ frame, scheduleAutoReview, boardRequests, boardWorkRequests, backgroundManagerRequests, acceptanceWork, managerQuestion, runBoardRequest, scheduleRecurringTasks })", {
+    MarkdownIt,
     get quotaWait() { return quotaPaused ? {} : undefined; },
     boardBudgetFailure: () => undefined, boardCodexBudget: () => undefined, commonCodexBalance: () => undefined,
     saveDailyUsage: () => {},
@@ -4349,7 +4351,7 @@ test("dialogue goal regression: a save correction cannot authorize a topic chang
   const objective = "1. Подготовить карточки.\n2. Проверить сборку.";
   const goalId = randomUUID();
   writeJson(f.binding, { provider: "codex", id: f.threadId, goalId, history: "local", goal: { objective, status: "paused" } });
-  const direction = "Нужно поддерживать резерв при занятых слотах";
+  const direction = "Поддерживай резерв карточек при занятых слотах";
   const clarification = "Какую правку внести в текст цели?";
   await f.run(direction, async () => ({ text: "Понял про резерв." }));
   const save = "Обнови текст цели";
@@ -4358,6 +4360,8 @@ test("dialogue goal regression: a save correction cannot authorize a topic chang
     { topic: "Надо проверить сборку Linux", request: save },
     { topic: "Надо проверить сборку Linux", request: correction },
     { topic: "Поддерживай актуальность документации", request: correction },
+    { topic: "Нужно проверить архив карточек при следующей сборке", request: save },
+    { topic: "Нужно проверить архив карточек при следующей сборке", request: correction },
   ];
   for (const { topic, request } of switches) {
     const switched = await f.run(topic, async () => ({ text: "Понял новую тему." }));
@@ -4387,14 +4391,17 @@ test("dialogue goal regression: a named direction matches the entire condition",
   const objective = "Готовить карточки.";
   const goalId = randomUUID();
   writeJson(f.binding, { provider: "codex", id: f.threadId, goalId, history: "local", goal: { objective, status: "paused" } });
-  const direction = "Поддерживай резерв карточек при занятых слотах, только по выходным.";
+  const direction = "Поддерживай резерв карточек не выше порога при занятых слотах, только по выходным.";
   await f.run(direction, async () => ({ text: "Понял про выходные." }));
   await f.run("Надо проверить сборку Linux", async () => ({ text: "Проверю сборку." }));
-  const authorization = "Обнови текст цели с правкой про резерв карточек при занятых слотах, только по ";
   const clarification = "Какую правку внести в текст цели?";
-  for (const day of ["будням", "выходным"]) {
-    const request = authorization + day;
-    const matches = day === "выходным";
+  const references = [
+    { reference: "не выше порога при занятых слотах, только по будням", matches: false },
+    { reference: "выше порога при занятых слотах, только по выходным", matches: false },
+    { reference: "не выше порога при занятых слотах, только по выходным", matches: true },
+  ];
+  for (const { reference, matches } of references) {
+    const request = "Обнови текст цели с правкой про резерв карточек " + reference;
     const result = await f.run(request, async act => {
       const read = (await act("goal_read", {})).data;
       const response = await act("goal_edit", {
@@ -4498,7 +4505,7 @@ test("dialogue goal regression: a topic change requires a named earlier directio
 test("dialogue goal regression: numbered edit preserves other points and can be repeated", async t => {
   const f = fixture(t);
   await f.cli(["init"]);
-  const objective = "1. Проверить API.\n2. Готовить карточки.\n3. Проверить сборку.";
+  const objective = "1. Проверить API.\n2. Готовить карточки.\n   1. Проверить API.\n   2. Сверить очередь.\n3. Проверить сборку.";
   const revised = objective.replace("Готовить карточки.", "Готовить карточки. " + reserveInPoint);
   const goalId = randomUUID();
   writeJson(f.binding, { provider: "codex", id: f.threadId, goalId, history: "local", goal: { objective, status: "paused" } });

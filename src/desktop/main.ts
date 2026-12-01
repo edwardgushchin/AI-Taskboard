@@ -1,3 +1,4 @@
+import MarkdownIt from "markdown-it";
 import type { MaintenanceJob } from "../cli/maintenance-state.ts";
 import type { WorklogMigrationIssue } from "../cli/worklog-migration.ts";
 import { isManual } from "../cli/manual-board.ts";
@@ -3061,20 +3062,28 @@ function parseOwnerGoalEdit(request: string): { replacement?: string; point?: st
 }
 
 function addToGoalPoint(objective: string, point: string, addition: string) {
-  const points = [...objective.matchAll(/^([ \t]*)([1-9][0-9]*)[.)][ \t]+/gmu)];
-  const indent = Math.min(...points.map(match => match[1].length));
-  const topLevel = points.filter(match => match[1].length === indent);
-  const matches = topLevel.filter(match => match[2] === point);
+  const lines = objective.split(/(?<=\n)/u);
+  const tokens = new MarkdownIt().parse(objective, {});
+  const matches = tokens.filter(token => {
+    if (token.type !== "list_item_open" || token.level !== 1 || !token.map) return false;
+    const marker = /^[ \t]*([1-9][0-9]*)[.)](?:[ \t]+|(?=\r?\n|$))/u.exec(lines[token.map[0]]);
+    return marker?.[1] === point;
+  });
   if (matches.length !== 1) return;
-  const start = matches[0];
-  const next = topLevel[topLevel.indexOf(start) + 1];
-  const block = objective.slice(start.index, next?.index);
-  // An unindented paragraph after a blank line is outside the list item.
-  const paragraph = [...block.matchAll(/\r?\n[ \t]*\r?\n([ \t]*)(?=\S)/gu)]
-    .find(match => match[1].length < start[0].length);
-  const body = block.slice(0, paragraph?.index).trimEnd();
-  if (body.slice(start[0].length).includes(addition)) return objective;
-  const end = start.index + body.length;
+  const item = matches[0];
+  const firstLine = item.map![0];
+  let endLine = firstLine + 1;
+  for (const child of tokens.slice(tokens.indexOf(item) + 1)) {
+    if (child.level <= item.level) break;
+    if (child.level !== item.level + 1 || !child.map) continue;
+    // Keep the item's own prose together and insert before its first child block.
+    if (child.type !== "paragraph_open") break;
+    endLine = child.map[1];
+  }
+  const before = lines.slice(0, firstLine).join("");
+  const body = lines.slice(firstLine, endLine).join("").trimEnd();
+  if (body.replace(/^[ \t]*[1-9][0-9]*[.)][ \t]*/u, "").includes(addition)) return objective;
+  const end = before.length + body.length;
   return objective.slice(0, end) + " " + addition + objective.slice(end);
 }
 
@@ -3102,16 +3111,19 @@ function goalDirectionClauses(text: string) {
   return { subject: text.slice(0, marker.index), condition };
 }
 
+function goalDirectionSubject(text: string) {
+  // Strip only the lead-in to a requirement. Keep its object, limits and negations.
+  const lead = /^(?:(?:нужно|надо|следует|необходимо)\s+)?(?:поддерживай|поддерживать|пополняй|пополнять|обеспечь|обеспечить|сохраняй|сохранять)\s+/iu;
+  const requiredQuantity = /^долж(?:ен|на|но|ны)\s+быть\s+(?:уже\s+)?подготовлен(?:а|о|ы)?\s+нужн(?:ое|ый|ая|ые)\s+(?=количество\s)/iu;
+  return goalDirectionTerms(text.replace(lead, "").replace(requiredQuantity, "")).join(" ");
+}
+
 function namesGoalDirection(reference: string, direction: string) {
   const named = goalDirectionClauses(reference);
   const actual = goalDirectionClauses(direction);
-  const subject = goalDirectionTerms(named.subject);
-  const actualSubject = goalDirectionTerms(actual.subject);
-  if (!subject.length) return false;
-  if (!named.condition) {
-    const phrase = " " + subject.join(" ") + " ";
-    return subject.length > 1 && (" " + actualSubject.join(" ") + " ").includes(phrase);
-  }
+  const subject = goalDirectionSubject(named.subject);
+  if (!subject || subject !== goalDirectionSubject(actual.subject)) return false;
+  if (!named.condition) return subject.includes(" ");
   const qualifierBoundary = /,|\s+(?=(?:только|исключительно|кроме)\s)/iu;
   const [first, ...qualifiers] = named.condition.split(qualifierBoundary);
   const [actualFirst, ...actualQualifiers] = actual.condition.split(qualifierBoundary);
@@ -3121,8 +3133,7 @@ function namesGoalDirection(reference: string, direction: string) {
   const samePrimary = primary.join(" ") === actualPrimary.join(" ") ||
     (primary.length === 2 && primary[0] === actualPrimary[1] && primary[1] === actualPrimary[0]);
   return samePrimary &&
-    goalDirectionTerms(qualifiers.join(",")).join(" ") === goalDirectionTerms(actualQualifiers.join(",")).join(" ") &&
-    subject.every(term => actualSubject.includes(term));
+    goalDirectionTerms(qualifiers.join(",")).join(" ") === goalDirectionTerms(actualQualifiers.join(",")).join(" ");
 }
 
 function contextualGoalEdit(request: string, sources: readonly (GoalEditSource | undefined)[],
@@ -3154,10 +3165,9 @@ function contextualGoalEdit(request: string, sources: readonly (GoalEditSource |
   if (!ongoing(previous.text)) return;
   const prior = sources.slice(0, -1).findLast(source => eligible(source) && ongoing(source.text));
   if (prior) {
-    const before = goalDirectionTerms(goalDirectionClauses(prior.text).subject);
-    const after = goalDirectionTerms(goalDirectionClauses(previous.text).subject);
-    if (!after.some(term => term.length > 3 && before.includes(term) &&
-      !/^(?:поддержив|обеспеч|пополня|сохраня|нужн|надо|долж)/u.test(term))) return;
+    const before = goalDirectionSubject(goalDirectionClauses(prior.text).subject);
+    const after = goalDirectionSubject(goalDirectionClauses(previous.text).subject);
+    if (!after || before !== after) return;
   }
   return previous;
 }
