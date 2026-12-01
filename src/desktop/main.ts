@@ -128,6 +128,7 @@ interface WindowState {
   closing?: boolean;
   inTray?: boolean;
   ready?: Promise<void>;
+  rendererReady?: Promise<boolean>;
   restoring: boolean;
   restoredActive?: ProjectTab;
   lastFrame?: Buffer;
@@ -815,13 +816,17 @@ function loadProject(owner: WindowState, state: ProjectTab, project: string, cre
 
 async function readProject(owner: WindowState, state: ProjectTab, project: string, create: false | "agent" | "manual"): Promise<void> {
   const selection = ++state.selection;
+  const rendererReady = owner.rendererReady;
   state.project = project;
   state.error = undefined;
   state.loading = true;
   const result = existsSync(project) ? await callCli<Board>(project, [create ? "init" : "list", "--compact"], create ? { git: create !== "manual", boardType: create } : undefined)
     : cliFailure("PROJECT_UNAVAILABLE", t("ui.the_folder_is_unavailable_a85a1dc3"));
+  // Reading a snapshot can overlap HTML. Binding starts watchers and agent work.
+  const canBind = !rendererReady || await rendererReady;
   if (state.selection !== selection || owner.window.isDestroyed() || !owner.tabs.includes(state)) return;
   state.loading = false;
+  if (!canBind) return;
   if (result.ok) {
     const duplicate = owner.tabs.find(tab => tab !== state && tab.project &&
       projectIdentity(tab.project) === projectIdentity(result.data.project));
@@ -1170,14 +1175,19 @@ function createWindow(initial: string[] = [], selected?: string): WindowState {
     if (state.inTray) syncTrayMenu();
     saveSession();
   });
-  state.ready = window.loadFile(fileURLToPath(html)).then(async () => {
+  const rendererReady = window.loadFile(fileURLToPath(html)).then(() => true, error => {
+    if (!window.isDestroyed()) console.error(error);
+    return false;
+  }).then(loaded => {
+    state.rendererReady = undefined;
     state.restoring = false;
-    send(state.active);
-    await Promise.all(state.tabs.filter(tab => tab.project).map(tab => loadProject(state, tab, tab.project!)));
-    saveSession();
-  }).finally(() => {
-    state.restoring = false;
-    send(state.active);
+    if (loaded) send(state.active);
+    return loaded;
+  });
+  state.rendererReady = rendererReady;
+  const projects = state.tabs.flatMap(tab => tab.project ? [loadProject(state, tab, tab.project)] : []);
+  state.ready = Promise.all([rendererReady, ...projects]).then(() => {
+    if (!window.isDestroyed()) saveSession();
   });
   return state;
 }
