@@ -6,6 +6,7 @@ import { debuglog } from "node:util";
 
 let onQuotaExceeded: (() => void) | undefined;
 export const dailyBudgetInterruption = new Error("Board Codex budget exhausted");
+export class ProjectClosed extends Error {}
 
 export function watchCodexQuotaExceeded(listener: () => void) {
   onQuotaExceeded = listener;
