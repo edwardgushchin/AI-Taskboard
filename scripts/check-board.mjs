@@ -26,6 +26,10 @@ if (!multiBoardCheck) {
   const profile = join(scratch, "profile");
   mkdirSync(profile);
   app.setPath("userData", profile);
+  if (process.platform === "win32") {
+    // Chromium's background process priority can delay the hidden fixture's first navigation on Windows.
+    app.commandLine.appendSwitch("disable-renderer-backgrounding");
+  }
   app.disableHardwareAcceleration();
 }
 const read = name => readFileSync(join(root, "src", "desktop", name), "utf8");
