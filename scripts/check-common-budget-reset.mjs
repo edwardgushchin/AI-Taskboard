@@ -5,7 +5,7 @@ import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { managerGoalBinding } from "../src/cli/manager-goal.ts";
 import { emptyTokenCounts } from "../src/cli/token-usage.ts";
 import { dailyWindow, recordCodexDailyUsage } from "../src/desktop/codex-daily-budget.ts";
@@ -86,6 +86,16 @@ const read = path => JSON.parse(readFileSync(path, "utf8"));
 
 function loadDesktop(unrelatedThread) {
   const sourceUrl = new URL("../src/desktop/main.ts", import.meta.url);
+  const cliUrl = new URL("./cli.ts", sourceUrl);
+  const cliProcess = join(scratch, "cli-under-test.mjs");
+  const command = "const command = packaged ? bundled : process.execPath;";
+  const cliSource = readFileSync(cliUrl, "utf8");
+  assert.ok(cliSource.includes(command));
+  // Use Node from the launcher for source CLI children in the hidden test profile.
+  const cliFixture = cliSource
+    .replace(command, "const command = packaged ? bundled : process.env.TASKBOARD_CHECK_NODE;")
+    .replaceAll("import.meta.url", JSON.stringify(cliUrl.href));
+  writeFileSync(cliProcess, transformSync(cliFixture, { loader: "ts", format: "esm" }).code);
   let source = readFileSync(sourceUrl, "utf8").replaceAll("\r\n", "\n");
   // This check drives the real main-process scheduler without loading the renderer or contacting Codex.
   for (const [before, after] of [
@@ -119,7 +129,10 @@ function loadDesktop(unrelatedThread) {
   };
   source = "const replyToBoard = (...args) => globalThis.resumeFixture(...args);\n" + source
     .replaceAll("import.meta.url", JSON.stringify(sourceUrl.href))
-    .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, sourceUrl).href));
+    .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => {
+      const dependency = path === "./cli.ts" ? pathToFileURL(cliProcess) : new URL(path, sourceUrl);
+      return "from " + JSON.stringify(dependency.href);
+    });
   source += "\nglobalThis.budgetApp = { commonCodexBalance, boardCodexBudget, subscriptions, windowStates };\n";
   const entry = join(scratch, "main-under-test.mjs");
   writeFileSync(entry, transformSync(source, { loader: "ts", format: "esm" }).code);

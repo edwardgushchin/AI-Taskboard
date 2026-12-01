@@ -204,6 +204,63 @@ test("the rollout prefix limit does not treat a truncated line as corruption", a
   assert.match(String(issues.at(-1)), /does not match the indexed thread/);
 });
 
+test("rollout ownership resolves a failed working-directory journal lookup", async t => {
+  const root = mkdtempSync(join(tmpdir(), "common-codex-ownership-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cwdBoard = join(root, "working-directory-board");
+  const owner = join(root, "owner");
+  const cwd = join(cwdBoard, "work");
+  for (const board of [cwdBoard, owner]) {
+    mkdirSync(join(board, ".tasks", "codex-daily-usage"), { recursive: true });
+    writeFileSync(join(board, ".tasks", "board.json"), "{}");
+  }
+  mkdirSync(cwd);
+  const at = new Date(2026, 10, 29, 10).getTime();
+  const id = "01900000-0000-7000-8000-000000000001";
+  assert.ok(recordCodexDailyUsage(owner, "executor", terminalReport(id, "owner-turn", at, 25)));
+  const journal = join(cwdBoard, ".tasks", "codex-daily-usage", "2026-11-29.json");
+  const path = join(root, "rollout.jsonl");
+  const header = JSON.stringify({ type: "session_meta", payload: { id } });
+  const prompt = (board: string) =>
+    "Выполни задачу AI Taskboard T-0001 в назначенной рабочей папке.\nКорень доски: " + board + "\n";
+  const registered: string[] = [];
+  const issues: Array<{ project?: string; error: unknown }> = [];
+  function scan(message?: string) {
+    registered.length = 0;
+    issues.length = 0;
+    const hasInput = message !== undefined;
+    if (hasInput) {
+      const user = JSON.stringify({ type: "event_msg", payload: { type: "user_message", message } });
+      writeFileSync(path, header + "\n" + user);
+    }
+    return discoverBudgetBoards(
+      at,
+      async archived => ({ data: archived ? [] : [{ id, cwd, updatedAt: at / 1_000, path: hasInput ? path : undefined }] }),
+      (board, threadId) => new BoardCodexUsage(board).hasRecordedThread(threadId, at),
+      board => registered.push(board),
+      issue => issues.push(issue),
+    );
+  }
+  for (const [contents, diagnostic] of [
+    ["broken", /Invalid JSON/],
+    [JSON.stringify({ version: 99, charges: {} }), /Unsupported Codex usage journal format/],
+  ] as const) {
+    writeFileSync(journal, contents);
+    assert.equal(await scan("Ordinary chat in the board directory"), true);
+    assert.deepEqual(registered, []);
+    assert.equal(issues.at(0), undefined);
+    assert.equal(await scan(prompt(owner)), true);
+    assert.deepEqual(registered, [owner]);
+    assert.equal(issues.at(0), undefined);
+    assert.equal(await scan(prompt(cwdBoard)), false);
+    assert.equal(issues.length, 1);
+    assert.equal(issues[0].project, cwdBoard);
+    assert.match(String(issues[0].error), diagnostic);
+    assert.equal(await scan(), false);
+    assert.match(String(issues[0].error), diagnostic);
+  }
+});
+
 test("an unverified charge keeps import pending without losing or duplicating confirmed charges", async t => {
   const root = mkdtempSync(join(tmpdir(), "common-codex-unverified-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -326,6 +383,17 @@ test("external executor directories import only verified board charges and retry
   assert.equal(issues.at(-1)?.project, broken);
   assert.equal(issues.at(-1)?.threadId, brokenId);
   assert.match(String(issues.at(-1)?.error), /Unsupported Codex usage journal format in .*2026-11-29\.json/);
+  const charge = Object.values(JSON.parse(saved.toString("utf8")))[0];
+  for (const key of ["turn-1", JSON.stringify([brokenId, 1]), JSON.stringify([brokenId, "turn", "extra"]),
+    JSON.stringify([brokenId, "turn"]).replace(",", ", ")]) {
+    const issueCount = issues.length;
+    writeFileSync(journal, JSON.stringify({ [key]: charge }));
+    assert.equal(await attempt(), false, key);
+    assert.equal(issues.length, issueCount + 1);
+    assert.equal(issues.at(-1)?.project, broken);
+    assert.equal(issues.at(-1)?.threadId, brokenId);
+    assert.match(String(issues.at(-1)?.error), /Unsupported Codex usage journal format in .*2026-11-29\.json/);
+  }
   assert.deepEqual(JSON.parse(readFileSync(config, "utf8")).projects, [healthy]);
   assert.equal(budget.get(at)?.spent, 20);
   assert.equal(budget.get(at)?.reason, "unavailable");

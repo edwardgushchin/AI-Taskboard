@@ -24,13 +24,26 @@ function dayPath(project: string, at: number) {
   return join(project, ".tasks", "codex-daily-usage", key + ".json");
 }
 
+function isChargeKey(key: string) {
+  if (!key.startsWith('["')) return false;
+  try {
+    const parts: unknown = JSON.parse(key);
+    // Thread lookup and charge replay use the exact key written by JSON.stringify.
+    return Array.isArray(parts) && parts.length === 2 && parts.every(part => typeof part === "string") &&
+      JSON.stringify(parts) === key;
+  } catch {
+    return false;
+  }
+}
+
 function readCharges(path: string): Record<string, Charge> {
   if (!exists(path)) return {};
   const journal = readJson(path) as Record<string, Charge> | null;
-  const unsupported = () => new TaskboardError("UNSUPPORTED_USAGE_JOURNAL",
-    "Unsupported Codex usage journal format in " + path + ".");
+  const unsupported = (detail = "") => new TaskboardError("UNSUPPORTED_USAGE_JOURNAL",
+    "Unsupported Codex usage journal format in " + path + "." + detail);
   if (!journal || typeof journal !== "object" || Array.isArray(journal)) throw unsupported();
   for (const key in journal) {
+    if (!isChargeKey(key)) throw unsupported(" Expected a JSON pair of thread and turn IDs as the charge key.");
     const charge = journal[key];
     if (!charge || !Number.isSafeInteger(charge.completedAt) ||
         (charge.commonAt !== undefined && !Number.isFinite(charge.commonAt)) ||
