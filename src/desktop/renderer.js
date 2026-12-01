@@ -1173,8 +1173,22 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
       status = t("ui.acceptance_wait_local_changes");
     } else if (routingRetry) {
       if (routingRetry.exhausted && !compactQueue) {
-        if (target.firstElementChild?.textContent !== routingRetry.reason || !target.querySelector("button")) {
-          const retry = button(() => t("ui.retry_review"), () => api.retryReview(task.id));
+        const previous = target.querySelector("button");
+        if (target.firstElementChild?.textContent !== routingRetry.reason || !previous ||
+            previous.dataset.recovery !== routingRetry.executorRecovery) {
+          const retry = routingRetry.executorRecovery
+            ? button(() => t("ui.retry_executor_recovery"), async () => {
+              const generation = projectGeneration;
+              retry.disabled = true;
+              try {
+                const result = await api.launchTask(task.id, { retryRecovery: routingRetry.executorRecovery });
+                if (generation === projectGeneration && !result.ok) notice(boardError(result.error));
+              } finally {
+                retry.disabled = false;
+              }
+            })
+            : button(() => t("ui.retry_review"), () => api.retryReview(task.id));
+          if (routingRetry.executorRecovery) retry.dataset.recovery = routingRetry.executorRecovery;
           target.replaceChildren(element("span", routingRetry.reason), retry);
         }
         target.hidden = false;

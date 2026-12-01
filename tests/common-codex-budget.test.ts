@@ -164,6 +164,32 @@ test("every session is verified against its board journal before opening an arch
   assert.equal(budget.get(at)?.reason, undefined);
 });
 
+test("the rollout prefix limit does not treat a truncated line as corruption", async t => {
+  const root = mkdtempSync(join(tmpdir(), "common-codex-prefix-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const at = new Date(2026, 10, 29, 10).getTime();
+  const id = "01900000-0000-7000-8000-000000000001";
+  const path = join(root, "rollout.jsonl");
+  const header = JSON.stringify({ type: "session_meta", payload: { id } }) + "\r\n";
+  const padding = '{"type":"event_msg","payload":{"text":"';
+  const prefixLength = 2 * 1024 * 1024;
+  const line = padding + "a".repeat(prefixLength - Buffer.byteLength(header + padding) - 1) + 'я"}}';
+  const scan = () => discoverBudgetBoards(at, async archived => ({
+    data: archived ? [] : [{ id, cwd: root, updatedAt: at / 1_000, path }],
+  }), () => false, () => assert.fail("An unrelated chat cannot register a board"));
+
+  writeFileSync(path, header + line);
+  assert.equal(await scan(), true);
+  writeFileSync(path, header + '{"type":"event_msg"}');
+  assert.equal(await scan(), true);
+  writeFileSync(path, header + '{"type":');
+  assert.equal(await scan(), false);
+  writeFileSync(path, header + 'malformed\n' + line);
+  assert.equal(await scan(), false);
+  writeFileSync(path, header.replace(id, id.replace(/1$/, "2")) + line);
+  assert.equal(await scan(), false);
+});
+
 test("external executor directories import only verified board charges and retry isolated journal failures", async t => {
   const root = mkdtempSync(join(tmpdir(), "common-codex-external-work-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));

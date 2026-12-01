@@ -1,3 +1,6 @@
+import { createReadStream, statSync } from "node:fs";
+import { isAbsolute } from "node:path";
+import { createInterface } from "node:readline";
 import { CodexRpcRejection } from "./codex-rpc.ts";
 
 export function missingCodexThread(message: string | undefined, threadId: string | undefined) {
@@ -13,7 +16,27 @@ type SavedTurn = {
   items: { type: string; clientId?: string; text?: string; phase?: string }[];
 };
 
-export async function findQueuedTurn(request: <R>(method: string, params: object) => Promise<R>,
+type Request = <R>(method: string, params: object) => Promise<R>;
+export type TurnReference = { threadId: string; clientId: string; turnId?: string };
+export type RolloutEvidence = { path: string; stamp: string | undefined };
+
+function matchesQueuedRequest(turn: SavedTurn, queued: Pick<TurnReference, "clientId" | "turnId">) {
+  if (queued.turnId && turn.id !== queued.turnId) return false;
+  // Later user messages in this turn can have their own IDs from turn/steer.
+  const origin = Array.isArray(turn.items) ? turn.items.find(item => item.type === "userMessage") : undefined;
+  if (!queued.turnId) return origin?.clientId === queued.clientId;
+  if (origin?.clientId && origin.clientId !== queued.clientId) {
+    throw new Error("The queued turn belongs to another client request.");
+  }
+  return true;
+}
+
+export function rolloutStamp(path: string) {
+  const stat = statSync(path, { throwIfNoEntry: false });
+  if (stat?.isFile()) return [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(":");
+}
+
+export async function findQueuedTurn(request: Request,
   threadId: string, queued: { clientId: string; turnId?: string; requireCompletion?: boolean }, allowMissingThread = false): Promise<SavedTurn | undefined> {
   let cursor: string | undefined;
   const seen = new Set<string>();
@@ -28,7 +51,7 @@ export async function findQueuedTurn(request: <R>(method: string, params: object
         if (!completeItems && (queued.requireCompletion || turn.id !== queued.turnId)) {
           throw new Error("Codex returned incomplete turn history.");
         }
-        if (turn.id === queued.turnId || turn.items.some(item => item.type === "userMessage" && item.clientId === queued.clientId)) {
+        if (matchesQueuedRequest(turn, queued)) {
           if (queued.requireCompletion && turn.status !== "inProgress" && !Number.isFinite(turn.completedAt)) {
             throw new Error("Codex has not confirmed the queued turn's completion.");
           }
@@ -45,4 +68,66 @@ export async function findQueuedTurn(request: <R>(method: string, params: object
     if (allowMissingThread && error instanceof CodexRpcRejection && missingCodexThread(error.message, threadId)) throw error;
     throw Object.assign(new Error((error as Error).message), { code: "CODEX_START_UNCONFIRMED" });
   }
+}
+
+async function rolloutStartedTurn(path: string, reference: TurnReference, signal: AbortSignal) {
+  const input = createReadStream(path, { encoding: "utf8", signal });
+  const lines = createInterface({ input, crlfDelay: Infinity });
+  let sessionVerified = false;
+  let lastStart: string | undefined;
+  try {
+    for await (const line of lines) {
+      const { type, payload } = JSON.parse(line) as {
+        type?: string;
+        payload?: { id?: string; type?: string; turn_id?: string };
+      };
+      if (!sessionVerified) {
+        if (type !== "session_meta" || payload?.id !== reference.threadId) return false;
+        sessionVerified = true;
+      } else if (type === "event_msg" && payload?.type === "task_started") {
+        lastStart = payload.turn_id;
+      }
+    }
+    return sessionVerified && lastStart === reference.turnId;
+  } finally {
+    lines.close();
+    input.destroy();
+  }
+}
+
+export async function confirmExecutorTurn(request: Request, reference: TurnReference, signal: AbortSignal,
+  observeRollout: (evidence: RolloutEvidence) => void, allowCrashRecovery: boolean): Promise<"terminal" | "crashed"> {
+  const threadId = reference.threadId;
+  const metadata = await request<{ thread: { id: string; path?: string | null } }>("thread/read", {
+    threadId, includeTurns: false,
+  });
+  if (metadata.thread.id !== threadId) throw new Error("Codex returned an unexpected thread ID.");
+  const path = metadata.thread.path;
+  if (path && isAbsolute(path)) observeRollout({ path, stamp: rolloutStamp(path) });
+  const latest = async () => {
+    const { data } = await request<{ data: SavedTurn[] }>("thread/turns/list", {
+      threadId, sortDirection: "desc", limit: 1, itemsView: "full",
+    });
+    return data[0];
+  };
+  const isCrash = (turn: SavedTurn | undefined) => Boolean(reference.turnId && turn &&
+    turn.itemsView === "full" && Array.isArray(turn.items) && turn.status === "interrupted" &&
+    turn.completedAt === null && matchesQueuedRequest(turn, reference));
+  if (allowCrashRecovery && path && isAbsolute(path) && isCrash(await latest()) &&
+      await rolloutStartedTurn(path, reference, signal)) {
+    // A separate, read-only App Server can report a live writer's turn as
+    // interrupted. Resume must acquire Codex's writer lock even without a turn.
+    const { thread } = await request<{ thread: { id: string; path?: string | null; status?: { type: string } } }>(
+      "thread/resume", { threadId, excludeTurns: true, permissions: ":read-only" });
+    if (thread.id === threadId && thread.status?.type === "idle" && thread.path && isAbsolute(thread.path)) {
+      observeRollout({ path: thread.path, stamp: rolloutStamp(thread.path) });
+      if (isCrash(await latest()) && await rolloutStartedTurn(thread.path, reference, signal)) return "crashed";
+    }
+    throw new Error("Codex did not confirm the interrupted turn after acquiring the chat.");
+  }
+  const turn = await findQueuedTurn(request, threadId, { ...reference, requireCompletion: true });
+  if (!turn || !Number.isFinite(turn.completedAt) || !["completed", "failed", "interrupted"].includes(turn.status)) {
+    throw new Error("Codex has not confirmed the queued turn's completion.");
+  }
+  return "terminal";
 }

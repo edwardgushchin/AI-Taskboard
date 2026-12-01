@@ -1494,6 +1494,7 @@
   "ui.write_probe_retry_timed_out": "De Codex-schriftcheck overschrijdt 15 seconden op beide pogingen.",
   "ui.waiting_for_codex_retry": "Wacht op terugtrekking van Codex",
   "ui.retry_review": "Retry beoordeling",
+  "ui.retry_executor_recovery": "Codex-geschiedenis opnieuw controleren",
   "ui.review_report_retry_exhausted": "De reviewer heeft twee keer een onvolledig of onjuist opgemaakt rapport verstuurd.",
   "ui.write_probe_retry_interrupted": "De automatische terugtrekking van de Codex-schriftcheck is onderbroken.",
   "ui.write_probe_retry_access_changed": "Volledige toegang werd geannuleerd voordat de Codex schrijfscheck kon terugtrekken.",
