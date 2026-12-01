@@ -3856,8 +3856,10 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     }
   };
   const publishRun = running.publishRun = (updateWindows = true) => {
-    agentSlots.update(project, context, running.managerRun
-      ? { ...running.managerRun, goalRunning: running.goalRunning, reviewing: [...running.reviewing ?? []], live } : undefined);
+    const shared = running.managerRun
+      ? { ...running.managerRun, goalRunning: running.goalRunning, reviewing: [...running.reviewing ?? []], live }
+      : undefined;
+    agentSlots.update(project, context, shared, writer.id);
     if (updateWindows) broadcastRun();
   };
   const setRunPhase = (phase: ManagerRun["phase"]) => {
@@ -5162,6 +5164,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       }
     }
     requests.delete(projectKey);
+    agentSlots.discardUpdate(writer.id);
     release?.();
     if (managerReviewKey) managerReviewOperations.delete(managerReviewKey);
     if (running.goalRunning) publishGoal({ goalRunning: false });

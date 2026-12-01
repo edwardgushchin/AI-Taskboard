@@ -2,7 +2,7 @@ import { closeSync, fstatSync, lstatSync, openSync, readFileSync } from "node:fs
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import type { AgentLimits } from "../cli/model.ts";
+import { TaskboardError, type AgentLimits } from "../cli/model.ts";
 import { inheritedLimits } from "../cli/settings-notices.ts";
 import { deferExecutor, registerRuntime, runtimeEntries, runtimeLocation, runtimeTransaction } from "./board-runtime.ts";
 import type { DeferredExecutor, RuntimeEntry } from "./board-runtime.ts";
@@ -78,6 +78,17 @@ export function createAgentSlots(shared = false) {
   let limits = { ...defaultAgentLimits };
   let preference: TaskLimitsPreference | undefined;
   const active = new Map<string, AgentLimits>();
+  type PendingUpdate = {
+    state: RuntimeEntry["state"];
+    timer: NodeJS.Timeout;
+  };
+  const pendingUpdates = new Map<string, PendingUpdate>();
+  const discardUpdate = (id: string | undefined) => {
+    if (id === undefined) return;
+    const pending = pendingUpdates.get(id);
+    if (pending) clearTimeout(pending.timer);
+    pendingUpdates.delete(id);
+  };
   const taskId = (key: string | undefined) => key?.replace(/^review:/, "");
   const inherited = (path: string) => cachedTaskLimits(runtimeEntries(path)) ?? limits;
   const persistDefaults = (path: string, replace = false) => runtimeTransaction(path, entries => {
@@ -122,15 +133,46 @@ export function createAgentSlots(shared = false) {
     claim(project: string, task: string) {
       if (sharedProject) return registerRuntime(sharedProject(project), { kind: "task", task },
         entries => !entries.some(entry => entry.kind !== "queue" && entry.task === task));
-      return Object.assign(() => {}, { run: <T>(callback: () => T) => callback() });
+      return Object.assign(() => {}, { id: undefined, run: <T>(callback: () => T) => callback() });
     },
     inherited(project: string) { return sharedProject ? inherited(sharedProject(project)) : limits; },
-    update(project: string, task: string, state: import("./board-runtime.ts").RuntimeEntry["state"]) {
-      if (sharedProject) runtimeTransaction(sharedProject(project), entries => {
-        const entry = entries.find(entry => entry.owner === process.pid && entry.task === task && (entry.kind === "slot" || entry.kind === "task"));
-        if (entry) entry.state = state;
-      });
+    update(project: string, task: string, state: RuntimeEntry["state"], id: string | undefined) {
+      if (!sharedProject || id === undefined) return;
+      const pending = pendingUpdates.get(id);
+      if (pending) {
+        pending.state = state;
+        return;
+      }
+      const path = sharedProject(project);
+      const persist = (current: RuntimeEntry["state"]) => runtimeTransaction(path, entries => {
+        const entry = entries.find(entry => entry.id === id && entry.owner === process.pid && entry.task === task);
+        if (entry) entry.state = current;
+      }, 0);
+      try {
+        persist(state);
+      } catch (error) {
+        if (!(error instanceof TaskboardError) || error.code !== "BOARD_BUSY") throw error;
+        // Live activity is a snapshot. Keep only the latest state while another
+        // process owns the lock and never wait for SQLite on the Electron thread.
+        const deadline = performance.now() + 15_000;
+        const retry = () => {
+          const update = pendingUpdates.get(id);
+          if (!update) return;
+          try {
+            persist(update.state);
+          } catch (error) {
+            if (error instanceof TaskboardError && error.code === "BOARD_BUSY" && performance.now() < deadline) {
+              update.timer = setTimeout(retry, 50).unref();
+              return;
+            }
+            console.warn("Could not share live manager activity.", error);
+          }
+          pendingUpdates.delete(id);
+        };
+        pendingUpdates.set(id, { state, timer: setTimeout(retry, 50).unref() });
+      }
     },
+    discardUpdate,
     defer(project: string, task: string, pending?: DeferredExecutor, expectedRevision?: number) {
       return sharedProject ? deferExecutor(sharedProject(project), task, pending, expectedRevision) : false;
     },

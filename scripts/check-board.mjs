@@ -11,17 +11,27 @@ const script = fileURLToPath(import.meta.url);
 const root = resolve(dirname(script), "..");
 const require = createRequire(import.meta.url);
 const cardSpacingOnly = process.argv.includes("--card-spacing");
+const multiBoardCheck = process.argv.includes("--multi-board-responsiveness");
 const { scratch, artifacts, keepArtifacts } = await electronCheck(import.meta.url, "board",
-  process.argv.includes("--settings-only") ? 300_000 : 180_000);
+  multiBoardCheck || process.argv.includes("--settings-only") ? 300_000 : 180_000);
+if (multiBoardCheck) {
+  const { checkMultiBoardResponsiveness } = await import("./check-multi-board-responsiveness.mjs");
+  void checkMultiBoardResponsiveness({ scratch, artifacts }).then(() => process.exit(0), error => {
+    console.error(error);
+    process.exit(1);
+  });
+}
 const { app, BrowserWindow, nativeTheme } = await import("electron");
-const profile = join(scratch, "profile");
-mkdirSync(profile);
-app.setPath("userData", profile);
-app.disableHardwareAcceleration();
+if (!multiBoardCheck) {
+  const profile = join(scratch, "profile");
+  mkdirSync(profile);
+  app.setPath("userData", profile);
+  app.disableHardwareAcceleration();
+}
 const read = name => readFileSync(join(root, "src", "desktop", name), "utf8");
 let window;
 let checks = 0;
-app.whenReady().then(async () => {
+if (!multiBoardCheck) app.whenReady().then(async () => {
   window = new BrowserWindow({ width: 1380, height: 900, show: false,
     webPreferences: { sandbox: true, contextIsolation: true, backgroundThrottling: false } });
   window.webContents.on("console-message", event => { if (event.level === "error") console.error(event.message); });
