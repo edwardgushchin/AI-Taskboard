@@ -810,21 +810,33 @@ test("archive publication preserves both months across interruption and a late d
   await assert.rejects(archiveWorklog(root, "2026-11"), /Expected a regular Worklog file/);
   assert.ok(existsSync(old.path));
   assert.deepEqual(readWorklogBlocks(root, options), before);
+  assert.equal(readdirSync(root).some(name => name.includes(".sqlite.gz.") && name.includes(".tmp")), false);
   rmdirSync(packed);
 
+  const abandoned = join(root, ".2026-10.sqlite.gz.00000000-0000-4000-8000-000000000000.tmp.sqlite");
+  writeFileSync(abandoned, "interrupted verification");
   const archiving = archiveWorklog(root, "2026-11");
   const current = storage.persist({ ...base, turnId: "current", stamp: "2026-11-01 00:01 +03:00" });
   await archiving;
   assert.ok(existsSync(current.path));
   assert.ok(existsSync(packed));
   assert.equal(existsSync(old.path), false);
+  assert.equal(existsSync(abandoned), false);
   assert.deepEqual(readWorklogBlocks(root, options), before);
 
   storage.persist({ ...base, turnId: "late", stamp: "2026-10-31 23:59 +03:00" });
+  const previousArchive = readFileSync(packed);
+  const racingArchive = archiveWorklog(root, "2026-11");
+  storage.persist({ ...base, turnId: "racing", stamp: "2026-10-31 23:59 +03:00" });
+  await racingArchive;
+  assert.ok(existsSync(old.path));
+  assert.deepEqual(readFileSync(packed), previousArchive);
+  assert.equal(readWorklogBlocks(root, options).length, 3);
+
   await archiveWorklog(root, "2026-11");
   assert.equal(existsSync(old.path), false);
   const after = readWorklogBlocks(root, options);
-  assert.equal(after.length, 2);
+  assert.equal(after.length, 3);
   assert.deepEqual(after[0], before[0]);
   assert.equal(storage.persist({ ...base, stamp: worklogMonth() + "-01 03:02 +03:00" }).path, packed);
 });

@@ -1,6 +1,5 @@
-import { createReadStream } from "node:fs";
+import { open } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
-import { createInterface } from "node:readline";
 import { codexThreadPattern } from "../cli/model.ts";
 import { exists } from "../cli/storage.ts";
 import { dailyWindow } from "./codex-daily-budget.ts";
@@ -12,6 +11,7 @@ type ThreadPage = {
   nextCursor?: string | null;
 };
 const executorPrompt = /^Выполни задачу AI Taskboard T-\d+ в назначенной рабочей папке\.\r?\nКорень доски: ([^\r\n]+)\r?\n/;
+const rolloutPrefixBytes = 2 * 1024 * 1024;
 
 function hasJournal(project: string) {
   const storage = join(project, ".tasks");
@@ -26,44 +26,56 @@ function boardWithUsage(cwd: string) {
   }
 }
 
-async function boardFromRollout(thread: Thread) {
+async function boardFromRollout(thread: Thread, prefix: Buffer) {
   const path = thread.path;
   if (typeof path !== "string" || !isAbsolute(path) || path.includes("\0")) return;
-  const input = createReadStream(path, { encoding: "utf8", end: 2 * 1024 * 1024 - 1 });
-  const lines = createInterface({ input, crlfDelay: Infinity });
-  let verified = false;
+  const file = await open(path, "r");
+  let length = 0;
   try {
-    for await (const line of lines) {
-      const { type, payload } = JSON.parse(line) as {
-        type?: string;
-        payload?: { id?: string; type?: string; message?: string; role?: string; content?: { type: string; text?: string }[] };
-      };
-      if (!verified) {
-        if (type !== "session_meta" || payload?.id !== thread.id) {
-          throw new Error("The local Codex session does not match the indexed thread.");
-        }
-        verified = true;
-        continue;
-      }
-      let prompt: string | undefined;
-      const userEvent = type === "event_msg" && payload?.type === "user_message";
-      if (userEvent) {
-        prompt = payload?.message;
-      } else if (type === "response_item" && payload?.type === "message" && payload.role === "user") {
-        prompt = payload.content?.find(item => item.type === "input_text")?.text;
-      }
-      const project = typeof prompt === "string" ? executorPrompt.exec(prompt)?.[1] : undefined;
-      if (project && isAbsolute(project) && !project.includes("\0") && hasJournal(project)) {
-        return projectPath(project);
-      }
-      // User-role response items can contain generated context before the first actual input.
-      if (userEvent) return;
+    while (length < prefix.length) {
+      const { bytesRead } = await file.read(prefix, length, prefix.length - length, length);
+      if (!bytesRead) break;
+      length += bytesRead;
     }
-    if (!verified) throw new Error("The local Codex session header is unavailable.");
   } finally {
-    lines.close();
-    input.destroy();
+    await file.close();
   }
+  if (length > rolloutPrefixBytes && prefix[rolloutPrefixBytes] !== 0x0a) {
+    // Only the line crossing the byte limit is incomplete. Keep real EOF lines without LF.
+    length = prefix.lastIndexOf(0x0a, rolloutPrefixBytes - 1) + 1;
+  }
+  let verified = false;
+  const bytes = prefix.subarray(0, length);
+  for (let offset = 0; offset < bytes.length;) {
+    const newline = bytes.indexOf(0x0a, offset);
+    const end = newline === -1 ? bytes.length : newline;
+    const { type, payload } = JSON.parse(bytes.toString("utf8", offset, end)) as {
+      type?: string;
+      payload?: { id?: string; type?: string; message?: string; role?: string; content?: { type: string; text?: string }[] };
+    };
+    offset = end + 1;
+    if (!verified) {
+      if (type !== "session_meta" || payload?.id !== thread.id) {
+        throw new Error("The local Codex session does not match the indexed thread.");
+      }
+      verified = true;
+      continue;
+    }
+    let prompt: string | undefined;
+    const userEvent = type === "event_msg" && payload?.type === "user_message";
+    if (userEvent) {
+      prompt = payload?.message;
+    } else if (type === "response_item" && payload?.type === "message" && payload.role === "user") {
+      prompt = payload.content?.find(item => item.type === "input_text")?.text;
+    }
+    const project = typeof prompt === "string" ? executorPrompt.exec(prompt)?.[1] : undefined;
+    if (project && isAbsolute(project) && !project.includes("\0") && hasJournal(project)) {
+      return projectPath(project);
+    }
+    // User-role response items can contain generated context before the first actual input.
+    if (userEvent) return;
+  }
+  if (!verified) throw new Error("The local Codex session header is unavailable.");
 }
 
 export async function discoverBudgetBoards(now: number,
@@ -73,6 +85,7 @@ export async function discoverBudgetBoards(now: number,
   const { startsAt } = dailyWindow(now);
   const found = new Set<string>();
   const byCwd = new Map<string, string | undefined>();
+  let rolloutPrefix: Buffer | undefined;
   let complete = true;
   function confirm(project: string | undefined, id: string) {
     if (!project) return false;
@@ -102,7 +115,8 @@ export async function discoverBudgetBoards(now: number,
           // An executor can work in another board's tree. Verify this thread before
           // relying on the matching directory, even when its board is already registered.
           if (confirm(byCwd.get(cwd), id)) continue;
-          confirm(await boardFromRollout(thread), id);
+          rolloutPrefix ??= Buffer.allocUnsafe(rolloutPrefixBytes + 1);
+          confirm(await boardFromRollout(thread, rolloutPrefix), id);
         } catch {
           complete = false;
         }

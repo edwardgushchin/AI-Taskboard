@@ -5,7 +5,8 @@ import { responseLanguageInstructions } from "./board-agent-hooks.ts";
 import { trackActiveRun, trackProvider } from "./active-runs.ts";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { findQueuedTurn } from "./codex-queued-turn.ts";
+import { confirmExecutorTurn, findQueuedTurn } from "./codex-queued-turn.ts";
+import type { RolloutEvidence, TurnReference } from "./codex-queued-turn.ts";
 import { CodexRoutingRetry, isRoutingDiscoveryFailure } from "./codex-routing-retry.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { CodexQuotaExceeded, CodexRpcRejection, codexRpc, dailyBudgetInterruption, isCodexQuotaError, stopCodexProcess, turnControl } from "./codex-rpc.ts";
@@ -37,6 +38,7 @@ import type { TokenUsageReport } from "../cli/token-usage.ts";
 import { managerCliContext, probeManagerCli } from "./manager-cli.ts";
 import { expertCommands, executorExpertTools, leadInstructions, leadSkillInstructions, phaseStageReporter, subagentInstructions, watchTeamMail } from "./expert-tools.ts";
 import { registerReviewSkillAttempt } from "./skill-evidence.ts";
+import { reviewSkillTools } from "../cli/expert-team.ts";
 import type { WindowsGuiEvidence } from "./windows-gui.ts";
 
 interface ModelEntry {
@@ -249,7 +251,7 @@ export function reviewerContext(assignment = unassignedReviewInstructions, {
 }
 
 export async function reviewWithCodex(profile: string, project: string, settings: ChatSettings | null | undefined,
-  context: string, tools: object[], runAction: RunAction, signal: AbortSignal,
+  context: string, tools: BoardMcpTool[], runAction: RunAction, signal: AbortSignal,
   onTokenUsage: UsageWriter, taskId?: string,
   onActivity?: (items: RunActivity[]) => void, plan?: ExpertPhase, targetHead?: string | null, submissionSequence = 0,
   reviewThread?: ReviewThread, onAttempt?: (attempt: ReviewSkillAttempt) => void) {
@@ -289,7 +291,11 @@ export async function reviewWithCodex(profile: string, project: string, settings
     }),
   };
   const { mcpTools, ...replyOptions } = options;
-  const result = await withBoardMcp(mcpTools, async (name, args) => {
+  // Native specialists can use the board MCP tools even when they do not inherit dynamic tools.
+  const stageReads = plan?.stages.some(stage => stage.skills?.length)
+    ? tools.filter(tool => reviewSkillTools.some(name => name === tool.name)) : [];
+  const result = await withBoardMcp([...mcpTools, ...stageReads], async (name, args) => {
+    if (stageReads.some(tool => tool.name === name)) return worklog.remind(await runAction(name, args));
     if (name === worklogTool.name) return worklog.submit(args);
     if (name === "expert_stage" && stages) return worklog.remind(await stages.report(args));
     if (name === "expert_verify_skills" && stages) return worklog.remind(await stages.verify(args));
@@ -950,6 +956,14 @@ export function readManagerTurn(profile: string, project: string, reference: { t
   const timeout = AbortSignal.timeout(5000);
   return withServer(profile, project, ({ request }) => findQueuedTurn(request, reference.threadId, { ...reference, requireCompletion }),
     undefined, signal ? AbortSignal.any([signal, timeout]) : timeout, { providerTools: false });
+}
+
+export function readExecutorRecovery(profile: string, project: string, reference: TurnReference,
+  signal: AbortSignal, observeRollout: (evidence: RolloutEvidence) => void, allowCrashRecovery: boolean) {
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
+  return withServer(profile, project,
+    ({ request }) => confirmExecutorTurn(request, reference, deadline, observeRollout, allowCrashRecovery),
+    async () => undefined, deadline, { providerTools: false });
 }
 
 export function readBoardHistory(profile: string, project: string, threadId: string, cursor: string | null = null) {
