@@ -253,6 +253,7 @@
   "worklog.migration_incomplete": "Перенос Worklog не завершён. Проверенная история доступна. Проверьте {source}. {message}",
   "worklog.migration_filename": "Имя файла Worklog не распознано.",
   "worklog.migration_format": "Содержимое файла не соответствует поддерживаемому формату Worklog.",
+  "worklog.migration_boundary": "Не удалось однозначно связать все маркеры с записями Worklog. Исходный файл сохранён.",
   "worklog.migration_checksum": "Контрольная сумма копии не совпадает с SHA-256 в имени файла.",
   "worklog.migration_conflict": "Дата или текст записи {id} отличаются.",
   "worklog.migration_failed": "Один из шагов переноса завершился с ошибкой. Откройте доску снова, чтобы повторить перенос.",
