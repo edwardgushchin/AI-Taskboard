@@ -40,7 +40,7 @@ import { ApplicationUsage } from "./application-usage.ts";
 import { TokenUsageQueue } from "./token-usage-queue.ts";
 import { githubReadTool, readBoardGitHub } from "./github-read.ts";
 import { codexAuthMode, codexStatus, configuredCodex, executorFullAccess, isManagerAccess, managerAccess, setCodexAuth, setCodexExecutable, setCodexWindowsSandbox, setTaskExecutorAccess, withAccountServer } from "./codex.ts";
-import { chatModels, CodexResponseTimeout, readBoardHistory, readExecutorRecovery, readLastTaskTurn, readManagerTurn, readTaskRunHistory, replyToBoard, replyToTask, reviewWithCodex, updateBoardGoal } from "./codex-chat.ts";
+import { chatModels, CodexResponseTimeout, readBoardHistory, readDraftDiscussion, readExecutorRecovery, readLastTaskTurn, readManagerTurn, readTaskRunHistory, replyToBoard, replyToTask, reviewWithCodex, updateBoardGoal } from "./codex-chat.ts";
 import type { BoardActivity, BoardGoal, BoardGoalAction, ReviewTurn } from "./codex-chat.ts";
 import { boardReviewModeTool, reviewModeCardReply, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
   reviewModeReplyTarget, setReviewModeFromChat, taskChatActions } from "./chat-actions.ts";
@@ -144,6 +144,7 @@ interface BoardWatch {
   unreadMigrationNeeded?: boolean;
   failedDiscussionStarts?: Map<string, number>;
   draftDiscussionCursor?: number;
+  draftDiscussionChecks?: Map<string, number>;
   tabs: Set<ProjectTab>;
   listeners: Set<(board: Board, runChanged?: boolean) => void>;
   board: Board;
@@ -1718,6 +1719,11 @@ async function saveTaskTokenUsage(project: string, id: string, role: TaskUsageRo
   }
 }
 
+function legacyInterruptedDiscussion(discussion: Task["draftDiscussion"]) {
+  return discussion?.phase === "failed" && Object.keys(localization.names).some(language =>
+    t("draft_discussion.interrupted", {}, language) === discussion.reason);
+}
+
 async function sendChat(project: string, id: string, request: ChatRequest, notify: (update: ChatUpdate) => void,
   automatic?: NonNullable<Task["draftDiscussion"]>["phase"] | "unreviewed", chatWindow?: number) {
   if (applicationUpdates.installing) {
@@ -1725,7 +1731,8 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
   }
   const key = project + "\0" + id;
   const active = activeAgents.get(key);
-  const limited = quotaWait ? quotaFailure() : boardBudgetFailure(project);
+  const checkingDiscussion = automatic === "recovering";
+  const limited = checkingDiscussion ? undefined : quotaWait ? quotaFailure() : boardBudgetFailure(project);
   const persistOnly = Boolean(limited && !automatic && request.retryAt === undefined);
   if (limited && !persistOnly) return { saved: false, result: limited };
   if (returningDrafts.has(key) || (!persistOnly && (!active
@@ -1740,7 +1747,8 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
   const writer = persistOnly ? undefined : active
     ? registerRuntime(project, { kind: "task", task: id }) : agentSlots.claim(project, id);
   if (!writer && !persistOnly) return { saved: false, result: cliFailure("CHAT_BUSY", t("task_chat.writer_busy")) };
-  const operation = beginOperation(project, t("ui.task_discussion_97daf76e") + " · " + id, !persistOnly, Boolean(automatic));
+  const operation = beginOperation(project, t("ui.task_discussion_97daf76e") + " · " + id,
+    !persistOnly && !checkingDiscussion, Boolean(automatic) && !checkingDiscussion);
   operation.ownerReply = !automatic;
   const signal = operation.controller.signal;
   const steering = active ? steeringOperations.get(key) ?? new Set<ProjectOperation>() : undefined;
@@ -1755,6 +1763,8 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
   let scratch: string | undefined;
   let saved = request.retryAt !== undefined;
   let discussionStarted = false;
+  let discussionPending = false;
+  let discussionCompleted = false;
   let discussionFailure = t("draft_discussion.interrupted");
   let savedDiscussionRevision: number | undefined;
   let managerReply: number | undefined;
@@ -1778,17 +1788,46 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       signal.throwIfAborted();
       if (!current.ok) return { saved, result: current };
       const task = current.data;
-      if (task.status !== "draft" || task.draftDiscussion?.phase !== (automatic === "unreviewed" ? undefined : automatic)) {
+      const discussion = task.draftDiscussion;
+      if (task.status !== "draft" || task.closedAt || discussion?.phase !== (automatic === "unreviewed" ? undefined : automatic)) {
         return { saved, result: cliFailure("CHAT_CHANGED", "The draft discussion changed.") };
       }
-      if (automatic === "running" && task.draftDiscussion?.phase === "running") {
+      if (discussion?.phase === "running" || legacyInterruptedDiscussion(discussion)) {
+        const request = discussion?.phase === "running" ? discussion.request : undefined;
+        const unsent = discussion?.phase === "running" && discussion.checkpoints && !request;
         const result = await callCli<Task>(project, ["draft-discussion", id], {
-          revision: task.revision, phase: task.draftDiscussion.managerReply === undefined ? "failed" : "queued",
-          reason: discussionFailure,
+          revision: task.revision, phase: unsent ? "queued" : "recovering",
+          reason: request ? "unconfirmed" : "unlinked",
         });
         return { saved, result };
       }
-      reply = await callCli<Task>(project, ["draft-discussion", id], { revision: task.revision, phase: "running" });
+      if (discussion?.phase === "recovering") {
+        const request = discussion.request;
+        if (!request) return { saved, result: current };
+        const mode = request.managerReply === undefined ? "initial" : "handoff";
+        const outcome = await readDraftDiscussion(app.getPath("userData"), project, request, mode, signal)
+          .catch(() => undefined);
+        signal.throwIfAborted();
+        if (!outcome || outcome.status === "pending") return { saved, result: current };
+        if (outcome.status === "completed") {
+          const result = await callCli<Task>(project, ["chat", id], {
+            ...outcome.answer,
+            text: outcome.answer.text || t("draft_discussion.ready"),
+            actor: "agent", model: request.model, effort: request.effort,
+            revision: request.revision, draftDiscussion: true, managerReply: request.managerReply,
+            draftRequestId: request.clientId,
+          });
+          return { saved, result };
+        }
+        const result = await callCli<Task>(project, ["draft-discussion", id], {
+          revision: task.revision, phase: outcome.status === "not-started" ? "queued" : "failed",
+          reason: outcome.status === "failed" ? outcome.reason : undefined,
+        });
+        return { saved, result };
+      }
+      reply = await callCli<Task>(project, ["draft-discussion", id], {
+        revision: task.revision, phase: "running", checkpoints: true,
+      });
       if (!reply.ok) return { saved, result: reply };
       discussionStarted = true;
       replyingTasks.add(key);
@@ -2010,9 +2049,28 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       }, automatic ? undefined : {
         id: continuation?.threadId,
         accepted: threadId => { discussionThreadId = threadId; },
-      })).finally(() => ready.reject(new Error("The agent session ended.")));
+      }, automatic ? {
+        async prepare(threadId, clientId) {
+          signal.throwIfAborted();
+          const result = await callCli<Task>(project, ["draft-discussion", id], {
+            revision: task.revision, request: { threadId, clientId, model, effort, managerReply },
+          });
+          if (!result.ok) throw new Error(result.error.message);
+          discussionPending = true;
+        },
+        async accepted(clientId, turnId) {
+          signal.throwIfAborted();
+          const result = await callCli<Task>(project, ["draft-discussion", id], { clientId, turnId });
+          if (!result.ok) throw new Error(result.error.message);
+        },
+        settled() { discussionPending = false; },
+      } : undefined)).finally(() => ready.reject(new Error("The agent session ended.")));
     signal.throwIfAborted();
-    if ("interrupted" in answer) return { saved, result: { ok: true as const, data: task } };
+    if ("interrupted" in answer) {
+      discussionFailure = t("draft_discussion.stopped");
+      return { saved, result: { ok: true as const, data: task } };
+    }
+    discussionCompleted = Boolean(automatic);
     if (ownerDiscussion) ownerDiscussion.ended = true;
     await Promise.all(pendingSteering);
     signal.throwIfAborted();
@@ -2053,15 +2111,17 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
     discussionFailure = message;
     return { saved, result: cliFailure("CHAT_FAILED", message.slice(0, 1500)) };
   } finally {
-    if (discussionStarted && !interruptedForLimit(signal)) {
+    if (discussionStarted && !signal.aborted) {
       try {
         const current = await callCli<Task>(project, ["show", id, "--compact"]);
-        if (current.ok && current.data.status === "draft" && current.data.draftDiscussion?.phase === "running") {
+        if (!signal.aborted && current.ok && current.data.status === "draft" && current.data.draftDiscussion?.phase === "running") {
           const result = await callCli<Task>(project, ["draft-discussion", id], {
             revision: current.data.revision,
-            phase: current.data.draftDiscussion.managerReply !== undefined &&
+            phase: discussionPending || discussionCompleted ? "recovering" :
+              current.data.draftDiscussion.managerReply !== undefined &&
               current.data.draftDiscussion.managerReply !== managerReply ? "queued" : "failed",
-            reason: discussionFailure || t("draft_discussion.interrupted"),
+            reason: discussionPending || discussionCompleted ? "unconfirmed" :
+              discussionFailure || t("draft_discussion.interrupted"),
           });
           if (result.ok) savedDiscussionRevision = result.data.revision;
         }
@@ -2643,6 +2703,7 @@ function scheduleAgentWork() {
   setImmediate(() => {
     schedulingAgentWork = false;
     if ([...subscriptions.values()].some(watch => !isManual(watch.board.settings))) void refreshQuota();
+    scheduleDraftDiscussionChecks();
     if (quotaWait) return;
     try {
       for (const watch of subscriptions.values()) {
@@ -2701,8 +2762,9 @@ function scheduleDraftDiscussions() {
         const index = ((watch.draftDiscussionCursor ?? 0) + offset) % tasks.length;
         const task = tasks[index];
         const phase = task.draftDiscussion?.phase;
-        if (task.status !== "draft" || task.pendingLimitChat?.length ||
-            (phase !== "queued" && phase !== "running") || writers.has(task.id)) continue;
+        if (task.status !== "draft" || task.closedAt || task.pendingLimitChat?.length || !phase ||
+            (phase !== "queued" && phase !== "running" && !legacyInterruptedDiscussion(task.draftDiscussion)) ||
+            writers.has(task.id)) continue;
         watch.draftDiscussionCursor = index + 1;
         lastDraftDiscussionProject = project;
         restoredDraftDiscussions++;
@@ -2715,6 +2777,31 @@ function scheduleDraftDiscussions() {
     }
     // A watch event or the runtime poll retries temporary refusals, including when the board revision did not change.
     if (restoredDraftDiscussions === before) return;
+  }
+}
+
+let checkingDraftDiscussions = 0;
+
+function scheduleDraftDiscussionChecks() {
+  for (const watch of subscriptions.values()) {
+    const { project, settings, tasks } = watch.board;
+    if (isManual(settings) || closingProjects.has(project)) continue;
+    const checks = watch.draftDiscussionChecks ??= new Map();
+    const candidates = tasks.filter(task => task.status === "draft" && !task.closedAt &&
+      task.draftDiscussion?.phase === "recovering" && task.draftDiscussion.request);
+    const pending = new Set(candidates.map(task => task.id));
+    for (const id of checks.keys()) {
+      if (!pending.has(id)) checks.delete(id);
+    }
+    if (checkingDraftDiscussions >= maxRestoredDraftDiscussions) continue;
+    const now = Date.now();
+    const task = candidates.find(task => (checks.get(task.id) ?? 0) <= now);
+    if (!task) continue;
+    checks.set(task.id, now + 10_000);
+    checkingDraftDiscussions++;
+    void runDraftDiscussion(project, task.id, "recovering")
+      .catch(error => console.warn("Could not check the saved draft discussion", error))
+      .finally(() => { checkingDraftDiscussions--; });
   }
 }
 

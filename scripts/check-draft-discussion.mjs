@@ -1,7 +1,7 @@
 import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
 // Real Electron, CLI and renderer. Pass --live to exercise the installed Codex provider.
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -22,13 +22,18 @@ const planOnly = process.argv.includes("--plan-only");
 const planPrimaryOnly = process.argv.includes("--plan-primary-only");
 const planBaseline = process.argv.includes("--expect-plan-gap");
 const planQuestionBaseline = process.argv.includes("--expect-plan-question-gap");
-const timeout = clarificationComparison ? 1200000 : planOnly ? 480000 : 240000;
+const recoveryOnly = process.argv.includes("--recovery-only");
+const defaultRun = !live && !creationOnly && !revisionOnly && !approvalOnly && !handoffOnly && !planOnly;
+const hidden = defaultRun || planOnly;
+const timeout = clarificationComparison ? 1200000 : planOnly || defaultRun ? 480000 : 240000;
 const { scratch, artifacts } = await electronCheck(import.meta.url, "draft-discussion", timeout,
   live || creationOnly || revisionOnly || handoffOnly || planPrimaryOnly || planBaseline || planQuestionBaseline
-    ? [[]] : [["--first-pass"], ["--restart"]]);
+    ? [[]] : defaultRun ? [["--first-pass"], ["--restart"], ["--close-recovery"]]
+      : [["--first-pass"], ["--restart"]]);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog, ipcMain } = require("electron");
-const restart = process.argv.includes("--restart");
+const closeRecovery = process.argv.includes("--close-recovery");
+const restart = process.argv.includes("--restart") || closeRecovery;
 const project = join(scratch, "board");
 const manual = join(scratch, "personal");
 const profile = join(scratch, "profile");
@@ -51,11 +56,11 @@ const cli = (args, input, root = project, error, { nodeArgs = [], env } = {}) =>
   return reply.data;
 };
 const until = async (predicate, label) => {
-  const deadline = Date.now() + (clarificationComparison ? 150000 : live || planOnly ? 65000 : 20000);
+  const deadline = Date.now() + (clarificationComparison || defaultRun ? 150000 : live || planOnly ? 65000 : 20000);
   for (;;) {
     if (await predicate()) return;
     if (Date.now() >= deadline) throw Error("Timed out: " + label);
-    await delay(planOnly ? 400 : 90);
+    await delay(planOnly || defaultRun ? 400 : 90);
   }
 };
 const settings = { model: "fixture-sol", effort: "high" };
@@ -78,9 +83,41 @@ app.disableHardwareAcceleration();
 
 let selection = project;
 dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [selection] });
+if (defaultRun) dialog.showMessageBox = async () => ({ response: 1, checkboxChecked: false });
 const calls = [];
 let mutableSources = [];
 let failProvider = true;
+const restartFirstTitle = "Restart first discussion";
+const restartHandoffTitle = "Restart manager handoff";
+const lateAnswers = new Map();
+const recoveryCalls = [];
+const verifiedEmpty = new Set();
+const closingProbes = new Map();
+globalThis.draftFixtureHistory = async (_profile, _project, work, _notify, signal) => work({
+  async request(method, { threadId }) {
+    signal.throwIfAborted();
+    recoveryCalls.push({ method, threadId });
+    const closing = closingProbes.get(threadId);
+    if (closing) {
+      closing.entered = true;
+      await new Promise((_, reject) => {
+        signal.addEventListener("abort", () => {
+          closing.aborted = signal.reason;
+          reject(signal.reason);
+        }, { once: true });
+      });
+    }
+    if (method === "thread/resume") {
+      assert.ok(verifiedEmpty.has(threadId));
+      return { thread: { id: threadId, status: { type: "idle" } } };
+    }
+    assert.equal(method, "thread/turns/list");
+    if (verifiedEmpty.has(threadId)) return { data: [], nextCursor: null };
+    const answer = lateAnswers.get(threadId);
+    if (!answer) throw Error("Fixture: the provider cannot confirm the turn yet.");
+    return { data: [answer], nextCursor: null };
+  },
+});
 const heldDrafts = new Set();
 const draftGates = new Map();
 let stopGate;
@@ -131,7 +168,7 @@ const askPlanManager = async (mcp, question) => {
   assert.ok(saved.ok && Number.isInteger(saved.data.sequence), "Expected a saved team question");
 };
 globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images, _commentary, action, _scratch,
-  _limit, _usage, onControl, _signal, id, _activity, mode, mcp) => {
+  _limit, _usage, onControl, _signal, id, _activity, mode, mcp, draftTurn) => {
   const context = JSON.parse(prompt);
   assert.equal(cwd, project);
   assert.equal(context.task.id, id);
@@ -149,6 +186,15 @@ globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images,
   calls.push({ context, configured, mode, images: images.map(path => readFileSync(path).toString("base64")),
     documents: context.attachments.filter(file => file.path && file.name.endsWith(".txt")).map(file => readFileSync(file.path, "utf8")) });
   const request = context.latestUserMessage?.text;
+  if (defaultRun && (context.task.title === restartFirstTitle ||
+      (context.task.title === restartHandoffTitle && mode === "handoff"))) {
+    assert.equal(restart, false, "A saved accepted turn must not be started again");
+    const threadId = randomUUID();
+    const clientId = randomUUID();
+    await draftTurn.prepare(threadId, clientId);
+    await draftTurn.accepted(clientId, randomUUID());
+    return new Promise(() => {});
+  }
   if (planOnly) {
     assert.equal(mode, "initial");
     const { task } = context;
@@ -237,6 +283,8 @@ globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images,
       questions = "Which format and destination are required?";
     } else if (context.task.title === "Concurrent edits") {
       questions = "Clarify: " + context.task.description;
+    } else if (context.task.title === restartHandoffTitle) {
+      questions = "Which saved answers should be applied?";
     }
     return { text: JSON.stringify({ questions }) };
   }
@@ -288,20 +336,25 @@ try {
     // Keep replyToTask and its writer context in the test. Replace only the provider call.
     const chatUrl = new URL("./codex-chat.ts", sourceUrl);
     const providerCall = "reply(profile, project, prompt, images, runAction, { ...options, worklog, mcp: { config, env } })";
-    const chat = readSource(chatUrl);
+    let chat = readSource(chatUrl);
     assert.equal(chat.split(providerCall).length, 2);
+    if (defaultRun) {
+      const recoveryCall = "const turn = await withServer(profile, project, async ({ request }) => {";
+      assert.equal(chat.split(recoveryCall).length, 2);
+      chat = chat.replace(recoveryCall, recoveryCall.replace("withServer", "globalThis.draftFixtureHistory"));
+    }
     const chatEntry = join(scratch, "codex-chat-under-test.mjs");
     writeFileSync(chatEntry, compile(chat.replace(providerCall,
-      "globalThis.draftFixtureReply(profile, project, settings, prompt, images, options.onCommentary, runAction, options.imageDirectory, imageLimit, onTokenUsage, onControl, signal, taskId, options.onActivity, mode, { config, env })")));
+      "globalThis.draftFixtureReply(profile, project, settings, prompt, images, options.onCommentary, runAction, options.imageDirectory, imageLimit, onTokenUsage, onControl, signal, taskId, options.onActivity, mode, { config, env }, draftTurn)")));
     source = source.replace(chatUrl.href, pathToFileURL(chatEntry).href);
   }
-  if (handoffOnly || planOnly) {
+  if (handoffOnly || planOnly || defaultRun) {
     // The deterministic provider is independent of the installed Codex account's quota.
     const readLimits = 'readCodexLimits(app.getPath("userData"))';
     assert.equal(source.split(readLimits).length, 2);
     source = source.replace(readLimits, "Promise.resolve(undefined)");
   }
-  if (planOnly) {
+  if (hidden) {
     const windowOptions = "const window = new BrowserWindow({";
     assert.equal(source.split(windowOptions).length, 2);
     source = source.replace(windowOptions, windowOptions + " show: false, focusable: false, skipTaskbar: true,");
@@ -309,6 +362,15 @@ try {
       assert.equal(source.split(reveal).length, 2);
       source = source.replace(reveal, "void 0;");
     }
+  }
+  if (defaultRun) {
+    source += `
+      globalThis.draftFixtureState = project => ({
+        quota: Boolean(quotaWait),
+        budget: boardBudgetFailure(project),
+        drafts: subscriptions.get(project)?.board.tasks.map(card => [card.id, card.draftDiscussion?.phase]),
+        writers: agentSlots.entries(project).map(entry => [entry.kind, entry.task]),
+      });`;
   }
   if (handoffOnly) {
     source += `
@@ -355,8 +417,8 @@ try {
     assert.equal(candidate.isVisible(), false, "The test must keep its native Electron window hidden.");
     assert.equal(candidate.isFocused(), false, "The test must not take focus from the desktop.");
   };
-  if (planOnly) assertHidden(window);
-  const viewport = handoffOnly || planOnly ? [1440, 900] : [1280, approvalOnly ? 900 : 800];
+  if (hidden) assertHidden(window);
+  const viewport = handoffOnly || hidden ? [1440, 900] : [1280, approvalOnly ? 900 : 800];
   window.setContentSize(...viewport);
   const evaluate = code => window.webContents.executeJavaScript(code);
   await until(() => evaluate("Boolean(window.taskboard && document.querySelector('#app-menu button'))"), "renderer");
@@ -376,13 +438,28 @@ try {
       return false;
     }, "visible draft retry " + id);
   };
-  const waitReply = (id, count = 1) => until(() => messages(show(id)).length === count, "chat reply " + id);
+  const watchCard = id => evaluate(`window.taskboard.bootstrap().then(frame =>
+    frame.board?.tasks.find(card => card.id === ${JSON.stringify(id)}))`);
+  const fetchCard = id => evaluate(`window.taskboard.command("show", ${JSON.stringify(id)})`);
+  const waitReply = (id, count = 1) => until(async () => {
+    const card = await fetchCard(id);
+    return card.ok && messages(card.data).length === count;
+  }, "chat reply " + id).catch(async error => {
+    if (defaultRun) {
+      console.error("Draft state:", (await fetchCard(id)).data?.draftDiscussion, globalThis.draftFixtureState(project));
+    }
+    throw error;
+  });
   const waitReady = async (id, count = 1) => {
-    await until(() => {
-      const card = show(id);
+    await until(async () => {
+      const card = await watchCard(id);
+      if (!card) return false;
       assert.notEqual(card.draftDiscussion?.phase, "failed", card.draftDiscussion?.reason);
       return !card.draftDiscussion;
-    }, "ready completion " + id);
+    }, "ready completion " + id).catch(error => {
+      if (defaultRun) console.error("Draft state:", show(id).draftDiscussion, globalThis.draftFixtureState(project));
+      throw error;
+    });
     const card = show(id);
     assert.equal(card.status, "draft");
     assert.equal(card.git, undefined);
@@ -404,16 +481,80 @@ try {
     assert.ok(await evaluate("document.querySelector('.task-dialogue .chat-entry time')?.textContent"));
   };
   const capture = async name => {
-    if (planOnly) assertHidden(window);
+    if (hidden) assertHidden(window);
     else window.focus();
     await evaluate("document.fonts.ready.then(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))))");
-    const image = await window.webContents.capturePage(undefined, planOnly ? { stayHidden: true } : undefined);
-    if (planOnly) assertHidden(window);
+    const image = await window.webContents.capturePage(undefined, hidden ? { stayHidden: true } : undefined);
+    if (hidden) assertHidden(window);
     assert.deepEqual(window.getContentSize(), viewport);
-    if (handoffOnly || planOnly) {
+    if (handoffOnly || hidden) {
       assert.deepEqual(image.getSize(), { width: viewport[0], height: viewport[1] });
     }
     writeFileSync(join(artifacts, name), image.toPNG());
+  };
+  const prepareRestart = async runtimeEntries => {
+    const result = await evaluate(`window.taskboard.command("create", undefined, ${JSON.stringify(
+      plannedDraft({ title: restartHandoffTitle, execution: settings }),
+    )})`);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    const handoff = result.data;
+    await until(async () => {
+      const card = await watchCard(handoff.id);
+      return card && !card.draftDiscussion && card.awaitingAnswer === true;
+    }, "initial handoff question saved");
+    assert.equal(messages(show(handoff.id)).length, 1);
+    await until(() => !runtimeEntries(project).some(entry => entry.task === handoff.id), "initial handoff card writer released");
+    cli(["chat", handoff.id], { ...settings, text: "Use the saved owner answer." });
+    const question = cli(["expert-message", handoff.id], {
+      actor: "agent", to: "manager", kind: "question", text: "Which answer should be used?",
+    });
+    cli(["expert-message", handoff.id], { actor: "manager", to: handoff.id, replyTo: question.sequence, text: "Use the owner answer." });
+    const first = cli(["create"], plannedDraft({ title: restartFirstTitle, execution: settings }));
+    const waitForAcceptance = id => until(async () => (await fetchCard(id)).data?.draftDiscussion?.request?.turnId,
+      "provider accepted " + id);
+    await waitForAcceptance(handoff.id);
+    await waitForAcceptance(first.id);
+    report.requests = {};
+    report.expertTeams = {};
+    for (const id of [first.id, handoff.id]) {
+      const saved = show(id);
+      assert.equal(saved.draftDiscussion.phase, "running");
+      assert.equal(saved.draftDiscussion.request.revision, saved.revision);
+      report.requests[id] = saved.draftDiscussion.request;
+      report.expertTeams[id] = saved.expertTeam;
+    }
+    const runtimeUrl = new URL("../src/desktop/board-runtime.ts", import.meta.url).href;
+    const competingWriter = execFileSync(process.env.TASKBOARD_CHECK_NODE, [
+      "--input-type=module", "-e", `import { registerRuntime } from ${JSON.stringify(runtimeUrl)};
+        const release = registerRuntime(${JSON.stringify(project)}, { kind: "task", task: ${JSON.stringify(first.id)} },
+          entries => !entries.some(entry => entry.kind !== "queue" && entry.task === ${JSON.stringify(first.id)}));
+        if (release) release();
+        console.log(Boolean(release));`,
+    ], { encoding: "utf8", windowsHide: true }).trim();
+    assert.equal(competingWriter, "false");
+    check("A second OS process cannot acquire the active draft writer");
+    report.first = first.id;
+    report.handoff = handoff.id;
+    report.handoffMessages = messages(show(handoff.id));
+    const next = cli(["create"], plannedDraft({ title: "Next draft after restart", execution: settings }));
+    assert.equal(show(next.id).draftDiscussion.phase, "queued");
+    report.next = next.id;
+    const interrupted = cli(["create"], plannedDraft({ title: "Interrupted older draft", execution: settings }));
+    cli(["draft-discussion", interrupted.id], { revision: interrupted.revision, phase: "running" });
+    assert.equal(messages(show(interrupted.id)).length, 0);
+    report.interrupted = interrupted.id;
+    const legacy = cli(["create"], plannedDraft({ title: "Older draft with interrupted failure", execution: settings }));
+    const legacyRunning = cli(["draft-discussion", legacy.id], { revision: legacy.revision, phase: "running" });
+    cli(["draft-discussion", legacy.id], {
+      revision: legacyRunning.revision, phase: "failed", reason: localization.text("draft_discussion.interrupted", {}, "ru"),
+    });
+    report.legacyFailed = legacy.id;
+    const notStarted = cli(["create"], plannedDraft({ title: "Checkpoint before dispatch", execution: settings }));
+    const started = cli(["draft-discussion", notStarted.id], { revision: notStarted.revision, phase: "running", checkpoints: true });
+    cli(["draft-discussion", notStarted.id], {
+      revision: started.revision, request: { ...settings, clientId: randomUUID(), threadId: randomUUID() },
+    });
+    report.notStarted = notStarted.id;
   };
   if (planOnly) {
     const { registerRuntime, runtimeEntries } = await import("../src/desktop/board-runtime.ts");
@@ -1715,36 +1856,131 @@ try {
       observed: { question, answer, confirmation, completeDraftMessages: messages(show(complete.id)).length },
     }, null, 2));
     console.log("PASS Codex asked about the missing recipient, applied the answer and confirmed the clear draft is ready for approval");
-  } else if (restart) {
-    await until(() => show(report.interrupted).draftDiscussion?.phase === "failed", "interrupted state after restart");
-    assert.equal(calls.length, 0);
-    await display(report.interrupted);
-    await retry(report.interrupted);
-    await waitReady(report.interrupted);
-    assert.deepEqual(calls.map(call => call.context.task.id), [report.interrupted]);
-    await waitReady(report.ui);
-    await display(report.ui);
-    await readyDialogue();
-    assert.deepEqual(messages(show(report.ui)), report.readyMessages);
-    await display(report.question);
-    assert.match(await evaluate("document.querySelector('.task-dialogue').textContent"), /Which viewport is required\?/);
-    assert.equal(messages(show(report.question)).length, 3);
-    assert.deepEqual(messages(show(report.question)), report.questionMessages);
-    assert.equal(show(report.question).status, "draft");
-    assert.equal(show(report.question).git, undefined);
-    assert.deepEqual(calls.map(call => call.context.task.id), [report.interrupted]);
-    check("Restart retains readiness and question with its answer and original timestamps, and only retries the interrupted draft on request");
-    writeFileSync(join(artifacts, "draft-ready-check.txt"), [
+  } else if (closeRecovery) {
+    const { registerRuntime, runtimeEntries } = await import("../src/desktop/board-runtime.ts");
+    const closeCandidate = cli(["create"], plannedDraft({ title: "Close during outcome check", execution: settings }));
+    const closeWriter = registerRuntime(project, { kind: "task", task: closeCandidate.id });
+    assert.ok(closeWriter);
+    const beforeClose = cli(["draft-discussion", closeCandidate.id], {
+      revision: closeCandidate.revision, phase: "running", checkpoints: true,
+    });
+    const threadId = randomUUID();
+    cli(["draft-discussion", closeCandidate.id], {
+      revision: beforeClose.revision, request: { ...settings, clientId: randomUUID(), threadId },
+    });
+    const probe = { entered: false, aborted: undefined };
+    closingProbes.set(threadId, probe);
+    closeWriter();
+    await until(() => probe.entered, "provider verification before project close");
+    await evaluate("window.taskboard.menuAction('close-tab')");
+    await until(() => evaluate(`window.taskboard.bootstrap().then(frame => frame.board?.project !== ${JSON.stringify(project)})`),
+      "project closed after aborting the verification request");
+    assert.equal(runtimeEntries(project).some(entry => entry.task === closeCandidate.id), false);
+    assert.equal(probe.aborted?.message, localization.text("ui.the_project_was_closed_ef8bc05a", {}, "ru"));
+    const closed = show(closeCandidate.id);
+    assert.equal(closed.revision, beforeClose.revision + 1);
+    assert.equal(closed.draftDiscussion.phase, "recovering");
+    assert.equal(closed.draftDiscussion.request.threadId, threadId);
+    assert.equal(messages(closed).length, 0);
+    check("Closing the project cancels the provider check, releases the writer and leaves the saved request unchanged");
+    writeFileSync(join(artifacts, "restart-draft-discussion.txt"), [
       "Windows Electron draft discussion (deterministic provider fixture)",
-      "Command: node scripts/check-draft-discussion.mjs --artifacts .tasks/qa/T-0220",
+      "Command: node scripts/check-draft-discussion.mjs" + (recoveryOnly ? " --recovery-only" : "") + " --artifacts .tasks/qa",
       "Tested HEAD: " + report.head,
-      `Platform: ${report.platform}; Electron: ${report.electron}; Chromium: ${report.chromium}; viewport: 1280x800`,
+      `Platform: ${report.platform}; Electron: ${report.electron}; Chromium: ${report.chromium}; viewport: 1440x900, hidden`,
       "Source representation: UTF-8 working text with CRLF normalized to LF (SHA-256)",
       ...Object.entries(report.sourceHashes).map(([path, hash]) => `${hash}  ${path}`),
       "Windows: runtime passed; Linux/macOS: runtime not run. Shared code uses the existing CLI history and writer registry; packaging unchanged.",
       "Provider boundary: deterministic fixture; --live separately exercises installed Codex.",
       ...report.checks.map(line => "PASS " + line), "",
     ].join("\n"));
+  } else if (restart) {
+    const { runtimeEntries } = await import("../src/desktop/board-runtime.ts");
+    const requestIds = [report.first, report.handoff];
+    for (const id of requestIds) {
+      await until(() => show(id).draftDiscussion?.phase === "recovering", "saved turn " + id);
+      const saved = show(id);
+      assert.deepEqual(saved.draftDiscussion.request, report.requests[id]);
+      assert.deepEqual(saved.expertTeam, report.expertTeams[id]);
+      assert.equal(saved.revision, report.requests[id].revision + 1);
+    }
+    for (const id of [report.interrupted, report.legacyFailed]) {
+      await until(() => show(id).draftDiscussion?.phase === "recovering", "legacy recovery " + id);
+      assert.equal(show(id).draftDiscussion.request, undefined);
+    }
+    await until(() => recoveryCalls.some(call => call.threadId === report.requests[report.first].threadId),
+      "provider received the verification request");
+    await waitReady(report.next);
+    await until(() => !runtimeEntries(project).some(entry => requestIds.includes(entry.task)),
+      "saved turn checks released their per-card writers");
+    assert.equal(calls.some(call => requestIds.includes(call.context.task.id)), false);
+    await display(report.first);
+    const retryStatus = localization.text("draft_discussion.recovering_unconfirmed", {}, "ru");
+    await until(() => evaluate(`[...document.querySelectorAll('#sheet[open] .task-chat .chat-status')]
+      .some(status => status.checkVisibility() && status.textContent.includes(${JSON.stringify(retryStatus)}) &&
+        status.querySelector('button')?.disabled)`), "visible recovery reason and disabled retry");
+    await capture("restart-draft-discussion.png");
+    for (const id of requestIds) {
+      const request = report.requests[id];
+      const text = id === report.first ? JSON.stringify({ questions: "", awaitingOwnerAnswer: false }) :
+        JSON.stringify({ text: readyText, awaitingAnswer: false, awaitingOwnerAnswer: false });
+      lateAnswers.set(request.threadId, { id: request.turnId, status: "completed", completedAt: Date.now(), itemsView: "full",
+        items: [
+          { type: "userMessage", clientId: request.clientId },
+          { type: "agentMessage", phase: "final_answer", text },
+        ] });
+    }
+    const emptyReference = show(report.notStarted).draftDiscussion.request;
+    verifiedEmpty.add(emptyReference.threadId);
+    await waitReady(report.first);
+    await waitReady(report.handoff, 3);
+    await waitReady(report.notStarted);
+    assert.ok(recoveryCalls.some(call => call.method === "thread/resume" && call.threadId === emptyReference.threadId));
+    assert.equal(calls.filter(call => call.context.task.id === report.notStarted).length, 1);
+    assert.equal(calls.some(call => requestIds.includes(call.context.task.id)), false);
+    const savedHandoff = show(report.handoff);
+    assert.deepEqual(messages(savedHandoff).slice(0, -1), report.handoffMessages);
+    assert.equal(savedHandoff.draftManagerReplyThrough, report.requests[report.handoff].managerReply);
+    assert.equal(savedHandoff.history[report.requests[report.handoff].managerReply - 1].text, "Use the owner answer.");
+    assert.deepEqual(savedHandoff.expertTeam, report.expertTeams[report.handoff]);
+    assert.equal(cli(["chat", report.handoff], {
+      revision: report.requests[report.handoff].revision, draftDiscussion: true, draftRequestId: report.requests[report.handoff].clientId,
+      actor: "agent", text: readyText,
+    }, project, "CHAT_CHANGED"), undefined);
+    check("Two Electron processes preserve accepted first and manager-handoff requests, revisions, assignments and answers");
+    check("Unknown outcome leaves the reason and disabled retry visible, frees the slot, and admits the next card without another start");
+    check("Late completion is saved once. A verified empty provider thread returns the card to the queue for one start");
+    check("Legacy running and previously interrupted failed records without a turn do not replay");
+
+    const failure = cli(["create"], plannedDraft({ title: "Provider inactive", execution: settings }));
+    await until(() => show(failure.id).draftDiscussion?.phase === "failed", "confirmed provider failure after restart");
+    await display(failure.id);
+    await delay(1600);
+    const attemptCount = () => calls.filter(call => call.context.task.id === failure.id).length;
+    assert.equal(attemptCount(), 1);
+    assert.equal(await evaluate("Boolean(document.querySelector('.task-chat .chat-status button:enabled'))"), true);
+    failProvider = false;
+    await retry(failure.id);
+    await waitReady(failure.id);
+    assert.equal(attemptCount(), 2);
+    check("A confirmed provider refusal stays failed until one explicit retry succeeds");
+
+    if (report.ui) {
+      await waitReady(report.ui);
+      await display(report.ui);
+      await readyDialogue();
+      assert.deepEqual(messages(show(report.ui)), report.readyMessages);
+      await display(report.question);
+      assert.match(await evaluate("document.querySelector('.task-dialogue').textContent"), /Which viewport is required\?/);
+      assert.equal(messages(show(report.question)).length, 3);
+      assert.deepEqual(messages(show(report.question)), report.questionMessages);
+      assert.equal(show(report.question).status, "draft");
+      assert.equal(show(report.question).git, undefined);
+      check("Restart retains previously ready cards, saved answers and original timestamps");
+    }
+  } else if (recoveryOnly) {
+    const { runtimeEntries } = await import("../src/desktop/board-runtime.ts");
+    await prepareRestart(runtimeEntries);
   } else if (revisionOnly) {
     const { runtimeEntries } = await import("../src/desktop/board-runtime.ts");
     await evaluate("window.taskboard.menuAction('new-window')");
@@ -1820,7 +2056,8 @@ try {
       input.form.requestSubmit();
     }`);
     await until(() => evaluate(`document.querySelector(".chat-retry-reply")?.disabled === false &&
-      document.querySelector(".chat-status:not([hidden])")?.textContent === "Fixture provider unavailable"`), "saved-message retry");
+      [...document.querySelectorAll(".chat-status:not([hidden])")]
+        .some(status => status.textContent === "Fixture provider unavailable")`), "saved-message retry");
     const unanswered = show(ordinary.id);
     assert.equal(messages(unanswered).at(-1).text, "Fail once");
     await capture("task-chat-retry.png");
@@ -1990,19 +2227,15 @@ try {
     check("Failed create and personal board schedule no review, and project/worktree contents stay untouched");
 
     await until(() => !readdirSync(staging).some(name => name.startsWith("ai-taskboard-chat-")), "staging cleanup");
-    const interrupted = cli(["create"], plannedDraft({ title: "Interrupted draft", execution: settings }));
-    writer = registerRuntime(project, { kind: "task", task: interrupted.id });
-    assert.ok(writer);
-    cli(["draft-discussion", interrupted.id], { revision: interrupted.revision, phase: "running" });
-    assert.equal(messages(show(interrupted.id)).length, 0);
-    report.interrupted = interrupted.id;
+    await open(project);
+    await prepareRestart(runtimeEntries);
     check("Transient chat staging is cleaned");
   }
   if (!live && !(approvalOnly && restart)) {
-    const paths = ["src/desktop/main.ts", "src/desktop/codex-chat.ts", "src/desktop/chat-actions.ts", "src/desktop/board-actions.ts",
-      "src/cli/archive.ts", "src/cli/main.ts",
+    const paths = ["src/desktop/main.ts", "src/desktop/codex-chat.ts", "src/desktop/codex-queued-turn.ts", "src/desktop/chat-actions.ts", "src/desktop/board-actions.ts",
+      "src/cli/archive.ts", "src/cli/main.ts", "src/cli/expert-team.ts",
       "src/cli/model.ts", "src/cli/storage.ts", "src/cli/tasks.ts", "src/desktop/renderer.js", "src/desktop/chat.js",
-      "src/desktop/locales/ru.json", "src/desktop/preload.cjs", "scripts/check-draft-discussion.mjs",
+      "src/desktop/locales/ru.json", "src/desktop/locales/en.json", "src/desktop/preload.cjs", "scripts/check-draft-discussion.mjs",
       "scripts/electron-check.mjs", "tests/fixtures/planned-draft.ts"];
     report.sourceHashes = Object.fromEntries(paths.map(path => {
       const source = readFileSync(new URL("../" + path, import.meta.url), "utf8").replaceAll("\r\n", "\n");

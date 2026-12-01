@@ -1172,19 +1172,64 @@ function run(
     return task;
   }
   if (command === "draft-discussion") {
+    const discussion = task.draftDiscussion;
+    const phase = discussion?.phase;
+    const managerReply = discussion?.managerReply;
+    if (input.turnId !== undefined || input.request !== undefined) {
+      if (isManual(store.index.settings) || task.status !== "draft" || task.closedAt || discussion?.phase !== "running") {
+        throw new TaskboardError("CHAT_CHANGED", "The draft discussion is no longer running.");
+      }
+      const identity = (value: unknown, name: string) => {
+        if (typeof value !== "string" || !codexThreadPattern.test(value)) {
+          throw new TaskboardError("INVALID_INPUT", "Invalid draft discussion " + name + ".");
+        }
+        return value;
+      };
+      if (input.turnId !== undefined) {
+        const request = discussion.request;
+        const turnId = identity(input.turnId, "turn ID");
+        if (!request || request.clientId !== input.clientId || (request.turnId && request.turnId !== turnId)) {
+          throw new TaskboardError("CHAT_CHANGED", "The draft discussion request changed.");
+        }
+        return store.save({ ...task, draftDiscussion: { ...discussion, request: { ...request, turnId } } });
+      }
+      requireRevision(task, input.revision, true);
+      if (discussion.request) throw new TaskboardError("CHAT_CHANGED", "The draft discussion already has a request.");
+      const inputRequest = object(input.request);
+      if (inputRequest.managerReply !== managerReply) {
+        throw new TaskboardError("CHAT_CHANGED", "The pending manager reply changed before dispatch.");
+      }
+      const request = {
+        threadId: identity(inputRequest.threadId, "thread ID"),
+        clientId: identity(inputRequest.clientId, "request ID"),
+        model: text(inputRequest.model, "model", true),
+        effort: text(inputRequest.effort, "effort", true),
+        revision: task.revision,
+        managerReply,
+      };
+      // This checkpoint identifies a provider request without changing the reviewed card revision.
+      return store.save({ ...task, draftDiscussion: { ...discussion, request } });
+    }
     requireRevision(task, input.revision, true);
-    const phase = task.draftDiscussion?.phase;
-    const managerReply = task.draftDiscussion?.managerReply;
     const canStart = input.phase === "running" && (phase === "queued" || phase === "failed" ||
       (phase === undefined && task.awaitingAnswer !== true && !hasDraftConfirmation(task)));
-    const canFinish = phase === "running" && (input.phase === "failed" || input.phase === "completed" ||
-      (input.phase === "queued" && managerReply !== undefined));
-    if (isManual(store.index.settings) || task.status !== "draft" || !(canStart || canFinish)) {
+    const canRecover = (phase === "running" || phase === "failed") && input.phase === "recovering";
+    const canFinish = (phase === "running" || phase === "recovering") &&
+      (input.phase === "failed" || input.phase === "completed" || input.phase === "queued");
+    if (isManual(store.index.settings) || task.status !== "draft" || task.closedAt || !(canStart || canRecover || canFinish)) {
       throw new TaskboardError("CHAT_CHANGED", "The draft discussion is no longer in this state.");
     }
-    const draftDiscussion: Task["draftDiscussion"] = input.phase === "failed"
-      ? { phase: "failed", reason: text(input.reason, "reason", true).slice(0, 1500), managerReply }
-      : input.phase === "running" || input.phase === "queued" ? { phase: input.phase, managerReply } : undefined;
+    let draftDiscussion: Task["draftDiscussion"];
+    if (input.phase === "recovering" || input.phase === "failed") {
+      const reason = text(input.reason, "reason", true).slice(0, 1500);
+      draftDiscussion = input.phase === "recovering" ? {
+        phase: "recovering", reason, managerReply, request: discussion?.phase === "running" ? discussion.request : undefined,
+      } : { phase: "failed", reason, managerReply };
+    } else if (input.phase === "running") {
+      draftDiscussion = { phase: "running", managerReply, ...(input.checkpoints === true ? { checkpoints: true } : {}) };
+    } else if (input.phase === "queued") {
+      draftDiscussion = { phase: "queued", managerReply };
+    }
     return store.save(record({ ...task, draftDiscussion, draftConfirmed: false }, "draft-discussion-" + input.phase, "agent"));
   }
   if (command === "run-log") {

@@ -248,12 +248,21 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
   const pendingManagerReply = task.draftDiscussion?.managerReply;
   const managerReply = draftDiscussion && input.managerReply !== undefined
     ? number(input.managerReply, "managerReply") : undefined;
+  let draftRevision: number | undefined;
   if (draftDiscussion) {
-    if (actor !== "agent" || task.status !== "draft" || task.draftDiscussion?.phase !== "running") {
+    const state = task.draftDiscussion;
+    const recovery = state?.phase === "recovering" ? state.request : undefined;
+    const recovered = recovery && input.draftRequestId === recovery.clientId;
+    if (actor !== "agent" || task.status !== "draft" || task.closedAt ||
+        (state?.phase !== "running" && !recovered)) {
       throw new TaskboardError("CHAT_CHANGED", "The draft discussion is no longer awaiting a reply.");
     }
-    const revision = number(input.revision, "revision");
-    if (revision < task.revision) {
+    if (recovered && (input.revision !== recovery.revision || managerReply !== recovery.managerReply)) {
+      throw new TaskboardError("CHAT_CHANGED", "The saved draft discussion request changed.");
+    }
+    // Entering recovery records one transition after the original request.
+    draftRevision = recovered ? recovery.revision + 1 : number(input.revision, "revision");
+    if (draftRevision < task.revision) {
       // Discard the answer and requeue under the same board lock.
       return store.save(record({
         ...task, draftConfirmed: false, draftDiscussion: { phase: "queued", managerReply: pendingManagerReply },
@@ -319,7 +328,7 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
   }
   if (!queuedDuringReply) {
     const revisableDraftReply = !draftDiscussion && actor === "agent" && task.status === "draft" && input.awaitingAnswer === false;
-    requireRevision(task, input.revision, draftDiscussion || revisableDraftReply || awaitingExpertPlan === true);
+    requireRevision(task, draftRevision ?? input.revision, draftDiscussion || revisableDraftReply || awaitingExpertPlan === true);
   }
   if (awaitingExpertPlan && !task.expertPlanReview) {
     throw new TaskboardError("CHAT_CHANGED", "The expert plan no longer awaits reassessment.");
@@ -353,7 +362,9 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
       // Keep the proof for an unchanged brief while awaiting the outcome of the dialogue.
       current.draftConfirmed = current.draftConfirmed === true || hasDraftConfirmation(current);
       current.awaitingAnswer = task.awaitingAnswer === true ? true : undefined;
-      if (pendingManagerReply === undefined && task.draftDiscussion?.phase !== "failed") {
+      if (pendingManagerReply === undefined && task.draftDiscussion?.phase !== "failed" &&
+          task.draftDiscussion?.phase !== "recovering" &&
+          !(task.draftDiscussion?.phase === "running" && task.draftDiscussion.request)) {
         current.draftDiscussion = undefined;
       }
     }
@@ -372,7 +383,8 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
           ? undefined : { phase: "queued", managerReply: pendingManagerReply };
         if (managerReply !== undefined) current.draftManagerReplyThrough = managerReply;
       } else if (pendingManagerReply === undefined && input.revision !== undefined &&
-          (confirmsDraft || input.awaitingAnswer === true) && current.draftDiscussion?.phase !== "running") {
+          (confirmsDraft || input.awaitingAnswer === true) && current.draftDiscussion?.phase !== "running" &&
+          current.draftDiscussion?.phase !== "recovering") {
         current.draftDiscussion = undefined;
       }
     }
