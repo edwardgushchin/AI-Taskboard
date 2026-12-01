@@ -278,7 +278,10 @@ export async function reviewWithCodex(profile: string, project: string, settings
     reviewSkill: taskId && stages && plan?.skills?.length ? {
       sessionId: stages.sessionId,
       select: (selected: ReviewSkillAttempt, recovered: boolean) => {
-        if (!recovered) registerReviewSkillAttempt(project, taskId, targetHead ?? null, selected);
+        if (!recovered) {
+          const { revision } = JSON.parse(context) as { revision: number };
+          registerReviewSkillAttempt(project, taskId, revision, targetHead ?? null, selected);
+        }
         attempt = selected;
       },
     } : undefined,

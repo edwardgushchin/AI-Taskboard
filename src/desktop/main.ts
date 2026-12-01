@@ -75,7 +75,9 @@ import { routingRetryDelayMs } from "./codex-routing-retry.ts";
 import { reviewDecisionSequence, reviewSkillActionIssue } from "../cli/expert-team.ts";
 import { readReviewerChatPage, reviewerActivity, withReviewerChat } from "./reviewer-chat.ts";
 import { readStageRunHistory } from "./stage-run-history.ts";
-import { completedManagerAnswer, goalActivityItems, goalMessages, hasManagerImageView, hasManagerMessage, managerChatItems, managerHistoryFile, managerUnread, managerUnreadSnapshot, managerWorkItems, normalizeManagerUnread, readDialogueReference, readManagerHistory, readManagerMessages, readManagerProviderHistory, readManagerRecovery, saveManagerHistory, sendGoalMessage, stopManagerRecovery } from "./manager-history.ts";
+import { compactStageRunHistory } from "./stage-run-compaction.ts";
+import { completedManagerAnswer, goalActivityItems, goalMessages, hasManagerImageView, hasManagerMessage, managerChatItems, managerHistoryFile, managerUnreadSnapshot, managerWorkItems, readDialogueReference, readManagerHistory, readManagerProviderHistory, readManagerRecovery, saveManagerHistory, sendGoalMessage, stopManagerRecovery } from "./manager-history.ts";
+import { backgroundManagerUnread } from "./manager-unread-background.ts";
 import { backgroundDialogueHistory, backgroundGoalHistory } from "./goal-history-background.ts";
 import { runGoalAction } from "./goal-actions.ts";
 import { appendRuleTool, goalChatTools, goalWorkTools, managerRequestContext, managerRequestInstructions,
@@ -137,6 +139,7 @@ interface WindowState {
 interface BoardWatch {
   statisticsStamp?: string;
   usageRecovery?: { nextAt: number; cursor: number; running: boolean; retryAt: Map<string, number> };
+  nextStageHistoryCompaction?: number;
   lastBudget?: string;
   unreadMigration?: AbortController;
   unreadMigrationNeeded?: boolean;
@@ -409,7 +412,7 @@ function boardUnread(project?: string) {
   if (unread === undefined && !watch.unreadMigration && watch.tabs.size) {
     const migration = new AbortController();
     watch.unreadMigration = migration;
-    void normalizeManagerUnread(project, migration.signal).then(complete => {
+    void backgroundManagerUnread(project, undefined, migration.signal).then(complete => {
       if (migration.signal.aborted) return;
       watch.unreadMigrationNeeded = !complete;
       if (complete) publishManagerUnread(project);
@@ -3307,15 +3310,15 @@ ipcMain.handle("board:history", async (event, project?: string, cursor: unknown 
   }
 });
 
-ipcMain.handle("board:readManagerMessages", (event, project: unknown, ids: unknown) => {
+ipcMain.handle("board:readManagerMessages", async (event, project: unknown, ids: unknown) => {
   const { board, project: selected } = stateOf(event);
   if (!board || project !== selected) return cliFailure("BOARD_NOT_FOUND", t("errors.d8626c12a856ce5b"));
   if (!Array.isArray(ids) || ids.length > 200 || !ids.every(id => typeof id === "string" && id.length > 0 && id.length <= 512)) {
     return cliFailure("INVALID_INPUT", t("errors.234ebe383363e12e"));
   }
   try {
-    if (readManagerMessages(board.project, ids)) publishManagerUnread(board.project);
-    return { ok: true, data: managerUnread(board.project) };
+    if (await backgroundManagerUnread(board.project, ids)) publishManagerUnread(board.project);
+    return { ok: true, data: boardUnread(board.project) };
   } catch (error) {
     return cliFailure("BOARD_HISTORY_FAILED", (error as Error).message);
   }
@@ -3863,8 +3866,10 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     }
   };
   const publishRun = running.publishRun = (updateWindows = true) => {
-    agentSlots.update(project, context, running.managerRun
-      ? { ...running.managerRun, goalRunning: running.goalRunning, reviewing: [...running.reviewing ?? []], live } : undefined);
+    const shared = running.managerRun
+      ? { ...running.managerRun, goalRunning: running.goalRunning, reviewing: [...running.reviewing ?? []], live }
+      : undefined;
+    agentSlots.update(project, context, shared, writer.id);
     if (updateWindows) broadcastRun();
   };
   const setRunPhase = (phase: ManagerRun["phase"]) => {
@@ -5169,6 +5174,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       }
     }
     requests.delete(projectKey);
+    agentSlots.discardUpdate(writer.id);
     release?.();
     if (managerReviewKey) managerReviewOperations.delete(managerReviewKey);
     if (running.goalRunning) publishGoal({ goalRunning: false });
@@ -5567,7 +5573,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
         usage = pending.reviewerUsage;
         if (!decided.ok && decided.error.code === "SKILL_USE_REQUIRED") delete saved.snapshot;
         if (decided.ok || transientChange.includes(decided.error.code)) {
-          delete saved.snapshot;
+          // Let the next pass compare the cached report with the fresh evidence.
           watch.reviewAttempts.delete(id);
         } else notify(decided.error.message);
       }
@@ -5924,7 +5930,8 @@ async function importBudgetBoards(budget: CommonCodexBudget, profile: string, no
     }),
     (project, threadId) => (boardUsage.get(project) ?? new BoardCodexUsage(project, budgetProfile()))
       .hasRecordedThread(threadId, now),
-    project => budget.register([project])));
+    project => budget.register([project]),
+    issue => console.warn("Could not verify a Codex budget import record.", issue)));
 }
 
 function retryBudgetImport(budget = commonCodexUsage()) {
@@ -7560,6 +7567,12 @@ else {
       for (const watch of subscriptions.values()) {
         const project = watch.board.project;
         try {
+          if (watch.tabs.size && (watch.nextStageHistoryCompaction ?? 0) <= Date.now()) {
+            watch.nextStageHistoryCompaction = Date.now() + 60_000;
+            void compactStageRunHistory(project).catch(error => {
+              console.warn("Could not compact stage history.", project, error);
+            });
+          }
           const stamp = (name: string) => statSync(join(project, ".tasks", name), { throwIfNoEntry: false })?.mtimeMs ?? 0;
           if (watch.tabs.size) {
             // Also capture reports written by another profile or a direct board CLI.

@@ -11,7 +11,7 @@ import { electronCheck } from "./electron-check.mjs";
 
 const sourceUrl = new URL("../src/desktop/main.ts", import.meta.url);
 const root = fileURLToPath(new URL("../", import.meta.url));
-const baseline = "40d2e7038c8b3e5421c76d6a48b5f501d6e4926c";
+const baseline = "20db2f9a7745e068e4729c7197bca3ff307a9fc3";
 const pilot = process.argv.includes("--pilot");
 const phases = pilot ? [["current", "1", "0"]] : [];
 if (!pilot) {
@@ -152,11 +152,14 @@ async function run() {
   await app.whenReady();
   app.removeAllListeners("window-all-closed");
   const api = globalThis.windowRestoreApi;
+  const cycles = !pilot && Number(count) === 3 && Number(repeat) === 0 ? 8 : 2;
   async function releaseWindow(state, switchTab, early = false) {
     const pid = state.window.webContents.getOSProcessId();
     if (switchTab && projects.length > 1) {
       api.activateTab(state, state.tabs[0]);
+      assert.equal(state.active.project, projects[0]);
       api.activateTab(state, state.tabs.at(-1));
+      assert.equal(state.active.project, selected);
     }
     state.window.destroy();
     if (early) await state.ready;
@@ -164,11 +167,11 @@ async function run() {
       app.getAppMetrics().every(metric => metric.pid !== pid && metric.type !== "Tab"), "window, renderer and watcher release");
     assert.equal(api.windowStates.size, 0);
     assert.equal(BrowserWindow.getAllWindows().length, 0);
+    if (cycles === 8) await delay(1500);
     return app.getAppMetrics().map(({ pid, type, memory }) => ({ pid, type, privateBytesKiB: memory.privateBytes }));
   }
   const first = [...api.windowStates.values()][0];
   await measure(first, "cold");
-  const cycles = !pilot && Number(count) === 3 && Number(repeat) === 0 ? 8 : 2;
   const memory = [await releaseWindow(first, false)];
   for (let cycle = 1; cycle < cycles; cycle++) {
     epoch = performance.now();

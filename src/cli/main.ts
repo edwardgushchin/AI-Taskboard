@@ -203,14 +203,14 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
   if (compact) {
     for (const id of cache.keys()) if (!Object.hasOwn(store.index.tasks, id)) cache.delete(id);
     const cards: CachedCard[] = [];
-    for (const [id, { mtimeMs, ctimeMs, ino, size }] of store.indexedCardStats()) {
+    for (const [id, { mtimeMs, ctimeMs, ino, size }, readCard] of store.indexedCards()) {
       const saved = cache.get(id);
       if (saved && saved.file.mtimeMs === mtimeMs && saved.file.ctimeMs === ctimeMs &&
           saved.file.ino === ino && saved.file.size === size) {
         cards.push(saved);
         continue;
       }
-      const task = store.card(id);
+      const task = readCard();
       const reports = task.tokenUsage?.reports;
       const usageVersion = reports?.length ? JSON.stringify(reports.map(({ id, sequence }) => [id, sequence])) : undefined;
       const { git, id: taskId, workingDirectory, result } = task;
@@ -1069,8 +1069,10 @@ function run(
         requireExpertPlan(task, "review");
         if (usesIndependentReviewer(mode)) {
           requireReviewSkillActions(task, store.index.settings);
-          requireIndependentReviewResults(task, targetHead, input.reviewAttempt);
-        } else requireExpertResults(task, "review", targetHead);
+          requireIndependentReviewResults(task, targetHead, input.reviewAttempt, store.index.settings);
+        } else {
+          requireExpertResults(task, "review", targetHead);
+        }
       }
       if (reviewerReport) {
         if (hasPending(store, task)) throw new TaskboardError("PENDING_OPERATION", "Retry the interrupted Git operation first.");
@@ -1079,7 +1081,7 @@ function run(
           requireCurrentExpertPlan(task);
           requireExpertPlan(task, "review");
           requireReviewSkillActions(task, store.index.settings);
-          requireIndependentReviewResults(task, targetHead, input.reviewAttempt);
+          requireIndependentReviewResults(task, targetHead, input.reviewAttempt, store.index.settings);
           const evidence = input.evidence;
           if (!Array.isArray(evidence) || !evidence.length || evidence.length !== task.criteria.length ||
               evidence.some(entry => typeof entry !== "string" || !entry.trim())) {

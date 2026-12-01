@@ -31,15 +31,22 @@ function fixture(projects = ["slow", "active", "broken"], selected = "active", h
   class Window extends EventEmitter {
     webContents = Object.assign(new EventEmitter(), { id: ++nextId, setWindowOpenHandler() {} });
     destroyed = false;
-    isDestroyed() { return this.destroyed; }
+    loadingMainFrame = false;
+    isDestroyed() {
+      return this.destroyed;
+    }
     destroy() {
       this.destroyed = true;
       this.emit("closed");
     }
     loadFile() {
       calls.push("html");
+      this.loadingMainFrame = true;
       this.webContents.emit("did-start-loading");
-      return htmlLoad.promise;
+      return htmlLoad.promise.then(() => {
+        this.loadingMainFrame = false;
+        this.webContents.emit("did-finish-load");
+      });
     }
   }
   const api = runInNewContext(stripTypeScriptTypes(lifecycle).replaceAll("import.meta.url", '"file:///app/main.ts"') + "\n({ createWindow, activateTab, closeTab, openProject })", {
@@ -57,7 +64,7 @@ function fixture(projects = ["slow", "active", "broken"], selected = "active", h
     unbind: (tab: any) => bound.delete(tab), confirmProjectClose: async () => true, saveSession() {},
     quitPending: false, collectClosingProjectUsage: async () => {},
     send: (tab: any) => {
-      if (tab.window.isDestroyed()) return;
+      if (tab.window.isDestroyed() || tab.window.loadingMainFrame) return;
       const owner = windowStates.get(tab.window.webContents.id);
       frames.push({
         project: owner.active.project,
