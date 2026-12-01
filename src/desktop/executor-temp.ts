@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rm, statfs, unlink, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 import { once } from "node:events";
@@ -15,6 +16,10 @@ const windowsEpoch = 11644473600000n;
 const filetime = (ms: number) => (BigInt(Math.floor(ms)) + windowsEpoch) * 10000n;
 const errorCode = (error: unknown) => (error as NodeJS.ErrnoException).code ?? "UNKNOWN";
 const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+// The Electron filesystem opens ASAR files while walking a tree, which can lock them on Windows.
+const removeTree: typeof rm = process.versions.electron
+  ? (createRequire(import.meta.url)("original-fs") as typeof import("original-fs")).promises.rm
+  : rm;
 
 export function executorTempRoots(hostTemp = tmpdir(), env = process.env) {
   if (process.platform !== "win32") return [hostTemp];
@@ -148,7 +153,7 @@ async function removeDrained(path: string, gone?: Set<string>): Promise<Recovery
     if (receipt.phase === "A" && !gone?.has(owner.token)) return { token: owner.token };
     if (directory) {
       // Node retries at each level of the tree. Retry the directory on the next sweep instead.
-      await rm(path, { recursive: true });
+      await removeTree(path, { recursive: true });
     }
     for (const suffix of [".stop", ".owner"]) {
       await unlink(path + suffix).catch(error => {
@@ -379,7 +384,7 @@ export async function createExecutorTemp(root = tmpdir()) {
             console.warn("Executor temporary files retained without a verified drain:", path);
           }
         } else {
-          await rm(path, { recursive: true, force: true });
+          await removeTree(path, { recursive: true, force: true });
           for (const file of sidecars) {
             await unlink(file).catch(error => {
               if (errorCode(error) !== "ENOENT") throw error;
@@ -389,7 +394,7 @@ export async function createExecutorTemp(root = tmpdir()) {
       },
     };
   } catch (error) {
-    await rm(path, { recursive: true, force: true }).catch(failure => warn("cleanup failed", path, failure));
+    await removeTree(path, { recursive: true, force: true }).catch(failure => warn("cleanup failed", path, failure));
     throw error;
   }
 }
