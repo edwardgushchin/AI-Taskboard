@@ -5563,7 +5563,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
         usage = pending.reviewerUsage;
         if (!decided.ok && decided.error.code === "SKILL_USE_REQUIRED") delete saved.snapshot;
         if (decided.ok || transientChange.includes(decided.error.code)) {
-          delete saved.snapshot;
+          // Let the next pass compare the cached report with the fresh evidence.
           watch.reviewAttempts.delete(id);
         } else notify(decided.error.message);
       }

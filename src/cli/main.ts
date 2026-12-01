@@ -1069,8 +1069,10 @@ function run(
         requireExpertPlan(task, "review");
         if (usesIndependentReviewer(mode)) {
           requireReviewSkillActions(task, store.index.settings);
-          requireIndependentReviewResults(task, targetHead, input.reviewAttempt);
-        } else requireExpertResults(task, "review", targetHead);
+          requireIndependentReviewResults(task, targetHead, input.reviewAttempt, store.index.settings);
+        } else {
+          requireExpertResults(task, "review", targetHead);
+        }
       }
       if (reviewerReport) {
         if (hasPending(store, task)) throw new TaskboardError("PENDING_OPERATION", "Retry the interrupted Git operation first.");
@@ -1079,7 +1081,7 @@ function run(
           requireCurrentExpertPlan(task);
           requireExpertPlan(task, "review");
           requireReviewSkillActions(task, store.index.settings);
-          requireIndependentReviewResults(task, targetHead, input.reviewAttempt);
+          requireIndependentReviewResults(task, targetHead, input.reviewAttempt, store.index.settings);
           const evidence = input.evidence;
           if (!Array.isArray(evidence) || !evidence.length || evidence.length !== task.criteria.length ||
               evidence.some(entry => typeof entry !== "string" || !entry.trim())) {
