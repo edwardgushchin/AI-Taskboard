@@ -421,6 +421,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     await stop();
     child.stdin.end();
     await exited;
+    const earlyFailure = startupError && await runTemp?.startupFailure();
     try {
       if (probePending) {
         const cleanupErrors: Error[] = [];
@@ -450,6 +451,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     } finally {
       try { await closeTools(); } finally { await removeRunTemp(); }
     }
+    if (typeof earlyFailure === "string") return new Error(writeProbeDetail(earlyFailure).trim(), { cause: startupError });
   };
   child.stderr.resume();
   const rpc = codexRpc(child, message => {
@@ -810,15 +812,16 @@ export async function startCodexRun(client: Client, project: string, cwd: string
       ...(recovered ? { recovered: true as const } : {}),
     };
   } catch (error) {
+    let failure = error;
     try { worklog.finish(); }
     finally {
-      await close(error);
+      failure = await close(error) ?? error;
       await worklog.drain();
       await tokens.save(tokens.finish(true), onTokenUsage);
     }
-    if (error instanceof Error && /already has an active writer/i.test(error.message)) {
-      throw Object.assign(error, { code: "CODEX_THREAD_BUSY" });
+    if (failure instanceof Error && /already has an active writer/i.test(failure.message)) {
+      throw Object.assign(failure, { code: "CODEX_THREAD_BUSY" });
     }
-    throw error;
+    throw failure;
   }
 }

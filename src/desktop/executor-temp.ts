@@ -5,6 +5,7 @@ import { lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rm, statfs, u
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 import { once } from "node:events";
+import { gzipSync } from "node:zlib";
 
 const prefix = "ai-taskboard-executor-temp-";
 const directoryName = /^ai-taskboard-executor-temp-[a-zA-Z0-9]{6}$/;
@@ -85,31 +86,56 @@ async function readRecord(path: string) {
   }
 }
 
-function receiptPhase(owner: Owner, receipt: string) {
-  const fields = /^([0-9a-f-]{36}) ([1-9]\d{0,9}) (\d{17,18}) ([1-9]\d{0,9}) (\d{17,18}) ([1-9]\d{0,9}) (\d{17,18}) (\d{17,18}) ([AD])\n\0*$/.exec(receipt);
-  if (!fields || fields[1] !== owner.token || fields[2] !== String(owner.ownerPid)) return;
-  const [, , , ownerBirth, launcherPid, launcherBirth, providerPid, providerBirth, recorded, phase] = fields;
-  if (new Set([fields[2], launcherPid, providerPid]).size !== 3 || !/^\d{17,18}$/.test(owner.launched)) return;
-  if (BigInt(ownerBirth) < BigInt(owner.launched) && BigInt(owner.launched) <= BigInt(launcherBirth) &&
-      BigInt(launcherBirth) <= BigInt(providerBirth) && BigInt(providerBirth) <= BigInt(recorded) &&
-      BigInt(recorded) < filetime(Date.now() + 1)) return phase;
+function parseReceipt(owner: Owner, receipt: string) {
+  const line = receipt.replace(/\0+$/, "");
+  if (!line.endsWith("\n")) return;
+  const fields = line.slice(0, -1).split(" ");
+  const [token, ownerPid, ownerBirth, launcherPid, launcherBirth, providerPid, providerBirth, recorded, phase] = fields;
+  const pid = /^[1-9]\d{0,9}$/;
+  const timestamp = /^\d{17,18}$/;
+  if (!/^[0-9a-f-]{36}$/.test(token) || token !== owner.token ||
+      !Number.isInteger(owner.ownerPid) || ownerPid !== String(owner.ownerPid)) return;
+  if (!pid.test(ownerPid) || !pid.test(launcherPid) || ownerPid === launcherPid ||
+      ![ownerBirth, owner.launched, launcherBirth, recorded].every(value =>
+        typeof value === "string" && timestamp.test(value))) return;
+  if (BigInt(ownerBirth) >= BigInt(owner.launched) || BigInt(owner.launched) > BigInt(launcherBirth) ||
+      BigInt(launcherBirth) > BigInt(recorded) || BigInt(recorded) >= filetime(Date.now() + 1)) return;
+  if (phase === "F") {
+    const [stage, code, detail] = fields.slice(9);
+    if (fields.length !== 12 || providerPid !== "0" || providerBirth !== "0" ||
+        (stage !== "C" && stage !== "P") || !/^(0|[1-9]\d{0,9})$/.test(code) ||
+        !/^[A-Za-z0-9+/]+={0,2}$/.test(detail)) return;
+    const decoded = Buffer.from(detail, "base64");
+    if (decoded.toString("base64") !== detail) return;
+    return { phase: "F" as const, stage, code: Number(code), detail: decoded.toString("utf8") };
+  }
+  if (fields.length !== 9 || (phase !== "A" && phase !== "D") || !pid.test(providerPid) ||
+      providerPid === ownerPid || providerPid === launcherPid || !timestamp.test(providerBirth)) return;
+  if (BigInt(launcherBirth) > BigInt(providerBirth) || BigInt(providerBirth) > BigInt(recorded)) return;
+  return { phase } as const;
+}
+
+async function readLaunchReceipt(path: string) {
+  const record = await readRecord(path + ".owner");
+  if (!record || record.length !== receiptOffset * 2) return;
+  let owner: Owner;
+  try {
+    owner = JSON.parse(record.slice(0, receiptOffset).replace(/\0+$/, ""));
+    if (owner?.version !== 1) return;
+  } catch {
+    return;
+  }
+  const receipt = parseReceipt(owner, record.slice(receiptOffset));
+  if (receipt) return { owner, receipt };
 }
 
 type Recovery = "removed" | "retained" | "retry" | { token: string };
 
 async function removeDrained(path: string, gone?: Set<string>): Promise<Recovery> {
   try {
-    const record = await readRecord(path + ".owner");
-    if (!record || record.length !== receiptOffset * 2) return "retained";
-    let owner: Owner;
-    try {
-      owner = JSON.parse(record.slice(0, receiptOffset).replace(/\0+$/, ""));
-      if (owner?.version !== 1) return "retained";
-    } catch {
-      return "retained";
-    }
-    const phase = receiptPhase(owner, record.slice(receiptOffset));
-    if (!phase) return "retained";
+    const launch = await readLaunchReceipt(path);
+    if (!launch) return "retained";
+    const { owner, receipt } = launch;
     const directory = await lstat(path, { bigint: true }).catch(error => {
       if (errorCode(error) !== "ENOENT") throw error;
     });
@@ -118,7 +144,7 @@ async function removeDrained(path: string, gone?: Set<string>): Promise<Recovery
           directory.ino.toString() !== owner.fileId || directory.dev.toString() !== owner.volumeId ||
           await realpath(path) !== path) return "retained";
     }
-    if (phase === "A" && !gone?.has(owner.token)) return { token: owner.token };
+    if (receipt.phase === "A" && !gone?.has(owner.token)) return { token: owner.token };
     if (directory) {
       await rm(path, { recursive: true, maxRetries: 2, retryDelay: 100 });
     }
@@ -138,7 +164,21 @@ async function removeDrained(path: string, gone?: Set<string>): Promise<Recovery
 let encodedLauncher: Promise<string> | undefined;
 function launcher() {
   encodedLauncher ??= readFile(new URL("./executor-temp-job.ps1", import.meta.url), "utf8")
-    .then(script => Buffer.from(script, "utf16le").toString("base64"));
+    .then(script => {
+      // UTF-16 plus base64 would push the packaged source past CreateProcess's command-line limit.
+      const compressed = gzipSync(script).toString("base64");
+      const bootstrap = `
+$ErrorActionPreference = 'Stop'
+$bytes = [Convert]::FromBase64String('${compressed}')
+$inputStream = [IO.MemoryStream]::new([byte[]] $bytes, $false)
+$stream = [IO.Compression.GZipStream]::new($inputStream, [IO.Compression.CompressionMode]::Decompress, $false)
+$reader = [IO.StreamReader]::new($stream)
+try { $source = $reader.ReadToEnd() } finally { $reader.Dispose() }
+& ([ScriptBlock]::Create($source))
+exit $LASTEXITCODE
+`;
+      return Buffer.from(bootstrap, "utf16le").toString("base64");
+    });
   return encodedLauncher;
 }
 
@@ -261,6 +301,17 @@ export async function createExecutorTemp(root = tmpdir()) {
     const identity = await lstat(path, { bigint: true });
     return {
       path,
+      async startupFailure() {
+        const launch = await readLaunchReceipt(path).catch(() => undefined);
+        if (launch?.owner.token !== token || launch.receipt.phase !== "F") return;
+        const { stage, code, detail } = launch.receipt;
+        if (stage === "C") {
+          const volume = parse(directory).root;
+          const label = code === 39 || code === 112 ? "ENOSPC" : "Compilation failed";
+          return label + " on volume " + volume + " while compiling the Windows executor helper: " + detail;
+        }
+        return "Could not launch Codex (CreateProcess, Win32 error " + code + "): " + detail;
+      },
       async start(executable: string, args: string[], cwd: string, env: NodeJS.ProcessEnv): Promise<ChildProcessWithoutNullStreams> {
         const launched = filetime(Date.now()).toString();
         const owner: Owner = {

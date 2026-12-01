@@ -1,9 +1,55 @@
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
+function Write-StartupFailure($stage, $code, $reason) {
+    $detail = ($reason -replace '[\x00-\x1f\x7f]', ' ').Trim()
+    if ($detail.Length -gt 80) { $detail = $detail.Substring(0, 80) }
+    if (!$detail) { $detail = 'Unknown startup error' }
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($detail))
+    $volume = [IO.Path]::GetPathRoot($compileTemp)
+    if ($stage -eq 'C') {
+        $label = if ($code -in 39, 112) { 'ENOSPC' } else { 'Compilation failed' }
+        [Console]::Error.WriteLine("$label on volume $volume while compiling the Windows executor helper: $detail")
+    } else {
+        [Console]::Error.WriteLine("CreateProcess failed (Win32 error ${code}): $detail")
+    }
+    if ($probe) { return }
+    try {
+        $ownerProcess = [Diagnostics.Process]::GetProcessById($owner)
+        $launcher = [Diagnostics.Process]::GetCurrentProcess()
+        try {
+            $ownerBirth = $ownerProcess.StartTime.ToFileTimeUtc()
+            $launcherBirth = $launcher.StartTime.ToFileTimeUtc()
+            if ($ownerBirth -ge $launched -or $launcherBirth -lt $launched) { return }
+            $recorded = [DateTime]::UtcNow.ToFileTimeUtc()
+            $record = "$token $owner $ownerBirth $PID $launcherBirth 0 0 $recorded F $stage $code $encoded`n"
+            $bytes = [Text.Encoding]::UTF8.GetBytes($record)
+            $receipt = [IO.File]::Open("$runTemp.owner", 'Open', 'ReadWrite', 'Read')
+            try {
+                $receipt.Position = 512
+                if ($receipt.Length -ne 1024 -or $receipt.ReadByte() -ne 0) { return }
+                $receipt.Position = 512
+                $receipt.Write($bytes, 0, $bytes.Length)
+                $receipt.Flush($true)
+            } finally { $receipt.Dispose() }
+        } finally {
+            $launcher.Dispose()
+            $ownerProcess.Dispose()
+        }
+    } catch {
+        [Console]::Error.WriteLine("Could not record the early executor startup failure: " + $_.Exception.Message)
+    }
+}
+
 try {
     # Compilation uses the host's temporary folder. Only the provider inherits the run folder.
     $runTemp = $env:TASKBOARD_RUN_TEMP
+    $compileTemp = [IO.Path]::GetTempPath()
+    $probe = $env:TASKBOARD_EXECUTOR_JOB_PROBE -eq '1'
+    $owner = [int] $env:TASKBOARD_RUN_OWNER
+    $launched = [long] $env:TASKBOARD_RUN_LAUNCHED
+    $token = $env:TASKBOARD_RUN_TOKEN
+    $compiling = $true
     Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;
@@ -16,6 +62,11 @@ using Microsoft.Win32.SafeHandles;
 
 public static class ExecutorTempJob
 {
+    public sealed class ProviderStartException : Win32Exception
+    {
+        public ProviderStartException(int code) : base(code) {}
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     private struct StartupInfo
     {
@@ -178,8 +229,10 @@ public static class ExecutorTempJob
                 const int suspended = 0x4;
                 const int noWindow = 0x08000000;
                 ProcessInfo provider;
-                Require(CreateProcess(executable, new StringBuilder(args), IntPtr.Zero, IntPtr.Zero,
-                    true, suspended | noWindow, IntPtr.Zero, null, ref startup, out provider));
+                if (!CreateProcess(executable, new StringBuilder(args), IntPtr.Zero, IntPtr.Zero,
+                    true, suspended | noWindow, IntPtr.Zero, null, ref startup, out provider)) {
+                    throw new ProviderStartException(Marshal.GetLastWin32Error());
+                }
                 using (var process = new SafeFileHandle(provider.Process, true))
                 using (var thread = new SafeFileHandle(provider.Thread, true)) {
                     string identity;
@@ -215,6 +268,8 @@ public static class ExecutorTempJob
                     return unchecked((int)exitCode);
                 }
             }
+        } catch (ProviderStartException) {
+            throw;
         } catch (Win32Exception error) {
             Console.Error.WriteLine("Taskboard executor job: Win32 error " + error.NativeErrorCode);
             return 1;
@@ -222,7 +277,8 @@ public static class ExecutorTempJob
     }
 }
 '@
-    if ($env:TASKBOARD_EXECUTOR_JOB_PROBE -eq '1') {
+    $compiling = $false
+    if ($probe) {
         while ($null -ne ($line = [Console]::ReadLine())) {
             if ($line -cmatch '^[0-9a-f-]{36}$' -and [ExecutorTempJob]::JobIsGone($line)) {
                 [Console]::WriteLine($line)
@@ -232,15 +288,42 @@ public static class ExecutorTempJob
     }
     $executable = $env:TASKBOARD_RUN_EXE
     $commandLine = $env:TASKBOARD_RUN_COMMAND
-    $owner = [int] $env:TASKBOARD_RUN_OWNER
-    $launched = [long] $env:TASKBOARD_RUN_LAUNCHED
-    $token = $env:TASKBOARD_RUN_TOKEN
     Get-ChildItem Env:TASKBOARD_RUN_* | ForEach-Object { Remove-Item -LiteralPath ('Env:' + $_.Name) }
     $env:TEMP = $runTemp
     $env:TMP = $runTemp
     $env:TMPDIR = $runTemp
     exit [ExecutorTempJob]::Run($owner, $launched, $executable, $commandLine, "$runTemp.stop", "$runTemp.owner", $token)
 } catch {
-    [Console]::Error.WriteLine('Taskboard executor job: ' + $_.Exception.GetType().Name)
+    $fault = $_.Exception
+    $messages = @()
+    $code = 0
+    for ($cause = $fault; $cause; $cause = $cause.InnerException) {
+        if ($cause -is [ComponentModel.Win32Exception]) { $code = $cause.NativeErrorCode }
+        if ($cause.HResult -eq -2147024784) { $code = 112 }
+        if ($cause.HResult -eq -2147024857) { $code = 39 }
+        $messages += $cause.Message
+    }
+    $reason = $messages[-1]
+    if ($compiling) {
+        if ($code -notin 39, 112) {
+            foreach ($diskError in 112, 39) {
+                $diskMessage = [ComponentModel.Win32Exception]::new($diskError).Message
+                foreach ($message in $messages) {
+                    if ($message.IndexOf($diskMessage, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                        $message -match '\b(?:ENOSPC|not enough (?:free )?space|disk (?:is )?full)\b') {
+                        $reason = $message
+                        $code = $diskError
+                        break
+                    }
+                }
+                if ($code -in 39, 112) { break }
+            }
+        }
+        Write-StartupFailure 'C' $code $reason
+    } elseif ($fault.InnerException -is [ExecutorTempJob+ProviderStartException]) {
+        Write-StartupFailure 'P' $code $reason
+    } else {
+        [Console]::Error.WriteLine('Taskboard executor job: ' + $fault.GetType().Name)
+    }
     exit 1
 }

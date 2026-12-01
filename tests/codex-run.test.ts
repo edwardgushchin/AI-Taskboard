@@ -5,14 +5,15 @@ import { CodexTokenUsage } from "../src/desktop/codex-token-usage.ts";
 import assert from "node:assert/strict";
 import { callCli } from "../src/desktop/cli.ts";
 import { execFileSync, spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, parse } from "node:path";
+import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { startCodexRun, writeProbeTimeoutCode } from "../src/desktop/codex-run.ts";
 import { checkExecutorSpace, createExecutorTemp, executorSpaceError, executorTempRoots, recoverExecutorTemps } from "../src/desktop/executor-temp.ts";
@@ -47,6 +48,105 @@ test("executor temporary space reports the destination volume and only warns abo
     await assert.rejects(checkExecutorSpace(path, value as number), /nonnegative integer/);
   }
   assert.equal((await checkExecutorSpace(path, 1)).requestedBytes, 1);
+});
+
+test("Windows executor temp cleans a proven early CreateProcess failure normally and after restart", {
+  skip: process.platform !== "win32", timeout: 90_000,
+}, async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "taskboard-executor-create-failure-")));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5 }));
+  for (const restart of [false, true]) {
+    const temp = await createExecutorTemp(root);
+    const child = await temp.start(join(root, "missing-codex.exe"), [], root, process.env);
+    child.stdout.resume();
+    child.stderr.resume();
+    assert.equal((await once(child, "close"))[0], 1);
+    assert.match(await temp.startupFailure() ?? "", /CreateProcess, Win32 error 2/);
+    if (restart) {
+      const original = readFileSync(temp.path + ".owner");
+      const damaged = Buffer.from(original);
+      const fields = damaged.toString("utf8", 512).replace(/\0+$/, "").trimEnd().split(" ");
+      fields[5] = "0x0";
+      damaged.fill(0, 512);
+      damaged.write(fields.join(" ") + "\n", 512);
+      writeFileSync(temp.path + ".owner", damaged);
+      const skipped = await recoverExecutorTemps([root]);
+      assert.deepEqual(skipped.inventory, [temp.path]);
+      assert.equal(readdirSync(root).length, 3);
+      writeFileSync(temp.path + ".owner", original);
+      assert.deepEqual((await recoverExecutorTemps([root])).removed, [temp.path]);
+    } else {
+      await temp.cleanup();
+    }
+    assert.deepEqual(readdirSync(root), []);
+  }
+});
+
+test("Windows executor temp diagnoses compiler ENOSPC on the host TEMP volume", {
+  skip: process.platform !== "win32", timeout: 90_000,
+}, async t => {
+  const work = realpathSync(mkdtempSync(join(tmpdir(), "taskboard-executor-compile-failure-")));
+  const host = realpathSync(mkdtempSync(join(process.env.TASKBOARD_TEST_LEGACY_TEMP ?? tmpdir(), "taskboard-compiler-temp-")));
+  t.after(async () => {
+    await rm(work, { recursive: true, force: true, maxRetries: 5 });
+    await rm(host, { recursive: true, force: true, maxRetries: 5 });
+  });
+  const launcher = fileURLToPath(new URL("../src/desktop/executor-temp-job.ps1", import.meta.url));
+  const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const cases = [
+    { script: "throw [IO.IOException]::new('compiler could not reserve temporary space', -2147024784)", detail: "compiler could not reserve temporary space" },
+    { script: "throw 'CS2012: There is not enough space on the disk.'", detail: "CS2012: There is not enough space on the disk." },
+    { script: "exit 1", detail: null },
+  ];
+  for (const { script, detail } of cases) {
+    const temp = mkdtempSync(join(work, "ai-taskboard-executor-temp-"));
+    const identity = statSync(temp, { bigint: true });
+    const launched = ((BigInt(Date.now()) + 11644473600000n) * 10000n).toString();
+    const token = randomUUID();
+    const record = Buffer.alloc(1024);
+    record.write(JSON.stringify({
+      version: 1, token, ownerPid: process.pid, launched,
+      birth: identity.birthtimeNs.toString(), fileId: identity.ino.toString(), volumeId: identity.dev.toString(),
+    }));
+    writeFileSync(temp + ".owner", record);
+    writeFileSync(temp + ".stop", Buffer.alloc(1));
+    writeFileSync(join(temp, "sentinel"), "untouched");
+    const providerMarker = join(work, "unexpected-provider");
+    // Substitute an isolated compiler failure where the launcher normally calls Add-Type.
+    const command = `
+      function Add-Type { ${script} }
+      & ([scriptblock]::Create([IO.File]::ReadAllText($env:TASKBOARD_TEST_LAUNCHER)))
+      exit $LASTEXITCODE
+    `;
+    const child = spawn(powershell, ["-NoProfile", "-NonInteractive", "-EncodedCommand",
+      Buffer.from(command, "utf16le").toString("base64")], {
+      windowsHide: true,
+      env: { ...process.env, TEMP: host, TMP: host, TASKBOARD_TEST_LAUNCHER: launcher,
+        TASKBOARD_RUN_TEMP: temp, TASKBOARD_RUN_OWNER: String(process.pid), TASKBOARD_RUN_LAUNCHED: launched,
+        TASKBOARD_RUN_TOKEN: token, TASKBOARD_RUN_EXE: process.execPath, TASKBOARD_EXECUTOR_JOB_PROBE: "0",
+        TASKBOARD_RUN_COMMAND: '"'+ process.execPath + '" -e "require(\'fs\').writeFileSync(process.env.TASKBOARD_TEST_PROVIDER, \'started\')"',
+        TASKBOARD_TEST_PROVIDER: providerMarker },
+    });
+    child.stdout.resume();
+    let stderr = "";
+    child.stderr.setEncoding("utf8").on("data", data => { stderr += data; });
+    assert.equal((await once(child, "close"))[0], 1);
+    assert.equal(existsSync(providerMarker), false);
+    const outcome = await recoverExecutorTemps([work]);
+    if (detail) {
+      assert.ok(stderr.includes("ENOSPC on volume " + parse(host).root + " while compiling"));
+      assert.ok(stderr.includes(detail));
+      assert.deepEqual(outcome.removed, [temp]);
+      assert.deepEqual(readdirSync(work), []);
+    } else {
+      assert.deepEqual(outcome.removed, []);
+      assert.deepEqual(outcome.inventory, [temp]);
+      assert.deepEqual(readFileSync(temp + ".owner"), record);
+      assert.equal(existsSync(temp + ".stop"), true);
+      assert.equal(readFileSync(join(temp, "sentinel"), "utf8"), "untouched");
+    }
+  }
+  t.diagnostic(JSON.stringify({ compilerVolume: parse(host).root, executorVolume: parse(work).root }));
 });
 
 async function waitForFixture(check: () => boolean, detail = () => "") {
@@ -1038,6 +1138,10 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
     assert.ok(error.message.includes("on volume " + parse(worktree).root + ": create (ENOSPC)."));
     return true;
   });
+  if (process.platform === "win32") {
+    await assert.rejects(startCodexRun({ ...client("ok"), path: join(folder, "missing-codex.exe") }, folder, worktree, task),
+      /CreateProcess, Win32 error 2/);
+  }
   await assert.rejects(launch("failed-after-confirmation"), /process exited with code 7/);
   await assert.rejects(launch("missing-confirmation"), /code 0 without confirming the write check/);
   await assert.rejects(launch("denied"), error => {
