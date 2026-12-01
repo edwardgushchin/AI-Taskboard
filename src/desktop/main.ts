@@ -75,6 +75,7 @@ import { routingRetryDelayMs } from "./codex-routing-retry.ts";
 import { reviewDecisionSequence, reviewSkillActionIssue } from "../cli/expert-team.ts";
 import { readReviewerChatPage, reviewerActivity, withReviewerChat } from "./reviewer-chat.ts";
 import { readStageRunHistory } from "./stage-run-history.ts";
+import { compactStageRunHistory } from "./stage-run-compaction.ts";
 import { completedManagerAnswer, goalActivityItems, goalMessages, hasManagerImageView, hasManagerMessage, managerChatItems, managerHistoryFile, managerUnread, managerUnreadSnapshot, managerWorkItems, normalizeManagerUnread, readDialogueReference, readManagerHistory, readManagerMessages, readManagerProviderHistory, readManagerRecovery, saveManagerHistory, sendGoalMessage, stopManagerRecovery } from "./manager-history.ts";
 import { backgroundDialogueHistory, backgroundGoalHistory } from "./goal-history-background.ts";
 import { runGoalAction } from "./goal-actions.ts";
@@ -136,6 +137,7 @@ interface WindowState {
 interface BoardWatch {
   statisticsStamp?: string;
   usageRecovery?: { nextAt: number; cursor: number; running: boolean; retryAt: Map<string, number> };
+  nextStageHistoryCompaction?: number;
   lastBudget?: string;
   unreadMigration?: AbortController;
   unreadMigrationNeeded?: boolean;
@@ -7551,6 +7553,12 @@ else {
       for (const watch of subscriptions.values()) {
         const project = watch.board.project;
         try {
+          if (watch.tabs.size && (watch.nextStageHistoryCompaction ?? 0) <= Date.now()) {
+            watch.nextStageHistoryCompaction = Date.now() + 60_000;
+            void compactStageRunHistory(project).catch(error => {
+              console.warn("Could not compact stage history.", project, error);
+            });
+          }
           const stamp = (name: string) => statSync(join(project, ".tasks", name), { throwIfNoEntry: false })?.mtimeMs ?? 0;
           if (watch.tabs.size) {
             // Also capture reports written by another profile or a direct board CLI.
