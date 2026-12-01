@@ -5914,7 +5914,8 @@ async function importBudgetBoards(budget: CommonCodexBudget, profile: string, no
     }),
     (project, threadId) => (boardUsage.get(project) ?? new BoardCodexUsage(project, budgetProfile()))
       .hasRecordedThread(threadId, now),
-    project => budget.register([project])));
+    project => budget.register([project]),
+    issue => console.warn("Could not verify a Codex budget import record.", issue)));
 }
 
 function retryBudgetImport(budget = commonCodexUsage()) {
