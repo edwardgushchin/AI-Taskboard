@@ -234,7 +234,8 @@ async function check() {
   saveReviewer("older-package", 1, late, [zero]);
   saveReviewer("active", 1, early, [partial]);
   const conflict = { ...partial, inputTokens: 45, totalTokens: 65 };
-  saveReviewer("older-package", 2, late, [zero, conflict]);
+  saveReviewer("older-package", 2, late, [zero, { ...conflict, totalTokens: null, inputTokens: null }]);
+  saveReviewer("older-package", 3, late, [zero, conflict]);
   await open(project);
   const readAttempts = async () => {
     const result = await evaluate(`window.taskboard.command('metrics', ${JSON.stringify(active.id)})`);
@@ -245,7 +246,7 @@ async function check() {
   assert.deepEqual(beforeLink.map(attempt => attempt.tokens), [60, 0]);
   assert.equal(beforeLink[0].tokensAttributionUncertain, true);
   saveReviewer("active", 2, early, [conflict]);
-  saveReviewer("older-package", 3, late, [{
+  saveReviewer("older-package", 4, late, [{
     ...conflict,
     completedAt: late.startedAtMs + 1000,
     dailyTerminal: true,

@@ -268,6 +268,57 @@ test("a higher sequence replay preserves the first conflicting measurement at th
   }
 });
 
+test("a replay keeps conflict with a measurement first supplied by enrichment", () => {
+  const first = {
+    ...counts(100, 20),
+    threadId: "root", turnId: "turn", model: "model-a", incomplete: true,
+  };
+  const other = { ...first, ...counts(90, 20) };
+  const pending = { ...other, totalTokens: null, inputTokens: null };
+  let task = createTask("T-0001", { title: "Enriched conflicting report" });
+  const save = (id: string, sequence: number, record: TokenUsageRecord) => {
+    task = recordTokenUsage(task, { id, sequence, role: "executor", records: [record] });
+    task = validateCard(JSON.parse(JSON.stringify(task)), task.id);
+  };
+  save("first", 1, first);
+  save("other", 1, pending);
+  assert.equal(taskMetrics(task).tokens.conflict, undefined);
+  save("other", 2, other);
+  const expected = taskMetrics(task).tokens;
+  assert.equal(expected.byRole.executor[0].inputTokens, 100);
+  assert.equal(expected.conflict, true);
+  save("first", 2, other);
+  save("first", 3, other);
+  assert.deepEqual(taskMetrics(task).tokens, expected);
+});
+
+test("partial replays preserve a previously saved full measurement and its priority", () => {
+  for (const terminal of [false, true]) {
+    const complete = {
+      ...counts(100, 20),
+      threadId: "root", turnId: "turn", model: "model-a", incomplete: false,
+      ...(terminal ? { dailyTerminal: true as const, completedAt: 1000 } : {}),
+    };
+    const pending = { ...complete, totalTokens: 110, inputTokens: 90, outputTokens: null, incomplete: true };
+    let task = createTask("T-0001", { title: "Full measurement followed by partial snapshots" });
+    const save = (id: string, sequence: number, record: TokenUsageRecord) => {
+      task = recordTokenUsage(task, { id, sequence, role: "executor", records: [record] });
+      task = validateCard(JSON.parse(JSON.stringify(task)), task.id);
+    };
+    save("first", 1, complete);
+    save("other", 1, pending);
+    const expected = taskMetrics(task).tokens;
+    save("first", 2, pending);
+    save("first", 3, pending);
+    assert.deepEqual(taskMetrics(task).tokens, expected);
+    assert.deepEqual(task.tokenUsage?.byModel, expected.byRole.executor);
+    assert.equal(task.tokenUsage?.reports[0].records[0].incomplete, true);
+    save("other", 2, { ...complete, ...counts(90, 20) });
+    assert.equal(taskMetrics(task).tokens.total, 120);
+    assert.equal(taskMetrics(task).tokens.conflict, true);
+  }
+});
+
 test("another report's terminal time attributes the selected counters without replacing them", () => {
   let task = createTask("T-0001", { title: "Cross-report time" });
   const startedAtMs = Date.parse("2026-01-01T12:00:00.000Z");

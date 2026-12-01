@@ -22,7 +22,8 @@ export type TaskUsageRole = typeof taskUsageRoles[number];
 export type ReviewDecisionTiming = { lockWaitMs: number; verificationMs: number };
 type ReviewTiming = { submissionSequence: number; startedAtMs: number; durationMs: number; decisionTiming?: ReviewDecisionTiming };
 export type TokenUsageReport = { id: string; sequence: number; records: TokenUsageRecord[]; role?: TaskUsageRole; reviewTiming?: ReviewTiming };
-type FirstMeasurement = { sequence: number; counts: TokenCounts };
+type StrongerMeasurement = { sequence: number; record: TokenUsageRecord };
+type FirstMeasurement = { sequence: number; counts: TokenCounts; stronger?: StrongerMeasurement };
 type SavedPosition = [reportIndex: number, update: number, firstMeasurement?: FirstMeasurement];
 export type TaskTokenUsage = {
   reports: TokenUsageReport[];
@@ -32,7 +33,11 @@ export type TaskTokenUsage = {
 type TaskUsageSource = Pick<TaskTokenUsage, "reports" | "measurementOrder">;
 type SelectedRecord = TokenUsageRecord & { conflict?: true };
 type Measurement = { report: TokenUsageReport; record: TokenUsageRecord };
-type PositionedMeasurement = Measurement & { position: SavedPosition };
+type PositionedMeasurement = Measurement & {
+  position: SavedPosition;
+  preferred: TokenUsageRecord;
+  preferredSequence: number;
+};
 type ReviewAttempt = ReviewTiming & {
   records: SelectedRecord[];
   tokensAttributionUncertain?: true;
@@ -104,10 +109,21 @@ export function parseMeasurementOrder(value: unknown, reports: TokenUsageReport[
       if (position.length === 3) {
         const first = object(position[2]);
         const sequence = number(first.sequence, "sequence", 0);
+        let stronger: StrongerMeasurement | undefined;
+        if (first.stronger !== undefined) {
+          const prior = object(first.stronger);
+          const priorRecord = parseTokenUsage(prior.record);
+          const priorSequence = number(prior.sequence, "sequence", sequence);
+          if (priorSequence >= report.sequence || usageKey(priorRecord) !== usageKey(record) ||
+              measurementPriority(priorRecord) <= measurementPriority(record)) {
+            throw new TaskboardError("INVALID_INPUT", "Invalid retained measurement.");
+          }
+          stronger = { sequence: priorSequence, record: priorRecord };
+        }
         if (sequence >= report.sequence) throw new TaskboardError("INVALID_INPUT", "Invalid first measurement sequence.");
-        const { threadId, turnId, model, incomplete } = record;
+        const { threadId, turnId, model, incomplete } = stronger?.record ?? record;
         const measured = parseTokenUsage({ ...object(first.counts), threadId, turnId, model, incomplete });
-        saved.push({ sequence, counts: tokenCounts(measured) });
+        saved.push({ sequence, counts: tokenCounts(measured), ...(stronger ? { stronger } : {}) });
       }
       entries.push([key, saved]);
     }
@@ -167,14 +183,18 @@ export function totalTokenUsage(records: ModelTokenUsage[]): ModelTokenUsage[] {
   return [...models.values()];
 }
 
-function hasConflictingCounts(records: TokenCounts[]): boolean {
+function hasConflictingCounts(measurements: PositionedMeasurement[]): boolean {
   return tokenFields.some(key => {
     let known: number | null = null;
-    for (const record of records) {
-      const value = record[key];
-      if (value === null) continue;
-      if (known !== null && known !== value) return true;
-      known = value;
+    let varied = false;
+    for (const { preferred, position } of measurements) {
+      const current = preferred[key];
+      const initial = position[2]?.counts[key] ?? null;
+      if (current === null && initial === null) continue;
+      if (known !== null && (varied || (current !== null && current !== known) ||
+          (initial !== null && initial !== known))) return true;
+      known = current ?? initial;
+      varied = current !== null && initial !== null && current !== initial;
     }
     return false;
   });
@@ -185,7 +205,7 @@ export function selectTaskUsage(usage?: TaskUsageSource): {
   record: SelectedRecord;
   selectedReport: TokenUsageReport;
   selectedSequence: number;
-  measurements: Measurement[];
+  measurements: PositionedMeasurement[];
 }[] {
   const groups = new Map<string, PositionedMeasurement[]>();
   for (const [index, report] of (usage?.reports ?? []).entries()) {
@@ -194,36 +214,41 @@ export function selectTaskUsage(usage?: TaskUsageSource): {
       const group = groups.get(key) ?? [];
       if (!group.length) groups.set(key, group);
       const position: SavedPosition = usage?.measurementOrder?.[measurementKey(report, record)] ?? [index, 0];
-      group.push({ report, record, position });
+      const stronger = position[2]?.stronger;
+      group.push({
+        report, record, position,
+        preferred: stronger?.record ?? record,
+        preferredSequence: stronger?.sequence ?? report.sequence,
+      });
     }
   }
   return [...groups.values()].map(group => {
     if (group.length === 1) {
-      const { report, record } = group[0];
-      return { role: report.role ?? "unattributed", record, selectedReport: report, selectedSequence: report.sequence, measurements: group };
+      const { report, preferred, preferredSequence } = group[0];
+      return { role: report.role ?? "unattributed", record: preferred, selectedReport: report,
+        selectedSequence: preferredSequence, measurements: group };
     }
     group.sort((a, b) => a.position[0] - b.position[0] || a.position[1] - b.position[1]);
     const first = group[0];
-    const full = group.filter(({ record }) => !record.incomplete);
-    const confirmed = full.filter(({ record }) => record.dailyTerminal);
+    const full = group.filter(({ preferred }) => !preferred.incomplete);
+    const confirmed = full.filter(({ preferred }) => preferred.dailyTerminal);
     const comparable = confirmed.length ? confirmed : group;
-    const conflict = hasConflictingCounts(comparable.map(entry => entry.record)) ||
-      hasConflictingCounts(comparable.map(({ record, position }) => position[2]?.counts ?? record));
+    const conflict = hasConflictingCounts(comparable);
     let selected = confirmed[0] ?? full[0] ?? first;
     if (!full.length && !conflict) {
       const coverage = (record: TokenUsageRecord) => tokenFields.filter(key => record[key] !== null).length;
       // Use a real snapshot with more known counters, never a union of fields.
       for (const entry of group) {
-        if (coverage(entry.record) > coverage(selected.record)) selected = entry;
+        if (coverage(entry.preferred) > coverage(selected.preferred)) selected = entry;
       }
     }
     const firstMeasurement = conflict ? selected.position[2] : undefined;
-    const record: SelectedRecord = conflict ? { ...selected.record, ...firstMeasurement?.counts, conflict: true } : selected.record;
+    const record: SelectedRecord = conflict ? { ...selected.preferred, ...firstMeasurement?.counts, conflict: true } : selected.preferred;
     return {
       role: selected.report.role ?? "unattributed",
       record,
       selectedReport: selected.report,
-      selectedSequence: firstMeasurement?.sequence ?? selected.report.sequence,
+      selectedSequence: firstMeasurement?.sequence ?? selected.preferredSequence,
       measurements: group,
     };
   });
@@ -258,17 +283,29 @@ export function recordTokenUsage(task: Task, input: Record<string, unknown>): Ta
       const key = usageKey(record);
       const earlier = previousRecords.get(key);
       const positionKey = measurementKey(report, record);
-      if (!earlier || report.role !== previous.role || measurementPriority(earlier) !== measurementPriority(record)) {
+      const position = measurementOrder[positionKey] ?? [originalIndex, 0];
+      const first = position[2];
+      const preferred = first?.stronger?.record ?? earlier;
+      if (!preferred || report.role !== previous.role || measurementPriority(preferred) < measurementPriority(record)) {
         measurementOrder[positionKey] = [reportIndex, update];
+      } else if (measurementPriority(preferred) > measurementPriority(record)) {
+        if (!first?.stronger) {
+          measurementOrder[positionKey] = [position[0], position[1], {
+            sequence: first?.sequence ?? previous.sequence,
+            counts: first?.counts ?? tokenCounts(preferred),
+            stronger: { sequence: previous.sequence, record: preferred },
+          }];
+        }
       } else {
-        const position = measurementOrder[positionKey] ?? [originalIndex, 0];
         // Keep the first counters for conflict resolution. An empty checkpoint
         // carries no measurement, and the latest report remains available as received.
-        if (!position[2] && tokenFields.some(field => earlier[field] !== null) &&
-            tokenFields.some(field => earlier[field] !== record[field])) {
+        if (first?.stronger) {
+          measurementOrder[positionKey] = [position[0], position[1], { sequence: first.sequence, counts: first.counts }];
+        } else if (!first && tokenFields.some(field => preferred[field] !== null) &&
+            tokenFields.some(field => preferred[field] !== record[field])) {
           measurementOrder[positionKey] = [position[0], position[1], {
             sequence: previous.sequence,
-            counts: tokenCounts(earlier),
+            counts: tokenCounts(preferred),
           }];
         }
       }
@@ -303,8 +340,11 @@ function reviewMetrics(task: Task, selected: ReturnType<typeof selectTaskUsage>)
       return attempt ? [attempt] : [];
     });
     if (!candidates.length) continue;
-    const terminalTimes = new Set(measurements.flatMap(({ record }) =>
-      record.dailyTerminal && record.completedAt !== undefined ? [record.completedAt] : []));
+    const terminalTimes = new Set<number>();
+    for (const { record, preferred } of measurements) {
+      if (record.dailyTerminal && record.completedAt !== undefined) terminalTimes.add(record.completedAt);
+      if (preferred.dailyTerminal && preferred.completedAt !== undefined) terminalTimes.add(preferred.completedAt);
+    }
     let linked = candidates.length === 1 ? candidates[0] : undefined;
     if (candidates.length > 1) {
       for (const ended of terminalTimes) {
