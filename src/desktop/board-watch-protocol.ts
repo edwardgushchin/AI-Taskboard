@@ -3,12 +3,14 @@ import type { RuntimeEntry } from "./board-runtime.ts";
 import type { GitResult } from "../cli/git.ts";
 
 export const boardWatchRetryMs = 1500;
+export const boardWatchHandoffMs = 15_000;
 
 export type BoardWatchRequest =
   | { action: "subscribe"; id: number; project: string; profile?: string }
   | { action: "unsubscribe"; id: number };
 
 export type BoardWatchUpdate =
+  | { replace: true }
   | { id: number; snapshot?: string }
   | { id: number; runtime: RuntimeEntry[] };
 

@@ -1,16 +1,26 @@
 import { fork } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { boardWatchRetryMs } from "./board-watch-protocol.ts";
+import { boardWatchHandoffMs, boardWatchRetryMs } from "./board-watch-protocol.ts";
 import type { BoardWatchRequest, BoardWatchUpdate } from "./board-watch-protocol.ts";
 import type { RuntimeEntry } from "./board-runtime.ts";
 
 type Listener = (snapshot?: string, runtime?: RuntimeEntry[]) => void;
 
+type Successor = {
+  child: ChildProcess;
+  ready: boolean;
+  needsReplacement?: boolean;
+  deadline: NodeJS.Timeout;
+  pending: Set<number>;
+  updates: Map<number, { snapshot?: string; runtime?: RuntimeEntry[] }>;
+};
+
 export class BoardWatchProcess {
   private nextId = 0;
   private subscriptions = new Map<number, { project: string; profile?: string; receive: Listener }>();
   private child?: ChildProcess;
+  private successor?: Successor;
   private retry?: NodeJS.Timeout;
   private ready = false;
 
@@ -22,8 +32,11 @@ export class BoardWatchProcess {
 
     return () => {
       if (!this.subscriptions.delete(id)) return;
+      this.successor?.pending.delete(id);
+      this.successor?.updates.delete(id);
       if (this.subscriptions.size) {
         this.send({ action: "unsubscribe", id });
+        if (this.successor?.pending.size === 0) this.promote(this.successor);
         return;
       }
       clearTimeout(this.retry);
@@ -31,15 +44,22 @@ export class BoardWatchProcess {
       this.ready = false;
       const child = this.child;
       this.child = undefined;
+      const successor = this.clearSuccessor();
+      if (successor?.child.connected) successor.child.disconnect();
       if (child?.connected) child.disconnect();
     };
   }
 
   private send(request: BoardWatchRequest) {
-    const child = this.child;
-    if (this.ready && child?.connected) {
+    if (this.successor && request.action === "subscribe") this.successor.pending.add(request.id);
+    if (this.ready && this.child) this.sendTo(this.child, request);
+    if (this.successor?.ready) this.sendTo(this.successor.child, request);
+  }
+
+  private sendTo(child: ChildProcess, request: BoardWatchRequest) {
+    if (child.connected) {
       child.send(request, error => {
-        if (error && this.child === child && child.connected) child.disconnect();
+        if (error && child.connected) child.disconnect();
       });
     }
   }
@@ -58,7 +78,29 @@ export class BoardWatchProcess {
     });
   }
 
-  private launch() {
+  private clearSuccessor() {
+    const successor = this.successor;
+    this.successor = undefined;
+    clearTimeout(successor?.deadline);
+    return successor;
+  }
+
+  private promote(successor: Successor) {
+    if (this.successor !== successor) return;
+    this.clearSuccessor();
+    const previous = this.child;
+    this.child = successor.child;
+    this.ready = successor.ready;
+    if (previous?.connected) previous.disconnect();
+    for (const [id, { snapshot, runtime }] of successor.updates) {
+      const receive = this.subscriptions.get(id)?.receive;
+      if (runtime) receive?.(undefined, runtime);
+      if (snapshot !== undefined) receive?.(snapshot);
+    }
+    if (successor.needsReplacement && this.child === successor.child) this.launch(true);
+  }
+
+  private launch(replacing = false) {
     let child: ChildProcess;
     try {
       child = fork(fileURLToPath(new URL("./board-watch-broker.ts", import.meta.url)), [], {
@@ -69,21 +111,51 @@ export class BoardWatchProcess {
         windowsHide: true,
       });
     } catch {
-      this.reconnect();
+      if (replacing && this.child?.connected) this.child.disconnect();
+      else this.reconnect();
       return;
     }
-    this.child = child;
+    if (replacing) {
+      const successor: Successor = {
+        child, ready: false,
+        deadline: setTimeout(() => this.promote(successor), boardWatchHandoffMs),
+        pending: new Set(this.subscriptions.keys()),
+        updates: new Map(),
+      };
+      this.successor = successor;
+    } else {
+      this.child = child;
+    }
     child.once("spawn", () => {
-      if (this.child !== child) {
+      if (this.child === child) this.ready = true;
+      else if (this.successor?.child === child) this.successor.ready = true;
+      else {
         if (child.connected) child.disconnect();
         return;
       }
-      this.ready = true;
       for (const [id, { project, profile }] of this.subscriptions) {
-        this.send({ action: "subscribe", id, project, profile });
+        this.sendTo(child, { action: "subscribe", id, project, profile });
       }
     });
     child.on("message", (update: BoardWatchUpdate) => {
+      if ("replace" in update) {
+        if (this.child === child && !this.successor) this.launch(true);
+        else if (this.successor?.child === child) this.successor.needsReplacement = true;
+        return;
+      }
+      const successor = this.successor;
+      if (successor?.child === child && this.subscriptions.has(update.id)) {
+        const buffered = successor.updates.get(update.id) ?? {};
+        if ("runtime" in update) {
+          buffered.runtime = update.runtime;
+        } else if (update.snapshot !== undefined) {
+          buffered.snapshot = update.snapshot;
+          successor.pending.delete(update.id);
+        }
+        successor.updates.set(update.id, buffered);
+        if (!successor.pending.size) this.promote(successor);
+        return;
+      }
       if (this.child !== child) return;
       const receive = this.subscriptions.get(update.id)?.receive;
       if ("runtime" in update) receive?.(undefined, update.runtime);
@@ -93,7 +165,14 @@ export class BoardWatchProcess {
       console.warn("Board watch process failed:", error.message);
     });
     child.once("close", () => {
-      if (this.child === child) this.reconnect();
+      if (this.successor?.child === child) {
+        this.clearSuccessor();
+        // Retire the stalled process even if preparing its replacement failed.
+        if (this.child?.connected) this.child.disconnect();
+      } else if (this.child === child) {
+        if (this.successor) this.promote(this.successor);
+        else this.reconnect();
+      }
     });
   }
 }

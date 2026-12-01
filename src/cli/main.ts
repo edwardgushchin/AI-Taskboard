@@ -530,7 +530,7 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
       .map(([id, card]) => [id, card.usageVersion])))) : undefined;
     return { ok: true, data: { ...board, gitInfo, cleanedTasks: [...cleanedTasks], cardUsageStamp, worklogMigrationIssue } };
   };
-  let previous: string;
+  let previous: string | undefined;
   let refreshTimer: NodeJS.Timeout | undefined;
   let interval: NodeJS.Timeout | undefined;
   const watchers: FSWatcher[] = [];
@@ -604,15 +604,14 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
   };
   try {
     observeGit();
-    const first = read(true);
+    read(true);
     await refreshGitInfo();
-    previous = JSON.stringify({ ...first, data: { ...first.data, gitInfo } });
-    publish(previous);
-    refreshRuntime?.();
     observe(location.directory, name => name === "board.json" || Boolean(refreshRuntime && name === "runtime.json"));
     observe(join(location.directory, "tasks"), name => /^T-[0-9]{4,}\.json$/.test(name));
     interval = setInterval(refresh, 1500, true);
-    if (gitChanged) schedule(true);
+    // The first snapshot is also the successor's readiness signal. Catch up on
+    // writes made while Git was starting after installing the file watchers.
+    refresh(false);
   } catch (error) {
     stop();
     throw error;

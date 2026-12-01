@@ -6,6 +6,8 @@ import type { BoardWatchGitResult, BoardWatchRequest, BoardWatchUpdate, BoardWat
 
 const subscriptions = new Map<number, () => Promise<void>>();
 const retiring = new Set<Promise<void>>();
+let stuckWorker = false;
+let shuttingDown = false;
 
 function retire(operation: Promise<void>) {
   retiring.add(operation);
@@ -13,7 +15,25 @@ function retire(operation: Promise<void>) {
 }
 
 function publish(update: BoardWatchUpdate) {
-  process.send?.(update, () => {});
+  if (process.connected) process.send?.(update, () => {});
+}
+
+async function terminate(worker: Worker) {
+  let timeout: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      worker.terminate(),
+      new Promise<void>(resolve => {
+        timeout = setTimeout(() => {
+          if (!stuckWorker) publish({ replace: true });
+          stuckWorker = true;
+          resolve();
+        }, boardWatchRetryMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 function observe(id: number, project: string, profile?: string) {
@@ -123,7 +143,7 @@ function observe(id: number, project: string, profile?: string) {
     worker = undefined;
     // The broker owns the Git children even when their worker cannot handle messages.
     await cancelGit();
-    if (active) void active.terminate();
+    if (active) await terminate(active);
   };
 }
 
@@ -138,11 +158,14 @@ process.on("message", (data: BoardWatchRequest) => {
 });
 
 async function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
   for (const stop of subscriptions.values()) retire(stop());
   subscriptions.clear();
   await Promise.allSettled([...retiring]);
-  // A worker blocked in a filesystem call can outlive a termination request.
-  // Once the Git children are reaped, the broker can release all remaining isolates.
+  // Process termination releases a worker blocked inside a system call. The
+  // broker has already reaped the Git processes it owns.
+  if (stuckWorker) process.kill(process.pid, "SIGKILL");
   process.exit(0);
 }
 
