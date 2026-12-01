@@ -130,6 +130,7 @@ interface WindowState {
   closing?: boolean;
   inTray?: boolean;
   ready?: Promise<void>;
+  rendererReady?: Promise<boolean>;
   restoring: boolean;
   restoredActive?: ProjectTab;
   lastFrame?: Buffer;
@@ -808,23 +809,38 @@ async function openProject(current: ProjectTab, project: string, create: false |
   await loadProject(owner, state, project, create);
 }
 
-function loadProject(owner: WindowState, state: ProjectTab, project: string, create: false | "agent" | "manual" = false): Promise<void> {
-  const pending = readProject(owner, state, project, create).finally(() => {
+function loadProject(owner: WindowState, state: ProjectTab, project: string, create: false | "agent" | "manual" = false,
+  waitForRenderer = false): Promise<void> {
+  const pending = readProject(owner, state, project, create, waitForRenderer).finally(() => {
     if (state.pendingLoad === pending) state.pendingLoad = undefined;
   });
   state.pendingLoad = pending;
   return pending;
 }
 
-async function readProject(owner: WindowState, state: ProjectTab, project: string, create: false | "agent" | "manual"): Promise<void> {
+async function readProject(owner: WindowState, state: ProjectTab, project: string, create: false | "agent" | "manual",
+  waitForRenderer: boolean): Promise<void> {
   const selection = ++state.selection;
+  const rendererReady = owner.rendererReady;
+  const current = () => state.selection === selection && !owner.window.isDestroyed() && owner.tabs.includes(state);
   state.project = project;
   state.error = undefined;
   state.loading = true;
+  if (waitForRenderer && rendererReady) {
+    const loaded = await rendererReady;
+    if (!current()) return;
+    if (!loaded) {
+      state.loading = false;
+      return;
+    }
+  }
   const result = existsSync(project) ? await callCli<Board>(project, [create ? "init" : "list", "--compact"], create ? { git: create !== "manual", boardType: create } : undefined)
     : cliFailure("PROJECT_UNAVAILABLE", t("ui.the_folder_is_unavailable_a85a1dc3"));
-  if (state.selection !== selection || owner.window.isDestroyed() || !owner.tabs.includes(state)) return;
+  // Reading a snapshot can overlap HTML. Binding starts watchers and agent work.
+  const canBind = !rendererReady || await rendererReady;
+  if (!current()) return;
   state.loading = false;
+  if (!canBind) return;
   if (result.ok) {
     const duplicate = owner.tabs.find(tab => tab !== state && tab.project &&
       projectIdentity(tab.project) === projectIdentity(result.data.project));
@@ -1148,7 +1164,10 @@ function createWindow(initial: string[] = [], selected?: string): WindowState {
     state.lastFrame = undefined;
   });
   window.webContents.on("did-finish-load", () => {
-    if (!state.restoring) send(state.active);
+    if (!state.restoring) {
+      state.rendererReady = undefined;
+      send(state.active);
+    }
   });
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   window.webContents.on("will-navigate", event => event.preventDefault());
@@ -1173,14 +1192,26 @@ function createWindow(initial: string[] = [], selected?: string): WindowState {
     if (state.inTray) syncTrayMenu();
     saveSession();
   });
-  state.ready = window.loadFile(fileURLToPath(html)).then(async () => {
+  const rendererReady = window.loadFile(fileURLToPath(html)).then(() => true, error => {
+    if (!window.isDestroyed()) console.error(error);
+    return false;
+  }).then(loaded => {
     state.restoring = false;
-    send(state.active);
-    await Promise.all(state.tabs.filter(tab => tab.project).map(tab => loadProject(state, tab, tab.project!)));
-    saveSession();
-  }).finally(() => {
-    state.restoring = false;
-    send(state.active);
+    if (loaded) {
+      state.rendererReady = undefined;
+      send(state.active);
+    }
+    return loaded;
+  });
+  state.rendererReady = rendererReady;
+  // Keep the saved active tab on the critical path. Start background CLI processes after navigation.
+  const projects = state.tabs.flatMap(tab => {
+    if (!tab.project) return [];
+    const background = tab !== state.active;
+    return [loadProject(state, tab, tab.project, false, background)];
+  });
+  state.ready = Promise.all([rendererReady, ...projects]).then(() => {
+    if (!window.isDestroyed()) saveSession();
   });
   return state;
 }
