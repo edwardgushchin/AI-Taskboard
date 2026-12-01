@@ -40,7 +40,8 @@ async function boardFromRollout(thread: Thread, prefix: Buffer) {
   } finally {
     await file.close();
   }
-  if (length > rolloutPrefixBytes && prefix[rolloutPrefixBytes] !== 0x0a) {
+  const truncated = length > rolloutPrefixBytes && prefix[rolloutPrefixBytes] !== 0x0a;
+  if (truncated) {
     // Only the line crossing the byte limit is incomplete. Keep real EOF lines without LF.
     length = prefix.lastIndexOf(0x0a, rolloutPrefixBytes - 1) + 1;
   }
@@ -75,29 +76,36 @@ async function boardFromRollout(thread: Thread, prefix: Buffer) {
     // User-role response items can contain generated context before the first actual input.
     if (userEvent) return;
   }
-  if (!verified) throw new Error("The local Codex session header is unavailable.");
+  if (!verified && !truncated) throw new Error("The local Codex session header is unavailable.");
 }
 
 export async function discoverBudgetBoards(now: number,
   pageFor: (archived: boolean, cursor: string | null) => Promise<ThreadPage>,
-  hasCharge: (project: string, threadId: string) => boolean,
-  register: (project: string) => void) {
+  hasCharge: (project: string, threadId: string) => boolean | { unverified: Error },
+  register: (project: string) => void,
+  reportIssue?: (issue: { threadId: string; project?: string; path?: string | null; error: unknown }) => void) {
   const { startsAt } = dailyWindow(now);
   const found = new Set<string>();
   const byCwd = new Map<string, string | undefined>();
   let rolloutPrefix: Buffer | undefined;
   let complete = true;
-  function confirm(project: string | undefined, id: string) {
+  function incomplete(thread: Thread, error: unknown, project?: string) {
+    complete = false;
+    reportIssue?.({ threadId: thread.id, project, path: thread.path, error });
+  }
+  function confirm(project: string | undefined, thread: Thread) {
     if (!project) return false;
     try {
-      if (!hasCharge(project, id)) return false;
+      const charge = hasCharge(project, thread.id);
+      if (!charge) return false;
       if (!found.has(project)) {
         register(project);
         found.add(project);
       }
+      if (typeof charge === "object") incomplete(thread, charge.unverified, project);
       return true;
-    } catch {
-      complete = false;
+    } catch (error) {
+      incomplete(thread, error, project);
       return false;
     }
   }
@@ -114,11 +122,15 @@ export async function discoverBudgetBoards(now: number,
           if (!byCwd.has(cwd)) byCwd.set(cwd, boardWithUsage(cwd));
           // An executor can work in another board's tree. Verify this thread before
           // relying on the matching directory, even when its board is already registered.
-          if (confirm(byCwd.get(cwd), id)) continue;
+          const cwdBoard = byCwd.get(cwd);
+          // An unreadable candidate journal also leaves the import pending, but
+          // the initial request may still identify a different board to import.
+          if (confirm(cwdBoard, thread)) continue;
           rolloutPrefix ??= Buffer.allocUnsafe(rolloutPrefixBytes + 1);
-          confirm(await boardFromRollout(thread, rolloutPrefix), id);
-        } catch {
-          complete = false;
+          const rolloutBoard = await boardFromRollout(thread, rolloutPrefix);
+          if (rolloutBoard !== cwdBoard) confirm(rolloutBoard, thread);
+        } catch (error) {
+          incomplete(thread, error);
         }
       }
       const last = page.data.at(-1);
