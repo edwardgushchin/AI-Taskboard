@@ -27,7 +27,9 @@ const planQuestionBaseline = process.argv.includes("--expect-plan-question-gap")
 const recoveryOnly = process.argv.includes("--recovery-only");
 const defaultRun = !live && !creationOnly && !revisionOnly && !approvalOnly && !handoffOnly && !planOnly;
 const hidden = defaultRun || planOnly;
-const timeout = clarificationComparison ? 1200000 : planOnly || defaultRun ? 480000 : 240000;
+// Recovery restores the board several times and materializes the fixture through
+// real CLI calls. Keep the per-transition deadlines inside the outer watchdog.
+const timeout = clarificationComparison ? 1200000 : recoveryOnly ? 720000 : planOnly || defaultRun ? 480000 : 240000;
 const { scratch, artifacts } = await electronCheck(import.meta.url, "draft-discussion", timeout,
   live || creationOnly || revisionOnly || handoffOnly || planPrimaryOnly || planBaseline || planQuestionBaseline
     ? [[]] : defaultRun ? [["--first-pass"], ["--restart"], ["--legacy-restart"], ["--close-recovery"]]
@@ -2183,8 +2185,10 @@ try {
     assert.equal(existsSync(immutable), false);
     check("An exhausted budget allows verification and result application while new turns still wait");
     globalThis.draftFixtureLimits({ quota: false, budget: false });
-    await waitReady(report.next);
-    await waitReady(report.notStarted);
+    for (const id of [report.next, report.notStarted]) {
+      await waitReady(id);
+      console.log("Queue resumed after removing launch limits: " + id);
+    }
     assert.ok(recoveryCalls.some(call => call.method === "thread/resume" && call.threadId === emptyReference.threadId));
     const retries = calls.filter(call => call.context.task.id === report.notStarted);
     assert.equal(retries.length, 1);
