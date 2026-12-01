@@ -63,15 +63,50 @@ type QueuedTurn = {
 const taskProfile = "ai-taskboard";
 const instructions = new URL("./agent-instructions/", import.meta.url);
 
-function executorInstructions() {
+export function executorInstructions(cliLaunch = taskboardCliLaunch(bundled, entry)) {
   const readInstructions = (name: string) => readFileSync(new URL(name + ".md", instructions), "utf8").trim();
   return boardAgentInstructions("executor", [
     "AI Taskboard has already started this card and assigned its working directory. Read the current card, then work in that directory. Pass --project with the board root in every CLI invocation. After a restart use the current TEMP for disposable files; the previous run's temporary directory has been retired.",
     "If a provider MCP tool is missing, use task_tool_request with server, tool and a reason. The manager discovers tools with provider_tools and saves an assignment with task_tool_grant. Assignments apply on the next task run. Keep working on independent steps. If the missing tool prevents further work on a required step, record that blocker and the condition for resuming.",
     checkWaitInstructions,
-    readInstructions("executor").replace("__AI_TASKBOARD_CLI__", () => JSON.stringify(taskboardCliLaunch(bundled, entry))),
+    readInstructions("executor").replace("__AI_TASKBOARD_CLI__", () => JSON.stringify(cliLaunch)),
     readInstructions("task-writing"),
   ].join("\n\n"));
+}
+
+const requestTool = {
+  name: "task_tool_request", description: "Request a missing provider MCP tool for this task. The manager receives a question. Assignment requires a restarted task run; provider permissions still apply.",
+  inputSchema: {
+    type: "object",
+    properties: { server: { type: "string" }, tool: { type: "string" }, reason: { type: "string" } },
+    required: ["server", "tool", "reason"],
+    additionalProperties: false,
+  },
+};
+const accessTool = {
+  name: "task_request_executor_access",
+  description: "Request full host access for the current execution. Describe the required operation and the sandbox error. " +
+    "For a network operation, include the source without credentials and why the operation needs host access. " +
+    "On approval the board applies access and continues the same work automatically.",
+  inputSchema: {
+    type: "object",
+    properties: { reason: { type: "string", minLength: 1, maxLength: 3000 } },
+    required: ["reason"],
+    additionalProperties: false,
+  },
+};
+export function executorContextTools({ recurring = false, requestAccess = false } = {}) {
+  const tools = [
+    worklogTool, checkWaitTool, requestTool, executorResultTool, githubReadTool,
+    milestonesListTool, githubCreateMilestoneTool, githubSetMilestoneDueTool, ...executorExpertTools,
+  ];
+  if (recurring) tools.push(recurringChildTool);
+  if (requestAccess) tools.push(accessTool);
+  return tools;
+}
+
+export function executorReviewModeInstructions(mode: ReturnType<typeof boardReviewMode>) {
+  return "\nCurrent board reviewMode: " + mode + ". Read settings again if it changes.";
 }
 
 function gitAccessPaths(cwd: string, branch: string): string[] {
@@ -221,7 +256,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     (skills.length ? "\n" + skills.join("\n\n") : "") +
     (plan ? "\n" + leadInstructions + "\nAssigned work plan: " + JSON.stringify(plan) : "") +
     (task.expertStage ? "\nAssigned stage: " + JSON.stringify(task.expertStage) + ". Read team_inbox for prerequisite results and peer questions. Produce the declared outputs before submitting." : "") +
-    (task.schedule ? "\n" + recurringChildTool.description : "") + "\nCurrent board reviewMode: " + boardReviewMode(settings.data) + ". Read settings again if it changes.";
+    (task.schedule ? "\n" + recurringChildTool.description : "") + executorReviewModeInstructions(boardReviewMode(settings.data));
   const worklog = boardWorklog(project, "executor", task.id);
   const readOnlyWorktrees = [join(boardData, "expert-work"), join(boardData, "worktrees"), join(dirname(boardData), ".taskboard-worktrees"), join(dirname(boardData), isolatedWorktreesDirectory)].filter(existsSync);
   const isolatedRoot = join(dirname(boardData), isolatedWorktreesDirectory);
@@ -229,23 +264,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     if (runDirectory === isolatedRoot) throw new Error("Choose an individual worktree, not the shared worktree directory.");
     directory(isolatedRoot, true);
   }
-  const requestTool = { name: "task_tool_request", description: "Request a missing provider MCP tool for this task. The manager receives a question. Assignment requires a restarted task run; provider permissions still apply.",
-    inputSchema: { type: "object", properties: { server: { type: "string" }, tool: { type: "string" }, reason: { type: "string" } }, required: ["server", "tool", "reason"], additionalProperties: false } };
-  const accessTool = {
-    name: "task_request_executor_access",
-    description: "Request full host access for the current execution. Describe the required operation and the sandbox error. " +
-      "For a network operation, include the source without credentials and why the operation needs host access. " +
-      "On approval the board applies access and continues the same work automatically.",
-    inputSchema: {
-      type: "object",
-      properties: { reason: { type: "string", minLength: 1, maxLength: 3000 } },
-      required: ["reason"],
-      additionalProperties: false,
-    },
-  };
-  const tools = [worklogTool, checkWaitTool, requestTool, executorResultTool, githubReadTool, milestonesListTool, githubCreateMilestoneTool, githubSetMilestoneDueTool, ...executorExpertTools];
-  if (task.schedule) tools.push(recurringChildTool);
-  if (desktopProfile && !fullAccess) tools.push(accessTool);
+  const tools = executorContextTools({ recurring: Boolean(task.schedule), requestAccess: Boolean(desktopProfile && !fullAccess) });
   let accessDecision: { reason: string; result: Promise<CliReply>; reconsidered: boolean } | undefined;
   let accessChange: "approved" | "ready" | "switching" | undefined;
   let guiEvidence: ReturnType<typeof windowsGuiEvidence> | undefined;

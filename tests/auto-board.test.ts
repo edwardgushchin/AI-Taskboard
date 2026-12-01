@@ -7,11 +7,11 @@ import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { createAgentSlots } from "../src/desktop/agent-limits.ts";
-import { reviewSkillActionIssue } from "../src/cli/expert-team.ts";
 import { launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
 import { matchesQueuedExecutor, type RuntimeEntry } from "../src/desktop/board-runtime.ts";
 import { pendingReviewApprovals } from "../src/desktop/automation-delivery.ts";
 import { reviewsAcceptanceRepair, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer } from "../src/cli/model.ts";
+import { reviewSkillActionIssue } from "../src/cli/expert-team.ts";
 
 const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), "utf8");
 const parsed = ts.createSourceFile("main.ts", source, ts.ScriptTarget.Latest, true);
@@ -46,7 +46,8 @@ function fixture(mode = "human") {
     subscriptions: new Map([["project", watch]]), closingProjects: new Set(), boardWorkRequests: managers, boardRequests: dialogues,
     backgroundManagerRequests: new Map(), boardGoalResumes: new Map(), chatRuns: new Set(),
     isManual, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
-    taskReviewMode, taskReviewModeVersion, reviewsAcceptanceRepair, usesIndependentReviewer, reviewSkillActionIssue,
+    taskReviewMode, taskReviewModeVersion, reviewsAcceptanceRepair, usesIndependentReviewer,
+    reviewSkillActionIssue,
     currentActiveGoal: () => undefined,
     agentSlots: { ...slots, entries: () => queued },
     matchesQueuedExecutor, queuedRecoveryDelay: new Set(), projectIdentity: (path: string) => path,

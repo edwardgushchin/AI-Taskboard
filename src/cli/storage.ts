@@ -505,10 +505,16 @@ export class BoardStore {
     if (!taskIdPattern.test(id) || !Object.hasOwn(this.index.tasks, id)) {
       throw new TaskboardError("TASK_NOT_FOUND", "Unknown task " + id + ".", { id });
     }
+    return this.readIndexedCard(id, this.cardPath(id));
+  }
+
+  private readIndexedCard(id: string, path: string): Task {
     try {
-      const task = this.readCardFile(id);
+      const task = this.readCardFile(id, path);
       // This storage upgrade leaves the plan epoch and card revision intact.
-      if (lockedStores.has(this) && migrateImplicitWorkflow(task)) this.save(task);
+      if (lockedStores.has(this) && migrateImplicitWorkflow(task)) {
+        writeJson(path, task);
+      }
       return task;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
@@ -518,15 +524,16 @@ export class BoardStore {
     }
   }
 
-  *indexedCardStats() {
+  *indexedCards() {
     const ids = Object.keys(this.index.tasks);
     if (!ids.length) return;
     const directory = this.subdirectory("tasks");
     // readIndex has already validated the IDs and their paths.
     for (const id of ids) {
-      const file = requireRegular(join(directory, id + ".json"));
+      const path = join(directory, id + ".json");
+      const file = requireRegular(path);
       if (!file) throw missingTaskFile(id);
-      yield [id, file] as const;
+      yield [id, file, () => this.readIndexedCard(id, path)] as const;
     }
   }
 
@@ -535,8 +542,8 @@ export class BoardStore {
     return join(this.subdirectory("tasks"), id + ".json");
   }
 
-  private readCardFile(id: string): Task {
-    return validateCard(readJson(this.cardPath(id)), id);
+  private readCardFile(id: string, path = this.cardPath(id)): Task {
+    return validateCard(readJson(path), id);
   }
 
   save(task: Task): Task {
