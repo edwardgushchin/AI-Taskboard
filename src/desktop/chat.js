@@ -980,24 +980,37 @@ function repeatsLegacyManagerQuestion(text, managerQuestions) {
   const asksManagerInEnglish = /^(?:ask|check with) (?:the )?manager\b/iu;
   const managerRequest = /^менеджер[,:]\s*(?:пожалуйста[,\s]+)?(?:подтверди(?:те)?|уточни(?:те)?|скажи(?:те)?|сообщи(?:те)?|проверь(?:те)?|согласуй(?:те)?)(?![\p{L}\p{N}_])/iu;
   const managerRequestInEnglish = /^(?:dear )?manager[,:]\s*(?:please[,\s]+)?(?:confirm|clarify|tell|check|approve)\b/iu;
-  const managerAddress = /^(?:менеджер|(?:dear )?manager)[,:]/iu;
+  const managerAddress = /^(?:менеджер|(?:dear )?manager)([,:])/iu;
   const ownerAddress = /^(?:владелец|(?:dear )?owner)[,:]/iu;
   const waitingForManager = /^(?:жду ответа менеджера|waiting for (?:the )?manager\b)/iu;
+  const listMarker = /^(?:[-+*]|\d{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?/u;
   let explicitlyAddressesOwner = false;
-  for (const line of unquoted.split(/\r?\n/u)) {
-    const waiting = managerQuestions.length > 0 && waitingForManager.test(line.trimStart());
+  let addressee;
+  for (const rawLine of unquoted.split(/\r?\n/u)) {
+    const content = rawLine.trimStart();
+    const marker = listMarker.exec(content);
+    if (!content || marker) {
+      addressee = undefined;
+    }
+    const line = marker ? content.slice(marker[0].length) : content;
+    const waiting = managerQuestions.length > 0 && waitingForManager.test(line);
     for (const part of line.split(/(?<=[.!?。！？])\s+/u)) {
       const sentence = part.trim();
       if (ownerAddress.test(sentence)) {
         explicitlyAddressesOwner = true;
-        continue;
+        addressee = "owner";
+      }
+      const manager = managerAddress.exec(sentence);
+      // A comma starts an address. A colon can introduce a report about the manager.
+      if (manager?.[1] === ",") {
+        addressee = "manager";
       }
       const question = /[?？]$/u.test(sentence);
       if (managerRequest.test(sentence) || managerRequestInEnglish.test(sentence) ||
-          (question && managerAddress.test(sentence))) {
+          (question && (manager || addressee === "manager"))) {
         return true;
       }
-      if (managerQuestions.length && ((question && waiting) ||
+      if (addressee !== "owner" && managerQuestions.length && ((question && waiting) ||
           asksManager.test(sentence) || asksManagerInEnglish.test(sentence))) {
         return true;
       }
