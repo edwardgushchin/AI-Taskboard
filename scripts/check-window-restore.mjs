@@ -32,6 +32,7 @@ const requested = process.argv.slice(sampleOption + 1, sampleOption + 4);
 const selectedPhases = sampleOption === -1 ? phases : phases.filter(phase =>
   phase.every((value, index) => value === requested[index]));
 assert.ok(selectedPhases.length, "Use --sample <base|current> <1|3> <0|1|2>.");
+if (!process.versions.electron) process.env.TASKBOARD_RESTORE_FIXTURE_NODE = process.execPath;
 const { scratch } = await electronCheck(import.meta.url, "window-restore", 240_000, selectedPhases);
 const [version, count, repeat] = process.argv.slice(-3);
 const require = createRequire(import.meta.url);
@@ -47,10 +48,10 @@ app.disableHardwareAcceleration();
 app.requestSingleInstanceLock = () => true;
 
 function cli(project, args, input) {
-  const child = spawnSync(process.execPath, [
+  const child = spawnSync(process.env.TASKBOARD_RESTORE_FIXTURE_NODE, [
     "--disable-warning=ExperimentalWarning", join(root, "src/cli/main.ts"), "--project", project, "--json", ...args, "--stdin",
   ], {
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1", GIT_CEILING_DIRECTORIES: scratch },
+    env: process.env,
     encoding: "utf8", input: JSON.stringify(input), windowsHide: true,
   });
   assert.equal(child.status, 0, child.stdout || child.stderr || child.error?.message);
