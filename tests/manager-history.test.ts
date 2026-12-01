@@ -632,6 +632,35 @@ test("legacy unread arrays migrate when a later reply is read", t => {
   assert.equal(saved.through.at, 2);
 });
 
+test("legacy receipts use the position of a visible reply absent from unread", async t => {
+  const reply = (id: string) => ({
+    id, type: "agentMessage", title: "", text: id, phase: "final_answer", status: "completed",
+  } as const);
+  for (const preparation of ["direct", "unknown first", "background normalization"]) {
+    await t.test(preparation, async t => {
+      const project = fixture(t);
+      const path = join(project, ".tasks", "manager-unread.json");
+      for (const [time, id] of [[1, "earlier"], [2, "visible"], [3, "newer"]] as const) {
+        saveManagerHistory(project, time, randomUUID(), { lane: "chat", items: [reply(id)] });
+      }
+      writeJson(path, preparation === "background normalization"
+        ? ["earlier", "newer"]
+        : { unread: ["earlier", "newer"], dialogueOnly: true });
+      if (preparation === "unknown first") {
+        assert.equal(await backgroundManagerUnread(project, ["unknown"]), false);
+      }
+      if (preparation === "background normalization") {
+        assert.equal(await backgroundManagerUnread(project), true);
+      }
+      assert.equal(await backgroundManagerUnread(project, ["visible"]), true);
+      assert.deepEqual(managerUnreadSnapshot(project), ["newer"]);
+      const saved = JSON.parse(readFileSync(path, "utf8"));
+      assert.equal(saved.through.at, 2);
+      assert.deepEqual(Object.keys(saved.positions), ["newer"]);
+    });
+  }
+});
+
 test("board snapshots normalize legacy unread markers without losing the read position", async t => {
   const project = fixture(t);
   const path = join(project, ".tasks", "manager-unread.json");

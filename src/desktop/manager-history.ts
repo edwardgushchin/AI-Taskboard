@@ -215,11 +215,13 @@ function incomingPositions(file: string, run: Run, visit: (id: string, position:
   }
 }
 
-function scanUnreadHistory(folder: string, state: UnreadState, cancelled?: () => boolean): UnreadState | undefined {
+function scanUnreadHistory(
+  folder: string, state: UnreadState, requested: Map<string, ReadPosition | undefined>, cancelled?: () => boolean,
+): UnreadState | undefined {
   const positions = new Map<string, ReadPosition>();
   const candidates = new Set(state.unread);
   const filter = state.dialogueOnly ? undefined : legacyUnreadFilter(state.unread);
-  if (candidates.size && exists(folder)) {
+  if ((candidates.size || requested.size) && exists(folder)) {
     directory(folder);
     const entries = opendirSync(folder);
     try {
@@ -230,8 +232,14 @@ function scanUnreadHistory(folder: string, state: UnreadState, cancelled?: () =>
         const run = readJson(join(folder, file)) as Run;
         filter?.visit(file, run);
         incomingPositions(file, run, (id, position) => {
-          const previous = positions.get(id);
-          if (candidates.has(id) && (!previous || previous.file <= file)) positions.set(id, position);
+          if (candidates.has(id)) {
+            const previous = positions.get(id);
+            if (!previous || previous.file <= file) positions.set(id, position);
+          }
+          if (requested.has(id)) {
+            const previous = requested.get(id);
+            if (!previous || previous.file <= file) requested.set(id, position);
+          }
         });
       }
     } finally {
@@ -262,7 +270,7 @@ function resolvePendingHistory(folder: string, state: UnreadState) {
 }
 
 // The desktop calls this in a worker. The legacy walk holds no writer lock and
-// retains only positions for unread replies, with one history file parsed at a time.
+// retains positions for unread replies and the requested IDs, one file at a time.
 export function readManagerMessages(project: string, ids: string[]) {
   return changeReadPosition(project, ids, false);
 }
@@ -278,7 +286,8 @@ function changeReadPosition(project: string, ids: string[], normalize: boolean, 
   const needsScan = state.positions === undefined && (!normalize || state.dialogueOnly !== true);
   const archiveTime = () => lstatSync(folder, { bigint: true, throwIfNoEntry: false })?.mtimeNs;
   const before = needsScan ? archiveTime() : undefined;
-  const migrated = needsScan ? scanUnreadHistory(folder, state, cancelled) : undefined;
+  const legacyRequested = needsScan ? new Map<string, ReadPosition | undefined>(ids.map(id => [id, undefined])) : undefined;
+  const migrated = legacyRequested && scanUnreadHistory(folder, state, legacyRequested, cancelled);
   if (cancelled?.()) return false;
   const observed = new Set(state.unread);
   return withRuntimeLock(board, () => {
@@ -288,21 +297,21 @@ function changeReadPosition(project: string, ids: string[], normalize: boolean, 
       throw new TaskboardError("BOARD_BUSY", "Manager history changed. Retry shortly.");
     }
     if (normalize) {
-      if (migrated) persistManagerUnread(project, migrated);
+      if (migrated) {
+        // The first receipt still needs to locate visible replies without unread markers.
+        if (!migrated.through && migrated.unread.length) delete migrated.positions;
+        persistManagerUnread(project, migrated);
+      }
       return true;
     }
     const source = migrated ?? current;
-    // Only a reply currently marked unread by this board can advance its cursor.
     const unreadIds = new Set(source.unread);
     const requested = ids.filter(id => observed.has(id) && unreadIds.has(id));
-    if (!requested.length) {
-      if (migrated) persistManagerUnread(project, migrated);
-      return Boolean(migrated && migrated.unread.length !== current.unread.length);
-    }
+    if (!migrated && !requested.length) return false;
     const positions = resolvePendingHistory(folder, source);
     let through = source.through;
-    for (const id of requested) {
-      const position = positions.get(id);
+    const visiblePositions = legacyRequested?.values() ?? requested.map(id => positions.get(id));
+    for (const position of visiblePositions) {
       if (position && (!through || comparePosition(position, through) > 0)) through = position;
     }
     const unread = source.unread.filter(id => {
@@ -313,7 +322,12 @@ function changeReadPosition(project: string, ids: string[], normalize: boolean, 
     });
     const changed = unread.length !== source.unread.length || through !== source.through;
     if (changed || migrated) {
-      persistManagerUnread(project, { unread, through, dialogueOnly: true, positions: Object.fromEntries(positions) });
+      persistManagerUnread(project, {
+        unread,
+        through,
+        dialogueOnly: true,
+        positions: migrated && !through && unread.length ? undefined : Object.fromEntries(positions),
+      });
     }
     return changed || Boolean(migrated && migrated.unread.length !== current.unread.length);
   }, 0);
