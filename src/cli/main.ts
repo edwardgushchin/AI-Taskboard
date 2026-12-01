@@ -42,7 +42,7 @@ import packageInfo from "../../package.json" with { type: "json" };
 import { grantTaskTool, requestTaskTool } from "./task-tools.ts";
 import { recoverTestData } from "./test-recovery.ts";
 import { expertContext, expertSkill, listExperts, migrateExperts, readExpert, saveExpert } from "./experts.ts";
-import { approvalRequirements, claimTeamMailNotification, createExpertPlan, expertStagesStatus, planNewTask, reassessExpertPlan, requireApprovalPlan, requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, requireIndependentReviewResults, reviewDecisionSequence, sendTeamMessage, taskExpertPhase, teamInbox, updateExpertStage } from "./expert-team.ts";
+import { approvalRequirements, claimTeamMailNotification, createExpertPlan, expertStagesStatus, planNewTask, reassessExpertPlan, requireApprovalPlan, requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, requireIndependentReviewResults, requireReviewSkillActions, reviewDecisionSequence, sendTeamMessage, taskExpertPhase, teamInbox, updateExpertStage } from "./expert-team.ts";
 import { syncTaskStatusNotices } from "../desktop/manager-history.ts";
 import { syncSettingsNotices } from "../desktop/settings-notices.ts";
 import { cachedTaskLimits, readProfileTaskLimits, savedDefaults } from "../desktop/agent-limits.ts";
@@ -1093,6 +1093,7 @@ function run(
         return missingStages ? { ...receipt, reviewStagePause: { targetHead, missingStages } } : receipt;
       };
       const independentResult = () => {
+        requireReviewSkillActions(task, store.index.settings);
         try {
           requireIndependentReviewResults(task, targetHead, input.reviewAttempt);
         } catch (error) {

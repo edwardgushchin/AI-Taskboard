@@ -816,7 +816,7 @@ export function boardActions(project: string, attachments: { path: string; name:
         }
         const prior = reviewReports.get(id);
         const previousRead = reviewSnapshots.get(id);
-        const review = await callCli<TaskReview & { expertPlanPending?: true;
+        const review = await callCli<TaskReview & { expertPlanPending?: true; reviewSkillActionIssue?: string;
           settings: { reviewMode: ReviewMode; reviewModeVersion?: number; reviewer?: BoardSettings["reviewer"] } }>(
           project, ["review", id], { compact: true, includeReviewerSettings: true,
             previousTargetHead: prior?.targetHead ?? undefined, previousSubmitted: prior?.submitted });
@@ -831,7 +831,8 @@ export function boardActions(project: string, attachments: { path: string; name:
           reviewerApproved: Boolean(data.reviewerApproval),
         });
         const reviewerRunning = usesIndependentReviewer(data.reviewMode) && (isReviewRunning?.(id) ?? false);
-        if (reviewerRunning || !reviewRunner || !usesIndependentReviewer(data.reviewMode) || data.stale || data.expertPlanPending ||
+        if (reviewerRunning || !reviewRunner || !usesIndependentReviewer(data.reviewMode) || data.stale ||
+            data.expertPlanPending || data.reviewSkillActionIssue ||
             data.reviewNoted || (data.reviewStagePause && !reviewRunner.resumeStagePause) ||
             data.reviewerApproval?.targetHead === targetHead) {
           const current = { ...data, targetChangesSinceApproval: data.reviewerApproval ? targetChangesSinceReview : undefined,
