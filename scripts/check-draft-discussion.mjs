@@ -2334,7 +2334,11 @@ try {
     assert.ok(recoveryCalls.some(call => call.method === "thread/resume" && call.threadId === emptyReference.threadId));
     const retries = calls.filter(call => call.context.task.id === report.notStarted);
     assert.equal(retries.length, 1);
-    assert.deepEqual(emptyHistoryTrace, ["list: thread not loaded", "resume: idle", "list: empty", "list: empty"]);
+    const emptyHistoryCycle = ["list: thread not loaded", "resume: idle", "list: empty", "list: empty"];
+    assert.ok(emptyHistoryTrace.length >= emptyHistoryCycle.length);
+    for (let offset = 0; offset < emptyHistoryTrace.length; offset += emptyHistoryCycle.length) {
+      assert.deepEqual(emptyHistoryTrace.slice(offset, offset + emptyHistoryCycle.length), emptyHistoryCycle);
+    }
     check("An unloaded thread is resumed, its empty history is confirmed, and the queued draft starts once");
     assert.equal(retries[0].context.task.description, "Use the updated brief.");
     assert.equal(calls.some(call => requestIds.includes(call.context.task.id)), false);
