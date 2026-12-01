@@ -125,6 +125,7 @@
   "worklog.migration_incomplete": "Migracja Worklog jest niekompletna. Zweryfikowana historia jest dostępna. Sprawdź {source}. {message}",
   "worklog.migration_filename": "Nie rozpoznano nazwy pliku Worklog.",
   "worklog.migration_format": "Plik nie ma obsługiwanego formatu Worklog.",
+  "worklog.migration_boundary": "Nie udało się jednoznacznie przypisać wszystkich znaczników Worklog do wpisów. Zachowano plik źródłowy.",
   "worklog.migration_checksum": "Suma kontrolna kopii zapasowej nie zgadza się z SHA-256 w nazwie pliku.",
   "worklog.migration_conflict": "Data lub tekst wpisu {id} różnią się.",
   "worklog.migration_failed": "Etap migracji zakończył się błędem. Otwórz ponownie tablicę, aby ponowić migrację.",
