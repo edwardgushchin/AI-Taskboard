@@ -3068,39 +3068,61 @@ function addToGoalPoint(objective: string, point: string, addition: string) {
   if (matches.length !== 1) return;
   const start = matches[0];
   const next = topLevel[topLevel.indexOf(start) + 1];
-  const body = objective.slice(start.index, next?.index).trimEnd();
+  const block = objective.slice(start.index, next?.index);
+  // An unindented paragraph after a blank line is outside the list item.
+  const paragraph = [...block.matchAll(/\r?\n[ \t]*\r?\n([ \t]*)(?=\S)/gu)]
+    .find(match => match[1].length < start[0].length);
+  const body = block.slice(0, paragraph?.index).trimEnd();
   if (body.slice(start[0].length).includes(addition)) return objective;
   const end = start.index + body.length;
   return objective.slice(0, end) + " " + addition + objective.slice(end);
 }
 
-function namesGoalDirection(reference: string, direction: string) {
-  const words = (text: string): string[] => text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
-  const named = words(reference);
-  if (named.length < 2) return false;
-  const phrase = " " + named.join(" ") + " ";
-  if ((" " + words(direction).join(" ") + " ").includes(phrase)) return true;
-
-  const condition = /(?:^|\s)(?:при|когда|если)\s+([^,.;!?]+)/iu;
-  const namedCondition = condition.exec(reference);
-  const actualCondition = condition.exec(direction);
-  if (!namedCondition || !actualCondition) return false;
-
+function goalDirectionTerms(text: string) {
   const inflection = /(?:ами|ями|ого|его|ыми|ими|ах|ях|ых|их|ам|ям|ой|ый|ий|ом|ем|[аеиоуыэюя])$/u;
-  const normalize = (word: string) => word.length > 4 ? word.replace(inflection, "") : word;
-  const namedTerms = words(namedCondition[1]);
-  const terms = (clause: string[]) => clause
-    .filter(word => word !== "все" || namedTerms.includes("все")).map(normalize).sort().join(" ");
-  if (!namedTerms.length || terms(namedTerms) !== terms(words(actualCondition[1]))) return false;
+  return (text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).map(word => {
+    const stem = word.length > 4 ? word.replace(inflection, "") : word;
+    return ["резерв", "запас", "количеств"].includes(stem) ? "резерв" : stem;
+  });
+}
 
-  const subject = words(reference.slice(0, namedCondition.index)).map(normalize);
-  const actualSubject = direction.slice(0, actualCondition.index) + " " +
-    direction.slice(actualCondition.index + actualCondition[0].length);
-  const actualTerms = words(actualSubject).map(normalize);
-  // In a reserve instruction the owner can also name the required quantity.
-  const reserveTerms = ["резерв", "запас", "количеств"];
-  return subject.length > 0 && subject.every(term =>
-    actualTerms.includes(term) || (reserveTerms.includes(term) && reserveTerms.some(word => actualTerms.includes(word))));
+function goalDirectionClauses(text: string) {
+  const marker = /(?:^|[\s,])(?:даже\s+)?(?:при|когда|если|только(?=\s+по))\s+/iu.exec(text);
+  if (!marker) return { subject: text, condition: "" };
+  const start = marker.index + marker[0].length;
+  const tail = text.slice(start);
+  if (marker.index === 0 && !/^(?:даже\s+)?только/iu.test(marker[0])) {
+    // A leading condition can precede the instruction after a comma.
+    const instruction = /,\s*(?=(?:нужно|надо|долж(?:ен|на|но|ны)|следует|необходимо|поддерживай|обеспечь|пополняй|сохраняй)\s)/iu.exec(tail);
+    if (instruction) {
+      return { subject: tail.slice(instruction.index + instruction[0].length), condition: tail.slice(0, instruction.index) };
+    }
+  }
+  const condition = /^\s*только/iu.test(marker[0]) ? "только " + tail : tail;
+  return { subject: text.slice(0, marker.index), condition };
+}
+
+function namesGoalDirection(reference: string, direction: string) {
+  const named = goalDirectionClauses(reference);
+  const actual = goalDirectionClauses(direction);
+  const subject = goalDirectionTerms(named.subject);
+  const actualSubject = goalDirectionTerms(actual.subject);
+  if (!subject.length) return false;
+  if (!named.condition) {
+    const phrase = " " + subject.join(" ") + " ";
+    return subject.length > 1 && (" " + actualSubject.join(" ") + " ").includes(phrase);
+  }
+  const qualifierBoundary = /,|\s+(?=(?:только|исключительно|кроме)\s)/iu;
+  const [first, ...qualifiers] = named.condition.split(qualifierBoundary);
+  const [actualFirst, ...actualQualifiers] = actual.condition.split(qualifierBoundary);
+  const primary = goalDirectionTerms(first);
+  const actualPrimary = goalDirectionTerms(actualFirst).filter(term => term !== "все" || primary.includes("все"));
+  if (!primary.length || primary.length !== actualPrimary.length) return false;
+  const samePrimary = primary.join(" ") === actualPrimary.join(" ") ||
+    (primary.length === 2 && primary[0] === actualPrimary[1] && primary[1] === actualPrimary[0]);
+  return samePrimary &&
+    goalDirectionTerms(qualifiers.join(",")).join(" ") === goalDirectionTerms(actualQualifiers.join(",")).join(" ") &&
+    subject.every(term => actualSubject.includes(term));
 }
 
 function contextualGoalEdit(request: string, sources: readonly (GoalEditSource | undefined)[],
@@ -3110,13 +3132,14 @@ function contextualGoalEdit(request: string, sources: readonly (GoalEditSource |
   const target = /^(?:(?:сам|сохран[её]нный)\s+)?(?:текст\s+(?:текущей\s+)?цели|(?:текущую\s+)?цель)(?=$|[\s,.!…])/iu
     .exec(request.slice(save[0].length));
   if (!target) return;
-  const imperative = /^(?:поддерживай|обеспечь|пополняй|сохраняй|добавь|укажи)(?=\s)/iu;
+  const standing = /(?:^|\s)(?:поддержива(?:й|ть)|обеспеч(?:ь|ить)|пополня(?:й|ть)|сохраня(?:й|ть))(?=\s)/iu;
+  const obligation = /(?:^|\s)(?:нужно|надо|долж(?:ен|на|но|ны)|следует|необходимо)(?=\s)/iu;
+  const ongoing = (text: string) => standing.test(text) ||
+    (obligation.test(text) && Boolean(goalDirectionClauses(text).condition));
   const eligible = (source: GoalEditSource | undefined): source is GoalEditSource =>
     source?.goalId === goalId && source.dialogueId === dialogueId &&
     !/(?:^|\n)\s*[>\x60~«"'“]|[?？]/u.test(source.text) &&
-    (Boolean(parseOwnerGoalEdit(source.text)) ||
-      /(?:^|\s)(?:нужно|надо|долж(?:ен|на|но|ны)|следует|необходимо)(?=\s)/iu.test(source.text) ||
-      imperative.test(source.text));
+    (Boolean(parseOwnerGoalEdit(source.text)) || obligation.test(source.text) || ongoing(source.text));
   const rest = request.slice(save[0].length + target[0].length).trim().replace(/^[,.]\s*|[.!…]+$/gu, "");
   const reference = /^(?:(?:с уч[её]том|добавив|внеси|с)\s+)?(?:правк(?:у|и|ой)\s+|указани[яе]\s+)?(?:про|о|об|насч[её]т)\s+(.+)$/iu.exec(rest)?.[1];
   if (reference) {
@@ -3126,7 +3149,17 @@ function contextualGoalEdit(request: string, sources: readonly (GoalEditSource |
   }
   if (rest && !/^(?:а\s+не\s+передава(?:ть|й)\s+(?:это|сообщение)\s+(?:ходу\s+)?цели|с\s+этой\s+правкой)$/iu.test(rest)) return;
   const previous = sources.at(-1);
-  if (eligible(previous) && (rest || imperative.test(previous.text) || parseOwnerGoalEdit(previous.text))) return previous;
+  if (!eligible(previous)) return;
+  if (parseOwnerGoalEdit(previous.text)) return previous;
+  if (!ongoing(previous.text)) return;
+  const prior = sources.slice(0, -1).findLast(source => eligible(source) && ongoing(source.text));
+  if (prior) {
+    const before = goalDirectionTerms(goalDirectionClauses(prior.text).subject);
+    const after = goalDirectionTerms(goalDirectionClauses(previous.text).subject);
+    if (!after.some(term => term.length > 3 && before.includes(term) &&
+      !/^(?:поддержив|обеспеч|пополня|сохраня|нужн|надо|долж)/u.test(term))) return;
+  }
+  return previous;
 }
 
 function objectiveForGoalDirection(objective: string, direction: string) {
