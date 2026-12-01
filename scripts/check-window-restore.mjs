@@ -13,9 +13,14 @@ const sourceUrl = new URL("../src/desktop/main.ts", import.meta.url);
 const root = fileURLToPath(new URL("../", import.meta.url));
 const baseline = "20db2f9a7745e068e4729c7197bca3ff307a9fc3";
 const pilot = process.argv.includes("--pilot");
+const closeOnly = process.argv.includes("--close-before-response");
 const sampleOption = process.argv.indexOf("--sample");
-const phases = pilot ? [["current", "1", "0"]] : [];
-if (!pilot) {
+const phases = [];
+if (closeOnly) {
+  phases.push(["current", "3", "0"]);
+} else if (pilot) {
+  phases.push(["current", "1", "0"]);
+} else {
   for (let repeat = 0; repeat < 3; repeat++) {
     for (const count of [1, 3]) {
       const versions = repeat % 2 ? ["current", "base"] : ["base", "current"];
@@ -185,6 +190,17 @@ async function run() {
     return app.getAppMetrics().map(({ pid, type, memory }) => ({ pid, type, privateBytesKiB: memory.privateBytes }));
   }
   const first = [...api.windowStates.values()][0];
+  if (closeOnly) {
+    const released = releaseWindow(first, false, true);
+    mark("window-closed");
+    await released;
+    const closedAt = events.findIndex(({ event }) => event === "window-closed");
+    const late = events.slice(closedAt + 1).filter(({ event, ok }) => event === "list-finish" && ok);
+    assert.deepEqual(late.map(({ tab }) => tab), [basename(selected)]);
+    assert.equal(events.filter(({ event }) => event === "list-start").length, 1);
+    console.log(JSON.stringify({ version, count: Number(count), mode: "close-before-response", events }));
+    return;
+  }
   await measure(first, "cold");
   const memory = [await releaseWindow(first, false)];
   for (let cycle = 1; cycle < cycles; cycle++) {
@@ -198,19 +214,6 @@ async function run() {
     version, count: Number(count), repeat: Number(repeat), releasedCycles: cycles,
     windows: 0, renderers: 0, subscriptions: 0, watcherPids: 0, memory,
   }));
-  if (version === "current" && cycles === 8) {
-    epoch = performance.now();
-    events = [];
-    const state = api.createWindow(projects, selected);
-    const released = releaseWindow(state, false, true);
-    mark("window-closed");
-    await released;
-    const closedAt = events.findIndex(({ event }) => event === "window-closed");
-    const late = events.slice(closedAt + 1).filter(({ event, ok }) => event === "list-finish" && ok);
-    assert.deepEqual(late.map(({ tab }) => tab), [basename(selected)]);
-    assert.equal(events.filter(({ event }) => event === "list-start").length, 1);
-    console.log(JSON.stringify({ version, count: Number(count), mode: "close-before-response", events }));
-  }
 }
 
 void run().then(() => app.exit(0), error => {
