@@ -23,7 +23,13 @@ export type ReviewDecisionTiming = { lockWaitMs: number; verificationMs: number 
 type ReviewTiming = { submissionSequence: number; startedAtMs: number; durationMs: number; decisionTiming?: ReviewDecisionTiming };
 export type TokenUsageReport = { id: string; sequence: number; records: TokenUsageRecord[]; role?: TaskUsageRole; reviewTiming?: ReviewTiming };
 type StrongerMeasurement = { sequence: number; record: TokenUsageRecord };
-type FirstMeasurement = { sequence: number; counts: TokenCounts; stronger?: StrongerMeasurement };
+type CountEvidence = Partial<Record<keyof TokenCounts, number[]>>;
+type FirstMeasurement = {
+  sequence: number;
+  counts: TokenCounts;
+  stronger?: StrongerMeasurement;
+  evidence?: CountEvidence;
+};
 type SavedPosition = [reportIndex: number, update: number, firstMeasurement?: FirstMeasurement];
 export type TaskTokenUsage = {
   reports: TokenUsageReport[];
@@ -89,6 +95,23 @@ function measurementPriority(record: TokenUsageRecord): number {
   return record.dailyTerminal ? 2 : 1;
 }
 
+function parseCountEvidence(value: unknown): CountEvidence {
+  const evidence = object(value);
+  const parsed: CountEvidence = {};
+  for (const field of tokenFields) {
+    if (!Object.hasOwn(evidence, field)) continue;
+    const counts = evidence[field];
+    if (!Array.isArray(counts) || counts.length < 1 || counts.length > 2) {
+      throw new TaskboardError("INVALID_INPUT", "Invalid measurement evidence.");
+    }
+    parsed[field] = counts.map(count => number(count, field, 0));
+  }
+  if (Object.keys(parsed).length !== Object.keys(evidence).length) {
+    throw new TaskboardError("INVALID_INPUT", "Invalid measurement evidence.");
+  }
+  return parsed;
+}
+
 export function parseMeasurementOrder(value: unknown, reports: TokenUsageReport[]) {
   const positions = object(value);
   const entries: [string, SavedPosition][] = [];
@@ -123,7 +146,13 @@ export function parseMeasurementOrder(value: unknown, reports: TokenUsageReport[
         if (sequence >= report.sequence) throw new TaskboardError("INVALID_INPUT", "Invalid first measurement sequence.");
         const { threadId, turnId, model, incomplete } = stronger?.record ?? record;
         const measured = parseTokenUsage({ ...object(first.counts), threadId, turnId, model, incomplete });
-        saved.push({ sequence, counts: tokenCounts(measured), ...(stronger ? { stronger } : {}) });
+        const evidence = first.evidence === undefined ? undefined : parseCountEvidence(first.evidence);
+        saved.push({
+          sequence,
+          counts: tokenCounts(measured),
+          ...(stronger ? { stronger } : {}),
+          ...(evidence ? { evidence } : {}),
+        });
       }
       entries.push([key, saved]);
     }
@@ -185,19 +214,35 @@ export function totalTokenUsage(records: ModelTokenUsage[]): ModelTokenUsage[] {
 
 function hasConflictingCounts(measurements: PositionedMeasurement[]): boolean {
   return tokenFields.some(key => {
-    let known: number | null = null;
+    let known: number | undefined;
     let varied = false;
     for (const { preferred, position } of measurements) {
-      const current = preferred[key];
-      const initial = position[2]?.counts[key] ?? null;
-      if (current === null && initial === null) continue;
-      if (known !== null && (varied || (current !== null && current !== known) ||
-          (initial !== null && initial !== known))) return true;
-      known = current ?? initial;
-      varied = current !== null && initial !== null && current !== initial;
+      const first = position[2];
+      const counts = [preferred[key], first?.counts[key] ?? null, ...(first?.evidence?.[key] ?? [])]
+        .filter(count => count !== null);
+      const current = counts[0];
+      if (current === undefined) continue;
+      if (known !== undefined && (varied || counts.some(count => count !== known))) return true;
+      known = current;
+      varied = counts.some(count => count !== current);
     }
     return false;
   });
+}
+
+function retainMeasurementEvidence(first: FirstMeasurement, previous: TokenUsageRecord): CountEvidence | undefined {
+  const evidence: CountEvidence = { ...first.evidence };
+  for (const field of tokenFields) {
+    const count = previous[field];
+    if (count === null || count === first.counts[field]) continue;
+    const alternatives = evidence[field] ?? [];
+    // Two distinct values establish a disagreement with any known value in another package.
+    const limit = first.counts[field] === null ? 2 : 1;
+    if (alternatives.length < limit && !alternatives.includes(count)) {
+      evidence[field] = [...alternatives, count];
+    }
+  }
+  return Object.keys(evidence).length ? evidence : undefined;
 }
 
 export function selectTaskUsage(usage?: TaskUsageSource): {
@@ -291,21 +336,23 @@ export function recordTokenUsage(task: Task, input: Record<string, unknown>): Ta
       } else if (measurementPriority(preferred) > measurementPriority(record)) {
         if (!first?.stronger) {
           measurementOrder[positionKey] = [position[0], position[1], {
-            sequence: first?.sequence ?? previous.sequence,
-            counts: first?.counts ?? tokenCounts(preferred),
+            ...(first ?? { sequence: previous.sequence, counts: tokenCounts(preferred) }),
             stronger: { sequence: previous.sequence, record: preferred },
           }];
         }
       } else {
         // Keep the first counters for conflict resolution. An empty checkpoint
         // carries no measurement, and the latest report remains available as received.
-        if (first?.stronger) {
-          measurementOrder[positionKey] = [position[0], position[1], { sequence: first.sequence, counts: first.counts }];
-        } else if (!first && tokenFields.some(field => preferred[field] !== null) &&
-            tokenFields.some(field => preferred[field] !== record[field])) {
+        const changed = tokenFields.some(field => preferred[field] !== record[field]);
+        const initial = first ?? (changed && tokenFields.some(field => preferred[field] !== null)
+          ? { sequence: previous.sequence, counts: tokenCounts(preferred) }
+          : undefined);
+        if (initial && (changed || first?.stronger)) {
+          const evidence = retainMeasurementEvidence(initial, preferred);
           measurementOrder[positionKey] = [position[0], position[1], {
-            sequence: previous.sequence,
-            counts: tokenCounts(preferred),
+            sequence: initial.sequence,
+            counts: initial.counts,
+            ...(evidence ? { evidence } : {}),
           }];
         }
       }

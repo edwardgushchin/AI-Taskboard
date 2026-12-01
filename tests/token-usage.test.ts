@@ -292,6 +292,47 @@ test("a replay keeps conflict with a measurement first supplied by enrichment", 
   assert.deepEqual(taskMetrics(task).tokens, expected);
 });
 
+test("replaying either enriched report preserves the first partial counts and conflict", () => {
+  for (const replayInto of ["first", "other"]) {
+    const first: TokenUsageRecord = {
+      ...counts(100, 20),
+      threadId: "root",
+      turnId: "turn",
+      model: "model-a",
+      incomplete: true,
+      totalTokens: null,
+    };
+    const enriched = { ...first, totalTokens: 120 };
+    const other = { ...first, inputTokens: null };
+    const conflicting = { ...other, inputTokens: 90, totalTokens: 110 };
+    let task = createTask("T-0001", { title: "Enriched reports replay in both directions" });
+    const save = (id: string, sequence: number, record: TokenUsageRecord) => {
+      task = recordTokenUsage(task, { id, sequence, role: "executor", records: [record] });
+      task = validateCard(JSON.parse(JSON.stringify(task)), task.id);
+    };
+    save("first", 1, first);
+    save("first", 2, enriched);
+    save("other", 1, other);
+    save("other", 2, conflicting);
+    const expected = taskMetrics(task).tokens;
+    assert.equal(expected.total, null);
+    assert.equal(expected.byRole.executor[0].inputTokens, 100);
+    assert.equal(expected.conflict, true);
+
+    const replay = replayInto === "first" ? conflicting : enriched;
+    save(replayInto, 3, replay);
+    save(replayInto, 4, replay);
+    assert.deepEqual(taskMetrics(task).tokens, expected, replayInto);
+    const raw = task.tokenUsage?.reports.find(report => report.id === replayInto);
+    assert.equal(raw?.records[0].inputTokens, replay.inputTokens);
+
+    save("terminal", 1, { ...enriched, incomplete: false, dailyTerminal: true });
+    const resolved = taskMetrics(task).tokens;
+    assert.equal(resolved.total, 120, replayInto);
+    assert.equal(resolved.conflict, undefined, replayInto);
+  }
+});
+
 test("partial replays preserve a previously saved full measurement and its priority", () => {
   for (const terminal of [false, true]) {
     const complete = {

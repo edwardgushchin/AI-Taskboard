@@ -13,7 +13,12 @@ import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-dra
 import { electronCheck } from "./electron-check.mjs";
 
 const usageAttributionOnly = process.argv.includes("--usage-attribution-only");
-const phases = usageAttributionOnly ? [[]] : [[], ["--restart-recent"], ["--restart-evicted"]];
+const legacyProfileOnly = process.argv.includes("--legacy-profile-only");
+const phases = usageAttributionOnly
+  ? [[]]
+  : legacyProfileOnly
+    ? [[], ["--legacy-profile-restart"]]
+    : [[], ["--restart-recent"], ["--restart-evicted"], ["--legacy-profile-only"], ["--legacy-profile-restart"]];
 const { scratch, artifacts } = await electronCheck(import.meta.url, "statistics-ipc", 240_000, phases);
 const root = new URL("../", import.meta.url);
 const sourceUrl = new URL("src/desktop/main.ts", root);
@@ -39,6 +44,8 @@ if (!existsSync(modules)) {
 
 const restartRecent = process.argv.includes("--restart-recent");
 const restartEvicted = process.argv.includes("--restart-evicted");
+const restartLegacy = process.argv.includes("--legacy-profile-restart");
+const legacyNames = ["legacy-recent", "legacy-evicted", "legacy-missing"];
 const verifySource = process.argv.includes("--verify-source");
 const projectPath = join(scratch, "statistics");
 const secondPath = join(scratch, "second");
@@ -97,6 +104,39 @@ function savedProjectUsage(project) {
   return saved.find(row => row.path === project)?.usage;
 }
 
+function prepareLegacyProfile() {
+  function legacyProject(name, total) {
+    const path = testBoard(name);
+    const task = cli(path, ["create"], plannedDraft({ title: "Previous-version statistics fixture" }));
+    const record = tokens("legacy-model", total, total - 20);
+    for (const id of ["first", "repeat"]) {
+      cli(path, ["token-usage", task.id], { id, sequence: 1, role: "executor", records: [record] });
+    }
+    const corrected = cli(path, ["project-usage"]);
+    assert.equal(corrected.total, total);
+    const duplicateModel = { ...corrected.byModel[0] };
+    for (const field of ["totalTokens", "inputTokens", "outputTokens", "cachedInputTokens",
+      "cacheWriteInputTokens", "reasoningOutputTokens"]) {
+      duplicateModel[field] *= 2;
+    }
+    const usage = {
+      ...corrected,
+      total: total * 2,
+      byModel: [duplicateModel],
+      byRole: { ...corrected.byRole, executor: [duplicateModel] },
+    };
+    return { path, name, usage, unavailable: false };
+  }
+  const [recentName, evictedName, missingName] = legacyNames;
+  const recent = legacyProject(recentName, 100);
+  const evicted = legacyProject(evictedName, 75);
+  const missing = { ...recent, path: join(scratch, missingName), name: missingName };
+  writeFileSync(usageFile, JSON.stringify([recent, evicted, missing]));
+  mkdirSync(dirname(recentFile), { recursive: true });
+  writeFileSync(recentFile, JSON.stringify([recent.path]));
+  return { recent, evicted, missing };
+}
+
 function nextWindow() {
   return new Promise(resolve => app.once("browser-window-created", (_event, window) => {
     window.webContents.setBackgroundThrottling(false);
@@ -125,6 +165,7 @@ async function capture(window) {
 }
 
 async function check() {
+  const legacy = legacyProfileOnly && !restartLegacy ? prepareLegacyProfile() : undefined;
   const source = readFileSync(sourceUrl, "utf8")
     .replaceAll("import.meta.url", JSON.stringify(sourceUrl.href))
     .replace(/from "(\.\.?\/[^"\n]+)"/g, (_match, path) => "from " + JSON.stringify(new URL(path, sourceUrl).href));
@@ -163,6 +204,48 @@ async function check() {
   const knownTotal = "document.querySelector('#project-statistics > h3 + p')";
   const retry = "document.querySelector('#project-statistics + button')";
   const title = "document.getElementById('sheet-title').textContent";
+
+  if (restartLegacy) {
+    const data = await readApplication();
+    assert.equal(data.total, 250);
+    assert.deepEqual(data.projects.map(row => [row.name, row.total, row.open, row.unavailable]), [
+      [legacyNames[0], 100, false, false],
+      [legacyNames[1], 75, false, false],
+      [legacyNames[2], 75, false, false],
+    ]);
+    assert.equal(cli(join(scratch, legacyNames[0]), ["project-usage"]).total, 150);
+    console.log("The next startup retried the unavailable legacy entry and kept current-version snapshots");
+    return;
+  }
+
+  if (legacy) {
+    const before = legacy.recent.usage.total + legacy.evicted.usage.total + legacy.missing.usage.total;
+    assert.equal(before, 550);
+    const data = await readApplication();
+    assert.equal(data.total, 375);
+    assert.equal(data.byModel[0].totalTokens, 375);
+    assert.equal(data.byRole.executor[0].inputTokens, 295);
+    assert.equal(data.projects.length, 3);
+    for (const [project, total, unavailable] of [
+      [legacy.recent, 100, false],
+      [legacy.evicted, 75, false],
+      [legacy.missing, 200, true],
+    ]) {
+      const row = data.projects.find(entry => entry.path === project.path);
+      assert.equal(row?.total, total, project.name);
+      assert.equal(row.open, false, project.name);
+      assert.equal(row.unavailable, unavailable, project.name);
+      assert.equal(savedProjectUsage(project.path)?.total, total, project.name);
+    }
+    await openStatistics();
+    await waitFor(`${title} === ${JSON.stringify(applicationTitle)} && ${knownTotal}?.textContent === "375"`);
+    cli(legacy.recent.path, ["manager-usage"], {
+      id: managerId, sequence: 1, records: [tokens("legacy-model", 50, 30)],
+    });
+    renameSync(legacy.evicted.path, legacy.missing.path);
+    console.log("Previous-version profile refreshed closed projects, including the evicted project");
+    return;
+  }
 
   if (restartRecent || restartEvicted) {
     const data = await readApplication();
@@ -203,9 +286,9 @@ async function check() {
   const project = testBoard("statistics");
   const archived = cli(project, ["create"], plannedDraft({ title: "Archived statistics fixture" }));
   const archivedReport = tokens("fixture-large", 120, 100);
-  cli(project, ["token-usage", archived.id], {
-    id: "archived", sequence: 1, role: "executor", records: [archivedReport],
-  });
+  for (const id of ["archived", "archived-replay"]) {
+    cli(project, ["token-usage", archived.id], { id, sequence: 1, role: "executor", records: [archivedReport] });
+  }
   cli(project, ["cancel", archived.id], { reason: "Fixture", actor: "user" });
   assert.deepEqual(cli(project, ["archive", "cancelled"]).archived, [archived.id]);
 

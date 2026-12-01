@@ -11,9 +11,12 @@ type SavedProject = {
   path: string;
   name: string;
   usage?: ProjectUsage;
+  usageVersion?: number;
   unavailable: boolean;
 };
 
+// Bump when the rules for aggregating project usage change.
+const usageVersion = 1;
 const projectKey = (path: string) => process.platform === "win32" ? path.toLowerCase() : path;
 
 export class ApplicationUsage {
@@ -32,11 +35,24 @@ export class ApplicationUsage {
   }
 
   async importRecent(boards: ReadonlyMap<string, string>) {
-    const missing = [...boards].filter(([path]) => !this.projects.has(projectKey(path)));
-    await Promise.all(missing.map(([path, name]) => {
+    const requests = new Map<string, { path: string; name: string }>();
+    for (const entry of this.projects.values()) {
+      if ((entry.usageVersion ?? 0) < usageVersion) {
+        requests.set(projectKey(entry.path), { path: entry.path, name: entry.name });
+      }
+    }
+    for (const [path, name] of boards) {
+      if (this.projects.has(projectKey(path))) continue;
       const canonical = projectPath(path);
-      if (!this.projects.has(projectKey(canonical))) return this.refresh(canonical, name);
-    }));
+      const key = projectKey(canonical);
+      if (!this.projects.has(key)) requests.set(key, { path: canonical, name });
+    }
+    const entries = [...requests.values()];
+    // A profile may have collected far more projects than the recent list holds.
+    const batchSize = 4;
+    for (let offset = 0; offset < entries.length; offset += batchSize) {
+      await Promise.all(entries.slice(offset, offset + batchSize).map(({ path, name }) => this.refresh(path, name)));
+    }
   }
 
   refresh(path: string, name?: string, afterPending = false): Promise<void> {
@@ -60,6 +76,7 @@ export class ApplicationUsage {
       path,
       name: name?.trim() || previous?.name || basename(path) || path,
       usage: result?.ok ? result.data : previous?.usage,
+      usageVersion: result?.ok ? usageVersion : previous?.usageVersion,
       unavailable: !result?.ok,
     };
     if (JSON.stringify(previous) === JSON.stringify(entry)) return;
