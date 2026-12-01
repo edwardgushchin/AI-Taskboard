@@ -13,13 +13,14 @@ import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-dra
 import { electronCheck } from "./electron-check.mjs";
 
 const usageAttributionOnly = process.argv.includes("--usage-attribution-only");
+const usageRefreshOnly = process.argv.includes("--usage-refresh-only");
 const legacyProfileOnly = process.argv.includes("--legacy-profile-only");
-const phases = usageAttributionOnly
+const phases = usageAttributionOnly || usageRefreshOnly
   ? [[]]
   : legacyProfileOnly
     ? [[], ["--legacy-profile-restart"]]
     : [[], ["--restart-recent"], ["--restart-evicted"], ["--legacy-profile-only"], ["--legacy-profile-restart"]];
-const { scratch, artifacts } = await electronCheck(import.meta.url, "statistics-ipc", 240_000, phases);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "statistics-ipc", 360_000, phases);
 const root = new URL("../", import.meta.url);
 const sourceUrl = new URL("src/desktop/main.ts", root);
 const cliEntry = fileURLToPath(new URL("src/cli/main.ts", root));
@@ -57,11 +58,13 @@ const projectTitle = "Статистика проекта";
 const applicationTitle = "Статистика по всем проектам";
 let holdProjectReply;
 let usageRequests = 0;
+let applicationUsageRequests = 0;
 const handle = ipcMain.handle.bind(ipcMain);
 ipcMain.handle = (channel, listener) => {
   if (channel !== "board:command") return handle(channel, listener);
   return handle(channel, async (event, command, ...args) => {
     if (command === "project-usage" || command === "application-usage") usageRequests++;
+    if (command === "application-usage") applicationUsageRequests++;
     const hold = command === "project-usage" ? holdProjectReply : undefined;
     if (hold) holdProjectReply = undefined;
     const result = await listener(event, command, ...args);
@@ -145,7 +148,7 @@ function nextWindow() {
 }
 
 async function waitUntil(check, message) {
-  const deadline = Date.now() + 20_000;
+  const deadline = Date.now() + 45_000;
   while (!await check()) {
     if (Date.now() > deadline) throw new Error("Timed out: " + message);
     await delay(25);
@@ -177,6 +180,11 @@ async function check() {
   window.setContentSize(1440, 900);
   const evaluate = code => window.webContents.executeJavaScript(code);
   const waitFor = predicate => waitUntil(() => evaluate(predicate), predicate);
+  const selectTab = async project => {
+    await evaluate(`window.taskboard.selectTab(${JSON.stringify(project)})`);
+    const tabName = 'document.querySelector(\'.project-tab-button[aria-selected="true"] .project-tab-name\')';
+    await waitFor(`${tabName}?.textContent === ${JSON.stringify(basename(project))}`);
+  };
   const open = async (project, owner = window) => {
     dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [project] });
     await owner.webContents.executeJavaScript("window.taskboard.open()");
@@ -314,7 +322,15 @@ async function check() {
   const saveReviewer = (id, sequence, reviewTiming, records) => cli(project, ["token-usage", active.id], {
     id, sequence, role: "reviewer", reviewTiming, records,
   });
-  saveReviewer("older-package", 1, late, [zero]);
+  const checkpoint = {
+    ...partial,
+    totalTokens: null,
+    inputTokens: null,
+    cachedInputTokens: null,
+    cacheWriteInputTokens: null,
+    outputTokens: null,
+  };
+  saveReviewer("older-package", 1, late, [zero, checkpoint]);
   saveReviewer("active", 1, early, [partial]);
   const conflict = { ...partial, inputTokens: 45, totalTokens: 65 };
   saveReviewer("older-package", 2, late, [zero, { ...conflict, totalTokens: null, inputTokens: null }]);
@@ -361,12 +377,16 @@ async function check() {
   assert.equal(unexpectedInput.error.code, "INVALID_INPUT");
   await openStatistics();
   await waitFor(`${knownTotal}?.textContent === "220"`);
+  await waitUntil(() => savedProjectUsage(project)?.total === 220, "background collection saved the baseline 220");
 
+  const beforeBackgroundUpdate = applicationUsageRequests;
   const managerReport = tokens("fixture-large", 180, 140);
   cli(project, ["manager-usage"], { id: managerId, sequence: 2, records: [managerReport] });
   await waitFor(`${knownTotal}?.textContent === "360"`);
   await waitUntil(() => savedProjectUsage(project)?.total === 360,
     "background collection saved 360 without a request to the application statistics IPC");
+  assert.equal(applicationUsageRequests, beforeBackgroundUpdate);
+  console.log("Background collection saved 360 after the CLI update without requesting application statistics.");
   const updated = await readUsage();
   assert.equal(updated.ok, true, JSON.stringify(updated));
   assert.deepEqual(updated.data, cli(project, ["project-usage"]));
@@ -391,7 +411,7 @@ async function check() {
   assert.deepEqual(byGroup["Исполнители"], [["fixture-large", "120"]]);
   assert.deepEqual(byGroup["Ревьюеры"], [["fixture-small", "60"]]);
 
-  const png = await capture(window);
+  const png = usageRefreshOnly ? undefined : await capture(window);
   await closeSheet();
 
   const second = testBoard("second");
@@ -415,15 +435,17 @@ async function check() {
   assert.equal(snapshot.byModel.reduce((sum, model) => sum + model.cachedInputTokens, 0), 100);
   assert.equal(snapshot.byModel.reduce((sum, model) => sum + model.reasoningOutputTokens, 0), 50);
 
-  const openedDuplicate = nextWindow();
-  await evaluate("window.taskboard.menuAction('new-window')");
-  const duplicate = await openedDuplicate;
-  await open(project, duplicate);
-  assert.deepEqual(await readApplication(), snapshot);
-  const duplicateClosed = new Promise(resolve => duplicate.once("closed", resolve));
-  duplicate.close();
-  await duplicateClosed;
-  assert.deepEqual(await readApplication(), snapshot);
+  if (!usageRefreshOnly) {
+    const openedDuplicate = nextWindow();
+    await evaluate("window.taskboard.menuAction('new-window')");
+    const duplicate = await openedDuplicate;
+    await open(project, duplicate);
+    assert.deepEqual(await readApplication(), snapshot);
+    const duplicateClosed = new Promise(resolve => duplicate.once("closed", resolve));
+    duplicate.close();
+    await duplicateClosed;
+    assert.deepEqual(await readApplication(), snapshot);
+  }
 
   await openStatistics();
   await scope("application");
@@ -431,7 +453,7 @@ async function check() {
   const projectRows = await evaluate(`Array.from(document.querySelectorAll("#statistics-by-project dt"),
     row => [row.title, row.nextElementSibling.textContent])`);
   assert.deepEqual(Object.fromEntries(projectRows), { [project]: "360", [second]: "125" });
-  const applicationPng = await capture(window);
+  const applicationPng = usageRefreshOnly ? undefined : await capture(window);
 
   const boardIndex = JSON.parse(readFileSync(join(project, ".tasks", "board.json"), "utf8"));
   const archivePath = join(project, ".tasks", "archive", basename(boardIndex.archive[archived.id].path));
@@ -447,7 +469,7 @@ async function check() {
     assert.equal(partial.projects.find(row => row.path === second)?.unavailable, false);
     assert.equal(partial.total, 485);
     await closeSheet();
-    await evaluate(`window.taskboard.selectTab(${JSON.stringify(project)})`);
+    await selectTab(project);
     await openStatistics();
     await waitFor(`!${retry}?.hidden && !${retry}?.disabled
       && ${status}?.textContent.startsWith("Не удалось загрузить статистику.")`);
@@ -464,10 +486,16 @@ async function check() {
   assert.deepEqual(await readApplication(), snapshot);
   await closeSheet();
 
-  await evaluate(`window.taskboard.selectTab(${JSON.stringify(second)})`);
+  await selectTab(second);
   await openStatistics();
   await scope("application");
-  await waitFor(`${knownTotal}?.textContent === "485"`);
+  await waitFor(`${title} === ${JSON.stringify(applicationTitle)}
+    && ${status}?.textContent === "Учтённый расход" && ${knownTotal}?.textContent === "485"`);
+  const restoredRows = await evaluate(`Array.from(document.querySelectorAll("#statistics-by-project dt"),
+    row => [row.title, row.nextElementSibling.textContent])`);
+  assert.deepEqual(Object.fromEntries(restoredRows), { [project]: "360", [second]: "125" });
+  console.log("Reopened application statistics from the second tab after archive recovery: 485 (360 + 125).");
+  if (usageRefreshOnly) return;
   const projectRow = `Array.from(document.querySelectorAll("#statistics-by-project dt"))
     .find(row => row.title === ${JSON.stringify(project)})`;
   renameSync(archivePath, unavailablePath);

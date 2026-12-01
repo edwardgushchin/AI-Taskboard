@@ -333,6 +333,49 @@ test("replaying either enriched report preserves the first partial counts and co
   }
 });
 
+test("a checkpoint takes its place when it first records a token count", () => {
+  const checkpoint: TokenUsageRecord = {
+    threadId: "root",
+    turnId: "turn",
+    model: "model-a",
+    incomplete: true,
+    totalTokens: null,
+    inputTokens: null,
+    cachedInputTokens: null,
+    cacheWriteInputTokens: null,
+    outputTokens: null,
+    reasoningOutputTokens: null,
+  };
+  for (const firstInput of [100, 0]) {
+    let task = createTask("T-0001", { title: "Checkpoint before first known count" });
+    const save = (id: string, sequence: number, inputTokens: number | null) => {
+      task = recordTokenUsage(task, {
+        id, sequence, role: "executor", records: [{ ...checkpoint, inputTokens }],
+      });
+      task = validateCard(JSON.parse(JSON.stringify(task)), task.id);
+    };
+    const measurement = () => taskMetrics(task).tokens.byRole.executor[0];
+
+    save("checkpoint", 1, null);
+    save("first-count", 1, firstInput);
+    assert.equal(measurement().inputTokens, firstInput);
+    assert.equal(measurement().conflict, undefined);
+
+    save("another-count", 1, 80);
+    assert.equal(measurement().inputTokens, firstInput);
+    assert.equal(measurement().conflict, true);
+    save("checkpoint", 2, 90);
+    assert.equal(measurement().inputTokens, firstInput);
+    assert.equal(measurement().conflict, true);
+
+    save("first-count", 2, 90);
+    save("checkpoint", 3, 90);
+    assert.equal(measurement().inputTokens, firstInput);
+    assert.equal(measurement().conflict, true);
+    assert.equal(task.tokenUsage?.reports[0].records[0].inputTokens, 90);
+  }
+});
+
 test("partial replays preserve a previously saved full measurement and its priority", () => {
   for (const terminal of [false, true]) {
     const complete = {

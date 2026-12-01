@@ -59,6 +59,10 @@ function tokenCounts(record: TokenUsageRecord): TokenCounts {
   return counts;
 }
 
+function hasTokenCounts(counts: TokenCounts): boolean {
+  return tokenFields.some(field => counts[field] !== null);
+}
+
 export function parseTokenUsage(value: unknown): TokenUsageRecord {
   const entry = object(value);
   const result: TokenUsageRecord = {
@@ -274,7 +278,7 @@ export function selectTaskUsage(usage?: TaskUsageSource): {
         selectedSequence: preferredSequence, measurements: group };
     }
     group.sort((a, b) => a.position[0] - b.position[0] || a.position[1] - b.position[1]);
-    const first = group[0];
+    const first = group.find(({ preferred, position }) => hasTokenCounts(position[2]?.counts ?? preferred)) ?? group[0];
     const full = group.filter(({ preferred }) => !preferred.incomplete);
     const confirmed = full.filter(({ preferred }) => preferred.dailyTerminal);
     const comparable = confirmed.length ? confirmed : group;
@@ -317,7 +321,7 @@ export function recordTokenUsage(task: Task, input: Record<string, unknown>): Ta
   if (previous && previous.sequence >= report.sequence) return task;
   const measurementOrder = { ...task.tokenUsage?.measurementOrder };
   if (previous) {
-    // A report can gain new turns or reach a new measurement tier in later snapshots.
+    // A later snapshot can add a turn, supply its first count, or reach a higher measurement tier.
     // Place those records after all reports already saved and before any future report.
     const reportIndex = reports.size - 1;
     const update = 1 + Object.values(measurementOrder).reduce((latest, [index, order]) =>
@@ -331,7 +335,9 @@ export function recordTokenUsage(task: Task, input: Record<string, unknown>): Ta
       const position = measurementOrder[positionKey] ?? [originalIndex, 0];
       const first = position[2];
       const preferred = first?.stronger?.record ?? earlier;
-      if (!preferred || report.role !== previous.role || measurementPriority(preferred) < measurementPriority(record)) {
+      const firstCount = preferred && !first && !hasTokenCounts(preferred) && hasTokenCounts(record);
+      if (!preferred || report.role !== previous.role || firstCount ||
+          measurementPriority(preferred) < measurementPriority(record)) {
         measurementOrder[positionKey] = [reportIndex, update];
       } else if (measurementPriority(preferred) > measurementPriority(record)) {
         if (!first?.stronger) {
@@ -344,7 +350,7 @@ export function recordTokenUsage(task: Task, input: Record<string, unknown>): Ta
         // Keep the first counters for conflict resolution. An empty checkpoint
         // carries no measurement, and the latest report remains available as received.
         const changed = tokenFields.some(field => preferred[field] !== record[field]);
-        const initial = first ?? (changed && tokenFields.some(field => preferred[field] !== null)
+        const initial = first ?? (changed && hasTokenCounts(preferred)
           ? { sequence: previous.sequence, counts: tokenCounts(preferred) }
           : undefined);
         if (initial && (changed || first?.stronger)) {
