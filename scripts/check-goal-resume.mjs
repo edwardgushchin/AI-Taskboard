@@ -8,6 +8,7 @@ import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { registerRuntime, runtimeEntries } from "../src/desktop/board-runtime.ts";
+import { CodexQuotaExceeded } from "../src/desktop/codex-rpc.ts";
 import { goalMessages, saveManagerHistory, sendGoalMessage } from "../src/desktop/manager-history.ts";
 import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import { electronCheck } from "./electron-check.mjs";
@@ -33,6 +34,8 @@ const reports = [];
 const requests = [];
 let chat;
 let resumeFailure;
+let rejectNextResumeForQuota = false;
+let quotaRejectedResumes = 0;
 let delayedReply;
 let delayedReplyReached = false;
 let delayedResumeReply;
@@ -277,6 +280,12 @@ globalThis.goalFixture = async (_profile, cwd, prompt, _images, _action, _tools,
   else if (!session.id) session.save(randomUUID());
   const context = goal ? "manager:context" : "manager:dialogue";
   assert.equal(entries.filter(entry => entry.task === context).length, 1);
+  if (session.resumeGoal && rejectNextResumeForQuota) {
+    rejectNextResumeForQuota = false;
+    quotaRejectedResumes++;
+    await globalThis.setFixtureQuota(true);
+    throw new CodexQuotaExceeded("Fixture provider rejected continuation before starting a turn");
+  }
   requests.push({ prompt, resume: session.resumeGoal, slots: entries.filter(entry => entry.role === "reviewer").length });
   if (goal && !session.resumeGoal) {
     throw new Error("Fixture rejected the competing draft before changing the goal");
@@ -286,6 +295,7 @@ globalThis.goalFixture = async (_profile, cwd, prompt, _images, _action, _tools,
     if (resumeFailure === "interrupted") return { interrupted: true };
     const active = { objective: savedGoal().goal.objective, status: "active" };
     session.onGoal(active);
+    session.onGoalSet();
     if (heldTurn) {
       const turn = heldTurn;
       heldTurn = undefined;
@@ -450,19 +460,32 @@ async function recoveryScenarios(initialWindow) {
       assert.equal(savedGoal().interruptedTurnId, interrupted.id);
       const writer = registerRuntime(project, { kind: "task", task: "manager:context" });
       assert.ok(writer);
+      const rejectedBefore = quotaRejectedResumes;
       try {
         await globalThis.setFixtureQuota(false);
         await until(async () => await pending(window) && await pending(second), "context wait in both windows");
         assert.match(await evaluate(second, "document.querySelector('.board-goal-body > div[role=status]').textContent"),
           /освобождения контекста цели/);
         assert.equal(resumes(), before);
+        rejectNextResumeForQuota = true;
       } finally {
         writer();
       }
-      await expectOneResume(second, before, "one shared launch after quota and context release");
+      await until(() => quotaRejectedResumes === rejectedBefore + 1 &&
+        !runtimeEntries(project).some(entry => entry.task === "manager:context"), "provider quota rejection and writer release");
+      for (const waitingWindow of [window, second]) {
+        await until(() => evaluate(waitingWindow, "document.querySelector('#status-limits').classList.contains('quota-exhausted')"),
+          "provider quota refusal shown in both windows");
+      }
+      assert.equal(resumes(), before, "A provider rejection isn't a started turn.");
+      assert.equal(savedGoal().interruptedTurnId, interrupted.id, "A quota rejection preserves the interrupted turn.");
+      await globalThis.setFixtureQuota(false);
+      await expectOneResume(second, before, "one shared launch after provider quota rejection and reset");
+      await preservedGoal(window);
+      assert.equal(quotaRejectedResumes, rejectedBefore + 1);
       second.close();
       await until(() => second.isDestroyed(), "second recovered window closed");
-      pass("Closing and reopening a window with auto mode off launches zero turns. Turning it on waits for quota and the context, then two windows share one turn with history and instructions preserved.");
+      pass("Reopening with auto mode off launches zero turns. Turning it on waits for quota and context. The provider then rejects one recovery request before launch. The saved interruption survives, and quota reset starts exactly one turn across two windows with history and instructions preserved.");
     } else {
       await clickResume(window);
       await expectOneResume(window, before, "manual resume with auto mode off");

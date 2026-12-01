@@ -4116,6 +4116,8 @@ test("automatic goal recovery consumes only a confirmed close interruption", { t
     assert.deepEqual(saved, { ...binding, ...(status === "interrupted" ? { interruptedTurnId: turn.id } : {}) });
   }
 
+  const interrupted = readJson(f.binding);
+  let attempts = 0;
   let launches = 0;
   const continueGoal: Parameters<typeof f.recoverGoal>[0] = async (
     _act, prompt, _images, id, _context, _waiting, _signal, session,
@@ -4123,6 +4125,12 @@ test("automatic goal recovery consumes only a confirmed close interruption", { t
     assert.equal(prompt, "");
     assert.equal(id, f.threadId);
     assert.equal(session?.resumeExpectedObjective, goal.objective);
+    attempts++;
+    if (attempts === 1) {
+      f.setQuotaPaused(true);
+      throw new CodexQuotaExceeded("Quota rejected before the goal resumed.");
+    }
+    session!.accepted();
     launches++;
     return { text: "Continued." };
   };
@@ -4142,13 +4150,42 @@ test("automatic goal recovery consumes only a confirmed close interruption", { t
   } finally {
     runtime();
   }
+  for (let attempt = 0; attempt < 100 && attempts === 0; attempt++) await wait(20);
+  assert.equal(attempts, 1);
+  for (let attempt = 0; attempt < 100 && runtimeEntries(f.project).length; attempt++) await wait(20);
+  assert.equal(runtimeEntries(f.project).length, 0);
+  assert.equal(launches, 0);
+  assert.deepEqual(readJson(f.binding), interrupted, "A definite quota rejection preserves the confirmation.");
+  f.recoverGoal(continueGoal);
+  assert.equal(attempts, 1, "The recovery waits while quota is exhausted.");
+  f.setQuotaPaused(false);
+  f.recoverGoal(continueGoal);
+  f.recoverGoal(continueGoal);
   for (let attempt = 0; attempt < 100 && launches === 0; attempt++) await wait(20);
   assert.equal(launches, 1);
   assert.deepEqual(readJson(f.binding), binding);
   for (let attempt = 0; attempt < 100 && runtimeEntries(f.project).length; attempt++) await wait(20);
   assert.equal(runtimeEntries(f.project).length, 0);
   f.recoverGoal(continueGoal);
+  assert.equal(attempts, 2);
   assert.equal(launches, 1, "A subsequent recovery tick cannot reuse the confirmation.");
+
+  for (const failure of ["uncertain", "accepted", "replaced"] as const) {
+    writeJson(f.binding, interrupted);
+    const returned = Promise.withResolvers<void>();
+    const replacement = { ...binding, goalId: randomUUID() };
+    f.recoverGoal(async (_act, _prompt, _images, _id, _context, _waiting, _signal, session) => {
+      if (failure === "accepted") session!.accepted();
+      if (failure === "replaced") writeJson(f.binding, replacement);
+      returned.resolve();
+      if (failure === "uncertain") throw new Error("Connection lost before receiving the resume result.");
+      throw new CodexQuotaExceeded("Quota exhausted.");
+    });
+    await returned.promise;
+    for (let attempt = 0; attempt < 100 && runtimeEntries(f.project).length; attempt++) await wait(20);
+    assert.equal(runtimeEntries(f.project).length, 0);
+    assert.deepEqual(readJson(f.binding), failure === "replaced" ? replacement : binding, failure);
+  }
 });
 
 test("clearing a paused goal is independent of dialogue and shares duplicate requests", async t => {

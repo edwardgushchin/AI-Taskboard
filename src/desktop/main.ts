@@ -5152,6 +5152,20 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       error: error ?? (keepQueued ? t("ui.manager_history_save_failed") : undefined), id: threadId, keepQueued } };
   } catch (error) {
     await pendingAction;
+    // The RPC rejects with this type before the quota listener can abort the
+    // connection. An abort alone leaves the outcome of the resume uncertain.
+    const resumeRejectedForQuota = goal === "resume" && !goalSet && error instanceof CodexQuotaExceeded;
+    if (resumeRejectedForQuota && resume?.started && resume.saved.interruptedTurnId) {
+      const binding = boardThreadPath(project);
+      const saved = readBoardThread(binding);
+      if (binding === resume.binding && saved && saved.id === resume.saved.id &&
+          saved.goalId === resume.saved.goalId && saved.goalChangeId === resume.saved.goalChangeId &&
+          saved.goal?.status === "active" && saved.goal.objective === resume.saved.goal?.objective &&
+          !saved.interruptedTurnId) {
+        // The shared writer stays held until finally releases it.
+        writeJson(binding, { ...saved, interruptedTurnId: resume.saved.interruptedTurnId });
+      }
+    }
     if (queued?.recoveryWait && signal.aborted && closingProjects.has(project)) {
       deferredRecovery = true;
       return { ok: true as const, data: { answer: "", changes, error: undefined, recoveryDeferred: true } };
@@ -5171,7 +5185,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       }
       return dailyBudgetFailure(operation.commonBudgetPaused);
     }
-    if (signal.reason === quotaInterruption) {
+    if (resumeRejectedForQuota || signal.reason === quotaInterruption) {
       if (waitForAcceptance && !acceptedMessage) return queuedQuotaFailure();
       if (lane === "chat") outcome = { status: "interrupted", reason: t("ui.codex_reached_its_usage_limit_391a3158") };
       return quotaFailure();
