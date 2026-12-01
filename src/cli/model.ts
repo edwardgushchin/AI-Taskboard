@@ -146,7 +146,8 @@ export interface TaskEvent {
   mergedInto?: { id: string; title: string; transferred: string };
   messageKind?: "question" | "update" | "decision";
   reviewApproval?: { reviewModeVersion?: number; revision: number; targetHead: string | null; evidence: string[] };
-  reviewNote?: { reviewMode: ReviewMode; reviewModeVersion?: number; revision: number; targetHead: string | null; decision: number };
+  reviewNote?: { reviewMode: ReviewMode; reviewModeVersion?: number; revision: number; targetHead: string | null; decision: number;
+    missingStages?: { key: string; title: string }[] };
   replyToMessage?: number;
   attachment?: string;
   from?: TaskState;

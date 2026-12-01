@@ -163,18 +163,21 @@ function taskLaunchState(task: Task) {
 
 function currentReviewNote(task: Task) {
   if (task.status !== "review") return;
-  const note = task.history.findLast(event => event.actor === "reviewer" && event.action === "review-note")?.reviewNote;
+  const note = task.history.findLast(event => event.actor === "reviewer" &&
+    (event.action === "review-note" || event.action === "review-approve"))?.reviewNote;
   if (note?.revision === task.revision) return note;
 }
 
 function reviewWithSettings(store: BoardStore, task: Task, review: ReturnType<typeof inspectReview>, input: Record<string, unknown>) {
-  if (input.includeReviewerSettings !== true) return review;
   const note = currentReviewNote(task);
   const reviewDecision = reviewDecisionSequence(task);
-  const reviewNoted = note && note.decision === reviewDecision &&
+  const currentNote = note && note.decision === reviewDecision &&
     note.reviewMode === review.reviewMode && note.reviewModeVersion === review.reviewModeVersion &&
-    note.targetHead === review.targetHead;
-  return { ...review, ...(reviewNoted ? { reviewNoted: true } : {}), reviewTeam: task.expertTeam?.review,
+    (note.missingStages || note.targetHead === review.targetHead) ? note : undefined;
+  const details = { ...review, ...(currentNote?.missingStages
+    ? { reviewStagePause: { targetHead: currentNote.targetHead, missingStages: currentNote.missingStages } } : {}) };
+  if (input.includeReviewerSettings !== true) return details;
+  return { ...details, ...(currentNote && !currentNote.missingStages ? { reviewNoted: true } : {}), reviewTeam: task.expertTeam?.review,
     reviewDecision: reviewDecision || undefined, settings: {
     reviewMode: review.reviewMode,
     reviewModeVersion: review.reviewModeVersion,
@@ -258,12 +261,14 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
       } else if (approval && approval.reviewModeVersion !== taskReviewModeVersion(task, header.settings)) {
         task = { ...task, reviewApproved: false };
       }
-      const reviewNoted = note && note.decision === task.reviewDecision &&
-        note.reviewMode === mode && note.reviewModeVersion === taskReviewModeVersion(task, header.settings) &&
-        note.targetHead === reviewTargetHead;
+      const currentNote = note && note.decision === task.reviewDecision &&
+        note.reviewMode === mode && note.reviewModeVersion === taskReviewModeVersion(task, header.settings) ? note : undefined;
+      const reviewStagePause = !task.reviewApproved && currentNote?.missingStages
+        ? { targetHead: currentNote.targetHead, missingStages: currentNote.missingStages } : undefined;
+      const reviewNoted = currentNote && !currentNote.missingStages && currentNote.targetHead === reviewTargetHead;
       const ownerAcceptanceReady = review && !reviewPending && !task.acceptanceRepair &&
         (mode === "human" || mode === "reviewer-human" && task.reviewApproved) && reviewSubmissionIsCurrent(store, review);
-      return { ...task, reviewTargetHead, reviewPending, reviewApprovalTargetHead: approval?.targetHead,
+      return { ...task, reviewTargetHead, reviewPending, reviewStagePause, reviewApprovalTargetHead: approval?.targetHead,
         acceptanceWaitUnchanged: waitUnchanged,
         ...(ownerAcceptanceReady ? { ownerAcceptanceReady: true as const } : {}),
         ...(reviewNoted ? { reviewNoted: true } : {}), ...(task.dependencies?.length
@@ -1065,10 +1070,46 @@ function run(
       const verificationStarted = performance.now();
       const targetHead = verifyReviewDecision(store, task, input.targetHead);
       decisionTiming = { lockWaitMs, verificationMs: Math.round(performance.now() - verificationStarted) };
+      if (input.reviewArtifacts !== undefined && actor === "reviewer") {
+        const artifacts = reviewArtifactFiles(store, task).map(({ source, sha256 }) => ({ source, sha256 }));
+        if (!isDeepStrictEqual(input.reviewArtifacts, artifacts)) {
+          throw new TaskboardError("REVISION_CONFLICT", "The submitted review evidence changed. Review the submission again.");
+        }
+      }
+      const version = taskReviewModeVersion(task, store.index.settings);
+      const saveNote = (summary: string, missingStages?: NonNullable<Task["history"][number]["reviewNote"]>["missingStages"]) => {
+        const previous = task.history.findLast(event => event.actor === "reviewer" && event.action === "review-note");
+        const binding = { revision: task.revision, targetHead, reviewMode: mode, decision,
+          ...(version === undefined ? {} : { reviewModeVersion: version }),
+          ...(missingStages ? { missingStages } : {}) };
+        let noted = task;
+        if (previous?.text !== summary || !isDeepStrictEqual(previous?.reviewNote, binding)) {
+          noted = { ...record(task, "review-note", "reviewer", task.status, summary), revision: task.revision };
+          noted.history.at(-1)!.reviewNote = binding;
+        }
+        const recorded = withReviewerUsage(withOwnerQuestion(noted));
+        if (recorded !== task) store.save(recorded);
+        const receipt = filters.compact ? taskReceipt(recorded) : recorded;
+        return missingStages ? { ...receipt, reviewStagePause: { targetHead, missingStages } } : receipt;
+      };
+      const independentResult = () => {
+        try {
+          requireIndependentReviewResults(task, targetHead, input.reviewAttempt);
+        } catch (error) {
+          if (!(error instanceof TaskboardError) || error.code !== "EXPERT_STAGES_INCOMPLETE" ||
+              input.pauseForStages !== true) throw error;
+          const { missingStages } = error.details as { missingStages: { key: string; title: string }[] };
+          const summary = text(input.summary, "review summary", true);
+          const findings = command === "request-changes" ? text(input.reason, "reason", true) : "";
+          return saveNote([error.message, summary, findings].filter(Boolean).join("\n\n"), missingStages);
+        }
+      };
       if (command === "request-changes" && mode !== "human" && input.actor === (usesIndependentReviewer(mode) ? "reviewer" : mode)) {
         requireExpertPlan(task, "review");
-        if (usesIndependentReviewer(mode)) requireIndependentReviewResults(task, targetHead, input.reviewAttempt);
-        else requireExpertResults(task, "review", targetHead);
+        if (usesIndependentReviewer(mode)) {
+          const paused = independentResult();
+          if (paused) return paused;
+        } else requireExpertResults(task, "review", targetHead);
       }
       if (reviewerReport) {
         if (hasPending(store, task)) throw new TaskboardError("PENDING_OPERATION", "Retry the interrupted Git operation first.");
@@ -1076,13 +1117,13 @@ function run(
         if (command === "review-approve") {
           requireCurrentExpertPlan(task);
           requireExpertPlan(task, "review");
-          requireIndependentReviewResults(task, targetHead, input.reviewAttempt);
           const evidence = input.evidence;
           if (!Array.isArray(evidence) || !evidence.length || evidence.length !== task.criteria.length ||
               evidence.some(entry => typeof entry !== "string" || !entry.trim())) {
             throw new TaskboardError("VERIFICATION_REQUIRED", "Provide evidence for each criterion.");
           }
-          const version = taskReviewModeVersion(task, store.index.settings);
+          const paused = independentResult();
+          if (paused) return paused;
           const approval = currentReviewApproval(task, store.index.settings)?.reviewApproval;
           if (approval?.targetHead === targetHead) {
             const recorded = withReviewerUsage(withOwnerQuestion(task));
@@ -1094,18 +1135,7 @@ function run(
           const saved = store.save(withReviewerUsage(withOwnerQuestion({ ...approved, revision: task.revision })));
           return filters.compact ? taskReceipt(saved) : saved;
         }
-        const version = taskReviewModeVersion(task, store.index.settings);
-        const previous = task.history.findLast(event => event.actor === "reviewer" && event.action === "review-note");
-        const note = previous?.reviewNote;
-        let noted = task;
-        if (previous?.text !== summary || !note || note.revision !== task.revision || note.targetHead !== targetHead ||
-            note.reviewMode !== mode || note.reviewModeVersion !== version || note.decision !== decision) {
-          noted = { ...record(task, "review-note", "reviewer", task.status, summary), revision: task.revision };
-          noted.history.at(-1)!.reviewNote = { revision: task.revision, targetHead, reviewMode: mode, reviewModeVersion: version, decision };
-        }
-        const recorded = withReviewerUsage(withOwnerQuestion(noted));
-        if (recorded !== task) store.save(recorded);
-        return filters.compact ? taskReceipt(recorded) : recorded;
+        return saveNote(summary);
       }
     }
   }

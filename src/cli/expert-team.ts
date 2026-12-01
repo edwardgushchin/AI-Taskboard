@@ -363,7 +363,8 @@ export function requireExpertResults(task: Task, phase: Phase, targetHead?: stri
   requireSkillProof(task, phase, undefined, targetHead, attempt?.agentId, attempt?.sessionId);
   const pending = expertStagesStatus(task, phase, targetHead).filter(stage => stage.state !== "done");
   if (pending.length) throw new TaskboardError("EXPERT_STAGES_INCOMPLETE",
-    "Record the required results for " + pending.map(stage => stage.address).join(", ") + " before finishing this phase.");
+    "Record the required results for " + pending.map(stage => stage.address).join(", ") + " before finishing this phase.",
+    { missingStages: pending.map(({ key, title }) => ({ key, title })) });
 }
 
 export function requireIndependentReviewResults(task: Task, targetHead: string | null, input: unknown) {
