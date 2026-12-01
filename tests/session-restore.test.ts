@@ -123,7 +123,7 @@ test("opening a pending saved project reuses its request and preserves explicit 
   assert.equal(f.calls.filter(call => call === "slow").length, 1);
 });
 
-test("closing during navigation drops early and late snapshots and reopening restores the saved selection", async () => {
+test("closing during navigation drops a buffered snapshot and reopening restores the saved selection", async () => {
   const f = fixture(undefined, undefined, true);
   await f.finish("active");
   f.state.window.destroy();
@@ -144,6 +144,18 @@ test("closing during navigation drops early and late snapshots and reopening res
   reopened.state.window.destroy();
   assert.equal(reopened.bound.size, 0);
   assert.equal(reopened.windowStates.size, 0);
+});
+
+test("closing before the active response drops the late snapshot and skips queued background reads", async () => {
+  const f = fixture(undefined, undefined, true);
+  f.state.window.destroy();
+  f.htmlLoad.reject(new Error("navigation cancelled"));
+  await f.finish("active");
+  await f.state.ready;
+  assert.deepEqual(f.calls, ["html", "active"]);
+  assert.equal(f.bound.size, 0);
+  assert.equal(f.frames.length, 0);
+  assert.equal(f.windowStates.size, 0);
 });
 
 test("a failed navigation keeps board binding disabled until successful navigation", async () => {
