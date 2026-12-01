@@ -3012,9 +3012,9 @@ function parseOwnerGoalEdit(request: string): { replacement?: string; point?: st
   const englishAdd = /^(?:add|append)\s+(.+?)\s+to (?:the )?(?:current )?goal[.!]?$/iu.exec(command);
   const pointTarget = /(?:пункт\s+(?<number>[1-9][0-9]*)|(?<ordinal>первый|второй|третий)\s+пункт)\s+(?:текста\s+)?(?:текущей\s+)?цели/u;
   const numbered = new RegExp(
-    String.raw`^(?:добавь(?:те)?|впиши(?:те)?|дополни(?:те)?|нужно добавить)\s+(?:в\s+)?${pointTarget.source}\s*:`, "iu",
+    String.raw`^(?:добавь(?:те)?|впиши(?:те)?|дополни(?:те)?|нужно добавить)\s+(?:в\s+)?${pointTarget.source}(?:\s*:|\s+|$)`, "iu",
   ).exec(command) ?? new RegExp(
-    String.raw`^в\s+${pointTarget.source}\s+(?:добавь(?:те)?|впиши(?:те)?)\s*:`, "iu",
+    String.raw`^в\s+${pointTarget.source}\s+(?:добавь(?:те)?|впиши(?:те)?)(?:\s*:|\s+|$)`, "iu",
   ).exec(command);
   const russianAdd = /^(?:добавь(?:те)?|впиши(?:те)?) (?:в (?:текущую )?цель|к (?:текущей )?цели)(?=[ :]|$)/iu;
   const russianEdit = /^(?:замени(?:те)?|измени(?:те)?|уточни(?:те)?|обнови(?:те)?|перепиши(?:те)?) (?:(?:текст|формулировку) (?:текущей )?цели|(?:текущую )?цель)(?:\s+в части\s+[^:\s][^:]*(?=:)|\s+(?:на|так)(?=[ :]|$)|(?=:))/iu;
@@ -3056,6 +3056,7 @@ function parseOwnerGoalEdit(request: string): { replacement?: string; point?: st
     const addition = [suffix, ...rest].join(request.includes("\r\n") ? "\r\n" : "\n").trim();
     return { point, addition };
   }
+  if (englishAdd || russianAdd.test(command)) return { addition: detail };
   return {};
 }
 
@@ -3073,6 +3074,35 @@ function addToGoalPoint(objective: string, point: string, addition: string) {
   return objective.slice(0, end) + " " + addition + objective.slice(end);
 }
 
+function namesGoalDirection(reference: string, direction: string) {
+  const words = (text: string): string[] => text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+  const named = words(reference);
+  if (named.length < 2) return false;
+  const phrase = " " + named.join(" ") + " ";
+  if ((" " + words(direction).join(" ") + " ").includes(phrase)) return true;
+
+  const condition = /(?:^|\s)(?:при|когда|если)\s+([^,.;!?]+)/iu;
+  const namedCondition = condition.exec(reference);
+  const actualCondition = condition.exec(direction);
+  if (!namedCondition || !actualCondition) return false;
+
+  const inflection = /(?:ами|ями|ого|его|ыми|ими|ах|ях|ых|их|ам|ям|ой|ый|ий|ом|ем|[аеиоуыэюя])$/u;
+  const normalize = (word: string) => word.length > 4 ? word.replace(inflection, "") : word;
+  const namedTerms = words(namedCondition[1]);
+  const terms = (clause: string[]) => clause
+    .filter(word => word !== "все" || namedTerms.includes("все")).map(normalize).sort().join(" ");
+  if (!namedTerms.length || terms(namedTerms) !== terms(words(actualCondition[1]))) return false;
+
+  const subject = words(reference.slice(0, namedCondition.index)).map(normalize);
+  const actualSubject = direction.slice(0, actualCondition.index) + " " +
+    direction.slice(actualCondition.index + actualCondition[0].length);
+  const actualTerms = words(actualSubject).map(normalize);
+  // In a reserve instruction the owner can also name the required quantity.
+  const reserveTerms = ["резерв", "запас", "количеств"];
+  return subject.length > 0 && subject.every(term =>
+    actualTerms.includes(term) || (reserveTerms.includes(term) && reserveTerms.some(word => actualTerms.includes(word))));
+}
+
 function contextualGoalEdit(request: string, sources: readonly (GoalEditSource | undefined)[],
   goalId: string, dialogueId: string) {
   const save = /^(?:пожалуйста,?\s+)?(?:(?:нужно|надо)\s+)?(?:сохрани(?:те|ть)?|обнови(?:те|ть)?|измени(?:те|ть)?)\s+/iu.exec(request);
@@ -3080,35 +3110,36 @@ function contextualGoalEdit(request: string, sources: readonly (GoalEditSource |
   const target = /^(?:(?:сам|сохран[её]нный)\s+)?(?:текст\s+(?:текущей\s+)?цели|(?:текущую\s+)?цель)(?=$|[\s,.!…])/iu
     .exec(request.slice(save[0].length));
   if (!target) return;
+  const imperative = /^(?:поддерживай|обеспечь|пополняй|сохраняй|добавь|укажи)(?=\s)/iu;
   const eligible = (source: GoalEditSource | undefined): source is GoalEditSource =>
     source?.goalId === goalId && source.dialogueId === dialogueId &&
     !/(?:^|\n)\s*[>\x60~«"'“]|[?？]/u.test(source.text) &&
     (Boolean(parseOwnerGoalEdit(source.text)) ||
       /(?:^|\s)(?:нужно|надо|долж(?:ен|на|но|ны)|следует|необходимо)(?=\s)/iu.test(source.text) ||
-      /^(?:поддерживай|обеспечь|пополняй|сохраняй|добавь|укажи)(?=\s)/iu.test(source.text));
+      imperative.test(source.text));
   const rest = request.slice(save[0].length + target[0].length).trim().replace(/^[,.]\s*|[.!…]+$/gu, "");
   const reference = /^(?:(?:с уч[её]том|добавив|внеси|с)\s+)?(?:правк(?:у|и|ой)\s+|указани[яе]\s+)?(?:про|о|об|насч[её]т)\s+(.+)$/iu.exec(rest)?.[1];
   if (reference) {
-    const words = (text: string) => text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
-    const tokens = words(reference);
-    if (tokens.length < 2) return;
-    const candidates = sources.filter(eligible).map(source => ({ source, tokens: words(source.text) }));
-    const phrase = " " + tokens.join(" ") + " ";
-    const exact = candidates.filter(candidate => (" " + candidate.tokens.join(" ") + " ").includes(phrase));
-    if (exact.length) return exact.length === 1 ? exact[0].source : undefined;
-    // A named reference can use different case endings or word order.
-    const stems = (list: string[]) => new Set(list.filter(word => word.length >= 5).map(word => word.slice(0, 4)));
-    const names = [...stems(tokens)];
-    const related = candidates.filter(candidate => {
-      const candidateNames = stems(candidate.tokens);
-      return names.filter(name => candidateNames.has(name)).length >= 2;
-    });
-    if (related.length === 1) return related[0].source;
+    const matches = sources.filter(eligible).filter(source => namesGoalDirection(reference, source.text));
+    if (matches.length === 1) return matches[0];
     return;
   }
   if (rest && !/^(?:а\s+не\s+передава(?:ть|й)\s+(?:это|сообщение)\s+(?:ходу\s+)?цели|с\s+этой\s+правкой)$/iu.test(rest)) return;
   const previous = sources.at(-1);
-  if (eligible(previous) && (rest || parseOwnerGoalEdit(previous.text))) return previous;
+  if (eligible(previous) && (rest || imperative.test(previous.text) || parseOwnerGoalEdit(previous.text))) return previous;
+}
+
+function objectiveForGoalDirection(objective: string, direction: string) {
+  const edit = parseOwnerGoalEdit(direction);
+  if (edit?.replacement !== undefined) return edit.replacement;
+  if (edit?.point && edit.addition) return addToGoalPoint(objective, edit.point, edit.addition);
+  // A prior request to rephrase the goal needs owner-supplied wording.
+  if (edit && !edit.addition) return;
+  const addition = edit?.addition ?? direction;
+  const newline = objective.includes("\r\n") ? "\r\n" : "\n";
+  const separator = newline + newline;
+  if ((separator + objective + separator).includes(separator + addition + separator)) return objective;
+  return objective + separator + addition;
 }
 async function prepareBoardAttachments(files: PastedFile[], scratch: Set<string>) {
   const attachments: { path: string; name: string; image?: string; link?: FileLink; error?: string }[] = [];
@@ -4555,6 +4586,14 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         return cliFailure(code, (error as Error).message);
       }
     };
+    function contextualEdit(scope: string | undefined, objective: string | undefined) {
+      if (!allowGoalEdit || !scope || ownerGoalAtMessage !== scope || !threadId || objective === undefined) return;
+      const source = contextualGoalEdit(ownerDirectRequest, previousOwnerMessages, scope, threadId);
+      if (!source) return;
+      const revised = objectiveForGoalDirection(objective, source.text);
+      if (revised !== undefined) return { source, objective: revised };
+    }
+
     async function goalAction(name: string, args: unknown): Promise<CliReply | undefined> {
       if (background || !(goal ? goalWorkTools : goalChatTools).some(tool => tool.name === name)) return;
       const { text, id, status, reply, complete } = (args ?? {}) as Record<string, unknown>;
@@ -4574,7 +4613,9 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         const notices = history.filter(turn => turn.lane === "notice" && turn.goalId === scope).slice(-6).map(turn => ({
             report: turn.items[0]?.text.slice(0, 1500), userReply: turn.messages[0]?.text.slice(0, 1500),
           }));
+        const context = contextualEdit(scope, saved?.goal?.objective);
         return { ok: true, data: { goal: saved?.goal ?? null, goalId: saved?.goal ? scope : null, running: work?.goalRunning === true,
+          ...(context ? { authorizedObjective: context.objective } : {}),
           currentAction: work?.managerRun?.item, recent: recent.filter(item =>
             item.messages?.length || item.taskChanges?.length || item.type === "agentMessage" || item.type === "reasoning")
             .slice(-8).map(({ type, title, text, messages, taskChanges }) => ({
@@ -4601,24 +4642,26 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         }
         const authorized = allowGoalEdit && ownerDirectRequest && input.authorization === ownerDirectRequest;
         const edit = authorized ? parseOwnerGoalEdit(ownerDirectRequest) : undefined;
-        const source = authorized && !edit && threadId
-          ? contextualGoalEdit(ownerDirectRequest, previousOwnerMessages, scope, threadId) : undefined;
-        if (!edit && !source) {
+        const context = authorized && !edit ? contextualEdit(scope, saved.goal.objective) : undefined;
+        if (!edit && !context) {
           return cliFailure("USER_DIRECTION_REQUIRED", "Ask the owner for a direct command specifying what to change in the current goal.");
         }
         if (ownerGoalAtMessage !== scope || input.goalId !== scope || input.expectedObjective !== saved.goal.objective) {
           return cliFailure("GOAL_CHANGED", "The current goal changed. Read it again.");
         }
+        if (context && input.objective !== context.objective) {
+          return cliFailure("INVALID_INPUT", "Use the exact authorizedObjective returned by goal_read for this contextual edit.");
+        }
         const objective = edit?.point && edit.addition
           ? addToGoalPoint(input.expectedObjective, edit.point, edit.addition)
-          : edit?.replacement ?? input.objective;
+          : context?.objective ?? edit?.replacement ?? input.objective;
         if (objective === undefined) {
           return cliFailure("USER_DIRECTION_REQUIRED", "Ask the owner which numbered point to change in the current goal.");
         }
         signal.throwIfAborted();
         return changeBoardGoal(project, projectKey, {
           kind: "edit", objective, expectedObjective: input.expectedObjective,
-        }, { goalId: input.goalId, request: ownerDirectRequest, source: source?.text });
+        }, { goalId: input.goalId, request: ownerDirectRequest, source: context?.source.text });
       }
       if (name === "goal_configure_iteration") {
         if (!goal || work !== running || !args || typeof args !== "object" || Array.isArray(args)) {

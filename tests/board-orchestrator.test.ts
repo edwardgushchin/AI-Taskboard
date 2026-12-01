@@ -88,7 +88,7 @@ const handlerSource = stripTypeScriptTypes(main.statements.map(node => node.getT
   handlerDependencies.some(prefix => text.startsWith(prefix)) ||
   text.startsWith("function reviewRetryBinding(") || text.startsWith("function reviewRetryFor(") ||
   text.startsWith("function interruptedForLimit(") || text.startsWith("function dailyBudgetFailure(") ||
-  /^(?:(?:async )?function (?:frame|boardUnread|publishManagerUnread|managerQuestion|publishReviewActivity|isPastedFile|readBoardThread|saveBoardGoal|parseOwnerGoalEdit|addToGoalPoint|contextualGoalEdit|goalIterationAuthority|changeBoardGoal|resumeBoardGoal|boardThreadPath|broadcastBoardChat|prepareBoardAttachments|runBoardRequest|executorBusy|canScheduleAutoReview|autoReviewTab|availableReviewSlots|reviewAttempt|readyReviews|scheduleAutoReview|reviewSubmission|saveTaskTokenUsage|reserveAgent|scheduleAgentWork|continueAcceptance|returnTaskToDraft|scheduleMaintenance|scheduleRecurringTasks|taskRunLimit|readQueuedMessage|queuedFiles|listQueuedMessages)\(|const (?:imageExtensions|imageTypes|boardRequests|boardGoalClears|boardGoalResumes|boardWorkRequests|backgroundManagerRequests|goalReadTool|goalChatTools|goalWorkTools|deferredExecutors|acceptanceWork|maintenanceWork|returningDrafts|reviewOperations|managerReviewOperations|taskOperations|steeringOperations) =|let schedulingAgentWork =|imageTypes\.set\(|ipcMain\.handle\("board:(?:queue|request|stopOrchestrator|answerQuestion|goal|history|readManagerMessages)",)/.test(text)).join("\n"));
+  /^(?:(?:async )?function (?:frame|boardUnread|publishManagerUnread|managerQuestion|publishReviewActivity|isPastedFile|readBoardThread|saveBoardGoal|parseOwnerGoalEdit|addToGoalPoint|namesGoalDirection|contextualGoalEdit|objectiveForGoalDirection|goalIterationAuthority|changeBoardGoal|resumeBoardGoal|boardThreadPath|broadcastBoardChat|prepareBoardAttachments|runBoardRequest|executorBusy|canScheduleAutoReview|autoReviewTab|availableReviewSlots|reviewAttempt|readyReviews|scheduleAutoReview|reviewSubmission|saveTaskTokenUsage|reserveAgent|scheduleAgentWork|continueAcceptance|returnTaskToDraft|scheduleMaintenance|scheduleRecurringTasks|taskRunLimit|readQueuedMessage|queuedFiles|listQueuedMessages)\(|const (?:imageExtensions|imageTypes|boardRequests|boardGoalClears|boardGoalResumes|boardWorkRequests|backgroundManagerRequests|goalReadTool|goalChatTools|goalWorkTools|deferredExecutors|acceptanceWork|maintenanceWork|returningDrafts|reviewOperations|managerReviewOperations|taskOperations|steeringOperations) =|let schedulingAgentWork =|imageTypes\.set\(|ipcMain\.handle\("board:(?:queue|request|stopOrchestrator|answerQuestion|goal|history|readManagerMessages)",)/.test(text)).join("\n"));
 const entry = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
 const cliFailure = (code: string, message: string) => ({ ok: false, error: { code, message } });
 
@@ -4268,7 +4268,7 @@ test("dialogue goal regression: contextual edit with a manager reply", async t =
   const f = fixture(t);
   await f.cli(["init"]);
   const objective = "1. Проверить API.\n2. Готовить карточки.\n3. Проверить сборку.";
-  const revised = objective.replace("Готовить карточки.", "Готовить карточки. " + reserveDirection);
+  const revised = objective + "\n\n" + reserveDirection;
   const goalId = randomUUID();
   writeJson(f.binding, { provider: "codex", id: f.threadId, goalId, history: "local", goal: { objective, status: "paused" } });
   sendGoalMessage(f.project, goalId, "Сохрани отчёт по сборке.");
@@ -4276,8 +4276,15 @@ test("dialogue goal regression: contextual edit with a manager reply", async t =
   assert.equal((await f.run(reserveDirection, async () => ({ text: managerReply }))).data.answer, managerReply);
   const result = await f.run(saveGoalText, async act => {
     const before = (await act("goal_read", {})).data;
-    const response = await act("goal_edit", { goalId, expectedObjective: before.goal.objective,
-      objective: revised, authorization: saveGoalText });
+    const input = { goalId, expectedObjective: before.goal.objective, authorization: saveGoalText };
+    for (const proposal of [reserveDirection, objective + "\n\n" + managerReply, revised + "\n4. Удалить отчёт."]) {
+      const refused = await act("goal_edit", { ...input, objective: proposal });
+      assert.equal(refused.error?.code, "INVALID_INPUT", JSON.stringify(refused));
+      assert.deepEqual((await act("goal_read", {})).data.goal, before.goal);
+      t.diagnostic(JSON.stringify({ proposal, response: refused.error, saved: before.goal }));
+    }
+    assert.equal(before.authorizedObjective, revised);
+    const response = await act("goal_edit", { ...input, objective: before.authorizedObjective });
     const after = (await act("goal_read", {})).data;
     const answer = response.ok ? response.data.objective : response.error.message;
     t.diagnostic(JSON.stringify({ turns: [reserveDirection, managerReply, saveGoalText], before: before.goal,
@@ -4293,11 +4300,37 @@ test("dialogue goal regression: contextual edit with a manager reply", async t =
   assert.deepEqual(history.flatMap(turn => turn.messages.map(message => message.text)), [reserveDirection, saveGoalText]);
 });
 
+test("dialogue goal regression: a plain save command uses the immediately preceding direction", async t => {
+  const f = fixture(t);
+  await f.cli(["init"]);
+  const objective = "Подготовить карточки.";
+  const goalId = randomUUID();
+  writeJson(f.binding, { provider: "codex", id: f.threadId, goalId, history: "local", goal: { objective, status: "paused" } });
+  const direction = "Поддерживай резерв при занятых слотах";
+  const request = "Обнови текст цели";
+  await f.run(direction, async () => ({ text: "Понял про резерв." }));
+  const result = await f.run(request, async act => {
+    const before = (await act("goal_read", {})).data;
+    const response = await act("goal_edit", {
+      goalId,
+      expectedObjective: objective,
+      objective: before.authorizedObjective ?? objective + "\n\n" + direction,
+      authorization: request,
+    });
+    const after = (await act("goal_read", {})).data.goal;
+    t.diagnostic(JSON.stringify({ direction, request, before: before.goal, response, after }));
+    assert.equal(response.ok, true, JSON.stringify(response));
+    return { text: response.data.objective };
+  });
+  assert.equal(result.data?.answer, objective + "\n\n" + direction, JSON.stringify(result));
+  assert.equal((await f.history()).data.goal.objective, result.data.answer);
+});
+
 test("dialogue goal regression: a topic change requires a named earlier direction", async t => {
   const f = fixture(t);
   await f.cli(["init"]);
   const objective = "1. Проверить API.\n2. Готовить карточки.\n3. Проверить сборку.";
-  const revised = objective.replace("Готовить карточки.", "Готовить карточки. " + reserveDirection);
+  const revised = objective + "\n\n" + reserveDirection;
   const goalId = randomUUID();
   const save = (id: string) => writeJson(f.binding, {
     provider: "codex", id: f.threadId, goalId: id, history: "local", goal: { objective, status: "paused" },
@@ -4305,31 +4338,45 @@ test("dialogue goal regression: a topic change requires a named earlier directio
   save(goalId);
   const otherTopic = "Надо проверить сборку Linux.";
   const managerReply = "Проверю сборку. Раньше мы также обсуждали резерв.";
-  await f.run(reserveDirection, async () => ({ text: "Понял про резерв." }));
-  await f.run(otherTopic, async () => ({ text: managerReply }));
-
   const ambiguous = "Обнови текст цели";
   const named = "Обнови текст цели с правкой про резерв карточек при занятых слотах.";
   const clarification = "Какую правку внести в текст цели?";
+  const turns: string[] = [];
+  async function converse(request: string, answer: string) {
+    const result = await f.run(request, async () => ({ text: answer }));
+    assert.equal(result.data?.answer, answer, JSON.stringify(result));
+    turns.push(request, answer);
+  }
   const edit = async (request: string, id: string, shouldSave: boolean, quotedReferences?: string) => {
     const queued = quotedReferences
       ? (await f.queue("add", undefined, request, false, [], undefined, quotedReferences)).data : undefined;
     const result = await f.run(request, async act => {
-      const before = (await act("goal_read", {})).data.goal;
+      const read = (await act("goal_read", {})).data;
+      const before = read.goal;
       const response = await act("goal_edit", { goalId: id, expectedObjective: before.objective,
-        objective: revised, authorization: request });
+        objective: read.authorizedObjective ?? revised, authorization: request });
       const after = (await act("goal_read", {})).data.goal;
       const answer = response.ok ? response.data.objective : clarification;
-      t.diagnostic(JSON.stringify({ turns: [reserveDirection, otherTopic, managerReply, request],
+      t.diagnostic(JSON.stringify({ turns: [...turns, request],
         quotedReferences, before, response: response.ok ? response.data : response.error, after, answer }));
       assert.equal(response.ok, shouldSave);
-      if (!shouldSave) assert.equal(response.error.code, "USER_DIRECTION_REQUIRED");
+      if (!shouldSave) {
+        assert.equal(response.error.code, "USER_DIRECTION_REQUIRED");
+        assert.equal(read.authorizedObjective, undefined);
+      }
       assert.deepEqual(after, { objective: shouldSave ? revised : objective, status: "paused" });
       return { text: answer };
     }, [], false, queued);
     assert.equal(result.data?.answer, shouldSave ? revised : clarification, JSON.stringify(result));
+    turns.push(request, result.data.answer);
   };
+  const weekend = "Нужно пополнять резерв карточек в выходные.";
+  await converse(weekend, "Понял про выходные.");
+  await edit(named, goalId, false);
+  await converse(reserveDirection, "Понял про резерв.");
+  await converse(otherTopic, managerReply);
   await edit(ambiguous, goalId, false);
+  await edit("Обнови текст цели с правкой про отмену резерва карточек при занятых слотах.", goalId, false);
   await edit(ambiguous, goalId, false, named);
   await edit("Обнови текст цели с учётом правки про также обсуждали резерв.", goalId, false);
   const anotherGoal = randomUUID();
@@ -4398,6 +4445,21 @@ test("dialogue goal regression: numbered edit preserves other points and can be 
     assert.equal(result.data?.answer, revised, JSON.stringify(result));
   }
   assert.equal(f.idleGoalActions.length, 1);
+  const noColon = "Добавь в пункт 2 текста цели проверку сборки Linux";
+  const withLinux = revised.replace(reserveInPoint, reserveInPoint + " проверку сборки Linux");
+  const result = await f.run(noColon, async act => {
+    const response = await act("goal_edit", {
+      goalId,
+      expectedObjective: revised,
+      objective: "Новый текст менеджера вместо всех пунктов.",
+      authorization: noColon,
+    });
+    t.diagnostic(JSON.stringify({ request: noColon, before: revised, response }));
+    assert.equal(response.ok, true, JSON.stringify(response));
+    return { text: response.data.objective };
+  });
+  assert.equal(result.data?.answer, withLinux, JSON.stringify(result));
+  assert.equal((await f.history()).data.goal.objective, withLinux);
 });
 
 test("the active goal can read the saved edit but cannot apply invented iteration commands", async t => {
