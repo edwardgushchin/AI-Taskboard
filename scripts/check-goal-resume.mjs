@@ -8,12 +8,13 @@ import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { registerRuntime, runtimeEntries } from "../src/desktop/board-runtime.ts";
+import { CodexQuotaExceeded } from "../src/desktop/codex-rpc.ts";
 import { goalMessages, saveManagerHistory, sendGoalMessage } from "../src/desktop/manager-history.ts";
 import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts } = await electronCheck(import.meta.url, "goal-resume", 90_000, [[], ["--restart"]]);
-const { app, BrowserWindow, ipcMain } = await import("electron");
+const { scratch, artifacts } = await electronCheck(import.meta.url, "goal-resume", 180_000, [[], ["--restart"]]);
+const { app, BrowserWindow, dialog, ipcMain } = await import("electron");
 const require = createRequire(import.meta.url);
 const { transformSync } = require("esbuild");
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -27,15 +28,21 @@ const objective = "Проверить продолжение сохранённ�
 const queuedDraft = "Decline a competing draft goal";
 const earlierActivity = "Сохранённая запись хода цели";
 const instruction = "Проверь сохранённую очередь указаний";
+const continuation = "Цель автоматически продолжилась";
 const taskTitle = "Отдельная задача в работе";
 const reports = [];
 const requests = [];
 let chat;
 let resumeFailure;
+let rejectNextResumeForQuota = false;
+let quotaRejectedResumes = 0;
 let delayedReply;
 let delayedReplyReached = false;
 let delayedResumeReply;
 let replaceBeforeResume;
+let heldTurn;
+let nextContinuation = false;
+const navigationEvents = new WeakMap();
 
 function pass(result) {
   reports.push(result);
@@ -57,8 +64,8 @@ function writeGoal(text, goalId = randomUUID()) {
   }));
 }
 
-async function until(probe, label) {
-  const deadline = Date.now() + 15_000;
+async function until(probe, label, timeout = 15_000) {
+  const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
     const value = await probe();
     if (value) return value;
@@ -84,24 +91,56 @@ const resumes = () => requests.filter(request => request.resume).length;
 const clickResume = window => evaluate(window, "document.querySelector(" + JSON.stringify(button) + ").click()");
 const goalError = window => evaluate(window, "document.querySelector('.board-goal-error').textContent");
 const observedGoalReplies = window => evaluate(window, "Number(document.documentElement.dataset.fixtureGoalReplies ?? 0)");
+const savedGoal = () => JSON.parse(readFileSync(binding));
 
 async function openGoal(window) {
-  window.setContentSize(1280, 900);
-  await until(async () => !window.webContents.isLoading() &&
-    await evaluate(window, "!!document.querySelector('#board-draft textarea[name=request]')"), "board composer");
+  window.setContentSize(1440, 900);
+  try {
+    await until(async () => !window.webContents.isLoading() &&
+      await evaluate(window, "!!document.querySelector('#board-draft textarea[name=request]')"), "board composer", 35_000);
+  } catch (error) {
+    const bounds = { windowId: window.id, loading: window.webContents.isLoading(), url: window.webContents.getURL() };
+    const diagnostic = await Promise.race([
+      evaluate(window, `(async () => {
+        const frame = await window.taskboard?.bootstrap();
+        return {
+          readyState: document.readyState,
+          composer: Boolean(document.querySelector("#board-draft")),
+          body: document.body?.innerText.slice(0, 800),
+          frame: frame && { loading: frame.loading, restoring: frame.restoring, hasBoard: Boolean(frame.board), error: frame.error },
+        };
+      })()`).catch(error => String(error)),
+      delay(1_500, "renderer diagnostic timed out"),
+    ]);
+    throw new Error(`Board composer did not load: ${JSON.stringify({
+      ...bounds,
+      events: navigationEvents.get(window.webContents),
+      processId: window.webContents.getOSProcessId(),
+      diagnostic,
+    })}`, { cause: error });
+  }
   await evaluate(window, "document.querySelector('#board-draft textarea[name=request]').dispatchEvent(" +
     "new KeyboardEvent('keydown', {key:'Enter',bubbles:true}))");
   await until(async () =>
     await evaluate(window, "!!document.querySelector('.board-goal:not([hidden])')"), "visible goal");
   await evaluate(window, "document.querySelector('.board-goal').open = true");
   assert.equal(window.webContents.getLastWebPreferences().sandbox, true);
+  assert.equal(window.isVisible(), false);
+  assert.equal(window.isFocusable(), false);
 }
 
 async function capture(window, name) {
-  window.focus();
+  // The first capture wakes the compositor of a hidden window.
+  await window.webContents.capturePage();
+  await evaluate(window, `Promise.allSettled(
+    document.querySelector(".board-chat").getAnimations({ subtree: true })
+      .filter(animation => Number.isFinite(animation.effect?.getComputedTiming().endTime))
+      .map(animation => animation.finished)
+  ).then(() => undefined)`);
   await evaluate(window, "new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+  await delay(150);
   const image = await window.webContents.capturePage();
-  assert.deepEqual(image.getSize(), { width: 1280, height: 900 });
+  assert.deepEqual(image.getSize(), { width: 1440, height: 900 });
   const png = image.toPNG();
   assert.ok(png.length < 4 * 1024 * 1024);
   writeFileSync(join(artifacts, name), png);
@@ -112,10 +151,6 @@ function prepare() {
     mkdirSync(project);
     cli(["init"]);
     cli(["settings", "--stdin"], { autoMode: false, reviewMode: "reviewer", taskLimits: { executor: 1, reviewer: 1 } });
-    const { id } = cli(["create", "--stdin"], plannedDraft({ title: taskTitle }));
-    confirmFixtureDraft(project, id);
-    cli(["approve", id]);
-    cli(["start", id]);
     writeGoal(objective, seed.goalId);
     saveManagerHistory(project, Date.now() - 500, randomUUID(), {
       lane: "work",
@@ -130,9 +165,22 @@ function prepare() {
   app.setPath("userData", join(scratch, "profile"));
   app.setPath("appData", join(scratch, "app-data"));
   app.disableHardwareAcceleration();
+  // Keep hidden Windows renderers at normal priority during their first navigation.
+  if (process.platform === "win32") {
+    app.commandLine.appendSwitch("disable-renderer-backgrounding");
+  }
   app.requestSingleInstanceLock = () => true;
-  app.on("web-contents-created", (_event, contents) => contents.setBackgroundThrottling(false));
-  process.argv.push("--project", project);
+  dialog.showMessageBox = async () => ({ response: 1 });
+  app.on("web-contents-created", (_event, contents) => {
+    contents.setBackgroundThrottling(false);
+    const events = [];
+    navigationEvents.set(contents, events);
+    contents.on("did-start-loading", () => events.push("did-start-loading"));
+    contents.on("did-finish-load", () => events.push("did-finish-load"));
+    contents.on("did-fail-load", (_event, code, reason) => events.push({ code, reason }));
+    contents.on("render-process-gone", (_event, details) => events.push(details));
+  });
+  if (!restart) process.argv.push("--project", project);
   // Hold settled IPC results after the main process has released the goal writer.
   const handle = ipcMain.handle;
   ipcMain.handle = function (channel, listener) {
@@ -181,17 +229,41 @@ function prepare() {
   );
   assert.notEqual(instrumentedPreload, preload);
   writeFileSync(preloadPath, instrumentedPreload);
-  const source = readFileSync(sourceUrl, "utf8")
+  const mainSource = readFileSync(sourceUrl, "utf8");
+  const providerRead = 'readCodexLimits(app.getPath("userData"))';
+  assert.ok(mainSource.includes(providerRead), "The quota fixture must replace the provider reader");
+  const source = mainSource
     .replace("readTaskRunHistory, replyToBoard, replyToTask, reviewWithCodex, updateBoardGoal",
       "readTaskRunHistory, replyToTask, reviewWithCodex")
+    .replace("width: 1380, height: 900,", "width: 1440, height: 900, show: false, focusable: false,")
     .replace('preload: fileURLToPath(new URL("./preload.cjs", import.meta.url))', "preload: " + JSON.stringify(preloadPath))
+    .replace(providerRead, "readFixtureCodexLimits()")
     .replaceAll("import.meta.url", JSON.stringify(sourceUrl.href))
     .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, sourceUrl).href));
   const fixture = [
     "const replyToBoard = (...args) => globalThis.goalFixture(...args);",
     "const updateBoardGoal = (...args) => globalThis.goalControl(...args);",
+    "let fixtureQuotaBlocked = false;",
+    `async function readFixtureCodexLimits() {
+      const now = Date.now();
+      return {
+        provider: "Codex",
+        state: "ready",
+        observedAt: now,
+        windows: [{ name: "Codex", remaining: fixtureQuotaBlocked ? 0 : 100, resetsAt: now + 120_000 }],
+      };
+    }`,
     source,
     "globalThis.openGoalWindow = project => createWindow([project]).window;",
+    "globalThis.openBlankWindow = () => createWindow().window;",
+    "globalThis.goalResources = project => ({ operations: projectOperations.get(project)?.size ?? 0, " +
+      "watch: subscriptions.has(project), resume: boardGoalResumes.has(projectIdentity(project)) });",
+    `globalThis.setFixtureQuota = async blocked => {
+      await quotaRefresh;
+      fixtureQuotaBlocked = blocked;
+      readProviderLimits.invalidate();
+      await refreshQuota();
+    };`,
     'globalThis.publishFixtureGoal = project => broadcastBoardChat(project, "orchestrator-goal", { goal: readBoardThread(boardThreadPath(project)).goal });',
     'globalThis.publishFixtureQueue = project => broadcastBoardChat(project, "orchestrator-queue");',
   ].join("\n");
@@ -200,7 +272,7 @@ function prepare() {
   require(entry);
 }
 
-globalThis.goalFixture = async (_profile, cwd, prompt, _images, _action, _tools, _instructions, _signal, session) => {
+globalThis.goalFixture = async (_profile, cwd, prompt, _images, _action, _tools, _instructions, signal, session) => {
   assert.equal(cwd, project);
   const entries = runtimeEntries(project);
   const goal = session.goal || session.resumeGoal;
@@ -208,6 +280,12 @@ globalThis.goalFixture = async (_profile, cwd, prompt, _images, _action, _tools,
   else if (!session.id) session.save(randomUUID());
   const context = goal ? "manager:context" : "manager:dialogue";
   assert.equal(entries.filter(entry => entry.task === context).length, 1);
+  if (session.resumeGoal && rejectNextResumeForQuota) {
+    rejectNextResumeForQuota = false;
+    quotaRejectedResumes++;
+    await globalThis.setFixtureQuota(true);
+    throw new CodexQuotaExceeded("Fixture provider rejected continuation before starting a turn");
+  }
   requests.push({ prompt, resume: session.resumeGoal, slots: entries.filter(entry => entry.role === "reviewer").length });
   if (goal && !session.resumeGoal) {
     throw new Error("Fixture rejected the competing draft before changing the goal");
@@ -215,7 +293,39 @@ globalThis.goalFixture = async (_profile, cwd, prompt, _images, _action, _tools,
   if (session.resumeGoal) {
     if (resumeFailure === "refused") throw new Error("Fixture provider refused continuation");
     if (resumeFailure === "interrupted") return { interrupted: true };
-    session.onGoal({ objective: JSON.parse(readFileSync(binding)).goal.objective, status: "active" });
+    const active = { objective: savedGoal().goal.objective, status: "active" };
+    session.onGoal(active);
+    session.onGoalSet();
+    if (heldTurn) {
+      const turn = heldTurn;
+      heldTurn = undefined;
+      const close = () => {
+        turn.abort = { type: signal.reason?.constructor.name, message: signal.reason?.message };
+        turn.settled.resolve("interrupted");
+      };
+      signal.addEventListener("abort", close, { once: true });
+      session.onGoalControl(async action => {
+        assert.equal(action.kind, "pause");
+        const paused = { ...active, status: "paused" };
+        session.onGoal(paused);
+        turn.settled.resolve("paused");
+        return paused;
+      });
+      turn.running.resolve();
+      try {
+        const status = await turn.settled.promise;
+        if (status === "interrupted" && turn.confirmed) {
+          session.onTurnEnded({ id: turn.id, status: "interrupted" });
+        }
+        return { interrupted: true };
+      } finally {
+        signal.removeEventListener("abort", close);
+      }
+    }
+    if (nextContinuation) {
+      nextContinuation = false;
+      return { text: continuation, model: "Fixture provider" };
+    }
     return { text: "Goal resumed", model: "Fixture provider" };
   }
   if (prompt === "Hold the manager answer") await chat.promise;
@@ -237,14 +347,216 @@ async function holdChat(window) {
   return { reply };
 }
 
+async function holdGoal(window, confirmed = true) {
+  const turn = { id: randomUUID(), running: Promise.withResolvers(), settled: Promise.withResolvers(), confirmed };
+  heldTurn = turn;
+  await clickResume(window);
+  await until(async () => {
+    if (heldTurn) return false;
+    await turn.running.promise;
+    return (await history(window)).data.goalRunning;
+  }, "live goal turn before closing");
+  return turn;
+}
+
+async function closeGoalWindow(window) {
+  const contents = window.webContents;
+  window.close();
+  try {
+    await until(() => window.isDestroyed() && contents.isDestroyed(), "window and renderer disposal", 35_000);
+  } catch (error) {
+    throw new Error(`Goal window did not close: ${JSON.stringify({
+      windowDestroyed: window.isDestroyed(),
+      contentsDestroyed: contents.isDestroyed(),
+      resources: globalThis.goalResources(project),
+      interruptedTurnId: savedGoal().interruptedTurnId,
+    })}`, { cause: error });
+  }
+  await until(() => !runtimeEntries(project).some(entry => entry.task === "manager:context"), "goal writer disposal");
+  assert.deepEqual(globalThis.goalResources(project), { operations: 0, watch: false, resume: false });
+}
+
+async function reopenGoal() {
+  const window = globalThis.openGoalWindow(project);
+  await openGoal(window);
+  return window;
+}
+
+async function preservedGoal(window) {
+  const snapshot = (await history(window, "work")).data;
+  assert.equal(snapshot.goalId, seed.goalId);
+  assert.equal(snapshot.goal.objective, objective);
+  assert.equal(savedGoal().id, thread);
+  assert.equal(snapshot.turns.flatMap(turn => turn.items).filter(item => item.text === earlierActivity).length, 1);
+  assert.equal(goalMessages(project, seed.goalId).filter(message => message.text === instruction && message.status === "pending").length, 1);
+}
+
+async function expectOneResume(window, initial, label) {
+  try {
+    await until(async () => resumes() === initial + 1 && !(await history(window)).data.goalResuming, label);
+  } catch (error) {
+    const { goalRunning, goalResuming, goalResumeWaiting } = (await history(window)).data;
+    const { board, managerQuotaWaiting } = await api(window, "bootstrap");
+    throw new Error(`Goal resume did not settle: ${JSON.stringify({
+      label,
+      launches: resumes() - initial,
+      goalRunning,
+      goalResuming,
+      goalResumeWaiting,
+      autoMode: board?.settings.autoMode,
+      managerQuotaWaiting,
+      interruptedTurnId: savedGoal().interruptedTurnId,
+      resources: globalThis.goalResources(project),
+      runtime: runtimeEntries(project).filter(entry => entry.task === "manager:context"),
+    })}`, { cause: error });
+  }
+  await delay(1_100);
+  assert.equal(resumes(), initial + 1, label);
+  assert.equal(savedGoal().interruptedTurnId, undefined);
+  await preservedGoal(window);
+}
+
+async function recoveryScenarios(initialWindow) {
+  await expectOneResume(initialWindow, 0, "automatically rejoined the goal after application quit and restart");
+  await until(() => evaluate(initialWindow, `(() => {
+    const toggle = document.querySelector(".board-work-toggle");
+    if (!toggle?.getClientRects().length) return false;
+    if (toggle.getAttribute("aria-pressed") !== "true") {
+      toggle.click();
+      return false;
+    }
+    const work = document.querySelector(".board-work");
+    const answer = [...work.querySelectorAll("p")].find(item => item.textContent.trim() === ${JSON.stringify(continuation)});
+    if (!answer?.getClientRects().length) return false;
+    const view = work.getBoundingClientRect();
+    const text = answer.getBoundingClientRect();
+    return text.top >= view.top && text.bottom <= view.bottom;
+  })()`), "automatically continued turn visible in the active goal history");
+  await capture(initialWindow, "goal-after-restart.png");
+  pass("On a new Electron process after app.quit(), auto mode resumes the interrupted goal once. The binding, original history and pending instruction survive.");
+
+  const sentinel = globalThis.openBlankWindow();
+  let window = initialWindow;
+  for (const automatic of [true, false]) {
+    cli(["settings", "--stdin"], { autoMode: false });
+    const interrupted = await holdGoal(window);
+    await closeGoalWindow(window);
+    assert.equal(savedGoal().interruptedTurnId, interrupted.id);
+    window = await reopenGoal();
+    const before = resumes();
+    await delay(1_100);
+    assert.equal(resumes(), before);
+    assert.equal(await evaluate(window, "document.querySelector('.board-goal-status').textContent"), "Цель ждёт продолжения");
+    await preservedGoal(window);
+    if (automatic) {
+      await globalThis.setFixtureQuota(true);
+      const second = await reopenGoal();
+      cli(["settings", "--stdin"], { autoMode: true });
+      await until(() => evaluate(second, "window.taskboard.bootstrap().then(frame => frame.managerQuotaWaiting)"), "quota wait in renderer");
+      await until(() => evaluate(second, "document.querySelector('#status-limits').classList.contains('quota-exhausted')"),
+        "provider quota limit shown in the status bar");
+      await delay(1_100);
+      assert.equal(resumes(), before);
+      assert.equal(savedGoal().interruptedTurnId, interrupted.id);
+      const writer = registerRuntime(project, { kind: "task", task: "manager:context" });
+      assert.ok(writer);
+      const rejectedBefore = quotaRejectedResumes;
+      try {
+        await globalThis.setFixtureQuota(false);
+        await until(async () => await pending(window) && await pending(second), "context wait in both windows");
+        assert.match(await evaluate(second, "document.querySelector('.board-goal-body > div[role=status]').textContent"),
+          /освобождения контекста цели/);
+        assert.equal(resumes(), before);
+        rejectNextResumeForQuota = true;
+      } finally {
+        writer();
+      }
+      await until(() => quotaRejectedResumes === rejectedBefore + 1 &&
+        !runtimeEntries(project).some(entry => entry.task === "manager:context"), "provider quota rejection and writer release");
+      for (const waitingWindow of [window, second]) {
+        await until(() => evaluate(waitingWindow, "document.querySelector('#status-limits').classList.contains('quota-exhausted')"),
+          "provider quota refusal shown in both windows");
+      }
+      assert.equal(resumes(), before, "A provider rejection isn't a started turn.");
+      assert.equal(savedGoal().interruptedTurnId, interrupted.id, "A quota rejection preserves the interrupted turn.");
+      await globalThis.setFixtureQuota(false);
+      await expectOneResume(second, before, "one shared launch after provider quota rejection and reset");
+      await preservedGoal(window);
+      assert.equal(quotaRejectedResumes, rejectedBefore + 1);
+      second.close();
+      await until(() => second.isDestroyed(), "second recovered window closed");
+      pass("Reopening with auto mode off launches zero turns. Turning it on waits for quota and context. The provider then rejects one recovery request before launch. The saved interruption survives, and quota reset starts exactly one turn across two windows with history and instructions preserved.");
+    } else {
+      await clickResume(window);
+      await expectOneResume(window, before, "manual resume with auto mode off");
+      assert.equal(cli(["settings"]).autoMode, false);
+      pass("Closing and reopening a window with auto mode off launches zero turns. Clicking Resume launches one turn with history and instructions preserved.");
+    }
+  }
+
+  await holdGoal(window, false);
+  await closeGoalWindow(window);
+  assert.equal(savedGoal().interruptedTurnId, undefined);
+  cli(["settings", "--stdin"], { autoMode: true });
+  window = await reopenGoal();
+  const beforeUnconfirmed = resumes();
+  await delay(1_100);
+  assert.equal(resumes(), beforeUnconfirmed);
+  pass("An unconfirmed provider shutdown does not create a recovery receipt or launch a turn in auto mode.");
+
+  await holdGoal(window);
+  assert.equal((await api(window, "boardGoal", "pause")).ok, true);
+  await until(async () => !(await history(window)).data.goalRunning, "paused turn released");
+  const beforePause = resumes();
+  await closeGoalWindow(window);
+  window = await reopenGoal();
+  await delay(1_100);
+  assert.equal(resumes(), beforePause);
+  assert.equal(savedGoal().goal.status, "paused");
+  assert.equal(await evaluate(window, "document.querySelector('.board-goal').dataset.status"), "paused");
+  await capture(window, "goal-manually-paused.png");
+  pass("A deliberate pause survives window closure with auto mode on. Reopening launches zero turns and displays the paused goal.");
+
+  cli(["settings", "--stdin"], { autoMode: false });
+  await closeGoalWindow(window);
+  writeGoal(objective, seed.goalId);
+  requests.length = 0;
+  const reopened = await reopenGoal();
+  sentinel.close();
+  return reopened;
+}
+
 async function run() {
+  nextContinuation = restart;
   prepare();
-  const wide = await until(() => BrowserWindow.getAllWindows()[0], "first window");
+  let wide = await until(() => BrowserWindow.getAllWindows()[0], "first window");
   await openGoal(wide);
   if (!restart) {
     assert.equal((await history(wide)).data.goalId, seed.goalId);
-    return;
+    const interrupted = await holdGoal(wide);
+    cli(["settings", "--stdin"], { autoMode: true });
+    app.once("will-quit", () => {
+      try {
+        const binding = savedGoal();
+        assert.equal(binding.interruptedTurnId, interrupted.id, JSON.stringify({
+          goalStatus: binding.goal?.status,
+          abort: interrupted.abort,
+          resources: globalThis.goalResources(project),
+        }));
+        assert.equal(runtimeEntries(project).some(entry => entry.task === "manager:context"), false);
+      } catch (error) {
+        console.error(error);
+        app.exit(1);
+      }
+    });
+    app.quit();
+    return new Promise(() => {});
   }
+  wide = await recoveryScenarios(wide);
+  const { id } = cli(["create", "--stdin"], plannedDraft({ title: taskTitle }));
+  confirmFixtureDraft(project, id);
+  cli(["approve", id]);
+  cli(["start", id]);
   const before = await history(wide, "work");
   assert.deepEqual(before.data.goal, { objective, status: "active" });
   assert.equal(before.data.goalId, seed.goalId);
@@ -273,10 +585,12 @@ async function run() {
     assert.equal(after.data.goalId, seed.goalId);
     assert.deepEqual(after.data.goal, before.data.goal);
     assert.equal(after.data.turns.flatMap(turn => turn.items).filter(item => item.text === earlierActivity).length, 1);
-    assert.equal(after.data.turns.flatMap(turn => turn.items).filter(item => item.text === "Goal resumed").length, 1);
+    const previousReplies = before.data.turns.flatMap(turn => turn.items).filter(item => item.text === "Goal resumed").length;
+    const latestReplies = after.data.turns.flatMap(turn => turn.items).filter(item => item.text === "Goal resumed").length;
+    assert.equal(latestReplies, previousReplies + 1);
     const inbox = goalMessages(project, seed.goalId);
     assert.equal(inbox.filter(message => message.text === instruction && message.status === "pending").length, 1);
-    pass("After a real Electron restart, one click resumes the saved goal while an earlier draft IPC reply is still in flight and its writer is already free. Objective, goal ID, original history and pending instruction survive.");
+    pass("One click resumes the saved goal while an earlier draft IPC reply is still in flight and its writer is already free. Objective, goal ID, original history and pending instruction survive.");
   } finally {
     delayedReply.resolve();
   }
@@ -433,7 +747,8 @@ async function run() {
   assert.equal(resumes(), beforeRejection);
   pass("A request for an obsolete objective shows a local error and unlocks Resume even when no shared resume notification was published.");
 
-  const paths = ["src/desktop/main.ts", "src/desktop/chat.js", "src/desktop/renderer.js", "src/desktop/locales/ru.json",
+  const paths = ["src/desktop/main.ts", "src/desktop/codex-chat.ts", "src/desktop/codex-rpc.ts",
+    "src/desktop/chat.js", "src/desktop/renderer.js", "src/desktop/locales/ru.json",
     "src/desktop/locales/en.json", "src/desktop/preload.cjs", "scripts/check-goal-resume.mjs", "scripts/electron-check.mjs"];
   const hashes = paths.map(path => createHash("sha256").update(readFileSync(join(root, path))).digest("hex") + "  " + path);
   const revision = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
@@ -444,9 +759,9 @@ async function run() {
     ...hashes,
     "Runtime: " + [process.platform, process.arch, "Electron " + process.versions.electron,
       "Chromium " + process.versions.chrome, "Node " + process.versions.node].join(", "),
-    "Windows GUI with two sandboxed 1280x900 renderer viewports and two consecutive Electron processes sharing an isolated fixture board/profile.",
-    "Maintenance and executor slots use runtime fixtures, the provider is deterministic. Linux and macOS GUI were not exercised.",
-    "Regression baseline fd16cd7a13d5b51cbd497b1cca94ad607c823a7b, Windows Electron exit 1: assertion 'A settled draft request still blocks Resume in the reopened renderer' (false !== true).",
+    "Windows GUI with hidden sandboxed 1440x900 renderer viewports and two consecutive Electron processes sharing an isolated fixture board/profile.",
+    "Provider turn results, quota, and runtime slots are deterministic fixtures. The app, shutdown, renderer, persistence, and writer arbitration are exercised directly.",
+    "Repeated window closure asserts BrowserWindow and WebContents destruction, unsubscribe, and disposal of the goal writer and project operations.",
     "The fixture delays only delivering the settled draft IPC result back to the renderer; the main process has released the goal writer before checking Resume.",
     ...reports,
   ].join("\n") + "\n");
