@@ -80,6 +80,7 @@ import { compactStageRunHistory } from "./stage-run-compaction.ts";
 import { completedManagerAnswer, goalActivityItems, goalMessages, hasManagerImageView, hasManagerMessage, managerChatItems, managerHistoryFile, managerUnreadSnapshot, managerWorkItems, readDialogueReference, readManagerHistory, readManagerProviderHistory, readManagerRecovery, saveManagerHistory, sendGoalMessage, stopManagerRecovery } from "./manager-history.ts";
 import { backgroundManagerUnread } from "./manager-unread-background.ts";
 import { backgroundDialogueHistory, backgroundGoalHistory } from "./goal-history-background.ts";
+import { backgroundTaskDetails } from "./task-details-background.ts";
 import { runGoalAction } from "./goal-actions.ts";
 import { appendRuleTool, goalChatTools, goalWorkTools, managerRequestContext, managerRequestInstructions,
   migrateRulesTool } from "./manager-request-context.ts";
@@ -6205,7 +6206,9 @@ ipcMain.handle("board:command", async (event, command: unknown, id: unknown, inp
   }
   if (command === "show" && typeof id === "string") {
     const project = state.project;
-    const result = await callCli<Task>(project, [...args, id], input);
+    const result = input === undefined
+      ? await backgroundTaskDetails(project, id).catch(() => callCli<Task>(project, [...args, id]))
+      : await callCli<Task>(project, [...args, id], input);
     if (!result.ok) return result;
     return { ok: true, data: { ...result.data, executorFullAccess: executorFullAccess(app.getPath("userData"), project, result.data) } };
   }
