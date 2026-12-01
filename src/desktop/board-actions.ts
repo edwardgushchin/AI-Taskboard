@@ -478,7 +478,8 @@ export function boardActions(project: string, attachments: { path: string; name:
   activeGoal: () => { threadId: string; id?: string; objective: string; signal: AbortSignal } | undefined,
   isTaskRunning: (id: string) => boolean, observe: ObserveTasks, notifyExecutor: (id: string, sequence: number) => Promise<boolean>,
   deliveredMessages: Set<string> | undefined, waitInterrupt: () => AbortSignal,
-  reviewRunner?: { run: ReviewRunner; resumeStagePause: boolean }, reviewReports = new Map<string, ReviewedSubmission>(),
+  reviewRunner?: ReviewRunner | { run: ReviewRunner; resumeStagePause: boolean },
+  reviewReports = new Map<string, ReviewedSubmission>(),
   returnToDraft?: (id: string, revision: number) => Promise<CliReply<Task>>,
   allowAutoModeChange = false,
   confirmMilestoneDeletion?: (details: string, signal: AbortSignal) => Promise<boolean>,
@@ -831,9 +832,11 @@ export function boardActions(project: string, attachments: { path: string; name:
           reviewerApproved: Boolean(data.reviewerApproval),
         });
         const reviewerRunning = usesIndependentReviewer(data.reviewMode) && (isReviewRunning?.(id) ?? false);
-        if (reviewerRunning || !reviewRunner || !usesIndependentReviewer(data.reviewMode) || data.stale ||
+        const runReview = typeof reviewRunner === "function" ? reviewRunner : reviewRunner?.run;
+        const resumeStagePause = typeof reviewRunner === "object" && reviewRunner.resumeStagePause;
+        if (reviewerRunning || !runReview || !usesIndependentReviewer(data.reviewMode) || data.stale ||
             data.expertPlanPending || data.reviewSkillActionIssue ||
-            data.reviewNoted || (data.reviewStagePause && !reviewRunner.resumeStagePause) ||
+            data.reviewNoted || (data.reviewStagePause && !resumeStagePause) ||
             data.reviewerApproval?.targetHead === targetHead) {
           const current = { ...data, targetChangesSinceApproval: data.reviewerApproval ? targetChangesSinceReview : undefined,
             executorRunning: isTaskRunning(id), reviewerRunning };
@@ -867,7 +870,7 @@ export function boardActions(project: string, attachments: { path: string; name:
             if (!reply.ok && ["REVISION_CONFLICT", "INVALID_TRANSITION"].includes(reply.error.code)) outdated = true;
             return reply;
           };
-          const reviewer = await reviewRunner.run(settings.reviewer, JSON.stringify({ ...data, previousReview: previous }), (name, input) => {
+          const reviewer = await runReview(settings.reviewer, JSON.stringify({ ...data, previousReview: previous }), (name, input) => {
             signal.throwIfAborted();
             const args = input as Record<string, unknown> | null;
             if (name === "task_review_diff" && targetHead !== null && args?.id === id && args.revision === revision &&
