@@ -22,7 +22,8 @@ export type TaskUsageRole = typeof taskUsageRoles[number];
 export type ReviewDecisionTiming = { lockWaitMs: number; verificationMs: number };
 type ReviewTiming = { submissionSequence: number; startedAtMs: number; durationMs: number; decisionTiming?: ReviewDecisionTiming };
 export type TokenUsageReport = { id: string; sequence: number; records: TokenUsageRecord[]; role?: TaskUsageRole; reviewTiming?: ReviewTiming };
-type SavedPosition = [reportIndex: number, update: number];
+type FirstMeasurement = { sequence: number; counts: TokenCounts };
+type SavedPosition = [reportIndex: number, update: number, firstMeasurement?: FirstMeasurement];
 export type TaskTokenUsage = {
   reports: TokenUsageReport[];
   byModel: ModelTokenUsage[];
@@ -31,6 +32,7 @@ export type TaskTokenUsage = {
 type TaskUsageSource = Pick<TaskTokenUsage, "reports" | "measurementOrder">;
 type SelectedRecord = TokenUsageRecord & { conflict?: true };
 type Measurement = { report: TokenUsageReport; record: TokenUsageRecord };
+type PositionedMeasurement = Measurement & { position: SavedPosition };
 type ReviewAttempt = ReviewTiming & {
   records: SelectedRecord[];
   tokensAttributionUncertain?: true;
@@ -38,6 +40,12 @@ type ReviewAttempt = ReviewTiming & {
 
 export function emptyTokenCounts(): TokenCounts {
   return Object.fromEntries(tokenFields.map(key => [key, null])) as TokenCounts;
+}
+
+function tokenCounts(record: TokenUsageRecord): TokenCounts {
+  const counts = emptyTokenCounts();
+  for (const key of tokenFields) counts[key] = record[key];
+  return counts;
 }
 
 export function parseTokenUsage(value: unknown): TokenUsageRecord {
@@ -84,13 +92,24 @@ export function parseMeasurementOrder(value: unknown, reports: TokenUsageReport[
       const key = measurementKey(report, record);
       if (!Object.hasOwn(positions, key)) continue;
       const position = positions[key];
-      if (!Array.isArray(position) || position.length !== 2) {
+      if (!Array.isArray(position) || (position.length !== 2 && position.length !== 3)) {
         throw new TaskboardError("INVALID_INPUT", "Invalid measurement order.");
       }
       const reportIndex = number(position[0], "reportIndex", index);
-      const update = number(position[1], "update", 1);
-      if (reportIndex >= reports.length) throw new TaskboardError("INVALID_INPUT", "Invalid measurement order.");
-      entries.push([key, [reportIndex, update]]);
+      const update = number(position[1], "update", position.length === 2 ? 1 : 0);
+      if (reportIndex >= reports.length || (update === 0 && reportIndex !== index)) {
+        throw new TaskboardError("INVALID_INPUT", "Invalid measurement order.");
+      }
+      const saved: SavedPosition = [reportIndex, update];
+      if (position.length === 3) {
+        const first = object(position[2]);
+        const sequence = number(first.sequence, "sequence", 0);
+        if (sequence >= report.sequence) throw new TaskboardError("INVALID_INPUT", "Invalid first measurement sequence.");
+        const { threadId, turnId, model, incomplete } = record;
+        const measured = parseTokenUsage({ ...object(first.counts), threadId, turnId, model, incomplete });
+        saved.push({ sequence, counts: tokenCounts(measured) });
+      }
+      entries.push([key, saved]);
     }
   }
   if (entries.length !== Object.keys(positions).length) {
@@ -148,13 +167,27 @@ export function totalTokenUsage(records: ModelTokenUsage[]): ModelTokenUsage[] {
   return [...models.values()];
 }
 
+function hasConflictingCounts(records: TokenCounts[]): boolean {
+  return tokenFields.some(key => {
+    let known: number | null = null;
+    for (const record of records) {
+      const value = record[key];
+      if (value === null) continue;
+      if (known !== null && known !== value) return true;
+      known = value;
+    }
+    return false;
+  });
+}
+
 export function selectTaskUsage(usage?: TaskUsageSource): {
   role: TaskUsageRole | "unattributed";
   record: SelectedRecord;
   selectedReport: TokenUsageReport;
+  selectedSequence: number;
   measurements: Measurement[];
 }[] {
-  const groups = new Map<string, (Measurement & { position: SavedPosition })[]>();
+  const groups = new Map<string, PositionedMeasurement[]>();
   for (const [index, report] of (usage?.reports ?? []).entries()) {
     for (const record of report.records) {
       const key = JSON.stringify([report.role, record.threadId, record.turnId, record.model]);
@@ -167,23 +200,15 @@ export function selectTaskUsage(usage?: TaskUsageSource): {
   return [...groups.values()].map(group => {
     if (group.length === 1) {
       const { report, record } = group[0];
-      return { role: report.role ?? "unattributed", record, selectedReport: report, measurements: group };
+      return { role: report.role ?? "unattributed", record, selectedReport: report, selectedSequence: report.sequence, measurements: group };
     }
     group.sort((a, b) => a.position[0] - b.position[0] || a.position[1] - b.position[1]);
     const first = group[0];
     const full = group.filter(({ record }) => !record.incomplete);
     const confirmed = full.filter(({ record }) => record.dailyTerminal);
     const comparable = confirmed.length ? confirmed : group;
-    const conflict = tokenFields.some(key => {
-      let known: number | null = null;
-      for (const { record } of comparable) {
-        const value = record[key];
-        if (value === null) continue;
-        if (known !== null && known !== value) return true;
-        known = value;
-      }
-      return false;
-    });
+    const conflict = hasConflictingCounts(comparable.map(entry => entry.record)) ||
+      hasConflictingCounts(comparable.map(({ record, position }) => position[2]?.counts ?? record));
     let selected = confirmed[0] ?? full[0] ?? first;
     if (!full.length && !conflict) {
       const coverage = (record: TokenUsageRecord) => tokenFields.filter(key => record[key] !== null).length;
@@ -192,8 +217,15 @@ export function selectTaskUsage(usage?: TaskUsageSource): {
         if (coverage(entry.record) > coverage(selected.record)) selected = entry;
       }
     }
-    const record: SelectedRecord = conflict ? { ...selected.record, conflict: true } : selected.record;
-    return { role: selected.report.role ?? "unattributed", record, selectedReport: selected.report, measurements: group };
+    const firstMeasurement = conflict ? selected.position[2] : undefined;
+    const record: SelectedRecord = conflict ? { ...selected.record, ...firstMeasurement?.counts, conflict: true } : selected.record;
+    return {
+      role: selected.report.role ?? "unattributed",
+      record,
+      selectedReport: selected.report,
+      selectedSequence: firstMeasurement?.sequence ?? selected.report.sequence,
+      measurements: group,
+    };
   });
 }
 
@@ -221,11 +253,24 @@ export function recordTokenUsage(task: Task, input: Record<string, unknown>): Ta
     const update = 1 + Object.values(measurementOrder).reduce((latest, [index, order]) =>
       index === reportIndex ? Math.max(latest, order) : latest, 0);
     const previousRecords = new Map(previous.records.map(record => [usageKey(record), record]));
+    const originalIndex = [...reports.keys()].indexOf(report.id);
     for (const record of report.records) {
       const key = usageKey(record);
       const earlier = previousRecords.get(key);
+      const positionKey = measurementKey(report, record);
       if (!earlier || report.role !== previous.role || measurementPriority(earlier) !== measurementPriority(record)) {
-        measurementOrder[measurementKey(report, record)] = [reportIndex, update];
+        measurementOrder[positionKey] = [reportIndex, update];
+      } else {
+        const position = measurementOrder[positionKey] ?? [originalIndex, 0];
+        // Keep the first counters for conflict resolution. An empty checkpoint
+        // carries no measurement, and the latest report remains available as received.
+        if (!position[2] && tokenFields.some(field => earlier[field] !== null) &&
+            tokenFields.some(field => earlier[field] !== record[field])) {
+          measurementOrder[positionKey] = [position[0], position[1], {
+            sequence: previous.sequence,
+            counts: tokenCounts(earlier),
+          }];
+        }
       }
       previousRecords.delete(key);
     }

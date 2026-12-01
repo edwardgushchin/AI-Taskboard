@@ -244,6 +244,7 @@ async function check() {
   const beforeLink = await readAttempts();
   assert.deepEqual(beforeLink.map(attempt => attempt.tokens), [60, 0]);
   assert.equal(beforeLink[0].tokensAttributionUncertain, true);
+  saveReviewer("active", 2, early, [conflict]);
   saveReviewer("older-package", 3, late, [{
     ...conflict,
     completedAt: late.startedAtMs + 1000,
@@ -262,7 +263,7 @@ async function check() {
   console.log("Statistics attribution IPC passed: the first measurement kept 60 tokens, attributed once to the later attempt.");
   if (usageAttributionOnly) return;
   cli(project, ["token-usage", active.id], {
-    id: "active", sequence: 2, role: "reviewer", records: [{ ...reviewerReport, dailyTerminal: true }],
+    id: "active", sequence: 3, role: "reviewer", records: [{ ...reviewerReport, dailyTerminal: true }],
   });
   const previousManagerReport = tokens("fixture-large", 40, 25);
   cli(project, ["manager-usage"], { id: managerId, sequence: 1, records: [previousManagerReport] });
@@ -464,7 +465,7 @@ async function check() {
   assert.equal(usageRequests, afterClose, "Closing statistics must stop polling both scopes");
 
   cli(project, ["token-usage", active.id], {
-    id: "active", sequence: 3, role: "reviewer", records: [{ ...tokens("fixture-small", 90, 65), dailyTerminal: true }],
+    id: "active", sequence: 4, role: "reviewer", records: [{ ...tokens("fixture-small", 90, 65), dailyTerminal: true }],
   });
   await waitUntil(() => savedProjectUsage(project)?.total === 390,
     "background collection saved a revision to an active card while statistics were closed");
