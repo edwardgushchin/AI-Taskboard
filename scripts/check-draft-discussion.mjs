@@ -12,7 +12,7 @@ import { electronCheck } from "./electron-check.mjs";
 import { CodexRpcRejection } from "../src/desktop/codex-rpc.ts";
 import { locateBoard, onBoard } from "../src/cli/storage.ts";
 import { legacyDraftTurn } from "../src/cli/legacy-draft-discussion.ts";
-import { emptyTokenCounts } from "../src/cli/token-usage.ts";
+import { emptyTokenCounts, recordTokenUsage } from "../src/cli/token-usage.ts";
 import localization from "../src/desktop/localization.cjs";
 
 const clarificationComparison = process.argv.includes("--clarification-comparison");
@@ -398,9 +398,12 @@ try {
     writeFileSync(join(project, "AGENTS.md"), "Use the project fixture.");
     report.legacyTurns = [];
     const exported = readFileSync(electron2dFixture, "utf8");
-    const { task: snapshot } = JSON.parse(exported);
+    const { task: { tokenUsage, ...snapshot } } = JSON.parse(exported);
     const seed = cli(["create"], plannedDraft({ title: "Electron2D T-0177 pre-retry export", execution: settings }));
-    const source = onBoard(locateBoard(project), store => store.save({ ...seed, ...snapshot, id: seed.id }));
+    const restored = { ...seed, ...snapshot, id: seed.id };
+    const source = onBoard(locateBoard(project), store => store.save(
+      tokenUsage.reports.reduce((card, usage) => recordTokenUsage(card, usage), restored),
+    ));
     assert.deepEqual(source.draftDiscussion, snapshot.draftDiscussion);
     assert.equal(Object.hasOwn(source, "discussionThread"), Object.hasOwn(snapshot, "discussionThread"));
     assert.equal(source.discussionThread, snapshot.discussionThread);
@@ -437,6 +440,7 @@ try {
       });
       report.legacyTurns.push({ ...turn, owners: messages(failed), expertTeam: failed.expertTeam });
     }
+    assert.ok(cli(["list", "--compact"]).tasks.some(card => card.id === source.id));
     writeFileSync(evidence, JSON.stringify(report, null, 2));
   }
   const sourceUrl = new URL("../src/desktop/main.ts", import.meta.url);
