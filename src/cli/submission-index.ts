@@ -11,7 +11,7 @@ import { TaskboardError } from "./model.ts";
 import { directory, exists, removeFile, writeJson } from "./storage.ts";
 import type { BoardStore } from "./storage.ts";
 import { gitStatus } from "./worktree.ts";
-import { jobExitedSuffix, jobReadySuffix, submissionJobRecord, watchSubmissionJob } from "./submission-index-job.ts";
+import { jobExitedSuffix, jobGuardSuffix, jobReadySuffix, matchesSubmissionJobRecord, watchSubmissionJob } from "./submission-index-job.ts";
 
 const indexName = /^\.index-([1-9][0-9]{0,9})-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const receiptSuffix = ".finished";
@@ -173,8 +173,7 @@ function gitWritersExited(index: string, flight: string): boolean {
 }
 
 function submissionJobExited(index: string, name: string): boolean {
-  const expected = submissionJobRecord(name);
-  return readSmallFile(index + jobExitedSuffix, Buffer.byteLength(expected)) === expected;
+  return matchesSubmissionJobRecord(readSmallFile(index + jobExitedSuffix, 256), name);
 }
 
 function removeUnusedIndex(pending: string, name: string): void {
@@ -204,8 +203,11 @@ function removeUnusedIndex(pending: string, name: string): void {
     removeFile(receipt);
     if (owner) {
       removeFile(index + traceSuffix);
-      if (owner.job) {
-        removeFile(index + jobExitedSuffix);
+      for (const suffix of [jobReadySuffix, jobGuardSuffix, jobExitedSuffix]) {
+        const record = index + suffix;
+        if (matchesSubmissionJobRecord(readSmallFile(record, 256), name)) {
+          removeFile(record);
+        }
       }
       removeFile(index + ownerSuffix);
     }
@@ -308,7 +310,7 @@ export async function runSubmissionIndexWorker(project: string, input: Record<st
   const ownerPath = temporary + ownerSuffix;
   const trace = temporary + traceSuffix;
   if ([temporary, temporary + ".lock", temporary + receiptSuffix, ownerPath, trace,
-    temporary + jobReadySuffix, temporary + jobExitedSuffix].some(exists)) {
+    temporary + jobReadySuffix, temporary + jobGuardSuffix, temporary + jobExitedSuffix].some(exists)) {
     throw new TaskboardError("INVALID_STORAGE_PATH", "The temporary index path is already in use.");
   }
   const owner: IndexOwner = { version: 1, name, host: hostname(), worker: process.pid };

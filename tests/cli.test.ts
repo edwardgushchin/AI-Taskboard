@@ -3917,10 +3917,14 @@ test("maintenance preserves a legacy index when given an unrelated exited PID", 
   }
 });
 
-for (const interruptGit of [false, true]) test(
-  interruptGit ? "maintenance waits for a filter after Git dies with the submission index locked" :
-    "maintenance protects the submission index while Git outlives the CLI",
-  { timeout: 180_000, skip: interruptGit && process.platform !== "win32" }, async t => {
+for (const { name, interruptGit, interruptedObserver } of [
+  { name: "maintenance protects the submission index while Git outlives the CLI", interruptGit: false },
+  { name: "maintenance waits for a filter after Git dies with the submission index locked", interruptGit: true },
+  { name: "maintenance recovers a submission index after the job watcher dies", interruptGit: true, interruptedObserver: ".job-ready" },
+  { name: "maintenance recovers a submission index after the job guard dies", interruptGit: true, interruptedObserver: ".job-guard" },
+]) test(
+  name,
+  { timeout: 300_000, skip: interruptGit && process.platform !== "win32" }, async t => {
   const root = fixture(t, true);
   cli(root, ["init"]);
   const card = cli(root, ["create"], { title: "Exercise submission index cleanup" });
@@ -3940,7 +3944,7 @@ for (const interruptGit of [false, true]) test(
     const index = process.env.GIT_INDEX_FILE;
     if (index) {
       writeFileSync(marker, JSON.stringify({ index, filter: process.pid, git: process.ppid }));
-      const limit = Date.now() + 60_000;
+      const limit = Date.now() + 120_000;
       const gate = new Int32Array(new SharedArrayBuffer(4));
       while (!existsSync(release) && Date.now() < limit) {
         Atomics.wait(gate, 0, 0, 25);
@@ -3955,7 +3959,7 @@ for (const interruptGit of [false, true]) test(
   writeFileSync(join(worktree, "source.txt"), filter);
 
   const waitFor = async (predicate: () => boolean, message: string) => {
-    const limit = Date.now() + 40_000;
+    const limit = Date.now() + 100_000;
     while (!predicate() && Date.now() < limit) {
       await new Promise(resolve => setTimeout(resolve, 50));
     }
@@ -3977,6 +3981,7 @@ for (const interruptGit of [false, true]) test(
     assert.equal(child.exitCode, null, output);
     const writer = JSON.parse(readFileSync(marker, "utf8")) as { index: string; filter: number; git: number };
     active = writer.index;
+    const owner = JSON.parse(readFileSync(active + ".owner.json", "utf8"));
     const lock = active + ".lock";
     assert.equal(dirname(active), pending);
     assert.ok(basename(active).startsWith(".index-" + child.pid + "-"));
@@ -3987,8 +3992,21 @@ for (const interruptGit of [false, true]) test(
     child.kill();
     await closed;
     if (interruptGit) {
-      const owner = JSON.parse(readFileSync(active + ".owner.json", "utf8"));
       assert.equal(owner.job, true, "The Windows job must be registered before Git starts");
+      if (interruptedObserver) {
+        const registration = readFileSync(active + interruptedObserver, "utf8");
+        const observer = Number(/^pid: ([1-9][0-9]*)$/m.exec(registration)?.[1]);
+        assert.ok(Number.isSafeInteger(observer), "The registration must identify the process holding the handle");
+        process.kill(observer, "SIGKILL");
+        await waitFor(() => {
+          try {
+            process.kill(observer, 0);
+            return false;
+          } catch (error) {
+            return (error as NodeJS.ErrnoException).code === "ESRCH";
+          }
+        }, "The Windows job observer did not exit");
+      }
       process.kill(owner.worker, "SIGKILL");
       try {
         process.kill(writer.git, "SIGKILL");
@@ -4021,6 +4039,10 @@ for (const interruptGit of [false, true]) test(
     cli(root, ["maintain"]);
     assert.deepEqual(readFileSync(active), activeBytes);
     assert.deepEqual(readFileSync(lock), lockBytes);
+    if (interruptedObserver) {
+      process.kill(writer.filter, 0);
+      assert.equal(existsSync(active + ".job-exited"), false);
+    }
 
     writeFileSync(release, "");
     const receipt = active + ".finished";
@@ -4033,12 +4055,12 @@ for (const interruptGit of [false, true]) test(
     assert.equal(existsSync(lock), interruptGit, "Only interrupted Git should leave its lock");
     if (interruptGit) {
       assert.equal(existsSync(receipt), false);
-    } else if (existsSync(active + ".job-ready")) {
+    } else if (owner.job) {
       await waitFor(() => existsSync(active + ".job-exited"), "The Windows job still has live processes");
     }
     for (let pass = 0; pass < 2; pass++) {
       cli(root, ["maintain"]);
-      for (const path of [active, lock, receipt, active + ".job-ready", active + ".job-exited"]) {
+      for (const path of [active, lock, receipt, active + ".job-ready", active + ".job-guard", active + ".job-exited"]) {
         assert.equal(existsSync(path), false, path);
       }
       for (const [path, bytes] of preserved) {
