@@ -1,15 +1,17 @@
 import { spawnSync } from "node:child_process";
 import type { SpawnSyncOptionsWithStringEncoding } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { closeSync, constants, copyFileSync, lstatSync, openSync, readdirSync, readFileSync, readSync, writeFileSync } from "node:fs";
+import { closeSync, constants, copyFileSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { hostname } from "node:os";
 import { isSea } from "node:sea";
+import { StringDecoder } from "node:string_decoder";
 import { git, resolveCommit } from "./git.ts";
 import { TaskboardError } from "./model.ts";
 import { directory, exists, removeFile, writeJson } from "./storage.ts";
 import type { BoardStore } from "./storage.ts";
 import { gitStatus } from "./worktree.ts";
+import { jobExitedSuffix, jobReadySuffix, submissionJobRecord, watchSubmissionJob } from "./submission-index-job.ts";
 
 const indexName = /^\.index-([1-9][0-9]{0,9})-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const receiptSuffix = ".finished";
@@ -33,6 +35,7 @@ interface IndexOwner {
   host: string;
   worker: number;
   flight?: string;
+  job?: true;
 }
 
 function completionRecord(name: string): string {
@@ -84,22 +87,40 @@ function indexOwner(index: string, name: string): IndexOwner | undefined {
   const owner = JSON.parse(data) as Partial<IndexOwner> | null;
   if (owner?.version === 1 && owner.name === name && owner.host === hostname() &&
       typeof owner.worker === "number" && Number.isInteger(owner.worker) && owner.worker > 0 && owner.worker <= 2_147_483_647 &&
+      (owner.job === undefined || owner.job === true) &&
       (owner.flight === undefined || typeof owner.flight === "string" && /^[0-9a-f]{32}$/.test(owner.flight))) {
     return owner as IndexOwner;
   }
 }
 
-function gitWritersExited(index: string, flight: string): boolean {
-  const trace = index + traceSuffix;
-  const contents = readSmallFile(trace, 1024 * 1024);
-  if (!contents?.endsWith("\n")) {
-    return false;
+function *traceLines(fd: number, size: number): Generator<string> {
+  const decoder = new StringDecoder("utf8");
+  const buffer = Buffer.alloc(64 * 1024);
+  let pending = "";
+  for (let offset = 0; offset < size;) {
+    const length = readSync(fd, buffer, 0, Math.min(buffer.length, size - offset), offset);
+    if (!length) {
+      throw new Error("Git trace changed while being read.");
+    }
+    offset += length;
+    const lines = (pending + decoder.write(buffer.subarray(0, length))).split("\n");
+    pending = lines.pop()!;
+    if (pending.length > 1024 * 1024) {
+      throw new Error("An individual Git trace record is too long.");
+    }
+    yield* lines;
   }
+  if (pending || decoder.end()) {
+    throw new Error("The Git trace ends with an incomplete record.");
+  }
+}
+
+function recordedWritersExited(lines: Iterable<string>, flight: string): boolean {
   const prefix = flight + "/";
   const pids = new Set<number>();
   const children = new Set<string>();
   let root: string | undefined;
-  for (const line of contents.trimEnd().split("\n")) {
+  for (const line of lines) {
     const event = JSON.parse(line) as { event?: string; sid?: string; child_id?: number } | null;
     if (typeof event?.sid !== "string" || !event.sid.startsWith(prefix)) {
       continue;
@@ -128,10 +149,32 @@ function gitWritersExited(index: string, flight: string): boolean {
       }
     }
   }
-  // Re-read after checking all PIDs. Git can start a child and exit between
-  // the first read and the liveness probe.
-  return Boolean(root) && children.size === 0 && [...pids].every(pidExited) &&
-    readSmallFile(trace, 1024 * 1024) === contents;
+  return Boolean(root) && children.size === 0 && [...pids].every(pidExited);
+}
+
+function gitWritersExited(index: string, flight: string): boolean {
+  const trace = index + traceSuffix;
+  if (!lstatSync(trace, { throwIfNoEntry: false })?.isFile()) {
+    return false;
+  }
+  const fd = openSync(trace, "r");
+  try {
+    const before = fstatSync(fd, { bigint: true });
+    if (!recordedWritersExited(traceLines(fd, Number(before.size)), flight)) {
+      return false;
+    }
+    // A child may start between reading the events and checking the PIDs.
+    const after = lstatSync(trace, { bigint: true });
+    return after.isFile() && before.dev === after.dev && before.ino === after.ino &&
+      before.size === after.size && before.mtimeNs === after.mtimeNs && before.ctimeNs === after.ctimeNs;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function submissionJobExited(index: string, name: string): boolean {
+  const expected = submissionJobRecord(name);
+  return readSmallFile(index + jobExitedSuffix, Buffer.byteLength(expected)) === expected;
 }
 
 function removeUnusedIndex(pending: string, name: string): void {
@@ -140,13 +183,17 @@ function removeUnusedIndex(pending: string, name: string): void {
   const expected = completionRecord(name);
   const finished = readSmallFile(receipt, Buffer.byteLength(expected)) === expected;
   const owner = indexOwner(index, name);
+  const jobExited = owner?.job && submissionJobExited(index, name);
+  if (owner?.job && !jobExited) {
+    return;
+  }
   if (!finished) {
     if (!owner || !pidExited(owner.worker) ||
-        (owner.flight !== undefined && !gitWritersExited(index, owner.flight))) {
+        (!jobExited && owner.flight !== undefined && !gitWritersExited(index, owner.flight))) {
       return;
     }
     const latest = indexOwner(index, name);
-    if (latest?.worker !== owner.worker || latest.flight !== owner.flight) {
+    if (latest?.worker !== owner.worker || latest.flight !== owner.flight || latest.job !== owner.job) {
       return;
     }
   }
@@ -157,6 +204,9 @@ function removeUnusedIndex(pending: string, name: string): void {
     removeFile(receipt);
     if (owner) {
       removeFile(index + traceSuffix);
+      if (owner.job) {
+        removeFile(index + jobExitedSuffix);
+      }
       removeFile(index + ownerSuffix);
     }
   }
@@ -223,13 +273,24 @@ export function submissionIndexSnapshot(store: BoardStore, path: string, target:
     }
     return reply.data;
   } finally {
+    const index = join(pending, name);
+    const owner = indexOwner(index, name);
+    if (owner?.job && readSmallFile(index + receiptSuffix, 256) === completionRecord(name)) {
+      // A successful worker has stopped. Let the watcher observe its exit
+      // without delaying a snapshot indefinitely if a descendant still lives.
+      const deadline = performance.now() + 500;
+      const gate = new Int32Array(new SharedArrayBuffer(4));
+      while (!submissionJobExited(index, name) && performance.now() < deadline) {
+        Atomics.wait(gate, 0, 0, 25);
+      }
+    }
     removeUnusedIndex(pending, name);
   }
 }
 
 // This process waits for Git independently of the parent CLI. Only it can
 // confirm that all Git invocations using this index returned.
-export function runSubmissionIndexWorker(project: string, input: Record<string, unknown>): IndexSnapshot {
+export async function runSubmissionIndexWorker(project: string, input: Record<string, unknown>): Promise<IndexSnapshot> {
   const { name, target, includeDiff } = input;
   const match = typeof name === "string" ? indexName.exec(name) : null;
   if (typeof name !== "string" || !match || match[0] !== name || Number(match[1]) !== process.ppid ||
@@ -243,20 +304,20 @@ export function runSubmissionIndexWorker(project: string, input: Record<string, 
   directory(board);
   directory(pending);
   const path = process.cwd();
-  const head = resolveCommit(path, "HEAD");
-  if (!head) {
-    throw new TaskboardError("GIT_FAILED", "The task branch has no commit.");
-  }
-  const index = git(path, ["rev-parse", "--path-format=absolute", "--git-path", "index"]).trimEnd();
   const temporary = join(pending, name);
   const ownerPath = temporary + ownerSuffix;
   const trace = temporary + traceSuffix;
-  if ([temporary, temporary + ".lock", temporary + receiptSuffix, ownerPath, trace].some(exists)) {
+  if ([temporary, temporary + ".lock", temporary + receiptSuffix, ownerPath, trace,
+    temporary + jobReadySuffix, temporary + jobExitedSuffix].some(exists)) {
     throw new TaskboardError("INVALID_STORAGE_PATH", "The temporary index path is already in use.");
   }
   const owner: IndexOwner = { version: 1, name, host: hostname(), worker: process.pid };
   writeFileSync(ownerPath, JSON.stringify(owner), { flag: "wx", mode: 0o600, flush: true });
   writeFileSync(trace, "", { flag: "wx", mode: 0o600 });
+  if (await watchSubmissionJob(project, temporary, name)) {
+    owner.job = true;
+    writeJson(ownerPath, owner);
+  }
   let knownExit = true;
   const indexGit = (args: string[]) => {
     const flight = randomUUID().replaceAll("-", "");
@@ -267,11 +328,23 @@ export function runSubmissionIndexWorker(project: string, input: Record<string, 
       GIT_TRACE2_EVENT: trace,
       GIT_TRACE2_ENV_VARS: "",
       GIT_TRACE2_CONFIG_PARAMS: "",
-    }, () => {
-      knownExit = false;
+    }, {
+      // The snapshot's enclosing Windows job accounts for Git's descendants.
+      // Avoid putting Git in libuv's separate, breakaway-enabled inner job.
+      detached: owner.job,
+      uncertainExit: () => {
+        knownExit = false;
+      },
     });
   };
   try {
+    // Attach the outer Windows job before the first non-detached child
+    // can initialize libuv's process-local, kill-on-close job.
+    const head = resolveCommit(path, "HEAD");
+    if (!head) {
+      throw new TaskboardError("GIT_FAILED", "The task branch has no commit.");
+    }
+    const index = git(path, ["rev-parse", "--path-format=absolute", "--git-path", "index"]).trimEnd();
     if (exists(index)) {
       copyFileSync(index, temporary, constants.COPYFILE_EXCL);
     } else {

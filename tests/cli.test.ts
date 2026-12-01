@@ -3917,7 +3917,10 @@ test("maintenance preserves a legacy index when given an unrelated exited PID", 
   }
 });
 
-test("maintenance protects the submission index while Git outlives the CLI", { timeout: 150_000 }, async t => {
+for (const interruptGit of [false, true]) test(
+  interruptGit ? "maintenance waits for a filter after Git dies with the submission index locked" :
+    "maintenance protects the submission index while Git outlives the CLI",
+  { timeout: 180_000, skip: interruptGit && process.platform !== "win32" }, async t => {
   const root = fixture(t, true);
   cli(root, ["init"]);
   const card = cli(root, ["create"], { title: "Exercise submission index cleanup" });
@@ -3936,7 +3939,7 @@ test("maintenance protects the submission index while Git outlives the CLI", { t
     const release = process.env.TASKBOARD_TEST_FILTER_RELEASE;
     const index = process.env.GIT_INDEX_FILE;
     if (index) {
-      writeFileSync(marker, index);
+      writeFileSync(marker, JSON.stringify({ index, filter: process.pid, git: process.ppid }));
       const limit = Date.now() + 60_000;
       const gate = new Int32Array(new SharedArrayBuffer(4));
       while (!existsSync(release) && Date.now() < limit) {
@@ -3969,10 +3972,11 @@ test("maintenance protects the submission index while Git outlives the CLI", { t
   const closed = once(child, "close");
   let active: string | undefined;
   try {
-    await waitFor(() => child.exitCode !== null || existsSync(marker) && readFileSync(marker).length > 0,
+    await waitFor(() => child.exitCode !== null || existsSync(marker) && readFileSync(marker, "utf8").endsWith("}"),
       "git add did not start the filter");
     assert.equal(child.exitCode, null, output);
-    active = readFileSync(marker, "utf8");
+    const writer = JSON.parse(readFileSync(marker, "utf8")) as { index: string; filter: number; git: number };
+    active = writer.index;
     const lock = active + ".lock";
     assert.equal(dirname(active), pending);
     assert.ok(basename(active).startsWith(".index-" + child.pid + "-"));
@@ -3982,6 +3986,21 @@ test("maintenance protects the submission index while Git outlives the CLI", { t
 
     child.kill();
     await closed;
+    if (interruptGit) {
+      const owner = JSON.parse(readFileSync(active + ".owner.json", "utf8"));
+      assert.equal(owner.job, true, "The Windows job must be registered before Git starts");
+      process.kill(owner.worker, "SIGKILL");
+      try {
+        process.kill(writer.git, "SIGKILL");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
+          throw error;
+        }
+      }
+      await new Promise(resolve => setTimeout(resolve, 250));
+      process.kill(writer.filter, 0);
+      assert.equal(existsSync(active + ".job-exited"), false, "The job ended while the filter was alive");
+    }
     utimesSync(active, old, old);
     utimesSync(lock, old, old);
     const intent = join(pending, card.id + ".json");
@@ -4005,15 +4024,21 @@ test("maintenance protects the submission index while Git outlives the CLI", { t
 
     writeFileSync(release, "");
     const receipt = active + ".finished";
-    await waitFor(() => existsSync(receipt) && readFileSync(receipt, "utf8").endsWith("\n"), "Git did not finish the snapshot");
-    const mismatchedReceipt = unknown + ".finished";
-    const record = readFileSync(receipt);
+    const evidence = interruptGit ? active + ".job-exited" : receipt;
+    await waitFor(() => existsSync(evidence) && readFileSync(evidence, "utf8").endsWith("\n"), "No exit record for the writer");
+    const mismatchedReceipt = unknown + (interruptGit ? ".job-exited" : ".finished");
+    const record = readFileSync(evidence);
     writeFileSync(mismatchedReceipt, record);
     preserved.set(mismatchedReceipt, record);
-    assert.equal(existsSync(lock), false, "git add did not release its lock on normal exit");
+    assert.equal(existsSync(lock), interruptGit, "Only interrupted Git should leave its lock");
+    if (interruptGit) {
+      assert.equal(existsSync(receipt), false);
+    } else if (existsSync(active + ".job-ready")) {
+      await waitFor(() => existsSync(active + ".job-exited"), "The Windows job still has live processes");
+    }
     for (let pass = 0; pass < 2; pass++) {
       cli(root, ["maintain"]);
-      for (const path of [active, lock, receipt]) {
+      for (const path of [active, lock, receipt, active + ".job-ready", active + ".job-exited"]) {
         assert.equal(existsSync(path), false, path);
       }
       for (const [path, bytes] of preserved) {
@@ -4026,13 +4051,14 @@ test("maintenance protects the submission index while Git outlives the CLI", { t
     await closed;
     if (active) {
       const lock = active + ".lock";
-      await waitFor(() => !existsSync(lock) || existsSync(active + ".finished"), "git add did not release its lock");
+      await waitFor(() => !existsSync(lock) || existsSync(active + ".finished") || existsSync(active + ".job-exited"),
+        "git add did not release its lock or exit");
     }
   }
   assert.deepEqual(readFileSync(join(root, ".git", "index")), index);
 });
 
-test("maintenance removes a real Git index lock after the snapshot process crashes", { timeout: 150_000 }, async t => {
+test("maintenance removes a real Git index lock from a large trace after the snapshot process crashes", { timeout: 180_000 }, async t => {
   const root = fixture(t, true);
   cli(root, ["init"]);
   const card = cli(root, ["create"], { title: "Exercise recovery after the snapshot process crashes" });
@@ -4045,6 +4071,14 @@ test("maintenance removes a real Git index lock after the snapshot process crash
     import { writeFileSync } from "node:fs";
     import { syncBuiltinESMExports } from "node:module";
     const spawnSync = child.spawnSync;
+    const spawn = child.spawn;
+    child.spawn = (command, args, options) => {
+      // This case exercises Trace2 recovery without a Windows Job Object.
+      if (options?.env?.TASKBOARD_SUBMISSION_JOB) {
+        return spawn(process.execPath, ["-e", "process.exit(1)"], options);
+      }
+      return spawn(command, args, options);
+    };
     child.spawnSync = (command, args, options) => {
       if (command === "git" && args[0] === "add" && options.env.GIT_INDEX_FILE) {
         writeFileSync(process.env.TASKBOARD_TEST_WRITER_REQUEST, JSON.stringify({
@@ -4107,7 +4141,9 @@ test("maintenance removes a real Git index lock after the snapshot process crash
     gitPid = undefined;
     assert.equal(existsSync(lock), true, "The interrupted Git must leave its own lock");
     assert.equal(existsSync(index + ".finished"), false);
-    const traceBytes = readFileSync(trace, "utf8");
+    const padding = JSON.stringify({ event: "data", sid: start.sid, value: "x".repeat(4096) }) + "\n";
+    const traceBytes = readFileSync(trace, "utf8") + padding.repeat(300);
+    assert.ok(Buffer.byteLength(traceBytes) > 1024 * 1024);
     if (flight) {
       writeFileSync(trace, traceBytes.replaceAll(flight, randomUUID().replaceAll("-", "")));
       cli(root, ["maintain"]);

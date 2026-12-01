@@ -5,6 +5,7 @@ import type { WorklogMigrationIssue } from "./worklog-migration.ts";
 import { boardFindings } from "./findings.ts";
 import { maintainBoard, removeLegacyAttachments } from "./maintenance.ts";
 import { runSubmissionIndexWorker, submissionIndexCommand } from "./submission-index.ts";
+import { runSubmissionJobWatcher, submissionJobCommand } from "./submission-index-job.ts";
 import { reconcileTaskArtifacts } from "./artifact-lifecycle.ts";
 import { maintenanceQueue, claimMaintenance, releaseMaintenance, maintenanceFailure } from "./maintenance-state.ts";
 import { guardManual, manualAction, isManual } from "./manual-board.ts";
@@ -1458,8 +1459,12 @@ async function main() {
     if (values.archived && command !== "list") throw new TaskboardError("INVALID_INPUT", "Use --archived with list.");
     if (values.tag !== undefined && command !== "list") throw new TaskboardError("INVALID_INPUT", "Use --tag with list.");
     const input = readInput(values.stdin, values["input-file"]);
+    if (command === submissionJobCommand && values.project !== undefined && id === undefined) {
+      process.exitCode = runSubmissionJobWatcher(values.project);
+      return;
+    }
     if (command === submissionIndexCommand && values.project !== undefined && id === undefined && values.stdin) {
-      send({ ok: true, data: runSubmissionIndexWorker(values.project, input) });
+      send({ ok: true, data: await runSubmissionIndexWorker(values.project, input) });
       return;
     }
     if (["server", "server-import", "server-import-chat", "server-run", "server-drain"].includes(command)) {
