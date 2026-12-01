@@ -2208,10 +2208,10 @@ try {
     const failure = cli(["create"], plannedDraft({ title: "Provider inactive", execution: settings }));
     await until(() => show(failure.id).draftDiscussion?.phase === "failed", "confirmed provider failure after restart");
     await display(failure.id);
-    await delay(1600);
+    await until(() => evaluate("Boolean(document.querySelector('#sheet[open] .task-chat .chat-status button:enabled'))"),
+      "retry visible for the confirmed failure");
     const attemptCount = () => calls.filter(call => call.context.task.id === failure.id).length;
     assert.equal(attemptCount(), 1);
-    assert.equal(await evaluate("Boolean(document.querySelector('.task-chat .chat-status button:enabled'))"), true);
     failProvider = false;
     await retry(failure.id);
     await waitReady(failure.id);
