@@ -1153,7 +1153,10 @@ function createWindow(initial: string[] = [], selected?: string): WindowState {
     state.lastFrame = undefined;
   });
   window.webContents.on("did-finish-load", () => {
-    if (!state.restoring) send(state.active);
+    if (!state.restoring) {
+      state.rendererReady = undefined;
+      send(state.active);
+    }
   });
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   window.webContents.on("will-navigate", event => event.preventDefault());
@@ -1182,9 +1185,11 @@ function createWindow(initial: string[] = [], selected?: string): WindowState {
     if (!window.isDestroyed()) console.error(error);
     return false;
   }).then(loaded => {
-    state.rendererReady = undefined;
     state.restoring = false;
-    if (loaded) send(state.active);
+    if (loaded) {
+      state.rendererReady = undefined;
+      send(state.active);
+    }
     return loaded;
   });
   state.rendererReady = rendererReady;

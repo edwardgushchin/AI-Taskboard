@@ -26,6 +26,7 @@ function fixture(projects = ["slow", "active", "broken"], selected = "active", h
   const calls: string[] = [];
   const frames: { project?: string; loading?: boolean; restoring: boolean; error?: any; board?: any; tabs: string[] }[] = [];
   const bound = new Set<any>();
+  const navigationErrors: Error[] = [];
   const windowStates = new Map();
   let nextId = 0;
   class Window extends EventEmitter {
@@ -51,6 +52,7 @@ function fixture(projects = ["slow", "active", "broken"], selected = "active", h
   }
   const api = runInNewContext(stripTypeScriptTypes(lifecycle).replaceAll("import.meta.url", '"file:///app/main.ts"') + "\n({ createWindow, activateTab, closeTab, openProject })", {
     URL,
+    console: { error: (error: Error) => navigationErrors.push(error) },
     BrowserWindow: Window, windowStates, customTitleBar: false, html: "app", fileURLToPath: (v: any) => v,
     projectPath: (v: string) => v, projectIdentity: (v: string) => v, existsSync: () => true,
     callCli: (project: string) => {
@@ -81,7 +83,7 @@ function fixture(projects = ["slow", "active", "broken"], selected = "active", h
     requests.get(project)!.resolve(ok ? { ok, data: { project, tasks: [], tags: [] } } : { ok, error: { code: "PROJECT_UNAVAILABLE" } });
     await new Promise(resolve => setImmediate(resolve));
   };
-  return { api, state, requests, calls, frames, bound, finish, htmlLoad, windowStates };
+  return { api, state, requests, calls, frames, bound, finish, htmlLoad, windowStates, navigationErrors };
 }
 
 test("a snapshot read during navigation is published only after HTML, with other tabs still pending", async () => {
@@ -141,6 +143,28 @@ test("closing during navigation drops early and late snapshots and reopening res
   reopened.state.window.destroy();
   assert.equal(reopened.bound.size, 0);
   assert.equal(reopened.windowStates.size, 0);
+});
+
+test("a failed navigation keeps board binding disabled until successful navigation", async () => {
+  const f = fixture(["active"], "active", true);
+  await f.finish("active");
+  f.htmlLoad.reject(new Error("navigation failed"));
+  await f.state.ready;
+  assert.equal(f.navigationErrors.length, 1);
+  assert.equal(f.bound.size, 0);
+
+  const blockedOpen = f.api.openProject(f.state.active, "active");
+  await f.finish("active");
+  await blockedOpen;
+  assert.equal(f.bound.size, 0);
+
+  f.state.window.loadingMainFrame = false;
+  f.state.window.webContents.emit("did-finish-load");
+  const recoveredOpen = f.api.openProject(f.state.active, "active");
+  await f.finish("active");
+  await recoveredOpen;
+  assert.equal(f.frames.at(-1)?.board?.project, "active");
+  assert.equal(f.bound.size, 1);
 });
 
 test("startup selects saved tab before bootstrap and loads all boards independently", async () => {
