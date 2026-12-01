@@ -3,17 +3,21 @@ $ProgressPreference = 'SilentlyContinue'
 
 function Write-StartupFailure($stage, $code, $reason) {
     $detail = ($reason -replace '[\x00-\x1f\x7f]', ' ').Trim()
-    if ($detail.Length -gt 80) { $detail = $detail.Substring(0, 80) }
+    if ($detail.Length -gt 56) { $detail = $detail.Substring(0, 56) }
     if (!$detail) { $detail = 'Unknown startup error' }
-    $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($detail))
-    $volume = [IO.Path]::GetPathRoot($compileTemp)
     if ($stage -eq 'C') {
+        $volume = [IO.Path]::GetPathRoot($compileTemp)
         $label = if ($code -in 39, 112) { 'ENOSPC' } else { 'Compilation failed' }
-        [Console]::Error.WriteLine("$label on volume $volume while compiling the Windows executor helper: $detail")
+        $detail = "$label on volume $volume while compiling the Windows executor helper: $detail"
+        [Console]::Error.WriteLine($detail)
     } else {
         [Console]::Error.WriteLine("CreateProcess failed (Win32 error ${code}): $detail")
     }
-    if ($probe) { return }
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($detail))
+    if ($probe) {
+        [Console]::Error.WriteLine("TASKBOARD_EXECUTOR_DIAGNOSTIC $encoded")
+        return
+    }
     try {
         $ownerProcess = [Diagnostics.Process]::GetProcessById($owner)
         $launcher = [Diagnostics.Process]::GetCurrentProcess()
@@ -24,6 +28,7 @@ function Write-StartupFailure($stage, $code, $reason) {
             $recorded = [DateTime]::UtcNow.ToFileTimeUtc()
             $record = "$token $owner $ownerBirth $PID $launcherBirth 0 0 $recorded F $stage $code $encoded`n"
             $bytes = [Text.Encoding]::UTF8.GetBytes($record)
+            if ($bytes.Length -gt 512) { throw 'Executor startup diagnostic exceeds its reserved record' }
             $receipt = [IO.File]::Open("$runTemp.owner", 'Open', 'ReadWrite', 'Read')
             try {
                 $receipt.Position = 512

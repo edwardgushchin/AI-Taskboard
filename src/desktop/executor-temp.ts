@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 import { once } from "node:events";
 import { gzipSync } from "node:zlib";
+import { redactSecrets } from "../cli/redact.ts";
 
 const prefix = "ai-taskboard-executor-temp-";
 const directoryName = /^ai-taskboard-executor-temp-[a-zA-Z0-9]{6}$/;
@@ -192,22 +193,30 @@ async function goneJobs(tokens: string[]) {
   try {
     const child = spawnLauncher(await launcher(), process.cwd(), { ...process.env, TASKBOARD_EXECUTOR_JOB_PROBE: "1" });
     const timer = setTimeout(() => child.kill(), 15_000);
-    child.stderr.resume();
+    let diagnosticOutput = "";
+    child.stderr.setEncoding("utf8").on("data", chunk => { diagnosticOutput = (diagnosticOutput + chunk).slice(-4096); });
     child.stdin.on("error", () => {});
     let output = "";
     child.stdout.on("data", chunk => { output += String(chunk); });
     try {
       child.stdin.end(tokens.join("\n") + "\n");
       const [code] = await once(child, "close");
-      if (code !== 0) throw Object.assign(new Error("Job query failed"), { code: "EXIT_" + code });
+      if (code !== 0) {
+        const encoded = /^TASKBOARD_EXECUTOR_DIAGNOSTIC ([A-Za-z0-9+/]+={0,2})\r?$/m.exec(diagnosticOutput)?.[1];
+        const detail = encoded && redactSecrets(Buffer.from(encoded, "base64").toString("utf8"))
+          .replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 512);
+        const jobQueryError = detail || "EXIT_" + code;
+        console.warn("Executor temporary files: job query failed (%s). %s", "EXIT_" + code, jobQueryError);
+        return { gone: new Set<string>(), jobQueryError };
+      }
       const reported = new Set(output.split(/\r?\n/));
-      return new Set(tokens.filter(token => reported.has(token)));
+      return { gone: new Set(tokens.filter(token => reported.has(token))) };
     } finally {
       clearTimeout(timer);
     }
   } catch (error) {
     warn("job query failed", powershell, error);
-    return new Set<string>();
+    return { gone: new Set<string>(), jobQueryError: errorCode(error) };
   }
 }
 
@@ -217,6 +226,7 @@ export async function recoverExecutorTemps(roots = executorTempRoots()) {
   const removed: string[] = [];
   const retry: string[] = [];
   const pending = new Map<string, string>();
+  let jobQueryError: string | undefined;
   for (const root of roots) {
     try {
       const directory = await realpath(root);
@@ -244,7 +254,9 @@ export async function recoverExecutorTemps(roots = executorTempRoots()) {
     }
   }
   if (pending.size) {
-    const gone = await goneJobs([...pending.values()]);
+    const result = await goneJobs([...pending.values()]);
+    const { gone } = result;
+    jobQueryError = result.jobQueryError;
     for (const [path, token] of pending) {
       const result = gone.has(token) ? await removeDrained(path, gone) : "retained";
       if (result === "removed") removed.push(path);
@@ -252,15 +264,17 @@ export async function recoverExecutorTemps(roots = executorTempRoots()) {
       else inventory.push(path);
     }
   }
-  return { inventory, removed, retry, pending: pending.size };
+  return { inventory, removed, retry, pending: pending.size, ...(jobQueryError && { jobQueryError }) };
 }
 
 export async function recoverExecutorTempsOnStartup(report: string) {
+  let jobQueryError: string | undefined;
   async function sweep() {
     const result = await recoverExecutorTemps();
+    jobQueryError = result.jobQueryError ?? jobQueryError;
     try {
       await mkdir(dirname(report), { recursive: true });
-      await writeFile(report, JSON.stringify({ time: new Date().toISOString(), ...result }, null, 2) + "\n");
+      await writeFile(report, JSON.stringify({ time: new Date().toISOString(), ...result, jobQueryError }, null, 2) + "\n");
     } catch (error) {
       warn("inventory report failed", report, error);
     }
@@ -305,11 +319,7 @@ export async function createExecutorTemp(root = tmpdir()) {
         const launch = await readLaunchReceipt(path).catch(() => undefined);
         if (launch?.owner.token !== token || launch.receipt.phase !== "F") return;
         const { stage, code, detail } = launch.receipt;
-        if (stage === "C") {
-          const volume = parse(directory).root;
-          const label = code === 39 || code === 112 ? "ENOSPC" : "Compilation failed";
-          return label + " on volume " + volume + " while compiling the Windows executor helper: " + detail;
-        }
+        if (stage === "C") return detail;
         return "Could not launch Codex (CreateProcess, Win32 error " + code + "): " + detail;
       },
       async start(executable: string, args: string[], cwd: string, env: NodeJS.ProcessEnv): Promise<ChildProcessWithoutNullStreams> {
@@ -360,7 +370,10 @@ export async function createExecutorTemp(root = tmpdir()) {
       async cleanup() {
         if (started) {
           let result = await removeDrained(path);
-          if (typeof result === "object") result = await removeDrained(path, await goneJobs([result.token]));
+          if (typeof result === "object") {
+            const { gone } = await goneJobs([result.token]);
+            result = await removeDrained(path, gone);
+          }
           if (result !== "removed" && result !== "retry") {
             console.warn("Executor temporary files retained without a verified drain:", path);
           }
