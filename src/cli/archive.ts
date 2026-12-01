@@ -332,7 +332,7 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
   const requiresChoice = managerReply !== undefined && task.history[managerReply - 1].draftDependencyRequiresChoice;
   const awaitingAnswer = requiresChoice ? true : input.awaitingAnswer;
   const waitsForOwner = requiresChoice ? true : awaitingOwnerAnswer;
-  const savedAudience = requiresChoice ? "owner" : dialogueAudience;
+  const savedAudience = waitsForOwner ? "owner" : dialogueAudience;
   const draftReply = actor === "agent" && task.status === "draft" && typeof awaitingAnswer === "boolean";
   const confirmsDraft = awaitingAnswer === false && (draftDiscussion || input.confirmsDraft === true);
   const usage = actor === "agent" && input.usage !== undefined ? object(input.usage) : undefined;
@@ -385,7 +385,9 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
     }
     const updated = record(current, "chat", actor, task.status, message);
     const event = updated.history.at(-1)!;
-    if (waitsForOwner && savedAudience !== "manager") event.ownerQuestion = true;
+    if (waitsForOwner) {
+      event.ownerQuestion = true;
+    }
     event.chat = {
       ...chat,
       ...(savedAudience !== undefined ? { dialogueAudience: savedAudience } : {}),

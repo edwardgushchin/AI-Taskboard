@@ -542,8 +542,8 @@ export function replyToTask(
     if (audience !== undefined && audience !== "owner" && audience !== "manager") {
       throw new Error("Codex returned an invalid dialogue audience.");
     }
-    const dialogueAudience = audience ??
-      (sentManagerQuestion && !owner && (mode === "initial" || output?.awaitingAnswer === true) ? "manager" : "owner");
+    const dialogueAudience = owner ? "owner" : audience ??
+      (sentManagerQuestion && (mode === "initial" || output?.awaitingAnswer === true) ? "manager" : "owner");
     const planWait = output?.awaitingExpertPlan;
     if (planWait !== undefined && (!tracksExpertPlan || typeof planWait !== "boolean" ||
         (planWait && typeof owner !== "boolean"))) {
@@ -560,7 +560,7 @@ export function replyToTask(
         dialogueAudience, ...expertPlanWait, commentary: [] };
     }
     if (typeof output?.text !== "string" || typeof output.awaitingAnswer !== "boolean" ||
-        ((owner || planWait) && !output.awaitingAnswer) || (planWait && !output.text.trim()) ||
+        ((owner || planWait) && (!output.awaitingAnswer || !output.text.trim())) ||
         (mode === "handoff" && !output.text.trim()) ||
         (draftDialogue && (typeof output.confirmsDraft !== "boolean" || (output.confirmsDraft && output.awaitingAnswer)))) {
       throw new Error("Codex returned an invalid task discussion result.");

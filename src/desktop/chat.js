@@ -975,12 +975,18 @@ function repeatsLegacyManagerQuestion(text, managerQuestions) {
   if (!text || !managerQuestions.length) return false;
   const message = text.trim();
   if (managerQuestions.includes(message)) return true;
-  // Old replies have no audience. Require wording that addresses or asks the manager.
+  // Old replies have no audience. A quotation in a recap does not address the manager.
+  const unquoted = message.replace(/«[^»\r\n]*»|„[^“\r\n]*“|“[^”\r\n]*”|"[^"\r\n]*"|`[^`\r\n]*`/gu, " ");
   const asksManager = /(?:^|[^\p{L}\p{N}_])(?:уточни(?:те)?|спроси(?:те)?)\s+у\s+менеджера(?![\p{L}\p{N}_])/iu;
   const asksManagerInEnglish = /(?:^|\n)\s*(?:ask|check with) (?:the )?manager\b/iu;
-  if (asksManager.test(message) || asksManagerInEnglish.test(message)) return true;
+  const addressesManager = /^\s*менеджер[,:]\s*(?:пожалуйста[,\s]+)?(?:подтверди(?:те)?|уточни(?:те)?|скажи(?:те)?|сообщи(?:те)?|проверь(?:те)?|согласуй(?:те)?)(?![\p{L}\p{N}_])/imu;
+  const addressesManagerInEnglish = /^\s*(?:dear )?manager[,:]\s*(?:please[,\s]+)?(?:confirm|clarify|tell|check|approve)\b/imu;
+  if (asksManager.test(unquoted) || asksManagerInEnglish.test(unquoted) ||
+      addressesManager.test(unquoted) || addressesManagerInEnglish.test(unquoted)) {
+    return true;
+  }
   const managerQuestion = /(?:^|\n)\s*(?:менеджер[,:]|жду ответа менеджера|(?:dear )?manager[,:]|waiting for (?:the )?manager(?:'s (?:answer|reply))?)/iu;
-  return managerQuestion.test(message) && /[?？](?=\s|$)/u.test(message);
+  return managerQuestion.test(unquoted) && /[?？](?=\s|$)/u.test(unquoted);
 }
 
 function taskDialogueItem(item) {
@@ -1538,8 +1544,8 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
     let managerReply = false;
     if (event.action === "chat" && event.actor === "agent") {
       const audience = event.chat?.dialogueAudience;
-      managerReply = audience === "manager" ||
-        (audience === undefined && !ownerQuestion && repeatsLegacyManagerQuestion(event.text, managerQuestions));
+      managerReply = !ownerQuestion && (audience === "manager" ||
+        (audience === undefined && repeatsLegacyManagerQuestion(event.text, managerQuestions)));
     }
     const conversation = ["chat", "comment", "questions"].includes(event.action) || returned || ownerQuestion;
     if (event.expertMessage && !ownerQuestion) continue;

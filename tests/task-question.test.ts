@@ -845,6 +845,53 @@ test("a saved agent reply keeps its dialogue audience independent of the text", 
   }
 });
 
+test("an owner question takes precedence over a contradictory provider audience", async () => {
+  const question = "Which sensor slot should we use?";
+  const fixture = providerResult({
+    text: JSON.stringify({
+      text: question,
+      awaitingAnswer: true,
+      awaitingOwnerAnswer: true,
+      dialogueAudience: "manager",
+      confirmsDraft: false,
+    }),
+  }, undefined, undefined, true);
+  const reply = await fixture.pending;
+  assert.equal(reply.text, question);
+  assert.equal(reply.awaitingAnswer, true);
+  assert.equal(reply.awaitingOwnerAnswer, true);
+  assert.equal(reply.dialogueAudience, "owner");
+});
+
+test("saving an ordinary reply keeps its owner question visible", t => {
+  const root = mkdtempSync(join(tmpdir(), "task-chat-owner-question-"));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const store = initializeBoard({ root, directory: join(root, ".tasks"), repository: null }, store => store);
+  let task = store.create(createTask("T-0001", { title: "Sensor slot" }));
+  const model = "fixture";
+  const effort = "low";
+  task = addChatMessage(store, task, { text: "Review the sensor placement.", model, effort });
+
+  const question = "Which sensor slot should we use?";
+  addChatMessage(store, task, {
+    actor: "agent",
+    model,
+    effort,
+    text: question,
+    replyTo: task.history.length - 1,
+    awaitingAnswer: true,
+    awaitingOwnerAnswer: true,
+    dialogueAudience: "manager",
+  });
+
+  const restored = readTask(store, task.id);
+  assert.equal(restored.awaitingOwnerAnswer, true);
+  assert.equal(taskQuestionAudience(restored), "owner");
+  assert.equal(restored.history.at(-1)?.ownerQuestion, true);
+  assert.equal(restored.history.at(-1)?.chat?.dialogueAudience, "owner");
+  assert.equal(restored.history.at(-1)?.text, question);
+});
+
 test("a dependency handoff that requires an owner choice saves a visible owner question", t => {
   const root = mkdtempSync(join(tmpdir(), "task-chat-owner-choice-"));
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
