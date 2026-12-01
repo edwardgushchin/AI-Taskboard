@@ -783,6 +783,7 @@ interface BoardSession {
   onGoal?: (goal: BoardGoal | null) => void;
   onGoalControl?: (control: (action: BoardGoalAction) => Promise<BoardGoal | null>) => void;
   onTurnStarting?: () => void;
+  onTurnInterrupted?: () => void;
   onTurnAccepted?: (threadId: string, turnId: string) => void;
   onProviderRetry?: (reason: string) => void;
   onTurnRejected?: () => void;
@@ -1602,6 +1603,9 @@ function reply(profile: string, project: string, prompt: string, images: string[
       }
       const goalStatus: GoalStatus | "cleared" | undefined = followingGoal ? currentGoal?.status ?? "cleared" : undefined;
       const goalStopped = turn.status === "interrupted" && (goalStatus === "paused" || goalStatus === "cleared");
+      if (!goalStopped && (turn.status === "interrupted" || turn.status === "failed")) {
+        session?.onTurnInterrupted?.();
+      }
       if (options.discussionThread && !stopping && turn.status !== "completed" &&
           (isCodexQuotaError(turn.error) || quotaFailedTurn === turn.id)) {
         await Promise.all(calls.values());

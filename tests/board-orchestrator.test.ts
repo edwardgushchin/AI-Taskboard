@@ -1145,6 +1145,7 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
         "executorReleaseId"> & { due?: number };
       state = {
         ...state, waitFor: receipt.waitFor, handled: receipt.handled,
+        reserveAttempt: reasons.some((reason: { kind: string }) => reason.kind === "reserve") ? "started" : state.reserveAttempt,
         freeExecutorSlots: receipt.freeExecutorSlots, reserveEpoch: receipt.reserveEpoch,
         executorReleaseId: receipt.executorReleaseId,
       };
