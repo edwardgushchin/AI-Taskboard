@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -511,6 +511,43 @@ test("shared defaults, overrides and canonical aliases use one pool without inte
   assert.equal(b.available(other, "manager"), Infinity);
   discussion();
   assert.equal(runtimeEntries(project).filter(entry => entry.kind === "slot" || entry.kind === "task").length, 0);
+});
+
+test("an unavailable board index closes admissions while other boards and active leases stay usable", t => {
+  const scratch = mkdtempSync(join(tmpdir(), "taskboard-unavailable-limits-"));
+  const project = join(scratch, "board");
+  const other = join(scratch, "other");
+  t.after(() => rmSync(scratch, { recursive: true, maxRetries: 5 }));
+  mkdirSync(project);
+  mkdirSync(other);
+  initializeInheritingBoard(project);
+  initializeInheritingBoard(other);
+  const slots = createAgentSlots(true);
+  slots.remember(project);
+  slots.remember(other);
+  const release = slots.acquire(project, "reviewer", undefined, "T-0001");
+  assert.ok(release);
+  const index = join(project, ".tasks", "board.json");
+  renameSync(index, index + ".offline");
+  try {
+    assert.equal(slots.available(project, "reviewer"), 0);
+    assert.ok(slots.available(other, "reviewer") > 0);
+    assert.equal(runtimeEntries(project).some(entry => entry.task === "T-0001"), true);
+  } finally {
+    renameSync(index + ".offline", index);
+    release();
+  }
+  assert.ok(slots.available(project, "reviewer") > 0);
+  const offline = join(scratch, "offline");
+  renameSync(project, offline);
+  try {
+    assert.deepEqual(runtimeEntries(project), []);
+    assert.equal(slots.available(project, "reviewer"), 0);
+    assert.ok(slots.available(other, "reviewer") > 0);
+  } finally {
+    renameSync(offline, project);
+  }
+  assert.ok(slots.available(project, "reviewer") > 0);
 });
 
 test("a profile save only replaces an older shared task limit", t => {
