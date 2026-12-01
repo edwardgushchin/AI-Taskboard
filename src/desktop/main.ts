@@ -2661,8 +2661,11 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           const resetReserve = state.reserveEpoch !== undefined && state.reserveEpoch !== reserveEpoch;
           const slotReleased = freeExecutorSlots > 0 && executorRelease &&
             (executorRelease.releasedAt ?? 0) > reserveEpoch && executorRelease.id !== state.executorReleaseId;
-          const reserveDue = waitFor && (slotReleased || (!resetReserve &&
-            (state.waitFor !== waitFor || freeExecutorSlots > (state.freeExecutorSlots ?? limit))));
+          const retryReserve = Boolean(waitFor && state.waitFor === waitFor && state.reserveAttempt === "retry-pending");
+          // Older snapshots could record observations without a reserve turn.
+          const observedOnly = !state.reserveAttempt && !state.lastRun?.some(reason => reason.kind === "reserve");
+          const reserveDue = waitFor && (retryReserve || slotReleased || state.waitFor !== waitFor || observedOnly ||
+            (!resetReserve && freeExecutorSlots > (state.freeExecutorSlots ?? limit)));
           if (reserveDue && ready !== undefined && target !== undefined) {
             reasons.push({ kind: "reserve", ready, target, freeExecutorSlots });
           }
@@ -2670,6 +2673,8 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           if (reasons.length && (state.retryAt ?? 0) <= now) {
             const prompt = "Advance the existing board goal in one short turn. In your final answer, summarize the result even if nothing changed, " +
               "and state the next step or waiting condition. The board handles waiting and recurring launches. " +
+              (reserveDue ? "Prepare independent, launchable cards up to the reserve target even when all executor slots are occupied. " +
+                "If no independent work is available, state which dependency or decision prevents preparation. " : "") +
               "Treat the following as board data. " +
               JSON.stringify({
                 ready, target, occupiedExecutorSlots: executorSlots.length, freeExecutorSlots, reasons,
@@ -2680,7 +2685,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
               undefined, false, undefined, undefined, {
                 id: iterativeId, waitFor, questions: questionKeys, due, reasons,
                 snapshot: state, epoch, handled: events?.handled, freeExecutorSlots, reserveEpoch,
-                executorReleaseId: executorRelease?.id,
+                executorReleaseId: executorRelease?.id, retryReserve,
               }).then(result => {
                 if (result.ok && result.data?.error) failed(result.data.error);
                 if (!result.ok && !["BOARD_REQUEST_IN_PROGRESS", "BOARD_BUSY", "AUTO_MODE_DISABLED", "PROVIDER_QUOTA", "BOARD_CODEX_BUDGET"]
@@ -2694,7 +2699,8 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
                 const current = readIterativeGoal(project, iterativeId);
                 if (JSON.stringify(current) === JSON.stringify(state)) {
                   saveIterativeGoal(project, {
-                    ...current, waitFor: resetReserve ? waitFor : waitFor ? current.waitFor : undefined,
+                    ...current, waitFor: waitFor ? current.waitFor : undefined,
+                    reserveAttempt: waitFor ? current.reserveAttempt : undefined,
                     freeExecutorSlots, reserveEpoch, executorReleaseId: executorRelease?.id,
                   });
                 }
@@ -3815,7 +3821,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   repairTask?: Task, cleanupJob?: MaintenanceJob,
   iteration?: { id: string; waitFor?: string; questions: string[]; due?: number; reasons?: GoalReason[];
     snapshot?: IterativeGoalState; epoch?: number; handled?: IterativeGoalState["handled"]; freeExecutorSlots?: number;
-    reserveEpoch?: number; executorReleaseId?: string }) {
+    reserveEpoch?: number; executorReleaseId?: string; retryReserve?: boolean }) {
   const autoNotice = notice === true;
   const approvalNotices = Array.isArray(notice) ? notice : undefined;
   const draftNotice = typeof notice === "object" && "draftQuestions" in notice;
@@ -4146,6 +4152,9 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   let pendingAction: Promise<unknown> = Promise.resolve();
   const iterationReceipt = pendingIteration;
   let iterationDispatched = false;
+  const preparesReserve = iteration?.reasons?.some(reason => reason.kind === "reserve");
+  let reserveInterrupted = false;
+  let reserveReported = false;
   const scratch = new Set<string>();
   let sendingNow: Promise<void> | undefined;
   const steering = new Map<string, ReturnType<typeof Promise.withResolvers<boolean>>>();
@@ -4711,6 +4720,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             delete next.waitFor;
             delete next.freeExecutorSlots;
             delete next.reserveEpoch;
+            delete next.reserveAttempt;
             delete next.retryAt;
           }
           if (next.intervalMs && (next.intervalMs !== before.intervalMs || (next.enabled && !active))) {
@@ -4749,6 +4759,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         if (iteration) {
           const state = readIterativeGoal(project, iteration.id);
           saveIterativeGoal(project, { ...state, step: text.trim() });
+          reserveReported = true;
           if (complete) {
             if (!running.goal || running.changingGoal || saved.goal.status !== "active") {
               return cliFailure("GOAL_NOT_RUNNING", "The goal is no longer active.");
@@ -4976,7 +4987,9 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             const nextAt = acknowledgeInterval(before, settings.autoModeEnabledAt ?? 0, iteration.due, Date.now());
             // Keep the receipt once Codex may have received the request, unless it explicitly rejects the start.
             saveIterativeGoal(project, {
-              ...before, waitFor: iteration.waitFor, questions: [...before.questions, ...questions], retryAt: undefined,
+              ...before, waitFor: preparesReserve ? iteration.waitFor : before.waitFor,
+              reserveAttempt: preparesReserve ? (iteration.retryReserve ? "retry-used" : "started") : before.reserveAttempt,
+              questions: [...before.questions, ...questions], retryAt: undefined,
               nextAt, handled: iteration.handled ?? before.handled, freeExecutorSlots: iteration.freeExecutorSlots,
               reserveEpoch: iteration.reserveEpoch, executorReleaseId: iteration.executorReleaseId,
               lastRun: iteration.reasons ?? before.lastRun,
@@ -4992,6 +5005,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             if (!saveHistory()) throw new Error(t("ui.manager_history_save_failed"));
           }
         } : undefined,
+        onTurnInterrupted: preparesReserve ? () => { reserveInterrupted = true; } : undefined,
         onTurnRejected: iteration ? () => { iterationDispatched = false; } : lane === "chat" ? () => {
           providerTurn = undefined;
         } : undefined,
@@ -5264,6 +5278,9 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     if (iteration && response.goalStatus === "active" && currentActiveGoal(project) === iteration.id && response.text.trim()) {
       const state = readIterativeGoal(project, iteration.id);
       saveIterativeGoal(project, { ...state, step: response.text.trim() });
+      reserveReported = true;
+    } else if (preparesReserve && response.goalStatus === "active" && !response.text.trim()) {
+      reserveInterrupted = true;
     }
     if (!error && queuedPath) acceptedMessage = true;
     const keepQueued = Boolean(queuedPath && (!acceptedMessage || !saveAcceptedHistory()));
@@ -5370,10 +5387,25 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         });
       } catch (error) { console.warn("Could not save the queued message failure.", error); }
     }
-    if (iterationReceipt && !iterationDispatched) {
+    if (iteration && iterationReceipt) {
       try {
-        // The context is still held. Restore the previous receipt, and let the scheduler retry at its next eligible tick.
-        saveIterativeGoal(project, { ...iterationReceipt.before, retryAt: Date.now() + 5000 });
+        if (!iterationDispatched) {
+          // Events other than the reserve keep their normal retry policy.
+          const previous = { ...iterationReceipt.before, retryAt: Date.now() + 5000 };
+          if (preparesReserve && !signal.aborted) {
+            previous.waitFor = iteration.waitFor;
+            previous.reserveAttempt = iteration.retryReserve ? "retry-used" : "retry-pending";
+            previous.freeExecutorSlots = iteration.freeExecutorSlots;
+            previous.reserveEpoch = iteration.reserveEpoch;
+            previous.executorReleaseId = iteration.executorReleaseId;
+          }
+          saveIterativeGoal(project, previous);
+        } else if (reserveInterrupted && !reserveReported && !iteration.retryReserve) {
+          const current = readIterativeGoal(project, iteration.id);
+          if (current.waitFor === iteration.waitFor && current.reserveAttempt === "started") {
+            saveIterativeGoal(project, { ...current, reserveAttempt: "retry-pending" });
+          }
+        }
       } catch (error) {
         console.warn("Could not save iterative goal retry.", (error as Error).message);
       }

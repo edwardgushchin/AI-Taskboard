@@ -467,6 +467,10 @@ function parseTaskDiscussion(response: string, mode: "initial" | "handoff" | und
   };
 }
 
+export function boardTurnNeedsInterruptionNotice(turnStatus: string, goalStatus?: GoalStatus | "cleared") {
+  return (turnStatus === "interrupted" && goalStatus !== "cleared") || turnStatus === "failed";
+}
+
 export function replyToTask(
   profile: string, project: string, settings: ChatSettings, prompt: string, images: string[],
   onCommentary: (text: string) => void,
@@ -823,6 +827,7 @@ interface BoardSession {
   onGoal?: (goal: BoardGoal | null) => void;
   onGoalControl?: (control: (action: BoardGoalAction) => Promise<BoardGoal | null>) => void;
   onTurnStarting?: () => void;
+  onTurnInterrupted?: () => void;
   onTurnAccepted?: (threadId: string, turnId: string) => void;
   onProviderRetry?: (reason: string) => void;
   onTurnRejected?: () => void;
@@ -1721,6 +1726,9 @@ function reply(profile: string, project: string, prompt: string, images: string[
       const goalStatus: GoalStatus | "cleared" | undefined = followingGoal ? currentGoal?.status ?? "cleared" : undefined;
       if (["completed", "failed", "interrupted"].includes(turn.status)) options.draftTurn?.settled();
       const goalStopped = turn.status === "interrupted" && (goalStatus === "paused" || goalStatus === "cleared");
+      if (boardTurnNeedsInterruptionNotice(turn.status, goalStatus)) {
+        session?.onTurnInterrupted?.();
+      }
       if (options.discussionThread && !stopping && turn.status !== "completed" &&
           (isCodexQuotaError(turn.error) || quotaFailedTurn === turn.id)) {
         await Promise.all(calls.values());
