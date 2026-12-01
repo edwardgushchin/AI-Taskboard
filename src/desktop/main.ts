@@ -31,11 +31,11 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } fr
 import { lstat, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join } from "node:path";
-import { createInterface } from "node:readline";
 import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
-import { callCli, cliChild, cliFailure, cliSpawnFailure } from "./cli.ts";
+import { callCli, cliFailure } from "./cli.ts";
+import { BoardWatchProcess } from "./board-watch-process.ts";
 import { ApplicationUsage } from "./application-usage.ts";
 import { TokenUsageQueue } from "./token-usage-queue.ts";
 import { githubReadTool, readBoardGitHub } from "./github-read.ts";
@@ -50,7 +50,7 @@ import type { BoardChange, PendingReviewDecision, ReviewedSubmission, ReviewRepo
 import type { AgentControl } from "./codex-rpc.ts";
 import type { TaskUsageRole, TokenUsageReport } from "../cli/token-usage.ts";
 import { usageKey } from "../cli/token-usage.ts";
-import type { CliError, CliReply } from "./cli.ts";
+import type { CliReply } from "./cli.ts";
 import { executionModels } from "./codex-models.ts";
 import type { ArchiveLink, BoardSettings, BoardTag, ReviewMode, ReviewSkillAttempt, RunActivity, Task } from "../cli/model.ts";
 import { boardReviewMode, taskReviewMode, taskReviewModeVersion, codexThreadPattern, defaultBoardAgents, maxAttachmentBytes, reviewsAcceptanceRepair, reviewVerifier, taskIdPattern, TaskboardError, usesIndependentReviewer } from "../cli/model.ts";
@@ -107,7 +107,7 @@ interface Board {
   cleanedTasks?: string[];
   cardUsageStamp?: string;
   managerSettingsSequence?: number;
-  gitInfo?: ReturnType<typeof import("../cli/repository.ts").boardGitInfo>;
+  gitInfo?: Awaited<ReturnType<typeof import("../cli/repository.ts").boardGitInfo>>;
   worklogMigrationIssue?: WorklogMigrationIssue;
 }
 
@@ -134,6 +134,7 @@ interface WindowState {
 }
 
 interface BoardWatch {
+  unavailable?: boolean;
   statisticsStamp?: string;
   usageRecovery?: { nextAt: number; cursor: number; running: boolean; retryAt: Map<string, number> };
   lastBudget?: string;
@@ -612,11 +613,11 @@ function releaseWatch(project: string, watch: BoardWatch): void {
   }
 }
 
+const boardWatchProcess = new BoardWatchProcess();
+
 function subscribe(project: string, board: Board): BoardWatch {
   agentSlots.remember(project);
   const tabs = new Set<ProjectTab>();
-  let child: ReturnType<typeof cliChild> | undefined;
-  let retry: NodeJS.Timeout | undefined;
   let noticeRetry: NodeJS.Timeout | undefined;
   let noticesRunning = false;
   let noticesPending = false;
@@ -629,10 +630,9 @@ function subscribe(project: string, board: Board): BoardWatch {
     stop: () => {
       stopped = true;
       watch.unreadMigration?.abort();
-      if (retry) clearTimeout(retry);
       if (noticeRetry) clearTimeout(noticeRetry);
       clearInterval(sweep);
-      child?.kill();
+      stopWatch();
     },
   };
   const archive = () => { void callCli(project, ["archive", "sweep"]); };
@@ -677,77 +677,55 @@ function subscribe(project: string, board: Board): BoardWatch {
     noticesPending = true;
     void syncNotices();
   }
-  const launch = () => {
+  const stopWatch = boardWatchProcess.subscribe(project, snapshot => {
     if (stopped) return;
-    const reconnect = (error?: CliError) => {
-      if (stopped) return;
-      for (const state of tabs) {
-        state.error = { ...(error ?? { code: "WATCH_STOPPED",
-          message: t("ui.updates_paused_reconnecting_4108c957") }), operation: "refresh" };
-        send(state);
+    let result: CliReply<Board>;
+    if (snapshot === undefined) {
+      result = cliFailure("WATCH_STOPPED", t("ui.updates_paused_reconnecting_4108c957"));
+    } else {
+      try {
+        result = JSON.parse(snapshot);
+      } catch {
+        result = cliFailure("CLI_UNAVAILABLE", t("errors.4bdf418ab969e5b1"));
       }
-      retry = setTimeout(launch, 1500);
-    };
-    let active: ReturnType<typeof cliChild>;
-    let launchError: CliError | undefined;
-    try {
-      active = cliChild(project, ["watch", "--compact"], error => {
-        launchError = cliSpawnFailure("watch", "error", error);
-      });
-    } catch (error) {
-      reconnect(cliSpawnFailure("watch", "spawn", error));
-      return;
     }
-    child = active;
-    const lines = active.stdout ? createInterface({ input: active.stdout }) : undefined;
-    active.stderr?.resume();
-    lines?.on("line", line => {
-      if (stopped) return;
-      let result: CliReply<Board>;
-      try { result = JSON.parse(line); }
-      catch { result = cliFailure("CLI_UNAVAILABLE", t("errors.4bdf418ab969e5b1")); }
-      let activitySettingsChanged = false;
-      if (result.ok) {
-        queueNotices(result.data);
-        if ((result.data.managerSettingsSequence ?? 0) > (watch.board.managerSettingsSequence ?? 0)) {
-          const key = projectIdentity(project);
-          boardRequests.get(key)?.settingsChanged?.();
-          boardWorkRequests.get(key)?.settingsChanged?.();
-          backgroundManagerRequests.get(key)?.settingsChanged?.();
-        }
-        activitySettingsChanged = watch.board.settings.name !== result.data.settings.name ||
-          JSON.stringify(watch.board.settings.taskLimits) !== JSON.stringify(result.data.settings.taskLimits);
-        const usageChanged = watch.board.cardUsageStamp !== result.data.cardUsageStamp;
-        watch.board = result.data;
-        if (usageChanged && tabs.size) void collectProjectUsage(project, true);
-        for (const requests of [boardRequests, boardWorkRequests]) requests.get(projectIdentity(project))?.automationChanged?.(result.data);
-        for (const listener of watch.listeners) listener(result.data);
-        scheduleAgentWork();
+    watch.unavailable = !result.ok;
+    let activitySettingsChanged = false;
+    if (result.ok) {
+      queueNotices(result.data);
+      if ((result.data.managerSettingsSequence ?? 0) > (watch.board.managerSettingsSequence ?? 0)) {
+        const key = projectIdentity(project);
+        boardRequests.get(key)?.settingsChanged?.();
+        boardWorkRequests.get(key)?.settingsChanged?.();
+        backgroundManagerRequests.get(key)?.settingsChanged?.();
       }
-      for (const state of tabs) {
-        if (result.ok) state.board = result.data;
-        state.error = result.ok ? undefined : { ...result.error, operation: "refresh" };
-        send(state);
+      activitySettingsChanged = watch.board.settings.name !== result.data.settings.name ||
+        JSON.stringify(watch.board.settings.taskLimits) !== JSON.stringify(result.data.settings.taskLimits);
+      const usageChanged = watch.board.cardUsageStamp !== result.data.cardUsageStamp;
+      watch.board = result.data;
+      if (usageChanged && tabs.size) void collectProjectUsage(project, true);
+      for (const requests of [boardRequests, boardWorkRequests]) requests.get(projectIdentity(project))?.automationChanged?.(result.data);
+      for (const listener of watch.listeners) listener(result.data);
+      scheduleAgentWork();
+    }
+    for (const state of tabs) {
+      if (result.ok) state.board = result.data;
+      state.error = result.ok ? undefined : { ...result.error, operation: "refresh" };
+      send(state);
+    }
+    if (result.ok) observeBoardNotices(result.data);
+    if (activitySettingsChanged) {
+      for (const state of windowStates.values()) {
+        if (!state.tabs.some(tab => tabs.has(tab))) send(state.active);
       }
-      if (result.ok) observeBoardNotices(result.data);
-      if (activitySettingsChanged) {
-        for (const state of windowStates.values()) {
-          if (!state.tabs.some(tab => tabs.has(tab))) send(state.active);
-        }
-      }
-      if (result.ok && !startedArchiveSweep) {
-        startedArchiveSweep = true;
-        archive();
-      }
-    });
-    active.once("close", () => {
-      lines?.close();
-      reconnect(launchError);
-    });
-  };
+    }
+    if (result.ok && !startedArchiveSweep) {
+      startedArchiveSweep = true;
+      archive();
+    }
+  });
   queueNotices(board);
   watch.syncSettingsDefaults(agentSlots.inherited(project));
-  launch();
   return watch;
 }
 
@@ -2643,6 +2621,7 @@ function scheduleAgentWork() {
     if (quotaWait) return;
     try {
       for (const watch of subscriptions.values()) {
+        if (watch.unavailable) continue;
         scheduleLimitChat(watch);
         scheduleAutoReview(watch);
         scheduleAutoBoard(watch);
@@ -2692,7 +2671,7 @@ function scheduleDraftDiscussions() {
     const before = restoredDraftDiscussions;
     for (const watch of ordered) {
       const { project, settings, tasks } = watch.board;
-      if (isManual(settings) || closingProjects.has(project) || boardBudgetFailure(project, settings)) continue;
+      if (watch.unavailable || isManual(settings) || closingProjects.has(project) || boardBudgetFailure(project, settings)) continue;
       const writers = new Set(agentSlots.entries(project).filter(entry => entry.kind !== "queue").map(entry => entry.task));
       for (let offset = 0; offset < tasks.length; offset++) {
         const index = ((watch.draftDiscussionCursor ?? 0) + offset) % tasks.length;
@@ -5197,7 +5176,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
 
 function canScheduleAutoReview(watch: BoardWatch) {
   const { project, settings } = watch.board;
-  return !applicationUpdates.installing && !quotaWait && !isManual(settings) &&
+  return !watch.unavailable && !applicationUpdates.installing && !quotaWait && !isManual(settings) &&
     !boardBudgetFailure(project, settings) && subscriptions.get(project) === watch;
 }
 

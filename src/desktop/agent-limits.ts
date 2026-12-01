@@ -103,10 +103,15 @@ export function createAgentSlots(shared = false) {
     if (role === "manager") return Infinity;
     if (sharedProject) {
       const path = sharedProject(project);
-      const entries = runtimeEntries(path);
-      const limit = readBoardSettings(runtimeLocation(path)).taskLimits?.[role] ??
-        cachedTaskLimits(entries)?.[role] ?? limits[role];
-      return limit === 0 ? Infinity : Math.max(0, limit - entries.filter(entry => entry.kind === "slot" && entry.role === role).length);
+      try {
+        const entries = runtimeEntries(path);
+        const limit = readBoardSettings(runtimeLocation(path)).taskLimits?.[role] ??
+          cachedTaskLimits(entries)?.[role] ?? limits[role];
+        return limit === 0 ? Infinity : Math.max(0, limit - entries.filter(entry => entry.kind === "slot" && entry.role === role).length);
+      } catch {
+        // The board can become unavailable between receiving a snapshot and admitting work.
+        return 0;
+      }
     }
     const limit = overrides?.[role] ?? limits[role];
     return limit === 0 ? Infinity : Math.max(0, limit - (active.get(project)?.[role] ?? 0));

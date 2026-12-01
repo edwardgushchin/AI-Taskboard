@@ -16,8 +16,12 @@ export function githubRepository(location: Pick<BoardLocation, "repository">): s
   if (!location.repository || location.repository.bare) return;
   const remote = invokeGit(location.repository.root, ["remote", "get-url", "origin"]);
   if (remote.code !== 0) return;
+  return githubRepositoryFromRemote(remote.stdout);
+}
+
+function githubRepositoryFromRemote(remote: string): string | undefined {
   const repository = /^(?:https?:\/\/(?:[^/@\s]+@)?github\.com\/|ssh:\/\/git@(?:github\.com(?::22)?|ssh\.github\.com:443)\/|git@github\.com:)([^/]+\/[^/]+)\/?$/i
-    .exec(remote.stdout.trim())?.[1].replace(/\.git$/i, "").toLowerCase();
+    .exec(remote.trim())?.[1].replace(/\.git$/i, "").toLowerCase();
   if (repository && githubRepositoryPattern.test(repository)) return repository;
 }
 
@@ -413,31 +417,51 @@ function repositoryPushTarget(root: string, branch: string) {
   return { remote, remoteRef };
 }
 
-export function boardGitInfo(location: BoardLocation) {
+export async function boardGitInfo(location: BoardLocation, signal?: AbortSignal) {
   if (!location.repository || location.repository.bare) return {};
   const root = location.root;
   try {
-    const value = (args: string[]) => {
-      const result = invokeGit(root, args, { GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" });
-      return result.code === 0 ? result.stdout.trim() || undefined : undefined;
+    const options = {
+      cwd: root,
+      env: { ...gitEnvironment(), GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" },
+      windowsHide: true,
+      maxBuffer: 64 * 1024 * 1024,
+      signal,
     };
-    const branch = value(["symbolic-ref", "--quiet", "--short", "HEAD"]);
-    const head = value(["rev-parse", "--verify", "--quiet", "HEAD"]);
-    const remotes = git(root, ["remote"]).split(/\r?\n/).filter(Boolean);
+    const value = async (args: string[]) => {
+      try {
+        const { stdout } = await execute("git", args, options);
+        return stdout.trim() || undefined;
+      } catch (error) {
+        if (typeof (error as { code?: unknown }).code !== "number") throw error;
+        return undefined;
+      }
+    };
+    const branchResult = value(["symbolic-ref", "--quiet", "--short", "HEAD"]);
+    const [branch, head, { stdout: remoteList }, user, upstream] = await Promise.all([
+      branchResult,
+      value(["rev-parse", "--verify", "--quiet", "HEAD"]),
+      execute("git", ["remote"], options),
+      value(["config", "--get", "user.name"]),
+      branchResult.then(branch => branch && value(["config", "--get", "branch." + branch + ".merge"])),
+    ]);
+    const remotes = remoteList.split(/\r?\n/).filter(Boolean);
+    const [counts, origin] = await Promise.all([
+      branch && head && upstream ? value(["rev-list", "--left-right", "--count", "--end-of-options",
+        head + "..." + branch + "@{upstream}"]) : undefined,
+      remotes.includes("origin") ? value(["remote", "get-url", "origin"]) : undefined,
+    ]);
     let pushTarget: { remote: string; remoteRef: string } | undefined;
     let pushError: string | undefined;
     if (branch && head && remotes.length) {
       try { pushTarget = repositoryPushTarget(root, branch); }
       catch { pushError = "destination"; }
     }
-    const upstream = branch && value(["config", "--get", "branch." + branch + ".merge"]);
-    const counts = branch && head && upstream ? value(["rev-list", "--left-right", "--count", "--end-of-options",
-      head + "..." + branch + "@{upstream}"]) : undefined;
     const divergence = /^(\d+)\s+(\d+)$/.exec(counts ?? "");
     return { branch, head, remotes, pushTarget, pushError,
       upstream: upstream || undefined, trackingError: Boolean(upstream && head && !divergence),
       tracking: divergence ? { ahead: Number(divergence[1]), behind: Number(divergence[2]) } : undefined,
-      user: value(["config", "--get", "user.name"]), githubRepository: githubRepository(location) };
+      user, githubRepository: origin && githubRepositoryFromRemote(origin) };
   } catch {
     return { gitError: true };
   }
@@ -534,7 +558,7 @@ export async function pushRepositoryBranch(location: BoardLocation, input: Recor
     return { remote, remoteRef };
   });
   await pushPinnedBranch(location, branch, head, { remote, remoteRef });
-  return { branch, head, remote, remoteRef, gitInfo: boardGitInfo(location) };
+  return { branch, head, remote, remoteRef, gitInfo: await boardGitInfo(location) };
 }
 
 export async function publishRepository(location: BoardLocation, input: Record<string, unknown>) {
@@ -584,5 +608,5 @@ export async function publishRepository(location: BoardLocation, input: Record<s
       output: String(output ?? "").trim().slice(0, 4000),
     });
   }
-  return { remote: git(root, ["remote", "get-url", "origin"]).trim(), gitInfo: boardGitInfo(location) };
+  return { remote: git(root, ["remote", "get-url", "origin"]).trim(), gitInfo: await boardGitInfo(location) };
 }

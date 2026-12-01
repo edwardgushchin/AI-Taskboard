@@ -11,6 +11,7 @@ import { existsSync, readFileSync, watch } from "node:fs";
 import type { FSWatcher, Stats } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { isDeepStrictEqual, parseArgs } from "node:util";
+import { isMainThread, parentPort, workerData } from "node:worker_threads";
 import { acceptanceWaitUnchanged, applyAcceptance, cleanAcceptedTask, compareAcceptedTree, inspectReview, inspectReviewDiff, inspectReviewQueue, reopenConflictingReview, reviewDetails, reviewSubmissionIsCurrent, verifyReviewDecision } from "./acceptance.ts";
 import { describeSavedChanges, restoreSavedChanges } from "./saved-changes.ts";
 import {
@@ -470,14 +471,16 @@ function changeTags(store: BoardStore, task: Task, input: Record<string, unknown
   store.saveIndex();
   return updated;
 }
-function watchBoard(location: BoardLocation, compact: boolean): void {
+async function watchBoard(location: BoardLocation, compact: boolean, publish: (snapshot: string) => void) {
   const cards = new Map<string, CachedCard>();
   const cleanedTasks = new Set<string>();
   let nextCleanup = 0;
   let nextGitRefresh = 0;
   let gitChanged = false;
   let gitWatched = false;
-  let gitInfo: ReturnType<typeof boardGitInfo> = {};
+  let gitInfo: Awaited<ReturnType<typeof boardGitInfo>> = {};
+  const gitWork = new AbortController();
+  let gitPending = false;
   let nextWorklogMigration = 0;
   let worklogMigrationIssue: WorklogMigrationIssue | undefined;
   const read = (refreshGit: boolean) => {
@@ -517,13 +520,6 @@ function watchBoard(location: BoardLocation, compact: boolean): void {
       }
       nextCleanup = Date.now() + 15_000;
     }
-    if (gitChanged || (refreshGit && Date.now() >= nextGitRefresh)) {
-      gitInfo = boardGitInfo(location);
-      // Local Git metadata normally refreshes on events. Still reconcile inputs
-      // outside those directories, such as included Git config files.
-      nextGitRefresh = Date.now() + (gitWatched && !gitInfo.gitError ? 10_000 : 4000);
-      gitChanged = false;
-    }
     // Token reports can change independently of the compact cards and board index.
     const cardUsageStamp = compact ? sha256(Buffer.from(JSON.stringify([...cards]
       .filter(([, card]) => card.usageVersion !== undefined)
@@ -532,24 +528,39 @@ function watchBoard(location: BoardLocation, compact: boolean): void {
   };
   let previous: string;
   let refreshTimer: NodeJS.Timeout | undefined;
+  let interval: NodeJS.Timeout | undefined;
   const watchers: FSWatcher[] = [];
+  async function refreshGitInfo() {
+    gitPending = true;
+    gitChanged = false;
+    gitInfo = await boardGitInfo(location, gitWork.signal);
+    // Reconcile inputs outside the watched directories, such as included Git config files.
+    nextGitRefresh = Date.now() + (gitWatched && !gitInfo.gitError ? 10_000 : 4000);
+    gitPending = false;
+  }
+
   const refresh = (refreshGit: boolean) => {
     if (refreshTimer) clearTimeout(refreshTimer);
     refreshTimer = undefined;
+    if (gitWork.signal.aborted) return;
     let current: string;
     try {
       current = JSON.stringify(read(refreshGit));
+      if (!gitPending && (gitChanged || (refreshGit && Date.now() >= nextGitRefresh))) {
+        void refreshGitInfo().then(() => refresh(false));
+      }
     } catch (error) {
       if (error instanceof TaskboardError && error.code === "BOARD_BUSY") return;
       current = JSON.stringify({ ok: false, error: describe(error) });
     }
     if (current !== previous) {
-      process.stdout.write(current + "\n");
+      publish(current);
       previous = current;
     }
   };
   const schedule = (gitEvent: boolean) => {
     gitChanged ||= gitEvent;
+    if (!interval || gitWork.signal.aborted) return;
     if (refreshTimer) clearTimeout(refreshTimer);
     refreshTimer = setTimeout(refresh, 25, false);
   };
@@ -580,19 +591,27 @@ function watchBoard(location: BoardLocation, compact: boolean): void {
     gitWatched = metadata && refs;
     gitChanged = true;
   };
-  observeGit();
-  previous = JSON.stringify(read(true));
-  process.stdout.write(previous + "\n");
-  observe(location.directory, name => name === "board.json");
-  observe(join(location.directory, "tasks"), name => /^T-[0-9]{4,}\.json$/.test(name));
-  const interval = setInterval(refresh, 1500, true);
   const stop = () => {
+    gitWork.abort();
     clearInterval(interval);
     if (refreshTimer) clearTimeout(refreshTimer);
     for (const watcher of watchers) watcher.close();
   };
-  process.once("SIGINT", stop);
-  process.once("SIGTERM", stop);
+  try {
+    observeGit();
+    const first = read(true);
+    await refreshGitInfo();
+    previous = JSON.stringify({ ...first, data: { ...first.data, gitInfo } });
+    publish(previous);
+    observe(location.directory, name => name === "board.json");
+    observe(join(location.directory, "tasks"), name => /^T-[0-9]{4,}\.json$/.test(name));
+    interval = setInterval(refresh, 1500, true);
+    if (gitChanged) schedule(true);
+  } catch (error) {
+    stop();
+    throw error;
+  }
+  return stop;
 }
 
 function recoverWorklogQueue(location: BoardLocation, migration: ReturnType<typeof migrateWorklog>) {
@@ -1486,7 +1505,9 @@ async function main() {
       throw new TaskboardError("INVALID_PROJECT", "Recovery requires --project with the exact canonical board root.");
     }
     if (command === "watch") {
-      watchBoard(location, values.compact === true);
+      const stop = await watchBoard(location, values.compact === true, snapshot => process.stdout.write(snapshot + "\n"));
+      process.once("SIGINT", stop);
+      process.once("SIGTERM", stop);
     } else {
       const audited = new Set(["start", "submit", "accept", "cancel", "return-to-draft", "cleanup", "archive", "restore-changes", "recover-test-data", "git"]);
       const finishOperation = audited.has(command) && command !== "git" || command === "git" && !["refs", "inspect", "branches"].includes(id ?? "")
@@ -1722,4 +1743,21 @@ async function main() {
   }
 }
 
-void main().catch(fail);
+async function watchInWorker(port: NonNullable<typeof parentPort>, project: string) {
+  try {
+    const location = locateBoard(project);
+    if (location.root !== project) {
+      throw new TaskboardError("BOARD_NOT_FOUND", "The subscribed project no longer contains this board.");
+    }
+    await watchBoard(location, true, snapshot => port.postMessage({ snapshot }));
+  } catch (error) {
+    const snapshot = JSON.stringify({ ok: false, error: describe(error) });
+    port.postMessage({ snapshot, startupFailed: true });
+  }
+}
+
+if (isMainThread) {
+  void main().catch(fail);
+} else if (parentPort && typeof workerData?.boardWatchProject === "string") {
+  void watchInWorker(parentPort, workerData.boardWatchProject);
+}
