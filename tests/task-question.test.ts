@@ -614,7 +614,8 @@ test("manager inbox keeps read team questions replyable and delivers one linked 
   assert.equal(taskQuestionAudience(read()), undefined);
 });
 
-function providerResult(result: object, mode?: "initial" | "handoff", onActivity?: (items: any[]) => void, draft = false, prompt = "{}") {
+function providerResult(result: object, mode?: "initial" | "handoff", onActivity?: (items: any[]) => void,
+  draft = false, prompt = "{}", withTeamMail = true) {
   let options: any;
   let tools: { name: string }[] = [];
   const replyToTask = runInNewContext(stripTypeScriptTypes(source.slice(start, end).replace("export ", "")) + "\nreplyToTask", {
@@ -638,7 +639,7 @@ function providerResult(result: object, mode?: "initial" | "handoff", onActivity
     },
   });
   const pending = replyToTask("profile", "project", {}, prompt, [], () => {}, () => {}, "scratch", 1024,
-    undefined, undefined, undefined, "T-0001", onActivity, mode, false, false, draft);
+    undefined, undefined, undefined, withTeamMail ? "T-0001" : undefined, onActivity, mode, false, false, draft);
   return { pending, options: () => options, tools: () => tools.map(tool => tool.name).filter(Boolean) };
 }
 
@@ -763,7 +764,7 @@ test("discussion streaming decodes JSON strings and saves the first reply timest
   let visible: any[] = [];
   const text = 'Принято: "узкое окно".\nПуть C:\\temp\\new, цвет #FFFFFF.';
   const encoded = JSON.stringify({ text, awaitingAnswer: false });
-  const f = providerResult({ text: encoded }, undefined, items => { visible = items; });
+  const f = providerResult({ text: encoded }, undefined, items => { visible = items; }, false, "{}", false);
   const publish = (value: string) => f.options().onActivity([
     { id: "reply", type: "agentMessage", phase: "final_answer", text: value, at, status: "inProgress" },
   ]);
@@ -775,11 +776,150 @@ test("discussion streaming decodes JSON strings and saves the first reply timest
   assert.equal(visible[0].text, text);
   publish(String.raw`{"text":"Уже видно\u04`);
   assert.equal(visible[0].text, "Уже видно");
-  publish(String.raw`{"awaitingAnswer":false,"text":"Уже видно\u0434"}`);
+  publish(String.raw`{"awaitingAnswer":false,"dialogueAudience":"owner","text":"Уже видно\u0434"}`);
   assert.equal(visible[0].text, "Уже виднод");
   const result = await f.pending;
   assert.equal(result.at, at);
   assert.equal(result.text, text);
+});
+
+test("a manager handoff waits for the saved dialogue reply and keeps its source timestamp", async () => {
+  const at = "2026-11-19T12:34:56.789Z";
+  const summary = "Ready for approval.";
+  const encoded = JSON.stringify({ text: summary, awaitingAnswer: false });
+  const snapshots: any[][] = [];
+  const fixture = providerResult({ text: encoded }, "handoff", items => snapshots.push(Array.from(items)));
+  const progress = { id: "private-note", type: "agentMessage", phase: "commentary", text: "The manager wrote…" };
+  const final = { id: "reply", type: "agentMessage", phase: "final_answer", text: encoded, at };
+  fixture.options().onActivity([progress, final]);
+
+  assert.deepEqual(snapshots, [[]]);
+  const result = await fixture.pending;
+  assert.equal(result.at, at);
+  assert.equal(result.text, summary);
+});
+
+test("a normal discussion with team mail holds text before the first tool call", async () => {
+  const at = "2026-11-19T12:34:56.789Z";
+  const text = "Уточните у менеджера, сколько мест предусмотрено для сенсоров.";
+  const encoded = JSON.stringify({
+    text,
+    dialogueAudience: "manager",
+    awaitingAnswer: true,
+    awaitingOwnerAnswer: false,
+    confirmsDraft: false,
+  });
+  let itemsPublished: number | undefined;
+  const fixture = providerResult({ text: encoded }, undefined, items => {
+    itemsPublished = items.length;
+  }, true);
+  assert.equal(fixture.options().onCommentary, undefined);
+  fixture.options().onActivity([
+    { type: "agentMessage", phase: "commentary", text, at },
+    { type: "agentMessage", phase: "final_answer", text: encoded, at },
+  ]);
+  assert.equal(itemsPublished, 0);
+  assert.equal((await fixture.pending).dialogueAudience, "manager");
+});
+
+test("a saved agent reply keeps its dialogue audience independent of the text", t => {
+  const root = mkdtempSync(join(tmpdir(), "task-chat-audience-"));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const store = initializeBoard({ root, directory: join(root, ".tasks"), repository: null }, store => store);
+  const model = "fixture";
+  const effort = "low";
+  let task = store.create(createTask("T-0001", { title: "Dialogue audience" }));
+  for (const [dialogueAudience, text] of [
+    ["manager", "Уточните у менеджера, сколько мест предусмотрено для сенсоров."],
+    ["owner", "Итог: см. https://example.invalid/spec?size=1"],
+  ] as const) {
+    task = addChatMessage(store, task, { text: "Продолжи разбор.", model, effort });
+    const reply = { text, model, effort, actor: "agent", replyTo: task.history.length - 1 };
+    for (const invalid of [" manager", "owner2", null, 1]) {
+      assert.throws(() => addChatMessage(store, task, { ...reply, dialogueAudience: invalid }), { code: "INVALID_INPUT" });
+    }
+    task = addChatMessage(store, task, { ...reply, dialogueAudience });
+    const saved = readTask(store, task.id).history.at(-1);
+    assert.equal(saved?.chat?.dialogueAudience, dialogueAudience);
+    assert.equal(saved?.text, text);
+  }
+});
+
+test("an owner question takes precedence over a contradictory provider audience", async () => {
+  const question = "Which sensor slot should we use?";
+  const fixture = providerResult({
+    text: JSON.stringify({
+      text: question,
+      awaitingAnswer: true,
+      awaitingOwnerAnswer: true,
+      dialogueAudience: "manager",
+      confirmsDraft: false,
+    }),
+  }, undefined, undefined, true);
+  const reply = await fixture.pending;
+  assert.equal(reply.text, question);
+  assert.equal(reply.awaitingAnswer, true);
+  assert.equal(reply.awaitingOwnerAnswer, true);
+  assert.equal(reply.dialogueAudience, "owner");
+});
+
+test("saving an ordinary reply keeps its owner question visible", t => {
+  const root = mkdtempSync(join(tmpdir(), "task-chat-owner-question-"));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const store = initializeBoard({ root, directory: join(root, ".tasks"), repository: null }, store => store);
+  let task = store.create(createTask("T-0001", { title: "Sensor slot" }));
+  const model = "fixture";
+  const effort = "low";
+  task = addChatMessage(store, task, { text: "Review the sensor placement.", model, effort });
+
+  const question = "Which sensor slot should we use?";
+  addChatMessage(store, task, {
+    actor: "agent",
+    model,
+    effort,
+    text: question,
+    replyTo: task.history.length - 1,
+    awaitingAnswer: true,
+    awaitingOwnerAnswer: true,
+    dialogueAudience: "manager",
+  });
+
+  const restored = readTask(store, task.id);
+  assert.equal(restored.awaitingOwnerAnswer, true);
+  assert.equal(taskQuestionAudience(restored), "owner");
+  assert.equal(restored.history.at(-1)?.ownerQuestion, true);
+  assert.equal(restored.history.at(-1)?.chat?.dialogueAudience, "owner");
+  assert.equal(restored.history.at(-1)?.text, question);
+});
+
+test("a dependency handoff that requires an owner choice saves a visible owner question", t => {
+  const root = mkdtempSync(join(tmpdir(), "task-chat-owner-choice-"));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const store = initializeBoard({ root, directory: join(root, ".tasks"), repository: null }, store => store);
+  const id = "T-0001";
+  const read = () => readTask(store, id);
+  store.create(createTask(id, { title: "Dependency choice" }));
+  const request = sendTeamMessage(store, id, id, {
+    to: "manager", kind: "question", text: "Can the chosen dependency be linked?",
+  });
+  const response = sendTeamMessage(store, id, "manager", {
+    to: id, replyTo: request.sequence, text: "The dependency is unavailable. Ask the owner to choose.",
+  }, { parent: read(), requiresChoice: true });
+  store.save({ ...read(), draftDiscussion: { phase: "running", managerReply: response.sequence } });
+
+  const question = "Which dependency should replace the unavailable one?";
+  addChatMessage(store, read(), {
+    actor: "agent", model: "fixture", effort: "low", draftDiscussion: true,
+    revision: read().revision, managerReply: response.sequence, text: question,
+    awaitingAnswer: false, awaitingOwnerAnswer: false, dialogueAudience: "manager",
+  });
+  const restored = read();
+  assert.equal(restored.awaitingOwnerAnswer, true);
+  assert.equal(taskQuestionAudience(restored), "owner");
+  assert.equal(restored.draftManagerReplyThrough, response.sequence);
+  assert.equal(restored.history.at(-1)?.ownerQuestion, true);
+  assert.equal(restored.history.at(-1)?.chat?.dialogueAudience, "owner");
+  assert.equal(restored.history.at(-1)?.text, question);
 });
 
 test("agent reply timestamps reject malformed input before saving and accept a corrected value", t => {

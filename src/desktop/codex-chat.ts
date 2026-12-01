@@ -433,15 +433,24 @@ export function replyToTask(
   const draftDialogue = draft && mode === undefined;
   const manual = readBoardSettings(locateBoard(project)).boardType === "manual";
   const tracksExpertPlan = draft && !manual;
+  const specialistTools = mode ? (manual || !taskId ? [] :
+    executorExpertTools.filter(tool => tool.name === "team_inbox" || tool.name === "team_message")) :
+    executorExpertTools.filter(tool => !["expert_stage", "expert_verify_skills"].includes(tool.name) &&
+      (taskId || !tool.name.startsWith("team_")));
+  const deferDialogueText = mode === "handoff" || specialistTools.some(tool => tool.name === "team_message");
   let replyAt: string | undefined;
+  let sentManagerQuestion = false;
   const discussionActivity = (items: RunActivity[]) => {
-    onActivity?.(items.map(item => {
-      if (item.type !== "agentMessage" || item.phase !== "final_answer") return item;
-      replyAt ??= item.at;
+    // A turn can speak before sending its first letter. Route its text after completion.
+    onActivity?.(items.flatMap(item => {
+      if (item.type !== "agentMessage") return [item];
+      if (item.phase === "final_answer") replyAt ??= item.at;
+      if (deferDialogueText) return [];
+      if (item.phase !== "final_answer") return [item];
       // Decode only complete JSON string tokens; an unfinished escape waits for the next delta.
-      const match = /^\s*\{\s*(?:"(?:awaitingAnswer|awaitingOwnerAnswer|awaitingExpertPlan|confirmsDraft)"\s*:\s*(?:true|false)\s*,\s*)*"text"\s*:\s*"((?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[\da-fA-F]{4}))*)/.exec(item.text);
+      const match = /^\s*\{\s*(?:(?:"(?:awaitingAnswer|awaitingOwnerAnswer|awaitingExpertPlan|confirmsDraft)"\s*:\s*(?:true|false)|"dialogueAudience"\s*:\s*"(?:owner|manager)")\s*,\s*)*"text"\s*:\s*"((?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[\da-fA-F]{4}))*)/.exec(item.text);
       const text = match ? JSON.parse('"' + match[1] + '"') as string : "";
-      return { ...item, text: text.trim() };
+      return [{ ...item, text: text.trim() }];
     }));
   };
   const options = {
@@ -471,7 +480,7 @@ export function replyToTask(
         "A single explicit card ID after a name, as in 'Обязательная зависимость: миграция (T-1234).', identifies that card. Send its ID to the manager. " +
         "If the owner or the saved proposal lists multiple targets by name, ID, or both, ask the owner one question to select a target in this dialogue before sending a dependency request. This includes work names joined by a comma, semicolon, or 'и' and two sequential actions without IDs, such as 'обновить справку, после чего перенести профили', in the owner's request or the separate-card explanation. Introductory context before a single action does not add a target. If several actions follow that context, ask which one to use even when no comma follows the introduction and only the last action names a card ID. Also ask if the owner asks a question or contradicts their choice on another line, such as 'отдельной карточкой' followed by 'Оставим миграцию в текущей задаче.' " +
         "When choosing among existing cards, state only the actual options after the colon in 'Какую карточку сделать обязательной зависимостью: T-1234 или T-5678?' or 'Which card should be a required dependency: T-1234 or T-5678?'. An answer consisting of one of those IDs is sufficient. IDs in answers to other questions and IDs of cards that only supply context or work to move are not selected dependencies. Do not send a dependency request based on quoted text, an agent's suggestion, or a choice to work in this task. Do not ask the owner to use a template or relay team mail.",
-        "If you send a manager question, briefly state the concrete gap you are waiting on. Include it in questions in the initial review, or set awaitingAnswer to true in a normal reply. Do not resend a question already waiting for the manager.",
+        "Keep questions for the manager and the manager's answers in team mail. Set dialogueAudience to manager if the result itself contains a question for the manager or their reply. Set it to owner for a standalone summary, a waiting status without the question, or a question addressed to the owner. Never combine private mail and a question for the owner in the same result. Set awaitingAnswer to true in a normal reply when you still need an answer. Do not resend a question already waiting for the manager.",
       ] : []),
       "For a normal reply, return text and awaitingAnswer. Set awaitingAnswer to true when a concrete clarification from the owner or manager is still needed.",
       "Keep it true if any such question remains, including a follow-up after a partial answer. Set it false when the clarification is sufficient or you explicitly close the last question as no longer needed. Reading the chat or receiving a user message alone does not close a question.",
@@ -497,7 +506,7 @@ export function replyToTask(
       "Use github_read for GitHub checks, including run-failed-log for Actions logs. The board uses its host login. Try the tool before asking the user to copy a log.",
       "Read explicitly attached files when relevant. A linked attachment is a mutable local source: read only the needed parts with normal tools. If the attachment has an error, report it and continue with other files. Links do not grant access: report actual permission failures with the filename, without claiming to read inaccessible content. Do not edit project files or run project tasks.",
     ].join(" ") + manualContext(readBoardSettings(locateBoard(project))), { manual, taskWriting: mode !== "initial" }),
-    onCommentary: mode === "initial" ? undefined : onCommentary,
+    onCommentary: mode === "initial" || deferDialogueText ? undefined : onCommentary,
     onActivity: mode === "initial" || !onActivity ? undefined : discussionActivity,
     beforeStart,
     taskDiscussion: true,
@@ -509,9 +518,10 @@ export function replyToTask(
       properties: {
         questions: { type: "string" },
         awaitingOwnerAnswer: { type: "boolean" },
+        dialogueAudience: { type: "string", enum: ["owner", "manager"] },
         ...(tracksExpertPlan ? { awaitingExpertPlan: { type: "boolean" } } : {}),
       },
-      required: ["questions", "awaitingOwnerAnswer", ...(tracksExpertPlan ? ["awaitingExpertPlan"] : [])],
+      required: ["questions", "awaitingOwnerAnswer", "dialogueAudience", ...(tracksExpertPlan ? ["awaitingExpertPlan"] : [])],
       additionalProperties: false,
     } : {
       type: "object",
@@ -519,22 +529,26 @@ export function replyToTask(
         text: { type: "string" },
         awaitingAnswer: { type: "boolean" },
         awaitingOwnerAnswer: { type: "boolean" },
+        dialogueAudience: { type: "string", enum: ["owner", "manager"] },
         ...(tracksExpertPlan ? { awaitingExpertPlan: { type: "boolean" } } : {}),
         ...(draftDialogue ? { confirmsDraft: { type: "boolean" } } : {}),
       },
-      required: ["text", "awaitingAnswer", "awaitingOwnerAnswer",
+      required: ["text", "awaitingAnswer", "awaitingOwnerAnswer", "dialogueAudience",
         ...(tracksExpertPlan ? ["awaitingExpertPlan"] : []), ...(draftDialogue ? ["confirmsDraft"] : [])],
       additionalProperties: false,
     },
   };
-  const specialistTools = mode ? (manual || !taskId ? [] :
-    executorExpertTools.filter(tool => tool.name === "team_inbox" || tool.name === "team_message")) :
-    executorExpertTools.filter(tool => !["expert_stage", "expert_verify_skills"].includes(tool.name) &&
-      (taskId || !tool.name.startsWith("team_")));
   // sendChat owns the board writer through preparation, this turn and saving the reply.
   return withBoardMcp([worklogTool, githubReadTool, ...specialistTools], async (name, args) => {
-    if (Object.hasOwn(expertCommands, name)) return worklog.remind(await callCli(project,
-      [expertCommands[name], ...(name.startsWith("team_") && taskId ? [taskId] : [])], { ...args as object, actor: "agent" }));
+    if (Object.hasOwn(expertCommands, name)) {
+      const mail = args as { to?: string; kind?: string } | undefined;
+      const saved = await callCli(project,
+        [expertCommands[name], ...(name.startsWith("team_") && taskId ? [taskId] : [])], { ...args as object, actor: "agent" });
+      if (saved.ok && name === "team_message" && mail?.to === "manager" && mail.kind === "question") {
+        sentManagerQuestion = true;
+      }
+      return worklog.remind(saved);
+    }
     return name === githubReadTool.name ? worklog.remind(await readBoardGitHub(project, args)) : worklog.submit(args);
   }, async (config, env) => {
     const result = await reply(profile, project, prompt, images, runAction, { ...options, worklog, mcp: { config, env } });
@@ -543,12 +557,18 @@ export function replyToTask(
     }
     const output = JSON.parse(result.text) as {
       questions?: unknown; text?: unknown; awaitingAnswer?: unknown; awaitingOwnerAnswer?: unknown;
-      awaitingExpertPlan?: unknown; confirmsDraft?: unknown;
+      awaitingExpertPlan?: unknown; confirmsDraft?: unknown; dialogueAudience?: unknown;
     } | null;
     const owner = output?.awaitingOwnerAnswer;
     if (owner !== undefined && typeof owner !== "boolean") {
       throw new Error("Codex returned an invalid question audience.");
     }
+    const audience = output?.dialogueAudience;
+    if (audience !== undefined && audience !== "owner" && audience !== "manager") {
+      throw new Error("Codex returned an invalid dialogue audience.");
+    }
+    const dialogueAudience = owner ? "owner" : audience ??
+      (sentManagerQuestion && (mode === "initial" || output?.awaitingAnswer === true) ? "manager" : "owner");
     const planWait = output?.awaitingExpertPlan;
     if (planWait !== undefined && (!tracksExpertPlan || typeof planWait !== "boolean" ||
         (planWait && typeof owner !== "boolean"))) {
@@ -561,10 +581,11 @@ export function replyToTask(
       }
       const text = output.questions.trim();
       if ((owner || planWait) && !text) throw new Error("Codex did not provide the reason for waiting.");
-      return { ...result, text, awaitingAnswer: Boolean(text), awaitingOwnerAnswer: owner, ...expertPlanWait, commentary: [] };
+      return { ...result, text, awaitingAnswer: Boolean(text) || sentManagerQuestion, awaitingOwnerAnswer: owner,
+        dialogueAudience, ...expertPlanWait, commentary: [] };
     }
     if (typeof output?.text !== "string" || typeof output.awaitingAnswer !== "boolean" ||
-        ((owner || planWait) && !output.awaitingAnswer) || (planWait && !output.text.trim()) ||
+        ((owner || planWait) && (!output.awaitingAnswer || !output.text.trim())) ||
         (mode === "handoff" && !output.text.trim()) ||
         (draftDialogue && (typeof output.confirmsDraft !== "boolean" || (output.confirmsDraft && output.awaitingAnswer)))) {
       throw new Error("Codex returned an invalid task discussion result.");
@@ -574,6 +595,7 @@ export function replyToTask(
       text: output.text.trim(),
       awaitingAnswer: output.awaitingAnswer,
       awaitingOwnerAnswer: owner,
+      dialogueAudience,
       ...expertPlanWait,
       ...(draftDialogue ? { confirmsDraft: output.confirmsDraft === true } : {}),
       ...(replyAt ? { at: replyAt } : {}),

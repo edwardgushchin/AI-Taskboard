@@ -2049,10 +2049,13 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
     if (ownerDiscussion) ownerDiscussion.ended = true;
     await Promise.all(pendingSteering);
     signal.throwIfAborted();
+    const emptyDraftReply = automatic && managerReply === undefined && !answer.text;
+    const waitingForManager = "awaitingAnswer" in answer && answer.awaitingAnswer;
     const result = await callCli<Task>(project, ["chat", id], {
       ...answer,
+      ...(replyTarget.reviewConfirmation ? { dialogueAudience: "owner" } : {}),
       text: replyTarget.reviewConfirmation ??
-        (automatic && managerReply === undefined && !answer.text ? t("draft_discussion.ready") : answer.text),
+        (emptyDraftReply ? t(waitingForManager ? "task_question.waiting_for_manager" : "draft_discussion.ready") : answer.text),
       actor: "agent", model, effort, replyTo: replyTarget.index, durationMs: Math.round(performance.now() - replyStarted),
       ...(ownerDiscussion ? { queueUnsteered: true } : {}),
       ...(inspectDraft ? { revision: replyTarget.revision } : {}),
