@@ -15,6 +15,8 @@ import { BackupService } from "../src/desktop/backup-service.ts";
 import { backupHour, backupLifetime, createBackup, restoreBackup, verifyBackup } from "../src/desktop/board-backups.ts";
 import { archiveAcceptedCodexChats } from "../src/desktop/codex-task-archive.ts";
 import { managerUnread, readManagerHistory, saveManagerHistory } from "../src/desktop/manager-history.ts";
+import { compactStageRunHistory } from "../src/desktop/stage-run-compaction.ts";
+import { readStageRunHistory, stageRunJournal } from "../src/desktop/stage-run-history.ts";
 
 function fixture(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), "taskboard-backups-"));
@@ -27,6 +29,45 @@ function fixture(t: TestContext) {
   const store = initializeBoard(location, store => store);
   return { project, profile, parent, store };
 }
+
+test("a backup restores active JSON and compressed stage history in the same snapshot", async t => {
+  const { project, profile, parent } = fixture(t);
+  const id = "T-0001";
+  const threadId = randomUUID();
+  const closed = randomUUID();
+  const open = randomUUID();
+  const archived = stageRunJournal(project, id, "review", closed);
+  const active = stageRunJournal(project, id, "work", open);
+  t.after(() => active.close());
+  const item = {
+    id: "one",
+    threadId,
+    type: "agentMessage",
+    title: "Run",
+    status: "completed",
+    text: "  отчёт 🙂\r\n",
+  };
+  archived.record(item);
+  archived.close();
+  active.record(item);
+  active.flush();
+  await compactStageRunHistory(project);
+  const expected = readStageRunHistory(project, id);
+
+  const root = join(profile, "board-backups");
+  const now = Date.now();
+  const saved = createBackup(root, project, now);
+  active.close();
+  const restored = restoreBackup(root, saved.id, parent, now);
+  const history = join(restored, ".tasks", "stage-run-history", id);
+  assert.ok(existsSync(join(history, "work", open + ".json")));
+  assert.ok(existsSync(join(history, "review", closed + ".json.gz")));
+  assert.equal(existsSync(join(history, "work", open + ".json.writer")), false);
+  assert.deepEqual(readStageRunHistory(restored, id), expected);
+  await compactStageRunHistory(restored);
+  assert.ok(existsSync(join(history, "work", open + ".json.gz")));
+  assert.deepEqual(readStageRunHistory(restored, id), expected);
+});
 
 test("manual and hourly generations, expiry, interrupted staging and a failed write", async t => {
   const { project, profile } = fixture(t);
