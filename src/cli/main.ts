@@ -1206,9 +1206,21 @@ function run(
         effort: text(inputRequest.effort, "effort", true),
         revision: task.revision,
         managerReply,
+        inputSnapshot: true as const,
       };
+      const snapshot = object(input.snapshot);
+      if (typeof snapshot.prompt !== "string" || !snapshot.prompt.trim()) {
+        throw new TaskboardError("INVALID_INPUT", "Supply the original draft discussion prompt.");
+      }
+      const files = strings(snapshot.files, "snapshot files");
+      const images = strings(snapshot.images, "snapshot images");
+      if (images.some(image => !files.includes(image))) {
+        throw new TaskboardError("INVALID_INPUT", "Every draft discussion image must have a snapshot file.");
+      }
       // This checkpoint identifies a provider request without changing the reviewed card revision.
-      return store.save({ ...task, draftDiscussion: { ...discussion, request } });
+      return store.saveDraftDiscussionInput(
+        { ...task, draftDiscussion: { ...discussion, request } }, request.clientId, snapshot.prompt, files, images,
+      );
     }
     requireRevision(task, input.revision, true);
     const canStart = input.phase === "running" && (phase === "queued" || phase === "failed" ||

@@ -956,7 +956,7 @@ interface ProjectOperation {
   finish: () => void;
 }
 const projectOperations = new Map<string, Set<ProjectOperation>>();
-const closingProjects = new Set<string>();
+const closingProjects = new Map<string, number>();
 let updateOwner: ProjectOperation | undefined;
 let updateProject: string | undefined;
 
@@ -1047,43 +1047,57 @@ function beginOperation(project: string, label?: string, agent = false, budgeted
   return operation;
 }
 
-async function confirmProjectClose(state: WindowState, tabs: ProjectTab[]): Promise<boolean> {
+async function confirmProjectClose(state: WindowState, tabs: ProjectTab[]): Promise<(() => void) | undefined> {
   const projects = [...new Set(tabs.flatMap(tab => tab.project ? [tab.project] : []))];
-  const operations = projects.flatMap(project => [...(projectOperations.get(project) ?? [])]);
-  if (!operations.length) return true;
-  const options: MessageBoxOptions = {
-    type: "warning", title: "AI Taskboard",
-    message: t("ui.a_task_is_still_running_in_the_project_closing_w_52cab0f1"),
-    detail: projects.flatMap(project => {
-      const pending = projectOperations.get(project);
-      if (!pending?.size) return [];
-      const labels = [...new Set([...pending].flatMap(operation => operation.label ? [operation.label] : []))];
-      return [[project, ...labels].join("\n")];
-    }).join("\n\n"),
-    buttons: [t("ui.cancel_4c6dcc32"), t("ui.interrupt_and_close_03ea6433")],
-    defaultId: 0, cancelId: 0, noLink: true,
+  if (projects.some(project => projectOperations.get(project)?.size)) {
+    const options: MessageBoxOptions = {
+      type: "warning", title: "AI Taskboard",
+      message: t("ui.a_task_is_still_running_in_the_project_closing_w_52cab0f1"),
+      detail: projects.flatMap(project => {
+        const pending = projectOperations.get(project);
+        if (!pending?.size) return [];
+        const labels = [...new Set([...pending].flatMap(operation => operation.label ? [operation.label] : []))];
+        return [[project, ...labels].join("\n")];
+      }).join("\n\n"),
+      buttons: [t("ui.cancel_4c6dcc32"), t("ui.interrupt_and_close_03ea6433")],
+      defaultId: 0, cancelId: 0, noLink: true,
+    };
+    const parent = state.inTray ? visibleWindow()?.window : state.window;
+    const result = await (parent ? dialog.showMessageBox(parent, options) : dialog.showMessageBox(options));
+    if (result.response !== 1) return;
+  }
+  // Keep launchers paused until the caller has detached the closing tabs.
+  for (const project of projects) {
+    closingProjects.set(project, (closingProjects.get(project) ?? 0) + 1);
+  }
+  const release = () => {
+    for (const project of projects) {
+      const holders = closingProjects.get(project)!;
+      if (holders === 1) closingProjects.delete(project);
+      else closingProjects.set(project, holders - 1);
+    }
   };
-  const parent = state.inTray ? visibleWindow()?.window : state.window;
-  const result = await (parent ? dialog.showMessageBox(parent, options) : dialog.showMessageBox(options));
-  if (result.response !== 1) return false;
-  for (const project of projects) closingProjects.add(project);
   try {
     const active = projects.flatMap(project => [...(projectOperations.get(project) ?? [])]);
     for (const operation of active) operation.controller.abort(new Error(t("ui.the_project_was_closed_ef8bc05a")));
     await Promise.all(active.map(operation => operation.done));
-    return true;
-  } finally {
-    for (const project of projects) closingProjects.delete(project);
+    return release;
+  } catch (error) {
+    release();
+    throw error;
   }
 }
 
 async function closeWindow(state: WindowState): Promise<void> {
+  let release: (() => void) | undefined;
   try {
-    if (!await confirmProjectClose(state, state.tabs)) return;
+    release = await confirmProjectClose(state, state.tabs);
+    if (!release) return;
     await collectClosingProjectUsage(state.tabs);
     saveSession();
     state.window.destroy();
   } finally {
+    release?.();
     state.closing = false;
     if (state.inTray && !state.window.isDestroyed()) {
       showWindow(state);
@@ -1095,8 +1109,10 @@ async function closeWindow(state: WindowState): Promise<void> {
 async function closeTab(owner: WindowState, tab: ProjectTab): Promise<void> {
   if (owner.closing || quitPending) return;
   owner.closing = true;
+  let release: (() => void) | undefined;
   try {
-    if (!await confirmProjectClose(owner, [tab]) || owner.window.isDestroyed()) return;
+    release = await confirmProjectClose(owner, [tab]);
+    if (!release || owner.window.isDestroyed()) return;
     await collectClosingProjectUsage([tab]);
     if (owner.window.isDestroyed()) return;
     const index = owner.tabs.indexOf(tab);
@@ -1110,6 +1126,7 @@ async function closeTab(owner: WindowState, tab: ProjectTab): Promise<void> {
     send(owner.active);
     saveSession();
   } finally {
+    release?.();
     owner.closing = false;
   }
 }
@@ -1724,14 +1741,16 @@ function legacyInterruptedDiscussion(discussion: Task["draftDiscussion"]) {
     t("draft_discussion.interrupted", {}, language) === discussion.reason);
 }
 
+type DraftDiscussionRun = NonNullable<Task["draftDiscussion"]>["phase"] | "unreviewed" | "interrupted";
+
 async function sendChat(project: string, id: string, request: ChatRequest, notify: (update: ChatUpdate) => void,
-  automatic?: NonNullable<Task["draftDiscussion"]>["phase"] | "unreviewed", chatWindow?: number) {
+  automatic?: DraftDiscussionRun, chatWindow?: number) {
   if (applicationUpdates.installing) {
     return { saved: false, result: cliFailure("UPDATE_IN_PROGRESS", t("updates.preparing")) };
   }
   const key = project + "\0" + id;
   const active = activeAgents.get(key);
-  const checkingDiscussion = automatic === "recovering";
+  const checkingDiscussion = automatic === "running" || automatic === "recovering" || automatic === "interrupted";
   const limited = checkingDiscussion ? undefined : quotaWait ? quotaFailure() : boardBudgetFailure(project);
   const persistOnly = Boolean(limited && !automatic && request.retryAt === undefined);
   if (limited && !persistOnly) return { saved: false, result: limited };
@@ -1789,7 +1808,9 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       if (!current.ok) return { saved, result: current };
       const task = current.data;
       const discussion = task.draftDiscussion;
-      if (task.status !== "draft" || task.closedAt || discussion?.phase !== (automatic === "unreviewed" ? undefined : automatic)) {
+      const matchesPhase = automatic === "interrupted" ? legacyInterruptedDiscussion(discussion) :
+        discussion?.phase === (automatic === "unreviewed" ? undefined : automatic);
+      if (task.status !== "draft" || task.closedAt || !matchesPhase) {
         return { saved, result: cliFailure("CHAT_CHANGED", "The draft discussion changed.") };
       }
       if (discussion?.phase === "running" || legacyInterruptedDiscussion(discussion)) {
@@ -1910,6 +1931,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
     const activeFiles = new Set(message?.chat?.files);
     const inspectDraft = task.status === "draft";
     const images: string[] = [];
+    const snapshotFiles: string[] = [];
     const attachments = [];
     for (const [index, file] of task.attachments.entries()) {
       let path = join(project, ".tasks", "attachments", id, file.file);
@@ -1931,6 +1953,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
           continue;
         }
         if (imageTypes.has(safeExtension)) images.push(path);
+        if (automatic) snapshotFiles.push(path);
       }
       attachments.push({ id: file.file, name: file.name, path, bytes: file.bytes, ...(file.link ? { linked: true } : {}) });
     }
@@ -2053,7 +2076,13 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
         async prepare(threadId, clientId) {
           signal.throwIfAborted();
           const result = await callCli<Task>(project, ["draft-discussion", id], {
-            revision: task.revision, request: { threadId, clientId, model, effort, managerReply },
+            revision: task.revision,
+            request: { threadId, clientId, model, effort, managerReply },
+            snapshot: {
+              prompt,
+              files: snapshotFiles,
+              images,
+            },
           });
           if (!result.ok) throw new Error(result.error.message);
           discussionPending = true;
@@ -2176,7 +2205,7 @@ ipcMain.handle("chat:send", async (event, id: unknown, request: unknown) => {
   }, undefined, event.sender.id);
 });
 
-function runDraftDiscussion(project: string, id: string, phase: NonNullable<Task["draftDiscussion"]>["phase"] | "unreviewed") {
+function runDraftDiscussion(project: string, id: string, phase: DraftDiscussionRun) {
   return sendChat(project, id, { model: "", effort: "", text: "", files: [] }, () => {}, phase);
 }
 
@@ -2703,9 +2732,9 @@ function scheduleAgentWork() {
   setImmediate(() => {
     schedulingAgentWork = false;
     if ([...subscriptions.values()].some(watch => !isManual(watch.board.settings))) void refreshQuota();
-    scheduleDraftDiscussionChecks();
-    if (quotaWait) return;
     try {
+      scheduleDraftDiscussionChecks();
+      if (quotaWait) return;
       for (const watch of subscriptions.values()) {
         scheduleLimitChat(watch);
         scheduleAutoReview(watch);
@@ -2762,8 +2791,7 @@ function scheduleDraftDiscussions() {
         const index = ((watch.draftDiscussionCursor ?? 0) + offset) % tasks.length;
         const task = tasks[index];
         const phase = task.draftDiscussion?.phase;
-        if (task.status !== "draft" || task.closedAt || task.pendingLimitChat?.length || !phase ||
-            (phase !== "queued" && phase !== "running" && !legacyInterruptedDiscussion(task.draftDiscussion)) ||
+        if (task.status !== "draft" || task.closedAt || task.pendingLimitChat?.length || phase !== "queued" ||
             writers.has(task.id)) continue;
         watch.draftDiscussionCursor = index + 1;
         lastDraftDiscussionProject = project;
@@ -2787,19 +2815,26 @@ function scheduleDraftDiscussionChecks() {
     const { project, settings, tasks } = watch.board;
     if (isManual(settings) || closingProjects.has(project)) continue;
     const checks = watch.draftDiscussionChecks ??= new Map();
-    const candidates = tasks.filter(task => task.status === "draft" && !task.closedAt &&
-      task.draftDiscussion?.phase === "recovering" && task.draftDiscussion.request);
+    const candidates = tasks.flatMap<{ id: string; phase: DraftDiscussionRun }>(task => {
+      if (task.status !== "draft" || task.closedAt) return [];
+      const state = task.draftDiscussion;
+      if (state?.phase === "running") return [{ id: task.id, phase: "running" }];
+      if (state?.phase === "recovering" && state.request) return [{ id: task.id, phase: "recovering" }];
+      return legacyInterruptedDiscussion(state) ? [{ id: task.id, phase: "interrupted" }] : [];
+    });
     const pending = new Set(candidates.map(task => task.id));
     for (const id of checks.keys()) {
       if (!pending.has(id)) checks.delete(id);
     }
     if (checkingDraftDiscussions >= maxRestoredDraftDiscussions) continue;
+    if (!candidates.length) continue;
+    const writers = new Set(agentSlots.entries(project).filter(entry => entry.kind !== "queue").map(entry => entry.task));
     const now = Date.now();
-    const task = candidates.find(task => (checks.get(task.id) ?? 0) <= now);
+    const task = candidates.find(task => (checks.get(task.id) ?? 0) <= now && !writers.has(task.id));
     if (!task) continue;
-    checks.set(task.id, now + 10_000);
+    if (task.phase === "recovering") checks.set(task.id, now + 10_000);
     checkingDraftDiscussions++;
-    void runDraftDiscussion(project, task.id, "recovering")
+    void runDraftDiscussion(project, task.id, task.phase)
       .catch(error => console.warn("Could not check the saved draft discussion", error))
       .finally(() => { checkingDraftDiscussions--; });
   }
@@ -7769,6 +7804,7 @@ else {
     event.preventDefault();
     if (quitPending) return;
     quitPending = true;
+    const releases: (() => void)[] = [];
     void (async () => {
       const closing = [...windowStates.values()].some(state => state.closing);
       if (closing || (applicationUpdates.prepared && updateBusy())) {
@@ -7778,12 +7814,14 @@ else {
         return;
       }
       for (const state of windowStates.values()) {
-        if (!await confirmProjectClose(state, state.tabs)) {
+        const release = await confirmProjectClose(state, state.tabs);
+        if (!release) {
           if (applicationUpdates.prepared) {
             await applicationUpdates.cancel();
           }
           return;
         }
+        releases.push(release);
       }
       await collectClosingProjectUsage([...windowStates.values()].flatMap(state => state.tabs));
       if (!saveSession() && applicationUpdates.prepared) {
@@ -7814,7 +7852,10 @@ else {
       clearTimeout(commonBudgetPublication);
       quitting = true;
       app.quit();
-    })().finally(() => { quitPending = false; });
+    })().finally(() => {
+      for (const release of releases) release();
+      quitPending = false;
+    });
   });
   app.on("window-all-closed", () => { if (process.platform !== "darwin") app.quit(); });
 }

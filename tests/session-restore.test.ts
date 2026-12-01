@@ -23,6 +23,8 @@ function fixture(projects = ["slow", "active", "broken"], selected = "active") {
   const frames: { project?: string; loading?: boolean; restoring: boolean; error?: any; board?: any; tabs: string[] }[] = [];
   const bound = new Set<any>();
   const windowStates = new Map();
+  let closingGuard = false;
+  let released = 0;
   class Window {
     webContents = { id: 1, setWindowOpenHandler() {}, on() {} };
     on() {} once() {} isDestroyed() { return false; }
@@ -35,8 +37,17 @@ function fixture(projects = ["slow", "active", "broken"], selected = "active") {
     callCli: (project: string) => { const request = Promise.withResolvers<any>(); requests.set(project, request); return request.promise; },
     cliFailure: (code: string, message: string) => ({ ok: false, error: { code, message } }), lang: (v: string) => v,
     bind: (tab: any, board: any) => { tab.board = board; tab.project = board.project; bound.add(tab); },
-    unbind: (tab: any) => bound.delete(tab), confirmProjectClose: async () => true, saveSession() {},
-    quitPending: false, collectClosingProjectUsage: async () => {},
+    unbind: (tab: any) => bound.delete(tab),
+    confirmProjectClose: async () => {
+      closingGuard = true;
+      return () => {
+        closingGuard = false;
+        released++;
+      };
+    },
+    saveSession() {},
+    quitPending: false,
+    collectClosingProjectUsage: async () => assert.equal(closingGuard, true),
     send: (tab: any) => { const owner = windowStates.get(tab.window.webContents.id); frames.push({
       project: owner.active.project, loading: owner.active.loading, restoring: owner.restoring,
       error: owner.active.error, board: owner.active.board, tabs: Array.from(owner.tabs, (t: any) => t.project),
@@ -47,7 +58,7 @@ function fixture(projects = ["slow", "active", "broken"], selected = "active") {
     requests.get(project)!.resolve(ok ? { ok, data: { project, tasks: [], tags: [] } } : { ok, error: { code: "PROJECT_UNAVAILABLE" } });
     await new Promise(resolve => setImmediate(resolve));
   };
-  return { api, state, requests, frames, bound, finish };
+  return { api, state, requests, frames, bound, finish, released: () => released };
 }
 
 test("startup selects saved tab before bootstrap and loads all boards independently", async () => {
@@ -83,6 +94,7 @@ for (const action of ["switch", "close-background", "close-active"]) {
     assert.equal(f.state.active, chosen);
     assert.equal(f.state.tabs.length, action === "switch" ? 3 : 2);
     assert.equal(f.bound.size, action === "switch" ? 2 : 1);
+    assert.equal(f.released(), action === "switch" ? 0 : 1);
   });
 }
 

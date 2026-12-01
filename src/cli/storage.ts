@@ -1,8 +1,8 @@
 import { defaultColumns, validateColumns, isManual } from "./manual-board.ts";
 import { isFileLink } from "./attachment-links.ts";
 import {
-  closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync,
-  renameSync, statSync, unlinkSync, writeFileSync,
+  closeSync, copyFileSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync,
+  renameSync, rmSync, statSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -495,7 +495,7 @@ export class BoardStore {
     if (isManual(this.index.settings)) { validateColumns(this.index.settings.manualColumns); this.index.settings.autoMode = false; }
   }
 
-  subdirectory(name: "tasks" | "pending" | "attachments" | "archive", create = false): string {
+  subdirectory(name: "tasks" | "pending" | "attachments" | "archive" | "draft-discussion-inputs", create = false): string {
     const path = join(this.location.directory, name);
     directory(path, create);
     return path;
@@ -546,8 +546,45 @@ export class BoardStore {
     return validateCard(readJson(path), id);
   }
 
+  saveDraftDiscussionInput(task: Task, clientId: string, prompt: string, sources: string[], images: string[]): Task {
+    const path = join(this.subdirectory("draft-discussion-inputs", true), task.id);
+    // The board lock and the absence of a live request permit replacing an
+    // incomplete directory left by a process that died before saving the card.
+    rmSync(path, { recursive: true, force: true });
+    directory(path, true);
+    try {
+      const files = sources.map((source, index) => {
+        if (!isAbsolute(source) || !requireRegular(source)) {
+          throw new TaskboardError("INVALID_INPUT", "The draft discussion input must be a local file.");
+        }
+        const file = "attachment-" + index;
+        copyFileSync(source, join(path, file));
+        return { source, file };
+      });
+      writeJson(join(path, "request.json"), { clientId, prompt, files, images });
+      return this.save(task);
+    } catch (error) {
+      rmSync(path, { recursive: true, force: true });
+      throw error;
+    }
+  }
+
   save(task: Task): Task {
     writeJson(join(this.subdirectory("tasks"), task.id + ".json"), task);
+    const discussion = task.draftDiscussion;
+    const retainsInput = (discussion?.phase === "running" || discussion?.phase === "recovering") &&
+      discussion.request?.inputSnapshot;
+    const inputs = join(this.location.directory, "draft-discussion-inputs");
+    if (!retainsInput) {
+      try {
+        if (exists(inputs)) {
+          directory(inputs);
+          rmSync(join(inputs, task.id), { recursive: true, force: true });
+        }
+      } catch (error) {
+        console.warn("Could not remove the completed draft discussion input.", error);
+      }
+    }
     return task;
   }
 

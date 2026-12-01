@@ -235,6 +235,7 @@ export interface ExpertPhase {
 export type ArtifactKind = "png" | "text";
 
 export interface DraftDiscussionRequest {
+  inputSnapshot?: true;
   threadId: string;
   clientId: string;
   turnId?: string;

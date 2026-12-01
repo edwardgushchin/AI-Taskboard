@@ -14,7 +14,7 @@ const temporaryFile = /^\..+\.[0-9a-f-]{36}\.tmp$/;
 const folders = new Set([
   "tasks", "archive", "attachments", "artifacts", "saved-artifacts", "worklog", "experts", "manager-chat",
   "manager-images", "manager-usage", "reviewer-chat", "maintenance-runs", "stage-run-history",
-  "codex-daily-usage",
+  "codex-daily-usage", "draft-discussion-inputs",
 ]);
 const files = new Set([
   "board.json", "findings.json", "goal-messages.json", "manager-conversation.json", "manager-dialog.json",
@@ -259,7 +259,7 @@ export function restoreBackup(root: string, id: string, parent: string, now: num
         if (task.reviewModeOverride?.mode === "reviewer-human") {
           task.reviewModeOverride.mode = "human";
         }
-        writeJson(join(board, "tasks", taskId + ".json"), task);
+        store.save(task);
       }
       mkdirSync(destination);
       try {

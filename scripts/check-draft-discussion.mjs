@@ -192,6 +192,14 @@ globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images,
     const threadId = randomUUID();
     const clientId = randomUUID();
     await draftTurn.prepare(threadId, clientId);
+    const saved = JSON.parse(readFileSync(join(project, ".tasks", "draft-discussion-inputs", id, "request.json"), "utf8"));
+    assert.equal(saved.clientId, clientId);
+    assert.equal(saved.prompt, prompt);
+    assert.deepEqual(saved.images, images);
+    for (const { source, file } of saved.files) {
+      const snapshot = join(project, ".tasks", "draft-discussion-inputs", id, file);
+      assert.deepEqual(readFileSync(snapshot), readFileSync(source));
+    }
     await draftTurn.accepted(clientId, randomUUID());
     return new Promise(() => {});
   }
@@ -364,13 +372,33 @@ try {
     }
   }
   if (defaultRun) {
+    const budgetCheck = "function boardBudgetFailure(project: string, settings?: BoardSettings) {";
+    assert.equal(source.split(budgetCheck).length, 2);
+    source = source.replace(budgetCheck, budgetCheck + `
+      if (globalThis.draftFixtureBudget && project === ${JSON.stringify(project)}) return dailyBudgetFailure();
+    `);
+    if (closeRecovery) {
+      const collectUsage = "async function collectClosingProjectUsage(tabs: ProjectTab[]): Promise<void> {";
+      assert.equal(source.split(collectUsage).length, 2);
+      source = source.replace(collectUsage, collectUsage + "\n  await globalThis.draftFixtureCloseUsage?.();");
+    }
     source += `
+      globalThis.draftFixtureLimits = ({ quota, budget }) => {
+        globalThis.draftFixtureBudget = budget;
+        updateQuota(quota ? {} : undefined);
+        scheduleAgentWork();
+      };
       globalThis.draftFixtureState = project => ({
         quota: Boolean(quotaWait),
         budget: boardBudgetFailure(project),
         drafts: subscriptions.get(project)?.board.tasks.map(card => [card.id, card.draftDiscussion?.phase]),
         writers: agentSlots.entries(project).map(entry => [entry.kind, entry.task]),
-      });`;
+      });
+      globalThis.draftFixtureWakeRecovery = project => {
+        subscriptions.get(project)?.draftDiscussionChecks?.clear();
+        scheduleDraftDiscussionChecks();
+        return checkingDraftDiscussions;
+      };`;
   }
   if (handoffOnly) {
     source += `
@@ -411,6 +439,9 @@ try {
     };
   }
   require(entry);
+  if (defaultRun && restart) {
+    globalThis.draftFixtureLimits({ quota: !closeRecovery, budget: closeRecovery });
+  }
   await until(() => BrowserWindow.getAllWindows().length > 0, "window");
   const window = BrowserWindow.getAllWindows()[0];
   const assertHidden = candidate => {
@@ -509,7 +540,11 @@ try {
       actor: "agent", to: "manager", kind: "question", text: "Which answer should be used?",
     });
     cli(["expert-message", handoff.id], { actor: "manager", to: handoff.id, replyTo: question.sequence, text: "Use the owner answer." });
-    const first = cli(["create"], plannedDraft({ title: restartFirstTitle, execution: settings }));
+    const firstInput = join(staging, "input-for-first-review.txt");
+    writeFileSync(firstInput, "Attachment read during the first review.");
+    const first = cli(["create"], plannedDraft({
+      title: restartFirstTitle, execution: settings, attachmentSources: [{ path: firstInput }],
+    }));
     const waitForAcceptance = id => until(async () => (await fetchCard(id)).data?.draftDiscussion?.request?.turnId,
       "provider accepted " + id);
     await waitForAcceptance(handoff.id);
@@ -551,9 +586,28 @@ try {
     report.legacyFailed = legacy.id;
     const notStarted = cli(["create"], plannedDraft({ title: "Checkpoint before dispatch", execution: settings }));
     const started = cli(["draft-discussion", notStarted.id], { revision: notStarted.revision, phase: "running", checkpoints: true });
+    const source = join(staging, "original-request.txt");
+    const bytes = "Original input before dispatch";
+    writeFileSync(source, bytes);
+    const prompt = JSON.stringify({ task: { description: notStarted.description }, attachments: [{ path: source }] });
+    const clientId = randomUUID();
+    const request = { ...settings, clientId, threadId: randomUUID() };
     cli(["draft-discussion", notStarted.id], {
-      revision: started.revision, request: { ...settings, clientId: randomUUID(), threadId: randomUUID() },
+      revision: started.revision, request, snapshot: { prompt, files: [], images: [source] },
+    }, project, "INVALID_INPUT");
+    assert.equal(show(notStarted.id).draftDiscussion.request, undefined);
+    cli(["draft-discussion", notStarted.id], {
+      revision: started.revision, request,
+      snapshot: { prompt, files: [source], images: [] },
     });
+    const immutable = join(project, ".tasks", "draft-discussion-inputs", notStarted.id);
+    report.unsentInput = {
+      manifest: readFileSync(join(immutable, "request.json"), "utf8"),
+      bytes,
+      clientId,
+      prompt,
+    };
+    writeFileSync(source, "Replaced before restart");
     report.notStarted = notStarted.id;
   };
   if (planOnly) {
@@ -1867,12 +1921,28 @@ try {
     const threadId = randomUUID();
     cli(["draft-discussion", closeCandidate.id], {
       revision: beforeClose.revision, request: { ...settings, clientId: randomUUID(), threadId },
+      snapshot: { prompt: "Cancel the check of this saved request.", files: [], images: [] },
     });
     const probe = { entered: false, aborted: undefined };
     closingProbes.set(threadId, probe);
     closeWriter();
     await until(() => probe.entered, "provider verification before project close");
-    await evaluate("window.taskboard.menuAction('close-tab')");
+    assert.equal(globalThis.draftFixtureState(project).budget.error.code, "BOARD_CODEX_BUDGET");
+    const collectFinished = Promise.withResolvers();
+    let collecting = false;
+    globalThis.draftFixtureCloseUsage = () => {
+      collecting = true;
+      return collectFinished.promise;
+    };
+    const closing = evaluate("window.taskboard.menuAction('close-tab')");
+    try {
+      await until(() => collecting, "final usage collection starts after aborting the probe");
+      assert.equal(globalThis.draftFixtureWakeRecovery(project), 0);
+      assert.equal(runtimeEntries(project).some(entry => entry.task === closeCandidate.id), false);
+    } finally {
+      collectFinished.resolve();
+    }
+    await closing;
     await until(() => evaluate(`window.taskboard.bootstrap().then(frame => frame.board?.project !== ${JSON.stringify(project)})`),
       "project closed after aborting the verification request");
     assert.equal(runtimeEntries(project).some(entry => entry.task === closeCandidate.id), false);
@@ -1882,7 +1952,8 @@ try {
     assert.equal(closed.draftDiscussion.phase, "recovering");
     assert.equal(closed.draftDiscussion.request.threadId, threadId);
     assert.equal(messages(closed).length, 0);
-    check("Closing the project cancels the provider check, releases the writer and leaves the saved request unchanged");
+    assert.ok(existsSync(join(project, ".tasks", "draft-discussion-inputs", closeCandidate.id, "request.json")));
+    check("Recovery starts with an exhausted budget; closing stops new checks and leaves the saved input without a new reply");
     writeFileSync(join(artifacts, "restart-draft-discussion.txt"), [
       "Windows Electron draft discussion (deterministic provider fixture)",
       "Command: node scripts/check-draft-discussion.mjs" + (recoveryOnly ? " --recovery-only" : "") + " --artifacts .tasks/qa",
@@ -1910,7 +1981,9 @@ try {
     }
     await until(() => recoveryCalls.some(call => call.threadId === report.requests[report.first].threadId),
       "provider received the verification request");
-    await waitReady(report.next);
+    assert.equal(globalThis.draftFixtureState(project).quota, true);
+    assert.equal(show(report.next).draftDiscussion.phase, "queued");
+    assert.equal(calls.length, 0);
     await until(() => !runtimeEntries(project).some(entry => requestIds.includes(entry.task)),
       "saved turn checks released their per-card writers");
     assert.equal(calls.some(call => requestIds.includes(call.context.task.id)), false);
@@ -1920,7 +1993,7 @@ try {
       .some(status => status.checkVisibility() && status.textContent.includes(${JSON.stringify(retryStatus)}) &&
         status.querySelector('button')?.disabled)`), "visible recovery reason and disabled retry");
     await capture("restart-draft-discussion.png");
-    for (const id of requestIds) {
+    const offerCompletion = id => {
       const request = report.requests[id];
       const text = id === report.first ? JSON.stringify({ questions: "", awaitingOwnerAnswer: false }) :
         JSON.stringify({ text: readyText, awaitingAnswer: false, awaitingOwnerAnswer: false });
@@ -1929,14 +2002,52 @@ try {
           { type: "userMessage", clientId: request.clientId },
           { type: "agentMessage", phase: "final_answer", text },
         ] });
-    }
-    const emptyReference = show(report.notStarted).draftDiscussion.request;
-    verifiedEmpty.add(emptyReference.threadId);
+    };
+    offerCompletion(report.first);
     await waitReady(report.first);
+    assert.equal(globalThis.draftFixtureState(project).quota, true);
+    assert.equal(show(report.next).draftDiscussion.phase, "queued");
+    check("The restored phase, waiting message and completed result are available with the provider quota exhausted");
+
+    globalThis.draftFixtureLimits({ quota: false, budget: true });
+    assert.equal(globalThis.draftFixtureState(project).budget.error.code, "BOARD_CODEX_BUDGET");
+    offerCompletion(report.handoff);
+    await until(async () => (await watchCard(report.notStarted))?.draftDiscussion?.phase === "recovering",
+      "undispatched request survives restart");
+    const preserved = show(report.notStarted);
+    const edited = cli(["update", preserved.id], { revision: preserved.revision, description: "Use the updated brief." });
+    assert.equal(edited.description, "Use the updated brief.");
+    assert.deepEqual(edited.draftDiscussion.request, preserved.draftDiscussion.request);
+    const immutable = join(project, ".tasks", "draft-discussion-inputs", preserved.id);
+    const savedManifest = readFileSync(join(immutable, "request.json"), "utf8");
+    assert.equal(savedManifest, report.unsentInput.manifest);
+    const savedInput = JSON.parse(savedManifest);
+    assert.equal(savedInput.clientId, report.unsentInput.clientId);
+    assert.equal(savedInput.prompt, report.unsentInput.prompt);
+    assert.equal(readFileSync(join(immutable, savedInput.files[0].file), "utf8"), report.unsentInput.bytes);
+    assert.equal(calls.length, 0);
+    check("The original prompt and attachment bytes survive a restart, changes to the original file and a card edit");
+
+    const emptyReference = preserved.draftDiscussion.request;
+    verifiedEmpty.add(emptyReference.threadId);
     await waitReady(report.handoff, 3);
+    for (const id of requestIds) {
+      assert.equal(existsSync(join(project, ".tasks", "draft-discussion-inputs", id)), false);
+    }
+    await until(async () => (await watchCard(report.notStarted))?.draftDiscussion?.phase === "queued",
+      "confirmed undispatched request returns to the queue under a budget limit");
+    assert.equal(globalThis.draftFixtureState(project).budget.error.code, "BOARD_CODEX_BUDGET");
+    assert.equal(show(report.next).draftDiscussion.phase, "queued");
+    assert.equal(calls.length, 0);
+    assert.equal(existsSync(immutable), false);
+    check("An exhausted budget allows verification and result application while new turns still wait");
+    globalThis.draftFixtureLimits({ quota: false, budget: false });
+    await waitReady(report.next);
     await waitReady(report.notStarted);
     assert.ok(recoveryCalls.some(call => call.method === "thread/resume" && call.threadId === emptyReference.threadId));
-    assert.equal(calls.filter(call => call.context.task.id === report.notStarted).length, 1);
+    const retries = calls.filter(call => call.context.task.id === report.notStarted);
+    assert.equal(retries.length, 1);
+    assert.equal(retries[0].context.task.description, "Use the updated brief.");
     assert.equal(calls.some(call => requestIds.includes(call.context.task.id)), false);
     const savedHandoff = show(report.handoff);
     assert.deepEqual(messages(savedHandoff).slice(0, -1), report.handoffMessages);
@@ -2233,6 +2344,7 @@ try {
   }
   if (!live && !(approvalOnly && restart)) {
     const paths = ["src/desktop/main.ts", "src/desktop/codex-chat.ts", "src/desktop/codex-queued-turn.ts", "src/desktop/chat-actions.ts", "src/desktop/board-actions.ts",
+      "src/desktop/board-backups.ts",
       "src/cli/archive.ts", "src/cli/main.ts", "src/cli/expert-team.ts",
       "src/cli/model.ts", "src/cli/storage.ts", "src/cli/tasks.ts", "src/desktop/renderer.js", "src/desktop/chat.js",
       "src/desktop/locales/ru.json", "src/desktop/locales/en.json", "src/desktop/preload.cjs", "scripts/check-draft-discussion.mjs",
