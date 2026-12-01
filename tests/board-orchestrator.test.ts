@@ -34,10 +34,11 @@ import { readReviewReports, saveReviewReports } from "../src/desktop/review-hist
 import { reviewerActivity, withReviewerChat } from "../src/desktop/reviewer-chat.ts";
 import {
   completedManagerAnswer, goalActivityItems, goalMessages, hasGoalHistory, hasManagerMessage, managerChatItems, managerHistoryFile, managerUnread, managerUnreadSnapshot, managerWorkItems,
-  normalizeManagerUnread, readDialogueReference, readManagerHistory, readManagerMessages, readManagerProviderHistory,
+  readDialogueReference, readManagerHistory, readManagerProviderHistory,
   readManagerRecovery, readManagerView, saveManagerHistory, sendGoalMessage, stopManagerRecovery,
 } from "../src/desktop/manager-history.ts";
 import { backgroundDialogueHistory, backgroundGoalHistory } from "../src/desktop/goal-history-background.ts";
+import { backgroundManagerUnread } from "../src/desktop/manager-unread-background.ts";
 import { goalActionTools, runGoalAction } from "../src/desktop/goal-actions.ts";
 import { russianWriting } from "../src/desktop/russian-writing.ts";
 import { autoQueueSettings, earliestOpenRelease, releaseWait, updateAutoQueue } from "../src/cli/auto-queue.ts";
@@ -200,7 +201,7 @@ function fixture(t: TestContext) {
     reviewsAcceptanceRepair, usesIndependentReviewer, defaultBoardAgents, reviewVerifier, reviewReportProblem, reviewSkillActionIssue,
     existsSync, storageDirectory, readdirSync, rmSync, hash, randomUUID, readJson, writeJson, saveReviewReports, withReviewerChat, reviewerActivity,
     backgroundDialogueHistory, backgroundGoalHistory, completedManagerAnswer, goalActivityItems, goalMessages, hasGoalHistory, hasManagerMessage, managerChatItems, managerHistoryFile, managerUnread, managerUnreadSnapshot,
-    managerWorkItems, readDialogueReference, readManagerHistory, readManagerMessages, readManagerProviderHistory, readManagerRecovery, readManagerView,
+    managerWorkItems, readDialogueReference, readManagerHistory, readManagerProviderHistory, readManagerRecovery, readManagerView,
     saveManagerHistory, sendGoalMessage, goalActionTools, runGoalAction,
     readManagerTurn: async (_profile: string, _project: string, reference: { turnId?: string }) => {
       managerTurnReads.push(reference.turnId ?? "");
@@ -210,7 +211,7 @@ function fixture(t: TestContext) {
     notifyRunChange() {},
     rememberTaskCodexThread, matchesDraftDependency, matchesQueuedExecutor, pendingReviewApprovals,
     migrateBoardProjectRules, locateBoard, withProjectRulesLock, recentBoardNames: new Map(),
-    saveManagerImage, normalizeManagerUnread, stopManagerRecovery, collectProjectUsage: async () => {},
+    saveManagerImage, backgroundManagerUnread, stopManagerRecovery, collectProjectUsage: async () => {},
     usageKey,
     tokenUsageQueue: () => ({
       enqueue: (cwd: string, id: string, report: unknown) => callCli(cwd, ["token-usage", id], report),

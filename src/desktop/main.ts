@@ -75,7 +75,8 @@ import { routingRetryDelayMs } from "./codex-routing-retry.ts";
 import { reviewDecisionSequence, reviewSkillActionIssue } from "../cli/expert-team.ts";
 import { readReviewerChatPage, reviewerActivity, withReviewerChat } from "./reviewer-chat.ts";
 import { readStageRunHistory } from "./stage-run-history.ts";
-import { completedManagerAnswer, goalActivityItems, goalMessages, hasManagerImageView, hasManagerMessage, managerChatItems, managerHistoryFile, managerUnread, managerUnreadSnapshot, managerWorkItems, normalizeManagerUnread, readDialogueReference, readManagerHistory, readManagerMessages, readManagerProviderHistory, readManagerRecovery, saveManagerHistory, sendGoalMessage, stopManagerRecovery } from "./manager-history.ts";
+import { completedManagerAnswer, goalActivityItems, goalMessages, hasManagerImageView, hasManagerMessage, managerChatItems, managerHistoryFile, managerUnreadSnapshot, managerWorkItems, readDialogueReference, readManagerHistory, readManagerProviderHistory, readManagerRecovery, saveManagerHistory, sendGoalMessage, stopManagerRecovery } from "./manager-history.ts";
+import { backgroundManagerUnread } from "./manager-unread-background.ts";
 import { backgroundDialogueHistory, backgroundGoalHistory } from "./goal-history-background.ts";
 import { runGoalAction } from "./goal-actions.ts";
 import { appendRuleTool, goalChatTools, goalWorkTools, managerRequestContext, managerRequestInstructions,
@@ -408,7 +409,7 @@ function boardUnread(project?: string) {
   if (unread === undefined && !watch.unreadMigration && watch.tabs.size) {
     const migration = new AbortController();
     watch.unreadMigration = migration;
-    void normalizeManagerUnread(project, migration.signal).then(complete => {
+    void backgroundManagerUnread(project, undefined, migration.signal).then(complete => {
       if (migration.signal.aborted) return;
       watch.unreadMigrationNeeded = !complete;
       if (complete) publishManagerUnread(project);
@@ -3297,15 +3298,15 @@ ipcMain.handle("board:history", async (event, project?: string, cursor: unknown 
   }
 });
 
-ipcMain.handle("board:readManagerMessages", (event, project: unknown, ids: unknown) => {
+ipcMain.handle("board:readManagerMessages", async (event, project: unknown, ids: unknown) => {
   const { board, project: selected } = stateOf(event);
   if (!board || project !== selected) return cliFailure("BOARD_NOT_FOUND", t("errors.d8626c12a856ce5b"));
   if (!Array.isArray(ids) || ids.length > 200 || !ids.every(id => typeof id === "string" && id.length > 0 && id.length <= 512)) {
     return cliFailure("INVALID_INPUT", t("errors.234ebe383363e12e"));
   }
   try {
-    if (readManagerMessages(board.project, ids)) publishManagerUnread(board.project);
-    return { ok: true, data: managerUnread(board.project) };
+    if (await backgroundManagerUnread(board.project, ids)) publishManagerUnread(board.project);
+    return { ok: true, data: boardUnread(board.project) };
   } catch (error) {
     return cliFailure("BOARD_HISTORY_FAILED", (error as Error).message);
   }
