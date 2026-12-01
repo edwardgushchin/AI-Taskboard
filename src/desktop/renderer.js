@@ -5047,6 +5047,10 @@ async function showTask(id, dialogue = false, source) {
     return;
   }
   const task = result.data;
+  const current = frame.board?.tasks.find(card => card.id === id);
+  if (current && current.createdAt === task.createdAt && current.revision > task.revision) {
+    return showTask(id, dialogue, source);
+  }
   if (refresh && task.revision < taskInSheet.revision) return;
   const scroll = refresh ? body.scrollTop : 0;
   const previousMail = refresh ? byId("expert-team-mail") : undefined;
