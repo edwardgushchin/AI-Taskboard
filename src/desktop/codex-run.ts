@@ -2,10 +2,9 @@ import { trackActiveRun, trackProvider } from "./active-runs.ts";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
-import { createReadStream, existsSync, mkdtempSync, readFileSync, realpathSync } from "node:fs";
-import { rm, rmdir, stat, unlink } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join } from "node:path";
+import { createReadStream, existsSync, readFileSync, realpathSync } from "node:fs";
+import { rmdir, stat, unlink } from "node:fs/promises";
+import { dirname, isAbsolute, join, parse } from "node:path";
 import { createInterface } from "node:readline";
 import { git, gitSafeDirectoryEnvironment, isolatedWorktreesDirectory } from "../cli/git.ts";
 import { boardReviewMode, codexThreadPattern } from "../cli/model.ts";
@@ -38,6 +37,7 @@ import { expertCommands, executorExpertTools, leadInstructions, leadSkillInstruc
 import { insideProject } from "./project-files.ts";
 import { findQueuedTurn, missingCodexThread } from "./codex-queued-turn.ts";
 import { isRoutingDiscoveryFailure } from "./codex-routing-retry.ts";
+import { checkExecutorSpace, createExecutorTemp } from "./executor-temp.ts";
 
 type Client = NonNullable<Awaited<ReturnType<typeof configuredCodex>>>;
 type Turn = { id: string; status: string; completedAt?: number | null; error?: { message?: string } | null };
@@ -69,6 +69,7 @@ export function executorInstructions(cliLaunch = taskboardCliLaunch(bundled, ent
     "AI Taskboard has already started this card and assigned its working directory. Read the current card, then work in that directory. Pass --project with the board root in every CLI invocation. After a restart use the current TEMP for disposable files; the previous run's temporary directory has been retired.",
     "If a provider MCP tool is missing, use task_tool_request with server, tool and a reason. The manager discovers tools with provider_tools and saves an assignment with task_tool_grant. Assignments apply on the next task run. Keep working on independent steps. If the missing tool prevents further work on a required step, record that blocker and the condition for resuming.",
     checkWaitInstructions,
+    "Before starting a check with a known space requirement, call check_executor_space with the absolute output path and the estimated bytes. Without an estimate, run the check as usual.",
     readInstructions("executor").replace("__AI_TASKBOARD_CLI__", () => JSON.stringify(cliLaunch)),
     readInstructions("task-writing"),
   ].join("\n\n"));
@@ -81,6 +82,14 @@ const requestTool = {
     properties: { server: { type: "string" }, tool: { type: "string" }, reason: { type: "string" } },
     required: ["server", "tool", "reason"],
     additionalProperties: false,
+  },
+};
+const spaceTool = {
+  name: "check_executor_space",
+  description: "Before a check with a known output size, report available space and any warning for the output volume. Use the absolute output path. Checks without an estimate can run without this call.",
+  inputSchema: {
+    type: "object", required: ["path", "bytes"], additionalProperties: false,
+    properties: { path: { type: "string" }, bytes: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER } },
   },
 };
 const accessTool = {
@@ -97,7 +106,7 @@ const accessTool = {
 };
 export function executorContextTools({ recurring = false, requestAccess = false } = {}) {
   const tools = [
-    worklogTool, checkWaitTool, requestTool, executorResultTool, githubReadTool,
+    worklogTool, checkWaitTool, spaceTool, requestTool, executorResultTool, githubReadTool,
     milestonesListTool, githubCreateMilestoneTool, githubSetMilestoneDueTool, ...executorExpertTools,
   ];
   if (recurring) tools.push(recurringChildTool);
@@ -181,7 +190,8 @@ function writeProbeFileFailure(stdout: string, paths: string[]): string | undefi
       if (!writeProbeOperations.includes(operation)) throw new Error("Unknown write probe operation.");
       return operation + " (" + (typeof code === "string" && /^[A-Z][A-Z0-9_]{1,39}$/.test(code) ? code : "unknown error") + ")";
     });
-    return "Codex write probe failed in " + JSON.stringify(paths[index]) + ": " + operations.join(", ") + ".";
+    const volume = failures.some(({ code }) => code === "ENOSPC") ? " on volume " + parse(paths[index]).root : "";
+    return "Codex write probe failed in " + JSON.stringify(paths[index]) + volume + ": " + operations.join(", ") + ".";
   } catch {
     return undefined;
   }
@@ -306,6 +316,10 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     if (name === checkWaitTool.name) {
       return worklog.remind(await waitForCheck(runDirectory, args, signal ? AbortSignal.any([signal, requestSignal]) : requestSignal));
     }
+    if (name === spaceTool.name) {
+      const { path, bytes } = args as { path: string; bytes: number };
+      return worklog.remind({ ok: true, data: await checkExecutorSpace(path, bytes) });
+    }
     if (name === githubReadTool.name) return worklog.remind(await readBoardGitHub(project, args));
     if (name === milestonesListTool.name) return worklog.remind(await callCli(project, ["milestones"]));
     if (name === githubCreateMilestoneTool.name) return worklog.remind(await callCli(project, ["github-milestone-create"], args));
@@ -322,20 +336,18 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     }
   };
   let child: ChildProcessWithoutNullStreams;
-  let runTemp: string | undefined;
+  let runTemp: Awaited<ReturnType<typeof createExecutorTemp>> | undefined;
   const removeRunTemp = async () => {
-    if (runTemp) await rm(runTemp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
-      .catch(error => console.warn("Could not remove the executor's temporary directory.", runTemp, error.message));
+    await runTemp?.cleanup().catch(error => console.warn("Could not remove the executor's temporary directory.", runTemp?.path, error.message));
   };
   try {
     browser = await openComputerUse(true, task.toolGrants ?? [], signal);
     signal?.throwIfAborted();
     const env: NodeJS.ProcessEnv = { ...(client.env ?? process.env), ...mcp.env, ...browser?.env };
     if (process.platform === "win32") {
-      runTemp = mkdtempSync(join(realpathSync(tmpdir()), "ai-taskboard-executor-temp-"));
-      paths.push(runTemp);
-      Object.assign(env, { TEMP: runTemp, TMP: runTemp, TMPDIR: runTemp });
-      env.ELECTRON_LOG_FILE ??= join(runTemp, "electron_debug.log");
+      runTemp = await createExecutorTemp();
+      paths.push(runTemp.path);
+      env.ELECTRON_LOG_FILE ??= join(runTemp.path, "electron_debug.log");
     }
     const filesystem = [
       '":root" = "read"',
@@ -345,7 +357,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     const runEnv = !fullAccess && process.platform === "win32" && client.windowsSandbox === "elevated"
       ? gitSafeDirectoryEnvironment(env, dirname(boardData), ...(task.git ? [runDirectory] : []))
       : env;
-    child = spawn(client.path, [
+    const args = [
       ...client.args, ...boardCodexArgs, "-c", mcp.config,
       ...(browser ? ["-c", browser.config] : []),
       "-c", 'web_search="live"',
@@ -354,13 +366,18 @@ export async function startCodexRun(client: Client, project: string, cwd: string
         ["-c", "permissions." + profile + "={filesystem={" + filesystem + "},network={enabled=true}}"]),
       "-c", "default_permissions=" + JSON.stringify(profile),
       ...(!fullAccess && process.platform === "win32" ? ["--disable", "prefer_mxc", "-c", "windows.sandbox=" + JSON.stringify(client.windowsSandbox ?? "mxc")] : []),
-    ], { cwd: project, env: runEnv, windowsHide: true, stdio: "pipe" });
+    ];
+    signal?.throwIfAborted();
+    child = runTemp ? await runTemp.start(client.path, args, project, runEnv) :
+      spawn(client.path, args, { cwd: project, env: runEnv, windowsHide: true, stdio: "pipe" });
   } catch (error) {
     try { await closeTools(); } finally { await removeRunTemp(); }
     throw error;
   }
   const exited = new Promise<void>(resolve => child.once("close", resolve));
-  const stop = stopCodexProcess(child);
+  const runTempProcess = runTemp;
+  let stopping: Promise<void> | undefined;
+  const stop = runTempProcess ? () => stopping ??= runTempProcess.stop(child, exited) : stopCodexProcess(child);
   let releaseProvider: ReturnType<typeof trackProvider>;
   try { releaseProvider = trackProvider(project, child.pid); }
   catch (error) {

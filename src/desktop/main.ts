@@ -60,6 +60,7 @@ import { appendBoardProjectRule, boardProjectRuleRequestApplied, migrateBoardPro
   readBoardProjectRules, writeBoardProjectRules } from "../cli/board-agents.ts";
 import { applyDesktopAcceptance } from "../cli/acceptance.ts";
 import { missingCodexThread, startCodexRun, writeProbeTimeoutCode } from "./codex-run.ts";
+import { recoverExecutorTempsOnStartup } from "./executor-temp.ts";
 import type { ExecutorTask } from "./codex-run.ts";
 import { runLog } from "./run-activity.ts";
 import { hasRunImage, imageViewPath, runImagePaths, readReviewerImage, readRunImage, readViewedImage } from "./run-images.ts";
@@ -7498,6 +7499,9 @@ else {
     else if (app.isReady()) createWindow();
   });
   void app.whenReady().then(() => {
+    if (process.platform === "win32") {
+      void recoverExecutorTempsOnStartup(join(app.getPath("userData"), "executor-temp-inventory.json"));
+    }
     try { tokenUsageQueue().restore(); }
     catch (error) {
       console.warn("Could not restore pending task token usage (%s).", (error as NodeJS.ErrnoException).code ?? "UNKNOWN");

@@ -1,0 +1,330 @@
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rm, statfs, unlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, isAbsolute, join, parse, resolve } from "node:path";
+import { once } from "node:events";
+
+const prefix = "ai-taskboard-executor-temp-";
+const directoryName = /^ai-taskboard-executor-temp-[a-zA-Z0-9]{6}$/;
+const receiptOffset = 512;
+const windowsEpoch = 11644473600000n;
+const filetime = (ms: number) => (BigInt(Math.floor(ms)) + windowsEpoch) * 10000n;
+const errorCode = (error: unknown) => (error as NodeJS.ErrnoException).code ?? "UNKNOWN";
+const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+
+export function executorTempRoots(hostTemp = tmpdir(), env = process.env) {
+  if (process.platform !== "win32") return [hostTemp];
+  const profile = env.LOCALAPPDATA || (env.USERPROFILE && join(env.USERPROFILE, "AppData", "Local"));
+  return profile ? [hostTemp, join(profile, "Temp")] : [hostTemp];
+}
+
+function warn(operation: string, path: string, error: unknown) {
+  const { syscall, path: failedPath } = error as NodeJS.ErrnoException;
+  console.warn("Executor temporary files: %s %s (%s%s%s).", operation, path,
+    errorCode(error), syscall ? ", " + syscall : "", failedPath && failedPath !== path ? ", " + failedPath : "");
+}
+
+export function executorSpaceError(error: unknown, path: string) {
+  if (errorCode(error) !== "ENOSPC") return error;
+  const target = (error as NodeJS.ErrnoException).path ?? path;
+  const volume = parse(resolve(target)).root;
+  return Object.assign(new Error("ENOSPC on volume " + volume + " while writing " + target, { cause: error }),
+    { code: "ENOSPC" });
+}
+
+export async function checkExecutorSpace(path: string, bytes: number) {
+  if (!isAbsolute(path) || !Number.isSafeInteger(bytes) || bytes < 0) {
+    throw new Error("Use an absolute output path and a nonnegative integer byte count.");
+  }
+  let existing = resolve(path);
+  for (;;) {
+    try {
+      existing = await realpath(existing);
+      break;
+    } catch (error) {
+      const parent = dirname(existing);
+      if (errorCode(error) !== "ENOENT" || existing === parent) throw error;
+      existing = parent;
+    }
+  }
+  const { bavail, bsize } = await statfs(existing, { bigint: true });
+  const available = bavail * bsize;
+  const volume = parse(existing).root;
+  return {
+    volume, requestedBytes: bytes, availableBytes: available.toString(),
+    ...(BigInt(bytes) > available ? {
+      warning: "Volume " + volume + " has " + available + " bytes available for a check requesting " + bytes + " bytes.",
+    } : {}),
+  };
+}
+
+type Owner = {
+  version: 1;
+  token: string;
+  ownerPid: number;
+  launched: string;
+  birth: string;
+  fileId: string;
+  volumeId: string;
+};
+
+async function readRecord(path: string) {
+  const location = await lstat(path, { bigint: true });
+  if (!location.isFile() || location.nlink !== 1n || location.size > 1024n) return;
+  const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const actual = await handle.stat({ bigint: true });
+    if (actual.ino !== location.ino || actual.dev !== location.dev || actual.nlink !== 1n || actual.size > 1024n) return;
+    const data = Buffer.alloc(1025);
+    const { bytesRead } = await handle.read(data);
+    if (bytesRead <= 1024) return data.toString("utf8", 0, bytesRead);
+  } finally {
+    await handle.close();
+  }
+}
+
+function receiptPhase(owner: Owner, receipt: string) {
+  const fields = /^([0-9a-f-]{36}) ([1-9]\d{0,9}) (\d{17,18}) ([1-9]\d{0,9}) (\d{17,18}) ([1-9]\d{0,9}) (\d{17,18}) (\d{17,18}) ([AD])\n\0*$/.exec(receipt);
+  if (!fields || fields[1] !== owner.token || fields[2] !== String(owner.ownerPid)) return;
+  const [, , , ownerBirth, launcherPid, launcherBirth, providerPid, providerBirth, recorded, phase] = fields;
+  if (new Set([fields[2], launcherPid, providerPid]).size !== 3 || !/^\d{17,18}$/.test(owner.launched)) return;
+  if (BigInt(ownerBirth) < BigInt(owner.launched) && BigInt(owner.launched) <= BigInt(launcherBirth) &&
+      BigInt(launcherBirth) <= BigInt(providerBirth) && BigInt(providerBirth) <= BigInt(recorded) &&
+      BigInt(recorded) < filetime(Date.now() + 1)) return phase;
+}
+
+type Recovery = "removed" | "retained" | "retry" | { token: string };
+
+async function removeDrained(path: string, gone?: Set<string>): Promise<Recovery> {
+  try {
+    const record = await readRecord(path + ".owner");
+    if (!record || record.length !== receiptOffset * 2) return "retained";
+    let owner: Owner;
+    try {
+      owner = JSON.parse(record.slice(0, receiptOffset).replace(/\0+$/, ""));
+      if (owner?.version !== 1) return "retained";
+    } catch {
+      return "retained";
+    }
+    const phase = receiptPhase(owner, record.slice(receiptOffset));
+    if (!phase) return "retained";
+    const directory = await lstat(path, { bigint: true }).catch(error => {
+      if (errorCode(error) !== "ENOENT") throw error;
+    });
+    if (directory) {
+      if (!directory.isDirectory() || directory.ino === 0n || directory.birthtimeNs.toString() !== owner.birth ||
+          directory.ino.toString() !== owner.fileId || directory.dev.toString() !== owner.volumeId ||
+          await realpath(path) !== path) return "retained";
+    }
+    if (phase === "A" && !gone?.has(owner.token)) return { token: owner.token };
+    if (directory) {
+      await rm(path, { recursive: true, maxRetries: 2, retryDelay: 100 });
+    }
+    for (const suffix of [".stop", ".owner"]) {
+      await unlink(path + suffix).catch(error => {
+        if (errorCode(error) !== "ENOENT") throw error;
+      });
+    }
+    return "removed";
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return "retained";
+    warn("cleanup failed", path, error);
+    return "retry";
+  }
+}
+
+let encodedLauncher: Promise<string> | undefined;
+function launcher() {
+  encodedLauncher ??= readFile(new URL("./executor-temp-job.ps1", import.meta.url), "utf8")
+    .then(script => Buffer.from(script, "utf16le").toString("base64"));
+  return encodedLauncher;
+}
+
+function spawnLauncher(script: string, cwd: string, env: NodeJS.ProcessEnv) {
+  return spawn(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", script], {
+    cwd, windowsHide: true, stdio: "pipe", env,
+  });
+}
+
+async function goneJobs(tokens: string[]) {
+  try {
+    const child = spawnLauncher(await launcher(), process.cwd(), { ...process.env, TASKBOARD_EXECUTOR_JOB_PROBE: "1" });
+    const timer = setTimeout(() => child.kill(), 15_000);
+    child.stderr.resume();
+    child.stdin.on("error", () => {});
+    let output = "";
+    child.stdout.on("data", chunk => { output += String(chunk); });
+    try {
+      child.stdin.end(tokens.join("\n") + "\n");
+      const [code] = await once(child, "close");
+      if (code !== 0) throw Object.assign(new Error("Job query failed"), { code: "EXIT_" + code });
+      const reported = new Set(output.split(/\r?\n/));
+      return new Set(tokens.filter(token => reported.has(token)));
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch (error) {
+    warn("job query failed", powershell, error);
+    return new Set<string>();
+  }
+}
+
+export async function recoverExecutorTemps(roots = executorTempRoots()) {
+  const inventory: string[] = [];
+  const canonical = new Set<string>();
+  const removed: string[] = [];
+  const retry: string[] = [];
+  const pending = new Map<string, string>();
+  for (const root of roots) {
+    try {
+      const directory = await realpath(root);
+      if (canonical.has(directory)) continue;
+      canonical.add(directory);
+      const children = await readdir(directory, { withFileTypes: true });
+      const names = new Set(children.map(child => child.name));
+      for (const child of children) {
+        const ownerRecord = child.name.endsWith(".owner");
+        const name = ownerRecord ? child.name.slice(0, -6) : child.name;
+        if (!name.startsWith(prefix) || !(child.isDirectory() || child.isSymbolicLink() || ownerRecord)) continue;
+        const path = join(directory, name);
+        if (!ownerRecord) {
+          if (!names.has(name + ".owner")) inventory.push(path);
+          continue;
+        }
+        const result = directoryName.test(name) ? await removeDrained(path) : "retained";
+        if (result === "removed") removed.push(path);
+        else if (result === "retry") retry.push(path);
+        else if (result === "retained") inventory.push(path);
+        else pending.set(path, result.token);
+      }
+    } catch (error) {
+      if (errorCode(error) !== "ENOENT") warn("inventory failed", root, error);
+    }
+  }
+  if (pending.size) {
+    const gone = await goneJobs([...pending.values()]);
+    for (const [path, token] of pending) {
+      const result = gone.has(token) ? await removeDrained(path, gone) : "retained";
+      if (result === "removed") removed.push(path);
+      else if (result === "retry") retry.push(path);
+      else inventory.push(path);
+    }
+  }
+  return { inventory, removed, retry, pending: pending.size };
+}
+
+export async function recoverExecutorTempsOnStartup(report: string) {
+  async function sweep() {
+    const result = await recoverExecutorTemps();
+    try {
+      await mkdir(dirname(report), { recursive: true });
+      await writeFile(report, JSON.stringify({ time: new Date().toISOString(), ...result }, null, 2) + "\n");
+    } catch (error) {
+      warn("inventory report failed", report, error);
+    }
+    return result;
+  }
+  const first = await sweep();
+  if (first.pending || first.retry.length) {
+    // A previous desktop owner can exit just before its job supervisor finishes draining.
+    setTimeout(() => void sweep(), 35_000).unref();
+  }
+}
+
+// Match the command-line representation Node supplies to Windows executables without verbatim arguments.
+function windowsArgument(value: string) {
+  if (value && !/[\s"]/.test(value)) return value;
+  return '"' + value.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1") + '"';
+}
+
+export async function createExecutorTemp(root = tmpdir()) {
+  const directory = await realpath(root);
+  const path = await mkdtemp(join(directory, prefix)).catch(error => { throw executorSpaceError(error, directory); });
+  const token = randomUUID();
+  const sidecars: string[] = [];
+  let started = false;
+  async function reserve(suffix: string, data: Buffer) {
+    const file = path + suffix;
+    const handle = await open(file, "wx");
+    sidecars.push(file);
+    try {
+      await handle.writeFile(data);
+    } finally {
+      await handle.close();
+    }
+  }
+  try {
+    // Read the packaged script through Node so it also works from an ASAR archive.
+    const script = await launcher();
+    const identity = await lstat(path, { bigint: true });
+    return {
+      path,
+      async start(executable: string, args: string[], cwd: string, env: NodeJS.ProcessEnv): Promise<ChildProcessWithoutNullStreams> {
+        const launched = filetime(Date.now()).toString();
+        const owner: Owner = {
+          version: 1, token, ownerPid: process.pid, launched,
+          birth: identity.birthtimeNs.toString(), fileId: identity.ino.toString(), volumeId: identity.dev.toString(),
+        };
+        try {
+          // Reserve the receipt and stop signal before starting a writer on this volume.
+          const record = Buffer.alloc(receiptOffset * 2);
+          record.write(JSON.stringify(owner), 0, receiptOffset);
+          await reserve(".owner", record);
+          await reserve(".stop", Buffer.alloc(1));
+        } catch (error) {
+          throw executorSpaceError(error, path);
+        }
+        const child = spawnLauncher(script, cwd, {
+          ...env, TEMP: directory, TMP: directory, TMPDIR: directory, TASKBOARD_EXECUTOR_JOB_PROBE: "0",
+          TASKBOARD_RUN_TEMP: path, TASKBOARD_RUN_EXE: executable,
+          TASKBOARD_RUN_COMMAND: [executable, ...args].map(windowsArgument).join(" "),
+          TASKBOARD_RUN_OWNER: String(process.pid), TASKBOARD_RUN_LAUNCHED: launched, TASKBOARD_RUN_TOKEN: token,
+        });
+        started = child.pid !== undefined;
+        return child;
+      },
+      async stop(child: ChildProcessWithoutNullStreams, exited: Promise<void>) {
+        if (child.exitCode !== null || child.signalCode !== null || !child.pid) return;
+        try {
+          const handle = await open(path + ".stop", "r+");
+          try {
+            await handle.write(Buffer.from([1]), 0, 1, 0);
+          } finally {
+            await handle.close();
+          }
+        } catch (error) {
+          warn("stop signal failed", path, error);
+          child.kill();
+          return;
+        }
+        const timer = setTimeout(() => child.kill(), 35_000);
+        try {
+          await exited;
+        } finally {
+          clearTimeout(timer);
+        }
+      },
+      async cleanup() {
+        if (started) {
+          let result = await removeDrained(path);
+          if (typeof result === "object") result = await removeDrained(path, await goneJobs([result.token]));
+          if (result !== "removed" && result !== "retry") {
+            console.warn("Executor temporary files retained without a verified drain:", path);
+          }
+        } else {
+          await rm(path, { recursive: true, force: true });
+          for (const file of sidecars) {
+            await unlink(file).catch(error => {
+              if (errorCode(error) !== "ENOENT") throw error;
+            });
+          }
+        }
+      },
+    };
+  } catch (error) {
+    await rm(path, { recursive: true, force: true }).catch(failure => warn("cleanup failed", path, failure));
+    throw error;
+  }
+}
