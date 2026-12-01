@@ -3,15 +3,18 @@ import type { SpawnSyncOptionsWithStringEncoding } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { closeSync, constants, copyFileSync, lstatSync, openSync, readdirSync, readFileSync, readSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
+import { hostname } from "node:os";
 import { isSea } from "node:sea";
 import { git, resolveCommit } from "./git.ts";
 import { TaskboardError } from "./model.ts";
-import { directory, exists, removeFile } from "./storage.ts";
+import { directory, exists, removeFile, writeJson } from "./storage.ts";
 import type { BoardStore } from "./storage.ts";
 import { gitStatus } from "./worktree.ts";
 
 const indexName = /^\.index-([1-9][0-9]{0,9})-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const receiptSuffix = ".finished";
+const ownerSuffix = ".owner.json";
+const traceSuffix = ".git-trace";
 const gitIndexHeader = Buffer.from("DIRC");
 export const submissionIndexCommand = "submission-index-worker";
 
@@ -22,6 +25,14 @@ interface IndexSnapshot {
   base?: string;
   commitMessage?: string;
   diff?: string;
+}
+
+interface IndexOwner {
+  version: 1;
+  name: string;
+  host: string;
+  worker: number;
+  flight?: string;
 }
 
 function completionRecord(name: string): string {
@@ -46,19 +57,108 @@ function isIndexFile(path: string): boolean {
   }
 }
 
-function removeFinishedIndex(pending: string, name: string): void {
+function pidExited(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid < 1 || pid > 2_147_483_647) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH";
+  }
+}
+
+function readSmallFile(path: string, maxBytes: number): string | undefined {
+  const entry = lstatSync(path, { throwIfNoEntry: false });
+  if (entry?.isFile() && entry.size <= maxBytes) {
+    return readFileSync(path, "utf8");
+  }
+}
+
+function indexOwner(index: string, name: string): IndexOwner | undefined {
+  const data = readSmallFile(index + ownerSuffix, 2048);
+  if (!data) {
+    return;
+  }
+  const owner = JSON.parse(data) as Partial<IndexOwner> | null;
+  if (owner?.version === 1 && owner.name === name && owner.host === hostname() &&
+      typeof owner.worker === "number" && Number.isInteger(owner.worker) && owner.worker > 0 && owner.worker <= 2_147_483_647 &&
+      (owner.flight === undefined || typeof owner.flight === "string" && /^[0-9a-f]{32}$/.test(owner.flight))) {
+    return owner as IndexOwner;
+  }
+}
+
+function gitWritersExited(index: string, flight: string): boolean {
+  const trace = index + traceSuffix;
+  const contents = readSmallFile(trace, 1024 * 1024);
+  if (!contents?.endsWith("\n")) {
+    return false;
+  }
+  const prefix = flight + "/";
+  const pids = new Set<number>();
+  const children = new Set<string>();
+  let root: string | undefined;
+  for (const line of contents.trimEnd().split("\n")) {
+    const event = JSON.parse(line) as { event?: string; sid?: string; child_id?: number } | null;
+    if (typeof event?.sid !== "string" || !event.sid.startsWith(prefix)) {
+      continue;
+    }
+    const ancestry = event.sid.slice(prefix.length).split("/");
+    const match = /-P([0-9a-fA-F]{8})$/.exec(ancestry.at(-1)!);
+    if (!match) {
+      return false;
+    }
+    pids.add(Number.parseInt(match[1], 16));
+    if (event.event === "start" && ancestry.length === 1) {
+      if (root && root !== event.sid) {
+        return false;
+      }
+      root = event.sid;
+    }
+    if (event.event === "child_start" || event.event === "child_exit") {
+      if (!Number.isInteger(event.child_id)) {
+        return false;
+      }
+      const child = event.sid + ":" + event.child_id;
+      if (event.event === "child_start") {
+        children.add(child);
+      } else if (!children.delete(child)) {
+        return false;
+      }
+    }
+  }
+  // Re-read after checking all PIDs. Git can start a child and exit between
+  // the first read and the liveness probe.
+  return Boolean(root) && children.size === 0 && [...pids].every(pidExited) &&
+    readSmallFile(trace, 1024 * 1024) === contents;
+}
+
+function removeUnusedIndex(pending: string, name: string): void {
   const index = join(pending, name);
   const receipt = index + receiptSuffix;
   const expected = completionRecord(name);
-  const entry = lstatSync(receipt, { throwIfNoEntry: false });
-  if (!entry?.isFile() || entry.size !== Buffer.byteLength(expected) || readFileSync(receipt, "utf8") !== expected) {
-    return;
+  const finished = readSmallFile(receipt, Buffer.byteLength(expected)) === expected;
+  const owner = indexOwner(index, name);
+  if (!finished) {
+    if (!owner || !pidExited(owner.worker) ||
+        (owner.flight !== undefined && !gitWritersExited(index, owner.flight))) {
+      return;
+    }
+    const latest = indexOwner(index, name);
+    if (latest?.worker !== owner.worker || latest.flight !== owner.flight) {
+      return;
+    }
   }
   const lock = index + ".lock";
   if (isIndexFile(index) && isIndexFile(lock)) {
     removeFile(index);
     removeFile(lock);
     removeFile(receipt);
+    if (owner) {
+      removeFile(index + traceSuffix);
+      removeFile(index + ownerSuffix);
+    }
   }
 }
 
@@ -73,28 +173,20 @@ export function cleanSubmissionIndexes(store: BoardStore): void {
     return;
   }
   for (const receipt of names) {
-    if (!receipt.endsWith(receiptSuffix)) {
+    const suffix = receipt.endsWith(ownerSuffix) ? ownerSuffix : receiptSuffix;
+    if (!receipt.endsWith(suffix)) {
       continue;
     }
-    const name = receipt.slice(0, -receiptSuffix.length);
+    const name = receipt.slice(0, -suffix.length);
     const owner = indexName.exec(name);
     if (!owner || owner[0] !== name) {
       continue;
     }
-    const pid = Number(owner[1]);
-    if (pid > 2_147_483_647) {
+    if (!pidExited(Number(owner[1]))) {
       continue;
     }
     try {
-      process.kill(pid, 0);
-      continue;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
-        continue;
-      }
-    }
-    try {
-      removeFinishedIndex(pending, name);
+      removeUnusedIndex(pending, name);
     } catch {
       // Keep busy files for a later pass and continue with other candidates.
     }
@@ -131,7 +223,7 @@ export function submissionIndexSnapshot(store: BoardStore, path: string, target:
     }
     return reply.data;
   } finally {
-    removeFinishedIndex(pending, name);
+    removeUnusedIndex(pending, name);
   }
 }
 
@@ -157,14 +249,28 @@ export function runSubmissionIndexWorker(project: string, input: Record<string, 
   }
   const index = git(path, ["rev-parse", "--path-format=absolute", "--git-path", "index"]).trimEnd();
   const temporary = join(pending, name);
-  if ([temporary, temporary + ".lock", temporary + receiptSuffix].some(exists)) {
+  const ownerPath = temporary + ownerSuffix;
+  const trace = temporary + traceSuffix;
+  if ([temporary, temporary + ".lock", temporary + receiptSuffix, ownerPath, trace].some(exists)) {
     throw new TaskboardError("INVALID_STORAGE_PATH", "The temporary index path is already in use.");
   }
-  const env = { GIT_INDEX_FILE: temporary };
+  const owner: IndexOwner = { version: 1, name, host: hostname(), worker: process.pid };
+  writeFileSync(ownerPath, JSON.stringify(owner), { flag: "wx", mode: 0o600, flush: true });
+  writeFileSync(trace, "", { flag: "wx", mode: 0o600 });
   let knownExit = true;
-  const indexGit = (args: string[]) => git(path, args, env, () => {
-    knownExit = false;
-  });
+  const indexGit = (args: string[]) => {
+    const flight = randomUUID().replaceAll("-", "");
+    writeJson(ownerPath, { ...owner, flight });
+    return git(path, args, {
+      GIT_INDEX_FILE: temporary,
+      GIT_TRACE2_PARENT_SID: flight,
+      GIT_TRACE2_EVENT: trace,
+      GIT_TRACE2_ENV_VARS: "",
+      GIT_TRACE2_CONFIG_PARAMS: "",
+    }, () => {
+      knownExit = false;
+    });
+  };
   try {
     if (exists(index)) {
       copyFileSync(index, temporary, constants.COPYFILE_EXCL);

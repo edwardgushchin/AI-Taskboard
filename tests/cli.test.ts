@@ -4010,8 +4010,7 @@ test("maintenance protects the submission index while Git outlives the CLI", { t
     const record = readFileSync(receipt);
     writeFileSync(mismatchedReceipt, record);
     preserved.set(mismatchedReceipt, record);
-    // Reproduce a lockfile left alongside the completed index.
-    writeFileSync(lock, "DI");
+    assert.equal(existsSync(lock), false, "git add did not release its lock on normal exit");
     for (let pass = 0; pass < 2; pass++) {
       cli(root, ["maintain"]);
       for (const path of [active, lock, receipt]) {
@@ -4031,6 +4030,108 @@ test("maintenance protects the submission index while Git outlives the CLI", { t
     }
   }
   assert.deepEqual(readFileSync(join(root, ".git", "index")), index);
+});
+
+test("maintenance removes a real Git index lock after the snapshot process crashes", { timeout: 150_000 }, async t => {
+  const root = fixture(t, true);
+  cli(root, ["init"]);
+  const card = cli(root, ["create"], { title: "Exercise recovery after the snapshot process crashes" });
+  approveFixture(root, ["approve", card.id]);
+  const { worktree } = cli(root, ["start", card.id]);
+  writeFileSync(join(worktree, "source.txt"), "changed\n");
+  const request = join(root, "writer-request.local");
+  const preload = `
+    import child from "node:child_process";
+    import { writeFileSync } from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    const spawnSync = child.spawnSync;
+    child.spawnSync = (command, args, options) => {
+      if (command === "git" && args[0] === "add" && options.env.GIT_INDEX_FILE) {
+        writeFileSync(process.env.TASKBOARD_TEST_WRITER_REQUEST, JSON.stringify({
+          worker: process.pid,
+          index: options.env.GIT_INDEX_FILE,
+          flight: options.env.GIT_TRACE2_PARENT_SID,
+        }));
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60_000);
+        throw new Error("Test did not stop the snapshot worker");
+      }
+      return spawnSync(command, args, options);
+    };
+    syncBuiltinESMExports();
+  `;
+  const preview = spawn(process.execPath, commandArgs(root, ["preview", card.id, "--compact"]), {
+    env: { ...env, NODE_OPTIONS: "--import=data:text/javascript;base64," + Buffer.from(preload).toString("base64"),
+      TASKBOARD_TEST_WRITER_REQUEST: request },
+    stdio: ["ignore", "ignore", "inherit"], windowsHide: true,
+  });
+  const previewClosed = once(preview, "close");
+  const waitFor = async (predicate: () => boolean, message: string) => {
+    const limit = Date.now() + 40_000;
+    while (!predicate() && Date.now() < limit) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.ok(predicate(), message);
+  };
+  let workerPid: number | undefined;
+  let gitPid: number | undefined;
+  let writer: ReturnType<typeof spawn> | undefined;
+  let writerClosed: Promise<unknown> | undefined;
+  try {
+    await waitFor(() => existsSync(request) && readFileSync(request, "utf8").endsWith("}"), "Snapshot did not start a writer");
+    const { index, worker, flight } = JSON.parse(readFileSync(request, "utf8"));
+    workerPid = worker;
+    const trace = flight ? index + ".git-trace" : join(root, "test-git-trace.local");
+    // Give real Git an input pipe held by the test so it can keep its own
+    // lock open even after the snapshot worker that requested it has died.
+    writer = spawn("git", ["update-index", "--stdin"], {
+      cwd: worktree, env: { ...env, GIT_INDEX_FILE: index, GIT_TRACE2_EVENT: trace, GIT_TRACE2_PARENT_SID: flight },
+      stdio: ["pipe", "ignore", "inherit"], windowsHide: true,
+    });
+    writerClosed = once(writer, "close");
+    const lock = index + ".lock";
+    await waitFor(() => existsSync(lock), "git update-index did not create its lock");
+    const start = readFileSync(trace, "utf8").trim().split("\n").map(line => JSON.parse(line))
+      .find(event => event.event === "start" && event.argv.includes("--stdin"));
+    assert.ok(start);
+    gitPid = Number.parseInt(/-P([a-fA-F0-9]{8})$/.exec(start.sid)![1], 16);
+    process.kill(workerPid!, "SIGKILL");
+    await previewClosed;
+    workerPid = undefined;
+    assert.equal(existsSync(index + ".finished"), false);
+    cli(root, ["maintain"]);
+    assert.equal(readFileSync(index).subarray(0, 4).toString(), "DIRC");
+    assert.equal(existsSync(lock), true);
+
+    process.kill(gitPid, "SIGKILL");
+    await writerClosed;
+    gitPid = undefined;
+    assert.equal(existsSync(lock), true, "The interrupted Git must leave its own lock");
+    assert.equal(existsSync(index + ".finished"), false);
+    const traceBytes = readFileSync(trace, "utf8");
+    if (flight) {
+      writeFileSync(trace, traceBytes.replaceAll(flight, randomUUID().replaceAll("-", "")));
+      cli(root, ["maintain"]);
+      assert.equal(existsSync(index), true);
+      assert.equal(existsSync(lock), true);
+      writeFileSync(trace, traceBytes);
+    }
+    cli(root, ["maintain"]);
+    for (const path of [index, lock, index + ".owner.json", index + ".git-trace"]) {
+      assert.equal(existsSync(path), false, path);
+    }
+  } finally {
+    writer?.stdin?.end();
+    for (const pid of [gitPid, workerPid]) {
+      if (pid !== undefined) {
+        try { process.kill(pid, "SIGKILL"); }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+        }
+      }
+    }
+    preview.kill();
+    await Promise.all([previewClosed, writerClosed]);
+  }
 });
 
 test("maintenance migrates idle legacy worktrees and repeatedly removes only project legacy attachments", t => {
