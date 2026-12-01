@@ -61,13 +61,17 @@ export function syncTaskStatusNotices(project: string, language: string | boolea
   }, 0);
 }
 
+export type GoalEditSource = { goalId: string; dialogueId: string; text: string };
+
 type Message = Omit<NonNullable<BoardActivity["userMessage"]>, "files"> & {
   clientId?: string; at?: string;
+  goalEditSource?: GoalEditSource;
   files: { name: string; url?: string; link?: import("../cli/attachment-links.ts").FileLink }[];
 };
 type ProviderTurn = { threadId: string; clientId: string; turnId?: string };
 type Run = {
   message?: Message;
+  steeredGoalEdits?: Record<string, GoalEditSource>;
   items: BoardActivity[];
   model?: string;
   durationMs?: number;
@@ -436,7 +440,7 @@ export function saveManagerHistory(project: string, startedAt: number, id: strin
   });
 }
 
-function displayTurns({ message, items, durationMs, lane, goalId, outcome }: Run, file?: string): Turn[] {
+function displayTurns({ message, items, steeredGoalEdits, durationMs, lane, goalId, outcome }: Run, file?: string): Turn[] {
   const turns: Turn[] = [];
   const scope = { ...(lane ? { lane } : {}), ...(goalId ? { goalId } : {}) };
   let current: Turn = { messages: message ? [message] : [], items: [], ...scope };
@@ -447,6 +451,7 @@ function displayTurns({ message, items, durationMs, lane, goalId, outcome }: Run
     }
     if (current.messages.length || current.items.length) turns.push(current);
     current = { messages: [{ ...item.userMessage, clientId: item.id,
+      goalEditSource: steeredGoalEdits?.[item.id],
       ...(item.at ? { at: item.userMessage.at ?? item.at } : {}) }], items: [], ...scope };
   }
   if (current.messages.length || current.items.length) {

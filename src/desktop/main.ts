@@ -79,6 +79,7 @@ import { reclaimReviewerChats } from "./reviewer-chat-reclaim.ts";
 import { readStageRunHistory } from "./stage-run-history.ts";
 import { compactStageRunHistory } from "./stage-run-compaction.ts";
 import { completedManagerAnswer, goalActivityItems, goalMessages, hasManagerImageView, hasManagerMessage, managerChatItems, managerHistoryFile, managerUnreadSnapshot, managerWorkItems, readDialogueReference, readManagerHistory, readManagerProviderHistory, readManagerRecovery, saveManagerHistory, sendGoalMessage, stopManagerRecovery } from "./manager-history.ts";
+import type { GoalEditSource } from "./manager-history.ts";
 import { backgroundManagerUnread } from "./manager-unread-background.ts";
 import { backgroundDialogueHistory, backgroundGoalHistory } from "./goal-history-background.ts";
 import { backgroundTaskDetails } from "./task-details-background.ts";
@@ -2943,7 +2944,7 @@ function managerQuestion(key: string, id?: unknown) {
   return questions.find(question => question && (id === undefined || question.view.id === id));
 }
 
-function parseOwnerGoalEdit(request: string): { replacement?: string } | undefined {
+function parseOwnerGoalEdit(request: string): { replacement?: string; point?: string; addition?: string } | undefined {
   function withoutCourtesy(text: string) {
     return text.trim()
       .replace(/^(?:пожалуйста|please),?\s+/iu, "")
@@ -3009,16 +3010,22 @@ function parseOwnerGoalEdit(request: string): { replacement?: string } | undefin
   }
 
   const englishAdd = /^(?:add|append)\s+(.+?)\s+to (?:the )?(?:current )?goal[.!]?$/iu.exec(command);
+  const pointTarget = /(?:пункт\s+(?<number>[1-9][0-9]*)|(?<ordinal>первый|второй|третий)\s+пункт)\s+(?:текста\s+)?(?:текущей\s+)?цели/u;
+  const numbered = new RegExp(
+    String.raw`^(?:добавь(?:те)?|впиши(?:те)?|дополни(?:те)?|нужно добавить)\s+(?:в\s+)?${pointTarget.source}\s*:`, "iu",
+  ).exec(command) ?? new RegExp(
+    String.raw`^в\s+${pointTarget.source}\s+(?:добавь(?:те)?|впиши(?:те)?)\s*:`, "iu",
+  ).exec(command);
   const russianAdd = /^(?:добавь(?:те)?|впиши(?:те)?) (?:в (?:текущую )?цель|к (?:текущей )?цели)(?=[ :]|$)/iu;
   const russianEdit = /^(?:замени(?:те)?|измени(?:те)?|уточни(?:те)?|обнови(?:те)?|перепиши(?:те)?) (?:(?:текст|формулировку) (?:текущей )?цели|(?:текущую )?цель)(?:\s+в части\s+[^:\s][^:]*(?=:)|\s+(?:на|так)(?=[ :]|$)|(?=:))/iu;
   const englishEdit = /^(?:replace|update|edit|change|clarify) (?:the )?(?:current )?goal(?: text)?(?:\s+(?:to|with|as follows)(?=[ :]|$)|(?=:))/iu;
-  const prefix = russianAdd.exec(command) ?? russianEdit.exec(command) ?? englishEdit.exec(command);
+  const prefix = numbered ?? russianAdd.exec(command) ?? russianEdit.exec(command) ?? englishEdit.exec(command);
   if (!englishAdd && !prefix) {
     return;
   }
 
   const suffix = prefix ? command.slice(prefix[0].length).trim() : "";
-  const detail = englishAdd?.[1] ?? (suffix === ":"
+  const detail = englishAdd?.[1] ?? (suffix === ":" || (numbered && !suffix)
     ? rest.find(line => line.trim())?.trim() ?? ""
     : suffix.replace(/^:\s*/u, ""));
   if (/^[>~\x60]/u.test(detail) || !/[\p{L}\p{N}]/u.test(detail)) {
@@ -3043,7 +3050,65 @@ function parseOwnerGoalEdit(request: string): { replacement?: string } | undefin
   if (isVagueWording(wording)) {
     return;
   }
+  if (numbered?.groups) {
+    const ordinal = ["первый", "второй", "третий"].indexOf(numbered.groups.ordinal?.toLowerCase());
+    const point = numbered.groups.number ?? String(ordinal + 1);
+    const addition = [suffix, ...rest].join(request.includes("\r\n") ? "\r\n" : "\n").trim();
+    return { point, addition };
+  }
   return {};
+}
+
+function addToGoalPoint(objective: string, point: string, addition: string) {
+  const points = [...objective.matchAll(/^([ \t]*)([1-9][0-9]*)[.)][ \t]+/gmu)];
+  const indent = Math.min(...points.map(match => match[1].length));
+  const topLevel = points.filter(match => match[1].length === indent);
+  const matches = topLevel.filter(match => match[2] === point);
+  if (matches.length !== 1) return;
+  const start = matches[0];
+  const next = topLevel[topLevel.indexOf(start) + 1];
+  const body = objective.slice(start.index, next?.index).trimEnd();
+  if (body.slice(start[0].length).includes(addition)) return objective;
+  const end = start.index + body.length;
+  return objective.slice(0, end) + " " + addition + objective.slice(end);
+}
+
+function contextualGoalEdit(request: string, sources: readonly (GoalEditSource | undefined)[],
+  goalId: string, dialogueId: string) {
+  const save = /^(?:пожалуйста,?\s+)?(?:(?:нужно|надо)\s+)?(?:сохрани(?:те|ть)?|обнови(?:те|ть)?|измени(?:те|ть)?)\s+/iu.exec(request);
+  if (!save || /[?？]/u.test(request)) return;
+  const target = /^(?:(?:сам|сохран[её]нный)\s+)?(?:текст\s+(?:текущей\s+)?цели|(?:текущую\s+)?цель)(?=$|[\s,.!…])/iu
+    .exec(request.slice(save[0].length));
+  if (!target) return;
+  const eligible = (source: GoalEditSource | undefined): source is GoalEditSource =>
+    source?.goalId === goalId && source.dialogueId === dialogueId &&
+    !/(?:^|\n)\s*[>\x60~«"'“]|[?？]/u.test(source.text) &&
+    (Boolean(parseOwnerGoalEdit(source.text)) ||
+      /(?:^|\s)(?:нужно|надо|долж(?:ен|на|но|ны)|следует|необходимо)(?=\s)/iu.test(source.text) ||
+      /^(?:поддерживай|обеспечь|пополняй|сохраняй|добавь|укажи)(?=\s)/iu.test(source.text));
+  const rest = request.slice(save[0].length + target[0].length).trim().replace(/^[,.]\s*|[.!…]+$/gu, "");
+  const reference = /^(?:(?:с уч[её]том|добавив|внеси|с)\s+)?(?:правк(?:у|и|ой)\s+|указани[яе]\s+)?(?:про|о|об|насч[её]т)\s+(.+)$/iu.exec(rest)?.[1];
+  if (reference) {
+    const words = (text: string) => text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+    const tokens = words(reference);
+    if (tokens.length < 2) return;
+    const candidates = sources.filter(eligible).map(source => ({ source, tokens: words(source.text) }));
+    const phrase = " " + tokens.join(" ") + " ";
+    const exact = candidates.filter(candidate => (" " + candidate.tokens.join(" ") + " ").includes(phrase));
+    if (exact.length) return exact.length === 1 ? exact[0].source : undefined;
+    // A named reference can use different case endings or word order.
+    const stems = (list: string[]) => new Set(list.filter(word => word.length >= 5).map(word => word.slice(0, 4)));
+    const names = [...stems(tokens)];
+    const related = candidates.filter(candidate => {
+      const candidateNames = stems(candidate.tokens);
+      return names.filter(name => candidateNames.has(name)).length >= 2;
+    });
+    if (related.length === 1) return related[0].source;
+    return;
+  }
+  if (rest && !/^(?:а\s+не\s+передава(?:ть|й)\s+(?:это|сообщение)\s+(?:ходу\s+)?цели|с\s+этой\s+правкой)$/iu.test(rest)) return;
+  const previous = sources.at(-1);
+  if (eligible(previous) && (rest || parseOwnerGoalEdit(previous.text))) return previous;
 }
 async function prepareBoardAttachments(files: PastedFile[], scratch: Set<string>) {
   const attachments: { path: string; name: string; image?: string; link?: FileLink; error?: string }[] = [];
@@ -3564,7 +3629,7 @@ function resumeDeferredBoardGoal(watch: BoardWatch) {
 }
 
 async function changeBoardGoal(project: string, key: string, action: BoardGoalAction,
-  dialogueEdit?: { goalId: string; request: string }): Promise<CliReply<BoardGoal | null>> {
+  dialogueEdit?: { goalId: string; request: string; source?: string }): Promise<CliReply<BoardGoal | null>> {
   if (applicationUpdates.installing) {
     return cliFailure("UPDATE_IN_PROGRESS", t("updates.preparing"));
   }
@@ -3604,7 +3669,8 @@ async function changeBoardGoal(project: string, key: string, action: BoardGoalAc
           current.goal.objective !== action.expectedObjective || current.goal.status === "complete") {
         return cliFailure("GOAL_CHANGED", "The current goal changed or completed. Read it again.");
       }
-      const fingerprint = hash("sha256", JSON.stringify([dialogueEdit.request, current.goal.objective]));
+      const fingerprint = hash("sha256", JSON.stringify([dialogueEdit.request, current.goal.objective,
+        ...(dialogueEdit.source ? [dialogueEdit.source] : [])]));
       if (current.goal.objective === action.objective || current.dialogueEditFingerprint === fingerprint) {
         return { ok: true, data: current.goal };
       }
@@ -3617,7 +3683,8 @@ async function changeBoardGoal(project: string, key: string, action: BoardGoalAc
       action = { ...action, commit: (goal, changeId) => {
         const edit = dialogueEdit ? {
           iteration: iterationDirectiveAfterEdit(goalIterationAuthority(current), dialogueEdit.request, goal.objective),
-          fingerprint: hash("sha256", JSON.stringify([dialogueEdit.request, goal.objective])),
+          fingerprint: hash("sha256", JSON.stringify([dialogueEdit.request, goal.objective,
+            ...(dialogueEdit.source ? [dialogueEdit.source] : [])])),
         } : undefined;
         saveBoardGoal(binding, goal, true, { ...edit, changeId });
       } };
@@ -3985,6 +4052,17 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   if (draftNotice) requestText = "AI Taskboard queue: answer these draft questions through team_message. " + JSON.stringify(draftQuestions);
   let ownerReviewRequest = !background && !goal ? requestText : "";
   let ownerDirectRequest = directAuthorization(ownerReviewRequest, queued ? quotedReferences : "");
+  let ownerGoalAtMessage: string | undefined;
+  let initialGoalEditSource: { text: string; goalId: string } | undefined;
+  let previousOwnerMessages: (GoalEditSource | undefined)[] = [];
+  const steeredGoalEdits = new Map<string, GoalEditSource>();
+  const readOwnerGoalId = () => {
+    const current = readBoardThread(boardThreadPath(project));
+    return current?.goal ? current.goalId ?? current.id : undefined;
+  };
+  const goalEditSource = (text: string, goalId = ownerGoalAtMessage): GoalEditSource | undefined => {
+    if (goalId && threadId && text) return { dialogueId: threadId, goalId, text };
+  };
   let previousReviewRequest: string | undefined;
   let reviewConfirmation: string | undefined;
   let pendingAction: Promise<unknown> = Promise.resolve();
@@ -4023,7 +4101,13 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       startedAt: original?.startedAt ?? startedAt,
       id: original?.id ?? managerRun.id,
       run: {
-        message: original?.originalMessage ?? (historyAccepted ? historyMessage : undefined),
+        message: original?.originalMessage ?? (historyAccepted && historyMessage ? {
+          ...historyMessage,
+          goalEditSource: initialGoalEditSource && goalEditSource(initialGoalEditSource.text, initialGoalEditSource.goalId),
+        } : undefined),
+        steeredGoalEdits: steeredGoalEdits.size
+          ? { ...original?.steeredGoalEdits, ...Object.fromEntries(steeredGoalEdits) }
+          : original?.steeredGoalEdits,
         items: original ? [...original.items, ...items] : items,
         model: historyModel ?? original?.model,
         durationMs: Date.now() - startedAt,
@@ -4321,6 +4405,14 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     });
     const stages = hasMode("manager") ? phaseStageReporter(project, "review") : undefined;
     const attachments = await prepareBoardAttachments(queued ? queuedFiles(queued) : files, scratch);
+    const allowGoalEdit = lane === "chat" && !background && !goal && !recovery && !reviewIds &&
+      !draftNotice && !autoNotice && !approvalNotices && !repairTask && !cleanupJob;
+    if (allowGoalEdit) {
+      ownerGoalAtMessage = readOwnerGoalId();
+      if (ownerGoalAtMessage && ownerDirectRequest) {
+        initialGoalEditSource = { goalId: ownerGoalAtMessage, text: ownerDirectRequest };
+      }
+    }
     if (!reviewIds && !autoNotice && !draftNotice && !approvalNotices && !iteration && goal !== "resume") {
       historyMessage = {
         at: new Date().toISOString(),
@@ -4343,8 +4435,12 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         error: saved ? undefined : t("ui.manager_history_save_failed"), keepQueued: Boolean(queuedPath && !saved) } };
     }
     const questionId = queued?.displayedReviewModeQuestionId;
-    const previousChat = (allowReviewModeChange && questionId) || (lane === "chat" && !threadId)
+    const previousChat = (allowReviewModeChange && questionId) || (lane === "chat" && !threadId) || ownerGoalAtMessage
       ? readManagerHistory(project, null, "chat")?.turns : undefined;
+    if (allowGoalEdit && threadId && previousChat) {
+      previousOwnerMessages = previousChat.flatMap(turn => turn.lane === "chat"
+        ? turn.messages.map(message => message.goalEditSource) : []).slice(-8);
+    }
     const previousTurn = previousChat?.at(-1);
     const previousQuestion = previousTurn?.items.at(-1);
     if (allowReviewModeChange && previousQuestion?.reviewModeCardQuestion && previousQuestion.id === questionId &&
@@ -4503,14 +4599,26 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             typeof input.objective !== "string" || !input.objective.trim()) {
           return cliFailure("INVALID_INPUT", "Pass the goal ID, its exact current text and the revised text.");
         }
-        const edit = input.authorization === ownerDirectRequest ? parseOwnerGoalEdit(ownerDirectRequest) : undefined;
-        if (!edit) {
+        const authorized = allowGoalEdit && ownerDirectRequest && input.authorization === ownerDirectRequest;
+        const edit = authorized ? parseOwnerGoalEdit(ownerDirectRequest) : undefined;
+        const source = authorized && !edit && threadId
+          ? contextualGoalEdit(ownerDirectRequest, previousOwnerMessages, scope, threadId) : undefined;
+        if (!edit && !source) {
           return cliFailure("USER_DIRECTION_REQUIRED", "Ask the owner for a direct command specifying what to change in the current goal.");
+        }
+        if (ownerGoalAtMessage !== scope || input.goalId !== scope || input.expectedObjective !== saved.goal.objective) {
+          return cliFailure("GOAL_CHANGED", "The current goal changed. Read it again.");
+        }
+        const objective = edit?.point && edit.addition
+          ? addToGoalPoint(input.expectedObjective, edit.point, edit.addition)
+          : edit?.replacement ?? input.objective;
+        if (objective === undefined) {
+          return cliFailure("USER_DIRECTION_REQUIRED", "Ask the owner which numbered point to change in the current goal.");
         }
         signal.throwIfAborted();
         return changeBoardGoal(project, projectKey, {
-          kind: "edit", objective: edit.replacement ?? input.objective, expectedObjective: input.expectedObjective,
-        }, { goalId: input.goalId, request: ownerDirectRequest });
+          kind: "edit", objective, expectedObjective: input.expectedObjective,
+        }, { goalId: input.goalId, request: ownerDirectRequest, source: source?.text });
       }
       if (name === "goal_configure_iteration") {
         if (!goal || work !== running || !args || typeof args !== "object" || Array.isArray(args)) {
@@ -5035,17 +5143,28 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
               if (messageId && receipt) steering.set(messageId, receipt);
               const previousOwnerRequest = ownerReviewRequest;
               const previousDirectRequest = ownerDirectRequest;
+              const previousGoal = ownerGoalAtMessage;
+              const previousMessages = previousOwnerMessages;
               const previousClarification = previousReviewRequest;
               const previousConfirmation = reviewConfirmation;
-              ownerReviewRequest = text;
-              ownerDirectRequest = directAuthorization(text, references);
-              previousReviewRequest = undefined;
-              reviewConfirmation = undefined;
               try {
+                ownerReviewRequest = text;
+                ownerDirectRequest = directAuthorization(text, references);
+                if (allowGoalEdit) {
+                  previousOwnerMessages = [...previousOwnerMessages.slice(-7), goalEditSource(previousDirectRequest)];
+                  ownerGoalAtMessage = readOwnerGoalId();
+                  const source = goalEditSource(ownerDirectRequest);
+                  if (source && messageId) steeredGoalEdits.set(messageId, source);
+                }
+                previousReviewRequest = undefined;
+                reviewConfirmation = undefined;
                 await control.steer(prompt, prepared.flatMap(file => file.image ? [file.image] : []), messageId);
               } catch (error) {
                 ownerReviewRequest = previousOwnerRequest;
                 ownerDirectRequest = previousDirectRequest;
+                ownerGoalAtMessage = previousGoal;
+                previousOwnerMessages = previousMessages;
+                if (messageId) steeredGoalEdits.delete(messageId);
                 previousReviewRequest = previousClarification;
                 reviewConfirmation = previousConfirmation;
                 attachments.length = firstAttachment;
