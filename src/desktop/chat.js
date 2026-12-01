@@ -985,8 +985,21 @@ function repeatsLegacyManagerQuestion(text, managerQuestions) {
       addressesManager.test(unquoted) || addressesManagerInEnglish.test(unquoted)) {
     return true;
   }
-  const managerQuestion = /(?:^|\n)\s*(?:менеджер[,:]|жду ответа менеджера|(?:dear )?manager[,:]|waiting for (?:the )?manager(?:'s (?:answer|reply))?)/iu;
-  return managerQuestion.test(unquoted) && /[?？](?=\s|$)/u.test(unquoted);
+  const managerAddress = /^(?:менеджер|(?:dear )?manager)[,:]/iu;
+  const ownerAddress = /^(?:владелец|(?:dear )?owner)[,:]/iu;
+  const waitingForManager = /^(?:жду ответа менеджера|waiting for (?:the )?manager\b)/iu;
+  return unquoted.split(/\r?\n/u).some(line => {
+    const waiting = waitingForManager.test(line.trimStart());
+    return line.split(/(?<=[.!?。！？])\s+/u).some(part => {
+      const sentence = part.trim();
+      return /[?？]$/u.test(sentence) &&
+        (managerAddress.test(sentence) || (waiting && !ownerAddress.test(sentence)));
+    });
+  });
+}
+
+function taskDialogueTurnStart(event) {
+  return event.action === "draft-discussion-running" || (event.action === "chat" && event.actor === "user");
 }
 
 function taskDialogueItem(item) {
@@ -1505,11 +1518,24 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
   };
   const savedItems = new Set();
   const runThreads = new Map();
+  const managerQuestionsByTurn = new Map();
+  let turnQuestions = [];
   let historyThread = task.codexThreadId;
   for (let index = task.history.length - 1; index >= 0; index--) {
     const event = task.history[index];
     if (event.action === "run-log") runThreads.set(index, event.runThreadId ?? historyThread);
     historyThread = previousTaskChatThread(event, task) ?? historyThread;
+    if (event.action === "coordination" && event.messageKind === "question" && event.actor === "agent" &&
+        event.expertMessage?.to === "manager" && event.expertMessage.from === task.id && event.text?.trim()) {
+      turnQuestions.push(event.text.trim());
+    }
+    // Legacy chat prose and its corresponding mail can be saved in either order.
+    if (taskDialogueTurnStart(event) || index === 0) {
+      if (turnQuestions.length) {
+        managerQuestionsByTurn.set(index, turnQuestions);
+      }
+      turnQuestions = [];
+    }
   }
   const reviewDecisions = [];
   const submissions = [];
@@ -1535,11 +1561,8 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
       ? event.expertMessage : undefined;
     const ownerQuestion = event.ownerQuestion || (questionMail?.to === "owner" && questionMail.from !== "owner");
     const selectedQuestion = ownerQuestion && index + 1 === questionSequence && Boolean(event.text?.trim());
-    if (event.action === "draft-discussion-running" || (event.action === "chat" && event.actor === "user")) {
-      managerQuestions = [];
-    }
-    if (questionMail?.to === "manager" && questionMail.from === task.id && event.actor === "agent") {
-      if (event.text?.trim()) managerQuestions.push(event.text.trim());
+    if (taskDialogueTurnStart(event) || index === 0) {
+      managerQuestions = managerQuestionsByTurn.get(index) ?? [];
     }
     let managerReply = false;
     if (event.action === "chat" && event.actor === "agent") {
