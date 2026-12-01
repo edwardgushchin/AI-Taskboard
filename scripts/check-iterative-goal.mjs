@@ -9,6 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { initializeBoard, locateBoard, onBoard, readBoardSettings } from "../src/cli/storage.ts";
 import { registerRuntime, runtimeEntries } from "../src/desktop/board-runtime.ts";
+import { boardTurnNeedsInterruptionNotice } from "../src/desktop/codex-chat.ts";
 import { sendGoalMessage } from "../src/desktop/manager-history.ts";
 import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import { electronCheck } from "./electron-check.mjs";
@@ -311,6 +312,7 @@ function prepare() {
     source,
     'globalThis.fixtureGoal = project => broadcastBoardChat(project, "orchestrator-goal", {goal: readBoardThread(boardThreadPath(project)).goal});',
     "globalThis.fixtureOpen = (id, project) => openProject(windowStates.get(id).active, project);",
+    "globalThis.fixtureChangeGoal = (project, kind) => changeBoardGoal(project, projectIdentity(project), { kind });",
     "globalThis.fixtureQueueIdle = project => !autoBoards.get(subscriptions.get(project))?.running;",
     "globalThis.fixtureQueuePass = project => scheduleAutoBoard(subscriptions.get(project));",
   ].join("\n");
@@ -323,6 +325,7 @@ globalThis.fixtureControl = async (_profile, cwd, thread, action) => {
   assert.equal(cwd, project);
   assert.equal(thread, ids.thread);
   if (action.kind === "clear") return null;
+  if (busyReserve && action.kind === "resume") return { objective, status: "active" };
   assert.equal(action.kind, "pause");
   return { objective, status: "paused" };
 };
@@ -335,9 +338,24 @@ async function prepareBusyReserve(context, session, action) {
   assert.equal(context.freeExecutorSlots, 0);
   assert.equal(context.ready, previousTurns === 2 ? 1 : 0);
   assert.equal(runtimeEntries(project).filter(entry => entry.task === "manager:context").length, 1);
+  const paused = Promise.withResolvers();
+  if (previousTurns === 0) {
+    session.onGoalControl(async control => {
+      assert.equal(control.kind, "pause");
+      const goal = { objective, status: "paused" };
+      session.onGoal(goal);
+      paused.resolve(goal);
+      return goal;
+    });
+  }
   session.onTurnStarting();
   appendFileSync(launches, JSON.stringify({ context, at: Date.now() }) + "\n");
-  if ([0, 3, 5, 6].includes(previousTurns)) {
+  if (previousTurns === 0) {
+    const goal = await paused.promise;
+    if (boardTurnNeedsInterruptionNotice("interrupted", goal.status)) session.onTurnInterrupted();
+    return { text: "", goalStatus: goal.status };
+  }
+  if ([3, 5, 6].includes(previousTurns)) {
     if (previousTurns === 3) {
       const report = await action("goal_report", { text: checkpoint });
       assert.equal(report.ok, true, JSON.stringify(report));
@@ -433,7 +451,7 @@ globalThis.fixtureManager = async (...args) => {
   try {
     return await fixtureManager(...args);
   } catch (error) {
-    if (busyReserve && error instanceof assert.AssertionError) console.error(error);
+    if (busyReserve && error.message !== "Fixture: provider start response lost") console.error(error);
     throw error;
   }
 };
@@ -518,11 +536,19 @@ async function runBusyReserve() {
   if (restarted) {
     await unchanged(7, "restart keeps the used retry");
     log("Второй перезапуск сохранил исчерпанную попытку. Вызовов +0, всего 7.");
-    const paths = ["scripts/check-iterative-goal.mjs", "src/cli/main.ts", "src/desktop/main.ts", "src/desktop/codex-chat.ts",
-      "src/desktop/iterative-goal.ts", "docs/reference/board.md"];
+    const paths = [
+      "docs/reference/board.md", "scripts/check-iterative-goal.mjs", "scripts/electron-check.mjs",
+      "src/cli/main.ts", "src/cli/storage.ts", "src/desktop/main.ts", "src/desktop/codex-chat.ts",
+      "src/desktop/iterative-goal.ts", "src/desktop/auto-queue.ts", "src/desktop/board-runtime.ts",
+      "tests/board-orchestrator.test.ts", "tests/fixtures/planned-draft.ts",
+    ];
     const base = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
     const hashes = paths.map(path => {
-      const digest = createHash("sha256").update(readFileSync(join(root, path))).digest("hex");
+      const options = { cwd: root, encoding: "utf8" };
+      const blob = execFileSync("git", ["rev-parse", "HEAD:" + path], options).trim();
+      const checkout = execFileSync("git", ["hash-object", "--path=" + path, "--", path], options).trim();
+      assert.equal(checkout, blob, path + " must match its committed Git blob");
+      const digest = createHash("sha256").update(execFileSync("git", ["cat-file", "blob", blob], { cwd: root })).digest("hex");
       return digest + "  " + path;
     });
     writeFileSync(join(artifacts, "goal-reserve-busy-slots.txt"), [
@@ -532,7 +558,8 @@ async function runBusyReserve() {
       "Команда: node scripts/check-iterative-goal.mjs --reserve-busy-slots --artifacts .tasks/qa",
       "Команда для исходного сценария: node scripts/check-iterative-goal.mjs --reserve-busy-slots --base-ref <базовый SHA>",
       "", readFileSync(observations, "utf8").trimEnd(), "",
-      "Git HEAD: " + base + ". SHA-256 байтов checkout до инструментирования:", ...hashes, "",
+      "Git HEAD прогона: " + base + ". SHA-256 сырых Git blobs до инструментирования (git cat-file blob HEAD:<path>):",
+      ...hashes, "",
     ].join("\n"), "utf8");
     return;
   }
@@ -555,13 +582,25 @@ async function runBusyReserve() {
     return;
   }
 
-  await settled(3, "interruption, retry and replenishment to threshold");
+  await until(() => count() === 1, "first reserve turn started");
+  const pause = await globalThis.fixtureChangeGoal(project, "pause");
+  assert.equal(pause.ok, true, JSON.stringify(pause));
+  assert.equal(pause.data.status, "paused");
+  await settled(1, "interrupted reserve turn released its context");
+  await unchanged(1, "paused after the first reserve turn");
+  const pausedState = JSON.parse(readFileSync(iterationFile, "utf8"));
+  assert.equal(pausedState.waitFor, original.waitFor);
+  assert.equal(pausedState.reserveAttempt, "retry-pending");
+  const resume = await globalThis.fixtureChangeGoal(project, "resume");
+  assert.equal(resume.ok, true, JSON.stringify(resume));
+  assert.equal(resume.data.status, "active");
+  await settled(3, "retry after manual pause and replenishment to threshold");
   await unchanged(3, "at threshold");
   assert.equal(ids.ready.length, 4);
   const replenished = cli(["list", "--compact"]).tasks.filter(task => task.status === "ready" && !task.schedule);
   assert.deepEqual(replenished.map(task => task.id).sort(), ids.ready.toSorted());
   assert.equal(runtimeEntries(project).filter(entry => entry.kind === "slot" && entry.role === "executor").length, 2);
-  log("Выключенный авторежим и ручная пауза дали по 0 вызовов. После возобновления подтверждённое прерывание дало одну попытку при том же снимке. Три вызова, четыре новые карточки, два слота всё ещё заняты.");
+  log("Выключенный авторежим и пауза перед первым ходом дали по 0 вызовов. Ручная пауза во время первого хода прервала подготовку и дала +0 вызовов до возобновления. На том же снимке состоялась одна попытка, затем запас вырос до 4 при двух занятых слотах. Всего 3 вызова.");
 
   cli(["settings"], { autoMode: false });
   for (const id of ids.ready) cli(["cancel", id], { reason: "Проверить блокировку пополнения." });
