@@ -334,6 +334,8 @@ export async function electronCheck(script, name, timeout, phases = [[]]) {
 
   const scratch = process.env.TASKBOARD_CHECK_DIR;
   if (!scratch) throw new Error("Start this check with Node.js.");
+  const { app } = await import("electron");
+  app.setPath("appData", scratch);
   const outputIndex = process.argv.indexOf("--artifacts", 2);
   if (outputIndex === -1) return { scratch, artifacts: scratch, keepArtifacts: false };
   const output = process.argv[outputIndex + 1];
