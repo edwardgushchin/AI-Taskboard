@@ -142,9 +142,11 @@ async function measure(state, mode) {
   assert.equal(lists.length, projects.length);
   assert.ok(lists.every(({ ok }) => ok));
   const htmlFinish = events.findIndex(({ event }) => event === "html-finish");
-  const starts = events.flatMap(({ event }, index) => event === "list-start" ? [index] : []);
+  const starts = events.flatMap(({ event, tab }, index) => event === "list-start" ? [{ index, tab }] : []);
   assert.equal(starts.length, projects.length);
-  assert.ok(starts.every(index => (index < htmlFinish) === (version === "current")));
+  for (const { index, tab } of starts) {
+    assert.equal(index < htmlFinish, version === "current" && tab === basename(selected));
+  }
   console.log(JSON.stringify({ version, count: Number(count), repeat: Number(repeat), mode, events }));
 }
 
@@ -204,7 +206,9 @@ async function run() {
     mark("window-closed");
     await released;
     const closedAt = events.findIndex(({ event }) => event === "window-closed");
-    assert.equal(events.slice(closedAt + 1).filter(({ event, ok }) => event === "list-finish" && ok).length, projects.length);
+    const late = events.slice(closedAt + 1).filter(({ event, ok }) => event === "list-finish" && ok);
+    assert.deepEqual(late.map(({ tab }) => tab), [basename(selected)]);
+    assert.equal(events.filter(({ event }) => event === "list-start").length, 1);
     console.log(JSON.stringify({ version, count: Number(count), mode: "close-before-response", events }));
   }
 }

@@ -809,25 +809,36 @@ async function openProject(current: ProjectTab, project: string, create: false |
   await loadProject(owner, state, project, create);
 }
 
-function loadProject(owner: WindowState, state: ProjectTab, project: string, create: false | "agent" | "manual" = false): Promise<void> {
-  const pending = readProject(owner, state, project, create).finally(() => {
+function loadProject(owner: WindowState, state: ProjectTab, project: string, create: false | "agent" | "manual" = false,
+  waitForRenderer = false): Promise<void> {
+  const pending = readProject(owner, state, project, create, waitForRenderer).finally(() => {
     if (state.pendingLoad === pending) state.pendingLoad = undefined;
   });
   state.pendingLoad = pending;
   return pending;
 }
 
-async function readProject(owner: WindowState, state: ProjectTab, project: string, create: false | "agent" | "manual"): Promise<void> {
+async function readProject(owner: WindowState, state: ProjectTab, project: string, create: false | "agent" | "manual",
+  waitForRenderer: boolean): Promise<void> {
   const selection = ++state.selection;
   const rendererReady = owner.rendererReady;
+  const current = () => state.selection === selection && !owner.window.isDestroyed() && owner.tabs.includes(state);
   state.project = project;
   state.error = undefined;
   state.loading = true;
+  if (waitForRenderer && rendererReady) {
+    const loaded = await rendererReady;
+    if (!current()) return;
+    if (!loaded) {
+      state.loading = false;
+      return;
+    }
+  }
   const result = existsSync(project) ? await callCli<Board>(project, [create ? "init" : "list", "--compact"], create ? { git: create !== "manual", boardType: create } : undefined)
     : cliFailure("PROJECT_UNAVAILABLE", t("ui.the_folder_is_unavailable_a85a1dc3"));
   // Reading a snapshot can overlap HTML. Binding starts watchers and agent work.
   const canBind = !rendererReady || await rendererReady;
-  if (state.selection !== selection || owner.window.isDestroyed() || !owner.tabs.includes(state)) return;
+  if (!current()) return;
   state.loading = false;
   if (!canBind) return;
   if (result.ok) {
@@ -1193,7 +1204,12 @@ function createWindow(initial: string[] = [], selected?: string): WindowState {
     return loaded;
   });
   state.rendererReady = rendererReady;
-  const projects = state.tabs.flatMap(tab => tab.project ? [loadProject(state, tab, tab.project)] : []);
+  // Keep the saved active tab on the critical path. Start background CLI processes after navigation.
+  const projects = state.tabs.flatMap(tab => {
+    if (!tab.project) return [];
+    const background = tab !== state.active;
+    return [loadProject(state, tab, tab.project, false, background)];
+  });
   state.ready = Promise.all([rendererReady, ...projects]).then(() => {
     if (!window.isDestroyed()) saveSession();
   });

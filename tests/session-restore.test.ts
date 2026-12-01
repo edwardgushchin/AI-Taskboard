@@ -80,6 +80,7 @@ function fixture(projects = ["slow", "active", "broken"], selected = "active", h
   });
   const state = api.createWindow(projects, selected);
   const finish = async (project: string, ok = true) => {
+    if (!requests.has(project)) await new Promise(resolve => setImmediate(resolve));
     requests.get(project)!.resolve(ok ? { ok, data: { project, tasks: [], tags: [] } } : { ok, error: { code: "PROJECT_UNAVAILABLE" } });
     await new Promise(resolve => setImmediate(resolve));
   };
@@ -89,13 +90,14 @@ function fixture(projects = ["slow", "active", "broken"], selected = "active", h
 test("a snapshot read during navigation is published only after HTML, with other tabs still pending", async () => {
   const f = fixture(undefined, undefined, true);
   assert.equal(f.calls[0], "html");
-  assert.deepEqual(f.calls.slice(1).sort(), ["active", "broken", "slow"]);
+  assert.deepEqual(f.calls, ["html", "active"]);
   await f.finish("active");
   assert.equal(f.state.active.board, undefined);
   assert.equal(f.bound.size, 0);
   assert.equal(f.frames.length, 0);
   f.htmlLoad.resolve();
   await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.calls, ["html", "active", "slow", "broken"]);
   assert.equal(f.frames.at(-1)?.board?.project, "active");
   assert.equal(f.frames.at(-1)?.restoring, false);
   assert.equal(f.state.tabs[0].loading, true);
@@ -126,9 +128,8 @@ test("closing during navigation drops early and late snapshots and reopening res
   await f.finish("active");
   f.state.window.destroy();
   f.htmlLoad.reject(new Error("navigation cancelled"));
-  await f.finish("slow");
-  await f.finish("broken", false);
   await f.state.ready;
+  assert.deepEqual(f.calls, ["html", "active"]);
   assert.equal(f.bound.size, 0);
   assert.equal(f.frames.length, 0);
   assert.equal(f.windowStates.size, 0);
@@ -171,7 +172,7 @@ test("startup selects saved tab before bootstrap and loads all boards independen
   const f = fixture();
   assert.equal(f.state.active.project, "active");
   assert.deepEqual(Array.from(f.state.tabs, (t: any) => t.project), ["slow", "active", "broken"]);
-  await Promise.resolve();
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(f.requests.size, 3);
   await f.finish("active");
   assert.equal(f.frames.at(-1)!.loading, false);
