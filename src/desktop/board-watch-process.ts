@@ -53,7 +53,9 @@ export class BoardWatchProcess {
   private send(request: BoardWatchRequest) {
     if (this.successor && request.action === "subscribe") this.successor.pending.add(request.id);
     if (this.ready && this.child) this.sendTo(this.child, request);
-    if (this.successor?.ready) this.sendTo(this.successor.child, request);
+    if (this.successor?.ready) this.sendTo(this.successor.child, request.action === "subscribe"
+      ? { ...request, preparing: true }
+      : request);
   }
 
   private sendTo(child: ChildProcess, request: BoardWatchRequest) {
@@ -134,7 +136,9 @@ export class BoardWatchProcess {
         return;
       }
       for (const [id, { project, profile }] of this.subscriptions) {
-        this.sendTo(child, { action: "subscribe", id, project, profile });
+        this.sendTo(child, {
+          action: "subscribe", id, project, profile, preparing: this.successor?.child === child,
+        });
       }
     });
     child.on("message", (update: BoardWatchUpdate) => {
@@ -164,7 +168,7 @@ export class BoardWatchProcess {
     child.on("error", error => {
       console.warn("Board watch process failed:", error.message);
     });
-    child.once("close", () => {
+    const closed = () => {
       if (this.successor?.child === child) {
         this.clearSuccessor();
         // Retire the stalled process even if preparing its replacement failed.
@@ -173,6 +177,10 @@ export class BoardWatchProcess {
         if (this.successor) this.promote(this.successor);
         else this.reconnect();
       }
-    });
+    };
+    // Subprocess exit is sufficient to invalidate its snapshots. On Windows
+    // inherited handles can keep the IPC channel open after a forced exit.
+    child.once("exit", closed);
+    child.once("close", closed);
   }
 }

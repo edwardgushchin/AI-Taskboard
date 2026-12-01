@@ -36,7 +36,7 @@ async function terminate(worker: Worker) {
   }
 }
 
-function observe(id: number, project: string, profile?: string) {
+function observe(id: number, project: string, profile?: string, preparing?: boolean) {
   let worker: Worker | undefined;
   let retry: NodeJS.Timeout | undefined;
   let stopped = false;
@@ -56,7 +56,7 @@ function observe(id: number, project: string, profile?: string) {
         // Snapshots allocate short-lived data on every scan. Keep the young
         // generation small in each isolate while leaving long-lived caches room.
         resourceLimits: { maxYoungGenerationSizeMb: 8 },
-        workerData: { boardWatchProject: project, boardWatchProfile: profile },
+        workerData: { boardWatchProject: project, boardWatchProfile: profile, boardWatchPreparing: preparing },
       });
     } catch {
       reconnect(true);
@@ -149,7 +149,9 @@ function observe(id: number, project: string, profile?: string) {
 
 process.on("message", (data: BoardWatchRequest) => {
   if (data.action === "subscribe") {
-    if (!subscriptions.has(data.id)) subscriptions.set(data.id, observe(data.id, data.project, data.profile));
+    if (!subscriptions.has(data.id)) {
+      subscriptions.set(data.id, observe(data.id, data.project, data.profile, data.preparing));
+    }
   } else if (data.action === "unsubscribe") {
     const stop = subscriptions.get(data.id);
     subscriptions.delete(data.id);

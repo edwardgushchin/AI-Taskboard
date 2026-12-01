@@ -441,14 +441,24 @@ export async function boardGitInfo(location: BoardLocation, signal?: AbortSignal
       const { code, stdout } = await command(args);
       return code === 0 ? stdout.trim() || undefined : undefined;
     };
-    const branchResult = value(["symbolic-ref", "--quiet", "--short", "HEAD"]);
-    const [branch, head, remoteResult, user, upstream] = await Promise.all([
-      branchResult,
+    const [branch, head, remoteResult, user, merges] = await Promise.all([
+      value(["symbolic-ref", "--quiet", "--short", "HEAD"]),
       value(["rev-parse", "--verify", "--quiet", "HEAD"]),
       command(["remote"]),
       value(["config", "--get", "user.name"]),
-      branchResult.then(branch => branch && value(["config", "--get", "branch." + branch + ".merge"])),
+      command(["config", "--null", "--get-regexp", "^branch\\..*\\.merge$"]),
     ]);
+    let upstream: string | undefined;
+    if (branch && merges.code === 0) {
+      const key = "branch." + branch + ".merge\n";
+      for (const entry of merges.stdout.split("\0")) {
+        if (entry === key.slice(0, -1)) {
+          upstream = undefined;
+        } else if (entry.startsWith(key)) {
+          upstream = entry.slice(key.length).trim() || undefined;
+        }
+      }
+    }
     if (remoteResult.code !== 0) return { gitError: true };
     const remotes = remoteResult.stdout.split(/\r?\n/).filter(Boolean);
     const [counts, origin] = await Promise.all([

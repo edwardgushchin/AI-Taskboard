@@ -6,7 +6,7 @@ export const boardWatchRetryMs = 1500;
 export const boardWatchHandoffMs = 15_000;
 
 export type BoardWatchRequest =
-  | { action: "subscribe"; id: number; project: string; profile?: string }
+  | { action: "subscribe"; id: number; project: string; profile?: string; preparing?: boolean }
   | { action: "unsubscribe"; id: number };
 
 export type BoardWatchUpdate =

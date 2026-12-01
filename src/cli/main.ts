@@ -49,6 +49,7 @@ import { syncTaskStatusNotices } from "../desktop/manager-history.ts";
 import { reconcileSettingsDefaults, syncSettingsNotices } from "../desktop/settings-notices.ts";
 import { cachedTaskLimits, createAgentSlots, readProfileTaskLimits, savedDefaults } from "../desktop/agent-limits.ts";
 import { deferExecutor, forgetExecutor, linkQueuedExecutor, matchesQueuedExecutor, preserveLegacyFirstLaunch, queueEarlyExecutor, registerRuntime, runtimeEntries } from "../desktop/board-runtime.ts";
+import { boardWatchHandoffMs } from "../desktop/board-watch-protocol.ts";
 import type { BoardWatchGitReply, BoardWatchGitResult, BoardWatchWorkerUpdate } from "../desktop/board-watch-protocol.ts";
 import type { WatchGitRunner } from "./watch-git.ts";
 import { migrateSharedBoard, migrateSharedBoardChat, sharedBoardRequest } from "./shared-board.ts";
@@ -475,17 +476,19 @@ function changeTags(store: BoardStore, task: Task, input: Record<string, unknown
   return updated;
 }
 async function watchBoard(location: BoardLocation, compact: boolean, publish: (snapshot: string) => void,
-  runGit?: WatchGitRunner, refreshRuntime?: () => void) {
+  runGit?: WatchGitRunner, refreshRuntime?: () => void, preparing = false) {
   const cards = new Map<string, CachedCard>();
   const cleanedTasks = new Set<string>();
-  let nextCleanup = 0;
+  // The old broker still maintains these boards while its replacement starts.
+  // Avoid duplicate maintenance and its synchronous Git calls during handoff.
+  let nextCleanup = preparing ? Infinity : 0;
   let nextGitRefresh = 0;
   let gitChanged = false;
   let gitWatched = false;
   let gitInfo: Awaited<ReturnType<typeof boardGitInfo>> = {};
   const gitWork = new AbortController();
   let gitPending = false;
-  let nextWorklogMigration = 0;
+  let nextWorklogMigration = nextCleanup;
   let worklogMigrationIssue: WorklogMigrationIssue | undefined;
   const read = (refreshGit: boolean) => {
     if (refreshGit && Date.now() >= nextWorklogMigration) {
@@ -604,7 +607,7 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
   };
   try {
     observeGit();
-    read(true);
+    if (!preparing) read(true);
     await refreshGitInfo();
     observe(location.directory, name => name === "board.json" || Boolean(refreshRuntime && name === "runtime.json"));
     observe(join(location.directory, "tasks"), name => /^T-[0-9]{4,}\.json$/.test(name));
@@ -612,6 +615,10 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
     // The first snapshot is also the successor's readiness signal. Catch up on
     // writes made while Git was starting after installing the file watchers.
     refresh(false);
+    if (preparing) {
+      nextCleanup = Date.now() + boardWatchHandoffMs;
+      nextWorklogMigration = nextCleanup;
+    }
   } catch (error) {
     stop();
     throw error;
@@ -1738,7 +1745,7 @@ async function main() {
   }
 }
 
-async function watchInWorker(port: NonNullable<typeof parentPort>, project: string, profile?: string) {
+async function watchInWorker(port: NonNullable<typeof parentPort>, project: string, profile?: string, preparing = false) {
   const publish = (update: BoardWatchWorkerUpdate) => port.postMessage(update);
   useWatchGitInvoker((cwd, args, overrides = {}) => {
     const { port1, port2 } = new MessageChannel();
@@ -1798,7 +1805,7 @@ async function watchInWorker(port: NonNullable<typeof parentPort>, project: stri
         console.warn("Could not read board runtime.", project, error);
       }
     };
-    await watchBoard(location, true, snapshot => publish({ snapshot }), runGit, refreshRuntime);
+    await watchBoard(location, true, snapshot => publish({ snapshot }), runGit, refreshRuntime, preparing);
   } catch (error) {
     const snapshot = JSON.stringify({ ok: false, error: describe(error) });
     publish({ snapshot, startupFailed: true });
@@ -1809,5 +1816,5 @@ async function watchInWorker(port: NonNullable<typeof parentPort>, project: stri
 if (isMainThread) {
   void main().catch(fail);
 } else if (parentPort && typeof workerData?.boardWatchProject === "string") {
-  void watchInWorker(parentPort, workerData.boardWatchProject, workerData.boardWatchProfile);
+  void watchInWorker(parentPort, workerData.boardWatchProject, workerData.boardWatchProfile, workerData.boardWatchPreparing);
 }
