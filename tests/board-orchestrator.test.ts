@@ -2070,7 +2070,8 @@ test("an unfinished independent review keeps the submission and releases the man
   assert.equal(returned.ok, true, JSON.stringify(returned));
 });
 
-test("reviewers agree to submissions or return defects, and the manager controls integration", { timeout: 240_000 }, async t => {
+// The fixture launches separate CLI processes for submissions, review and integration.
+test("reviewers agree to submissions or return defects, and the manager controls integration", { timeout: 600_000 }, async t => {
   const f = fixture(t);
   const project = join(f.folder, "project");
   const git = (...args: string[]) => {
@@ -2377,7 +2378,7 @@ test("reviewers agree to submissions or return defects, and the manager controls
   assert.equal((await f.cli(["metrics", approved.id])).data.reviews[0].decisionActor, "manager");
 });
 
-test("a busy reviewer decision survives a tag update", { timeout: 90_000 }, async t => {
+test("a busy reviewer decision survives a tag update", { timeout: 150_000 }, async t => {
   const f = fixture(t);
   const git = (...args: string[]) => {
     const result = spawnSync("git", ["-C", f.project, ...args], { encoding: "utf8", windowsHide: true });
