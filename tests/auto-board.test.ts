@@ -551,6 +551,13 @@ for (const limit of ["exhausted", "accounting", "quota", "during-review"] as con
       f.setLimit(limit);
     }
 
+    if (limit === "quota") {
+      f.watch.unavailable = true;
+      await f.tick();
+      await f.tick(undefined, true);
+      assert.deepEqual(f.calls, []);
+      f.watch.unavailable = false;
+    }
     await f.tick(undefined, limit === "quota");
 
     assert.deepEqual(f.accepted, ["T-0002"]);

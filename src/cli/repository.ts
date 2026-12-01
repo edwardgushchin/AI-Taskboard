@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { git, gitEnvironment, invokeGit, requireRepository, resolveCommit } from "./git.ts";
+import { git, gitEnvironment, invokeGit, requireRepository, resolveCommit, type GitResult } from "./git.ts";
+import { startWatchGit, type WatchGitRunner } from "./watch-git.ts";
 import { githubRepositoryPattern, member, number, object, TaskboardError, text } from "./model.ts";
 import type { BoardLocation } from "./storage.ts";
 import { onBoard, sha256, withMilestoneLinksLock } from "./storage.ts";
@@ -16,8 +17,12 @@ export function githubRepository(location: Pick<BoardLocation, "repository">): s
   if (!location.repository || location.repository.bare) return;
   const remote = invokeGit(location.repository.root, ["remote", "get-url", "origin"]);
   if (remote.code !== 0) return;
+  return githubRepositoryFromRemote(remote.stdout);
+}
+
+function githubRepositoryFromRemote(remote: string): string | undefined {
   const repository = /^(?:https?:\/\/(?:[^/@\s]+@)?github\.com\/|ssh:\/\/git@(?:github\.com(?::22)?|ssh\.github\.com:443)\/|git@github\.com:)([^/]+\/[^/]+)\/?$/i
-    .exec(remote.stdout.trim())?.[1].replace(/\.git$/i, "").toLowerCase();
+    .exec(remote.trim())?.[1].replace(/\.git$/i, "").toLowerCase();
   if (repository && githubRepositoryPattern.test(repository)) return repository;
 }
 
@@ -388,10 +393,13 @@ export function changeRepository(location: BoardLocation, action: string, input:
   return repositoryRefs(location);
 }
 
+function pushSetting(branch: string, name: string) {
+  return ["config", "--get-all", "branch." + branch + "." + name];
+}
+
 // Use the same destination rules for the status bar and the actual push.
-function repositoryPushTarget(root: string, branch: string) {
-  const setting = (name: string) => {
-    const result = invokeGit(root, ["config", "--get-all", "branch." + branch + "." + name]);
+function configuredPushTarget(branch: string, remotes: string[], remoteSetting: GitResult, mergeSetting: GitResult) {
+  const setting = (result: GitResult) => {
     if (result.code === 1) return undefined;
     const value = result.stdout.trimEnd();
     if (result.code !== 0 || !value || value.includes("\n")) {
@@ -399,45 +407,84 @@ function repositoryPushTarget(root: string, branch: string) {
     }
     return value;
   };
-  const configuredRemote = setting("remote");
-  const merge = setting("merge");
+  const configuredRemote = setting(remoteSetting);
+  const merge = setting(mergeSetting);
   if (Boolean(configuredRemote) !== Boolean(merge)) {
     throw new TaskboardError("GIT_REMOTE_REQUIRED", "Complete the upstream remote and branch configuration before pushing.");
   }
   const remote = configuredRemote ?? "origin";
   const remoteRef = merge ?? "refs/heads/" + branch;
-  if (!git(root, ["remote"]).split(/\r?\n/).includes(remote) || !remoteRef.startsWith("refs/heads/") ||
-      invokeGit(root, ["check-ref-format", remoteRef]).code !== 0) {
-    throw new TaskboardError("GIT_REMOTE_REQUIRED", "Configure a remote branch upstream or an origin remote before pushing.");
+  if (!remotes.includes(remote) || !remoteRef.startsWith("refs/heads/")) {
+    throw invalidPushRef();
   }
   return { remote, remoteRef };
 }
 
-export function boardGitInfo(location: BoardLocation) {
+function invalidPushRef() {
+  return new TaskboardError("GIT_REMOTE_REQUIRED", "Configure a remote branch upstream or an origin remote before pushing.");
+}
+
+function repositoryPushTarget(root: string, branch: string) {
+  const target = configuredPushTarget(branch, git(root, ["remote"]).split(/\r?\n/),
+    invokeGit(root, pushSetting(branch, "remote")), invokeGit(root, pushSetting(branch, "merge")));
+  if (invokeGit(root, ["check-ref-format", target.remoteRef]).code !== 0) throw invalidPushRef();
+  return target;
+}
+
+export async function boardGitInfo(location: BoardLocation, signal?: AbortSignal,
+  run: WatchGitRunner = (cwd, args) => startWatchGit(cwd, args, undefined, signal).result) {
   if (!location.repository || location.repository.bare) return {};
   const root = location.root;
   try {
-    const value = (args: string[]) => {
-      const result = invokeGit(root, args, { GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" });
-      return result.code === 0 ? result.stdout.trim() || undefined : undefined;
+    const command = (args: string[]) => run(root, args);
+    const value = async (args: string[]) => {
+      const { code, stdout } = await command(args);
+      return code === 0 ? stdout.trim() || undefined : undefined;
     };
-    const branch = value(["symbolic-ref", "--quiet", "--short", "HEAD"]);
-    const head = value(["rev-parse", "--verify", "--quiet", "HEAD"]);
-    const remotes = git(root, ["remote"]).split(/\r?\n/).filter(Boolean);
+    const [branch, head, remoteResult, user, merges] = await Promise.all([
+      value(["symbolic-ref", "--quiet", "--short", "HEAD"]),
+      value(["rev-parse", "--verify", "--quiet", "HEAD"]),
+      command(["remote"]),
+      value(["config", "--get", "user.name"]),
+      command(["config", "--null", "--get-regexp", "^branch\\..*\\.merge$"]),
+    ]);
+    let upstream: string | undefined;
+    if (branch && merges.code === 0) {
+      const key = "branch." + branch + ".merge\n";
+      for (const entry of merges.stdout.split("\0")) {
+        if (entry === key.slice(0, -1)) {
+          upstream = undefined;
+        } else if (entry.startsWith(key)) {
+          upstream = entry.slice(key.length).trim() || undefined;
+        }
+      }
+    }
+    if (remoteResult.code !== 0) return { gitError: true };
+    const remotes = remoteResult.stdout.split(/\r?\n/).filter(Boolean);
+    const [counts, origin] = await Promise.all([
+      branch && head && upstream ? value(["rev-list", "--left-right", "--count", "--end-of-options",
+        head + "..." + branch + "@{upstream}"]) : undefined,
+      remotes.includes("origin") ? value(["remote", "get-url", "origin"]) : undefined,
+    ]);
     let pushTarget: { remote: string; remoteRef: string } | undefined;
     let pushError: string | undefined;
     if (branch && head && remotes.length) {
-      try { pushTarget = repositoryPushTarget(root, branch); }
-      catch { pushError = "destination"; }
+      try {
+        const [remote, merge] = await Promise.all([
+          command(pushSetting(branch, "remote")), command(pushSetting(branch, "merge")),
+        ]);
+        const target = configuredPushTarget(branch, remotes, remote, merge);
+        if ((await command(["check-ref-format", target.remoteRef])).code !== 0) throw invalidPushRef();
+        pushTarget = target;
+      } catch {
+        pushError = "destination";
+      }
     }
-    const upstream = branch && value(["config", "--get", "branch." + branch + ".merge"]);
-    const counts = branch && head && upstream ? value(["rev-list", "--left-right", "--count", "--end-of-options",
-      head + "..." + branch + "@{upstream}"]) : undefined;
     const divergence = /^(\d+)\s+(\d+)$/.exec(counts ?? "");
     return { branch, head, remotes, pushTarget, pushError,
       upstream: upstream || undefined, trackingError: Boolean(upstream && head && !divergence),
       tracking: divergence ? { ahead: Number(divergence[1]), behind: Number(divergence[2]) } : undefined,
-      user: value(["config", "--get", "user.name"]), githubRepository: githubRepository(location) };
+      user, githubRepository: origin && githubRepositoryFromRemote(origin) };
   } catch {
     return { gitError: true };
   }
@@ -534,7 +581,7 @@ export async function pushRepositoryBranch(location: BoardLocation, input: Recor
     return { remote, remoteRef };
   });
   await pushPinnedBranch(location, branch, head, { remote, remoteRef });
-  return { branch, head, remote, remoteRef, gitInfo: boardGitInfo(location) };
+  return { branch, head, remote, remoteRef, gitInfo: await boardGitInfo(location) };
 }
 
 export async function publishRepository(location: BoardLocation, input: Record<string, unknown>) {
@@ -584,5 +631,5 @@ export async function publishRepository(location: BoardLocation, input: Record<s
       output: String(output ?? "").trim().slice(0, 4000),
     });
   }
-  return { remote: git(root, ["remote", "get-url", "origin"]).trim(), gitInfo: boardGitInfo(location) };
+  return { remote: git(root, ["remote", "get-url", "origin"]).trim(), gitInfo: await boardGitInfo(location) };
 }

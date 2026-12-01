@@ -125,6 +125,7 @@
   "worklog.migration_incomplete": "Worklog の移行が完了していません。確認済みの履歴は利用できます。{source} を確認してください。{message}",
   "worklog.migration_filename": "Worklog のファイル名を認識できません。",
   "worklog.migration_format": "ファイルの内容は対応している Worklog 形式に一致しません。",
+  "worklog.migration_boundary": "Worklog のマーカーをすべて一意に対応付けることができませんでした。元のファイルは保持されました。",
   "worklog.migration_checksum": "バックアップのチェックサムがファイル名の SHA-256 と一致しません。",
   "worklog.migration_conflict": "エントリ {id} の日付または本文が一致しません。",
   "worklog.migration_failed": "移行の途中でエラーが発生しました。ボードを開き直して再試行してください。",
