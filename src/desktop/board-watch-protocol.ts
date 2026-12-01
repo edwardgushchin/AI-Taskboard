@@ -1,7 +1,25 @@
+import type { MessagePort } from "node:worker_threads";
+import type { RuntimeEntry } from "./board-runtime.ts";
+import type { GitResult } from "../cli/git.ts";
+
 export const boardWatchRetryMs = 1500;
 
 export type BoardWatchRequest =
-  | { action: "subscribe"; id: number; project: string }
+  | { action: "subscribe"; id: number; project: string; profile?: string }
   | { action: "unsubscribe"; id: number };
 
-export type BoardWatchUpdate = { id: number; snapshot?: string };
+export type BoardWatchUpdate =
+  | { id: number; snapshot?: string }
+  | { id: number; runtime: RuntimeEntry[] };
+
+export type BoardWatchWorkerUpdate =
+  | { snapshot: string; startupFailed?: boolean }
+  | { runtime: RuntimeEntry[] }
+  | { git: number; cwd: string; args: string[] }
+  | { git: MessagePort; cwd: string; args: string[]; wake: Int32Array; overrides: NodeJS.ProcessEnv };
+
+export type BoardWatchGitResult =
+  | { result: GitResult }
+  | { error: Pick<NodeJS.ErrnoException, "message" | "code" | "errno" | "syscall"> };
+
+export type BoardWatchGitReply = BoardWatchGitResult & { git: number };

@@ -81,7 +81,7 @@ import { runGoalAction } from "./goal-actions.ts";
 import { appendRuleTool, goalChatTools, goalWorkTools, managerRequestContext, managerRequestInstructions,
   migrateRulesTool } from "./manager-request-context.ts";
 import { readManagerImage, saveManagerImage } from "./manager-images.ts";
-import { cachedTaskLimits, createAgentSlots, desktopAppName, parseAgentLimits, readProfileTaskLimits } from "./agent-limits.ts";
+import { createAgentSlots, desktopAppName, parseAgentLimits, readProfileTaskLimits } from "./agent-limits.ts";
 import { acknowledgeInterval, goalQueueCondition, intervalDeadline, iterativeEnabled, ownerIterationDirective,
   goalEventConditions, goalReserveTarget, iterationDirectiveAfterEdit, normalizeGoalRules, readIterativeGoal, saveIterativeGoal,
   type GoalReason, type IterationDirective, type IterativeGoalState } from "./iterative-goal.ts";
@@ -90,7 +90,7 @@ import { launchableTasks, needsExpertReassessment, nextReadyTask } from "./auto-
 import { automationDelivery, pendingReviewApprovals } from "./automation-delivery.ts";
 import type { AgentRole } from "./agent-limits.ts";
 import { ApplicationUpdates, applicationUpdateTools, prepareWindowsUpdate } from "./installation-updates.ts";
-import { readSettingsNotices, reconcileSettingsDefaults, settingsDelivery, syncSettingsNotices } from "./settings-notices.ts";
+import { readSettingsNotices, settingsDelivery, syncSettingsNotices } from "./settings-notices.ts";
 import { boardIsVisible, OwnerNotifications, windowsOwnerNoticeId, windowsOwnerToast, type OwnerNotice } from "./owner-notifications.ts";
 import type { TaskNotice } from "../cli/task-messages.ts";
 
@@ -145,7 +145,7 @@ interface BoardWatch {
   tabs: Set<ProjectTab>;
   listeners: Set<(board: Board, runChanged?: boolean) => void>;
   board: Board;
-  syncSettingsDefaults: ReturnType<typeof reconcileSettingsDefaults>;
+  runtime?: RuntimeEntry[];
   stop: () => void;
   reviewAttempts: Map<string, string>;
   shared?: { runtime: string; context?: string; goalRunning: boolean; activity: string; queue: number; history: number;
@@ -443,7 +443,9 @@ function frame(state: ProjectTab) {
   const unreadByProject = new Map(openTabs.flatMap(tab =>
     tab.board ? [[tab.board.project, boardUnread(tab.board.project)] as const] : []));
   const activity = activeRunSummary([...subscriptions.values()].map(watch => ({
-    path: watch.board.project, name: watch.board.settings.name, taskLimits: watch.board.settings.taskLimits })));
+    path: watch.board.project, name: watch.board.settings.name, taskLimits: watch.board.settings.taskLimits,
+    entries: watch.runtime ?? [],
+  })));
   const reviewingTasks = Object.fromEntries(state.board?.tasks.flatMap(task => {
     if (task.status !== "review") return [];
     if (reviewerRuns?.has(task.id) || sharedRuns.some(entry => entry.kind === "slot" && entry.role === "reviewer" && entry.task === "review:" + task.id)) return [[task.id, "reviewer"]];
@@ -616,7 +618,7 @@ function releaseWatch(project: string, watch: BoardWatch): void {
 const boardWatchProcess = new BoardWatchProcess();
 
 function subscribe(project: string, board: Board): BoardWatch {
-  agentSlots.remember(project);
+  agentSlots.remember(project, false);
   const tabs = new Set<ProjectTab>();
   let noticeRetry: NodeJS.Timeout | undefined;
   let noticesRunning = false;
@@ -626,7 +628,6 @@ function subscribe(project: string, board: Board): BoardWatch {
   const watch: BoardWatch = {
     tabs, board, listeners: new Set(), reviewAttempts: new Map(),
     reviewReports: readReviewReports(app.getPath("userData"), project), reviewerRuns: new Map(),
-    syncSettingsDefaults: reconcileSettingsDefaults(project, error => console.warn("Could not synchronize manager settings.", project, error)),
     stop: () => {
       stopped = true;
       watch.unreadMigration?.abort();
@@ -677,8 +678,12 @@ function subscribe(project: string, board: Board): BoardWatch {
     noticesPending = true;
     void syncNotices();
   }
-  const stopWatch = boardWatchProcess.subscribe(project, snapshot => {
+  const stopWatch = boardWatchProcess.subscribe(project, (snapshot, runtime) => {
     if (stopped) return;
+    if (runtime) {
+      watch.runtime = runtime;
+      return;
+    }
     let result: CliReply<Board>;
     if (snapshot === undefined) {
       result = cliFailure("WATCH_STOPPED", t("ui.updates_paused_reconnecting_4108c957"));
@@ -723,9 +728,8 @@ function subscribe(project: string, board: Board): BoardWatch {
       startedArchiveSweep = true;
       archive();
     }
-  });
+  }, app.getPath("userData"));
   queueNotices(board);
-  watch.syncSettingsDefaults(agentSlots.inherited(project));
   return watch;
 }
 
@@ -2140,7 +2144,7 @@ const boardGoalResumes = new Map<string, {
 const boardWorkRequests = new Map<string, ManagerRequest>();
 const backgroundManagerRequests = new Map<string, ManagerRequest>();
 enableSharedRuns();
-const agentSlots = createAgentSlots(true);
+const agentSlots = createAgentSlots(true, project => subscriptions.get(project)?.runtime);
 type ExecutorContinuation = { afterDisconnect?: boolean; afterMalformedMessage?: boolean; withoutProgress?: boolean };
 type ManagerInbox = NonNullable<Board["managerInbox"]>;
 const managerNoticeKey = ({ id, sequence }: ManagerInbox[number]) => id + ":" + sequence;
@@ -5949,9 +5953,6 @@ ipcMain.handle("agents:limits", (event, value: unknown) => {
     return cliFailure("STORAGE_ERROR", t("ui.could_not_save_agent_limits_a463f6f4"));
   }
   agentSlots.configure(limits, savedAt);
-  for (const [project, watch] of subscriptions) {
-    watch.syncSettingsDefaults(agentSlots.inherited(project));
-  }
   scheduleAgentWork();
   return { ok: true, data: limits };
 });
@@ -7540,7 +7541,6 @@ else {
           }
           if (watch.unreadMigrationNeeded && !watch.unreadMigration && watch.tabs.size) boardUnread(project);
           const entries = agentSlots.entries(project);
-          watch.syncSettingsDefaults(cachedTaskLimits(entries) ?? agentSlots.limits, entries);
           const context = entries.find(entry => entry.task === "manager:dialogue");
           const goalContext = entries.find(entry => entry.task === "manager:context");
           const background = entries.find(entry => entry.task === "manager:background");

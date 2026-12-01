@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { git, gitEnvironment, invokeGit, requireRepository, resolveCommit } from "./git.ts";
+import { git, gitEnvironment, invokeGit, requireRepository, resolveCommit, type GitResult } from "./git.ts";
+import { startWatchGit, type WatchGitRunner } from "./watch-git.ts";
 import { githubRepositoryPattern, member, number, object, TaskboardError, text } from "./model.ts";
 import type { BoardLocation } from "./storage.ts";
 import { onBoard, sha256, withMilestoneLinksLock } from "./storage.ts";
@@ -392,10 +393,13 @@ export function changeRepository(location: BoardLocation, action: string, input:
   return repositoryRefs(location);
 }
 
+function pushSetting(branch: string, name: string) {
+  return ["config", "--get-all", "branch." + branch + "." + name];
+}
+
 // Use the same destination rules for the status bar and the actual push.
-function repositoryPushTarget(root: string, branch: string) {
-  const setting = (name: string) => {
-    const result = invokeGit(root, ["config", "--get-all", "branch." + branch + "." + name]);
+function configuredPushTarget(branch: string, remotes: string[], remoteSetting: GitResult, mergeSetting: GitResult) {
+  const setting = (result: GitResult) => {
     if (result.code === 1) return undefined;
     const value = result.stdout.trimEnd();
     if (result.code !== 0 || !value || value.includes("\n")) {
@@ -403,49 +407,50 @@ function repositoryPushTarget(root: string, branch: string) {
     }
     return value;
   };
-  const configuredRemote = setting("remote");
-  const merge = setting("merge");
+  const configuredRemote = setting(remoteSetting);
+  const merge = setting(mergeSetting);
   if (Boolean(configuredRemote) !== Boolean(merge)) {
     throw new TaskboardError("GIT_REMOTE_REQUIRED", "Complete the upstream remote and branch configuration before pushing.");
   }
   const remote = configuredRemote ?? "origin";
   const remoteRef = merge ?? "refs/heads/" + branch;
-  if (!git(root, ["remote"]).split(/\r?\n/).includes(remote) || !remoteRef.startsWith("refs/heads/") ||
-      invokeGit(root, ["check-ref-format", remoteRef]).code !== 0) {
-    throw new TaskboardError("GIT_REMOTE_REQUIRED", "Configure a remote branch upstream or an origin remote before pushing.");
+  if (!remotes.includes(remote) || !remoteRef.startsWith("refs/heads/")) {
+    throw invalidPushRef();
   }
   return { remote, remoteRef };
 }
 
-export async function boardGitInfo(location: BoardLocation, signal?: AbortSignal) {
+function invalidPushRef() {
+  return new TaskboardError("GIT_REMOTE_REQUIRED", "Configure a remote branch upstream or an origin remote before pushing.");
+}
+
+function repositoryPushTarget(root: string, branch: string) {
+  const target = configuredPushTarget(branch, git(root, ["remote"]).split(/\r?\n/),
+    invokeGit(root, pushSetting(branch, "remote")), invokeGit(root, pushSetting(branch, "merge")));
+  if (invokeGit(root, ["check-ref-format", target.remoteRef]).code !== 0) throw invalidPushRef();
+  return target;
+}
+
+export async function boardGitInfo(location: BoardLocation, signal?: AbortSignal,
+  run: WatchGitRunner = (cwd, args) => startWatchGit(cwd, args, undefined, signal).result) {
   if (!location.repository || location.repository.bare) return {};
   const root = location.root;
   try {
-    const options = {
-      cwd: root,
-      env: { ...gitEnvironment(), GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" },
-      windowsHide: true,
-      maxBuffer: 64 * 1024 * 1024,
-      signal,
-    };
+    const command = (args: string[]) => run(root, args);
     const value = async (args: string[]) => {
-      try {
-        const { stdout } = await execute("git", args, options);
-        return stdout.trim() || undefined;
-      } catch (error) {
-        if (typeof (error as { code?: unknown }).code !== "number") throw error;
-        return undefined;
-      }
+      const { code, stdout } = await command(args);
+      return code === 0 ? stdout.trim() || undefined : undefined;
     };
     const branchResult = value(["symbolic-ref", "--quiet", "--short", "HEAD"]);
-    const [branch, head, { stdout: remoteList }, user, upstream] = await Promise.all([
+    const [branch, head, remoteResult, user, upstream] = await Promise.all([
       branchResult,
       value(["rev-parse", "--verify", "--quiet", "HEAD"]),
-      execute("git", ["remote"], options),
+      command(["remote"]),
       value(["config", "--get", "user.name"]),
       branchResult.then(branch => branch && value(["config", "--get", "branch." + branch + ".merge"])),
     ]);
-    const remotes = remoteList.split(/\r?\n/).filter(Boolean);
+    if (remoteResult.code !== 0) return { gitError: true };
+    const remotes = remoteResult.stdout.split(/\r?\n/).filter(Boolean);
     const [counts, origin] = await Promise.all([
       branch && head && upstream ? value(["rev-list", "--left-right", "--count", "--end-of-options",
         head + "..." + branch + "@{upstream}"]) : undefined,
@@ -454,8 +459,16 @@ export async function boardGitInfo(location: BoardLocation, signal?: AbortSignal
     let pushTarget: { remote: string; remoteRef: string } | undefined;
     let pushError: string | undefined;
     if (branch && head && remotes.length) {
-      try { pushTarget = repositoryPushTarget(root, branch); }
-      catch { pushError = "destination"; }
+      try {
+        const [remote, merge] = await Promise.all([
+          command(pushSetting(branch, "remote")), command(pushSetting(branch, "merge")),
+        ]);
+        const target = configuredPushTarget(branch, remotes, remote, merge);
+        if ((await command(["check-ref-format", target.remoteRef])).code !== 0) throw invalidPushRef();
+        pushTarget = target;
+      } catch {
+        pushError = "destination";
+      }
     }
     const divergence = /^(\d+)\s+(\d+)$/.exec(counts ?? "");
     return { branch, head, remotes, pushTarget, pushError,

@@ -1,16 +1,25 @@
 import { Worker } from "node:worker_threads";
+import { startWatchGit } from "../cli/watch-git.ts";
+import { stopChildProcess } from "./stop-child-process.ts";
 import { boardWatchRetryMs } from "./board-watch-protocol.ts";
-import type { BoardWatchRequest, BoardWatchUpdate } from "./board-watch-protocol.ts";
+import type { BoardWatchGitResult, BoardWatchRequest, BoardWatchUpdate, BoardWatchWorkerUpdate } from "./board-watch-protocol.ts";
 
-const subscriptions = new Map<number, () => void>();
+const subscriptions = new Map<number, () => Promise<void>>();
+const retiring = new Set<Promise<void>>();
+
+function retire(operation: Promise<void>) {
+  retiring.add(operation);
+  void operation.catch(error => console.warn("Board watch cleanup failed:", error)).finally(() => retiring.delete(operation));
+}
 
 function publish(update: BoardWatchUpdate) {
   process.send?.(update, () => {});
 }
 
-function observe(id: number, project: string) {
+function observe(id: number, project: string, profile?: string) {
   let worker: Worker | undefined;
   let retry: NodeJS.Timeout | undefined;
+  let stopped = false;
 
   function reconnect(reportFailure: boolean) {
     worker = undefined;
@@ -27,7 +36,7 @@ function observe(id: number, project: string) {
         // Snapshots allocate short-lived data on every scan. Keep the young
         // generation small in each isolate while leaving long-lived caches room.
         resourceLimits: { maxYoungGenerationSizeMb: 8 },
-        workerData: { boardWatchProject: project },
+        workerData: { boardWatchProject: project, boardWatchProfile: profile },
       });
     } catch {
       reconnect(true);
@@ -35,8 +44,16 @@ function observe(id: number, project: string) {
     }
     worker = active;
     let startupFailed = false;
-    active.on("message", (message: { snapshot: string; startupFailed?: boolean }) => {
+    active.on("message", (message: BoardWatchWorkerUpdate) => {
+      if ("git" in message) {
+        runGit(active, message);
+        return;
+      }
       if (worker !== active) return;
+      if ("runtime" in message) {
+        publish({ id, runtime: message.runtime });
+        return;
+      }
       startupFailed ||= message.startupFailed === true;
       publish({ id, snapshot: message.snapshot });
     });
@@ -44,31 +61,90 @@ function observe(id: number, project: string) {
       console.warn("Board watch worker failed:", error.message);
     });
     active.once("exit", () => {
-      if (worker === active) reconnect(!startupFailed);
+      if (worker !== active) return;
+      worker = undefined;
+      retire(cancelGit().then(() => {
+        if (!stopped) reconnect(!startupFailed);
+      }));
     });
   }
 
+  const runningGit = new Set<() => Promise<void>>();
+  function runGit(active: Worker, command: Extract<BoardWatchWorkerUpdate, { git: unknown }>) {
+    const { cwd, args } = command;
+    let replied = false;
+    function reply(response: BoardWatchGitResult) {
+      if (replied) return;
+      replied = true;
+      if ("wake" in command) {
+        command.git.postMessage(response);
+        command.git.close();
+        Atomics.store(command.wake, 0, 1);
+        Atomics.notify(command.wake, 0);
+      } else if (worker === active) {
+        active.postMessage({ ...response, git: command.git });
+      }
+    }
+    const failed = (cause: unknown) => {
+      const { message, code, errno, syscall } = cause as NodeJS.ErrnoException;
+      reply({ error: { message, code, errno, syscall } });
+    };
+    if (worker !== active) {
+      failed(new Error("Board watch stopped."));
+      return;
+    }
+    try {
+      const { child, result } = startWatchGit(cwd, args, "overrides" in command ? command.overrides : undefined);
+      const stop = stopChildProcess(child);
+      const closed = new Promise<void>(resolve => child.once("close", () => {
+        runningGit.delete(cancel);
+        resolve();
+      }));
+      const cancel = async () => {
+        failed(new Error("Board watch stopped."));
+        await Promise.all([stop(), closed]);
+      };
+      runningGit.add(cancel);
+      void result.then(value => reply({ result: value }), failed);
+    } catch (error) {
+      failed(error);
+    }
+  }
+
+  async function cancelGit() {
+    await Promise.all([...runningGit].map(cancel => cancel()));
+  }
+
   launch();
-  return () => {
+  return async () => {
+    stopped = true;
     clearTimeout(retry);
     const active = worker;
     worker = undefined;
-    if (active) {
-      active.removeAllListeners("message");
-      void active.terminate();
-    }
+    // The broker owns the Git children even when their worker cannot handle messages.
+    await cancelGit();
+    if (active) void active.terminate();
   };
 }
 
 process.on("message", (data: BoardWatchRequest) => {
   if (data.action === "subscribe") {
-    if (!subscriptions.has(data.id)) subscriptions.set(data.id, observe(data.id, data.project));
+    if (!subscriptions.has(data.id)) subscriptions.set(data.id, observe(data.id, data.project, data.profile));
   } else if (data.action === "unsubscribe") {
-    subscriptions.get(data.id)?.();
+    const stop = subscriptions.get(data.id);
     subscriptions.delete(data.id);
+    if (stop) retire(stop());
   }
 });
 
-// A synchronous read in a worker must not keep the broker alive after its
-// parent disappears.
-process.once("disconnect", () => process.exit(0));
+async function shutdown() {
+  for (const stop of subscriptions.values()) retire(stop());
+  subscriptions.clear();
+  await Promise.allSettled([...retiring]);
+  // A worker blocked in a filesystem call can outlive a termination request.
+  // Once the Git children are reaped, the broker can release all remaining isolates.
+  process.exit(0);
+}
+
+process.once("disconnect", () => void shutdown());
+if (!process.connected) void shutdown();

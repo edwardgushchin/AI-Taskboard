@@ -3,20 +3,21 @@ import type { ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { boardWatchRetryMs } from "./board-watch-protocol.ts";
 import type { BoardWatchRequest, BoardWatchUpdate } from "./board-watch-protocol.ts";
+import type { RuntimeEntry } from "./board-runtime.ts";
 
-type Listener = (snapshot?: string) => void;
+type Listener = (snapshot?: string, runtime?: RuntimeEntry[]) => void;
 
 export class BoardWatchProcess {
   private nextId = 0;
-  private subscriptions = new Map<number, { project: string; receive: Listener }>();
+  private subscriptions = new Map<number, { project: string; profile?: string; receive: Listener }>();
   private child?: ChildProcess;
   private retry?: NodeJS.Timeout;
   private ready = false;
 
-  subscribe(project: string, receive: Listener): () => void {
+  subscribe(project: string, receive: Listener, profile?: string): () => void {
     const id = ++this.nextId;
-    this.subscriptions.set(id, { project, receive });
-    this.send({ action: "subscribe", id, project });
+    this.subscriptions.set(id, { project, profile, receive });
+    this.send({ action: "subscribe", id, project, profile });
     if (!this.child && !this.retry) this.launch();
 
     return () => {
@@ -30,7 +31,7 @@ export class BoardWatchProcess {
       this.ready = false;
       const child = this.child;
       this.child = undefined;
-      child?.kill();
+      if (child?.connected) child.disconnect();
     };
   }
 
@@ -38,7 +39,7 @@ export class BoardWatchProcess {
     const child = this.child;
     if (this.ready && child?.connected) {
       child.send(request, error => {
-        if (error && this.child === child) child.kill();
+        if (error && this.child === child && child.connected) child.disconnect();
       });
     }
   }
@@ -74,14 +75,19 @@ export class BoardWatchProcess {
     this.child = child;
     child.once("spawn", () => {
       if (this.child !== child) {
-        child.kill();
+        if (child.connected) child.disconnect();
         return;
       }
       this.ready = true;
-      for (const [id, { project }] of this.subscriptions) this.send({ action: "subscribe", id, project });
+      for (const [id, { project, profile }] of this.subscriptions) {
+        this.send({ action: "subscribe", id, project, profile });
+      }
     });
-    child.on("message", ({ id, snapshot }: BoardWatchUpdate) => {
-      if (this.child === child) this.subscriptions.get(id)?.receive(snapshot);
+    child.on("message", (update: BoardWatchUpdate) => {
+      if (this.child !== child) return;
+      const receive = this.subscriptions.get(update.id)?.receive;
+      if ("runtime" in update) receive?.(undefined, update.runtime);
+      else receive?.(update.snapshot);
     });
     child.on("error", error => {
       console.warn("Board watch process failed:", error.message);

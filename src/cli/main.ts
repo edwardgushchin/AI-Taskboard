@@ -11,7 +11,7 @@ import { existsSync, readFileSync, watch } from "node:fs";
 import type { FSWatcher, Stats } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { isDeepStrictEqual, parseArgs } from "node:util";
-import { isMainThread, parentPort, workerData } from "node:worker_threads";
+import { isMainThread, MessageChannel, parentPort, receiveMessageOnPort, workerData } from "node:worker_threads";
 import { acceptanceWaitUnchanged, applyAcceptance, cleanAcceptedTask, compareAcceptedTree, inspectReview, inspectReviewDiff, inspectReviewQueue, reopenConflictingReview, reviewDetails, reviewSubmissionIsCurrent, verifyReviewDecision } from "./acceptance.ts";
 import { describeSavedChanges, restoreSavedChanges } from "./saved-changes.ts";
 import {
@@ -26,7 +26,7 @@ import { exists, initializeBoard, locateBoard, onBoard, readBoardSettings, sha25
 import { inheritedLimits, recordPendingLimits, recordSettings } from "./settings-notices.ts";
 import { requireAutoQueue, requireReleaseTurn, updateAutoQueue } from "./auto-queue.ts";
 import type { BoardLocation, BoardStore } from "./storage.ts";
-import { discoverRepository, invokeGit, resolveCommit, scheduleGitMaintenance } from "./git.ts";
+import { discoverRepository, invokeGit, resolveCommit, scheduleGitMaintenance, useWatchGitInvoker, type GitResult } from "./git.ts";
 import { boardGitInfo, changeRepository, createGitHubMilestone, deleteGitHubMilestone, githubMilestones, githubRepository, inspectRepository, manageRepositoryBranches, publishRepository, pushRepositoryBranch, readGitHub, repositoryRefs, setGitHubMilestoneDueDate, updateGitHubMilestone } from "./repository.ts";
 import { previewSubmission, previewTask, submitTask } from "./submission.ts";
 import { boardActor, changeTask, createTask, recordRunLog } from "./tasks.ts";
@@ -45,9 +45,11 @@ import { recoverTestData } from "./test-recovery.ts";
 import { expertContext, expertSkill, listExperts, migrateExperts, readExpert, saveExpert } from "./experts.ts";
 import { approvalRequirements, claimTeamMailNotification, createExpertPlan, expertStagesStatus, planNewTask, reassessExpertPlan, requireApprovalPlan, requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, requireIndependentReviewResults, requireReviewSkillActions, reviewDecisionSequence, sendTeamMessage, taskExpertPhase, teamInbox, updateExpertStage } from "./expert-team.ts";
 import { syncTaskStatusNotices } from "../desktop/manager-history.ts";
-import { syncSettingsNotices } from "../desktop/settings-notices.ts";
-import { cachedTaskLimits, readProfileTaskLimits, savedDefaults } from "../desktop/agent-limits.ts";
+import { reconcileSettingsDefaults, syncSettingsNotices } from "../desktop/settings-notices.ts";
+import { cachedTaskLimits, createAgentSlots, readProfileTaskLimits, savedDefaults } from "../desktop/agent-limits.ts";
 import { deferExecutor, forgetExecutor, linkQueuedExecutor, matchesQueuedExecutor, preserveLegacyFirstLaunch, queueEarlyExecutor, registerRuntime, runtimeEntries } from "../desktop/board-runtime.ts";
+import type { BoardWatchGitReply, BoardWatchGitResult, BoardWatchWorkerUpdate } from "../desktop/board-watch-protocol.ts";
+import type { WatchGitRunner } from "./watch-git.ts";
 import { migrateSharedBoard, migrateSharedBoardChat, sharedBoardRequest } from "./shared-board.ts";
 import { drainSharedQueue, runSharedCard } from "./shared-board-run.ts";
 
@@ -471,7 +473,8 @@ function changeTags(store: BoardStore, task: Task, input: Record<string, unknown
   store.saveIndex();
   return updated;
 }
-async function watchBoard(location: BoardLocation, compact: boolean, publish: (snapshot: string) => void) {
+async function watchBoard(location: BoardLocation, compact: boolean, publish: (snapshot: string) => void,
+  runGit?: WatchGitRunner, refreshRuntime?: () => void) {
   const cards = new Map<string, CachedCard>();
   const cleanedTasks = new Set<string>();
   let nextCleanup = 0;
@@ -533,7 +536,7 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
   async function refreshGitInfo() {
     gitPending = true;
     gitChanged = false;
-    gitInfo = await boardGitInfo(location, gitWork.signal);
+    gitInfo = await boardGitInfo(location, gitWork.signal, runGit);
     // Reconcile inputs outside the watched directories, such as included Git config files.
     nextGitRefresh = Date.now() + (gitWatched && !gitInfo.gitError ? 10_000 : 4000);
     gitPending = false;
@@ -557,6 +560,7 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
       publish(current);
       previous = current;
     }
+    refreshRuntime?.();
   };
   const schedule = (gitEvent: boolean) => {
     gitChanged ||= gitEvent;
@@ -603,7 +607,8 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
     await refreshGitInfo();
     previous = JSON.stringify({ ...first, data: { ...first.data, gitInfo } });
     publish(previous);
-    observe(location.directory, name => name === "board.json");
+    refreshRuntime?.();
+    observe(location.directory, name => name === "board.json" || Boolean(refreshRuntime && name === "runtime.json"));
     observe(join(location.directory, "tasks"), name => /^T-[0-9]{4,}\.json$/.test(name));
     interval = setInterval(refresh, 1500, true);
     if (gitChanged) schedule(true);
@@ -1743,21 +1748,76 @@ async function main() {
   }
 }
 
-async function watchInWorker(port: NonNullable<typeof parentPort>, project: string) {
+async function watchInWorker(port: NonNullable<typeof parentPort>, project: string, profile?: string) {
+  const publish = (update: BoardWatchWorkerUpdate) => port.postMessage(update);
+  useWatchGitInvoker((cwd, args, overrides = {}) => {
+    const { port1, port2 } = new MessageChannel();
+    const wake = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+    try {
+      const update: BoardWatchWorkerUpdate = { git: port2, cwd, args, wake, overrides };
+      port.postMessage(update, [port2]);
+      // Keep existing synchronous storage and maintenance APIs inside this isolate.
+      while (Atomics.load(wake, 0) === 0) Atomics.wait(wake, 0, 0);
+      const reply: BoardWatchGitResult = receiveMessageOnPort(port1)?.message;
+      if (!reply) throw new Error("Git watcher command did not reply.");
+      if ("error" in reply) throw Object.assign(new Error(reply.error.message), reply.error);
+      return reply.result;
+    } finally {
+      port1.close();
+    }
+  });
+  const pending = new Map<number, { resolve: (result: GitResult) => void; reject: (error: Error) => void }>();
+  let git = 0;
+  function receive(reply: BoardWatchGitReply) {
+    const command = pending.get(reply.git);
+    if (!command) return;
+    pending.delete(reply.git);
+    if ("result" in reply) command.resolve(reply.result);
+    else command.reject(Object.assign(new Error(reply.error.message), reply.error));
+  }
+  const runGit: WatchGitRunner = (cwd, args) => new Promise((resolve, reject) => {
+    const id = ++git;
+    pending.set(id, { resolve, reject });
+    publish({ git: id, cwd, args });
+  });
+  port.on("message", receive);
   try {
     const location = locateBoard(project);
     if (location.root !== project) {
       throw new TaskboardError("BOARD_NOT_FOUND", "The subscribed project no longer contains this board.");
     }
-    await watchBoard(location, true, snapshot => port.postMessage({ snapshot }));
+    const slots = createAgentSlots(true);
+    const preference = readProfileTaskLimits(profile);
+    if (preference) slots.configure(preference.limits, preference.savedAt);
+    const syncSettingsDefaults = reconcileSettingsDefaults(project, error => console.warn("Could not synchronize manager settings.", project, error));
+    let initialized = false;
+    let previous: ReturnType<typeof runtimeEntries> | undefined;
+    const refreshRuntime = () => {
+      try {
+        if (!initialized) {
+          slots.remember(project);
+          initialized = true;
+        }
+        const entries = runtimeEntries(project);
+        if (!isDeepStrictEqual(previous, entries)) {
+          previous = entries;
+          publish({ runtime: entries });
+        }
+        syncSettingsDefaults(cachedTaskLimits(entries) ?? slots.limits, entries);
+      } catch (error) {
+        console.warn("Could not read board runtime.", project, error);
+      }
+    };
+    await watchBoard(location, true, snapshot => publish({ snapshot }), runGit, refreshRuntime);
   } catch (error) {
     const snapshot = JSON.stringify({ ok: false, error: describe(error) });
-    port.postMessage({ snapshot, startupFailed: true });
+    publish({ snapshot, startupFailed: true });
+    port.off("message", receive);
   }
 }
 
 if (isMainThread) {
   void main().catch(fail);
 } else if (parentPort && typeof workerData?.boardWatchProject === "string") {
-  void watchInWorker(parentPort, workerData.boardWatchProject);
+  void watchInWorker(parentPort, workerData.boardWatchProject, workerData.boardWatchProfile);
 }
