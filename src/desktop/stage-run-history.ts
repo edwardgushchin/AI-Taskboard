@@ -155,14 +155,16 @@ export function readStageRunHistory(project: string, id: string) {
     for (const file of active.keys()) {
       if (dirname(file) === path) saved.set(file, true);
     }
-    const attempts: RunActivity[][] = [];
+    const attempts: { file: string; start: string; items: RunActivity[] }[] = [];
     for (const [file, originalListed] of saved) {
       const items = readAttempt(file, originalListed);
-      if (items) attempts.push(items);
+      if (items) {
+        attempts.push({ file, start: items.find(item => item.at)?.at ?? "", items });
+      }
     }
-    const start = (items: RunActivity[]) => items.find(item => item.at)?.at ?? "";
-    attempts.sort((left, right) => start(left).localeCompare(start(right)));
-    history[phase] = attempts.flat();
+    // The canonical JSON path identifies the same attempt in all storage states.
+    attempts.sort((left, right) => left.start.localeCompare(right.start) || left.file.localeCompare(right.file, "en"));
+    history[phase] = attempts.flatMap(attempt => attempt.items);
   }
   return history;
 }

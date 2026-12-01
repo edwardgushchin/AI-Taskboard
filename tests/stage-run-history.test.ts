@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import fs from "node:fs";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -12,6 +14,55 @@ import type { RunActivity } from "../src/cli/model.ts";
 import { withRuntimeLock } from "../src/cli/storage.ts";
 import { compactStageRunHistory } from "../src/desktop/stage-run-compaction.ts";
 import { readStageRunHistory, stageRunJournal } from "../src/desktop/stage-run-history.ts";
+
+test("tied and undated attempts keep their order when a publication changes the directory order", async t => {
+  const project = mkdtempSync(join(tmpdir(), "taskboard-stage-history-"));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  const id = "T-0001";
+  const sessions = ["00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002"];
+  const readDirectory = fs.readdirSync;
+  const listing = t.mock.method(fs, "readdirSync", (...args: Parameters<typeof readDirectory>) => {
+    const entries = readDirectory(...args);
+    const path = args[0];
+    if (typeof path === "string" && path.startsWith(project) && entries.some(entry => String(entry).endsWith(".gz"))) {
+      return entries.toReversed();
+    }
+    return entries;
+  });
+  syncBuiltinESMExports();
+  try {
+    for (const phase of ["work", "review"] as const) {
+      const folder = join(project, ".tasks", "stage-run-history", id, phase);
+      mkdirSync(folder, { recursive: true });
+      for (const session of sessions) {
+        const item: RunActivity = {
+          id: session,
+          threadId: session,
+          type: "agentMessage",
+          title: "Attempt",
+          text: "  строка\r\n",
+          status: "completed",
+        };
+        if (phase === "review") item.at = "2026-11-30T00:00:00.000Z";
+        writeFileSync(join(folder, session + ".json"), JSON.stringify([item]));
+      }
+    }
+    const before = readStageRunHistory(project, id);
+    assert.deepEqual(before.work.map(item => item.id), sessions);
+    assert.deepEqual(before.review.map(item => item.id), sessions);
+    for (const phase of ["work", "review"] as const) {
+      const original = join(project, ".tasks", "stage-run-history", id, phase, sessions[0] + ".json");
+      writeFileSync(original + ".gz", gzipSync(readFileSync(original)));
+    }
+    assert.deepEqual(readStageRunHistory(project, id), before);
+    await compactStageRunHistory(project);
+    assert.deepEqual(readStageRunHistory(project, id), before);
+    assert.ok(listing.mock.callCount() >= 6);
+  } finally {
+    listing.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
 
 test("a reconciliation keeps an open writer and compresses its exact history after close", async t => {
   const project = mkdtempSync(join(tmpdir(), "taskboard-stage-history-"));
