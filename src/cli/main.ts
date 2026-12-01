@@ -1067,7 +1067,7 @@ function run(
       decisionTiming = { lockWaitMs, verificationMs: Math.round(performance.now() - verificationStarted) };
       if (command === "request-changes" && mode !== "human" && input.actor === (usesIndependentReviewer(mode) ? "reviewer" : mode)) {
         requireExpertPlan(task, "review");
-        if (usesIndependentReviewer(mode)) requireIndependentReviewResults(task, targetHead, input.reviewAttempt);
+        if (usesIndependentReviewer(mode)) requireIndependentReviewResults(task, targetHead, input.reviewAttempt, store.index.settings);
         else requireExpertResults(task, "review", targetHead);
       }
       if (reviewerReport) {
@@ -1076,7 +1076,7 @@ function run(
         if (command === "review-approve") {
           requireCurrentExpertPlan(task);
           requireExpertPlan(task, "review");
-          requireIndependentReviewResults(task, targetHead, input.reviewAttempt);
+          requireIndependentReviewResults(task, targetHead, input.reviewAttempt, store.index.settings);
           const evidence = input.evidence;
           if (!Array.isArray(evidence) || !evidence.length || evidence.length !== task.criteria.length ||
               evidence.some(entry => typeof entry !== "string" || !entry.trim())) {

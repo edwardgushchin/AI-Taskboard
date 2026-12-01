@@ -1008,7 +1008,7 @@ for (const mode of ["reviewer", "manager"] as const) {
     const reviewing = phaseStageReporter(f.root, "review", mode === "reviewer" ? task.id : undefined, null);
     const reviewerId = mode + "-thread";
     const reviewAttempt = { agentId: reviewerId, sessionId: reviewing.sessionId };
-    if (mode === "reviewer") registerReviewSkillAttempt(f.root, task.id, null, reviewAttempt);
+    if (mode === "reviewer") registerReviewSkillAttempt(f.root, task.id, submitted.revision, null, reviewAttempt);
     if (mode === "manager") {
       observe(reviewing, reviewerId, { ...action("task_review", { id: "other" }, "read-other"), server: "ai_taskboard" }, reviewerId);
       await errorCode(reviewing.verify({ ...decision, id: task.id }), "REVIEW_REQUIRED");
@@ -1024,7 +1024,7 @@ for (const mode of ["reviewer", "manager"] as const) {
       await errorCode(callCli(f.root, [finish, task.id], decision), "SKILL_USE_REQUIRED");
       const rerun = phaseStageReporter(f.root, "review", task.id, null);
       const currentAttempt = { agentId: reviewerId, sessionId: rerun.sessionId };
-      registerReviewSkillAttempt(f.root, task.id, null, currentAttempt);
+      registerReviewSkillAttempt(f.root, task.id, submitted.revision, null, currentAttempt);
       await errorCode(callCli(f.root, [finish, task.id], { ...decision, reviewAttempt }), "SKILL_USE_REQUIRED");
       await errorCode(callCli(f.root, [finish, task.id], { ...decision, reviewAttempt: currentAttempt }), "SKILL_USE_REQUIRED");
       await errorCode(callCli(f.root, ["request-changes", task.id], {
@@ -1034,8 +1034,23 @@ for (const mode of ["reviewer", "manager"] as const) {
       begin(rerun, reviewerId, repeated, reviewerId);
       observe(rerun, reviewerId, repeated, reviewerId);
       assert.ok((await rerun.verify({ revision: submitted.revision })).ok);
-      await ready(finish, { ...decision, reviewAttempt: currentAttempt }, task.id);
-      await ready(finish, { ...decision, reviewAttempt: currentAttempt }, task.id);
+      const tagged = await ready<Task>("update", { revision: submitted.revision, tags: ["reviewed"] }, task.id);
+      assert.throws(() => registerReviewSkillAttempt(f.root, task.id, submitted.revision, null, reviewAttempt), {
+        code: "REVISION_CONFLICT",
+      });
+      await errorCode(callCli(f.root, [finish, task.id], { ...decision, reviewAttempt: currentAttempt }), "REVISION_CONFLICT");
+      const freshDecision = { ...decision, revision: tagged.revision };
+      await errorCode(callCli(f.root, [finish, task.id], { ...freshDecision, reviewAttempt }), "SKILL_USE_REQUIRED");
+      await ready(finish, { ...freshDecision, reviewAttempt: currentAttempt }, task.id);
+      await ready(finish, { ...freshDecision, reviewAttempt: currentAttempt }, task.id);
+      const renamed = await ready<Task>("update", { revision: tagged.revision, title: "Changed review title" }, task.id);
+      await errorCode(callCli(f.root, [finish, task.id], {
+        ...freshDecision, revision: renamed.revision, reviewAttempt: currentAttempt,
+      }), "EXPERT_PLAN_STALE");
+      await errorCode(callCli(f.root, ["request-changes", task.id], {
+        ...freshDecision, revision: renamed.revision, actor: "reviewer",
+        reason: "Invalid reuse after changing the brief", reviewAttempt: currentAttempt,
+      }), "SKILL_USE_REQUIRED");
     } else {
       await ready(finish, { ...decision, ...actor }, task.id);
     }

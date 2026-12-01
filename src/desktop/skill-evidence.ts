@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { locateBoard, onBoard } from "../cli/storage.ts";
 import { requireRevision, requireState, TaskboardError } from "../cli/model.ts";
 import type { ReviewSkillAttempt, SkillCheck, Task, TaskEvent } from "../cli/model.ts";
-import { skillProofScope, stageEpoch } from "../cli/expert-team.ts";
+import { reviewSkillBinding, skillProofScope, stageEpoch } from "../cli/expert-team.ts";
 import { verifyReviewDecision } from "../cli/acceptance.ts";
 import { cliFailure } from "./cli.ts";
 import type { RpcMessage } from "./codex-rpc.ts";
@@ -14,16 +14,17 @@ type EvidenceItem = { id: string; type: string; status?: string; command?: strin
 type Completion = { item: EvidenceItem; at: number };
 type Observed = { startedAt?: number; completion?: Completion };
 
-export function registerReviewSkillAttempt(project: string, id: string, targetHead: string | null, attempt: ReviewSkillAttempt) {
+export function registerReviewSkillAttempt(project: string, id: string, revision: number, targetHead: string | null, attempt: ReviewSkillAttempt) {
   onBoard(locateBoard(project), store => {
     const task = store.card(id);
     requireState(task, ["review"]);
+    requireRevision(task, revision, true);
     verifyReviewDecision(store, task, targetHead);
     const event: TaskEvent = {
       at: new Date().toISOString(),
       action: "expert-review-attempt",
       actor: "reviewer",
-      expertReviewAttempt: { ...attempt, revision: task.revision, targetHead },
+      expertReviewAttempt: { ...attempt, revision, targetHead, binding: reviewSkillBinding(task, store.index.settings) },
     };
     store.save({ ...task, history: [...task.history, event] });
   });
