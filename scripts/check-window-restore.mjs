@@ -13,6 +13,7 @@ const sourceUrl = new URL("../src/desktop/main.ts", import.meta.url);
 const root = fileURLToPath(new URL("../", import.meta.url));
 const baseline = "20db2f9a7745e068e4729c7197bca3ff307a9fc3";
 const pilot = process.argv.includes("--pilot");
+const sampleOption = process.argv.indexOf("--sample");
 const phases = pilot ? [["current", "1", "0"]] : [];
 if (!pilot) {
   for (let repeat = 0; repeat < 3; repeat++) {
@@ -22,7 +23,11 @@ if (!pilot) {
     }
   }
 }
-const { scratch } = await electronCheck(import.meta.url, "window-restore", 180_000, phases);
+const requested = process.argv.slice(sampleOption + 1, sampleOption + 4);
+const selectedPhases = sampleOption === -1 ? phases : phases.filter(phase =>
+  phase.every((value, index) => value === requested[index]));
+assert.ok(selectedPhases.length, "Use --sample <base|current> <1|3> <0|1|2>.");
+const { scratch } = await electronCheck(import.meta.url, "window-restore", 240_000, selectedPhases);
 const [version, count, repeat] = process.argv.slice(-3);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow } = require("electron");
@@ -65,6 +70,9 @@ globalThis.windowRestoreCheck = {
     }
     window.webContents.once("did-start-loading", () => mark("html-start"));
     window.webContents.once("did-finish-load", () => mark("html-finish"));
+    window.webContents.on("did-fail-load", (_event, code, description, _url, mainFrame) => {
+      if (mainFrame) mark("html-failed", { code, description });
+    });
   },
 };
 
@@ -109,7 +117,7 @@ source = source.replaceAll("import.meta.url", JSON.stringify(sourceUrl.href))
 const entry = join(profile, "instrumented-main.mjs");
 
 async function wait(predicate, description) {
-  const deadline = performance.now() + 110_000;
+  const deadline = performance.now() + 150_000;
   while (!await predicate()) {
     assert.ok(performance.now() < deadline, "Timed out: " + description);
     await delay(15);
@@ -119,7 +127,11 @@ async function wait(predicate, description) {
 const visibleCard = 'Boolean(document.querySelector(".task-card")?.textContent.includes("Startup fixture"))';
 async function measure(state, mode) {
   const { window } = state;
-  await wait(() => events.some(({ event }) => event === "html-finish"), "HTML");
+  await wait(() => {
+    const failed = events.find(({ event }) => event === "html-failed");
+    assert.equal(failed, undefined, "Main-frame navigation failed: " + JSON.stringify(events));
+    return events.some(({ event }) => event === "html-finish");
+  }, "HTML");
   await wait(() => window.webContents.executeJavaScript(visibleCard), "first rendered fixture card");
   mark("active-rendered", { tab: basename(state.active.project) });
   assert.equal(state.active.project, selected);
