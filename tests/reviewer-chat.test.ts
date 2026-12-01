@@ -1,10 +1,242 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { fork } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, statSync } from "node:fs";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { DatabaseSync } from "node:sqlite";
+import { test, type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
 import type { RunActivity } from "../src/cli/model.ts";
 import { readReviewerChat, readReviewerChatPage, withReviewerChat } from "../src/desktop/reviewer-chat.ts";
+import { reclaimReviewerChats, reclaimScratchDirectory } from "../src/desktop/reviewer-chat-reclaim.ts";
+import type { ReclaimRequest } from "../src/desktop/reviewer-chat-reclaim.ts";
+
+function chatFile(project: string, id: string) {
+  return join(project, ".tasks", "reviewer-chat", id + ".sqlite");
+}
+
+function sqliteMetrics(file: string) {
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    return {
+      bytes: statSync(file).size,
+      pageSize: Number(db.prepare("PRAGMA page_size").get()?.page_size),
+      freePages: Number(db.prepare("PRAGMA freelist_count").get()?.freelist_count),
+      integrity: db.prepare("PRAGMA integrity_check").get()?.integrity_check,
+    };
+  } finally {
+    db.close();
+  }
+}
+
+async function replaceStreamOutput(t: TestContext, project: string, id: string, submissionSequence: number) {
+  const file = chatFile(project, id);
+  const item = { id: "check", type: "commandExecution", title: "Check", text: "Short final output", status: "completed" };
+  const measured = await withReviewerChat(project, id, () => {}, async publish => {
+    const start = performance.now();
+    publish([{ ...item, status: "inProgress", text: "x".repeat(8 * 1024 * 1024) }]);
+    t.mock.timers.tick(250);
+    const growMs = performance.now() - start;
+    const growth = sqliteMetrics(file);
+    const replacement = performance.now();
+    publish([item]);
+    t.mock.timers.tick(250);
+    return { growth, growMs, shrinkMs: performance.now() - replacement };
+  }, undefined, submissionSequence, () => ({ summary: "Checked", findings: [], evidence: [], needsHuman: false }), 0);
+  return { ...measured, afterWrite: sqliteMetrics(file) };
+}
+
+test("shortening streamed output frees SQLite pages without truncating the file during the write", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const project = await mkdtemp(join(tmpdir(), "taskboard-reviewer-chat-"));
+  t.after(() => rm(project, { recursive: true, force: true }));
+  await mkdir(join(project, ".tasks"));
+  const measured = await replaceStreamOutput(t, project, "T-0042", 1);
+  assert.equal(measured.afterWrite.bytes, measured.growth.bytes);
+  assert.ok(measured.afterWrite.freePages - measured.growth.freePages > 1_000);
+  assert.equal(measured.afterWrite.integrity, "ok");
+  t.diagnostic(JSON.stringify({ baseline: measured }));
+});
+
+test("reclaim scans completed attempts, skips open transactions and preserves paginated mixed history", { timeout: 120_000 }, async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const project = await mkdtemp(join(tmpdir(), "taskboard-reviewer-chat-"));
+  t.after(() => rm(project, { recursive: true, force: true }));
+  await mkdir(join(project, ".tasks"));
+  const finished = "T-0042";
+  const writing = "T-0043";
+  const reading = "T-0044";
+  const baseline = await replaceStreamOutput(t, project, finished, 1);
+  await replaceStreamOutput(t, project, finished, 2);
+  const legacy = { id: "legacy", at: new Date(0).toISOString(), items: [], durationMs: 5 };
+  await writeFile(join(project, ".tasks", "reviewer-chat", finished + ".json"), JSON.stringify([legacy]));
+  const retained = { id: "retained", type: "agentMessage", title: "", text: "retained".repeat(32_768), status: "completed" };
+  for (let index = 0; index < 9; index++) {
+    await withReviewerChat(project, finished, () => {}, async publish => {
+      if (index === 0) publish([retained]);
+    }, undefined, index + 3, undefined, 1_000 + index);
+  }
+  await assert.rejects(withReviewerChat(project, finished, () => {}, async () => {
+    throw new Error("interrupted by the operator");
+  }, () => true, 12, undefined, 2_000));
+  await replaceStreamOutput(t, project, writing, 1);
+  await replaceStreamOutput(t, project, reading, 1);
+  const busy = new DatabaseSync(chatFile(project, writing));
+  const reader = new DatabaseSync(chatFile(project, reading));
+  const start = performance.now();
+  try {
+    busy.exec("BEGIN IMMEDIATE");
+    reader.exec("BEGIN");
+    const firstRead = reader.prepare("SELECT id FROM attempts").get();
+    assert.deepEqual(await reclaimReviewerChats(project), { reclaimed: 1, deferred: 2, errors: [] });
+    assert.deepEqual(reader.prepare("SELECT id FROM attempts").get(), firstRead);
+  } finally {
+    reader.close();
+    busy.close();
+  }
+  const firstPassMs = performance.now() - start;
+  const compacted = sqliteMetrics(chatFile(project, finished));
+  assert.ok(compacted.bytes < baseline.afterWrite.bytes);
+  assert.equal(compacted.freePages, 0);
+  assert.equal(compacted.integrity, "ok");
+  const history = readReviewerChat(project, finished);
+  assert.deepEqual(history.map(attempt => attempt.submissionSequence), [undefined, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+  assert.deepEqual(history[0], legacy);
+  assert.equal(history[1]?.report?.summary, "Checked");
+  assert.equal(history[2]?.items[0]?.text, "Short final output");
+  assert.deepEqual(history[3]?.items, [retained]);
+  assert.equal(history.at(-1)?.interrupted, true);
+  const page = readReviewerChatPage(project, finished);
+  assert.ok(page.before);
+  assert.deepEqual(page.attempts, history.slice(-10));
+  assert.deepEqual(readReviewerChatPage(project, finished, page.before).attempts, history.slice(0, -10));
+  assert.ok(sqliteMetrics(chatFile(project, writing)).freePages > 1_000);
+  assert.ok(sqliteMetrics(chatFile(project, reading)).freePages > 1_000);
+  assert.deepEqual(await reclaimReviewerChats(project), { reclaimed: 2, deferred: 0, errors: [] });
+  assert.deepEqual(await reclaimReviewerChats(project), { reclaimed: 0, deferred: 0, errors: [] });
+  const reclaimed = [writing, reading].map(id => sqliteMetrics(chatFile(project, id)));
+  for (const metrics of reclaimed) {
+    assert.equal(metrics.freePages, 0);
+    assert.equal(metrics.integrity, "ok");
+  }
+  assert.deepEqual(await readdir(join(project, ".tasks", reclaimScratchDirectory)), [".lock.sqlite"]);
+  t.diagnostic(JSON.stringify({ archived: { baseline, compacted, firstPassMs, reclaimed } }));
+});
+
+test("a same-chat writer saves while the compacted image awaits publication", { timeout: 120_000 }, async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const project = await mkdtemp(join(tmpdir(), "taskboard-reviewer-chat-"));
+  t.after(() => rm(project, { recursive: true, force: true }));
+  await mkdir(join(project, ".tasks"));
+  const id = "T-0042";
+  const scratch = join(project, ".tasks", reclaimScratchDirectory);
+  const samples = [];
+  for (let cycle = 0; cycle < 3; cycle++) {
+    const idle = await replaceStreamOutput(t, project, id, cycle * 2 + 1);
+    let concurrent: ReturnType<typeof replaceStreamOutput> | undefined;
+    const start = performance.now();
+    const pass = await reclaimReviewerChats(project, {
+      canContinue: () => {
+        if (existsSync(join(scratch, "compact.sqlite"))) {
+          concurrent = replaceStreamOutput(t, project, id, cycle * 2 + 2);
+        }
+        return true;
+      },
+    });
+    const firstPassMs = performance.now() - start;
+    assert.deepEqual(pass, { reclaimed: 0, deferred: 1, errors: [] });
+    assert.ok(concurrent);
+    const during = await concurrent;
+    assert.ok(during.afterWrite.freePages > 1_000);
+    assert.equal(readReviewerChat(project, id).length, (cycle + 1) * 2);
+    const retryStarted = performance.now();
+    assert.deepEqual(await reclaimReviewerChats(project), { reclaimed: 1, deferred: 0, errors: [] });
+    const retryMs = performance.now() - retryStarted;
+    const compacted = sqliteMetrics(chatFile(project, id));
+    assert.ok(compacted.bytes < during.afterWrite.bytes);
+    assert.equal(compacted.integrity, "ok");
+    assert.equal(compacted.freePages, 0);
+    assert.deepEqual(await readdir(scratch), [".lock.sqlite"]);
+    samples.push({ idle, during, firstPassMs, retryMs, compacted });
+  }
+  t.diagnostic(JSON.stringify({ writerDuringPublication: samples }));
+});
+
+test("low free space, cooperative cancellation and process death leave a safe retry", { timeout: 120_000 }, async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const project = await mkdtemp(join(tmpdir(), "taskboard-reviewer-chat-"));
+  t.after(() => rm(project, { recursive: true, force: true }));
+  const board = join(project, ".tasks");
+  const scratch = join(board, reclaimScratchDirectory);
+  await mkdir(board);
+  const id = "T-0042";
+  const before = await replaceStreamOutput(t, project, id, 1);
+  assert.deepEqual(await reclaimReviewerChats(project, { reserveBytes: 2n ** 100n }),
+    { reclaimed: 0, deferred: 1, errors: [] });
+  assert.deepEqual(sqliteMetrics(chatFile(project, id)), before.afterWrite);
+  assert.deepEqual(await readdir(scratch), [".lock.sqlite"]);
+  let stoppedAfterPreparation = false;
+  await reclaimReviewerChats(project, {
+    canContinue: () => {
+      stoppedAfterPreparation = existsSync(join(scratch, "compact.sqlite"));
+      return !stoppedAfterPreparation;
+    },
+  });
+  assert.ok(stoppedAfterPreparation);
+  assert.deepEqual(sqliteMetrics(chatFile(project, id)), before.afterWrite);
+  assert.deepEqual(await readdir(scratch), [".lock.sqlite"]);
+
+  assert.deepEqual(await reclaimReviewerChats(project, {
+    canContinue: () => {
+      if (existsSync(join(scratch, "compact.sqlite"))) {
+        const db = new DatabaseSync(chatFile(project, id));
+        try {
+          db.exec("PRAGMA user_version=17");
+        } finally {
+          db.close();
+        }
+      }
+      return true;
+    },
+  }), { reclaimed: 0, deferred: 1, errors: [] });
+  assert.deepEqual(sqliteMetrics(chatFile(project, id)), before.afterWrite);
+
+  const module = new URL("../src/desktop/reviewer-chat-reclaim-worker.ts", import.meta.url);
+  const child = fork(fileURLToPath(module), [board, "0"], {
+    execArgv: [],
+    env: process.versions.electron ? { ...process.env, ELECTRON_RUN_AS_NODE: "1" } : process.env,
+    stdio: ["ignore", "ignore", "ignore", "ipc"],
+    windowsHide: true,
+  });
+  const closed = once(child, "close");
+  t.after(async () => {
+    child.kill();
+    await closed;
+  });
+  let killedAfterPreparation = false;
+  child.on("message", (message: ReclaimRequest) => {
+    if (message.action === "inspect") child.send("proceed");
+    if (message.action === "publish") killedAfterPreparation = child.kill("SIGKILL");
+  });
+  const [, signal] = await closed;
+  assert.ok(killedAfterPreparation);
+  assert.equal(signal, "SIGKILL");
+  assert.ok(existsSync(join(scratch, "source.sqlite")));
+  assert.ok(existsSync(join(scratch, "compact.sqlite")));
+  assert.deepEqual(sqliteMetrics(chatFile(project, id)), before.afterWrite);
+  assert.deepEqual(await reclaimReviewerChats(project), { reclaimed: 1, deferred: 0, errors: [] });
+  assert.deepEqual(await readdir(scratch), [".lock.sqlite"]);
+  assert.equal(sqliteMetrics(chatFile(project, id)).integrity, "ok");
+  const db = new DatabaseSync(chatFile(project, id), { readOnly: true });
+  try {
+    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 17);
+  } finally {
+    db.close();
+  }
+  t.diagnostic("Low space, cancellation and a stale copy left the original intact; restart cleaned both images after SIGKILL.");
+});
 
 test("reviewer chat displays the active attempt and retains every success and failure after it ends", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
