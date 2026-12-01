@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { defaultCodexDailyResetTime } from "../cli/model.ts";
+import { defaultCodexDailyResetTime, TaskboardError } from "../cli/model.ts";
 import { directory, exists, readJson, withLock, writeJson } from "../cli/storage.ts";
 import type { TaskUsageRole, TokenUsageReport } from "../cli/token-usage.ts";
 import { uncachedTokens, type ConfirmedTurnUsage } from "./codex-token-usage.ts";
@@ -24,8 +24,35 @@ function dayPath(project: string, at: number) {
   return join(project, ".tasks", "codex-daily-usage", key + ".json");
 }
 
+function isChargeKey(key: string) {
+  if (!key.startsWith('["')) return false;
+  try {
+    const parts: unknown = JSON.parse(key);
+    // Thread lookup and charge replay use the exact key written by JSON.stringify.
+    return Array.isArray(parts) && parts.length === 2 && parts.every(part => typeof part === "string") &&
+      JSON.stringify(parts) === key;
+  } catch {
+    return false;
+  }
+}
+
 function readCharges(path: string): Record<string, Charge> {
-  return exists(path) ? readJson(path) as Record<string, Charge> : {};
+  if (!exists(path)) return {};
+  const journal = readJson(path) as Record<string, Charge> | null;
+  const unsupported = (detail = "") => new TaskboardError("UNSUPPORTED_USAGE_JOURNAL",
+    "Unsupported Codex usage journal format in " + path + "." + detail);
+  if (!journal || typeof journal !== "object" || Array.isArray(journal)) throw unsupported();
+  for (const key in journal) {
+    if (!isChargeKey(key)) throw unsupported(" Expected a JSON pair of thread and turn IDs as the charge key.");
+    const charge = journal[key];
+    if (!charge || !Number.isSafeInteger(charge.completedAt) ||
+        (charge.commonAt !== undefined && !Number.isFinite(charge.commonAt)) ||
+        (charge.profile !== undefined && typeof charge.profile !== "string") ||
+        (charge.tokens !== null && (!Number.isSafeInteger(charge.tokens) || charge.tokens < 0))) {
+      throw unsupported();
+    }
+  }
+  return journal;
 }
 
 export function commonChargeTime(at: number, deliveryTime?: number) {
@@ -328,12 +355,22 @@ export class BoardCodexUsage {
   hasRecordedThread(threadId: string, now: number) {
     const { startsAt, resetsAt } = dailyWindow(now);
     const prefix = "[" + JSON.stringify(threadId);
+    let recorded = false;
+    let unverified: Error | undefined;
     for (const path of new Set([dayPath(this.project, startsAt), dayPath(this.project, resetsAt - 1)])) {
       for (const [key, charge] of Object.entries(readCharges(path))) {
         if (key.startsWith(prefix + ",") && this.includesProfile(charge.profile) &&
-            charge.completedAt >= startsAt && charge.completedAt < resetsAt) return true;
+            charge.completedAt >= startsAt && charge.completedAt < resetsAt) {
+          recorded = true;
+          if (charge.tokens === null) {
+            unverified ??= new TaskboardError("UNVERIFIED_USAGE_CHARGE",
+              "Cannot verify the Codex usage charge " + key + " in " + path + ".");
+          }
+        }
       }
     }
+    if (unverified) return { unverified };
+    if (recorded) return true;
     if (!this.initialized && !exists(this.path) && !exists(join(this.folder, "live.json"))) return false;
     const profile = this.profile ?? null;
     return this.database(db => Boolean(db.prepare(`

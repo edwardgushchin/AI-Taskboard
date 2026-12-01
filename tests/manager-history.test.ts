@@ -7,15 +7,16 @@ import { execFileSync } from "node:child_process";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import type { BoardActivity } from "../src/desktop/codex-chat.ts";
-import { initializeBoard, writeJson } from "../src/cli/storage.ts";
+import { initializeBoard, withRuntimeLock, writeJson } from "../src/cli/storage.ts";
 import { sweepArchives } from "../src/cli/archive.ts";
 import { createTask } from "../src/cli/tasks.ts";
 import { statusNotice } from "../src/cli/task-messages.ts";
 import type { Task } from "../src/cli/model.ts";
-import { goalActivityItems, hasManagerImageView, managerChatItems, managerUnread, managerUnreadSnapshot, managerWorkItems, normalizeManagerUnread, readManagerDialogue, readManagerHistory, readManagerMessages, readManagerProviderHistory, readManagerView, saveManagerHistory } from "../src/desktop/manager-history.ts";
+import { goalActivityItems, hasManagerImageView, managerChatItems, managerUnread, managerUnreadSnapshot, managerWorkItems, readManagerDialogue, readManagerHistory, readManagerMessages, readManagerProviderHistory, readManagerView, saveManagerHistory } from "../src/desktop/manager-history.ts";
 import { readReviewReports, saveReviewReports } from "../src/desktop/review-history.ts";
 import type { ReviewedSubmission } from "../src/desktop/board-actions.ts";
 import { backgroundDialogueHistory, backgroundGoalHistory } from "../src/desktop/goal-history-background.ts";
+import { backgroundManagerUnread } from "../src/desktop/manager-unread-background.ts";
 
 function fixture(t: import("node:test").TestContext) {
   const project = mkdtempSync(join(tmpdir(), "ai-taskboard-local-history-"));
@@ -37,6 +38,7 @@ test("saved manager views authorize exact completed paths only on their board", 
     viewed("failed.png", "failed"),
     viewed("mentioned.png", "completed", "agentMessage"),
   ] });
+  writeFileSync(join(project, ".tasks", "manager-chat", (started + 100) + "-" + randomUUID() + ".json"), "{");
   saveManagerHistory(project, started + 1, randomUUID(), { lane: "work", goalId: randomUUID(),
     items: [viewed("work.png")] });
   saveManagerHistory(project, started + 2, randomUUID(), { items: [viewed("unscoped.png")] });
@@ -598,7 +600,7 @@ test("read position covers unloaded pages, late delivery and restart but preserv
   saveManagerHistory(project, 26, run, { lane: "chat", items: [reply("seen"), reply("newer")] });
   saveManagerHistory(other, 1, randomUUID(), { lane: "chat", items: [reply("other")] });
   assert.ok(readManagerHistory(project)!.nextCursor);
-  assert.equal(readManagerMessages(project, ["unknown"]), false);
+  assert.equal(readManagerMessages(project, ["unknown", "other"]), false);
   assert.equal(managerUnread(project).length, 27);
   readManagerMessages(project, ["seen"]);
   assert.deepEqual(managerUnread(project), ["newer"]);
@@ -610,7 +612,7 @@ test("read position covers unloaded pages, late delivery and restart but preserv
   const module = new URL("../src/desktop/manager-history.ts", import.meta.url).href;
   const result = execFileSync(process.execPath, ["--input-type=module", "-e",
     `import {managerUnread, saveManagerHistory} from ${JSON.stringify(module)}; const project = ${JSON.stringify(project)};
-     saveManagerHistory(project, 0, ${JSON.stringify(randomUUID())}, {lane:'notice',items:[${JSON.stringify(reply("late-after-restart"))}]});
+     saveManagerHistory(project, 0, ${JSON.stringify(randomUUID())}, {lane:'chat',items:[${JSON.stringify(reply("late-after-restart"))}]});
      console.log(JSON.stringify(managerUnread(project)));`], { encoding: "utf8", windowsHide: true });
   assert.deepEqual(JSON.parse(result), ["newer", "arrival"]);
   readManagerMessages(project, ["arrival"]);
@@ -630,6 +632,35 @@ test("legacy unread arrays migrate when a later reply is read", t => {
   assert.equal(saved.through.at, 2);
 });
 
+test("legacy receipts use the position of a visible reply absent from unread", async t => {
+  const reply = (id: string) => ({
+    id, type: "agentMessage", title: "", text: id, phase: "final_answer", status: "completed",
+  } as const);
+  for (const preparation of ["direct", "unknown first", "background normalization"]) {
+    await t.test(preparation, async t => {
+      const project = fixture(t);
+      const path = join(project, ".tasks", "manager-unread.json");
+      for (const [time, id] of [[1, "earlier"], [2, "visible"], [3, "newer"]] as const) {
+        saveManagerHistory(project, time, randomUUID(), { lane: "chat", items: [reply(id)] });
+      }
+      writeJson(path, preparation === "background normalization"
+        ? ["earlier", "newer"]
+        : { unread: ["earlier", "newer"], dialogueOnly: true });
+      if (preparation === "unknown first") {
+        assert.equal(await backgroundManagerUnread(project, ["unknown"]), false);
+      }
+      if (preparation === "background normalization") {
+        assert.equal(await backgroundManagerUnread(project), true);
+      }
+      assert.equal(await backgroundManagerUnread(project, ["visible"]), true);
+      assert.deepEqual(managerUnreadSnapshot(project), ["newer"]);
+      const saved = JSON.parse(readFileSync(path, "utf8"));
+      assert.equal(saved.through.at, 2);
+      assert.deepEqual(Object.keys(saved.positions), ["newer"]);
+    });
+  }
+});
+
 test("board snapshots normalize legacy unread markers without losing the read position", async t => {
   const project = fixture(t);
   const path = join(project, ".tasks", "manager-unread.json");
@@ -644,15 +675,45 @@ test("board snapshots normalize legacy unread markers without losing the read po
   writeJson(path, { unread: ["pending", notice, "interrupted-delivery"], through });
 
   assert.equal(managerUnreadSnapshot(project), undefined);
-  await assert.rejects(normalizeManagerUnread(project, AbortSignal.abort()), { name: "AbortError" });
+  await assert.rejects(backgroundManagerUnread(project, undefined, AbortSignal.abort()), { name: "AbortError" });
   assert.equal(managerUnreadSnapshot(project), undefined);
-  assert.equal(await normalizeManagerUnread(project, new AbortController().signal), true);
+  assert.equal(await backgroundManagerUnread(project), true);
   const saved = JSON.parse(readFileSync(path, "utf8"));
-  assert.deepEqual(saved, { unread: ["pending", "interrupted-delivery"], through, dialogueOnly: true });
+  assert.deepEqual(saved, {
+    unread: ["pending", "interrupted-delivery"],
+    through,
+    dialogueOnly: true,
+    positions: { pending: { ...through, index: 1 } },
+  });
 
   // An unrelated unreadable history entry must not affect a normalized counter.
   writeFileSync(join(project, ".tasks", "manager-chat", "0000000000003-" + randomUUID() + ".json"), "{");
   assert.deepEqual(managerUnreadSnapshot(project), ["pending", "interrupted-delivery"]);
   assert.equal(saveManagerHistory(project, 4, randomUUID(), { lane: "chat", items: [reply("new")] }), true);
   assert.deepEqual(managerUnreadSnapshot(project), ["pending", "interrupted-delivery", "new"]);
+});
+
+test("the receipt worker retries a locked legacy state and keeps new and interrupted replies", async t => {
+  const project = fixture(t);
+  const board = join(project, ".tasks");
+  const path = join(board, "manager-unread.json");
+  const reply = (id: string, at: number) => ({
+    id, at: new Date(at).toISOString(), type: "agentMessage", title: "", text: id,
+    phase: "final_answer", status: "completed",
+  } as const);
+  saveManagerHistory(project, 2, randomUUID(), { lane: "chat", items: [reply("seen", 20)] });
+  saveManagerHistory(project, 3, randomUUID(), { lane: "chat", items: [reply("earlier-event", 10)] });
+  writeJson(path, { unread: ["interrupted", "seen", "earlier-event"], dialogueOnly: true });
+
+  await withRuntimeLock(board, async () => {
+    await assert.rejects(backgroundManagerUnread(project, ["seen"]), { code: "BOARD_BUSY" });
+  });
+  assert.deepEqual(managerUnreadSnapshot(project), ["interrupted", "seen", "earlier-event"]);
+  saveManagerHistory(project, 1, randomUUID(), { lane: "chat", items: [reply("arrival", 30)] });
+  assert.equal(await backgroundManagerUnread(project, ["seen"]), true);
+  assert.deepEqual(managerUnreadSnapshot(project), ["interrupted", "arrival"]);
+
+  writeFileSync(join(board, "manager-chat", "0000000000004-" + randomUUID() + ".json"), "{");
+  assert.equal(await backgroundManagerUnread(project, ["arrival"]), true);
+  assert.deepEqual(managerUnreadSnapshot(project), ["interrupted"]);
 });

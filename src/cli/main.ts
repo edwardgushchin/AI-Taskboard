@@ -12,8 +12,8 @@ import type { FSWatcher, Stats } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 import { isMainThread, MessageChannel, parentPort, receiveMessageOnPort, workerData } from "node:worker_threads";
-import { acceptanceWaitUnchanged, applyAcceptance, cleanAcceptedTask, compareAcceptedTree, inspectReview, inspectReviewDiff, inspectReviewQueue, reopenConflictingReview, reviewDetails, reviewSubmissionIsCurrent, verifyReviewDecision } from "./acceptance.ts";
-import { describeSavedChanges, restoreSavedChanges } from "./saved-changes.ts";
+import { acceptanceWaitUnchanged, applyAcceptance, cleanAcceptedTask, inspectReview, inspectReviewDiff, inspectReviewQueue, reopenConflictingReview, reviewDetails, reviewSubmissionIsCurrent, verifyReviewDecision } from "./acceptance.ts";
+import { restoreSavedChanges } from "./saved-changes.ts";
 import {
   addAttachment, addChatMessage, archiveCancelled, archiveDiagnostics, createWithAttachments, isArchived, reactivateArchivedTask, readAttachment, readTask, restoreReplyImages, sweepArchives,
   setAttachmentCover, upgradeTagCatalog,
@@ -36,14 +36,15 @@ import { projectUsage } from "./project-usage.ts";
 import { managerUsage } from "./manager-usage.ts";
 import { dependencyStatus, unfinishedDependencies, validateDependencies } from "./dependencies.ts";
 import { checkoutTaskWorktree, cleanTaskWorktree, finishTaskStart, hasPending, inspectCleanup, prepareTaskStart, taskWithCurrentWorktree } from "./worktree.ts";
-import { allTaskArtifacts, openReviewArtifact, readReviewArtifact, reviewArtifactFiles } from "./artifacts.ts";
-import { acknowledgeTaskMessages, currentReviewApproval, draftDependencyDecision, draftDependencyRequest, draftManagerQuestion, draftManagerReply, managerInbox, matchesDraftDependency, pendingDraftDependency, sendTaskMessage, taskMessages, taskNoticeHistory, taskQuestionAudience, taskQuestionState } from "./task-messages.ts";
+import { openReviewArtifact, readReviewArtifact } from "./artifacts.ts";
+import { addAcceptedTreeDetails, collectTaskDetails } from "./task-details.ts";
+import { acknowledgeTaskMessages, currentReviewApproval, draftDependencyDecision, draftDependencyRequest, draftManagerQuestion, draftManagerReply, managerInbox, matchesDraftDependency, pendingDraftDependency, sendTaskMessage, taskMessages, taskNoticeHistory, taskQuestionAudience } from "./task-messages.ts";
 import { taskActivity } from "./task-activity.ts";
 import packageInfo from "../../package.json" with { type: "json" };
 import { grantTaskTool, requestTaskTool } from "./task-tools.ts";
 import { recoverTestData } from "./test-recovery.ts";
 import { expertContext, expertSkill, listExperts, migrateExperts, readExpert, saveExpert } from "./experts.ts";
-import { approvalRequirements, claimTeamMailNotification, createExpertPlan, expertStagesStatus, planNewTask, reassessExpertPlan, requireApprovalPlan, requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, requireIndependentReviewResults, requireReviewSkillActions, reviewDecisionSequence, sendTeamMessage, taskExpertPhase, teamInbox, updateExpertStage } from "./expert-team.ts";
+import { claimTeamMailNotification, createExpertPlan, expertStagesStatus, planNewTask, reassessExpertPlan, requireApprovalPlan, requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, requireIndependentReviewResults, requireReviewSkillActions, reviewDecisionSequence, sendTeamMessage, taskExpertPhase, teamInbox, updateExpertStage } from "./expert-team.ts";
 import { syncTaskStatusNotices } from "../desktop/manager-history.ts";
 import { reconcileSettingsDefaults, syncSettingsNotices } from "../desktop/settings-notices.ts";
 import { cachedTaskLimits, createAgentSlots, readProfileTaskLimits, savedDefaults } from "../desktop/agent-limits.ts";
@@ -206,14 +207,14 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
   if (compact) {
     for (const id of cache.keys()) if (!Object.hasOwn(store.index.tasks, id)) cache.delete(id);
     const cards: CachedCard[] = [];
-    for (const [id, { mtimeMs, ctimeMs, ino, size }] of store.indexedCardStats()) {
+    for (const [id, { mtimeMs, ctimeMs, ino, size }, readCard] of store.indexedCards()) {
       const saved = cache.get(id);
       if (saved && saved.file.mtimeMs === mtimeMs && saved.file.ctimeMs === ctimeMs &&
           saved.file.ino === ino && saved.file.size === size) {
         cards.push(saved);
         continue;
       }
-      const task = store.card(id);
+      const task = readCard();
       const reports = task.tokenUsage?.reports;
       const usageVersion = reports?.length ? JSON.stringify(reports.map(({ id, sequence }) => [id, sequence])) : undefined;
       const { git, id: taskId, workingDirectory, result } = task;
@@ -992,19 +993,7 @@ function run(
   if (command === "show") {
     const stored = readTask(store, id);
     if (filters.compact && input.launchDetails === true) return taskLaunchState(stored);
-    const task = taskWithCurrentWorktree(store, stored);
-    const details = {
-      artifacts: task.status === "review" ? reviewArtifactFiles(store, task) : allTaskArtifacts(store, id),
-      savedChanges: describeSavedChanges(store, task),
-      ...taskQuestionState(task),
-      ...(task.status === "draft" ? { approvalRequirements: approvalRequirements(task, store.index.settings) } : {}),
-      ...(task.expertTeam ? { expertStageStatus: {
-        work: expertStagesStatus(task, "work"), review: expertStagesStatus(task, "review"),
-      } } : {}),
-      ...(task.dependencies?.length ? {
-        unfinishedDependencies: unfinishedDependencies(task, dependency => dependencyStatus(store, dependency)),
-      } : {}),
-    };
+    const { task, details } = collectTaskDetails(store, stored);
     if (!filters.compact && input.compact !== true) return { ...task, ...details };
     const { history, tokenUsage: _tokenUsage, ...current } = task;
     const limit = input.historyLimit === undefined ? 0 : number(input.historyLimit, "historyLimit", 1);
@@ -1093,8 +1082,10 @@ function run(
         requireExpertPlan(task, "review");
         if (usesIndependentReviewer(mode)) {
           requireReviewSkillActions(task, store.index.settings);
-          requireIndependentReviewResults(task, targetHead, input.reviewAttempt);
-        } else requireExpertResults(task, "review", targetHead);
+          requireIndependentReviewResults(task, targetHead, input.reviewAttempt, store.index.settings);
+        } else {
+          requireExpertResults(task, "review", targetHead);
+        }
       }
       if (reviewerReport) {
         if (hasPending(store, task)) throw new TaskboardError("PENDING_OPERATION", "Retry the interrupted Git operation first.");
@@ -1103,7 +1094,7 @@ function run(
           requireCurrentExpertPlan(task);
           requireExpertPlan(task, "review");
           requireReviewSkillActions(task, store.index.settings);
-          requireIndependentReviewResults(task, targetHead, input.reviewAttempt);
+          requireIndependentReviewResults(task, targetHead, input.reviewAttempt, store.index.settings);
           const evidence = input.evidence;
           if (!Array.isArray(evidence) || !evidence.length || evidence.length !== task.criteria.length ||
               evidence.some(entry => typeof entry !== "string" || !entry.trim())) {
@@ -1731,7 +1722,7 @@ async function main() {
         }
         if (command === "show") {
           const task = data as Pick<Task, "status" | "git">;
-          if (task.status === "done") data = { ...task, acceptedTreeMatchesSubmission: compareAcceptedTree(location.repository, task.git) };
+          if (task.status === "done") data = { ...task, ...addAcceptedTreeDetails(location, task) };
         }
         finishOperation?.("completed");
         send({ ok: true, data });
