@@ -30,16 +30,17 @@ const hidden = defaultRun || planOnly;
 const timeout = clarificationComparison ? 1200000 : planOnly || defaultRun ? 480000 : 240000;
 const { scratch, artifacts } = await electronCheck(import.meta.url, "draft-discussion", timeout,
   live || creationOnly || revisionOnly || handoffOnly || planPrimaryOnly || planBaseline || planQuestionBaseline
-    ? [[]] : defaultRun ? [["--first-pass"], ["--restart"], ["--close-recovery"]]
+    ? [[]] : defaultRun ? [["--first-pass"], ["--restart"], ["--legacy-restart"], ["--close-recovery"]]
       : [["--first-pass"], ["--restart"]]);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog, ipcMain } = require("electron");
 const closeRecovery = process.argv.includes("--close-recovery");
+const legacyRestart = process.argv.includes("--legacy-restart");
 const legacyPeer = process.argv.includes("--legacy-peer");
-const restart = process.argv.includes("--restart") || closeRecovery;
-const project = join(scratch, "board");
+const restart = process.argv.includes("--restart") || closeRecovery || legacyRestart;
+const project = join(scratch, legacyRestart ? "legacy-board" : "board");
 const manual = join(scratch, "personal");
-const profile = join(scratch, legacyPeer ? "peer-profile" : "profile");
+const profile = join(scratch, legacyPeer ? "peer-profile" : legacyRestart ? "legacy-profile" : "profile");
 const evidence = join(approvalOnly || planOnly ? scratch : artifacts, "draft-discussion.json");
 const cliPath = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
 const cli = (args, input, root = project, error, { nodeArgs = [], env } = {}) => {
@@ -372,6 +373,36 @@ try {
     symlinkSync(dirname(dirname(require.resolve("electron/package.json"))), join(scratch, "node_modules"),
       process.platform === "win32" ? "junction" : "dir");
   }
+  if (legacyRestart && !legacyPeer) {
+    mkdirSync(project);
+    cli(["init"], { git: false });
+    cli(["settings"], { executor: { provider: "codex", ...settings } });
+    writeFileSync(join(project, "AGENTS.md"), "Use the project fixture.");
+    report.legacyTurns = [];
+    for (const [outcome, terminal] of [["completed", true], ["missing", true], ["missing", false], ["unavailable", true]]) {
+      const card = cli(["create"], plannedDraft({ title: `Electron2D legacy fixture ${outcome}/${terminal}`, execution: settings }));
+      cli(["chat", card.id], { ...settings, text: "The owner answer was saved before the interrupted discussion." });
+      const seed = show(card.id);
+      const running = cli(["draft-discussion", card.id], { revision: seed.revision, phase: "running" });
+      const turn = { id: card.id, threadId: randomUUID(), turnId: randomUUID(), outcome, terminal };
+      cli(["token-usage", card.id], {
+        id: randomUUID(), sequence: 1, role: "discussion",
+        records: [{
+          ...emptyTokenCounts(), model: settings.model, incomplete: true,
+          threadId: turn.threadId, turnId: turn.turnId,
+          completedAt: Date.parse(running.updatedAt), dailyTerminal: terminal,
+        }],
+      });
+      const failed = cli(["draft-discussion", card.id], {
+        revision: running.revision, phase: "failed", reason: localization.text("draft_discussion.interrupted", {}, "ru"),
+      });
+      assert.deepEqual(failed.draftDiscussion, {
+        phase: "failed", reason: localization.text("draft_discussion.interrupted", {}, "ru"),
+      });
+      report.legacyTurns.push({ ...turn, owners: messages(failed), expertTeam: failed.expertTeam });
+    }
+    writeFileSync(evidence, JSON.stringify(report, null, 2));
+  }
   const sourceUrl = new URL("../src/desktop/main.ts", import.meta.url);
   const readSource = url => readFileSync(url, "utf8").replaceAll("\r\n", "\n").replaceAll("import.meta.url", JSON.stringify(url.href))
     .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, url).href));
@@ -412,7 +443,7 @@ try {
     }
   }
   if (defaultRun) {
-    if (restart && !closeRecovery) {
+    if (legacyRestart) {
       globalThis.draftFixtureMayCheck = () => existsSync(legacyGate);
       const checks = "function scheduleDraftDiscussionChecks() {";
       assert.equal(source.split(checks).length, 2);
@@ -486,7 +517,7 @@ try {
   }
   require(entry);
   if (defaultRun && restart) {
-    globalThis.draftFixtureLimits({ quota: !closeRecovery, budget: closeRecovery });
+    globalThis.draftFixtureLimits({ quota: !closeRecovery && !legacyRestart, budget: closeRecovery });
   }
   await until(() => BrowserWindow.getAllWindows().length > 0, "window");
   const window = BrowserWindow.getAllWindows()[0];
@@ -643,29 +674,6 @@ try {
       revision: legacyRunning.revision, phase: "failed", reason: localization.text("draft_discussion.interrupted", {}, "ru"),
     });
     report.legacyFailed = legacy.id;
-    report.legacyTurns = [];
-    for (const [outcome, terminal] of [["completed", true], ["missing", true], ["missing", false], ["unavailable", true]]) {
-      const card = cli(["create"], plannedDraft({ title: `Electron2D legacy fixture ${outcome}/${terminal}`, execution: settings }));
-      cli(["chat", card.id], { ...settings, text: "The owner answer was saved before the interrupted discussion." });
-      const seed = show(card.id);
-      const running = cli(["draft-discussion", card.id], { revision: seed.revision, phase: "running" });
-      const turn = { id: card.id, threadId: randomUUID(), turnId: randomUUID(), outcome, terminal };
-      cli(["token-usage", card.id], {
-        id: randomUUID(), sequence: 1, role: "discussion",
-        records: [{
-          ...emptyTokenCounts(), model: settings.model, incomplete: true,
-          threadId: turn.threadId, turnId: turn.turnId,
-          completedAt: Date.parse(running.updatedAt), dailyTerminal: terminal,
-        }],
-      });
-      const failed = cli(["draft-discussion", card.id], {
-        revision: running.revision, phase: "failed", reason: localization.text("draft_discussion.interrupted", {}, "ru"),
-      });
-      assert.deepEqual(failed.draftDiscussion, {
-        phase: "failed", reason: localization.text("draft_discussion.interrupted", {}, "ru"),
-      });
-      report.legacyTurns.push({ ...turn, owners: messages(failed), expertTeam: failed.expertTeam });
-    }
     const notStarted = cli(["create"], plannedDraft({ title: "Checkpoint before dispatch", execution: settings }));
     const started = cli(["draft-discussion", notStarted.id], { revision: notStarted.revision, phase: "running", checkpoints: true });
     const source = join(staging, "original-request.txt");
@@ -1992,6 +2000,54 @@ try {
       observed: { question, answer, confirmation, completeDraftMessages: messages(show(complete.id)).length },
     }, null, 2));
     console.log("PASS Codex asked about the missing recipient, applied the answer and confirmed the clear draft is ready for approval");
+  } else if (legacyRestart) {
+    assert.equal(await evaluate('Boolean(document.querySelector("#sheet[open]"))'), false);
+    peer = spawn(process.execPath, [fileURLToPath(import.meta.url), ...process.argv.slice(2), "--legacy-peer"], {
+      windowsHide: true, stdio: ["pipe", "inherit", "inherit"],
+    });
+    peerExit = new Promise((resolve, reject) => {
+      peer.once("error", reject);
+      peer.once("exit", code => resolve(code));
+    });
+    void peerExit.catch(() => {});
+    peer.stdin.on("error", () => {});
+    await until(() => existsSync(legacyPeerReady), "second Electron process opens the same legacy snapshot");
+    assert.notEqual(Number(readFileSync(legacyPeerReady, "utf8")), process.pid);
+    for (const entry of report.legacyTurns) {
+      const old = show(entry.id).draftDiscussion;
+      assert.equal(old.phase, "failed");
+      assert.equal(old.request, undefined);
+    }
+    writeFileSync(legacyGate, "");
+    globalThis.draftFixtureWakeRecovery(project);
+    const eligible = report.legacyTurns.filter(entry => entry.terminal && entry.outcome !== "unavailable");
+    for (const entry of eligible) {
+      await waitReply(entry.id, entry.owners.length + 1);
+      const migrated = show(entry.id);
+      assert.deepEqual(messages(migrated).slice(0, -1), entry.owners);
+      assert.equal(messages(migrated).at(-1).actor, "agent");
+      assert.equal(messages(migrated).at(-1).text, entry.outcome === "completed" ? "Recovered original question" : readyText);
+      assert.deepEqual(migrated.expertTeam, entry.expertTeam);
+      assert.equal(migrated.draftDiscussion, undefined);
+    }
+    const uncertain = report.legacyTurns.filter(entry => !eligible.includes(entry));
+    for (const entry of uncertain) {
+      const migrated = show(entry.id);
+      assert.deepEqual(messages(migrated), entry.owners);
+      assert.equal(migrated.draftDiscussion.phase, "recovering");
+    }
+    assert.equal(await evaluate('Boolean(document.querySelector("#sheet[open]"))'), false);
+    peer.stdin.end();
+    assert.equal(await peerExit, 0);
+    const trace = readFileSync(legacyTrace, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    for (const entry of report.legacyTurns) {
+      assert.ok(trace.some(event => event.threadId === entry.threadId && event.method === "thread/turns/list"));
+      assert.equal(trace.filter(event => event.id === entry.id && event.method === "turn/start").length,
+        entry.outcome === "missing" && entry.terminal ? 1 : 0);
+    }
+    check("Two hidden Electron processes recover an old failed draft once with its chat closed and saved owner reply intact");
+    check("A terminal legacy attempt without provider history replays once with read-only tools; unconfirmed or unavailable attempts never replay");
+
   } else if (closeRecovery) {
     const { registerRuntime, runtimeEntries } = await import("../src/desktop/board-runtime.ts");
     const closeCandidate = cli(["create"], plannedDraft({ title: "Close during outcome check", execution: settings }));
@@ -2049,25 +2105,6 @@ try {
     ].join("\n"));
   } else if (restart) {
     const { runtimeEntries } = await import("../src/desktop/board-runtime.ts");
-    assert.equal(await evaluate('Boolean(document.querySelector("#sheet[open]"))'), false);
-    peer = spawn(process.execPath, [fileURLToPath(import.meta.url), ...process.argv.slice(2), "--legacy-peer"], {
-      windowsHide: true, stdio: ["pipe", "inherit", "inherit"],
-    });
-    peerExit = new Promise((resolve, reject) => {
-      peer.once("error", reject);
-      peer.once("exit", code => resolve(code));
-    });
-    void peerExit.catch(() => {});
-    peer.stdin.on("error", () => {});
-    await until(() => existsSync(legacyPeerReady), "second Electron process opens the same legacy snapshot");
-    assert.notEqual(Number(readFileSync(legacyPeerReady, "utf8")), process.pid);
-    for (const entry of report.legacyTurns) {
-      const old = show(entry.id).draftDiscussion;
-      assert.equal(old.phase, "failed");
-      assert.equal(old.request, undefined);
-    }
-    writeFileSync(legacyGate, "");
-    globalThis.draftFixtureWakeRecovery(project);
     const requestIds = [report.first, report.handoff];
     for (const id of requestIds) {
       await until(() => show(id).draftDiscussion?.phase === "recovering", "saved turn " + id);
@@ -2167,34 +2204,6 @@ try {
     check("Unknown outcome leaves the reason and disabled retry visible, frees the slot, and admits the next card without another start");
     check("Late completion is saved once. A verified empty provider thread returns the card to the queue for one start");
     check("Legacy running and previously interrupted failed records without a turn do not replay");
-
-    const eligible = report.legacyTurns.filter(entry => entry.terminal && entry.outcome !== "unavailable");
-    for (const entry of eligible) {
-      await waitReply(entry.id, entry.owners.length + 1);
-      const migrated = show(entry.id);
-      assert.deepEqual(messages(migrated).slice(0, -1), entry.owners);
-      assert.equal(messages(migrated).at(-1).actor, "agent");
-      assert.equal(messages(migrated).at(-1).text, entry.outcome === "completed" ? "Recovered original question" : readyText);
-      assert.deepEqual(migrated.expertTeam, entry.expertTeam);
-      assert.equal(migrated.draftDiscussion, undefined);
-    }
-    const uncertain = report.legacyTurns.filter(entry => !eligible.includes(entry));
-    for (const entry of uncertain) {
-      const migrated = show(entry.id);
-      assert.deepEqual(messages(migrated), entry.owners);
-      assert.equal(migrated.draftDiscussion.phase, "recovering");
-    }
-    assert.equal(await evaluate('Boolean(document.querySelector("#sheet[open]"))'), false);
-    peer.stdin.end();
-    assert.equal(await peerExit, 0);
-    const trace = readFileSync(legacyTrace, "utf8").trim().split("\n").map(line => JSON.parse(line));
-    for (const entry of report.legacyTurns) {
-      assert.ok(trace.some(event => event.threadId === entry.threadId && event.method === "thread/turns/list"));
-      assert.equal(trace.filter(event => event.id === entry.id && event.method === "turn/start").length,
-        entry.outcome === "missing" && entry.terminal ? 1 : 0);
-    }
-    check("Two hidden Electron processes recover an old failed draft once with its chat closed and saved owner reply intact");
-    check("A terminal legacy attempt without provider history replays once with read-only tools; unconfirmed or unavailable attempts never replay");
 
     const failure = cli(["create"], plannedDraft({ title: "Provider inactive", execution: settings }));
     await until(() => show(failure.id).draftDiscussion?.phase === "failed", "confirmed provider failure after restart");
