@@ -7,7 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 
 const [fixtureJson, ...flags] = process.argv.slice(2);
 const fixture = JSON.parse(fixtureJson);
-const { role, revision, taskId, project, cli, renderer, log, evidencePath, reviewHistory } = fixture;
+const { role, revision, taskId, project, cli, renderer, log, evidencePath, capture, reviewHistory } = fixture;
 const skillId = "inspect-window";
 const childId = randomUUID();
 const turnId = randomUUID();
@@ -155,6 +155,7 @@ async function runExecutor() {
   const { token } = JSON.parse(preview.stdout).data;
   await board("task_record_result", { action: "submit", input: {
     token, noChanges: true, summary: "Observed", checks: ["Renderer responses"],
+    artifacts: [evidencePath],
   } });
 }
 
@@ -163,7 +164,8 @@ async function runReviewer(clientUserMessageId) {
   await board("expert_verify_skills", { revision }, "SKILL_USE_REQUIRED");
   if (role === "review") {
     const item = {
-      id: "review-" + randomUUID(), type: "dynamicToolCall", tool: "project_sha256", arguments: { path: evidencePath },
+      id: "review-" + randomUUID(), type: "dynamicToolCall", tool: "task_review_artifact",
+      arguments: { id: taskId, revision, source: capture.source, sha256: capture.sha256, format: "text" },
     };
     event("started", { ...item, status: "inProgress" });
     const result = await new Promise((resolve, reject) => {
@@ -174,14 +176,16 @@ async function runReviewer(clientUserMessageId) {
       } });
     });
     assert.equal(result.success, true, JSON.stringify(result));
-    const digest = JSON.parse(result.contentItems[0].text).data.sha256;
-    assert.equal(digest, createHash("sha256").update('{"role":"stage","attempt":2}').digest("hex"));
+    const saved = JSON.parse(result.contentItems[0].text).data;
+    const displayed = '{"role":"stage","attempt":2}';
+    assert.equal(saved.text, displayed);
+    assert.equal(saved.sha256, createHash("sha256").update(displayed).digest("hex"));
     event("completed", { ...item, status: "completed", success: true });
     await delay(30);
     const proof = await board("expert_verify_skills", { revision });
     assert.equal(proof.agentId, threadId);
     assert.equal(proof.skillItems[skillId], item.id);
-    record(`Reviewer through reviewWithCodex: load only rejected; project_sha256 matched the renderer capture ${digest}; proof ${threadId} / ${item.id}.`);
+    record(`Reviewer through reviewWithCodex: load only rejected; task_review_artifact matched the saved renderer capture ${saved.sha256}; proof ${threadId} / ${item.id}.`);
   } else {
     record(`Reviewer through reviewWithCodex did not perform the action; thread ${threadId}.`);
   }

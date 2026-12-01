@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { locateBoard, onBoard } from "../cli/storage.ts";
 import { requireRevision, requireState, TaskboardError } from "../cli/model.ts";
 import type { ReviewSkillAttempt, SkillCheck, Task, TaskEvent } from "../cli/model.ts";
-import { skillProofScope, stageEpoch } from "../cli/expert-team.ts";
+import { reviewSkillTools, requireReviewSkillActions, skillProofScope, stageEpoch } from "../cli/expert-team.ts";
 import { verifyReviewDecision } from "../cli/acceptance.ts";
 import { cliFailure } from "./cli.ts";
 import type { RpcMessage } from "./codex-rpc.ts";
@@ -19,6 +19,7 @@ export function registerReviewSkillAttempt(project: string, id: string, targetHe
     const task = store.card(id);
     requireState(task, ["review"]);
     verifyReviewDecision(store, task, targetHead);
+    requireReviewSkillActions(task, store.index.settings);
     const event: TaskEvent = {
       at: new Date().toISOString(),
       action: "expert-review-attempt",
@@ -150,7 +151,19 @@ export function skillEvidence(project: string, phase: "work" | "review", session
       }
       const available = await itemsFor(agentId, Math.max(since, currentReview?.at ?? 0), !!child);
       const items = Object.fromEntries(Object.entries(scope.skillChecks).flatMap(([skill, check]) => {
-        const match = available.find(item => actionMatches(item, check));
+        const scopedRead = assignedTask && phase === "review" && "tool" in check &&
+          reviewSkillTools.some(tool => tool === check.tool);
+        const match = available.find(item => {
+          if (scopedRead) {
+            const args = item.arguments;
+            if (args?.id !== id || args.revision !== input.revision ||
+                (check.tool === "task_review_diff" && (args.targetHead !== targetHead || args.comparison !== undefined))) {
+              return false;
+            }
+            if (item.type === "mcpToolCall") return actionMatches(item, { ...check, server: "ai_taskboard" });
+          }
+          return actionMatches(item, check);
+        });
         return match ? [[skill, match.id]] : [];
       }));
       const missing = Object.keys(scope.skillChecks).filter(id => !Object.hasOwn(items, id));

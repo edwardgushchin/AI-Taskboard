@@ -38,6 +38,7 @@ import type { TokenUsageReport } from "../cli/token-usage.ts";
 import { managerCliContext, probeManagerCli } from "./manager-cli.ts";
 import { expertCommands, executorExpertTools, leadInstructions, leadSkillInstructions, phaseStageReporter, subagentInstructions, watchTeamMail } from "./expert-tools.ts";
 import { registerReviewSkillAttempt } from "./skill-evidence.ts";
+import { reviewSkillTools } from "../cli/expert-team.ts";
 import type { WindowsGuiEvidence } from "./windows-gui.ts";
 
 interface ModelEntry {
@@ -201,7 +202,7 @@ type ReviewThread = {
 };
 
 export async function reviewWithCodex(profile: string, project: string, settings: ChatSettings | null | undefined,
-  context: string, tools: object[], runAction: RunAction, signal: AbortSignal,
+  context: string, tools: BoardMcpTool[], runAction: RunAction, signal: AbortSignal,
   onTokenUsage: UsageWriter, taskId?: string,
   onActivity?: (items: RunActivity[]) => void, plan?: ExpertPhase, targetHead?: string | null, submissionSequence = 0,
   reviewThread?: ReviewThread, onAttempt?: (attempt: ReviewSkillAttempt) => void) {
@@ -274,7 +275,11 @@ export async function reviewWithCodex(profile: string, project: string, settings
   };
   const specialistTools = executorExpertTools.filter(tool => tool.name === "expert_stage" ? Boolean(stages && plan?.stages.length) :
     tool.name === "expert_verify_skills" ? Boolean(stages && plan?.skills?.length) : taskId || !tool.name.startsWith("team_"));
-  const result = await withBoardMcp([worklogTool, ...specialistTools], async (name, args) => {
+  // Native specialists can use the board MCP tools even when they do not inherit dynamic tools.
+  const stageReads = plan?.stages.some(stage => stage.skills?.length)
+    ? tools.filter(tool => reviewSkillTools.some(name => name === tool.name)) : [];
+  const result = await withBoardMcp([worklogTool, ...specialistTools, ...stageReads], async (name, args) => {
+    if (stageReads.some(tool => tool.name === name)) return worklog.remind(await runAction(name, args));
     if (name === worklogTool.name) return worklog.submit(args);
     if (name === "expert_stage" && stages) return worklog.remind(await stages.report(args));
     if (name === "expert_verify_skills" && stages) return worklog.remind(await stages.verify(args));
