@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { legacyDraftTurn } from "./legacy-draft-discussion.ts";
 import { beginBoardOperation } from "../desktop/board-worklog.ts";
 import { legacyWorklogPath, migrateWorklog, readProjectWorklog } from "./worklog-migration.ts";
 import type { WorklogMigrationIssue } from "./worklog-migration.ts";
@@ -1223,15 +1224,27 @@ function run(
       throw new TaskboardError("CHAT_CHANGED", "The draft discussion is no longer in this state.");
     }
     let draftDiscussion: Task["draftDiscussion"];
+    const readOnlyReplay = discussion?.readOnlyReplay;
     if (input.phase === "recovering" || input.phase === "failed") {
       const reason = text(input.reason, "reason", true).slice(0, 1500);
+      const legacy = input.phase === "recovering" && phase === "failed" && reason === "unlinked" &&
+        !readOnlyReplay && legacyDraftTurn(task);
       draftDiscussion = input.phase === "recovering" ? {
-        phase: "recovering", reason, managerReply, request: discussion?.phase === "running" ? discussion.request : undefined,
-      } : { phase: "failed", reason, managerReply };
+        phase: "recovering", reason: legacy ? "unconfirmed" : reason, managerReply, readOnlyReplay,
+        request: discussion?.phase === "running" ? discussion.request : undefined,
+        ...(legacy ? { legacyTurn: true } : {}),
+      } : { phase: "failed", reason, managerReply, readOnlyReplay };
     } else if (input.phase === "running") {
-      draftDiscussion = { phase: "running", managerReply, ...(input.checkpoints === true ? { checkpoints: true } : {}) };
+      draftDiscussion = { phase: "running", managerReply, readOnlyReplay,
+        ...(input.checkpoints === true ? { checkpoints: true } : {}) };
     } else if (input.phase === "queued") {
-      draftDiscussion = { phase: "queued", managerReply };
+      const legacy = input.legacyTurnId !== undefined && discussion?.phase === "recovering" && discussion.legacyTurn
+        ? legacyDraftTurn(task) : undefined;
+      if (input.legacyTurnId !== undefined &&
+          (!legacy?.terminal || legacy.turnId !== input.legacyTurnId || managerReply !== undefined)) {
+        throw new TaskboardError("CHAT_CHANGED", "The legacy draft turn is no longer eligible for read-only replay.");
+      }
+      draftDiscussion = { phase: "queued", managerReply, readOnlyReplay: legacy ? true : readOnlyReplay };
     }
     return store.save(record({ ...task, draftDiscussion, draftConfirmed: false }, "draft-discussion-" + input.phase, "agent"));
   }

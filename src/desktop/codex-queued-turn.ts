@@ -20,8 +20,9 @@ type Request = <R>(method: string, params: object) => Promise<R>;
 export type TurnReference = { threadId: string; clientId: string; turnId?: string };
 export type RolloutEvidence = { path: string; stamp: string | undefined };
 
-function matchesQueuedRequest(turn: SavedTurn, queued: Pick<TurnReference, "clientId" | "turnId">) {
+function matchesQueuedRequest(turn: SavedTurn, queued: { clientId?: string; turnId?: string }) {
   if (queued.turnId && turn.id !== queued.turnId) return false;
+  if (queued.clientId === undefined) return queued.turnId === turn.id;
   // Later user messages in this turn can have their own IDs from turn/steer.
   const origin = Array.isArray(turn.items) ? turn.items.find(item => item.type === "userMessage") : undefined;
   if (!queued.turnId) return origin?.clientId === queued.clientId;
@@ -37,7 +38,7 @@ export function rolloutStamp(path: string) {
 }
 
 export async function findQueuedTurn(request: Request,
-  threadId: string, queued: { clientId: string; turnId?: string; requireCompletion?: boolean }, allowMissingThread = false): Promise<SavedTurn | undefined> {
+  threadId: string, queued: { clientId?: string; turnId?: string; requireCompletion?: boolean }, allowMissingThread = false): Promise<SavedTurn | undefined> {
   let cursor: string | undefined;
   const seen = new Set<string>();
   let active = false;

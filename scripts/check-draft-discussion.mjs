@@ -2,13 +2,15 @@ import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-dra
 // Real Electron, CLI and renderer. Pass --live to exercise the installed Codex provider.
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { delimiter, dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { electronCheck } from "./electron-check.mjs";
+import { CodexRpcRejection } from "../src/desktop/codex-rpc.ts";
+import { emptyTokenCounts } from "../src/cli/token-usage.ts";
 import localization from "../src/desktop/localization.cjs";
 
 const clarificationComparison = process.argv.includes("--clarification-comparison");
@@ -33,10 +35,11 @@ const { scratch, artifacts } = await electronCheck(import.meta.url, "draft-discu
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog, ipcMain } = require("electron");
 const closeRecovery = process.argv.includes("--close-recovery");
+const legacyPeer = process.argv.includes("--legacy-peer");
 const restart = process.argv.includes("--restart") || closeRecovery;
 const project = join(scratch, "board");
 const manual = join(scratch, "personal");
-const profile = join(scratch, "profile");
+const profile = join(scratch, legacyPeer ? "peer-profile" : "profile");
 const evidence = join(approvalOnly || planOnly ? scratch : artifacts, "draft-discussion.json");
 const cliPath = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
 const cli = (args, input, root = project, error, { nodeArgs = [], env } = {}) => {
@@ -72,6 +75,10 @@ const report = restart ? JSON.parse(readFileSync(evidence, "utf8")) :
 const check = text => { report.checks.push(text); console.log("PASS " + text); };
 process.env.GIT_CEILING_DIRECTORIES = scratch;
 const staging = join(scratch, "staging");
+const legacyTrace = join(scratch, "legacy-trace.jsonl");
+const legacyPeerReady = join(scratch, "legacy-peer.ready");
+const legacyGate = join(scratch, "legacy-checks.start");
+const legacyPeerStop = join(scratch, "legacy-peer.stop");
 if (!restart) mkdirSync(staging);
 process.env.TMPDIR = process.env.TEMP = process.env.TMP = staging;
 app.setPath("userData", profile);
@@ -97,6 +104,21 @@ globalThis.draftFixtureHistory = async (_profile, _project, work, _notify, signa
   async request(method, { threadId }) {
     signal.throwIfAborted();
     recoveryCalls.push({ method, threadId });
+    const legacy = report.legacyTurns?.find(turn => turn.threadId === threadId);
+    if (legacy) {
+      appendFileSync(legacyTrace, JSON.stringify({ threadId, method, pid: process.pid }) + "\n");
+      if (legacy.outcome !== "completed") {
+        const message = method === "thread/resume" && legacy.outcome === "missing"
+          ? "no rollout found for thread id " + threadId
+          : "thread not loaded";
+        throw new CodexRpcRejection(message);
+      }
+      assert.equal(method, "thread/turns/list");
+      return { data: [{ id: legacy.turnId, completedAt: Date.now(), status: "completed", itemsView: "full",
+        items: [{ type: "agentMessage", phase: "final_answer",
+          text: JSON.stringify({ questions: "Recovered original question", awaitingOwnerAnswer: true }) }],
+      }], nextCursor: null };
+    }
     const closing = closingProbes.get(threadId);
     if (closing) {
       closing.entered = true;
@@ -168,7 +190,7 @@ const askPlanManager = async (mcp, question) => {
   assert.ok(saved.ok && Number.isInteger(saved.data.sequence), "Expected a saved team question");
 };
 globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images, _commentary, action, _scratch,
-  _limit, _usage, onControl, _signal, id, _activity, mode, mcp, draftTurn) => {
+  _limit, _usage, onControl, _signal, id, _activity, mode, mcp, draftTurn, boardTools) => {
   const context = JSON.parse(prompt);
   assert.equal(cwd, project);
   assert.equal(context.task.id, id);
@@ -186,6 +208,20 @@ globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images,
   calls.push({ context, configured, mode, images: images.map(path => readFileSync(path).toString("base64")),
     documents: context.attachments.filter(file => file.path && file.name.endsWith(".txt")).map(file => readFileSync(file.path, "utf8")) });
   const request = context.latestUserMessage?.text;
+  const legacy = report.legacyTurns?.find(turn => turn.id === id);
+  if (legacy) {
+    appendFileSync(legacyTrace, JSON.stringify({ id, method: "turn/start", pid: process.pid }) + "\n");
+    assert.equal(legacy.outcome, "missing");
+    assert.equal(legacy.terminal, true);
+    assert.equal(mode, "initial");
+    assert.equal(request, undefined);
+    assert.deepEqual(boardTools.toSorted(), ["github_read", "team_inbox"]);
+    const clientId = randomUUID();
+    await draftTurn.prepare(randomUUID(), clientId);
+    await draftTurn.accepted(clientId, randomUUID());
+    draftTurn.settled();
+    return { text: JSON.stringify({ questions: "", awaitingOwnerAnswer: false }) };
+  }
   if (defaultRun && (context.task.title === restartFirstTitle ||
       (context.task.title === restartHandoffTitle && mode === "handoff"))) {
     assert.equal(restart, false, "A saved accepted turn must not be started again");
@@ -314,6 +350,8 @@ globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images,
 
 let writer;
 let slot;
+let peer;
+let peerExit;
 void (async () => {
 try {
   if (!restart) {
@@ -336,7 +374,7 @@ try {
       process.platform === "win32" ? "junction" : "dir");
   }
   const sourceUrl = new URL("../src/desktop/main.ts", import.meta.url);
-  const readSource = url => readFileSync(url, "utf8").replaceAll("import.meta.url", JSON.stringify(url.href))
+  const readSource = url => readFileSync(url, "utf8").replaceAll("\r\n", "\n").replaceAll("import.meta.url", JSON.stringify(url.href))
     .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, url).href));
   const compile = source => require("esbuild").transformSync(source, { loader: "ts", format: "esm" }).code;
   let source = readSource(sourceUrl);
@@ -350,10 +388,13 @@ try {
       const recoveryCall = "const turn = await withServer(profile, project, async ({ request }) => {";
       assert.equal(chat.split(recoveryCall).length, 2);
       chat = chat.replace(recoveryCall, recoveryCall.replace("withServer", "globalThis.draftFixtureHistory"));
+      const legacyCall = "return withServer(profile, project, async ({ request }) => {\n    const find = () => findQueuedTurn";
+      assert.equal(chat.split(legacyCall).length, 2);
+      chat = chat.replace(legacyCall, legacyCall.replace("withServer", "globalThis.draftFixtureHistory"));
     }
-    const chatEntry = join(scratch, "codex-chat-under-test.mjs");
+    const chatEntry = join(scratch, legacyPeer ? "peer-codex-chat.mjs" : "codex-chat-under-test.mjs");
     writeFileSync(chatEntry, compile(chat.replace(providerCall,
-      "globalThis.draftFixtureReply(profile, project, settings, prompt, images, options.onCommentary, runAction, options.imageDirectory, imageLimit, onTokenUsage, onControl, signal, taskId, options.onActivity, mode, { config, env }, draftTurn)")));
+      "globalThis.draftFixtureReply(profile, project, settings, prompt, images, options.onCommentary, runAction, options.imageDirectory, imageLimit, onTokenUsage, onControl, signal, taskId, options.onActivity, mode, { config, env }, draftTurn, boardTools.map(tool => tool.name))")));
     source = source.replace(chatUrl.href, pathToFileURL(chatEntry).href);
   }
   if (handoffOnly || planOnly || defaultRun) {
@@ -372,6 +413,12 @@ try {
     }
   }
   if (defaultRun) {
+    if (restart && !closeRecovery) {
+      globalThis.draftFixtureMayCheck = () => existsSync(legacyGate);
+      const checks = "function scheduleDraftDiscussionChecks() {";
+      assert.equal(source.split(checks).length, 2);
+      source = source.replace(checks, checks + "\n  if (!globalThis.draftFixtureMayCheck()) return;");
+    }
     const budgetCheck = "function boardBudgetFailure(project: string, settings?: BoardSettings) {";
     assert.equal(source.split(budgetCheck).length, 2);
     source = source.replace(budgetCheck, budgetCheck + `
@@ -408,7 +455,7 @@ try {
       };
     `;
   }
-  const entry = join(scratch, "main-under-test.mjs");
+  const entry = join(scratch, legacyPeer ? "peer-main.mjs" : "main-under-test.mjs");
   writeFileSync(entry, compile(source));
   process.on("unhandledRejection", error => { console.error(error); app.exit(1); });
   app.on("web-contents-created", (_event, contents) => {
@@ -458,7 +505,17 @@ try {
     await run("window.taskboard.menuAction('open-project')");
     await until(() => run(`window.taskboard.bootstrap().then(f => !f.loading && f.board?.project === ${JSON.stringify(path)})`), "open board");
   };
-  if (!(await evaluate(`window.taskboard.bootstrap().then(f => f.board?.project === ${JSON.stringify(project)})`))) await open(project);
+  if (!(await evaluate(`window.taskboard.bootstrap().then(f => !f.loading && f.board?.project === ${JSON.stringify(project)})`))) {
+    await open(project);
+  }
+  if (legacyPeer) {
+    writeFileSync(legacyPeerReady, String(process.pid));
+    await until(() => existsSync(legacyGate), "primary process enables the legacy recovery checks");
+    globalThis.draftFixtureWakeRecovery(project);
+    await until(() => existsSync(legacyPeerStop), "primary process verifies legacy outcomes");
+    assert.equal(await evaluate('Boolean(document.querySelector("#sheet[open]"))'), false);
+    return;
+  }
   const display = id => evaluate(`showTask(${JSON.stringify(id)})`);
   const retry = async id => {
     const failed = show(id);
@@ -584,6 +641,29 @@ try {
       revision: legacyRunning.revision, phase: "failed", reason: localization.text("draft_discussion.interrupted", {}, "ru"),
     });
     report.legacyFailed = legacy.id;
+    report.legacyTurns = [];
+    for (const [outcome, terminal] of [["completed", true], ["missing", true], ["missing", false], ["unavailable", true]]) {
+      const card = cli(["create"], plannedDraft({ title: `Electron2D legacy fixture ${outcome}/${terminal}`, execution: settings }));
+      cli(["chat", card.id], { ...settings, text: "The owner answer was saved before the interrupted discussion." });
+      const seed = show(card.id);
+      const running = cli(["draft-discussion", card.id], { revision: seed.revision, phase: "running" });
+      const turn = { id: card.id, threadId: randomUUID(), turnId: randomUUID(), outcome, terminal };
+      cli(["token-usage", card.id], {
+        id: randomUUID(), sequence: 1, role: "discussion",
+        records: [{
+          ...emptyTokenCounts(), model: settings.model, incomplete: true,
+          threadId: turn.threadId, turnId: turn.turnId,
+          completedAt: Date.parse(running.updatedAt), dailyTerminal: terminal,
+        }],
+      });
+      const failed = cli(["draft-discussion", card.id], {
+        revision: running.revision, phase: "failed", reason: localization.text("draft_discussion.interrupted", {}, "ru"),
+      });
+      assert.deepEqual(failed.draftDiscussion, {
+        phase: "failed", reason: localization.text("draft_discussion.interrupted", {}, "ru"),
+      });
+      report.legacyTurns.push({ ...turn, owners: messages(failed), expertTeam: failed.expertTeam });
+    }
     const notStarted = cli(["create"], plannedDraft({ title: "Checkpoint before dispatch", execution: settings }));
     const started = cli(["draft-discussion", notStarted.id], { revision: notStarted.revision, phase: "running", checkpoints: true });
     const source = join(staging, "original-request.txt");
@@ -1967,6 +2047,24 @@ try {
     ].join("\n"));
   } else if (restart) {
     const { runtimeEntries } = await import("../src/desktop/board-runtime.ts");
+    assert.equal(await evaluate('Boolean(document.querySelector("#sheet[open]"))'), false);
+    peer = spawn(process.execPath, [fileURLToPath(import.meta.url), ...process.argv.slice(2), "--legacy-peer"], {
+      windowsHide: true, stdio: ["ignore", "inherit", "inherit"],
+    });
+    peerExit = new Promise((resolve, reject) => {
+      peer.once("error", reject);
+      peer.once("exit", code => resolve(code));
+    });
+    void peerExit.catch(() => {});
+    await until(() => existsSync(legacyPeerReady), "second Electron process opens the same legacy snapshot");
+    assert.notEqual(Number(readFileSync(legacyPeerReady, "utf8")), process.pid);
+    for (const entry of report.legacyTurns) {
+      const old = show(entry.id).draftDiscussion;
+      assert.equal(old.phase, "failed");
+      assert.equal(old.request, undefined);
+    }
+    writeFileSync(legacyGate, "");
+    globalThis.draftFixtureWakeRecovery(project);
     const requestIds = [report.first, report.handoff];
     for (const id of requestIds) {
       await until(() => show(id).draftDiscussion?.phase === "recovering", "saved turn " + id);
@@ -1976,7 +2074,10 @@ try {
       assert.equal(saved.revision, report.requests[id].revision + 1);
     }
     for (const id of [report.interrupted, report.legacyFailed]) {
-      await until(() => show(id).draftDiscussion?.phase === "recovering", "legacy recovery " + id);
+      await until(() => show(id).draftDiscussion?.phase === "recovering", "legacy recovery " + id).catch(error => {
+        console.error("Legacy recovery state:", show(id).draftDiscussion, globalThis.draftFixtureState(project));
+        throw error;
+      });
       assert.equal(show(id).draftDiscussion.request, undefined);
     }
     await until(() => recoveryCalls.some(call => call.threadId === report.requests[report.first].threadId),
@@ -1993,6 +2094,7 @@ try {
       .some(status => status.checkVisibility() && status.textContent.includes(${JSON.stringify(retryStatus)}) &&
         status.querySelector('button')?.disabled)`), "visible recovery reason and disabled retry");
     await capture("restart-draft-discussion.png");
+    await evaluate("document.querySelector('#close-sheet').click()");
     const offerCompletion = id => {
       const request = report.requests[id];
       const text = id === report.first ? JSON.stringify({ questions: "", awaitingOwnerAnswer: false }) :
@@ -2062,6 +2164,34 @@ try {
     check("Unknown outcome leaves the reason and disabled retry visible, frees the slot, and admits the next card without another start");
     check("Late completion is saved once. A verified empty provider thread returns the card to the queue for one start");
     check("Legacy running and previously interrupted failed records without a turn do not replay");
+
+    const eligible = report.legacyTurns.filter(entry => entry.terminal && entry.outcome !== "unavailable");
+    for (const entry of eligible) {
+      await waitReply(entry.id, entry.owners.length + 1);
+      const migrated = show(entry.id);
+      assert.deepEqual(messages(migrated).slice(0, -1), entry.owners);
+      assert.equal(messages(migrated).at(-1).actor, "agent");
+      assert.equal(messages(migrated).at(-1).text, entry.outcome === "completed" ? "Recovered original question" : readyText);
+      assert.deepEqual(migrated.expertTeam, entry.expertTeam);
+      assert.equal(migrated.draftDiscussion, undefined);
+    }
+    const uncertain = report.legacyTurns.filter(entry => !eligible.includes(entry));
+    for (const entry of uncertain) {
+      const migrated = show(entry.id);
+      assert.deepEqual(messages(migrated), entry.owners);
+      assert.equal(migrated.draftDiscussion.phase, "recovering");
+    }
+    assert.equal(await evaluate('Boolean(document.querySelector("#sheet[open]"))'), false);
+    writeFileSync(legacyPeerStop, "");
+    assert.equal(await peerExit, 0);
+    const trace = readFileSync(legacyTrace, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    for (const entry of report.legacyTurns) {
+      assert.ok(trace.some(event => event.threadId === entry.threadId && event.method === "thread/turns/list"));
+      assert.equal(trace.filter(event => event.id === entry.id && event.method === "turn/start").length,
+        entry.outcome === "missing" && entry.terminal ? 1 : 0);
+    }
+    check("Two hidden Electron processes recover an old failed draft once with its chat closed and saved owner reply intact");
+    check("A terminal legacy attempt without provider history replays once with read-only tools; unconfirmed or unavailable attempts never replay");
 
     const failure = cli(["create"], plannedDraft({ title: "Provider inactive", execution: settings }));
     await until(() => show(failure.id).draftDiscussion?.phase === "failed", "confirmed provider failure after restart");
@@ -2342,11 +2472,12 @@ try {
     await prepareRestart(runtimeEntries);
     check("Transient chat staging is cleaned");
   }
-  if (!live && !(approvalOnly && restart)) {
+  if (!legacyPeer && !live && !(approvalOnly && restart)) {
     const paths = ["src/desktop/main.ts", "src/desktop/codex-chat.ts", "src/desktop/codex-queued-turn.ts", "src/desktop/chat-actions.ts", "src/desktop/board-actions.ts",
       "src/desktop/board-backups.ts",
       "src/cli/archive.ts", "src/cli/main.ts", "src/cli/expert-team.ts",
       "src/cli/model.ts", "src/cli/storage.ts", "src/cli/tasks.ts", "src/desktop/renderer.js", "src/desktop/chat.js",
+      "src/cli/legacy-draft-discussion.ts", "src/cli/token-usage.ts",
       "src/desktop/locales/ru.json", "src/desktop/locales/en.json", "src/desktop/preload.cjs", "scripts/check-draft-discussion.mjs",
       "scripts/electron-check.mjs", "tests/fixtures/planned-draft.ts"];
     report.sourceHashes = Object.fromEntries(paths.map(path => {
@@ -2362,6 +2493,10 @@ try {
   console.error(error);
   process.exitCode = 1;
 } finally {
+  if (peer?.exitCode === null && peer.signalCode === null) {
+    peer.kill();
+    await peerExit.catch(() => {});
+  }
   // The interrupted fixture intentionally has no surviving writer after process exit.
   if (process.exitCode) writer?.();
   slot?.();

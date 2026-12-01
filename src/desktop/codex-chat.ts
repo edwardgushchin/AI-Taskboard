@@ -5,7 +5,7 @@ import { responseLanguageInstructions } from "./board-agent-hooks.ts";
 import { trackActiveRun, trackProvider } from "./active-runs.ts";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { confirmExecutorTurn, findQueuedTurn } from "./codex-queued-turn.ts";
+import { confirmExecutorTurn, findQueuedTurn, missingCodexThread } from "./codex-queued-turn.ts";
 import type { RolloutEvidence, TurnReference } from "./codex-queued-turn.ts";
 import { CodexRoutingRetry, isRoutingDiscoveryFailure } from "./codex-routing-retry.ts";
 import { setTimeout as delay } from "node:timers/promises";
@@ -475,6 +475,7 @@ export function replyToTask(
   beforeStart?: () => void,
   discussionThread?: { id?: string; accepted: (threadId: string) => void },
   draftTurn?: DraftDiscussionTurn,
+  readOnlyReplay = false,
 ) {
   const worklog = boardWorklog(project, "executor", taskId);
   const draftDialogue = draft && mode === undefined;
@@ -580,7 +581,11 @@ export function replyToTask(
     executorExpertTools.filter(tool => !["expert_stage", "expert_verify_skills"].includes(tool.name) &&
       (taskId || !tool.name.startsWith("team_")));
   // sendChat owns the board writer through preparation, this turn and saving the reply.
-  return withBoardMcp([worklogTool, githubReadTool, ...specialistTools], async (name, args) => {
+  const boardTools = readOnlyReplay
+    ? [githubReadTool, ...specialistTools.filter(tool => tool.name === "team_inbox")]
+    : [worklogTool, githubReadTool, ...specialistTools];
+  return withBoardMcp(boardTools, async (name, args) => {
+    if (!boardTools.some(tool => tool.name === name)) throw new Error("This discussion tool is unavailable.");
     if (Object.hasOwn(expertCommands, name)) return worklog.remind(await callCli(project,
       [expertCommands[name], ...(name.startsWith("team_") && taskId ? [taskId] : [])], { ...args as object, actor: "agent" }));
     return name === githubReadTool.name ? worklog.remind(await readBoardGitHub(project, args)) : worklog.submit(args);
@@ -993,6 +998,34 @@ export async function readDraftDiscussion(profile: string, project: string, refe
     return undefined;
   }, undefined, deadline, { providerTools: false });
   if (!turn) return { status: "not-started" as const };
+  return draftDiscussionOutcome(turn, mode);
+}
+
+export async function readLegacyDraftDiscussion(profile: string, project: string,
+  reference: { threadId: string; turnId: string }, mode: "initial" | "handoff", signal: AbortSignal) {
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
+  return withServer(profile, project, async ({ request }) => {
+    const find = () => findQueuedTurn(request, reference.threadId, { turnId: reference.turnId, requireCompletion: true });
+    let turn = await find().catch(() => undefined);
+    if (!turn) {
+      try {
+        const { thread } = await request<{ thread: { id: string } }>("thread/resume", {
+          threadId: reference.threadId, excludeTurns: true, permissions: ":read-only",
+        });
+        if (thread.id !== reference.threadId) throw new Error("Codex returned an unexpected thread ID.");
+      } catch (error) {
+        if (error instanceof CodexRpcRejection && missingCodexThread(error.message, reference.threadId)) {
+          return { status: "missing-history" as const };
+        }
+        throw error;
+      }
+      turn = await find();
+    }
+    return turn ? draftDiscussionOutcome(turn, mode) : { status: "pending" as const };
+  }, undefined, deadline, { providerTools: false });
+}
+
+function draftDiscussionOutcome(turn: NonNullable<Awaited<ReturnType<typeof findQueuedTurn>>>, mode: "initial" | "handoff") {
   if (turn.status === "inProgress") return { status: "pending" as const };
   if (turn.status === "failed" || turn.status === "interrupted") {
     return { status: "failed" as const, reason: turn.error?.message ?? "Codex did not complete the reply." };

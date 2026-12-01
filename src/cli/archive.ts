@@ -1,4 +1,5 @@
 import { beginBoardOperation } from "../desktop/board-worklog.ts";
+import { legacyDraftTurn } from "./legacy-draft-discussion.ts";
 import { captureFileLink, isFileLink, snapshotFileLink, verifyFileLink } from "./attachment-links.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { readdirSync, realpathSync, rmdirSync, statSync, writeFileSync } from "node:fs";
@@ -253,8 +254,12 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
     const state = task.draftDiscussion;
     const recovery = state?.phase === "recovering" ? state.request : undefined;
     const recovered = recovery && input.draftRequestId === recovery.clientId;
+    const legacy = state?.phase === "recovering" && state.legacyTurn && input.legacyDraftTurnId !== undefined
+      ? legacyDraftTurn(task) : undefined;
+    const recoveredLegacy = legacy && input.legacyDraftTurnId === legacy.turnId &&
+      input.legacyDraftThreadId === legacy.threadId && managerReply === pendingManagerReply;
     if (actor !== "agent" || task.status !== "draft" || task.closedAt ||
-        (state?.phase !== "running" && !recovered)) {
+        (state?.phase !== "running" && !recovered && !recoveredLegacy)) {
       throw new TaskboardError("CHAT_CHANGED", "The draft discussion is no longer awaiting a reply.");
     }
     if (recovered && (input.revision !== recovery.revision || managerReply !== recovery.managerReply)) {
@@ -265,7 +270,9 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
     if (draftRevision < task.revision) {
       // Discard the answer and requeue under the same board lock.
       return store.save(record({
-        ...task, draftConfirmed: false, draftDiscussion: { phase: "queued", managerReply: pendingManagerReply },
+        ...task, draftConfirmed: false, draftDiscussion: {
+          phase: "queued", managerReply: pendingManagerReply, readOnlyReplay: state?.readOnlyReplay,
+        },
       }, "draft-discussion-queued", "agent"));
     }
     if (managerReply !== undefined && (managerReply > (pendingManagerReply ?? 0) ||

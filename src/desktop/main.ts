@@ -40,7 +40,8 @@ import { ApplicationUsage } from "./application-usage.ts";
 import { TokenUsageQueue } from "./token-usage-queue.ts";
 import { githubReadTool, readBoardGitHub } from "./github-read.ts";
 import { codexAuthMode, codexStatus, configuredCodex, executorFullAccess, isManagerAccess, managerAccess, setCodexAuth, setCodexExecutable, setCodexWindowsSandbox, setTaskExecutorAccess, withAccountServer } from "./codex.ts";
-import { chatModels, CodexResponseTimeout, readBoardHistory, readDraftDiscussion, readExecutorRecovery, readLastTaskTurn, readManagerTurn, readTaskRunHistory, replyToBoard, replyToTask, reviewWithCodex, updateBoardGoal } from "./codex-chat.ts";
+import { chatModels, CodexResponseTimeout, readBoardHistory, readDraftDiscussion, readExecutorRecovery, readLastTaskTurn, readLegacyDraftDiscussion, readManagerTurn, readTaskRunHistory, replyToBoard, replyToTask, reviewWithCodex, updateBoardGoal } from "./codex-chat.ts";
+import { legacyDraftTurn } from "../cli/legacy-draft-discussion.ts";
 import type { BoardActivity, BoardGoal, BoardGoalAction, ReviewTurn } from "./codex-chat.ts";
 import { boardReviewModeTool, reviewModeCardReply, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
   reviewModeReplyTarget, setReviewModeFromChat, taskChatActions } from "./chat-actions.ts";
@@ -1857,7 +1858,37 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       }
       if (discussion?.phase === "recovering") {
         const request = discussion.request;
-        if (!request) return { saved, result: current };
+        if (!request) {
+          const legacy = discussion.legacyTurn && legacyDraftTurn(task);
+          if (!legacy) return { saved, result: current };
+          const mode = discussion.managerReply === undefined ? "initial" : "handoff";
+          const outcome = await readLegacyDraftDiscussion(app.getPath("userData"), project, legacy, mode, signal)
+            .catch(() => undefined);
+          signal.throwIfAborted();
+          if (outcome?.status === "completed") {
+            const result = await callCli<Task>(project, ["chat", id], {
+              ...outcome.answer,
+              text: outcome.answer.text || t("draft_discussion.ready"),
+              actor: "agent", model: legacy.model, effort: task.execution?.effort ?? "unknown",
+              revision: task.revision, draftDiscussion: true, managerReply: discussion.managerReply,
+              legacyDraftThreadId: legacy.threadId, legacyDraftTurnId: legacy.turnId,
+            });
+            return { saved, result };
+          }
+          if (outcome?.status === "missing-history" && mode === "initial" && legacy.terminal) {
+            const result = await callCli<Task>(project, ["draft-discussion", id], {
+              revision: task.revision, phase: "queued", legacyTurnId: legacy.turnId,
+            });
+            return { saved, result };
+          }
+          if (outcome?.status === "failed") {
+            const result = await callCli<Task>(project, ["draft-discussion", id], {
+              revision: task.revision, phase: "failed", reason: outcome.reason,
+            });
+            return { saved, result };
+          }
+          return { saved, result: current };
+        }
         const mode = request.managerReply === undefined ? "initial" : "handoff";
         const outcome = await readDraftDiscussion(app.getPath("userData"), project, request, mode, signal)
           .catch(() => undefined);
@@ -2126,7 +2157,8 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
           if (!result.ok) throw new Error(result.error.message);
         },
         settled() { discussionPending = false; },
-      } : undefined)).finally(() => ready.reject(new Error("The agent session ended.")));
+      } : undefined, task.draftDiscussion?.readOnlyReplay === true))
+      .finally(() => ready.reject(new Error("The agent session ended.")));
     signal.throwIfAborted();
     if ("interrupted" in answer) {
       discussionFailure = t("draft_discussion.stopped");
@@ -2852,7 +2884,7 @@ function scheduleDraftDiscussionChecks() {
       if (task.status !== "draft" || task.closedAt) return [];
       const state = task.draftDiscussion;
       if (state?.phase === "running") return [{ id: task.id, phase: "running" }];
-      if (state?.phase === "recovering" && state.request) return [{ id: task.id, phase: "recovering" }];
+      if (state?.phase === "recovering" && (state.request || state.legacyTurn)) return [{ id: task.id, phase: "recovering" }];
       return legacyInterruptedDiscussion(state) ? [{ id: task.id, phase: "interrupted" }] : [];
     });
     const pending = new Set(candidates.map(task => task.id));
@@ -2863,7 +2895,8 @@ function scheduleDraftDiscussionChecks() {
     if (!candidates.length) continue;
     const writers = new Set(agentSlots.entries(project).filter(entry => entry.kind !== "queue").map(entry => entry.task));
     const now = Date.now();
-    const task = candidates.find(task => (checks.get(task.id) ?? 0) <= now && !writers.has(task.id));
+    const available = candidates.filter(task => (checks.get(task.id) ?? 0) <= now && !writers.has(task.id));
+    const task = available.find(task => task.phase !== "recovering") ?? available[0];
     if (!task) continue;
     if (task.phase === "recovering") checks.set(task.id, now + 10_000);
     checkingDraftDiscussions++;
