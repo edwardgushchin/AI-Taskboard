@@ -1,0 +1,75 @@
+{
+  "provenance": {
+    "source": "Electron2D T-0177, revision 26, after retry",
+    "kind": "sanitized reconstruction from recorded history and token usage",
+    "history": "The first six events retain their recorded UTC timestamps, actions and actors. No chat message was recorded in this prefix.",
+    "draftDiscussion": "The failed action is recorded. The interruption reason comes from the Russian draft_discussion.interrupted message. The legacy request field is omitted as specified by the incident; the historical card body was unavailable.",
+    "discussionThread": "Absent on revision 26. Its value before retry could not be verified, so it is omitted.",
+    "tokenUsage": "The single discussion report in the first attempt interval retains its recorded sequence, model, completion timestamp and terminal marker. UUIDs are replaced consistently and token counts are redacted.",
+    "providerHistory": "The usage row identifies a candidate turn. No provider result is exported; the test supplies provider history separately."
+  },
+  "task": {
+    "draftDiscussion": {
+      "phase": "failed",
+      "reason": "Предыдущий разбор черновика был прерван."
+    },
+    "history": [
+      {
+        "at": "2026-12-01T16:44:26.090Z",
+        "action": "create",
+        "actor": "manager"
+      },
+      {
+        "at": "2026-12-01T16:44:26.090Z",
+        "action": "expert-plan",
+        "actor": "manager"
+      },
+      {
+        "at": "2026-12-01T16:44:26.090Z",
+        "action": "expert-plan",
+        "actor": "manager"
+      },
+      {
+        "at": "2026-12-01T16:45:04.184Z",
+        "action": "milestone",
+        "actor": "manager"
+      },
+      {
+        "at": "2026-12-01T16:46:55.561Z",
+        "action": "draft-discussion-running",
+        "actor": "agent"
+      },
+      {
+        "at": "2026-12-01T16:53:17.320Z",
+        "action": "draft-discussion-failed",
+        "actor": "agent"
+      }
+    ],
+    "tokenUsage": {
+      "reports": [
+        {
+          "id": "00000000-0000-4000-8000-000000000179",
+          "sequence": 15,
+          "role": "discussion",
+          "records": [
+            {
+              "threadId": "00000000-0000-4000-8000-000000000177",
+              "turnId": "00000000-0000-4000-8000-000000000178",
+              "model": "gpt-6.2-sol",
+              "completedAt": 1796143773000,
+              "dailyTerminal": true,
+              "incomplete": true,
+              "totalTokens": null,
+              "inputTokens": null,
+              "cachedInputTokens": null,
+              "cacheWriteInputTokens": null,
+              "outputTokens": null,
+              "reasoningOutputTokens": null
+            }
+          ]
+        }
+      ],
+      "byModel": []
+    }
+  }
+}

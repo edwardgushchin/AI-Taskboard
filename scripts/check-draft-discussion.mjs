@@ -10,6 +10,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { electronCheck } from "./electron-check.mjs";
 import { CodexRpcRejection } from "../src/desktop/codex-rpc.ts";
+import { locateBoard, onBoard } from "../src/cli/storage.ts";
+import { legacyDraftTurn } from "../src/cli/legacy-draft-discussion.ts";
 import { emptyTokenCounts } from "../src/cli/token-usage.ts";
 import localization from "../src/desktop/localization.cjs";
 
@@ -81,6 +83,7 @@ const staging = join(scratch, "staging");
 const legacyTrace = join(scratch, "legacy-trace.jsonl");
 const legacyPeerReady = join(scratch, "legacy-peer.ready");
 const legacyGate = join(scratch, "legacy-checks.start");
+const electron2dFixture = new URL("../tests/fixtures/electron2d-t0177-pre-retry.json", import.meta.url);
 if (!restart) mkdirSync(staging);
 process.env.TMPDIR = process.env.TEMP = process.env.TMP = staging;
 app.setPath("userData", profile);
@@ -101,47 +104,60 @@ const restartHandoffTitle = "Restart manager handoff";
 const lateAnswers = new Map();
 const recoveryCalls = [];
 const verifiedEmpty = new Set();
+const emptyHistoryTrace = [];
 const closingProbes = new Map();
-globalThis.draftFixtureHistory = async (_profile, _project, work, _notify, signal) => work({
-  async request(method, { threadId }) {
-    signal.throwIfAborted();
-    recoveryCalls.push({ method, threadId });
-    const legacy = report.legacyTurns?.find(turn => turn.threadId === threadId);
-    if (legacy) {
-      appendFileSync(legacyTrace, JSON.stringify({ threadId, method, pid: process.pid }) + "\n");
-      if (legacy.outcome !== "completed") {
-        const message = method === "thread/resume" && legacy.outcome === "missing"
-          ? "no rollout found for thread id " + threadId
-          : "thread not loaded";
-        throw new CodexRpcRejection(message);
+globalThis.draftFixtureHistory = async (_profile, _project, work, _notify, signal) => {
+  const resumed = new Set();
+  return work({
+    async request(method, { threadId }) {
+      signal.throwIfAborted();
+      recoveryCalls.push({ method, threadId });
+      const legacy = report.legacyTurns?.find(turn => turn.threadId === threadId);
+      if (legacy) {
+        appendFileSync(legacyTrace, JSON.stringify({ threadId, method, pid: process.pid }) + "\n");
+        if (legacy.outcome !== "completed") {
+          const message = method === "thread/resume" && legacy.outcome === "missing"
+            ? "no rollout found for thread id " + threadId
+            : "thread not loaded";
+          throw new CodexRpcRejection(message);
+        }
+        assert.equal(method, "thread/turns/list");
+        return { data: [{ id: legacy.turnId, completedAt: Date.now(), status: "completed", itemsView: "full",
+          items: [{ type: "agentMessage", phase: "final_answer",
+            text: JSON.stringify({ questions: "Recovered original question", awaitingOwnerAnswer: true }) }],
+        }], nextCursor: null };
+      }
+      const closing = closingProbes.get(threadId);
+      if (closing) {
+        closing.entered = true;
+        await new Promise((_, reject) => {
+          signal.addEventListener("abort", () => {
+            closing.aborted = signal.reason;
+            reject(signal.reason);
+          }, { once: true });
+        });
+      }
+      if (method === "thread/resume") {
+        assert.ok(verifiedEmpty.has(threadId));
+        resumed.add(threadId);
+        emptyHistoryTrace.push("resume: idle");
+        return { thread: { id: threadId, status: { type: "idle" } } };
       }
       assert.equal(method, "thread/turns/list");
-      return { data: [{ id: legacy.turnId, completedAt: Date.now(), status: "completed", itemsView: "full",
-        items: [{ type: "agentMessage", phase: "final_answer",
-          text: JSON.stringify({ questions: "Recovered original question", awaitingOwnerAnswer: true }) }],
-      }], nextCursor: null };
-    }
-    const closing = closingProbes.get(threadId);
-    if (closing) {
-      closing.entered = true;
-      await new Promise((_, reject) => {
-        signal.addEventListener("abort", () => {
-          closing.aborted = signal.reason;
-          reject(signal.reason);
-        }, { once: true });
-      });
-    }
-    if (method === "thread/resume") {
-      assert.ok(verifiedEmpty.has(threadId));
-      return { thread: { id: threadId, status: { type: "idle" } } };
-    }
-    assert.equal(method, "thread/turns/list");
-    if (verifiedEmpty.has(threadId)) return { data: [], nextCursor: null };
-    const answer = lateAnswers.get(threadId);
-    if (!answer) throw Error("Fixture: the provider cannot confirm the turn yet.");
-    return { data: [answer], nextCursor: null };
-  },
-});
+      if (verifiedEmpty.has(threadId)) {
+        if (!resumed.has(threadId)) {
+          emptyHistoryTrace.push("list: thread not loaded");
+          throw new CodexRpcRejection("thread not loaded");
+        }
+        emptyHistoryTrace.push("list: empty");
+        return { data: [], nextCursor: null };
+      }
+      const answer = lateAnswers.get(threadId);
+      if (!answer) throw Error("Fixture: the provider cannot confirm the turn yet.");
+      return { data: [answer], nextCursor: null };
+    },
+  });
+};
 const heldDrafts = new Set();
 const draftGates = new Map();
 let stopGate;
@@ -381,7 +397,25 @@ try {
     cli(["settings"], { executor: { provider: "codex", ...settings } });
     writeFileSync(join(project, "AGENTS.md"), "Use the project fixture.");
     report.legacyTurns = [];
-    for (const [outcome, terminal] of [["completed", true], ["missing", true], ["missing", false], ["unavailable", true]]) {
+    const exported = readFileSync(electron2dFixture, "utf8");
+    const { task: snapshot } = JSON.parse(exported);
+    const seed = cli(["create"], plannedDraft({ title: "Electron2D T-0177 pre-retry export", execution: settings }));
+    const source = onBoard(locateBoard(project), store => store.save({ ...seed, ...snapshot, id: seed.id }));
+    assert.deepEqual(source.draftDiscussion, snapshot.draftDiscussion);
+    assert.equal(Object.hasOwn(source, "discussionThread"), Object.hasOwn(snapshot, "discussionThread"));
+    assert.equal(source.discussionThread, snapshot.discussionThread);
+    assert.equal(source.draftDiscussion.phase, "failed");
+    assert.equal(Object.hasOwn(source.draftDiscussion, "request"), false);
+    const captured = legacyDraftTurn(source);
+    assert.ok(captured?.terminal, "The captured usage row must identify the terminated first attempt");
+    assert.deepEqual(legacyDraftTurn({ ...source, discussionThread: captured.threadId }), captured);
+    assert.equal(legacyDraftTurn({ ...source, discussionThread: captured.turnId }), undefined);
+    report.legacyTurns.push({
+      ...captured, id: source.id, outcome: "missing", owners: messages(source), expertTeam: source.expertTeam,
+      source: "Electron2D T-0177",
+    });
+    writeFileSync(join(artifacts, "electron2d-t0177-pre-retry.json"), exported);
+    for (const [outcome, terminal] of [["completed", true], ["missing", false], ["unavailable", true]]) {
       const card = cli(["create"], plannedDraft({ title: `Electron2D legacy fixture ${outcome}/${terminal}`, execution: settings }));
       cli(["chat", card.id], { ...settings, text: "The owner answer was saved before the interrupted discussion." });
       const seed = show(card.id);
@@ -2044,9 +2078,14 @@ try {
     assert.equal(await peerExit, 0);
     const trace = readFileSync(legacyTrace, "utf8").trim().split("\n").map(line => JSON.parse(line));
     for (const entry of report.legacyTurns) {
-      assert.ok(trace.some(event => event.threadId === entry.threadId && event.method === "thread/turns/list"));
+      const methods = trace.filter(event => event.threadId === entry.threadId).map(event => event.method);
+      assert.ok(methods.includes("thread/turns/list"));
       assert.equal(trace.filter(event => event.id === entry.id && event.method === "turn/start").length,
         entry.outcome === "missing" && entry.terminal ? 1 : 0);
+      if (entry.source === "Electron2D T-0177") {
+        assert.deepEqual(methods, ["thread/turns/list", "thread/resume"]);
+        check("The anonymized T-0177 export links the historical usage row to the interrupted attempt; one read-only restart applies its result");
+      }
     }
     check("Two hidden Electron processes recover an old failed draft once with its chat closed and saved owner reply intact");
     check("A terminal legacy attempt without provider history replays once with read-only tools; unconfirmed or unavailable attempts never replay");
@@ -2193,6 +2232,8 @@ try {
     assert.ok(recoveryCalls.some(call => call.method === "thread/resume" && call.threadId === emptyReference.threadId));
     const retries = calls.filter(call => call.context.task.id === report.notStarted);
     assert.equal(retries.length, 1);
+    assert.deepEqual(emptyHistoryTrace, ["list: thread not loaded", "resume: idle", "list: empty", "list: empty"]);
+    check("An unloaded thread is resumed, its empty history is confirmed, and the queued draft starts once");
     assert.equal(retries[0].context.task.description, "Use the updated brief.");
     assert.equal(calls.some(call => requestIds.includes(call.context.task.id)), false);
     const savedHandoff = show(report.handoff);
@@ -2498,6 +2539,7 @@ try {
       "src/cli/legacy-draft-discussion.ts", "src/cli/token-usage.ts",
       "src/desktop/locales/ru.json", "src/desktop/locales/en.json", "src/desktop/preload.cjs", "scripts/check-draft-discussion.mjs",
       "scripts/electron-check.mjs", "tests/fixtures/planned-draft.ts"];
+    if (defaultRun) paths.push("tests/fixtures/electron2d-t0177-pre-retry.json");
     report.sourceHashes = Object.fromEntries(paths.map(path => {
       const source = readFileSync(new URL("../" + path, import.meta.url), "utf8").replaceAll("\r\n", "\n");
       return [path, createHash("sha256").update(source).digest("hex")];

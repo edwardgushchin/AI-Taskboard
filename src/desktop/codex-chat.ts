@@ -1005,7 +1005,13 @@ export async function readDraftDiscussion(profile: string, project: string, refe
   mode: "initial" | "handoff", signal: AbortSignal) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
   const turn = await withServer(profile, project, async ({ request }) => {
-    const saved = await findQueuedTurn(request, reference.threadId, { ...reference, requireCompletion: true });
+    const find = () => findQueuedTurn(request, reference.threadId, { ...reference, requireCompletion: true });
+    let needsLoad = false;
+    const saved = await find().catch(error => {
+      if (!(error.cause instanceof CodexRpcRejection) || error.cause.message !== "thread not loaded") throw error;
+      needsLoad = true;
+      return undefined;
+    });
     if (saved) return saved;
     // A read-only view can omit a writer's in-flight start. Prove the dedicated
     // thread is empty after obtaining the provider's exclusive writer.
@@ -1013,6 +1019,10 @@ export async function readDraftDiscussion(profile: string, project: string, refe
       "thread/resume", { threadId: reference.threadId, excludeTurns: true, permissions: ":read-only" });
     if (thread.id !== reference.threadId || thread.status?.type !== "idle") {
       throw new Error("Codex has not granted the saved discussion thread for verification.");
+    }
+    if (needsLoad) {
+      const loaded = await find();
+      if (loaded) return loaded;
     }
     const { data, nextCursor } = await request<{ data: unknown[]; nextCursor?: string | null }>("thread/turns/list", {
       threadId: thread.id, sortDirection: "desc", limit: 1, itemsView: "full",

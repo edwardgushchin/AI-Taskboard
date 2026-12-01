@@ -67,7 +67,7 @@ export async function findQueuedTurn(request: Request,
     if (queued.turnId || active) throw new Error("Codex has not confirmed the queued turn in history.");
   } catch (error) {
     if (allowMissingThread && error instanceof CodexRpcRejection && missingCodexThread(error.message, threadId)) throw error;
-    throw Object.assign(new Error((error as Error).message), { code: "CODEX_START_UNCONFIRMED" });
+    throw Object.assign(new Error((error as Error).message, { cause: error }), { code: "CODEX_START_UNCONFIRMED" });
   }
 }
 
