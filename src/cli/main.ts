@@ -42,7 +42,7 @@ import packageInfo from "../../package.json" with { type: "json" };
 import { grantTaskTool, requestTaskTool } from "./task-tools.ts";
 import { recoverTestData } from "./test-recovery.ts";
 import { expertContext, expertSkill, listExperts, migrateExperts, readExpert, saveExpert } from "./experts.ts";
-import { approvalRequirements, claimTeamMailNotification, createExpertPlan, expertStagesStatus, planNewTask, reassessExpertPlan, requireApprovalPlan, requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, requireIndependentReviewResults, reviewDecisionSequence, sendTeamMessage, taskExpertPhase, teamInbox, updateExpertStage } from "./expert-team.ts";
+import { approvalRequirements, claimTeamMailNotification, createExpertPlan, expertStagesStatus, planNewTask, reassessExpertPlan, requireApprovalPlan, requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, requireIndependentReviewResults, requireReviewSkillActions, reviewDecisionSequence, sendTeamMessage, taskExpertPhase, teamInbox, updateExpertStage } from "./expert-team.ts";
 import { syncTaskStatusNotices } from "../desktop/manager-history.ts";
 import { syncSettingsNotices } from "../desktop/settings-notices.ts";
 import { cachedTaskLimits, readProfileTaskLimits, savedDefaults } from "../desktop/agent-limits.ts";
@@ -203,14 +203,14 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
   if (compact) {
     for (const id of cache.keys()) if (!Object.hasOwn(store.index.tasks, id)) cache.delete(id);
     const cards: CachedCard[] = [];
-    for (const [id, { mtimeMs, ctimeMs, ino, size }] of store.indexedCardStats()) {
+    for (const [id, { mtimeMs, ctimeMs, ino, size }, readCard] of store.indexedCards()) {
       const saved = cache.get(id);
       if (saved && saved.file.mtimeMs === mtimeMs && saved.file.ctimeMs === ctimeMs &&
           saved.file.ino === ino && saved.file.size === size) {
         cards.push(saved);
         continue;
       }
-      const task = store.card(id);
+      const task = readCard();
       const reports = task.tokenUsage?.reports;
       const usageVersion = reports?.length ? JSON.stringify(reports.map(({ id, sequence }) => [id, sequence])) : undefined;
       const { git, id: taskId, workingDirectory, result } = task;
@@ -1067,8 +1067,12 @@ function run(
       decisionTiming = { lockWaitMs, verificationMs: Math.round(performance.now() - verificationStarted) };
       if (command === "request-changes" && mode !== "human" && input.actor === (usesIndependentReviewer(mode) ? "reviewer" : mode)) {
         requireExpertPlan(task, "review");
-        if (usesIndependentReviewer(mode)) requireIndependentReviewResults(task, targetHead, input.reviewAttempt);
-        else requireExpertResults(task, "review", targetHead);
+        if (usesIndependentReviewer(mode)) {
+          requireReviewSkillActions(task, store.index.settings);
+          requireIndependentReviewResults(task, targetHead, input.reviewAttempt, store.index.settings);
+        } else {
+          requireExpertResults(task, "review", targetHead);
+        }
       }
       if (reviewerReport) {
         if (hasPending(store, task)) throw new TaskboardError("PENDING_OPERATION", "Retry the interrupted Git operation first.");
@@ -1076,7 +1080,8 @@ function run(
         if (command === "review-approve") {
           requireCurrentExpertPlan(task);
           requireExpertPlan(task, "review");
-          requireIndependentReviewResults(task, targetHead, input.reviewAttempt);
+          requireReviewSkillActions(task, store.index.settings);
+          requireIndependentReviewResults(task, targetHead, input.reviewAttempt, store.index.settings);
           const evidence = input.evidence;
           if (!Array.isArray(evidence) || !evidence.length || evidence.length !== task.criteria.length ||
               evidence.some(entry => typeof entry !== "string" || !entry.trim())) {

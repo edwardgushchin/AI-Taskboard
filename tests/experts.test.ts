@@ -11,9 +11,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import { BoardStore, initializeBoard, onBoard, readJson, writeJson } from "../src/cli/storage.ts";
 import { expertAssets, expertContext, expertSkill, listExperts, readExpert, saveExpert } from "../src/cli/experts.ts";
 import { createTask } from "../src/cli/tasks.ts";
-import { createExpertPlan, expertStagesStatus, reviewDecisionSequence, sendTeamMessage, skillProofScope, teamInbox, updateExpertStage } from "../src/cli/expert-team.ts";
+import { createExpertPlan, expertStagesStatus, reviewDecisionSequence, reviewSkillActionIssue, sendTeamMessage, skillProofScope, teamInbox, updateExpertStage } from "../src/cli/expert-team.ts";
 import { managerInbox } from "../src/cli/task-messages.ts";
 import { callCli } from "../src/desktop/cli.ts";
+import { boardActions } from "../src/desktop/board-actions.ts";
 import { turnControl } from "../src/desktop/codex-rpc.ts";
 import { leadSkillInstructions, phaseStageReporter, watchTeamMail } from "../src/desktop/expert-tools.ts";
 import { registerReviewSkillAttempt } from "../src/desktop/skill-evidence.ts";
@@ -894,6 +895,196 @@ test("a resumed native specialist must complete in the current lead run", async 
   });
 });
 
+test("independent review rejects executor commands on the lead and on specialist stages", t => {
+  const f = fixture(t);
+  const skill = "anthropics--skills--skills--webapp-testing";
+  const assignment = {
+    skills: [skill],
+    skillChecks: { [skill]: { command: "node --test tests/experts.test.ts" } },
+  };
+  const task = f.run(store => store.create({
+    ...createTask(store.allocateId(), { title: "Review saved test results" }),
+    reviewModeOverride: { mode: "reviewer-human", version: 1 },
+  }));
+  const plan = { revision: task.revision, phase: "review", reason: "Verify the recorded checks." };
+  for (const [scope, assignmentPlan] of [
+    ["review lead", { lead: "qa-engineer", ...assignment, stages: [] }],
+    ["review:verify", { lead: "business-analyst", stages: [{ ...brief("verify", "qa-engineer"), ...assignment }] }],
+  ] as const) {
+    assert.throws(() => f.run(store => createExpertPlan(store, task.id, { ...plan, ...assignmentPlan })), {
+      code: "SKILL_ACTION_UNAVAILABLE",
+      message: new RegExp(scope + ".*task_review_diff.*task_review_artifact"),
+    });
+  }
+  for (const line of ["1e2", "2x", 0, 1.5]) {
+    assert.throws(() => f.run(store => createExpertPlan(store, task.id, {
+      ...plan, lead: "qa-engineer", stages: [], skills: [skill],
+      skillChecks: { [skill]: { tool: "task_review_diff", arguments: { line } } },
+    })), { code: "SKILL_ACTION_UNAVAILABLE" });
+  }
+  const accepted = f.run(store => createExpertPlan(store, task.id, {
+    ...plan, lead: "qa-engineer", stages: [], skills: [skill],
+    skillChecks: { [skill]: { tool: "task_review_diff", arguments: { line: 2 } } },
+  }));
+  assert.deepEqual(accepted.skillChecks, { [skill]: { tool: "task_review_diff", arguments: { line: 2 } } });
+});
+
+test("scoped review reads accept their own card ID in both new and saved plans", t => {
+  const f = fixture(t);
+  f.run(store => {
+    const card = store.create({
+      ...createTask(store.allocateId(), { title: "Review the saved material" }),
+      reviewModeOverride: { mode: "reviewer-human", version: 1 },
+    });
+    const skill = "anthropics--skills--skills--webapp-testing";
+    for (const tool of ["task_review_diff", "task_review_artifact"]) {
+      const argumentsForRead: Record<string, string | number> = tool === "task_review_diff"
+        ? { contextLines: 0 }
+        : { source: "results.txt" };
+      const plan = (args: Record<string, string | number | null>) => ({
+        lead: "qa-engineer",
+        reason: "Read the submitted evidence.",
+        skills: [skill],
+        skillChecks: { [skill]: { tool, arguments: { ...argumentsForRead, ...args } } },
+        stages: [],
+      });
+      const review = plan({ id: card.id });
+      const rejected: Record<string, string | number | null>[] = [
+        { id: "T-9999" },
+        { id: card.id.toLowerCase() },
+        { id: card.id + " " },
+        { id: null },
+        { id: card.id, revision: 1 },
+        { id: card.id, targetHead: "0".repeat(40) },
+        { id: card.id, sha256: "0".repeat(64) },
+        { id: card.id, comparison: "previous-target" },
+      ];
+      for (const args of rejected) {
+        const invalid = plan(args);
+        assert.match(reviewSkillActionIssue({ ...card, expertTeam: { review: invalid } }, store.index.settings) ?? "", /unavailable/);
+        assert.throws(() => createExpertPlan(store, card.id, {
+          ...invalid, phase: "review", revision: store.card(card.id).revision,
+        }), { code: "SKILL_ACTION_UNAVAILABLE" });
+      }
+      const saved = { ...card, expertTeam: { review } };
+      assert.equal(reviewSkillActionIssue(saved, store.index.settings), undefined, tool);
+      const assigned = createExpertPlan(store, card.id, {
+        ...review, phase: "review", revision: store.card(card.id).revision,
+      });
+      assert.deepEqual(assigned.skillChecks, review.skillChecks);
+      assert.equal(reviewSkillActionIssue(store.card(card.id), store.index.settings), undefined);
+    }
+  });
+});
+
+test("a review specialist must read the submitted Git diff at the current target", { timeout: 120_000 }, async t => {
+  const f = fixture(t);
+  const git = (...args: string[]) => {
+    const result = spawnSync("git", args, { cwd: f.root, encoding: "utf8", windowsHide: true });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  git("init", "--initial-branch=main");
+  git("config", "user.name", "Taskboard");
+  git("config", "user.email", "fixture@example.invalid");
+  git("commit", "--allow-empty", "-m", "Initial");
+  const base = git("rev-parse", "HEAD");
+  const ready = async <T>(args: string[], input?: object) => {
+    const response = await callCli<T>(f.root, args, input);
+    assert.ok(response.ok, JSON.stringify(response));
+    return response.data;
+  };
+  await ready(["settings"], { reviewMode: "reviewer" });
+  const skill = "anthropics--skills--skills--webapp-testing";
+  const stage = {
+    ...brief("verify", "qa-engineer"), skills: [skill],
+    skillChecks: { [skill]: { tool: "task_review_diff", arguments: { contextLines: 0 } } },
+  };
+  const draft = await ready<Task>(["create"], {
+    title: "Check the stored patch", description: "Use the submitted Git diff.", criteria: ["Result added"],
+    expertTeam: {
+      work: { lead: "business-analyst", reason: "Prepare the result.", stages: [] },
+      review: { lead: "business-analyst", reason: "Review with an independent specialist.", stages: [stage] },
+    },
+  });
+  confirmFixtureDraft(f.root, draft.id);
+  const approved = await ready<Task>(["approve", draft.id], { revision: draft.revision });
+  const started = await ready<{ worktree: string }>(["start", draft.id], { revision: approved.revision });
+  writeFileSync(join(started.worktree, "result.txt"), "Result added\n");
+  const preview = await ready<{ token: string }>(["preview", draft.id]);
+  const initial = await ready<Task>(["submit", draft.id], {
+    token: preview.token, message: "feat: add review result", summary: "Result added", checks: ["Checked result"],
+  });
+  f.run(store => {
+    const card = store.card(draft.id);
+    const plan = card.expertTeam!.review!;
+    const legacy = { ...plan.stages[0], skillChecks: { [skill]: { command: "node --test tests/experts.test.ts" } } };
+    store.save({ ...card, expertTeam: { ...card.expertTeam, review: { ...plan, stages: [legacy] } } });
+  });
+  const replacement = {
+    revision: initial.revision, phase: "review", reason: "Use an independent read of the submitted change.", replace: true,
+  };
+  const dropsOutput = await callCli(f.root, ["expert-plan", draft.id], {
+    ...replacement, stages: [{ ...stage, outputs: ["shorter"] }],
+  });
+  assert.ok(!dropsOutput.ok);
+  assert.equal(dropsOutput.error.code, "EXPERT_PLAN_REQUIRED");
+  const scopedStage = {
+    ...stage,
+    skillChecks: { [skill]: { tool: "task_review_diff", arguments: { id: draft.id, contextLines: 0 } } },
+  };
+  const { parent: submitted } = await ready<{ parent: Task }>(["expert-plan", draft.id], {
+    ...replacement, stages: [scopedStage],
+  });
+  assert.equal(submitted.git?.submission?.sha, initial.git?.submission?.sha);
+  assert.deepEqual(submitted.history.slice(0, -1), initial.history);
+  git("commit", "--allow-empty", "-m", "Advanced target");
+  const targetHead = git("rev-parse", "HEAD");
+  const { id, revision } = submitted;
+  const reporter = phaseStageReporter(f.root, "review", id, targetHead);
+  t.after(() => reporter.close());
+  const child = "review-specialist";
+  const lead = "review-lead";
+  reporter.bind(async <T>() => ({ data: [], nextCursor: null }) as T, lead);
+  const emit = (method: string, threadId: string, item: object) =>
+    reporter.observe({ method: "item/" + method, params: { threadId, item } }, lead);
+  emit("completed", lead, {
+    type: "collabAgentToolCall", tool: "spawnAgent", status: "completed", receiverThreadIds: [child],
+  });
+  const stageInput = { revision, key: stage.key, agentId: child };
+  assert.ok((await reporter.report({ ...stageInput, state: "running" })).ok);
+  const signal = new AbortController().signal;
+  const review = boardActions(f.root, [], [], signal, async () => assert.fail("Unexpected executor launch"),
+    () => undefined, () => false, () => () => {}, async () => false, undefined, () => signal,
+    async (_settings, _context, call) => {
+      const args = { id, revision, targetHead, paths: ["result.txt"], contextLines: 0 };
+      const stale = await call("task_review_diff", { ...args, targetHead: base });
+      assert.equal(stale.ok, false);
+      const diff = await call("task_review_diff", args);
+      assert.ok(diff.ok, JSON.stringify(diff));
+      assert.match((diff.data as { diff: string }).diff, /\+Result added/);
+      const item = { id: "diff", type: "mcpToolCall", server: "ai_taskboard", tool: "task_review_diff", status: "completed" };
+      const outputs = { "verify.md": "Confirmed the result at " + targetHead };
+      emit("completed", child, { id: "answer", type: "agentMessage", text: JSON.stringify({ outputs }) });
+      emit("completed", lead, { type: "collabAgentToolCall", tool: "wait", agentsStates: { [child]: { status: "completed" } } });
+      const done = { ...stageInput, state: "done", result: "Checked Git diff", outputs };
+      const old = { ...item, id: "stale", arguments: { ...args, targetHead: base }, result: { isError: false } };
+      emit("started", child, old);
+      emit("completed", child, old);
+      const rejected = await reporter.report(done);
+      assert.ok(!rejected.ok);
+      assert.equal(rejected.error.code, "SKILL_USE_REQUIRED");
+      const current = { ...item, arguments: args, result: { isError: false } };
+      emit("started", child, current);
+      emit("completed", child, current);
+      assert.ok((await reporter.report(done)).ok);
+      return { summary: "Verified", findings: [], evidence: ["Result added"], needsHuman: false };
+    });
+  const result = await review("task_review", { id });
+  assert.ok(result.ok, JSON.stringify(result));
+  await ready(["review-approve", id], { revision, targetHead, summary: "Verified", evidence: ["Result added"] });
+});
+
 for (const mode of ["reviewer", "manager"] as const) {
   test(`assigned library skills are loaded and verified in ${mode} review mode`, { timeout: 120_000 }, async t => {
     const f = fixture(t);
@@ -924,7 +1115,13 @@ for (const mode of ["reviewer", "manager"] as const) {
       stages: [{ ...brief("verify", "qa-engineer"), skills: [stageSkill],
         skillChecks: { [stageSkill]: { command: "node check.mjs" } } }] };
     const review = { lead: "accessibility-tester", reason: "Inspect the submitted evidence.", skills: [reviewSkill],
-      skillChecks: { [reviewSkill]: { tool: "trace", server: "fixture", arguments: { case: "review" } } }, stages: [] };
+      skillChecks: {
+        [reviewSkill]: mode === "reviewer"
+          ? { tool: "task_review_artifact", arguments: { source: "results.txt" } }
+          : { tool: "trace", server: "fixture", arguments: { case: "review" } },
+      },
+      stages: [],
+    };
     await errorCode(callCli(f.root, ["create"], { ...base, expertTeam: { work: { ...work, skillChecks: undefined } } }), "SKILL_CHECK_REQUIRED");
     const draft = await ready<Task>("create", { ...base, expertTeam: { work, review } });
     confirmFixtureDraft(f.root, draft.id);
@@ -975,8 +1172,9 @@ for (const mode of ["reviewer", "manager"] as const) {
     history = [{ item: command, startedAtMs: Date.now() }, answer];
     await errorCode(report.report({ ...complete, outputs: { "verify.md": "Replaced by the lead" } }), "EXPERT_RESULT_MISMATCH");
     assert.ok((await report.report(complete)).ok);
+    writeFileSync(join(f.root, "results.txt"), "Verified");
     const preview = await ready<{ token: string }>("preview", undefined, task.id);
-    const submission = { token: preview.token, noChanges: true, summary: "Checked", checks: ["Verified"] };
+    const submission = { token: preview.token, noChanges: true, summary: "Checked", checks: ["Verified"], artifacts: ["results.txt"] };
     await errorCode(callCli(f.root, ["submit", task.id], submission), "SKILL_USE_REQUIRED");
     for (const item of [action("trace", { case: "lead" }, "failed", true), action("trace", { case: "other" }, "wrong")]) {
       begin(report, "lead", item);
@@ -988,8 +1186,51 @@ for (const mode of ["reviewer", "manager"] as const) {
     await errorCode(report.verify({ revision }), "SKILL_USE_REQUIRED");
     observe(report, "lead", verified);
     assert.ok((await report.verify({ revision })).ok);
-    const submitted = await ready<Task>("submit", submission, task.id);
+    let submitted = await ready<Task>("submit", submission, task.id);
     if (mode === "reviewer") {
+      const legacy = f.run(store => {
+        const current = store.card(task.id);
+        const previous = current.expertTeam!.review!;
+        return store.save({
+          ...current,
+          expertTeam: {
+            ...current.expertTeam,
+            review: { ...previous, skillChecks: { [reviewSkill]: { command: "node --test tests/experts.test.ts" } } },
+          },
+        });
+      });
+      let reviewCalls = 0;
+      const signal = new AbortController().signal;
+      const gateway = boardActions(f.root, [], [], signal, async () => assert.fail("Unexpected executor launch"),
+        () => undefined, () => false, () => () => {}, async () => false, undefined, () => signal,
+        async () => {
+          reviewCalls++;
+          return { summary: "Checked", evidence: ["Observed"], findings: [], needsHuman: false };
+        });
+      for (let read = 0; read < 2; read++) {
+        const response = await gateway("task_review", { id: task.id });
+        assert.ok(response.ok);
+        assert.match((response.data as { reviewSkillActionIssue: string }).reviewSkillActionIssue, /node --test/);
+      }
+      assert.equal(reviewCalls, 0);
+      await errorCode(callCli(f.root, ["review-approve", task.id], {
+        revision: legacy.revision, targetHead: null, summary: "Verified", evidence: ["Observed"],
+      }), "SKILL_ACTION_UNAVAILABLE");
+      const repaired = await ready<{ parent: Task }>("expert-plan", {
+        ...review, phase: "review", revision: legacy.revision,
+        skillChecks: {
+          [reviewSkill]: { tool: "task_review_artifact", arguments: { id: task.id, source: "results.txt" } },
+        },
+      }, task.id);
+      submitted = repaired.parent;
+      assert.equal(submitted.status, "review");
+      assert.equal(submitted.revision, legacy.revision + 1);
+      assert.deepEqual(submitted.result, legacy.result);
+      assert.deepEqual(submitted.history.slice(0, -1), legacy.history);
+      assert.equal(submitted.history.at(-1)?.action, "expert-plan");
+      const response = await gateway("task_review", { id: task.id });
+      assert.ok(response.ok, JSON.stringify(response));
+      assert.equal(reviewCalls, 1);
       const reviewExpert = f.run(store => readExpert(store, review.lead));
       const reviewInstructions = await leadSkillInstructions(f.root, task.id, reviewExpert, submitted.expertTeam?.review, "reviewer");
       assert.equal(reviewInstructions.length, 2);
@@ -1008,7 +1249,7 @@ for (const mode of ["reviewer", "manager"] as const) {
     const reviewing = phaseStageReporter(f.root, "review", mode === "reviewer" ? task.id : undefined, null);
     const reviewerId = mode + "-thread";
     const reviewAttempt = { agentId: reviewerId, sessionId: reviewing.sessionId };
-    if (mode === "reviewer") registerReviewSkillAttempt(f.root, task.id, null, reviewAttempt);
+    if (mode === "reviewer") registerReviewSkillAttempt(f.root, task.id, submitted.revision, null, reviewAttempt);
     if (mode === "manager") {
       observe(reviewing, reviewerId, { ...action("task_review", { id: "other" }, "read-other"), server: "ai_taskboard" }, reviewerId);
       await errorCode(reviewing.verify({ ...decision, id: task.id }), "REVIEW_REQUIRED");
@@ -1016,7 +1257,23 @@ for (const mode of ["reviewer", "manager"] as const) {
     }
     observe(reviewing, "lead", action("trace", { case: "review" }, "other-thread"), reviewerId);
     await errorCode(reviewing.verify({ ...decision, id: task.id }), "SKILL_USE_REQUIRED");
-    const reviewAction = action("trace", { case: "review" }, "reviewed");
+    const reviewArtifacts = mode === "reviewer"
+      ? (await ready<{ artifacts: { source: string; sha256: string }[] }>("review", { compact: true }, task.id)).artifacts
+      : [];
+    const reviewAction = mode === "reviewer" ? {
+      id: "reviewed", type: "dynamicToolCall", tool: "task_review_artifact", success: true,
+      arguments: { id: task.id, revision: submitted.revision, source: "results.txt", sha256: reviewArtifacts[0].sha256 },
+    } : action("trace", { case: "review" }, "reviewed");
+    if (mode === "reviewer") {
+      for (const rejected of [
+        { ...reviewAction, id: "failed-read", success: false },
+        { ...reviewAction, id: "old-read", arguments: { ...reviewAction.arguments, revision: submitted.revision - 1 } },
+      ]) {
+        begin(reviewing, reviewerId, rejected, reviewerId);
+        observe(reviewing, reviewerId, rejected, reviewerId);
+      }
+      await errorCode(reviewing.verify({ ...decision, id: task.id }), "SKILL_USE_REQUIRED");
+    }
     begin(reviewing, reviewerId, reviewAction, reviewerId);
     observe(reviewing, reviewerId, reviewAction, reviewerId);
     assert.ok((await reviewing.verify({ ...decision, id: task.id })).ok);
@@ -1024,7 +1281,7 @@ for (const mode of ["reviewer", "manager"] as const) {
       await errorCode(callCli(f.root, [finish, task.id], decision), "SKILL_USE_REQUIRED");
       const rerun = phaseStageReporter(f.root, "review", task.id, null);
       const currentAttempt = { agentId: reviewerId, sessionId: rerun.sessionId };
-      registerReviewSkillAttempt(f.root, task.id, null, currentAttempt);
+      registerReviewSkillAttempt(f.root, task.id, submitted.revision, null, currentAttempt);
       await errorCode(callCli(f.root, [finish, task.id], { ...decision, reviewAttempt }), "SKILL_USE_REQUIRED");
       await errorCode(callCli(f.root, [finish, task.id], { ...decision, reviewAttempt: currentAttempt }), "SKILL_USE_REQUIRED");
       await errorCode(callCli(f.root, ["request-changes", task.id], {
@@ -1034,8 +1291,23 @@ for (const mode of ["reviewer", "manager"] as const) {
       begin(rerun, reviewerId, repeated, reviewerId);
       observe(rerun, reviewerId, repeated, reviewerId);
       assert.ok((await rerun.verify({ revision: submitted.revision })).ok);
-      await ready(finish, { ...decision, reviewAttempt: currentAttempt }, task.id);
-      await ready(finish, { ...decision, reviewAttempt: currentAttempt }, task.id);
+      const tagged = await ready<Task>("update", { revision: submitted.revision, tags: ["reviewed"] }, task.id);
+      assert.throws(() => registerReviewSkillAttempt(f.root, task.id, submitted.revision, null, reviewAttempt), {
+        code: "REVISION_CONFLICT",
+      });
+      await errorCode(callCli(f.root, [finish, task.id], { ...decision, reviewAttempt: currentAttempt }), "REVISION_CONFLICT");
+      const freshDecision = { ...decision, revision: tagged.revision };
+      await errorCode(callCli(f.root, [finish, task.id], { ...freshDecision, reviewAttempt }), "SKILL_USE_REQUIRED");
+      await ready(finish, { ...freshDecision, reviewAttempt: currentAttempt }, task.id);
+      await ready(finish, { ...freshDecision, reviewAttempt: currentAttempt }, task.id);
+      const renamed = await ready<Task>("update", { revision: tagged.revision, title: "Changed review title" }, task.id);
+      await errorCode(callCli(f.root, [finish, task.id], {
+        ...freshDecision, revision: renamed.revision, reviewAttempt: currentAttempt,
+      }), "EXPERT_PLAN_STALE");
+      await errorCode(callCli(f.root, ["request-changes", task.id], {
+        ...freshDecision, revision: renamed.revision, actor: "reviewer",
+        reason: "Invalid reuse after changing the brief", reviewAttempt: currentAttempt,
+      }), "SKILL_USE_REQUIRED");
     } else {
       await ready(finish, { ...decision, ...actor }, task.id);
     }

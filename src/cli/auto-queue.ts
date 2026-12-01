@@ -76,7 +76,9 @@ export function updateAutoQueue(store: BoardStore, input: Record<string, unknown
     const value = input[name] === undefined ? [] : input[name];
     if (!Array.isArray(value) || !value.every(id => typeof id === "string" && taskIdPattern.test(id)) ||
         new Set(value).size !== value.length) throw new TaskboardError("INVALID_INPUT", "Use distinct task IDs for " + name + ".");
+    const savedOrder = name === "order" ? new Set(previous.order) : undefined;
     for (const id of value) {
+      if (savedOrder?.has(id)) continue;
       if (name === "release" && previous.held.includes(id)) continue;
       const task = store.card(id);
       if (!["draft", "ready", "blocked"].includes(task.status)) {

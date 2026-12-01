@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { lstatSync, readdirSync, statSync } from "node:fs";
-import { lstat, readdir, readFile } from "node:fs/promises";
+import { lstatSync, opendirSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { codexThreadPattern, TaskboardError } from "../cli/model.ts";
 import { directory, exists, readJson, writeJson } from "../cli/storage.ts";
@@ -86,7 +85,13 @@ const isStatusNotice = ({ lane, goalId }: Pick<Run, "lane" | "goalId">) => lane 
 const cursorPrefix = "local:";
 const filePattern = /^\d{13}-[0-9a-f-]{36}\.json$/i;
 type ReadPosition = { at: number; file: string; index: number };
-type UnreadState = { unread: string[]; through?: ReadPosition; dialogueOnly?: true };
+type UnreadState = {
+  unread: string[];
+  through?: ReadPosition;
+  dialogueOnly?: true;
+  positions?: Record<string, ReadPosition>;
+  pendingFile?: string;
+};
 const lastUnread = new Map<string, string[]>();
 
 export function hasManagerImageView(project: string, path: string): boolean {
@@ -110,13 +115,21 @@ export const isLocalManagerCursor = (cursor: string | null) => cursor?.startsWit
 
 function readUnreadState(project: string): UnreadState {
   const path = join(project, ".tasks", "manager-unread.json");
-  const saved = exists(path) ? readJson(path) : [];
+  const saved = exists(path) ? readJson(path) : { unread: [], dialogueOnly: true, positions: {} };
   const state: UnreadState = Array.isArray(saved) ? { unread: saved } : saved as UnreadState;
   if (!state || !Array.isArray(state.unread) || state.unread.some(id => typeof id !== "string") ||
-      (state.through && (!Number.isFinite(state.through.at) || !filePattern.test(state.through.file) || !Number.isSafeInteger(state.through.index) || state.through.index < 0))) {
+      (state.through && !validPosition(state.through)) ||
+      (state.positions !== undefined && (!state.positions || typeof state.positions !== "object" ||
+        Array.isArray(state.positions) || !Object.values(state.positions).every(validPosition))) ||
+      (state.pendingFile !== undefined && (typeof state.pendingFile !== "string" || !filePattern.test(state.pendingFile)))) {
     throw new Error("Invalid manager unread messages.");
   }
   return state;
+}
+
+function validPosition(position: ReadPosition) {
+  return position && Number.isFinite(position.at) && typeof position.file === "string" &&
+    filePattern.test(position.file) && Number.isSafeInteger(position.index) && position.index >= 0;
 }
 
 function legacyUnreadFilter(unread: string[]) {
@@ -170,41 +183,6 @@ export function managerUnreadSnapshot(project: string): string[] | undefined {
   }
 }
 
-export async function normalizeManagerUnread(project: string, signal: AbortSignal): Promise<boolean> {
-  const state = readUnreadState(project);
-  if (state.dialogueOnly === true || !state.unread.length) return true;
-  const board = join(project, ".tasks");
-  const folder = join(board, "manager-chat");
-  const directoryStat = await lstat(folder).catch(error => {
-    if (error.code !== "ENOENT") throw error;
-  });
-  if (directoryStat && !directoryStat.isDirectory()) {
-    throw new TaskboardError("INVALID_STORAGE_PATH", "Expected a real directory at " + folder + ".");
-  }
-  const files = directoryStat ? (await readdir(folder)).filter(file => filePattern.test(file)) : [];
-  const filter = legacyUnreadFilter(state.unread);
-  for (let offset = 0; offset < files.length; offset += 8) {
-    signal.throwIfAborted();
-    await Promise.all(files.slice(offset, offset + 8).map(async file => {
-      const path = join(folder, file);
-      if (!(await lstat(path)).isFile()) {
-        throw new TaskboardError("INVALID_STORAGE_PATH", "Expected a regular file at " + path + ".");
-      }
-      const contents = await readFile(path, { encoding: "utf8", signal });
-      filter.visit(file, JSON.parse(contents) as Run);
-    }));
-  }
-  signal.throwIfAborted();
-  return withRuntimeLock(board, () => {
-    const current = readUnreadState(project);
-    if (current.dialogueOnly === true || !current.unread.length) return true;
-    if (JSON.stringify(current) !== JSON.stringify(state)) return false;
-    if (lstatSync(folder, { throwIfNoEntry: false })?.mtimeMs !== directoryStat?.mtimeMs) return false;
-    persistManagerUnread(project, filter.result(), state.through);
-    return true;
-  }, 0);
-}
-
 export function managerUnread(project: string): string[] {
   try { return unreadState(project).unread; }
   catch (error) {
@@ -214,16 +192,9 @@ export function managerUnread(project: string): string[] {
   }
 }
 
-function persistManagerUnread(project: string, ids: string[], through?: ReadPosition) {
-  writeJson(join(project, ".tasks", "manager-unread.json"), { unread: ids, through, dialogueOnly: true });
-  lastUnread.set(project, [...ids]);
-}
-
-function updateManagerUnread(project: string, previous: UnreadState, ids: string[], through: ReadPosition | undefined): boolean {
-  if (ids.length === previous.unread.length && ids.every((id, index) => id === previous.unread[index]) &&
-      through?.at === previous.through?.at && through?.file === previous.through?.file && through?.index === previous.through?.index) return false;
-  persistManagerUnread(project, ids, through);
-  return true;
+function persistManagerUnread(project: string, state: UnreadState) {
+  writeJson(join(project, ".tasks", "manager-unread.json"), state);
+  lastUnread.set(project, [...state.unread]);
 }
 
 const comparePosition = (a: ReadPosition, b: ReadPosition) =>
@@ -234,34 +205,132 @@ function messagePosition(file: string, item: BoardActivity, index: number): Read
   return { at: Number.isFinite(eventAt) ? eventAt : Number(file.slice(0, 13)), file, index };
 }
 
-export function readManagerMessages(project: string, ids: string[]) {
-  const requested = new Set(ids);
-  const positions = new Map<string, ReadPosition>();
-  const folder = join(project, ".tasks", "manager-chat");
-  if (exists(folder)) for (const file of readdirSync(folder).filter(name => filePattern.test(name)).sort()) {
-    const run = readJson(join(folder, file)) as Run;
-    for (const [index, item] of run.items.entries()) {
-      if (incomingMessages({ ...run, items: [item] }).length) positions.set(item.id, messagePosition(file, item, index));
+function incomingPositions(file: string, run: Run, visit: (id: string, position: ReadPosition) => void) {
+  if (run.lane !== "chat" || run.goalId) return;
+  for (const [index, item] of run.items.entries()) {
+    if (item.type === "agentMessage" && item.phase === "final_answer" &&
+        item.status === "completed" && item.text.trim()) {
+      visit(item.id, messagePosition(file, item, index));
     }
   }
-  return withRuntimeLock(join(project, ".tasks"), () => {
-    const state = unreadState(project);
-    let through = state.through;
-    for (const id of requested) {
-      const position = positions.get(id);
-      if (position && (!through || comparePosition(position, through) > 0)) through = position;
-    }
-    return updateManagerUnread(project, state, state.unread.filter(id => {
-      const position = positions.get(id);
-      return !position || !through || comparePosition(position, through) > 0;
-    }), through);
-  });
 }
 
-function incomingMessages(run: Run) {
-  if (run.lane !== "chat" || run.goalId) return [];
-  return run.items.filter(item => item.type === "agentMessage" && item.phase === "final_answer" &&
-    item.status === "completed" && item.text.trim()).map(item => item.id);
+function scanUnreadHistory(
+  folder: string, state: UnreadState, requested: Map<string, ReadPosition | undefined>, cancelled?: () => boolean,
+): UnreadState | undefined {
+  const positions = new Map<string, ReadPosition>();
+  const candidates = new Set(state.unread);
+  const filter = state.dialogueOnly ? undefined : legacyUnreadFilter(state.unread);
+  if ((candidates.size || requested.size) && exists(folder)) {
+    directory(folder);
+    const entries = opendirSync(folder);
+    try {
+      for (let entry = entries.readSync(); entry; entry = entries.readSync()) {
+        if (cancelled?.()) return;
+        const file = entry.name;
+        if (!filePattern.test(file)) continue;
+        const run = readJson(join(folder, file)) as Run;
+        filter?.visit(file, run);
+        incomingPositions(file, run, (id, position) => {
+          if (candidates.has(id)) {
+            const previous = positions.get(id);
+            if (!previous || previous.file <= file) positions.set(id, position);
+          }
+          if (requested.has(id)) {
+            const previous = requested.get(id);
+            if (!previous || previous.file <= file) requested.set(id, position);
+          }
+        });
+      }
+    } finally {
+      entries.closeSync();
+    }
+  }
+  return { unread: filter?.result() ?? state.unread, through: state.through, dialogueOnly: true,
+    positions: Object.fromEntries(positions) };
+}
+
+function resolvePendingHistory(folder: string, state: UnreadState) {
+  const positions = new Map(Object.entries(state.positions ?? {}));
+  if (state.pendingFile) {
+    const file = state.pendingFile;
+    const path = join(folder, file);
+    for (const [id, position] of positions) {
+      if (position.file === file) positions.delete(id);
+    }
+    directory(folder);
+    if (exists(path)) {
+      const unread = new Set(state.unread);
+      incomingPositions(file, readJson(path) as Run, (id, position) => {
+        if (unread.has(id)) positions.set(id, position);
+      });
+    }
+  }
+  return positions;
+}
+
+// The desktop calls this in a worker. The legacy walk holds no writer lock and
+// retains positions for unread replies and the requested IDs, one file at a time.
+export function readManagerMessages(project: string, ids: string[]) {
+  return changeReadPosition(project, ids, false);
+}
+
+export function normalizeManagerUnread(project: string, cancelled?: () => boolean) {
+  return changeReadPosition(project, [], true, cancelled);
+}
+
+function changeReadPosition(project: string, ids: string[], normalize: boolean, cancelled?: () => boolean): boolean {
+  const board = join(project, ".tasks");
+  const folder = join(board, "manager-chat");
+  const state = readUnreadState(project);
+  const needsScan = state.positions === undefined && (!normalize || state.dialogueOnly !== true);
+  const archiveTime = () => lstatSync(folder, { bigint: true, throwIfNoEntry: false })?.mtimeNs;
+  const before = needsScan ? archiveTime() : undefined;
+  const legacyRequested = needsScan ? new Map<string, ReadPosition | undefined>(ids.map(id => [id, undefined])) : undefined;
+  const migrated = legacyRequested && scanUnreadHistory(folder, state, legacyRequested, cancelled);
+  if (cancelled?.()) return false;
+  const observed = new Set(state.unread);
+  return withRuntimeLock(board, () => {
+    const current = readUnreadState(project);
+    if (migrated && (JSON.stringify(current) !== JSON.stringify(state) || archiveTime() !== before)) {
+      if (normalize) return false;
+      throw new TaskboardError("BOARD_BUSY", "Manager history changed. Retry shortly.");
+    }
+    if (normalize) {
+      if (migrated) {
+        // The first receipt still needs to locate visible replies without unread markers.
+        if (!migrated.through && migrated.unread.length) delete migrated.positions;
+        persistManagerUnread(project, migrated);
+      }
+      return true;
+    }
+    const source = migrated ?? current;
+    const unreadIds = new Set(source.unread);
+    const requested = ids.filter(id => observed.has(id) && unreadIds.has(id));
+    if (!migrated && !requested.length) return false;
+    const positions = resolvePendingHistory(folder, source);
+    let through = source.through;
+    const visiblePositions = legacyRequested?.values() ?? requested.map(id => positions.get(id));
+    for (const position of visiblePositions) {
+      if (position && (!through || comparePosition(position, through) > 0)) through = position;
+    }
+    const unread = source.unread.filter(id => {
+      const position = positions.get(id);
+      if (!observed.has(id) || !position || !through || comparePosition(position, through) > 0) return true;
+      positions.delete(id);
+      return false;
+    });
+    const changed = unread.length !== source.unread.length || through !== source.through;
+    if (changed || migrated) {
+      persistManagerUnread(project, {
+        unread,
+        through,
+        dialogueOnly: true,
+        positions: migrated && !through && unread.length ? undefined : Object.fromEntries(positions),
+      });
+    }
+    return changed || Boolean(migrated && migrated.unread.length !== current.unread.length);
+  }, 0);
 }
 
 export function hasManagerMessage(project: string, id: string, created: number) {
@@ -320,19 +389,47 @@ export function saveManagerHistory(project: string, startedAt: number, id: strin
   return withRuntimeLock(board, () => {
     directory(folder, true);
     const path = join(folder, file);
-    const incoming = incomingMessages(run);
-    let changed = false;
-    if (incoming.length) {
-      const previous = exists(path) ? new Set(incomingMessages(readJson(path) as Run)) : new Set<string>();
-      // Write unread first so replay can retain the marker after an interrupted write.
-      const state = unreadState(project);
-      const { unread, through } = state;
-      const added = incoming.filter(messageId => {
-        if (previous.has(messageId)) return false;
-        const index = run.items.findIndex(item => item.id === messageId);
-        return !through || comparePosition(messagePosition(file, run.items[index], index), through) > 0;
+    const incoming = new Map<string, ReadPosition>();
+    incomingPositions(file, run, (messageId, position) => {
+      if (!incoming.has(messageId)) incoming.set(messageId, position);
+    });
+    if (!incoming.size && !exists(path)) {
+      writeJson(path, run);
+      return false;
+    }
+    const state = readUnreadState(project);
+    const unread = new Set(state.unread);
+    const previousCount = unread.size;
+    if (incoming.size) {
+      const previous = new Set<string>();
+      if (exists(path)) {
+        incomingPositions(file, readJson(path) as Run, messageId => {
+          previous.add(messageId);
+        });
+      }
+      for (const [messageId, position] of incoming) {
+        if (!previous.has(messageId) && (!state.through || comparePosition(position, state.through) > 0)) {
+          unread.add(messageId);
+        }
+      }
+    }
+    const changed = unread.size !== previousCount;
+    const positions = state.positions ?? (state.unread.length ? undefined : {});
+    const tracksFile = positions && (
+      [...incoming.keys()].some(messageId => unread.has(messageId)) ||
+      Object.values(positions).some(position => position.file === file)
+    );
+    if (changed || (tracksFile && state.pendingFile !== file)) {
+      // Publish the unread marker first for recovery. Resolve this file against
+      // the actual run on the next receipt or before staging a different run.
+      const nextPositions = tracksFile ? Object.fromEntries(resolvePendingHistory(folder, state)) : positions;
+      persistManagerUnread(project, {
+        ...state,
+        unread: [...unread],
+        dialogueOnly: positions ? true : state.dialogueOnly,
+        positions: nextPositions,
+        pendingFile: tracksFile ? file : state.pendingFile,
       });
-      changed = added.length > 0 && updateManagerUnread(project, state, [...new Set([...unread, ...added])], through);
     }
     writeJson(path, run);
     return changed;

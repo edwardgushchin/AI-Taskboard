@@ -813,7 +813,7 @@ export function boardActions(project: string, attachments: { path: string; name:
         }
         const prior = reviewReports.get(id);
         const previousRead = reviewSnapshots.get(id);
-        const review = await callCli<TaskReview & { expertPlanPending?: true;
+        const review = await callCli<TaskReview & { expertPlanPending?: true; reviewSkillActionIssue?: string;
           settings: { reviewMode: ReviewMode; reviewModeVersion?: number; reviewer?: BoardSettings["reviewer"] } }>(
           project, ["review", id], { compact: true, includeReviewerSettings: true,
             previousTargetHead: prior?.targetHead ?? undefined, previousSubmitted: prior?.submitted });
@@ -828,7 +828,8 @@ export function boardActions(project: string, attachments: { path: string; name:
           reviewerApproved: Boolean(data.reviewerApproval),
         });
         const reviewerRunning = usesIndependentReviewer(data.reviewMode) && (isReviewRunning?.(id) ?? false);
-        if (reviewerRunning || !runReview || !usesIndependentReviewer(data.reviewMode) || data.stale || data.expertPlanPending ||
+        if (reviewerRunning || !runReview || !usesIndependentReviewer(data.reviewMode) || data.stale ||
+            data.expertPlanPending || data.reviewSkillActionIssue ||
             data.reviewNoted || data.reviewerApproval?.targetHead === targetHead) {
           const current = { ...data, targetChangesSinceApproval: data.reviewerApproval ? targetChangesSinceReview : undefined,
             executorRunning: isTaskRunning(id), reviewerRunning };
@@ -841,7 +842,12 @@ export function boardActions(project: string, attachments: { path: string; name:
         }
         try {
           const verification = settings.reviewer?.model === defaultBoardAgents.reviewer.model ? [reviewVerifier] : [];
-          const snapshot = submitted && data.submissionSequence > 0 ? JSON.stringify([data, settings.reviewer, ...verification]) : undefined;
+          // Card revisions authorize reads and writes. The reviewer sees the
+          // same evidence after an update that only changes tags.
+          const { revision: _revision, ...evidence } = data;
+          const snapshot = submitted && data.submissionSequence > 0
+            ? JSON.stringify([evidence, settings.reviewer, ...verification])
+            : undefined;
           if (snapshot && prior?.snapshot === snapshot) {
             return { ok: true, data: { ...data, reviewer: prior.report, executorRunning: isTaskRunning(id), reviewerRunning } };
           }

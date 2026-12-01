@@ -22,6 +22,7 @@ import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { boardReviewMode, taskReviewMode, taskReviewModeVersion, codexThreadPattern, defaultBoardAgents, hexTagColor, maxAttachmentBytes, reviewVerifier, TaskboardError, taskIdPattern, reviewsAcceptanceRepair, usesIndependentReviewer } from "../src/cli/model.ts";
 import { managerInbox, matchesDraftDependency, needsManagerAttention } from "../src/cli/task-messages.ts";
+import { reviewSkillActionIssue } from "../src/cli/expert-team.ts";
 import { usageKey } from "../src/cli/token-usage.ts";
 import type { RunActivity, Task } from "../src/cli/model.ts";
 import type { ChatSettings } from "../src/cli/model.ts";
@@ -33,10 +34,11 @@ import { readReviewReports, saveReviewReports } from "../src/desktop/review-hist
 import { reviewerActivity, withReviewerChat } from "../src/desktop/reviewer-chat.ts";
 import {
   completedManagerAnswer, goalActivityItems, goalMessages, hasGoalHistory, hasManagerMessage, managerChatItems, managerHistoryFile, managerUnread, managerUnreadSnapshot, managerWorkItems,
-  normalizeManagerUnread, readDialogueReference, readManagerHistory, readManagerMessages, readManagerProviderHistory,
+  readDialogueReference, readManagerHistory, readManagerProviderHistory,
   readManagerRecovery, readManagerView, saveManagerHistory, sendGoalMessage, stopManagerRecovery,
 } from "../src/desktop/manager-history.ts";
 import { backgroundDialogueHistory, backgroundGoalHistory } from "../src/desktop/goal-history-background.ts";
+import { backgroundManagerUnread } from "../src/desktop/manager-unread-background.ts";
 import { goalActionTools, runGoalAction } from "../src/desktop/goal-actions.ts";
 import { russianWriting } from "../src/desktop/russian-writing.ts";
 import { autoQueueSettings, earliestOpenRelease, releaseWait, updateAutoQueue } from "../src/cli/auto-queue.ts";
@@ -196,10 +198,10 @@ function fixture(t: TestContext) {
     autoReviewInstructions, autoReviewReadTools, autoReviewTaskTools, manualReviewInstructions, boardReviewMode, taskReviewMode, taskReviewModeVersion,
     boardReviewModeTool, reviewModeCardReply, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
     reviewModeReplyTarget, setReviewModeFromChat,
-    reviewsAcceptanceRepair, usesIndependentReviewer, defaultBoardAgents, reviewVerifier, reviewReportProblem,
+    reviewsAcceptanceRepair, usesIndependentReviewer, defaultBoardAgents, reviewVerifier, reviewReportProblem, reviewSkillActionIssue,
     existsSync, storageDirectory, readdirSync, rmSync, hash, randomUUID, readJson, writeJson, saveReviewReports, withReviewerChat, reviewerActivity,
     backgroundDialogueHistory, backgroundGoalHistory, completedManagerAnswer, goalActivityItems, goalMessages, hasGoalHistory, hasManagerMessage, managerChatItems, managerHistoryFile, managerUnread, managerUnreadSnapshot,
-    managerWorkItems, readDialogueReference, readManagerHistory, readManagerMessages, readManagerProviderHistory, readManagerRecovery, readManagerView,
+    managerWorkItems, readDialogueReference, readManagerHistory, readManagerProviderHistory, readManagerRecovery, readManagerView,
     saveManagerHistory, sendGoalMessage, goalActionTools, runGoalAction,
     readManagerTurn: async (_profile: string, _project: string, reference: { turnId?: string }) => {
       managerTurnReads.push(reference.turnId ?? "");
@@ -209,7 +211,7 @@ function fixture(t: TestContext) {
     notifyRunChange() {},
     rememberTaskCodexThread, matchesDraftDependency, matchesQueuedExecutor, pendingReviewApprovals,
     migrateBoardProjectRules, locateBoard, withProjectRulesLock, recentBoardNames: new Map(),
-    saveManagerImage, normalizeManagerUnread, stopManagerRecovery, collectProjectUsage: async () => {},
+    saveManagerImage, backgroundManagerUnread, stopManagerRecovery, collectProjectUsage: async () => {},
     usageKey,
     tokenUsageQueue: () => ({
       enqueue: (cwd: string, id: string, report: unknown) => callCli(cwd, ["token-usage", id], report),
@@ -773,6 +775,18 @@ test("a goal controls the persistent automatic queue and receives live board cha
   const saved = (await f.cli(["auto-queue"])).data;
   assert.equal(saved.paused, true);
   assert.deepEqual(saved.order, [second.id, first.id]);
+  const third = (await f.cli(["create"], plannedDraft({ title: "Third slice", criteria: ["Third result"] }))).data;
+  assert.equal((await f.cli(["approve", third.id])).ok, true);
+  const order = [...saved.order, third.id];
+  const extended = await f.cli(["auto-queue"], { revision: saved.revision, order });
+  assert.equal(extended.ok, true, JSON.stringify(extended));
+  assert.deepEqual(extended.data.order, order);
+  assert.deepEqual(extended.data.held, [first.id]);
+  assert.equal((await f.cli(["auto-queue"], { revision: saved.revision, order })).error.code, "REVISION_CONFLICT");
+  assert.equal((await f.cli(["auto-queue"], { revision: extended.data.revision, hold: [second.id] })).error.code, "INVALID_TRANSITION");
+  const trimmed = await f.cli(["auto-queue"], { revision: extended.data.revision, order: [first.id, third.id] });
+  assert.equal(trimmed.ok, true, JSON.stringify(trimmed));
+  assert.equal((await f.cli(["auto-queue"], { revision: trimmed.data.revision, order })).error.code, "INVALID_TRANSITION");
   const before = notifications.length;
   await f.pushBoard(); await wait(400);
   assert.equal(notifications.length, before, "the completed turn removes its live subscription");
@@ -867,7 +881,7 @@ test("acceptance of a converted queue hold dispatches once when a slot opens", {
         const watch = { board, tabs: new Set(windows.map(window => ({ window }))), reviewerRuns: new Map() };
         const runtime = runInNewContext(dispatcherSource + "\n({ scheduleAutoBoard, autoBoards })", {
           quotaWait: undefined, boardBudgetFailure: () => undefined, applicationUpdates: { installing: false }, closingProjects: new Set(),
-          subscriptions: new Map([[f.project, watch]]), isManual, taskReviewMode, usesIndependentReviewer,
+          subscriptions: new Map([[f.project, watch]]), isManual, taskReviewMode, usesIndependentReviewer, reviewSkillActionIssue,
           launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals, matchesQueuedExecutor,
           agentSlots: slots, projectIdentity: (project: string) => project,
           currentActiveGoal: activeManagerGoal, readBoardThread: () => goalId ? { id: goalId } : undefined,
@@ -966,7 +980,7 @@ test("release dispatch rechecks the queue and milestone under the start lock", {
   const watch = { board: await cli(["list", "--compact"]), tabs: new Set(windows), reviewerRuns: new Map() };
   const runtime = runInNewContext(dispatcherSource + "\n({ scheduleAutoBoard, autoBoards })", {
     quotaWait: undefined, boardBudgetFailure: () => undefined, applicationUpdates: { installing: false }, closingProjects: new Set(),
-    subscriptions: new Map([[f.project, watch]]), isManual, taskReviewMode, usesIndependentReviewer,
+    subscriptions: new Map([[f.project, watch]]), isManual, taskReviewMode, usesIndependentReviewer, reviewSkillActionIssue,
     launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals, matchesQueuedExecutor,
     agentSlots: slots, projectIdentity: (project: string) => project,
     chatRuns: new Set(),
@@ -1100,7 +1114,7 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
   const goalWork = new Map();
   const runtime = runInNewContext(dispatcherSource + "\n({ scheduleAutoBoard, autoBoards })", {
     applicationUpdates: { installing: false }, quotaWait: undefined, boardBudgetFailure: () => undefined, closingProjects: new Set(),
-    subscriptions: new Map([[project, watch]]), isManual, taskReviewMode, usesIndependentReviewer,
+    subscriptions: new Map([[project, watch]]), isManual, taskReviewMode, usesIndependentReviewer, reviewSkillActionIssue,
     launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals, matchesQueuedExecutor,
     projectIdentity: (key: string) => key,
     agentSlots: {
@@ -1222,6 +1236,74 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
   state = JSON.parse(JSON.stringify(state));
   await tick();
   assert.equal(turns.length, 6, "reading the saved receipt suppresses repeat delivery");
+});
+
+test("the queue requests one repair and waits for a compatible independent review plan", async () => {
+  const project = "legacy-review-plan";
+  const check = { command: "node --test tests/experts.test.ts" };
+  const task = {
+    id: "T-0001", revision: 3, status: "review", expertReviewPlanned: true, reviewSubmissionSequence: 3,
+    reviewHasCommit: true,
+    expertTeam: { review: {
+      lead: "independent-reviewer", reason: "Review the submitted test result.",
+      skills: ["workflow"], skillChecks: { workflow: check }, stages: [],
+    } },
+  };
+  const board = { project, tasks: [task], settings: { autoMode: false, reviewMode: "reviewer-human" } };
+  const watch = {
+    board, reviewerRuns: new Map(), reviewAttempts: new Map(), reviewReports: new Map(),
+    tabs: new Set([{ window: { isDestroyed: () => false, webContents: {} } }]),
+  };
+  const reviewerFunctions = ["reviewAttempt", "reviewRetryBinding", "reviewRetryFor", "readyReviews"];
+  const reviewerSource = stripTypeScriptTypes(main.statements.map(node => node.getText(main)).filter(text =>
+    reviewerFunctions.some(name => text.startsWith("function " + name + "("))).join("\n"));
+  const prompts: string[] = [];
+  const errors: string[] = [];
+  const runtime = runInNewContext(dispatcherSource + "\n" + reviewerSource + "\n({ scheduleAutoBoard, readyReviews, autoBoards })", {
+    quotaWait: undefined, applicationUpdates: { installing: false }, boardBudgetFailure: () => undefined,
+    closingProjects: new Set(), subscriptions: new Map([[project, watch]]),
+    isManual, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer, reviewSkillActionIssue, reviewsAcceptanceRepair,
+    launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
+    autoReviewTab: () => [...watch.tabs][0], currentActiveGoal: () => undefined,
+    agentSlots: { entries: () => [], available: () => 1 }, projectIdentity: (key: string) => key,
+    boardRequests: new Map(), boardWorkRequests: new Map(), backgroundManagerRequests: new Map(), chatRuns: new Map(),
+    executorBusy: () => false,
+    callCli: (_project: string, args: string[]) => {
+      assert.deepEqual([...args], ["list", "--compact"]);
+      return { ok: true, data: board };
+    },
+    runBoardRequest: async (_sender: unknown, _board: unknown, prompt: string) => {
+      prompts.push(prompt);
+      return { ok: true };
+    },
+    broadcastBoardChat: (_project: string, _event: string, { error }: { error: string }) => errors.push(error),
+  });
+  const tick = async () => {
+    runtime.scheduleAutoBoard(watch);
+    while (runtime.autoBoards.get(watch)?.running) await wait(1);
+    assert.deepEqual(errors, []);
+  };
+
+  await tick();
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /reviewSkillActionIssue.*node --test.*task_review_diff/);
+  assert.equal(runtime.readyReviews(watch).length, 0);
+  await tick();
+  task.revision++;
+  board.settings.autoMode = true;
+  await tick();
+  assert.equal(prompts.length, 1);
+  assert.equal(runtime.readyReviews(watch).length, 0);
+
+  task.revision++;
+  Object.assign(task.expertTeam.review, {
+    reason: "Use the submitted diff to check the updated criterion.",
+    skillChecks: { workflow: { tool: "task_review_diff" } },
+  });
+  await tick();
+  assert.equal(prompts.length, 1);
+  assert.equal(runtime.readyReviews(watch)[0], task);
+  assert.equal(task.reviewSubmissionSequence, 3);
 });
 
 test("internal queue wakes preserve sequential questions through the manager inbox", async t => {
@@ -1989,7 +2071,8 @@ test("an unfinished independent review keeps the submission and releases the man
   assert.equal(returned.ok, true, JSON.stringify(returned));
 });
 
-test("reviewers agree to submissions or return defects, and the manager controls integration", { timeout: 240_000 }, async t => {
+// The fixture launches separate CLI processes for submissions, review and integration.
+test("reviewers agree to submissions or return defects, and the manager controls integration", { timeout: 600_000 }, async t => {
   const f = fixture(t);
   const project = join(f.folder, "project");
   const git = (...args: string[]) => {
@@ -2086,6 +2169,7 @@ test("reviewers agree to submissions or return defects, and the manager controls
     if (title.startsWith("hold-")) await release.promise;
     if (title === "fail" && ++failReviews === 1) await releaseFailure.promise;
     if (title === "fail" && failReviews === 2) {
+      assert.notEqual(submitted, tasks[1].git?.submission?.sha);
       assert.deepEqual(previousReview.report.findings, ["Fix the missing content."]);
       assert.equal(previousReview.submitted, tasks[1].git?.submission?.sha);
       assert.deepEqual(previousReview.submissionChanges, { paths: ["fail.txt"], total: 1 });
@@ -2240,7 +2324,20 @@ test("reviewers agree to submissions or return defects, and the manager controls
   await watch.done();
   const repairedCard = (await f.cli(["show", repaired.id])).data;
   assert.equal(repairedCard.status, "review");
-  assert.equal(repairedCard.history.at(-1).action, "review-approve");
+  assert.equal(repairedCard.git.submission.sha, submitted.data.git.submission.sha);
+  const reviewHistory = repairedCard.history.filter((event: Task["history"][number]) =>
+    (event.action === "submit" && event.to === "review") ||
+    event.action === "request-changes" || event.action === "review-approve");
+  assert.deepEqual(reviewHistory.map((event: Task["history"][number]) => [event.action, event.actor, event.from, event.to]), [
+    ["submit", "agent", "in_progress", "review"],
+    ["request-changes", "reviewer", "review", "in_progress"],
+    ["submit", "agent", "in_progress", "review"],
+    ["review-approve", "reviewer", undefined, undefined],
+  ]);
+  assert.equal(reviewHistory[1].text, "Fix the missing content.");
+  assert.equal(reviewHistory[3].reviewApproval.revision, repairedCard.revision);
+  assert.equal(reviewHistory[3].reviewApproval.targetHead, git("rev-parse", "HEAD"));
+  assert.deepEqual(reviewHistory[3].reviewApproval.evidence, ["Fixed file inspected."]);
   assert.deepEqual((await f.cli(["manager-inbox"])).data
     .filter((message: { id: string }) => message.id === repaired.id)
     .map((message: { kind: string }) => message.kind), ["review-approve"]);
@@ -2280,6 +2377,53 @@ test("reviewers agree to submissions or return defects, and the manager controls
   assert.equal(git("rev-list", "--parents", "-n", "1", "HEAD").split(" ").length, 2);
   assert.equal((await f.cli(["show", repaired.id])).data.status, "review");
   assert.equal((await f.cli(["metrics", approved.id])).data.reviews[0].decisionActor, "manager");
+});
+
+test("a busy reviewer decision survives a tag update", { timeout: 150_000 }, async t => {
+  const f = fixture(t);
+  const git = (...args: string[]) => {
+    const result = spawnSync("git", ["-C", f.project, ...args], { encoding: "utf8", windowsHide: true });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  git("init", "-b", "main");
+  git("config", "user.name", "Taskboard");
+  git("config", "user.email", "taskboard@example.invalid");
+  git("commit", "--allow-empty", "-m", "Initial commit");
+  assert.equal((await f.cli(["init"])).ok, true);
+  assert.equal((await f.cli(["settings"], { reviewMode: "reviewer", autoMode: false })).ok, true);
+  const { data: task } = await f.cli(["create"], plannedDraft({ title: "Verify busy review", criteria: ["Checked"] }));
+  assert.equal((await f.cli(["approve", task.id])).ok, true);
+  const { data: started } = await f.cli(["start", task.id]);
+  await writeFile(join(started.worktree, "submission.txt"), "Reviewed\n");
+  const { data: preview } = await f.cli(["preview", task.id]);
+  const submission = await f.cli(["submit", task.id], {
+    token: preview.token, message: "test: supply review evidence", summary: "Ready", checks: ["Verified"],
+  });
+  assert.equal(submission.ok, true, JSON.stringify(submission));
+  let reviews = 0;
+  f.setReviewer(async () => {
+    reviews++;
+    return { summary: "Verified", needsHuman: false, findings: [], evidence: ["Read the submission"] };
+  });
+  const { data: board } = await f.cli(["list", "--compact"]);
+  const watch = f.schedule(board, async () => assert.fail("Unexpected manager run"));
+  f.busyDecisions.set("review-approve " + task.id, 1);
+  watch.tick();
+  await watch.done();
+  assert.equal(reviews, 1);
+  assert.ok(readReviewReports(f.folder, f.project).get(task.id)?.pendingDecision);
+  const retagged = await f.cli(["update", task.id], { revision: submission.data.revision, tags: ["reviewed"] });
+  assert.equal(retagged.ok, true, JSON.stringify(retagged));
+  await watch.refresh();
+  await wait(1000);
+  watch.tick();
+  await watch.done();
+  watch.tick();
+  await watch.done();
+  const { data: review } = await f.cli(["review", task.id, "--compact"]);
+  assert.equal(review.reviewerApproval?.revision, retagged.data.revision);
+  assert.deepEqual(review.reviewerApproval?.evidence, ["Read the submission"]);
+  assert.equal(reviews, 1);
 });
 
 const file = (name: string, type: string, content: string) => ({ name, type, bytes: new TextEncoder().encode(content).buffer });

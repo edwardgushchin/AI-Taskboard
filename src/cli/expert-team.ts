@@ -1,4 +1,4 @@
-import { taskReviewMode, invalidateDraftDiscussion, member, object, strings, text, number, record, requireRevision, requireState, reviewsAcceptanceRepair, TaskboardError, usesIndependentReviewer } from "./model.ts";
+import { taskReviewMode, taskReviewModeVersion, invalidateDraftDiscussion, member, object, strings, text, number, record, requireRevision, requireState, reviewsAcceptanceRepair, TaskboardError, usesIndependentReviewer } from "./model.ts";
 import type { BoardSettings, ExpertPhase, ReviewSkillAttempt, SkillCheck, StageOutputSchema, Task, TaskEvent } from "./model.ts";
 import type { BoardStore } from "./storage.ts";
 import { exists } from "./storage.ts";
@@ -11,6 +11,7 @@ import { activeManagerQuestion, currentReviewApproval, draftDependencyDecision, 
 import { runtimeEntries } from "../desktop/board-runtime.ts";
 import { changeTask } from "./tasks.ts";
 import { isDeepStrictEqual } from "node:util";
+import { createHash } from "node:crypto";
 
 type Phase = NonNullable<TaskEvent["expertPhase"]>;
 type StageRun = NonNullable<TaskEvent["expertStageRun"]>;
@@ -62,6 +63,7 @@ export function approvalRequirements(task: Task, settings: BoardSettings) {
 export function requireApprovalPlan(task: Task, settings: BoardSettings, action: "creation" | "approval" = "approval") {
   const missing = approvalRequirements(task, settings);
   if (missing.length) throw new TaskboardError("EXPERT_PLAN_REQUIRED", "Missing required card fields for " + action + ": " + missing.join(", ") + ".");
+  requireReviewSkillActions(task, settings);
   const phases: Phase[] = task.schedule || taskReviewMode(task, settings) === "human" ? ["work"] : ["work", "review"];
   for (const phase of phases) {
     const plan = task.expertTeam?.[phase];
@@ -115,6 +117,52 @@ function checkSkillAssignments(scope: Pick<ExpertPhase, "skills" | "skillChecks"
     "Define a successful command or tool action for each assigned skill in " + name + ": " + missing.join(", ") + ".");
 }
 
+export const reviewSkillTools = ["task_review_diff", "task_review_artifact"] as const;
+
+function isReviewRead(check: SkillCheck, taskId: string) {
+  if (!("tool" in check) || check.server !== undefined) return false;
+  const { id, ...filters } = check.arguments ?? {};
+  if (id !== undefined && id !== taskId) return false;
+  const selectors = Object.entries(filters);
+  if (check.tool === "task_review_artifact") {
+    return selectors.every(([key, value]) =>
+      (key === "source" && typeof value === "string" && Boolean(value.trim())) ||
+      (key === "format" && (value === "text" || value === "png")));
+  }
+  if (check.tool === "task_review_diff") {
+    return selectors.every(([key, value]) => typeof value === "number" && Number.isSafeInteger(value) &&
+      ((key === "line" && value >= 1) || (["contextLines", "lineRadius"].includes(key) && value >= 0 && value <= 100)));
+  }
+  return false;
+}
+
+function unavailableReviewAction(plan: ExpertPhase | undefined, taskId: string) {
+  if (!plan) return;
+  for (const [name, scope] of [
+    ["review lead", plan],
+    ...plan.stages.map(stage => ["review:" + stage.key, stage] as const),
+  ] as const) {
+    for (const [skill, check] of Object.entries(scope.skillChecks ?? {})) {
+      if (isReviewRead(check, taskId)) continue;
+      return name + " (" + skill + "): " + ("command" in check ? check.command : check.tool) +
+        " is unavailable as skill evidence in independent review. Use task_review_diff or task_review_artifact " +
+        "without a server. Omit arguments.id or use " + taskId + ", and take snapshot arguments from the current review. If neither fits the skill, " +
+        "record why and use skills: []. Project tests belong in the work phase.";
+    }
+  }
+}
+
+export function reviewSkillActionIssue(task: Pick<Task, "id" | "expertTeam" | "reviewModeOverride" | "schedule">, settings: BoardSettings) {
+  if (!task.schedule && usesIndependentReviewer(taskReviewMode(task, settings))) {
+    return unavailableReviewAction(task.expertTeam?.review, task.id);
+  }
+}
+
+export function requireReviewSkillActions(task: Parameters<typeof reviewSkillActionIssue>[0], settings: BoardSettings) {
+  const issue = reviewSkillActionIssue(task, settings);
+  if (issue) throw new TaskboardError("SKILL_ACTION_UNAVAILABLE", issue);
+}
+
 function checkSkillSelection(expert: ReturnType<typeof readExpert> | undefined, skills: string[] | undefined,
   scope: string, skillReads: unknown) {
   if (skillReads === undefined || !expert) return;
@@ -132,7 +180,7 @@ function checkSkillSelection(expert: ReturnType<typeof readExpert> | undefined, 
   }
 }
 
-function parseExpertPlan(store: BoardStore, task: Pick<Task, "schedule">, phase: Phase, input: Record<string, unknown>,
+function parseExpertPlan(store: BoardStore, task: Pick<Task, "id" | "schedule" | "reviewModeOverride">, phase: Phase, input: Record<string, unknown>,
   previous?: ExpertPhase, skillReads?: unknown): ExpertPhase {
   const lead = input.lead === undefined ? previous?.lead : input.lead === null ? null : text(input.lead, "lead specialization", true);
   const expert = lead ? readExpert(store, lead) : undefined;
@@ -207,8 +255,10 @@ function parseExpertPlan(store: BoardStore, task: Pick<Task, "schedule">, phase:
     done.add(key);
   };
   all.forEach(stage => visit(stage.key));
-  return { lead, reason, ...(skills !== undefined ? { skills } : {}),
+  const plan: ExpertPhase = { lead, reason, ...(skills !== undefined ? { skills } : {}),
     ...(skillChecks ? { skillChecks, skillExpertRevision: expert?.revision } : {}), stages: all };
+  if (phase === "review") requireReviewSkillActions({ ...task, expertTeam: { review: plan } }, store.index.settings);
+  return plan;
 }
 
 export function createExpertPlan(store: BoardStore, parentId: string, input: Record<string, unknown>) {
@@ -223,9 +273,19 @@ export function createExpertPlan(store: BoardStore, parentId: string, input: Rec
     throw new TaskboardError("EXPERT_PHASE_RUNNING", "The responsible agent is already running this phase.");
   const settings = store.index.settings;
   const fillsMissingReviewPlan = phase === "review" && !previous?.lead && Boolean(plan.lead);
-  const fillsMissingRepairPlan = fillsMissingReviewPlan && reviewsAcceptanceRepair(parent, settings);
+  const fixesReviewSkills = phase === "review" && Boolean(reviewSkillActionIssue(parent, settings));
+  if (parent.status === "review" && fixesReviewSkills) {
+    const responsibilities = (stage: ExpertPhase["stages"][number]) => ({
+      key: stage.key, criteria: stage.criteria, inputs: stage.inputs, outputs: stage.outputs, dependsOn: stage.dependsOn,
+    });
+    if (!plan.lead || previous?.stages.some(stage => !plan.stages.some(candidate =>
+      isDeepStrictEqual(responsibilities(stage), responsibilities(candidate))))) {
+      throw new TaskboardError("EXPERT_PLAN_REQUIRED", "Keep all required review stage criteria, inputs, outputs and dependencies when repairing skill actions.");
+    }
+  }
+  const fillsMissingRepairPlan = (fillsMissingReviewPlan || fixesReviewSkills) && reviewsAcceptanceRepair(parent, settings);
   const approval = currentReviewApproval(parent, settings)?.reviewApproval;
-  const currentTarget = fillsMissingReviewPlan && approval?.targetHead && parent.git && store.location.repository &&
+  const currentTarget = (fillsMissingReviewPlan || fixesReviewSkills) && approval?.targetHead && parent.git && store.location.repository &&
     usesIndependentReviewer(taskReviewMode(parent, settings)) && resolveCommit(store.location.repository.root, parent.git.target);
   const hasCurrentApproval = approval && (!currentTarget || currentTarget === approval.targetHead);
   if (parent.status === "review" && (exists(store.pendingPath(parent.id)) ||
@@ -273,6 +333,7 @@ export function reassessExpertPlan(store: BoardStore, id: string, input: Record<
     changed.add(phase);
   }
   const settings = store.index.settings;
+  requireReviewSkillActions({ ...task, expertTeam: candidate }, settings);
   const phases: Phase[] = task.schedule || taskReviewMode(task, settings) === "human" ? ["work"] : ["work", "review"];
   for (const phase of phases) {
     requireExpertPlan({ ...task, expertTeam: candidate }, phase);
@@ -366,11 +427,22 @@ export function requireExpertResults(task: Task, phase: Phase, targetHead?: stri
     "Record the required results for " + pending.map(stage => stage.address).join(", ") + " before finishing this phase.");
 }
 
-export function requireIndependentReviewResults(task: Task, targetHead: string | null, input: unknown) {
+export function reviewSkillBinding(task: Task, settings: BoardSettings) {
+  return createHash("sha256").update(JSON.stringify([
+    task.title, task.description, task.criteria, task.git?.target, task.git?.submission?.sha,
+    task.result, task.artifacts, task.expertTeam?.review, stageEpoch(task, "review"),
+    taskReviewMode(task, settings), taskReviewModeVersion(task, settings), settings.reviewer,
+  ])).digest("hex");
+}
+
+export function requireIndependentReviewResults(task: Task, targetHead: string | null, input: unknown, settings: BoardSettings) {
   if (!task.expertTeam?.review?.skills?.length) return requireExpertResults(task, "review", targetHead);
   const attempt = task.history.slice(stageEpoch(task, "review") + 1).findLast(event => event.expertReviewAttempt)?.expertReviewAttempt;
   const supplied = input as Partial<ReviewSkillAttempt> | null | undefined;
-  if (!attempt || attempt.revision !== task.revision || attempt.targetHead !== targetHead ||
+  const matchesBinding = attempt?.binding === undefined
+    ? attempt?.revision === task.revision
+    : attempt.binding === reviewSkillBinding(task, settings);
+  if (!attempt || !matchesBinding || attempt.targetHead !== targetHead ||
       supplied?.agentId !== attempt.agentId || supplied?.sessionId !== attempt.sessionId) {
     throw new TaskboardError("SKILL_USE_REQUIRED", "Use the current independent review attempt to verify the assigned skill actions.");
   }
@@ -397,6 +469,7 @@ export function requireSkillProof(task: Task, phase: Phase, key?: string, target
 }
 
 export function skillProofScope(store: BoardStore, task: Task, phase: Phase, key?: string) {
+  if (phase === "review") requireReviewSkillActions(task, store.index.settings);
   const plan = task.expertTeam?.[phase];
   const stage = key ? plan?.stages.find(stage => stage.key === key) : undefined;
   if (key && !stage) throw new TaskboardError("INVALID_INPUT", "Unknown specialist stage.");
@@ -415,6 +488,7 @@ export function updateExpertStage(store: BoardStore, id: string, phase: Phase, i
   requireState(task, phase === "work" ? ["in_progress"] : ["review"]);
   requireRevision(task, input.revision, true);
   const settings = store.index.settings;
+  if (phase === "review") requireReviewSkillActions(task, settings);
   const approval = phase === "review" ? currentReviewApproval(task, settings)?.reviewApproval : undefined;
   if (approval && (taskReviewMode(task, settings) !== "reviewer-human" || approval.targetHead === targetHead)) {
     throw new TaskboardError("EXPERT_PHASE_CLOSED", "This submission already has a review decision.");
