@@ -58,7 +58,7 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
   const subscriptions = new Map<string, any>();
   const savedSettings = new Map<string, Partial<import("../src/cli/model.ts").BoardSettings>>();
   const previousTurn = { status: "completed", completedAt: 1 as number | null, reads: 0 };
-  const recovery = { reads: 0, verdict: "terminal", reason: "" };
+  const recovery = { reads: 0, verdict: "terminal", reason: "", writerBusy: false };
   type Completion = { reason: string; disconnected?: boolean; interrupted?: boolean; unconfirmed?: boolean } | undefined;
   const completion = Promise.withResolvers<Completion>();
   const retryCompletion = Promise.withResolvers<Completion>();
@@ -133,6 +133,7 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
     readExecutorRecovery: async (_profile: string, _project: string, reference: { threadId: string }) => {
       assert.equal(reference.threadId, previousThread);
       recovery.reads++;
+      if (recovery.writerBusy) throw new CodexRpcRejection("thread " + previousThread + " already has an active writer");
       if (recovery.reason) throw new Error(recovery.reason);
       return recovery.verdict;
     },
@@ -608,6 +609,54 @@ test("a recovered turn keeps its result without starting another turn", async ()
     assert.equal(f.slots.entries("project").length, 0);
     assert.equal(f.runtime.activeAgents.size, 0);
   }
+});
+
+test("an explicit writer conflict keeps the original executor request eligible for another check", async () => {
+  const f = fixture("started", undefined, true);
+  const project = "project";
+  const task = f.task;
+  task.status = "in_progress";
+  f.subscriptions.set(project, { board: { project, tasks: [task], settings: {} }, listeners: [] });
+  f.slots.defer(project, task.id, { revision: task.revision, restart: { threadId: previousThread, cwd: "worktree" } });
+  const previous = { threadId: previousThread, clientId: "saved-client", turnId: "saved-turn" };
+  runtimeTransaction(f.location(project), entries => {
+    const checkpoint = entries.find(entry => entry.kind === "queue")!;
+    checkpoint.turnRequest = previous;
+    checkpoint.confirmPreviousTurn = true;
+  });
+  const pending = () => f.slots.entries(project).find(entry => entry.kind === "queue")!;
+  const makeDue = () => runtimeTransaction(f.location(project), entries => {
+    entries.find(entry => entry.kind === "queue")!.turnRecovery!.notBefore = 0;
+  });
+  f.recovery.writerBusy = true;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    if (attempt) makeDue();
+    f.runtime.scheduleAgentWork();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.recovery.reads, attempt + 1);
+    assert.deepEqual(pending().turnRequest, previous);
+    assert.equal(pending().restart?.cwd, "worktree");
+    assert.equal(pending().turnRecovery?.writerBusy, true);
+    assert.ok(pending().turnRecovery!.notBefore > Date.now());
+    assert.equal(turnRecoveryDue(pending(), Date.now()), false);
+    assert.ok(f.slots.entries(project).every(entry => entry.kind !== "slot"));
+  }
+  assert.equal(f.launched.length, 0);
+  f.recovery.writerBusy = false;
+  f.recovery.verdict = "crashed";
+  makeDue();
+  f.runtime.scheduleAgentWork();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.recovery.reads, 6);
+  assert.equal(f.launched.length, 0);
+  f.runtime.scheduleAgentWork();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.launched.length, 1);
+  assert.equal(f.launched[0].codexThreadId, previousThread);
+  task.status = "review";
+  f.completion.resolve(undefined);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(f.slots.entries(project).every(entry => entry.kind !== "slot" && entry.kind !== "queue"));
 });
 
 test("the dispatcher rechecks a legacy crash checkpoint before preparing exactly one continuation", async () => {

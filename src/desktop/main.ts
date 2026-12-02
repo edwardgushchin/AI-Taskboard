@@ -7581,7 +7581,10 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         (recoveringThreadId && (routingRetryAt !== undefined || writeProbeRetry || (!restart && !missingCodexThread((error as Error).message, earlyThreadId)))) ||
         code === "CODEX_START_UNCONFIRMED") {
       if (recovery) {
-        recordTurnRecoveryFailure(project, release?.id, recovery.task, recovery.reference, (error as Error).message, recovery.rollout);
+        const message = (error as Error).message;
+        const writerBusy = code === "CODEX_THREAD_BUSY" || (error instanceof CodexRpcRejection &&
+          /already has an active writer/i.test(message));
+        recordTurnRecoveryFailure(project, release?.id, recovery.task, recovery.reference, message, recovery.rollout, writerBusy);
         return cliFailure("CODEX_START_UNCONFIRMED", (error as Error).message);
       }
       queuedRecoveryDelay.add(key);
