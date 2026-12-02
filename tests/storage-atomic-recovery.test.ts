@@ -118,7 +118,9 @@ test("explicit restoration rechecks the session, snapshot and digest under the w
   writeFileSync(candidate, data);
   assert.throws(() => recoverStageJournal(location, { ...task, history: [] }, apply), { code: "INVALID_INPUT" });
   writeFileSync(source + ".gz", gzipSync("newer"));
+  writeFileSync(source + ".writer", JSON.stringify(process.pid));
   assert.throws(restore, { code: "TARGET_CHANGED" });
+  unlinkSync(source + ".writer");
   assert.equal(readFileSync(candidate, "utf8"), data);
   unlinkSync(source + ".gz");
   assert.equal(existsSync(source), false);

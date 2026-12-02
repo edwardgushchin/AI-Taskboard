@@ -66,11 +66,11 @@ export function recoverStageJournal(location: BoardLocation, task: Task, input: 
     directory(join(root, id));
     directory(folder);
     const source = join(folder, scratch.session + ".json");
+    if (exists(source) || exists(source + ".gz")) throw new TaskboardError("TARGET_CHANGED", "A published journal already exists.");
     if (!writerFinished(project, source, id) || runtimeEntries(project).some(entry =>
       entry.kind === "slot" && (entry.task === id || entry.task === "review:" + id))) {
       throw new TaskboardError("BOARD_BUSY", "The journal may still have a writer.");
     }
-    if (exists(source) || exists(source + ".gz")) throw new TaskboardError("TARGET_CHANGED", "A published journal already exists.");
     if (readdirSync(folder).some(other => other !== file && stageScratch(other)?.session.toLowerCase() === scratch.session.toLowerCase())) {
       throw new TaskboardError("TARGET_CHANGED", "Multiple interrupted copies exist for this session.");
     }
