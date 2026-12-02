@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import childProcess, { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
+import fs from "node:fs";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
@@ -13,7 +14,7 @@ import { test } from "node:test";
 import type { TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { nextScheduledRun, record } from "../src/cli/model.ts";
-import { locateBoard, onBoard } from "../src/cli/storage.ts";
+import { locateBoard, onBoard, writeAtomic } from "../src/cli/storage.ts";
 import { writeBoardProjectRules } from "../src/cli/board-agents.ts";
 import { applyDesktopAcceptance } from "../src/cli/acceptance.ts";
 import { restoreChangesOnStart, saveLocalChanges, inspectLocalChanges } from "../src/cli/saved-changes.ts";
@@ -64,6 +65,26 @@ function fixture(t: TestContext, repository = false): string {
   }
   return root;
 }
+
+test("atomic writes remove only an unpublished temporary file", t => {
+  const root = fixture(t);
+  const target = join(root, "state.json");
+  const unlink = t.mock.method(fs, "unlinkSync");
+  syncBuiltinESMExports();
+  try {
+    writeAtomic(target, "first");
+    writeAtomic(target, "second");
+    assert.equal(unlink.mock.callCount(), 0);
+    const interrupted = new Error("interrupted before replacement");
+    assert.throws(() => writeAtomic(target, "partial", () => { throw interrupted; }), error => error === interrupted);
+    assert.equal(unlink.mock.callCount(), 1);
+    assert.deepEqual(fs.readdirSync(root), ["state.json"]);
+    assert.equal(readFileSync(target, "utf8"), "second");
+  } finally {
+    unlink.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
 
 function approveFixture(root: string, args: string[], input?: unknown) {
   confirmFixtureDraft(root, args[1]);
