@@ -611,19 +611,21 @@ function teamMessages(parent: Task, recipient: string, after: number) {
     ? [{ sequence: index + 1, at: event.at, text: event.text, kind: event.messageKind, ...event.expertMessage }] : []);
 }
 
-export function claimTeamMailNotification(store: BoardStore, taskId: string, role: "agent" | "reviewer", after: number) {
+export function claimTeamMailNotification(store: BoardStore, taskId: string, role: "agent" | "reviewer", after: number,
+  includeMailbox = false) {
   const task = store.card(taskId);
   const parent = task.expertStage ? readTask(store, task.expertStage.parentId) : task;
   const previous = Math.max(after, task.teamMailNotifiedThrough?.[role] ?? 0);
   const recipient = role === "reviewer" ? "reviewer" : taskId;
   const message = teamMessages(parent, recipient, previous).findLast(mail =>
     mail.from !== recipient && (role !== "reviewer" || !mail.from.startsWith("review:")));
-  if (!message) return { sequence: null };
+  const mailbox = includeMailbox ? { parentId: parent.id, historyLength: parent.history.length } : undefined;
+  if (!message) return { sequence: null, ...mailbox };
 
   // Save the claim before steering so an interrupted RPC cannot repeat the signal.
   // The reply remains readable in team_inbox even if the turn ended before the signal.
   store.save({ ...task, teamMailNotifiedThrough: { ...task.teamMailNotifiedThrough, [role]: message.sequence } });
-  return { sequence: message.sequence };
+  return { sequence: message.sequence, ...mailbox };
 }
 export function sendTeamMessage(store: BoardStore, taskId: string, sender: string, input: Record<string, unknown>,
   dependency?: { parent: Task; id?: string; requiresChoice?: true }) {

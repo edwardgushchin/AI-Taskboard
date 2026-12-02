@@ -273,7 +273,10 @@ export async function reviewWithCodex(profile: string, project: string, settings
   const options = {
     role: "reviewer" as const, settings, tools, signal, onActivity,
     specialistDelegation: Boolean(plan?.stages.length),
-    onControl: taskId ? (control: AgentControl) => { stopMail = watchTeamMail(project, taskId, control, "reviewer", submissionSequence); } : undefined,
+    onControl: taskId ? (control: AgentControl) => {
+      stopMail?.();
+      stopMail = watchTeamMail(project, taskId, control, "reviewer", submissionSequence);
+    } : undefined,
     observeProvider: stages?.observe,
     onProviderReady: stages?.bind,
     stageReporter: stages, reviewThread,

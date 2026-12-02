@@ -51,7 +51,7 @@ import type { BoardActivity, BoardGoal, BoardGoalAction, ReviewTurn } from "./co
 import { boardReviewModeTool, reviewModeCardReply, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
   reviewModeReplyTarget, setReviewModeFromChat, taskChatActions } from "./chat-actions.ts";
 import { autoReviewReadTools, boardActions, reviewerTools, reviewReportProblem } from "./board-actions.ts";
-import { phaseStageReporter } from "./expert-tools.ts";
+import { notifyTeamMail, phaseStageReporter } from "./expert-tools.ts";
 import type { BoardChange, PendingReviewDecision, ReviewedSubmission, ReviewReport } from "./board-actions.ts";
 import type { AgentControl } from "./codex-rpc.ts";
 import type { TaskUsageRole, TokenUsageReport } from "../cli/token-usage.ts";
@@ -772,6 +772,7 @@ function subscribe(project: string, board: Board): BoardWatch {
         JSON.stringify(watch.board.settings.taskLimits) !== JSON.stringify(result.data.settings.taskLimits);
       const usageChanged = watch.board.cardUsageStamp !== result.data.cardUsageStamp;
       watch.board = result.data;
+      notifyTeamMail(project, result.data.tasks);
       if (usageChanged && tabs.size) void collectProjectUsage(project, true);
       for (const requests of [boardRequests, boardWorkRequests]) requests.get(projectIdentity(project))?.automationChanged?.(result.data);
       for (const listener of watch.listeners) listener(result.data);
