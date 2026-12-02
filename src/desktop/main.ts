@@ -2414,10 +2414,19 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
       if (!current.ok) { failed(current.error.message); return; }
       const board = current.data;
       if (quotaWait || isManual(board.settings) || boardBudgetFailure(project, board.settings)) return;
+      const launchKey = (task: Board["tasks"][number]) => task.id + ":" + task.revision;
       const integrationKey = (task: Board["tasks"][number]) =>
         JSON.stringify([task.id, task.revision, taskReviewModeVersion(task, board.settings), task.reviewApprovalTargetHead]);
-      if (queue.integrations.size) {
-        const currentReviews = new Set(board.tasks.filter(task => task.status === "review").map(integrationKey));
+      if (queue.launches.size || queue.integrations.size) {
+        const currentLaunches = new Set<string>();
+        const currentReviews = new Set<string>();
+        for (const task of board.tasks) {
+          if (queue.launches.size && task.status === "ready") currentLaunches.add(launchKey(task));
+          if (queue.integrations.size && task.status === "review") currentReviews.add(integrationKey(task));
+        }
+        for (const attempt of queue.launches) {
+          if (!currentLaunches.has(attempt)) queue.launches.delete(attempt);
+        }
         for (const attempt of queue.integrations) {
           if (!currentReviews.has(attempt)) queue.integrations.delete(attempt);
         }
@@ -2434,7 +2443,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         const decisionTime = Date.now();
         const ready = launchableTasks(eligibleTasks, decisionTime, controls, board.tasks).filter(task =>
           available[task.mergeRepair ? "reviewer" : "executor"] && !executorBusy(project, task.id) &&
-          !queue.launches.has(task.id + ":" + task.revision));
+          !queue.launches.has(launchKey(task)));
         const scheduled = board.settings.autoMode ? [] : ready.filter(task => task.schedule);
         const canRefreshMilestones = decisionTime - queue.milestonesAt >= 60_000;
         const automatic = ready.filter(task => (board.settings.autoMode || !task.schedule) &&
@@ -2462,7 +2471,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           }
           return true; // A deadline, setting or card may have changed during the network request.
         }
-        const attempt = task.id + ":" + task.revision;
+        const attempt = launchKey(task);
         queue.launches.add(attempt);
         const result = await launchTask(project, task.id, undefined, false, task.revision, undefined, Boolean(task.schedule), false, false,
           Boolean(board.settings.autoMode), false, controls?.revision ?? 0);

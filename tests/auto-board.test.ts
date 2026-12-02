@@ -144,6 +144,7 @@ function fixture(mode = "human") {
     setMilestonesError: (code?: string) => { milestonesError = code; },
     expireMilestones: () => { runtime.autoBoards.get(watch).milestonesAt = 0; },
     integrationAttempts: () => runtime.autoBoards.get(watch)?.integrations.size ?? 0,
+    launchAttempts: () => runtime.autoBoards.get(watch)?.launches.size ?? 0,
     waitForBudget: (value: boolean) => { budgetWaiting = value; },
     afterLaunch: (callback: () => void) => { afterLaunch = callback; },
     beforeAccept: (callback: (id: string) => string | void) => { beforeAccept = callback; },
@@ -455,6 +456,21 @@ test("automatic dispatch resumes a paused merge repair when only reviewer capaci
   assert.deepEqual(f.launches, ["T-0001", "T-0003"]);
   f.finish("T-0003");
   f.finish("T-0001");
+});
+
+test("automatic dispatch releases launch keys after each completed lifecycle", async () => {
+  const f = fixture();
+  f.add("T-0001");
+  const [task] = f.board.tasks;
+  for (let i = 0; i < 3; i++) {
+    task.status = "ready";
+    task.revision++;
+    await f.tick();
+    await f.tick();
+    assert.equal(f.launches.length, i + 1);
+    assert.equal(f.launchAttempts(), 0);
+    f.finish(task.id);
+  }
 });
 
 test("launch errors notify the manager once and independent work keeps moving", async () => {
