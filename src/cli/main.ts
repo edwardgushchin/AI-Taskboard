@@ -527,10 +527,12 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
       }
       nextCleanup = Date.now() + 15_000;
     }
-    // Token reports can change independently of the compact cards and board index.
-    const cardUsageStamp = compact ? sha256(Buffer.from(JSON.stringify([...cards]
-      .filter(([, card]) => card.usageVersion !== undefined)
-      .map(([id, card]) => [id, card.usageVersion])))) : undefined;
+    // Counting missing reports also depends on the roster of cards without usage.
+    const cardUsageStamp = compact ? sha256(Buffer.from(JSON.stringify([
+      board.settings.name,
+      board.tasks.map(({ id }) => [id, cards.get(id)?.usageVersion]),
+      board.archived.map(({ id, path, archivedAt }) => [id, path, archivedAt]),
+    ]))) : undefined;
     return { ok: true, data: { ...board, gitInfo, cleanedTasks: [...cleanedTasks], cardUsageStamp, worklogMigrationIssue } };
   };
   let previous: string | undefined;
