@@ -471,9 +471,13 @@ function displayTurns({ message, items, steeredGoalEdits, durationMs, lane, goal
       continue;
     }
     if (current.messages.length || current.items.length) turns.push(current);
-    current = { messages: [{ ...item.userMessage, clientId: item.id,
-      goalEditSource: steeredGoalEdits?.[item.id],
-      ...(item.at ? { at: item.userMessage.at ?? item.at } : {}) }], items: [], ...scope };
+    const { text, files, at = item.at } = item.userMessage;
+    const steeringMessage: Message = { clientId: item.id, text, files };
+    if (at !== undefined) steeringMessage.at = at;
+    if (steeredGoalEdits && Object.hasOwn(steeredGoalEdits, item.id)) {
+      steeringMessage.goalEditSource = steeredGoalEdits[item.id];
+    }
+    current = { messages: [steeringMessage], items: [], ...scope };
   }
   if (current.messages.length || current.items.length) {
     if (lane === "chat" && message) {
