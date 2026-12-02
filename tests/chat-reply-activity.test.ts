@@ -43,13 +43,14 @@ const activitySource = parsed.statements.filter(node => {
     ts.isIdentifier(declaration.name) && names.has(declaration.name.text));
 }).map(node => node.getText(parsed)).join("\n");
 
-function fixture(options: { writeFailure?: boolean; attachmentFailure?: boolean; saveReplyFailure?: boolean; controlled?: boolean; steerFailure?: boolean; stopFailure?: boolean; correction?: boolean; returnFailure?: boolean; manual?: boolean; beforeMessageWrite?: (text?: string) => Promise<void> } = {}) {
+function fixture(options: { upload?: boolean; writeFailure?: boolean; attachmentFailure?: boolean; saveReplyFailure?: boolean; controlled?: boolean; steerFailure?: boolean; stopFailure?: boolean; correction?: boolean; returnFailure?: boolean; manual?: boolean; beforeMessageWrite?: (text?: string) => Promise<void> } = {}) {
   const task = createTask("T-0001", { title: "Discussion" });
   task.status = "review";
   task.history.push({ at: new Date().toISOString(), actor: "user", action: "comment", text: "Discuss", chat: { model: "test", effort: "low", files: [] } });
   const response = Promise.withResolvers<{ text: string } | { interrupted: true }>();
   const delivered: string[] = [];
   const removed: string[] = [];
+  const created: string[] = [];
   const scheduled: boolean[] = [];
   const writes: { actor?: string; replyTo?: number }[] = [];
   const started = Promise.withResolvers<void>();
@@ -91,7 +92,7 @@ function fixture(options: { writeFailure?: boolean; attachmentFailure?: boolean;
     registerRuntime: () => () => {}, matchesQueuedExecutor, activeRunSummary, basename, extname, join, performance, projectLabels, AbortController, AbortSignal, wait, subscriptions,
     isManual: () => options.manual, runtimeLocation: (project: string) => project, readBoardSettings: () => ({}),
     noteSchedule: () => scheduled.push(true), setImmediate: (callback: () => void) => callback(), reserveAgent: slots.acquire,
-    scheduleAutoReview: () => {}, scheduleDraftDiscussions: () => {},
+    scheduleAutoReview: () => {}, scheduleDraftDiscussions: () => {}, scheduleDraftDiscussionChecks: () => {},
     scheduleLimitChat: () => {},
     launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
     boardGoalResumes: new Map(),
@@ -106,9 +107,10 @@ function fixture(options: { writeFailure?: boolean; attachmentFailure?: boolean;
     app: { getPath: () => "profile" }, managerAccess: () => "auto",
     t: (key: string, parameters = {}) => localization.text(key, parameters, "en"), localization,
     tmpdir: () => "scratch",
-    mkdtemp: async () => "scratch/chat",
+    mkdtemp: async () => { created.push("scratch/chat"); return "scratch/chat"; },
     rm: async (path: string) => { removed.push(path); },
     writeFile: async () => {},
+    Buffer,
     cliFailure: (code: string, message: string) => ({ ok: false, error: { code, message } }),
     taskChatActions: (project: string, card: typeof task, text: string, changed: () => void, callback: any) =>
       taskChatActions(project, structuredClone(card), text, changed, callback),
@@ -190,12 +192,13 @@ function fixture(options: { writeFailure?: boolean; attachmentFailure?: boolean;
     task.attachments.push({ file: "missing", name: "missing.png", bytes: 1, sha256: "0".repeat(64) });
     task.history.at(-1)!.chat!.files = ["missing"];
   }
-  const request = { model: "test", effort: "low", text: "Discuss", files: [] };
+  const request = { model: "test", effort: "low", text: "Discuss",
+    files: options.upload ? [{ name: "paste.png", type: "image/png", bytes: new Uint8Array([1]) }] : [] };
   const run = (retry = false) => runtime.sendChat("project-a", task.id,
     { ...request, ...(retry ? { retryAt: task.history.length - 1 } : {}) }, () => {});
   const active = (index = 0): string[] => Array.from(runtime.frame(windows[index].state).replyingTasks);
   return { task, runtime, sharedRuns, windows, run, active, request, response, delivered, writes, slots, claimedWriters, removed, scheduled, corrections,
-    action: (args: unknown, name = "task_request_changes") => action(name, args),
+    created, action: (args: unknown, name = "task_request_changes") => action(name, args),
     publish: (items: RunActivity[]) => publish(items), started: started.promise, launches, subscriptions };
 }
 
@@ -316,6 +319,21 @@ test("chat replies publish discussion activity in every window of their board", 
   assert.equal(f.runtime.frame(f.windows[1].state).discussionActivity["T-0001"], undefined);
 });
 
+test("text-only discussions and steering do not create staging directories", async () => {
+  await Promise.all(Array.from({ length: 3 }, async () => {
+    const f = fixture({ controlled: true });
+    const reply = f.run();
+    await f.started;
+    assert.equal((await f.runtime.sendChat("project-a", f.task.id, { ...f.request, text: "More detail" }, () => {})).result.ok, true);
+    f.response.resolve({ text: "Done" });
+    assert.equal((await reply).result.ok, true);
+    assert.deepEqual(f.created, []);
+    assert.deepEqual(f.removed, []);
+    assert.equal(f.runtime.activeAgents.size, 0);
+    assert.equal(f.runtime.projectOperations.size, 0);
+  }));
+});
+
 test("a failed retry clears chat activity while a concurrent board run stays active", async () => {
   const f = fixture();
   const pending = f.run(true);
@@ -333,7 +351,7 @@ test("a failed retry clears chat activity while a concurrent board run stays act
 
 test("provider and reply-storage errors remove the activity indicator", async () => {
   for (const saveReplyFailure of [false, true]) {
-    const f = fixture({ saveReplyFailure });
+    const f = fixture({ saveReplyFailure, upload: true });
     const pending = f.run();
     await f.started;
     if (saveReplyFailure) f.response.resolve({ text: "Reply" });
@@ -372,7 +390,7 @@ test("a second message reaches the in-flight reply before it completes and becom
 });
 
 test("stop interrupts the discussion without saving a completed reply", async () => {
-  const f = fixture({ controlled: true });
+  const f = fixture({ controlled: true, upload: true });
   const project = "project-a";
   const key = project + "\0" + f.task.id;
   const pending = f.run();

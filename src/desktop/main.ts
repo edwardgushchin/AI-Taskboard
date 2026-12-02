@@ -1825,6 +1825,13 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
   }
   const directories = new Set<string>();
   let scratch: string | undefined;
+  const scratchDirectory = async () => {
+    if (!scratch) {
+      scratch = await mkdtemp(join(tmpdir(), "ai-taskboard-chat-"));
+      directories.add(scratch);
+    }
+    return scratch;
+  };
   let saved = request.retryAt !== undefined;
   let discussionStarted = false;
   let discussionPending = false;
@@ -1842,10 +1849,6 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
     let { model, effort } = request;
     const { text, files, retryAt } = request;
     signal.throwIfAborted();
-    if (!automatic) {
-      scratch = await mkdtemp(join(tmpdir(), "ai-taskboard-chat-"));
-      directories.add(scratch);
-    }
     let reply: CliReply<Task>;
     if (automatic) {
       const current = await callCli<Task>(project, ["show", id]);
@@ -1940,13 +1943,11 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
         if (!chosen?.id || !chosen.effort) throw new Error(t("ui.the_task_model_is_unavailable_cc563f3b"));
         ({ id: model, effort } = chosen);
       }
-      scratch = await mkdtemp(join(tmpdir(), "ai-taskboard-chat-"));
-      directories.add(scratch);
     } else if (retryAt === undefined) {
       const sources = [];
       for (const [index, file] of files.entries()) {
         if (file.link) { sources.push({ path: file.link.path, name: file.name, link: file.link }); continue; }
-        const path = join(scratch!, "upload-" + index);
+        const path = join(await scratchDirectory(), "upload-" + index);
         const suffix = imageExtensions.get(file.type);
         const name = file.name.trim();
         await writeFile(path, Buffer.from(file.bytes));
@@ -2020,7 +2021,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
         continue;
       }
       if (inspectDraft || activeFiles.has(file.file)) {
-        path = join(scratch!, "attachment-" + index + safeExtension);
+        path = join(await scratchDirectory(), "attachment-" + index + safeExtension);
         const copy = await callCli(project, ["attachment", "read", id], {
           file: file.file, destination: path, ...(file.link ? { snapshot: true } : {}),
         });
@@ -2070,8 +2071,10 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       // A finished turn must not silently turn a steering message into another run.
       if (activeAgents.get(key) !== active) throw new Error(t("ui.the_agent_finished_before_receiving_this_message_88246090"));
       // The request owns its staging files until it hands them to the active turn.
-      active.directories.add(scratch!);
-      directories.delete(scratch!);
+      if (scratch) {
+        active.directories.add(scratch);
+        directories.delete(scratch);
+      }
       const finishSteering = active.updateMessage?.(task, last);
       try {
         if (active.steerMessage) await active.steerMessage(prompt, images, last);
@@ -2140,7 +2143,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
     const answer = await writer!.run(() => replyToTask(app.getPath("userData"), project, { model, effort }, prompt, images,
       text => notify({ type: "commentary", text }),
       (name, args) => runAction(name, args),
-      scratch!, maxAttachmentBytes - task.attachments.reduce((sum, file) => sum + (file.link ? 0 : file.bytes), 0),
+      scratchDirectory, maxAttachmentBytes - task.attachments.reduce((sum, file) => sum + (file.link ? 0 : file.bytes), 0),
       usageWriter(project, report => saveTaskTokenUsage(project, id, "discussion", report, automatic ? "draft" : "discussion")),
       control => ready.resolve(control), signal, id, items => publishDiscussionActivity(project, id, items),
       automatic === undefined ? undefined : managerReply === undefined ? "initial" : "handoff",
