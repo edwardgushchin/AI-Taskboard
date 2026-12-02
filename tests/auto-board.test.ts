@@ -34,7 +34,7 @@ function fixture(mode = "human") {
   const managers = new Map<string, any>(), dialogues = new Map<string, any>();
   const busy = new Map<string, () => void>();
   const launches: string[] = [], accepted: string[] = [], reviews: string[] = [], notices: any[] = [], calls: string[][] = [], errors: string[] = [];
-  let afterLaunch: (() => void) | undefined, beforeAccept: (() => void) | undefined, afterReviewRead: (() => void) | undefined, launchError: string | undefined;
+  let afterLaunch: (() => void) | undefined, beforeAccept: (() => void) | undefined, afterReviewRead: (() => string | void) | undefined, launchError: string | undefined;
   let noticeError: string | undefined;
   let milestonesError: string | undefined;
   let budgetWaiting = false;
@@ -84,7 +84,8 @@ function fixture(mode = "human") {
         return { ok: true, data: { repository: "owner/repo", milestones: [{ number: 1, due_on: "2026-11-20T00:00:00Z" }] } };
       }
       if (args[0] === "review") {
-        afterReviewRead?.();
+        const error = afterReviewRead?.();
+        if (error) return fail(error);
         return { ok: true, data: { revision: task.revision, targetHead: "target", stale: false,
         reviewMode: taskReviewMode(task, board.settings), reviewModeVersion: taskReviewModeVersion(task, board.settings),
         reviewerApproval: { targetHead: task.approvalTarget ?? "target" } } };
@@ -142,7 +143,7 @@ function fixture(mode = "human") {
     expireMilestones: () => { runtime.autoBoards.get(watch).milestonesAt = 0; },
     waitForBudget: (value: boolean) => { budgetWaiting = value; },
     afterLaunch: (callback: () => void) => { afterLaunch = callback; }, beforeAccept: (callback: () => void) => { beforeAccept = callback; },
-    afterReviewRead: (callback: () => void) => { afterReviewRead = callback; },
+    afterReviewRead: (callback: () => string | void) => { afterReviewRead = callback; },
     failLaunch: (code: string) => { launchError = code; } };
 }
 
@@ -508,6 +509,21 @@ test("queue pause preserves reviewer-mode integration while preventing fresh dis
   f.board.settings.autoQueue.paused = false;
   await f.tick();
   assert.deepEqual(f.launches, ["T-0002"]);
+});
+
+test("automatic acceptance retries a busy review read on the next dispatch pass", async () => {
+  const f = fixture("reviewer");
+  f.add("T-0001", { status: "review", reviewApproved: true });
+  f.afterReviewRead(() => "BOARD_BUSY");
+  await f.tick();
+  assert.deepEqual(f.accepted, []);
+  assert.equal(f.calls.filter(([command]) => command === "review").length, 1);
+
+  f.afterReviewRead(() => {});
+  await f.tick();
+  assert.deepEqual(f.accepted, ["T-0001"]);
+  assert.equal(f.calls.filter(([command]) => command === "review").length, 2);
+  assert.deepEqual(f.errors, []);
 });
 
 test("a review-mode change during integration leaves the submission for the human", async () => {
