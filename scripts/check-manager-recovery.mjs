@@ -59,7 +59,7 @@ const messages = {
   unblock: "разблокируй т50",
   stopUnblock: "разблокируй т51",
   liveUnblock: "разблокируй т52",
-  partial: "разблокируй т53; затем разблокируй т54",
+  partial: "Пожалуйста, разблокируй т53; затем разблокируй т54",
   independent: "разблокируй т55; независимо разблокируй т56",
   dependent: "разблокируй т57; затем разблокируй т58",
   unclear: "разблокируй т59; разблокируй т60",
@@ -67,6 +67,8 @@ const messages = {
   tagsAfter: "Обнови теги всей доски",
   tagsBefore: "Обнови теги на доске",
   tagsWhileUnknown: "Обнови тематические теги на доске",
+  recoverTags: "Исправь теги T-0062: новые, обзор",
+  recoverPause: "Поставь работу над «Проверка разблокировки T-0063» на паузу",
 };
 const unblockCases = Object.fromEntries([
   [messages.unblock, { next: 50 }],
@@ -82,6 +84,13 @@ const tagCases = {
   [messages.tagsAfter]: { card: 50, color: "#315C84" },
   [messages.tagsBefore]: { card: 61, color: "#437654" },
   [messages.tagsWhileUnknown]: { card: 52, color: "#70338A" },
+};
+const editCases = {
+  [messages.recoverTags]: {
+    tool: "task_update",
+    args: { id: "T-0062", revision: 2, tags: ["новые", "обзор"], note: "Правка тегов по поручению владельца" },
+  },
+  [messages.recoverPause]: { tool: "board_auto_queue", args: { revision: 0, hold: ["T-0063"] } },
 };
 const title = "Проверка очереди";
 const draft = plannedDraft({
@@ -115,7 +124,7 @@ function provider() {
   const [log, inputs, ...flags] = process.argv.slice(2);
   const {
     messages, draft, cacheDraft, success, restored, late, reconciled, rejected, capacity,
-    terminalMarker, restartMarker, lateAnswerMarker, lateUnblockMarker, baseline, unblockCases, tagCases,
+    terminalMarker, restartMarker, lateAnswerMarker, lateUnblockMarker, baseline, unblockCases, tagCases, editCases,
   } = JSON.parse(inputs);
   let threadId, turnId, clientId, interruptTimer, toolHeartbeat, mutation, prompt, goal;
   const send = event => console.log(JSON.stringify(event));
@@ -144,7 +153,7 @@ function provider() {
     clearTimeout(interruptTimer);
     record("terminal", { status });
     notice("turn/completed", { turn: { id: turnId, status, ...(error ? { error: { message: error } } : {}) } });
-    if (unblockCases[prompt] || tagCases[prompt]) setTimeout(() => process.exit(0), 100);
+    if (unblockCases[prompt] || tagCases[prompt] || editCases[prompt]) setTimeout(() => process.exit(0), 100);
   };
   const final = text => notice("item/completed", {
     item: { type: "agentMessage", phase: "final_answer", id: randomUUID(), text },
@@ -174,6 +183,16 @@ function provider() {
   }
   async function reply(line) {
     const { id, method, params, result: rpcResult } = JSON.parse(line);
+    if (id === 957 && method === undefined) {
+      clearInterval(toolHeartbeat);
+      record("saved-edit", {
+        success: rpcResult?.success,
+        error: rpcResult?.success ? undefined : rpcResult?.contentItems?.[0]?.text,
+      });
+      final("Изменение сохранено.");
+      done("completed");
+      return;
+    }
     if (id === 955 && method === undefined) {
       clearInterval(toolHeartbeat);
       const result = JSON.parse(rpcResult.contentItems[0].text);
@@ -306,6 +325,14 @@ function provider() {
         }
       } else if (tagCases[prompt]) {
         unblock(955, tagCases[prompt].card, 2);
+      } else if (editCases[prompt]) {
+        if (attempt === 1) {
+          interruptTimer = setTimeout(() => done("interrupted"), 250);
+        } else {
+          const { tool, args } = editCases[prompt];
+          callTool(957, tool, args);
+          toolHeartbeat = setInterval(() => notice("turn/fixture-progress", {}), 2000);
+        }
       } else if (prompt === messages.overload || prompt === messages.drop) {
         activity();
         mutation = attempt === 1 ? "original" : "safe";
@@ -367,7 +394,7 @@ if (first) {
   }
   if (unblockOnly) {
     onBoard(locateBoard(project), store => {
-      for (let number = 50; number <= 61; number++) {
+      for (let number = 50; number <= 63; number++) {
         const id = "T-" + String(number).padStart(4, "0");
         const task = createTask(id, { ...draft, title: "Проверка разблокировки " + id });
         store.create(changeTask(task, "block", {
@@ -405,7 +432,7 @@ globalThis.managerRecoveryClient = {
   path: node,
   args: [fake, transcript, JSON.stringify({
     messages, draft, cacheDraft, success, restored, late, reconciled, rejected, capacity,
-    terminalMarker, restartMarker, lateAnswerMarker, lateUnblockMarker, baseline, unblockCases, tagCases,
+    terminalMarker, restartMarker, lateAnswerMarker, lateUnblockMarker, baseline, unblockCases, tagCases, editCases,
   })],
   windowsSandbox: "mxc",
 };
@@ -437,6 +464,7 @@ const chat = instrument("codex-chat", code => {
     .concat("\nconst configuredCodex = async () => globalThis.managerRecoveryClient;");
 });
 const entry = instrument("main", code => code
+  .replace("(reconcile ? 60_000 : undefined)", "(reconcile ? 25_000 : undefined)")
   .replace("codexStatus, configuredCodex,", "codexStatus,")
   .replace("providerLimitSource, readCodexLimits,", "providerLimitSource,")
   .replaceAll('"./codex-chat.ts"', JSON.stringify(pathToFileURL(chat).href))
@@ -722,27 +750,42 @@ async function checkUnblocks(window) {
   await until(() => contains(window, "Не удалось подтвердить результат разблокировки #T-0052"), "live turn waiting");
   assert.equal(starts(messages.liveUnblock).length, 1);
   await send(window, messages.tagsWhileUnknown);
-  await until(async () => (await recoveryAt(window, messages.liveUnblock)).includes(manualRecovery),
-    "live provider still unconfirmed", 30_000);
   await confirmTagTurn(messages.tagsWhileUnknown);
   assert.equal(starts(messages.liveUnblock).length, 1);
   assert.equal(unblockEvents("T-0052").length, 0);
-  assert.match(await recoveryAt(window, messages.liveUnblock), /T-0052/);
+  assert.ok(await contains(window, "Не удалось подтвердить результат разблокировки #T-0052"));
+  const liveJob = (await queueSummary(window)).find(job => job.recovery && job.draft === messages.liveUnblock);
+  assert.ok(liveJob);
+  await until(async () => (await api(window, "boardQueue", project, "remove", liveJob.id)).ok,
+    "stop long reconciliation");
 
   await send(window, messages.lateUnblock);
   await until(() => contains(window, "Не удалось подтвердить результат разблокировки #T-0061"), "late unblock waiting");
   await send(window, messages.tagsBefore);
-  await until(async () => (await queueSummary(window)).some(job => job.draft === messages.tagsBefore), "tag request saved before reconciliation");
+  await confirmTagTurn(messages.tagsBefore);
+  await until(async () => (await queueSummary(window)).some(job => job.draft === messages.lateUnblock &&
+    job.retryAt > Date.now() + 10_000), "reconciliation persisted past the first three delays");
   assert.equal(unblockEvents("T-0061").length, 0);
   writeFileSync(lateUnblockMarker, "");
-  await confirmTagTurn(messages.tagsBefore);
+  await until(async () => replyCount(await outcomes(window), messages.lateUnblock).length === 1,
+    "late result resumed with no owner action");
   assert.equal(replyCount(await outcomes(window), messages.lateUnblock).length, 1);
   assert.equal(unblockEvents("T-0061").length, 1);
   const results = snapshot();
   const lateWrite = results.findIndex(event => event.prompt === messages.lateUnblock && event.operation === 954 && event.success);
   const tagStart = results.findIndex(event => event.prompt === messages.tagsBefore && event.event === "turn/start");
-  assert.ok(lateWrite >= 0 && tagStart > lateWrite);
+  assert.ok(tagStart >= 0 && lateWrite > tagStart);
   console.log("Tag turns rejected stale unblocks before and after reconciliation, and while the old outcome stayed unknown.");
+
+  for (const prompt of [messages.recoverTags, messages.recoverPause]) {
+    await send(window, prompt);
+    await until(async () => settled() && replyCount(await outcomes(window), prompt).length === 1, "recovered tag edit or pause");
+    assert.equal(starts(prompt).length, 2);
+    assert.equal(snapshot().filter(event => event.event === "saved-edit" && event.prompt === prompt && event.success).length, 1);
+  }
+  assert.deepEqual(card("T-0062").tags, ["новые", "обзор"]);
+  assert.deepEqual(cli(project, ["auto-queue"]).held, ["T-0063"]);
+  console.log("Saved tag replacement and card pause each made one write.");
 
   await send(window, messages.partial);
   await until(async () => settled() && replyCount(await outcomes(window), messages.partial).length === 1, "partial recovery");
@@ -1114,13 +1157,15 @@ function saveUnblockReport(outcome) {
     "scripts/check-manager-recovery.mjs", "scripts/electron-check.mjs", "src/cli/model.ts", "src/cli/tasks.ts",
     "src/desktop/main.ts", "src/desktop/codex-chat.ts", "src/desktop/codex-queued-turn.ts", "src/desktop/board-actions.ts",
     "src/desktop/manager-history.ts", "src/desktop/manager-request-context.ts", "src/desktop/manager-unblock-recovery.ts",
+    "src/desktop/manager-saved-edit.ts",
     "src/desktop/renderer.js", "src/desktop/locales/en.json", "src/desktop/locales/ru.json",
     "docs/reference/agents.md", "docs/explanation/architecture.md",
   ];
   writeFileSync(join(artifacts, baseline ? "baseline.md" : "unblock-report.md"), [
     "# Скрытая проверка восстановления разблокировки",
     "",
-    "База рабочей копии " + revision + ". Ниже SHA-256 сырых байтов исходников.",
+    "Проверенный коммит " + revision + ". Ниже SHA-256 сырых Git-блобов, затем SHA-256 сырых байтов Windows checkout.",
+    "Проверка сравнивает байты напрямую. Для текстовых файлов checkout с CRLF сравниваются байты после замены CRLF на LF. Другие преобразования отклоняются.",
     process.platform + " " + process.arch + ", Electron " + process.versions.electron + ", Chromium " + process.versions.chrome + ".",
     "",
     "Исход проверки — " + outcome,
@@ -1134,7 +1179,14 @@ function saveUnblockReport(outcome) {
     ...paths.flatMap(path => {
       const file = fileURLToPath(new URL("../" + path, import.meta.url));
       if (!existsSync(file)) return [];
-      return ["- `" + createHash("sha256").update(readFileSync(file)).digest("hex") + "` `" + path + "`"];
+      const checkout = readFileSync(file);
+      const blob = baseline && path === "scripts/check-manager-recovery.mjs" ? checkout :
+        execFileSync("git", ["show", revision + ":" + path], { cwd: fileURLToPath(new URL("..", import.meta.url)) });
+      const digest = bytes => createHash("sha256").update(bytes).digest("hex");
+      const equal = checkout.equals(blob);
+      if (!equal) assert.ok(Buffer.from(checkout.toString("utf8").replaceAll("\r\n", "\n")).equals(blob), path);
+      const mode = baseline && path === "scripts/check-manager-recovery.mjs" ? "copied test harness" : equal ? "identical" : "CRLF → LF";
+      return ["- `" + path + "` — `" + digest(blob) + "`, `" + digest(checkout) + "` (" + mode + ")"];
     }),
     "",
   ].join("\n"));

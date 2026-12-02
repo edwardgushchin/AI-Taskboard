@@ -83,6 +83,7 @@ type Run = {
   checkedRecovery?: true;
   ownerStopped?: true;
   unblockSteps?: import("./manager-unblock-recovery.ts").UnblockStep[];
+  savedEdit?: import("./manager-saved-edit.ts").SavedManagerEdit;
   unblockUnsafe?: true;
   unblockAttempts?: import("./manager-unblock-recovery.ts").UnblockAttempts;
 };

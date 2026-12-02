@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { changeTask, createTask } from "../src/cli/tasks.ts";
+import { allowsSavedEdit, ownerManagerEdit } from "../src/desktop/manager-saved-edit.ts";
 import { dependsOn, hasUntrackedTurnEffects, ownerUnblockSteps } from "../src/desktop/manager-unblock-recovery.ts";
 
 test("saved authorization requires explicit unblock commands with valid task references", () => {
@@ -27,6 +28,27 @@ test("saved authorization requires explicit unblock commands with valid task ref
   assert.deepEqual(ownerUnblockSteps("разблокируй т50"), [{ id: "T-0050", independent: false }]);
   assert.deepEqual(ownerUnblockSteps("сними блокировку с #T-0050"), [{ id: "T-0050", independent: false }]);
   assert.equal(ownerUnblockSteps("Обнови теги всей доски"), undefined);
+  assert.deepEqual(ownerUnblockSteps("Пожалуйста, разблокируй T-0050"), [{ id: "T-0050", independent: false }]);
+});
+
+test("saved tag edits and pauses constrain the action, target, revision and fields", () => {
+  const cards = [{ id: "T-0050", title: "Демо" }];
+  assert.deepEqual(ownerManagerEdit("Исправь теги T-0050: обзор, Linux", cards),
+    { kind: "tags", id: "T-0050", tags: ["обзор", "Linux"] });
+  assert.deepEqual(ownerManagerEdit("Поставь работу над «Демо» на паузу", cards), { kind: "pause", id: "T-0050" });
+  assert.deepEqual(ownerManagerEdit("Поставь работу над Другим проектом на паузу", cards),
+    { kind: "pause", unresolved: "Другим проектом" });
+  const tags = { kind: "tags" as const, id: "T-0050", tags: ["Linux"], revisions: { "T-0050": 3 }, queueRevision: 8 };
+  const update = { id: "T-0050", revision: 3, tags: ["Linux"] };
+  assert.equal(allowsSavedEdit(tags, "task_update", update), true);
+  assert.equal(allowsSavedEdit(tags, "task_update", { ...update, title: "Подмена" }), false);
+  assert.equal(allowsSavedEdit(tags, "task_update", { ...update, revision: 4 }), false);
+  assert.equal(allowsSavedEdit(tags, "task_update", { ...update, tags: ["Другой тег"] }), false);
+  const pause = { kind: "pause" as const, id: "T-0050", revisions: { "T-0050": 3 }, queueRevision: 8 };
+  assert.equal(allowsSavedEdit(pause, "board_auto_queue", { revision: 8, hold: ["T-0050"] }), true);
+  assert.equal(allowsSavedEdit(pause, "board_auto_queue", { revision: 8, hold: ["T-0051"] }), false);
+  assert.equal(allowsSavedEdit(pause, "board_auto_queue", { revision: 8, paused: true }), false);
+  assert.equal(allowsSavedEdit(pause, "task_set_executor_access", { revision: 8, hold: ["T-0050"] }), false);
 });
 
 test("independence requires a complete dependency graph with no indirect connection", () => {

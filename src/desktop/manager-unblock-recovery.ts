@@ -1,7 +1,7 @@
 export type UnblockStep = { id: string; independent: boolean };
 export type UnblockAttempts = Record<string, number>;
 
-const command = /^(?:разблокируй(?:те)?|сними(?:те)? блокировку(?: с)?|unblock) +#?[tт]-?([0-9]{1,16})[.!]?$/iu;
+const command = /^(?:(?:пожалуйста,?|please) +)?(?:разблокируй(?:те)?|сними(?:те)? блокировку(?: с)?|unblock) +#?[tт]-?([0-9]{1,16})(?:,? +(?:пожалуйста|please))?[.!]?$/iu;
 
 export function ownerUnblockSteps(text: string): UnblockStep[] | undefined {
   const steps: UnblockStep[] = [];
@@ -24,12 +24,13 @@ export function readOnlyUnblockTool(name: string, input: unknown) {
     (name === "board_auto_queue" && Boolean(input && typeof input === "object" && !Object.keys(input).length));
 }
 
-export function hasUntrackedTurnEffects(items: { type: string; tool?: string; server?: string; arguments?: unknown }[]) {
+export function hasUntrackedTurnEffects(items: { type: string; tool?: string; server?: string; arguments?: unknown }[],
+  knownWrite: (tool: string, args: unknown) => boolean = tool => tool === "task_unblock") {
   return items.some(item => {
     if (["userMessage", "agentMessage", "reasoning", "plan", "contextCompaction"].includes(item.type)) return false;
     const boardTool = item.type === "dynamicToolCall" || (item.type === "mcpToolCall" && item.server === "ai_taskboard");
     if (!boardTool || !item.tool) return true;
-    return item.tool !== "task_unblock" && !readOnlyUnblockTool(item.tool, item.arguments);
+    return !knownWrite(item.tool, item.arguments) && !readOnlyUnblockTool(item.tool, item.arguments);
   });
 }
 

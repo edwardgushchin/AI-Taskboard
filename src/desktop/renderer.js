@@ -4565,13 +4565,13 @@ function draftComposer() {
     if (refreshingQueue || movingQueue) return;
     clearTimeout(recoveryTimer);
     sendWorkNext();
-    const next = queued.find(job => !job.goal && !job.failed);
+    const now = Date.now();
+    const next = queued.find(job => !job.goal && !job.failed && (job.retryAt ?? 0) <= now);
+    const retryAt = queued.reduce((earliest, job) =>
+      !job.goal && !job.failed && job.retryAt > now ? Math.min(earliest, job.retryAt) : earliest, Infinity);
+    if (Number.isFinite(retryAt)) recoveryTimer = setTimeout(sendNext, retryAt - now);
     if (disposed || managerQuotaWaiting || queueRetry || managerBusy || active || startingDialogue ||
         sendingQueuedMessage || !next || next.editing || next.sending || next.inFlight) return;
-    if (next.retryAt > Date.now()) {
-      recoveryTimer = setTimeout(sendNext, next.retryAt - Date.now());
-      return;
-    }
     const { request, goal, submitted } = next;
     next.sending = true;
     let turn;
