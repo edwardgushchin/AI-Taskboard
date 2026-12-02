@@ -279,6 +279,26 @@ function projectName() {
   return frame.tabs?.find(tab => tab.path === frame.project)?.name ?? frame.project?.split(/[\\/]/).at(-1);
 }
 
+const gitErrorKeys = {
+  STALE_REPOSITORY: "ui.the_branch_changed_retry_with_its_current_revisi_f09480d6",
+  GIT_WORKTREE_REQUIRED: "ui.open_a_repository_with_a_main_worktree_31b281c4",
+  WORKING_DIRECTORY_UNAVAILABLE: "ui.the_selected_working_directory_is_unavailable_or_43dc81fb",
+  GIT_COMMIT_REQUIRED: "ui.select_a_branch_with_a_commit_first_6f14dd57",
+  GITHUB_UNAVAILABLE: "ui.install_github_cli_gh_and_sign_in_with_gh_auth_l_a1832f3d",
+  GITHUB_CLI_MISSING: "ui.install_github_cli_gh_on_the_host_and_make_it_av_af2f59c3",
+  GITHUB_AUTH_REQUIRED: "ui.github_cli_has_no_usable_login_in_the_host_profi_6912b192",
+  GITHUB_AUTH_STORAGE: "ui.github_cli_cannot_access_the_saved_credential_in_3651b110",
+  GITHUB_AUTH_OVERRIDE: "ui.github_rejected_the_credential_supplied_by_gh_to_45e56c03",
+  GITHUB_AUTH_REJECTED: "ui.github_rejected_the_host_credential_check_whethe_bb325ce4",
+  GITHUB_AUTH_SCOPE: "ui.check_the_credential_permissions_and_your_github_6cf04c8e",
+  GITHUB_RESOURCE_ACCESS: "ui.check_that_the_resource_exists_and_the_current_g_453062ba",
+  GITHUB_RATE_LIMIT: "ui.github_s_api_rate_limit_was_reached_retry_after__38f6e72a",
+  GITHUB_REMOTE_REQUIRED: "ui.use_a_milestone_from_the_github_repository_confi_3adf5b21",
+  GITHUB_MILESTONES_FAILED: "ui.could_not_load_github_milestones_check_your_conn_1a4e6e9b",
+  GITHUB_PUBLISH_FAILED: "ui.github_publication_failed_check_your_connection__39a77538",
+  GITHUB_PUSH_FAILED: "ui.the_repository_and_origin_were_created_but_the_p_c2c2798f",
+};
+
 function boardError(error) {
   if (error.code === "EXPERT_PLAN_STALE") {
     return t("ui.expert_reassessment_waiting");
@@ -303,27 +323,12 @@ function boardError(error) {
   if (error.code === "ARTIFACT_UNAVAILABLE") {
     return t("ui.this_review_file_is_no_longer_available_cce7f583");
   }
-  const gitMessages = {
-    STALE_REPOSITORY: t("ui.the_branch_changed_retry_with_its_current_revisi_f09480d6"),
-    GIT_WORKTREE_REQUIRED: t("ui.open_a_repository_with_a_main_worktree_31b281c4"),
-    WORKING_DIRECTORY_UNAVAILABLE: t("ui.the_selected_working_directory_is_unavailable_or_43dc81fb"),
-    GIT_COMMIT_REQUIRED: t("ui.select_a_branch_with_a_commit_first_6f14dd57"),
-    REMOTE_EXISTS: localization.errorText(error.message),
-    GITHUB_UNAVAILABLE: t("ui.install_github_cli_gh_and_sign_in_with_gh_auth_l_a1832f3d"),
-    GITHUB_CLI_MISSING: t("ui.install_github_cli_gh_on_the_host_and_make_it_av_af2f59c3"),
-    GITHUB_AUTH_REQUIRED: t("ui.github_cli_has_no_usable_login_in_the_host_profi_6912b192"),
-    GITHUB_AUTH_STORAGE: t("ui.github_cli_cannot_access_the_saved_credential_in_3651b110"),
-    GITHUB_AUTH_OVERRIDE: t("ui.github_rejected_the_credential_supplied_by_gh_to_45e56c03"),
-    GITHUB_AUTH_REJECTED: t("ui.github_rejected_the_host_credential_check_whethe_bb325ce4"),
-    GITHUB_AUTH_SCOPE: t("ui.check_the_credential_permissions_and_your_github_6cf04c8e"),
-    GITHUB_RESOURCE_ACCESS: t("ui.check_that_the_resource_exists_and_the_current_g_453062ba"),
-    GITHUB_RATE_LIMIT: t("ui.github_s_api_rate_limit_was_reached_retry_after__38f6e72a"),
-    GITHUB_REMOTE_REQUIRED: t("ui.use_a_milestone_from_the_github_repository_confi_3adf5b21"),
-    GITHUB_MILESTONES_FAILED: t("ui.could_not_load_github_milestones_check_your_conn_1a4e6e9b"),
-    GITHUB_PUBLISH_FAILED: t("ui.github_publication_failed_check_your_connection__39a77538"),
-    GITHUB_PUSH_FAILED: t("ui.the_repository_and_origin_were_created_but_the_p_c2c2798f"),
-  };
-  if (gitMessages[error.code]) return [gitMessages[error.code], error.details?.output].filter(Boolean).join("\n");
+  if (error.code === "REMOTE_EXISTS" && error.message) {
+    return [localization.errorText(error.message), error.details?.output].filter(Boolean).join("\n");
+  }
+  if (Object.hasOwn(gitErrorKeys, error.code)) {
+    return [t(gitErrorKeys[error.code]), error.details?.output].filter(Boolean).join("\n");
+  }
   if (error.code === "DEPENDENCIES_INCOMPLETE") {
     return t("ui.complete_the_dependencies_first_4d0beead") + " " +
       (error.details?.dependencies ?? []).join(", ");

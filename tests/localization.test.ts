@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { createContext, runInContext } from "node:vm";
 import localization from "../src/desktop/localization.cjs";
 import { responseLanguageInstructions } from "../src/desktop/board-agent-hooks.ts";
 
@@ -69,6 +70,26 @@ test("application errors preserve substituted user values and external diagnosti
   assert.notEqual(localization.errorText("Choose an available language."), "Choose an available language.");
   assert.equal(localization.errorText("external log: user title Русский 日本語"), "external log: user title Русский 日本語");
   localization.select("en");
+});
+
+test("error matching reuses the installed catalog and preserves first-match order", () => {
+  const context = createContext({});
+  runInContext("globalThis.compiles = 0; globalThis.RegExp = class extends RegExp {" +
+    "constructor(...args) { super(...args); globalThis.compiles++; }};", context);
+  runInContext(readFileSync(new URL("../src/desktop/localization.cjs", import.meta.url), "utf8"), context);
+  const api = context.taskboardLocalization;
+  const english = { "errors.first": "A.", "errors.pattern": "{p1}.", "errors.last": "B." };
+  const messages = { "errors.first": "First", "errors.pattern": "Value {p1}", "errors.last": "Last" };
+  api.install({ locale: "de", preference: "de", english, messages });
+  assert.equal(api.errorText("A."), "First");
+  assert.equal(api.errorText("B."), "Value B");
+  assert.equal(api.errorText("A\nB."), "Value A\nB");
+  const compiled = context.compiles;
+  for (let i = 0; i < 100; i++) assert.equal(api.errorText("external " + i), "external " + i);
+  assert.equal(context.compiles, compiled);
+  api.install({ locale: "de", preference: "de", english: { "errors.last": "New" }, messages });
+  assert.equal(api.errorText("A."), "A.");
+  assert.equal(api.errorText("New"), "Last");
 });
 
 test("new and continued instruction builds use current language and defer to explicit user requests", () => {
