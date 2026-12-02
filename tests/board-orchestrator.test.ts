@@ -4436,6 +4436,52 @@ test("dialogue goal regression: contextual edit with a manager reply", async t =
   assert.equal(numbered.data?.answer, objective + "\n\n   проверку сборки Linux\n\n" + reserveDirection);
 });
 
+test("dialogue goal regression: the original owner messages work without a manager reply", async t => {
+  const f = fixture(t);
+  await f.cli(["init"]);
+  const objective = "1. Проверить API.\n2. Готовить карточки.";
+  const updated = objective + "\n\n" + reserveDirection;
+  const goalId = randomUUID();
+  const original = { objective, status: "paused" };
+  writeJson(f.binding, {
+    provider: "codex", id: f.threadId, goalId, history: "local", goal: original,
+  });
+  sendGoalMessage(f.project, goalId, "Сохрани отчёт по сборке.");
+
+  const first = await f.run(reserveDirection, async () => ({ text: "" }));
+  assert.equal(first.data?.answer, "", JSON.stringify(first));
+  const history = readManagerHistory(f.project, null, "chat")!.turns;
+  assert.deepEqual(history.flatMap(turn => turn.messages.map(message => message.text)), [reserveDirection]);
+  assert.deepEqual(history.flatMap(turn => turn.items.filter(item => item.type === "agentMessage")), []);
+
+  const result = await f.run(saveGoalText, async act => {
+    const before = (await act("goal_read", {})).data;
+    assert.deepEqual(before.goal, original);
+    assert.equal(before.authorizedObjective, updated);
+    const response = await act("goal_edit", {
+      goalId,
+      expectedObjective: before.goal.objective,
+      objective: before.authorizedObjective,
+      authorization: saveGoalText,
+    });
+    const after = (await act("goal_read", {})).data;
+    t.diagnostic(JSON.stringify({
+      ownerMessages: [reserveDirection, saveGoalText],
+      intermediateManagerAnswer: first.data.answer,
+      before: before.goal,
+      response,
+      after: after.goal,
+    }));
+    assert.equal(response.ok, true, JSON.stringify(response));
+    assert.equal(after.goalId, goalId);
+    assert.deepEqual(after.goal, { objective: updated, status: "paused" });
+    assert.deepEqual(after.messages, before.messages);
+    return { text: response.data.objective };
+  });
+  assert.equal(result.data?.answer, updated, JSON.stringify(result));
+  assert.equal(f.idleGoalActions.length, 1);
+});
+
 test("dialogue goal regression: a plain save command uses the immediately preceding direction", async t => {
   const f = fixture(t);
   await f.cli(["init"]);
@@ -4506,6 +4552,48 @@ test("dialogue goal regression: a save correction cannot authorize a topic chang
     });
     assert.equal(result.data?.answer, clarification, JSON.stringify(result));
   }
+});
+
+test("dialogue goal regression: a plain save requires clarification for conflicting conditions", async t => {
+  const f = fixture(t);
+  await f.cli(["init"]);
+  const objective = "Готовить карточки.";
+  const goalId = randomUUID();
+  const original = { objective, status: "paused" };
+  const weekend = "Поддерживай резерв карточек при занятых слотах, только по выходным";
+  const weekday = "Поддерживай резерв карточек при занятых слотах, только по будням";
+  const request = "Обнови текст цели";
+  const clarification = "Какую правку внести в текст цели?";
+  writeJson(f.binding, {
+    provider: "codex", id: f.threadId, goalId, history: "local", goal: original,
+  });
+
+  await f.run(weekend, async () => ({ text: "Понял про выходные." }));
+  await f.run(weekday, async () => ({ text: "Понял про будни." }));
+  const result = await f.run(request, async act => {
+    const before = (await act("goal_read", {})).data;
+    const response = await act("goal_edit", {
+      goalId,
+      expectedObjective: objective,
+      objective: objective + "\n\n" + weekday,
+      authorization: request,
+    });
+    const after = (await act("goal_read", {})).data;
+    t.diagnostic(JSON.stringify({
+      ownerMessages: [weekend, weekday, request],
+      authorizedObjective: before.authorizedObjective,
+      before: before.goal,
+      response,
+      after: after.goal,
+    }));
+    assert.equal(response.error?.code, "USER_DIRECTION_REQUIRED", JSON.stringify(response));
+    assert.equal(before.authorizedObjective, undefined);
+    assert.deepEqual(after.goal, original);
+    assert.equal(after.goalId, goalId);
+    return { text: clarification };
+  });
+  assert.equal(result.data?.answer, clarification, JSON.stringify(result));
+  assert.equal(f.idleGoalActions.length, 0);
 });
 
 test("dialogue goal regression: a named direction matches the entire condition", async t => {
