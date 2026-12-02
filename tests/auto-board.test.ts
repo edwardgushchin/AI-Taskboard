@@ -169,6 +169,21 @@ test("a free executor slot goes to the eligible urgent card across ready and per
   }
 });
 
+test("a long deferred queue skips newer revisions and preserves urgent priority and FIFO order", async () => {
+  const f = fixture();
+  f.board.settings.autoMode = false;
+  for (let i = 1; i <= 12; i++) {
+    const id = "T-" + String(i).padStart(4, "0");
+    f.add(id, { status: "in_progress", reviewReturn: 1, priority: i === 1 || i === 10 ? "urgent" : "normal" });
+    f.queued.push({ id: "queue:" + id, owner: 0, kind: "queue", task: id, revision: i === 1 ? 2 : 1, reviewReturn: true });
+  }
+  await f.tick();
+  assert.deepEqual(f.launches, ["T-0010"]);
+  f.finish("T-0010");
+  await f.tick();
+  assert.deepEqual(f.launches, ["T-0010", "T-0002"]);
+});
+
 test("auto mode off preserves a queued urgent return ahead of a due recurring launch", async () => {
   const f = fixture();
   f.board.settings.autoMode = false;
