@@ -1361,6 +1361,15 @@ pre { max-height: 290px; margin: 0; overflow: auto; background: var(--lane); pad
 .lane-collapse { width: 100%; justify-content: start; margin-top: 6px; }
 .tag-create { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .tag-create > input { flex: 1; min-width: 10em; }
+.tag-merge fieldset, .tag-merge-confirmation:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px;
+}
+.tag-merge fieldset { min-inline-size: 0; }
+.tag-merge label { display: grid; gap: 4px; min-width: 0; max-width: 100%; }
+.tag-merge-confirmation p { flex-basis: 100%; margin: 0; }
 .tag-color-input { display: inline-flex; align-items: center; gap: 4px; }
 .tag-color-input input:not([type="color"]) { width: calc(7ch + 22px); font-family: monospace; }
 

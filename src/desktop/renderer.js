@@ -5793,6 +5793,82 @@ function tagColorInput(value, label) {
   return { control, hex, picker, set };
 }
 
+function renderTagMerge(tags) {
+  const form = element("form", undefined, "tag-merge");
+  const fields = element("fieldset");
+  const choice = key => {
+    const label = element("label");
+    const select = element("select");
+    select.required = true;
+    select.append(new Option(t("tagMerge.choose"), ""));
+    for (const { name } of tags) select.append(new Option(name, name));
+    label.append(element("span", () => t(key)), select);
+    fields.append(label);
+    return select;
+  };
+  fields.append(element("legend", () => t("tagMerge.title")));
+  const source = choice("tagMerge.source");
+  const target = choice("tagMerge.target");
+  const preview = element("button", () => t("tagMerge.preview"), "button");
+  preview.type = "submit";
+  fields.append(preview);
+
+  const confirmation = element("div", undefined, "tag-merge-confirmation");
+  confirmation.hidden = true;
+  const count = element("p");
+  count.setAttribute("role", "status");
+  const cancel = element("button", () => t("tagMerge.cancel"), "button");
+  const confirm = element("button", () => t("tagMerge.confirm"), "button");
+  cancel.type = confirm.type = "button";
+  confirmation.append(count, cancel, confirm);
+  form.append(fields, confirmation);
+  let plan;
+
+  const reset = () => {
+    plan = undefined;
+    confirmation.hidden = true;
+    fields.disabled = false;
+    preview.focus();
+  };
+  const validate = () => {
+    preview.disabled = !source.value || !target.value || source.value === target.value;
+  };
+  source.addEventListener("change", validate);
+  target.addEventListener("change", validate);
+  validate();
+  cancel.addEventListener("click", reset);
+  confirm.addEventListener("click", protect(async () => {
+    if (!plan) return;
+    confirm.disabled = cancel.disabled = true;
+    try {
+      await command("tag-merge", undefined, plan);
+    } finally {
+      confirm.disabled = cancel.disabled = false;
+      if (form.isConnected) reset();
+    }
+  }));
+  const prepare = protect(async () => {
+    if (fields.disabled || preview.disabled) return;
+    fields.disabled = true;
+    const pair = { source: source.value, target: target.value };
+    try {
+      const result = await command("tag-merge-preview", undefined, pair);
+      if (!result || !form.isConnected) return;
+      plan = { ...pair, token: result.token };
+      count.textContent = t("tagMerge.count", { count: result.count });
+      confirmation.hidden = false;
+      cancel.focus();
+    } finally {
+      if (!plan) fields.disabled = false;
+    }
+  });
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    prepare();
+  });
+  return form;
+}
+
 function renderTagSettings(panel) {
   const focusedTag = panel.contains(document.activeElement) ? document.activeElement.dataset.tag : undefined;
   const add = element("form", undefined, "tag-create");
@@ -5815,6 +5891,7 @@ function renderTagSettings(panel) {
   });
   panel.replaceChildren(element("h3", () => t("ui.board_tags_3fd0e833")), add);
   const tags = [...boardTags.values()].sort((a, b) => a.name.localeCompare(b.name));
+  if (tags.length > 1) panel.append(renderTagMerge(tags));
   for (const tag of tags) {
     const row = element("div", undefined, "tag-setting");
     const badge = tagBadge(tag.name, tag.color);
@@ -6589,6 +6666,10 @@ function boardSettings() {
     modelStatus.hidden = !modelStatus.textContent;
   });
   body.append(button(() => t("ui.check_archives_now_511c7ff2"), () => command("archive")));
+  appendTagSettings();
+}
+
+function appendTagSettings() {
   const tags = element("section", undefined, "tag-settings");
   tags.id = "tag-settings";
   renderTagSettings(tags);
@@ -7750,6 +7831,7 @@ function manualBoardSettings() {
     }, "primary"));
     if (projectRules) body.append(projectRules);
     else projectRules = appendProjectRules(project);
+    appendTagSettings();
   }
   render();
 }

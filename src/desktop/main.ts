@@ -199,6 +199,8 @@ const commands = new Map<string, string[]>([
   ["archive-cancelled", ["archive", "cancelled"]],
   ["tag-color", ["tag", "set"]],
   ["tag-create", ["tag", "ensure"]],
+  ["tag-merge-preview", ["tag", "merge-preview"]],
+  ["tag-merge", ["tag", "merge"]],
   ["tag-assign", ["tag", "assign"]],
   ["milestones", ["milestones"]], ["milestone", ["milestone"]],
 ]);
