@@ -25,6 +25,8 @@ test("saved authorization requires explicit unblock commands with valid task ref
     assert.equal(ownerUnblockSteps(text), undefined, text);
   }
   assert.deepEqual(ownerUnblockSteps("разблокируй т50"), [{ id: "T-0050", independent: false }]);
+  assert.deepEqual(ownerUnblockSteps("сними блокировку с #T-0050"), [{ id: "T-0050", independent: false }]);
+  assert.equal(ownerUnblockSteps("Обнови теги всей доски"), undefined);
 });
 
 test("independence requires a complete dependency graph with no indirect connection", () => {

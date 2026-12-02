@@ -4273,7 +4273,8 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   }
   if (immediate) {
     const current = boardRequests.get(projectKey);
-    if (!current?.sendNow || current.changingGoal) {
+    const draft = queuedPath ? readQueuedMessage(queuedPath)?.draft : request;
+    if (!current?.sendNow || current.changingGoal || (draft && ownerUnblockSteps(draft))) {
       return cliFailure("CHAT_NOT_RUNNING", t("ui.the_manager_has_no_active_reply_the_message_is_s_1148c98d"));
     }
     let claimed = false;
@@ -5025,6 +5026,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       allowRulesChange, allowReviewModeChange } = managerRequestContext({
       settings: settings.data, reviewMode, hasMode, goal, reviewIds, draftNotice, approvalNotices,
       cleanupJob, repairTask, autoNotice, background, recovery: Boolean(recovery), recoveryUnblock: recoveryUnblock?.id,
+      allowDialogueUnblock: lane !== "chat" || Boolean(ownerUnblockSteps(ownerDirectRequest)),
     });
     const stages = hasMode("manager") ? phaseStageReporter(project, "review") : undefined;
     const attachments = await prepareBoardAttachments(queued ? queuedFiles(queued) : files, scratch);
@@ -5368,6 +5370,11 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           if (recovery && name !== "board_list" && name !== "task_show" &&
               !(recoveryUnblock && scopedUnblock && requestTools.some(tool => tool.name === name))) {
             return cliFailure("RECOVERY_READ_ONLY", "Recovery may only inspect the board.");
+          }
+          if (!recovery && lane === "chat" && name === "task_unblock" &&
+              !ownerUnblockSteps(ownerDirectRequest)?.some(step => step.id === fields?.id)) {
+            return cliFailure("USER_DIRECTION_REQUIRED",
+              "Only the current owner message can authorize this unblock. Earlier messages cannot authorize a write in this turn.");
           }
           if (unblockSteps && !scopedUnblock && !readOnlyUnblockTool(name, args) &&
               !unblockUnsafe) {
@@ -5796,7 +5803,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             };
           }
           if (background) return;
-          if (recovery) return;
+          if (recovery || unblockSteps) return;
           running.sendNow = (draft, files, messageId, references) => {
             if (sendingNow) throw new Error(t("ui.a_message_is_already_being_sent_ed690319"));
             const staged = new Set<string>();

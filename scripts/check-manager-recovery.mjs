@@ -29,6 +29,7 @@ const fake = join(scratch, "provider.cjs");
 const terminalMarker = join(scratch, "overload-terminal");
 const restartMarker = join(scratch, "restart-provider-ready");
 const lateAnswerMarker = join(scratch, "late-answer-ready");
+const lateUnblockMarker = join(scratch, "late-unblock-terminal");
 const docxPath = join(scratch, "план.docx");
 const pngName = "схема.png";
 const first = process.argv.includes("--first");
@@ -62,6 +63,10 @@ const messages = {
   independent: "разблокируй т55; независимо разблокируй т56",
   dependent: "разблокируй т57; затем разблокируй т58",
   unclear: "разблокируй т59; разблокируй т60",
+  lateUnblock: "разблокируй т61",
+  tagsAfter: "Обнови теги всей доски",
+  tagsBefore: "Обнови теги на доске",
+  tagsWhileUnknown: "Обнови тематические теги на доске",
 };
 const unblockCases = Object.fromEntries([
   [messages.unblock, { next: 50 }],
@@ -71,7 +76,13 @@ const unblockCases = Object.fromEntries([
   [messages.independent, { first: 55, next: 56, revision: 1 }],
   [messages.dependent, { first: 57, next: 58, revision: 1 }],
   [messages.unclear, { first: 59, next: 60, revision: 1 }],
+  [messages.lateUnblock, { next: 61, waitForTerminal: true }],
 ]);
+const tagCases = {
+  [messages.tagsAfter]: { card: 50, color: "#315C84" },
+  [messages.tagsBefore]: { card: 61, color: "#437654" },
+  [messages.tagsWhileUnknown]: { card: 52, color: "#70338A" },
+};
 const title = "Проверка очереди";
 const draft = plannedDraft({
   title, description: "Карточка для проверки повторного действия.", criteria: ["Создана одна карточка."],
@@ -104,7 +115,7 @@ function provider() {
   const [log, inputs, ...flags] = process.argv.slice(2);
   const {
     messages, draft, cacheDraft, success, restored, late, reconciled, rejected, capacity,
-    terminalMarker, restartMarker, lateAnswerMarker, baseline, unblockCases,
+    terminalMarker, restartMarker, lateAnswerMarker, lateUnblockMarker, baseline, unblockCases, tagCases,
   } = JSON.parse(inputs);
   let threadId, turnId, clientId, interruptTimer, toolHeartbeat, mutation, prompt, goal;
   const send = event => console.log(JSON.stringify(event));
@@ -114,6 +125,9 @@ function provider() {
   const history = () => existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").map(JSON.parse) : [];
   const savedGoal = id => history().findLast(event => event.event === "goal" && event.threadId === id)?.goal ?? null;
   function status(turn) {
+    if (unblockCases[turn.prompt]?.waitForTerminal && turn.attempt === 1 && !existsSync(lateUnblockMarker)) {
+      return "inProgress";
+    }
     if (unblockCases[turn.prompt]?.live) {
       return history().some(event => event.event === "turn/interrupt" && event.turnId === turn.turnId)
         ? "interrupted" : "inProgress";
@@ -130,7 +144,7 @@ function provider() {
     clearTimeout(interruptTimer);
     record("terminal", { status });
     notice("turn/completed", { turn: { id: turnId, status, ...(error ? { error: { message: error } } : {}) } });
-    if (unblockCases[prompt]) setTimeout(() => process.exit(0), 100);
+    if (unblockCases[prompt] || tagCases[prompt]) setTimeout(() => process.exit(0), 100);
   };
   const final = text => notice("item/completed", {
     item: { type: "agentMessage", phase: "final_answer", id: randomUUID(), text },
@@ -160,6 +174,21 @@ function provider() {
   }
   async function reply(line) {
     const { id, method, params, result: rpcResult } = JSON.parse(line);
+    if (id === 955 && method === undefined) {
+      clearInterval(toolHeartbeat);
+      const result = JSON.parse(rpcResult.contentItems[0].text);
+      record("stale-unblock", { success: rpcResult.success, code: result.error?.code });
+      callTool(956, "tag_set_color", { name: "проверка", color: tagCases[prompt].color });
+      toolHeartbeat = setInterval(() => notice("turn/fixture-progress", {}), 2000);
+      return;
+    }
+    if (id === 956 && method === undefined) {
+      clearInterval(toolHeartbeat);
+      record("tag-update", { success: rpcResult?.success });
+      final("Теги обновлены.");
+      done("completed");
+      return;
+    }
     if ([952, 953, 954].includes(id) && method === undefined) {
       clearInterval(toolHeartbeat);
       record("unblockTool", { operation: id, success: rpcResult?.success });
@@ -275,6 +304,8 @@ function provider() {
         } else {
           callTool(953, "task_set_executor_access", { id: "T-0050", fullAccess: true });
         }
+      } else if (tagCases[prompt]) {
+        unblock(955, tagCases[prompt].card, 2);
       } else if (prompt === messages.overload || prompt === messages.drop) {
         activity();
         mutation = attempt === 1 ? "original" : "safe";
@@ -336,7 +367,7 @@ if (first) {
   }
   if (unblockOnly) {
     onBoard(locateBoard(project), store => {
-      for (let number = 50; number <= 60; number++) {
+      for (let number = 50; number <= 61; number++) {
         const id = "T-" + String(number).padStart(4, "0");
         const task = createTask(id, { ...draft, title: "Проверка разблокировки " + id });
         store.create(changeTask(task, "block", {
@@ -374,7 +405,7 @@ globalThis.managerRecoveryClient = {
   path: node,
   args: [fake, transcript, JSON.stringify({
     messages, draft, cacheDraft, success, restored, late, reconciled, rejected, capacity,
-    terminalMarker, restartMarker, lateAnswerMarker, baseline, unblockCases,
+    terminalMarker, restartMarker, lateAnswerMarker, lateUnblockMarker, baseline, unblockCases, tagCases,
   })],
   windowsSandbox: "mxc",
 };
@@ -627,6 +658,15 @@ async function checkUnblocks(window) {
   const card = id => onBoard(locateBoard(project), store => store.card(id));
   const unblockEvents = id => card(id).history.filter(event => event.action === "unblock");
   const stopButton = 'document.querySelector("#board-draft .chat-send")';
+  async function confirmTagTurn(prompt) {
+    await until(async () => settled() && replyCount(await outcomes(window), prompt).length === 1, "separate tag reply");
+    const attempted = snapshot().find(event => event.event === "stale-unblock" && event.prompt === prompt);
+    assert.equal(attempted?.success, false);
+    assert.equal(attempted?.code, "USER_DIRECTION_REQUIRED");
+    assert.equal(snapshot().find(event => event.event === "tag-update" && event.prompt === prompt)?.success, true);
+    const tags = cli(project, ["list", "--compact"]).tags;
+    assert.equal(tags.find(tag => tag.name === "проверка")?.color.toUpperCase(), tagCases[prompt].color);
+  }
   await send(window, messages.unblock);
   if (baseline) {
     const interrupted = await until(async () => {
@@ -665,6 +705,10 @@ async function checkUnblocks(window) {
   reopened.close();
   await until(() => reopened.isDestroyed(), "reopened window closed");
   console.log("T-0050: one unblock after interruption, with the same reply across two windows and reopening.");
+  await send(window, messages.tagsAfter);
+  await confirmTagTurn(messages.tagsAfter);
+  assert.equal(unblockEvents("T-0050").length, 1);
+  assert.equal(replyCount(await outcomes(window), messages.unblock).length, 1);
 
   await send(window, messages.stopUnblock);
   await until(() => evaluate(window, stopButton + '?.ariaLabel?.includes("Остановить") && !' + stopButton + ".disabled"),
@@ -677,10 +721,28 @@ async function checkUnblocks(window) {
   await send(window, messages.liveUnblock);
   await until(() => contains(window, "Не удалось подтвердить результат разблокировки #T-0052"), "live turn waiting");
   assert.equal(starts(messages.liveUnblock).length, 1);
+  await send(window, messages.tagsWhileUnknown);
   await until(async () => (await recoveryAt(window, messages.liveUnblock)).includes(manualRecovery),
     "live provider still unconfirmed", 30_000);
+  await confirmTagTurn(messages.tagsWhileUnknown);
   assert.equal(starts(messages.liveUnblock).length, 1);
   assert.equal(unblockEvents("T-0052").length, 0);
+  assert.match(await recoveryAt(window, messages.liveUnblock), /T-0052/);
+
+  await send(window, messages.lateUnblock);
+  await until(() => contains(window, "Не удалось подтвердить результат разблокировки #T-0061"), "late unblock waiting");
+  await send(window, messages.tagsBefore);
+  await until(async () => (await queueSummary(window)).some(job => job.draft === messages.tagsBefore), "tag request saved before reconciliation");
+  assert.equal(unblockEvents("T-0061").length, 0);
+  writeFileSync(lateUnblockMarker, "");
+  await confirmTagTurn(messages.tagsBefore);
+  assert.equal(replyCount(await outcomes(window), messages.lateUnblock).length, 1);
+  assert.equal(unblockEvents("T-0061").length, 1);
+  const results = snapshot();
+  const lateWrite = results.findIndex(event => event.prompt === messages.lateUnblock && event.operation === 954 && event.success);
+  const tagStart = results.findIndex(event => event.prompt === messages.tagsBefore && event.event === "turn/start");
+  assert.ok(lateWrite >= 0 && tagStart > lateWrite);
+  console.log("Tag turns rejected stale unblocks before and after reconciliation, and while the old outcome stayed unknown.");
 
   await send(window, messages.partial);
   await until(async () => settled() && replyCount(await outcomes(window), messages.partial).length === 1, "partial recovery");
