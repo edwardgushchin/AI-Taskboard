@@ -2431,7 +2431,7 @@ try {
     await until(async () => {
       const card = await watchCard(report.first);
       assert.notEqual(card?.draftDiscussion?.phase, "failed", card?.draftDiscussion?.reason);
-      return card?.draftManagerReplyThrough === manager.sequence;
+      return card?.awaitingAnswer === false && !card.draftDiscussion;
     }, "continued discussion consumes the linked manager reply");
     await waitReady(report.first, 2);
     const continued = show(report.first);
