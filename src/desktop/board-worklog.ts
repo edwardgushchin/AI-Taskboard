@@ -338,6 +338,7 @@ export function boardWorklog(project: string, role: Role, taskId?: string,
     else storage.retry();
   };
   function finish(outcome = "interrupted or disconnected; final outcome unknown") {
+    if (!turn && finishedTurnId !== undefined) return;
     if (turn?.facts) fact("turn-finished", "turn: " + outcome);
     const current = turn;
     if (current) finishedTurnId = current.turnId;
@@ -351,7 +352,8 @@ export function boardWorklog(project: string, role: Role, taskId?: string,
   }
   const start = (threadId: string, turnId: string) => {
     if (!identityPattern.test(threadId) || !identityPattern.test(turnId) || turn?.turnId === turnId || finishedTurnId === turnId) return;
-    finish();
+    if (turn) finish();
+    else queue();
     turn = { threadId, turnId };
   };
   async function submit(args: unknown): Promise<CliReply> {
