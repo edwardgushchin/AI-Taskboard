@@ -3,6 +3,7 @@ import type { MaintenanceJob } from "../cli/maintenance-state.ts";
 import type { WorklogMigrationIssue } from "../cli/worklog-migration.ts";
 import { isManual } from "../cli/manual-board.ts";
 import { showAbout } from "./about.ts";
+import { checkWebPreferences, checkWindowOptions, hiddenCheckWindows } from "./check-window-mode.ts";
 import { captureFileLink, isFileLink, verifyFileLink } from "../cli/attachment-links.ts";
 import type { FileLink } from "../cli/attachment-links.ts";
 import { CodexQuotaExceeded, CodexRpcRejection, dailyBudgetInterruption, ProjectClosed, watchCodexQuotaExceeded } from "./codex-rpc.ts";
@@ -311,7 +312,7 @@ function showOwnerNotification(notice: { project?: string; id?: string }, title:
     onClick?: () => void, retain = false) {
   let notification: Notification | undefined;
   try {
-    if (!Notification.isSupported()) return;
+    if (hiddenCheckWindows || !Notification.isSupported()) return;
     const windows = [...windowStates.values()].filter(({ window }) => !window.isDestroyed()).map(({ window, active }) => ({
       focused: window.isFocused(),
       visible: window.isVisible(),
@@ -892,6 +893,10 @@ function visibleWindow(): WindowState | undefined {
 function showWindow(state: WindowState): void {
   if (state.window.isDestroyed()) return;
   state.inTray = false;
+  if (hiddenCheckWindows) {
+    state.window.webContents.focus();
+    return;
+  }
   if (state.window.isMinimized()) state.window.restore();
   state.window.show();
   state.window.focus();
@@ -1184,9 +1189,11 @@ async function pickProject(state: ProjectTab, create: false | "agent" | "manual"
 function createWindow(initial: string[] = [], selected?: string): WindowState {
   const window = new BrowserWindow({
     width: 1380, height: 900, minWidth: 720, minHeight: 540,
+    ...checkWindowOptions,
     webPreferences: {
       preload: fileURLToPath(new URL("./preload.cjs", import.meta.url)),
       contextIsolation: true, sandbox: true, nodeIntegration: false,
+      ...checkWebPreferences,
     },
     title: "AI Taskboard",
     ...(customTitleBar ? { titleBarStyle: "hidden", titleBarOverlay: titleBarOverlay() } : {}),
@@ -8363,6 +8370,9 @@ ipcMain.handle("codex:windowsSandbox", (event, mode: unknown) => {
   return codexStatus(profile);
 });
 app.setName(desktopAppName);
+if (hiddenCheckWindows && process.platform === "darwin") {
+  app.setActivationPolicy("accessory");
+}
 const shutdownForRestart = process.argv.includes("--shutdown-for-restart");
 if (!app.requestSingleInstanceLock({ shutdownForRestart }) || shutdownForRestart) app.quit();
 else {

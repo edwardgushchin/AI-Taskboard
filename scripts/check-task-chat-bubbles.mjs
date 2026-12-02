@@ -106,6 +106,13 @@ globalThis.taskBubbleProvider = async (options, mode) => {
   provider = { publish: options.onActivity, finish, mode, at: new Date().toISOString() };
   return finish.promise;
 };
+globalThis.taskBubbleReadDetails = async (read, project, id) => {
+  const pending = control.delayShow;
+  if (sendCheck && pending?.background && pending.id === id) {
+    await pending.gate.promise;
+  }
+  return read(project, id);
+};
 globalThis.taskBubbleExecutor = async (_client, _project, _cwd, task, onActivity, _onUsage, signal, beforeTurn,
   _profile, _recoveringThread, _strict, onUserMessage) => {
   const threadId = task.codexThreadId ?? "00000000-0000-4000-8000-000000000252";
@@ -166,11 +173,13 @@ void (async () => {
       .replace(chatUrl.href, pathToFileURL(chatEntry).href)
       .replace("missingCodexThread, startCodexRun", "missingCodexThread")
       .replace("codexStatus, configuredCodex,", "codexStatus,")
-      .replace("{ callCli, cliChild", "{ callCli as realCallCli, cliChild");
+      .replace(/import \{ callCli(?=,)/, "import { callCli as realCallCli")
+      .replace("import { backgroundTaskDetails }", "import { backgroundTaskDetails as realBackgroundTaskDetails }");
     writeFileSync(entry, compile(`
       const configuredCodex = async () => ({});
       const startCodexRun = globalThis.taskBubbleExecutor;
       const callCli = (...args) => globalThis.taskBubbleCli(realCallCli, ...args);
+      const backgroundTaskDetails = (project, id) => globalThis.taskBubbleReadDetails(realBackgroundTaskDetails, project, id);
       ${mainSource}
     `));
     app.on("web-contents-created", (_event, contents) => contents.setBackgroundThrottling(false));
