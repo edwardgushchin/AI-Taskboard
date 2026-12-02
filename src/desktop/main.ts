@@ -1597,7 +1597,8 @@ const profileUsage = () => applicationUsage ??= new ApplicationUsage(app.getPath
 
 async function collectProjectUsage(project: string, afterPending = false): Promise<void> {
   try {
-    await profileUsage().refresh(project, subscriptions.get(project)?.board.settings.name, afterPending);
+    const watch = subscriptions.get(project);
+    await profileUsage().refresh(project, watch ? watch.board.settings.name ?? null : undefined, afterPending);
   } catch (error) {
     console.warn("Could not save application token statistics.", error);
   }
