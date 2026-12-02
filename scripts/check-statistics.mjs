@@ -37,7 +37,11 @@ try {
       void 0;
     `);
     assert.equal(await evaluate(`byId('settings-menu-statistics').disabled`), false);
-    await evaluate(`byId('settings-menu-app').focus(); byId('settings-menu').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })); byId('settings-menu').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })); void 0`);
+    await evaluate(`
+      byId('settings-menu-backups').focus();
+      document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+      void 0;
+    `);
     assert.equal(await evaluate(`document.activeElement.id`), 'settings-menu-statistics');
     await evaluate(`byId('settings-menu').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); void 0`);
     assert.equal(await evaluate(`document.activeElement.id`), 'app-settings');
@@ -54,12 +58,15 @@ try {
     assert.equal(await evaluate(`document.activeElement.id`), 'app-settings');
   }
   await evaluate(`frame.board = undefined; openSettingsMenu(); void 0`);
-  assert.equal(await evaluate(`byId('settings-menu-statistics').disabled`), true);
-  await evaluate(`byId('settings-menu').hidePopover(); frame.board = {}; window.taskboard.command = () => new Promise(r => window.release = r); projectStatistics(); void 0`);
+  assert.equal(await evaluate(`byId('settings-menu-statistics').disabled`), false);
+  await evaluate(`byId('settings-menu-statistics').click(); void 0`);
+  assert.equal(await evaluate(`byId('statistics-project').disabled`), true);
+  assert.equal(await evaluate(`byId('statistics-application').getAttribute('aria-pressed')`), 'true');
+  await evaluate(`sheet.close(); frame.board = {}; window.taskboard.command = () => new Promise(r => window.release = r); projectStatistics(); void 0`);
   assert.match(await evaluate('body.innerText'), /Loading/);
   await evaluate(`release({ ok: false, error: { code: 'BOARD_BUSY', message: 'busy' } }); new Promise(r => setTimeout(r, 30))`);
   assert.match(await evaluate('body.innerText'), /Could not load/);
-  await evaluate(`window.taskboard.command = async () => response; body.querySelector('button').click(); new Promise(r => setTimeout(r, 30))`);
+  await evaluate(`window.taskboard.command = async () => response; body.querySelector('button:not([id]):not([hidden])').click(); new Promise(r => setTimeout(r, 30))`);
   assert.match(await evaluate('body.innerText'), /712/);
   await evaluate(`response.data.total = 900; new Promise(r => setTimeout(r, 5200))`);
   assert.match(await evaluate('body.innerText'), /900/);
@@ -71,7 +78,7 @@ try {
   await evaluate(`sheet.close(); window.taskboard.command = async () => ({ ok: true, data: { total: 0, incomplete: false, tasks: 1, missingTasks: 0, managerReports: 1, byModel: [{ ...model, model: null, totalTokens: 0, inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0, reasoningOutputTokens: 0, incomplete: false }], byRole: {} } }); projectStatistics()`);
   assert.match(await evaluate('body.innerText'), /Recorded usage/);
   assert.match(await evaluate('body.innerText'), /Unknown model/);
-  writeFileSync(join(artifacts, 'statistics-check.json'), JSON.stringify({ result: 'passed', versions: process.versions, checks: ['menu disabled without board', 'focus restoration', 'both themes and languages at 440px', 'loading', 'error and retry', 'live refresh', 'late response isolation', 'empty project', 'real zero'] }, null, 2));
+  writeFileSync(join(artifacts, 'statistics-check.json'), JSON.stringify({ result: 'passed', versions: process.versions, checks: ['application statistics without board', 'focus restoration', 'both themes and languages at 440px', 'loading', 'error and retry', 'live refresh', 'late response isolation', 'empty project', 'real zero'] }, null, 2));
   console.log('Statistics renderer checks passed');
 } catch (error) { console.error(error); process.exitCode = 1; }
 finally { for (const item of BrowserWindow.getAllWindows()) item.destroy(); app.exit(process.exitCode ?? 0); }
