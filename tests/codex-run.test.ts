@@ -150,6 +150,56 @@ test("Windows executor temp diagnoses compiler ENOSPC on the host TEMP volume", 
   t.diagnostic(JSON.stringify({ compilerVolume: parse(host).root, executorVolume: parse(work).root }));
 });
 
+test("Windows executor startup observes cancellation during the job launcher spawn", {
+  skip: process.platform !== "win32", timeout: 90_000,
+}, async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "taskboard-executor-start-abort-")));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5 }));
+  const location = { root, directory: join(root, ".tasks"), repository: null };
+  initializeBoard(location, () => {});
+  const temporary = join(root, "temp");
+  mkdirSync(temporary);
+  const previousTemp = process.env.TEMP;
+  process.env.TEMP = temporary;
+  const provider = join(root, "provider.cjs");
+  writeFileSync(provider, [
+    'const readline = require("node:readline");',
+    'readline.createInterface({ input: process.stdin }).on("line", line => {',
+    '  const message = JSON.parse(line);',
+    '  process.stdout.write(JSON.stringify({ id: message.id, error: { message: "Unexpected RPC after cancellation" } }) + "\\n");',
+    '});',
+  ].join("\n"));
+  const task = { ...createTask("T-0001", { title: "Cancelled startup" }), workingDirectory: root, fullAccess: true };
+  const reason = new Error("Project closed during executor startup");
+  let controller = new AbortController();
+  let launches = 0;
+  const originalSpawn = childProcess.spawn;
+  const intercepted = t.mock.method(childProcess, "spawn", ((file: string, args: string[], options: SpawnOptions) => {
+    const child = originalSpawn(file, args, options);
+    if (options?.env?.TASKBOARD_EXECUTOR_JOB_PROBE === "0") {
+      launches++;
+      controller.abort(reason);
+    }
+    return child;
+  }) as typeof childProcess.spawn);
+  syncBuiltinESMExports();
+  try {
+    for (let cycle = 0; cycle < 2; cycle++) {
+      controller = new AbortController();
+      await assert.rejects(startCodexRun({ path: process.execPath, args: [provider], version: "test", env: process.env },
+        root, root, task, undefined, undefined, controller.signal), error => error === reason);
+      assert.deepEqual(readdirSync(temporary), []);
+      assert.equal(runtimeEntries(root).some(entry => entry.kind === "provider"), false);
+    }
+    assert.equal(launches, 2);
+  } finally {
+    intercepted.mock.restore();
+    syncBuiltinESMExports();
+    if (previousTemp === undefined) delete process.env.TEMP;
+    else process.env.TEMP = previousTemp;
+  }
+});
+
 test("Windows executor temp reports Add-Type ENOSPC through the production entry points", {
   skip: process.platform !== "win32", timeout: 120_000,
 }, async t => {
@@ -236,6 +286,57 @@ async function waitForFixture(check: () => boolean, detail = () => "") {
     await delay(50);
   }
 }
+
+test("Windows executor temp retries locked files during the same application session", {
+  skip: process.platform !== "win32", timeout: 90_000,
+}, async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "taskboard-executor-cleanup-retry-")));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5 }));
+  const temp = await createExecutorTemp(root);
+  const child = await temp.start(process.execPath, ["-e", "process.exit(0)"], root, process.env);
+  child.stdout.resume();
+  child.stderr.resume();
+  assert.equal((await once(child, "close"))[0], 0);
+  const locked = join(temp.path, "locked.txt");
+  writeFileSync(locked, "pending removal");
+  const sid = execFileSync("whoami.exe", ["/user", "/fo", "csv", "/nh"], {
+    windowsHide: true, encoding: "utf8",
+  }).match(/S-1-[\d-]+/)?.[0];
+  assert.ok(sid);
+  const options = { windowsHide: true, stdio: "ignore" } as const;
+  const nativeTimeout = setTimeout;
+  let sweep: (() => void) | undefined;
+  const timer = t.mock.method(globalThis, "setTimeout", (callback: () => void, ms: number) => {
+    if (ms < 35_000) return nativeTimeout(callback, ms);
+    assert.equal(sweep, undefined);
+    sweep = callback;
+    return { unref() {} };
+  });
+  function advanceSweep() {
+    const retry = sweep;
+    assert.ok(retry, "cleanup must schedule a retry without waiting for a restart");
+    sweep = undefined;
+    retry();
+  }
+  execFileSync("icacls.exe", [temp.path, "/deny", "*" + sid + ":(D,DC)"], options);
+  try {
+    execFileSync("icacls.exe", [locked, "/deny", "*" + sid + ":(D)"], options);
+    try {
+      await temp.cleanup();
+      assert.ok(existsSync(locked));
+      advanceSweep();
+      await waitForFixture(() => Boolean(sweep));
+    } finally {
+      execFileSync("icacls.exe", [locked, "/remove:d", "*" + sid], options);
+    }
+  } finally {
+    execFileSync("icacls.exe", [temp.path, "/remove:d", "*" + sid], options);
+  }
+  advanceSweep();
+  await waitForFixture(() => readdirSync(root).length === 0);
+  assert.equal(sweep, undefined);
+  timer.mock.restore();
+});
 
 test("Windows executor temp recovery waits for the job, preserves ownership boundaries and retries deletion", {
   skip: process.platform !== "win32",
@@ -575,7 +676,8 @@ test("crash recovery requires the latest exact turn, matching rollout and exclus
   for (const scenario of ["crash", "terminal", "writer", "active", "wrong-thread", "other-rollout", "other-latest",
     "other-client", "missing-rollout", "missing-turn-id", "missing-time-field", "changed-after-resume", "incomplete",
     "crash-with-steering", "terminal-with-steering", "terminal-foreign-origin", "crash-foreign-origin",
-    "crash-legacy-origin", "terminal-without-turn-id", "terminal-steering-without-turn-id"]) {
+    "crash-legacy-origin", "terminal-without-turn-id", "terminal-steering-without-turn-id",
+    "terminal-behind-active", "terminal-behind-unconfirmed", "terminal-behind-completed"]) {
     await t.test(scenario, async () => {
       writeFileSync(path, scenario === "other-rollout" ? original.replace(reference.threadId, "other-thread") : original);
       if (scenario === "missing-rollout") rmSync(path);
@@ -599,7 +701,7 @@ test("crash recovery requires the latest exact turn, matching rollout and exclus
             if (scenario === "writer") throw new Error("already has an active writer");
             return { thread: { ...thread, status: { type: "idle" } } } as R;
           case "thread/turns/list": {
-            const newest = scenario === "other-latest" ||
+            const newest = scenario.startsWith("terminal-behind-") || scenario === "other-latest" ||
               (scenario === "changed-after-resume" && calls.includes("thread/resume"));
             const turn = {
               ...candidate,
@@ -608,7 +710,10 @@ test("crash recovery requires the latest exact turn, matching rollout and exclus
               itemsView: scenario === "incomplete" ? "summary" : "full",
               items,
             };
-            const data = newest ? [{ ...candidate, id: "another" }, turn] : [turn];
+            const newer = { ...candidate, id: "another",
+              status: scenario === "terminal-behind-active" ? "inProgress" : candidate.status,
+              completedAt: scenario === "terminal-behind-completed" ? 124 : null };
+            const data = newest ? [newer, turn] : [turn];
             return { data: data.slice(0, (params as { limit: number }).limit) } as R;
           }
           default:
@@ -619,7 +724,7 @@ test("crash recovery requires the latest exact turn, matching rollout and exclus
         ? { ...reference, turnId: undefined } : reference;
       const result = confirmExecutorTurn(request, saved, AbortSignal.timeout(2000), () => {}, true);
       const crash = ["crash", "crash-with-steering", "crash-legacy-origin"].includes(scenario);
-      if (crash || ["terminal", "terminal-with-steering", "terminal-without-turn-id"].includes(scenario)) {
+      if (crash || ["terminal", "terminal-with-steering", "terminal-without-turn-id", "terminal-behind-completed"].includes(scenario)) {
         assert.equal(await result, crash ? "crashed" : "terminal", scenario);
         assert.equal(readFileSync(path, "utf8"), original);
       } else {

@@ -7,11 +7,12 @@ import type { ModelTokenUsage } from "./token-usage.ts";
 
 export function projectUsage(location: BoardLocation) {
   // An archive transition or report write must not change the captured inputs.
-  const { active, archived, readManager } = onBoard(location, store => ({
+  const { active, archived } = onBoard(location, store => ({
     active: Object.keys(store.index.tasks).map(id => store.captureCard(id)),
     archived: Object.keys(store.index.archive).map(id => captureArchivedCard(store, id)),
-    readManager: captureManagerUsage(location.directory),
   }));
+  // Manager reports have their own writers and lock. Do not hold up card writes while waiting for them.
+  const readManager = captureManagerUsage(location.directory);
   const migrations: string[] = [];
   const roles = new Map<string, ModelTokenUsage[]>();
   let missingTasks = 0;

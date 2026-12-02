@@ -1060,13 +1060,14 @@ function beginOperation(project: string, label?: string, agent = false, budgeted
   return operation;
 }
 
-async function confirmProjectClose(state: WindowState, tabs: ProjectTab[]): Promise<(() => void) | undefined> {
-  const projects = [...new Set(tabs.flatMap(tab => tab.project ? [tab.project] : []))];
-  if (projects.some(project => projectOperations.get(project)?.size)) {
+async function confirmProjectClose(state: WindowState | undefined, tabs: ProjectTab[]): Promise<(() => void) | undefined> {
+  const projects = new Set(tabs.flatMap(tab => tab.project ? [tab.project] : []));
+  if (!state) for (const project of projectOperations.keys()) projects.add(project);
+  if (state && [...projects].some(project => projectOperations.get(project)?.size)) {
     const options: MessageBoxOptions = {
       type: "warning", title: "AI Taskboard",
       message: t("ui.a_task_is_still_running_in_the_project_closing_w_52cab0f1"),
-      detail: projects.flatMap(project => {
+      detail: [...projects].flatMap(project => {
         const pending = projectOperations.get(project);
         if (!pending?.size) return [];
         const labels = [...new Set([...pending].flatMap(operation => operation.label ? [operation.label] : []))];
@@ -1091,7 +1092,7 @@ async function confirmProjectClose(state: WindowState, tabs: ProjectTab[]): Prom
     }
   };
   try {
-    const active = projects.flatMap(project => [...(projectOperations.get(project) ?? [])]);
+    const active = [...projects].flatMap(project => [...(projectOperations.get(project) ?? [])]);
     for (const operation of active) operation.controller.abort(new ProjectClosed(t("ui.the_project_was_closed_ef8bc05a")));
     await Promise.all(active.map(operation => operation.done));
     return release;
@@ -2355,7 +2356,7 @@ const expertReassessmentRetryDelay = 15_000;
 type ExpertReassessmentRetry = { notBefore: number; manual?: boolean };
 const autoBoards = new WeakMap<BoardWatch, {
   running: boolean; milestonesAt: number; dates: Map<number, string | null>; milestonesError?: string;
-  launches: Set<string>; integrations: Set<string>; notices: Set<string>;
+  launches: Map<string, string | undefined>; integrations: Set<string>; notices: Set<string>;
   approvalRetries: Map<string, number>;
   draftQuestionRetries: Map<string, number>;
   expertReassessmentRetries: Map<string, ExpertReassessmentRetry>;
@@ -2365,7 +2366,7 @@ let schedulingAgentWork = false;
 function autoBoardState(watch: BoardWatch) {
   let state = autoBoards.get(watch);
   if (!state) {
-    state = { running: false, milestonesAt: 0, dates: new Map(), launches: new Set(), integrations: new Set(),
+    state = { running: false, milestonesAt: 0, dates: new Map(), launches: new Map(), integrations: new Set(),
       notices: new Set(), approvalRetries: new Map(), draftQuestionRetries: new Map(), expertReassessmentRetries: new Map() };
     autoBoards.set(watch, state);
   }
@@ -2430,6 +2431,23 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
       if (!current.ok) { failed(current.error.message); return; }
       const board = current.data;
       if (quotaWait || isManual(board.settings) || boardBudgetFailure(project, board.settings)) return;
+      const launchKey = (task: Board["tasks"][number]) => task.id + ":" + task.revision;
+      const integrationKey = (task: Board["tasks"][number]) =>
+        JSON.stringify([task.id, task.revision, taskReviewModeVersion(task, board.settings), task.reviewApprovalTargetHead]);
+      if (queue.launches.size || queue.integrations.size) {
+        const currentLaunches = new Set<string>();
+        const currentReviews = new Set<string>();
+        for (const task of board.tasks) {
+          if (queue.launches.size && task.status === "ready") currentLaunches.add(launchKey(task));
+          if (queue.integrations.size && task.status === "review") currentReviews.add(integrationKey(task));
+        }
+        for (const attempt of queue.launches.keys()) {
+          if (!currentLaunches.has(attempt)) queue.launches.delete(attempt);
+        }
+        for (const attempt of queue.integrations) {
+          if (!currentReviews.has(attempt)) queue.integrations.delete(attempt);
+        }
+      }
       const controls = board.settings.autoMode ? board.settings.autoQueue : undefined;
       if (board.settings.autoMode) restoreMissingExecutorContinuations(board);
       const queued = board.settings.autoMode ? board.tasks : board.tasks.filter(task => task.launchRequested || task.schedule);
@@ -2439,11 +2457,37 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         executor: agentSlots.available(key, "executor", board.settings.taskLimits),
         reviewer: agentSlots.available(key, "reviewer", board.settings.taskLimits),
       };
+      const recordLaunchFailure = async (task: Board["tasks"][number], reason: string) => {
+        const attempt = launchKey(task);
+        const blocked = await callCli(project, ["block", task.id, "--compact"], { revision: task.revision, allowUnstarted: true,
+          reason, condition: t("ui.fix_the_launch_error_and_unblock_the_task_9eea19ab"),
+          autoMode: Boolean(board.settings.autoMode), autoQueueRevision: controls?.revision ?? 0 });
+        if (!blocked.ok && blocked.error.code === "BOARD_BUSY") {
+          queue.launches.set(attempt, reason);
+          return false; // Retry the write on the next event/tick.
+        }
+        if (!blocked.ok && ["AUTO_MODE_DISABLED", "AUTO_QUEUE_PAUSED", "AUTO_QUEUE_CHANGED", "AUTO_RELEASE_WAIT"].includes(blocked.error.code)) {
+          queue.launches.delete(attempt);
+        } else {
+          queue.launches.set(attempt, undefined);
+          if (!blocked.ok) failed(task.id + ": " + blocked.error.message);
+        }
+        return true;
+      };
       const dispatch = async (deferred: DeferredCandidate | undefined) => {
         const decisionTime = Date.now();
-        const ready = launchableTasks(eligibleTasks, decisionTime, controls, board.tasks).filter(task =>
+        const launchable = launchableTasks(eligibleTasks, decisionTime, controls, board.tasks);
+        if (queue.launches.size) {
+          for (const task of launchable) {
+            const reason = queue.launches.get(launchKey(task));
+            if (reason !== undefined && !task.launchRequested && !executorBusy(project, task.id)) {
+              return recordLaunchFailure(task, reason);
+            }
+          }
+        }
+        const ready = launchable.filter(task =>
           available[task.mergeRepair ? "reviewer" : "executor"] && !executorBusy(project, task.id) &&
-          !queue.launches.has(task.id + ":" + task.revision));
+          !queue.launches.has(launchKey(task)));
         const scheduled = board.settings.autoMode ? [] : ready.filter(task => task.schedule);
         const canRefreshMilestones = decisionTime - queue.milestonesAt >= 60_000;
         const automatic = ready.filter(task => (board.settings.autoMode || !task.schedule) &&
@@ -2471,8 +2515,8 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           }
           return true; // A deadline, setting or card may have changed during the network request.
         }
-        const attempt = task.id + ":" + task.revision;
-        queue.launches.add(attempt);
+        const attempt = launchKey(task);
+        queue.launches.set(attempt, undefined);
         const result = await launchTask(project, task.id, undefined, false, task.revision, undefined, Boolean(task.schedule), false, false,
           Boolean(board.settings.autoMode), false, controls?.revision ?? 0);
         if (!result.ok) {
@@ -2483,12 +2527,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
             return false; // Retry on the next event/tick, never spin on the same snapshot.
           }
           if (task.launchRequested) { queue.launches.delete(attempt); failed(task.id + ": " + result.error.message); return false; }
-          const blocked = await callCli(project, ["block", task.id, "--compact"], { revision: task.revision, allowUnstarted: true,
-            reason: result.error.message, condition: t("ui.fix_the_launch_error_and_unblock_the_task_9eea19ab"),
-            autoMode: Boolean(board.settings.autoMode), autoQueueRevision: controls?.revision ?? 0 });
-          if (!blocked.ok && ["AUTO_MODE_DISABLED", "AUTO_QUEUE_PAUSED", "AUTO_QUEUE_CHANGED", "AUTO_RELEASE_WAIT"].includes(blocked.error.code)) {
-            queue.launches.delete(attempt);
-          }
+          return recordLaunchFailure(task, result.error.message);
         }
         return true;
       };
@@ -2499,8 +2538,6 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         return;
       }
       if (board.settings.autoMode) {
-        const integrationKey = (task: Board["tasks"][number]) =>
-          JSON.stringify([task.id, task.revision, taskReviewModeVersion(task, board.settings), task.reviewApprovalTargetHead]);
         const task = board.tasks.find(task => task.status === "review" && taskReviewMode(task, board.settings) === "reviewer" &&
           !task.expertPlanPending && !task.acceptanceRepair && !task.acceptanceWaitUnchanged && task.reviewApproved && !executorBusy(project, task.id) &&
           !watch.reviewerRuns.has(task.id) && !deferredIntegrations.has(task.id) && !queue.integrations.has(integrationKey(task)));
@@ -7622,7 +7659,10 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         (recoveringThreadId && (routingRetryAt !== undefined || writeProbeRetry || (!restart && !missingCodexThread((error as Error).message, earlyThreadId)))) ||
         code === "CODEX_START_UNCONFIRMED") {
       if (recovery) {
-        recordTurnRecoveryFailure(project, release?.id, recovery.task, recovery.reference, (error as Error).message, recovery.rollout);
+        const message = (error as Error).message;
+        const writerBusy = code === "CODEX_THREAD_BUSY" || (error instanceof CodexRpcRejection &&
+          /already has an active writer/i.test(message));
+        recordTurnRecoveryFailure(project, release?.id, recovery.task, recovery.reference, message, recovery.rollout, writerBusy);
         return cliFailure("CODEX_START_UNCONFIRMED", (error as Error).message);
       }
       queuedRecoveryDelay.add(key);
@@ -7909,10 +7949,19 @@ ipcMain.handle("codex:windowsSandbox", (event, mode: unknown) => {
   return codexStatus(profile);
 });
 app.setName(desktopAppName);
-if (!app.requestSingleInstanceLock()) app.quit();
+const shutdownForRestart = process.argv.includes("--shutdown-for-restart");
+if (!app.requestSingleInstanceLock({ shutdownForRestart }) || shutdownForRestart) app.quit();
 else {
-  app.on("second-instance", () => {
+  let quitForRestart = false;
+  app.on("second-instance", (_event, _argv, _cwd, data) => {
     if (quitPending || quitting) return;
+    if (typeof data === "object" && data !== null && "shutdownForRestart" in data && data.shutdownForRestart === true) {
+      if (!restoringSession && !applicationUpdates.installing) {
+        quitForRestart = true;
+        app.quit();
+      }
+      return;
+    }
     const state = visibleWindow() ?? [...windowStates.values()].find(state => !state.inTray);
     if (state) showWindow(state);
     else if (windowStates.size) restoreTrayWindows();
@@ -8117,8 +8166,11 @@ else {
         }
         return;
       }
-      for (const state of windowStates.values()) {
-        const release = await confirmProjectClose(state, state.tabs);
+      const windows = [...windowStates.values()];
+      const tabs = windows.flatMap(state => state.tabs);
+      const sessions = quitForRestart ? [{ state: undefined, tabs }] : windows.map(state => ({ state, tabs: state.tabs }));
+      for (const session of sessions) {
+        const release = await confirmProjectClose(session.state, session.tabs);
         if (!release) {
           if (applicationUpdates.prepared) {
             await applicationUpdates.cancel();
@@ -8127,9 +8179,10 @@ else {
         }
         releases.push(release);
       }
-      await collectClosingProjectUsage([...windowStates.values()].flatMap(state => state.tabs));
-      if (!saveSession() && applicationUpdates.prepared) {
-        await applicationUpdates.cancel();
+      // Restoring the saved tabs refreshes this derived summary after restart.
+      if (!quitForRestart) await collectClosingProjectUsage(tabs);
+      if (!saveSession() && (applicationUpdates.prepared || quitForRestart)) {
+        if (applicationUpdates.prepared) await applicationUpdates.cancel();
         return;
       }
       try {
@@ -8158,6 +8211,7 @@ else {
       app.quit();
     })().finally(() => {
       for (const release of releases) release();
+      quitForRestart = false;
       quitPending = false;
     });
   });

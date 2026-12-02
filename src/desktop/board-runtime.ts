@@ -30,7 +30,7 @@ export interface RuntimeEntry {
   turnDispatched?: boolean;
   confirmPreviousTurn?: true;
   automaticContinuation?: true;
-  turnRecovery?: { attempts: number; notBefore: number; reason?: string; rollout?: RolloutEvidence };
+  turnRecovery?: { attempts: number; notBefore: number; reason?: string; rollout?: RolloutEvidence; writerBusy?: true };
   stoppedTurn?: true;
   stoppedTurnConfirmed?: true;
   restart?: { threadId: string; cwd: string };
@@ -450,8 +450,13 @@ export function recordQueuedTurn(project: string, task: string, clientId: string
 
 const recoveryDelays = [15_000, 60_000, 300_000];
 
+function waitingForWriter(entry: RuntimeEntry) {
+  return entry.turnRecovery?.writerBusy || Boolean(entry.turnRequest && entry.turnRecovery?.reason ===
+    "thread " + entry.turnRequest.threadId + " already has an active writer");
+}
+
 export function turnRecoveryExhausted(entry: RuntimeEntry) {
-  return (entry.turnRecovery?.attempts ?? 0) > recoveryDelays.length;
+  return (entry.turnRecovery?.attempts ?? 0) > recoveryDelays.length && !waitingForWriter(entry);
 }
 
 function rolloutChanged(evidence: RolloutEvidence | undefined) {
@@ -465,8 +470,9 @@ function rolloutChanged(evidence: RolloutEvidence | undefined) {
 }
 
 export function turnRecoveryDue(entry: RuntimeEntry, now: number) {
-  return !entry.turnRecovery || (!turnRecoveryExhausted(entry) && entry.turnRecovery.notBefore <= now) ||
-    rolloutChanged(entry.turnRecovery.rollout);
+  if (!entry.turnRecovery) return true;
+  if (waitingForWriter(entry)) return entry.turnRecovery.notBefore <= now;
+  return (!turnRecoveryExhausted(entry) && entry.turnRecovery.notBefore <= now) || rolloutChanged(entry.turnRecovery.rollout);
 }
 
 function recoveryEntry(entries: RuntimeEntry[], slotId: string | undefined, task: QueuedTask, reference?: TurnReference) {
@@ -484,19 +490,21 @@ export function beginTurnRecovery(project: string, slotId: string | undefined, t
     const entry = recoveryEntry(entries, slotId, task, reference);
     if (!entry || (!manual && !turnRecoveryDue(entry, now))) return false;
     const previous = entry.turnRecovery;
-    const attempts = rolloutChanged(previous?.rollout) ? 1 :
+    const attempts = !waitingForWriter(entry) && rolloutChanged(previous?.rollout) ? 1 :
       Math.min((previous?.attempts ?? 0) + 1, recoveryDelays.length + 1);
-    entry.turnRecovery = { ...previous, attempts, notBefore: now + (recoveryDelays[attempts - 1] ?? 0) };
+    const delay = recoveryDelays[Math.min(attempts, recoveryDelays.length) - 1];
+    entry.turnRecovery = { ...previous, attempts, notBefore: now + delay };
     return true;
   });
 }
 
 export function recordTurnRecoveryFailure(project: string, slotId: string | undefined, task: QueuedTask,
-  reference: TurnReference | undefined, reason: string, rollout?: RolloutEvidence) {
+  reference: TurnReference | undefined, reason: string, rollout?: RolloutEvidence, writerBusy = false) {
   return runtimeTransaction(project, entries => {
     const entry = recoveryEntry(entries, slotId, task, reference);
     if (!entry?.turnRecovery) return false;
     entry.turnRecovery.reason = reason;
+    entry.turnRecovery.writerBusy = writerBusy ? true : undefined;
     if (rollout) entry.turnRecovery.rollout = rollout;
     return true;
   });
