@@ -27,6 +27,25 @@ function read(root: string) {
 }
 const legacy = (id: string, text: string) => `# Codex Worklog — 2026-11-12\n\n## 2026-11-12 19:48 +03:00 — ${text}\n\n<!-- codex-worklog-session:old turn:old -->\n\nOriginal content\n\n<!-- codex-worklog-entry:${id} -->\n`;
 
+test("closing the same turn twice keeps a single final Worklog recovery pass", async t => {
+  const root = fixture(t);
+  const log = boardWorklog(root, "executor", "T-0042", true);
+  log.start("thread", "turn-1");
+  assert.ok(log.drain(), "starting a turn must still retry saved entries");
+  log.observe({ method: "turn/completed", params: { threadId: "thread", turn: { id: "turn-1", status: "completed" } } }, "thread");
+  const finalWrite = log.drain();
+  assert.ok(finalWrite);
+  log.finish("completed");
+  try {
+    assert.equal(log.drain(), finalWrite);
+  } finally {
+    await log.drain();
+  }
+  log.start("thread", "turn-2");
+  assert.notEqual(log.drain(), finalWrite);
+  await log.drain();
+});
+
 const mixedDay = "2026-11-15";
 const mixedHeader = "# Codex Worklog — " + mixedDay + "\n\n";
 

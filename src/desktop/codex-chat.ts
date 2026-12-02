@@ -477,7 +477,7 @@ export function replyToTask(
   profile: string, project: string, settings: ChatSettings, prompt: string, images: string[],
   onCommentary: (text: string) => void,
   runAction: RunAction,
-  imageDirectory: string, imageLimit: number,
+  imageDirectory: string | (() => Promise<string>), imageLimit: number,
   onTokenUsage?: UsageWriter,
   onControl?: (control: AgentControl) => void,
   signal?: AbortSignal,
@@ -1083,7 +1083,7 @@ function draftDiscussionOutcome(turn: NonNullable<Awaited<ReturnType<typeof find
   }
 }
 
-export function readExecutorRecovery(profile: string, project: string, reference: TurnReference,
+export function readExecutorRecovery(profile: string, project: string, reference: TurnReference | { threadId: string },
   signal: AbortSignal, observeRollout: (evidence: RolloutEvidence) => void, allowCrashRecovery: boolean) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
   return withServer(profile, project,
@@ -1242,7 +1242,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
   settings?: ChatSettings | null; tools: object[]; instructions: string;
   onCommentary?: (text: string) => void; onTokenUsage?: UsageWriter;
   onActivity?: (items: RunActivity[]) => void;
-  onControl?: (control: AgentControl) => void; signal?: AbortSignal; imageDirectory?: string; imageLimit?: number;
+  onControl?: (control: AgentControl) => void; signal?: AbortSignal; imageDirectory?: string | (() => Promise<string>); imageLimit?: number;
   session?: BoardSession;
   reviewThread?: ReviewThread;
   reviewSkill?: { sessionId: string; select: (attempt: ReviewSkillAttempt, recovered: boolean) => void };
@@ -1752,8 +1752,8 @@ function reply(profile: string, project: string, prompt: string, images: string[
       const hasManagerImages = [...activity.values()].some(item => item.generatedImage);
       if (!text && !generated.size && !hasManagerImages && goalStatus === undefined) throw new Error("Codex returned no message.");
       signal?.throwIfAborted();
-      const attachmentSources = imageDirectory === undefined ? [] :
-        await saveChatImages([...generated.values()], imageDirectory, imageLimit);
+      const attachmentSources = !imageDirectory || !generated.size ? [] :
+        await saveChatImages([...generated.values()], typeof imageDirectory === "string" ? imageDirectory : await imageDirectory(), imageLimit);
       const run = onActivity && !reviewer
         ? runLog(new Map([...activity].filter(([, item]) => item.phase !== "final_answer")), 96_000)
         : [];

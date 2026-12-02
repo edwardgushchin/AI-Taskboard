@@ -10,7 +10,7 @@ import { CodexTokenUsage } from "../src/desktop/codex-token-usage.ts";
 import { recordTokenUsage, taskMetrics, totalTokenUsage } from "../src/cli/token-usage.ts";
 import type { TokenUsageRecord, TokenUsageReport } from "../src/cli/token-usage.ts";
 import { createTask } from "../src/cli/tasks.ts";
-import { initializeBoard, sha256, validateCard } from "../src/cli/storage.ts";
+import { initializeBoard, onBoard, sha256, validateCard } from "../src/cli/storage.ts";
 import { projectUsage } from "../src/cli/project-usage.ts";
 import { managerUsage } from "../src/cli/manager-usage.ts";
 
@@ -699,6 +699,29 @@ test("project totals distinguish zero from missing and partial records on closed
   assert.equal(partial.byRole.unattributed[0].totalTokens, null);
   assert.equal(partial.byRole.unattributed[0].inputTokens, 5);
   assert.equal(partial.byModel.find(model => model.model === "future-model")?.totalTokens, null);
+});
+
+test("waiting for manager usage leaves the card writer lock free", t => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "ai-taskboard-usage-lock-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const location = { root, directory: join(root, ".tasks"), repository: null };
+  initializeBoard(location, () => {});
+  managerUsage(location.directory, { id: "00000000-0000-0000-0000-000000000001", sequence: 1,
+    records: [{ ...counts(2, 3), threadId: "manager", turnId: "turn", model: null, incomplete: false }] });
+  const managerLockPath = join(location.directory, "manager-usage", ".lock.sqlite");
+  const exec = DatabaseSync.prototype.exec;
+  let writesWhileReadingUsage = 0;
+  t.mock.method(DatabaseSync.prototype, "exec", function (this: DatabaseSync, sql: string) {
+    if (sql === "BEGIN IMMEDIATE" && this.location() === managerLockPath) {
+      onBoard(location, store => { store.create(createTask("T-0001", { title: "Concurrent writer" })); }, 0);
+      writesWhileReadingUsage++;
+    }
+    return exec.call(this, sql);
+  });
+  const usage = projectUsage(location);
+  assert.equal(writesWhileReadingUsage, 1);
+  assert.equal(usage.tasks, 0, "the card group uses the earlier consistent snapshot");
+  assert.equal(usage.total, 5);
 });
 
 test("project usage finishes board recovery and persists the legacy workflow migration", t => {

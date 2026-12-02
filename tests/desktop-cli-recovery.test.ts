@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import type { SpawnOptions } from "node:child_process";
-import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { PassThrough } from "node:stream";
 import { setTimeout as wait } from "node:timers/promises";
 import { test } from "node:test";
@@ -25,11 +26,12 @@ async function successful<T = unknown>(board: string, args: string[], input?: un
   return result.data;
 }
 
-async function until(predicate: () => boolean) {
-  for (let attempt = 0; attempt < 200; attempt++) {
+async function until(predicate: () => boolean, timeoutMs = 25_000) {
+  const deadline = performance.now() + timeoutMs;
+  do {
     if (predicate()) return;
     await wait(25);
-  }
+  } while (performance.now() < deadline);
   assert.fail("Timed out waiting for token usage recovery");
 }
 
@@ -173,6 +175,93 @@ test("CLI still checks process closure for a malformed compact reply and for mut
   }
 });
 
+test("task token usage survives temporary failures writing and removing its journal", async t => {
+  const scratch = mkdtempSync(join(tmpdir(), "taskboard-token-journal-"));
+  t.after(() => rmSync(scratch, { recursive: true }));
+  const board = join(scratch, "board");
+  mkdirSync(board);
+  childProcess.execFileSync("git", ["init", "--quiet"], { cwd: board, windowsHide: true });
+  await successful(board, ["init"]);
+  const task = await successful<Task>(board, ["create"], plannedDraft({ title: "Report" }));
+  const profile = join(scratch, "profile");
+  const pending = join(profile, "pending-token-usage");
+  const report = {
+    id: "journal-retry", sequence: 1, records: [
+      { ...emptyTokenCounts(), totalTokens: 17, threadId: "thread", turnId: "turn", model: "model", incomplete: true },
+    ],
+  };
+  const rename = fs.renameSync;
+  const unlink = fs.unlinkSync;
+  let writes = 0;
+  let removals = 0;
+  const mock = t.mock.method(fs, "renameSync", (source: string, target: string) => {
+    if (target.startsWith(pending) && ++writes === 1) {
+      throw Object.assign(new Error("Temporary journal failure"), { code: "ENOSPC" });
+    }
+    rename(source, target);
+  });
+  const cleanup = t.mock.method(fs, "unlinkSync", (path: string) => {
+    if (path.startsWith(pending) && path.endsWith(".json") && ++removals === 1) {
+      throw Object.assign(new Error("Temporary removal failure"), { code: "EBUSY" });
+    }
+    unlink(path);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    mock.mock.restore();
+    cleanup.mock.restore();
+    syncBuiltinESMExports();
+  });
+  let saved = 0;
+  const queue = new TokenUsageQueue(profile, [25], undefined, undefined, () => saved++);
+  await queue.enqueue(board, task.id, report);
+  await until(() => saved === 1);
+  assert.equal(writes, 2);
+  await until(() => readdirSync(pending).length === 0);
+  assert.equal(removals, 2);
+  assert.equal(saved, 1);
+  assert.deepEqual(readdirSync(pending), []);
+  const card = await successful<Task>(board, ["show", task.id]);
+  assert.equal(card.tokenUsage?.reports.length, 1);
+  assert.equal(card.tokenUsage?.byModel[0].totalTokens, 17);
+});
+
+test("a locked board does not hold the token delivery queue", async t => {
+  const scratch = mkdtempSync(join(tmpdir(), "taskboard-token-lock-"));
+  t.after(() => rmSync(scratch, { recursive: true }));
+  const first = join(scratch, "first");
+  const second = join(scratch, "second");
+  const [blockedCard, freeCard] = await Promise.all([first, second].map(async board => {
+    mkdirSync(board);
+    childProcess.execFileSync("git", ["init", "--quiet"], { cwd: board, windowsHide: true });
+    await successful(board, ["init"]);
+    return successful<Task>(board, ["create"], plannedDraft({ title: "Report" }));
+  }));
+  const profile = join(scratch, "profile");
+  const queue = new TokenUsageQueue(profile, [100, 500, 1_000, 3_000]);
+  const report = {
+    id: "lock", sequence: 1, records: [
+      { ...emptyTokenCounts(), totalTokens: 17, threadId: "thread", turnId: "turn", model: "model", incomplete: true },
+    ],
+  };
+  const lock = new DatabaseSync(join(first, ".tasks", ".lock.sqlite"));
+  lock.exec("BEGIN IMMEDIATE");
+  const started = performance.now();
+  const writing = Promise.all([queue.enqueue(first, blockedCard.id, report), queue.enqueue(second, freeCard.id, report)]);
+  try {
+    await until(() => readdirSync(join(profile, "pending-token-usage")).length === 1, 12_000);
+    t.diagnostic("Free board delivered while the lock was held in " + Math.round(performance.now() - started) + " ms");
+    const free = await successful<Task>(second, ["show", freeCard.id]);
+    assert.equal(free.tokenUsage?.byModel[0].totalTokens, 17);
+  } finally {
+    lock.close();
+    await writing;
+  }
+  await until(() => readdirSync(join(profile, "pending-token-usage")).length === 0);
+  const saved = await successful<Task>(first, ["show", blockedCard.id]);
+  assert.equal(saved.tokenUsage?.reports.length, 1);
+});
+
 test("token reports survive bounded retries and replay once after reopening the queue", async t => {
   const scratch = mkdtempSync(join(tmpdir(), "taskboard-token-recovery-"));
   t.after(() => rmSync(scratch, { recursive: true }));
@@ -191,6 +280,8 @@ test("token reports survive bounded retries and replay once after reopening the 
   };
   let temporaryAttempts = 0;
   let permanentAttempts = 0;
+  let rejectDiagnosticWrite = false;
+  let rejectedDiagnosticWrites = 0;
   let recovered = false;
   const mock = t.mock.method(childProcess, "spawn", (file: string, args: string[], options: SpawnOptions) => {
     if (args.includes("token-usage") && !recovered) {
@@ -198,13 +289,26 @@ test("token reports survive bounded retries and replay once after reopening the 
         permanentAttempts++;
         throw unknownSpawn();
       }
-      if (++temporaryAttempts === 1) throw unknownSpawn();
+      if (++temporaryAttempts === 1) {
+        rejectDiagnosticWrite = true;
+        throw unknownSpawn();
+      }
     }
     return nativeSpawn(file, args, options);
+  });
+  const rename = fs.renameSync;
+  const journalMock = t.mock.method(fs, "renameSync", (source: string, target: string) => {
+    if (target.startsWith(pending) && rejectDiagnosticWrite) {
+      rejectDiagnosticWrite = false;
+      rejectedDiagnosticWrites++;
+      throw Object.assign(new Error("Temporary diagnostic write failure"), { code: "ENOSPC" });
+    }
+    rename(source, target);
   });
   syncBuiltinESMExports();
   t.after(() => {
     mock.mock.restore();
+    journalMock.mock.restore();
     syncBuiltinESMExports();
   });
   const queue = new TokenUsageQueue(profile, [10, 20]);
@@ -213,6 +317,7 @@ test("token reports survive bounded retries and replay once after reopening the 
   await wait(100);
   assert.equal(permanentAttempts, 3);
   assert.equal(temporaryAttempts, 2);
+  assert.equal(rejectedDiagnosticWrites, 1);
   const saved = JSON.parse(readFileSync(join(pending, readdirSync(pending)[0]), "utf8"));
   assert.equal(saved.report.id, report.id);
   assert.equal(saved.report.sequence, report.sequence);

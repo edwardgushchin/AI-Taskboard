@@ -34,8 +34,11 @@ function fixture(mode = "human") {
   const managers = new Map<string, any>(), dialogues = new Map<string, any>();
   const busy = new Map<string, () => void>();
   const launches: string[] = [], accepted: string[] = [], reviews: string[] = [], notices: any[] = [], calls: string[][] = [], errors: string[] = [];
-  let afterLaunch: (() => void) | undefined, beforeAccept: (() => void) | undefined, afterReviewRead: (() => void) | undefined, launchError: string | undefined;
-  let noticeError: string | undefined;
+  let afterLaunch: (() => void) | undefined, beforeAccept: ((id: string) => string | void) | undefined;
+  let afterReviewRead: (() => string | void) | undefined, launchError: string | undefined;
+  let reviewerReadRetryAt: number | undefined;
+  let noticeError: string | undefined, blockError: string | undefined;
+  const launchRequests: string[] = [];
   let milestonesError: string | undefined;
   let budgetWaiting = false;
   const fail = (code: string) => ({ ok: false, error: { code, message: code } });
@@ -43,6 +46,7 @@ function fixture(mode = "human") {
     quotaWait: undefined,
     boardBudgetFailure: () => budgetWaiting ? fail("BOARD_CODEX_BUDGET") : undefined,
     applicationUpdates: { installing: false },
+    restoreMissingExecutorContinuations: () => {},
     subscriptions: new Map([["project", watch]]), closingProjects: new Set(), boardWorkRequests: managers, boardRequests: dialogues,
     backgroundManagerRequests: new Map(), boardGoalResumes: new Map(), chatRuns: new Set(),
     isManual, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
@@ -57,8 +61,13 @@ function fixture(mode = "human") {
       !board.settings.autoMode || taskReviewMode(board.tasks.find((task: any) => task.id === review.id), board.settings) !== review.mode
         ? undefined : slots.acquire("project", role, board.settings.taskLimits),
     publishReviewActivity: () => {},
-    reviewSubmission: async (_: unknown, id: string) => {
+    reviewSubmission: async (_: unknown, id: string, _retryLimit: number, _mode: string,
+      onReadBusy?: (retryAfter: number) => void) => {
       reviews.push(id);
+      if (reviewerReadRetryAt !== undefined) {
+        onReadBusy?.(reviewerReadRetryAt);
+        return;
+      }
       const task = board.tasks.find((task: any) => task.id === id);
       if (!task.needsHuman) task.approvalTarget = task.reviewApprovalTargetHead = "target";
     },
@@ -84,24 +93,28 @@ function fixture(mode = "human") {
         return { ok: true, data: { repository: "owner/repo", milestones: [{ number: 1, due_on: "2026-11-20T00:00:00Z" }] } };
       }
       if (args[0] === "review") {
-        afterReviewRead?.();
-        return { ok: true, data: { revision: task.revision, targetHead: "target", stale: false,
+        const error = afterReviewRead?.();
+        if (error) return fail(error);
+        return { ok: true, data: { revision: task.revision, targetHead: "target", stale: task.reviewStale === true,
         reviewMode: taskReviewMode(task, board.settings), reviewModeVersion: taskReviewModeVersion(task, board.settings),
         reviewerApproval: { targetHead: task.approvalTarget ?? "target" } } };
       }
       if (args[0] === "accept") {
-        beforeAccept?.();
+        const error = beforeAccept?.(task.id);
+        if (error) return fail(error);
         if (!board.settings.autoMode || board.settings.reviewMode !== "reviewer") return fail("AUTO_MODE_DISABLED");
         assert.equal(input.actor, "manager"); assert.equal(input.autoMode, true);
         accepted.push(task.id); task.status = "done";
       }
       if (args[0] === "block") {
+        if (blockError) { const error = blockError; blockError = undefined; return fail(error); }
         task.status = "blocked";
         board.managerInbox.push({ id: task.id, sequence: 1, kind: "block", blocked: { reason: input.reason, condition: input.condition } });
       }
       return { ok: true, data: task };
     },
     launchTask: async (_: string, id: string, ...args: any[]) => {
+      launchRequests.push(id);
       if (args[10] === undefined && args[11] === undefined) {
         assert.equal(args[7], Boolean(board.settings.autoMode));
       } else {
@@ -137,12 +150,17 @@ function fixture(mode = "human") {
     task.status = "review"; task.revision++; task.reviewApproved = mode === "reviewer";
   };
   return { board, watch, slots, queued, launches, accepted, reviews, notices, calls, errors, tick, add, finish, managers, dialogues,
+    launchRequests, failBlock: (code: string) => { blockError = code; },
     failNotice: (code: string) => { noticeError = code; },
     setMilestonesError: (code?: string) => { milestonesError = code; },
     expireMilestones: () => { runtime.autoBoards.get(watch).milestonesAt = 0; },
+    integrationAttempts: () => runtime.autoBoards.get(watch)?.integrations.size ?? 0,
+    launchAttempts: () => runtime.autoBoards.get(watch)?.launches.size ?? 0,
     waitForBudget: (value: boolean) => { budgetWaiting = value; },
-    afterLaunch: (callback: () => void) => { afterLaunch = callback; }, beforeAccept: (callback: () => void) => { beforeAccept = callback; },
-    afterReviewRead: (callback: () => void) => { afterReviewRead = callback; },
+    afterLaunch: (callback: () => void) => { afterLaunch = callback; },
+    beforeAccept: (callback: (id: string) => string | void) => { beforeAccept = callback; },
+    afterReviewRead: (callback: () => string | void) => { afterReviewRead = callback; },
+    retryReviewerReadAt: (time?: number) => { reviewerReadRetryAt = time; },
     failLaunch: (code: string) => { launchError = code; } };
 }
 
@@ -163,6 +181,21 @@ test("a free executor slot goes to the eligible urgent card across ready and per
     await f.tick();
     assert.deepEqual(f.launches, [urgentReturn ? "T-0001" : "T-0002"]);
   }
+});
+
+test("a long deferred queue skips newer revisions and preserves urgent priority and FIFO order", async () => {
+  const f = fixture();
+  f.board.settings.autoMode = false;
+  for (let i = 1; i <= 12; i++) {
+    const id = "T-" + String(i).padStart(4, "0");
+    f.add(id, { status: "in_progress", reviewReturn: 1, priority: i === 1 || i === 10 ? "urgent" : "normal" });
+    f.queued.push({ id: "queue:" + id, owner: 0, kind: "queue", task: id, revision: i === 1 ? 2 : 1, reviewReturn: true });
+  }
+  await f.tick();
+  assert.deepEqual(f.launches, ["T-0010"]);
+  f.finish("T-0010");
+  await f.tick();
+  assert.deepEqual(f.launches, ["T-0010", "T-0002"]);
 });
 
 test("auto mode off preserves a queued urgent return ahead of a due recurring launch", async () => {
@@ -437,11 +470,59 @@ test("automatic dispatch resumes a paused merge repair when only reviewer capaci
   f.finish("T-0001");
 });
 
+test("automatic dispatch releases launch keys after each completed lifecycle", async () => {
+  const f = fixture();
+  f.add("T-0001");
+  const [task] = f.board.tasks;
+  for (let i = 0; i < 3; i++) {
+    task.status = "ready";
+    task.revision++;
+    await f.tick();
+    await f.tick();
+    assert.equal(f.launches.length, i + 1);
+    assert.equal(f.launchAttempts(), 0);
+    f.finish(task.id);
+  }
+});
+
 test("launch errors notify the manager once and independent work keeps moving", async () => {
   const f = fixture(); f.add("T-0001"); f.add("T-0002"); f.failLaunch("CODEX_UNAVAILABLE");
   await f.tick(); await f.tick();
   assert.equal(f.board.tasks[0].status, "blocked"); assert.deepEqual(f.launches, ["T-0002"]);
   assert.equal(f.notices.length, 1); assert.equal(f.notices[0].at(-1), true);
+  assert.match(f.notices[0][2], /CODEX_UNAVAILABLE/);
+});
+
+test("a pending launch failure is discarded when the card revision changes", async () => {
+  const f = fixture();
+  f.add("T-0001");
+  f.failLaunch("CODEX_UNAVAILABLE");
+  f.failBlock("BOARD_BUSY");
+  await f.tick();
+  f.board.tasks[0].revision++;
+  await f.tick();
+  assert.equal(f.calls.filter(([action]) => action === "block").length, 1);
+  assert.deepEqual(f.launchRequests, ["T-0001", "T-0001"]);
+  assert.equal(f.board.tasks[0].status, "in_progress");
+});
+
+test("a busy board retries recording the original launch failure without launching again", async () => {
+  const f = fixture();
+  f.add("T-0001");
+  f.failLaunch("CODEX_UNAVAILABLE");
+  f.failBlock("BOARD_BUSY");
+  await f.tick();
+  assert.equal(f.board.tasks[0].status, "ready");
+  assert.equal(f.calls.filter(([action]) => action === "block").length, 1);
+
+  const release = f.slots.acquire("project", "executor", f.board.settings.taskLimits);
+  assert.ok(release);
+  await f.tick();
+  release();
+  assert.equal(f.board.tasks[0].status, "blocked");
+  assert.equal(f.calls.filter(([action]) => action === "block").length, 2);
+  assert.deepEqual(f.launchRequests, ["T-0001"]);
+  assert.equal(f.notices.length, 1);
   assert.match(f.notices[0][2], /CODEX_UNAVAILABLE/);
 });
 
@@ -508,6 +589,95 @@ test("queue pause preserves reviewer-mode integration while preventing fresh dis
   f.board.settings.autoQueue.paused = false;
   await f.tick();
   assert.deepEqual(f.launches, ["T-0002"]);
+});
+
+test("automatic acceptance retains only attempts for current review snapshots", async () => {
+  const f = fixture("reviewer");
+  f.add("T-0001", { status: "review", reviewApproved: true });
+  const [task] = f.board.tasks;
+  f.beforeAccept(() => "STALE_SUBMISSION");
+  await f.tick();
+  await f.tick();
+  assert.equal(f.calls.filter(([command]) => command === "accept").length, 1);
+  assert.equal(f.integrationAttempts(), 1);
+
+  for (let i = 0; i < 3; i++) {
+    task.revision++;
+    await f.tick();
+    assert.equal(f.calls.filter(([command]) => command === "accept").length, i + 2);
+    assert.equal(f.integrationAttempts(), 1);
+  }
+
+  task.revision++;
+  f.beforeAccept(() => {});
+  await f.tick();
+  assert.deepEqual(f.accepted, ["T-0001"]);
+  assert.equal(f.integrationAttempts(), 0);
+});
+
+test("automatic acceptance retries a busy review read on the next dispatch pass", async () => {
+  const f = fixture("reviewer");
+  f.add("T-0001", { status: "review", reviewApproved: true });
+  f.afterReviewRead(() => "BOARD_BUSY");
+  await f.tick();
+  assert.deepEqual(f.accepted, []);
+  assert.equal(f.calls.filter(([command]) => command === "review").length, 1);
+
+  f.afterReviewRead(() => {});
+  await f.tick();
+  assert.deepEqual(f.accepted, ["T-0001"]);
+  assert.equal(f.calls.filter(([command]) => command === "review").length, 2);
+  assert.deepEqual(f.errors, []);
+});
+
+test("automatic acceptance rechecks a restored submission without changing its revision", async () => {
+  for (const staleAtReview of [true, false]) {
+    const f = fixture("reviewer");
+    f.add("T-0001", { status: "review", reviewApproved: true, reviewStale: staleAtReview });
+    const [task] = f.board.tasks;
+    let staleAtAccept = !staleAtReview;
+    f.beforeAccept(() => staleAtAccept ? "STALE_SUBMISSION" : undefined);
+    const now = Date.now();
+    await f.tick(now);
+    await f.tick(now + 1000);
+    assert.deepEqual(f.accepted, []);
+    assert.equal(f.calls.filter(([command]) => command === "review").length, 1);
+    await f.tick(now + 60_000);
+    assert.deepEqual(f.accepted, []);
+    assert.equal(f.calls.filter(([command]) => command === "review").length, 2);
+    assert.equal(f.errors.length, 1);
+
+    task.reviewStale = false;
+    staleAtAccept = false;
+    await f.tick(now + 120_000);
+    assert.equal(task.revision, 1);
+    assert.deepEqual(f.accepted, ["T-0001"]);
+    assert.equal(f.calls.filter(([command]) => command === "review").length, 3);
+    assert.equal(f.integrationAttempts(), 0);
+  }
+});
+
+test("a moving target defers the affected acceptance without delaying other cards", async () => {
+  const f = fixture("reviewer");
+  f.add("T-0001", { status: "review", reviewApproved: true });
+  f.add("T-0002", { status: "review", reviewApproved: true });
+  let moved = false;
+  f.beforeAccept(id => {
+    if (id !== "T-0001" || moved) return;
+    moved = true;
+    f.board.tasks[0].approvalTarget = f.board.tasks[0].reviewApprovalTargetHead = "old-target";
+    return "TARGET_CHANGED";
+  });
+  await f.tick();
+  assert.deepEqual(f.accepted, ["T-0002"]);
+  assert.deepEqual(f.reviews, []);
+  assert.equal(f.calls.filter(([command, id]) => command === "review" && id === "T-0001").length, 1);
+
+  await f.tick();
+  await f.tick();
+  assert.deepEqual(f.reviews, ["T-0001"]);
+  assert.deepEqual(f.accepted, ["T-0002", "T-0001"]);
+  assert.deepEqual(f.errors, []);
 });
 
 test("a review-mode change during integration leaves the submission for the human", async () => {
@@ -580,6 +750,24 @@ test("switching off after reading stale approval prevents reviewer dispatch and 
   f.board.settings.autoMode = true;
   await f.tick();
   assert.deepEqual(f.reviews, ["T-0001"]);
+  assert.deepEqual(f.accepted, ["T-0001"]);
+});
+
+test("automatic integration retries a busy reviewer read after its deadline", async () => {
+  const f = fixture("reviewer");
+  f.add("T-0001", { status: "review", reviewApproved: true, approvalTarget: "old-target" });
+  const now = Date.now();
+  f.retryReviewerReadAt(now + 1000);
+  await f.tick(now);
+  assert.deepEqual(f.reviews, ["T-0001"]);
+  assert.deepEqual(f.accepted, []);
+  assert.equal(f.slots.entries("project").length, 0);
+
+  f.retryReviewerReadAt();
+  await f.tick(now + 999);
+  assert.deepEqual(f.reviews, ["T-0001"]);
+  await f.tick(now + 1000);
+  assert.deepEqual(f.reviews, ["T-0001", "T-0001"]);
   assert.deepEqual(f.accepted, ["T-0001"]);
 });
 

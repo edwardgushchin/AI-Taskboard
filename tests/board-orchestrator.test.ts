@@ -20,6 +20,7 @@ import type { TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
+import MarkdownIt from "markdown-it";
 import { boardReviewMode, taskReviewMode, taskReviewModeVersion, codexThreadPattern, defaultBoardAgents, hexTagColor, maxAttachmentBytes, reviewVerifier, TaskboardError, taskIdPattern, reviewsAcceptanceRepair, usesIndependentReviewer } from "../src/cli/model.ts";
 import { managerInbox, matchesDraftDependency, needsManagerAttention } from "../src/cli/task-messages.ts";
 import { reviewDecisionSequence, reviewSkillActionIssue } from "../src/cli/expert-team.ts";
@@ -55,7 +56,7 @@ import { githubReadTool } from "../src/desktop/github-read.ts";
 import { ApplicationUpdates, applicationUpdateTools } from "../src/desktop/installation-updates.ts";
 import { expertActions, expertCommands, leadInstructions, phaseStageReporter } from "../src/desktop/expert-tools.ts";
 import { executorFullAccess, managerAccess, setTaskExecutorAccess } from "../src/desktop/codex.ts";
-import { CodexQuotaExceeded, dailyBudgetInterruption, ProjectClosed } from "../src/desktop/codex-rpc.ts";
+import { CodexQuotaExceeded, CodexRpcRejection, dailyBudgetInterruption, ProjectClosed } from "../src/desktop/codex-rpc.ts";
 import { routingRetryDelayMs } from "../src/desktop/codex-routing-retry.ts";
 import { saveManagerImage } from "../src/desktop/manager-images.ts";
 import { boardIsVisible, OwnerNotifications, windowsOwnerToast } from "../src/desktop/owner-notifications.ts";
@@ -90,7 +91,7 @@ const handlerSource = stripTypeScriptTypes(main.statements.map(node => node.getT
   text.startsWith("function reviewRetryBinding(") || text.startsWith("function reviewRetryFor(") ||
   text.startsWith('ipcMain.handle("board:retryReview",') ||
   text.startsWith("function interruptedForLimit(") || text.startsWith("function dailyBudgetFailure(") ||
-  /^(?:(?:async )?function (?:frame|boardUnread|publishManagerUnread|managerQuestion|publishReviewActivity|isPastedFile|readBoardThread|saveBoardGoal|parseOwnerGoalEdit|goalIterationAuthority|changeBoardGoal|resumeBoardGoal|boardThreadPath|broadcastBoardChat|prepareBoardAttachments|runBoardRequest|executorBusy|canScheduleAutoReview|autoReviewTab|availableReviewSlots|reviewAttempt|readyReviews|scheduleAutoReview|reviewSubmission|saveTaskTokenUsage|reserveAgent|scheduleAgentWork|continueAcceptance|returnTaskToDraft|scheduleMaintenance|scheduleRecurringTasks|taskRunLimit|readQueuedMessage|queuedFiles|listQueuedMessages)\(|const (?:imageExtensions|imageTypes|boardRequests|boardGoalClears|boardGoalResumes|boardWorkRequests|backgroundManagerRequests|goalReadTool|goalChatTools|goalWorkTools|deferredExecutors|acceptanceWork|maintenanceWork|returningDrafts|reviewOperations|managerReviewOperations|taskOperations|steeringOperations) =|let schedulingAgentWork =|imageTypes\.set\(|ipcMain\.handle\("board:(?:queue|request|stopOrchestrator|answerQuestion|goal|history|readManagerMessages)",)/.test(text)).join("\n"));
+  /^(?:(?:async )?function (?:frame|boardUnread|publishManagerUnread|managerQuestion|publishReviewActivity|isPastedFile|readBoardThread|saveBoardGoal|parseOwnerGoalEdit|addToGoalPoint|goalDirectionTerms|goalDirectionClauses|goalDirectionSubject|namesGoalDirection|contextualGoalEdit|objectiveForGoalDirection|goalIterationAuthority|changeBoardGoal|resumeBoardGoal|boardThreadPath|broadcastBoardChat|prepareBoardAttachments|runBoardRequest|executorBusy|canScheduleAutoReview|autoReviewTab|availableReviewSlots|reviewAttempt|readyReviews|scheduleAutoReview|reviewSubmission|saveTaskTokenUsage|reserveAgent|scheduleAgentWork|continueAcceptance|returnTaskToDraft|scheduleMaintenance|scheduleRecurringTasks|taskRunLimit|readQueuedMessage|queuedFiles|listQueuedMessages)\(|const (?:imageExtensions|imageTypes|boardRequests|boardGoalClears|boardGoalResumes|boardWorkRequests|backgroundManagerRequests|goalReadTool|goalChatTools|goalWorkTools|deferredExecutors|acceptanceWork|maintenanceWork|returningDrafts|reviewOperations|managerReviewOperations|taskOperations|steeringOperations) =|let schedulingAgentWork =|imageTypes\.set\(|ipcMain\.handle\("board:(?:queue|request|stopOrchestrator|answerQuestion|goal|history|readManagerMessages)",)/.test(text)).join("\n"));
 const entry = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
 const cliFailure = (code: string, message: string) => ({ ok: false, error: { code, message } });
 
@@ -101,6 +102,7 @@ function fixture(t: TestContext) {
   const env = { ...process.env, GIT_CEILING_DIRECTORIES: folder };
   const cliCalls: string[][] = [];
   const busyDecisions = new Map<string, number>();
+  let clock: number | undefined;
   const milestoneDeletion = { run: undefined as ((input: Record<string, unknown>, signal: AbortSignal) => unknown) | undefined };
   let beforeReviewRead: (() => void) | undefined;
   let beforeReviewDecision: ((input: unknown) => ReturnType<typeof cliFailure> | undefined) | undefined;
@@ -197,10 +199,11 @@ function fixture(t: TestContext) {
   let quotaPaused = false;
   const operations = new Set<AbortController>();
   const runtime = runInNewContext(handlerSource + "\n({ frame, scheduleAutoReview, boardRequests, boardWorkRequests, backgroundManagerRequests, acceptanceWork, managerQuestion, runBoardRequest, scheduleRecurringTasks, resumeWaitingBoardGoal })", {
+    MarkdownIt,
     get quotaWait() { return quotaPaused ? {} : undefined; },
     boardBudgetFailure: () => undefined, boardCodexBudget: () => undefined, commonCodexBalance: () => undefined,
     saveDailyUsage: () => {},
-    CodexQuotaExceeded, CodexResponseTimeout, dailyBudgetInterruption, ProjectClosed, routingRetryDelayMs,
+    CodexQuotaExceeded, CodexRpcRejection, CodexResponseTimeout, dailyBudgetInterruption, ProjectClosed, routingRetryDelayMs,
     usageWriter: (_project: string, write: UsageWriter) => write,
     quotaInterruption: new Error("Fixture quota pause"), refreshQuota: async () => [],
     currentActiveGoal: activeManagerGoal, currentManagerGoal: managerGoalState, managerGoalBinding,
@@ -258,6 +261,7 @@ function fixture(t: TestContext) {
     },
     launchingTasks: new Set(), runningTasks, chatRuns: new Map(), activeAgents, managerInbox, needsManagerAttention, subscriptions, reviewerTools,
     process, closingProjects: new Set(), setImmediate, setTimeout, clearTimeout, performance, console, agentSlots, wait,
+    Date: class extends Date { static now() { return clock ?? Date.now(); } },
     russianWriting, isManual, manualContext, runtimeLocation, runtimeTransaction, onBoard, readBoardSettings, TaskboardError,
     readSettingsNotices, settingsDelivery, syncSettingsNotices, automationDelivery,
     reviewWithCodex: async (_profile: string, cwd: string, settings: ChatSettings | null, context: string,
@@ -444,6 +448,7 @@ function fixture(t: TestContext) {
       return runtime.runBoardRequest(sender, { project, tasks: [] }, "Repair private lifecycle cleanup", [], false, false, undefined, undefined, undefined, false, undefined, job);
     },
     busyDecisions,
+    setClock: (time: number) => { clock = time; },
     beforeReviewRead: (change: () => void) => { beforeReviewRead = change; },
     beforeReviewDecision: (change: typeof beforeReviewDecision) => { beforeReviewDecision = change; },
     setQuotaPaused: (paused: boolean) => { quotaPaused = paused; },
@@ -2118,6 +2123,8 @@ test("T-0416: an unfinished review stays paused across two target updates and a 
   assert.deepEqual(notes[0].reviewNote.missingStages, [{ key: "verify", title: "Verify source evidence" }]);
   assert.equal(paused.history.filter((event: { action: string }) => event.action === "expert-stage").length, 0);
 
+  const retryStarted = Date.now();
+  f.setClock(retryStarted);
   f.beforeReviewRead(() => {
     f.busyDecisions.set("review " + task.id, 1);
   });
@@ -2125,13 +2132,14 @@ test("T-0416: an unfinished review stays paused across two target updates and a 
   assert.equal(providerHeads.length, 1);
   const retryAfterRead = runtimeEntries(f.project).find(entry => entry.task === "review-retry:" + task.id)?.reviewRetry;
   assert.ok(retryAfterRead, "The explicit retry must survive BOARD_BUSY while reading the fresh submission");
-  await wait(Math.max(0, retryAfterRead.notBefore - Date.now()));
+  assert.ok(retryAfterRead.notBefore > retryStarted);
   f.busyDecisions.set("request-changes " + task.id, 1);
+  f.setClock(retryAfterRead.notBefore);
   await refreshAndReview();
   assert.equal(providerHeads.length, 2);
   const deferred = readReviewReports(f.folder, f.project).get(task.id)?.pendingDecision;
   assert.ok(deferred);
-  await wait(Math.max(0, deferred.retryAfter - Date.now()));
+  f.setClock(deferred.retryAfter);
   await refreshAndReview();
   const current = await refreshAndReview();
   assert.equal(providerHeads.length, 2);
@@ -2184,7 +2192,7 @@ test("T-0416: an unfinished review stays paused across two target updates and a 
   await refreshAndReview(true);
   const deferredReuse = readReviewReports(f.folder, f.project).get(task.id)?.pendingDecision;
   assert.ok(deferredReuse);
-  await wait(Math.max(0, deferredReuse.retryAfter - Date.now()));
+  f.setClock(deferredReuse.retryAfter);
   await refreshAndReview();
   assert.equal(providerHeads.length, 3);
   const { data: returned } = await f.cli(["show", task.id]);
@@ -2221,7 +2229,7 @@ test("T-0416: an unfinished review stays paused across two target updates and a 
       ...freshStage, state: "done", result: "Verified the evidence", outputs: { evidence: "Source inspected" },
     })).ok, true);
     f.beforeReviewDecision(input => {
-      firstWriteArtifacts = (input as { reviewArtifacts?: unknown }).reviewArtifacts;
+      firstWriteArtifacts = JSON.stringify((input as { reviewArtifacts?: unknown }).reviewArtifacts);
       writeJson(manifest, [{ ...originalManifest[0], sha256: "0".repeat(64) }]);
       return undefined;
     });
@@ -2230,7 +2238,7 @@ test("T-0416: an unfinished review stays paused across two target updates and a 
   try {
     await refreshAndReview(true);
     assert.equal(providerHeads.length, 5);
-    assert.deepEqual(firstWriteArtifacts, reviewArtifacts);
+    assert.equal(firstWriteArtifacts, JSON.stringify(reviewArtifacts));
     const { data: rejectedFresh } = await f.cli(["review", task.id, "--compact"]);
     assert.equal(rejectedFresh.reviewerApproval, undefined);
     assert.ok(rejectedFresh.reviewStagePause);
@@ -2651,6 +2659,22 @@ test("a busy reviewer decision survives a tag update", { timeout: 150_000 }, asy
   });
   const { data: board } = await f.cli(["list", "--compact"]);
   const watch = f.schedule(board, async () => assert.fail("Unexpected manager run"));
+  const now = Date.now();
+  f.setClock(now);
+  f.busyDecisions.set("review " + task.id, 2);
+  watch.tick();
+  await watch.done();
+  assert.equal(reviews, 0);
+  assert.equal(f.busyDecisions.get("review " + task.id), 1);
+  watch.tick();
+  await watch.done();
+  assert.equal(f.busyDecisions.get("review " + task.id), 1);
+  f.setClock(now + 1000);
+  watch.tick();
+  await watch.done();
+  assert.equal(reviews, 0);
+  assert.equal(f.busyDecisions.get("review " + task.id), 0);
+  f.setClock(now + 2000);
   f.busyDecisions.set("review-approve " + task.id, 1);
   watch.tick();
   await watch.done();
@@ -2659,7 +2683,7 @@ test("a busy reviewer decision survives a tag update", { timeout: 150_000 }, asy
   const retagged = await f.cli(["update", task.id], { revision: submission.data.revision, tags: ["reviewed"] });
   assert.equal(retagged.ok, true, JSON.stringify(retagged));
   await watch.refresh();
-  await wait(1000);
+  f.setClock(now + 3000);
   watch.tick();
   await watch.done();
   watch.tick();
@@ -3011,7 +3035,9 @@ test("send now steers the active manager with attachments and releases its execu
   const sent: { text: string; images: string[] }[] = [];
   const pending = f.run("Original request", async (act, _text, _images, _id, _context, _waiting, _signal, goal) => {
     goal!.enableNotifications(async (text, images) => {
-      if (text === "reject") throw new Error("No active turn.");
+      const message = JSON.parse(text).latestUserMessage.text;
+      if (message === "reject") throw new CodexRpcRejection("No active turn.");
+      if (message === "unknown") throw new Error("Provider disconnected.");
       sent.push({ text, images });
     });
     const waiting = act("task_wait", { ids: [task.id] });
@@ -3025,7 +3051,13 @@ test("send now steers the active manager with attachments and releases its execu
   }, [file("old.txt", "text/plain", "old")]);
   try {
     await ready.promise;
-    assert.equal((await f.sendNow("reject")).error.code, "CHAT_SEND_FAILED");
+    const duringRun = readdirSync(f.folder);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      assert.equal((await f.sendNow("reject", [file("discard.png", "image/png", "discard")])).error.code, "CHAT_SEND_FAILED");
+      assert.deepEqual(readdirSync(f.folder), duringRun);
+    }
+    assert.equal((await f.sendNow("unknown", [file("uncertain.png", "image/png", "uncertain")])).error.code, "CHAT_SEND_FAILED");
+    assert.equal(readdirSync(f.folder).length, duringRun.length + 1);
     assert.equal(f.boardListeners.size, 1);
     const id = "00000000-0000-4000-8000-000000000002";
     const attachments = [file("new.png", "image/png", "bytes")];
@@ -3047,6 +3079,7 @@ test("send now steers the active manager with attachments and releases its execu
     release.resolve();
   }
   assert.equal((await pending).ok, true);
+  assert.deepEqual(readdirSync(f.folder), ["project"]);
   assert.equal((await f.sendNow("Too late")).error.code, "CHAT_NOT_RUNNING");
   assert.equal(f.boardListeners.size, 0);
 });
@@ -4123,24 +4156,40 @@ test("manager keeps large file links through queue, provider context and card cr
   assert.equal(restored.data[0].files[0].link.path, link.path);
   assert.equal(restored.data[0].files[0].bytes.byteLength, 0);
   const result = await f.run("Read part", async (act, _prompt, images, _id, context) => {
+    assert.deepEqual(readdirSync(f.folder), ["project"]);
     assert.equal(images.length, 0);
     assert.equal(context.attachments[0].path, link.path);
     assert.equal(context.attachments[0].link.size, link.size);
     const created = await act("task_create", plannedDraft({ title: "Linked", tags: ["Attachments"], attachmentIds: [1] }));
     assert.equal(created.ok, true, JSON.stringify(created));
-    assert.equal(created.data.attachments[0].link.path, link.path);
+    const card = await f.cli(["show", created.data.id]);
+    assert.equal(card.data.attachments[0].link.path, link.path);
     return { text: "Linked" };
   }, files);
   assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.data.answer, "Linked", JSON.stringify(result));
   assert.equal((await f.queue("remove", queued.data)).ok, true);
+  const mixed = await f.run("Read both", async (_act, _prompt, images, _id, context) => {
+    const staging = readdirSync(f.folder).filter(name => name.startsWith("ai-taskboard-orchestrator-"));
+    assert.equal(staging.length, 1);
+    assert.deepEqual(readdirSync(join(f.folder, staging[0])), ["1.png"]);
+    assert.equal(context.attachments[0].path, link.path);
+    assert.deepEqual(context.attachments[1], { id: 2, name: "pasted.png", image: true, imageIndex: 1 });
+    assert.deepEqual(Array.from(images), ["data:image/png;base64,cGFzdGVk"]);
+    return { text: "Read both" };
+  }, [...files, file("pasted.png", "image/png", "pasted")]);
+  assert.equal(mixed.data?.answer, "Read both", JSON.stringify(mixed));
+  assert.deepEqual(readdirSync(f.folder), ["project"]);
   truncateSync(path, 81 * 1024 * 1024);
   const changed = await f.run("Check changed source", async (_act, _prompt, images, _id, context) => {
+    assert.deepEqual(readdirSync(f.folder), ["project"]);
     assert.equal(images.length, 0);
     assert.match(context.attachments[0].error, /changed/);
     assert.equal(context.attachments[0].link.path, link.path);
     return { text: "Source changed; attach it again." };
   }, files);
   assert.equal(changed.ok, true, JSON.stringify(changed));
+  assert.equal(changed.data.answer, "Source changed; attach it again.", JSON.stringify(changed));
   assert.ok(existsSync(path));
 });
 
@@ -4596,6 +4645,599 @@ test("dialogue edits the selected paused goal and rejects missing, stale and una
   assert.deepEqual((await f.history()).data.goal, { objective: explicitWording, status: "paused" });
   assert.equal((readJson(f.binding) as { goalId: string }).goalId, goalId);
   assert.equal(goalMessages(f.project, goalId)[0]?.text, "Сохрани отчёт по сборке.");
+});
+
+const reserveDirection = "даже если все слоты заняты, должны быть уже подготовлены нужное количество карточек";
+const saveGoalText = "нужно обновить сам текст цели а не передавать сообщение ходу цели";
+const reserveInPoint = "поддерживай резерв готовых к запуску карточек на уровне порога пополнения очереди, " +
+  "даже когда все исполнительские слоты заняты. Пополняй резерв сразу, как только он опустится ниже порога";
+
+test("dialogue goal regression: contextual edit with a manager reply", async t => {
+  const f = fixture(t);
+  await f.cli(["init"]);
+  const objective = "1. Проверить API.\n2. Готовить карточки.";
+  const revised = objective + "\n\n" + reserveDirection;
+  const goalId = randomUUID();
+  writeJson(f.binding, { provider: "codex", id: f.threadId, goalId, history: "local", goal: { objective, status: "paused" } });
+  sendGoalMessage(f.project, goalId, "Сохрани отчёт по сборке.");
+  const managerReply = "Передам цели, что резерв нужно пополнять при занятых слотах.";
+  assert.equal((await f.run(reserveDirection, async () => ({ text: managerReply }))).data.answer, managerReply);
+  const result = await f.run(saveGoalText, async act => {
+    const before = (await act("goal_read", {})).data;
+    const input = { goalId, expectedObjective: before.goal.objective, authorization: saveGoalText };
+    for (const proposal of [reserveDirection, objective + "\n\n" + managerReply, revised + "\n4. Удалить отчёт."]) {
+      const refused = await act("goal_edit", { ...input, objective: proposal });
+      assert.equal(refused.error?.code, "INVALID_INPUT", JSON.stringify(refused));
+      assert.deepEqual((await act("goal_read", {})).data.goal, before.goal);
+      t.diagnostic(JSON.stringify({ proposal, response: refused.error, saved: before.goal }));
+    }
+    assert.equal(before.authorizedObjective, revised);
+    const response = await act("goal_edit", { ...input, objective: before.authorizedObjective });
+    const after = (await act("goal_read", {})).data;
+    const answer = response.ok ? response.data.objective : response.error.message;
+    t.diagnostic(JSON.stringify({ turns: [reserveDirection, managerReply, saveGoalText], before: before.goal,
+      response: response.ok ? response.data : response.error, after: after.goal, answer }));
+    assert.equal(response.ok, true, JSON.stringify({ before: before.goal, response, after: after.goal }));
+    assert.deepEqual(after.goal, { objective: revised, status: "paused" });
+    assert.equal(after.goalId, goalId);
+    assert.deepEqual(after.messages, before.messages);
+    return { text: answer };
+  });
+  assert.equal(result.data?.answer, revised, JSON.stringify(result));
+  const history = readManagerHistory(f.project, null, "chat")!.turns;
+  assert.deepEqual(history.flatMap(turn => turn.messages.map(message => message.text)), [reserveDirection, saveGoalText]);
+
+  const request = "Добавь в пункт 2 текста цели проверку сборки Linux";
+  const numbered = await f.run(request, async act => {
+    const response = await act("goal_edit", {
+      goalId,
+      expectedObjective: revised,
+      objective: revised,
+      authorization: request,
+    });
+    const after = (await act("goal_read", {})).data.goal;
+    t.diagnostic(JSON.stringify({ request, before: revised, response, after }));
+    assert.equal(response.ok, true, JSON.stringify(response));
+    assert.equal(after.objective, response.data.objective);
+    return { text: response.data.objective };
+  });
+  assert.equal(numbered.data?.answer, objective + "\n\n   проверку сборки Linux\n\n" + reserveDirection);
+});
+
+test("dialogue goal regression: the original owner messages work without a manager reply", async t => {
+  const f = fixture(t);
+  await f.cli(["init"]);
+  const objective = "1. Проверить API.\n2. Готовить карточки.";
+  const updated = objective + "\n\n" + reserveDirection;
+  const goalId = randomUUID();
+  const original = { objective, status: "paused" };
+  writeJson(f.binding, {
+    provider: "codex", id: f.threadId, goalId, history: "local", goal: original,
+  });
+  sendGoalMessage(f.project, goalId, "Сохрани отчёт по сборке.");
+
+  const first = await f.run(reserveDirection, async () => ({ text: "" }));
+  assert.equal(first.data?.answer, "", JSON.stringify(first));
+  const history = readManagerHistory(f.project, null, "chat")!.turns;
+  assert.deepEqual(history.flatMap(turn => turn.messages.map(message => message.text)), [reserveDirection]);
+  assert.deepEqual(history.flatMap(turn => turn.items.filter(item => item.type === "agentMessage")), []);
+
+  const result = await f.run(saveGoalText, async act => {
+    const before = (await act("goal_read", {})).data;
+    assert.deepEqual(before.goal, original);
+    assert.equal(before.authorizedObjective, updated);
+    const response = await act("goal_edit", {
+      goalId,
+      expectedObjective: before.goal.objective,
+      objective: before.authorizedObjective,
+      authorization: saveGoalText,
+    });
+    const after = (await act("goal_read", {})).data;
+    t.diagnostic(JSON.stringify({
+      ownerMessages: [reserveDirection, saveGoalText],
+      intermediateManagerAnswer: first.data.answer,
+      before: before.goal,
+      response,
+      after: after.goal,
+    }));
+    assert.equal(response.ok, true, JSON.stringify(response));
+    assert.equal(after.goalId, goalId);
+    assert.deepEqual(after.goal, { objective: updated, status: "paused" });
+    assert.deepEqual(after.messages, before.messages);
+    return { text: response.data.objective };
+  });
+  assert.equal(result.data?.answer, updated, JSON.stringify(result));
+  assert.equal(f.idleGoalActions.length, 1);
+});
+
+test("dialogue goal regression: a plain save command uses the immediately preceding direction", async t => {
+  const f = fixture(t);
+  await f.cli(["init"]);
+  const objective = "Подготовить карточки.";
+  const goalId = randomUUID();
+  writeJson(f.binding, { provider: "codex", id: f.threadId, goalId, history: "local", goal: { objective, status: "paused" } });
+  const direction = "Нужно поддерживать резерв при занятых слотах";
+  const request = "Обнови текст цели";
+  await f.run("Поддерживай запас при занятых слотах", async () => ({ text: "Понял про запас." }));
+  await f.run(direction, async () => ({ text: "Понял про резерв." }));
+  const result = await f.run(request, async act => {
+    const before = (await act("goal_read", {})).data;
+    const response = await act("goal_edit", {
+      goalId,
+      expectedObjective: objective,
+      objective: before.authorizedObjective ?? objective + "\n\n" + direction,
+      authorization: request,
+    });
+    const after = (await act("goal_read", {})).data.goal;
+    t.diagnostic(JSON.stringify({ direction, request, before: before.goal, response, after }));
+    assert.equal(response.ok, true, JSON.stringify(response));
+    return { text: response.data.objective };
+  });
+  assert.equal(result.data?.answer, objective + "\n\n" + direction, JSON.stringify(result));
+  assert.equal((await f.history()).data.goal.objective, result.data.answer);
+});
+
+test("dialogue goal regression: a save correction cannot authorize a topic change", async t => {
+  const f = fixture(t);
+  await f.cli(["init"]);
+  const objective = "1. Подготовить карточки.\n2. Проверить сборку.";
+  const goalId = randomUUID();
+  writeJson(f.binding, { provider: "codex", id: f.threadId, goalId, history: "local", goal: { objective, status: "paused" } });
+  const direction = "Поддерживай резерв карточек при занятых слотах";
+  const oneOff = "Надо проверить сборку Linux";
+  const clarification = "Какую правку внести в текст цели?";
+  const save = "Обнови текст цели";
+  const correction = save + ", а не передавай это ходу цели";
+  const switches = [
+    { prior: oneOff, topic: "Поддерживай актуальность документации", request: save },
+    { topic: "Поддерживай актуальность документации", request: correction },
+    { prior: direction, topic: oneOff, request: save },
+    { topic: oneOff, request: correction },
+    { topic: "Поддерживай актуальность документации", request: correction },
+    { prior: direction, topic: "Нужно проверить архив карточек при следующей сборке", request: save },
+    { topic: "Нужно проверить архив карточек при следующей сборке", request: correction },
+  ];
+  for (const { prior, topic, request } of switches) {
+    if (prior) {
+      await f.run(prior, async () => ({ text: "Понял." }));
+    }
+    const switched = await f.run(topic, async () => ({ text: "Понял новую тему." }));
+    assert.equal(switched.data?.answer, "Понял новую тему.");
+    const result = await f.run(request, async act => {
+      const read = (await act("goal_read", {})).data;
+      const rejected = await act("goal_edit", {
+        goalId,
+        expectedObjective: read.goal.objective,
+        objective: objective + "\n\n" + topic,
+        authorization: request,
+      });
+      const after = (await act("goal_read", {})).data.goal;
+      t.diagnostic(JSON.stringify({ direction, topic, request, before: read.goal, rejected, after, clarification }));
+      assert.equal(read.authorizedObjective, undefined);
+      assert.equal(rejected.error?.code, "USER_DIRECTION_REQUIRED", JSON.stringify(rejected));
+      assert.deepEqual(after, { objective, status: "paused" });
+      return { text: clarification };
+    });
+    assert.equal(result.data?.answer, clarification, JSON.stringify(result));
+  }
+});
+
+test("dialogue goal regression: a plain save requires clarification for conflicting conditions", async t => {
+  const f = fixture(t);
+  await f.cli(["init"]);
+  const objective = "Готовить карточки.";
+  const goalId = randomUUID();
+  const original = { objective, status: "paused" };
+  const weekend = "Поддерживай резерв карточек при занятых слотах, только по выходным";
+  const weekday = "Поддерживай резерв карточек при занятых слотах, только по будням";
+  const request = "Обнови текст цели";
+  const clarification = "Какую правку внести в текст цели?";
+  writeJson(f.binding, {
+    provider: "codex", id: f.threadId, goalId, history: "local", goal: original,
+  });
+
+  await f.run(weekend, async () => ({ text: "Понял про выходные." }));
+  await f.run(weekday, async () => ({ text: "Понял про будни." }));
+  const result = await f.run(request, async act => {
+    const before = (await act("goal_read", {})).data;
+    const response = await act("goal_edit", {
+      goalId,
+      expectedObjective: objective,
+      objective: objective + "\n\n" + weekday,
+      authorization: request,
+    });
+    const after = (await act("goal_read", {})).data;
+    t.diagnostic(JSON.stringify({
+      ownerMessages: [weekend, weekday, request],
+      authorizedObjective: before.authorizedObjective,
+      before: before.goal,
+      response,
+      after: after.goal,
+    }));
+    assert.equal(response.error?.code, "USER_DIRECTION_REQUIRED", JSON.stringify(response));
+    assert.equal(before.authorizedObjective, undefined);
+    assert.deepEqual(after.goal, original);
+    assert.equal(after.goalId, goalId);
+    return { text: clarification };
+  });
+  assert.equal(result.data?.answer, clarification, JSON.stringify(result));
+  assert.equal(f.idleGoalActions.length, 0);
+});
+
+const thresholdCases = [
+  {
+    name: "comparison operators",
+    metric: "в очереди",
+    original: "< 5",
+    conflict: "> 5",
+    incorrect: "<= 5",
+    corrected: "<5",
+  },
+  {
+    name: "threshold signs",
+    metric: "отклонение от порога",
+    original: "< -5",
+    conflict: "< 5",
+    incorrect: "< -5x",
+    corrected: "< −5",
+  },
+  {
+    name: "threshold sign validation",
+    metric: "отклонение от порога",
+    original: "< -5",
+    conflict: "< +-5",
+    incorrect: "< - +5",
+    corrected: "< -5",
+  },
+  {
+    name: "equivalent threshold spelling",
+    metric: "отклонение от порога",
+    original: "< 5",
+    conflict: "< +5",
+    incorrect: "< ++5",
+    corrected: "< +5",
+    equivalent: true,
+  },
+  {
+    name: "addition operators",
+    metric: "отклонение от порога",
+    original: "< 2 + 5",
+    conflict: "< 2.5",
+    incorrect: "< 2 5",
+    corrected: "< 2+5",
+  },
+  {
+    name: "decimal thresholds",
+    metric: "отклонение от порога",
+    original: "< 2.5",
+    conflict: "< 2 + 5",
+    incorrect: "< 2.5x",
+    corrected: "< +2.5",
+  },
+  {
+    name: "decimal commas",
+    metric: "отклонение от порога",
+    original: "< 2,5",
+    conflict: "< 2 + 5",
+    incorrect: "< 2,5x",
+    corrected: "< +2,5",
+  },
+  {
+    name: "multiplication and division",
+    metric: "отклонение от порога",
+    original: "< 2 * 5",
+    conflict: "< 2 / 5",
+    incorrect: "< 2 ** 5",
+    corrected: "< 2*5",
+  },
+  {
+    name: "arithmetic grouping",
+    metric: "отклонение от порога",
+    original: "< 2 * (5 + 3)",
+    conflict: "< (2 * 5) + 3",
+    incorrect: "< 2 * 5 + 3",
+    corrected: "< 2*(5+3)",
+  },
+];
+
+const thresholdScenarios = thresholdCases.flatMap(threshold => [
+  { mode: "plain", threshold },
+  { mode: "named", threshold },
+]);
+
+for (const { mode, threshold } of thresholdScenarios) {
+  test(`dialogue goal regression: ${mode} save preserves ${threshold.name}`, async t => {
+    const f = fixture(t);
+    await f.cli(["init"]);
+    const objective = "Готовить карточки.";
+    const goalId = randomUUID();
+    const original = { objective, status: "paused" };
+    const instruction = "Поддерживай резерв карточек, когда " + threshold.metric + " ";
+    const earlier = instruction + threshold.original + " карточек";
+    const conflicting = instruction + threshold.conflict + " карточек";
+    const revised = objective + "\n\n" + earlier;
+    const clarification = "Какую правку внести в текст цели?";
+    writeJson(f.binding, {
+      provider: "codex", id: f.threadId, goalId, history: "local", goal: original,
+    });
+    const other = mode === "plain" ? conflicting : "Надо проверить сборку Linux";
+    for (const direction of [earlier, other]) {
+      await f.run(direction, async () => ({ text: "Понял." }));
+    }
+
+    const reference = "Обнови текст цели с правкой про резерв карточек, когда " + threshold.metric + " ";
+    const plainRequest = "Обнови текст цели";
+    const exactReference = reference + threshold.corrected + " карточек";
+    const conflictingRevision = objective + "\n\n" + conflicting;
+    const requests: { request: string; proposal: string; matches: boolean }[] = [];
+    if (mode === "plain") {
+      requests.push({ request: plainRequest, proposal: conflictingRevision, matches: Boolean(threshold.equivalent) });
+    } else {
+      if (!threshold.equivalent) {
+        requests.push({ request: reference + threshold.conflict + " карточек", proposal: revised, matches: false });
+      }
+      requests.push({ request: reference + threshold.incorrect + " карточек", proposal: revised, matches: false });
+    }
+    if (mode === "named" || !threshold.equivalent) {
+      requests.push({ request: exactReference, proposal: revised, matches: true });
+    }
+    for (const { request, proposal, matches } of requests) {
+      const result = await f.run(request, async act => {
+        const before = (await act("goal_read", {})).data;
+        const response = await act("goal_edit", {
+          goalId,
+          expectedObjective: objective,
+          objective: proposal,
+          authorization: request,
+        });
+        const after = (await act("goal_read", {})).data;
+        const answer = response.ok ? response.data.objective : clarification;
+        t.diagnostic(JSON.stringify({
+          ownerMessages: [earlier, other, request],
+          authorizedObjective: before.authorizedObjective,
+          before: before.goal,
+          response,
+          after: after.goal,
+          answer,
+        }));
+        if (matches) {
+          assert.equal(response.ok, true, JSON.stringify(response));
+          assert.equal(before.authorizedObjective, proposal);
+          assert.deepEqual(after.goal, { objective: proposal, status: "paused" });
+        } else {
+          assert.equal(response.error?.code, "USER_DIRECTION_REQUIRED", JSON.stringify(response));
+          assert.equal(before.authorizedObjective, undefined);
+          assert.deepEqual(after.goal, original);
+          assert.equal(f.idleGoalActions.length, 0);
+        }
+        assert.equal(after.goalId, goalId);
+        return { text: answer };
+      });
+      assert.equal(result.data?.answer, matches ? proposal : clarification, JSON.stringify(result));
+    }
+    assert.equal(f.idleGoalActions.length, 1);
+  });
+}
+
+test("dialogue goal regression: a named direction matches the entire condition", async t => {
+  const f = fixture(t);
+  await f.cli(["init"]);
+  const objective = "Готовить карточки.";
+  const goalId = randomUUID();
+  writeJson(f.binding, { provider: "codex", id: f.threadId, goalId, history: "local", goal: { objective, status: "paused" } });
+  const direction = "Поддерживай резерв карточек не выше порога при занятых слотах, только по выходным.";
+  await f.run(direction, async () => ({ text: "Понял про выходные." }));
+  await f.run("Надо проверить сборку Linux", async () => ({ text: "Проверю сборку." }));
+  const clarification = "Какую правку внести в текст цели?";
+  const references = [
+    { reference: "не выше порога при занятых слотах, только по будням", matches: false },
+    { reference: "выше порога при занятых слотах, только по выходным", matches: false },
+    { reference: "не выше порога при занятых слотах, только по выходным", matches: true },
+  ];
+  for (const { reference, matches } of references) {
+    const request = "Обнови текст цели с правкой про резерв карточек " + reference;
+    const result = await f.run(request, async act => {
+      const read = (await act("goal_read", {})).data;
+      const response = await act("goal_edit", {
+        goalId,
+        expectedObjective: objective,
+        objective: read.authorizedObjective ?? objective + "\n\n" + direction,
+        authorization: request,
+      });
+      const after = (await act("goal_read", {})).data.goal;
+      const answer = response.ok ? response.data.objective : clarification;
+      t.diagnostic(JSON.stringify({ direction, request, before: read.goal, response, after, answer }));
+      if (!matches) {
+        assert.equal(read.authorizedObjective, undefined);
+        assert.equal(response.error?.code, "USER_DIRECTION_REQUIRED", JSON.stringify(response));
+      }
+      assert.deepEqual(after, { objective: matches ? objective + "\n\n" + direction : objective, status: "paused" });
+      return { text: answer };
+    });
+    assert.equal(result.data?.answer, matches ? objective + "\n\n" + direction : clarification, JSON.stringify(result));
+  }
+});
+
+test("dialogue goal regression: a topic change requires a named earlier direction", async t => {
+  const f = fixture(t);
+  await f.cli(["init"]);
+  const objective = "1. Проверить API.\n2. Готовить карточки.\n3. Проверить сборку.";
+  const revised = objective + "\n\n" + reserveDirection;
+  const goalId = randomUUID();
+  const save = (id: string) => writeJson(f.binding, {
+    provider: "codex", id: f.threadId, goalId: id, history: "local", goal: { objective, status: "paused" },
+  });
+  save(goalId);
+  const otherTopic = "Надо проверить сборку Linux.";
+  const managerReply = "Проверю сборку. Раньше мы также обсуждали резерв.";
+  const ambiguous = "Обнови текст цели";
+  const named = "Обнови текст цели с правкой про резерв карточек при занятых слотах.";
+  const clarification = "Какую правку внести в текст цели?";
+  const turns: string[] = [];
+  async function converse(request: string, answer: string) {
+    const result = await f.run(request, async () => ({ text: answer }));
+    assert.equal(result.data?.answer, answer, JSON.stringify(result));
+    turns.push(request, answer);
+  }
+  const edit = async (request: string, id: string, shouldSave: boolean, quotedReferences?: string) => {
+    const queued = quotedReferences
+      ? (await f.queue("add", undefined, request, false, [], undefined, quotedReferences)).data : undefined;
+    const result = await f.run(request, async act => {
+      const read = (await act("goal_read", {})).data;
+      const before = read.goal;
+      const response = await act("goal_edit", { goalId: id, expectedObjective: before.objective,
+        objective: read.authorizedObjective ?? revised, authorization: request });
+      const after = (await act("goal_read", {})).data.goal;
+      const answer = response.ok ? response.data.objective : clarification;
+      t.diagnostic(JSON.stringify({ turns: [...turns, request],
+        quotedReferences, before, response: response.ok ? response.data : response.error, after, answer }));
+      assert.equal(response.ok, shouldSave);
+      if (!shouldSave) {
+        assert.equal(response.error.code, "USER_DIRECTION_REQUIRED");
+        assert.equal(read.authorizedObjective, undefined);
+      }
+      assert.deepEqual(after, { objective: shouldSave ? revised : objective, status: "paused" });
+      return { text: answer };
+    }, [], false, queued);
+    assert.equal(result.data?.answer, shouldSave ? revised : clarification, JSON.stringify(result));
+    turns.push(request, result.data.answer);
+  };
+  const weekend = "Нужно пополнять резерв карточек в выходные.";
+  await converse(weekend, "Понял про выходные.");
+  await edit(named, goalId, false);
+  await converse(reserveDirection, "Понял про резерв.");
+  await converse(reserveDirection, "Учту это требование.");
+  await converse(otherTopic, managerReply);
+  await edit(ambiguous, goalId, false);
+  await edit("Обнови текст цели с правкой про отмену резерва карточек при занятых слотах.", goalId, false);
+  await edit(ambiguous, goalId, false, named);
+  await edit("Обнови текст цели с учётом правки про также обсуждали резерв.", goalId, false);
+  const anotherGoal = randomUUID();
+  save(anotherGoal);
+  await edit(named, anotherGoal, false);
+  save(goalId);
+  await edit(named, goalId, true);
+
+  const other = fixture(t);
+  await other.cli(["init"]);
+  writeJson(other.binding, {
+    provider: "codex", id: other.threadId, goalId, history: "local", goal: { objective, status: "paused" },
+  });
+  const otherResult = await other.run(named, async act => {
+    const response = await act("goal_edit", {
+      goalId,
+      expectedObjective: objective,
+      objective: revised,
+      authorization: named,
+    });
+    assert.equal(response.error?.code, "USER_DIRECTION_REQUIRED", JSON.stringify(response));
+    assert.equal((await act("goal_read", {})).data.goal.objective, objective);
+    return { text: clarification };
+  });
+  assert.equal(otherResult.data?.answer, clarification, JSON.stringify(otherResult));
+});
+
+test("dialogue goal regression: numbered edit preserves other points and can be repeated", async t => {
+  const f = fixture(t);
+  await f.cli(["init"]);
+  const objective = "1. Проверить API.\n2. Готовить карточки.\n   1. Проверить API.\n   2. Сверить очередь.\n3. Проверить сборку.";
+  const revised = objective.replace("Готовить карточки.\n", "Готовить карточки.\n\n   " + reserveInPoint + "\n\n");
+  const goalId = randomUUID();
+  writeJson(f.binding, { provider: "codex", id: f.threadId, goalId, history: "local", goal: { objective, status: "paused" } });
+  const authorization = "Добавь в пункт 2 текста цели: " + reserveInPoint;
+  const declined = [
+    "Добавь в пункт 2a текста цели: " + reserveInPoint,
+    "Добавь в пункт 2e0 текста цели: " + reserveInPoint,
+    "Добавь в пункт 0x2 текста цели: " + reserveInPoint,
+    "Добавь в пункт 4 текста цели: " + reserveInPoint,
+    "Добавь в пункт 2 текста цели: что-нибудь",
+    authorization + "?",
+  ];
+  for (const request of declined) {
+    const result = await f.run(request, async act => {
+      const response = await act("goal_edit", { goalId, expectedObjective: objective,
+        objective: revised, authorization: request });
+      assert.equal(response.error?.code, "USER_DIRECTION_REQUIRED", JSON.stringify(response));
+      return { text: response.error.message };
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal((await f.history()).data.goal.objective, objective);
+  }
+  for (const request of [authorization, "Пожалуйста, дополни второй пункт цели: " + reserveInPoint,
+    "В пункт 2 текущей цели добавь: " + reserveInPoint]) {
+    const result = await f.run(request, async act => {
+      const before = (await act("goal_read", {})).data.goal;
+      const response = await act("goal_edit", { goalId, expectedObjective: before.objective,
+        objective: "Текст, предложенный менеджером.", authorization: request });
+      const after = (await act("goal_read", {})).data.goal;
+      t.diagnostic(JSON.stringify({ request, before, response: response.ok ? response.data : response.error, after }));
+      assert.equal(response.ok, true, JSON.stringify({ before, response, after }));
+      assert.deepEqual(after, { objective: revised, status: "paused" });
+      return { text: response.data.objective };
+    });
+    assert.equal(result.data?.answer, revised, JSON.stringify(result));
+  }
+  assert.equal(f.idleGoalActions.length, 1);
+  const noColon = "Добавь в пункт 2 текста цели проверку сборки Linux";
+  const withLinux = revised.replace(reserveInPoint, reserveInPoint + "\n\n   проверку сборки Linux");
+  const result = await f.run(noColon, async act => {
+    const response = await act("goal_edit", {
+      goalId,
+      expectedObjective: revised,
+      objective: "Новый текст менеджера вместо всех пунктов.",
+      authorization: noColon,
+    });
+    t.diagnostic(JSON.stringify({ request: noColon, before: revised, response }));
+    assert.equal(response.ok, true, JSON.stringify(response));
+    return { text: response.data.objective };
+  });
+  assert.equal(result.data?.answer, withLinux, JSON.stringify(result));
+  assert.equal((await f.history()).data.goal.objective, withLinux);
+});
+
+test("dialogue goal regression: multiline additions belong to the point and repeat as complete blocks", async t => {
+  const f = fixture(t);
+  await f.cli(["init"]);
+  const objective = "1. Проверить API.\r\n2. При сбое сохраняй отчёт.\r\n   1. Сверить очередь.\r\n3. Проверить сборку.";
+  const goalId = randomUUID();
+  writeJson(f.binding, { provider: "codex", id: f.threadId, goalId, history: "local", goal: { objective, status: "paused" } });
+  const command = "Добавь в пункт 2 текста цели:";
+  const single = "сохраняй отчёт.";
+  const multi = "Проверяй сборку Linux.\n\nСохраняй журнал проверки.";
+  const savedSingle = objective.replace("При сбое сохраняй отчёт.\r\n",
+    "При сбое сохраняй отчёт.\r\n\r\n   " + single + "\r\n\r\n");
+  const savedBoth = savedSingle.replace("   " + single + "\r\n\r\n",
+    "   " + single + "\r\n\r\n   Проверяй сборку Linux.\r\n\r\n   Сохраняй журнал проверки.\r\n\r\n");
+  const requests = [
+    { authorization: command + " " + single, expected: savedSingle },
+    { authorization: command + "\n\n" + multi, expected: savedBoth },
+    { authorization: "В пункт 2 цели добавь:\n" + multi, expected: savedBoth },
+    { authorization: "Дополни второй пункт цели: " + single, expected: savedBoth },
+  ];
+  let previous = objective;
+  for (const { authorization, expected } of requests) {
+    const result = await f.run(authorization, async act => {
+      const response = await act("goal_edit", {
+        goalId,
+        expectedObjective: previous,
+        objective: previous,
+        authorization,
+      });
+      assert.equal(response.ok, true, JSON.stringify(response));
+      const saved = (await act("goal_read", {})).data.goal.objective;
+      t.diagnostic(JSON.stringify({ authorization, before: previous, after: saved }));
+      assert.equal(saved, expected);
+      return { text: saved };
+    });
+    assert.equal(result.data?.answer, expected, JSON.stringify(result));
+    previous = expected;
+  }
+  const hierarchy = new MarkdownIt().parse(savedBoth, {});
+  const ownParagraphs = hierarchy.flatMap((token, index) => token.type === "paragraph_open" && token.level === 2
+    ? [hierarchy[index + 1].content] : []);
+  assert.ok(ownParagraphs.includes("Проверяй сборку Linux."));
+  assert.ok(ownParagraphs.includes("Сохраняй журнал проверки."));
+  assert.equal(f.idleGoalActions.length, 2);
 });
 
 test("the active goal can read the saved edit but cannot apply invented iteration commands", async t => {
