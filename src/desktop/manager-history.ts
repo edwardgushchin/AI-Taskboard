@@ -81,6 +81,11 @@ type Run = {
   provider?: ProviderTurn;
   recoveryProviders?: ProviderTurn[];
   checkedRecovery?: true;
+  ownerStopped?: true;
+  unblockSteps?: import("./manager-unblock-recovery.ts").UnblockStep[];
+  savedEdit?: import("./manager-saved-edit.ts").SavedManagerEdit;
+  unblockUnsafe?: true;
+  unblockAttempts?: import("./manager-unblock-recovery.ts").UnblockAttempts;
 };
 type Turn = { messages: Message[]; items: BoardActivity[]; durationMs?: number; lane?: Run["lane"]; goalId?: string;
   outcome?: Run["outcome"]; recovery?: string };
@@ -371,7 +376,7 @@ export function stopManagerRecovery(project: string, file: string, reason: strin
   const { startedAt, id, originalMessage, ...run } = recovery;
   // The queue transaction already holds the runtime lock. The set of unread replies is unchanged.
   writeJson(join(project, ".tasks", "manager-chat", managerHistoryFile(startedAt, id)), {
-    ...run, message: originalMessage, outcome: { status: "interrupted", reason },
+    ...run, message: originalMessage, ownerStopped: true, outcome: { status: "interrupted", reason },
   });
 }
 

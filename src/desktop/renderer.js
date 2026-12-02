@@ -3686,6 +3686,12 @@ function draftComposer() {
         { dialogue: true, seenMessages: messages, markdownCache, managerIncomplete: Boolean(turn.recovery) });
       const recovering = turn.outcome?.status === "recovering" &&
         (active || managerBusy || queued.some(job => job.recovery === turn.recovery && job.retryAt));
+      if (recovering && turn.outcome?.reason) {
+        const status = element("div", undefined, "manager-recovery");
+        status.append(element("span", turn.outcome.reason));
+        container.append(status);
+        container.hidden = false;
+      }
       if (turn.recovery && !recovering && !(turn.outcome?.status === "running" && (active || managerBusy))) {
         const status = element("div", undefined, "manager-recovery");
         status.append(element("span", turn.outcome?.reason || (() => t("ui.manager_recovery_unknown"))));
@@ -4564,13 +4570,13 @@ function draftComposer() {
     if (refreshingQueue || movingQueue) return;
     clearTimeout(recoveryTimer);
     sendWorkNext();
-    const next = queued.find(job => !job.goal && !job.failed);
+    const now = Date.now();
+    const next = queued.find(job => !job.goal && !job.failed && (job.retryAt ?? 0) <= now);
+    const retryAt = queued.reduce((earliest, job) =>
+      !job.goal && !job.failed && job.retryAt > now ? Math.min(earliest, job.retryAt) : earliest, Infinity);
+    if (Number.isFinite(retryAt)) recoveryTimer = setTimeout(sendNext, retryAt - now);
     if (disposed || managerQuotaWaiting || queueRetry || managerBusy || active || startingDialogue ||
         sendingQueuedMessage || !next || next.editing || next.sending || next.inFlight) return;
-    if (next.retryAt > Date.now()) {
-      recoveryTimer = setTimeout(sendNext, next.retryAt - Date.now());
-      return;
-    }
     const { request, goal, submitted } = next;
     next.sending = true;
     let turn;

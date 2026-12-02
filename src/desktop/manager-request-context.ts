@@ -91,11 +91,14 @@ interface ManagerRequest {
   autoNotice?: boolean;
   background?: boolean;
   recovery?: boolean;
+  recoveryUnblock?: string;
+  recoveryEditTool?: "task_update" | "board_auto_queue";
+  allowDialogueUnblock?: boolean;
 }
 
 export function managerRequestContext({
   settings, reviewMode, hasMode, goal, reviewIds, draftNotice, approvalNotices, cleanupJob,
-  repairTask, autoNotice, background, recovery,
+  repairTask, autoNotice, background, recovery, recoveryUnblock, recoveryEditTool, allowDialogueUnblock,
 }: ManagerRequest) {
   const instructions = draftNotice ?
     "Read manager_inbox for the assigned draft questions. Use task_show for the assigned draft if needed. " +
@@ -147,7 +150,9 @@ export function managerRequestContext({
     background ? "" : " You are the user's conversational manager. When asked about the goal, read goal_read. Direct messages can steer the active dialogue turn. " +
     "For an explicit request to change the saved goal text, use goal_read and goal_edit. For instructions affecting only its running work, use goal_send and report them as queued until the goal confirms. " +
     "Use the author's message text as goal_edit authorization. Manager replies and quotedReferences supply context only. Never use them as the source of a goal edit. If goal_edit returns USER_DIRECTION_REQUIRED, ask a specific clarification. " +
-    "The goal handles its incoming executor and reviewer mail. Use board tools for the user's direct requests.");
+    "The goal handles its incoming executor and reviewer mail. Use board tools for the user's direct requests. " +
+    "In ordinary dialogue, use task_unblock only for a card the latest owner message explicitly asks to unblock. " +
+    "Prior requests, quoted history and previous replies are context. Leave a pending request with its original message.");
   const reviewTaskTools = usesIndependentReviewer(reviewMode)
     ? new Set([...autoReviewTaskTools, "manager_ack", "task_cancel", "task_start"]) : autoReviewTaskTools;
   const allowAutoModeChange = !background;
@@ -172,7 +177,10 @@ export function managerRequestContext({
   if (allowRulesChange) mcpTools.push(migrateRulesTool, appendRuleTool);
   if (goal) mcpTools = goalActionTools(mcpTools);
   if (approvalNotices) mcpTools = mcpTools.filter(({ name }) => name === "task_review" || name === "task_accept");
-  if (recovery) mcpTools = mcpTools.filter(({ name }) => ["board_list", "task_show"].includes(name));
+  const recoveryTool = (name: string) => ["board_list", "task_show"].includes(name) ||
+    Boolean(recoveryUnblock && !isManual(settings) && name === "task_unblock") ||
+    (name === recoveryEditTool && (name === "task_update" || !isManual(settings)));
+  if (recovery) mcpTools = mcpTools.filter(({ name }) => recoveryTool(name));
   if (draftNotice) {
     mcpTools = mcpTools.filter(({ name }) => ["manager_inbox", "task_show", "team_message", "expert_list", "expert_context", "expert_skill"].includes(name));
     mcpTools.push({
@@ -193,7 +201,9 @@ export function managerRequestContext({
     });
   }
   let requestTools: BoardMcpTool[];
-  if (cleanupJob || recovery) {
+  if (recovery) {
+    requestTools = boardTools.filter(tool => recoveryTool(tool.name));
+  } else if (cleanupJob) {
     requestTools = boardTools.filter(tool => ["board_list", "task_show"].includes(tool.name));
   } else if (reviewIds || approvalNotices || draftNotice) {
     requestTools = [];
@@ -202,13 +212,19 @@ export function managerRequestContext({
   } else {
     requestTools = goal ? goalActionTools(boardTools) : boardTools;
   }
+  if (!recovery && allowDialogueUnblock === false) {
+    mcpTools = mcpTools.filter(tool => tool.name !== "task_unblock");
+    requestTools = requestTools.filter(tool => tool.name !== "task_unblock");
+  }
   return { instructions, requestTools, mcpTools, reviewTaskTools, allowAutoModeChange, allowRulesChange, allowReviewModeChange };
 }
 
 export function managerRequestInstructions(instructions: string, settingsText: string, {
-  recovery, allowReviewModeChange, clarifiedReview, iteration, objective,
+  recovery, recoveryUnblock, recoveryEditInstructions, allowReviewModeChange, clarifiedReview, iteration, objective,
 }: {
   recovery?: boolean;
+  recoveryUnblock?: string;
+  recoveryEditInstructions?: string;
   allowReviewModeChange?: boolean;
   clarifiedReview?: unknown;
   iteration?: unknown;
@@ -219,7 +235,10 @@ export function managerRequestInstructions(instructions: string, settingsText: s
     "Put the whole cross-board reference in inline code when the board name starts with a task ID or contains # or Markdown punctuation. " +
     "For example, write `#T-0001 Свод/T-0002`, including the backticks, even if the board is unavailable. " + (recovery ?
     "\nRecover the owner's saved request. Inspect current state before answering. Some actions may already have happened. " +
-    "Report what is confirmed and which actions still need a new explicit request. This recovery is read-only." : "") +
+    (recoveryUnblock
+      ? "The application confirmed the saved unblock request for " + recoveryUnblock +
+        ". Read its current revision, use task_unblock for this card if blocked, and report the actual result."
+      : recoveryEditInstructions ?? "Report what is confirmed and which actions still need verification. This recovery is read-only.") : "") +
     (allowReviewModeChange ? "\n" + boardReviewModeTool.description : "") +
     (clarifiedReview ? "\nThe application verified the owner's answer to its card question: " + JSON.stringify(clarifiedReview) +
         ". Use the latest owner message as authorization." : "") + "\n" + settingsText + (iteration ?

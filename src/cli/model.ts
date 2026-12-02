@@ -126,6 +126,7 @@ export interface RunActivity {
 }
 
 export interface TaskEvent {
+  managerRequestId?: string;
   providerDiscovery?: { method: "mcpServerStatus/list"; reason: string; attempt: 1 | 2 };
   ownerQuestion?: true;
   ownerBriefSource?: number;

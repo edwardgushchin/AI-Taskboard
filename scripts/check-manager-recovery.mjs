@@ -8,12 +8,15 @@ import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { strToU8, zipSync } from "fflate";
 import { runtimeEntries } from "../src/desktop/board-runtime.ts";
+import { locateBoard, onBoard } from "../src/cli/storage.ts";
+import { changeTask, createTask } from "../src/cli/tasks.ts";
 import { plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import { electronCheck } from "./electron-check.mjs";
 
 const baseline = process.argv.includes("--baseline");
-const phases = baseline ? [["--first"]] : [["--first"], ["--restart"]];
-const { scratch, artifacts } = await electronCheck(import.meta.url, "manager-recovery", 110_000, phases);
+const unblockOnly = process.argv.includes("--unblock");
+const phases = baseline || unblockOnly ? [["--first"]] : [["--first"], ["--restart"]];
+const { scratch, artifacts } = await electronCheck(import.meta.url, "manager-recovery", unblockOnly ? 840_000 : 110_000, phases);
 const { app, BrowserWindow, nativeImage } = await import("electron");
 const require = createRequire(import.meta.url);
 const node = process.env.TASKBOARD_CHECK_NODE;
@@ -26,6 +29,9 @@ const fake = join(scratch, "provider.cjs");
 const terminalMarker = join(scratch, "overload-terminal");
 const restartMarker = join(scratch, "restart-provider-ready");
 const lateAnswerMarker = join(scratch, "late-answer-ready");
+const lateUnblockMarker = join(scratch, "late-unblock-terminal");
+const repeatedUnblockMarker = join(scratch, "repeated-unblock-terminal");
+const broadTagPlan = join(scratch, "broad-tag-plan.json");
 const docxPath = join(scratch, "план.docx");
 const pngName = "схема.png";
 const first = process.argv.includes("--first");
@@ -52,6 +58,45 @@ const messages = {
   next: "Ответь на следующее сообщение",
   legacy: "Проверь план по T-0001",
   cache: "Проверь оптимизацию кэша",
+  unblock: "разблокируй т50",
+  stopUnblock: "разблокируй т51",
+  liveUnblock: "разблокируй т52",
+  partial: "Пожалуйста, разблокируй т53; затем разблокируй т54",
+  independent: "разблокируй т55; независимо разблокируй т56",
+  dependent: "разблокируй т57; затем разблокируй т58",
+  unclear: "разблокируй т59; разблокируй т60",
+  lateUnblock: "разблокируй т61",
+  tagsAfter: "Обнови теги всей доски",
+  tagsBefore: "Обнови теги на доске",
+  tagsWhileUnknown: "Обнови тематические теги на доске",
+  recoverTags: "Исправь теги T-0062: новые, обзор",
+  recoverPause: "Поставь работу над «Проверка разблокировки T-0063» на паузу",
+  broadTags: "Исправь теги всей доски",
+  compound: "Разблокируй T-0064 и покажи её статус",
+  unknownFailed: "Разблокируй карточку T-0065",
+  namedCard: "Разблокируй карточку T-0066",
+};
+const unblockCases = Object.fromEntries([
+  [messages.unblock, { next: 50 }],
+  [messages.stopUnblock, { live: true }],
+  [messages.liveUnblock, { live: true }],
+  [messages.partial, { first: 53, next: 54, revision: 2 }],
+  [messages.independent, { first: 55, next: 56, revision: 1 }],
+  [messages.dependent, { first: 57, next: 58, revision: 1 }],
+  [messages.unclear, { first: 59, next: 60, revision: 1 }],
+  [messages.lateUnblock, { next: 61, waitForTerminal: true }],
+]);
+const tagCases = {
+  [messages.tagsAfter]: { card: 50, color: "#315C84" },
+  [messages.tagsBefore]: { card: 61, color: "#437654" },
+  [messages.tagsWhileUnknown]: { card: 52, color: "#70338A" },
+};
+const editCases = {
+  [messages.recoverTags]: {
+    tool: "task_update",
+    args: { id: "T-0062", revision: 2, tags: ["новые", "обзор"], note: "Правка тегов по поручению владельца" },
+  },
+  [messages.recoverPause]: { tool: "board_auto_queue", args: { revision: 0, hold: ["T-0063"] } },
 };
 const title = "Проверка очереди";
 const draft = plannedDraft({
@@ -68,6 +113,7 @@ const restored = "Сохранённый итог провайдера.";
 const late = "Поздний итог прочитан из истории провайдера.";
 const reconciled = "Текущее состояние подтверждено. Продолжение подготовлено.";
 const rejected = "Провайдер окончательно отклонил запрос.";
+const providerFailure = "App Server reported an internal failure after accepting the turn.";
 
 function cli(root, args, input) {
   const reply = JSON.parse(execFileSync(node, [cliPath, "--project", root, "--json", ...args], {
@@ -84,10 +130,13 @@ function provider() {
   const { createInterface } = require("node:readline");
   const [log, inputs, ...flags] = process.argv.slice(2);
   const {
-    messages, draft, cacheDraft, success, restored, late, reconciled, rejected, capacity,
-    terminalMarker, restartMarker, lateAnswerMarker, baseline,
+    messages, draft, cacheDraft, success, restored, late, reconciled, rejected, capacity, providerFailure,
+    terminalMarker, restartMarker, lateAnswerMarker, lateUnblockMarker, repeatedUnblockMarker, broadTagPlan,
+    baseline, unblockCases, tagCases, editCases,
   } = JSON.parse(inputs);
-  let threadId, turnId, clientId, interruptTimer, mutation, prompt, goal;
+  let threadId, turnId, clientId, interruptTimer, toolHeartbeat, mutation, prompt, goal;
+  let broadBatch = [];
+  let broadAttempt;
   const send = event => console.log(JSON.stringify(event));
   const record = (event, details = {}) => appendFileSync(log, JSON.stringify({
     event, threadId, turnId, clientId, prompt, pid: process.pid, ...details,
@@ -95,17 +144,31 @@ function provider() {
   const history = () => existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").map(JSON.parse) : [];
   const savedGoal = id => history().findLast(event => event.event === "goal" && event.threadId === id)?.goal ?? null;
   function status(turn) {
+    if (turn.prompt === messages.lateUnblock && turn.attempt === 2 && !existsSync(repeatedUnblockMarker)) {
+      return "inProgress";
+    }
+    if (unblockCases[turn.prompt]?.waitForTerminal && turn.attempt === 1 && !existsSync(lateUnblockMarker)) {
+      return "inProgress";
+    }
+    if (unblockCases[turn.prompt]?.live) {
+      return history().some(event => event.event === "turn/interrupt" && event.turnId === turn.turnId)
+        ? "interrupted" : "inProgress";
+    }
     if (turn.prompt === messages.unknown) return "unknown";
     if (turn.prompt === messages.overload && turn.attempt === 1 && !existsSync(terminalMarker)) return "inProgress";
     if (turn.prompt === messages.drop && turn.attempt === 1 && !existsSync(restartMarker)) return "inProgress";
     if (turn.prompt === messages.late) return existsSync(lateAnswerMarker) ? "completed" : "inProgress";
     if (turn.prompt === messages.restore) return "completed";
+    const terminal = history().findLast(event => event.event === "terminal" && event.turnId === turn.turnId);
+    if (terminal?.status === "failed") return "failed";
     return "interrupted";
   }
   const notice = (method, params) => send({ method, params: { threadId, turnId, ...params } });
   const done = (status, error) => {
     clearTimeout(interruptTimer);
+    record("terminal", { status, error });
     notice("turn/completed", { turn: { id: turnId, status, ...(error ? { error: { message: error } } : {}) } });
+    if (unblockCases[prompt] || tagCases[prompt] || editCases[prompt]) setTimeout(() => process.exit(0), 100);
   };
   const final = text => notice("item/completed", {
     item: { type: "agentMessage", phase: "final_answer", id: randomUUID(), text },
@@ -119,8 +182,97 @@ function provider() {
       status: "completed", arguments: {}, result: { content: [] },
     } });
   };
+  function callTool(id, tool, args) {
+    send({ id, method: "item/tool/call", params: {
+      threadId, turnId, callId: randomUUID(), tool, arguments: args,
+    } });
+  }
+  function unblock(id, card, revision) {
+    callTool(id, "task_unblock", {
+      id: "T-" + String(card).padStart(4, "0"),
+      revision,
+      reason: "Сохранённое поручение владельца",
+    });
+    // The fixture leaves the provider connected while the real Windows CLI command runs.
+    toolHeartbeat = setInterval(() => notice("turn/fixture-progress", {}), 2000);
+  }
   async function reply(line) {
     const { id, method, params, result: rpcResult } = JSON.parse(line);
+    if (id === 958 && method === undefined) {
+      const current = broadBatch.shift();
+      record("broad-tag", { card: current.id, success: rpcResult?.success });
+      if (broadBatch.length) {
+        callTool(958, "task_update", broadBatch[0]);
+      } else {
+        clearInterval(toolHeartbeat);
+        if (broadAttempt === 1) {
+          done("interrupted");
+        } else {
+          final("Все теги обновлены.");
+          done("completed");
+        }
+      }
+      return;
+    }
+    if (id === 959 && method === undefined) {
+      clearInterval(toolHeartbeat);
+      record("compound-status", { success: rpcResult?.success });
+      final("Статус карточки проверен.");
+      done("completed");
+      return;
+    }
+    if (id === 957 && method === undefined) {
+      clearInterval(toolHeartbeat);
+      record("saved-edit", {
+        success: rpcResult?.success,
+        error: rpcResult?.success ? undefined : rpcResult?.contentItems?.[0]?.text,
+      });
+      if (prompt === messages.recoverTags) {
+        done("failed", providerFailure);
+      } else {
+        final("Изменение сохранено.");
+        done("completed");
+      }
+      return;
+    }
+    if (id === 955 && method === undefined) {
+      clearInterval(toolHeartbeat);
+      const result = JSON.parse(rpcResult.contentItems[0].text);
+      record("stale-unblock", { success: rpcResult.success, code: result.error?.code });
+      callTool(956, "tag_set_color", { name: "проверка", color: tagCases[prompt].color });
+      toolHeartbeat = setInterval(() => notice("turn/fixture-progress", {}), 2000);
+      return;
+    }
+    if (id === 956 && method === undefined) {
+      clearInterval(toolHeartbeat);
+      record("tag-update", { success: rpcResult?.success });
+      final("Теги обновлены.");
+      done("completed");
+      return;
+    }
+    if ([952, 953, 954].includes(id) && method === undefined) {
+      clearInterval(toolHeartbeat);
+      record("unblockTool", { operation: id, success: rpcResult?.success });
+      if (id === 952) {
+        if (prompt === messages.partial) {
+          done("failed", providerFailure);
+        } else {
+          done("interrupted");
+        }
+      } else if (id === 953) {
+        unblock(954, unblockCases[prompt].next, 2);
+      } else if (prompt === messages.lateUnblock) {
+        record("continuation-disconnected");
+        process.exit(0);
+      } else if (prompt === messages.compound) {
+        callTool(959, "task_show", { id: "T-0064" });
+        toolHeartbeat = setInterval(() => notice("turn/fixture-progress", {}), 2000);
+      } else {
+        final(rpcResult?.success ? "Разблокировка сохранена." : "Разблокировка не сохранена.");
+        done("completed");
+      }
+      return;
+    }
     if (id === 951 && method === undefined) {
       record("mutation", { result: rpcResult, safe: mutation === "safe" });
       if (mutation === "safe") {
@@ -183,11 +335,14 @@ function provider() {
         data: turns.map(turn => {
           const state = status(turn);
           const answer = turn.prompt === messages.restore ? restored :
+            turn.prompt === messages.broadTags && turn.attempt === 2 ? "Все теги обновлены." :
             turn.prompt === messages.late && state === "completed" ? late : undefined;
           const items = [{ type: "userMessage", clientId: turn.clientId }];
+          if (turn.prompt === messages.unknownFailed) items.push({ type: "commandExecution" });
           if (answer) items.push({ type: "agentMessage", phase: "final_answer", text: answer });
           return {
             id: turn.turnId, status: state, completedAt: state === "inProgress" ? null : Date.now(),
+            ...(state === "failed" ? { error: { message: turn.prompt === messages.denied ? rejected : providerFailure } } : {}),
             itemsView: "full", items,
           };
         }),
@@ -208,7 +363,44 @@ function provider() {
         images: params.input.filter(item => item.type === "image").map(item => item.url),
       });
       send({ id, result: { turn: { id: turnId, status: "inProgress" } } });
-      if (prompt === messages.overload || prompt === messages.drop) {
+      const scenario = unblockCases[prompt];
+      if (scenario) {
+        if (scenario.live) {
+          notice("item/completed", { item: { type: "agentMessage", phase: "commentary", id: randomUUID(), text: "Сверяю карточку." } });
+        } else if (attempt === 1 && scenario.first) {
+          unblock(952, scenario.first, scenario.revision);
+        } else if (attempt === 1) {
+          notice("item/completed", {
+            item: { type: "agentMessage", phase: "commentary", id: randomUUID(), text: "Сверяю карточку." },
+          });
+          // Keep the accepted request and the system interruption observable as separate events.
+          interruptTimer = setTimeout(() => done("interrupted"), 250);
+        } else {
+          callTool(953, "task_set_executor_access", { id: "T-0050", fullAccess: true });
+        }
+      } else if (prompt === messages.broadTags) {
+        broadAttempt = attempt;
+        const plan = JSON.parse(readFileSync(broadTagPlan, "utf8"));
+        broadBatch = attempt <= 2 ? plan.slice(attempt - 1, attempt) : plan.slice(2);
+        callTool(958, "task_update", broadBatch[0]);
+        toolHeartbeat = setInterval(() => notice("turn/fixture-progress", {}), 2000);
+      } else if (prompt === messages.compound) {
+        unblock(954, 64, 2);
+      } else if (prompt === messages.unknownFailed) {
+        done("failed", providerFailure);
+      } else if (prompt === messages.namedCard) {
+        unblock(954, 66, 2);
+      } else if (tagCases[prompt]) {
+        unblock(955, tagCases[prompt].card, 2);
+      } else if (editCases[prompt]) {
+        if (prompt === messages.recoverPause && attempt === 1) {
+          done("failed", providerFailure);
+        } else {
+          const { tool, args } = editCases[prompt];
+          callTool(957, tool, args);
+          toolHeartbeat = setInterval(() => notice("turn/fixture-progress", {}), 2000);
+        }
+      } else if (prompt === messages.overload || prompt === messages.drop) {
         activity();
         mutation = attempt === 1 ? "original" : "safe";
         send({ id: 951, method: "item/tool/call", params: {
@@ -267,6 +459,20 @@ if (first) {
     cli(root, ["init"]);
     cli(root, ["settings", "--stdin"], { autoMode: false });
   }
+  if (unblockOnly) {
+    onBoard(locateBoard(project), store => {
+      for (let number = 50; number <= 66; number++) {
+        const id = "T-" + String(number).padStart(4, "0");
+        const task = createTask(id, { ...draft, title: "Проверка разблокировки " + id });
+        store.create(changeTask(task, "block", {
+          revision: task.revision,
+          allowUnstarted: true,
+          reason: "Стенд",
+          condition: "Команда владельца",
+        }));
+      }
+    });
+  }
   const contentTypes = '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
     '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
     '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>' +
@@ -292,8 +498,9 @@ app.requestSingleInstanceLock = () => true;
 globalThis.managerRecoveryClient = {
   path: node,
   args: [fake, transcript, JSON.stringify({
-    messages, draft, cacheDraft, success, restored, late, reconciled, rejected, capacity,
-    terminalMarker, restartMarker, lateAnswerMarker, baseline,
+    messages, draft, cacheDraft, success, restored, late, reconciled, rejected, capacity, providerFailure,
+    terminalMarker, restartMarker, lateAnswerMarker, lateUnblockMarker, repeatedUnblockMarker, broadTagPlan,
+    baseline, unblockCases, tagCases, editCases,
   })],
   windowsSandbox: "mxc",
 };
@@ -301,6 +508,7 @@ globalThis.managerRecoveryClient = {
 function instrument(name, transform) {
   const source = new URL("../src/desktop/" + name + ".ts", import.meta.url);
   const code = transform(readFileSync(source, "utf8"))
+    .replace('from "markdown-it"', "from " + JSON.stringify(pathToFileURL(require.resolve("markdown-it")).href))
     .replaceAll("import.meta.url", JSON.stringify(source.href))
     .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, source).href));
   const output = join(scratch, name + ".mjs");
@@ -310,11 +518,21 @@ function instrument(name, transform) {
 
 const chat = instrument("codex-chat", code => {
   assert.ok(code.includes("const idleTimeoutMs = 180_000;"));
+  const startup = "let timeoutMs = idleTimeoutMs;";
+  const initialTimer = "let timeout = setTimeout(timeoutError, idleTimeoutMs);";
+  assert.ok(code.includes(startup));
+  assert.ok(code.includes(initialTimer));
   return code.replace("configuredCodex, executorFullAccess", "executorFullAccess")
-    .replace("const idleTimeoutMs = 180_000;", "const idleTimeoutMs = 2800;")
+    // Initialization runs the real manager CLI probe. Accelerate only the turn's idle timeout.
+    .replace(startup, "let timeoutMs = 30_000;")
+    .replace(initialTimer, "let timeout = setTimeout(timeoutError, timeoutMs);")
+    .replace("const idleTimeoutMs = 180_000;", "const idleTimeoutMs = " + (unblockOnly ? "20_000" : "2800") + ";")
+    // Fake turns have no provider usage counters. Skip the unrelated stats writer in the focused scenario.
+    .replace("onTokenUsage: session.onTokenUsage", unblockOnly ? "onTokenUsage: undefined" : "onTokenUsage: session.onTokenUsage")
     .concat("\nconst configuredCodex = async () => globalThis.managerRecoveryClient;");
 });
 const entry = instrument("main", code => code
+  .replace("(reconcile ? 60_000 : undefined)", "(reconcile ? 25_000 : undefined)")
   .replace("codexStatus, configuredCodex,", "codexStatus,")
   .replace("providerLimitSource, readCodexLimits,", "providerLimitSource,")
   .replaceAll('"./codex-chat.ts"', JSON.stringify(pathToFileURL(chat).href))
@@ -344,7 +562,7 @@ const contains = async (window, ...lines) => {
   const current = await text(window);
   return lines.every(line => current.includes(line));
 };
-async function until(read, description, duration = 15_000) {
+async function until(read, description, duration = unblockOnly ? 150_000 : 15_000) {
   const started = Date.now();
   while (Date.now() - started < duration) {
     const value = await read();
@@ -360,6 +578,7 @@ async function pin(window) {
   await until(() => evaluate(window, "Boolean(document.querySelector('#board-draft[data-pinned]'))"), "pinned dialogue");
 }
 async function prepare(window) {
+  window.webContents.setBackgroundThrottling(false);
   window.setContentSize(1280, 800);
   window.webContents.setZoomFactor(1);
   await until(async () => (await api(window, "bootstrap"))?.board?.project === project, "board loaded");
@@ -486,7 +705,7 @@ async function openAttachments(window) {
   })()`));
   await until(() => globalThis.managerRecoveryCheck.openedFile === docxPath, "verified DOCX path passed to shell");
 }
-async function capture(window, name) {
+async function capture(window, name, height = 800) {
   await evaluate(window, `(async () => {
     const resize = document.querySelector("#board-draft .board-chat-resize");
     for (let i = 0; i < 5; i++) {
@@ -497,7 +716,7 @@ async function capture(window, name) {
   })()`);
   await wait(120);
   const image = await window.webContents.capturePage();
-  assert.deepEqual(image.getSize(), { width: 1280, height: 800 });
+  assert.deepEqual(image.getSize(), { width: 1280, height });
   writeFileSync(join(artifacts, name + ".png"), image.toPNG());
 }
 const settled = () => !runtimeEntries(project).some(entry => entry.task === "manager:dialogue");
@@ -530,11 +749,228 @@ const outcomes = async window => (await history(window)).data.turns;
 const replyCount = (turns, prompt) => turns.filter(turn => turn.messages.some(message => message.text === prompt))
   .flatMap(turn => turn.items.filter(item => item.phase === "final_answer" && item.status === "completed"));
 
+async function checkUnblocks(window) {
+  const twin = globalThis.managerRecoveryCheck.createWindow([project, other], project).window;
+  await prepare(twin);
+  const card = id => onBoard(locateBoard(project), store => store.card(id));
+  const unblockEvents = id => card(id).history.filter(event => event.action === "unblock");
+  const stopButton = 'document.querySelector("#board-draft .chat-send")';
+  async function confirmTagTurn(prompt) {
+    await until(async () => settled() && replyCount(await outcomes(window), prompt).length === 1, "separate tag reply");
+    const attempted = snapshot().find(event => event.event === "stale-unblock" && event.prompt === prompt);
+    assert.equal(attempted?.success, false);
+    assert.equal(attempted?.code, "USER_DIRECTION_REQUIRED");
+    assert.equal(snapshot().find(event => event.event === "tag-update" && event.prompt === prompt)?.success, true);
+    const tags = cli(project, ["list", "--compact"]).tags;
+    assert.equal(tags.find(tag => tag.name === "проверка")?.color.toUpperCase(), tagCases[prompt].color);
+  }
+  await send(window, messages.unblock);
+  if (baseline) {
+    const interrupted = await until(async () => {
+      if (!settled()) return;
+      return (await outcomes(window)).find(turn =>
+        turn.recovery && turn.messages.some(message => message.text === messages.unblock));
+    }, "manual recovery on the baseline");
+    assert.equal(starts(messages.unblock).length, 1);
+    assert.equal(unblockEvents("T-0050").length, 0);
+    const result = await api(window, "boardQueue", project, "recover", undefined, interrupted.recovery);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    await until(async () => settled() && replyCount(await outcomes(window), messages.unblock).length === 1,
+      "baseline read-only recovery");
+    assert.equal(starts(messages.unblock).length, 2);
+    assert.equal(snapshot().find(event => event.prompt === messages.unblock && event.operation === 954)?.success, false);
+    assert.equal(unblockEvents("T-0050").length, 0);
+    assert.equal(card("T-0050").status, "blocked");
+    await until(released, "baseline providers and writer released");
+    console.log("Baseline: manual recovery denied task_unblock and left T-0050 blocked.");
+    return;
+  }
+  await until(async () => settled() && replyCount(await outcomes(window), messages.unblock).length === 1,
+    "recovered unblock");
+  assert.equal(starts(messages.unblock).length, 2);
+  assert.equal(unblockEvents("T-0050").length, 1);
+  assert.equal(card("T-0050").status, "draft");
+  await until(async () => replyCount(await outcomes(twin), messages.unblock).length === 1, "unblock in both windows");
+  assert.equal(snapshot().find(event => event.prompt === messages.unblock && event.operation === 953)?.success, false);
+  twin.close();
+  await until(() => twin.isDestroyed(), "second window closed after recovery");
+  const reopened = globalThis.managerRecoveryCheck.createWindow([project, other], project).window;
+  await prepare(reopened);
+  await until(async () => replyCount(await outcomes(reopened), messages.unblock).length === 1, "unblock after reopening");
+  assert.equal(starts(messages.unblock).length, 2);
+  assert.equal(unblockEvents("T-0050").length, 1);
+  reopened.close();
+  await until(() => reopened.isDestroyed(), "reopened window closed");
+  console.log("T-0050: one unblock after interruption, with the same reply across two windows and reopening.");
+  await send(window, messages.tagsAfter);
+  await confirmTagTurn(messages.tagsAfter);
+  assert.equal(unblockEvents("T-0050").length, 1);
+  assert.equal(replyCount(await outcomes(window), messages.unblock).length, 1);
+
+  await send(window, messages.stopUnblock);
+  await until(() => evaluate(window, stopButton + '?.ariaLabel?.includes("Остановить") && !' + stopButton + ".disabled"),
+    "owner stop available");
+  await evaluate(window, stopButton + ".click()");
+  await until(async () => settled() && (await recoveryAt(window, messages.stopUnblock)).includes(stopped), "explicit stop");
+  assert.equal(starts(messages.stopUnblock).length, 1);
+  assert.equal(unblockEvents("T-0051").length, 0);
+
+  await send(window, messages.liveUnblock);
+  await until(() => contains(window, "Не удалось подтвердить результат разблокировки #T-0052"), "live turn waiting");
+  assert.equal(starts(messages.liveUnblock).length, 1);
+  await send(window, messages.tagsWhileUnknown);
+  await confirmTagTurn(messages.tagsWhileUnknown);
+  assert.equal(starts(messages.liveUnblock).length, 1);
+  assert.equal(unblockEvents("T-0052").length, 0);
+  assert.ok(await contains(window, "Не удалось подтвердить результат разблокировки #T-0052"));
+  const liveJob = (await queueSummary(window)).find(job => job.recovery && job.draft === messages.liveUnblock);
+  assert.ok(liveJob);
+  await until(async () => (await api(window, "boardQueue", project, "remove", liveJob.id)).ok,
+    "stop long reconciliation");
+
+  await send(window, messages.lateUnblock);
+  await until(() => contains(window, "Не удалось подтвердить результат разблокировки #T-0061"), "late unblock waiting");
+  await send(window, messages.tagsBefore);
+  await confirmTagTurn(messages.tagsBefore);
+  await until(async () => (await queueSummary(window)).some(job => job.draft === messages.lateUnblock &&
+    job.retryAt > Date.now() + 10_000), "reconciliation persisted past the first three delays");
+  assert.equal(unblockEvents("T-0061").length, 0);
+  writeFileSync(lateUnblockMarker, "");
+  await until(() => snapshot().some(event => event.event === "continuation-disconnected" && event.prompt === messages.lateUnblock),
+    "second interruption after the write");
+  await until(async () => settled() && (await queueSummary(window)).some(job => job.draft === messages.lateUnblock && job.retryAt),
+    "repeat interruption preserved reconciliation");
+  assert.equal(replyCount(await outcomes(window), messages.lateUnblock).length, 0);
+  assert.equal(unblockEvents("T-0061").length, 1);
+  writeFileSync(repeatedUnblockMarker, "");
+  await until(async () => replyCount(await outcomes(window), messages.lateUnblock).length === 1,
+    "late result resumed with no owner action");
+  assert.equal(replyCount(await outcomes(window), messages.lateUnblock).length, 1);
+  assert.equal(unblockEvents("T-0061").length, 1);
+  assert.equal(starts(messages.lateUnblock).length, 2);
+  const results = snapshot();
+  const lateWrite = results.findIndex(event => event.prompt === messages.lateUnblock && event.operation === 954 && event.success);
+  const tagStart = results.findIndex(event => event.prompt === messages.tagsBefore && event.event === "turn/start");
+  assert.ok(tagStart >= 0 && lateWrite > tagStart);
+  console.log("Tag turns rejected stale unblocks before and after reconciliation, and while the old outcome stayed unknown.");
+  console.log("A transport disconnect during the continuation left the request queued and the existing write was reconciled once.");
+
+  await send(window, messages.compound);
+  await until(async () => settled() && replyCount(await outcomes(window), messages.compound).length === 1,
+    "explicit unblock with a status read");
+  assert.equal(unblockEvents("T-0064").length, 1);
+  assert.ok(snapshot().some(event => event.event === "compound-status" && event.success));
+
+  await send(window, messages.namedCard);
+  await until(async () => settled() && replyCount(await outcomes(window), messages.namedCard).length === 1, "explicit card unblock");
+  assert.equal(starts(messages.namedCard).length, 1);
+  assert.equal(unblockEvents("T-0066").length, 1);
+
+  await send(window, messages.unknownFailed);
+  await until(async () => settled() && await contains(window, "Не удалось подтвердить результат разблокировки #T-0065"),
+    "terminal failure with an unknown effect remains queued");
+  const unknownFailedJob = (await queueSummary(window)).find(job => job.draft === messages.unknownFailed && job.retryAt);
+  assert.ok(unknownFailedJob);
+  assert.equal(starts(messages.unknownFailed).length, 1);
+  assert.equal(unblockEvents("T-0065").length, 0);
+  await until(async () => (await api(window, "boardQueue", project, "remove", unknownFailedJob.id)).ok,
+    "cancel waiting for unknown failed scope");
+
+  for (const prompt of [messages.recoverTags, messages.recoverPause]) {
+    await send(window, prompt);
+    await until(async () => settled() && replyCount(await outcomes(window), prompt).length === 1, "recovered tag edit or pause");
+    assert.equal(starts(prompt).length, prompt === messages.recoverTags ? 1 : 2);
+    assert.equal(snapshot().filter(event => event.event === "saved-edit" && event.prompt === prompt && event.success).length, 1);
+  }
+  assert.deepEqual(card("T-0062").tags, ["новые", "обзор"]);
+  assert.deepEqual(cli(project, ["auto-queue"]).held, ["T-0063"]);
+  console.log("Saved tag replacement and card pause each made one write.");
+
+  await send(window, messages.partial);
+  await until(async () => settled() && replyCount(await outcomes(window), messages.partial).length === 1, "partial recovery");
+  assert.equal(unblockEvents("T-0053").length, 1);
+  assert.equal(unblockEvents("T-0054").length, 1);
+  assert.ok(snapshot().some(event => event.event === "terminal" && event.prompt === messages.partial && event.status === "failed"));
+  console.log("Terminal failed preserved the confirmed tag edit, resumed the pause and partial unblock, and kept unknown effects queued.");
+  assert.equal(starts(messages.partial).length, 2);
+
+  for (const [prompt, first, second, independent] of [
+    [messages.independent, "T-0055", "T-0056", true],
+    [messages.dependent, "T-0057", "T-0058", false],
+    [messages.unclear, "T-0059", "T-0060", false],
+  ]) {
+    await send(window, prompt);
+    const waitingReason = "Не удалось подтвердить результат разблокировки #" + first;
+    await until(() => contains(window, waitingReason), "waiting for " + first);
+    if (independent) {
+      await until(() => unblockEvents(second).length === 1, "authorized independent unblock");
+      window.setContentSize(1280, 900);
+      await capture(window, "waiting-for-reconciliation", 900);
+    } else {
+      await until(() => snapshot().some(event => event.event === "thread/turns/list" &&
+        event.threadId === starts(prompt)[0]?.threadId), "checked unknown first result");
+      assert.equal(starts(prompt).length, 1);
+    }
+    assert.equal(unblockEvents(first).length, 0);
+    assert.equal(unblockEvents(second).length, independent ? 1 : 0);
+    const folder = join(project, ".tasks", "manager-chat");
+    const file = readdirSync(folder).find(name => JSON.parse(readFileSync(join(folder, name), "utf8")).message?.text === prompt);
+    assert.ok(file);
+    const requestId = file.slice(14, -5);
+    // Deliver the delayed, authoritative board transition while the user message stays queued.
+    cli(project, ["unblock", first, "--stdin"], { revision: 2, actor: "manager", managerRequestId: requestId, reason: "Сверено" });
+    await until(async () => settled() && replyCount(await outcomes(window), prompt).length === 1, "reconciled " + first);
+    assert.equal(unblockEvents(first).length, 1);
+    assert.equal(unblockEvents(second).length, 1);
+    assert.equal(starts(prompt).length, 2);
+    console.log(first + " was uncertain. " + second + (independent ? " ran before reconciliation." : " waited for reconciliation."));
+  }
+  const plan = cli(project, ["list", "--compact"]).tasks.map((task, index) => ({
+    id: task.id,
+    revision: task.revision,
+    tags: index < 2 ? ["проверено " + (index + 1)] : task.tags,
+    note: "Проверка тегов по поручению владельца",
+  }));
+  assert.ok(plan.length > 2);
+  writeFileSync(broadTagPlan, JSON.stringify(plan));
+  await send(window, messages.broadTags);
+  await until(async () => settled() && replyCount(await outcomes(window), messages.broadTags).length === 1, "all board tags reconciled");
+  assert.equal(starts(messages.broadTags).length, 3);
+  const tagWrites = snapshot().filter(event => event.event === "broad-tag");
+  assert.equal(tagWrites.length, plan.length);
+  for (const update of plan) {
+    assert.equal(tagWrites.filter(event => event.card === update.id && event.success).length, 1);
+    assert.deepEqual(card(update.id).tags, update.tags);
+    assert.equal(card(update.id).history.filter(event => event.action === "update" && event.managerRequestId).length, 1);
+  }
+  console.log("The partial board-wide tag update was completed once per card across three attempts.");
+  await until(released, "providers and writer released");
+  console.log("Unblock recovery: all cases passed.");
+}
+
 void app.whenReady().then(async () => {
   console.log(baseline ? "Manager recovery: baseline check." : first
     ? "Manager recovery: live check." : "Manager recovery: restart check.");
   const window = await until(() => BrowserWindow.getAllWindows()[0], "first window");
   await prepare(window);
+  if (unblockOnly) {
+    try {
+      await checkUnblocks(window);
+      saveUnblockReport("Все сценарии завершились успешно.");
+    } catch (error) {
+      saveUnblockReport(error.message.split("\n")[0]);
+      if (!window.isDestroyed()) {
+        const turns = (await outcomes(window)).filter(turn => turn.messages.length);
+        console.error("Recovery state:", JSON.stringify({
+          queue: await queueSummary(window),
+          turns: turns.map(({ messages, outcome }) => ({ messages: messages.map(({ text }) => text), outcome })),
+        }));
+      }
+      throw error;
+    }
+    app.quit();
+    return;
+  }
   if (first) {
     const twin = globalThis.managerRecoveryCheck.createWindow([project, other], project).window;
     await prepare(twin);
@@ -832,6 +1268,46 @@ function saveReport() {
     }),
     "",
     ...readdirSync(artifacts).filter(name => name.endsWith(".png")).sort().map(name => "- [" + name + "](" + name + ")"),
+    "",
+  ].join("\n"));
+}
+
+function saveUnblockReport(outcome) {
+  const paths = [
+    "scripts/check-manager-recovery.mjs", "scripts/electron-check.mjs", "src/cli/main.ts", "src/cli/model.ts", "src/cli/tasks.ts",
+    "src/desktop/main.ts", "src/desktop/codex-chat.ts", "src/desktop/codex-queued-turn.ts", "src/desktop/board-actions.ts",
+    "src/desktop/manager-history.ts", "src/desktop/manager-request-context.ts", "src/desktop/manager-unblock-recovery.ts",
+    "src/desktop/manager-saved-edit.ts",
+    "src/desktop/renderer.js", "src/desktop/locales/en.json", "src/desktop/locales/ru.json",
+    "docs/reference/agents.md", "docs/explanation/architecture.md",
+  ];
+  writeFileSync(join(artifacts, baseline ? "baseline.md" : "unblock-report.md"), [
+    "# Скрытая проверка восстановления разблокировки",
+    "",
+    "Проверенный коммит " + revision + ". Ниже SHA-256 сырых Git-блобов, затем SHA-256 сырых байтов Windows checkout.",
+    "Проверка сравнивает байты напрямую. Для текстовых файлов checkout с CRLF сравниваются байты после замены CRLF на LF. Другие преобразования отклоняются.",
+    process.platform + " " + process.arch + ", Electron " + process.versions.electron + ", Chromium " + process.versions.chrome + ".",
+    "",
+    "Исход проверки — " + outcome,
+    "",
+    "Команда",
+    "",
+    "```powershell",
+    "node scripts/check-manager-recovery.mjs --unblock" + (baseline ? " --baseline" : "") + " --artifacts .tasks/qa/T-0492",
+    "```",
+    "",
+    ...paths.flatMap(path => {
+      const file = fileURLToPath(new URL("../" + path, import.meta.url));
+      if (!existsSync(file)) return [];
+      const checkout = readFileSync(file);
+      const blob = baseline && path === "scripts/check-manager-recovery.mjs" ? checkout :
+        execFileSync("git", ["show", revision + ":" + path], { cwd: fileURLToPath(new URL("..", import.meta.url)) });
+      const digest = bytes => createHash("sha256").update(bytes).digest("hex");
+      const equal = checkout.equals(blob);
+      if (!equal) assert.ok(Buffer.from(checkout.toString("utf8").replaceAll("\r\n", "\n")).equals(blob), path);
+      const mode = baseline && path === "scripts/check-manager-recovery.mjs" ? "copied test harness" : equal ? "identical" : "CRLF → LF";
+      return ["- `" + path + "` — `" + digest(blob) + "`, `" + digest(checkout) + "` (" + mode + ")"];
+    }),
     "",
   ].join("\n"));
 }

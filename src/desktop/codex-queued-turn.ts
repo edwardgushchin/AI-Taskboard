@@ -13,7 +13,7 @@ type SavedTurn = {
   completedAt?: number | null;
   error?: { message?: string } | null;
   itemsView?: string;
-  items: { type: string; clientId?: string; text?: string; phase?: string }[];
+  items: { type: string; clientId?: string; text?: string; phase?: string; tool?: string; server?: string; arguments?: unknown }[];
 };
 
 type Request = <R>(method: string, params: object) => Promise<R>;
