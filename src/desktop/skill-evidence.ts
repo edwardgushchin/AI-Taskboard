@@ -47,6 +47,7 @@ function actionMatches(item: EvidenceItem, check: SkillCheck) {
 
 export function skillEvidence(project: string, phase: "work" | "review", sessionId: string, assignedTask?: string, head?: string | null) {
   const observed = new Map<string, Map<string, Observed>>();
+  const latestAnswers = new Map<string, string>();
   let provider: Request | undefined;
   let lead: string | undefined;
   const bind = (request: Request, threadId: string) => { provider = request; lead = threadId; };
@@ -64,10 +65,23 @@ export function skillEvidence(project: string, phase: "work" | "review", session
       // Repeated or late start notifications cannot move the recorded start forward.
       if (!previous) items.set(id, { startedAt: Date.now() });
     } else {
+      const at = previous?.completion?.at ?? Date.now();
+      if (type === "agentMessage" && !previous?.completion) {
+        const lastId = latestAnswers.get(data.threadId);
+        const last = lastId === undefined ? undefined : items.get(lastId)?.completion;
+        if (!last || at >= last.at) {
+          if (lastId !== undefined && last) {
+            // Replace the entry so an in-flight verification keeps its snapshot.
+            items.set(lastId, { completion: { ...last, item: { ...last.item, text: undefined } } });
+          }
+          latestAnswers.set(data.threadId, id);
+        }
+      }
       const completion = {
         item: { id, type, status, command, exitCode, tool, server, arguments: args, success,
-          result: result ? { isError: result.isError } : result, error: !!error, text, phase },
-        at: previous?.completion?.at ?? Date.now(),
+          result: result ? { isError: result.isError } : result, error: !!error,
+          text: type === "agentMessage" && latestAnswers.get(data.threadId) === id ? text : undefined, phase },
+        at,
       };
       if (!previous?.completion) items.delete(id);
       items.set(id, { startedAt: previous?.startedAt, completion });
