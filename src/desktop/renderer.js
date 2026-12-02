@@ -1172,7 +1172,7 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
       status = acceptanceRepairStatus(repair);
     } else if (boardTask?.acceptanceWaitUnchanged === true) {
       status = t("ui.acceptance_wait_local_changes");
-    } else if (routingRetry?.stoppedExecutor) {
+    } else if (routingRetry?.stoppedExecutor || routingRetry?.waitingForChat) {
       status = routingRetry.reason;
     } else if (routingRetry) {
       if (routingRetry.exhausted && !compactQueue) {

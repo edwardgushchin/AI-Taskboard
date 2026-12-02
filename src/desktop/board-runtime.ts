@@ -35,6 +35,7 @@ export interface RuntimeEntry {
   stoppedTurnConfirmed?: true;
   restart?: { threadId: string; cwd: string };
   writerRetryAt?: number;
+  writerRetryReason?: "CODEX_THREAD_BUSY" | "CODEX_START_UNCONFIRMED";
   routingRetryAt?: number;
   routingRetryFailure?: string;
   reviewRetry?: { binding: string; reason: string; notBefore: number; exhausted?: true; manual?: true; reportBinding?: string };
@@ -368,7 +369,8 @@ export function queueExecutorRoutingRetry(project: string, slotId: string, task:
   });
 }
 
-export function queueExecutorWriterRetry(project: string, slotId: string, task: QueuedTask, now = Date.now()) {
+export function queueExecutorWriterRetry(project: string, slotId: string, task: QueuedTask,
+  reason: NonNullable<RuntimeEntry["writerRetryReason"]>, now = Date.now()) {
   return runtimeTransaction(project, entries => {
     const slot = entries.find(entry => entry.id === slotId && entry.kind === "slot" && entry.owner === process.pid &&
       entry.task === task.id && entry.revision === task.revision && !entry.launchStopped);
@@ -384,6 +386,7 @@ export function queueExecutorWriterRetry(project: string, slotId: string, task: 
     pending.restart ??= slot.restart;
     pending.automaticContinuation ??= slot.automaticContinuation;
     pending.writerRetryAt = now + (pending.writerRetryAt === undefined ? 15_000 : 60_000);
+    pending.writerRetryReason = reason;
     return true;
   });
 }

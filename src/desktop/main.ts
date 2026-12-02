@@ -522,7 +522,7 @@ function frame(state: ProjectTab) {
     reviewingTasks,
     waitingReviewTasks,
     routingRetries: Object.fromEntries(state.board?.tasks.flatMap<[string, {
-      reason: string; exhausted: boolean; stoppedExecutor?: true; executorRecovery?: string;
+      reason: string; exhausted: boolean; stoppedExecutor?: true; executorRecovery?: string; waitingForChat?: true;
     }]>(task => {
       if (task.status === "in_progress") {
         const stopped = sharedRuns.find(entry => entry.task === task.id && entry.stoppedTurn);
@@ -543,6 +543,16 @@ function frame(state: ProjectTab) {
         exhausted: turnRecoveryExhausted(recovery),
         executorRecovery: recovery.turnRequest?.clientId ?? recovery.id,
       }]];
+      const writerRetry = sharedRuns.find(entry => entry.writerRetryAt !== undefined && matchesQueuedExecutor(entry, task));
+      if (writerRetry) {
+        let key = "ui.waiting_for_codex_retry";
+        if (writerRetry.writerRetryReason === "CODEX_THREAD_BUSY") {
+          key = "ui.executor_writer_busy";
+        } else if (writerRetry.writerRetryReason === "CODEX_START_UNCONFIRMED") {
+          key = "ui.executor_latest_turn_unconfirmed";
+        }
+        return [[task.id, { reason: t(key), exhausted: false, waitingForChat: true }]];
+      }
       const queued = sharedRuns.find(entry => entry.routingRetryAt !== undefined && matchesQueuedExecutor(entry, task));
       return queued ? [[task.id, { reason: "", exhausted: false }]] : [];
     }) ?? []),
@@ -7663,7 +7673,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     }
     if (!signal.aborted && !confirmPreviousTurn && !threadChoice && !writeProbeRetry && !manualRetry && probeLaunch &&
         (code === "CODEX_THREAD_BUSY" || (writerRetryAt !== undefined && code === "CODEX_START_UNCONFIRMED")) &&
-        queueExecutorWriterRetry(project, probeLaunch.slotId, probeLaunch.task)) {
+        queueExecutorWriterRetry(project, probeLaunch.slotId, probeLaunch.task, code)) {
       await saveActivity();
       return { ok: true, data: probeLaunch.task };
     }

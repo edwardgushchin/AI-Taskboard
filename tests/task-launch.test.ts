@@ -1343,11 +1343,29 @@ test("the first writer refusal queues the same chat and only resumes after histo
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(f.automationErrors, []);
   };
+  const assertReopenedStatus = async (expected: string) => {
+    const releaseClose = await f.runtime.confirmProjectClose(undefined, [{ project }]);
+    releaseClose();
+    const reopened = fixture("started", undefined, true, f);
+    for (const autoMode of [false, true]) {
+      reopened.openBoard({ autoMode });
+      const frame = { project, board: reopened.subscriptions.get(project).board };
+      const entries = reopened.slots.entries(project);
+      assert.equal(entries.filter(entry => entry.kind === "queue" && entry.task === f.task.id).length, 1);
+      const routingRetries = reopened.runtime.routingRetries(frame, entries, russian);
+      const waitingTasks = reopened.runtime.waitingTasks(frame, entries, russian);
+      assert.ok(waitingTasks.includes(f.task.id));
+      for (const compactQueue of [false, true]) {
+        assert.equal(visibleRunStatus({ ...frame, routingRetries, waitingTasks }, f.task, compactQueue), expected);
+      }
+    }
+  };
   assert.equal((await f.runtime.launchTask(project, f.task.id)).ok, true);
   assert.equal(f.task.status, "in_progress");
   assert.deepEqual(pending()?.restart, { threadId: previousThread, cwd: "worktree" });
   assert.ok(pending()!.writerRetryAt! > Date.now());
   assert.equal(pending()?.turnRequest, undefined);
+  await assertReopenedStatus("Сохранённый чат Codex занят.");
   makeDue();
   settings.autoQueue.held = [f.task.id];
   await tick();
@@ -1363,6 +1381,11 @@ test("the first writer refusal queues the same chat and only resumes after histo
   assert.equal(f.calls.findLast(call => call.args[0] === "start")?.input.autoQueueRevision, 12);
   assert.ok(pending()!.writerRetryAt! > Date.now());
   assert.equal(pending()?.turnRequest, undefined);
+  await assertReopenedStatus("Codex не подтвердил завершение последнего хода.");
+  runtimeTransaction(f.location(project), entries => {
+    delete entries.find(entry => entry.kind === "queue")!.writerRetryReason;
+  });
+  await assertReopenedStatus("Ожидание повтора Codex");
   makeDue();
   await tick();
   assert.equal(f.launched.length, 3);
