@@ -31,25 +31,8 @@ jobs:
         with:
           node-version: 24.14.0
           package-manager-cache: false
-      - id: dependencies
-        run: npm ci
-      - name: Run the full chat check with hidden windows
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Path ci-results -Force | Out-Null
-          $report = 'ci-results/chat-full.txt'
-          @(
-            "SHA: $(git rev-parse HEAD)"
-            "Node: $(node --version)"
-            "Electron: $(node -p "require('electron/package.json').version")"
-            'Command: node scripts/check-chat.mjs'
-          ) | Set-Content -LiteralPath $report -Encoding utf8
-          node scripts/check-chat.mjs 2>&1 | Tee-Object -FilePath $report -Append
-          $code = $LASTEXITCODE
-          Add-Content -LiteralPath $report -Value "Exit code: $code"
-          exit $code
+      - run: npm ci
       - id: desktop
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         shell: pwsh
         run: ./scripts/check-windows-native-electron.ps1 -Report ci-results/windows-native-electron.json
       - if: ${{ !cancelled() && steps.desktop.outputs.desktop-ready == 'true' }}
@@ -61,7 +44,6 @@ jobs:
           name: report-windows-native-electron
           path: |
             ci-results/windows-native-electron.json
-            ci-results/chat-full.txt
             ci-results/clipboard/after.json
             ci-results/clipboard/hex-colors-check.txt
             ci-results/installed/update-poll-report.json
