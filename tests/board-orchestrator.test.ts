@@ -23,7 +23,7 @@ import ts from "typescript";
 import MarkdownIt from "markdown-it";
 import { boardReviewMode, taskReviewMode, taskReviewModeVersion, codexThreadPattern, defaultBoardAgents, hexTagColor, maxAttachmentBytes, reviewVerifier, TaskboardError, taskIdPattern, reviewsAcceptanceRepair, usesIndependentReviewer } from "../src/cli/model.ts";
 import { managerInbox, matchesDraftDependency, needsManagerAttention } from "../src/cli/task-messages.ts";
-import { reviewSkillActionIssue } from "../src/cli/expert-team.ts";
+import { reviewDecisionSequence, reviewSkillActionIssue } from "../src/cli/expert-team.ts";
 import { usageKey } from "../src/cli/token-usage.ts";
 import type { RunActivity, Task } from "../src/cli/model.ts";
 import type { ChatSettings } from "../src/cli/model.ts";
@@ -93,6 +93,7 @@ const handlerDependencies = [
 const handlerSource = stripTypeScriptTypes(main.statements.map(node => node.getText(main)).filter(text =>
   handlerDependencies.some(prefix => text.startsWith(prefix)) ||
   text.startsWith("function reviewRetryBinding(") || text.startsWith("function reviewRetryFor(") ||
+  text.startsWith('ipcMain.handle("board:retryReview",') ||
   text.startsWith("function interruptedForLimit(") || text.startsWith("function dailyBudgetFailure(") ||
   /^(?:(?:async )?function (?:frame|boardUnread|publishManagerUnread|managerQuestion|publishReviewActivity|isPastedFile|readBoardThread|saveBoardGoal|parseOwnerGoalEdit|addToGoalPoint|goalDirectionTerms|goalDirectionClauses|goalDirectionSubject|namesGoalDirection|contextualGoalEdit|objectiveForGoalDirection|goalIterationAuthority|changeBoardGoal|resumeBoardGoal|boardThreadPath|broadcastBoardChat|prepareBoardAttachments|runBoardRequest|executorBusy|canScheduleAutoReview|autoReviewTab|availableReviewSlots|reviewAttempt|readyReviews|scheduleAutoReview|reviewSubmission|saveTaskTokenUsage|reserveAgent|scheduleAgentWork|continueAcceptance|returnTaskToDraft|scheduleMaintenance|scheduleRecurringTasks|taskRunLimit|readQueuedMessage|queuedFiles|listQueuedMessages)\(|const (?:imageExtensions|imageTypes|boardRequests|boardGoalClears|boardGoalResumes|boardWorkRequests|backgroundManagerRequests|goalReadTool|goalChatTools|goalWorkTools|deferredExecutors|acceptanceWork|maintenanceWork|returningDrafts|reviewOperations|managerReviewOperations|taskOperations|steeringOperations) =|let schedulingAgentWork =|imageTypes\.set\(|ipcMain\.handle\("board:(?:queue|request|stopOrchestrator|answerQuestion|goal|history|readManagerMessages)",)/.test(text)).join("\n"));
 const entry = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
@@ -108,6 +109,7 @@ function fixture(t: TestContext) {
   let clock: number | undefined;
   const milestoneDeletion = { run: undefined as ((input: Record<string, unknown>, signal: AbortSignal) => unknown) | undefined };
   let beforeReviewRead: (() => void) | undefined;
+  let beforeReviewDecision: ((input: unknown) => ReturnType<typeof cliFailure> | undefined) | undefined;
   const callCli = async (cwd: string, args: string[], input?: unknown, track = true) => {
     assert.equal(cwd, project);
     if (track) cliCalls.push(args);
@@ -121,6 +123,12 @@ function fixture(t: TestContext) {
       const change = beforeReviewRead;
       beforeReviewRead = undefined;
       change();
+    }
+    if ((args[0] === "request-changes" || args[0] === "review-approve") && beforeReviewDecision) {
+      const change = beforeReviewDecision;
+      beforeReviewDecision = undefined;
+      const failure = change(input);
+      if (failure) return failure;
     }
     const result = spawnSync(process.execPath, [entry, "--project", cwd, "--json", ...args,
       ...(input === undefined ? [] : ["--stdin"])], { env, encoding: "utf8", input: JSON.stringify(input), windowsHide: true });
@@ -166,7 +174,11 @@ function fixture(t: TestContext) {
   const runningTasks = new Set<string>();
   const boardListeners = new Set<(tasks: Task[]) => void>();
   const subscriptions = new Map();
-  const agentSlots = createAgentSlots();
+  const localSlots = createAgentSlots();
+  const agentSlots = {
+    ...localSlots,
+    entries: (cwd: string) => [...localSlots.entries(cwd), ...runtimeEntries(cwd).filter(entry => entry.kind === "review-retry")],
+  };
   agentSlots.claim = (project, task) => registerRuntime(project, { kind: "task", task },
     entries => !entries.some(entry => entry.kind !== "queue" && entry.task === task));
   let clearGoalError: string | undefined;
@@ -203,6 +215,7 @@ function fixture(t: TestContext) {
     normalizeGoalRules, readIterativeGoal, saveIterativeGoal,
     applicationUpdates, applicationUpdateTools, updateOwner: undefined, updateProject: undefined,
     scheduleAutoBoard: () => {}, scheduleDraftDiscussions: () => {}, scheduleLimitChat: () => {},
+    scheduleDraftDiscussionChecks: () => {},
     boardIsVisible, OwnerNotifications, windowsOwnerToast, syncTrayMenu: () => {},
     activeRunSummary, discussionActivityByTask: new Map(), runActivityByTask: new Map(), replyingTasks: new Set(), projectLabels: () => [], recentBoards: [], russian: true, theme: "dark",
     captureFileLink, isFileLink, verifyFileLink, AbortSignal, AbortController, ArrayBuffer, Buffer, Error, basename, dirname, extname, join, mkdtemp, rm, writeFile, maxAttachmentBytes, boardActions, boardInstructions, boardTools, callCli,
@@ -212,6 +225,7 @@ function fixture(t: TestContext) {
     boardReviewModeTool, reviewModeCardReply, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
     reviewModeReplyTarget, setReviewModeFromChat,
     reviewsAcceptanceRepair, usesIndependentReviewer, defaultBoardAgents, reviewVerifier, reviewReportProblem, reviewSkillActionIssue,
+    taskIdPattern, reviewDecisionSequence,
     existsSync, storageDirectory, readdirSync, rmSync, hash, randomUUID, readJson, writeJson, saveReviewReports, withReviewerChat, reviewerActivity,
     backgroundDialogueHistory, backgroundGoalHistory, completedManagerAnswer, goalActivityItems, goalMessages, hasGoalHistory, hasManagerMessage, managerChatItems, managerHistoryFile, managerUnread, managerUnreadSnapshot,
     managerWorkItems, readDialogueReference, readManagerHistory, readManagerProviderHistory, readManagerRecovery, readManagerView,
@@ -252,7 +266,6 @@ function fixture(t: TestContext) {
     launchingTasks: new Set(), runningTasks, chatRuns: new Map(), activeAgents, managerInbox, needsManagerAttention, subscriptions, reviewerTools,
     process, closingProjects: new Set(), setImmediate, setTimeout, clearTimeout, performance, console, agentSlots, wait,
     Date: class extends Date { static now() { return clock ?? Date.now(); } },
-    scheduleDraftDiscussionChecks: () => {},
     russianWriting, isManual, manualContext, runtimeLocation, runtimeTransaction, onBoard, readBoardSettings, TaskboardError,
     readSettingsNotices, settingsDelivery, syncSettingsNotices, automationDelivery,
     reviewWithCodex: async (_profile: string, cwd: string, settings: ChatSettings | null, context: string,
@@ -302,7 +315,8 @@ function fixture(t: TestContext) {
       const result = await callCli(cwd, ["start", id], { revision, resolveConflicts });
       return result.ok ? { ok: true, data: result.data.task } : result;
     },
-    tmpdir: () => folder, stateOf: () => ({ project, board: { project, settings: {} } }), app: { getPath: () => folder }, cliFailure, t: (key: string, parameters = {}) => localization.text(key, parameters, "en"), localization,
+    tmpdir: () => folder, stateOf: () => ({ project, board: subscriptions.get(project)?.board ?? { project, settings: {} } }),
+    app: { getPath: () => folder }, cliFailure, t: (key: string, parameters = {}) => localization.text(key, parameters, "en"), localization,
     beginOperation: () => {
       const controller = new AbortController();
       operations.add(controller);
@@ -440,6 +454,7 @@ function fixture(t: TestContext) {
     busyDecisions,
     setClock: (time: number) => { clock = time; },
     beforeReviewRead: (change: () => void) => { beforeReviewRead = change; },
+    beforeReviewDecision: (change: typeof beforeReviewDecision) => { beforeReviewDecision = change; },
     setQuotaPaused: (paused: boolean) => { quotaPaused = paused; },
     setReviewer: (runner: typeof reviewSubmission) => { reviewSubmission = runner; },
     schedule: (board: any, reply: Reply) => {
@@ -451,6 +466,7 @@ function fixture(t: TestContext) {
       subscriptions.set(project, watch);
       return {
         tick: () => runtime.scheduleAutoReview(watch),
+        retryReview: (id: string) => handlers.get("board:retryReview")!({ sender }, id),
         addWindow: () => watch.tabs.add({
           window: { isDestroyed: () => false, webContents: { isDestroyed: () => false, send() {} } },
         }),
@@ -2043,6 +2059,213 @@ test("a saved reviewer note prevents duplicate reviews after restart for both su
   await reviewAfterOpening();
   assert.equal(calls.length, 5);
   t.diagnostic(JSON.stringify(calls));
+});
+
+// This scenario starts a separate CLI process for each persisted board operation.
+test("T-0416: an unfinished review stays paused across two target updates and a restart", { timeout: 600_000 }, async t => {
+  const f = fixture(t);
+  const git = (...args: string[]) => {
+    const result = spawnSync("git", ["-C", f.project, ...args], { encoding: "utf8", windowsHide: true });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  git("init", "-b", "main");
+  git("config", "user.name", "Taskboard");
+  git("config", "user.email", "taskboard@example.invalid");
+  git("commit", "--allow-empty", "-m", "Initial commit");
+  assert.equal((await f.cli(["init"])).ok, true);
+  assert.equal((await f.cli(["settings"], {
+    reviewMode: "reviewer", autoMode: false, reviewer: { model: "fixture", effort: "low" },
+  })).ok, true);
+  const { data: task } = await f.cli(["create"], plannedDraft({
+    title: "T-0416 source comparison", criteria: ["Verify the source evidence"],
+  }));
+  const plan = await f.cli(["expert-plan", task.id], {
+    phase: "review", revision: task.revision, lead: "independent-reviewer", reason: "Independent source verification",
+    stages: [{
+      key: "verify", expertId: "independent-reviewer", title: "Verify source evidence",
+      criteria: ["Inspect the source"], inputs: [], outputs: ["evidence"], dependsOn: [],
+    }],
+  });
+  assert.ok(plan.ok, JSON.stringify(plan));
+  assert.equal((await f.cli(["approve", task.id])).ok, true);
+  const started = await f.cli(["start", task.id]);
+  assert.ok(started.ok, JSON.stringify(started));
+  const worktree = started.data.worktree;
+  await writeFile(join(worktree, "evidence.txt"), "Comparison\n");
+  mkdirSync(join(worktree, ".tasks", "qa"), { recursive: true });
+  await writeFile(join(worktree, ".tasks", "qa", "source.txt"), "Recorded source evidence\n");
+  const { data: preview } = await f.cli(["preview", task.id]);
+  const submitted = await f.cli(["submit", task.id], {
+    token: preview.token, message: "test: submit comparison", summary: "Comparison", checks: ["Compared sources"],
+    artifacts: [".tasks/qa/source.txt"],
+  });
+  assert.ok(submitted.ok, JSON.stringify(submitted));
+  const providerHeads: string[] = [];
+  f.setReviewer(async ({ targetHead }) => {
+    providerHeads.push(targetHead);
+    return { summary: "Source comparison reviewed.", findings: ["The source excerpt is missing."], needsHuman: false, evidence: [null] };
+  });
+  const refreshAndReview = async (retry = false) => {
+    const { data: board } = await f.cli(["list", "--compact"]);
+    const watch = f.schedule(board, async () => assert.fail("Unexpected manager run"));
+    watch.reloadReviewReports();
+    if (retry) await watch.retryReview(task.id);
+    watch.tick();
+    await watch.done();
+    return board.tasks.find((card: Task) => card.id === task.id);
+  };
+  const counts: number[] = [];
+  for (let step = 0; step < 3; step++) {
+    if (step) git("commit", "--allow-empty", "-m", "Advance target only " + step);
+    await refreshAndReview();
+    counts.push(providerHeads.length);
+  }
+  const { data: paused } = await f.cli(["show", task.id]);
+  const notes = paused.history.filter((event: { action: string }) => event.action === "review-note");
+  t.diagnostic(JSON.stringify({ counts, providerHeads, notes: notes.map((event: { text: string }) => event.text) }));
+  assert.deepEqual(counts, [1, 1, 1]);
+  assert.equal(paused.revision, submitted.data.revision);
+  assert.equal(paused.status, "review");
+  assert.equal(notes.length, 1);
+  assert.match(notes[0].text, /The source excerpt is missing/);
+  assert.deepEqual(notes[0].reviewNote.missingStages, [{ key: "verify", title: "Verify source evidence" }]);
+  assert.equal(paused.history.filter((event: { action: string }) => event.action === "expert-stage").length, 0);
+
+  const retryStarted = Date.now();
+  f.setClock(retryStarted);
+  f.beforeReviewRead(() => {
+    f.busyDecisions.set("review " + task.id, 1);
+  });
+  await refreshAndReview(true);
+  assert.equal(providerHeads.length, 1);
+  const retryAfterRead = runtimeEntries(f.project).find(entry => entry.task === "review-retry:" + task.id)?.reviewRetry;
+  assert.ok(retryAfterRead, "The explicit retry must survive BOARD_BUSY while reading the fresh submission");
+  assert.ok(retryAfterRead.notBefore > retryStarted);
+  f.busyDecisions.set("request-changes " + task.id, 1);
+  f.setClock(retryAfterRead.notBefore);
+  await refreshAndReview();
+  assert.equal(providerHeads.length, 2);
+  const deferred = readReviewReports(f.folder, f.project).get(task.id)?.pendingDecision;
+  assert.ok(deferred);
+  f.setClock(deferred.retryAfter);
+  await refreshAndReview();
+  const current = await refreshAndReview();
+  assert.equal(providerHeads.length, 2);
+  assert.equal(readReviewReports(f.folder, f.project).get(task.id)?.pendingDecision, undefined);
+  assert.equal(current.reviewStagePause.targetHead, current.reviewTargetHead);
+  const stage = {
+    revision: current.revision, targetHead: current.reviewTargetHead, key: "verify", phase: "review", actor: "reviewer",
+  };
+  assert.equal((await f.cli(["expert-stage", task.id], { ...stage, state: "running" })).ok, true);
+  assert.equal((await f.cli(["expert-stage", task.id], {
+    ...stage, state: "done", result: "Inspected source evidence", outputs: { evidence: "Source excerpt still missing" },
+  })).ok, true);
+  const { data: review } = await f.cli(["review", task.id, "--compact"]);
+  const reviewArtifacts = review.artifacts.map(({ source, sha256 }: { source: string; sha256: string }) => ({ source, sha256 }));
+  assert.equal(reviewArtifacts.length, 1);
+  const rejectedBinding = await f.cli(["review-approve", task.id], {
+    revision: current.revision, targetHead: current.reviewTargetHead, summary: "Reviewed", evidence: ["Observed"],
+    reviewArtifacts: [{ ...reviewArtifacts[0], sha256: "0".repeat(64) }],
+  });
+  assert.equal(rejectedBinding.error.code, "REVISION_CONFLICT");
+
+  f.beforeReviewDecision(input => {
+    assert.deepEqual((input as { reviewArtifacts: unknown }).reviewArtifacts, reviewArtifacts);
+    return cliFailure("IO_ERROR", "Fixture declined to save");
+  });
+  await refreshAndReview(true);
+  assert.equal(providerHeads.length, 2);
+  assert.equal((await refreshAndReview()).status, "review");
+  assert.equal(providerHeads.length, 2);
+
+  f.beforeReviewDecision(input => {
+    assert.equal((input as { targetHead: string }).targetHead, current.reviewTargetHead);
+    git("commit", "--allow-empty", "-m", "Advance the target during decision write");
+    return undefined;
+  });
+  await refreshAndReview(true);
+  assert.equal(providerHeads.length, 3);
+  const updated = await refreshAndReview();
+  assert.equal(updated.status, "review");
+  assert.notEqual(updated.reviewTargetHead, current.reviewTargetHead);
+  assert.equal(updated.reviewStagePause.targetHead, updated.reviewTargetHead);
+  assert.equal(providerHeads.length, 3);
+
+  const updatedStage = { ...stage, targetHead: updated.reviewTargetHead };
+  assert.equal((await f.cli(["expert-stage", task.id], { ...updatedStage, state: "running" })).ok, true);
+  assert.equal((await f.cli(["expert-stage", task.id], {
+    ...updatedStage, state: "done", result: "Inspected current target", outputs: { evidence: "Current target verified" },
+  })).ok, true);
+  f.busyDecisions.set("request-changes " + task.id, 1);
+  await refreshAndReview(true);
+  const deferredReuse = readReviewReports(f.folder, f.project).get(task.id)?.pendingDecision;
+  assert.ok(deferredReuse);
+  f.setClock(deferredReuse.retryAfter);
+  await refreshAndReview();
+  assert.equal(providerHeads.length, 3);
+  const { data: returned } = await f.cli(["show", task.id]);
+  assert.equal(returned.status, "in_progress");
+  assert.equal(returned.history.at(-1).action, "request-changes");
+  t.diagnostic("Explicit retry reused the report once the stage was complete for the current target.");
+
+  await writeFile(join(worktree, "evidence.txt"), "Comparison updated\n");
+  mkdirSync(join(worktree, ".tasks", "qa"), { recursive: true });
+  await writeFile(join(worktree, ".tasks", "qa", "source.txt"), "Recorded source evidence\n");
+  const secondPreview = await f.cli(["preview", task.id]);
+  assert.ok(secondPreview.ok, JSON.stringify(secondPreview));
+  const second = await f.cli(["submit", task.id], {
+    token: secondPreview.data.token, message: "test: update comparison", summary: "Updated", checks: ["Compared sources again"],
+    artifacts: [".tasks/qa/source.txt"],
+  });
+  assert.ok(second.ok, JSON.stringify(second));
+  const newSubmission = await refreshAndReview();
+  assert.equal(newSubmission.reviewStagePause, undefined);
+  assert.equal(providerHeads.length, 4);
+  const secondPause = await refreshAndReview();
+  assert.ok(secondPause.reviewStagePause);
+
+  git("commit", "--allow-empty", "-m", "Advance the target before checking a fresh report's evidence");
+  const manifest = join(runtimeLocation(f.project).directory, "artifacts", task.id, "manifest.json");
+  const originalManifest = readJson(manifest) as { source: string; sha256: string }[];
+  assert.equal(originalManifest.length, 1);
+  let firstWriteArtifacts: unknown;
+  f.setReviewer(async ({ targetHead }) => {
+    providerHeads.push(targetHead);
+    const freshStage = { ...stage, revision: secondPause.revision, targetHead };
+    assert.equal((await f.cli(["expert-stage", task.id], { ...freshStage, state: "running" })).ok, true);
+    assert.equal((await f.cli(["expert-stage", task.id], {
+      ...freshStage, state: "done", result: "Verified the evidence", outputs: { evidence: "Source inspected" },
+    })).ok, true);
+    f.beforeReviewDecision(input => {
+      firstWriteArtifacts = JSON.stringify((input as { reviewArtifacts?: unknown }).reviewArtifacts);
+      writeJson(manifest, [{ ...originalManifest[0], sha256: "0".repeat(64) }]);
+      return undefined;
+    });
+    return { summary: "Evidence reviewed", findings: [], needsHuman: false, evidence: ["Source inspected"] };
+  });
+  try {
+    await refreshAndReview(true);
+    assert.equal(providerHeads.length, 5);
+    assert.equal(firstWriteArtifacts, JSON.stringify(reviewArtifacts));
+    const { data: rejectedFresh } = await f.cli(["review", task.id, "--compact"]);
+    assert.equal(rejectedFresh.reviewerApproval, undefined);
+    assert.ok(rejectedFresh.reviewStagePause);
+    assert.equal(rejectedFresh.artifacts.some(({ sha256 }: { sha256: string }) => sha256 === originalManifest[0].sha256), false);
+  } finally {
+    writeJson(manifest, originalManifest);
+  }
+  const { data: restored } = await f.cli(["review", task.id, "--compact"]);
+  assert.equal(restored.artifacts[0].sha256, originalManifest[0].sha256);
+
+  const edited = await f.cli(["update", task.id], {
+    revision: secondPause.revision, actor: "user", criteria: ["Verify the original and updated sources"],
+    note: "Check both sources",
+  });
+  assert.ok(edited.ok, JSON.stringify(edited));
+  const newRequirements = await refreshAndReview();
+  assert.equal(newRequirements.status, "ready");
+  assert.equal(newRequirements.reviewStagePause, undefined);
+  assert.equal(providerHeads.length, 5);
 });
 
 test("an unfinished independent review keeps the submission and releases the manager to return it", { timeout: 60_000 }, async t => {

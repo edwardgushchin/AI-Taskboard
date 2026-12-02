@@ -1149,7 +1149,11 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
     return;
   }
   const review = frame.reviewingTasks?.[task.id];
-  const routingRetry = frame.routingRetries?.[task.id];
+  const stagePause = boardTask?.reviewStagePause;
+  const routingRetry = frame.routingRetries?.[task.id] ?? (stagePause && {
+    reason: t("ui.review_waiting_for_stages", { stages: stagePause.missingStages.map(stage => stage.title).join(", ") }),
+    exhausted: true,
+  });
   const label = review === "reviewer" ? t("ui.reviewer_is_reviewing_d6afb5da") :
     review === "manager" ? t("ui.project_manager_is_reviewing_730137f9") :
     frame.runningTasks?.includes(task.id) ? t("ui.agent_is_working_28ccd334") : "";
@@ -1168,7 +1172,7 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
     const waitsForExecutor = frame.waitingTasks?.includes(task.id);
     const reviewerSlotLabel = "ui.waiting_for_a_reviewer_slot_8918dd95";
     let status = "";
-    if (repair && !(hybridReview && repair.phase === "checking" && !task.reviewApproved)) {
+    if (repair && !stagePause && !(hybridReview && repair.phase === "checking" && !task.reviewApproved)) {
       status = acceptanceRepairStatus(repair);
     } else if (boardTask?.acceptanceWaitUnchanged === true) {
       status = t("ui.acceptance_wait_local_changes");
@@ -1296,7 +1300,7 @@ function cardSignature(task, cover) {
     frame.runningTasks?.includes(task.id) ?? false, frame.waitingTasks?.includes(task.id) ?? false,
     frame.reviewingTasks?.[task.id], frame.waitingReviewTasks?.includes(task.id), frame.routingRetries?.[task.id],
     frame.budgetPausedTasks?.includes(task.id), task.status, task.mergeRepair, task.acceptanceRepair,
-    task.acceptanceWaitUnchanged, task.expertPlanPending, task.expertPlanMissing, Boolean(task.codexThreadId),
+    task.acceptanceWaitUnchanged, task.expertPlanPending, task.expertPlanMissing, task.reviewStagePause, Boolean(task.codexThreadId),
     task.reviewModeOverride?.mode ?? frame.board?.settings.reviewMode, task.reviewApproved,
     task.unfinishedDependencies, task.blocked, task.subtasks?.map(entry => entry.done),
     task.attachments?.length, task.priority, task.dueDate, task.milestone, task.schedule, task.questionAudience,
