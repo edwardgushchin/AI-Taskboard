@@ -1251,6 +1251,8 @@
   "errors.cd213f864bc044f8": "Impossibile leggere la configurazione dello strumento del provider. Controlla la versione connessa, l'account e la policy.",
   "errors.5d60aa1c05ec18fe": "Il provider non ha segnalato la configurazione MCP della scheda locale.",
   "errors.70cb5752ef710ae3": "Uno strumento assegnato non è disponibile nella configurazione o nel criterio corrente del provider. Chiedi al manager di rivedere il compito.",
+  "errors.provider_discovery_check": "{p1} non è riuscito prima di turn/start ({p2}, tentativo {p3}). L’accesso agli strumenti non è stato confermato.",
+  "errors.provider_required_tools": "Gli strumenti ai_taskboard richiesti non sono stati inizializzati ({p1}).",
   "errors.23eed70eb253ff47": "Il rilevamento dello strumento del provider non è supportato o non è riuscito. Nessun accesso allo strumento è stato confermato.",
   "errors.c0ec9d6ab53ab3e1": "Gli strumenti della scheda locale non sono stati inizializzati.",
   "errors.833145bc980bc62a": "Uno strumento assegnato non è riuscito a individuare o autorizzare il provider all'avvio. Nessun accesso allo strumento è stato confermato.",

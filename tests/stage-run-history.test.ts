@@ -180,7 +180,7 @@ test("compaction retries after uncertain ownership, a busy snapshot and an inter
   writeFileSync(runtime, JSON.stringify([uncertainTurn]));
   await compactStageRunHistory(project);
   assert.ok(existsSync(source));
-  assert.equal(existsSync(scratch), false);
+  assert.equal(readFileSync(scratch, "utf8"), "partial");
   assert.deepEqual(readStageRunHistory(project, id), history);
   writeFileSync(runtime, "[]");
   await withRuntimeLock(board, () => compactStageRunHistory(project), 0);

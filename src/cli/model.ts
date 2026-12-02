@@ -54,6 +54,22 @@ export function registerTags(tags: BoardTag[], names: string[]): string[] {
   return [...assigned];
 }
 
+const translatedManagerTags = new Map([
+  ["performance", "производительность"],
+  ["tests", "автоматические тесты"],
+]);
+
+export function registerTaskTags(catalog: BoardTag[], names: string[], input: Record<string, unknown>): string[] {
+  if (input.actor !== "manager") return registerTags(catalog, names);
+  const exact = new Set((input.exactTags === undefined ? [] : strings(input.exactTags, "exactTags")).map(tagKey));
+  const existing = new Set(catalog.map(tag => tagKey(tag.name)));
+  return registerTags(catalog, names.map(name => {
+    const key = tagKey(name);
+    const canonical = translatedManagerTags.get(key);
+    return canonical && !exact.has(key) && existing.has(canonical) ? canonical : name;
+  }));
+}
+
 export interface Attachment {
   name: string;
   file: string;
@@ -111,6 +127,7 @@ export interface RunActivity {
 
 export interface TaskEvent {
   managerRequestId?: string;
+  providerDiscovery?: { method: "mcpServerStatus/list"; reason: string; attempt: 1 | 2 };
   ownerQuestion?: true;
   ownerBriefSource?: number;
   submissionBrief?: Pick<Task, "title" | "description" | "criteria">;

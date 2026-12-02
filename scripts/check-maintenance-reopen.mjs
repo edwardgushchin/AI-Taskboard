@@ -2,9 +2,9 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { electronCheck } from "./electron-check.mjs";
@@ -12,40 +12,65 @@ import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-dra
 import { withRuntimeLock } from "../src/cli/storage.ts";
 import { registerRuntime, runtimeEntries } from "../src/desktop/board-runtime.ts";
 
+const reportName = "maintenance-reopen-check.txt";
+const reportOption = process.argv.indexOf("--artifacts", 2);
+if (!process.versions.electron && reportOption >= 0) {
+  const output = process.argv[reportOption + 1];
+  if (output && !output.startsWith("--")) {
+    const folder = resolve(output);
+    mkdirSync(folder, { recursive: true });
+    const report = join(folder, reportName);
+    writeFileSync(report, `Started wrapper PID ${process.pid} at ${new Date().toISOString()}\n`);
+    process.once("exit", code => {
+      if (code) appendFileSync(report, `Wrapper PID ${process.pid} exited with code ${code}${code === 124 ? " (timeout)" : ""} at ${new Date().toISOString()}\n`);
+    });
+  }
+}
+
+const fixtureTitles = { old: "Historical dirty", fresh: "New dirty", clean: "Clean control" };
+const phases = [...Object.keys(fixtureTitles), "initial", "restart"];
 const { scratch, artifacts } = await electronCheck(import.meta.url, "maintenance-reopen", 180_000,
-  [["initial"], ["restart"]]);
-const restart = process.argv.at(-1) === "restart";
+  phases.map(phase => [phase]));
+const phase = process.argv.at(-1);
+const restart = phase === "restart";
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow } = require("electron");
-const { transformSync } = require("esbuild");
+const { build, stop, transformSync } = require("esbuild");
 const project = join(scratch, "board");
 const queuePath = join(project, ".tasks", "maintenance.json");
 const manifestPath = join(scratch, "fixtures.json");
 const callsPath = join(scratch, "calls.json");
-const report = join(artifacts, "maintenance-reopen-check.txt");
-const cliEntry = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
-const lines = [];
+const report = join(artifacts, reportName);
+const cliEntry = join(scratch, "cli", "main.mjs");
+function checkpoint(step) {
+  appendFileSync(report, `${new Date().toISOString()} ${phase} PID ${process.pid} ${step}\n`);
+}
+checkpoint("entered Electron phase");
 const pass = text => {
-  lines.push("PASS " + text);
-  console.log(lines.at(-1));
+  checkpoint("PASS " + text);
+  console.log("PASS " + text);
 };
 const readQueue = () => JSON.parse(readFileSync(queuePath, "utf8"));
 const readCalls = () => JSON.parse(readFileSync(callsPath, "utf8"));
 const count = id => readCalls().filter(call => call === id + ":cleanup").length;
 function cli(args, input) {
+  checkpoint("starting CLI " + args.join(" "));
   const result = JSON.parse(execFileSync(process.env.TASKBOARD_CHECK_NODE,
     ["--disable-warning=ExperimentalWarning", cliEntry, "--project", project, "--json", ...args,
       ...(input === undefined ? [] : ["--stdin"])],
     { cwd: scratch, windowsHide: true, encoding: "utf8", input: input === undefined ? undefined : JSON.stringify(input) }));
   assert.equal(result.ok, true, JSON.stringify(result));
+  checkpoint("completed CLI " + args.join(" "));
   return result.data;
 }
 const git = (...args) => execFileSync("git", args, { cwd: project, windowsHide: true, encoding: "utf8" }).trim();
 async function waitFor(probe, label) {
+  checkpoint("waiting for " + label);
   const deadline = Date.now() + 30_000;
   while (Date.now() < deadline) {
     const value = await probe();
     if (value) {
+      checkpoint("observed " + label);
       return value;
     }
     await delay(100);
@@ -88,12 +113,16 @@ function accepted(title) {
   const done = cli(["accept", task.id], { revision: task.revision });
   assert.equal(done.status, "done");
   writeFileSync(join(worktree, "source.txt"), "user edit\n");
-  due();
-  cli(["maintain"]);
   return { id: task.id, worktree, accepted: readFileSync(join(project, task.id + ".txt"), "utf8") };
 }
 
 process.env.GIT_CEILING_DIRECTORIES = scratch;
+process.env.GIT_CONFIG_NOSYSTEM = "1";
+process.env.GIT_CONFIG_GLOBAL = process.platform === "win32" ? "NUL" : "/dev/null";
+const localTemp = join(scratch, "Local", "Temp");
+mkdirSync(localTemp, { recursive: true });
+Object.assign(process.env, { TMPDIR: localTemp, TEMP: localTemp, TMP: localTemp, LOCALAPPDATA: dirname(localTemp) });
+app.setPath("temp", localTemp);
 app.setPath("userData", join(scratch, "profile"));
 app.setPath("appData", join(scratch, "app-data"));
 app.requestSingleInstanceLock = () => true;
@@ -102,7 +131,15 @@ process.argv.push("--project", project);
 
 void (async () => {
   try {
-    if (!restart) {
+    if (phase === "old") {
+      checkpoint("building fixture CLI");
+      symlinkSync(fileURLToPath(new URL("../src/experts/", import.meta.url)), join(scratch, "experts"),
+        process.platform === "win32" ? "junction" : "dir");
+      await build({
+        entryPoints: [fileURLToPath(new URL("../src/cli/main.ts", import.meta.url))], outfile: cliEntry,
+        platform: "node", target: "node24", format: "esm", bundle: true,
+        banner: { js: 'import { createRequire as setupRequire } from "node:module"; const require = setupRequire(import.meta.url);' },
+      }).finally(stop);
       mkdirSync(project);
       git("init", "--initial-branch=main");
       git("config", "user.name", "Maintenance Fixture");
@@ -114,8 +151,22 @@ void (async () => {
       git("commit", "-m", "chore: fixture baseline");
       cli(["init"]);
       cli(["settings"], { autoMode: false, reviewMode: "human", taskLimits: { reviewer: 1 } });
-      const fixtures = { old: accepted("Historical dirty"), fresh: accepted("New dirty"), clean: accepted("Clean control") };
+      const modules = dirname(dirname(require.resolve("electron/package.json")));
+      symlinkSync(modules, join(scratch, "node_modules"), process.platform === "win32" ? "junction" : "dir");
+    }
+    const fixtures = existsSync(manifestPath) ? JSON.parse(readFileSync(manifestPath, "utf8")) : {};
+    if (Object.hasOwn(fixtureTitles, phase)) {
+      fixtures[phase] = accepted(fixtureTitles[phase]);
+      writeFileSync(manifestPath, JSON.stringify(fixtures));
+      checkpoint("prepared accepted worktree " + fixtures[phase].id);
+      app.exit(0);
+      return;
+    }
+    if (!restart) {
+      due();
+      cli(["maintain"]);
       const jobs = readQueue();
+      assert.deepEqual(jobs.map(job => job.task).sort(), Object.values(fixtures).map(fixture => fixture.id).sort());
       for (const job of jobs) {
         if (job.task === fixtures.old.id) {
           job.attempts = 59;
@@ -126,12 +177,8 @@ void (async () => {
         job.retryAt = 0;
       }
       writeFileSync(queuePath, JSON.stringify(jobs));
-      writeFileSync(manifestPath, JSON.stringify(fixtures));
       writeFileSync(callsPath, "[]");
-      const modules = dirname(dirname(require.resolve("electron/package.json")));
-      symlinkSync(modules, join(scratch, "node_modules"), process.platform === "win32" ? "junction" : "dir");
     }
-    const fixtures = JSON.parse(readFileSync(manifestPath, "utf8"));
     globalThis.maintenanceProvider = async (_profile, cwd, prompt, _images, _action, _tools, instructions, _signal, session) => {
       assert.equal(cwd, project);
       const job = instructions.match(/Assigned job: \{"id":"([^"]+)"/);
@@ -241,12 +288,6 @@ void (async () => {
       assert.equal(readFileSync(join(attachmentOwner, "keep.txt"), "utf8"), "owner data\n");
       pass("Temporary fault: launches=3 with persisted release/backoff; fourth attempt excluded, successful maintenance clears fault.");
 
-      cli(["settings"], { reviewMode: "reviewer-human" });
-      const review = submitted("Ordinary independent review");
-      await waitFor(() => readCalls().includes("review:" + review.task.id), "ordinary reviewer used shared slot");
-      await idle();
-      assert.equal(cli(["show", review.task.id]).status, "review");
-      pass("Ordinary independent reviewer ran through the real scheduler with autoMode off and the one shared reviewer slot.");
     } else {
       due();
       cli(["maintain"]);
@@ -255,6 +296,12 @@ void (async () => {
       assert.equal(count(fixtures.old.id), 0);
       assert.equal(count(fixtures.fresh.id), 2);
       pass("Second Electron process, reopened board and two windows: historical total=0, new total=2; unchanged causes add 0.");
+      cli(["settings"], { reviewMode: "reviewer-human" });
+      const review = submitted("Ordinary independent review");
+      await waitFor(() => readCalls().includes("review:" + review.task.id), "ordinary reviewer used shared slot");
+      await idle();
+      assert.equal(cli(["show", review.task.id]).status, "review");
+      pass("Ordinary independent reviewer ran through the real scheduler with autoMode off and the one shared reviewer slot.");
     }
 
     for (const fixture of [fixtures.old, fixtures.fresh]) {
@@ -272,21 +319,23 @@ void (async () => {
     assert.equal(reply.ok, true, JSON.stringify(reply));
     assert.equal(reply.data.answer, "Manager available.");
     pass("Unknown bytes, tracked user edits, accepted results/status and needed branches preserved; shared reviewer slot and manager chat available.");
-    lines.push(`Runtime: Windows=${process.platform}, arch=${process.arch}, Electron=${process.versions.electron}, Chromium=${process.versions.chrome}.`,
-      "Linux/macOS: not run; common queue code uses node:path, node:crypto and existing runtime locks; process/window/packaging behavior unchanged.",
+    const lines = [`Runtime: platform=${process.platform}, arch=${process.arch}, Electron=${process.versions.electron}, Chromium=${process.versions.chrome}.`,
       "Provider calls: " + JSON.stringify(readCalls()), "Final queue: " + JSON.stringify(readQueue()),
-      "Command: node scripts/check-maintenance-reopen.mjs --artifacts .tasks/qa", "Source SHA-256 (UTF-8 text, CRLF normalized to LF):");
+      "Command: node scripts/check-maintenance-reopen.mjs --artifacts .tasks/qa", "Source SHA-256 (UTF-8 text, CRLF normalized to LF):"];
     for (const path of ["src/cli/maintenance-state.ts", "src/cli/maintenance.ts", "src/cli/worktree.ts", "src/desktop/main.ts",
       "scripts/check-maintenance-reopen.mjs", "scripts/electron-check.mjs", "tests/maintenance-state.test.ts", "docs/explanation/architecture.md"]) {
       const text = readFileSync(new URL("../" + path, import.meta.url), "utf8").replaceAll("\r\n", "\n");
       lines.push(createHash("sha256").update(text).digest("hex") + "  " + path);
     }
-    writeFileSync(report, (restart ? readFileSync(report, "utf8") : "") + lines.join("\n") + "\n");
+    appendFileSync(report, lines.join("\n") + "\n");
     app.exit(0);
   } catch (error) {
     console.error(error);
-    const queue = existsSync(queuePath) ? readFileSync(queuePath, "utf8") : "not created";
-    writeFileSync(report, lines.join("\n") + "\nFAIL " + error.stack + "\nQueue: " + queue + "\n");
-    app.exit(1);
+    try {
+      checkpoint("FAIL " + (error.stack ?? String(error)));
+      if (existsSync(queuePath)) checkpoint("Queue: " + readFileSync(queuePath, "utf8"));
+    } finally {
+      app.exit(1);
+    }
   }
 })();

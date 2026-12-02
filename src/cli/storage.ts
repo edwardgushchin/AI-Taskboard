@@ -108,8 +108,9 @@ export function writeAtomic(path: string, contents: string | Uint8Array, beforeR
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25 * (attempt + 1));
       }
     }
-  } finally {
+  } catch (error) {
     removeFile(temporary);
+    throw error;
   }
 }
 

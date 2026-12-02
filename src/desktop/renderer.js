@@ -279,6 +279,26 @@ function projectName() {
   return frame.tabs?.find(tab => tab.path === frame.project)?.name ?? frame.project?.split(/[\\/]/).at(-1);
 }
 
+const gitErrorKeys = {
+  STALE_REPOSITORY: "ui.the_branch_changed_retry_with_its_current_revisi_f09480d6",
+  GIT_WORKTREE_REQUIRED: "ui.open_a_repository_with_a_main_worktree_31b281c4",
+  WORKING_DIRECTORY_UNAVAILABLE: "ui.the_selected_working_directory_is_unavailable_or_43dc81fb",
+  GIT_COMMIT_REQUIRED: "ui.select_a_branch_with_a_commit_first_6f14dd57",
+  GITHUB_UNAVAILABLE: "ui.install_github_cli_gh_and_sign_in_with_gh_auth_l_a1832f3d",
+  GITHUB_CLI_MISSING: "ui.install_github_cli_gh_on_the_host_and_make_it_av_af2f59c3",
+  GITHUB_AUTH_REQUIRED: "ui.github_cli_has_no_usable_login_in_the_host_profi_6912b192",
+  GITHUB_AUTH_STORAGE: "ui.github_cli_cannot_access_the_saved_credential_in_3651b110",
+  GITHUB_AUTH_OVERRIDE: "ui.github_rejected_the_credential_supplied_by_gh_to_45e56c03",
+  GITHUB_AUTH_REJECTED: "ui.github_rejected_the_host_credential_check_whethe_bb325ce4",
+  GITHUB_AUTH_SCOPE: "ui.check_the_credential_permissions_and_your_github_6cf04c8e",
+  GITHUB_RESOURCE_ACCESS: "ui.check_that_the_resource_exists_and_the_current_g_453062ba",
+  GITHUB_RATE_LIMIT: "ui.github_s_api_rate_limit_was_reached_retry_after__38f6e72a",
+  GITHUB_REMOTE_REQUIRED: "ui.use_a_milestone_from_the_github_repository_confi_3adf5b21",
+  GITHUB_MILESTONES_FAILED: "ui.could_not_load_github_milestones_check_your_conn_1a4e6e9b",
+  GITHUB_PUBLISH_FAILED: "ui.github_publication_failed_check_your_connection__39a77538",
+  GITHUB_PUSH_FAILED: "ui.the_repository_and_origin_were_created_but_the_p_c2c2798f",
+};
+
 function boardError(error) {
   if (error.code === "EXPERT_PLAN_STALE") {
     return t("ui.expert_reassessment_waiting");
@@ -303,27 +323,12 @@ function boardError(error) {
   if (error.code === "ARTIFACT_UNAVAILABLE") {
     return t("ui.this_review_file_is_no_longer_available_cce7f583");
   }
-  const gitMessages = {
-    STALE_REPOSITORY: t("ui.the_branch_changed_retry_with_its_current_revisi_f09480d6"),
-    GIT_WORKTREE_REQUIRED: t("ui.open_a_repository_with_a_main_worktree_31b281c4"),
-    WORKING_DIRECTORY_UNAVAILABLE: t("ui.the_selected_working_directory_is_unavailable_or_43dc81fb"),
-    GIT_COMMIT_REQUIRED: t("ui.select_a_branch_with_a_commit_first_6f14dd57"),
-    REMOTE_EXISTS: localization.errorText(error.message),
-    GITHUB_UNAVAILABLE: t("ui.install_github_cli_gh_and_sign_in_with_gh_auth_l_a1832f3d"),
-    GITHUB_CLI_MISSING: t("ui.install_github_cli_gh_on_the_host_and_make_it_av_af2f59c3"),
-    GITHUB_AUTH_REQUIRED: t("ui.github_cli_has_no_usable_login_in_the_host_profi_6912b192"),
-    GITHUB_AUTH_STORAGE: t("ui.github_cli_cannot_access_the_saved_credential_in_3651b110"),
-    GITHUB_AUTH_OVERRIDE: t("ui.github_rejected_the_credential_supplied_by_gh_to_45e56c03"),
-    GITHUB_AUTH_REJECTED: t("ui.github_rejected_the_host_credential_check_whethe_bb325ce4"),
-    GITHUB_AUTH_SCOPE: t("ui.check_the_credential_permissions_and_your_github_6cf04c8e"),
-    GITHUB_RESOURCE_ACCESS: t("ui.check_that_the_resource_exists_and_the_current_g_453062ba"),
-    GITHUB_RATE_LIMIT: t("ui.github_s_api_rate_limit_was_reached_retry_after__38f6e72a"),
-    GITHUB_REMOTE_REQUIRED: t("ui.use_a_milestone_from_the_github_repository_confi_3adf5b21"),
-    GITHUB_MILESTONES_FAILED: t("ui.could_not_load_github_milestones_check_your_conn_1a4e6e9b"),
-    GITHUB_PUBLISH_FAILED: t("ui.github_publication_failed_check_your_connection__39a77538"),
-    GITHUB_PUSH_FAILED: t("ui.the_repository_and_origin_were_created_but_the_p_c2c2798f"),
-  };
-  if (gitMessages[error.code]) return [gitMessages[error.code], error.details?.output].filter(Boolean).join("\n");
+  if (error.code === "REMOTE_EXISTS" && error.message) {
+    return [localization.errorText(error.message), error.details?.output].filter(Boolean).join("\n");
+  }
+  if (Object.hasOwn(gitErrorKeys, error.code)) {
+    return [t(gitErrorKeys[error.code]), error.details?.output].filter(Boolean).join("\n");
+  }
   if (error.code === "DEPENDENCIES_INCOMPLETE") {
     return t("ui.complete_the_dependencies_first_4d0beead") + " " +
       (error.details?.dependencies ?? []).join(", ");
@@ -5799,6 +5804,82 @@ function tagColorInput(value, label) {
   return { control, hex, picker, set };
 }
 
+function renderTagMerge(tags) {
+  const form = element("form", undefined, "tag-merge");
+  const fields = element("fieldset");
+  const choice = key => {
+    const label = element("label");
+    const select = element("select");
+    select.required = true;
+    select.append(new Option(t("tagMerge.choose"), ""));
+    for (const { name } of tags) select.append(new Option(name, name));
+    label.append(element("span", () => t(key)), select);
+    fields.append(label);
+    return select;
+  };
+  fields.append(element("legend", () => t("tagMerge.title")));
+  const source = choice("tagMerge.source");
+  const target = choice("tagMerge.target");
+  const preview = element("button", () => t("tagMerge.preview"), "button");
+  preview.type = "submit";
+  fields.append(preview);
+
+  const confirmation = element("div", undefined, "tag-merge-confirmation");
+  confirmation.hidden = true;
+  const count = element("p");
+  count.setAttribute("role", "status");
+  const cancel = element("button", () => t("tagMerge.cancel"), "button");
+  const confirm = element("button", () => t("tagMerge.confirm"), "button");
+  cancel.type = confirm.type = "button";
+  confirmation.append(count, cancel, confirm);
+  form.append(fields, confirmation);
+  let plan;
+
+  const reset = () => {
+    plan = undefined;
+    confirmation.hidden = true;
+    fields.disabled = false;
+    preview.focus();
+  };
+  const validate = () => {
+    preview.disabled = !source.value || !target.value || source.value === target.value;
+  };
+  source.addEventListener("change", validate);
+  target.addEventListener("change", validate);
+  validate();
+  cancel.addEventListener("click", reset);
+  confirm.addEventListener("click", protect(async () => {
+    if (!plan) return;
+    confirm.disabled = cancel.disabled = true;
+    try {
+      await command("tag-merge", undefined, plan);
+    } finally {
+      confirm.disabled = cancel.disabled = false;
+      if (form.isConnected) reset();
+    }
+  }));
+  const prepare = protect(async () => {
+    if (fields.disabled || preview.disabled) return;
+    fields.disabled = true;
+    const pair = { source: source.value, target: target.value };
+    try {
+      const result = await command("tag-merge-preview", undefined, pair);
+      if (!result || !form.isConnected) return;
+      plan = { ...pair, token: result.token };
+      count.textContent = t("tagMerge.count", { count: result.count });
+      confirmation.hidden = false;
+      cancel.focus();
+    } finally {
+      if (!plan) fields.disabled = false;
+    }
+  });
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    prepare();
+  });
+  return form;
+}
+
 function renderTagSettings(panel) {
   const focusedTag = panel.contains(document.activeElement) ? document.activeElement.dataset.tag : undefined;
   const add = element("form", undefined, "tag-create");
@@ -5821,6 +5902,7 @@ function renderTagSettings(panel) {
   });
   panel.replaceChildren(element("h3", () => t("ui.board_tags_3fd0e833")), add);
   const tags = [...boardTags.values()].sort((a, b) => a.name.localeCompare(b.name));
+  if (tags.length > 1) panel.append(renderTagMerge(tags));
   for (const tag of tags) {
     const row = element("div", undefined, "tag-setting");
     const badge = tagBadge(tag.name, tag.color);
@@ -6595,6 +6677,10 @@ function boardSettings() {
     modelStatus.hidden = !modelStatus.textContent;
   });
   body.append(button(() => t("ui.check_archives_now_511c7ff2"), () => command("archive")));
+  appendTagSettings();
+}
+
+function appendTagSettings() {
   const tags = element("section", undefined, "tag-settings");
   tags.id = "tag-settings";
   renderTagSettings(tags);
@@ -7604,7 +7690,34 @@ sheet.addEventListener("close", () => {
   if (document.activeElement === document.body || sheet.contains(document.activeElement)) focusBeforeSheet?.focus({ preventScroll: true });
   focusBeforeSheet = undefined;
 });
-api.subscribe(update);
+function loadBoardFrames() {
+  let pending;
+  let board;
+  function receive(next) {
+    if (!next.boardUnchanged) board = next.board;
+    const language = next.localization;
+    if ((next.boardUnchanged && !board) || (language && !language.messages && !localization.catalogs[language.locale])) {
+      if (language?.messages) localization.install(language);
+      pending = next;
+      return;
+    }
+    pending = undefined;
+    // Keep the IPC snapshot intact when Git commands update the displayed gitInfo.
+    update(board ? { ...next, board: { ...board } } : next);
+  }
+  api.subscribe(receive);
+  return api.bootstrap().then(initial => {
+    if (!frame.localization && pending) {
+      if (pending.boardUnchanged && pending.project === initial.project) board ??= initial.board;
+      if (initial.localization && !pending.localization?.messages && pending.localization?.locale === initial.localization.locale) {
+        localization.install(initial.localization);
+      }
+      receive(pending);
+    }
+    if (!frame.localization) receive(initial);
+  });
+}
+const initialBoard = loadBoardFrames();
 api.onNotificationSource?.(openNotificationSource);
 api.onChatUpdate(updateChat);
 window.addEventListener("focus", () => {
@@ -7661,8 +7774,7 @@ function receiveAppUpdate(state) {
   if (frame.localization) renderAppUpdate();
 }
 api.onUpdateChanged?.(receiveAppUpdate);
-api.bootstrap().then(initial => {
-  update(initial);
+initialBoard.then(() => {
   return api.updateState?.().then(state => {
     if (!appUpdate) receiveAppUpdate(state);
   });
@@ -7756,6 +7868,7 @@ function manualBoardSettings() {
     }, "primary"));
     if (projectRules) body.append(projectRules);
     else projectRules = appendProjectRules(project);
+    appendTagSettings();
   }
   render();
 }

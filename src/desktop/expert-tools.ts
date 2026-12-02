@@ -318,6 +318,7 @@ export function phaseStageReporter(project: string, phase: "work" | "review", id
       journals.clear();
     },
     verify(args: unknown) { return evidence.verify(args as Record<string, unknown>); },
+    runCommand: evidence.runCommand,
     observe(message: RpcMessage, lead: string | undefined) {
       if (closed) return;
       if (lead) evidence.observe(message, lead);

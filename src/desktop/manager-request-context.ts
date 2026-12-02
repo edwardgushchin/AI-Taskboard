@@ -2,7 +2,7 @@ import type { BoardSettings, ReviewMode } from "../cli/model.ts";
 import { usesIndependentReviewer } from "../cli/model.ts";
 import { isManual, manualContext } from "../cli/manual-board.ts";
 import { autoReviewInstructions, autoReviewReadTools, autoReviewTaskTools, boardInstructions,
-  boardMcpTools, boardTools, manualReviewInstructions } from "./board-actions.ts";
+  boardMcpTools, boardTools, managerTagInstructions, manualReviewInstructions } from "./board-actions.ts";
 import type { BoardMcpTool } from "./board-mcp.ts";
 import { boardReviewModeTool } from "./chat-actions.ts";
 import { goalActionTools } from "./goal-actions.ts";
@@ -128,7 +128,9 @@ export function managerRequestContext({
     "resolve conflicts without changing requirements, run required project checks, then preview and submit with the task CLI. Keep review throughout. " +
     "Regenerate the QA outputs of affected checks at their previous paths. For missing QA outputs from unaffected checks, pass their relative paths in reuseArtifacts to preview, diff pages and submit so the board verifies the saved copies. " +
     "Use block with a reason and condition for failed checks, missing access, or a product decision. Do not accept directly; the board resumes the persisted user request after checked submission. "
-    : reviewIds ? autoReviewInstructions : (isManual(settings) ? manualContext(settings) + "\n" + russianWriting : boardInstructions) + (autoNotice ?
+    : reviewIds ? autoReviewInstructions : (isManual(settings)
+      ? [manualContext(settings), managerTagInstructions, russianWriting].join("\n")
+      : boardInstructions) + (autoNotice ?
     " Handle only the specified expert plans, addressed executor questions, blockers or integration failures in this short run. Do not create or resume a goal. " +
     "Read manager_inbox, handle the specified notices and acknowledge them with manager_ack. Do not retry an unchanged blocker. " +
     "For a merge conflict, organize repair with task_start resolveConflicts:true in the same card and worktree without asking permission to start repair. " +

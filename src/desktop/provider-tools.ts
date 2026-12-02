@@ -1,7 +1,9 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { TaskboardError } from "../cli/model.ts";
 import type { Task } from "../cli/model.ts";
 import { callCli, cliFailure } from "./cli.ts";
 import { computerUseServer, computerUseSurfaces, computerUseSurfaceStatus, computerUseUnavailable } from "./computer-use.ts";
+import { CodexMalformedMessage, CodexQuotaExceeded, CodexRpcRejection } from "./codex-rpc.ts";
 
 export type ProviderRequest = <T>(method: string, params: object) => Promise<T>;
 type ServerConfig = { enabled?: boolean; required?: boolean; enabled_tools?: string[]; disabled_tools?: string[];
@@ -13,16 +15,22 @@ export interface ProviderTool {
   unavailableSurfaces?: { url: string; code: string; reason: string }[];
 }
 
-async function pages<T>(request: ProviderRequest, method: string, params: object): Promise<T[]> {
+class InvalidProviderPage extends Error {}
+
+async function pages<T>(request: ProviderRequest, method: string, params: object, signal?: AbortSignal): Promise<T[]> {
   const result: T[] = [];
   const seen = new Set<string>();
   let cursor: string | undefined;
   do {
+    signal?.throwIfAborted();
     const page = await request<{ data: T[]; nextCursor?: string | null }>(method, { ...params, ...(cursor ? { cursor } : {}) });
-    if (!Array.isArray(page.data)) throw new Error("Unsupported provider response");
-    result.push(...page.data);
+    if (!Array.isArray(page?.data) || (page.nextCursor != null && typeof page.nextCursor !== "string")) {
+      throw new InvalidProviderPage("invalid response page");
+    }
+    if (!cursor && !page.nextCursor) return page.data;
+    for (const row of page.data) result.push(row);
     cursor = page.nextCursor ?? undefined;
-    if (cursor && seen.has(cursor)) throw new Error("Repeated provider cursor");
+    if (cursor && seen.has(cursor)) throw new InvalidProviderPage("repeated pagination cursor");
     if (cursor) seen.add(cursor);
   } while (cursor);
   return result;
@@ -136,14 +144,57 @@ export async function executorToolConfig(request: ProviderRequest, cwd: string, 
   return { mcp_servers: withoutNulls(selected) as Record<string, ServerConfig>, features: { apps: false } };
 }
 
-export async function verifyExecutorTools(request: ProviderRequest, threadId: string, grants: Task["toolGrants"], requiredBoardTools: string[] = []) {
-  const rows = await pages<ServerStatus>(request, "mcpServerStatus/list", { threadId, detail: "toolsAndAuthOnly" })
-    .catch(() => { throw new TaskboardError("PROVIDER_TOOLS_UNAVAILABLE", "Provider tool discovery is unsupported or failed. No tool access was confirmed."); });
+function discoveryFailure(error: unknown) {
+  if (error instanceof InvalidProviderPage) return error.message;
+  if (error instanceof CodexMalformedMessage) return "invalid JSON from App Server";
+  if (error instanceof CodexQuotaExceeded) return "provider quota exhausted";
+  if (error instanceof CodexRpcRejection) {
+    if (error.rpcCode === -32601) return "method not supported (RPC -32601)";
+    if (error.rpcCode === -32001) return "server overloaded (RPC -32001)";
+    return error.rpcCode === undefined ? "request rejected" : "request rejected (RPC " + error.rpcCode + ")";
+  }
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  if (code === "CODEX_START_TIMEOUT") return "executor startup deadline expired";
+  if (code === "CODEX_PROCESS_CLOSED") return "App Server process closed";
+  if (code && ["ETIMEDOUT", "EAGAIN", "ECONNRESET", "EPIPE", "ECONNREFUSED", "EACCES", "EPERM"].includes(code)) return code;
+  return "request failed without a recognized provider code";
+}
+
+async function executorServers(request: ProviderRequest, threadId: string, signal?: AbortSignal) {
+  const method = "mcpServerStatus/list";
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const rows = await pages<ServerStatus>(request, method, { threadId, detail: "toolsAndAuthOnly" }, signal);
+      signal?.throwIfAborted();
+      if (rows.some(row => !row || typeof row.name !== "string" || !row.tools || typeof row.tools !== "object" || Array.isArray(row.tools))) {
+        throw new InvalidProviderPage("invalid server tools in response");
+      }
+      return rows;
+    } catch (error) {
+      signal?.throwIfAborted();
+      const reason = discoveryFailure(error);
+      const retryable = (error instanceof CodexRpcRejection && !(error instanceof CodexQuotaExceeded) && error.rpcCode === -32001) ||
+        reason === "ETIMEDOUT" || reason === "EAGAIN";
+      if (!retryable || attempt === 2) {
+        throw new TaskboardError("PROVIDER_TOOLS_UNAVAILABLE",
+          method + " failed before turn/start (" + reason + ", attempt " + attempt + "). No tool access was confirmed.",
+          { method, reason, attempt });
+      }
+      // Re-read every page in this thread. A partial inventory cannot authorize a tool.
+      await delay(150 + Math.floor(Math.random() * 100), undefined, { signal });
+    }
+  }
+}
+
+export async function verifyExecutorTools(request: ProviderRequest, threadId: string, grants: Task["toolGrants"],
+  requiredBoardTools: string[] = [], signal?: AbortSignal) {
+  const rows = await executorServers(request, threadId, signal);
   const board = rows.find(row => row.name === "ai_taskboard" && !row.toolsError && Object.keys(row.tools).length);
   if (!board) {
     throw new TaskboardError("PROVIDER_TOOLS_UNAVAILABLE", "Local board tools did not initialize.");
   }
-  if (requiredBoardTools.some(name => !Object.hasOwn(board.tools, name))) throw new TaskboardError("PROVIDER_TOOLS_UNAVAILABLE", "Required recurring executor tools did not initialize.");
+  const missing = requiredBoardTools.filter(name => !Object.hasOwn(board.tools, name));
+  if (missing.length) throw new TaskboardError("PROVIDER_TOOLS_UNAVAILABLE", "Required ai_taskboard tools did not initialize (" + missing.join(", ") + ").");
   for (const grant of grants ?? []) {
     const row = rows.find(entry => entry.name === grant.server);
     if (row?.authStatus === "notLoggedIn") {

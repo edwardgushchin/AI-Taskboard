@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import childProcess, { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
+import fs from "node:fs";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
@@ -13,7 +14,7 @@ import { test } from "node:test";
 import type { TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { nextScheduledRun, record } from "../src/cli/model.ts";
-import { locateBoard, onBoard } from "../src/cli/storage.ts";
+import { locateBoard, onBoard, writeAtomic } from "../src/cli/storage.ts";
 import { writeBoardProjectRules } from "../src/cli/board-agents.ts";
 import { applyDesktopAcceptance } from "../src/cli/acceptance.ts";
 import { restoreChangesOnStart, saveLocalChanges, inspectLocalChanges } from "../src/cli/saved-changes.ts";
@@ -64,6 +65,26 @@ function fixture(t: TestContext, repository = false): string {
   }
   return root;
 }
+
+test("atomic writes remove only an unpublished temporary file", t => {
+  const root = fixture(t);
+  const target = join(root, "state.json");
+  const unlink = t.mock.method(fs, "unlinkSync");
+  syncBuiltinESMExports();
+  try {
+    writeAtomic(target, "first");
+    writeAtomic(target, "second");
+    assert.equal(unlink.mock.callCount(), 0);
+    const interrupted = new Error("interrupted before replacement");
+    assert.throws(() => writeAtomic(target, "partial", () => { throw interrupted; }), error => error === interrupted);
+    assert.equal(unlink.mock.callCount(), 1);
+    assert.deepEqual(fs.readdirSync(root), ["state.json"]);
+    assert.equal(readFileSync(target, "utf8"), "second");
+  } finally {
+    unlink.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
 
 function approveFixture(root: string, args: string[], input?: unknown) {
   confirmFixtureDraft(root, args[1]);
@@ -3096,6 +3117,100 @@ test("the board tag catalog migrates older tasks and shares names and colors acr
   assert.equal(readFileSync(indexPath, "utf8"), legacyCatalog);
   cli(root, ["tag", "set"], { name, color: "#12AB34" });
   assert.deepEqual(JSON.parse(readFileSync(indexPath, "utf8")).tags, migrated);
+});
+
+test("manager tags reuse exactly the known Russian names and preserve explicit names", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const tags = ["Performance", "Tests", "Codex", "storage"];
+  const english = cli(root, ["create"], plannedDraft({ title: "English board", actor: "manager", tags }));
+  assert.deepEqual(english.tags, tags);
+  for (const name of ["Производительность", "Автоматические тесты"]) {
+    cli(root, ["tag", "ensure"], { name, color: "#123456" });
+  }
+  const created = cli(root, ["create"], plannedDraft({
+    title: "Russian catalog",
+    actor: "manager",
+    tags: [...tags, "автоматические тесты"],
+  }));
+  assert.deepEqual(created.tags, ["Производительность", "Автоматические тесты", "Codex", "storage"]);
+  const updated = cli(root, ["update", created.id], {
+    actor: "manager",
+    revision: created.revision,
+    tags,
+    exactTags: ["Tests"],
+    note: "Keep the owner's exact name.",
+  });
+  assert.deepEqual(updated.tags, ["Производительность", "Tests", "Codex", "storage"]);
+  const manual = cli(root, ["create"], { title: "Explicit UI assignment", actor: "user", tags });
+  assert.deepEqual(manual.tags, tags);
+
+  const ordinary = fixture(t);
+  cli(ordinary, ["init"], { boardType: "manual" });
+  cli(ordinary, ["tag", "ensure"], { name: "Автоматические тесты", color: "#123456" });
+  // Omit the agent plan injected by the fixture, and let the board choose its default column.
+  const item = cli(ordinary, ["create"], {
+    title: "Manual board",
+    actor: "manager",
+    tags: ["Tests"],
+    initialStatus: undefined,
+  });
+  assert.deepEqual(item.tags, ["Автоматические тесты"]);
+  const edited = cli(ordinary, ["update", item.id], {
+    revision: item.revision,
+    actor: "manager",
+    tags: ["Tests", "Runtime"],
+  });
+  assert.deepEqual(edited.tags, ["Автоматические тесты", "Runtime"]);
+  assert.equal(edited.status, item.status);
+});
+
+test("tag merge preview protects board scope and revisions and updates persisted filters", t => {
+  const root = fixture(t);
+  const other = fixture(t);
+  const pair = { source: "tests", target: "Автотесты" };
+  for (const board of [root, other]) {
+    cli(board, ["init"]);
+    cli(board, ["tag", "ensure"], { name: pair.target, color: "#123456" });
+    cli(board, ["tag", "ensure"], { name: pair.source, color: "#ABCDEF" });
+  }
+  const foreign = cli(other, ["tag", "merge-preview"], pair);
+  assert.equal(foreign.count, 0);
+  cli(root, ["tag", "merge"], { ...pair, token: foreign.token }, "REVISION_CONFLICT");
+  cli(root, ["tag", "merge-preview"], { ...pair, target: " TESTS " }, "INVALID_INPUT");
+  const draft = cli(root, ["create"], { title: "Both tags", tags: [pair.source, pair.target, "Codex"] });
+  const archived = cli(root, ["create"], { title: "Archived", tags: [pair.source] });
+  cli(root, ["cancel", archived.id], { reason: "Archive fixture" });
+  cli(root, ["archive", "cancelled"]);
+  const cancelled = cli(root, ["create"], { title: "Cancelled", tags: [pair.source] });
+  const closed = cli(root, ["cancel", cancelled.id], { reason: "Keep on board" });
+
+  const before = cli(root, ["list"]);
+  const preview = cli(root, ["tag", "merge-preview"], pair);
+  assert.equal(preview.count, 3);
+  assert.deepEqual(cli(root, ["list"]), before);
+  cli(root, ["tag", "merge"], { ...pair, token: foreign.token }, "REVISION_CONFLICT");
+
+  cli(root, ["update", draft.id], { revision: draft.revision, tags: [...draft.tags, "CLI"] });
+  cli(root, ["tag", "merge"], { ...pair, token: preview.token }, "REVISION_CONFLICT");
+  assert.equal(cli(root, ["list", "--tag", pair.source]).tasks.length, 2);
+  const current = cli(root, ["tag", "merge-preview"], pair);
+  assert.deepEqual(cli(root, ["tag", "merge"], { ...pair, token: current.token }), { count: 3 });
+  cli(root, ["tag", "merge"], { ...pair, token: current.token }, "INVALID_INPUT");
+
+  const result = cli(root, ["list", "--tag", pair.target]);
+  assert.deepEqual(result.tags.find((tag: { name: string }) => tag.name === pair.target), {
+    name: pair.target,
+    color: "#123456",
+  });
+  assert.ok(!result.tags.some((tag: { name: string }) => tag.name === pair.source));
+  assert.deepEqual(result.tasks.find((task: Task) => task.id === draft.id).tags, [pair.target, "Codex", "CLI"]);
+  assert.deepEqual(cli(root, ["show", archived.id]).tags, [pair.target]);
+  assert.equal(cli(root, ["show", cancelled.id]).closedAt, closed.closedAt);
+  assert.deepEqual(cli(root, ["list", "--archived", "--tag", pair.target]).archived[0].tags, [pair.target]);
+  assert.deepEqual(cli(root, ["list", "--archived", "--tag", pair.source]).archived, []);
+  assert.deepEqual(cli(root, ["list", "--tag", pair.source]).tasks, []);
+  assert.deepEqual(cli(other, ["tag", "merge-preview"], pair), foreign);
 });
 
 for (const legacyRoot of [".taskboard-worktrees", ".tasks/worktrees"]) test("worktree migration preserves files, isolates siblings and supports cleanup: " + legacyRoot, t => {

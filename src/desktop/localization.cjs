@@ -2,6 +2,7 @@
   const names = { en: "English", es: "Español", de: "Deutsch", ja: "日本語", fr: "Français", pt: "Português", ru: "Русский", it: "Italiano", nl: "Nederlands", pl: "Polski" };
   const catalogs = typeof module === "object" ? Object.fromEntries(Object.keys(names).map(id => [id, require("./locales/" + id + ".json")])) : {};
   let locale = "en", preference = "system";
+  let errorRules;
   function resolve(preferred = []) {
     for (const value of preferred) {
       try { const base = new Intl.Locale(String(value).replaceAll("_", "-")).language; if (Object.hasOwn(names, base)) return base; } catch {}
@@ -13,8 +14,12 @@
     preference = value; locale = value === "system" ? resolve(preferred) : value;
   }
   function install(state) {
+    if (state.messages) {
+      if (typeof module !== "object" && locale !== "en" && locale !== state.locale) delete catalogs[locale];
+      catalogs.en = state.english; catalogs[state.locale] = state.messages;
+      errorRules = undefined;
+    }
     locale = state.locale; preference = state.preference;
-    catalogs.en = state.english; catalogs[locale] = state.messages;
   }
   function state() { return { locale, preference, messages: catalogs[locale], english: catalogs.en }; }
   function text(key, parameters = {}, language = locale) {
@@ -26,17 +31,38 @@
       return typeof parameters[name] === "number" ? new Intl.NumberFormat(language).format(parameters[name]) : String(parameters[name]);
     });
   }
-  function errorText(message) {
-    if (typeof message !== "string") return message;
+  function buildErrorRules() {
+    const rules = [];
+    let literals;
     for (const [key, value] of Object.entries(catalogs.en ?? {})) {
       if (!key.startsWith("errors.") || typeof value !== "string") continue;
+      // A pattern can also match a later literal. Keep contiguous literals together in catalog order.
+      if (!/\{p\d+\}/.test(value)) {
+        if (!literals) { literals = new Map(); rules.push(literals); }
+        if (!literals.has(value)) literals.set(value, key);
+        continue;
+      }
+      literals = undefined;
       const names = [];
       const pattern = value.split(/(\{p\d+\})/).map(part => {
         if (/^\{p\d+\}$/.test(part)) { names.push(part.slice(1, -1)); return "([\\s\\S]*?)"; }
         return part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       }).join("");
-      const match = new RegExp("^" + pattern + "$", "u").exec(message);
-      if (match) return text(key, Object.fromEntries(names.map((name, index) => [name, match[index + 1]])));
+      rules.push({ key, names, pattern: new RegExp("^" + pattern + "$", "u") });
+    }
+    return rules;
+  }
+  function errorText(message) {
+    if (typeof message !== "string") return message;
+    errorRules ??= buildErrorRules();
+    for (const rule of errorRules) {
+      if (rule instanceof Map) {
+        const key = rule.get(message);
+        if (key) return text(key);
+      } else {
+        const match = rule.pattern.exec(message);
+        if (match) return text(rule.key, Object.fromEntries(rule.names.map((name, index) => [name, match[index + 1]])));
+      }
     }
     return message;
   }

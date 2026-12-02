@@ -31,9 +31,10 @@ import type { IpcMainInvokeEvent, MessageBoxOptions } from "electron";
 import { showServerBoards } from "./server-boards.ts";
 import { hash, randomUUID } from "node:crypto";
 import { serialize } from "node:v8";
+import { isDeepStrictEqual } from "node:util";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
-import { lstat, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { lstat, writeFile } from "node:fs/promises";
+import { createAttachmentScratch, recoverAttachmentScratch, removeAttachmentScratch } from "./attachment-scratch.ts";
 import { basename, dirname, extname, join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -149,6 +150,8 @@ interface WindowState {
   restoring: boolean;
   restoredActive?: ProjectTab;
   lastFrame?: Buffer;
+  lastSentLocale?: string;
+  lastBoard?: WeakRef<Board>;
 }
 
 interface BoardWatch {
@@ -157,6 +160,7 @@ interface BoardWatch {
   managerUsageMtime?: number;
   usageRecovery?: { nextAt: number; cursor: number; running: boolean; retryAt: Map<string, number> };
   nextStageHistoryCompaction?: number;
+  stageScratchInspected?: boolean;
   lastBudget?: string;
   unreadMigration?: AbortController;
   unreadMigrationNeeded?: boolean;
@@ -203,6 +207,8 @@ const commands = new Map<string, string[]>([
   ["archive-cancelled", ["archive", "cancelled"]],
   ["tag-color", ["tag", "set"]],
   ["tag-create", ["tag", "ensure"]],
+  ["tag-merge-preview", ["tag", "merge-preview"]],
+  ["tag-merge", ["tag", "merge"]],
   ["tag-assign", ["tag", "assign"]],
   ["milestones", ["milestones"]], ["milestone", ["milestone"]],
 ]);
@@ -294,12 +300,16 @@ function loadTheme(): void {
   nativeTheme.themeSource = themes[theme][1];
 }
 
+function windowForFrame(event: IpcMainInvokeEvent): WindowState | undefined {
+  if (event.sender.isDestroyed()) return;
+  const frame = event.senderFrame;
+  if (!frame || frame !== event.sender.mainFrame || frame.url !== html.href) return;
+  return windowStates.get(event.sender.id);
+}
+
 function stateOf(event: IpcMainInvokeEvent): ProjectTab {
-  const state = windowStates.get(event.sender.id);
-  if (!state || !event.senderFrame || event.senderFrame !== event.sender.mainFrame ||
-      event.senderFrame.url !== html.href) {
-    throw new Error("Unexpected application frame.");
-  }
+  const state = windowForFrame(event);
+  if (!state) throw new Error("Unexpected application frame.");
   return state.active;
 }
 
@@ -603,15 +613,31 @@ function send(state: ProjectTab): void {
       // in the full frame so controls still change when those states change.
       const budget = next.dailyBudget;
       const common = next.commonBudget;
+      const { locale, preference } = next.localization;
+      const language = { locale, preference };
+      const previousBoard = owner.lastBoard?.deref();
+      // Watch snapshots are replaced as a whole, including after reconnection.
+      const boardChanged = next.board !== previousBoard &&
+        (!next.board || !previousBoard || next.board.project !== previousBoard.project || !isDeepStrictEqual(next.board, previousBoard));
       const serialized = serialize({
         ...next,
+        board: Boolean(next.board),
+        localization: language,
         dailyBudget: budget && { limit: budget.limit, resetsAt: budget.resetsAt, reason: budget.reason },
         commonBudget: common && { limit: common.limit, resetsAt: common.resetsAt, reason: common.reason },
       });
-      if (!owner.lastFrame?.equals(serialized)) {
-        contents.send("board:changed", next);
+      const changed = boardChanged || !owner.lastFrame?.equals(serialized);
+      if (changed) {
+        const needsCatalogs = !owner.lastFrame || owner.lastSentLocale !== locale;
+        const reuseBoard = owner.lastFrame && next.board && !boardChanged;
+        contents.send("board:changed", {
+          ...next, localization: needsCatalogs ? next.localization : language,
+          ...(reuseBoard ? { board: undefined, boardUnchanged: true } : {}),
+        });
+        owner.lastSentLocale = locale;
         owner.lastFrame = serialized;
       }
+      if (previousBoard !== next.board) owner.lastBoard = next.board ? new WeakRef(next.board) : undefined;
     }
     state.window.setTitle(state.project ? basename(state.project) + " · AI Taskboard" : "AI Taskboard");
   }
@@ -1871,7 +1897,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
   let scratch: string | undefined;
   const scratchDirectory = async () => {
     if (!scratch) {
-      scratch = await mkdtemp(join(tmpdir(), "ai-taskboard-chat-"));
+      scratch = await createAttachmentScratch(app.getPath("userData"), "chat");
       directories.add(scratch);
     }
     return scratch;
@@ -2295,18 +2321,18 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
     }
     let wasReplying = false;
     if (persistOnly) {
-      if (scratch) await rm(scratch, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
+      if (scratch) await removeAttachmentScratch(app.getPath("userData"), scratch).catch(() => {});
       if (saved) scheduleAgentWork();
     } else if (!active) {
       activeAgents.delete(key);
       wasReplying = replyingTasks.delete(key);
-      for (const directory of directories) await rm(directory, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
+      for (const directory of directories) await removeAttachmentScratch(app.getPath("userData"), directory).catch(() => {});
       chatRuns.delete(key);
       taskOperations.delete(key);
       writer?.();
     } else {
       if (scratch && directories.has(scratch)) {
-        await rm(scratch, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
+        await removeAttachmentScratch(app.getPath("userData"), scratch).catch(() => {});
       }
       writer?.();
       steering?.delete(operation);
@@ -3608,7 +3634,7 @@ async function prepareBoardAttachments(files: PastedFile[], scratch: Set<string>
       continue;
     }
     if (!directory) {
-      directory = await mkdtemp(join(tmpdir(), "ai-taskboard-orchestrator-"));
+      directory = await createAttachmentScratch(app.getPath("userData"), "orchestrator");
       scratch.add(directory);
     }
     const suffix = extname(file.name.trim()).toLowerCase();
@@ -3863,9 +3889,10 @@ function saveBoardGoal(path: string, goal: BoardGoal | null, required = false,
 }
 
 ipcMain.handle("board:history", async (event, project?: string, cursor: unknown = null, view: unknown = "chat") => {
-  const state = stateOf(event);
-  const board = project === undefined || state.board?.project === project ? state.board :
-    windowStates.get(state.window.webContents.id)?.tabs.find(tab => tab.board?.project === project)?.board;
+  const owner = windowForFrame(event);
+  const active = owner?.active.board;
+  const board = project === undefined || active?.project === project ? active :
+    owner?.tabs.find(tab => tab.board?.project === project)?.board;
   if (!board) return cliFailure("BOARD_NOT_FOUND", t("errors.7b7b2fc6a65615f0"));
   if ((cursor !== null && typeof cursor !== "string") ||
       (view !== "chat" && view !== "work" && view !== "live" && view !== "goal-availability")) {
@@ -5953,7 +5980,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             })().finally(async () => {
               for (const directory of staged) {
                 if (keepStaged) scratch.add(directory);
-                else await rm(directory, { recursive: true, force: true, maxRetries: 3 }).catch(() => { scratch.add(directory); });
+                else await removeAttachmentScratch(app.getPath("userData"), directory).catch(() => { scratch.add(directory); });
               }
               if (messageId) steering.delete(messageId);
               sendingNow = undefined;
@@ -6150,7 +6177,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     waitWork.abort();
     for (const receipt of steering.values()) receipt.resolve(false);
     await sendingNow?.catch(() => {});
-    for (const directory of scratch) await rm(directory, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
+    for (const directory of scratch) await removeAttachmentScratch(app.getPath("userData"), directory).catch(() => {});
     if (queuedPath && !acceptedMessage && !deferredRecovery && !interruptedForLimit(signal)) {
       try {
         runtimeTransaction(project, () => {
@@ -7554,11 +7581,12 @@ function notifyRunChange(project: string, sharedActivityChanged = false) {
 }
 
 async function recordRunFailure(project: string, id: string, reason: string, condition?: string, revision?: number,
-  retryExecutor?: true) {
+  retryExecutor?: true, providerDiscovery?: unknown) {
   const result = await callCli<Task>(project, ["block", id], {
     reason,
     revision,
     retryExecutor,
+    providerDiscovery,
     condition: condition ?? t("ui.resolve_the_reported_issue_and_resume_the_task_2b49bf6d"),
   });
   if (!result.ok && result.error.code !== "INVALID_TRANSITION" && result.error.code !== "REVISION_CONFLICT") return result.error.message;
@@ -7769,6 +7797,20 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       return { ok: true, data: waiting.data.task };
     }
     prepared = Boolean(revisionRequest);
+    const missingThread = current.data.status === "blocked" &&
+      missingCodexThread(current.data.blocked?.reason, current.data.codexThreadId);
+    const previousThread = current.data.codexThreadId;
+    if (newThread) {
+      if (revision !== undefined && current.data.revision !== revision) {
+        return cliFailure("REVISION_CONFLICT", t("ui.the_task_changed_read_the_current_revision_befor_1dce8f11"));
+      }
+      if (current.data.status !== "blocked" || !previousThread ||
+          !/already has an active writer/i.test(current.data.blocked?.reason ?? "")) {
+        const retry = newThread === "manager" && missingThread
+          ? "\ntask_start(" + JSON.stringify({ id, revision: current.data.revision }) + ")" : "";
+        return cliFailure("INVALID_INPUT", t("ui.a_new_chat_is_available_when_the_task_is_blocked_d4f5f684") + retry);
+      }
+    }
     const ordinaryManualStart = manual && !newThread && !resumeWithFullAccess && current.data.status !== "blocked";
     if (ordinaryManualStart && !["ready", "in_progress"].includes(current.data.status)) {
       return cliFailure("INVALID_TRANSITION", "Only a ready or in-progress task can be started.");
@@ -7880,35 +7922,23 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       return cliFailure("CODEX_UNAVAILABLE", reason);
     }
     if (writeProbeRetry) client = { ...client, windowsSandbox: writeProbeRetry.windowsSandbox };
-    if (newThread) {
-      if (revision !== undefined && current.data.revision !== revision) {
-        return cliFailure("REVISION_CONFLICT", t("ui.the_task_changed_read_the_current_revision_befor_1dce8f11"));
-      }
-      if (current.data.status !== "blocked" || !current.data.codexThreadId ||
-          !/already has an active writer/i.test(current.data.blocked?.reason ?? "")) {
-        return cliFailure("INVALID_INPUT", t("ui.a_new_chat_is_available_when_the_task_is_blocked_d4f5f684"));
-      }
-      if (newThread === "manager") {
-        const previous = current.data.codexThreadId;
-        let safeToReplace = false;
-        try {
-          const turn = await readLastTaskTurn(app.getPath("userData"), project, previous, signal);
-          // A fresh App Server can label an unfinished turn from another process as interrupted.
-          safeToReplace = Boolean(turn && Number.isFinite(turn.completedAt) &&
-            ["completed", "interrupted", "failed"].includes(turn.status));
-        } catch (error) {
-          if (!missingCodexThread((error as Error).message, previous)) {
-            return cliFailure("CODEX_THREAD_STATUS_UNAVAILABLE", (error as Error).message);
-          }
-          safeToReplace = true;
+    if (newThread === "manager" && previousThread) {
+      let safeToReplace = false;
+      try {
+        const turn = await readLastTaskTurn(app.getPath("userData"), project, previousThread, signal);
+        // A fresh App Server can label an unfinished turn from another process as interrupted.
+        safeToReplace = Boolean(turn && Number.isFinite(turn.completedAt) &&
+          ["completed", "interrupted", "failed"].includes(turn.status));
+      } catch (error) {
+        if (!missingCodexThread((error as Error).message, previousThread)) {
+          return cliFailure("CODEX_THREAD_STATUS_UNAVAILABLE", (error as Error).message);
         }
-        if (!safeToReplace) {
-          return cliFailure("CODEX_TURN_UNFINISHED", t("ui.the_last_turn_in_the_previous_chat_has_no_record_76facfac"));
-        }
+        safeToReplace = true;
+      }
+      if (!safeToReplace) {
+        return cliFailure("CODEX_TURN_UNFINISHED", t("ui.the_last_turn_in_the_previous_chat_has_no_record_76facfac"));
       }
     }
-    const missingThread = current.data.status === "blocked" &&
-      missingCodexThread(current.data.blocked?.reason, current.data.codexThreadId);
     if (resumeWithFullAccess && (current.data.status !== "blocked" ||
         !executorFullAccess(app.getPath("userData"), project, current.data))) {
       return cliFailure("INVALID_INPUT", t("ui.choose_full_access_in_the_blocked_task_before_co_976e5686"));
@@ -8288,7 +8318,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     }).finally(async () => {
       if (discussionActivityByTask.has(key)) publishDiscussionActivity(project, id);
       activeAgents.delete(key);
-      for (const directory of directories) await rm(directory, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
+      for (const directory of directories) await removeAttachmentScratch(app.getPath("userData"), directory).catch(() => {});
       runningTasks.delete(key);
       launchingTasks.delete(key);
       try {
@@ -8316,8 +8346,9 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     }
     return { ok: true, data: linked };
   } catch (error) {
-    const launchError = error as { code?: string; turnStartRejected?: true };
+    const launchError = error as { code?: string; turnStartRejected?: true; details?: unknown };
     const { code } = launchError;
+    const providerDiscovery = code === "PROVIDER_TOOLS_UNAVAILABLE" ? launchError.details : undefined;
     turnStartRejected = launchError.turnStartRejected === true;
     turnStartUnconfirmed = code === "CODEX_START_UNCONFIRMED";
     if (rejectedWriteProbeTurn && (!signal.aborted || interruptedForLimit(signal))) {
@@ -8383,7 +8414,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       }
       await saveActivity();
       return await callCli<LaunchState>(project, ["block", id, "--compact"], {
-        revision: task.revision, reason, retryExecutor: true, condition: t("ui.write_probe_retry_condition"),
+        revision: task.revision, reason, retryExecutor: true, condition: t("ui.write_probe_retry_condition"), providerDiscovery,
       });
     }
     const busy = code === "CODEX_THREAD_BUSY";
@@ -8401,6 +8432,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       const blocked = await callCli<LaunchState>(project, ["block", id, "--compact"], {
         revision: failedRevision,
         reason,
+        providerDiscovery,
         ...(earlyLaunch || manualRetry || writeProbeRetry || canRetry ? { retryExecutor: true } : {}),
         condition: condition ?? t("ui.resolve_the_reported_issue_and_resume_the_task_2b49bf6d"),
       });
@@ -8409,7 +8441,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         cliFailure("CODEX_LAUNCH_FAILED", reason + "\n" + blocked.error.message);
     }
     const failure = (prepared || restart) && !signal.aborted
-      ? await recordRunFailure(project, id, reason, condition, restart ? revision : undefined, canRetry ? true : undefined) : undefined;
+      ? await recordRunFailure(project, id, reason, condition, restart ? revision : undefined, canRetry ? true : undefined, providerDiscovery) : undefined;
     // The feedback was saved even when starting its follow-up run failed.
     if (revisionRequest && prepared && !failure) return callCli<LaunchState>(project, ["show", id, "--compact"], { launchDetails: true });
     return cliFailure(code === "CODEX_THREAD_BUSY" || code === "CODEX_LINK_FAILED" ? code : "CODEX_LAUNCH_FAILED",
@@ -8671,6 +8703,8 @@ else {
     else if (app.isReady()) createWindow();
   });
   void app.whenReady().then(() => {
+    void recoverAttachmentScratch(app.getPath("userData")).catch(error =>
+      console.warn("Could not recover temporary attachments (%s).", (error as NodeJS.ErrnoException).code ?? "UNKNOWN"));
     if (process.platform === "win32") {
       void recoverExecutorTempsOnStartup(join(app.getPath("userData"), "executor-temp-inventory.json"));
     }
@@ -8735,7 +8769,9 @@ else {
         try {
           if (watch.tabs.size && (watch.nextStageHistoryCompaction ?? 0) <= Date.now()) {
             watch.nextStageHistoryCompaction = Date.now() + 60_000;
-            void compactStageRunHistory(project).catch(error => {
+            void compactStageRunHistory(project, !watch.stageScratchInspected).then(inspected => {
+              if (inspected) watch.stageScratchInspected = true;
+            }).catch(error => {
               console.warn("Could not compact stage history.", project, error);
             });
           }

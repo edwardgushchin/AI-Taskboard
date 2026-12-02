@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { legacyDraftTurn } from "./legacy-draft-discussion.ts";
 import { beginBoardOperation } from "../desktop/board-worklog.ts";
+import { recoverStageJournal } from "../desktop/stage-run-recovery.ts";
 import { legacyWorklogPath, migrateWorklog, readProjectWorklog } from "./worklog-migration.ts";
 import type { WorklogMigrationIssue } from "./worklog-migration.ts";
 import { boardFindings } from "./findings.ts";
@@ -19,7 +20,7 @@ import {
   addAttachment, addChatMessage, archiveCancelled, archiveDiagnostics, createWithAttachments, isArchived, reactivateArchivedTask, readAttachment, readTask, restoreReplyImages, sweepArchives,
   setAttachmentCover, upgradeTagCatalog,
 } from "./archive.ts";
-import { boardAgentRoles, boardReviewMode, taskReviewMode, taskReviewModeVersion, hexTagColor, hasDraftConfirmation, invalidateDraftDiscussion, member, number, object, reasoningEffortPattern, record, registerTags, requireRevision, requireState, reviewModes, scheduleTimePattern, strings, tagKey, taskIdPattern, TaskboardError, text, usesIndependentReviewer, validAgentLimitOverrides } from "./model.ts";
+import { boardAgentRoles, boardReviewMode, taskReviewMode, taskReviewModeVersion, hexTagColor, hasDraftConfirmation, invalidateDraftDiscussion, member, number, object, reasoningEffortPattern, record, registerTags, registerTaskTags, requireRevision, requireState, reviewModes, scheduleTimePattern, strings, tagKey, taskIdPattern, TaskboardError, text, usesIndependentReviewer, validAgentLimitOverrides } from "./model.ts";
 import { activeManagerGoal } from "./manager-goal.ts";
 import type { GitHubMilestone, Task } from "./model.ts";
 import { codexThreadPattern } from "./model.ts";
@@ -81,6 +82,7 @@ const help = [
   "          manager-ack [TASK-ID] --stdin (through for one card, messages with id and through for a batch)",
   "          attachment restore-reply TASK-ID --stdin (replyAt, revision and attachmentSources)",
   "          list --tag NAME, tag ensure --stdin, tag set --stdin (name and #RRGGBB color), tag assign TASK-ID --stdin (tags)",
+  "          tag merge-preview --stdin (source, target), tag merge --stdin (source, target, token)",
   "          github-read --stdin (view: account, repository or milestone with number), milestones, milestone TASK-ID --stdin (revision, milestone: {repository, number} or null)",
   "          github-milestone-create --stdin (repository, title, optional dueDate as YYYY-MM-DD)",
   "          github-milestone-due --stdin (repository, number, dueDate as YYYY-MM-DD)",
@@ -93,6 +95,7 @@ const help = [
   "worklog-read (JSON filters: month YYYY-MM, search, taskId)",
   "findings [TASK-ID] --stdin (query or finding with symptom, environment, cause and verification)",
   "recover-test-data --stdin (manifest, optional apply:true); explicit canonical --project required; defaults to dry-run.",
+  "doctor stage-journal TASK-ID --stdin (phase, file; inspect first, then apply:true with the returned sha256).",
   "Pass one UTF-8 JSON object with --stdin or --input-file PATH.",
 ].join("\n");
 
@@ -447,10 +450,10 @@ function draftDependency(store: BoardStore, id: string, input: Record<string, un
   return { dependencyId: dependency.id, sequence: reply.sequence };
 }
 
-function assignTags(store: BoardStore, task: Task): Task {
+function assignTags(store: BoardStore, task: Task, input: Record<string, unknown> = {}): Task {
   const catalog = upgradeTagCatalog(store);
   const previous = catalog.length;
-  const tags = registerTags(catalog, task.tags);
+  const tags = registerTaskTags(catalog, task.tags, input);
   if (catalog.length !== previous) store.saveIndex();
   return { ...task, tags };
 }
@@ -465,7 +468,7 @@ function changeTags(store: BoardStore, task: Task, input: Record<string, unknown
   const note = input.note === undefined ? undefined : text(input.note, "note", true);
   const catalog = upgradeTagCatalog(store);
   const previousCount = catalog.length;
-  const tags = registerTags(catalog, names);
+  const tags = registerTaskTags(catalog, names, input);
   if (JSON.stringify(task.tags) === JSON.stringify(tags)) {
     if (catalog.length !== previousCount) store.saveIndex();
     return task;
@@ -480,6 +483,60 @@ function changeTags(store: BoardStore, task: Task, input: Record<string, unknown
   link.tagOverride = { tags, history: [...(link.tagOverride?.history ?? []), updated.history.at(-1)!] };
   store.saveIndex();
   return updated;
+}
+
+function mergeTags(store: BoardStore, input: Record<string, unknown>, apply: boolean) {
+  const sourceKey = tagKey(text(input.source, "source", true));
+  const targetKey = tagKey(text(input.target, "target", true));
+  const catalog = upgradeTagCatalog(store, false);
+  const source = catalog.find(tag => tagKey(tag.name) === sourceKey);
+  const target = catalog.find(tag => tagKey(tag.name) === targetKey);
+  if (!source || !target || source === target) {
+    throw new TaskboardError("INVALID_INPUT", "Choose two distinct tags from this board.");
+  }
+
+  const hasSource = (tags: string[]) => tags.some(name => tagKey(name) === sourceKey);
+  const active = Object.keys(store.index.tasks).map(id => store.card(id)).filter(task => hasSource(task.tags));
+  const archived = Object.entries(store.index.archive).flatMap(([id, link]) => {
+    const names = link.tagOverride?.tags ?? link.tags;
+    if (names && !hasSource(names)) return [];
+    const task = readTask(store, id);
+    return hasSource(task.tags) ? [task] : [];
+  });
+  const affected = [...active, ...archived];
+  const token = sha256(Buffer.from(JSON.stringify([
+    store.location.root, source, target, affected.map(task => [task.id, task.revision, task.tags]),
+  ])));
+  const count = affected.length;
+  if (!apply) return { count, token };
+  if (input.token !== token || active.some(task => hasPending(store, task))) {
+    throw new TaskboardError("REVISION_CONFLICT", "The tag merge preview changed or a task has a pending operation. Preview the merge again.");
+  }
+
+  const transfer = (task: Task) => {
+    let targetAssigned = false;
+    const tags = task.tags.flatMap(name => {
+      const key = tagKey(name);
+      if (key !== sourceKey && key !== targetKey) return [name];
+      if (targetAssigned) return [];
+      targetAssigned = true;
+      return [target.name];
+    });
+    const updated = record({ ...task, tags }, "update", "user", task.status, `${source.name} → ${target.name}`);
+    return { ...updated, closedAt: task.closedAt };
+  };
+
+  // Keep the source registered until all active writes succeed. After an
+  // interrupted write, a fresh preview can finish the remaining assignments.
+  for (const task of active) store.save(transfer(task));
+  for (const task of archived) {
+    const link = store.index.archive[task.id];
+    const updated = transfer(task);
+    link.tagOverride = { tags: updated.tags, history: [...(link.tagOverride?.history ?? []), updated.history.at(-1)!] };
+  }
+  store.index.tags = catalog.filter(tag => tag !== source);
+  store.saveIndex();
+  return { count };
 }
 async function watchBoard(location: BoardLocation, compact: boolean, publish: (snapshot: string) => void,
   runGit?: WatchGitRunner, refreshRuntime?: () => void, preparing = false) {
@@ -812,7 +869,7 @@ function run(
     else task.draftDiscussion = { phase: "queued" };
     planNewTask(store, task, input.expertTeam, input.skillReads);
     validateDependencies(store, task);
-    return createWithAttachments(store, task.tags.length ? assignTags(store, task) : task, input.attachmentSources);
+    return createWithAttachments(store, task.tags.length ? assignTags(store, task, input) : task, input.attachmentSources);
   }
   if (command === "manager-inbox") return managerInbox(store.snapshot().tasks);
   if (command === "draft-dependency") return draftDependency(store, text(id, "task ID", true), input);
@@ -861,6 +918,7 @@ function run(
     return { id, sequence: saved.history.length, at: saved.history.at(-1)?.at };
   }
   if (command === "tag") {
+    if (id === "merge-preview" || id === "merge") return mergeTags(store, input, id === "merge");
     if (id === "assign") {
       if (!extra) throw new TaskboardError("INVALID_INPUT", "Supply a task ID.");
       return changeTags(store, readTask(store, extra), input, "user");
@@ -895,6 +953,7 @@ function run(
     return addAttachment(store, task, input);
   }
   if (command === "doctor") {
+    if (id === "stage-journal") return recoverStageJournal(store.location, readTask(store, text(extra, "task ID", true)), input);
     const archive = archiveDiagnostics(store, input.repair === true);
     const active = store.doctor(input.repair === true);
     return { issues: [...active.issues, ...archive.issues], recovered: active.recovered, cleanedArchives: archive.cleaned };
@@ -1020,7 +1079,7 @@ function run(
   }
   if (command === "restore-changes") return restoreSavedChanges(store, readTask(store, id), input);
   const tagsOnly = command === "update" && input.tags !== undefined && Object.keys(input).every(key =>
-    ["tags", "revision", "actor", "note", "preserveStatus"].includes(key));
+    ["tags", "exactTags", "revision", "actor", "note", "preserveStatus"].includes(key));
   const task = tagsOnly || command === "return-to-draft" ? readTask(store, id) : store.card(id);
   let decisionTiming: ReviewDecisionTiming | undefined;
   const withOwnerQuestion = (card: Task) => {
@@ -1325,6 +1384,12 @@ function run(
     requireApprovalPlan(task, store.index.settings);
   }
   let updated = changeTask(task, command, discussionReturn ? { ...input, actor: "agent" } : input);
+  if (command === "block" && input.providerDiscovery !== undefined) {
+    const { method, reason, attempt } = object(input.providerDiscovery);
+    if (method !== "mcpServerStatus/list" || typeof reason !== "string" || !reason.trim() || reason.length > 160 ||
+        (attempt !== 1 && attempt !== 2)) throw new TaskboardError("INVALID_INPUT", "Invalid provider discovery diagnostic.");
+    updated.history.at(-1)!.providerDiscovery = { method, reason, attempt };
+  }
   if (command === "approve" && !hasDraftConfirmation(task)) {
     throw new TaskboardError("DRAFT_DISCUSSION_REQUIRED", "The agent must confirm the current draft before approval.");
   }
@@ -1425,7 +1490,7 @@ function run(
   }
   if (command === "comment") preserveLegacyFirstLaunch(store.location.root, task);
   const saved = store.save(command === "request-changes" && input.actor === "reviewer" ? withReviewerUsage(updated) :
-    command === "update" && input.tags !== undefined ? assignTags(store, updated) : updated);
+    command === "update" && input.tags !== undefined ? assignTags(store, updated, input) : updated);
   if (task.status === "in_progress" && saved.status !== "in_progress") forgetExecutor(store.location.root, id);
   if (!filters.compact) return saved;
   if (command === "checklist") return { id: saved.id, status: saved.status, revision: saved.revision, subtasks: saved.subtasks };
@@ -1571,7 +1636,9 @@ async function main() {
     if (values.json) send({ ok: true, data: { help } });
     else process.stdout.write(help + "\n");
   } else {
-    if (unexpected !== undefined || (command !== "attachment" && !(command === "tag" && id === "assign") && extra !== undefined)) {
+    const takesExtra = command === "attachment" || (command === "tag" && id === "assign") ||
+      (command === "doctor" && id === "stage-journal");
+    if (unexpected !== undefined || (extra !== undefined && !takesExtra)) {
       throw new TaskboardError("INVALID_INPUT", "Unexpected positional argument.");
     }
     if (values.archived && command !== "list") throw new TaskboardError("INVALID_INPUT", "Use --archived with list.");

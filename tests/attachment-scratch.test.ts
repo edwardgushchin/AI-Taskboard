@@ -1,0 +1,108 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+import { createInterface } from "node:readline";
+import { test, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { createAttachmentScratch, recoverAttachmentScratch, removeAttachmentScratch } from "../src/desktop/attachment-scratch.ts";
+
+async function fixture(t: TestContext) {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "board-scratch-check-")));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  return { root, profile: join(root, "profile") };
+}
+
+async function childReady(command: string, args: string[], env: NodeJS.ProcessEnv) {
+  const child = spawn(command, args, { env: { ...process.env, ...env }, windowsHide: true, stdio: "pipe" });
+  const closed = once(child, "close");
+  const lines = createInterface({ input: child.stdout });
+  try {
+    const [ready] = await Promise.race([once(lines, "line"), closed.then(([code]) => {
+      throw new Error("Fixture exited before staging: " + code);
+    })]);
+    return { ready: String(ready), kill: async () => { child.kill("SIGKILL"); await closed; } };
+  } catch (error) {
+    child.kill();
+    await closed;
+    throw error;
+  } finally { lines.close(); }
+}
+
+const moduleUrl = new URL("../src/desktop/attachment-scratch.ts", import.meta.url).href;
+async function stagedChild(profile: string, root: string) {
+  return childReady(process.execPath, ["--input-type=module", "-e", `
+    import { createAttachmentScratch } from ${JSON.stringify(moduleUrl)};
+    import { writeFile } from "node:fs/promises";
+    import { join } from "node:path";
+    const directory = await createAttachmentScratch(process.env.BOARD_TEST_PROFILE, "orchestrator", process.env.BOARD_TEST_TEMP);
+    await writeFile(join(directory, "0.png"), Buffer.alloc(4096));
+    console.log(directory);
+    setInterval(() => {}, 60_000);
+  `], { BOARD_TEST_PROFILE: profile, BOARD_TEST_TEMP: root });
+}
+
+test("restart reclaims only the previous owner's registered scratch", async t => {
+  const { profile, root } = await fixture(t);
+  const foreign = await mkdtemp(join(root, "ai-taskboard-chat-"));
+  const original = join(foreign, "source.png");
+  await writeFile(original, "original");
+  const live = await stagedChild(profile, root);
+  try {
+    for (let cycle = 0; cycle < 2; cycle++) {
+      const child = await stagedChild(profile, root);
+      await child.kill();
+      await recoverAttachmentScratch(profile, root);
+      assert.deepEqual(await readdir(join(profile, "attachment-scratch")), [basename(live.ready)]);
+      await assert.rejects(stat(child.ready), { code: "ENOENT" });
+      assert.equal((await stat(join(live.ready, "0.png"))).size, 4096);
+      assert.equal(await readFile(original, "utf8"), "original");
+    }
+  } finally { await live.kill(); }
+  await recoverAttachmentScratch(profile, root);
+  assert.deepEqual(await readdir(join(profile, "attachment-scratch")), []);
+  assert.deepEqual((await readdir(root)).sort(), [basename(foreign), "profile"].sort());
+});
+
+test("cleanup preserves a replacement directory even when its name matches a dead owner's receipt", async t => {
+  const { profile, root } = await fixture(t);
+  const child = await stagedChild(profile, root);
+  await child.kill();
+  await rename(child.ready, join(root, "original"));
+  await mkdir(child.ready);
+  await writeFile(join(child.ready, "user-file"), "keep");
+  await recoverAttachmentScratch(profile, root);
+  assert.equal(await readFile(join(child.ready, "user-file"), "utf8"), "keep");
+});
+
+test("a locked attachment is retried and its receipt survives until cleanup succeeds", { skip: process.platform !== "win32" }, async t => {
+  const { profile, root } = await fixture(t);
+  async function lock(path: string) {
+    return childReady("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+      "$ErrorActionPreference='Stop'; $h=[IO.File]::Open($env:BOARD_TEST_FILE,'Open','Read','None'); [Console]::WriteLine('locked'); [Console]::ReadLine() | Out-Null; $h.Dispose()"],
+    { BOARD_TEST_FILE: path });
+  }
+  for (let cycle = 0; cycle < 2; cycle++) {
+    const path = await createAttachmentScratch(profile, "chat", root);
+    const file = join(path, "attachment-0.png");
+    await writeFile(file, "image");
+    const first = await lock(file);
+    try {
+      await Promise.all([removeAttachmentScratch(profile, path), delay(150).then(first.kill)]);
+      await assert.rejects(stat(path), { code: "ENOENT" });
+    } finally { await first.kill(); }
+    const owner = await stagedChild(profile, root);
+    await owner.kill();
+    const second = await lock(join(owner.ready, "0.png"));
+    try {
+      await recoverAttachmentScratch(profile, root);
+      assert.equal((await stat(join(owner.ready, "0.png"))).size, 4096);
+      assert.deepEqual(await readdir(join(profile, "attachment-scratch")), [basename(owner.ready)]);
+    } finally { await second.kill(); }
+    await recoverAttachmentScratch(profile, root);
+    assert.deepEqual(await readdir(join(profile, "attachment-scratch")), []);
+    assert.deepEqual(await readdir(root), ["profile"]);
+  }
+});

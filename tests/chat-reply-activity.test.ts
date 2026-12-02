@@ -9,6 +9,7 @@ import { test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { runInNewContext } from "node:vm";
 import { serialize } from "node:v8";
+import { isDeepStrictEqual } from "node:util";
 import ts from "typescript";
 import { changeTask, createTask } from "../src/cli/tasks.ts";
 import { TaskboardError, reviewsAcceptanceRepair, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer, type RunActivity } from "../src/cli/model.ts";
@@ -69,7 +70,7 @@ function fixture(options: { upload?: boolean; writeFailure?: boolean; attachment
     currentManagerGoal: managerGoalState,
     reviewsAcceptanceRepair, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer,
     reviewModeConfirmation, reviewModeQuestion,
-    CodexQuotaExceeded, CodexRpcRejection, dailyBudgetInterruption, serialize,
+    CodexQuotaExceeded, CodexRpcRejection, dailyBudgetInterruption, serialize, isDeepStrictEqual,
     quotaWait: undefined, quotaInterruption: new Error("Fixture quota pause"), refreshQuota: async () => [],
     boardCodexBudget: () => undefined, boardBudgetFailure: () => undefined, commonCodexBalance: () => undefined,
     saveDailyUsage: () => {},
@@ -91,6 +92,7 @@ function fixture(options: { upload?: boolean; writeFailure?: boolean; attachment
     },
     registerRuntime: () => () => {}, matchesQueuedExecutor, activeRunSummary, basename, extname, join, performance, projectLabels, AbortController, AbortSignal, wait, subscriptions,
     isManual: () => options.manual, runtimeLocation: (project: string) => project, readBoardSettings: () => ({}),
+    runtimeEntries: (project: string) => sharedRuns.get(project) ?? [],
     noteSchedule: () => scheduled.push(true), setImmediate: (callback: () => void) => callback(), reserveAgent: slots.acquire,
     scheduleAutoReview: () => {}, scheduleDraftDiscussions: () => {}, scheduleDraftDiscussionChecks: () => {},
     scheduleLimitChat: () => {},
@@ -106,9 +108,8 @@ function fixture(options: { upload?: boolean; writeFailure?: boolean; attachment
     boardRequests: new Map(), boardWorkRequests: new Map(), backgroundManagerRequests: new Map(), boardUnread: () => [], projectIdentity: (path: string) => path,
     app: { getPath: () => "profile" }, managerAccess: () => "auto",
     t: (key: string, parameters = {}) => localization.text(key, parameters, "en"), localization,
-    tmpdir: () => "scratch",
-    mkdtemp: async () => { created.push("scratch/chat"); return "scratch/chat"; },
-    rm: async (path: string) => { removed.push(path); },
+    createAttachmentScratch: async () => { created.push("scratch/chat"); return "scratch/chat"; },
+    removeAttachmentScratch: async (_profile: string, path: string) => { removed.push(path); },
     writeFile: async () => {},
     Buffer,
     cliFailure: (code: string, message: string) => ({ ok: false, error: { code, message } }),

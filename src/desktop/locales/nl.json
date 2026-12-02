@@ -1251,6 +1251,8 @@
   "errors.cd213f864bc044f8": "Configuratie van providertool kan niet worden gelezen. Controleer de aangesloten versie, het account en het beleid.",
   "errors.5d60aa1c05ec18fe": "De provider heeft de MCP-configuratie van het lokale bord niet gerapporteerd.",
   "errors.70cb5752ef710ae3": "Een toegewezen tool is niet beschikbaar onder de huidige providerconfiguratie of -beleid. Vraag de manager om de opdracht te beoordelen.",
+  "errors.provider_discovery_check": "{p1} is mislukt vóór turn/start ({p2}, poging {p3}). Toegang tot de hulpmiddelen is niet bevestigd.",
+  "errors.provider_required_tools": "De vereiste ai_taskboard-hulpmiddelen zijn niet geïnitialiseerd ({p1}).",
   "errors.23eed70eb253ff47": "Detectie van providertools wordt niet ondersteund of mislukt. Er is geen toegang tot het gereedschap bevestigd.",
   "errors.c0ec9d6ab53ab3e1": "Lokale bordtools zijn niet geïnitialiseerd.",
   "errors.833145bc980bc62a": "Een toegewezen tool kon bij het starten de provider niet detecteren of autoriseren. Er is geen toegang tot het gereedschap bevestigd.",
