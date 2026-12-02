@@ -139,12 +139,13 @@ export class TokenUsageQueue {
         return;
       }
       const failure = pendingFailure(result.error);
-      writeJson(path, { ...entry, failure });
       console.warn("Task token usage deferred for %s (%s).", entry.task, failure.code);
       const delay = this.delays[attempt];
       if (delay !== undefined && retryable.has(failure.code)) {
         setTimeout(() => void this.send(path, entry, attempt + 1), delay).unref();
       }
+      // The report is already durable. A failed diagnostic update cannot cancel delivery.
+      writeJson(path, { ...entry, failure });
     }).catch(error => {
       console.warn("Could not process a pending token usage report for %s (%s).",
         entry.task, (error as NodeJS.ErrnoException).code ?? "UNKNOWN");

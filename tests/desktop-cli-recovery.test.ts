@@ -230,6 +230,8 @@ test("token reports survive bounded retries and replay once after reopening the 
   };
   let temporaryAttempts = 0;
   let permanentAttempts = 0;
+  let rejectDiagnosticWrite = false;
+  let rejectedDiagnosticWrites = 0;
   let recovered = false;
   const mock = t.mock.method(childProcess, "spawn", (file: string, args: string[], options: SpawnOptions) => {
     if (args.includes("token-usage") && !recovered) {
@@ -237,13 +239,26 @@ test("token reports survive bounded retries and replay once after reopening the 
         permanentAttempts++;
         throw unknownSpawn();
       }
-      if (++temporaryAttempts === 1) throw unknownSpawn();
+      if (++temporaryAttempts === 1) {
+        rejectDiagnosticWrite = true;
+        throw unknownSpawn();
+      }
     }
     return nativeSpawn(file, args, options);
+  });
+  const rename = fs.renameSync;
+  const journalMock = t.mock.method(fs, "renameSync", (source: string, target: string) => {
+    if (target.startsWith(pending) && rejectDiagnosticWrite) {
+      rejectDiagnosticWrite = false;
+      rejectedDiagnosticWrites++;
+      throw Object.assign(new Error("Temporary diagnostic write failure"), { code: "ENOSPC" });
+    }
+    rename(source, target);
   });
   syncBuiltinESMExports();
   t.after(() => {
     mock.mock.restore();
+    journalMock.mock.restore();
     syncBuiltinESMExports();
   });
   const queue = new TokenUsageQueue(profile, [10, 20]);
@@ -252,6 +267,7 @@ test("token reports survive bounded retries and replay once after reopening the 
   await wait(100);
   assert.equal(permanentAttempts, 3);
   assert.equal(temporaryAttempts, 2);
+  assert.equal(rejectedDiagnosticWrites, 1);
   const saved = JSON.parse(readFileSync(join(pending, readdirSync(pending)[0]), "utf8"));
   assert.equal(saved.report.id, report.id);
   assert.equal(saved.report.sequence, report.sequence);
