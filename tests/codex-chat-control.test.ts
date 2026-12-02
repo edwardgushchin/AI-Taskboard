@@ -2,17 +2,18 @@ import localization from "../src/desktop/localization.cjs";
 import { trackActiveRun, trackProvider, claimDiscussion } from "../src/desktop/active-runs.ts";
 import { providerActions } from "../src/desktop/provider-tools.ts";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { ChildProcess, spawn } from "node:child_process";
 import type { SpawnOptions } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { hash } from "node:crypto";
 import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
-import { runInNewContext } from "node:vm";
+import { runInNewContext, Script } from "node:vm";
 import { boardProjectRulesPrompt, readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
 import { readProjectWorklog } from "../src/cli/worklog-migration.ts";
 import { withBoardMcp } from "../src/desktop/board-mcp.ts";
@@ -21,7 +22,7 @@ import { goalTaskWaitSeconds } from "../src/desktop/board-actions.ts";
 import { discardGoalObjective, finishGoalChange, fullGoalObjective, goalChangeCommitted, prepareGoalObjective,
   readGoalChange, stageGoalChange } from "../src/desktop/goal-objective.ts";
 import { responseLanguageInstructions, boardAgentInstructions, boardCodexArgs, managerCodexArgs, boardWorklog, worklogReminder, worklogTool } from "../src/desktop/board-agent-hooks.ts";
-import { CodexRpcRejection, codexOverload, codexRpc, dailyBudgetInterruption, stopCodexProcess, turnControl } from "../src/desktop/codex-rpc.ts";
+import { CodexRpcRejection, codexOverload, codexRpc, dailyBudgetInterruption, ProjectClosed, stopCodexProcess, turnControl } from "../src/desktop/codex-rpc.ts";
 import type { AgentControl, RpcMessage } from "../src/desktop/codex-rpc.ts";
 import type { BoardGoal, BoardGoalAction } from "../src/desktop/codex-chat.ts";
 import { CodexTokenUsage } from "../src/desktop/codex-token-usage.ts";
@@ -496,9 +497,13 @@ test("discussion steering and interruption share the streaming connection, inclu
 
 test("board chat keeps a goal streaming across turns and times out only after inactivity", { timeout: 30_000 }, async t => {
   const directory = mkdtempSync(join(tmpdir(), "ai-taskboard-chat-test-"));
+  const openProviders = new Set<() => Promise<void>>();
+  t.after(async () => {
+    await Promise.all([...openProviders].map(close => close()));
+    rmSync(directory, { recursive: true, force: true, maxRetries: 3 });
+  });
   mkdirSync(join(directory, ".tasks"), { recursive: true });
   writeFileSync(join(directory, ".tasks", "board.json"), JSON.stringify({ settings: { boardType: "manual" } }));
-  t.after(() => rmSync(directory, { recursive: true, force: true, maxRetries: 3 }));
   if (process.platform !== "win32") {
     writeFileSync(join(directory, "manager-rules.md"), "# Manager project\n");
     symlinkSync("manager-rules.md", join(directory, "AGENTS.md"), "file");
@@ -513,21 +518,20 @@ test("board chat keeps a goal streaming across turns and times out only after in
       { text: "Manager DISABLED rule", enabled: false },
     ],
   });
-  const script = join(directory, "provider.cjs");
   const captured = join(directory, "requests.json");
   const threadId = "00000000-0000-0000-0000-000000000001";
-  writeFileSync(script, `
-    const fs = require("node:fs");
-    fs.writeFileSync("server-flags", JSON.stringify(process.argv.slice(3)));
+  const provider = new Script(`
+    fs.writeFileSync("server-flags", JSON.stringify(args.slice(1)));
     const requests = [];
     let retries = 0;
     let goal = { objective: "Read this", status: "active" };
     if (fs.existsSync("fixture-goal.json")) goal = JSON.parse(fs.readFileSync("fixture-goal.json", "utf8"));
     const approvalReplies = new Map();
     const threadId = ${JSON.stringify(threadId)};
-    const send = value => console.log(JSON.stringify(value));
-    require("node:readline").createInterface({ input: process.stdin }).on("line", async line => {
-      const { id, method, params, result, error } = JSON.parse(line);
+    const send = value => {
+      if (!stdout.writableEnded) stdout.write(JSON.stringify(value) + "\\n");
+    };
+    async function handle({ id, method, params, result, error }) {
       if (approvalReplies.has(id) && !method) {
         approvalReplies.get(id)(error ?? result);
         approvalReplies.delete(id);
@@ -536,7 +540,6 @@ test("board chat keeps a goal streaming across turns and times out only after in
       if (id === undefined) return;
       requests.push({ method, params });
       if (method === "thread/start" || method === "thread/resume") {
-        const assert = require("node:assert/strict");
         assert.match(params.developerInstructions, /You may mention skills and methods used when relevant to the work/);
         assert.doesNotMatch(params.developerInstructions, /Do not announce skill/i);
       }
@@ -553,52 +556,52 @@ test("board chat keeps a goal streaming across turns and times out only after in
         send({ id, result: { config: { model: "default-model", model_reasoning_effort: "medium" } } });
       } else if (method === "thread/resume" || method === "thread/start") {
         send({ id, result: { thread: { id: threadId, name: "Project manager" }, model: params.model,
-          activePermissionProfile: { id: process.argv[2] === "wrong-access" ? ":read-only" : params.permissions },
+          activePermissionProfile: { id: args[0] === "wrong-access" ? ":read-only" : params.permissions },
           approvalPolicy: params.approvalPolicy, approvalsReviewer: params.approvalsReviewer } });
       } else if (method === "thread/goal/set") {
-        if (process.argv[2] === "reject-goal") {
+        if (args[0] === "reject-goal") {
           send({ id, error: { code: -32603, message: "Provider rejected the objective" } });
           return;
         }
         goal = { objective: params.objective ?? goal.objective, status: params.status ?? goal.status };
-        if (process.argv[2] === "disconnect-goal-launch") {
+        if (args[0] === "disconnect-goal-launch") {
           fs.writeFileSync("fixture-goal.json", JSON.stringify(goal));
           if (!fs.existsSync("fixture-disconnected")) {
             fs.writeFileSync("fixture-disconnected", "");
-            process.stdout.write(JSON.stringify({ id, result: { goal } }) + "\\n", () => process.exit(0));
+            stdout.write(JSON.stringify({ id, result: { goal } }) + "\\n", () => close());
             return;
           }
         }
         send({ id, result: { goal } });
         send({ method: "thread/goal/updated", params: { threadId, goal } });
-        if (process.argv[2] === "native-resume" && params.status === "active") {
+        if (args[0] === "native-resume" && params.status === "active") {
           send({ method: "turn/started", params: { threadId, turn: { id: "native", status: "inProgress" } } });
           send({ method: "item/completed", params: { threadId, elapsed: 240_000, item: { id: "native", type: "agentMessage", phase: "final_answer", text: "Resumed the goal" } } });
           send({ method: "thread/goal/updated", params: { threadId, goal: { ...goal, status: "complete" } } });
           send({ method: "turn/completed", params: { threadId, turn: { id: "native", status: "completed" } } });
         }
       } else if (method === "thread/goal/get") {
-        send({ id, result: { goal: process.argv[2] === "native-resume" ? { ...goal, status: "paused" } : goal } });
+        send({ id, result: { goal: args[0] === "native-resume" ? { ...goal, status: "paused" } : goal } });
       } else if (method === "thread/goal/clear") {
         goal = null;
         if (fs.existsSync("fixture-goal.json")) fs.writeFileSync("fixture-goal.json", JSON.stringify(goal));
         send({ id, result: { cleared: true } });
         send({ method: "thread/goal/cleared", params: { threadId } });
       } else if (method === "turn/start") {
-        if (process.argv[2] === "reject-start") {
+        if (args[0] === "reject-start") {
           send({ id, error: { code: -32603, message: "Provider rejected the turn before starting" } });
           return;
         }
-        if (process.argv[2] === "disconnect-start") {
-          process.exit(0);
+        if (args[0] === "disconnect-start") {
+          close();
         }
-        const config = process.argv.find(value => value.startsWith("mcp_servers.ai_taskboard="));
-        const native = process.argv[2] === "cli-ready";
+        const config = args.find(value => value.startsWith("mcp_servers.ai_taskboard="));
+        const native = args[0] === "cli-ready";
         const url = config.match(/http[^"]+/)[0];
         for (const name of ["task_start", "project_git", "task_review_queue", "project_path"]) {
           if (!config.includes(name + '={approval_mode="approve"}')) throw new Error("Missing board tool policy for " + name);
         }
-        const token = process.env.AI_TASKBOARD_MCP_TOKEN;
+        const token = env.AI_TASKBOARD_MCP_TOKEN;
         const invoke = async (method, params) => {
           const response = await fetch(url, { method: "POST",
             headers: { authorization: "Bearer " + token, "content-type": "application/json" },
@@ -616,17 +619,17 @@ test("board chat keeps a goal streaming across turns and times out only after in
         }
         send({ id, result: { turn: { id: "reply", status: "inProgress" } } });
         send({ method: "turn/started", params: { threadId, turn: { id: "reply", status: "inProgress" } } });
-        if (process.argv[2] === "manual-access") {
+        if (args[0] === "manual-access") {
           const approve = (kind, extra) => new Promise(resolve => {
             approvalReplies.set(kind, resolve);
             send({ id: kind, method: "item/" + kind + "/requestApproval", params: { threadId, turnId: "reply", ...extra } });
           });
-          const command = await approve("commandExecution", { command: "Get-ChildItem", cwd: process.cwd(), availableDecisions: ["accept", "decline"] });
+          const command = await approve("commandExecution", { command: "Get-ChildItem", cwd: cwd, availableDecisions: ["accept", "decline"] });
           if (command?.decision !== "accept") throw Error("One-time command approval was not applied");
           const permission = await approve("permissions", { permissions: { network: { enabled: true } } });
           if (permission?.scope !== "turn" || Object.keys(permission.permissions).length) throw Error("Denied permissions were granted");
         }
-        if (process.argv[2] === "file-action") {
+        if (args[0] === "file-action") {
           const path = params.input[0].text.split(String.fromCharCode(96))[1];
           const text = fs.readFileSync(path, "utf8");
           send({ method: "thread/goal/updated", params: { threadId, goal } });
@@ -647,7 +650,7 @@ test("board chat keeps a goal streaming across turns and times out only after in
           return;
         }
         send({ method: "turn/completed", params: { threadId, turn: { id: "reply", status: "completed" } } });
-        if (process.argv[2] === "iterative") return;
+        if (args[0] === "iterative") return;
         send({ method: "turn/started", params: { threadId, turn: { id: "continuation", status: "inProgress" } } });
         if (params.input[0].text === "Read this") {
           const entry = { title: "Менеджер продолжил цель", timeline: [{ time: null, items: ["Проверил доску."] }] };
@@ -677,21 +680,75 @@ test("board chat keeps a goal streaming across turns and times out only after in
       } else if (method === "turn/interrupt") {
         if (params.turnId !== "continuation") throw new Error("Wrong turn");
         send({ id, result: {} });
+        if (args[0] === "closing") {
+          send({ method: "turn/completed", params: { threadId: "another-thread", turn: { id: params.turnId, status: "interrupted" } } });
+          send({ method: "turn/completed", params: { threadId, turn: { id: "older-turn", status: "interrupted" } } });
+        }
         send({ method: "turn/completed", params: { threadId, turn: { id: "continuation", status: "interrupted" } } });
+        if (args[0] === "closing") send({ method: "turn/completed", params: { threadId, turn: { id: params.turnId, status: "interrupted" } } });
       } else {
         send({ id, result: {} });
       }
-    }).on("close", () => fs.writeFileSync(${JSON.stringify(captured)}, JSON.stringify(requests)));
-  `);
+    }
+    createInterface({ input: stdin })
+      .on("line", line => {
+        const request = JSON.parse(line);
+        void handle(request).catch(error => fail(new Error(
+          "Provider fixture " + (args[0] || "default") + " / " + (request.method || "approval reply") + ": " + error.message,
+          { cause: error })));
+      })
+      .on("close", () => fs.writeFileSync("requests.json", JSON.stringify(requests)));
+  `, { filename: "manager-goal-provider.cjs" });
+  // Keep the real JSON-RPC streams and HTTP MCP server without paying for a Node
+  // startup per goal operation. The discussion test above still uses a child process.
+  const spawnProvider = (_command: string, args: string[], options: SpawnOptions) => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const child = Object.assign(new ChildProcess(), { stdin, stdout });
+    const requests = new AbortController();
+    const closed = new Promise<void>(resolveClose => child.once("close", resolveClose));
+    let closing = false;
+    const close = () => {
+      if (!closing) {
+        closing = true;
+        requests.abort();
+        stdin.end();
+        stdout.end();
+        setImmediate(() => {
+          openProviders.delete(close);
+          child.emit("close", 0, null);
+        });
+      }
+      return closed;
+    };
+    openProviders.add(close);
+    provider.runInNewContext({
+      args, stdin, stdout, close, createInterface, assert, cwd: options.cwd, env: options.env ?? process.env,
+      fetch: (url: string, init: RequestInit) => fetch(url, { ...init, signal: requests.signal }),
+      fail: (error: Error) => {
+        if (closing) return;
+        child.emit("error", error);
+        close();
+      },
+      fs: {
+        existsSync: (path: string) => existsSync(resolve(directory, path)),
+        readFileSync: (path: string, encoding: BufferEncoding) => readFileSync(resolve(directory, path), encoding),
+        writeFileSync: (path: string, text: string) => writeFileSync(resolve(directory, path), text),
+      },
+    });
+    stdin.once("end", close);
+    return child;
+  };
   const waits: number[] = [];
   const waiting: boolean[] = [];
   let elapsed = 0;
   let watchdog: { expires: number; fail: () => void; refresh: () => void } | undefined;
   let providerMode = "";
+  let confirmInterrupt: (() => void) | undefined;
   const { replyToBoard: runtime, updateBoardGoal } = runInNewContext(stripTypeScriptTypes(source) + "\n({ replyToBoard, updateBoardGoal })", {
     boardProjectRulesPrompt,
     discardGoalObjective, finishGoalChange, fullGoalObjective, goalChangeCommitted, readGoalChange, stageGoalChange,
-    spawn, dailyBudgetInterruption, stopCodexProcess, turnControl, CodexTokenUsage, codexThreadPattern,
+    spawn: spawnProvider, dailyBudgetInterruption, ProjectClosed, stopCodexProcess, turnControl, CodexTokenUsage, codexThreadPattern,
     AbortSignal, AbortController, Error, process, performance: { now: () => elapsed }, codexOverload, withBoardMcp, goalTaskWaitSeconds,
     openComputerUse: async () => undefined,
     managerCliContext, probeManagerCli: async () => providerMode === "cli-ready"
@@ -704,7 +761,11 @@ test("board chat keeps a goal streaming across turns and times out only after in
       codexRpc(child, (message: RpcMessage) => {
         elapsed += (message.params as { elapsed?: number })?.elapsed ?? 0;
         if (watchdog && elapsed >= watchdog.expires) watchdog.fail();
-        return notify(message);
+        const result = notify(message);
+        if (message.method === "turn/completed" && (message.params as { turn: { status: string } }).turn.status === "interrupted") {
+          setImmediate(() => confirmInterrupt?.());
+        }
+        return result;
       }, onRequest, onProgress),
     setTimeout: (callback: () => void, ms: number) => {
       if (ms !== 180_000 && ms !== 600_000) return setTimeout(callback, ms);
@@ -718,7 +779,7 @@ test("board chat keeps a goal streaming across turns and times out only after in
       signal.throwIfAborted();
       waits.push(ms);
     },
-    configuredCodex: async () => ({ path: process.execPath, args: [script, providerMode], windowsSandbox: "elevated" }),
+    configuredCodex: async () => ({ path: process.execPath, args: [providerMode], windowsSandbox: "elevated" }),
     runActivity,
   });
   const controller = new AbortController();
@@ -864,6 +925,31 @@ test("board chat keeps a goal streaming across turns and times out only after in
   ]);
   assert.ok(!budgetRequests.some(({ method, params }: { method: string; params: { status?: string } }) =>
     method === "thread/goal/set" && params.status === "paused"));
+
+  const close = new AbortController();
+  const writeUsage = Promise.withResolvers<void>();
+  const interruptDelivered = Promise.withResolvers<void>();
+  const closeReceipts: string[] = [];
+  providerMode = "closing";
+  confirmInterrupt = interruptDelivered.resolve;
+  const closing = runtime("profile", directory, "Stop", [], () => ({ ok: true }), [], "", close.signal, {
+    ...session,
+    onTokenUsage: () => writeUsage.promise,
+    onActivity: (items: { text?: string }[]) => {
+      if (items.some(item => item.text === "Stop here")) close.abort(new ProjectClosed("Close the fixture"));
+    },
+    onCloseInterrupted: (turnId: string) => closeReceipts.push(turnId),
+  });
+  try {
+    await Promise.race([interruptDelivered.promise, closing.then(() => assert.fail("Missing terminal notification"))]);
+    assert.deepEqual(closeReceipts, ["continuation"], "Save the confirmed interruption while token usage is still pending");
+  } finally {
+    confirmInterrupt = undefined;
+    writeUsage.resolve();
+    await closing;
+    providerMode = "";
+  }
+  assert.deepEqual(closeReceipts, ["continuation"]);
 
   const resumed = await runtime("profile", directory, "Continue", [], () => ({ ok: true }), [], "", controller.signal, {
     ...session, goal: undefined, settings: null,
@@ -1211,4 +1297,5 @@ test("board chat keeps a goal streaming across turns and times out only after in
   const exact = prepareGoalObjective(other, threadId, shortIndented);
   assert.notEqual(exact, shortIndented);
   assert.equal(fullGoalObjective(other, threadId, exact), shortIndented);
+  assert.equal(openProviders.size, 0);
 });

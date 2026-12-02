@@ -1251,6 +1251,8 @@
   "errors.cd213f864bc044f8": "La configuration de l'outil du fournisseur n'a pas pu être lue. Vérifiez la version, le compte et la politique connectés.",
   "errors.5d60aa1c05ec18fe": "Le fournisseur n'a pas signalé la configuration MCP de la carte locale.",
   "errors.70cb5752ef710ae3": "Un outil attribué n’est pas disponible dans la configuration ou la stratégie actuelle du fournisseur. Demandez au responsable de revoir la mission.",
+  "errors.provider_discovery_check": "{p1} a échoué avant turn/start ({p2}, tentative {p3}). L’accès aux outils n’a pas été confirmé.",
+  "errors.provider_required_tools": "Les outils ai_taskboard requis n’ont pas été initialisés ({p1}).",
   "errors.23eed70eb253ff47": "La découverte de l’outil du fournisseur n’est pas prise en charge ou a échoué. Aucun accès à l'outil n'a été confirmé.",
   "errors.c0ec9d6ab53ab3e1": "Les outils du conseil local ne se sont pas initialisés.",
   "errors.833145bc980bc62a": "Un outil attribué a échoué à la découverte ou à l’autorisation du fournisseur au lancement. Aucun accès à l'outil n'a été confirmé.",

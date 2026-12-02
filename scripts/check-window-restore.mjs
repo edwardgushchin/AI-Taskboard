@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { channel } from "node:diagnostics_channel";
+import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { release } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { electronCheck } from "./electron-check.mjs";
@@ -41,6 +42,11 @@ const { transformSync } = require("esbuild");
 const profile = join(scratch, `profile-${version}-${count}-${repeat}`);
 const projects = Array.from({ length: Number(count) }, (_, index) => join(profile, `project-${index}`));
 const selected = projects.at(-1);
+const localTemp = join(profile, "Local", "Temp");
+mkdirSync(localTemp, { recursive: true });
+Object.assign(process.env, { TEMP: localTemp, TMP: localTemp, TMPDIR: localTemp, LOCALAPPDATA: dirname(localTemp) });
+app.setPath("temp", localTemp);
+symlinkSync(join(root, "node_modules"), join(profile, "node_modules"), process.platform === "win32" ? "junction" : "dir");
 process.env.GIT_CEILING_DIRECTORIES = scratch;
 app.setPath("userData", profile);
 app.setPath("appData", profile);
@@ -63,12 +69,30 @@ function cli(project, args, input) {
 let events = [];
 let epoch = performance.now();
 const watchPids = new Set();
+channel("child_process").subscribe(({ process: child }) => {
+  child.once("spawn", () => {
+    if (!child.spawnargs.includes("watch") && !child.spawnargs.some(arg => basename(arg) === "board-watch-broker.ts")) return;
+    watchPids.add(child.pid);
+    child.once("exit", () => watchPids.delete(child.pid));
+  });
+});
+let closeDuringHistory;
 function mark(event, data) {
   events.push({ event, ms: Math.round((performance.now() - epoch) * 100) / 100, ...data });
 }
 globalThis.windowRestoreCheck = {
   mark,
-  watchPids,
+  handleHistory(ipc, read) {
+    ipc.handle("board:history", (event, ...args) => {
+      if (closeDuringHistory?.sender !== event.sender || args[2] !== "live") return read(event, ...args);
+      const probe = closeDuringHistory;
+      closeDuringHistory = undefined;
+      probe.window.destroy();
+      const result = read(event, ...args);
+      result.then(probe.resolve, probe.reject);
+      return result;
+    });
+  },
   windowCreated(window) {
     assert.equal(window.webContents.getLastWebPreferences().sandbox, true);
     for (const event of ["show", "focus"]) {
@@ -92,7 +116,8 @@ const bytes = version === "base"
   : readFileSync(sourceUrl);
 const hash = createHash("sha256").update(bytes).digest("hex");
 let source = bytes.toString("utf8").replaceAll("\r\n", "\n");
-source = requiredReplace(source, "import { callCli, cliChild,", "import { callCli as realCallCli, cliChild as realCliChild,");
+if (version === "current") source = requiredReplace(source, 'ipcMain.handle("board:history",', 'check.handleHistory(ipcMain,');
+source = requiredReplace(source, "import { callCli,", "import { callCli as realCallCli,");
 source = requiredReplace(source, 'title: "AI Taskboard",\n    ...(customTitleBar', 'title: "AI Taskboard",\n    show: false,\n    ...(customTitleBar');
 source = requiredReplace(source, "\n  const window = new BrowserWindow({\n    width: 1380", '\n  check.mark("window-start");\n  const window = new BrowserWindow({\n    width: 1380');
 source = requiredReplace(source, '  window.webContents.zoomMode = "isolated";', `
@@ -108,14 +133,6 @@ source = `
     const reply = await realCallCli(project, args, ...rest);
     if (initialList) check.mark("list-finish", { tab, ok: reply.ok });
     return reply;
-  }
-  function cliChild(project, args, ...rest) {
-    const child = realCliChild(project, args, ...rest);
-    if (args[0] === "watch" && child.pid) {
-      check.watchPids.add(child.pid);
-      child.once("close", () => check.watchPids.delete(child.pid));
-    }
-    return child;
   }
 ` + source + "\nglobalThis.windowRestoreApi = { createWindow, activateTab, windowStates, subscriptions };";
 source = source.replaceAll("import.meta.url", JSON.stringify(sourceUrl.href))
@@ -144,6 +161,7 @@ async function measure(state, mode) {
   assert.equal(window.isVisible(), false);
   assert.equal(window.isFocused(), false);
   await state.ready;
+  await wait(() => watchPids.size > 0, "board watcher started");
   const lists = events.filter(({ event }) => event === "list-finish");
   assert.equal(lists.length, projects.length);
   assert.ok(lists.every(({ ok }) => ok));
@@ -181,7 +199,21 @@ async function run() {
       api.activateTab(state, state.tabs.at(-1));
       assert.equal(state.active.project, selected);
     }
-    state.window.destroy();
+    if (!early && version === "current") {
+      const sender = state.window.webContents;
+      // A background tab in this window also retains its own history.
+      const readHistory = `window.taskboard.boardHistory(${JSON.stringify(projects[0])}, null, "live")`;
+      assert.equal((await sender.executeJavaScript(readHistory)).ok, true);
+      const closed = Promise.withResolvers();
+      closeDuringHistory = { resolve: closed.resolve, reject: closed.reject, sender, window: state.window };
+      // The renderer can disappear after sending its IPC and before the read starts.
+      void sender.executeJavaScript("void " + readHistory).catch(error => {
+        if (closeDuringHistory?.sender === sender) closed.reject(error);
+      });
+      assert.equal((await closed.promise).error?.code, "BOARD_NOT_FOUND");
+    } else {
+      state.window.destroy();
+    }
     if (early) await state.ready;
     await wait(() => !api.subscriptions.size && !watchPids.size &&
       app.getAppMetrics().every(metric => metric.pid !== pid && metric.type !== "Tab"), "window, renderer and watcher release");

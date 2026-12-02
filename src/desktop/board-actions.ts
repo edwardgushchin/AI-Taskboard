@@ -118,9 +118,11 @@ const actions = {
     properties: { ...managerTaskFields,
       tags: { type: "array", minItems: 1, items: { ...string, pattern: "\\S" },
         description: "Required. Choose relevant topic tags from board_list. If none fit, include a new descriptive tag name in this call to register and assign it. Use these rules in dialogue and goal turns on both board types." },
+      exactTags: { type: "array", items: string, description: "Names in tags explicitly requested by the owner. Preserve these names verbatim apart from existing catalog capitalization." },
       attachmentIds, expertTeam }, required: ["title"] },
-  task_update: { description: "Edit an existing task without changing its status. To edit tags on a completed, cancelled, or archived task, send only id, revision, note, and tags. Lists replace existing lists. Propose requirement changes in chat if applying them would reopen a submitted task.",
+  task_update: { description: "Edit an existing task without changing its status. To edit tags on a completed, cancelled, or archived task, send only id, revision, note, tags, and optional exactTags. Lists replace existing lists. Propose requirement changes in chat if applying them would reopen a submitted task.",
     properties: { ...taskReference, ...managerTaskFields,
+      exactTags: { type: "array", items: string, description: "Names in tags explicitly requested by the owner." },
       schedulePaused: { type: "boolean", description: "Pause (true) or resume (false) an existing recurring schedule. Keeps the rule, task status and running executor. Resume sets the next future run; manual starts keep the pause." },
       note: reason }, required: ["id", "revision", "note"] },
   task_comment: { description: "Add a comment to a task.",
@@ -134,7 +136,7 @@ const actions = {
     properties: { ...taskReference, reason, condition: reason }, required: ["id", "revision", "reason", "condition"] },
   task_unblock: { description: "Remove a resolved blocker, or replace a blocker that only needs another card to be accepted with task dependencies. Restore a draft or return the task to ready without starting work. If supplied, dependencies replaces the full list.",
     properties: { ...taskReference, reason, dependencies: managerTaskFields.dependencies }, required: ["id", "revision", "reason"] },
-  task_start: { description: "Start or resume an executor, including recovery from a missing Codex chat. For a conflicting Git submission in review, pass resolveConflicts: true with its current revision to reopen the same card and worktree for repair and resubmission. Conflict repair uses a reviewer slot and its provider/model/effort. A persisted user acceptanceRepair remains in review and is repaired by the existing board manager context using shared reviewer capacity; no executor or reviewer context is launched. Do not reopen it or request acceptance again. If the card is blocked by an active writer, read its current revision with task_show and use newThread: true to continue in a new chat with the same worktree. The board checks the previous turn before switching chats. Returns as soon as the run starts.",
+  task_start: { description: "Start or resume an executor. For 'no rollout found for thread id', pass only id and revision to recover in the same worktree. For an active writer, read the revision with task_show and pass newThread: true. The board checks the previous turn before switching chats. For a conflicting Git submission in review, pass resolveConflicts: true with its current revision to reopen the same card and worktree for repair and resubmission using a reviewer slot and its provider/model/effort. A persisted user acceptanceRepair stays in review for the existing manager context using shared reviewer capacity. Do not reopen it, launch another context or repeat acceptance. Returns as soon as the run starts.",
     properties: { ...taskReference, newThread: { type: "boolean" }, resolveConflicts: { type: "boolean" } }, required: ["id", "revision"] },
   task_start_batch: { description: "Start several approved, independent tasks concurrently in separate executor chats. Check dependencies and overlapping work before selecting the batch. Returns each launch outcome.",
     properties: { tasks: { type: "array", minItems: 1, items: { type: "object", properties: taskReference,
@@ -245,8 +247,18 @@ export const autoReviewInstructions = [
 
 export const manualReviewInstructions = "This board uses manual acceptance. If several submissions await a decision, use task_review_queue to see their status in one call and choose which to review first. In the manager chat, give the user one recommendation per reviewed submission with the key evidence or material gap. Surface confirmed Git conflicts and report actionable cards first. A clean merge into the reported HEAD is only a Git check. Use targeted diff excerpts and saved reports when they can resolve a concrete question. Once the recommendation is recorded, acknowledge the handled submission and continue independent work. If further progress depends on a manual decision, include the pending cards in task_wait reviewIds. Revisit a recommendation when the submission, relevant target files, or evidence changes. Keep progress measured on the integrated target.";
 
+export const managerTagInstructions = [
+  "When creating or updating card tags in dialogue or on a goal, read board_list and reuse fitting catalog names.",
+  "The only automatic translation pairs are performance → производительность and tests → автоматические тесты when the Russian tag already exists.",
+  "Preserve owner-specified names using exactTags and keep product names, technology names and distinct topics.",
+  "For a new topical tag, use the language of the topical names in the catalog. Product and technology names do not establish the catalog language.",
+  "If the catalog is empty or mixed, use the language of the request or goal. If unclear, use the language specified by the project rules or the language of those rules.",
+  "If there is no such rule, leave the proposed name as written. Register and assign new tags in the same card request.",
+  "Always supply at least one non-blank tag in task_create.",
+].join(" ");
+
 export const boardInstructions = [
-  "For every new card, use board_list to choose relevant topic tags. Reuse the catalog names when they fit. If none fit, include a new descriptive name in task_create so the board registers and assigns it. Always supply at least one non-blank tag in task_create, including during goal work.",
+  managerTagInstructions,
   "Read board_auto_queue to see automation state. In the manager chat or during a goal, use board_set_auto_mode with enabled and a reason when you decide to take over dispatch or hand it back to the board. No separate confirmation is needed. While automatic mode is enabled, plan and approve slices and use board_auto_queue to order, hold or release waiting work. The automatic queue handles routine dispatch, reviewer launches and integration of approved reviewer-mode submissions. Use live updates to handle questions, blockers, scope and dependencies. In manager review mode, you own review decisions. In human and reviewer-human modes, acceptance stays with the user. Read the latest card before acting on work another agent or automation has advanced. With automatic mode off, orchestrate through normal start and review tools. Pausing or completing the goal leaves the board's automatic setting in effect.",
   "During an active goal with automatic mode enabled, task_wait accepts an empty object to wait for automation updates when no executor or review ID is known yet. Use it when planning is caught up and the automatic queue owns the next action.",
   "You are the project manager for this AI Taskboard. Answer questions about the project and take responsibility for keeping its board accurate. Reply in the user's language.",
@@ -318,6 +330,7 @@ export type BoardChange = TaskLink & { action: string; reason?: string };
 type ReviewChanges = { paths: string[]; total: number };
 type TaskReview = { revision: number; targetHead: string | null; stale: boolean; criteria: string[]; title: string; description: string;
   reviewNoted?: boolean;
+  reviewStagePause?: { targetHead: string | null; missingStages: { key: string; title: string }[] };
   result?: Task["result"];
   reviewerApproval?: NonNullable<Task["history"][number]["reviewApproval"]> & { summary?: string };
   artifacts: Pick<NonNullable<Task["artifacts"]>[number], "source" | "sha256">[];
@@ -340,12 +353,14 @@ export type PendingReviewDecision = {
   retryAfter: number;
   reviewAttempt?: import("../cli/model.ts").ReviewSkillAttempt;
   reviewerUsage?: import("../cli/token-usage.ts").TokenUsageReport;
+  resumeStagePause?: true | "fresh-report";
 };
 export type ReviewedSubmission = Pick<TaskReview, "targetHead" | "submitted" | "mergeBase" | "description" | "criteria" | "artifacts"> & {
   snapshot?: string;
   report: ReviewReport;
   reviewAttempt?: PendingReviewDecision["reviewAttempt"];
   pendingDecision?: PendingReviewDecision;
+  pausedDecision?: PendingReviewDecision;
 };
 type ReviewRunner = (settings: BoardAgentSettings | null | undefined, context: string,
   runAction: (name: string, args: unknown) => Promise<CliReply>, signal: AbortSignal, submissionSequence: number) => Promise<unknown>;
@@ -475,7 +490,8 @@ export function boardActions(project: string, attachments: { path: string; name:
   activeGoal: () => { threadId: string; id?: string; objective: string; signal: AbortSignal } | undefined,
   isTaskRunning: (id: string) => boolean, observe: ObserveTasks, notifyExecutor: (id: string, sequence: number) => Promise<boolean>,
   deliveredMessages: Set<string> | undefined, waitInterrupt: () => AbortSignal,
-  runReview?: ReviewRunner, reviewReports = new Map<string, ReviewedSubmission>(),
+  reviewRunner?: ReviewRunner | { run: ReviewRunner; resumeStagePause: boolean },
+  reviewReports = new Map<string, ReviewedSubmission>(),
   returnToDraft?: (id: string, revision: number) => Promise<CliReply<Task>>,
   allowAutoModeChange = false,
   confirmMilestoneDeletion?: (details: string, signal: AbortSignal) => Promise<boolean>,
@@ -502,7 +518,7 @@ export function boardActions(project: string, attachments: { path: string; name:
       revision: snapshot.revision, source: args.source, sha256: args.sha256, offset: args.offset, format: args.format,
     });
   };
-  const run = async (name: string, args: unknown, toolSignal?: AbortSignal): Promise<CliReply> => {
+  const run = async (name: string, args: unknown, toolSignal?: AbortSignal, managerRequestId?: string): Promise<CliReply> => {
     signal.throwIfAborted();
     if (!Object.hasOwn(actions, name) || !args || typeof args !== "object" || Array.isArray(args)) {
       return cliFailure("INVALID_INPUT", "Unknown board action or invalid arguments.");
@@ -828,9 +844,12 @@ export function boardActions(project: string, attachments: { path: string; name:
           reviewerApproved: Boolean(data.reviewerApproval),
         });
         const reviewerRunning = usesIndependentReviewer(data.reviewMode) && (isReviewRunning?.(id) ?? false);
+        const runReview = typeof reviewRunner === "function" ? reviewRunner : reviewRunner?.run;
+        const resumeStagePause = typeof reviewRunner === "object" && reviewRunner.resumeStagePause;
         if (reviewerRunning || !runReview || !usesIndependentReviewer(data.reviewMode) || data.stale ||
             data.expertPlanPending || data.reviewSkillActionIssue ||
-            data.reviewNoted || data.reviewerApproval?.targetHead === targetHead) {
+            data.reviewNoted || (data.reviewStagePause && !resumeStagePause) ||
+            data.reviewerApproval?.targetHead === targetHead) {
           const current = { ...data, targetChangesSinceApproval: data.reviewerApproval ? targetChangesSinceReview : undefined,
             executorRunning: isTaskRunning(id), reviewerRunning };
           if (!data.stale && fields.knownRevision === revision && previousRead?.revision === revision &&
@@ -901,7 +920,7 @@ export function boardActions(project: string, attachments: { path: string; name:
           return { ok: true, data: { ...data, reviewer, executorRunning: isTaskRunning(id), reviewerRunning } };
         } catch (error) {
           if (error instanceof TaskboardError &&
-              ["REVIEW_MODE_CHANGED", "REVISION_CONFLICT", "INVALID_TRANSITION", "REVIEW_REPORT_INVALID"].includes(error.code)) {
+              ["BOARD_BUSY", "REVIEW_MODE_CHANGED", "REVISION_CONFLICT", "INVALID_TRANSITION", "REVIEW_REPORT_INVALID"].includes(error.code)) {
             return cliFailure(error.code, error.message);
           }
           if (error instanceof CodexRoutingRetry) return cliFailure("CODEX_ROUTING_RETRY", error.message);
@@ -973,6 +992,7 @@ export function boardActions(project: string, attachments: { path: string; name:
         await callCli<Task>(project, [command, id], {
           ...fields, actor: "manager", ...(action === "task_block" ? { allowUnstarted: true } : {}),
           ...(action === "task_update" ? { preserveStatus: true } : {}),
+          ...((action === "task_unblock" || action === "task_update") && managerRequestId ? { managerRequestId } : {}),
           ...(action === "task_approve" && goal?.id ? { managerGoalId: goal.id } : {}),
         });
     }

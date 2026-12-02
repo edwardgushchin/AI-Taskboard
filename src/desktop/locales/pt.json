@@ -1251,6 +1251,8 @@
   "errors.cd213f864bc044f8": "Não foi possível ler a configuração da ferramenta do provedor. Verifique a versão conectada, conta e política.",
   "errors.5d60aa1c05ec18fe": "O provedor não informou a configuração do MCP da placa local.",
   "errors.70cb5752ef710ae3": "Uma ferramenta atribuída não está disponível na configuração ou política atual do provedor. Peça ao gerente para revisar a tarefa.",
+  "errors.provider_discovery_check": "{p1} falhou antes de turn/start ({p2}, tentativa {p3}). O acesso às ferramentas não foi confirmado.",
+  "errors.provider_required_tools": "As ferramentas obrigatórias de ai_taskboard não foram inicializadas ({p1}).",
   "errors.23eed70eb253ff47": "A descoberta da ferramenta do provedor não é suportada ou falhou. Nenhum acesso à ferramenta foi confirmado.",
   "errors.c0ec9d6ab53ab3e1": "As ferramentas do quadro local não foram inicializadas.",
   "errors.833145bc980bc62a": "Uma ferramenta atribuída falhou na descoberta ou autorização do provedor na inicialização. Nenhum acesso à ferramenta foi confirmado.",

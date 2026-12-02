@@ -49,7 +49,7 @@ app.whenReady().then(async () => {
     return [file.file, "data:image/" + (/\.jpe?g$/i.test(file.name) ? "jpeg" : file.name.split(".").pop().toLowerCase()) + ";base64," + saved.base64];
   }));
   window = new BrowserWindow({ width: 1384, height: 1000, show: false,
-    webPreferences: { sandbox: true, contextIsolation: true, backgroundThrottling: false } });
+    webPreferences: { sandbox: true, contextIsolation: true, backgroundThrottling: false, offscreen: true } });
   window.webContents.on("console-message", details => {
     if (details.level === "error") console.error(details.message);
   });
@@ -98,7 +98,6 @@ app.whenReady().then(async () => {
     document.querySelector('#welcome').hidden = true;
     void 0;
   `);
-  window.showInactive();
   await evaluate("openAttachmentCard()");
   const chatTile = file => `byId('task-chat-work').querySelector('.chat-attachment[data-file="${file.file}"]')`;
   for (const theme of ["dark", "light"]) {

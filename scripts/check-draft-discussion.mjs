@@ -29,7 +29,7 @@ const planBaseline = process.argv.includes("--expect-plan-gap");
 const planQuestionBaseline = process.argv.includes("--expect-plan-question-gap");
 const recoveryOnly = process.argv.includes("--recovery-only");
 const defaultRun = !live && !creationOnly && !revisionOnly && !approvalOnly && !handoffOnly && !planOnly;
-const hidden = defaultRun || planOnly || preflightLimit;
+const wideViewport = defaultRun || planOnly || preflightLimit || handoffOnly;
 // Recovery restores the board several times and materializes the fixture through
 // real CLI calls. Keep the per-transition deadlines inside the outer watchdog.
 const timeout = clarificationComparison ? 1200000 : recoveryOnly ? 720000 : planOnly || defaultRun ? 480000 : 240000;
@@ -514,15 +514,6 @@ try {
     assert.equal(source.split(readLimits).length, 2);
     source = source.replace(readLimits, "Promise.resolve(undefined)");
   }
-  if (hidden) {
-    const windowOptions = "const window = new BrowserWindow({";
-    assert.equal(source.split(windowOptions).length, 2);
-    source = source.replace(windowOptions, windowOptions + " show: false, focusable: false, skipTaskbar: true,");
-    for (const reveal of ["state.window.restore();", "state.window.show();", "state.window.focus();", "toast.show();"]) {
-      assert.equal(source.split(reveal).length, 2);
-      source = source.replace(reveal, "void 0;");
-    }
-  }
   if (defaultRun) {
     if (legacyRestart) {
       globalThis.draftFixtureMayCheck = () => existsSync(legacyGate);
@@ -621,8 +612,8 @@ try {
     assert.equal(candidate.isVisible(), false, "The test must keep its native Electron window hidden.");
     assert.equal(candidate.isFocused(), false, "The test must not take focus from the desktop.");
   };
-  if (hidden) assertHidden(window);
-  const viewport = handoffOnly || hidden ? [1440, 900] : [1280, approvalOnly ? 900 : 800];
+  assertHidden(window);
+  const viewport = wideViewport ? [1440, 900] : [1280, approvalOnly ? 900 : 800];
   window.setContentSize(...viewport);
   const evaluate = code => window.webContents.executeJavaScript(code);
   await until(() => evaluate("Boolean(window.taskboard && document.querySelector('#app-menu button'))"), "renderer");
@@ -740,13 +731,12 @@ try {
     assert.ok(await evaluate("document.querySelector('.task-dialogue .chat-entry time')?.textContent"));
   };
   const capture = async name => {
-    if (hidden) assertHidden(window);
-    else window.focus();
+    assertHidden(window);
     await evaluate("document.fonts.ready.then(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))))");
-    const image = await window.webContents.capturePage(undefined, hidden ? { stayHidden: true } : undefined);
-    if (hidden) assertHidden(window);
+    const image = await window.webContents.capturePage(undefined, { stayHidden: true });
+    assertHidden(window);
     assert.deepEqual(window.getContentSize(), viewport);
-    if (handoffOnly || hidden) {
+    if (wideViewport) {
       assert.deepEqual(image.getSize(), { width: viewport[0], height: viewport[1] });
     }
     writeFileSync(join(artifacts, name), image.toPNG());
@@ -1604,7 +1594,7 @@ try {
     const available = (run = evaluate) => run(`Boolean(${button(approvedLabel)})`);
     const sheetHas = value => evaluate(`document.querySelector('#sheet[open]')?.textContent.includes(${JSON.stringify(value)})`);
     const activate = async (label, method) => {
-      window.focus();
+      window.webContents.focus();
       await delay(100);
       const point = await evaluate(`(() => {
         const control = ${button(label)};

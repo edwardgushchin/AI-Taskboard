@@ -17,8 +17,8 @@ const results = [];
 
 app.whenReady().then(async () => {
   const win = new BrowserWindow({
-    width: 900, height: 600, useContentSize: true,
-    webPreferences: { sandbox: true, contextIsolation: true, backgroundThrottling: false },
+    width: 900, height: 600, useContentSize: true, show: false,
+    webPreferences: { sandbox: true, contextIsolation: true, backgroundThrottling: false, offscreen: true },
   });
   const page = win.webContents;
   const evaluate = code => page.executeJavaScript(code);
@@ -94,6 +94,7 @@ app.whenReady().then(async () => {
     };
     await set([codex]);
     page.debugger.attach();
+    await page.debugger.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: true });
     win.setContentSize(1280, 800);
     const position = await evaluate(`(() => {
       const rect = button.getBoundingClientRect();
@@ -146,7 +147,7 @@ app.whenReady().then(async () => {
 
       await mouse("mouseMoved", { x: 200, y: 100 });
       await set([{ ...codex, windows: [{ ...weekly, remaining: 1 }] }]);
-      await evaluate("button.blur()");
+      await evaluate("document.body.tabIndex = -1; document.body.focus()");
       await key("Tab", "Tab", 9);
       await check(`document.activeElement === button && button.matches(":focus-visible") &&
         getComputedStyle(button).outlineStyle === "solid" && getComputedStyle(button).outlineWidth === "2px"`,

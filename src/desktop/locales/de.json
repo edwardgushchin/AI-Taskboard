@@ -1251,6 +1251,8 @@
   "errors.cd213f864bc044f8": "Die Konfiguration des Anbietertools konnte nicht gelesen werden. Überprüfen Sie die verbundene Version, das Konto und die Richtlinie.",
   "errors.5d60aa1c05ec18fe": "Der Anbieter hat die MCP-Konfiguration der lokalen Karte nicht gemeldet.",
   "errors.70cb5752ef710ae3": "Ein zugewiesenes Tool ist gemäß der aktuellen Anbieterkonfiguration oder -richtlinie nicht verfügbar. Bitten Sie den Manager, die Aufgabe zu überprüfen.",
+  "errors.provider_discovery_check": "{p1} ist vor turn/start fehlgeschlagen ({p2}, Versuch {p3}). Der Werkzeugzugriff wurde nicht bestätigt.",
+  "errors.provider_required_tools": "Erforderliche ai_taskboard-Werkzeuge wurden nicht initialisiert ({p1}).",
   "errors.23eed70eb253ff47": "Die Erkennung des Anbietertools wird nicht unterstützt oder ist fehlgeschlagen. Es wurde kein Werkzeugzugriff bestätigt.",
   "errors.c0ec9d6ab53ab3e1": "Lokale Board-Tools wurden nicht initialisiert.",
   "errors.833145bc980bc62a": "Die Anbietererkennung oder Autorisierung eines zugewiesenen Tools ist beim Start fehlgeschlagen. Es wurde kein Werkzeugzugriff bestätigt.",

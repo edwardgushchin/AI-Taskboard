@@ -24,11 +24,17 @@ export interface RpcMessage {
   id?: number | string;
   method?: string;
   result?: unknown;
-  error?: { message?: string };
+  error?: { message?: string; code?: number };
   params?: unknown;
 }
 
-export class CodexRpcRejection extends Error {}
+export class CodexRpcRejection extends Error {
+  readonly rpcCode?: number;
+  constructor(message: string, rpcCode?: number) {
+    super(message);
+    if (Number.isSafeInteger(rpcCode)) this.rpcCode = rpcCode;
+  }
+}
 
 export class CodexProviderOverload extends CodexRpcRejection {
   readonly retryAfterMs?: number;
@@ -129,7 +135,9 @@ export function codexRpc(child: ChildProcess,
         }
         if (message.error) {
           const Rejection = quotaExceeded ? CodexQuotaExceeded : CodexRpcRejection;
-          reply?.reject(codexOverload(message.error) ?? new Rejection(message.error.message ?? "Codex rejected the request."));
+          const overload = quotaExceeded ? undefined : codexOverload(message.error);
+          const rejection = overload ?? new Rejection(message.error.message ?? "Codex rejected the request.", message.error.code);
+          reply?.reject(rejection);
         }
         else reply?.resolve(message.result);
         // The quota listener may synchronously abort the connection. Keep this reply authoritative.
@@ -159,7 +167,7 @@ export function codexRpc(child: ChildProcess,
     const receivedAt = traceRpc.enabled ? performance.now() : 0;
     processing = processing.then(() => route(line, receivedAt));
   });
-  reader.once("close", () => { void processing.then(() => fail(new Error("The Codex process closed."))); });
+  reader.once("close", () => { void processing.then(() => fail(Object.assign(new Error("The Codex process closed."), { code: "CODEX_PROCESS_CLOSED" }))); });
   child.once("error", fail);
   child.stdin!.on("error", fail);
   return {

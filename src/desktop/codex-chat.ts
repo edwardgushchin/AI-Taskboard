@@ -4,6 +4,7 @@ import { boardProjectRulesPrompt } from "../cli/board-agents.ts";
 import { responseLanguageInstructions } from "./board-agent-hooks.ts";
 import { trackActiveRun, trackProvider } from "./active-runs.ts";
 import { spawn } from "node:child_process";
+import { createExecutorTemp } from "./executor-temp.ts";
 import { randomUUID } from "node:crypto";
 import { confirmExecutorTurn, findQueuedTurn, missingCodexThread } from "./codex-queued-turn.ts";
 import type { RolloutEvidence, TurnReference } from "./codex-queued-turn.ts";
@@ -13,7 +14,7 @@ import { CodexQuotaExceeded, CodexRpcRejection, codexOverload, codexRpc, dailyBu
 import type { AgentControl, RpcMessage } from "./codex-rpc.ts";
 import { configuredCodex, executorFullAccess, setTaskExecutorAccess } from "./codex.ts";
 import type { ManagerAccess } from "./codex.ts";
-import { codexThreadPattern, taskIdPattern } from "../cli/model.ts";
+import { codexThreadPattern, TaskboardError, taskIdPattern } from "../cli/model.ts";
 import { chatTools, reviewModeInstruction } from "./chat-actions.ts";
 import type { BoardChange } from "./board-actions.ts";
 import { boardToolContent, withBoardMcp } from "./board-mcp.ts";
@@ -97,15 +98,16 @@ async function withServer<T>(
     reportProgress: (event: TimeoutProgress, tool?: { id: string; started: boolean }) => void;
     setBudgetInterrupt: (interrupt: () => Promise<void>) => void;
   }) => Promise<T>, onRequest?: ServerRequest, signal?: AbortSignal,
-  { mcp, research, fullAccess, webSearch = research, providerTools = true, confirmGoalInterruption }: {
+  { mcp, research, fullAccess, webSearch = research, providerTools = true, confirmGoalInterruption, maintenance }: {
     mcp?: BoardMcpConnection; research?: boolean; fullAccess?: boolean; webSearch?: boolean; providerTools?: boolean;
     confirmGoalInterruption?: boolean;
+    maintenance?: boolean;
   } = {},
 ): Promise<T> {
   const client = await configuredCodex(profile);
   if (!client) throw new Error("Choose the Codex executable in AI Taskboard settings.");
   signal?.throwIfAborted();
-  const child = spawn(client.path, [
+  const args = [
     ...client.args, ...(providerTools ? managerCodexArgs : boardCodexArgs),
     ...(providerTools ? mcp ? ["-c", mcp.config] : [] :
       ["-c", mcp ? `mcp_servers={${mcp.config.slice("mcp_servers.".length)}}` : "mcp_servers={}"]),
@@ -120,9 +122,16 @@ async function withServer<T>(
         ...(process.platform === "win32" ? ["--disable", "prefer_mxc", "-c", "windows.sandbox=" + JSON.stringify(client.windowsSandbox ?? "mxc")] : []),
       ]),
     ] : []),
-  ], { cwd, env: mcp ? { ...(client.env ?? process.env), ...mcp.env } : client.env, windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
+  ];
+  const env = mcp ? { ...(client.env ?? process.env), ...mcp.env } : client.env;
+  await using runTemp = maintenance && process.platform === "win32" ? await createExecutorTemp() : undefined;
+  signal?.throwIfAborted();
+  const child = runTemp ? await runTemp.start(client.path, args, cwd, env ?? process.env) :
+    spawn(client.path, args, { cwd, env, windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
+  child.stderr?.resume();
   const exited = new Promise<void>(resolve => child.once("close", resolve));
-  const stop = stopCodexProcess(child);
+  let stopping: Promise<void> | undefined;
+  const stop = runTemp ? () => stopping ??= runTemp.stop(child, exited) : stopCodexProcess(child);
   let releaseProvider: ReturnType<typeof trackProvider>;
   try { releaseProvider = trackProvider(cwd, child.pid); }
   catch (error) { await stop(); child.stdout.destroy(); await exited; throw error; }
@@ -226,6 +235,12 @@ async function withServer<T>(
       client, request, receive, refreshTimeout, reportProgress,
       setBudgetInterrupt: interrupt => { budgetInterrupt = interrupt; },
     }));
+  } catch (error) {
+    if (runTemp) {
+      const failure = await runTemp.startupFailure();
+      if (failure) throw new Error(failure, { cause: error });
+    }
+    throw error;
   } finally {
     closing = true;
     clearTimeout(timeout);
@@ -336,8 +351,8 @@ export async function reviewWithCodex(profile: string, project: string, settings
   let attempt: ReviewSkillAttempt | undefined;
   const worklog = boardWorklog(project, "reviewer", taskId);
   const stages = taskId && plan ? phaseStageReporter(project, "review", taskId, targetHead) : undefined;
-  const lead = plan?.lead ? await callCli<Expert[]>(project, ["expert-context"], { ids: [plan.lead] }) : undefined;
-  if (lead && !lead.ok) throw new Error(lead.error.message);
+  const lead = plan?.lead ? await callCli<Expert[]>(project, ["expert-context"], { ids: [plan.lead] }, { retryBusy: false }) : undefined;
+  if (lead && !lead.ok) throw new TaskboardError(lead.error.code, lead.error.message, lead.error.details);
   const skills = taskId && lead?.ok ? await leadSkillInstructions(project, taskId, lead.data[0], plan, "reviewer") : [];
   const assignment = [
     ...(plan ? [leadInstructions, "Assigned review plan: " + JSON.stringify(plan)] : unassignedReviewInstructions),
@@ -347,7 +362,10 @@ export async function reviewWithCodex(profile: string, project: string, settings
   const options = {
     role: "reviewer" as const, settings, tools, signal, onActivity,
     specialistDelegation: Boolean(plan?.stages.length),
-    onControl: taskId ? (control: AgentControl) => { stopMail = watchTeamMail(project, taskId, control, "reviewer", submissionSequence); } : undefined,
+    onControl: taskId ? (control: AgentControl) => {
+      stopMail?.();
+      stopMail = watchTeamMail(project, taskId, control, "reviewer", submissionSequence);
+    } : undefined,
     observeProvider: stages?.observe,
     onProviderReady: stages?.bind,
     stageReporter: stages, reviewThread,
@@ -551,7 +569,7 @@ export function replyToTask(
   profile: string, project: string, settings: ChatSettings, prompt: string, images: string[],
   onCommentary: (text: string) => void,
   runAction: RunAction,
-  imageDirectory: string, imageLimit: number,
+  imageDirectory: string | (() => Promise<string>), imageLimit: number,
   onTokenUsage?: UsageWriter,
   onControl?: (control: AgentControl) => void,
   signal?: AbortSignal,
@@ -874,6 +892,7 @@ export function replyToSharedBoard(
 
 interface BoardSession {
   id?: string;
+  maintenance?: boolean;
   keepThread?: boolean;
   access?: ManagerAccess;
   role?: "manager" | "reviewer";
@@ -908,6 +927,7 @@ interface BoardSession {
   onTurnAccepted?: (threadId: string, turnId: string) => void;
   onProviderRetry?: (reason: string) => void;
   onTurnRejected?: () => void;
+  onCloseInterrupted?: (turnId: string) => void;
   onTurnEnded?: (turn: NonNullable<TurnNotification["turn"]>) => void;
   onTokenUsage?: UsageWriter;
   mcpTools: BoardMcpTool[];
@@ -1158,7 +1178,7 @@ function draftDiscussionOutcome(turn: NonNullable<Awaited<ReturnType<typeof find
   }
 }
 
-export function readExecutorRecovery(profile: string, project: string, reference: TurnReference,
+export function readExecutorRecovery(profile: string, project: string, reference: TurnReference | { threadId: string },
   signal: AbortSignal, observeRollout: (evidence: RolloutEvidence) => void, allowCrashRecovery: boolean) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
   return withServer(profile, project,
@@ -1317,7 +1337,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
   settings?: ChatSettings | null; tools: object[]; instructions: string;
   onCommentary?: (text: string) => void; onTokenUsage?: UsageWriter;
   onActivity?: (items: RunActivity[]) => void;
-  onControl?: (control: AgentControl) => void; signal?: AbortSignal; imageDirectory?: string; imageLimit?: number;
+  onControl?: (control: AgentControl) => void; signal?: AbortSignal; imageDirectory?: string | (() => Promise<string>); imageLimit?: number;
   session?: BoardSession;
   reviewThread?: ReviewThread;
   reviewSkill?: { sessionId: string; select: (attempt: ReviewSkillAttempt, recovered: boolean) => void };
@@ -1482,11 +1502,13 @@ function reply(profile: string, project: string, prompt: string, images: string[
     };
     let stopping = false;
     let activeBudgetTurn: string | undefined;
+    let closeInterrupt: string | undefined;
     let notifiedTurn: string | undefined;
     const interruptBudgetTurn = async () => {
       if (!activeBudgetTurn) return;
       const id = activeBudgetTurn;
       activeBudgetTurn = undefined;
+      if (session?.onCloseInterrupted && signal?.reason instanceof ProjectClosed) closeInterrupt = id;
       await turnControl(request, thread.id, id).interrupt();
     };
     setBudgetInterrupt(async () => {
@@ -1514,13 +1536,18 @@ function reply(profile: string, project: string, prompt: string, images: string[
         if (message.method === "turn/started") {
           activeBudgetTurn = notifiedTurn = data.turn.id;
           if (stopping) void interruptBudgetTurn().catch(() => {});
-        } else if (message.method === "turn/completed" && activeBudgetTurn === data.turn.id) {
-          activeBudgetTurn = undefined;
+        } else if (message.method === "turn/completed") {
+          if (activeBudgetTurn === data.turn.id) activeBudgetTurn = undefined;
+          if (closeInterrupt && closeInterrupt === data.turn.id && data.turn.status === "interrupted") {
+            closeInterrupt = undefined;
+            // The turn loop may still be flushing usage for the preceding turn when the board exits.
+            session?.onCloseInterrupted?.(data.turn.id);
+          }
         }
       }
       tokens.queue(tokens.observe(message), onTokenUsage);
       if (data?.threadId !== thread.id) return;
-      if (options.discussionThread && message.method === "error" && data.turnId) {
+      if ((options.discussionThread || session?.onTurnAccepted) && message.method === "error" && data.turnId) {
         const failure = message.params as { willRetry?: boolean; error?: unknown };
         if (!failure.willRetry && isCodexQuotaError(failure.error)) quotaFailedTurn = data.turnId;
       }
@@ -1861,7 +1888,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
       if (boardTurnNeedsInterruptionNotice(turn.status, goalStatus)) {
         session?.onTurnInterrupted?.();
       }
-      if (options.discussionThread && !stopping && turn.status !== "completed" &&
+      if ((options.discussionThread || session?.onTurnAccepted) && !stopping && turn.status !== "completed" &&
           (isCodexQuotaError(turn.error) || quotaFailedTurn === turn.id)) {
         await Promise.all(calls.values());
         throw new CodexQuotaExceeded(turn.error?.message ?? "Codex interrupted the reply because its quota was exhausted.");
@@ -1882,8 +1909,8 @@ function reply(profile: string, project: string, prompt: string, images: string[
       const hasManagerImages = [...activity.values()].some(item => item.generatedImage);
       if (!text && !generated.size && !hasManagerImages && goalStatus === undefined) throw new Error("Codex returned no message.");
       signal?.throwIfAborted();
-      const attachmentSources = imageDirectory === undefined ? [] :
-        await saveChatImages([...generated.values()], imageDirectory, imageLimit);
+      const attachmentSources = !imageDirectory || !generated.size ? [] :
+        await saveChatImages([...generated.values()], typeof imageDirectory === "string" ? imageDirectory : await imageDirectory(), imageLimit);
       const run = onActivity && !reviewer
         ? runLog(new Map([...activity].filter(([, item]) => item.phase !== "final_answer")), 96_000)
         : [];
@@ -1946,6 +1973,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
     mcp: options.mcp, research, fullAccess, webSearch: options.webSearch ?? Boolean(session && !session.recovery),
     providerTools: Boolean(session && !session.recovery),
     confirmGoalInterruption: Boolean(session?.goal || session?.resumeGoal),
+    maintenance: session?.maintenance,
   }).catch(error => {
     if (threadId && (session?.goal || session?.resumeGoal || session?.iterativeGoal)) {
       return recoverAfterGoalFailure(profile, project, threadId, error);

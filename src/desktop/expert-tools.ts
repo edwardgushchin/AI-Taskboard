@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { watchFile, unwatchFile } from "node:fs";
+import { join } from "node:path";
 import { callCli, cliFailure } from "./cli.ts";
 import { skillEvidence } from "./skill-evidence.ts";
 import { runActivity } from "./run-activity.ts";
@@ -6,7 +8,7 @@ import { stageRunJournal } from "./stage-run-history.ts";
 import type { AgentControl, RpcMessage } from "./codex-rpc.ts";
 import type { claimTeamMailNotification } from "../cli/expert-team.ts";
 import type { Expert } from "../cli/experts.ts";
-import { codexThreadPattern } from "../cli/model.ts";
+import { codexThreadPattern, taskIdPattern, TaskboardError } from "../cli/model.ts";
 import type { ExpertPhase, RunActivity } from "../cli/model.ts";
 
 const s = { type: "string", minLength: 1 };
@@ -62,24 +64,78 @@ export const executorExpertTools = Object.entries(expertActions).filter(([name])
     required: action.required.filter(name => name !== "id"), additionalProperties: false } };
 });
 
+type MailReader = { parentId: string; historyLength?: number; wake: () => void };
+const mailReaders = new Map<string, Set<MailReader>>();
+
+export function notifyTeamMail(project: string, tasks: readonly { id: string; historyLength?: number }[]) {
+  const readers = mailReaders.get(project);
+  if (!readers) return;
+  for (const reader of readers) {
+    const length = tasks.find(task => task.id === reader.parentId)?.historyLength;
+    if (length !== undefined && length !== reader.historyLength) {
+      reader.historyLength = length;
+      reader.wake();
+    }
+  }
+}
+
 export function watchTeamMail(project: string, taskId: string, control: AgentControl, actor: "agent" | "reviewer", afterSequence = 0) {
+  if (!taskIdPattern.test(taskId)) throw new TaskboardError("INVALID_INPUT", "Invalid team mail task ID.");
+  const readers = mailReaders.get(project) ?? new Set<MailReader>();
+  const reader: MailReader = { parentId: taskId, wake };
+  let path = join(project, ".tasks", "tasks", taskId + ".json");
   let reading = false;
+  let dirty = false;
   let stopped = false;
-  const timer = setInterval(() => {
-    if (reading) return;
+  let retry: NodeJS.Timeout | undefined;
+  // Poll only file metadata as a fallback for missed board updates and detached agents.
+  const options = { persistent: false, interval: 2000 };
+
+  function wake() {
+    if (stopped) return;
+    dirty = true;
+    if (!reading && !retry) void check();
+  }
+
+  async function check() {
     reading = true;
-    void callCli<ReturnType<typeof claimTeamMailNotification>>(project, ["expert-notify", taskId], { actor, afterSequence })
-      .then(async claim => {
-        if (stopped || !claim.ok || claim.data.sequence === null) return;
-        await control.steer("AI Taskboard: new addressed team mail through sequence " + claim.data.sequence +
+    dirty = false;
+    try {
+      const claim = await callCli<ReturnType<typeof claimTeamMailNotification>>(project, ["expert-notify", taskId],
+        { actor, afterSequence, includeMailbox: true });
+      if (stopped) return;
+      if (!claim.ok) throw new Error(claim.error.message);
+      const { parentId, historyLength, sequence } = claim.data;
+      reader.historyLength = historyLength;
+      if (parentId && parentId !== reader.parentId && taskIdPattern.test(parentId)) {
+        unwatchFile(path, wake);
+        reader.parentId = parentId;
+        path = join(project, ".tasks", "tasks", parentId + ".json");
+        watchFile(path, options, wake);
+        dirty = true; // Cover mail written before we learned the legacy child's parent.
+      }
+      if (sequence !== null) {
+        await control.steer("AI Taskboard: new addressed team mail through sequence " + sequence +
           ". Read team_inbox and coordinate with the sender. Owner questions need a human answer.", []);
-      }).catch(() => { /* The recipient can read the persisted reply when its turn resumes. */ })
-      .finally(() => { reading = false; });
-  }, 2000);
-  timer.unref();
+      }
+    } catch {
+      if (!stopped) retry = setTimeout(() => { retry = undefined; wake(); }, 5000).unref();
+    } finally {
+      reading = false;
+      if (!stopped && dirty && !retry) void check();
+    }
+  }
+
+  readers.add(reader);
+  mailReaders.set(project, readers);
+  watchFile(path, options, wake);
+  wake();
   return () => {
     stopped = true;
-    clearInterval(timer);
+    unwatchFile(path, wake);
+    clearTimeout(retry);
+    readers.delete(reader);
+    if (!readers.size && mailReaders.get(project) === readers) mailReaders.delete(project);
   };
 }
 
@@ -88,8 +144,10 @@ export async function leadSkillInstructions(project: string, taskId: string, exp
   const loaded = [];
   for (const skillId of assignedSkillIds(expert, plan?.skills)) {
     const skill = await callCli<{ content: string; directory: string }>(project, ["expert-skill", taskId],
-      { expertId: expert.id, skillId, actor, source: "plan" });
-    if (!skill.ok) throw new Error("Could not load " + expert.id + "/" + skillId + ": " + skill.error.message);
+      { expertId: expert.id, skillId, actor, source: "plan" }, { retryBusy: false });
+    if (!skill.ok) {
+      throw new TaskboardError(skill.error.code, "Could not load " + expert.id + "/" + skillId + ": " + skill.error.message, skill.error.details);
+    }
     loaded.push("Loaded board skill " + skillId + " (" + skill.data.directory + ")\n" + skill.data.content);
   }
   return loaded;
@@ -316,6 +374,7 @@ export function phaseStageReporter(project: string, phase: "work" | "review", id
       journals.clear();
     },
     verify(args: unknown) { return evidence.verify(args as Record<string, unknown>); },
+    runCommand: evidence.runCommand,
     observe(message: RpcMessage, lead: string | undefined) {
       if (closed) return;
       if (lead) evidence.observe(message, lead);

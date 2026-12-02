@@ -1251,6 +1251,8 @@
   "errors.cd213f864bc044f8": "No se pudo leer la configuración de la herramienta del proveedor. Verifique la versión, cuenta y política conectadas.",
   "errors.5d60aa1c05ec18fe": "El proveedor no informó la configuración del MCP de la placa local.",
   "errors.70cb5752ef710ae3": "Una herramienta asignada no está disponible según la configuración o política actual del proveedor. Pídale al gerente que revise la tarea.",
+  "errors.provider_discovery_check": "{p1} falló antes de turn/start ({p2}, intento {p3}). No se confirmó el acceso a las herramientas.",
+  "errors.provider_required_tools": "No se inicializaron las herramientas obligatorias de ai_taskboard ({p1}).",
   "errors.23eed70eb253ff47": "El descubrimiento de herramientas del proveedor no es compatible o falla. No se confirmó ningún acceso a la herramienta.",
   "errors.c0ec9d6ab53ab3e1": "Las herramientas de la placa local no se inicializaron.",
   "errors.833145bc980bc62a": "Una herramienta asignada falló en el descubrimiento o autorización del proveedor en el lanzamiento. No se confirmó ningún acceso a la herramienta.",

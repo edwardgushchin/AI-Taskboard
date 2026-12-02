@@ -315,6 +315,7 @@ globalThis.goalFixture = async (_profile, cwd, prompt, _images, _action, _tools,
       try {
         const status = await turn.settled.promise;
         if (status === "interrupted" && turn.confirmed) {
+          session.onCloseInterrupted(turn.id);
           session.onTurnEnded({ id: turn.id, status: "interrupted" });
         }
         return { interrupted: true };

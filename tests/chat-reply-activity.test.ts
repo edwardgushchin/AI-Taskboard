@@ -9,6 +9,7 @@ import { test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { runInNewContext } from "node:vm";
 import { serialize } from "node:v8";
+import { isDeepStrictEqual } from "node:util";
 import ts from "typescript";
 import { changeTask, createTask } from "../src/cli/tasks.ts";
 import { TaskboardError, reviewsAcceptanceRepair, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer, type RunActivity } from "../src/cli/model.ts";
@@ -17,7 +18,7 @@ import { createAgentSlots } from "../src/desktop/agent-limits.ts";
 import type { RuntimeEntry } from "../src/desktop/board-runtime.ts";
 import { matchesQueuedExecutor } from "../src/desktop/board-runtime.ts";
 import { reviewModeConfirmation, reviewModeQuestion, taskChatActions } from "../src/desktop/chat-actions.ts";
-import { CodexQuotaExceeded, dailyBudgetInterruption } from "../src/desktop/codex-rpc.ts";
+import { CodexQuotaExceeded, CodexRpcRejection, dailyBudgetInterruption } from "../src/desktop/codex-rpc.ts";
 import { launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
 import { pendingReviewApprovals } from "../src/desktop/automation-delivery.ts";
 
@@ -43,13 +44,14 @@ const activitySource = parsed.statements.filter(node => {
     ts.isIdentifier(declaration.name) && names.has(declaration.name.text));
 }).map(node => node.getText(parsed)).join("\n");
 
-function fixture(options: { writeFailure?: boolean; attachmentFailure?: boolean; saveReplyFailure?: boolean; controlled?: boolean; steerFailure?: boolean; stopFailure?: boolean; correction?: boolean; returnFailure?: boolean; manual?: boolean; beforeMessageWrite?: (text?: string) => Promise<void> } = {}) {
+function fixture(options: { upload?: boolean; writeFailure?: boolean; attachmentFailure?: boolean; saveReplyFailure?: boolean; controlled?: boolean; steerFailure?: Error; stopFailure?: boolean; correction?: boolean; returnFailure?: boolean; manual?: boolean; beforeMessageWrite?: (text?: string) => Promise<void> } = {}) {
   const task = createTask("T-0001", { title: "Discussion" });
   task.status = "review";
   task.history.push({ at: new Date().toISOString(), actor: "user", action: "comment", text: "Discuss", chat: { model: "test", effort: "low", files: [] } });
   const response = Promise.withResolvers<{ text: string } | { interrupted: true }>();
   const delivered: string[] = [];
   const removed: string[] = [];
+  const created: string[] = [];
   const scheduled: boolean[] = [];
   const writes: { actor?: string; replyTo?: number }[] = [];
   const started = Promise.withResolvers<void>();
@@ -68,7 +70,7 @@ function fixture(options: { writeFailure?: boolean; attachmentFailure?: boolean;
     currentManagerGoal: managerGoalState,
     reviewsAcceptanceRepair, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer,
     reviewModeConfirmation, reviewModeQuestion,
-    CodexQuotaExceeded, dailyBudgetInterruption, serialize,
+    CodexQuotaExceeded, CodexRpcRejection, dailyBudgetInterruption, serialize, isDeepStrictEqual,
     quotaWait: undefined, quotaInterruption: new Error("Fixture quota pause"), refreshQuota: async () => [],
     boardCodexBudget: () => undefined, boardBudgetFailure: () => undefined, commonCodexBalance: () => undefined,
     saveDailyUsage: () => {},
@@ -90,8 +92,9 @@ function fixture(options: { writeFailure?: boolean; attachmentFailure?: boolean;
     },
     registerRuntime: () => () => {}, matchesQueuedExecutor, activeRunSummary, basename, extname, join, performance, projectLabels, AbortController, AbortSignal, wait, subscriptions,
     isManual: () => options.manual, runtimeLocation: (project: string) => project, readBoardSettings: () => ({}),
+    runtimeEntries: (project: string) => sharedRuns.get(project) ?? [],
     noteSchedule: () => scheduled.push(true), setImmediate: (callback: () => void) => callback(), reserveAgent: slots.acquire,
-    scheduleAutoReview: () => {}, scheduleDraftDiscussions: () => {},
+    scheduleAutoReview: () => {}, scheduleDraftDiscussions: () => {}, scheduleDraftDiscussionChecks: () => {},
     scheduleLimitChat: () => {},
     launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
     boardGoalResumes: new Map(),
@@ -105,10 +108,10 @@ function fixture(options: { writeFailure?: boolean; attachmentFailure?: boolean;
     boardRequests: new Map(), boardWorkRequests: new Map(), backgroundManagerRequests: new Map(), boardUnread: () => [], projectIdentity: (path: string) => path,
     app: { getPath: () => "profile" }, managerAccess: () => "auto",
     t: (key: string, parameters = {}) => localization.text(key, parameters, "en"), localization,
-    tmpdir: () => "scratch",
-    mkdtemp: async () => "scratch/chat",
-    rm: async (path: string) => { removed.push(path); },
+    createAttachmentScratch: async () => { created.push("scratch/chat"); return "scratch/chat"; },
+    removeAttachmentScratch: async (_profile: string, path: string) => { removed.push(path); },
     writeFile: async () => {},
+    Buffer,
     cliFailure: (code: string, message: string) => ({ ok: false, error: { code, message } }),
     taskChatActions: (project: string, card: typeof task, text: string, changed: () => void, callback: any) =>
       taskChatActions(project, structuredClone(card), text, changed, callback),
@@ -153,7 +156,7 @@ function fixture(options: { writeFailure?: boolean; attachmentFailure?: boolean;
       publish = args[13] as typeof publish;
       (args[10] as Function)({
         steer: async (prompt: string) => {
-          if (options.steerFailure) throw new Error("Turn already ended");
+          if (options.steerFailure) throw options.steerFailure;
           delivered.push(JSON.parse(prompt).latestUserMessage.text);
         },
         interrupt: async () => {
@@ -190,12 +193,13 @@ function fixture(options: { writeFailure?: boolean; attachmentFailure?: boolean;
     task.attachments.push({ file: "missing", name: "missing.png", bytes: 1, sha256: "0".repeat(64) });
     task.history.at(-1)!.chat!.files = ["missing"];
   }
-  const request = { model: "test", effort: "low", text: "Discuss", files: [] };
+  const request = { model: "test", effort: "low", text: "Discuss",
+    files: options.upload ? [{ name: "paste.png", type: "image/png", bytes: new Uint8Array([1]) }] : [] };
   const run = (retry = false) => runtime.sendChat("project-a", task.id,
     { ...request, ...(retry ? { retryAt: task.history.length - 1 } : {}) }, () => {});
   const active = (index = 0): string[] => Array.from(runtime.frame(windows[index].state).replyingTasks);
   return { task, runtime, sharedRuns, windows, run, active, request, response, delivered, writes, slots, claimedWriters, removed, scheduled, corrections,
-    action: (args: unknown, name = "task_request_changes") => action(name, args),
+    created, action: (args: unknown, name = "task_request_changes") => action(name, args),
     publish: (items: RunActivity[]) => publish(items), started: started.promise, launches, subscriptions };
 }
 
@@ -316,6 +320,21 @@ test("chat replies publish discussion activity in every window of their board", 
   assert.equal(f.runtime.frame(f.windows[1].state).discussionActivity["T-0001"], undefined);
 });
 
+test("text-only discussions and steering do not create staging directories", async () => {
+  await Promise.all(Array.from({ length: 3 }, async () => {
+    const f = fixture({ controlled: true });
+    const reply = f.run();
+    await f.started;
+    assert.equal((await f.runtime.sendChat("project-a", f.task.id, { ...f.request, text: "More detail" }, () => {})).result.ok, true);
+    f.response.resolve({ text: "Done" });
+    assert.equal((await reply).result.ok, true);
+    assert.deepEqual(f.created, []);
+    assert.deepEqual(f.removed, []);
+    assert.equal(f.runtime.activeAgents.size, 0);
+    assert.equal(f.runtime.projectOperations.size, 0);
+  }));
+});
+
 test("a failed retry clears chat activity while a concurrent board run stays active", async () => {
   const f = fixture();
   const pending = f.run(true);
@@ -333,7 +352,7 @@ test("a failed retry clears chat activity while a concurrent board run stays act
 
 test("provider and reply-storage errors remove the activity indicator", async () => {
   for (const saveReplyFailure of [false, true]) {
-    const f = fixture({ saveReplyFailure });
+    const f = fixture({ saveReplyFailure, upload: true });
     const pending = f.run();
     await f.started;
     if (saveReplyFailure) f.response.resolve({ text: "Reply" });
@@ -372,7 +391,7 @@ test("a second message reaches the in-flight reply before it completes and becom
 });
 
 test("stop interrupts the discussion without saving a completed reply", async () => {
-  const f = fixture({ controlled: true });
+  const f = fixture({ controlled: true, upload: true });
   const project = "project-a";
   const key = project + "\0" + f.task.id;
   const pending = f.run();
@@ -424,7 +443,7 @@ test("return waits for an already dispatched chat write and preserves its newer 
 });
 
 test("a delivery rejection keeps the saved user message and does not start another reply", async () => {
-  const f = fixture({ controlled: true, steerFailure: true, stopFailure: true });
+  const f = fixture({ controlled: true, steerFailure: new Error("Turn already ended"), stopFailure: true });
   const pending = f.run();
   await f.started;
   const reply = await f.run();
@@ -436,6 +455,27 @@ test("a delivery rejection keeps the saved user message and does not start anoth
   assert.deepEqual(f.active(), ["T-0001"]);
   f.response.resolve({ text: "Original reply" });
   await pending;
+});
+
+test("a confirmed steering refusal releases only that upload before the active reply ends", async () => {
+  for (const deliveryError of [new CodexRpcRejection("Refused"), new Error("Connection lost"), undefined]) {
+    const f = fixture({ controlled: true, steerFailure: deliveryError, upload: true });
+    const pending = f.runtime.sendChat("project-a", f.task.id, { ...f.request, files: [] }, () => {});
+    try {
+      await f.started;
+      const reply = await f.run();
+      assert.equal(reply.saved, true);
+      if (deliveryError) assert.equal(reply.result.error.code, "CHAT_FAILED");
+      else assert.equal(reply.result.ok, true);
+      assert.deepEqual(f.created, ["scratch/chat"]);
+      assert.deepEqual(f.active(), ["T-0001"]);
+      assert.deepEqual(f.removed, deliveryError instanceof CodexRpcRejection ? ["scratch/chat"] : []);
+    } finally {
+      f.response.resolve({ text: "Original reply" });
+      await pending;
+    }
+    assert.deepEqual(f.removed, ["scratch/chat"]);
+  }
 });
 
 test("messages and stop target a board execution in the same project and task", async () => {

@@ -16,9 +16,10 @@ import { tmpdir } from "node:os";
 import { join, parse } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import type { TestContext } from "node:test";
 import { startCodexRun, writeProbeTimeoutCode } from "../src/desktop/codex-run.ts";
 import { checkExecutorSpace, createExecutorTemp, executorSpaceError, executorTempRoots, recoverExecutorTemps, recoverExecutorTempsOnStartup } from "../src/desktop/executor-temp.ts";
-import { confirmExecutorTurn } from "../src/desktop/codex-queued-turn.ts";
+import { confirmExecutorTurn, confirmLatestExecutorTurn } from "../src/desktop/codex-queued-turn.ts";
 import { readExecutorRecovery } from "../src/desktop/codex-chat.ts";
 import { executorFullAccess, setCodexExecutable } from "../src/desktop/codex.ts";
 import { beginTurnRecovery, registerRuntime, runtimeEntries, runtimeTransaction, settleCrashedExecutorTurn } from "../src/desktop/board-runtime.ts";
@@ -29,7 +30,7 @@ import { russianWriting } from "../src/desktop/russian-writing.ts";
 import { createTask } from "../src/cli/tasks.ts";
 import { readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
 import { readProjectWorklog } from "../src/cli/worklog-migration.ts";
-import type { RunActivity } from "../src/cli/model.ts";
+import type { RunActivity, Task } from "../src/cli/model.ts";
 import type { TokenUsageReport } from "../src/cli/token-usage.ts";
 
 test("executor temporary space reports the destination volume and only warns above available bytes", async () => {
@@ -73,6 +74,7 @@ test("Windows executor temp cleans a proven early CreateProcess failure normally
       writeFileSync(temp.path + ".owner", damaged);
       const skipped = await recoverExecutorTemps([root]);
       assert.deepEqual(skipped.inventory, [temp.path]);
+      assert.equal(skipped.reasons[temp.path], "owner-unverified");
       assert.equal(readdirSync(root).length, 3);
       writeFileSync(temp.path + ".owner", original);
       assert.deepEqual((await recoverExecutorTemps([root])).removed, [temp.path]);
@@ -148,6 +150,56 @@ test("Windows executor temp diagnoses compiler ENOSPC on the host TEMP volume", 
     }
   }
   t.diagnostic(JSON.stringify({ compilerVolume: parse(host).root, executorVolume: parse(work).root }));
+});
+
+test("Windows executor startup observes cancellation during the job launcher spawn", {
+  skip: process.platform !== "win32", timeout: 90_000,
+}, async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "taskboard-executor-start-abort-")));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5 }));
+  const location = { root, directory: join(root, ".tasks"), repository: null };
+  initializeBoard(location, () => {});
+  const temporary = join(root, "temp");
+  mkdirSync(temporary);
+  const previousTemp = process.env.TEMP;
+  process.env.TEMP = temporary;
+  const provider = join(root, "provider.cjs");
+  writeFileSync(provider, [
+    'const readline = require("node:readline");',
+    'readline.createInterface({ input: process.stdin }).on("line", line => {',
+    '  const message = JSON.parse(line);',
+    '  process.stdout.write(JSON.stringify({ id: message.id, error: { message: "Unexpected RPC after cancellation" } }) + "\\n");',
+    '});',
+  ].join("\n"));
+  const task = { ...createTask("T-0001", { title: "Cancelled startup" }), workingDirectory: root, fullAccess: true };
+  const reason = new Error("Project closed during executor startup");
+  let controller = new AbortController();
+  let launches = 0;
+  const originalSpawn = childProcess.spawn;
+  const intercepted = t.mock.method(childProcess, "spawn", ((file: string, args: string[], options: SpawnOptions) => {
+    const child = originalSpawn(file, args, options);
+    if (options?.env?.TASKBOARD_EXECUTOR_JOB_PROBE === "0") {
+      launches++;
+      controller.abort(reason);
+    }
+    return child;
+  }) as typeof childProcess.spawn);
+  syncBuiltinESMExports();
+  try {
+    for (let cycle = 0; cycle < 2; cycle++) {
+      controller = new AbortController();
+      await assert.rejects(startCodexRun({ path: process.execPath, args: [provider], version: "test", env: process.env },
+        root, root, task, undefined, undefined, controller.signal), error => error === reason);
+      assert.deepEqual(readdirSync(temporary), []);
+      assert.equal(runtimeEntries(root).some(entry => entry.kind === "provider"), false);
+    }
+    assert.equal(launches, 2);
+  } finally {
+    intercepted.mock.restore();
+    syncBuiltinESMExports();
+    if (previousTemp === undefined) delete process.env.TEMP;
+    else process.env.TEMP = previousTemp;
+  }
 });
 
 test("Windows executor temp reports Add-Type ENOSPC through the production entry points", {
@@ -236,6 +288,57 @@ async function waitForFixture(check: () => boolean, detail = () => "") {
     await delay(50);
   }
 }
+
+test("Windows executor temp retries locked files during the same application session", {
+  skip: process.platform !== "win32", timeout: 90_000,
+}, async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "taskboard-executor-cleanup-retry-")));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5 }));
+  const temp = await createExecutorTemp(root);
+  const child = await temp.start(process.execPath, ["-e", "process.exit(0)"], root, process.env);
+  child.stdout.resume();
+  child.stderr.resume();
+  assert.equal((await once(child, "close"))[0], 0);
+  const locked = join(temp.path, "locked.txt");
+  writeFileSync(locked, "pending removal");
+  const sid = execFileSync("whoami.exe", ["/user", "/fo", "csv", "/nh"], {
+    windowsHide: true, encoding: "utf8",
+  }).match(/S-1-[\d-]+/)?.[0];
+  assert.ok(sid);
+  const options = { windowsHide: true, stdio: "ignore" } as const;
+  const nativeTimeout = setTimeout;
+  let sweep: (() => void) | undefined;
+  const timer = t.mock.method(globalThis, "setTimeout", (callback: () => void, ms: number) => {
+    if (ms < 35_000) return nativeTimeout(callback, ms);
+    assert.equal(sweep, undefined);
+    sweep = callback;
+    return { unref() {} };
+  });
+  function advanceSweep() {
+    const retry = sweep;
+    assert.ok(retry, "cleanup must schedule a retry without waiting for a restart");
+    sweep = undefined;
+    retry();
+  }
+  execFileSync("icacls.exe", [temp.path, "/deny", "*" + sid + ":(D,DC)"], options);
+  try {
+    execFileSync("icacls.exe", [locked, "/deny", "*" + sid + ":(D)"], options);
+    try {
+      await temp.cleanup();
+      assert.ok(existsSync(locked));
+      advanceSweep();
+      await waitForFixture(() => Boolean(sweep));
+    } finally {
+      execFileSync("icacls.exe", [locked, "/remove:d", "*" + sid], options);
+    }
+  } finally {
+    execFileSync("icacls.exe", [temp.path, "/remove:d", "*" + sid], options);
+  }
+  advanceSweep();
+  await waitForFixture(() => readdirSync(root).length === 0);
+  assert.equal(sweep, undefined);
+  timer.mock.restore();
+});
 
 test("Windows executor temp recovery waits for the job, preserves ownership boundaries and retries deletion", {
   skip: process.platform !== "win32",
@@ -374,6 +477,15 @@ test("Windows executor temp recovery waits for the job, preserves ownership boun
       assert.ok(existsSync(join(crashed.folder, "fixture")));
     }
     writeFileSync(recordPath, original);
+    const identityMismatch = Buffer.from(original);
+    const record = JSON.parse(original.subarray(0, 512).toString().replace(/\0+$/, ""));
+    identityMismatch.fill(0, 0, 512);
+    identityMismatch.write(JSON.stringify({ ...record, fileId: "0" }), 0, 512);
+    writeFileSync(recordPath, identityMismatch);
+    const replaced = await recoverExecutorTemps(roots);
+    assert.equal(replaced.reasons[crashed.folder], "identity-mismatch");
+    assert.ok(existsSync(join(crashed.folder, "fixture")));
+    writeFileSync(recordPath, original);
 
     const nested = join(crashed.folder, "build", "win-unpacked", "resources", "package", "payload");
     mkdirSync(nested, { recursive: true });
@@ -461,6 +573,9 @@ test("Windows executor temp recovery waits for the job, preserves ownership boun
     const restarted = await recoverExecutorTemps(roots);
     assert.deepEqual(restarted.removed, []);
     assert.deepEqual(new Set(restarted.inventory), new Set([live.folder, unknown, unknownLink]));
+    assert.equal(restarted.reasons[live.folder], "job-present");
+    assert.equal(restarted.reasons[unknown], "unsupported-name");
+    assert.equal(restarted.reasons[unknownLink], "owner-missing");
     assert.equal(gone(live.providerPid) || gone(live.descendantPid), false);
     assert.equal(hash(readFileSync(join(live.folder, "fixture"))), hash(fixture));
     assert.equal(hash(readFileSync(join(unknown, "control"))), hash(privateData));
@@ -562,6 +677,30 @@ test("Windows executor temp leaves zero completed folders after success, error a
   t.diagnostic(JSON.stringify({ volumes: roots.map(root => parse(root).root), elapsedMs: elapsed, remainingFolders: 0, remainingBytes: 0 }));
 });
 
+test("saved writer retry requires an idle chat and a timestamped terminal turn", async () => {
+  for (const [status, turn, allowed] of [
+    ["active", { status: "completed", completedAt: 4 }, false],
+    ["notLoaded", { status: "completed", completedAt: 4 }, false],
+    ["idle", undefined, false],
+    ["idle", { status: "inProgress", completedAt: 4 }, false],
+    ["idle", { status: "interrupted", completedAt: null }, false],
+    ["idle", { status: "completed", completedAt: 4 }, true],
+    ["idle", { status: "failed", completedAt: 4 }, true],
+  ] as const) {
+    let reads = 0;
+    const request = async <Result>(method: string, params: object): Promise<Result> => {
+      reads++;
+      assert.equal(method, "thread/turns/list");
+      assert.deepEqual(params, { threadId: "saved-chat", sortDirection: "desc", limit: 1, itemsView: "full" });
+      return { data: turn ? [turn] : [] } as Result;
+    };
+    const check = confirmLatestExecutorTurn(request, "saved-chat", status);
+    if (allowed) await check;
+    else await assert.rejects(check, { code: "CODEX_START_UNCONFIRMED" });
+    assert.equal(reads, status === "idle" ? 1 : 0);
+  }
+});
+
 test("crash recovery requires the latest exact turn, matching rollout and exclusive idle chat", async t => {
   const home = mkdtempSync(join(tmpdir(), "taskboard-crash-history-"));
   t.after(() => rmSync(home, { recursive: true, maxRetries: 5 }));
@@ -575,7 +714,8 @@ test("crash recovery requires the latest exact turn, matching rollout and exclus
   for (const scenario of ["crash", "terminal", "writer", "active", "wrong-thread", "other-rollout", "other-latest",
     "other-client", "missing-rollout", "missing-turn-id", "missing-time-field", "changed-after-resume", "incomplete",
     "crash-with-steering", "terminal-with-steering", "terminal-foreign-origin", "crash-foreign-origin",
-    "crash-legacy-origin", "terminal-without-turn-id", "terminal-steering-without-turn-id"]) {
+    "crash-legacy-origin", "terminal-without-turn-id", "terminal-steering-without-turn-id",
+    "terminal-behind-active", "terminal-behind-unconfirmed", "terminal-behind-completed"]) {
     await t.test(scenario, async () => {
       writeFileSync(path, scenario === "other-rollout" ? original.replace(reference.threadId, "other-thread") : original);
       if (scenario === "missing-rollout") rmSync(path);
@@ -599,7 +739,7 @@ test("crash recovery requires the latest exact turn, matching rollout and exclus
             if (scenario === "writer") throw new Error("already has an active writer");
             return { thread: { ...thread, status: { type: "idle" } } } as R;
           case "thread/turns/list": {
-            const newest = scenario === "other-latest" ||
+            const newest = scenario.startsWith("terminal-behind-") || scenario === "other-latest" ||
               (scenario === "changed-after-resume" && calls.includes("thread/resume"));
             const turn = {
               ...candidate,
@@ -608,7 +748,10 @@ test("crash recovery requires the latest exact turn, matching rollout and exclus
               itemsView: scenario === "incomplete" ? "summary" : "full",
               items,
             };
-            const data = newest ? [{ ...candidate, id: "another" }, turn] : [turn];
+            const newer = { ...candidate, id: "another",
+              status: scenario === "terminal-behind-active" ? "inProgress" : candidate.status,
+              completedAt: scenario === "terminal-behind-completed" ? 124 : null };
+            const data = newest ? [newer, turn] : [turn];
             return { data: data.slice(0, (params as { limit: number }).limit) } as R;
           }
           default:
@@ -619,7 +762,7 @@ test("crash recovery requires the latest exact turn, matching rollout and exclus
         ? { ...reference, turnId: undefined } : reference;
       const result = confirmExecutorTurn(request, saved, AbortSignal.timeout(2000), () => {}, true);
       const crash = ["crash", "crash-with-steering", "crash-legacy-origin"].includes(scenario);
-      if (crash || ["terminal", "terminal-with-steering", "terminal-without-turn-id"].includes(scenario)) {
+      if (crash || ["terminal", "terminal-with-steering", "terminal-without-turn-id", "terminal-behind-completed"].includes(scenario)) {
         assert.equal(await result, crash ? "crashed" : "terminal", scenario);
         assert.equal(readFileSync(path, "utf8"), original);
       } else {
@@ -627,6 +770,45 @@ test("crash recovery requires the latest exact turn, matching rollout and exclus
       }
       assert.equal(calls.includes("thread/resume"), crash || ["writer", "changed-after-resume"].includes(scenario), scenario);
       assert.ok(calls.every(method => method !== "turn/start"), scenario);
+    });
+  }
+});
+
+test("recovery without a request ID verifies the same terminal turn with an idle writer", async t => {
+  for (const scenario of ["terminal", "unloaded", "empty", "missing timestamp", "changed turn", "active writer", "writer refused"]) {
+    await t.test(scenario, async () => {
+      const reference = { threadId: "saved-thread" };
+      let claimed = false;
+      const request = async <R>(method: string): Promise<R> => {
+        switch (method) {
+          case "thread/read":
+            return { thread: { id: reference.threadId } } as R;
+          case "thread/resume":
+            claimed = true;
+            if (scenario === "writer refused") throw new Error("already has an active writer");
+            return {
+              thread: { id: reference.threadId, status: { type: scenario === "active writer" ? "active" : "idle" } },
+            } as R;
+          case "thread/turns/list":
+            if (scenario === "unloaded" && !claimed) throw new CodexRpcRejection("thread not loaded");
+            return {
+              data: scenario === "empty" ? [] : [{
+                id: claimed && scenario === "changed turn" ? "another-turn" : "saved-turn",
+                status: "interrupted",
+                completedAt: scenario === "missing timestamp" ? null : 123,
+              }],
+            } as R;
+          default:
+            assert.fail("Unexpected RPC: " + method);
+        }
+      };
+      const result = confirmExecutorTurn(request, reference, AbortSignal.timeout(2000), () => {}, false);
+      if (scenario === "terminal" || scenario === "unloaded") {
+        assert.equal(await result, "terminal");
+      } else {
+        await assert.rejects(result, Error);
+      }
+      assert.equal(claimed, !["empty", "missing timestamp"].includes(scenario));
     });
   }
 });
@@ -876,7 +1058,7 @@ test("Codex quota rejection keeps the server error when the quota listener abort
   }
 });
 
-test("the Codex launch probes access, applies settings, and monitors the turn", async t => {
+async function codexLaunchFixture(t: TestContext) {
   const folder = realpathSync(mkdtempSync(join(tmpdir(), "ai-taskboard-codex-run-")));
   t.after(() => rm(folder, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const worktree = join(folder, ".worktrees", "T-0001");
@@ -905,10 +1087,18 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
   const stub = join(folder, "codex.cjs");
   const capture = join(folder, "captured.json");
   const thread = "01234567-1234-5678-1234-123456789012";
+  const skillCommand = "rg -n '^### Староминский|^По каждому пункту' docs/discharge-fieldwork/gosuslugi-requests.md";
   writeFileSync(stub, [
     'const fs = require("node:fs");',
     'const [capture, outcome, ...flags] = process.argv.slice(2);',
     'const thread = ' + JSON.stringify(thread) + ';',
+    'const skillCommand = ' + JSON.stringify(skillCommand) + ';',
+    'const runSkill = ({ command, cwd }) => {',
+    '  const { status, stdout, stderr } = require("node:child_process").spawnSync(command[0], command.slice(1), {',
+    '    cwd, encoding: "utf8", windowsHide: true,',
+    '  });',
+    '  return { exitCode: status, stdout, stderr };',
+    '};',
     'const requests = [];',
     'const send = value => console.log(JSON.stringify(value));',
     'require("node:readline").createInterface({ input: process.stdin }).on("line", async line => {',
@@ -917,7 +1107,11 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
     '  requests.push({ method, params });',
     '  fs.writeFileSync(capture, JSON.stringify({ cwd: process.cwd(), flags, requests, temp: process.env.TEMP, tmp: process.env.TMP, tmpdir: require("node:os").tmpdir(), electronLog: process.env.ELECTRON_LOG_FILE }));',
     '  let result = {};',
-    '  if (method === "command/exec") {',
+    '  if (method === "command/exec" && params.command.at(-1).includes("TaskboardWindowStation")) {',
+    '    result = { exitCode: 0, stdout: params.permissionProfile === ":danger-full-access" ? "0" : "5" };',
+    '  } else if (method === "command/exec" && params.command.at(-1) === skillCommand) {',
+    '    result = runSkill(params);',
+    '  } else if (method === "command/exec") {',
     '    if (outcome === "spawn-error") {',
     '      send({ id, error: { message: "failed to spawn command (os error 2)" } });',
     '      return;',
@@ -975,6 +1169,9 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
     '  } else if (method === "config/read") {',
     '    result = { config: { mcp_servers: { ai_taskboard: { url: "http://127.0.0.1/mcp" } } } };',
     '  } else if (method === "mcpServerStatus/list") {',
+    '    if (outcome === "discovery-busy" || (outcome === "discovery-overload" && requests.filter(r => r.method === method).length === 1)) {',
+    '      send({ id, error: { code: -32001, message: "private provider diagnostic" } }); return;',
+    '    }',
     '    const url = flags.find(flag => flag.startsWith("mcp_servers.ai_taskboard=")).match(/http[^"]+/)[0];',
     '    const response = await fetch(url, { method: "POST", headers: { authorization: "Bearer " + process.env.AI_TASKBOARD_MCP_TOKEN },',
     '      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });',
@@ -1066,11 +1263,14 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
     '      fs.writeFileSync(capture + ".space", (await space.json()).result.content[0].text);',
     '    }',
     '    if (outcome === "control" || outcome.startsWith("interrupt-")) return;',
-    '    if (outcome === "access-switch") {',
+    '    if (outcome === "access-switch" || outcome === "access-switch-gui") {',
+    '      const windowsGui = outcome === "access-switch-gui";',
     '      const url = flags.find(flag => flag.startsWith("mcp_servers.ai_taskboard=")).match(/http[^"]+/)[0];',
     '      const headers = { authorization: "Bearer " + process.env.AI_TASKBOARD_MCP_TOKEN };',
     '      const response = await fetch(url, { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",',
-    '        params: { name: "task_request_executor_access", arguments: { reason: "Repeat the mandatory local UI check." } } }) });',
+    '        params: { name: "task_request_executor_access", arguments: windowsGui',
+    '          ? { reason: "The mandatory Electron UI check cannot open.", windowsGui: true }',
+    '          : { reason: "The required local git clone failed with NtCreateDirectoryObject." } } }) });',
     '      const { result } = await response.json();',
     '      const access = JSON.parse(result.content[0].text);',
     '      if (!access.data?.approved || access.data.appliesOn !== "current-execution") throw new Error("Unexpected access decision");',
@@ -1091,6 +1291,83 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
     '    }',
     '    const turnId = result.turn.id;',
     '    const itemEvent = (method, params) => send({ method: "item/" + method, params: { threadId: thread, ...params } });',
+    '    if (outcome === "assigned-command") {',
+    '      try {',
+    '        const assert = require("node:assert/strict");',
+    '        const url = flags.find(flag => flag.startsWith("mcp_servers.ai_taskboard=")).match(/http[^"]+/)[0];',
+    '        const headers = { authorization: "Bearer " + process.env.AI_TASKBOARD_MCP_TOKEN };',
+    '        const call = async (name, args) => {',
+    '          const response = await fetch(url, { method: "POST", headers, body: JSON.stringify({',
+    '            jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args },',
+    '          }) });',
+    '          return (await response.json()).result;',
+    '        };',
+    '        const reply = result => JSON.parse(result.content[0].text);',
+    '        const route = "expert_run_skill_command";',
+    '        const { cwd } = requests.find(request => request.method === "thread/start").params;',
+    '        const { revision, token } = JSON.parse(fs.readFileSync(require("node:path").join(cwd, "fixture.json"), "utf8"));',
+    '        const args = { revision, command: skillCommand };',
+    '        const verify = () => call("expert_verify_skills", { revision }).then(reply);',
+    '        const submit = () => call("task_record_result", { action: "submit", input: { token, noChanges: true,',
+    '          summary: "Checked", checks: ["Matched both sections"], artifacts: ["fixture.json"],',
+    '        } }).then(reply);',
+    '        const command = process.platform === "win32"',
+    '          ? ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", skillCommand]',
+    '          : ["/bin/bash", "-c", skillCommand];',
+    '        const wrapped = runSkill({ command, cwd });',
+    '        assert.equal(wrapped.exitCode, 0, wrapped.stderr);',
+    '        const wrapper = { id: "wrapped", type: "dynamicToolCall", tool: "functions.exec",',
+    '          success: true, contentItems: [{ type: "inputText", text: JSON.stringify(wrapped) }] };',
+    '        itemEvent("started", { turnId, item: wrapper });',
+    '        itemEvent("completed", { turnId, item: wrapper });',
+    '        itemEvent("completed", { turnId, item: { id: "claim", type: "agentMessage", text: JSON.stringify(wrapped) } });',
+    '        assert.match((await verify()).error.message, /no matching command execution event/);',
+    '        assert.equal((await submit()).error.code, "SKILL_USE_REQUIRED");',
+    '        assert.equal(reply(await call(route, { ...args, command: "echo fake" })).error.code, "SKILL_COMMAND_NOT_ASSIGNED");',
+    '        assert.equal(reply(await call(route, { ...args, revision: revision - 1 })).error.code, "REVISION_CONFLICT");',
+    '        const base = { type: "mcpToolCall", server: "ai_taskboard", tool: route, arguments: args };',
+    '        const file = require("node:path").join(cwd, "docs/discharge-fieldwork/gosuslugi-requests.md");',
+    '        const original = fs.readFileSync(file);',
+    '        fs.writeFileSync(file, "No matching headings");',
+    '        const failed = await call(route, args);',
+    '        assert.equal(reply(failed).error.code, "SKILL_COMMAND_FAILED");',
+    '        fs.writeFileSync(file, original);',
+    '        const actual = await call(route, args);',
+    '        assert.equal(reply(actual).data.stdout, wrapped.stdout);',
+    '        for (const event of [',
+    '          { id: "foreign", threadId: "unrelated", result: actual, reason: /another agent/ },',
+    '          { id: "missing-start", result: actual, reason: /did not confirm the command start/ },',
+    '          { id: "stale", arguments: { ...args, revision: revision - 1 }, result: actual, reason: /different card revision/ },',
+    '          { id: "failed", result: failed, reason: /command failed/ },',
+    '          { id: "routed", result: actual },',
+    '        ]) {',
+    '          const { threadId = thread, result, reason, ...details } = event;',
+    '          const item = { ...base, ...details };',
+    '          if (item.id !== "missing-start") {',
+    '            itemEvent("started", { threadId, turnId, item: { ...item, status: "inProgress" } });',
+    '          }',
+    '          itemEvent("completed", { threadId, turnId, item: { ...item, status: "completed", result } });',
+    '          const observed = "observed-" + item.id;',
+    '          itemEvent("completed", { turnId, item: { id: observed, type: "agentMessage", text: "Event delivered" } });',
+    '          const deadline = Date.now() + 5000;',
+    '          while (!fs.existsSync(capture + "." + observed)) {',
+    '            assert.ok(Date.now() < deadline, "Timed out delivering " + item.id);',
+    '            await new Promise(resolve => setTimeout(resolve, 10));',
+    '          }',
+    '          const verified = await verify();',
+    '          if (reason) {',
+    '            assert.equal(verified.error.code, "SKILL_USE_REQUIRED");',
+    '            assert.match(verified.error.message, reason);',
+    '          } else {',
+    '            assert.equal(verified.data.skillItems["anthropics--skills--skills--webapp-testing"], "routed");',
+    '          }',
+    '        }',
+    '        assert.equal((await submit()).data.status, "review");',
+    '      } catch (error) {',
+    '        fs.writeFileSync(capture + ".skill-error", error.stack);',
+    '        throw error;',
+    '      }',
+    '    }',
     '    if (outcome === "legacy-worklog") {',
     '      itemEvent("completed", { turnId, item: { id: "check", type: "commandExecution",',
     '        command: "git status", status: "completed", aggregatedOutput: "private output", exitCode: 0 } });',
@@ -1130,6 +1407,40 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
     path: process.execPath, args: [stub, capture, outcome], version: "test",
     env: { ...process.env, CODEX_HOME: codexHome },
   });
+  return { folder, worktree, git, capture, thread, task, client, skillCommand };
+}
+
+test("executor discovery recovers in the linked thread before dispatching a single turn", async t => {
+  const { folder, worktree, capture, thread, task, client } = await codexLaunchFixture(t);
+  for (const outcome of ["discovery-overload", "discovery-busy"]) {
+    const links: string[] = [];
+    const launch = startCodexRun(client(outcome), folder, worktree, task, undefined, undefined, undefined,
+      async id => { links.push(id); }, folder, undefined, false, undefined, true);
+    if (outcome === "discovery-busy") {
+      const error = await launch.then(() => assert.fail("Expected overload rejection"), (error: Error & { details?: unknown }) => error);
+      assert.match(error.message, /mcpServerStatus\/list.*overloaded.*attempt 2/);
+      const draft = await callCli<Task>(folder, ["create"], plannedDraft({ title: "Discovery diagnostic" }));
+      assert.ok(draft.ok);
+      const blocked = await callCli<Task>(folder, ["block", draft.data.id], {
+        reason: error.message, condition: "Retry after the provider recovers", allowUnstarted: true, providerDiscovery: error.details,
+      });
+      assert.ok(blocked.ok, JSON.stringify(blocked));
+      const saved = await callCli<Task>(folder, ["show", draft.data.id]);
+      assert.ok(saved.ok);
+      assert.deepEqual(saved.data.history.at(-1)?.providerDiscovery, {
+        method: "mcpServerStatus/list", reason: "server overloaded (RPC -32001)", attempt: 2,
+      });
+    } else assert.equal(await (await launch).completion, undefined);
+    const { requests } = JSON.parse(readFileSync(capture, "utf8")) as { requests: { method: string; params: { threadId?: string } }[] };
+    assert.deepEqual(links, [thread]);
+    assert.equal(requests.filter(r => r.method === "thread/start").length, 1);
+    assert.deepEqual(requests.filter(r => r.method === "mcpServerStatus/list").map(r => r.params.threadId), [thread, thread]);
+    assert.equal(requests.filter(r => r.method === "turn/start").length, outcome === "discovery-busy" ? 0 : 1);
+  }
+});
+
+test("the Codex launch probes access, applies settings, and monitors the turn", async t => {
+  const { folder, worktree, git, capture, thread, task, client } = await codexLaunchFixture(t);
   const activity: RunActivity[] = [];
   const launch = (outcome: string, writeUsage?: (report: TokenUsageReport) => Promise<void>) =>
     startCodexRun(client(outcome), folder, worktree, task, item => activity.push(item), writeUsage, undefined, undefined, folder);
@@ -1679,17 +1990,23 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
   assert.equal((await callCli(folder, ["approve", card.data.id])).ok, true);
   assert.equal((await callCli(folder, ["start", card.data.id])).ok, true);
   executorFullAccess(folder, folder, card.data, true);
-  const switching = await launch("access-switch");
-  const deadline = new AbortController();
-  try {
-    const outcome = await Promise.race([switching.completion,
-      delay(5000, undefined, { signal: deadline.signal }).then(() => { throw new Error("Approval did not interrupt the active turn"); })]);
-    assert.deepEqual(outcome, { reason: "Turn interrupted", interrupted: true });
-    assert.equal(JSON.parse(readFileSync(capture, "utf8")).requests.at(-1).method, "turn/interrupt");
-  } finally {
-    deadline.abort();
-    await switching.interrupt().catch(() => {});
-    await switching.completion;
+  for (const variant of ["access-switch", "access-switch-gui"]) {
+    const switching = await launch(variant);
+    const deadline = new AbortController();
+    try {
+      const outcome = await Promise.race([switching.completion,
+        delay(5000, undefined, { signal: deadline.signal }).then(() => { throw new Error("Approval did not interrupt the active turn"); })]);
+      assert.deepEqual(outcome, { reason: "Turn interrupted", interrupted: true });
+      const calls = JSON.parse(readFileSync(capture, "utf8")).requests;
+      assert.equal(calls.at(-1).method, "turn/interrupt");
+      const guiProbes = calls.filter(({ method, params }: { method: string; params: { command: string[] } }) =>
+        method === "command/exec" && params.command.at(-1)?.includes("TaskboardWindowStation"));
+      assert.equal(guiProbes.length, variant === "access-switch-gui" && process.platform === "win32" ? 2 : 0);
+    } finally {
+      deadline.abort();
+      await switching.interrupt().catch(() => {});
+      await switching.completion;
+    }
   }
   const controller = new AbortController();
   const waiting = await startCodexRun(client("control"), folder, worktree, task, undefined, undefined, controller.signal);
@@ -1710,4 +2027,58 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
   assert.equal(realpathSync(worktree), worktree);
   git("worktree", "remove", "--force", worktree);
   assert.deepEqual(readProjectWorklog(folder, { taskId: "T-0001", search: "Исполнитель записал результат" }), authored);
+});
+
+test("assigned rg command can recover verification and submit in the same turn", {
+  skip: childProcess.spawnSync("rg", ["--version"], { windowsHide: true }).status !== 0,
+}, async t => {
+  const { folder, capture, client, skillCommand } = await codexLaunchFixture(t);
+  const directory = join(folder, "skill task");
+  mkdirSync(join(directory, "docs", "discharge-fieldwork"), { recursive: true });
+  writeFileSync(join(directory, "docs", "discharge-fieldwork", "gosuslugi-requests.md"),
+    "### Староминский\nПо каждому пункту\n");
+  const skill = "anthropics--skills--skills--webapp-testing";
+  const draft = await callCli<Task>(folder, ["create"], {
+    title: "Check assigned command evidence",
+    description: "Run the exact command and use its evidence.",
+    criteria: ["The task is submitted after verification."],
+    workingDirectory: directory,
+    expertTeam: {
+      ...plannedDraft({}).expertTeam,
+      work: {
+        lead: "qa-engineer",
+        reason: "Check the command.",
+        stages: [],
+        skills: [skill],
+        skillChecks: { [skill]: { command: skillCommand } },
+      },
+    },
+  });
+  assert.ok(draft.ok, draft.ok ? undefined : JSON.stringify(draft.error));
+  const { id } = draft.data;
+  confirmFixtureDraft(folder, id);
+  assert.ok((await callCli(folder, ["approve", id])).ok);
+  const started = await callCli<{ task: Task }>(folder, ["start", id]);
+  assert.ok(started.ok);
+  const preview = await callCli<{ token: string }>(folder, ["preview", id]);
+  assert.ok(preview.ok);
+  writeFileSync(join(directory, "fixture.json"), JSON.stringify({
+    revision: started.data.task.revision, token: preview.data.token,
+  }));
+  const checked = await startCodexRun(client("assigned-command"), folder, directory, started.data.task, item => {
+    if (item.id.startsWith("observed-")) writeFileSync(capture + "." + item.id, "");
+  });
+  assert.equal(await checked.completion, undefined,
+    existsSync(capture + ".skill-error") ? readFileSync(capture + ".skill-error", "utf8") : undefined);
+  const { requests, temp } = JSON.parse(readFileSync(capture, "utf8"));
+  const starts = requests.filter(({ method }: { method: string }) => method === "turn/start");
+  assert.equal(starts.length, 1);
+  const routed = requests.find(({ method, params }: { method: string; params: { command: string[] } }) =>
+    method === "command/exec" && params.command.at(-1) === skillCommand);
+  assert.equal(routed.params.cwd, directory);
+  assert.equal(routed.params.permissionProfile, "ai-taskboard");
+  if (process.platform === "win32") assert.equal(existsSync(temp), false);
+  const submitted = await callCli<Task>(folder, ["show", id]);
+  assert.ok(submitted.ok);
+  assert.equal(submitted.data.history.filter(event => event.action === "submit").length, 1);
 });
