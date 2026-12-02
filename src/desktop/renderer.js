@@ -4021,6 +4021,7 @@ function draftComposer() {
   };
   editor.revealPinned = () => { if (pinned && !loadingHistory && !historyLoaded) revealHistory(); };
   editor.invalidateHistory = () => {
+    if (queued.some(job => job.steerPending)) editor.refreshQueue();
     if (loadingHistory) {
       reloadAfterHistory = true;
       return;
@@ -4154,7 +4155,8 @@ function draftComposer() {
   let movingQueue = false;
   let draggedJob;
   let dropRow;
-  const canMove = job => !job.goal && !job.retryAt && !job.editing && !job.sending && !job.inFlight && queued.includes(job);
+  const canMove = job => !job.goal && !job.steerNext && !job.steerPending &&
+    !job.retryAt && !job.editing && !job.sending && !job.inFlight && queued.includes(job);
   function clearQueueDrop() {
     dropRow?.removeAttribute("data-queue-drop");
     dropRow = undefined;
@@ -4220,20 +4222,24 @@ function draftComposer() {
       for (const job of [...queued]) {
         if (job.id && !ids.has(job.id) && !job.sending && !job.editing) removeWork(job);
       }
-      for (const { id, draft, quotedReferences, goal, files, failed = false, inFlight, recovery, historyPending, retryAt } of jobs) {
+      for (const { id, draft, quotedReferences, goal, files, failed = false, inFlight, recovery, historyPending, retryAt,
+        steerPending, steerNext } of jobs) {
         if (active?.id === id) continue;
         const job = queued.find(job => job.id === id);
         if (!job) {
           const submitted = files.map(file => file.link
             ? { ...file, size: file.link.size }
             : new File([file.bytes], file.name, { type: file.type }));
-          enqueue(id, draft, goal, submitted, failed, inFlight, quotedReferences, recovery, historyPending, retryAt);
+          enqueue(id, draft, goal, submitted, failed, inFlight, quotedReferences, recovery, historyPending, retryAt,
+            steerPending, steerNext);
           continue;
         }
-        const changedFlight = job.inFlight !== inFlight;
+        const changedFlight = job.inFlight !== inFlight || job.steerPending !== steerPending || job.steerNext !== steerNext;
         const changedHistory = Boolean(job.historyPending) !== Boolean(historyPending);
         const changedRetry = job.retryAt !== retryAt;
         job.inFlight = inFlight;
+        job.steerPending = steerPending;
+        job.steerNext = steerNext;
         job.historyPending = historyPending;
         job.retryAt = retryAt;
         if (!job.editing && !job.sending) {
@@ -4272,12 +4278,16 @@ function draftComposer() {
     const { status } = job;
     status.replaceChildren();
     if (job.handle) {
-      job.handle.draggable = !job.inFlight;
-      job.handle.setAttribute("aria-disabled", String(Boolean(job.inFlight)));
+      job.handle.draggable = canMove(job);
+      job.handle.setAttribute("aria-disabled", String(!job.handle.draggable));
     }
     const waitingForQuota = managerQuotaWaiting && !job.goal && !job.failed;
     if (job.inFlight) {
       status.append(element("span", () => t(waitingForQuota ? "task_chat.waiting_for_limit" : "ui.sending_15dba7c5")));
+      return;
+    }
+    if (job.steerPending) {
+      status.append(element("span", () => t("ui.manager_steer_pending")));
       return;
     }
     if (job.waitForBudget || waitingForQuota) {
@@ -4297,7 +4307,7 @@ function draftComposer() {
     }, "quiet"));
     if (!job.recovery && !job.historyPending) {
       status.append(button(() => t("ui.edit_086d59cf"), () => editQueuedMessage(job), "quiet"));
-      if (!job.goal) status.append(button(() => t("ui.send_now_84358b1c"), () => sendQueuedNow(job), "quiet"));
+      if (!job.goal && !job.steerNext) status.append(button(() => t("ui.send_now_84358b1c"), () => sendQueuedNow(job), "quiet"));
     }
     const remove = button("", async () => {
       if (!queued.includes(job) || job.sending || job.editing) return;
@@ -4375,7 +4385,8 @@ function draftComposer() {
     edit.focus({ preventScroll: true });
   }
   async function sendQueuedNow(job) {
-    if (disposed || managerQuotaWaiting || sendingQueuedMessage || job.sending || job.editing || !queued.includes(job)) return;
+    if (disposed || managerQuotaWaiting || sendingQueuedMessage || job.sending || job.inFlight || job.steerNext ||
+        job.editing || !queued.includes(job) || queued.some(candidate => candidate.steerPending)) return;
     const turn = active;
     if (!turn) {
       await loadHistory()?.catch(() => {});
@@ -4400,6 +4411,11 @@ function draftComposer() {
         renderQueuedActions(job);
         return;
       }
+      if (!result.ok && (result.error.code === "CHAT_TURN_ENDED" || result.error.code === "CHAT_DELIVERY_PENDING")) {
+        turn.deliveries.delete(job.id);
+        editor.refreshQueue();
+        return;
+      }
       if (!result.ok) throw new Error(boardError(result.error));
       const index = queued.indexOf(job);
       if (index >= 0) queued.splice(index, 1);
@@ -4415,12 +4431,13 @@ function draftComposer() {
     } catch (error) {
       if (turn && !turn.items.some(item => item.userMessage && item.id === job.id)) turn.deliveries.delete(job.id);
       if (!disposed) {
-        renderQueuedActions(job);
+        editor.refreshQueue();
         message(error.message);
       }
     } finally {
       job.sending = false;
       sendingQueuedMessage = false;
+      if (!disposed && queued.includes(job)) renderQueuedActions(job);
       sendNext();
     }
   }
@@ -4574,6 +4591,7 @@ function draftComposer() {
     if (refreshingQueue || movingQueue) return;
     clearTimeout(recoveryTimer);
     sendWorkNext();
+    if (queued.some(job => job.steerPending)) return;
     const now = Date.now();
     const next = queued.find(job => !job.goal && !job.failed && (job.retryAt ?? 0) <= now);
     const retryAt = queued.reduce((earliest, job) =>
@@ -4737,7 +4755,8 @@ function draftComposer() {
     job.preview.title = job.preview.textContent.slice(0, 180);
     if (job.handle) controlLabelForIcon(job.handle, () => t("ui.reorder_queued_message", { message: job.preview.title }));
   }
-  function enqueue(id, draft, goal, submitted, failed = false, inFlight = false, quotedReferences, recovery, historyPending, retryAt) {
+  function enqueue(id, draft, goal, submitted, failed = false, inFlight = false, quotedReferences, recovery, historyPending, retryAt,
+    steerPending, steerNext) {
     const messageFiles = (retryAt ? [] : submitted).map(file => {
       if (!previewSource(file)) return { name: file.name, size: file.size, link: file.link };
       const url = URL.createObjectURL(file);
@@ -4767,7 +4786,7 @@ function draftComposer() {
     row.append(status);
     queue.append(row);
     const job = { id, row, preview, status, handle, draft, quotedReferences, goal, submitted, messageFiles,
-      failed, inFlight, recovery, historyPending, retryAt };
+      failed, inFlight, recovery, historyPending, retryAt, steerPending, steerNext };
     queued.push(job);
     if (handle) {
       handle.addEventListener("dragstart", event => {
