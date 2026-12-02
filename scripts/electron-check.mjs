@@ -345,7 +345,18 @@ if (process.argv[1] === launcher && [workerFlag, cleanupFlag, supervisorFlag, ou
   }
 }
 
-export async function electronCheck(script, name, timeout, phases = [[]]) {
+export function nativeClipboardCheck() {
+  if (!process.argv.includes("--native-clipboard")) return false;
+  if (!windows || process.env.GITHUB_ACTIONS !== "true" ||
+      process.env.RUNNER_ENVIRONMENT !== "github-hosted" ||
+      process.env.GITHUB_JOB !== "windows-native-electron" ||
+      process.env.TASKBOARD_NATIVE_DESKTOP_READY !== "1") {
+    throw new Error("Native clipboard checks require the verified Windows Electron foreground job.");
+  }
+  return true;
+}
+
+export async function electronCheck(script, name, timeout, phases = [[]], { nativeClipboard = false } = {}) {
   if (!process.versions.electron) {
     process.exit(await launchCheck(script, name, timeout, phases));
   }
@@ -354,7 +365,11 @@ export async function electronCheck(script, name, timeout, phases = [[]]) {
   if (!scratch) throw new Error("Start this check with Node.js.");
   const { app } = await import("electron");
   app.setPath("appData", scratch);
-  keepCheckWindowsHidden();
+  if (nativeClipboard) {
+    delete process.env.TASKBOARD_CHECK_WINDOW_MODE;
+  } else {
+    keepCheckWindowsHidden();
+  }
   const outputIndex = process.argv.indexOf("--artifacts", 2);
   if (outputIndex === -1) return { scratch, artifacts: scratch, keepArtifacts: false };
   const output = process.argv[outputIndex + 1];

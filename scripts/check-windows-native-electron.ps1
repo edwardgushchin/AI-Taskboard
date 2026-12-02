@@ -142,6 +142,23 @@ app.whenReady().then(async () => {
     $evidence.ready = $true
     Test-Foreground 'normal-launch' (Get-Location).Path
     Test-Foreground 'normal-relaunch' (Get-Location).Path
+    Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value 'desktop-ready=true'
+    $env:TASKBOARD_NATIVE_DESKTOP_READY = '1'
+    $clipboardArtifacts = Join-Path ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Report))) 'clipboard'
+    $clipboardChecks = @(
+        @{ script = 'scripts/check-chat-digests.mjs'; arguments = @(); evidence = 'after.json' }
+        @{ script = 'scripts/check-chat.mjs'; arguments = @('--hex-colors-only'); evidence = 'hex-colors-check.txt' }
+    )
+    $evidence.clipboard = @()
+    foreach ($check in $clipboardChecks) {
+        $arguments = $check.arguments
+        node $check.script @arguments --native-clipboard --artifacts $clipboardArtifacts
+        $exitCode = $LASTEXITCODE
+        $evidence.clipboard += @{ script = $check.script; exitCode = $exitCode; evidence = $check.evidence }
+        if ($exitCode -ne 0) {
+            throw "$($check.script) failed its system clipboard check."
+        }
+    }
 } catch {
     $evidence.error = $_.Exception.Message
     throw

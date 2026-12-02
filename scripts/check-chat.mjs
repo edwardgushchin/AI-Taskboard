@@ -10,14 +10,18 @@ import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { electronCheck, localizationFixture } from "./electron-check.mjs";
+import { electronCheck, localizationFixture, nativeClipboardCheck } from "./electron-check.mjs";
 
 const script = fileURLToPath(import.meta.url);
 const root = resolve(dirname(script), "..");
 const noticesCheck = process.argv.includes("--manager-notices");
 const phases = noticesCheck ? [[], ["--reopen-dialogue"]] : process.argv.includes("--artifact-links") ? [["--live-artifacts"], ["--reopen-artifacts"]] : [[]];
-const { scratch, artifacts, keepArtifacts } = await electronCheck(import.meta.url, "chat", 150_000, phases);
-const { app, BrowserWindow, nativeTheme, ipcMain } = await import("electron");
+const nativeClipboard = nativeClipboardCheck();
+if (nativeClipboard && !process.argv.includes("--hex-colors-only")) {
+  throw new Error("Native clipboard mode requires --hex-colors-only.");
+}
+const { scratch, artifacts, keepArtifacts } = await electronCheck(import.meta.url, "chat", 150_000, phases, { nativeClipboard });
+const { app, BrowserWindow, clipboard, nativeTheme, ipcMain } = await import("electron");
 const option = name => { const index = process.argv.indexOf(name); return index < 0 ? undefined : process.argv[index + 1]; };
 const profile = join(scratch, "profile");
 mkdirSync(profile, { recursive: true });
@@ -52,10 +56,16 @@ app.whenReady().then(async () => {
     assert.equal(win.isVisible(), false);
     assert.equal(win.isFocused(), false);
   };
-  app.on("browser-window-created", (_event, win) => observeWindow(win));
+  if (!nativeClipboard) app.on("browser-window-created", (_event, win) => observeWindow(win));
   window = new BrowserWindow({
     width: 850, height: 960, show: false,
-    webPreferences: { preload: sourcePreload, sandbox: true, contextIsolation: true, backgroundThrottling: false, offscreen: true },
+    webPreferences: {
+      preload: sourcePreload,
+      sandbox: true,
+      contextIsolation: true,
+      backgroundThrottling: false,
+      offscreen: !nativeClipboard,
+    },
   });
   const smoke = new BrowserWindow({ show: false, webPreferences: { sandbox: true } });
   try {
@@ -587,8 +597,14 @@ app.whenReady().then(async () => {
   }
   if (process.argv.includes("--hex-colors-only")) {
     window.webContents.focus();
-    window.webContents.debugger.attach();
-    await window.webContents.debugger.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: true });
+    if (nativeClipboard) {
+      window.show();
+      window.focus();
+      assert.ok(window.isVisible() && window.isFocused(), "Clipboard window must have native focus");
+    } else {
+      window.webContents.debugger.attach();
+      await window.webContents.debugger.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: true });
+    }
     const colors = ["#FFFFFF", "#0E0E11", "#131316", "#D0D273", "#9161D2", "#5dB08d"];
     const tick = "\x60";
     const sample = "Подойдёт " + colors[0] + "? Palette " + colors.slice(1).map(color => tick + color + tick).join(", ") +
@@ -717,6 +733,18 @@ app.whenReady().then(async () => {
       for (const index of [0, 5]) {
         await evaluate(`
           getSelection().selectAllChildren(document.querySelectorAll('.task-work .chat-hex-color')[${index}]);
+          void 0;
+        `);
+        if (nativeClipboard) {
+          clipboard.writeText("clipboard sentinel");
+          window.webContents.copy();
+          for (let attempt = 0; attempt < 20 && clipboard.readText() === "clipboard sentinel"; attempt++) {
+            await new Promise(resolve => setTimeout(resolve, 25));
+          }
+          assert.equal(clipboard.readText(), colors[index]);
+          continue;
+        }
+        await evaluate(`
           window.copySelection = new Promise(resolve => {
             document.addEventListener('copy', event => {
               event.preventDefault();
@@ -734,7 +762,7 @@ app.whenReady().then(async () => {
       report.push(theme + " " + width + "px: wrapping, six RGB fills and borders, intact links/code/hash, exact clipboard text.");
     }
     writeFileSync(join(artifacts, "hex-colors-check.txt"), report.join("\n") + "\n");
-    console.log("Chat HEX Chromium checks passed");
+    console.log(nativeClipboard ? "Chat HEX system clipboard checks passed" : "Chat HEX Chromium checks passed");
     return;
   }
   const dialogueFixture = noticesCheck ? join(scratch, "manager-notices") : option("--dialogue-history");
