@@ -1169,6 +1169,9 @@ async function codexLaunchFixture(t: TestContext) {
     '  } else if (method === "config/read") {',
     '    result = { config: { mcp_servers: { ai_taskboard: { url: "http://127.0.0.1/mcp" } } } };',
     '  } else if (method === "mcpServerStatus/list") {',
+    '    if (outcome === "discovery-busy" || (outcome === "discovery-overload" && requests.filter(r => r.method === method).length === 1)) {',
+    '      send({ id, error: { code: -32001, message: "private provider diagnostic" } }); return;',
+    '    }',
     '    const url = flags.find(flag => flag.startsWith("mcp_servers.ai_taskboard=")).match(/http[^"]+/)[0];',
     '    const response = await fetch(url, { method: "POST", headers: { authorization: "Bearer " + process.env.AI_TASKBOARD_MCP_TOKEN },',
     '      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });',
@@ -1406,6 +1409,35 @@ async function codexLaunchFixture(t: TestContext) {
   });
   return { folder, worktree, git, capture, thread, task, client, skillCommand };
 }
+
+test("executor discovery recovers in the linked thread before dispatching a single turn", async t => {
+  const { folder, worktree, capture, thread, task, client } = await codexLaunchFixture(t);
+  for (const outcome of ["discovery-overload", "discovery-busy"]) {
+    const links: string[] = [];
+    const launch = startCodexRun(client(outcome), folder, worktree, task, undefined, undefined, undefined,
+      async id => { links.push(id); }, folder, undefined, false, undefined, true);
+    if (outcome === "discovery-busy") {
+      const error = await launch.then(() => assert.fail("Expected overload rejection"), (error: Error & { details?: unknown }) => error);
+      assert.match(error.message, /mcpServerStatus\/list.*overloaded.*attempt 2/);
+      const draft = await callCli<Task>(folder, ["create"], plannedDraft({ title: "Discovery diagnostic" }));
+      assert.ok(draft.ok);
+      const blocked = await callCli<Task>(folder, ["block", draft.data.id], {
+        reason: error.message, condition: "Retry after the provider recovers", allowUnstarted: true, providerDiscovery: error.details,
+      });
+      assert.ok(blocked.ok, JSON.stringify(blocked));
+      const saved = await callCli<Task>(folder, ["show", draft.data.id]);
+      assert.ok(saved.ok);
+      assert.deepEqual(saved.data.history.at(-1)?.providerDiscovery, {
+        method: "mcpServerStatus/list", reason: "server overloaded (RPC -32001)", attempt: 2,
+      });
+    } else assert.equal(await (await launch).completion, undefined);
+    const { requests } = JSON.parse(readFileSync(capture, "utf8")) as { requests: { method: string; params: { threadId?: string } }[] };
+    assert.deepEqual(links, [thread]);
+    assert.equal(requests.filter(r => r.method === "thread/start").length, 1);
+    assert.deepEqual(requests.filter(r => r.method === "mcpServerStatus/list").map(r => r.params.threadId), [thread, thread]);
+    assert.equal(requests.filter(r => r.method === "turn/start").length, outcome === "discovery-busy" ? 0 : 1);
+  }
+});
 
 test("the Codex launch probes access, applies settings, and monitors the turn", async t => {
   const { folder, worktree, git, capture, thread, task, client } = await codexLaunchFixture(t);

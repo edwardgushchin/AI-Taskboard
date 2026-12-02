@@ -1406,6 +1406,8 @@
   "errors.cd213f864bc044f8": "Provider tool configuration could not be read. Check the connected version, account and policy.",
   "errors.5d60aa1c05ec18fe": "Provider did not report the local board MCP configuration.",
   "errors.70cb5752ef710ae3": "An assigned tool is unavailable under the current provider configuration or policy. Ask the manager to review the assignment.",
+  "errors.provider_discovery_check": "{p1} failed before turn/start ({p2}, attempt {p3}). No tool access was confirmed.",
+  "errors.provider_required_tools": "Required ai_taskboard tools did not initialize ({p1}).",
   "errors.23eed70eb253ff47": "Provider tool discovery is unsupported or failed. No tool access was confirmed.",
   "errors.c0ec9d6ab53ab3e1": "Local board tools did not initialize.",
   "errors.833145bc980bc62a": "An assigned tool failed provider discovery or authorization at launch. No tool access was confirmed.",

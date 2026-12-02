@@ -1328,6 +1328,12 @@ function run(
     requireApprovalPlan(task, store.index.settings);
   }
   let updated = changeTask(task, command, discussionReturn ? { ...input, actor: "agent" } : input);
+  if (command === "block" && input.providerDiscovery !== undefined) {
+    const { method, reason, attempt } = object(input.providerDiscovery);
+    if (method !== "mcpServerStatus/list" || typeof reason !== "string" || !reason.trim() || reason.length > 160 ||
+        (attempt !== 1 && attempt !== 2)) throw new TaskboardError("INVALID_INPUT", "Invalid provider discovery diagnostic.");
+    updated.history.at(-1)!.providerDiscovery = { method, reason, attempt };
+  }
   if (command === "approve" && !hasDraftConfirmation(task)) {
     throw new TaskboardError("DRAFT_DISCUSSION_REQUIRED", "The agent must confirm the current draft before approval.");
   }

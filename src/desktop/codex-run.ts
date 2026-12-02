@@ -434,7 +434,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   const probeDirectory = ".taskboard-access-" + randomUUID();
   let probePending = false;
   const timeout = setTimeout(() => {
-    rpc.fail(new Error("Codex did not start the task in time."));
+    rpc.fail(Object.assign(new Error("Codex did not start the task in time."), { code: "CODEX_START_TIMEOUT" }));
     void stop();
     rpc.close();
   }, 60_000);
@@ -733,7 +733,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     signal?.throwIfAborted();
     const localTools = await verifyExecutorTools(request, threadId, task.toolGrants, [
       ...(assigned.size ? executorExpertTools.map(tool => tool.name) : []), ...(task.schedule ? [recurringChildTool.name] : []),
-      ...(hasSkillCommand ? [skillCommandTool.name] : [])]);
+      ...(hasSkillCommand ? [skillCommandTool.name] : [])], signal);
     const githubTools = localTools.filter(name => name.startsWith("github_") || name === milestonesListTool.name);
     const browserTools = (task.toolGrants ?? []).filter(grant => grant.server === computerUseServer);
     signal?.throwIfAborted();

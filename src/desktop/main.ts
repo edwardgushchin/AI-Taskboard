@@ -7325,11 +7325,12 @@ function notifyRunChange(project: string, sharedActivityChanged = false) {
 }
 
 async function recordRunFailure(project: string, id: string, reason: string, condition?: string, revision?: number,
-  retryExecutor?: true) {
+  retryExecutor?: true, providerDiscovery?: unknown) {
   const result = await callCli<Task>(project, ["block", id], {
     reason,
     revision,
     retryExecutor,
+    providerDiscovery,
     condition: condition ?? t("ui.resolve_the_reported_issue_and_resume_the_task_2b49bf6d"),
   });
   if (!result.ok && result.error.code !== "INVALID_TRANSITION" && result.error.code !== "REVISION_CONFLICT") return result.error.message;
@@ -8087,8 +8088,9 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     }
     return { ok: true, data: linked };
   } catch (error) {
-    const launchError = error as { code?: string; turnStartRejected?: true };
+    const launchError = error as { code?: string; turnStartRejected?: true; details?: unknown };
     const { code } = launchError;
+    const providerDiscovery = code === "PROVIDER_TOOLS_UNAVAILABLE" ? launchError.details : undefined;
     turnStartRejected = launchError.turnStartRejected === true;
     turnStartUnconfirmed = code === "CODEX_START_UNCONFIRMED";
     if (rejectedWriteProbeTurn && (!signal.aborted || interruptedForLimit(signal))) {
@@ -8154,7 +8156,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       }
       await saveActivity();
       return await callCli<LaunchState>(project, ["block", id, "--compact"], {
-        revision: task.revision, reason, retryExecutor: true, condition: t("ui.write_probe_retry_condition"),
+        revision: task.revision, reason, retryExecutor: true, condition: t("ui.write_probe_retry_condition"), providerDiscovery,
       });
     }
     const busy = code === "CODEX_THREAD_BUSY";
@@ -8172,6 +8174,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       const blocked = await callCli<LaunchState>(project, ["block", id, "--compact"], {
         revision: failedRevision,
         reason,
+        providerDiscovery,
         ...(earlyLaunch || manualRetry || writeProbeRetry || canRetry ? { retryExecutor: true } : {}),
         condition: condition ?? t("ui.resolve_the_reported_issue_and_resume_the_task_2b49bf6d"),
       });
@@ -8180,7 +8183,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         cliFailure("CODEX_LAUNCH_FAILED", reason + "\n" + blocked.error.message);
     }
     const failure = (prepared || restart) && !signal.aborted
-      ? await recordRunFailure(project, id, reason, condition, restart ? revision : undefined, canRetry ? true : undefined) : undefined;
+      ? await recordRunFailure(project, id, reason, condition, restart ? revision : undefined, canRetry ? true : undefined, providerDiscovery) : undefined;
     // The feedback was saved even when starting its follow-up run failed.
     if (revisionRequest && prepared && !failure) return callCli<LaunchState>(project, ["show", id, "--compact"], { launchDetails: true });
     return cliFailure(code === "CODEX_THREAD_BUSY" || code === "CODEX_LINK_FAILED" ? code : "CODEX_LAUNCH_FAILED",

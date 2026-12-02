@@ -1253,6 +1253,8 @@
   "errors.cd213f864bc044f8": "Nie można odczytać konfiguracji narzędzia dostawcy. Sprawdź podłączoną wersję, konto i zasady.",
   "errors.5d60aa1c05ec18fe": "Dostawca nie zgłosił konfiguracji MCP karty lokalnej.",
   "errors.70cb5752ef710ae3": "Przypisane narzędzie jest niedostępne w ramach bieżącej konfiguracji lub zasad dostawcy. Poproś menedżera o sprawdzenie zadania.",
+  "errors.provider_discovery_check": "Wywołanie {p1} nie powiodło się przed turn/start ({p2}, próba {p3}). Nie potwierdzono dostępu do narzędzi.",
+  "errors.provider_required_tools": "Nie udało się zainicjować wymaganych narzędzi ai_taskboard ({p1}).",
   "errors.23eed70eb253ff47": "Wykrywanie narzędzia dostawcy jest nieobsługiwane lub nie powiodło się. Żaden dostęp do narzędzia nie został potwierdzony.",
   "errors.c0ec9d6ab53ab3e1": "Narzędzia tablicy lokalnej nie zostały zainicjowane.",
   "errors.833145bc980bc62a": "Przypisane narzędzie nie udało się wykryć dostawcy ani autoryzować go przy uruchomieniu. Żaden dostęp do narzędzia nie został potwierdzony.",
