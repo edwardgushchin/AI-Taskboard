@@ -676,7 +676,8 @@ test("crash recovery requires the latest exact turn, matching rollout and exclus
   for (const scenario of ["crash", "terminal", "writer", "active", "wrong-thread", "other-rollout", "other-latest",
     "other-client", "missing-rollout", "missing-turn-id", "missing-time-field", "changed-after-resume", "incomplete",
     "crash-with-steering", "terminal-with-steering", "terminal-foreign-origin", "crash-foreign-origin",
-    "crash-legacy-origin", "terminal-without-turn-id", "terminal-steering-without-turn-id"]) {
+    "crash-legacy-origin", "terminal-without-turn-id", "terminal-steering-without-turn-id",
+    "terminal-behind-active", "terminal-behind-unconfirmed", "terminal-behind-completed"]) {
     await t.test(scenario, async () => {
       writeFileSync(path, scenario === "other-rollout" ? original.replace(reference.threadId, "other-thread") : original);
       if (scenario === "missing-rollout") rmSync(path);
@@ -700,7 +701,7 @@ test("crash recovery requires the latest exact turn, matching rollout and exclus
             if (scenario === "writer") throw new Error("already has an active writer");
             return { thread: { ...thread, status: { type: "idle" } } } as R;
           case "thread/turns/list": {
-            const newest = scenario === "other-latest" ||
+            const newest = scenario.startsWith("terminal-behind-") || scenario === "other-latest" ||
               (scenario === "changed-after-resume" && calls.includes("thread/resume"));
             const turn = {
               ...candidate,
@@ -709,7 +710,10 @@ test("crash recovery requires the latest exact turn, matching rollout and exclus
               itemsView: scenario === "incomplete" ? "summary" : "full",
               items,
             };
-            const data = newest ? [{ ...candidate, id: "another" }, turn] : [turn];
+            const newer = { ...candidate, id: "another",
+              status: scenario === "terminal-behind-active" ? "inProgress" : candidate.status,
+              completedAt: scenario === "terminal-behind-completed" ? 124 : null };
+            const data = newest ? [newer, turn] : [turn];
             return { data: data.slice(0, (params as { limit: number }).limit) } as R;
           }
           default:
@@ -720,7 +724,7 @@ test("crash recovery requires the latest exact turn, matching rollout and exclus
         ? { ...reference, turnId: undefined } : reference;
       const result = confirmExecutorTurn(request, saved, AbortSignal.timeout(2000), () => {}, true);
       const crash = ["crash", "crash-with-steering", "crash-legacy-origin"].includes(scenario);
-      if (crash || ["terminal", "terminal-with-steering", "terminal-without-turn-id"].includes(scenario)) {
+      if (crash || ["terminal", "terminal-with-steering", "terminal-without-turn-id", "terminal-behind-completed"].includes(scenario)) {
         assert.equal(await result, crash ? "crashed" : "terminal", scenario);
         assert.equal(readFileSync(path, "utf8"), original);
       } else {
