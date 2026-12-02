@@ -207,6 +207,7 @@ function fixture(t: TestContext) {
   const managerNotifications: string[] = [];
   const questionNotifications: { title: string; body: string; click?: () => void | Promise<void>; closed?: boolean }[] = [];
   const windowStates = new Map();
+  const stateOf = () => ({ project, board: subscriptions.get(project)?.board ?? { project, settings: {} } });
   let reviewSubmission = async (context: any, _call: RunAction, _settings?: ChatSettings | null): Promise<unknown> => ({
     summary: "Reviewed submission.", findings: [], needsHuman: false,
     evidence: context.criteria.map(() => "Independently verified by the reviewer fixture."),
@@ -337,7 +338,7 @@ function fixture(t: TestContext) {
       const result = await callCli(cwd, ["start", id], { revision, resolveConflicts });
       return result.ok ? { ok: true, data: result.data.task } : result;
     },
-    tmpdir: () => folder, stateOf: () => ({ project, board: subscriptions.get(project)?.board ?? { project, settings: {} } }),
+    tmpdir: () => folder, stateOf, windowForFrame: () => ({ active: stateOf(), tabs: [] }),
     app: { getPath: () => folder }, cliFailure, t: (key: string, parameters = {}) => localization.text(key, parameters, "en"), localization,
     beginOperation: () => {
       const controller = new AbortController();

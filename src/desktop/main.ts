@@ -290,12 +290,16 @@ function loadTheme(): void {
   nativeTheme.themeSource = themes[theme][1];
 }
 
+function windowForFrame(event: IpcMainInvokeEvent): WindowState | undefined {
+  if (event.sender.isDestroyed()) return;
+  const frame = event.senderFrame;
+  if (!frame || frame !== event.sender.mainFrame || frame.url !== html.href) return;
+  return windowStates.get(event.sender.id);
+}
+
 function stateOf(event: IpcMainInvokeEvent): ProjectTab {
-  const state = windowStates.get(event.sender.id);
-  if (!state || !event.senderFrame || event.senderFrame !== event.sender.mainFrame ||
-      event.senderFrame.url !== html.href) {
-    throw new Error("Unexpected application frame.");
-  }
+  const state = windowForFrame(event);
+  if (!state) throw new Error("Unexpected application frame.");
   return state.active;
 }
 
@@ -3858,9 +3862,10 @@ function saveBoardGoal(path: string, goal: BoardGoal | null, required = false,
 }
 
 ipcMain.handle("board:history", async (event, project?: string, cursor: unknown = null, view: unknown = "chat") => {
-  const state = stateOf(event);
-  const board = project === undefined || state.board?.project === project ? state.board :
-    windowStates.get(state.window.webContents.id)?.tabs.find(tab => tab.board?.project === project)?.board;
+  const owner = windowForFrame(event);
+  const active = owner?.active.board;
+  const board = project === undefined || active?.project === project ? active :
+    owner?.tabs.find(tab => tab.board?.project === project)?.board;
   if (!board) return cliFailure("BOARD_NOT_FOUND", t("errors.7b7b2fc6a65615f0"));
   if ((cursor !== null && typeof cursor !== "string") ||
       (view !== "chat" && view !== "work" && view !== "live" && view !== "goal-availability")) {
