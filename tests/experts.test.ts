@@ -13,11 +13,11 @@ import { expertAssets, expertContext, expertSkill, listExperts, readExpert, save
 import { createTask } from "../src/cli/tasks.ts";
 import { createExpertPlan, expertStagesStatus, reviewDecisionSequence, reviewSkillActionIssue, sendTeamMessage, skillProofScope, teamInbox, updateExpertStage } from "../src/cli/expert-team.ts";
 import { managerInbox } from "../src/cli/task-messages.ts";
-import { callCli } from "../src/desktop/cli.ts";
+import { callCli, type CliReply } from "../src/desktop/cli.ts";
 import { boardActions } from "../src/desktop/board-actions.ts";
 import { turnControl } from "../src/desktop/codex-rpc.ts";
 import { leadSkillInstructions, phaseStageReporter, watchTeamMail } from "../src/desktop/expert-tools.ts";
-import { registerReviewSkillAttempt } from "../src/desktop/skill-evidence.ts";
+import { registerReviewSkillAttempt, skillEvidence } from "../src/desktop/skill-evidence.ts";
 import { readStageRunHistory } from "../src/desktop/stage-run-history.ts";
 import type { RunActivity, Task } from "../src/cli/model.ts";
 
@@ -31,6 +31,94 @@ function fixture(t: TestContext) {
 const brief = (key: string, expertId = "business-analyst", dependsOn: string[] = []) => ({ key, expertId, title: key,
   description: "A concrete stage", inputs: ["Project brief"], outputs: [key + ".md"], criteria: ["Verified result"], dependsOn });
 const builtinIds = readJson(join(expertAssets(), "catalog.json")) as string[];
+
+test("routed command evidence follows the bound stage attempt", async t => {
+  const f = fixture(t);
+  const skill = "anthropics--skills--skills--webapp-testing";
+  const command = "node check.mjs";
+  const task = f.run(store => store.create({
+    ...createTask(store.allocateId(), { title: "Verify the assigned command" }),
+    status: "in_progress",
+    expertTeam: { work: {
+      lead: "product-owner",
+      reason: "Coordinate the check.",
+      stages: [{
+        ...brief("verify", "qa-engineer"),
+        skills: [skill],
+        skillChecks: { [skill]: { command } },
+        skillExpertRevision: readExpert(store, "qa-engineer").revision,
+      }],
+    } },
+  }));
+  const { id, revision } = task;
+  const lead = "lead";
+  const child = "child";
+  const sessionId = "current-session";
+  const key = "verify";
+  const args = { revision, key, command };
+  const outputs = { "verify.md": "Checked" };
+  const evidence = skillEvidence(f.root, "work", sessionId, id);
+  evidence.bind(async <T>() => ({ data: [], nextCursor: null }) as T, lead);
+  const stage = (state: "running" | "blocked") => f.run(store => updateExpertStage(store, id, "work", {
+    revision, key, state, sessionId, threadId: lead, agentId: child, result: "Retry the check.",
+  }));
+  const item = {
+    id: "routed",
+    type: "mcpToolCall",
+    server: "ai_taskboard",
+    tool: "expert_run_skill_command",
+    arguments: args,
+    status: "completed",
+    result: { isError: false },
+  };
+  const observe = (threadId: string, method: string, action: object) =>
+    evidence.observe({ method, params: { threadId, item: action } }, lead);
+  const execute = async (exact: string) => {
+    assert.equal(exact, command);
+    return { exitCode: 0, stdout: "Checked", stderr: "" };
+  };
+  const verify = () => evidence.verify({ revision, outputs }, key, child);
+  const failure = (reply: CliReply) => {
+    assert.ok(!reply.ok, "Expected the command proof to be rejected.");
+    return reply.error;
+  };
+  assert.equal(failure(await evidence.runCommand(args, execute)).code, "EXPERT_STAGE_NOT_RUNNING");
+  stage("running");
+  assert.ok((await evidence.runCommand(args, execute)).ok);
+  observe(child, "item/started", item);
+  observe(child, "item/completed", item);
+  await delay(5);
+  stage("blocked");
+  stage("running");
+  assert.match(failure(await verify()).message, /outside this attempt/);
+  const fresh = { ...item, id: "fresh" };
+  observe(lead, "item/started", fresh);
+  observe(lead, "item/completed", fresh);
+  assert.equal(failure(await verify()).code, "SKILL_USE_REQUIRED");
+  assert.ok((await evidence.runCommand(args, execute)).ok);
+  observe(child, "item/started", fresh);
+  observe(child, "item/completed", fresh);
+  observe(child, "item/completed", { id: "answer", type: "agentMessage", text: JSON.stringify({ outputs }) });
+  assert.ok((await verify()).ok);
+  const proof = f.run(store => store.card(id).history.at(-1)?.expertSkillProof);
+  assert.equal(proof?.items[skill], fresh.id);
+  assert.equal(proof?.sessionId, sessionId);
+  assert.equal(proof?.agentId, child);
+  assert.equal(proof?.key, key);
+  await delay(5);
+  stage("blocked");
+  stage("running");
+  const direct = { id: "direct", type: "commandExecution", command, status: "completed", exitCode: 7 };
+  observe(child, "item/started", direct);
+  observe(child, "item/completed", direct);
+  assert.match(failure(await verify()).message, /exited with code 7/);
+  const success = { ...direct, id: "direct-success", exitCode: 0 };
+  observe(child, "item/started", success);
+  observe(child, "item/completed", success);
+  observe(child, "item/completed", { id: "direct-answer", type: "agentMessage", text: JSON.stringify({ outputs }) });
+  assert.ok((await verify()).ok);
+  assert.equal(f.run(store => store.card(id).history.at(-1)?.expertSkillProof?.items[skill]), success.id);
+});
 
 test("the active reviewer gets a signal for newly addressed mail and can read it", { timeout: 15_000 }, async t => {
   const f = fixture(t);

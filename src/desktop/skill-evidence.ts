@@ -14,6 +14,17 @@ type EvidenceItem = { id: string; type: string; status?: string; command?: strin
 type Completion = { item: EvidenceItem; at: number };
 type Observed = { startedAt?: number; completion?: Completion };
 
+export const skillCommandTool = {
+  name: "expert_run_skill_command",
+  description: "Run an exact assigned work skill command in the current executor profile and directory. Supply the current card revision and, for a stage, its key after binding the responsible agent. Retry just this command and verification before submitting.",
+  inputSchema: {
+    type: "object",
+    properties: { revision: { type: "integer" }, key: { type: "string" }, command: { type: "string" } },
+    required: ["revision", "command"],
+    additionalProperties: false,
+  },
+};
+
 export function registerReviewSkillAttempt(project: string, id: string, revision: number, targetHead: string | null, attempt: ReviewSkillAttempt) {
   onBoard(locateBoard(project), store => {
     const task = store.card(id);
@@ -31,14 +42,16 @@ export function registerReviewSkillAttempt(project: string, id: string, revision
   });
 }
 
+function commandMatches(item: EvidenceItem, command: string) {
+  if (item.type !== "commandExecution" || typeof item.command !== "string") return false;
+  const cmd = item.command.trim();
+  const payload = /^(?:"?[^"\s]*[/\\]|"[^"]*[/\\])?(?:pwsh|powershell)(?:\.exe)?"?\s+(?:-\w+\s+)*?-Command\s+(.+)$/is.exec(cmd)?.[1] ??
+    /^(?:"?[^"\s]*\/)?(?:bash|sh|zsh)"?\s+-[lc]+\s+(.+)$/s.exec(cmd)?.[1];
+  return cmd === command || payload === command || payload === '"' + command + '"' || payload === "'" + command + "'";
+}
+
 function actionMatches(item: EvidenceItem, check: SkillCheck) {
-  if ("command" in check) {
-    if (item.type !== "commandExecution" || item.status !== "completed" || item.exitCode !== 0 || typeof item.command !== "string") return false;
-    const cmd = item.command.trim();
-    const payload = /^(?:"?[^"\s]*[/\\]|"[^"]*[/\\])?(?:pwsh|powershell)(?:\.exe)?"?\s+(?:-\w+\s+)*?-Command\s+(.+)$/is.exec(cmd)?.[1] ??
-      /^(?:"?[^"\s]*\/)?(?:bash|sh|zsh)"?\s+-[lc]+\s+(.+)$/s.exec(cmd)?.[1];
-    return cmd === check.command || payload === check.command || payload === '"' + check.command + '"' || payload === "'" + check.command + "'";
-  }
+  if ("command" in check) return commandMatches(item, check.command) && item.status === "completed" && item.exitCode === 0;
   const successful = item.type === "dynamicToolCall" ? item.success === true :
     item.type === "mcpToolCall" && item.status === "completed" && !!item.result && !item.error && item.result.isError !== true;
   return successful && item.tool === check.tool && item.server === check.server &&
@@ -51,6 +64,41 @@ export function skillEvidence(project: string, phase: "work" | "review", session
   let provider: Request | undefined;
   let lead: string | undefined;
   const bind = (request: Request, threadId: string) => { provider = request; lead = threadId; };
+  const runCommand = async (input: Record<string, unknown>, execute: (command: string) => Promise<{
+    exitCode: number; stdout: string; stderr: string;
+  }>) => {
+    const { key, command, revision } = input ?? {};
+    if (!assignedTask || phase !== "work" || !lead || typeof command !== "string" ||
+        !Number.isSafeInteger(revision) || (key !== undefined && (typeof key !== "string" || !key))) {
+      return cliFailure("INVALID_INPUT", "Supply the current revision and exact command in the assigned executor run.");
+    }
+    try {
+      onBoard(locateBoard(project), store => {
+        const task = store.card(assignedTask);
+        requireState(task, ["in_progress"]);
+        requireRevision(task, revision, true);
+        const scope = skillProofScope(store, task, phase, key);
+        if (!Object.values(scope?.skillChecks ?? {}).some(check => "command" in check && check.command === command)) {
+          throw new TaskboardError("SKILL_COMMAND_NOT_ASSIGNED", "Copy the exact command from the current skillChecks.");
+        }
+        if (key) {
+          const run = task.history.slice(stageEpoch(task, phase) + 1).findLast(({ expertStageRun }) =>
+            expertStageRun?.key === key && expertStageRun.phase === phase)?.expertStageRun;
+          if (run?.state !== "running" || run.sessionId !== sessionId || run.threadId !== lead) {
+            throw new TaskboardError("EXPERT_STAGE_NOT_RUNNING", "Bind the responsible agent to the current stage before running the command.");
+          }
+        }
+      });
+      const result = await execute(command);
+      if (result.exitCode !== 0) {
+        return cliFailure("SKILL_COMMAND_FAILED", "The assigned command exited with code " + result.exitCode +
+          ". Correct the command's execution conditions and retry only the check.\n" + result.stderr.slice(-4000));
+      }
+      return { ok: true as const, data: result };
+    } catch (error) {
+      return cliFailure(error instanceof TaskboardError ? error.code : "SKILL_COMMAND_UNAVAILABLE", (error as Error).message);
+    }
+  };
   const observe = (event: RpcMessage, leadId: string) => {
     const data = event.params as { threadId?: string; item?: EvidenceItem } | undefined;
     if (!data?.threadId || !data.item?.id || !["item/started", "item/completed"].includes(event.method ?? "")) return;
@@ -121,12 +169,13 @@ export function skillEvidence(project: string, phase: "work" | "review", session
       if (older || !page.nextCursor) break;
       cursor = page.nextCursor;
     }
-    return [...items.values()].flatMap(({ startedAt, completion }) => {
+    const available = [...items.values()].flatMap(({ startedAt, completion }) => {
       if (!completion || completion.at < since) return [];
       if (completion.item.type !== "agentMessage" &&
           (startedAt === undefined || startedAt < since || startedAt > completion.at)) return [];
       return [completion];
     }).sort((a, b) => a.at - b.at).map(entry => entry.item);
+    return { available, items };
   }
   const verify = async (input: Record<string, unknown>, key?: string, child?: string) => {
     const id = assignedTask ?? input.id;
@@ -155,10 +204,10 @@ export function skillEvidence(project: string, phase: "work" | "review", session
           run.threadId !== lead || run.agentId !== child)) {
         throw new TaskboardError("EXPERT_STAGE_NOT_RUNNING", "Bind the responsible agent to the current stage attempt before verifying its actions.");
       }
-      return { scope, current, since: Date.parse((current.stageAttempt ?? current.boundary)?.at ?? task.createdAt) };
+      return { scope, current, revision: task.revision, since: Date.parse((current.stageAttempt ?? current.boundary)?.at ?? task.createdAt) };
     });
     try {
-      const { scope, current, since } = snapshot();
+      const { scope, current, revision, since } = snapshot();
       if (!scope) return { ok: true as const, data: { required: false } };
       if (!agentId) return cliFailure("SKILL_USE_REQUIRED", "The responsible Codex thread is unavailable.");
       const currentReview = !assignedTask && phase === "review" && lead ? [...observed.get(lead)?.values() ?? []]
@@ -167,8 +216,13 @@ export function skillEvidence(project: string, phase: "work" | "review", session
       if (!assignedTask && phase === "review" && currentReview?.item.arguments?.id !== id) {
         return cliFailure("REVIEW_REQUIRED", "Open this card with task_review before verifying skill actions.");
       }
-      const available = await itemsFor(agentId, Math.max(since, currentReview?.at ?? 0), !!child);
+      const { available, items: observedForAgent } = await itemsFor(agentId, Math.max(since, currentReview?.at ?? 0), !!child);
+      const failures: string[] = [];
       const items = Object.fromEntries(Object.entries(scope.skillChecks).flatMap(([skill, check]) => {
+        const routed = "command" in check && assignedTask && phase === "work" ? {
+          server: "ai_taskboard", tool: skillCommandTool.name,
+          arguments: { command: check.command, revision },
+        } : undefined;
         const scopedRead = assignedTask && phase === "review" && "tool" in check &&
           reviewSkillTools.some(tool => tool === check.tool);
         const match = available.find(item => {
@@ -180,12 +234,42 @@ export function skillEvidence(project: string, phase: "work" | "review", session
             }
             if (item.type === "mcpToolCall") return actionMatches(item, { ...check, server: "ai_taskboard" });
           }
-          return actionMatches(item, check);
+          return actionMatches(item, check) || (item.type === "mcpToolCall" && !!routed &&
+            item.arguments?.key === key && actionMatches(item, routed));
         });
+        if (!match && "command" in check) {
+          const candidate = (item: EvidenceItem) => commandMatches(item, check.command) ||
+            (item.type === "mcpToolCall" && item.server === "ai_taskboard" && item.tool === skillCommandTool.name &&
+              item.arguments?.command === check.command && item.arguments?.key === key);
+          const current = available.findLast(candidate);
+          const own = [...observedForAgent.values()].findLast(entry => entry.completion && candidate(entry.completion.item));
+          let reason = "no matching command execution event";
+          if (current?.type === "mcpToolCall" && current.arguments?.revision !== revision) {
+            reason = "command belongs to a different card revision";
+          } else if (current?.type === "commandExecution" && typeof current.exitCode === "number" && current.exitCode !== 0) {
+            reason = "command exited with code " + current.exitCode;
+          } else if (current?.status === "failed" || current?.error || current?.result?.isError === true) {
+            reason = "provider reported that the command failed";
+          } else if (current) {
+            reason = "provider did not confirm successful command completion";
+          } else if (own && own.startedAt === undefined) {
+            reason = "provider did not confirm the command start";
+          } else if (own) {
+            reason = "command is outside this attempt";
+          } else if ([...observed].some(([thread, entries]) => thread !== agentId &&
+              [...entries.values()].some(entry => entry.completion && candidate(entry.completion.item)))) {
+            reason = "command belongs to another agent";
+          }
+          failures.push(skill + ": " + reason + ". " + (routed
+            ? "Call " + skillCommandTool.name + " with " + JSON.stringify({ ...routed.arguments, key }) +
+              " as the assigned agent, then retry verification."
+            : "Repeat the exact command with the provider's direct command tool, then retry verification."));
+        }
         return match ? [[skill, match.id]] : [];
       }));
       const missing = Object.keys(scope.skillChecks).filter(id => !Object.hasOwn(items, id));
-      if (missing.length) return cliFailure("SKILL_USE_REQUIRED", "No successful assigned action by this agent for: " + missing.join(", ") + ".");
+      if (missing.length) return cliFailure("SKILL_USE_REQUIRED", "No successful assigned action by this agent for: " +
+        missing.join(", ") + ". " + failures.join(" "));
       let outputs: Record<string, string> | undefined;
       if (child && scope.outputs) {
         const answer = available.findLast(item => item.type === "agentMessage" && item.phase !== "commentary")?.text;
@@ -222,5 +306,5 @@ export function skillEvidence(project: string, phase: "work" | "review", session
       return cliFailure(error instanceof TaskboardError ? error.code : "SKILL_EVIDENCE_UNAVAILABLE", (error as Error).message);
     }
   };
-  return { bind, observe, verify };
+  return { bind, observe, verify, runCommand };
 }
