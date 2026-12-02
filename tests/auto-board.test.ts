@@ -36,7 +36,8 @@ function fixture(mode = "human") {
   const launches: string[] = [], accepted: string[] = [], reviews: string[] = [], notices: any[] = [], calls: string[][] = [], errors: string[] = [];
   let afterLaunch: (() => void) | undefined, beforeAccept: ((id: string) => string | void) | undefined;
   let afterReviewRead: (() => string | void) | undefined, launchError: string | undefined;
-  let noticeError: string | undefined;
+  let noticeError: string | undefined, blockError: string | undefined;
+  const launchRequests: string[] = [];
   let milestonesError: string | undefined;
   let budgetWaiting = false;
   const fail = (code: string) => ({ ok: false, error: { code, message: code } });
@@ -99,12 +100,14 @@ function fixture(mode = "human") {
         accepted.push(task.id); task.status = "done";
       }
       if (args[0] === "block") {
+        if (blockError) { const error = blockError; blockError = undefined; return fail(error); }
         task.status = "blocked";
         board.managerInbox.push({ id: task.id, sequence: 1, kind: "block", blocked: { reason: input.reason, condition: input.condition } });
       }
       return { ok: true, data: task };
     },
     launchTask: async (_: string, id: string, ...args: any[]) => {
+      launchRequests.push(id);
       if (args[10] === undefined && args[11] === undefined) {
         assert.equal(args[7], Boolean(board.settings.autoMode));
       } else {
@@ -140,6 +143,7 @@ function fixture(mode = "human") {
     task.status = "review"; task.revision++; task.reviewApproved = mode === "reviewer";
   };
   return { board, watch, slots, queued, launches, accepted, reviews, notices, calls, errors, tick, add, finish, managers, dialogues,
+    launchRequests, failBlock: (code: string) => { blockError = code; },
     failNotice: (code: string) => { noticeError = code; },
     setMilestonesError: (code?: string) => { milestonesError = code; },
     expireMilestones: () => { runtime.autoBoards.get(watch).milestonesAt = 0; },
@@ -478,6 +482,39 @@ test("launch errors notify the manager once and independent work keeps moving", 
   await f.tick(); await f.tick();
   assert.equal(f.board.tasks[0].status, "blocked"); assert.deepEqual(f.launches, ["T-0002"]);
   assert.equal(f.notices.length, 1); assert.equal(f.notices[0].at(-1), true);
+  assert.match(f.notices[0][2], /CODEX_UNAVAILABLE/);
+});
+
+test("a pending launch failure is discarded when the card revision changes", async () => {
+  const f = fixture();
+  f.add("T-0001");
+  f.failLaunch("CODEX_UNAVAILABLE");
+  f.failBlock("BOARD_BUSY");
+  await f.tick();
+  f.board.tasks[0].revision++;
+  await f.tick();
+  assert.equal(f.calls.filter(([action]) => action === "block").length, 1);
+  assert.deepEqual(f.launchRequests, ["T-0001", "T-0001"]);
+  assert.equal(f.board.tasks[0].status, "in_progress");
+});
+
+test("a busy board retries recording the original launch failure without launching again", async () => {
+  const f = fixture();
+  f.add("T-0001");
+  f.failLaunch("CODEX_UNAVAILABLE");
+  f.failBlock("BOARD_BUSY");
+  await f.tick();
+  assert.equal(f.board.tasks[0].status, "ready");
+  assert.equal(f.calls.filter(([action]) => action === "block").length, 1);
+
+  const release = f.slots.acquire("project", "executor", f.board.settings.taskLimits);
+  assert.ok(release);
+  await f.tick();
+  release();
+  assert.equal(f.board.tasks[0].status, "blocked");
+  assert.equal(f.calls.filter(([action]) => action === "block").length, 2);
+  assert.deepEqual(f.launchRequests, ["T-0001"]);
+  assert.equal(f.notices.length, 1);
   assert.match(f.notices[0][2], /CODEX_UNAVAILABLE/);
 });
 

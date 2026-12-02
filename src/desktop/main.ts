@@ -2339,7 +2339,7 @@ const expertReassessmentRetryDelay = 15_000;
 type ExpertReassessmentRetry = { notBefore: number; manual?: boolean };
 const autoBoards = new WeakMap<BoardWatch, {
   running: boolean; milestonesAt: number; dates: Map<number, string | null>; milestonesError?: string;
-  launches: Set<string>; integrations: Set<string>; notices: Set<string>;
+  launches: Map<string, string | undefined>; integrations: Set<string>; notices: Set<string>;
   approvalRetries: Map<string, number>;
   draftQuestionRetries: Map<string, number>;
   expertReassessmentRetries: Map<string, ExpertReassessmentRetry>;
@@ -2349,7 +2349,7 @@ let schedulingAgentWork = false;
 function autoBoardState(watch: BoardWatch) {
   let state = autoBoards.get(watch);
   if (!state) {
-    state = { running: false, milestonesAt: 0, dates: new Map(), launches: new Set(), integrations: new Set(),
+    state = { running: false, milestonesAt: 0, dates: new Map(), launches: new Map(), integrations: new Set(),
       notices: new Set(), approvalRetries: new Map(), draftQuestionRetries: new Map(), expertReassessmentRetries: new Map() };
     autoBoards.set(watch, state);
   }
@@ -2424,7 +2424,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           if (queue.launches.size && task.status === "ready") currentLaunches.add(launchKey(task));
           if (queue.integrations.size && task.status === "review") currentReviews.add(integrationKey(task));
         }
-        for (const attempt of queue.launches) {
+        for (const attempt of queue.launches.keys()) {
           if (!currentLaunches.has(attempt)) queue.launches.delete(attempt);
         }
         for (const attempt of queue.integrations) {
@@ -2439,9 +2439,35 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         executor: agentSlots.available(key, "executor", board.settings.taskLimits),
         reviewer: agentSlots.available(key, "reviewer", board.settings.taskLimits),
       };
+      const recordLaunchFailure = async (task: Board["tasks"][number], reason: string) => {
+        const attempt = launchKey(task);
+        const blocked = await callCli(project, ["block", task.id, "--compact"], { revision: task.revision, allowUnstarted: true,
+          reason, condition: t("ui.fix_the_launch_error_and_unblock_the_task_9eea19ab"),
+          autoMode: Boolean(board.settings.autoMode), autoQueueRevision: controls?.revision ?? 0 });
+        if (!blocked.ok && blocked.error.code === "BOARD_BUSY") {
+          queue.launches.set(attempt, reason);
+          return false; // Retry the write on the next event/tick.
+        }
+        if (!blocked.ok && ["AUTO_MODE_DISABLED", "AUTO_QUEUE_PAUSED", "AUTO_QUEUE_CHANGED", "AUTO_RELEASE_WAIT"].includes(blocked.error.code)) {
+          queue.launches.delete(attempt);
+        } else {
+          queue.launches.set(attempt, undefined);
+          if (!blocked.ok) failed(task.id + ": " + blocked.error.message);
+        }
+        return true;
+      };
       const dispatch = async (deferred: DeferredCandidate | undefined) => {
         const decisionTime = Date.now();
-        const ready = launchableTasks(eligibleTasks, decisionTime, controls, board.tasks).filter(task =>
+        const launchable = launchableTasks(eligibleTasks, decisionTime, controls, board.tasks);
+        if (queue.launches.size) {
+          for (const task of launchable) {
+            const reason = queue.launches.get(launchKey(task));
+            if (reason !== undefined && !task.launchRequested && !executorBusy(project, task.id)) {
+              return recordLaunchFailure(task, reason);
+            }
+          }
+        }
+        const ready = launchable.filter(task =>
           available[task.mergeRepair ? "reviewer" : "executor"] && !executorBusy(project, task.id) &&
           !queue.launches.has(launchKey(task)));
         const scheduled = board.settings.autoMode ? [] : ready.filter(task => task.schedule);
@@ -2472,7 +2498,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           return true; // A deadline, setting or card may have changed during the network request.
         }
         const attempt = launchKey(task);
-        queue.launches.add(attempt);
+        queue.launches.set(attempt, undefined);
         const result = await launchTask(project, task.id, undefined, false, task.revision, undefined, Boolean(task.schedule), false, false,
           Boolean(board.settings.autoMode), false, controls?.revision ?? 0);
         if (!result.ok) {
@@ -2483,12 +2509,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
             return false; // Retry on the next event/tick, never spin on the same snapshot.
           }
           if (task.launchRequested) { queue.launches.delete(attempt); failed(task.id + ": " + result.error.message); return false; }
-          const blocked = await callCli(project, ["block", task.id, "--compact"], { revision: task.revision, allowUnstarted: true,
-            reason: result.error.message, condition: t("ui.fix_the_launch_error_and_unblock_the_task_9eea19ab"),
-            autoMode: Boolean(board.settings.autoMode), autoQueueRevision: controls?.revision ?? 0 });
-          if (!blocked.ok && ["AUTO_MODE_DISABLED", "AUTO_QUEUE_PAUSED", "AUTO_QUEUE_CHANGED", "AUTO_RELEASE_WAIT"].includes(blocked.error.code)) {
-            queue.launches.delete(attempt);
-          }
+          return recordLaunchFailure(task, result.error.message);
         }
         return true;
       };
