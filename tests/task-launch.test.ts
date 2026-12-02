@@ -1510,8 +1510,21 @@ test("the manager can replace a busy chat after its last turn ends", async () =>
 test("retrying a missing executor chat records the previous chat ID and keeps the worktree", async () => {
   const f = fixture("missing");
   f.task.status = "blocked";
-  f.task.blocked = { reason: "no rollout found for thread id " + previousThread, condition: "Resume the task." };
+  f.task.blocked = { reason: "no rollout found for thread id " + previousThread, condition: "Resume the task.", retryExecutor: true };
   const revision = f.task.revision;
+  const limits = { executor: 1 };
+  f.savedSettings.set("project", { taskLimits: limits });
+  const occupied = f.slots.acquire("project", "executor", limits)!;
+  const requestNewChat = () => f.runtime.launchTask("project", f.task.id, undefined, "manager", revision);
+  try {
+    const rejected = await requestNewChat();
+    assert.equal(rejected.error.code, "INVALID_INPUT");
+    assert.ok(rejected.error.message.includes(`task_start(${JSON.stringify({ id: f.task.id, revision })})`));
+    assert.equal((await f.runtime.launchTask("project", f.task.id, undefined, false, revision)).error.code, "EXECUTOR_LIMIT");
+  } finally {
+    occupied();
+  }
+  assert.equal((await requestNewChat()).error.code, "INVALID_INPUT");
   assert.equal((await f.runtime.launchTask("project", f.task.id, undefined, false, revision - 1)).error.code, "REVISION_CONFLICT");
   assert.equal(f.task.status, "blocked");
   assert.equal(f.launched.length, 0);

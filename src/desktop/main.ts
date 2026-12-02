@@ -7562,6 +7562,20 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       return { ok: true, data: waiting.data.task };
     }
     prepared = Boolean(revisionRequest);
+    const missingThread = current.data.status === "blocked" &&
+      missingCodexThread(current.data.blocked?.reason, current.data.codexThreadId);
+    const previousThread = current.data.codexThreadId;
+    if (newThread) {
+      if (revision !== undefined && current.data.revision !== revision) {
+        return cliFailure("REVISION_CONFLICT", t("ui.the_task_changed_read_the_current_revision_befor_1dce8f11"));
+      }
+      if (current.data.status !== "blocked" || !previousThread ||
+          !/already has an active writer/i.test(current.data.blocked?.reason ?? "")) {
+        const retry = newThread === "manager" && missingThread
+          ? "\ntask_start(" + JSON.stringify({ id, revision: current.data.revision }) + ")" : "";
+        return cliFailure("INVALID_INPUT", t("ui.a_new_chat_is_available_when_the_task_is_blocked_d4f5f684") + retry);
+      }
+    }
     const ordinaryManualStart = manual && !newThread && !resumeWithFullAccess && current.data.status !== "blocked";
     if (ordinaryManualStart && !["ready", "in_progress"].includes(current.data.status)) {
       return cliFailure("INVALID_TRANSITION", "Only a ready or in-progress task can be started.");
@@ -7673,35 +7687,23 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       return cliFailure("CODEX_UNAVAILABLE", reason);
     }
     if (writeProbeRetry) client = { ...client, windowsSandbox: writeProbeRetry.windowsSandbox };
-    if (newThread) {
-      if (revision !== undefined && current.data.revision !== revision) {
-        return cliFailure("REVISION_CONFLICT", t("ui.the_task_changed_read_the_current_revision_befor_1dce8f11"));
-      }
-      if (current.data.status !== "blocked" || !current.data.codexThreadId ||
-          !/already has an active writer/i.test(current.data.blocked?.reason ?? "")) {
-        return cliFailure("INVALID_INPUT", t("ui.a_new_chat_is_available_when_the_task_is_blocked_d4f5f684"));
-      }
-      if (newThread === "manager") {
-        const previous = current.data.codexThreadId;
-        let safeToReplace = false;
-        try {
-          const turn = await readLastTaskTurn(app.getPath("userData"), project, previous, signal);
-          // A fresh App Server can label an unfinished turn from another process as interrupted.
-          safeToReplace = Boolean(turn && Number.isFinite(turn.completedAt) &&
-            ["completed", "interrupted", "failed"].includes(turn.status));
-        } catch (error) {
-          if (!missingCodexThread((error as Error).message, previous)) {
-            return cliFailure("CODEX_THREAD_STATUS_UNAVAILABLE", (error as Error).message);
-          }
-          safeToReplace = true;
+    if (newThread === "manager" && previousThread) {
+      let safeToReplace = false;
+      try {
+        const turn = await readLastTaskTurn(app.getPath("userData"), project, previousThread, signal);
+        // A fresh App Server can label an unfinished turn from another process as interrupted.
+        safeToReplace = Boolean(turn && Number.isFinite(turn.completedAt) &&
+          ["completed", "interrupted", "failed"].includes(turn.status));
+      } catch (error) {
+        if (!missingCodexThread((error as Error).message, previousThread)) {
+          return cliFailure("CODEX_THREAD_STATUS_UNAVAILABLE", (error as Error).message);
         }
-        if (!safeToReplace) {
-          return cliFailure("CODEX_TURN_UNFINISHED", t("ui.the_last_turn_in_the_previous_chat_has_no_record_76facfac"));
-        }
+        safeToReplace = true;
+      }
+      if (!safeToReplace) {
+        return cliFailure("CODEX_TURN_UNFINISHED", t("ui.the_last_turn_in_the_previous_chat_has_no_record_76facfac"));
       }
     }
-    const missingThread = current.data.status === "blocked" &&
-      missingCodexThread(current.data.blocked?.reason, current.data.codexThreadId);
     if (resumeWithFullAccess && (current.data.status !== "blocked" ||
         !executorFullAccess(app.getPath("userData"), project, current.data))) {
       return cliFailure("INVALID_INPUT", t("ui.choose_full_access_in_the_blocked_task_before_co_976e5686"));
