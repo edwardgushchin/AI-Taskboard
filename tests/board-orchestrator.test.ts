@@ -4679,6 +4679,22 @@ const thresholdCases = [
     incorrect: "< 2,5x",
     corrected: "< +2,5",
   },
+  {
+    name: "multiplication and division",
+    metric: "отклонение от порога",
+    original: "< 2 * 5",
+    conflict: "< 2 / 5",
+    incorrect: "< 2 ** 5",
+    corrected: "< 2*5",
+  },
+  {
+    name: "arithmetic grouping",
+    metric: "отклонение от порога",
+    original: "< 2 * (5 + 3)",
+    conflict: "< (2 * 5) + 3",
+    incorrect: "< 2 * 5 + 3",
+    corrected: "< 2*(5+3)",
+  },
 ];
 
 const thresholdScenarios = thresholdCases.flatMap(threshold => [

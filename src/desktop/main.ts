@@ -3373,7 +3373,7 @@ function addToGoalPoint(objective: string, point: string, addition: string) {
 function goalDirectionTerms(text: string) {
   const inflection = /(?:ами|ями|ого|его|ыми|ими|ах|ях|ых|их|ам|ям|ой|ый|ий|ом|ем|[аеиоуыэюя])$/u;
   const terms = text.toLowerCase().match(
-    /[<>!=]=|<>|[<>=≤≥≠+]|[−-](?=\s*\p{Nd})|(?<![\p{L}\p{N}])\p{Nd}+[.,]\p{Nd}+(?![\p{L}\p{N}])|[\p{L}\p{N}]+/gu,
+    /[<>!=]=|<>|[\p{Sm}*/%^()-]|(?<![\p{L}\p{N}])\p{Nd}+[.,]\p{Nd}+(?![\p{L}\p{N}])|[\p{L}\p{N}]+/gu,
   ) ?? [];
   return terms.filter((term, index) => {
     if (term !== "+") {
