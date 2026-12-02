@@ -1399,7 +1399,8 @@ async function stopChat(project: string, id: string) {
     if (!launch && executorBusy(project, id)) {
       return cliFailure("CHAT_BUSY", t("ui.wait_for_the_chat_reply_or_stop_the_agent_first_22c53959"));
     }
-    const stopContinuation = Boolean(waiting && (!waiting.earlyLaunch || waiting.linkedThread));
+    const finishingTurn = runningTasks.has(key);
+    const stopContinuation = finishingTurn || Boolean(waiting && (!waiting.earlyLaunch || waiting.linkedThread));
     let pending: RuntimeEntry["turnRequest"];
     try {
       pending = forgetExecutor(project, id, true, stopContinuation);
@@ -1412,7 +1413,8 @@ async function stopChat(project: string, id: string) {
     launch?.controller.abort();
     if (pending || stopContinuation) {
       await launch?.done;
-      const unconfirmed = Boolean(pending || (waiting && waiting.confirmPreviousTurn));
+      const unconfirmed = waiting && waiting.stoppedTurn
+        ? !waiting.stoppedTurnConfirmed : finishingTurn || Boolean(pending || (waiting && waiting.confirmPreviousTurn));
       const stopped = await callCli<LaunchState>(project, ["block", id, "--compact"], {
         ...(unconfirmed ? { unconfirmedTurn: true } : { executorStopped: true }),
         reason: t(unconfirmed ? "ui.executor_turn_unconfirmed" : "ui.the_user_stopped_the_agent_b9949d62"),
@@ -6960,11 +6962,17 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     if (current.data.status === "blocked" && current.data.blocked?.unconfirmedTurn) {
       return cliFailure("INVALID_TRANSITION", current.data.blocked.condition);
     }
-    if (agentSlots.entries(project).some(entry => entry.task === id && entry.stoppedTurn)) {
-      const condition = t("ui.write_probe_recovery_condition");
+    const stoppedTurn = runtimeEntries(project).find(entry => entry.task === id && entry.stoppedTurn);
+    if (stoppedTurn) {
+      const confirmed = stoppedTurn.stoppedTurnConfirmed;
+      const condition = t(confirmed ? "ui.resume_the_task_to_continue_the_interrupted_run_f31481d2" :
+        "ui.write_probe_recovery_condition");
       if (manualRecovery) return cliFailure("INVALID_TRANSITION", condition);
       const blocked = await callCli<LaunchState>(project, ["block", id, "--compact"], {
-        revision: current.data.revision, reason: t("ui.executor_turn_unconfirmed"), condition, unconfirmedTurn: true,
+        revision: current.data.revision,
+        reason: t(confirmed ? "ui.the_user_stopped_the_agent_b9949d62" : "ui.executor_turn_unconfirmed"),
+        condition,
+        ...(confirmed ? { executorStopped: true } : { unconfirmedTurn: true }),
       });
       return blocked.ok ? cliFailure("INVALID_TRANSITION", condition) : blocked;
     }
@@ -7292,7 +7300,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     const directories = new Set<string>();
     let stopRequested = false;
     activeAgents.set(key, { control: { ...run, interrupt: () => {
-      forgetExecutor(project, id, true);
+      forgetExecutor(project, id, true, true);
       stopRequested = true;
       return run.interrupt();
     } }, directories, async steerMessage(text, images, index) {
@@ -7316,6 +7324,12 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     let turnSettled = false;
     let stopHandled = false;
     const blockStoppedTurn = async (confirmed: boolean, reason: string) => {
+      if (confirmed) {
+        runtimeTransaction(project, entries => {
+          const stopped = entries.find(entry => entry.task === id && entry.stoppedTurn);
+          if (stopped) stopped.stoppedTurnConfirmed = true;
+        });
+      }
       const result = await callCli<LaunchState>(project, ["block", id, "--compact"], {
         reason,
         condition: t(confirmed ? "ui.resume_the_task_to_continue_the_interrupted_run_f31481d2" :
@@ -7398,10 +7412,17 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       const malformedMessage = outcome?.malformedMessage === true;
       if (outcome?.unconfirmed && !malformedMessage && !stopRequested && !signal.aborted &&
           role === "executor" && !task.schedule && slotId) {
-        retry = {
-          continuation, automaticContinuation: true,
-          unconfirmedReason: [t("ui.executor_turn_unconfirmed"), outcome.reason].join("\n\n"),
-        };
+        const current = await callCli<LaunchState>(project, ["show", id, "--compact"], { launchDetails: true });
+        if (!current.ok || (current.data.status === "in_progress" && current.data.codexThreadId === codexThreadId)) {
+          retry = {
+            binding: {
+              revision: current.ok ? current.data.revision : linked.revision,
+              restart: { threadId: codexThreadId, cwd },
+            },
+            continuation, automaticContinuation: true,
+            unconfirmedReason: [t("ui.executor_turn_unconfirmed"), outcome.reason].join("\n\n"),
+          };
+        }
         await saveActivity();
         return;
       }
@@ -7459,6 +7480,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
               else nextContinuation.withoutProgress = !progressed;
             }
             retry = {
+              binding: { revision: current.data.revision, restart: { threadId: codexThreadId, cwd } },
               continuation: nextContinuation,
               automaticContinuation: automaticContinuation ?? (providerInterrupted && !accessGranted ? true : undefined),
             };

@@ -32,6 +32,7 @@ export interface RuntimeEntry {
   automaticContinuation?: true;
   turnRecovery?: { attempts: number; notBefore: number; reason?: string; rollout?: RolloutEvidence };
   stoppedTurn?: true;
+  stoppedTurnConfirmed?: true;
   restart?: { threadId: string; cwd: string };
   routingRetryAt?: number;
   routingRetryFailure?: string;
@@ -69,7 +70,10 @@ export interface RuntimeEntry {
   releasedAt?: number;
 }
 
-export type ExecutorFollowUp = Pick<RuntimeEntry, "continuation" | "automaticContinuation"> & { unconfirmedReason?: string };
+export type ExecutorFollowUp = Pick<RuntimeEntry, "continuation" | "automaticContinuation"> & {
+  binding: { revision: number; restart: NonNullable<RuntimeEntry["restart"]> };
+  unconfirmedReason?: string;
+};
 
 function alive(pid: number) {
   try { process.kill(pid, 0); return true; }
@@ -122,7 +126,9 @@ function liveEntries(entries: RuntimeEntry[]) {
 
 function queueRestart(entries: RuntimeEntry[], slot: RuntimeEntry, limit?: "quota" | "budget",
   budgetPaused = false, turnSettled = false, followUp?: ExecutorFollowUp) {
-  const { task, revision, restart, continuation, newThread, automaticContinuation } = slot;
+  const { task, continuation, newThread, automaticContinuation } = slot;
+  const revision = followUp?.binding.revision ?? slot.revision;
+  const restart = followUp?.binding.restart ?? slot.restart;
   if (slot.kind !== "slot" || !task || revision === undefined || (!restart && !limit)) return;
   let queue = entries.find(entry => entry.kind === "queue" && entry.task === task);
   if (queue?.stoppedTurn) return;
@@ -198,7 +204,9 @@ export function forgetExecutor(project: string, task: string, preserveTurnReques
       if (entry.kind !== "slot" || entry.task !== task) continue;
       turnRequest ??= entry.turnRequest;
       entry.launchStopped = true;
-      delete entry.turnRequest;
+      // An active turn can resume its own card after blocking it. Keep the
+      // request identity for reconciliation, without keeping a restart binding.
+      if (preserveTurnRequest) delete entry.turnRequest;
       delete entry.restart;
       delete entry.revision;
       delete entry.newThread;
@@ -212,7 +220,10 @@ export function forgetExecutor(project: string, task: string, preserveTurnReques
     }
     if (index >= 0) entries.splice(index, 1);
     if (preserveTurnRequest && (turnRequest || stopContinuation)) {
-      entries.push({ id: "queue:" + task, kind: "queue", owner: 0, task, stoppedTurn: true, turnRequest });
+      entries.push({
+        id: "queue:" + task, kind: "queue", owner: 0, task, stoppedTurn: true, turnRequest,
+        stoppedTurnConfirmed: queued?.stoppedTurnConfirmed,
+      });
       return turnRequest;
     }
   });

@@ -72,7 +72,7 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
   const launched: any[] = [];
   const closeDialogs: { message: string; detail: string }[] = [];
   const access = { full: false };
-  const faults = { start: "", attempts: 0, logWait: undefined as Promise<void> | undefined };
+  const faults = { start: "", attempts: 0, block: "", logWait: undefined as Promise<void> | undefined };
   const subscriptions = new Map<string, any>();
   const savedSettings = new Map<string, Partial<import("../src/cli/model.ts").BoardSettings>>();
   const previousTurn = { status: "completed", completedAt: 1 as number | null, reads: 0 };
@@ -142,6 +142,8 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
     rememberExecutor: (project: string, ...args: Parameters<typeof rememberExecutor> extends [string, ...infer Rest] ? Rest : never) =>
       rememberExecutor(location(project), ...args),
     runtimeEntries: (project: string) => runtimeEntries(location(project)),
+    runtimeTransaction: (project: string, update: Parameters<typeof runtimeTransaction>[1]) =>
+      runtimeTransaction(location(project), update),
     forgetExecutor: (project: string, ...args: [string, boolean?, boolean?]) => forgetExecutor(location(project), ...args),
     prepareQueuedTurn: (project: string, ...args: [Task, string]) => prepareQueuedTurn(location(project), ...args),
     broadcastBoardChat: () => {}, boardRequests: new Map(), boardWorkRequests: new Map(),
@@ -216,6 +218,7 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
         }
       }
       if (args[0] === "block") {
+        if (faults.block) return failure(faults.block, "Isolated block write failure");
         if (task.status !== "in_progress") return failure("INVALID_TRANSITION", "The task is no longer in progress.");
         if (input.revision !== undefined && input.revision !== task.revision) return failure("REVISION_CONFLICT", "The task changed.");
         task.status = "blocked"; task.blocked = input; task.revision++;
@@ -673,19 +676,110 @@ test("a provider interruption persists the ordinary continuation before releasin
   assert.equal(pending(), undefined);
 });
 
+function blockAndResume(f: ReturnType<typeof fixture>) {
+  const { task } = f;
+  assert.equal(task.status, "in_progress");
+  const blocked = changeTask(task, "block", { reason: "Previous obstacle", condition: "Solve it" });
+  forgetExecutor(f.location("project"), task.id);
+  Object.assign(task, changeTask(blocked, "resume", { reason: "Obstacle resolved" }));
+}
+
+test("a block and resume during the turn preserve the follow-up with auto mode off", async t => {
+  for (const unconfirmed of [false, true]) {
+    await t.test(unconfirmed ? "unknown outcome waits for history" : "completed turn continues", async () => {
+      const project = "project";
+      const f = fixture("started", undefined, true);
+      const { task } = f;
+      task.status = "in_progress";
+      f.openBoard({ autoMode: false });
+      f.setSlotLimits({ executor: 2, reviewer: 1 });
+      assert.ok((await f.runtime.launchTask(project, task.id)).ok);
+      const reference = { threadId: previousThread, clientId: "old-message", turnId: "old-turn" };
+      runtimeTransaction(f.location(project), entries => {
+        entries.find(entry => entry.kind === "slot" && entry.task === task.id)!.turnRequest = reference;
+      });
+      blockAndResume(f);
+      const occupied = f.slots.acquire(project, "executor", { executor: 2 })!;
+      f.setSlotLimits({ executor: 1, reviewer: 1 });
+      f.completion.resolve(unconfirmed ? { unconfirmed: true, reason: "Missing terminal response" } : undefined);
+      await waitFor(() => f.runtime.projectOperations.size === 0, "old turn released");
+      const pending = f.slots.entries(project).find(entry => matchesQueuedExecutor(entry, task));
+      assert.equal(pending?.revision, task.revision);
+      assert.deepEqual(pending?.restart, { threadId: previousThread, cwd: task.git!.worktree });
+      assert.equal(f.launched.length, 1);
+      if (unconfirmed) {
+        assert.equal(pending?.confirmPreviousTurn, true);
+        assert.deepEqual(pending?.turnRequest, reference);
+        assert.match(pending?.turnRecovery?.reason ?? "", /Missing terminal response/);
+        assert.equal(f.recovery.reads, 0);
+      } else {
+        assert.equal(pending?.turnRequest, undefined);
+        occupied();
+        f.runtime.scheduleAgentWork();
+        await waitFor(() => f.runtime.activeAgents.size === 1, "continued while auto mode is off");
+        assert.equal(f.launched.length, 2);
+        assert.equal(f.launched[1].codexThreadId, previousThread);
+        assert.equal(f.launched[1].git.worktree, task.git!.worktree);
+        task.status = "review";
+        f.retryCompletion.resolve(undefined);
+        await waitFor(() => f.runtime.projectOperations.size === 0, "continuation released");
+      }
+      occupied();
+    });
+  }
+});
+
+test("a failed stop write prevents recovery after the slot has lost its checkpoint", async t => {
+  for (const unconfirmed of [false, true]) {
+    await t.test(unconfirmed ? "stop outcome unknown" : "stop confirmed", async () => {
+      const project = "project";
+      const first = fixture("started", undefined, true);
+      const { task } = first;
+      task.status = "in_progress";
+      first.openBoard({ autoMode: true });
+      assert.ok((await first.runtime.launchTask(project, task.id)).ok);
+      blockAndResume(first);
+      first.faults.block = "BOARD_BUSY";
+      const stop = first.runtime.stopChat(project, task.id);
+      first.completion.resolve({ interrupted: !unconfirmed, unconfirmed, reason: "Provider stopped" });
+      assert.ok((await stop).ok);
+      await waitFor(() => first.runtime.projectOperations.size === 0, "stopped executor released");
+      assert.equal(task.status, "in_progress");
+      const marker = first.slots.entries(project).find(entry => entry.task === task.id && entry.stoppedTurn);
+      assert.ok(marker);
+      assert.equal(marker.turnRequest, undefined);
+      assert.equal(Boolean(marker.stoppedTurnConfirmed), !unconfirmed);
+
+      const reopened = fixture("started", undefined, true, first);
+      reopened.openBoard({ autoMode: true });
+      reopened.runtime.scheduleAgentWork();
+      await wait(80);
+      assert.equal(reopened.recovery.reads, 0);
+      assert.equal(reopened.launched.length, 0);
+      const resumed = await reopened.runtime.launchTask(project, task.id, undefined, false, undefined,
+        undefined, false, false, false, false, true);
+      assert.equal(resumed.error.code, "INVALID_TRANSITION");
+      assert.equal(reopened.launched.length, 0);
+      assert.equal(task.status, "blocked");
+      assert.equal(Boolean(task.blocked?.executorStopped), !unconfirmed);
+      assert.equal(Boolean(task.blocked?.unconfirmedTurn), unconfirmed);
+      assert.ok(reopened.slots.entries(project).every(entry => entry.kind !== "queue" && entry.kind !== "slot"));
+    });
+  }
+});
+
 test("a reopened dispatcher checks missing work while preserving a neighboring request", async () => {
   const project = "project";
   const first = fixture("started", undefined, true);
   const task = first.task;
   task.status = "in_progress";
   assert.equal((await first.runtime.launchTask(project, task.id)).ok, true);
-  // A block inside the turn clears the checkpoint. The same turn can then resume the card.
-  forgetExecutor(first.location(project), task.id);
-  const blocked = changeTask(task, "block", { reason: "Previous obstacle", condition: "Solve it" });
-  Object.assign(task, changeTask(blocked, "resume", { reason: "Obstacle resolved" }));
+  blockAndResume(first);
   first.completion.resolve({ interrupted: true, reason: "Provider ended the old resumed turn" });
   await waitFor(() => first.runtime.projectOperations.size === 0, "old dispatcher released its operations");
   assert.equal(task.status, "in_progress");
+  // Reproduce the saved state from before the fix.
+  deferExecutor(first.location(project), task.id);
   assert.ok(!first.slots.entries(project).some(entry => entry.task === task.id));
   const releaseClose = await first.runtime.confirmProjectClose({ window: {} }, [{ project }]);
   assert.equal(typeof releaseClose, "function");
