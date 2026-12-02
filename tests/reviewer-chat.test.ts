@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { fork } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
@@ -9,7 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { RunActivity } from "../src/cli/model.ts";
-import { readReviewerChat, readReviewerChatPage, withReviewerChat } from "../src/desktop/reviewer-chat.ts";
+import { readReviewerChat, readReviewerChatPage, readReviewerCommandOutput, withReviewerChat } from "../src/desktop/reviewer-chat.ts";
 import { reclaimReviewerChats, reclaimScratchDirectory } from "../src/desktop/reviewer-chat-reclaim.ts";
 import type { ReclaimRequest } from "../src/desktop/reviewer-chat-reclaim.ts";
 
@@ -36,7 +37,7 @@ async function replaceStreamOutput(t: TestContext, project: string, id: string, 
   const item = { id: "check", type: "commandExecution", title: "Check", text: "Short final output", status: "completed" };
   const measured = await withReviewerChat(project, id, () => {}, async publish => {
     const start = performance.now();
-    publish([{ ...item, status: "inProgress", text: "x".repeat(8 * 1024 * 1024) }]);
+    publish([{ ...item, status: "inProgress", text: randomBytes(8 * 1024 * 1024).toString("base64") }]);
     t.mock.timers.tick(250);
     const growMs = performance.now() - start;
     const growth = sqliteMetrics(file);
@@ -47,6 +48,41 @@ async function replaceStreamOutput(t: TestContext, project: string, id: string, 
   }, undefined, submissionSequence, () => ({ summary: "Checked", findings: [], evidence: [], needsHuman: false }), 0);
   return { ...measured, afterWrite: sqliteMetrics(file) };
 }
+
+test("large command output stays out of live and saved pages and is available by position", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const project = await mkdtemp(join(tmpdir(), "taskboard-reviewer-command-"));
+  t.after(() => rm(project, { recursive: true, force: true }));
+  await mkdir(join(project, ".tasks"));
+  const task = "T-0042";
+  const text = "строка\r\n".repeat(8_000) + "\0search-target" + "x".repeat(9_000) + "\nExit code: 3";
+  const command = { id: "1", type: "commandExecution", title: "test", text, status: "failed", exitCode: 3 };
+  const result = { id: "2", type: "agentMessage", title: "", text: "Result", status: "completed" };
+  const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+  const assertPage = () => {
+    const [attempt] = readReviewerChatPage(project, task).attempts;
+    const [preview] = attempt.items;
+    assert.deepEqual(attempt.items.map(item => item.id), ["1", "2"]);
+    assert.equal(preview.reviewerOutputPosition, 0);
+    assert.equal(preview.exitCode, 3);
+    assert.match(preview.text, /Exit code: 3$/);
+    assert.ok(preview.text.length < 8_100);
+    assert.ok(!preview.text.includes("search-target"));
+    const output = readReviewerCommandOutput(project, task, attempt.id, 0);
+    assert.ok(output.includes("search-target"));
+    assert.equal(hash(output), hash(text));
+    assert.throws(() => readReviewerCommandOutput(project, task, attempt.id, 1), /unavailable/);
+  };
+
+  await withReviewerChat(project, task, () => {}, async publish => {
+    publish([command, result]);
+    assertPage();
+    t.mock.timers.tick(250);
+    assertPage();
+  });
+  assertPage();
+  assert.deepEqual(await readdir(join(project, ".tasks", "reviewer-chat")), [task + ".sqlite"]);
+});
 
 test("shortening streamed output frees SQLite pages without truncating the file during the write", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });

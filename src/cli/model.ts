@@ -100,6 +100,8 @@ export interface RunActivity {
   stageSessionId?: string;
   providerTurnId?: string;
   stageChild?: true;
+  reviewerOutputPosition?: number;
+  exitCode?: number;
   inputImages?: Array<{ path: string } | { url: string }>;
   id: string;
   type: string;

@@ -834,6 +834,7 @@
   "ui.generated_image_07d5dbeb": "Создано изображение",
   "ui.tasks_started_50af3215": "Задачи запущены",
   "ui.no_output_868de65b": "Нет вывода.",
+  "work.save_command_output": "Сохранить полный вывод…",
   "ui.original_command_40a5f550": "Исходная команда",
   "ui.manager_executor_31a479f6": "Менеджер → Исполнитель",
   "ui.reviewer_manager_bba0652d": "Ревьюер → Менеджер",
