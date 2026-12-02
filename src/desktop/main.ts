@@ -2070,20 +2070,24 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       }
       // A finished turn must not silently turn a steering message into another run.
       if (activeAgents.get(key) !== active) throw new Error(t("ui.the_agent_finished_before_receiving_this_message_88246090"));
+      const finishSteering = active.updateMessage?.(task, last);
       // The request owns its staging files until it hands them to the active turn.
       if (scratch) {
         active.directories.add(scratch);
         directories.delete(scratch);
       }
-      const finishSteering = active.updateMessage?.(task, last);
       try {
         if (active.steerMessage) await active.steerMessage(prompt, images, last);
         else await active.control.steer(prompt, images);
-        finishSteering?.(true);
       } catch (error) {
+        if (error instanceof CodexRpcRejection && scratch && activeAgents.get(key) === active) {
+          active.directories.delete(scratch);
+          directories.add(scratch);
+        }
         finishSteering?.(false);
         throw error;
       }
+      finishSteering?.(true);
       return { saved, result: { ok: true as const, data: task } };
     }
     const replyStarted = performance.now();
