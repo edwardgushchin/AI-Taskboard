@@ -781,7 +781,7 @@ function run(
     input.actor === "manager" ? "manager" : input.actor === "user" ? "owner" : input.actor === "reviewer" ? "reviewer" : id!,
     input.afterSequence === undefined ? 0 : number(input.afterSequence, "afterSequence", 0));
   if (command === "expert-notify") return claimTeamMailNotification(store, text(id, "task ID", true),
-    member(input.actor, ["agent", "reviewer"], "actor"), number(input.afterSequence, "afterSequence", 0));
+    member(input.actor, ["agent", "reviewer"], "actor"), number(input.afterSequence, "afterSequence", 0), input.includeMailbox === true);
   if (command === "expert-message") return sendTeamMessage(store, text(id, "task ID", true),
     typeof input.stage === "string" && (input.actor === "agent" && input.stage.startsWith("work:") ||
       ["reviewer", "manager"].includes(String(input.actor)) && input.stage.startsWith("review:")) ? input.stage :

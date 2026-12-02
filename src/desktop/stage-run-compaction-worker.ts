@@ -5,7 +5,7 @@ import { pipeline } from "node:stream/promises";
 import { parentPort, workerData } from "node:worker_threads";
 import { createGunzip, createGzip, gunzipSync } from "node:zlib";
 import { codexThreadPattern, taskIdPattern, TaskboardError } from "../cli/model.ts";
-import { directory, exists, readBinary, readJson, removeFile, withLock, withRuntimeLock } from "../cli/storage.ts";
+import { directory, exists, readBinary, readJson, removeFile, withLock, withRuntimeLock, writeJson } from "../cli/storage.ts";
 import { stageRunWriterPath } from "./stage-run-history.ts";
 import { stageJournalMatches, stageScratch, writerFinished } from "./stage-run-recovery.ts";
 
@@ -108,6 +108,20 @@ async function matchesArchive(archive: string, digest: string) {
   }
 }
 
+function publishPending(source: string, session: string) {
+  const pending = source + ".pending";
+  if (exists(source)) fingerprint(source);
+  const stamp = fingerprint(pending);
+  if (!stageJournalMatches(readBinary(pending), session, true)) throw new Error("Invalid final specialist journal.");
+  // While the pending file exists readers prefer it and compaction skips the old source.
+  withRuntimeLock(board, () => {
+    if (fingerprint(pending) !== stamp) return;
+    if (exists(source)) fingerprint(source);
+    writeJson(stageRunWriterPath(source), "closed");
+    renameSync(pending, source);
+  }, 0);
+}
+
 async function compact(path: string, id: string) {
   if (!writerFinished(project, path, id)) return;
   const original = fingerprint(path);
@@ -169,6 +183,10 @@ async function sweep() {
           try {
             if (scratch) {
               if (inspectScratch) reconcileScratch(path, scratch.session, scratch.compressed, id);
+            } else if (name.endsWith(".json.pending") && codexThreadPattern.test(name.slice(0, -13))) {
+              const source = path.slice(0, -8);
+              publishPending(source, name.slice(0, -13));
+              await compact(source, id);
             } else if (name.endsWith(".json.writer") && codexThreadPattern.test(name.slice(0, -12))) {
               const source = path.slice(0, -7);
               const session = name.slice(0, -12);

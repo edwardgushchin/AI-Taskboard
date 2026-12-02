@@ -174,6 +174,7 @@ function fixture(t: TestContext) {
     update: (goal: BoardGoal | null) => void; activity: (items: RunActivity[]) => void; settings?: ChatSettings | null;
     enableNotifications: (steer?: (text: string, images: string[]) => Promise<void>) => void; endTurn: (turn?: TerminalGoalTurn) => void;
     resumeExpectedObjective?: string;
+    closeInterrupted?: (turnId: string) => void;
     finishTurn?: () => boolean;
     acceptTurn?: (thread: string, turn: string) => void; retrying?: (reason: string) => void;
     role?: string; access?: ManagerAccess; confirmApproval?: (details: string) => Promise<boolean> };
@@ -357,6 +358,7 @@ function fixture(t: TestContext) {
         access?: ManagerAccess; confirmApproval?: (details: string) => Promise<boolean>;
         onTurnAccepted?: (thread: string, turn: string) => void; onProviderRetry?: (reason: string) => void;
         onWaiting: (waiting: boolean) => void; onTurnEnded: (turn?: TerminalGoalTurn) => void;
+        onCloseInterrupted?: (turnId: string) => void;
         goal?: string; resumeGoal?: boolean; resumeExpectedObjective?: string; onGoalSet: () => void;
         finishGoalTurn?: () => boolean;
         onControl: (control: { steer: (text: string, images: string[], id?: string) => Promise<void>; interrupt: () => Promise<void> }) => void;
@@ -442,6 +444,7 @@ function fixture(t: TestContext) {
           }), update: session.onGoal, activity: session.onActivity,
           role: session.role, settings: session.settings, endTurn: session.onTurnEnded, access: session.access,
           resumeExpectedObjective: session.resumeExpectedObjective,
+          closeInterrupted: session.onCloseInterrupted,
           confirmApproval: session.confirmApproval, finishTurn: session.finishGoalTurn,
           acceptTurn: session.onTurnAccepted, retrying: session.onProviderRetry,
           enableNotifications: steer => session.onControl({
@@ -4546,6 +4549,7 @@ test("automatic goal recovery consumes only a confirmed close interruption", { t
       session!.update(goal);
       connected.resolve();
       await stopped.promise;
+      if (turn.status === "interrupted") session!.closeInterrupted?.(turn.id);
       if (turn.status) session!.endTurn({ id: turn.id, status: turn.status });
       return { interrupted: true };
     });

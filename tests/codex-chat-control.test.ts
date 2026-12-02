@@ -21,7 +21,7 @@ import { goalTaskWaitSeconds } from "../src/desktop/board-actions.ts";
 import { discardGoalObjective, finishGoalChange, fullGoalObjective, goalChangeCommitted, prepareGoalObjective,
   readGoalChange, stageGoalChange } from "../src/desktop/goal-objective.ts";
 import { responseLanguageInstructions, boardAgentInstructions, boardCodexArgs, managerCodexArgs, boardWorklog, worklogReminder, worklogTool } from "../src/desktop/board-agent-hooks.ts";
-import { CodexRpcRejection, codexRpc, dailyBudgetInterruption, stopCodexProcess, turnControl } from "../src/desktop/codex-rpc.ts";
+import { CodexRpcRejection, codexRpc, dailyBudgetInterruption, ProjectClosed, stopCodexProcess, turnControl } from "../src/desktop/codex-rpc.ts";
 import type { AgentControl, RpcMessage } from "../src/desktop/codex-rpc.ts";
 import type { BoardGoal, BoardGoalAction } from "../src/desktop/codex-chat.ts";
 import { CodexTokenUsage } from "../src/desktop/codex-token-usage.ts";
@@ -541,7 +541,12 @@ test("board chat keeps a goal streaming across turns and times out only after in
       } else if (method === "turn/interrupt") {
         if (params.turnId !== "continuation") throw new Error("Wrong turn");
         send({ id, result: {} });
+        if (args[0] === "closing") {
+          send({ method: "turn/completed", params: { threadId: "another-thread", turn: { id: params.turnId, status: "interrupted" } } });
+          send({ method: "turn/completed", params: { threadId, turn: { id: "older-turn", status: "interrupted" } } });
+        }
         send({ method: "turn/completed", params: { threadId, turn: { id: "continuation", status: "interrupted" } } });
+        if (args[0] === "closing") send({ method: "turn/completed", params: { threadId, turn: { id: params.turnId, status: "interrupted" } } });
       } else {
         send({ id, result: {} });
       }
@@ -600,10 +605,11 @@ test("board chat keeps a goal streaming across turns and times out only after in
   let elapsed = 0;
   let watchdog: { expires: number; fail: () => void; refresh: () => void } | undefined;
   let providerMode = "";
+  let confirmInterrupt: (() => void) | undefined;
   const { replyToBoard: runtime, updateBoardGoal } = runInNewContext(stripTypeScriptTypes(source) + "\n({ replyToBoard, updateBoardGoal })", {
     boardProjectRulesPrompt,
     discardGoalObjective, finishGoalChange, fullGoalObjective, goalChangeCommitted, readGoalChange, stageGoalChange,
-    spawn: spawnProvider, dailyBudgetInterruption, stopCodexProcess, turnControl, CodexTokenUsage, codexThreadPattern,
+    spawn: spawnProvider, dailyBudgetInterruption, ProjectClosed, stopCodexProcess, turnControl, CodexTokenUsage, codexThreadPattern,
     AbortSignal, Error, process, withBoardMcp, goalTaskWaitSeconds,
     openComputerUse: async () => undefined,
     managerCliContext, probeManagerCli: async () => providerMode === "cli-ready"
@@ -613,7 +619,11 @@ test("board chat keeps a goal streaming across turns and times out only after in
       codexRpc(child, (message: RpcMessage) => {
         elapsed += (message.params as { elapsed?: number })?.elapsed ?? 0;
         if (watchdog && elapsed >= watchdog.expires) watchdog.fail();
-        return notify(message);
+        const result = notify(message);
+        if (message.method === "turn/completed" && (message.params as { turn: { status: string } }).turn.status === "interrupted") {
+          setImmediate(() => confirmInterrupt?.());
+        }
+        return result;
       }, onRequest),
     setTimeout: (callback: () => void, ms: number) => {
       if (ms !== 180_000 && ms !== 600_000) return setTimeout(callback, ms);
@@ -773,6 +783,31 @@ test("board chat keeps a goal streaming across turns and times out only after in
   ]);
   assert.ok(!budgetRequests.some(({ method, params }: { method: string; params: { status?: string } }) =>
     method === "thread/goal/set" && params.status === "paused"));
+
+  const close = new AbortController();
+  const writeUsage = Promise.withResolvers<void>();
+  const interruptDelivered = Promise.withResolvers<void>();
+  const closeReceipts: string[] = [];
+  providerMode = "closing";
+  confirmInterrupt = interruptDelivered.resolve;
+  const closing = runtime("profile", directory, "Stop", [], () => ({ ok: true }), [], "", close.signal, {
+    ...session,
+    onTokenUsage: () => writeUsage.promise,
+    onActivity: (items: { text?: string }[]) => {
+      if (items.some(item => item.text === "Stop here")) close.abort(new ProjectClosed("Close the fixture"));
+    },
+    onCloseInterrupted: (turnId: string) => closeReceipts.push(turnId),
+  });
+  try {
+    await Promise.race([interruptDelivered.promise, closing.then(() => assert.fail("Missing terminal notification"))]);
+    assert.deepEqual(closeReceipts, ["continuation"], "Save the confirmed interruption while token usage is still pending");
+  } finally {
+    confirmInterrupt = undefined;
+    writeUsage.resolve();
+    await closing;
+    providerMode = "";
+  }
+  assert.deepEqual(closeReceipts, ["continuation"]);
 
   const resumed = await runtime("profile", directory, "Continue", [], () => ({ ok: true }), [], "", controller.signal, {
     ...session, goal: undefined, settings: null,
