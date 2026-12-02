@@ -4,7 +4,7 @@ import { isManual } from "../cli/manual-board.ts";
 import { showAbout } from "./about.ts";
 import { captureFileLink, isFileLink, verifyFileLink } from "../cli/attachment-links.ts";
 import type { FileLink } from "../cli/attachment-links.ts";
-import { CodexQuotaExceeded, CodexRpcRejection, dailyBudgetInterruption, ProjectClosed, watchCodexQuotaExceeded } from "./codex-rpc.ts";
+import { CodexQuotaExceeded, CodexRpcRejection, dailyBudgetInterruption, isCodexQuotaError, ProjectClosed, watchCodexQuotaExceeded } from "./codex-rpc.ts";
 import { archiveAcceptedCodexChats, createCodexArchiveScheduler, hasDueCodexArchives, rememberTaskCodexThread } from "./codex-task-archive.ts";
 import { confirmedQuota, consumeCodexReset, providerLimitSource, readCodexLimits, type QuotaWait } from "./provider-limits.ts";
 import { BoardCodexUsage, dailyWindow, type CodexBudgetRole } from "./codex-daily-budget.ts";
@@ -4099,9 +4099,9 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   };
   const inspectTurn = (reference: NonNullable<typeof providerTurn>, strict = false) =>
     readManagerTurn(app.getPath("userData"), project, reference, strict, strict ? signal : undefined).catch(() => undefined);
-  const deferRecovery = (reason: string) => {
+  const deferRecovery = (reason: string, waitingForQuota = false) => {
     if (!queued || !queuedPath) return;
-    const attempt = queued.recoveryWait ? queued.recoveryWait.attempt + 1 : 0;
+    const attempt = queued.recoveryWait ? queued.recoveryWait.attempt + (waitingForQuota ? 0 : 1) : 0;
     const delay = managerRecoveryDelays[attempt];
     if (delay === undefined) return;
     checkedRecovery = true;
@@ -4127,6 +4127,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   let threadId: string | undefined;
   let goalId: string | undefined;
   let cancelledWhileWaiting = false;
+  let stoppedByOwner = false;
   let acceptedMessage = false;
   let goalSet = false;
   let activeGoal: BoardGoal | undefined;
@@ -4214,7 +4215,10 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   try {
     if (running.managerRun) publishRun();
     else if (lane === "chat") broadcastRun();
-    if (recovery) running.stop = async () => { operation.controller.abort(); };
+    if (recovery) running.stop = async () => {
+      stoppedByOwner = true;
+      operation.controller.abort();
+    };
     if (queued?.acceptedHistory) {
       // A provider already accepted this message. Retry only the local write.
       const { startedAt, id, run } = queued.acceptedHistory;
@@ -4258,9 +4262,9 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         }
         const restored = restoreAnswer(turn);
         if (restored) return restored;
-        if (queued?.recoveryWait && turn?.status === "failed" &&
-            turn.error?.message && turn.error.message !== CodexResponseTimeout.reason) {
-          rejection = turn.error.message.slice(0, 1500);
+        if (strict && turn?.status === "failed" && !isCodexQuotaError(turn.error) &&
+            turn.error?.message !== CodexResponseTimeout.reason) {
+          rejection = turn.error?.message?.slice(0, 1500) || t("ui.manager_recovery_unknown");
         }
       }
       if (strict && (unconfirmed || rejection)) {
@@ -5011,7 +5015,10 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           };
           running.settingsChanged();
           historyModel = model;
-          running.stop = () => control.interrupt();
+          running.stop = () => {
+            stoppedByOwner = true;
+            return control.interrupt();
+          };
           setRunPhase("running");
           if (reviewIds) {
             startReview(reviewIds);
@@ -5185,9 +5192,27 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       }
       return dailyBudgetFailure(operation.commonBudgetPaused);
     }
-    if (resumeRejectedForQuota || signal.reason === quotaInterruption) {
-      if (waitForAcceptance && !acceptedMessage) return queuedQuotaFailure();
-      if (lane === "chat") outcome = { status: "interrupted", reason: t("ui.codex_reached_its_usage_limit_391a3158") };
+    if (resumeRejectedForQuota || signal.reason === quotaInterruption ||
+        (lane === "chat" && !signal.aborted && error instanceof CodexQuotaExceeded)) {
+      if (cancelledWhileWaiting) return cliFailure("BOARD_WAIT_CANCELLED", "");
+      if (waitForAcceptance && !acceptedMessage) {
+        deferredRecovery = true;
+        return queuedQuotaFailure();
+      }
+      if (lane === "chat") {
+        if (stoppedByOwner) {
+          const reason = t("ui.reply_stopped_c7fee9e0");
+          outcome = { status: "interrupted", reason };
+          const keepQueued = Boolean(queuedPath && (!acceptedMessage || !saveAcceptedHistory()));
+          return { ok: true as const, data: { answer: "", items: managerChatItems(items), changes, error: reason, keepQueued } };
+        }
+        const reason = t("ui.codex_reached_its_usage_limit_391a3158");
+        if (queued?.recoveryWait || (providerTurn && queued && historyMessage && !items.some(item => item.userMessage))) {
+          const continuation = deferRecovery(reason, true);
+          if (continuation) return continuation;
+        }
+        outcome = { status: "interrupted", reason };
+      }
       return quotaFailure();
     }
     if (cancelledWhileWaiting) return cliFailure("BOARD_WAIT_CANCELLED", "");
