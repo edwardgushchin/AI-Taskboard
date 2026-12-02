@@ -462,7 +462,7 @@ test("quit can retry a locked package and handles vetoes of a confirmed installa
   context.mock.method(globalThis, "fetch", async () => Response.json([{ tag_name: candidate.tag }]));
   const scenarios = [
     "locked installer", "window closing", "confirmation declined", "busy", "busy after close confirmation",
-    "session failed", "launch failed", "success",
+    "session failed", "launch failed", "success", "restart request",
   ];
   for (const scenario of scenarios) {
     let cleaned = 0;
@@ -492,7 +492,7 @@ test("quit can retry a locked package and handles vetoes of a confirmed installa
     await applicationUpdates.check();
     if (scenario === "locked installer") {
       await applicationUpdates.download(version);
-    } else {
+    } else if (scenario !== "restart request") {
       assert.equal((await applicationUpdates.install(version, signal())).ok, true);
     }
     let beforeQuit: (() => void) | undefined;
@@ -508,17 +508,22 @@ test("quit can retry a locked package and handles vetoes of a confirmed installa
       },
       applicationUpdates,
       windowStates: new Map([
-        [1, { closing: false, tabs: [] }],
-        [2, { closing: scenario === "window closing", tabs: [] }],
+        [1, { closing: false, tabs: [{ project: "first" }] }],
+        [2, { closing: scenario === "window closing", tabs: [{ project: "second" }] }],
       ]),
       quitting: false,
       quitPending: false,
+      quitForRestart: scenario === "restart request",
       boardUsage: new Map(),
-      collectClosingProjectUsage: async () => assert.equal(closeGuards.size, 2),
+      collectClosingProjectUsage: async () => assert.equal(closeGuards.size, scenario === "restart request" ? 1 : 2),
       clearTimeout,
       commonBudgetPublication: undefined,
       updateBusy: () => scenario === "busy" || (scenario === "busy after close confirmation" && confirmCalls > 0),
-      confirmProjectClose: async () => {
+      confirmProjectClose: async (state: unknown, tabs: { project: string }[]) => {
+        if (scenario === "restart request") {
+          assert.equal(state, undefined);
+          assert.deepEqual(Array.from(tabs, tab => tab.project), ["first", "second"]);
+        }
         const id = ++confirmCalls;
         if (scenario === "confirmation declined") return;
         closeGuards.add(id);
@@ -547,6 +552,13 @@ test("quit can retry a locked package and handles vetoes of a confirmed installa
       assert.equal(cleaned, 2);
       assert.equal(launched, 0);
       assert.equal(applicationUpdates.state.phase, "available");
+      continue;
+    }
+    if (scenario === "restart request") {
+      assert.equal(quits, 1);
+      assert.equal(confirmCalls, 1);
+      assert.equal(launched, 0);
+      assert.deepEqual(messages, []);
       continue;
     }
     if (scenario === "success") {

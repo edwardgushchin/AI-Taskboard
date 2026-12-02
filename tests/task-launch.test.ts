@@ -815,6 +815,28 @@ test("closing identifies a maintenance operation even with no running executor",
   assert.equal(f.runtime.projectOperations.size, 0);
 });
 
+test("restart interrupts all projects without prompting and releases their closing guards", async () => {
+  const f = fixture("started");
+  const tabs = [{ project: "project" }, { project: "other" }, { project: "project" }];
+  for (let cycle = 0; cycle < 3; cycle++) {
+    const operations = ["project", "other", "background"].map(project => f.runtime.beginOperation(project, "Active agent"));
+    for (const operation of operations) {
+      operation.controller.signal.addEventListener("abort", () => {
+        assert.equal(f.runtime.closingProjects.size, 3);
+        operation.finish();
+      }, { once: true });
+    }
+    const release = await f.runtime.confirmProjectClose(undefined, tabs);
+    assert.ok(release);
+    assert.ok(operations.every(operation => operation.controller.signal.aborted));
+    assert.equal(f.closeDialogs.length, 0);
+    assert.equal(f.runtime.projectOperations.size, 0);
+    assert.equal(f.runtime.closingProjects.size, 3);
+    release();
+    assert.equal(f.runtime.closingProjects.size, 0);
+  }
+});
+
 test("saved review feedback returns the current blocked task when the follow-up launch fails", async () => {
   for (const outcome of ["busy", "failed"] as const) {
     const f = fixture(outcome);

@@ -1050,13 +1050,14 @@ function beginOperation(project: string, label?: string, agent = false, budgeted
   return operation;
 }
 
-async function confirmProjectClose(state: WindowState, tabs: ProjectTab[]): Promise<(() => void) | undefined> {
-  const projects = [...new Set(tabs.flatMap(tab => tab.project ? [tab.project] : []))];
-  if (projects.some(project => projectOperations.get(project)?.size)) {
+async function confirmProjectClose(state: WindowState | undefined, tabs: ProjectTab[]): Promise<(() => void) | undefined> {
+  const projects = new Set(tabs.flatMap(tab => tab.project ? [tab.project] : []));
+  if (!state) for (const project of projectOperations.keys()) projects.add(project);
+  if (state && [...projects].some(project => projectOperations.get(project)?.size)) {
     const options: MessageBoxOptions = {
       type: "warning", title: "AI Taskboard",
       message: t("ui.a_task_is_still_running_in_the_project_closing_w_52cab0f1"),
-      detail: projects.flatMap(project => {
+      detail: [...projects].flatMap(project => {
         const pending = projectOperations.get(project);
         if (!pending?.size) return [];
         const labels = [...new Set([...pending].flatMap(operation => operation.label ? [operation.label] : []))];
@@ -1081,7 +1082,7 @@ async function confirmProjectClose(state: WindowState, tabs: ProjectTab[]): Prom
     }
   };
   try {
-    const active = projects.flatMap(project => [...(projectOperations.get(project) ?? [])]);
+    const active = [...projects].flatMap(project => [...(projectOperations.get(project) ?? [])]);
     for (const operation of active) operation.controller.abort(new ProjectClosed(t("ui.the_project_was_closed_ef8bc05a")));
     await Promise.all(active.map(operation => operation.done));
     return release;
@@ -7866,10 +7867,19 @@ ipcMain.handle("codex:windowsSandbox", (event, mode: unknown) => {
   return codexStatus(profile);
 });
 app.setName(desktopAppName);
-if (!app.requestSingleInstanceLock()) app.quit();
+const shutdownForRestart = process.argv.includes("--shutdown-for-restart");
+if (!app.requestSingleInstanceLock({ shutdownForRestart }) || shutdownForRestart) app.quit();
 else {
-  app.on("second-instance", () => {
+  let quitForRestart = false;
+  app.on("second-instance", (_event, _argv, _cwd, data) => {
     if (quitPending || quitting) return;
+    if (typeof data === "object" && data !== null && "shutdownForRestart" in data && data.shutdownForRestart === true) {
+      if (!restoringSession && !applicationUpdates.installing) {
+        quitForRestart = true;
+        app.quit();
+      }
+      return;
+    }
     const state = visibleWindow() ?? [...windowStates.values()].find(state => !state.inTray);
     if (state) showWindow(state);
     else if (windowStates.size) restoreTrayWindows();
@@ -8074,8 +8084,11 @@ else {
         }
         return;
       }
-      for (const state of windowStates.values()) {
-        const release = await confirmProjectClose(state, state.tabs);
+      const windows = [...windowStates.values()];
+      const tabs = windows.flatMap(state => state.tabs);
+      const sessions = quitForRestart ? [{ state: undefined, tabs }] : windows.map(state => ({ state, tabs: state.tabs }));
+      for (const session of sessions) {
+        const release = await confirmProjectClose(session.state, session.tabs);
         if (!release) {
           if (applicationUpdates.prepared) {
             await applicationUpdates.cancel();
@@ -8084,9 +8097,9 @@ else {
         }
         releases.push(release);
       }
-      await collectClosingProjectUsage([...windowStates.values()].flatMap(state => state.tabs));
-      if (!saveSession() && applicationUpdates.prepared) {
-        await applicationUpdates.cancel();
+      await collectClosingProjectUsage(tabs);
+      if (!saveSession() && (applicationUpdates.prepared || quitForRestart)) {
+        if (applicationUpdates.prepared) await applicationUpdates.cancel();
         return;
       }
       try {
@@ -8115,6 +8128,7 @@ else {
       app.quit();
     })().finally(() => {
       for (const release of releases) release();
+      quitForRestart = false;
       quitPending = false;
     });
   });
