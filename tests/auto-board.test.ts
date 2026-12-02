@@ -46,6 +46,7 @@ function fixture(mode = "human") {
     quotaWait: undefined,
     boardBudgetFailure: () => budgetWaiting ? fail("BOARD_CODEX_BUDGET") : undefined,
     applicationUpdates: { installing: false },
+    restoreMissingExecutorContinuations: () => {},
     subscriptions: new Map([["project", watch]]), closingProjects: new Set(), boardWorkRequests: managers, boardRequests: dialogues,
     backgroundManagerRequests: new Map(), boardGoalResumes: new Map(), chatRuns: new Set(),
     isManual, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
