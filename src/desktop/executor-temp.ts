@@ -135,12 +135,13 @@ async function readLaunchReceipt(path: string) {
   if (receipt) return { owner, receipt };
 }
 
-type Recovery = "removed" | "retained" | "retry" | "absent" | { token: string };
+type RetentionReason = "owner-missing" | "owner-unverified" | "identity-mismatch" | "unsupported-name";
+type Recovery = "removed" | "retry" | "absent" | RetentionReason | { token: string };
 
 async function removeDrained(path: string, gone?: Set<string>, reportFailure = true): Promise<Recovery> {
   try {
     const launch = await readLaunchReceipt(path);
-    if (!launch) return "retained";
+    if (!launch) return "owner-unverified";
     const { owner, receipt } = launch;
     const directory = await lstat(path, { bigint: true }).catch(error => {
       if (errorCode(error) !== "ENOENT") throw error;
@@ -148,7 +149,7 @@ async function removeDrained(path: string, gone?: Set<string>, reportFailure = t
     if (directory) {
       if (!directory.isDirectory() || directory.ino === 0n || directory.birthtimeNs.toString() !== owner.birth ||
           directory.ino.toString() !== owner.fileId || directory.dev.toString() !== owner.volumeId ||
-          await realpath(path) !== path) return "retained";
+          await realpath(path) !== path) return "identity-mismatch";
     }
     if (receipt.phase === "A" && !gone?.has(owner.token)) return { token: owner.token };
     if (directory) {
@@ -164,7 +165,7 @@ async function removeDrained(path: string, gone?: Set<string>, reportFailure = t
   } catch (error) {
     if (errorCode(error) === "ENOENT") {
       const exists = await lstat(path).then(() => true, failure => errorCode(failure) !== "ENOENT");
-      return exists ? "retained" : "absent";
+      return exists ? "owner-missing" : "absent";
     }
     if (reportFailure) warn("cleanup failed", path, error);
     return "retry";
@@ -216,21 +217,22 @@ async function goneJobs(tokens: string[], reportFailure = true) {
           .replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 512);
         const jobQueryError = detail || "EXIT_" + code;
         if (reportFailure) console.warn("Executor temporary files: job query failed (%s). %s", "EXIT_" + code, jobQueryError);
-        return { gone: new Set<string>(), jobQueryError };
+        return { gone: new Set<string>(), present: new Set<string>(), jobQueryError };
       }
       const reported = new Set(output.split(/\r?\n/));
-      return { gone: new Set(tokens.filter(token => reported.has(token))) };
+      return { gone: new Set(tokens.filter(token => reported.has(token))),
+        present: new Set(tokens.filter(token => reported.has("present " + token))) };
     } finally {
       clearTimeout(timer);
     }
   } catch (error) {
     if (reportFailure) warn("job query failed", powershell, error);
-    return { gone: new Set<string>(), jobQueryError: errorCode(error) };
+    return { gone: new Set<string>(), present: new Set<string>(), jobQueryError: errorCode(error) };
   }
 }
 
 async function discoverExecutorTemps(roots: string[]) {
-  const inventory: string[] = [];
+  const retained: Record<string, RetentionReason> = {};
   const canonical = new Set<string>();
   const candidates: string[] = [];
   for (const root of roots) {
@@ -246,52 +248,59 @@ async function discoverExecutorTemps(roots: string[]) {
         if (!name.startsWith(prefix) || !(child.isDirectory() || child.isSymbolicLink() || ownerRecord)) continue;
         const path = join(directory, name);
         if (ownerRecord && directoryName.test(name)) candidates.push(path);
-        else if (ownerRecord || !names.has(name + ".owner")) inventory.push(path);
+        else if (ownerRecord || !names.has(name + ".owner")) {
+          retained[path] = directoryName.test(name) ? "owner-missing" : "unsupported-name";
+        }
       }
     } catch (error) {
       if (errorCode(error) !== "ENOENT") warn("inventory failed", root, error);
     }
   }
-  return { inventory, candidates };
+  return { retained, candidates };
 }
 
 async function recoverExecutorTempPaths(candidates: string[], reportFailure = true) {
-  const inventory: string[] = [];
+  const retained: Record<string, RetentionReason> = {};
   const removed: string[] = [];
   const retry: string[] = [];
   const waiting: string[] = [];
+  const waitingReasons: Record<string, "job-present" | "job-unverified"> = {};
   const pending = new Map<string, string>();
   let jobQueryError: string | undefined;
   for (const path of candidates) {
     const result = await removeDrained(path, undefined, reportFailure);
     if (result === "removed") removed.push(path);
     else if (result === "retry") retry.push(path);
-    else if (result === "retained") inventory.push(path);
     else if (typeof result === "object") pending.set(path, result.token);
+    else if (result !== "absent") retained[path] = result;
   }
   if (pending.size) {
     const result = await goneJobs([...pending.values()], reportFailure);
-    const { gone } = result;
+    const { gone, present } = result;
     jobQueryError = result.jobQueryError;
     for (const [path, token] of pending) {
       if (!gone.has(token)) {
         waiting.push(path);
+        waitingReasons[path] = present.has(token) ? "job-present" : "job-unverified";
         continue;
       }
       const result = await removeDrained(path, gone, reportFailure);
       if (result === "removed") removed.push(path);
       else if (result === "retry") retry.push(path);
-      else if (typeof result === "object") waiting.push(path);
-      else if (result === "retained") inventory.push(path);
+      else if (typeof result === "object") {
+        waiting.push(path);
+        waitingReasons[path] = "job-unverified";
+      } else if (result !== "absent") retained[path] = result;
     }
   }
-  return { inventory, removed, retry, waiting, pending: pending.size, ...(jobQueryError && { jobQueryError }) };
+  return { retained, removed, retry, waiting, waitingReasons, pending: pending.size, ...(jobQueryError && { jobQueryError }) };
 }
 
 export async function recoverExecutorTemps(roots = executorTempRoots()) {
   const discovered = await discoverExecutorTemps(roots);
-  const { inventory, waiting, ...result } = await recoverExecutorTempPaths(discovered.candidates);
-  return { ...result, inventory: [...discovered.inventory, ...inventory, ...waiting] };
+  const { retained, waiting, waitingReasons, ...result } = await recoverExecutorTempPaths(discovered.candidates);
+  const reasons = { ...discovered.retained, ...retained, ...waitingReasons };
+  return { ...result, inventory: Object.keys(reasons), reasons };
 }
 
 const cleanupRetryDelay = 35_000;
@@ -301,24 +310,25 @@ async function cleanupExecutorTemp(path: string, retryDelay = cleanupRetryDelay,
   const result = await recoverExecutorTempPaths([path], first);
   if (result.retry.length || result.waiting.length) {
     setTimeout(() => void cleanupExecutorTemp(path, nextCleanupDelay(retryDelay), false), retryDelay).unref();
-  } else if (result.inventory.length) {
-    console.warn("Executor temporary files retained without a verified drain:", path);
+  } else if (result.retained[path]) {
+    console.warn("Executor temporary files retained (%s): %s", result.retained[path], path);
   }
 }
 
 export async function recoverExecutorTempsOnStartup(report: string, roots = executorTempRoots()) {
-  const { inventory, candidates } = await discoverExecutorTemps(roots);
+  const { retained, candidates } = await discoverExecutorTemps(roots);
   const removed: string[] = [];
   let jobQueryError: string | undefined;
   async function sweep(paths: string[], delay: number, first: boolean) {
     const result = await recoverExecutorTempPaths(paths, first);
-    inventory.push(...result.inventory);
+    Object.assign(retained, result.retained);
     removed.push(...result.removed);
     jobQueryError = result.jobQueryError ?? jobQueryError;
     try {
       await mkdir(dirname(report), { recursive: true });
+      const reasons = { ...retained, ...result.waitingReasons };
       await writeFile(report, JSON.stringify({ time: new Date().toISOString(),
-        inventory: [...inventory, ...result.waiting], removed, retry: result.retry,
+        inventory: Object.keys(reasons), reasons, removed, retry: result.retry,
         pending: result.pending, jobQueryError }, null, 2) + "\n");
     } catch (error) {
       warn("inventory report failed", report, error);

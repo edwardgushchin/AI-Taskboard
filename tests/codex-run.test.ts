@@ -73,6 +73,7 @@ test("Windows executor temp cleans a proven early CreateProcess failure normally
       writeFileSync(temp.path + ".owner", damaged);
       const skipped = await recoverExecutorTemps([root]);
       assert.deepEqual(skipped.inventory, [temp.path]);
+      assert.equal(skipped.reasons[temp.path], "owner-unverified");
       assert.equal(readdirSync(root).length, 3);
       writeFileSync(temp.path + ".owner", original);
       assert.deepEqual((await recoverExecutorTemps([root])).removed, [temp.path]);
@@ -475,6 +476,15 @@ test("Windows executor temp recovery waits for the job, preserves ownership boun
       assert.ok(existsSync(join(crashed.folder, "fixture")));
     }
     writeFileSync(recordPath, original);
+    const identityMismatch = Buffer.from(original);
+    const record = JSON.parse(original.subarray(0, 512).toString().replace(/\0+$/, ""));
+    identityMismatch.fill(0, 0, 512);
+    identityMismatch.write(JSON.stringify({ ...record, fileId: "0" }), 0, 512);
+    writeFileSync(recordPath, identityMismatch);
+    const replaced = await recoverExecutorTemps(roots);
+    assert.equal(replaced.reasons[crashed.folder], "identity-mismatch");
+    assert.ok(existsSync(join(crashed.folder, "fixture")));
+    writeFileSync(recordPath, original);
 
     const nested = join(crashed.folder, "build", "win-unpacked", "resources", "package", "payload");
     mkdirSync(nested, { recursive: true });
@@ -562,6 +572,9 @@ test("Windows executor temp recovery waits for the job, preserves ownership boun
     const restarted = await recoverExecutorTemps(roots);
     assert.deepEqual(restarted.removed, []);
     assert.deepEqual(new Set(restarted.inventory), new Set([live.folder, unknown, unknownLink]));
+    assert.equal(restarted.reasons[live.folder], "job-present");
+    assert.equal(restarted.reasons[unknown], "unsupported-name");
+    assert.equal(restarted.reasons[unknownLink], "owner-missing");
     assert.equal(gone(live.providerPid) || gone(live.descendantPid), false);
     assert.equal(hash(readFileSync(join(live.folder, "fixture"))), hash(fixture));
     assert.equal(hash(readFileSync(join(unknown, "control"))), hash(privateData));
