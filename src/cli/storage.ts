@@ -70,7 +70,15 @@ export function readBinary(path: string): Buffer {
 
 export function readJson(path: string): unknown {
   requireRegular(path);
-  const data = readFileSync(path, "utf8");
+  return parseStoredJson(readFileSync(path, "utf8"), path);
+}
+
+export function captureJson(path: string): () => unknown {
+  const bytes = readBinary(path);
+  return () => parseStoredJson(bytes.toString("utf8"), path);
+}
+
+function parseStoredJson(data: string, path: string): unknown {
   try {
     return JSON.parse(data);
   } catch {
@@ -475,7 +483,7 @@ export function validateCard(value: unknown, id: string): Task {
   return task;
 }
 
-function migrateImplicitWorkflow(task: Task): boolean {
+export function migrateImplicitWorkflow(task: Task): boolean {
   let changed = false;
   for (const plan of [task.expertTeam?.work, task.expertTeam?.review]) {
     if (!plan) continue;
@@ -515,6 +523,18 @@ export class BoardStore {
       throw new TaskboardError("TASK_NOT_FOUND", "Unknown task " + id + ".", { id });
     }
     return this.readIndexedCard(id, this.cardPath(id));
+  }
+
+  captureCard(id: string): () => Task {
+    try {
+      const read = captureJson(this.cardPath(id));
+      return () => validateCard(read(), id);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        throw missingTaskFile(id);
+      }
+      throw error;
+    }
   }
 
   private readIndexedCard(id: string, path: string): Task {
