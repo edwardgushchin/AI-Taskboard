@@ -4160,7 +4160,8 @@ function reconcileGoalTurn(watch: BoardWatch, saved: NonNullable<ReturnType<type
     if (signal.aborted || !work || work.goalId !== (saved.goalId ?? saved.id) || work.threadId !== saved.id ||
         (saved.resumeRunId && work.runId !== saved.resumeRunId)) return;
     const turn = await readLastTaskTurn(app.getPath("userData"), project, saved.id, signal);
-    if (signal.aborted || turn?.id !== work.turnId || turn.status !== "interrupted") return;
+    // A separate App Server can reconstruct a live turn as interrupted with no completion time.
+    if (signal.aborted || turn?.id !== work.turnId || turn.status !== "interrupted" || !Number.isFinite(turn.completedAt)) return;
     runtimeTransaction(project, entries => {
       if (quitPending || applicationUpdates.installing || closingProjects.has(project) || !watch.tabs.size ||
           subscriptions.get(project) !== watch || entries.some(entry => entry.task === "manager:context")) return;

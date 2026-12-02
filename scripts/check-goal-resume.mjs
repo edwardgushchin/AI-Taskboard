@@ -455,11 +455,15 @@ async function verifyLegacyRecovery(window) {
   release.resolve();
   await until(() => reads >= 2, "rechecking a turn without terminal evidence");
   assert.equal(resumes(), before);
-  evidence = { id: randomUUID(), status: "interrupted" };
+  evidence = { id: turnId, status: "interrupted", completedAt: null };
+  const unfinished = reads;
+  await until(() => reads > unfinished, "checking a live turn reported as interrupted by a separate App Server");
+  assert.equal(resumes(), before);
+  evidence = { id: randomUUID(), status: "interrupted", completedAt: Date.now() / 1000 };
   const earlier = reads;
   await until(() => reads > earlier, "checking an unrelated interruption");
   assert.equal(resumes(), before);
-  evidence = { id: turnId, status: "interrupted" };
+  evidence = { id: turnId, status: "interrupted", completedAt: Date.now() / 1000 };
   await expectOneResume(second, before, "one recovery from independently confirmed interruption");
   assert.ok(savedGoal().resumeRunId);
   second.close();
