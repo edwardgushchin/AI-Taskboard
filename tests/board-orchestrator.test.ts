@@ -19,7 +19,6 @@ import { setTimeout as wait } from "node:timers/promises";
 import type { TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
-import * as managerRequestContext from "../src/desktop/manager-request-context.ts";
 import ts from "typescript";
 import { boardReviewMode, taskReviewMode, taskReviewModeVersion, codexThreadPattern, defaultBoardAgents, hexTagColor, maxAttachmentBytes, reviewVerifier, TaskboardError, taskIdPattern, reviewsAcceptanceRepair, usesIndependentReviewer } from "../src/cli/model.ts";
 import { managerInbox, matchesDraftDependency, needsManagerAttention } from "../src/cli/task-messages.ts";
@@ -186,7 +185,6 @@ function fixture(t: TestContext) {
   let quotaPaused = false;
   const operations = new Set<AbortController>();
   const runtime = runInNewContext(handlerSource + "\n({ frame, scheduleAutoReview, boardRequests, boardWorkRequests, backgroundManagerRequests, acceptanceWork, managerQuestion, runBoardRequest, scheduleRecurringTasks, resumeWaitingBoardGoal })", {
-    ...managerRequestContext,
     get quotaWait() { return quotaPaused ? {} : undefined; },
     boardBudgetFailure: () => undefined, boardCodexBudget: () => undefined, commonCodexBalance: () => undefined,
     saveDailyUsage: () => {},
@@ -197,7 +195,8 @@ function fixture(t: TestContext) {
     acknowledgeInterval, intervalDeadline, iterativeEnabled, ownerIterationDirective, iterationDirectiveAfterEdit,
     normalizeGoalRules, readIterativeGoal, saveIterativeGoal,
     applicationUpdates, applicationUpdateTools, updateOwner: undefined, updateProject: undefined,
-    scheduleAutoBoard: () => {}, scheduleDraftDiscussions: () => {}, scheduleLimitChat: () => {},
+    scheduleAutoBoard: () => {}, scheduleDraftDiscussions: () => {}, scheduleDraftDiscussionChecks: () => {},
+    scheduleLimitChat: () => {},
     boardIsVisible, OwnerNotifications, windowsOwnerToast, syncTrayMenu: () => {},
     activeRunSummary, discussionActivityByTask: new Map(), runActivityByTask: new Map(), replyingTasks: new Set(), projectLabels: () => [], recentBoards: [], russian: true, theme: "dark",
     captureFileLink, isFileLink, verifyFileLink, AbortSignal, AbortController, ArrayBuffer, Buffer, Error, basename, dirname, extname, join, mkdtemp, rm, writeFile, maxAttachmentBytes, boardActions, boardInstructions, boardTools, callCli,
@@ -2626,8 +2625,10 @@ test("dialogue verifies a timed-out accepted turn before trying a new one", { ti
   const f = fixture(t);
   await f.cli(["init"]);
   const text = "Give me the board summary";
+  const quotedReferences = "Quote 1: previous board result";
+  const attachments = [file("source.png", "image/png", "saved attachment")];
   writeJson(f.binding, { provider: "codex", id: f.threadId, goal: { objective: "Saved goal", status: "active" } });
-  const { data: id } = await f.queue("add", undefined, text, false, []);
+  const { data: id } = await f.queue("add", undefined, text, false, attachments, undefined, quotedReferences);
   const timedOut = await f.run(text, async (_act, _prompt, _images, _thread, _context, _waiting, _signal, session) => {
     session!.acceptTurn!(f.dialogueId, "original-turn");
     throw new CodexResponseTimeout();
@@ -2635,10 +2636,21 @@ test("dialogue verifies a timed-out accepted turn before trying a new one", { ti
   assert.equal(timedOut.ok, true, JSON.stringify(timedOut));
   assert.equal(timedOut.data.recoveryDeferred, true);
   const [queued] = (await f.queue("list")).data;
+  assert.equal(queued.draft, text);
+  assert.equal(queued.quotedReferences, quotedReferences);
+  assert.equal(queued.files[0].name, "source.png");
+  assert.equal(new TextDecoder().decode(queued.files[0].bytes), "saved attachment");
   const path = join(f.project, ".tasks", "manager-queue", queued.id + ".json");
-  const stored = readJson(path) as { recoveryWait: { retryAt: number } };
-  stored.recoveryWait.retryAt = 0;
-  writeJson(path, stored);
+  const due = () => {
+    const stored = readJson(path) as { recoveryWait: { retryAt: number } };
+    stored.recoveryWait.retryAt = 0;
+    writeJson(path, stored);
+  };
+  due();
+  const waiting = await f.run(text, async () => assert.fail("The outcome is still unknown"), [], false, queued.id);
+  assert.equal(waiting.ok, true, JSON.stringify(waiting));
+  assert.equal(waiting.data.recoveryDeferred, true);
+  due();
   f.setSavedTurn({
     status: "completed",
     items: [{ type: "agentMessage", phase: "final_answer", text: "The summary is ready." }],

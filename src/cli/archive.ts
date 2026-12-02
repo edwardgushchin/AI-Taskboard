@@ -294,10 +294,21 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
     // Entering recovery records one transition after the original request.
     draftRevision = recovered ? recovery.revision + 1 : number(input.revision, "revision");
     if (draftRevision < task.revision) {
+      if (state?.timeoutReplay) {
+        return store.save(record({
+          ...task,
+          draftConfirmed: false,
+          draftDiscussion: {
+            phase: "failed", managerReply: pendingManagerReply, readOnlyReplay: state.readOnlyReplay,
+            timeoutReplay: true, reason: "The draft changed during the automatic retry after a Codex timeout.",
+          },
+        }, "draft-discussion-failed", "agent"));
+      }
       // Discard the answer and requeue under the same board lock.
       return store.save(record({
         ...task, draftConfirmed: false, draftDiscussion: {
-          phase: "queued", managerReply: pendingManagerReply, readOnlyReplay: state?.readOnlyReplay,
+          phase: "queued", managerReply: pendingManagerReply,
+          readOnlyReplay: state?.readOnlyReplay, timeoutReplay: state?.timeoutReplay,
         },
       }, "draft-discussion-queued", "agent"));
     }

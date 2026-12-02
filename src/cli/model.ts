@@ -252,7 +252,7 @@ export type DraftDiscussion = (
   { phase: "running"; checkpoints?: true; request?: DraftDiscussionRequest } |
   { phase: "recovering"; reason: string; request?: DraftDiscussionRequest; legacyTurn?: true } |
   { phase: "failed"; reason: string }
-) & { managerReply?: number; readOnlyReplay?: true };
+) & { managerReply?: number; readOnlyReplay?: true; timeoutReplay?: true };
 
 export interface Task {
   awaitingAnswer?: boolean;
@@ -482,6 +482,19 @@ export function invalidateDraftDiscussion(task: Task): Task {
       awaitingAnswer: task.awaitingAnswer === true ? true : undefined,
     };
   }
+  const discussion = task.draftDiscussion;
+  if (discussion?.phase === "queued" && discussion.timeoutReplay) {
+    return {
+      ...task,
+      draftConfirmed: false,
+      awaitingAnswer: task.awaitingAnswer === true ? true : undefined,
+      draftDiscussion: {
+        ...discussion,
+        phase: "failed",
+        reason: "The draft changed before its automatic retry after a Codex timeout.",
+      },
+    };
+  }
   return {
     ...task,
     draftConfirmed: false,
@@ -489,7 +502,7 @@ export function invalidateDraftDiscussion(task: Task): Task {
     draftDiscussion: task.draftDiscussion?.phase === "running" || task.draftDiscussion?.phase === "recovering"
       ? task.draftDiscussion
       : { phase: "queued", managerReply: task.draftDiscussion?.managerReply,
-        readOnlyReplay: task.draftDiscussion?.readOnlyReplay },
+        readOnlyReplay: task.draftDiscussion?.readOnlyReplay, timeoutReplay: task.draftDiscussion?.timeoutReplay },
   };
 }
 

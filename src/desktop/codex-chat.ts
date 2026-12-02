@@ -1144,7 +1144,8 @@ function draftDiscussionOutcome(turn: NonNullable<Awaited<ReturnType<typeof find
   mode: "initial" | "handoff", sentManagerQuestion: boolean) {
   if (turn.status === "inProgress") return { status: "pending" as const };
   if (turn.status === "failed" || turn.status === "interrupted") {
-    return { status: "failed" as const, reason: turn.error?.message ?? "Codex did not complete the reply." };
+    return { status: "failed" as const, reason: turn.error?.message ?? "Codex did not complete the reply.",
+      interrupted: turn.status === "interrupted" };
   }
   if (turn.status !== "completed") return { status: "pending" as const };
   try {
@@ -1813,6 +1814,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
           const saved = data[0];
           if (saved?.id !== turnId || !Number.isFinite(saved.completedAt) ||
               !["completed", "interrupted", "failed"].includes(saved.status) ||
+              (options.draftTurn && saved.status !== "completed") ||
               !Array.isArray(saved.items) || saved.itemsView === "summary" || saved.itemsView === "notLoaded") return;
           return { method: "turn/completed", params: { threadId: thread.id, turn: saved, recoveredItems: saved.items } };
         } : undefined;

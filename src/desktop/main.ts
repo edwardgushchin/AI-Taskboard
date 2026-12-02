@@ -1907,6 +1907,20 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
           });
           return { saved, result };
         }
+        const timedOut = discussion.reason === CodexResponseTimeout.reason ||
+          discussion.reason.startsWith(CodexResponseTimeout.reason + " (");
+        if (timedOut) {
+          if (!discussion.timeoutReplay && (outcome.status === "not-started" || outcome.interrupted)) {
+            const result = await callCli<Task>(project, ["draft-discussion", id], {
+              revision: task.revision, phase: "queued", timeoutRequestId: request.clientId,
+            });
+            if (result.ok || result.error.code !== "CHAT_CHANGED") return { saved, result };
+          }
+          const result = await callCli<Task>(project, ["draft-discussion", id], {
+            revision: task.revision, phase: "failed", reason: discussion.reason,
+          });
+          return { saved, result };
+        }
         const result = await callCli<Task>(project, ["draft-discussion", id], {
           revision: task.revision, phase: outcome.status === "not-started" ? "queued" : "failed",
           reason: outcome.status === "failed" ? outcome.reason : undefined,
@@ -2162,7 +2176,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
           if (!result.ok) throw new Error(result.error.message);
         },
         settled() { discussionPending = false; },
-      } : undefined, task.draftDiscussion?.readOnlyReplay === true))
+      } : undefined, task.draftDiscussion?.readOnlyReplay === true || task.draftDiscussion?.timeoutReplay === true))
       .finally(() => ready.reject(new Error("The agent session ended.")));
     signal.throwIfAborted();
     if ("interrupted" in answer) {
@@ -2226,7 +2240,8 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
             revision: current.data.revision,
             phase: needsVerification ? "recovering" :
               retryBeforeStart || (newManagerReply !== undefined && newManagerReply !== managerReply) ? "queued" : "failed",
-            reason: needsVerification ? "unconfirmed" : discussionFailure || t("draft_discussion.interrupted"),
+            reason: needsVerification && !discussionFailure.startsWith(CodexResponseTimeout.reason)
+              ? "unconfirmed" : discussionFailure || t("draft_discussion.interrupted"),
           });
           if (result.ok) savedDiscussionRevision = result.data.revision;
         }

@@ -1037,6 +1037,47 @@ test("draft edits recheck open questions without a new chat message", t => {
   assert.equal(cli(root, ["approve", id], { revision: complete.revision }).status, "ready");
 });
 
+test("a timed-out draft can queue one retry while keeping saved plans", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const draft: Task = cli(root, ["create"], { title: "Draft recovery" });
+  const { id } = draft;
+  const lifecycle = (task: Task, input: object, error?: string): Task =>
+    cli(root, ["draft-discussion", id], { revision: task.revision, ...input }, error);
+  const reason = "Codex did not respond in time. (tool)";
+  const checkpoint = (task: Task, clientId: string): Task => lifecycle(task, {
+    request: { threadId: "00000000-0000-4000-8000-000000000001", clientId, model: "fixture", effort: "low" },
+    snapshot: { prompt: "Review the current draft.", files: [], images: [] },
+  });
+  const firstId = "00000000-0000-4000-8000-000000000002";
+  const running = lifecycle(draft, { phase: "running", checkpoints: true });
+  const sent = checkpoint(running, firstId);
+  const { parent: planned } = cli(root, ["expert-plan", id], {
+    revision: sent.revision, phase: "work", lead: "independent-reviewer", reason: "Saved work plan",
+    stages: [{ key: "verify", expertId: "independent-reviewer", title: "Verify the draft",
+      criteria: ["Inspect the draft"], inputs: [], outputs: ["evidence"], dependsOn: [] }],
+  });
+  const recovering = lifecycle(planned, { phase: "recovering", reason });
+  lifecycle(recovering, { phase: "queued", timeoutRequestId: "unrelated" }, "CHAT_CHANGED");
+  const queued = lifecycle(recovering, { phase: "queued", timeoutRequestId: firstId });
+  assert.equal(queued.draftDiscussion?.timeoutReplay, true);
+  assert.deepEqual(queued.expertTeam?.work, planned.expertTeam.work);
+  assert.deepEqual(queued.history.filter(event => event.action === "expert-plan"),
+    planned.history.filter((event: Task["history"][number]) => event.action === "expert-plan"));
+  const secondId = "00000000-0000-4000-8000-000000000003";
+  const replay = checkpoint(lifecycle(queued, { phase: "running", checkpoints: true }), secondId);
+  const exhausted = lifecycle(replay, { phase: "recovering", reason });
+  lifecycle(exhausted, { phase: "queued", timeoutRequestId: secondId }, "CHAT_CHANGED");
+  const failed = lifecycle(exhausted, { phase: "failed", reason });
+  assert.equal(failed.draftDiscussion?.phase === "failed" && failed.draftDiscussion.reason, reason);
+  const manualId = "00000000-0000-4000-8000-000000000004";
+  const manual = checkpoint(lifecycle(failed, { phase: "running", checkpoints: true }), manualId);
+  assert.equal(manual.draftDiscussion?.timeoutReplay, undefined);
+  const changed = cli(root, ["update", id], { revision: manual.revision, title: "New draft requirements" });
+  const stale = lifecycle(changed, { phase: "recovering", reason });
+  lifecycle(stale, { phase: "queued", timeoutRequestId: manualId }, "CHAT_CHANGED");
+});
+
 test("ordinary replies outside draft leave approval tied to the last confirmed brief", t => {
   const root = fixture(t);
   cli(root, ["init"]);

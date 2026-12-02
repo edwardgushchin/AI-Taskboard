@@ -2081,7 +2081,7 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
     const discussion = element("div", undefined, "chat-status");
     discussion.setAttribute("role", "status");
     discussion.append(element("span", () => phase === "recovering"
-      ? t("draft_discussion.recovering_" + reason)
+      ? t(reason === "unlinked" ? "draft_discussion.recovering_unlinked" : "draft_discussion.recovering_unconfirmed")
       : t("draft_discussion." + phase, { reason })));
     if (phase === "recovering") {
       const retry = button(() => t("draft_discussion.retry"), () => {}, "quiet");

@@ -1253,26 +1253,42 @@ function run(
     }
     let draftDiscussion: Task["draftDiscussion"];
     const readOnlyReplay = discussion?.readOnlyReplay;
+    const timeoutReplay = discussion?.timeoutReplay;
     if (input.phase === "recovering" || input.phase === "failed") {
       const reason = text(input.reason, "reason", true).slice(0, 1500);
       const legacy = input.phase === "recovering" && phase === "failed" && reason === "unlinked" &&
         !readOnlyReplay && legacyDraftTurn(task);
       draftDiscussion = input.phase === "recovering" ? {
-        phase: "recovering", reason: legacy ? "unconfirmed" : reason, managerReply, readOnlyReplay,
+        phase: "recovering", reason: legacy ? "unconfirmed" : reason, managerReply, readOnlyReplay, timeoutReplay,
         request: discussion?.phase === "running" ? discussion.request : undefined,
         ...(legacy ? { legacyTurn: true } : {}),
-      } : { phase: "failed", reason, managerReply, readOnlyReplay };
+      } : { phase: "failed", reason, managerReply, readOnlyReplay, timeoutReplay };
     } else if (input.phase === "running") {
       draftDiscussion = { phase: "running", managerReply, readOnlyReplay,
+        timeoutReplay: phase === "failed" ? undefined : timeoutReplay,
         ...(input.checkpoints === true ? { checkpoints: true } : {}) };
     } else if (input.phase === "queued") {
+      if (input.timeoutRequestId !== undefined) {
+        const request = discussion?.phase === "recovering" && discussion.request;
+        const revisionDelta = request ? task.revision - request.revision : 0;
+        const changes = revisionDelta > 0 ? task.history.slice(-revisionDelta) : [];
+        // The recovery transition and preserved plans may advance the revision.
+        // Any other edit requires a new review of the draft before replay.
+        if (!request || request.clientId !== input.timeoutRequestId || timeoutReplay ||
+            request.managerReply !== managerReply || changes.length !== revisionDelta ||
+            changes.pop()?.action !== "draft-discussion-recovering" ||
+            changes.some(event => event.action !== "expert-plan")) {
+          throw new TaskboardError("CHAT_CHANGED", "The draft changed or already used its automatic retry.");
+        }
+      }
       const legacy = input.legacyTurnId !== undefined && discussion?.phase === "recovering" && discussion.legacyTurn
         ? legacyDraftTurn(task) : undefined;
       if (input.legacyTurnId !== undefined &&
           (!legacy?.terminal || legacy.turnId !== input.legacyTurnId || managerReply !== undefined)) {
         throw new TaskboardError("CHAT_CHANGED", "The legacy draft turn is no longer eligible for read-only replay.");
       }
-      draftDiscussion = { phase: "queued", managerReply, readOnlyReplay: legacy ? true : readOnlyReplay };
+      draftDiscussion = { phase: "queued", managerReply, readOnlyReplay: legacy ? true : readOnlyReplay,
+        timeoutReplay: input.timeoutRequestId !== undefined ? true : timeoutReplay };
     }
     return store.save(record({ ...task, draftDiscussion, draftConfirmed: false }, "draft-discussion-" + input.phase, "agent"));
   }
