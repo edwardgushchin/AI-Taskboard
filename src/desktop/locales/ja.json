@@ -1,4 +1,5 @@
 {
+  "ui.waiting_for_goal_interruption": "前のターンが中断されたことを Codex が確認するのを待っています",
   "server.chat": "チャット",
   "server.shared_chat": "共有チャット",
   "server.manager_chat_read": "マネージャーに共有チャットの閲覧を許可する",

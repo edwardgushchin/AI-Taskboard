@@ -44,6 +44,8 @@ import {
 } from "../src/desktop/manager-history.ts";
 import { backgroundDialogueHistory, backgroundGoalHistory } from "../src/desktop/goal-history-background.ts";
 import { backgroundManagerUnread } from "../src/desktop/manager-unread-background.ts";
+import { dependsOn, hasUntrackedTurnEffects, ownerDialogueUnblocks, ownerUnblockSteps, readOnlyUnblockTool } from "../src/desktop/manager-unblock-recovery.ts";
+import { allowsSavedEdit, ownerManagerEdit, remainingBoardTagEdits, savedEditTool } from "../src/desktop/manager-saved-edit.ts";
 import { goalActionTools, runGoalAction } from "../src/desktop/goal-actions.ts";
 import { appendRuleTool, goalChatTools, goalWorkTools, managerRequestContext, managerRequestInstructions,
   migrateRulesTool } from "../src/desktop/manager-request-context.ts";
@@ -95,7 +97,7 @@ const handlerDependencies = [
   "let quitPending =", "function ownerNotificationStore(", "function publishOwnerNotifications(",
   "function showOwnerNotification(", "async function openOwnerNotice(", "function showWindow(",
   "function quotaFailure(", "function queuedQuotaFailure(", "function writeReviewRetry(",
-  "function resumeWaitingBoardGoal(",
+  "function resumeWaitingBoardGoal(", "const goalRecoveryRetryMs =", "function reconcileGoalTurn(",
 ];
 const handlerSource = stripTypeScriptTypes(main.statements.map(node => node.getText(main)).filter(text =>
   handlerDependencies.some(prefix => text.startsWith(prefix)) ||
@@ -234,6 +236,9 @@ function fixture(t: TestContext) {
   const operations = new Set<AbortController>();
   const runtime = runInNewContext(handlerSource + "\n({ frame, scheduleAutoReview, boardRequests, boardWorkRequests, backgroundManagerRequests, acceptanceWork, maintenanceWork, managerQuestion, runBoardRequest, scheduleRecurringTasks, resumeWaitingBoardGoal })", {
     MarkdownIt,
+    backgroundGoalWorkTurn: async () => undefined,
+    dependsOn, hasUntrackedTurnEffects, ownerDialogueUnblocks, ownerUnblockSteps, readOnlyUnblockTool,
+    allowsSavedEdit, ownerManagerEdit, remainingBoardTagEdits, savedEditTool,
     get quotaWait() { return quotaPaused ? {} : undefined; },
     boardBudgetFailure: () => undefined, boardCodexBudget: () => undefined, commonCodexBalance: () => undefined,
     saveDailyUsage: () => {},
@@ -4775,6 +4780,14 @@ test("automatic goal recovery consumes only a confirmed close interruption", { t
   const goal = { objective: "Continue the original goal", status: "active" as const };
   const binding = { provider: "codex", id: f.threadId, history: "local", goal };
   writeJson(f.binding, binding);
+  const runs = new Set<string>();
+  const checkAttempt = (expected: object) => {
+    const { resumeRunId, ...saved } = readJson(f.binding) as { resumeRunId: string };
+    assert.match(resumeRunId, /^[0-9a-f-]{36}$/);
+    assert.ok(!runs.has(resumeRunId), "Each dispatched attempt gets a new history identity.");
+    runs.add(resumeRunId);
+    assert.deepEqual(saved, expected);
+  };
   for (const status of [undefined, "completed", "interrupted"] as const) {
     const connected = Promise.withResolvers<void>();
     const turn = { id: randomUUID(), status };
@@ -4791,8 +4804,7 @@ test("automatic goal recovery consumes only a confirmed close interruption", { t
     await Promise.race([connected.promise, running.then(result => assert.fail(JSON.stringify(result)))]);
     f.interruptForClose();
     await running;
-    const saved = readJson(f.binding) as typeof binding & { interruptedTurnId?: string };
-    assert.deepEqual(saved, { ...binding, ...(status === "interrupted" ? { interruptedTurnId: turn.id } : {}) });
+    checkAttempt({ ...binding, ...(status === "interrupted" ? { interruptedTurnId: turn.id } : {}) });
   }
 
   const interrupted = readJson(f.binding);
@@ -4842,7 +4854,7 @@ test("automatic goal recovery consumes only a confirmed close interruption", { t
   f.recoverGoal(continueGoal);
   for (let attempt = 0; attempt < 100 && launches === 0; attempt++) await wait(20);
   assert.equal(launches, 1);
-  assert.deepEqual(readJson(f.binding), binding);
+  checkAttempt(binding);
   for (let attempt = 0; attempt < 100 && runtimeEntries(f.project).length; attempt++) await wait(20);
   assert.equal(runtimeEntries(f.project).length, 0);
   f.recoverGoal(continueGoal);
@@ -4863,7 +4875,8 @@ test("automatic goal recovery consumes only a confirmed close interruption", { t
     await returned.promise;
     for (let attempt = 0; attempt < 100 && runtimeEntries(f.project).length; attempt++) await wait(20);
     assert.equal(runtimeEntries(f.project).length, 0);
-    assert.deepEqual(readJson(f.binding), failure === "replaced" ? replacement : binding, failure);
+    if (failure === "replaced") assert.deepEqual(readJson(f.binding), replacement);
+    else checkAttempt(binding);
   }
 });
 

@@ -13,7 +13,8 @@ import { goalMessages, saveManagerHistory, sendGoalMessage } from "../src/deskto
 import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts } = await electronCheck(import.meta.url, "goal-resume", 180_000, [[], ["--restart"]]);
+const historyOnly = process.argv.includes("--history-recovery-only");
+const { scratch, artifacts } = await electronCheck(import.meta.url, "goal-resume", 180_000, historyOnly ? [[]] : [[], ["--restart"]]);
 const { app, BrowserWindow, dialog, ipcMain } = await import("electron");
 const require = createRequire(import.meta.url);
 const { transformSync } = require("esbuild");
@@ -42,6 +43,7 @@ let delayedResumeReply;
 let replaceBeforeResume;
 let heldTurn;
 let nextContinuation = false;
+let latestTurn = () => undefined;
 const navigationEvents = new WeakMap();
 
 function pass(result) {
@@ -233,6 +235,8 @@ function prepare() {
   const providerRead = 'readCodexLimits(app.getPath("userData"))';
   assert.ok(mainSource.includes(providerRead), "The quota fixture must replace the provider reader");
   const source = mainSource
+    .replace("readLastTaskTurn,", "")
+    .replace("const goalRecoveryRetryMs = 60_000", "const goalRecoveryRetryMs = 250")
     .replace("readTaskRunHistory, replyToBoard, replyToTask, reviewWithCodex, updateBoardGoal",
       "readTaskRunHistory, replyToTask, reviewWithCodex")
     .replace("width: 1380, height: 900,", "width: 1440, height: 900, show: false, focusable: false,")
@@ -241,6 +245,7 @@ function prepare() {
     .replaceAll("import.meta.url", JSON.stringify(sourceUrl.href))
     .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, sourceUrl).href));
   const fixture = [
+    "const readLastTaskTurn = (...args) => globalThis.readFixtureGoalTurn(...args);",
     "const replyToBoard = (...args) => globalThis.goalFixture(...args);",
     "const updateBoardGoal = (...args) => globalThis.goalControl(...args);",
     "let fixtureQuotaBlocked = false;",
@@ -271,6 +276,12 @@ function prepare() {
   writeFileSync(entry, transformSync(fixture, { loader: "ts", format: "esm" }).code);
   require(entry);
 }
+
+globalThis.readFixtureGoalTurn = (_profile, cwd, id, signal) => {
+  assert.equal(cwd, project);
+  assert.equal(id, thread);
+  return latestTurn(signal);
+};
 
 globalThis.goalFixture = async (_profile, cwd, prompt, _images, _action, _tools, _instructions, signal, session) => {
   assert.equal(cwd, project);
@@ -417,6 +428,56 @@ async function expectOneResume(window, initial, label) {
   await preservedGoal(window);
 }
 
+async function verifyLegacyRecovery(window) {
+  const sentinel = globalThis.openBlankWindow();
+  await closeGoalWindow(window);
+  writeGoal(objective, seed.goalId);
+  const turnId = randomUUID();
+  saveManagerHistory(project, Date.now(), randomUUID(), { lane: "work", goalId: seed.goalId, items: [
+    { id: randomUUID(), threadId: thread, providerTurnId: turnId, type: "commandExecution", title: "", status: "completed" },
+  ] });
+  const release = Promise.withResolvers();
+  let reads = 0;
+  let evidence = { id: turnId, status: "inProgress" };
+  latestTurn = async () => {
+    if (++reads === 1) {
+      await release.promise;
+    }
+    return evidence;
+  };
+  const before = resumes();
+  cli(["settings", "--stdin"], { autoMode: true });
+  window = await reopenGoal();
+  await until(() => reads > 0, "legacy provider query");
+  const second = await reopenGoal();
+  assert.equal(reads, 1);
+  assert.match(await evaluate(second, "document.querySelector('.board-goal-status').textContent"), /подтверждения от Codex/);
+  release.resolve();
+  await until(() => reads >= 2, "rechecking a turn without terminal evidence");
+  assert.equal(resumes(), before);
+  evidence = { id: turnId, status: "interrupted", completedAt: null };
+  const unfinished = reads;
+  await until(() => reads > unfinished, "checking a live turn reported as interrupted by a separate App Server");
+  assert.equal(resumes(), before);
+  evidence = { id: randomUUID(), status: "interrupted", completedAt: Date.now() / 1000 };
+  const earlier = reads;
+  await until(() => reads > earlier, "checking an unrelated interruption");
+  assert.equal(resumes(), before);
+  evidence = { id: turnId, status: "interrupted", completedAt: Date.now() / 1000 };
+  await expectOneResume(second, before, "one recovery from independently confirmed interruption");
+  assert.ok(savedGoal().resumeRunId);
+  second.close();
+  await until(() => second.isDestroyed(), "second legacy recovery window released");
+  await closeGoalWindow(window);
+  window = await reopenGoal();
+  await delay(2_200);
+  assert.equal(resumes(), before + 1);
+  latestTurn = () => undefined;
+  pass("Legacy binding: two windows shared one delayed lookup. Unfinished and unrelated turns started zero continuations. An exact interruption started one continuation on the original thread; reopening did not repeat it. Windows, writer and project operations were released.");
+  sentinel.close();
+  return window;
+}
+
 async function recoveryScenarios(initialWindow) {
   await expectOneResume(initialWindow, 0, "automatically rejoined the goal after application quit and restart");
   await until(() => evaluate(initialWindow, `(() => {
@@ -505,6 +566,8 @@ async function recoveryScenarios(initialWindow) {
   assert.equal(resumes(), beforeUnconfirmed);
   pass("An unconfirmed provider shutdown does not create a recovery receipt or launch a turn in auto mode.");
 
+  window = await verifyLegacyRecovery(window);
+
   await holdGoal(window);
   assert.equal((await api(window, "boardGoal", "pause")).ok, true);
   await until(async () => !(await history(window)).data.goalRunning, "paused turn released");
@@ -532,6 +595,14 @@ async function run() {
   prepare();
   let wide = await until(() => BrowserWindow.getAllWindows()[0], "first window");
   await openGoal(wide);
+  if (historyOnly) {
+    wide = await verifyLegacyRecovery(wide);
+    const sentinel = globalThis.openBlankWindow();
+    await closeGoalWindow(wide);
+    sentinel.close();
+    writeFileSync(join(artifacts, "goal-history-recovery.txt"), reports.join("\n") + "\n");
+    return;
+  }
   if (!restart) {
     assert.equal((await history(wide)).data.goalId, seed.goalId);
     const interrupted = await holdGoal(wide);
@@ -720,8 +791,10 @@ async function run() {
       assert.equal(resumes(), before + 1);
 
       resumeFailure = undefined;
+      const retriesSettled = await observedGoalReplies(other);
       await clickResume(other);
-      await until(async () => resumes() === before + 2 && await resumeEnabled(wide) && await resumeEnabled(other), "retry from other window");
+      await until(async () => await observedGoalReplies(other) === retriesSettled + 1 && resumes() === before + 2 &&
+        await resumeEnabled(wide) && await resumeEnabled(other), "retry settled in the other window");
       for (const window of [wide, other]) {
         assert.equal(await goalError(window), "");
       }
@@ -749,7 +822,8 @@ async function run() {
   pass("A request for an obsolete objective shows a local error and unlocks Resume even when no shared resume notification was published.");
 
   const paths = ["src/desktop/main.ts", "src/desktop/codex-chat.ts", "src/desktop/codex-rpc.ts",
-    "src/desktop/chat.js", "src/desktop/renderer.js", "src/desktop/locales/ru.json",
+    "src/desktop/chat.js", "src/desktop/renderer.js", "src/desktop/manager-history.ts", "src/desktop/goal-history-worker.ts",
+    "src/desktop/goal-history-background.ts", "src/desktop/locales/ru.json",
     "src/desktop/locales/en.json", "src/desktop/preload.cjs", "scripts/check-goal-resume.mjs", "scripts/electron-check.mjs"];
   const hashes = paths.map(path => createHash("sha256").update(readFileSync(join(root, path))).digest("hex") + "  " + path);
   const revision = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();

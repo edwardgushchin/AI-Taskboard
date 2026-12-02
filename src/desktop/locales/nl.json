@@ -1,4 +1,5 @@
 {
+  "ui.waiting_for_goal_interruption": "Wachten tot Codex bevestigt dat de vorige beurt is onderbroken",
   "server.chat": "Chat",
   "server.shared_chat": "Gedeelde chat",
   "server.manager_chat_read": "Toestaan dat de manager de gedeelde chat leest",
