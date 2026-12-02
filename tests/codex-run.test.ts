@@ -590,6 +590,44 @@ test("crash recovery requires the latest exact turn, matching rollout and exclus
   }
 });
 
+test("recovery without a request ID verifies the same terminal turn with an idle writer", async t => {
+  for (const scenario of ["terminal", "empty", "missing timestamp", "changed turn", "active writer", "writer refused"]) {
+    await t.test(scenario, async () => {
+      const reference = { threadId: "saved-thread" };
+      let claimed = false;
+      const request = async <R>(method: string): Promise<R> => {
+        switch (method) {
+          case "thread/read":
+            return { thread: { id: reference.threadId } } as R;
+          case "thread/resume":
+            claimed = true;
+            if (scenario === "writer refused") throw new Error("already has an active writer");
+            return {
+              thread: { id: reference.threadId, status: { type: scenario === "active writer" ? "active" : "idle" } },
+            } as R;
+          case "thread/turns/list":
+            return {
+              data: scenario === "empty" ? [] : [{
+                id: claimed && scenario === "changed turn" ? "another-turn" : "saved-turn",
+                status: "interrupted",
+                completedAt: scenario === "missing timestamp" ? null : 123,
+              }],
+            } as R;
+          default:
+            assert.fail("Unexpected RPC: " + method);
+        }
+      };
+      const result = confirmExecutorTurn(request, reference, AbortSignal.timeout(2000), () => {}, false);
+      if (scenario === "terminal") {
+        assert.equal(await result, "terminal");
+      } else {
+        await assert.rejects(result, Error);
+      }
+      assert.equal(claimed, !["empty", "missing timestamp"].includes(scenario));
+    });
+  }
+});
+
 const nativeCodex = process.env.TASKBOARD_TEST_CODEX;
 test("native app-server preserves history through two owner crashes", { skip: !nativeCodex, timeout: 45_000 }, async t => {
   const project = mkdtempSync(join(tmpdir(), "taskboard-native-crash-"));

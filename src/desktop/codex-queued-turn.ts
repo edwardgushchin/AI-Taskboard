@@ -95,7 +95,7 @@ async function rolloutStartedTurn(path: string, reference: TurnReference, signal
   }
 }
 
-export async function confirmExecutorTurn(request: Request, reference: TurnReference, signal: AbortSignal,
+export async function confirmExecutorTurn(request: Request, reference: TurnReference | { threadId: string }, signal: AbortSignal,
   observeRollout: (evidence: RolloutEvidence) => void, allowCrashRecovery: boolean): Promise<"terminal" | "crashed"> {
   const threadId = reference.threadId;
   const metadata = await request<{ thread: { id: string; path?: string | null } }>("thread/read", {
@@ -110,6 +110,19 @@ export async function confirmExecutorTurn(request: Request, reference: TurnRefer
     });
     return data[0];
   };
+  const terminal = (turn: SavedTurn | undefined) => turn && Number.isFinite(turn.completedAt) &&
+    ["completed", "failed", "interrupted"].includes(turn.status);
+  if (!("clientId" in reference)) {
+    const previous = await latest();
+    if (!terminal(previous)) throw new Error("Codex has not confirmed the last turn's completion.");
+    const { thread } = await request<{ thread: { id: string; status?: { type: string } } }>(
+      "thread/resume", { threadId, excludeTurns: true, permissions: ":read-only" });
+    const current = await latest();
+    if (thread.id !== threadId || thread.status?.type !== "idle" || current?.id !== previous?.id || !terminal(current)) {
+      throw new Error("Codex did not confirm that the saved chat is idle.");
+    }
+    return "terminal";
+  }
   const isCrash = (turn: SavedTurn | undefined) => Boolean(reference.turnId && turn &&
     turn.itemsView === "full" && Array.isArray(turn.items) && turn.status === "interrupted" &&
     turn.completedAt === null && matchesQueuedRequest(turn, reference));
@@ -126,7 +139,7 @@ export async function confirmExecutorTurn(request: Request, reference: TurnRefer
     throw new Error("Codex did not confirm the interrupted turn after acquiring the chat.");
   }
   const turn = await findQueuedTurn(request, threadId, { ...reference, requireCompletion: true });
-  if (!turn || !Number.isFinite(turn.completedAt) || !["completed", "failed", "interrupted"].includes(turn.status)) {
+  if (!terminal(turn)) {
     throw new Error("Codex has not confirmed the queued turn's completion.");
   }
   return "terminal";

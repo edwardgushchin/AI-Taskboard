@@ -29,6 +29,7 @@ export interface RuntimeEntry {
   turnRequest?: TurnReference;
   turnDispatched?: boolean;
   confirmPreviousTurn?: true;
+  automaticContinuation?: true;
   turnRecovery?: { attempts: number; notBefore: number; reason?: string; rollout?: RolloutEvidence };
   stoppedTurn?: true;
   restart?: { threadId: string; cwd: string };
@@ -67,6 +68,8 @@ export interface RuntimeEntry {
   startedAt?: number;
   releasedAt?: number;
 }
+
+export type ExecutorFollowUp = Pick<RuntimeEntry, "continuation" | "automaticContinuation"> & { unconfirmedReason?: string };
 
 function alive(pid: number) {
   try { process.kill(pid, 0); return true; }
@@ -118,13 +121,18 @@ function liveEntries(entries: RuntimeEntry[]) {
 }
 
 function queueRestart(entries: RuntimeEntry[], slot: RuntimeEntry, limit?: "quota" | "budget",
-  budgetPaused = false, turnSettled = false) {
-  const { task, revision, restart, continuation, newThread } = slot;
+  budgetPaused = false, turnSettled = false, followUp?: ExecutorFollowUp) {
+  const { task, revision, restart, continuation, newThread, automaticContinuation } = slot;
   if (slot.kind !== "slot" || !task || revision === undefined || (!restart && !limit)) return;
   let queue = entries.find(entry => entry.kind === "queue" && entry.task === task);
   if (queue?.stoppedTurn) return;
+  if (queue && followUp) return;
   if (!queue) {
-    queue = { id: slot.id, kind: "queue", owner: 0, task, revision, restart, continuation, newThread };
+    queue = {
+      id: slot.id, kind: "queue", owner: 0, task, revision, restart, newThread,
+      continuation: followUp?.continuation ?? continuation,
+      automaticContinuation: followUp?.automaticContinuation ?? automaticContinuation,
+    };
     entries.push(queue);
   }
   if (limit) {
@@ -149,10 +157,15 @@ function queueRestart(entries: RuntimeEntry[], slot: RuntimeEntry, limit?: "quot
     queue.turnDispatched = true;
     queue.confirmPreviousTurn = true;
   }
+  if (followUp?.unconfirmedReason) {
+    queue.confirmPreviousTurn = true;
+    queue.turnRecovery ??= { attempts: 0, notBefore: 0, reason: followUp.unconfirmedReason };
+  }
 }
 
 export function rememberExecutor(project: string, task: QueuedTask, cwd: string,
-  continuation: RuntimeEntry["continuation"], newThread?: RuntimeEntry["newThread"]) {
+  continuation: RuntimeEntry["continuation"], newThread?: RuntimeEntry["newThread"],
+  automaticContinuation?: RuntimeEntry["automaticContinuation"]) {
   runtimeTransaction(project, entries => {
     const slot = entries.find(entry => entry.id === context.getStore() && entry.kind === "slot" && entry.task === task.id);
     if (slot && !slot.launchStopped && task.status === "in_progress") {
@@ -164,6 +177,7 @@ export function rememberExecutor(project: string, task: QueuedTask, cwd: string,
         delete slot.restart;
       }
       slot.continuation = continuation;
+      slot.automaticContinuation = automaticContinuation;
       if (!newThread) {
         const queued = entries.find(entry => entry.kind === "queue" && entry.task === task.id);
         if (queued) {
@@ -174,7 +188,7 @@ export function rememberExecutor(project: string, task: QueuedTask, cwd: string,
   });
 }
 
-export function forgetExecutor(project: string, task: string, preserveTurnRequest = false) {
+export function forgetExecutor(project: string, task: string, preserveTurnRequest = false, stopContinuation = false) {
   return runtimeTransaction(project, entries => {
     if (preserveTurnRequest && entries.some(entry => entry.kind === "slot" && entry.task === task && entry.owner !== process.pid)) {
       throw new TaskboardError("CHAT_BUSY", "Another process owns this task's executor slot.");
@@ -197,7 +211,7 @@ export function forgetExecutor(project: string, task: string, preserveTurnReques
       }
     }
     if (index >= 0) entries.splice(index, 1);
-    if (preserveTurnRequest && turnRequest) {
+    if (preserveTurnRequest && (turnRequest || stopContinuation)) {
       entries.push({ id: "queue:" + task, kind: "queue", owner: 0, task, stoppedTurn: true, turnRequest });
       return turnRequest;
     }
@@ -286,6 +300,28 @@ export function matchesQueuedExecutor(entry: RuntimeEntry, task: QueuedTask) {
   }
   return entry.revision === task.revision || (entry.linkedThread?.revision === task.revision &&
     entry.linkedThread.codexThreadId === task.codexThreadId);
+}
+
+export function queueMissingExecutorContinuations(project: string, tasks: readonly Task[]) {
+  return runtimeTransaction(project, entries => {
+    const occupied = new Set(entries.map(entry => taskWriterId(entry.task)));
+    let changed = false;
+    for (const task of tasks) {
+      const cwd = task.git?.worktree ?? task.workingDirectory;
+      if (occupied.has(task.id) || task.status !== "in_progress" || !task.codexThreadId || !cwd ||
+          task.schedule || task.expertPlanReview || task.expertLaunchRequested ||
+          task.discussionReturn !== undefined || task.acceptanceRepair) continue;
+      // The exact request may have been lost by an older version. Query the saved chat before dispatch.
+      entries.push({
+        id: randomUUID(), owner: 0, kind: "queue", task: task.id, revision: task.revision,
+        restart: { cwd, threadId: task.codexThreadId }, confirmPreviousTurn: true,
+        automaticContinuation: true, continuation: { afterDisconnect: true },
+        turnRecovery: { attempts: 0, notBefore: 0 },
+      });
+      changed = true;
+    }
+    return changed;
+  }, 0);
 }
 
 export function queueWriteProbeRetry(project: string, slotId: string, task: QueuedTask,
@@ -456,10 +492,12 @@ export function recordTurnRecoveryFailure(project: string, slotId: string | unde
 }
 
 export function settleCrashedExecutorTurn(project: string, slotId: string | undefined, task: QueuedTask,
-  reference: TurnReference) {
+  reference: TurnReference | undefined) {
   return runtimeTransaction(project, entries => {
     const entry = recoveryEntry(entries, slotId, task, reference);
-    if (!entry?.restart || entry.restart.threadId !== reference.threadId || !reference.turnId) return false;
+    if (!entry?.restart || (reference
+      ? entry.restart.threadId !== reference.threadId || !reference.turnId
+      : !entry.automaticContinuation)) return false;
     delete entry.turnRequest;
     delete entry.turnDispatched;
     delete entry.confirmPreviousTurn;
@@ -499,7 +537,8 @@ export function registerRuntime(project: string, value: Omit<RuntimeEntry, "id" 
     return true;
   });
   if (!accepted) return;
-  const release = (restart: boolean | "quota" | "budget" = false, budgetPaused = false, turnSettled = false) => runtimeTransaction(project, entries => {
+  const release = (restart: boolean | "quota" | "budget" = false, budgetPaused = false, turnSettled = false,
+    followUp?: ExecutorFollowUp) => runtimeTransaction(project, entries => {
     const index = entries.findIndex(entry => entry.id === id);
     if (index >= 0) {
       const [entry] = entries.splice(index, 1);
@@ -510,7 +549,7 @@ export function registerRuntime(project: string, value: Omit<RuntimeEntry, "id" 
         entries.push({ id: "executor-release:" + entry.id, owner: 0, kind: "executor-release", releasedAt: Date.now() });
       }
       const limit = typeof restart === "string" ? restart : undefined;
-      if (restart) queueRestart(entries, entry, limit, budgetPaused, turnSettled);
+      if (restart || followUp) queueRestart(entries, entry, limit, budgetPaused, turnSettled, followUp);
     }
   });
   return Object.assign(release, { id, run: <T>(callback: () => T) => context.run(id, callback) });

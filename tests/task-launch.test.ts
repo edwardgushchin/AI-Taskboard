@@ -13,13 +13,13 @@ import { changeTask, createTask } from "../src/cli/tasks.ts";
 import { reviewsAcceptanceRepair, TaskboardError, taskIdPattern, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer } from "../src/cli/model.ts";
 import type { RunActivity, Task } from "../src/cli/model.ts";
 import { missingCodexThread, writeProbeTimeoutCode } from "../src/desktop/codex-run.ts";
-import { CodexRpcRejection, dailyBudgetInterruption } from "../src/desktop/codex-rpc.ts";
+import { CodexRpcRejection, dailyBudgetInterruption, ProjectClosed } from "../src/desktop/codex-rpc.ts";
 import { createAgentSlots, parseAgentLimits } from "../src/desktop/agent-limits.ts";
 import type { DeferredExecutor } from "../src/desktop/board-runtime.ts";
 import { beginTurnRecovery, deferExecutor, forgetExecutor, linkQueuedExecutor, matchesQueuedExecutor, prepareQueuedTurn,
-  recordTurnRecoveryFailure, rememberExecutor, runtimeEntries, runtimeTransaction, settleCrashedExecutorTurn,
-  turnRecoveryDue, turnRecoveryExhausted } from "../src/desktop/board-runtime.ts";
-import { initializeBoard } from "../src/cli/storage.ts";
+  queueMissingExecutorContinuations, recordTurnRecoveryFailure, rememberExecutor, runtimeEntries, runtimeTransaction,
+  settleCrashedExecutorTurn, taskWriterId, turnRecoveryDue, turnRecoveryExhausted } from "../src/desktop/board-runtime.ts";
+import { initializeBoard, onBoard } from "../src/cli/storage.ts";
 import { launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
 import { pendingReviewApprovals } from "../src/desktop/automation-delivery.ts";
 import { routingRetryDelayMs } from "../src/desktop/codex-routing-retry.ts";
@@ -31,7 +31,8 @@ const names = new Set(["launchTask", "recordRunFailure", "publishRunActivity", "
   "activeAgents", "chatRuns", "windowStates", "executorBusy", "reserveAgent", "scheduleAgentWork", "scheduleRecurringTasks",
   "queuedRecoveryDelay", "schedulingAgentWork", "taskRunLimit", "acceptanceWork", "continueAcceptance",
   "scheduleAutoBoard", "autoBoards", "autoBoardState", "planNoticeKey", "expertReassessmentRetryDelay",
-  "nextDeferredExecutor", "launchDeferredExecutor", "discussionActivityByTask", "managerNoticeKey", "publishDiscussionActivity",
+  "nextDeferredExecutor", "restoreMissingExecutorContinuations", "launchDeferredExecutor", "stopChat",
+  "discussionActivityByTask", "managerNoticeKey", "publishDiscussionActivity",
   "returnTaskToDraft", "returningDrafts", "reviewOperations", "managerReviewOperations", "taskOperations", "steeringOperations",
   "releaseBoardUsage", "boardUsage", "budgetPublications", "interruptedForLimit", "dailyBudgetFailure"]);
 const lifecycle = parsed.statements.filter(node => {
@@ -39,6 +40,14 @@ const lifecycle = parsed.statements.filter(node => {
   return ts.isVariableStatement(node) && node.declarationList.declarations.some(declaration =>
     ts.isIdentifier(declaration.name) && names.has(declaration.name.text));
 }).map(node => node.getText(parsed)).join("\n");
+const frameDeclaration = parsed.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "frame");
+assert.ok(frameDeclaration && ts.isFunctionDeclaration(frameDeclaration));
+const frameReturn = frameDeclaration.body?.statements.find(ts.isReturnStatement);
+assert.ok(frameReturn?.expression && ts.isObjectLiteralExpression(frameReturn.expression));
+const waitingTasks = frameReturn.expression.properties.find(node =>
+  ts.isPropertyAssignment(node) && node.name.getText(parsed) === "waitingTasks");
+assert.ok(waitingTasks && ts.isPropertyAssignment(waitingTasks));
+const waitingFrame = `(state, sharedRuns) => ${waitingTasks.initializer.getText(parsed)}`;
 const failure = (code: string, message: string) => ({ ok: false, error: { code, message } });
 const previousThread = "01234567-1234-5678-1234-123456789012";
 const nextThread = "01234567-1234-5678-1234-123456789013";
@@ -46,25 +55,34 @@ const scratch = mkdtempSync(join(tmpdir(), "task-launch-"));
 after(() => rmSync(scratch, { recursive: true }));
 const tab = () => ({ window: { isDestroyed: () => false, webContents: {} } });
 
+async function waitFor(predicate: () => boolean, label: string) {
+  const deadline = Date.now() + 4000;
+  while (!predicate() && Date.now() < deadline) {
+    await wait(20);
+  }
+  assert.ok(predicate(), label);
+}
+
 function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered" | "disconnect" | "closing" | "closing-on-retry" | "board-busy",
-  activity?: RunActivity, shared = false) {
-  const task: Task & { mergeRepair?: true } = { ...createTask("T-0001", { title: "Reviewed task" }), status: "review",
+  activity?: RunActivity, shared = false, restored?: { task: Task; registry: string }) {
+  const task: Task & { mergeRepair?: true } = restored?.task ?? { ...createTask("T-0001", { title: "Reviewed task" }), status: "review",
     codexThreadId: outcome === "board-busy" ? undefined : previousThread,
     git: { target: "refs/heads/main", base: "a".repeat(40), branch: "refs/heads/ai-taskboard/T-0001", worktree: "worktree" } };
   const calls: { args: string[]; input: any }[] = [];
   const launched: any[] = [];
   const closeDialogs: { message: string; detail: string }[] = [];
   const access = { full: false };
+  const faults = { start: "", attempts: 0, logWait: undefined as Promise<void> | undefined };
   const subscriptions = new Map<string, any>();
   const savedSettings = new Map<string, Partial<import("../src/cli/model.ts").BoardSettings>>();
   const previousTurn = { status: "completed", completedAt: 1 as number | null, reads: 0 };
-  const recovery = { reads: 0, verdict: "terminal", reason: "" };
+  const recovery = { reads: 0, verdict: "terminal", reason: "", wait: undefined as Promise<void> | undefined };
   type Completion = { reason: string; disconnected?: boolean; interrupted?: boolean; unconfirmed?: boolean } | undefined;
   const completion = Promise.withResolvers<Completion>();
   const retryCompletion = Promise.withResolvers<Completion>();
   const finalCompletion = Promise.withResolvers<Completion>();
   const completions = [completion, retryCompletion, finalCompletion];
-  const registry = mkdtempSync(join(scratch, "registry-"));
+  const registry = restored?.registry ?? mkdtempSync(join(scratch, "registry-"));
   function location(project: string) {
     const root = join(registry, project);
     const directory = join(root, ".tasks");
@@ -89,10 +107,12 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
     defer: (project: string, id: string, pending?: DeferredExecutor, expectedRevision?: number) =>
       deferExecutor(location(project), id, pending, expectedRevision),
   };
-  const runtime = runInNewContext(stripTypeScriptTypes(lifecycle) + "\n({launchTask, returnTaskToDraft, scheduleAgentWork, scheduleRecurringTasks, beginOperation, confirmProjectClose, projectOperations, runningTasks, activeAgents})", {
+  const runtime = runInNewContext(stripTypeScriptTypes(lifecycle) +
+    `\n({launchTask, returnTaskToDraft, scheduleAgentWork, scheduleRecurringTasks, beginOperation, confirmProjectClose,
+      projectOperations, runningTasks, activeAgents, stopChat, waitingTasks: ${waitingFrame}})`, {
     applicationUpdates: { installing: false },
     quotaWait: undefined, quotaInterruption: new Error("Fixture quota pause"), refreshQuota: async () => [],
-    CodexRpcRejection, TaskboardError, dailyBudgetInterruption, routingRetryDelayMs, writeProbeTimeoutCode,
+    CodexRpcRejection, TaskboardError, ProjectClosed, dailyBudgetInterruption, routingRetryDelayMs, writeProbeTimeoutCode,
     boardBudgetFailure: () => undefined, commonCodexBalance: () => undefined, saveDailyUsage: () => {},
     usageWriter: (_project: string, write: unknown) => write,
     AbortController, AbortSignal, wait, performance, setTimeout, clearTimeout, setImmediate, subscriptions, agentSlots: slots,
@@ -103,8 +123,14 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
     launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
     reviewsAcceptanceRepair, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer,
     currentActiveGoal: () => undefined, backgroundManagerRequests: new Map(),
-    boardGoalResumes: new Map(), rememberTaskCodexThread: () => {},
-    projectIdentity: (project: string) => project, matchesQueuedExecutor,
+    boardGoalResumes: new Map(), replyingTasks: new Set(), rememberTaskCodexThread: () => {},
+    projectIdentity: (project: string) => project, matchesQueuedExecutor, taskWriterId,
+    onBoard: (project: string, read: (store: object) => unknown) => read({
+      index: { tasks: { [task.id]: {} }, settings: subscriptions.get(project)?.board.settings ?? {} },
+      card: () => task,
+    }),
+    queueMissingExecutorContinuations: (project: string, tasks: Task[]) =>
+      queueMissingExecutorContinuations(location(project), tasks),
     turnRecoveryDue, turnRecoveryExhausted,
     beginTurnRecovery: (project: string, ...args: Parameters<typeof beginTurnRecovery> extends [string, ...infer Rest] ? Rest : never) =>
       beginTurnRecovery(location(project), ...args),
@@ -114,7 +140,8 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
       settleCrashedExecutorTurn(location(project), ...args),
     rememberExecutor: (project: string, ...args: Parameters<typeof rememberExecutor> extends [string, ...infer Rest] ? Rest : never) =>
       rememberExecutor(location(project), ...args),
-    forgetExecutor: (project: string, id: string) => forgetExecutor(location(project), id),
+    runtimeEntries: (project: string) => runtimeEntries(location(project)),
+    forgetExecutor: (project: string, ...args: [string, boolean?, boolean?]) => forgetExecutor(location(project), ...args),
     prepareQueuedTurn: (project: string, ...args: [Task, string]) => prepareQueuedTurn(location(project), ...args),
     broadcastBoardChat: () => {}, boardRequests: new Map(), boardWorkRequests: new Map(),
     send: () => {},
@@ -133,6 +160,7 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
     readExecutorRecovery: async (_profile: string, _project: string, reference: { threadId: string }) => {
       assert.equal(reference.threadId, previousThread);
       recovery.reads++;
+      await recovery.wait;
       if (recovery.reason) throw new Error(recovery.reason);
       return recovery.verdict;
     },
@@ -145,6 +173,7 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
         }) };
       }
       calls.push({ args, input });
+      if (args[0] === "run-log") await faults.logWait;
       if (args[0] === "request-changes") {
         if (input.revision !== task.revision) return failure("REVISION_CONFLICT", "The task changed.");
         task.status = "in_progress";
@@ -160,6 +189,10 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
         task.revision++;
       }
       if (args[0] === "start") {
+        if (faults.attempts > 0) {
+          faults.attempts--;
+          return failure(faults.start, "Isolated launch failure");
+        }
         if (input.revision !== task.revision) return failure("REVISION_CONFLICT", "The task changed.");
         if (input.scheduled) { task.status = "in_progress"; task.revision++; }
         if (input.resolveConflicts && task.status === "review") {
@@ -214,8 +247,18 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
         steer: async () => {}, interrupt: async () => {} };
     },
   });
-  return { runtime, task, calls, launched, previousTurn, recovery, location, completion, retryCompletion, finalCompletion,
-    subscriptions, slots, savedSettings, access, closeDialogs };
+  const openBoard = (settings: Partial<import("../src/cli/model.ts").BoardSettings> = {}) => {
+    subscriptions.set("project", { board: { project: "project", tasks: [task], settings }, listeners: [] });
+  };
+  const setSlotLimits = (taskLimits: { executor: number; reviewer: number }) => {
+    const root = location("project");
+    onBoard({ root, directory: join(root, ".tasks"), repository: null }, store => {
+      store.index.settings.taskLimits = taskLimits;
+      store.saveIndex();
+    });
+  };
+  return { runtime, task, registry, calls, launched, previousTurn, recovery, location, completion, retryCompletion, finalCompletion,
+    subscriptions, slots, savedSettings, access, closeDialogs, openBoard, setSlotLimits, faults };
 }
 
 test("manual boards reject direct launches and stale recurring schedules", async () => {
@@ -267,9 +310,10 @@ test("launch uses saved limits when the watch still has the previous value", asy
 });
 
 test("merge conflict repair and its next turn use reviewer capacity while the executor pool is full", async () => {
-  const f = fixture("disconnect");
+  const f = fixture("disconnect", undefined, true);
   const taskLimits = { executor: 1, reviewer: 1 };
-  f.savedSettings.set("project", { taskLimits });
+  f.openBoard({ taskLimits });
+  f.setSlotLimits(taskLimits);
   const executor = f.slots.acquire("project", "executor", taskLimits)!;
   const reviewer = f.slots.acquire("project", "reviewer", taskLimits)!;
   const repair = () => f.runtime.launchTask("project", f.task.id, undefined, false, f.task.revision, undefined, false, true);
@@ -281,8 +325,7 @@ test("merge conflict repair and its next turn use reviewer capacity while the ex
   assert.equal(f.slots.available("project", "reviewer", taskLimits), 0);
   assert.equal(f.slots.available("project", "executor", taskLimits), 0);
   f.completion.resolve(undefined);
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(f.launched.length, 2);
+  await waitFor(() => f.launched.length === 2, "review repair continued");
   assert.equal(f.slots.available("project", "reviewer", taskLimits), 0);
   f.task.status = "review";
   f.retryCompletion.resolve(undefined);
@@ -486,20 +529,19 @@ test("an approved snapshot skips the redundant card read while the CLI checks th
 });
 
 test("ordinary executor checkpoints keep the task running in the same chat until submission", async () => {
-  const f = fixture("started");
+  const f = fixture("started", undefined, true);
   f.task.status = "in_progress";
+  f.openBoard();
   const launched = await f.runtime.launchTask("project", f.task.id);
   assert.equal(launched.ok, true, JSON.stringify(launched.error));
   Object.assign(f.task, changeTask(f.task, "progress", { summary: "Implemented the queue.", nextStep: "Add review." }));
   assert.equal(f.task.status, "in_progress");
   f.completion.resolve(undefined);
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(f.launched.length, 2);
+  await waitFor(() => f.launched.length === 2, "second turn started");
   assert.equal(f.launched[1].nextStep, "Add review.");
   Object.assign(f.task, changeTask(f.task, "progress", { summary: "Added review.", nextStep: "Verify and submit." }));
   f.retryCompletion.resolve(undefined);
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(f.launched.length, 3);
+  await waitFor(() => f.launched.length === 3, "third turn started");
   assert.ok(f.launched.every(task => task.codexThreadId === previousThread && task.git.worktree === "worktree"));
   f.task.status = "review";
   f.finalCompletion.resolve(undefined);
@@ -510,13 +552,13 @@ test("ordinary executor checkpoints keep the task running in the same chat until
 });
 
 test("the board follows up once when the executor exits without a changed checkpoint", async () => {
-  const f = fixture("started");
+  const f = fixture("started", undefined, true);
   f.task.status = "in_progress";
+  f.openBoard();
   const launched = await f.runtime.launchTask("project", f.task.id);
   assert.equal(launched.ok, true, JSON.stringify(launched.error));
   f.completion.resolve(undefined);
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(f.launched.length, 2);
+  await waitFor(() => f.launched.length === 2, "follow-up turn started");
   f.retryCompletion.resolve(undefined);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(f.launched.length, 2);
@@ -542,14 +584,14 @@ test("a completed turn respects a blocker, an explicit stop and an access denial
 });
 
 test("a manager grant continues a sandboxed executor with full access without blocking the card", async () => {
-  const f = fixture("started", { id: "approval", type: "autoApprovalReview", status: "denied", title: "Sandbox access", text: "Denied" });
+  const f = fixture("started", { id: "approval", type: "autoApprovalReview", status: "denied", title: "Sandbox access", text: "Denied" }, true);
   f.task.status = "in_progress";
+  f.openBoard();
   assert.equal((await f.runtime.launchTask("project", f.task.id)).ok, true);
   assert.equal(f.launched[0].fullAccess, false);
   f.access.full = true;
   f.completion.resolve({ interrupted: true, reason: "The board interrupted the old turn." });
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(f.launched.length, 2);
+  await waitFor(() => f.launched.length === 2, "full-access turn started");
   assert.equal(f.launched[1].fullAccess, true);
   assert.equal(f.launched[1].codexThreadId, previousThread);
   assert.equal(f.launched[1].git.worktree, "worktree");
@@ -563,25 +605,230 @@ test("a manager grant continues a sandboxed executor with full access without bl
 });
 
 test("automatic continuation waits for a slot if the board limit falls during work", async () => {
-  const f = fixture("started");
+  const f = fixture("started", undefined, true);
   f.task.status = "in_progress";
   const settings = { taskLimits: { executor: 2 } };
-  f.subscriptions.set("project", { board: { project: "project", tasks: [f.task], settings }, listeners: [] });
+  f.openBoard(settings);
+  f.setSlotLimits({ executor: 2, reviewer: 1 });
   const release = f.slots.acquire("project", "executor", settings.taskLimits)!;
   assert.equal((await f.runtime.launchTask("project", f.task.id)).ok, true);
   settings.taskLimits.executor = 1;
+  f.setSlotLimits({ executor: 1, reviewer: 1 });
   f.completion.resolve(undefined);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(f.launched.length, 1);
-  assert.equal(f.slots.entries("project").length, 1);
+  assert.ok(f.slots.entries("project").some(entry => entry.kind === "queue" && matchesQueuedExecutor(entry, f.task)));
   release();
   f.runtime.scheduleAgentWork();
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(f.launched.length, 2);
+  await waitFor(() => f.launched.length === 2, "queue continued after slot release");
   f.retryCompletion.resolve(undefined);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(f.launched.length, 2);
   assert.equal(f.task.status, "blocked");
+});
+
+test("a provider interruption persists the ordinary continuation before releasing its slot", async () => {
+  const f = fixture("started", undefined, true);
+  const project = "project";
+  const settings = { autoMode: true, autoQueue: { revision: 1, paused: true, order: [], held: [] as string[] } };
+  f.task.status = "in_progress";
+  f.openBoard(settings);
+  assert.equal((await f.runtime.launchTask(project, f.task.id)).ok, true);
+  f.completion.resolve({ interrupted: true, reason: "Provider interrupted a regular turn" });
+  const pending = () => f.slots.entries(project).find(entry => matchesQueuedExecutor(entry, f.task));
+  await waitFor(() => Boolean(pending()), "interrupted turn left a durable continuation");
+  assert.equal(pending()?.automaticContinuation, true);
+  assert.equal(f.recovery.reads, 0);
+  assert.equal(f.launched.length, 1);
+
+  settings.autoQueue.paused = false;
+  settings.autoMode = false;
+  f.runtime.scheduleAgentWork();
+  await wait(50);
+  assert.equal(f.launched.length, 1);
+  assert.ok(pending());
+  settings.autoMode = true;
+  settings.autoQueue.held.push(f.task.id);
+  f.runtime.scheduleAgentWork();
+  await wait(50);
+  assert.equal(f.launched.length, 1);
+  settings.autoQueue.held = [];
+  f.faults.start = "BOARD_BUSY";
+  f.faults.attempts = 1;
+  f.runtime.scheduleAgentWork();
+  await waitFor(() => f.faults.attempts === 0 && f.runtime.projectOperations.size === 0, "busy attempt released its slot");
+  assert.equal(f.launched.length, 1);
+  assert.ok(pending());
+
+  f.runtime.scheduleAgentWork();
+  await waitFor(() => f.runtime.activeAgents.has(project + "\0" + f.task.id), "dispatcher continued without owner action");
+  assert.equal(f.launched.length, 2);
+  assert.equal(f.launched[1].codexThreadId, previousThread);
+  assert.equal(f.launched[1].git.worktree, f.task.git?.worktree);
+  f.retryCompletion.resolve({ interrupted: true, reason: "Provider interrupted the continuation" });
+  await waitFor(() => f.runtime.projectOperations.size === 0, "second interruption released all operations");
+  assert.equal(f.task.status, "blocked");
+  assert.match(f.task.blocked!.reason, /Provider interrupted the continuation/);
+  assert.equal(pending(), undefined);
+});
+
+test("a reopened dispatcher checks missing work while preserving a neighboring request", async () => {
+  const project = "project";
+  const first = fixture("started", undefined, true);
+  const task = first.task;
+  task.status = "in_progress";
+  assert.equal((await first.runtime.launchTask(project, task.id)).ok, true);
+  // A block inside the turn clears the checkpoint. The same turn can then resume the card.
+  forgetExecutor(first.location(project), task.id);
+  const blocked = changeTask(task, "block", { reason: "Previous obstacle", condition: "Solve it" });
+  Object.assign(task, changeTask(blocked, "resume", { reason: "Obstacle resolved" }));
+  first.completion.resolve({ interrupted: true, reason: "Provider ended the old resumed turn" });
+  await waitFor(() => first.runtime.projectOperations.size === 0, "old dispatcher released its operations");
+  assert.equal(task.status, "in_progress");
+  assert.ok(!first.slots.entries(project).some(entry => entry.task === task.id));
+  assert.equal(await first.runtime.confirmProjectClose({ window: {} }, [{ project }]), true);
+
+  const neighbor = { ...task, id: "T-0002", status: "in_progress" as const };
+  deferExecutor(first.location(project), neighbor.id, { revision: neighbor.revision, restart: { threadId: nextThread, cwd: "neighbor" } });
+  neighbor.codexThreadId = nextThread;
+  runtimeTransaction(first.location(project), entries => {
+    const pending = entries.find(entry => entry.task === neighbor.id)!;
+    pending.routingRetryAt = Date.now() + 60_000;
+  });
+  const peer = fixture("started", undefined, true, first);
+  const reopened = fixture("started", undefined, true, first);
+  for (const window of [reopened, peer]) {
+    window.openBoard({ autoMode: true, taskLimits: { executor: 1 } });
+    window.subscriptions.get(project).board.tasks.push(neighbor);
+    window.recovery.reason = "The previous turn has no terminal record";
+  }
+  reopened.setSlotLimits({ executor: 1, reviewer: 1 });
+  reopened.slots.remember(project);
+  const occupied = reopened.slots.acquire(project, "executor", { executor: 1 })!;
+  const queues = () => reopened.slots.entries(project).filter(entry => entry.kind === "queue");
+  reopened.runtime.scheduleAgentWork();
+  peer.runtime.scheduleAgentWork();
+  await waitFor(() => queues().length === 2, "both tasks wait behind an occupied slot");
+  assert.equal(reopened.recovery.reads + peer.recovery.reads, 0);
+  for (const window of [reopened, peer]) {
+    const state = { project, board: window.subscriptions.get(project).board };
+    const waiting = window.runtime.waitingTasks(state, window.slots.entries(project));
+    assert.deepEqual(Array.from(waiting), [task.id, neighbor.id]);
+  }
+  const originalNeighbor = queues().find(entry => entry.task === neighbor.id);
+  occupied();
+  reopened.runtime.scheduleAgentWork();
+  peer.runtime.scheduleAgentWork();
+  const pending = () => queues().find(entry => entry.task === task.id);
+  await waitFor(() => Boolean(pending()?.turnRecovery?.reason), "unknown outcome is persisted for both windows");
+  assert.equal(reopened.recovery.reads + peer.recovery.reads, 1);
+  assert.equal(reopened.launched.length + peer.launched.length, 0);
+
+  runtimeTransaction(reopened.location(project), entries => {
+    entries.find(entry => entry.task === task.id)!.turnRecovery!.notBefore = 0;
+  });
+  for (const window of [reopened, peer]) {
+    window.recovery.reason = "";
+    window.runtime.scheduleAgentWork();
+  }
+  await waitFor(() => pending()?.confirmPreviousTurn === undefined, "old turn confirmed");
+  reopened.runtime.scheduleAgentWork();
+  peer.runtime.scheduleAgentWork();
+  await waitFor(() => reopened.runtime.activeAgents.size + peer.runtime.activeAgents.size === 1, "one live executor");
+  const owner = reopened.launched.length ? reopened : peer;
+  assert.equal(reopened.launched.length + peer.launched.length, 1);
+  assert.equal(owner.launched[0].codexThreadId, previousThread);
+  assert.equal(owner.launched[0].git.worktree, task.git?.worktree);
+  assert.deepEqual(queues().find(entry => entry.task === neighbor.id), originalNeighbor);
+  task.status = "review";
+  owner.completion.resolve(undefined);
+  await waitFor(() => owner.runtime.projectOperations.size === 0, "resumed attempt released its slot");
+  assert.ok(reopened.slots.entries(project).every(entry => entry.kind !== "slot"));
+});
+
+test("stopping a saved continuation prevents restoration, including during a late history reply", async () => {
+  const project = "project";
+  for (const pendingCheck of [false, true]) {
+    const f = fixture("started", undefined, true);
+    f.task.status = "in_progress";
+    const settings = { autoMode: true, autoQueue: { revision: 1, paused: !pendingCheck, order: [], held: [] } };
+    f.openBoard(settings);
+    const reply = Promise.withResolvers<void>();
+    f.recovery.wait = reply.promise;
+    if (pendingCheck) {
+      f.runtime.scheduleAgentWork();
+      await waitFor(() => f.recovery.reads === 1, "history read began");
+    } else {
+      assert.ok((await f.runtime.launchTask(project, f.task.id)).ok);
+      f.completion.resolve({ interrupted: true, reason: "Provider stopped" });
+      await waitFor(() => f.slots.entries(project).some(entry => matchesQueuedExecutor(entry, f.task)), "continuation queued");
+    }
+    const stop = f.runtime.stopChat(project, f.task.id);
+    reply.resolve();
+    assert.ok((await stop).ok);
+    assert.equal(f.task.status, "blocked");
+    assert.equal(f.task.blocked?.unconfirmedTurn === true, pendingCheck);
+    assert.equal(f.task.blocked?.executorStopped === true, !pendingCheck);
+    settings.autoQueue.paused = false;
+    f.runtime.scheduleAgentWork();
+    await wait(50);
+    assert.equal(f.launched.length, pendingCheck ? 0 : 1);
+    assert.ok(f.slots.entries(project).every(entry => entry.kind !== "queue" && entry.kind !== "slot"));
+  }
+});
+
+test("a connection loss preserves the exact old turn and an eventual launch refusal blocks the card", async () => {
+  const project = "project";
+  const f = fixture("started", undefined, true);
+  const task = f.task;
+  task.status = "in_progress";
+  const settings = { autoMode: true, autoQueue: { revision: 1, paused: true, order: [], held: [] } };
+  f.openBoard(settings);
+  assert.ok((await f.runtime.launchTask(project, task.id)).ok);
+  const previous = { threadId: previousThread, clientId: "old-message", turnId: "old-turn" };
+  runtimeTransaction(f.location(project), entries => {
+    entries.find(entry => entry.kind === "slot" && entry.task === task.id)!.turnRequest = previous;
+  });
+  f.completion.resolve({ unconfirmed: true, reason: "Provider connection closed" });
+  const pending = () => f.slots.entries(project).find(entry => matchesQueuedExecutor(entry, task));
+  await waitFor(() => Boolean(pending()?.confirmPreviousTurn), "old request is queued for confirmation");
+  assert.deepEqual(pending()?.turnRequest, previous);
+  assert.match(pending()?.turnRecovery?.reason ?? "", /Provider connection closed/);
+  assert.equal(f.launched.length, 1);
+
+  f.recovery.verdict = "crashed";
+  settings.autoQueue.paused = false;
+  f.runtime.scheduleAgentWork();
+  await waitFor(() => pending()?.confirmPreviousTurn === undefined && f.runtime.projectOperations.size === 0,
+    "resolved request no longer needs confirmation");
+  f.faults.start = "WORKTREE_MISSING";
+  f.faults.attempts = 1;
+  f.runtime.scheduleAgentWork();
+  await waitFor(() => task.status === "blocked" && f.runtime.projectOperations.size === 0,
+    "permanent refusal is recorded and releases its slot");
+  assert.match(task.blocked!.reason, /WORKTREE_MISSING: Isolated launch failure/);
+  assert.equal(f.launched.length, 1);
+  assert.equal(pending(), undefined);
+});
+
+test("a stop received while saving the terminal log suppresses the continuation", async () => {
+  const project = "project";
+  const f = fixture("started", undefined, true);
+  f.task.status = "in_progress";
+  f.openBoard({ autoMode: true });
+  assert.ok((await f.runtime.launchTask(project, f.task.id)).ok);
+  const saveLog = Promise.withResolvers<void>();
+  f.faults.logWait = saveLog.promise;
+  f.completion.resolve({ interrupted: true, reason: "Provider stopped" });
+  await waitFor(() => f.calls.some(call => call.args[0] === "run-log"), "terminal log write began");
+  const stop = f.runtime.stopChat(project, f.task.id);
+  saveLog.resolve();
+  assert.ok((await stop).ok);
+  await waitFor(() => f.runtime.projectOperations.size === 0, "old turn released its slot");
+  assert.equal(f.task.status, "blocked");
+  assert.equal(f.task.blocked?.executorStopped, true);
+  assert.equal(f.launched.length, 1);
+  assert.ok(f.slots.entries(project).every(entry => entry.kind !== "queue" && entry.kind !== "slot"));
 });
 
 test("a recovered turn keeps its result without starting another turn", async () => {
@@ -781,12 +1028,12 @@ test("closing a project leaves its tasks resumable during launch and execution",
 });
 
 test("closing a project during continuation does not turn the aborted launch into a blocker", async () => {
-  const f = fixture("closing-on-retry");
+  const f = fixture("closing-on-retry", undefined, true);
   f.task.status = "in_progress";
+  f.openBoard();
   assert.equal((await f.runtime.launchTask("project", f.task.id)).ok, true);
   f.completion.resolve(undefined);
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(f.launched.length, 2);
+  await waitFor(() => f.launched.length === 2, "follow-up entered provider launch");
   assert.equal(await f.runtime.confirmProjectClose({ window: {} }, [{ project: "project" }]), true);
   assert.equal(f.task.status, "in_progress");
   assert.equal(f.task.codexThreadId, previousThread);

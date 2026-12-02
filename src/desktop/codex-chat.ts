@@ -991,7 +991,7 @@ export function readManagerTurn(profile: string, project: string, reference: { t
     undefined, signal ? AbortSignal.any([signal, timeout]) : timeout, { providerTools: false });
 }
 
-export function readExecutorRecovery(profile: string, project: string, reference: TurnReference,
+export function readExecutorRecovery(profile: string, project: string, reference: TurnReference | { threadId: string },
   signal: AbortSignal, observeRollout: (evidence: RolloutEvidence) => void, allowCrashRecovery: boolean) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
   return withServer(profile, project,
