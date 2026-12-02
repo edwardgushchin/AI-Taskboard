@@ -125,6 +125,7 @@
   "worklog.migration_incomplete": "La migration de Worklog est incomplète. L’historique vérifié est disponible. Vérifiez {source}. {message}",
   "worklog.migration_filename": "Le nom du fichier Worklog n’est pas reconnu.",
   "worklog.migration_format": "Le fichier ne correspond à aucun format Worklog pris en charge.",
+  "worklog.migration_boundary": "Les marqueurs Worklog n’ont pas tous pu être associés à une entrée sans ambiguïté. Le fichier source a été conservé.",
   "worklog.migration_checksum": "La somme de contrôle de la copie diffère du SHA-256 indiqué dans son nom.",
   "worklog.migration_conflict": "La date ou le texte de l’entrée {id} diffère.",
   "worklog.migration_failed": "Une étape de la migration a échoué. Rouvrez le tableau pour réessayer.",

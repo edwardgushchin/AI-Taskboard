@@ -125,6 +125,7 @@
   "worklog.migration_incomplete": "La migración de Worklog no ha terminado. El historial verificado está disponible. Revisa {source}. {message}",
   "worklog.migration_filename": "No se reconoce el nombre del archivo de Worklog.",
   "worklog.migration_format": "El archivo no coincide con un formato de Worklog compatible.",
+  "worklog.migration_boundary": "No se pudieron asociar todos los marcadores de Worklog con sus entradas de forma inequívoca. Se conservó el archivo de origen.",
   "worklog.migration_checksum": "La copia de seguridad no coincide con el SHA-256 de su nombre.",
   "worklog.migration_conflict": "La fecha o el texto de la entrada {id} difieren.",
   "worklog.migration_failed": "Falló un paso de la migración. Vuelve a abrir el tablero para reintentar.",

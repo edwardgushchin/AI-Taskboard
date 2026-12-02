@@ -3718,45 +3718,85 @@ test("watch streams compact cards and sees new messages without a revision chang
   }
 });
 
+test("watch usage stamp changes only for inputs to project statistics", { timeout: 45_000 }, async t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const child = spawn(process.execPath, commandArgs(root, ["watch", "--compact"]), {
+    env, stdio: ["ignore", "pipe", "ignore"], windowsHide: true,
+  });
+  const closed = once(child, "close");
+  const reader = createInterface({ input: child.stdout });
+  t.signal.addEventListener("abort", () => child.kill(), { once: true });
+  const lines = reader[Symbol.asyncIterator]();
+  const frame = async () => {
+    const { value } = await lines.next();
+    assert.ok(value, "watch exited before sending a snapshot");
+    return JSON.parse(value).data;
+  };
+  try {
+    const initial = await frame();
+    cli(root, ["settings"], { showCardPreviews: false });
+    assert.equal((await frame()).cardUsageStamp, initial.cardUsageStamp);
+    const task = cli(root, ["create"], { title: "Card without a token report" });
+    const added = await frame();
+    assert.notEqual(added.cardUsageStamp, initial.cardUsageStamp);
+    cli(root, ["update", task.id], { revision: task.revision, title: "Different card title" });
+    assert.equal((await frame()).cardUsageStamp, added.cardUsageStamp);
+    cli(root, ["token-usage", task.id], {
+      id: "usage", sequence: 1, records: [{ threadId: "thread", turnId: "turn", model: null, incomplete: true,
+        totalTokens: 7, inputTokens: 7, outputTokens: 0, cachedInputTokens: null, cacheWriteInputTokens: null, reasoningOutputTokens: null }],
+    });
+    const reported = await frame();
+    assert.notEqual(reported.cardUsageStamp, added.cardUsageStamp);
+    cli(root, ["settings"], { name: "Renamed project" });
+    assert.notEqual((await frame()).cardUsageStamp, reported.cardUsageStamp);
+  } finally {
+    reader.close();
+    child.kill();
+    await closed;
+  }
+});
+
 test("Git publication state and safe push are independent of tracking counts", async t => {
   const root = fixture(t, true);
   cli(root, ["init"]);
   const { boardGitInfo } = await import(new URL("../src/cli/repository.ts?git-info", import.meta.url).href);
   const info = () => boardGitInfo(locateBoard(root));
   const head = git(root, "rev-parse", "HEAD");
-  assert.deepEqual(info().remotes, []);
-  assert.equal(boardGitInfo({ ...locateBoard(root), root: join(root, "missing") }).gitError, true);
+  assert.deepEqual((await info()).remotes, []);
+  assert.equal((await boardGitInfo({ ...locateBoard(root), root: join(root, "missing") })).gitError, true);
   const remote = fixture(t);
   git(remote, "init", "--bare");
   git(root, "remote", "add", "origin", remote);
-  assert.equal(info().githubRepository, undefined);
-  assert.equal(info().tracking, undefined);
-  assert.deepEqual(info().pushTarget, { remote: "origin", remoteRef: "refs/heads/main" });
-  cli(root, ["git", "push"], { branch: "main", head });
+  assert.equal((await info()).githubRepository, undefined);
+  assert.equal((await info()).tracking, undefined);
+  assert.deepEqual((await info()).pushTarget, { remote: "origin", remoteRef: "refs/heads/main" });
+  const pushed = cli(root, ["git", "push"], { branch: "main", head });
+  assert.equal(pushed.gitInfo.head, head);
   assert.equal(git(remote, "rev-parse", "refs/heads/main"), head);
-  assert.equal(info().upstream, "refs/heads/main");
+  assert.equal((await info()).upstream, "refs/heads/main");
   assert.equal(git(root, "config", "branch.main.remote"), "origin");
   git(root, "branch", "--set-upstream-to", "origin/main");
-  assert.deepEqual(info().tracking, { ahead: 0, behind: 0 });
+  assert.deepEqual((await info()).tracking, { ahead: 0, behind: 0 });
   git(root, "commit", "--allow-empty", "-m", "Local advance");
-  assert.deepEqual(info().tracking, { ahead: 1, behind: 0 });
+  assert.deepEqual((await info()).tracking, { ahead: 1, behind: 0 });
   cli(root, ["git", "push"], { branch: "main", head }, "STALE_REPOSITORY");
   git(root, "update-ref", "-d", "refs/remotes/origin/main");
-  assert.equal(info().trackingError, true);
-  assert.ok(info().pushTarget);
+  assert.equal((await info()).trackingError, true);
+  assert.ok((await info()).pushTarget);
   git(root, "config", "--unset", "branch.main.merge");
-  assert.equal(info().pushError, "destination");
+  assert.equal((await info()).pushError, "destination");
   cli(root, ["git", "push"], { branch: "main", head: git(root, "rev-parse", "HEAD") }, "GIT_REMOTE_REQUIRED");
   git(root, "remote", "set-url", "origin", "https://github.com/example/published.git");
-  assert.equal(info().githubRepository, "example/published");
+  assert.equal((await info()).githubRepository, "example/published");
   cli(root, ["git", "publish"], { branch: "main", head: git(root, "rev-parse", "HEAD"), name: "duplicate", visibility: "private" }, "REMOTE_EXISTS");
   git(root, "switch", "--detach");
-  assert.equal(info().branch, undefined);
-  assert.equal(info().pushTarget, undefined);
+  assert.equal((await info()).branch, undefined);
+  assert.equal((await info()).pushTarget, undefined);
   git(root, "switch", "--orphan", "unborn");
-  assert.equal(info().branch, "unborn");
-  assert.equal(info().head, undefined);
-  assert.equal(info().pushTarget, undefined);
+  assert.equal((await info()).branch, "unborn");
+  assert.equal((await info()).head, undefined);
+  assert.equal((await info()).pushTarget, undefined);
 });
 
 test("watch reports Git tracking counts when only the upstream reference moves", { timeout: 20000 }, async t => {

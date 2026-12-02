@@ -1,4 +1,5 @@
 import { beginBoardOperation } from "../desktop/board-worklog.ts";
+import { legacyDraftTurn } from "./legacy-draft-discussion.ts";
 import { captureFileLink, isFileLink, snapshotFileLink, verifyFileLink } from "./attachment-links.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { readdirSync, realpathSync, rmdirSync, statSync, writeFileSync } from "node:fs";
@@ -55,23 +56,49 @@ function closedAt(task: Task): string | undefined {
 }
 
 function openArchive(store: BoardStore, id: string, link: ArchiveLink): ArchivedTask {
-  try {
+  return withArchiveError(id, () => {
     const data = readBinary(archivePath(store, link));
-    const zipped = link.path.endsWith(".zip");
-    const card = zipped
-      ? unzipSync(data, { filter: entry => entry.name === "task.json" && entry.originalSize <= maxCard })["task.json"]
-      : gunzipSync(data, { maxOutputLength: maxCard });
-    if (!card) throw new Error("Archive has no readable task.json.");
-    const bytes = Buffer.from(card);
-    const task = validateCard(JSON.parse(bytes.toString("utf8")), id);
-    const closure = closedAt(task) ?? (task.status === "cancelled" ? task.updatedAt : undefined);
-    if (task.status !== link.status || task.title !== link.title || closure !== link.closedAt ||
-        (link.tags !== undefined && JSON.stringify(link.tags) !== JSON.stringify(task.tags)) ||
-        zipped !== (task.attachments.length > 0) ||
-        task.attachments.reduce((total, entry) => total + (entry.link ? 0 : entry.bytes), 0) > maxAttachmentBytes) {
-      throw new Error("The archived card differs from the archive index.");
+    const zip = link.path.endsWith(".zip") ? data : undefined;
+    const card = zip ? extractZipCard(zip) : gunzipSync(data, { maxOutputLength: maxCard });
+    return { task: validateArchivedCard(card, id, link), card, zip };
+  });
+}
+
+export function captureArchivedCard(store: BoardStore, id: string): () => Task {
+  const link = store.index.archive[id];
+  return withArchiveError(id, () => {
+    const data = readBinary(archivePath(store, link));
+    // Keep only task.json from ZIP archives, which can contain large attachments.
+    if (link.path.endsWith(".zip")) {
+      const card = extractZipCard(data);
+      return () => withArchiveError(id, () => validateArchivedCard(card, id, link));
     }
-    return { task, card: bytes, zip: zipped ? data : undefined };
+    return () => withArchiveError(id, () => validateArchivedCard(
+      gunzipSync(data, { maxOutputLength: maxCard }), id, link));
+  });
+}
+
+function extractZipCard(data: Buffer): Buffer {
+  const card = unzipSync(data, { filter: entry => entry.name === "task.json" && entry.originalSize <= maxCard })["task.json"];
+  if (!card) throw new Error("Archive has no readable task.json.");
+  return Buffer.from(card);
+}
+
+function validateArchivedCard(card: Buffer, id: string, link: ArchiveLink): Task {
+  const task = validateCard(JSON.parse(card.toString("utf8")), id);
+  const closure = closedAt(task) ?? (task.status === "cancelled" ? task.updatedAt : undefined);
+  if (task.status !== link.status || task.title !== link.title || closure !== link.closedAt ||
+      (link.tags !== undefined && JSON.stringify(link.tags) !== JSON.stringify(task.tags)) ||
+      link.path.endsWith(".zip") !== (task.attachments.length > 0) ||
+      task.attachments.reduce((total, entry) => total + (entry.link ? 0 : entry.bytes), 0) > maxAttachmentBytes) {
+    throw new Error("The archived card differs from the archive index.");
+  }
+  return task;
+}
+
+function withArchiveError<T>(id: string, read: () => T): T {
+  try {
+    return read();
   } catch (error) {
     throw new TaskboardError("ARCHIVE_CORRUPT", "Could not read the archive for " + id + ".", {
       cause: (error as Error).message,
@@ -248,15 +275,30 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
   const pendingManagerReply = task.draftDiscussion?.managerReply;
   const managerReply = draftDiscussion && input.managerReply !== undefined
     ? number(input.managerReply, "managerReply") : undefined;
+  let draftRevision: number | undefined;
   if (draftDiscussion) {
-    if (actor !== "agent" || task.status !== "draft" || task.draftDiscussion?.phase !== "running") {
+    const state = task.draftDiscussion;
+    const recovery = state?.phase === "recovering" ? state.request : undefined;
+    const recovered = recovery && input.draftRequestId === recovery.clientId;
+    const legacy = state?.phase === "recovering" && state.legacyTurn && input.legacyDraftTurnId !== undefined
+      ? legacyDraftTurn(task) : undefined;
+    const recoveredLegacy = legacy && input.legacyDraftTurnId === legacy.turnId &&
+      input.legacyDraftThreadId === legacy.threadId && managerReply === pendingManagerReply;
+    if (actor !== "agent" || task.status !== "draft" || task.closedAt ||
+        (state?.phase !== "running" && !recovered && !recoveredLegacy)) {
       throw new TaskboardError("CHAT_CHANGED", "The draft discussion is no longer awaiting a reply.");
     }
-    const revision = number(input.revision, "revision");
-    if (revision < task.revision) {
+    if (recovered && (input.revision !== recovery.revision || managerReply !== recovery.managerReply)) {
+      throw new TaskboardError("CHAT_CHANGED", "The saved draft discussion request changed.");
+    }
+    // Entering recovery records one transition after the original request.
+    draftRevision = recovered ? recovery.revision + 1 : number(input.revision, "revision");
+    if (draftRevision < task.revision) {
       // Discard the answer and requeue under the same board lock.
       return store.save(record({
-        ...task, draftConfirmed: false, draftDiscussion: { phase: "queued", managerReply: pendingManagerReply },
+        ...task, draftConfirmed: false, draftDiscussion: {
+          phase: "queued", managerReply: pendingManagerReply, readOnlyReplay: state?.readOnlyReplay,
+        },
       }, "draft-discussion-queued", "agent"));
     }
     if (managerReply !== undefined && (managerReply > (pendingManagerReply ?? 0) ||
@@ -278,6 +320,11 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
     throw new TaskboardError("INVALID_INPUT", "Only an agent reply can set a boolean awaitingAnswer state.");
   }
   const awaitingOwnerAnswer = input.awaitingOwnerAnswer;
+  const dialogueAudience = input.dialogueAudience;
+  if (dialogueAudience !== undefined &&
+      (actor !== "agent" || (dialogueAudience !== "owner" && dialogueAudience !== "manager"))) {
+    throw new TaskboardError("INVALID_INPUT", "Only an agent reply can set a dialogue audience.");
+  }
   if (awaitingOwnerAnswer !== undefined &&
       (typeof awaitingOwnerAnswer !== "boolean" || typeof input.awaitingAnswer !== "boolean" ||
         (awaitingOwnerAnswer && !input.awaitingAnswer))) {
@@ -319,13 +366,15 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
   }
   if (!queuedDuringReply) {
     const revisableDraftReply = !draftDiscussion && actor === "agent" && task.status === "draft" && input.awaitingAnswer === false;
-    requireRevision(task, input.revision, draftDiscussion || revisableDraftReply || awaitingExpertPlan === true);
+    requireRevision(task, draftRevision ?? input.revision, draftDiscussion || revisableDraftReply || awaitingExpertPlan === true);
   }
   if (awaitingExpertPlan && !task.expertPlanReview) {
     throw new TaskboardError("CHAT_CHANGED", "The expert plan no longer awaits reassessment.");
   }
   const requiresChoice = managerReply !== undefined && task.history[managerReply - 1].draftDependencyRequiresChoice;
   const awaitingAnswer = requiresChoice ? true : input.awaitingAnswer;
+  const waitsForOwner = requiresChoice ? true : awaitingOwnerAnswer;
+  const savedAudience = waitsForOwner ? "owner" : dialogueAudience;
   const draftReply = actor === "agent" && task.status === "draft" && typeof awaitingAnswer === "boolean";
   const confirmsDraft = awaitingAnswer === false && (draftDiscussion || input.confirmsDraft === true);
   const usage = actor === "agent" && input.usage !== undefined ? object(input.usage) : undefined;
@@ -353,13 +402,15 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
       // Keep the proof for an unchanged brief while awaiting the outcome of the dialogue.
       current.draftConfirmed = current.draftConfirmed === true || hasDraftConfirmation(current);
       current.awaitingAnswer = task.awaitingAnswer === true ? true : undefined;
-      if (pendingManagerReply === undefined && task.draftDiscussion?.phase !== "failed") {
+      if (pendingManagerReply === undefined && task.draftDiscussion?.phase !== "failed" &&
+          task.draftDiscussion?.phase !== "recovering" &&
+          !(task.draftDiscussion?.phase === "running" && task.draftDiscussion.request)) {
         current.draftDiscussion = undefined;
       }
     }
     if (typeof awaitingAnswer === "boolean") {
       current.awaitingAnswer = awaitingAnswer;
-      current.awaitingOwnerAnswer = requiresChoice ? true : awaitingOwnerAnswer;
+      current.awaitingOwnerAnswer = waitsForOwner;
     }
     if (draftReply) {
       if (current.expertPlanReview && (awaitingExpertPlan || current.expertPlanReview.awaitingDraftDiscussion)) {
@@ -372,15 +423,19 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
           ? undefined : { phase: "queued", managerReply: pendingManagerReply };
         if (managerReply !== undefined) current.draftManagerReplyThrough = managerReply;
       } else if (pendingManagerReply === undefined && input.revision !== undefined &&
-          (confirmsDraft || input.awaitingAnswer === true) && current.draftDiscussion?.phase !== "running") {
+          (confirmsDraft || input.awaitingAnswer === true) && current.draftDiscussion?.phase !== "running" &&
+          current.draftDiscussion?.phase !== "recovering") {
         current.draftDiscussion = undefined;
       }
     }
     const updated = record(current, "chat", actor, task.status, message);
     const event = updated.history.at(-1)!;
-    if (awaitingOwnerAnswer || requiresChoice) event.ownerQuestion = true;
+    if (waitsForOwner) {
+      event.ownerQuestion = true;
+    }
     event.chat = {
       ...chat,
+      ...(savedAudience !== undefined ? { dialogueAudience: savedAudience } : {}),
       ...(actor === "user" || attachments.length ? { files: attachments.map(attachment => attachment.file) } : {}),
     };
     if (typeof at === "string") event.at = at;

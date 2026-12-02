@@ -16,7 +16,7 @@ import { reviewSkillActionIssue } from "../src/cli/expert-team.ts";
 const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), "utf8");
 const parsed = ts.createSourceFile("main.ts", source, ts.ScriptTarget.Latest, true);
 const dispatcherFunctions = ["autoBoardState", "scheduleAutoBoard", "nextDeferredExecutor",
-  "launchDeferredExecutor", "resumeDeferredBoardGoal"];
+  "launchDeferredExecutor", "resumeWaitingBoardGoal"];
 const dispatcherState = ["autoBoards", "managerNoticeKey", "planNoticeKey", "expertReassessmentRetryDelay"];
 const code = parsed.statements.filter(node => ts.isFunctionDeclaration(node) &&
   dispatcherFunctions.includes(node.name?.text ?? "") ||
@@ -34,7 +34,8 @@ function fixture(mode = "human") {
   const managers = new Map<string, any>(), dialogues = new Map<string, any>();
   const busy = new Map<string, () => void>();
   const launches: string[] = [], accepted: string[] = [], reviews: string[] = [], notices: any[] = [], calls: string[][] = [], errors: string[] = [];
-  let afterLaunch: (() => void) | undefined, beforeAccept: (() => void) | undefined, afterReviewRead: (() => void) | undefined, launchError: string | undefined;
+  let afterLaunch: (() => void) | undefined, beforeAccept: ((id: string) => string | void) | undefined;
+  let afterReviewRead: (() => string | void) | undefined, launchError: string | undefined;
   let noticeError: string | undefined;
   let milestonesError: string | undefined;
   let budgetWaiting = false;
@@ -84,13 +85,15 @@ function fixture(mode = "human") {
         return { ok: true, data: { repository: "owner/repo", milestones: [{ number: 1, due_on: "2026-11-20T00:00:00Z" }] } };
       }
       if (args[0] === "review") {
-        afterReviewRead?.();
+        const error = afterReviewRead?.();
+        if (error) return fail(error);
         return { ok: true, data: { revision: task.revision, targetHead: "target", stale: false,
         reviewMode: taskReviewMode(task, board.settings), reviewModeVersion: taskReviewModeVersion(task, board.settings),
         reviewerApproval: { targetHead: task.approvalTarget ?? "target" } } };
       }
       if (args[0] === "accept") {
-        beforeAccept?.();
+        const error = beforeAccept?.(task.id);
+        if (error) return fail(error);
         if (!board.settings.autoMode || board.settings.reviewMode !== "reviewer") return fail("AUTO_MODE_DISABLED");
         assert.equal(input.actor, "manager"); assert.equal(input.autoMode, true);
         accepted.push(task.id); task.status = "done";
@@ -141,8 +144,9 @@ function fixture(mode = "human") {
     setMilestonesError: (code?: string) => { milestonesError = code; },
     expireMilestones: () => { runtime.autoBoards.get(watch).milestonesAt = 0; },
     waitForBudget: (value: boolean) => { budgetWaiting = value; },
-    afterLaunch: (callback: () => void) => { afterLaunch = callback; }, beforeAccept: (callback: () => void) => { beforeAccept = callback; },
-    afterReviewRead: (callback: () => void) => { afterReviewRead = callback; },
+    afterLaunch: (callback: () => void) => { afterLaunch = callback; },
+    beforeAccept: (callback: (id: string) => string | void) => { beforeAccept = callback; },
+    afterReviewRead: (callback: () => string | void) => { afterReviewRead = callback; },
     failLaunch: (code: string) => { launchError = code; } };
 }
 
@@ -205,8 +209,10 @@ test("a budget-deferred native goal wakes with auto mode off and respects an own
   const launched: string[] = [];
   let budgetWaiting = true;
   let deferred = true;
-  const resume = runInNewContext(stripTypeScriptTypes(code) + "\nresumeDeferredBoardGoal", {
+  const resume = runInNewContext(stripTypeScriptTypes(code) + "\nresumeWaitingBoardGoal", {
     applicationUpdates: { installing: false },
+    quitPending: false,
+    windowStates: new Map(),
     quotaWait: undefined,
     closingProjects: new Set(),
     isManual: () => false,
@@ -217,8 +223,8 @@ test("a budget-deferred native goal wakes with auto mode off and respects an own
     boardThreadPath: () => "binding",
     readBoardThread: () => ({ budgetDeferred: deferred, goal }),
     boardBudgetFailure: () => budgetWaiting ? {} : undefined,
-    resumeBoardGoal: (_sender: unknown, _board: unknown, objective: string, expectedDeferred: boolean) => {
-      assert.equal(expectedDeferred, true);
+    resumeBoardGoal: (_sender: unknown, _board: unknown, objective: string, automatic: string) => {
+      assert.equal(automatic, "budget");
       launched.push(objective);
       resumes.set("project", true);
     },
@@ -506,6 +512,44 @@ test("queue pause preserves reviewer-mode integration while preventing fresh dis
   f.board.settings.autoQueue.paused = false;
   await f.tick();
   assert.deepEqual(f.launches, ["T-0002"]);
+});
+
+test("automatic acceptance retries a busy review read on the next dispatch pass", async () => {
+  const f = fixture("reviewer");
+  f.add("T-0001", { status: "review", reviewApproved: true });
+  f.afterReviewRead(() => "BOARD_BUSY");
+  await f.tick();
+  assert.deepEqual(f.accepted, []);
+  assert.equal(f.calls.filter(([command]) => command === "review").length, 1);
+
+  f.afterReviewRead(() => {});
+  await f.tick();
+  assert.deepEqual(f.accepted, ["T-0001"]);
+  assert.equal(f.calls.filter(([command]) => command === "review").length, 2);
+  assert.deepEqual(f.errors, []);
+});
+
+test("a moving target defers the affected acceptance without delaying other cards", async () => {
+  const f = fixture("reviewer");
+  f.add("T-0001", { status: "review", reviewApproved: true });
+  f.add("T-0002", { status: "review", reviewApproved: true });
+  let moved = false;
+  f.beforeAccept(id => {
+    if (id !== "T-0001" || moved) return;
+    moved = true;
+    f.board.tasks[0].approvalTarget = f.board.tasks[0].reviewApprovalTargetHead = "old-target";
+    return "TARGET_CHANGED";
+  });
+  await f.tick();
+  assert.deepEqual(f.accepted, ["T-0002"]);
+  assert.deepEqual(f.reviews, []);
+  assert.equal(f.calls.filter(([command, id]) => command === "review" && id === "T-0001").length, 1);
+
+  await f.tick();
+  await f.tick();
+  assert.deepEqual(f.reviews, ["T-0001"]);
+  assert.deepEqual(f.accepted, ["T-0002", "T-0001"]);
+  assert.deepEqual(f.errors, []);
 });
 
 test("a review-mode change during integration leaves the submission for the human", async () => {

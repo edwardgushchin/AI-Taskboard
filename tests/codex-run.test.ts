@@ -10,14 +10,14 @@ import { once } from "node:events";
 import { syncBuiltinESMExports } from "node:module";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, parse } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { startCodexRun, writeProbeTimeoutCode } from "../src/desktop/codex-run.ts";
-import { checkExecutorSpace, createExecutorTemp, executorSpaceError, executorTempRoots, recoverExecutorTemps } from "../src/desktop/executor-temp.ts";
+import { checkExecutorSpace, createExecutorTemp, executorSpaceError, executorTempRoots, recoverExecutorTemps, recoverExecutorTempsOnStartup } from "../src/desktop/executor-temp.ts";
 import { confirmExecutorTurn } from "../src/desktop/codex-queued-turn.ts";
 import { readExecutorRecovery } from "../src/desktop/codex-chat.ts";
 import { executorFullAccess, setCodexExecutable } from "../src/desktop/codex.ts";
@@ -375,7 +375,10 @@ test("Windows executor temp recovery waits for the job, preserves ownership boun
     }
     writeFileSync(recordPath, original);
 
-    const locked = join(crashed.folder, "fixture");
+    const nested = join(crashed.folder, "build", "win-unpacked", "resources", "package", "payload");
+    mkdirSync(nested, { recursive: true });
+    const locked = join(nested, "app.asar");
+    writeFileSync(locked, fixture);
     const ready = join(current, "lock-ready");
     const locker = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `
       $file = [IO.File]::Open($env:TASKBOARD_LOCK_PATH, 'Open', 'Read', 'None')
@@ -387,12 +390,15 @@ test("Windows executor temp recovery waits for the job, preserves ownership boun
       }
     `], { windowsHide: true, env: { ...process.env, TASKBOARD_LOCK_PATH: locked, TASKBOARD_LOCK_READY: ready } });
     const lockExit = once(locker, "close");
+    let blockedRecovery: ReturnType<typeof recoverExecutorTemps> | undefined;
     try {
       await waitForFixture(() => existsSync(ready));
       const messages: unknown[][] = [];
       const warn = t.mock.method(console, "warn", (...args: unknown[]) => { messages.push(args); });
       try {
-        const blocked = await recoverExecutorTemps(roots);
+        blockedRecovery = recoverExecutorTemps(roots);
+        const blocked = await Promise.race([blockedRecovery, delay(10_000, undefined, { ref: false })]);
+        assert.ok(blocked, "one locked file must not stall startup recovery for other directories");
         assert.deepEqual(blocked.retry, [crashed.folder]);
         assert.ok(messages.some(args => args.includes(crashed.folder) && args.some(value => String(value).includes(locked))));
       } finally {
@@ -403,6 +409,7 @@ test("Windows executor temp recovery waits for the job, preserves ownership boun
     } finally {
       locker.stdin.end("\n");
       assert.equal((await lockExit)[0], 0);
+      await blockedRecovery;
     }
 
     const sid = execFileSync("whoami.exe", ["/user", "/fo", "csv", "/nh"], {
@@ -414,12 +421,29 @@ test("Windows executor temp recovery waits for the job, preserves ownership boun
     const restricted = join(protectedFolder, "protected.txt");
     writeFileSync(restricted, privateData);
     const flags = { windowsHide: true, stdio: "ignore" } as const;
+    const report = join(current, "startup-recovery.json");
+    let nextSweep: (() => void) | undefined;
+    const nativeTimeout = setTimeout;
+    const timer = t.mock.method(globalThis, "setTimeout", (callback: () => void, ms: number) => {
+      if (ms < 35_000) return nativeTimeout(callback, ms);
+      assert.equal(nextSweep, undefined);
+      nextSweep = callback;
+      return { unref() {} };
+    });
+    function advanceSweep() {
+      const sweep = nextSweep;
+      assert.ok(sweep, "startup cleanup must reschedule an outstanding path");
+      nextSweep = undefined;
+      sweep();
+    }
     execFileSync("icacls.exe", [protectedFolder, "/deny", "*" + sid + ":(D,DC)"], flags);
     try {
       execFileSync("icacls.exe", [restricted, "/deny", "*" + sid + ":(D)"], flags);
       try {
-        const denied = await recoverExecutorTemps(roots);
-        assert.deepEqual(denied.retry, [crashed.folder]);
+        await recoverExecutorTempsOnStartup(report, [legacy]);
+        assert.deepEqual(JSON.parse(readFileSync(report, "utf8")).retry, [crashed.folder]);
+        advanceSweep();
+        await waitForFixture(() => Boolean(nextSweep));
       } finally {
         execFileSync("icacls.exe", [restricted, "/remove:d", "*" + sid], flags);
       }
@@ -427,8 +451,15 @@ test("Windows executor temp recovery waits for the job, preserves ownership boun
       execFileSync("icacls.exe", [protectedFolder, "/remove:d", "*" + sid], flags);
     }
     assert.equal(hash(readFileSync(restricted)), hash(privateData));
+    advanceSweep();
+    await waitForFixture(() => {
+      try { return JSON.parse(readFileSync(report, "utf8")).removed.includes(crashed.folder); }
+      catch { return false; }
+    });
+    assert.equal(nextSweep, undefined);
+    timer.mock.restore();
     const restarted = await recoverExecutorTemps(roots);
-    assert.deepEqual(restarted.removed, [crashed.folder]);
+    assert.deepEqual(restarted.removed, []);
     assert.deepEqual(new Set(restarted.inventory), new Set([live.folder, unknown, unknownLink]));
     assert.equal(gone(live.providerPid) || gone(live.descendantPid), false);
     assert.equal(hash(readFileSync(join(live.folder, "fixture"))), hash(fixture));
@@ -441,7 +472,17 @@ test("Windows executor temp recovery waits for the job, preserves ownership boun
     await live.closed;
     await waitForFixture(() => gone(live.providerPid) && gone(live.descendantPid));
     assert.match(readFileSync(live.folder + ".owner", "utf8").slice(512), / A\n/);
-    assert.deepEqual((await recoverExecutorTemps(roots)).removed, [live.folder]);
+    // A build can leave Electron archives behind. Exercise the real Electron filesystem shim.
+    const electron = fileURLToPath(new URL("../node_modules/electron/dist/electron.exe", import.meta.url));
+    const archive = fileURLToPath(new URL("../node_modules/electron/dist/resources/default_app.asar", import.meta.url));
+    copyFileSync(archive, join(live.folder, "app.asar"));
+    const script = `import { recoverExecutorTemps } from ${JSON.stringify(module)};
+      const result = await recoverExecutorTemps(process.argv.slice(1));
+      console.log(JSON.stringify(result));`;
+    const output = execFileSync(electron, ["--disable-warning=ExperimentalWarning", "--input-type=module", "-e", script, ...roots], {
+      encoding: "utf8", windowsHide: true, timeout: 15_000, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+    });
+    assert.deepEqual(JSON.parse(output).removed, [live.folder]);
     assert.equal(readdirSync(current).some(name => name.startsWith("ai-taskboard-executor-temp-")), false);
     assert.deepEqual(new Set(readdirSync(legacy)), new Set([parse(unknown).base, parse(unknownLink).base]));
     t.diagnostic(JSON.stringify({

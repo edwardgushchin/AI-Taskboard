@@ -125,6 +125,7 @@
   "worklog.migration_incomplete": "Die Worklog-Migration ist noch nicht abgeschlossen. Der überprüfte Verlauf ist verfügbar. Prüfen Sie {source}. {message}",
   "worklog.migration_filename": "Der Worklog-Dateiname wurde nicht erkannt.",
   "worklog.migration_format": "Die Datei entspricht keinem unterstützten Worklog-Format.",
+  "worklog.migration_boundary": "Die Worklog-Marker konnten den Einträgen nicht eindeutig zugeordnet werden. Die Quelldatei wurde beibehalten.",
   "worklog.migration_checksum": "Die Prüfsumme der Sicherung stimmt nicht mit dem SHA-256-Wert im Dateinamen überein.",
   "worklog.migration_conflict": "Das Datum oder der Text von Eintrag {id} weicht ab.",
   "worklog.migration_failed": "Ein Migrationsschritt ist fehlgeschlagen. Öffnen Sie das Board erneut, um die Migration zu wiederholen.",

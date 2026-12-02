@@ -151,7 +151,9 @@ export interface TaskEvent {
   attachment?: string;
   from?: TaskState;
   to?: TaskState;
-  chat?: ChatSettings & { files?: string[]; usage?: ChatUsage; commentary?: string[]; requestId?: string };
+  chat?: ChatSettings & {
+    files?: string[]; usage?: ChatUsage; commentary?: string[]; requestId?: string; dialogueAudience?: "owner" | "manager";
+  };
   previousCodexThreadId?: string;
   runThreadId?: string;
   run?: RunActivity[];
@@ -234,12 +236,30 @@ export interface ExpertPhase {
 
 export type ArtifactKind = "png" | "text";
 
+export interface DraftDiscussionRequest {
+  inputSnapshot?: true;
+  threadId: string;
+  clientId: string;
+  turnId?: string;
+  revision: number;
+  managerReply?: number;
+  model: string;
+  effort: string;
+}
+
+export type DraftDiscussion = (
+  { phase: "queued" } |
+  { phase: "running"; checkpoints?: true; request?: DraftDiscussionRequest } |
+  { phase: "recovering"; reason: string; request?: DraftDiscussionRequest; legacyTurn?: true } |
+  { phase: "failed"; reason: string }
+) & { managerReply?: number; readOnlyReplay?: true };
+
 export interface Task {
   awaitingAnswer?: boolean;
   awaitingOwnerAnswer?: boolean;
   draftConfirmed?: boolean;
   reviewModeOverride?: { mode: ReviewMode; version: number };
-  draftDiscussion?: ({ phase: "queued" | "running" } | { phase: "failed"; reason: string }) & { managerReply?: number };
+  draftDiscussion?: DraftDiscussion;
   pendingLimitChat?: number[];
   limitChatContinuation?: { index: number; threadId: string };
   draftManagerReplyThrough?: number;
@@ -466,9 +486,10 @@ export function invalidateDraftDiscussion(task: Task): Task {
     ...task,
     draftConfirmed: false,
     awaitingAnswer: task.awaitingAnswer === true ? true : undefined,
-    draftDiscussion: task.draftDiscussion?.phase === "running"
+    draftDiscussion: task.draftDiscussion?.phase === "running" || task.draftDiscussion?.phase === "recovering"
       ? task.draftDiscussion
-      : { phase: "queued", managerReply: task.draftDiscussion?.managerReply },
+      : { phase: "queued", managerReply: task.draftDiscussion?.managerReply,
+        readOnlyReplay: task.draftDiscussion?.readOnlyReplay },
   };
 }
 

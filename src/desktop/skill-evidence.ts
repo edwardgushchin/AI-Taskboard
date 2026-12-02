@@ -53,6 +53,8 @@ export function skillEvidence(project: string, phase: "work" | "review", session
   const observe = (event: RpcMessage, leadId: string) => {
     const data = event.params as { threadId?: string; item?: EvidenceItem } | undefined;
     if (!data?.threadId || !data.item?.id || !["item/started", "item/completed"].includes(event.method ?? "")) return;
+    if (data.item.type === "agentMessage" && (event.method !== "item/completed" ||
+        data.threadId === leadId || data.item.phase === "commentary")) return;
     const { id, type, status, command, exitCode, tool, server, arguments: args, success, result, error, text, phase } = data.item;
     if (!["commandExecution", "mcpToolCall", "dynamicToolCall", "agentMessage"].includes(type)) return;
     if (!lead) lead = leadId;
@@ -60,7 +62,7 @@ export function skillEvidence(project: string, phase: "work" | "review", session
     const previous = items.get(id);
     if (event.method === "item/started") {
       // Repeated or late start notifications cannot move the recorded start forward.
-      if (!previous && type !== "agentMessage") items.set(id, { startedAt: Date.now() });
+      if (!previous) items.set(id, { startedAt: Date.now() });
     } else {
       const completion = {
         item: { id, type, status, command, exitCode, tool, server, arguments: args, success,
@@ -89,6 +91,7 @@ export function skillEvidence(project: string, phase: "work" | "review", session
           continue;
         }
         older &&= eventTime < since;
+        if (entry.item.type === "agentMessage" && entry.item.phase === "commentary") continue;
         const previous = items.get(entry.item.id);
         const startedAt = providerStart == null ? previous?.startedAt : Math.min(providerStart, previous?.startedAt ?? Infinity);
         const live = liveItems?.get(entry.item.id);

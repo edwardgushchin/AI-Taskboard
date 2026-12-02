@@ -13,7 +13,7 @@ import { changeTask, createTask } from "../src/cli/tasks.ts";
 import { reviewsAcceptanceRepair, TaskboardError, taskIdPattern, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer } from "../src/cli/model.ts";
 import type { RunActivity, Task } from "../src/cli/model.ts";
 import { missingCodexThread, writeProbeTimeoutCode } from "../src/desktop/codex-run.ts";
-import { CodexRpcRejection, dailyBudgetInterruption } from "../src/desktop/codex-rpc.ts";
+import { CodexRpcRejection, dailyBudgetInterruption, ProjectClosed } from "../src/desktop/codex-rpc.ts";
 import { createAgentSlots, parseAgentLimits } from "../src/desktop/agent-limits.ts";
 import type { DeferredExecutor } from "../src/desktop/board-runtime.ts";
 import { beginTurnRecovery, deferExecutor, forgetExecutor, linkQueuedExecutor, matchesQueuedExecutor, prepareQueuedTurn,
@@ -89,16 +89,16 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
     defer: (project: string, id: string, pending?: DeferredExecutor, expectedRevision?: number) =>
       deferExecutor(location(project), id, pending, expectedRevision),
   };
-  const runtime = runInNewContext(stripTypeScriptTypes(lifecycle) + "\n({launchTask, returnTaskToDraft, scheduleAgentWork, scheduleRecurringTasks, beginOperation, confirmProjectClose, projectOperations, runningTasks, activeAgents})", {
+  const runtime = runInNewContext(stripTypeScriptTypes(lifecycle) + "\n({launchTask, returnTaskToDraft, scheduleAgentWork, scheduleRecurringTasks, beginOperation, confirmProjectClose, closingProjects, projectOperations, runningTasks, activeAgents})", {
     applicationUpdates: { installing: false },
     quotaWait: undefined, quotaInterruption: new Error("Fixture quota pause"), refreshQuota: async () => [],
-    CodexRpcRejection, TaskboardError, dailyBudgetInterruption, routingRetryDelayMs, writeProbeTimeoutCode,
+    CodexRpcRejection, ProjectClosed, TaskboardError, dailyBudgetInterruption, routingRetryDelayMs, writeProbeTimeoutCode,
     boardBudgetFailure: () => undefined, commonCodexBalance: () => undefined, saveDailyUsage: () => {},
     usageWriter: (_project: string, write: unknown) => write,
     AbortController, AbortSignal, wait, performance, setTimeout, clearTimeout, setImmediate, subscriptions, agentSlots: slots,
     isManual, runtimeLocation: (project: string) => project,
     readBoardSettings: (project: string) => savedSettings.get(project) ?? subscriptions.get(project)?.board.settings ?? {},
-    scheduleMaintenance: async () => {}, scheduleAutoReview: () => {}, scheduleDraftDiscussions: () => {},
+    scheduleMaintenance: async () => {}, scheduleAutoReview: () => {}, scheduleDraftDiscussions: () => {}, scheduleDraftDiscussionChecks: () => {},
     scheduleLimitChat: () => {},
     launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
     reviewsAcceptanceRepair, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer,
@@ -768,7 +768,11 @@ test("closing a project leaves its tasks resumable during launch and execution",
     const closing = f.runtime.confirmProjectClose({ window: {} }, [{ project: "project" }]);
     await new Promise(resolve => setImmediate(resolve));
     f.completion.resolve({ reason: "The project was closed." });
-    assert.equal(await closing, true);
+    const release = await closing;
+    assert.ok(release);
+    assert.equal(f.runtime.closingProjects.get("project"), 1);
+    release();
+    assert.equal(f.runtime.closingProjects.size, 0);
     assert.equal((await launch).ok, outcome === "started");
     assert.equal(f.task.status, "in_progress");
     assert.equal(f.task.git?.worktree, "worktree");
@@ -787,7 +791,10 @@ test("closing a project during continuation does not turn the aborted launch int
   f.completion.resolve(undefined);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(f.launched.length, 2);
-  assert.equal(await f.runtime.confirmProjectClose({ window: {} }, [{ project: "project" }]), true);
+  const release = await f.runtime.confirmProjectClose({ window: {} }, [{ project: "project" }]);
+  assert.ok(release);
+  release();
+  assert.equal(f.runtime.closingProjects.size, 0);
   assert.equal(f.task.status, "in_progress");
   assert.equal(f.task.codexThreadId, previousThread);
   assert.ok(!f.calls.some(call => call.args[0] === "block"));
@@ -799,7 +806,10 @@ test("closing identifies a maintenance operation even with no running executor",
   assert.equal(f.runtime.runningTasks.size, 0);
   const operation = f.runtime.beginOperation("project", "Worktree cleanup · T-0090");
   operation.controller.signal.addEventListener("abort", operation.finish, { once: true });
-  assert.equal(await f.runtime.confirmProjectClose({ window: {} }, [{ project: "project" }]), true);
+  const release = await f.runtime.confirmProjectClose({ window: {} }, [{ project: "project" }]);
+  assert.ok(release);
+  release();
+  assert.equal(f.runtime.closingProjects.size, 0);
   assert.equal(f.closeDialogs[0]?.detail, "project\nWorktree cleanup · T-0090");
   assert.match(f.closeDialogs[0]?.message ?? "", /operations in progress/);
   assert.equal(f.runtime.projectOperations.size, 0);

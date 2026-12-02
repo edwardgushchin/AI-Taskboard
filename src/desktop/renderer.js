@@ -497,6 +497,7 @@ async function projectStatistics() {
       });
       content.append(element("h3", () => t("ui.known_total_ba291063")), element("p", () => data.total === null
         ? t("ui.no_data_24fdb418") : data.total.toLocaleString(localization.locale)));
+      if (data.conflict) content.append(element("p", () => t("ui.token_usage_conflict"), "muted"));
       if (overview) {
         const group = element("section", undefined, "sheet-section");
         group.id = "statistics-by-project";
@@ -4995,6 +4996,63 @@ function taskBriefSections(task) {
   section(() => t("ui.acceptance_criteria_7e3779c2"), criteria);
 }
 
+function reviewAttemptsDetails(id, open) {
+  const details = element("details", undefined, "task-details");
+  details.id = "task-review-attempts";
+  const content = element("div");
+  details.append(element("summary", () => t("ui.review_attempts")), content);
+  details.addEventListener("toggle", async () => {
+    if (!details.open || content.childNodes.length) return;
+    const status = element("p", () => t("ui.loading_2ad65fd8"), "muted");
+    status.setAttribute("role", "status");
+    content.append(status);
+    const result = await api.command("metrics", id).catch(error => ({ ok: false, error }));
+    if (!details.isConnected) return;
+    if (!result.ok) {
+      bindLocalized(status, "textContent", () => t("ui.could_not_load_statistics_f6605b49") + boardError(result.error));
+      content.append(button(() => t("ui.retry_loading_d44dbc69"), () => {
+        content.replaceChildren();
+        details.dispatchEvent(new Event("toggle"));
+      }, "quiet"));
+      return;
+    }
+    const rounds = result.data.reviews.filter(round => round.reviewerAttempts.length);
+    content.replaceChildren();
+    if (!rounds.length) {
+      content.append(element("p", () => t("ui.no_data_24fdb418"), "muted"));
+      return;
+    }
+    for (const round of rounds) {
+      content.append(element("h4", () => t("ui.submission_1577a02d") + " · " + shortDate(round.submittedAt)));
+      const list = element("ol");
+      for (const attempt of round.reviewerAttempts) {
+        const row = element("li");
+        row.append(element("span", () => t("ui.review_attempt_duration", {
+          duration: (attempt.durationMs / 1000).toLocaleString(localization.locale, { maximumFractionDigits: 3 }),
+        })));
+        if (attempt.tokens !== null) {
+          row.append(element("span", () => " · " + t("ui.review_attempt_tokens", {
+            tokens: attempt.tokens.toLocaleString(localization.locale),
+          })));
+        }
+        if (attempt.tokensIncomplete) {
+          row.append(element("span", () => " · " + t("ui.partial_accounting_3e4cdf56"), "muted"));
+        }
+        if (attempt.tokensConflict) {
+          row.append(element("span", () => " · " + t("ui.token_usage_conflict"), "muted"));
+        }
+        if (attempt.tokensAttributionUncertain) {
+          row.append(element("span", () => " · " + t("ui.review_attempt_tokens_uncertain"), "muted"));
+        }
+        list.append(row);
+      }
+      content.append(list);
+    }
+  });
+  details.open = open;
+  return details;
+}
+
 async function showBoardTask(board, id) {
   const result = await api.followBoardReference(frame.project, board);
   if (!result.ok) {
@@ -5007,6 +5065,7 @@ async function showBoardTask(board, id) {
 async function showTask(id, dialogue = false, source) {
   const request = ++taskSheetRequest;
   const project = frame.project;
+  const archivedAtRequest = frame.board?.archived?.find(card => card.id === id);
   const refresh = sheet.open && sheetKind === "task" && taskInSheet?.id === id;
   let loading;
   if (!refresh && !source) {
@@ -5047,6 +5106,15 @@ async function showTask(id, dialogue = false, source) {
     return;
   }
   const task = result.data;
+  const current = frame.board?.tasks.find(card => card.id === id);
+  const archived = frame.board?.archived?.find(card => card.id === id);
+  const archiveChanged = archived && (
+    archived.updatedAt !== archivedAtRequest?.updatedAt ||
+    JSON.stringify(archived.tags) !== JSON.stringify(archivedAtRequest?.tags)
+  );
+  if ((current && current.createdAt === task.createdAt && current.revision > task.revision) || archiveChanged) {
+    return showTask(id, dialogue, source);
+  }
   if (refresh && task.revision < taskInSheet.revision) return;
   const scroll = refresh ? body.scrollTop : 0;
   const previousMail = refresh ? byId("expert-team-mail") : undefined;
@@ -5082,6 +5150,9 @@ async function showTask(id, dialogue = false, source) {
       () => api.openLink("https://github.com/" + repository + "/milestone/" + number), "quiet task-milestone-link"));
   }
   taskBriefSections(task);
+  if (task.tokenUsage?.reports.some(report => report.reviewTiming)) {
+    body.append(reviewAttemptsDetails(task.id, openDetails.has("task-review-attempts")));
+  }
   if (!manualBoard() && !task.expertStage) expertTeamSection(task, previousMail?.open ?? false);
   if (!manualBoard()) {
     if (task.expertStage) body.append(button(task.expertStage.parentId, () => showTask(task.expertStage.parentId), "quiet"));
@@ -5170,6 +5241,7 @@ async function showTask(id, dialogue = false, source) {
       const phase = task.draftDiscussion?.phase;
       const label = task.questionAudience === "manager" ? "task_question.approval_waiting_for_manager" :
         task.questionAudience === "owner" ? "task_question.approval_blocked" :
+        phase === "recovering" ? "draft_discussion.recovering_" + task.draftDiscussion.reason :
         phase ? "draft_discussion." + phase : "draft_discussion.confirmation_required";
       body.append(element("p", () => t(label, { reason: task.draftDiscussion?.reason }), "muted"));
       if (task.questionAudience !== "manager") {

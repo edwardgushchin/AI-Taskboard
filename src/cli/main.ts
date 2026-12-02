@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { legacyDraftTurn } from "./legacy-draft-discussion.ts";
 import { beginBoardOperation } from "../desktop/board-worklog.ts";
 import { legacyWorklogPath, migrateWorklog, readProjectWorklog } from "./worklog-migration.ts";
 import type { WorklogMigrationIssue } from "./worklog-migration.ts";
@@ -11,8 +12,9 @@ import { existsSync, readFileSync, watch } from "node:fs";
 import type { FSWatcher, Stats } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { isDeepStrictEqual, parseArgs } from "node:util";
-import { acceptanceWaitUnchanged, applyAcceptance, cleanAcceptedTask, compareAcceptedTree, inspectReview, inspectReviewDiff, inspectReviewQueue, reopenConflictingReview, reviewDetails, reviewSubmissionIsCurrent, verifyReviewDecision } from "./acceptance.ts";
-import { describeSavedChanges, restoreSavedChanges } from "./saved-changes.ts";
+import { isMainThread, MessageChannel, parentPort, receiveMessageOnPort, workerData } from "node:worker_threads";
+import { acceptanceWaitUnchanged, applyAcceptance, cleanAcceptedTask, inspectReview, inspectReviewDiff, inspectReviewQueue, reopenConflictingReview, reviewDetails, reviewSubmissionIsCurrent, verifyReviewDecision } from "./acceptance.ts";
+import { restoreSavedChanges } from "./saved-changes.ts";
 import {
   addAttachment, addChatMessage, archiveCancelled, archiveDiagnostics, createWithAttachments, isArchived, reactivateArchivedTask, readAttachment, readTask, restoreReplyImages, sweepArchives,
   setAttachmentCover, upgradeTagCatalog,
@@ -25,7 +27,7 @@ import { exists, initializeBoard, locateBoard, onBoard, readBoardSettings, sha25
 import { inheritedLimits, recordPendingLimits, recordSettings } from "./settings-notices.ts";
 import { requireAutoQueue, requireReleaseTurn, updateAutoQueue } from "./auto-queue.ts";
 import type { BoardLocation, BoardStore } from "./storage.ts";
-import { discoverRepository, invokeGit, resolveCommit, scheduleGitMaintenance } from "./git.ts";
+import { discoverRepository, invokeGit, resolveCommit, scheduleGitMaintenance, useWatchGitInvoker, type GitResult } from "./git.ts";
 import { boardGitInfo, changeRepository, createGitHubMilestone, deleteGitHubMilestone, githubMilestones, githubRepository, inspectRepository, manageRepositoryBranches, publishRepository, pushRepositoryBranch, readGitHub, repositoryRefs, setGitHubMilestoneDueDate, updateGitHubMilestone } from "./repository.ts";
 import { previewSubmission, previewTask, submitTask } from "./submission.ts";
 import { boardActor, changeTask, createTask, recordRunLog } from "./tasks.ts";
@@ -35,18 +37,22 @@ import { projectUsage } from "./project-usage.ts";
 import { managerUsage } from "./manager-usage.ts";
 import { dependencyStatus, unfinishedDependencies, validateDependencies } from "./dependencies.ts";
 import { checkoutTaskWorktree, cleanTaskWorktree, finishTaskStart, hasPending, inspectCleanup, prepareTaskStart, taskWithCurrentWorktree } from "./worktree.ts";
-import { allTaskArtifacts, openReviewArtifact, readReviewArtifact, reviewArtifactFiles } from "./artifacts.ts";
-import { acknowledgeTaskMessages, currentReviewApproval, draftDependencyDecision, draftDependencyRequest, draftManagerQuestion, draftManagerReply, managerInbox, matchesDraftDependency, pendingDraftDependency, sendTaskMessage, taskMessages, taskNoticeHistory, taskQuestionAudience, taskQuestionState } from "./task-messages.ts";
+import { openReviewArtifact, readReviewArtifact } from "./artifacts.ts";
+import { addAcceptedTreeDetails, collectTaskDetails } from "./task-details.ts";
+import { acknowledgeTaskMessages, currentReviewApproval, draftDependencyDecision, draftDependencyRequest, draftManagerQuestion, draftManagerReply, managerInbox, matchesDraftDependency, pendingDraftDependency, sendTaskMessage, taskMessages, taskNoticeHistory, taskQuestionAudience } from "./task-messages.ts";
 import { taskActivity } from "./task-activity.ts";
 import packageInfo from "../../package.json" with { type: "json" };
 import { grantTaskTool, requestTaskTool } from "./task-tools.ts";
 import { recoverTestData } from "./test-recovery.ts";
 import { expertContext, expertSkill, listExperts, migrateExperts, readExpert, saveExpert } from "./experts.ts";
-import { approvalRequirements, claimTeamMailNotification, createExpertPlan, expertStagesStatus, planNewTask, reassessExpertPlan, requireApprovalPlan, requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, requireIndependentReviewResults, requireReviewSkillActions, reviewDecisionSequence, sendTeamMessage, taskExpertPhase, teamInbox, updateExpertStage } from "./expert-team.ts";
+import { claimTeamMailNotification, createExpertPlan, expertStagesStatus, planNewTask, reassessExpertPlan, requireApprovalPlan, requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, requireIndependentReviewResults, requireReviewSkillActions, reviewDecisionSequence, sendTeamMessage, taskExpertPhase, teamInbox, updateExpertStage } from "./expert-team.ts";
 import { syncTaskStatusNotices } from "../desktop/manager-history.ts";
-import { syncSettingsNotices } from "../desktop/settings-notices.ts";
-import { cachedTaskLimits, readProfileTaskLimits, savedDefaults } from "../desktop/agent-limits.ts";
+import { reconcileSettingsDefaults, syncSettingsNotices } from "../desktop/settings-notices.ts";
+import { cachedTaskLimits, createAgentSlots, readProfileTaskLimits, savedDefaults } from "../desktop/agent-limits.ts";
 import { deferExecutor, forgetExecutor, linkQueuedExecutor, matchesQueuedExecutor, preserveLegacyFirstLaunch, queueEarlyExecutor, registerRuntime, runtimeEntries } from "../desktop/board-runtime.ts";
+import { boardWatchHandoffMs } from "../desktop/board-watch-protocol.ts";
+import type { BoardWatchGitReply, BoardWatchGitResult, BoardWatchWorkerUpdate } from "../desktop/board-watch-protocol.ts";
+import type { WatchGitRunner } from "./watch-git.ts";
 import { migrateSharedBoard, migrateSharedBoardChat, sharedBoardRequest } from "./shared-board.ts";
 import { drainSharedQueue, runSharedCard } from "./shared-board-run.ts";
 
@@ -470,15 +476,20 @@ function changeTags(store: BoardStore, task: Task, input: Record<string, unknown
   store.saveIndex();
   return updated;
 }
-function watchBoard(location: BoardLocation, compact: boolean): void {
+async function watchBoard(location: BoardLocation, compact: boolean, publish: (snapshot: string) => void,
+  runGit?: WatchGitRunner, refreshRuntime?: () => void, preparing = false) {
   const cards = new Map<string, CachedCard>();
   const cleanedTasks = new Set<string>();
-  let nextCleanup = 0;
+  // The old broker still maintains these boards while its replacement starts.
+  // Avoid duplicate maintenance and its synchronous Git calls during handoff.
+  let nextCleanup = preparing ? Infinity : 0;
   let nextGitRefresh = 0;
   let gitChanged = false;
   let gitWatched = false;
-  let gitInfo: ReturnType<typeof boardGitInfo> = {};
-  let nextWorklogMigration = 0;
+  let gitInfo: Awaited<ReturnType<typeof boardGitInfo>> = {};
+  const gitWork = new AbortController();
+  let gitPending = false;
+  let nextWorklogMigration = nextCleanup;
   let worklogMigrationIssue: WorklogMigrationIssue | undefined;
   const read = (refreshGit: boolean) => {
     if (refreshGit && Date.now() >= nextWorklogMigration) {
@@ -517,39 +528,50 @@ function watchBoard(location: BoardLocation, compact: boolean): void {
       }
       nextCleanup = Date.now() + 15_000;
     }
-    if (gitChanged || (refreshGit && Date.now() >= nextGitRefresh)) {
-      gitInfo = boardGitInfo(location);
-      // Local Git metadata normally refreshes on events. Still reconcile inputs
-      // outside those directories, such as included Git config files.
-      nextGitRefresh = Date.now() + (gitWatched && !gitInfo.gitError ? 10_000 : 4000);
-      gitChanged = false;
-    }
-    // Token reports can change independently of the compact cards and board index.
-    const cardUsageStamp = compact ? sha256(Buffer.from(JSON.stringify([...cards]
-      .filter(([, card]) => card.usageVersion !== undefined)
-      .map(([id, card]) => [id, card.usageVersion])))) : undefined;
+    // Counting missing reports also depends on the roster of cards without usage.
+    const cardUsageStamp = compact ? sha256(Buffer.from(JSON.stringify([
+      board.settings.name,
+      board.tasks.map(({ id }) => [id, cards.get(id)?.usageVersion]),
+      board.archived.map(({ id, path, archivedAt }) => [id, path, archivedAt]),
+    ]))) : undefined;
     return { ok: true, data: { ...board, gitInfo, cleanedTasks: [...cleanedTasks], cardUsageStamp, worklogMigrationIssue } };
   };
-  let previous: string;
+  let previous: string | undefined;
   let refreshTimer: NodeJS.Timeout | undefined;
+  let interval: NodeJS.Timeout | undefined;
   const watchers: FSWatcher[] = [];
+  async function refreshGitInfo() {
+    gitPending = true;
+    gitChanged = false;
+    gitInfo = await boardGitInfo(location, gitWork.signal, runGit);
+    // Reconcile inputs outside the watched directories, such as included Git config files.
+    nextGitRefresh = Date.now() + (gitWatched && !gitInfo.gitError ? 10_000 : 4000);
+    gitPending = false;
+  }
+
   const refresh = (refreshGit: boolean) => {
     if (refreshTimer) clearTimeout(refreshTimer);
     refreshTimer = undefined;
+    if (gitWork.signal.aborted) return;
     let current: string;
     try {
       current = JSON.stringify(read(refreshGit));
+      if (!gitPending && (gitChanged || (refreshGit && Date.now() >= nextGitRefresh))) {
+        void refreshGitInfo().then(() => refresh(false));
+      }
     } catch (error) {
       if (error instanceof TaskboardError && error.code === "BOARD_BUSY") return;
       current = JSON.stringify({ ok: false, error: describe(error) });
     }
     if (current !== previous) {
-      process.stdout.write(current + "\n");
+      publish(current);
       previous = current;
     }
+    refreshRuntime?.();
   };
   const schedule = (gitEvent: boolean) => {
     gitChanged ||= gitEvent;
+    if (!interval || gitWork.signal.aborted) return;
     if (refreshTimer) clearTimeout(refreshTimer);
     refreshTimer = setTimeout(refresh, 25, false);
   };
@@ -580,19 +602,31 @@ function watchBoard(location: BoardLocation, compact: boolean): void {
     gitWatched = metadata && refs;
     gitChanged = true;
   };
-  observeGit();
-  previous = JSON.stringify(read(true));
-  process.stdout.write(previous + "\n");
-  observe(location.directory, name => name === "board.json");
-  observe(join(location.directory, "tasks"), name => /^T-[0-9]{4,}\.json$/.test(name));
-  const interval = setInterval(refresh, 1500, true);
   const stop = () => {
+    gitWork.abort();
     clearInterval(interval);
     if (refreshTimer) clearTimeout(refreshTimer);
     for (const watcher of watchers) watcher.close();
   };
-  process.once("SIGINT", stop);
-  process.once("SIGTERM", stop);
+  try {
+    observeGit();
+    if (!preparing) read(true);
+    await refreshGitInfo();
+    observe(location.directory, name => name === "board.json" || Boolean(refreshRuntime && name === "runtime.json"));
+    observe(join(location.directory, "tasks"), name => /^T-[0-9]{4,}\.json$/.test(name));
+    interval = setInterval(refresh, 1500, true);
+    // The first snapshot is also the successor's readiness signal. Catch up on
+    // writes made while Git was starting after installing the file watchers.
+    refresh(false);
+    if (preparing) {
+      nextCleanup = Date.now() + boardWatchHandoffMs;
+      nextWorklogMigration = nextCleanup;
+    }
+  } catch (error) {
+    stop();
+    throw error;
+  }
+  return stop;
 }
 
 function recoverWorklogQueue(location: BoardLocation, migration: ReturnType<typeof migrateWorklog>) {
@@ -699,10 +733,6 @@ function run(
   if (command === "recover-test-data") {
     if (id !== undefined) throw new TaskboardError("INVALID_INPUT", "Recovery takes a manifest, not a task ID.");
     return recoverTestData(store, input);
-  }
-  if (command === "project-usage") {
-    if (id !== undefined || Object.keys(input).length) throw new TaskboardError("INVALID_INPUT", "Project usage takes no arguments.");
-    return projectUsage(store);
   }
   if (command === "metrics") {
     const tasks = id ? [readTask(store, id)] : store.snapshot().tasks;
@@ -968,19 +998,7 @@ function run(
   if (command === "show") {
     const stored = readTask(store, id);
     if (filters.compact && input.launchDetails === true) return taskLaunchState(stored);
-    const task = taskWithCurrentWorktree(store, stored);
-    const details = {
-      artifacts: task.status === "review" ? reviewArtifactFiles(store, task) : allTaskArtifacts(store, id),
-      savedChanges: describeSavedChanges(store, task),
-      ...taskQuestionState(task),
-      ...(task.status === "draft" ? { approvalRequirements: approvalRequirements(task, store.index.settings) } : {}),
-      ...(task.expertTeam ? { expertStageStatus: {
-        work: expertStagesStatus(task, "work"), review: expertStagesStatus(task, "review"),
-      } } : {}),
-      ...(task.dependencies?.length ? {
-        unfinishedDependencies: unfinishedDependencies(task, dependency => dependencyStatus(store, dependency)),
-      } : {}),
-    };
+    const { task, details } = collectTaskDetails(store, stored);
     if (!filters.compact && input.compact !== true) return { ...task, ...details };
     const { history, tokenUsage: _tokenUsage, ...current } = task;
     const limit = input.historyLimit === undefined ? 0 : number(input.historyLimit, "historyLimit", 1);
@@ -1174,19 +1192,88 @@ function run(
     return task;
   }
   if (command === "draft-discussion") {
+    const discussion = task.draftDiscussion;
+    const phase = discussion?.phase;
+    const managerReply = discussion?.managerReply;
+    if (input.turnId !== undefined || input.request !== undefined) {
+      if (isManual(store.index.settings) || task.status !== "draft" || task.closedAt || discussion?.phase !== "running") {
+        throw new TaskboardError("CHAT_CHANGED", "The draft discussion is no longer running.");
+      }
+      const identity = (value: unknown, name: string) => {
+        if (typeof value !== "string" || !codexThreadPattern.test(value)) {
+          throw new TaskboardError("INVALID_INPUT", "Invalid draft discussion " + name + ".");
+        }
+        return value;
+      };
+      if (input.turnId !== undefined) {
+        const request = discussion.request;
+        const turnId = identity(input.turnId, "turn ID");
+        if (!request || request.clientId !== input.clientId || (request.turnId && request.turnId !== turnId)) {
+          throw new TaskboardError("CHAT_CHANGED", "The draft discussion request changed.");
+        }
+        return store.save({ ...task, draftDiscussion: { ...discussion, request: { ...request, turnId } } });
+      }
+      requireRevision(task, input.revision, true);
+      if (discussion.request) throw new TaskboardError("CHAT_CHANGED", "The draft discussion already has a request.");
+      const inputRequest = object(input.request);
+      if (inputRequest.managerReply !== managerReply) {
+        throw new TaskboardError("CHAT_CHANGED", "The pending manager reply changed before dispatch.");
+      }
+      const request = {
+        threadId: identity(inputRequest.threadId, "thread ID"),
+        clientId: identity(inputRequest.clientId, "request ID"),
+        model: text(inputRequest.model, "model", true),
+        effort: text(inputRequest.effort, "effort", true),
+        revision: task.revision,
+        managerReply,
+        inputSnapshot: true as const,
+      };
+      const snapshot = object(input.snapshot);
+      if (typeof snapshot.prompt !== "string" || !snapshot.prompt.trim()) {
+        throw new TaskboardError("INVALID_INPUT", "Supply the original draft discussion prompt.");
+      }
+      const files = strings(snapshot.files, "snapshot files");
+      const images = strings(snapshot.images, "snapshot images");
+      if (images.some(image => !files.includes(image))) {
+        throw new TaskboardError("INVALID_INPUT", "Every draft discussion image must have a snapshot file.");
+      }
+      // This checkpoint identifies a provider request without changing the reviewed card revision.
+      return store.saveDraftDiscussionInput(
+        { ...task, draftDiscussion: { ...discussion, request } }, request.clientId, snapshot.prompt, files, images,
+      );
+    }
     requireRevision(task, input.revision, true);
-    const phase = task.draftDiscussion?.phase;
-    const managerReply = task.draftDiscussion?.managerReply;
     const canStart = input.phase === "running" && (phase === "queued" || phase === "failed" ||
       (phase === undefined && task.awaitingAnswer !== true && !hasDraftConfirmation(task)));
-    const canFinish = phase === "running" && (input.phase === "failed" || input.phase === "completed" ||
-      (input.phase === "queued" && managerReply !== undefined));
-    if (isManual(store.index.settings) || task.status !== "draft" || !(canStart || canFinish)) {
+    const canRecover = (phase === "running" || phase === "failed") && input.phase === "recovering";
+    const canFinish = (phase === "running" || phase === "recovering") &&
+      (input.phase === "failed" || input.phase === "completed" || input.phase === "queued");
+    if (isManual(store.index.settings) || task.status !== "draft" || task.closedAt || !(canStart || canRecover || canFinish)) {
       throw new TaskboardError("CHAT_CHANGED", "The draft discussion is no longer in this state.");
     }
-    const draftDiscussion: Task["draftDiscussion"] = input.phase === "failed"
-      ? { phase: "failed", reason: text(input.reason, "reason", true).slice(0, 1500), managerReply }
-      : input.phase === "running" || input.phase === "queued" ? { phase: input.phase, managerReply } : undefined;
+    let draftDiscussion: Task["draftDiscussion"];
+    const readOnlyReplay = discussion?.readOnlyReplay;
+    if (input.phase === "recovering" || input.phase === "failed") {
+      const reason = text(input.reason, "reason", true).slice(0, 1500);
+      const legacy = input.phase === "recovering" && phase === "failed" && reason === "unlinked" &&
+        !readOnlyReplay && legacyDraftTurn(task);
+      draftDiscussion = input.phase === "recovering" ? {
+        phase: "recovering", reason: legacy ? "unconfirmed" : reason, managerReply, readOnlyReplay,
+        request: discussion?.phase === "running" ? discussion.request : undefined,
+        ...(legacy ? { legacyTurn: true } : {}),
+      } : { phase: "failed", reason, managerReply, readOnlyReplay };
+    } else if (input.phase === "running") {
+      draftDiscussion = { phase: "running", managerReply, readOnlyReplay,
+        ...(input.checkpoints === true ? { checkpoints: true } : {}) };
+    } else if (input.phase === "queued") {
+      const legacy = input.legacyTurnId !== undefined && discussion?.phase === "recovering" && discussion.legacyTurn
+        ? legacyDraftTurn(task) : undefined;
+      if (input.legacyTurnId !== undefined &&
+          (!legacy?.terminal || legacy.turnId !== input.legacyTurnId || managerReply !== undefined)) {
+        throw new TaskboardError("CHAT_CHANGED", "The legacy draft turn is no longer eligible for read-only replay.");
+      }
+      draftDiscussion = { phase: "queued", managerReply, readOnlyReplay: legacy ? true : readOnlyReplay };
+    }
     return store.save(record({ ...task, draftDiscussion, draftConfirmed: false }, "draft-discussion-" + input.phase, "agent"));
   }
   if (command === "run-log") {
@@ -1488,7 +1575,9 @@ async function main() {
       throw new TaskboardError("INVALID_PROJECT", "Recovery requires --project with the exact canonical board root.");
     }
     if (command === "watch") {
-      watchBoard(location, values.compact === true);
+      const stop = await watchBoard(location, values.compact === true, snapshot => process.stdout.write(snapshot + "\n"));
+      process.once("SIGINT", stop);
+      process.once("SIGTERM", stop);
     } else {
       const audited = new Set(["start", "submit", "accept", "cancel", "return-to-draft", "cleanup", "archive", "restore-changes", "recover-test-data", "git"]);
       const finishOperation = audited.has(command) && command !== "git" || command === "git" && !["refs", "inspect", "branches"].includes(id ?? "")
@@ -1520,6 +1609,9 @@ async function main() {
           const limits = cachedTaskLimits(runtimeEntries(location.root), readProfileTaskLimits(profile)) ?? inheritedLimits;
           syncSettingsNotices(location.root, limits);
           data = { changed: syncTaskStatusNotices(location.root, text(input.language, "language", true)) };
+        } else if (command === "project-usage") {
+          if (id !== undefined || Object.keys(input).length) throw new TaskboardError("INVALID_INPUT", "Project usage takes no arguments.");
+          data = projectUsage(location);
         } else if (command === "manager-usage") {
           if (id !== undefined) throw new TaskboardError("INVALID_INPUT", "Manager usage takes no task ID.");
           readBoardSettings(location);
@@ -1707,7 +1799,7 @@ async function main() {
         }
         if (command === "show") {
           const task = data as Pick<Task, "status" | "git">;
-          if (task.status === "done") data = { ...task, acceptedTreeMatchesSubmission: compareAcceptedTree(location.repository, task.git) };
+          if (task.status === "done") data = { ...task, ...addAcceptedTreeDetails(location, task) };
         }
         finishOperation?.("completed");
         send({ ok: true, data });
@@ -1724,4 +1816,76 @@ async function main() {
   }
 }
 
-void main().catch(fail);
+async function watchInWorker(port: NonNullable<typeof parentPort>, project: string, profile?: string, preparing = false) {
+  const publish = (update: BoardWatchWorkerUpdate) => port.postMessage(update);
+  useWatchGitInvoker((cwd, args, overrides = {}) => {
+    const { port1, port2 } = new MessageChannel();
+    const wake = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+    try {
+      const update: BoardWatchWorkerUpdate = { git: port2, cwd, args, wake, overrides };
+      port.postMessage(update, [port2]);
+      // Keep existing synchronous storage and maintenance APIs inside this isolate.
+      while (Atomics.load(wake, 0) === 0) Atomics.wait(wake, 0, 0);
+      const reply: BoardWatchGitResult = receiveMessageOnPort(port1)?.message;
+      if (!reply) throw new Error("Git watcher command did not reply.");
+      if ("error" in reply) throw Object.assign(new Error(reply.error.message), reply.error);
+      return reply.result;
+    } finally {
+      port1.close();
+    }
+  });
+  const pending = new Map<number, { resolve: (result: GitResult) => void; reject: (error: Error) => void }>();
+  let git = 0;
+  function receive(reply: BoardWatchGitReply) {
+    const command = pending.get(reply.git);
+    if (!command) return;
+    pending.delete(reply.git);
+    if ("result" in reply) command.resolve(reply.result);
+    else command.reject(Object.assign(new Error(reply.error.message), reply.error));
+  }
+  const runGit: WatchGitRunner = (cwd, args) => new Promise((resolve, reject) => {
+    const id = ++git;
+    pending.set(id, { resolve, reject });
+    publish({ git: id, cwd, args });
+  });
+  port.on("message", receive);
+  try {
+    const location = locateBoard(project);
+    if (location.root !== project) {
+      throw new TaskboardError("BOARD_NOT_FOUND", "The subscribed project no longer contains this board.");
+    }
+    const slots = createAgentSlots(true);
+    const preference = readProfileTaskLimits(profile);
+    if (preference) slots.configure(preference.limits, preference.savedAt);
+    const syncSettingsDefaults = reconcileSettingsDefaults(project, error => console.warn("Could not synchronize manager settings.", project, error));
+    let initialized = false;
+    let previous: ReturnType<typeof runtimeEntries> | undefined;
+    const refreshRuntime = () => {
+      try {
+        if (!initialized) {
+          slots.remember(project);
+          initialized = true;
+        }
+        const entries = runtimeEntries(project);
+        if (!isDeepStrictEqual(previous, entries)) {
+          previous = entries;
+          publish({ runtime: entries });
+        }
+        syncSettingsDefaults(cachedTaskLimits(entries) ?? slots.limits, entries);
+      } catch (error) {
+        console.warn("Could not read board runtime.", project, error);
+      }
+    };
+    await watchBoard(location, true, snapshot => publish({ snapshot }), runGit, refreshRuntime, preparing);
+  } catch (error) {
+    const snapshot = JSON.stringify({ ok: false, error: describe(error) });
+    publish({ snapshot, startupFailed: true });
+    port.off("message", receive);
+  }
+}
+
+if (isMainThread) {
+  void main().catch(fail);
+} else if (parentPort && typeof workerData?.boardWatchProject === "string") {
+  void watchInWorker(parentPort, workerData.boardWatchProject, workerData.boardWatchProfile, workerData.boardWatchPreparing);
+}
