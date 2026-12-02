@@ -2170,7 +2170,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
     await Promise.all(pendingSteering);
     signal.throwIfAborted();
     const emptyDraftReply = automatic && managerReply === undefined && !answer.text;
-    const waitingForManager = "awaitingAnswer" in answer && answer.awaitingAnswer;
+    const waitingForManager = "awaitingAnswer" in answer && answer.awaitingAnswer === true;
     const result = await callCli<Task>(project, ["chat", id], {
       ...answer,
       ...(replyTarget.reviewConfirmation ? { dialogueAudience: "owner" } : {}),
