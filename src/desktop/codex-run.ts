@@ -183,7 +183,7 @@ for (const [index, root] of roots.entries()) {
 if (!process.exitCode) console.log("taskboard-write-probe ok");
 `;
 
-function writeProbeFileFailure(stdout: string, paths: string[]): string | undefined {
+function writeProbeFileFailure(stdout: string, paths: string[]) {
   const record = stdout.trim().split(/\r?\n/).at(-1);
   const prefix = "taskboard-write-probe ";
   if (!record?.startsWith(prefix)) return;
@@ -196,7 +196,10 @@ function writeProbeFileFailure(stdout: string, paths: string[]): string | undefi
       return operation + " (" + (typeof code === "string" && /^[A-Z][A-Z0-9_]{1,39}$/.test(code) ? code : "unknown error") + ")";
     });
     const volume = failures.some(({ code }) => code === "ENOSPC") ? " on volume " + parse(paths[index]).root : "";
-    return "Codex write probe failed in " + JSON.stringify(paths[index]) + volume + ": " + operations.join(", ") + ".";
+    return {
+      message: "Codex write probe failed in " + JSON.stringify(paths[index]) + volume + ": " + operations.join(", ") + ".",
+      cleanupRoot: failures.some(({ operation }) => operation === "unlink" || operation === "rmdir") ? paths[index] : undefined,
+    };
   } catch {
     return undefined;
   }
@@ -432,7 +435,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   let rolloutCheck: NodeJS.Timeout | undefined;
   const rolloutRead = new AbortController();
   const probeDirectory = ".taskboard-access-" + randomUUID();
-  let probePending = false;
+  let probeCleanupRoots: string[] = [];
   const timeout = setTimeout(() => {
     rpc.fail(Object.assign(new Error("Codex did not start the task in time."), { code: "CODEX_START_TIMEOUT" }));
     void stop();
@@ -453,9 +456,9 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     await exited;
     const earlyFailure = startupError && await runTemp?.startupFailure();
     try {
-      if (probePending) {
+      if (probeCleanupRoots.length) {
         const cleanupErrors: Error[] = [];
-        for (const root of paths) {
+        for (const root of probeCleanupRoots) {
           const directory = join(root, probeDirectory);
           try {
             await unlink(join(directory, "probe")).catch(error => {
@@ -631,7 +634,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     });
     send({ method: "initialized" });
     if (!recoverWriteProbeTurn) {
-      probePending = true;
+      probeCleanupRoots = paths;
       const probe = await request<{ exitCode: number; stderr: string; stdout: string }>("command/exec", {
         cwd, permissionProfile: profile, timeoutMs: writeProbeTimeoutMs, env: { ELECTRON_RUN_AS_NODE: "1" },
         command: [process.execPath, "-e", verifyWrite, probeDirectory, ...paths],
@@ -646,8 +649,10 @@ export async function startCodexRun(client: Client, project: string, cwd: string
       if (probe.exitCode === 1 || lateMxcResult) {
         const failure = writeProbeFileFailure(probe.stdout ?? "", paths);
         if (failure) {
-          probePending = lateMxcResult;
-          throw new Error(failure);
+          // A completed helper stops on its first failing root. A timed-out helper may need wider cleanup.
+          if (!failure.cleanupRoot) probeCleanupRoots = [];
+          else if (!lateMxcResult) probeCleanupRoots = [failure.cleanupRoot];
+          throw new Error(failure.message);
         }
       }
       const completedDespiteTimeout = lateMxcResult && confirmed;
@@ -655,7 +660,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
         throw Object.assign(new Error("Codex write probe timed out after " + writeProbeTimeoutMs / 1000 + " seconds."),
           { code: writeProbeTimeoutCode });
       }
-      probePending = false;
+      probeCleanupRoots = [];
       if (probe.exitCode !== 0 && !completedDespiteTimeout) {
         const detail = writeProbeDetail(probe.stderr?.trim() || probe.stdout || "");
         if (probe.stderr?.startsWith("MXC launcher: CreateProcessW failed with error code ")) {

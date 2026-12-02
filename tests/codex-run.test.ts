@@ -1125,7 +1125,15 @@ async function codexLaunchFixture(t: TestContext) {
     '        if (data === "1") throw Object.assign(new Error("injected"), { code: "EACCES" });',
     '        return write(file, data, options);',
     '      };',
+    '    ` : outcome === "unlink-denied" ? `',
+    '      require("node:fs").unlinkSync = () => { throw Object.assign(new Error("injected"), {code: "EACCES"}); };',
     '    ` : "";',
+    '    if (outcome === "unlink-denied" || outcome.startsWith("mkdir-collision")) {',
+    '      const { join } = require("node:path");',
+    '      const foreign = join(outcome.startsWith("mkdir-collision") ? roots[1] : roots[2], roots[0]);',
+    '      fs.mkdirSync(foreign);',
+    '      fs.writeFileSync(join(foreign, "probe"), "existing");',
+    '    }',
     '    if (outcome === "silent-exit") {',
     '      result = { exitCode: 7, stdout: "", stderr: "" };',
     '    } else if (outcome === "mxc-launch-error") {',
@@ -1149,13 +1157,13 @@ async function codexLaunchFixture(t: TestContext) {
     '      result = { exitCode: 124, stdout: "taskboard-write-probe " + JSON.stringify(failure), stderr: "" };',
     '    } else if (outcome === "missing-confirmation") {',
     '      result = { exitCode: 0, stdout: "", stderr: "" };',
-    '    } else if (["denied", "denied-timeout", "completed-timeout"].includes(outcome)) {',
+    '    } else if (["denied", "denied-timeout", "completed-timeout", "unlink-denied", "mkdir-collision", "mkdir-collision-timeout"].includes(outcome)) {',
     '      const child = require("node:child_process").spawnSync(exe, [flag, fault + script, ...roots], {',
     '        cwd: params.cwd, env: { ...process.env, ...params.env }, encoding: "utf8", windowsHide: true,',
     '      });',
     '      result = { exitCode: child.status, stdout: child.stdout, stderr: child.stderr };',
     '      if ((outcome === "completed-timeout" && child.status === 0) ||',
-    '          (outcome === "denied-timeout" && child.status === 1)) {',
+    '          (["denied-timeout", "mkdir-collision-timeout"].includes(outcome) && child.status === 1)) {',
     '        result.exitCode = 124;',
     '      }',
     '    } else if (outcome === "timeout-with-error") {',
@@ -1411,6 +1419,22 @@ async function codexLaunchFixture(t: TestContext) {
   });
   return { folder, worktree, git, capture, thread, task, client, skillCommand };
 }
+
+test("a rejected write probe cleans its own failed directory and preserves pre-existing files", async t => {
+  const { folder, worktree, capture, task, client } = await codexLaunchFixture(t);
+  const outcomes = ["unlink-denied", "unlink-denied", "mkdir-collision"];
+  if (process.platform === "win32") outcomes.push("mkdir-collision-timeout");
+  for (const outcome of outcomes) {
+    const collision = outcome.startsWith("mkdir-collision");
+    await assert.rejects(startCodexRun(client(outcome), folder, worktree, task),
+      collision ? /mkdir \(EEXIST\)/ : /unlink \(EACCES\)/);
+    const { requests } = JSON.parse(readFileSync(capture, "utf8"));
+    assert.deepEqual(requests.map((r: { method: string }) => r.method), ["initialize", "command/exec"]);
+    const [, , , name, workspace, board] = requests[1].params.command;
+    if (!collision) assert.ok(!existsSync(join(workspace, name)), "failed probe directory remains in the worktree");
+    assert.equal(readFileSync(join(collision ? workspace : board, name, "probe"), "utf8"), "existing");
+  }
+});
 
 test("executor discovery recovers in the linked thread before dispatching a single turn", async t => {
   const { folder, worktree, capture, thread, task, client } = await codexLaunchFixture(t);
