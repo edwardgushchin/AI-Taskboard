@@ -3108,7 +3108,7 @@ function addToGoalPoint(objective: string, point: string, addition: string) {
 function goalDirectionTerms(text: string) {
   const inflection = /(?:ами|ями|ого|его|ыми|ими|ах|ях|ых|их|ам|ям|ой|ый|ий|ом|ем|[аеиоуыэюя])$/u;
   const terms = text.toLowerCase().match(/[<>!=]=|<>|[<>=≤≥≠]|[+−-](?=\s*\p{Nd})|[\p{L}\p{N}]+/gu) ?? [];
-  return terms.map(term => {
+  return terms.filter(term => term !== "+").map(term => {
     if (term === "−") {
       return "-";
     }
@@ -3163,7 +3163,8 @@ function contextualGoalEdit(request: string, sources: readonly (GoalEditSource |
   goalId: string, dialogueId: string) {
   const saveCommand = /^(?:пожалуйста,?\s+)?(?:(?:нужно|надо)\s+)?(?:сохрани(?:те|ть)?|обнови(?:те|ть)?|измени(?:те|ть)?)\s+/iu;
   const save = saveCommand.exec(request);
-  if (!save || /[?？]/u.test(request)) return;
+  const repeatedNumberSign = /[+−-]\s*[+−-](?:\s*[+−-])*\s*\p{Nd}/u;
+  if (!save || /[?？]/u.test(request) || repeatedNumberSign.test(request)) return;
   const goalTextTarget = /^(?:(?:сам|сохран[её]нный)\s+)?(?:текст\s+(?:текущей\s+)?цели|(?:текущую\s+)?цель)(?=$|[\s,.!…])/iu;
   const target = goalTextTarget.exec(request.slice(save[0].length));
   if (!target) return;
@@ -3181,7 +3182,7 @@ function contextualGoalEdit(request: string, sources: readonly (GoalEditSource |
   if (reference) {
     const matches = new Map<string, GoalEditSource>();
     for (const source of sources) {
-      if (eligible(source) && namesGoalDirection(reference, source.text)) {
+      if (eligible(source) && !repeatedNumberSign.test(source.text) && namesGoalDirection(reference, source.text)) {
         matches.set(source.text, source);
       }
     }
@@ -3190,7 +3191,7 @@ function contextualGoalEdit(request: string, sources: readonly (GoalEditSource |
   }
   if (rest && !/^(?:а\s+не\s+передава(?:ть|й)\s+(?:это|сообщение)\s+(?:ходу\s+)?цели|с\s+этой\s+правкой)$/iu.test(rest)) return;
   const previous = sources.at(-1);
-  if (!eligible(previous)) return;
+  if (!eligible(previous) || repeatedNumberSign.test(previous.text)) return;
   if (parseOwnerGoalEdit(previous.text)) return previous;
   if (!ongoing(previous.text)) return;
   const direction = goalDirectionClauses(previous.text);
@@ -3204,6 +3205,7 @@ function contextualGoalEdit(request: string, sources: readonly (GoalEditSource |
     if (!eligible(source)) return false;
     const saveRequest = saveCommand.exec(source.text);
     if (saveRequest && goalTextTarget.test(source.text.slice(saveRequest[0].length))) return false;
+    if (repeatedNumberSign.test(source.text)) return true;
     const prior = goalDirectionClauses(source.text);
     return goalDirectionSubject(prior.subject) !== subject ||
       goalDirectionTerms(prior.condition).join(" ") !== condition;

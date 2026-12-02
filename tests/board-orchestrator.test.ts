@@ -4613,6 +4613,23 @@ const thresholdCases = [
     incorrect: "< -5x",
     corrected: "< −5",
   },
+  {
+    name: "threshold sign validation",
+    metric: "отклонение от порога",
+    original: "< -5",
+    conflict: "< +-5",
+    incorrect: "< - +5",
+    corrected: "< -5",
+  },
+  {
+    name: "equivalent threshold spelling",
+    metric: "отклонение от порога",
+    original: "< 5",
+    conflict: "< +5",
+    incorrect: "< ++5",
+    corrected: "< +5",
+    equivalent: true,
+  },
 ];
 
 const thresholdScenarios = thresholdCases.flatMap(threshold => [
@@ -4641,14 +4658,22 @@ for (const { mode, threshold } of thresholdScenarios) {
     }
 
     const reference = "Обнови текст цели с правкой про резерв карточек, когда " + threshold.metric + " ";
-    const rejected = mode === "plain" ? ["Обнови текст цели"] : [
-      reference + threshold.conflict + " карточек",
-      reference + threshold.incorrect + " карточек",
-    ];
-    const authorized = reference + threshold.corrected + " карточек";
-    for (const request of [...rejected, authorized]) {
-      const matches = request === authorized;
-      const proposal = request === "Обнови текст цели" ? objective + "\n\n" + conflicting : revised;
+    const plainRequest = "Обнови текст цели";
+    const exactReference = reference + threshold.corrected + " карточек";
+    const conflictingRevision = objective + "\n\n" + conflicting;
+    const requests: { request: string; proposal: string; matches: boolean }[] = [];
+    if (mode === "plain") {
+      requests.push({ request: plainRequest, proposal: conflictingRevision, matches: Boolean(threshold.equivalent) });
+    } else {
+      if (!threshold.equivalent) {
+        requests.push({ request: reference + threshold.conflict + " карточек", proposal: revised, matches: false });
+      }
+      requests.push({ request: reference + threshold.incorrect + " карточек", proposal: revised, matches: false });
+    }
+    if (mode === "named" || !threshold.equivalent) {
+      requests.push({ request: exactReference, proposal: revised, matches: true });
+    }
+    for (const { request, proposal, matches } of requests) {
       const result = await f.run(request, async act => {
         const before = (await act("goal_read", {})).data;
         const response = await act("goal_edit", {
@@ -4669,8 +4694,8 @@ for (const { mode, threshold } of thresholdScenarios) {
         }));
         if (matches) {
           assert.equal(response.ok, true, JSON.stringify(response));
-          assert.equal(before.authorizedObjective, revised);
-          assert.deepEqual(after.goal, { objective: revised, status: "paused" });
+          assert.equal(before.authorizedObjective, proposal);
+          assert.deepEqual(after.goal, { objective: proposal, status: "paused" });
         } else {
           assert.equal(response.error?.code, "USER_DIRECTION_REQUIRED", JSON.stringify(response));
           assert.equal(before.authorizedObjective, undefined);
@@ -4680,7 +4705,7 @@ for (const { mode, threshold } of thresholdScenarios) {
         assert.equal(after.goalId, goalId);
         return { text: answer };
       });
-      assert.equal(result.data?.answer, matches ? revised : clarification, JSON.stringify(result));
+      assert.equal(result.data?.answer, matches ? proposal : clarification, JSON.stringify(result));
     }
     assert.equal(f.idleGoalActions.length, 1);
   });
