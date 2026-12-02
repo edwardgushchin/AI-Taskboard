@@ -905,8 +905,9 @@ export function boardActions(project: string, attachments: { path: string; name:
             return cliFailure(error.code, error.message);
           }
           if (error instanceof CodexRoutingRetry) return cliFailure("CODEX_ROUTING_RETRY", error.message);
-          if ((error as { code?: string }).code === "CODEX_START_UNCONFIRMED") {
-            return cliFailure("CODEX_START_UNCONFIRMED", (error as Error).message);
+          const code = (error as { code?: string }).code;
+          if (code === "CODEX_START_UNCONFIRMED" || code === "CODEX_REVIEW_INTERRUPTED" || code === "CODEX_REVIEW_OVERLOAD") {
+            return cliFailure(code, (error as Error).message);
           }
           return cliFailure("REVIEW_FAILED", (error as Error).message);
         }
