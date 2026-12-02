@@ -1050,7 +1050,8 @@ function beginOperation(project: string, label?: string, agent = false, budgeted
   return operation;
 }
 
-async function confirmProjectClose(state: WindowState | undefined, tabs: ProjectTab[]): Promise<(() => void) | undefined> {
+async function confirmProjectClose(state: WindowState | undefined, tabs: ProjectTab[], settleTimeoutMs?: number):
+  Promise<(() => void) | undefined> {
   const projects = new Set(tabs.flatMap(tab => tab.project ? [tab.project] : []));
   if (!state) for (const project of projectOperations.keys()) projects.add(project);
   if (state && [...projects].some(project => projectOperations.get(project)?.size)) {
@@ -1084,7 +1085,16 @@ async function confirmProjectClose(state: WindowState | undefined, tabs: Project
   try {
     const active = [...projects].flatMap(project => [...(projectOperations.get(project) ?? [])]);
     for (const operation of active) operation.controller.abort(new ProjectClosed(t("ui.the_project_was_closed_ef8bc05a")));
-    await Promise.all(active.map(operation => operation.done));
+    const settled = Promise.all(active.map(operation => operation.done));
+    if (settleTimeoutMs === undefined || !active.length) await settled;
+    else {
+      const deadline = new AbortController();
+      try {
+        await Promise.race([settled, wait(settleTimeoutMs, undefined, { signal: deadline.signal, ref: false })]);
+      } finally {
+        deadline.abort();
+      }
+    }
     return release;
   } catch (error) {
     release();
@@ -8105,7 +8115,7 @@ else {
       const tabs = windows.flatMap(state => state.tabs);
       const sessions = quitForRestart ? [{ state: undefined, tabs }] : windows.map(state => ({ state, tabs: state.tabs }));
       for (const session of sessions) {
-        const release = await confirmProjectClose(session.state, session.tabs);
+        const release = await confirmProjectClose(session.state, session.tabs, quitForRestart ? 8_000 : undefined);
         if (!release) {
           if (applicationUpdates.prepared) {
             await applicationUpdates.cancel();

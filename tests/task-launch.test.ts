@@ -894,6 +894,31 @@ test("restart interrupts all projects without prompting and releases their closi
   }
 });
 
+test("restart advances when an interrupted operation does not acknowledge cancellation", async () => {
+  const f = fixture("started");
+  for (let cycle = 0; cycle < 3; cycle++) {
+    const stalled = f.runtime.beginOperation("background", "Unresponsive executor");
+    const cooperative = f.runtime.beginOperation("project", "Responsive manager");
+    cooperative.controller.signal.addEventListener("abort", cooperative.finish, { once: true });
+    const fallback = setTimeout(stalled.finish, 150);
+    try {
+      const release = await f.runtime.confirmProjectClose(undefined, [{ project: "project" }], 10);
+      assert.ok(stalled.controller.signal.aborted);
+      assert.ok(cooperative.controller.signal.aborted);
+      assert.ok(f.runtime.projectOperations.has("background"), "restart waited for the unresponsive operation");
+      assert.equal(f.runtime.projectOperations.has("project"), false);
+      assert.equal(f.runtime.closingProjects.size, 2);
+      release();
+    } finally {
+      clearTimeout(fallback);
+      stalled.finish();
+    }
+    assert.equal(f.closeDialogs.length, 0);
+    assert.equal(f.runtime.projectOperations.size, 0);
+    assert.equal(f.runtime.closingProjects.size, 0);
+  }
+});
+
 test("the first writer refusal queues the same chat and only resumes after history is confirmed", async () => {
   const f = fixture("started", undefined, true);
   const project = "project";

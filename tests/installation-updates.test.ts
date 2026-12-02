@@ -524,7 +524,8 @@ test("quit can retry a locked package and handles vetoes of a confirmed installa
       clearTimeout,
       commonBudgetPublication: undefined,
       updateBusy: () => scenario === "busy" || (scenario === "busy after close confirmation" && confirmCalls > 0),
-      confirmProjectClose: async (state: unknown, tabs: { project: string }[]) => {
+      confirmProjectClose: async (state: unknown, tabs: { project: string }[], settleTimeoutMs?: number) => {
+        assert.equal(settleTimeoutMs, scenario === "restart request" ? 8_000 : undefined);
         if (scenario === "restart request") {
           assert.equal(state, undefined);
           assert.deepEqual(Array.from(tabs, tab => tab.project), ["first", "second"]);
