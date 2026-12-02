@@ -2353,7 +2353,7 @@ const expertReassessmentRetryDelay = 15_000;
 type ExpertReassessmentRetry = { notBefore: number; manual?: boolean };
 const autoBoards = new WeakMap<BoardWatch, {
   running: boolean; milestonesAt: number; dates: Map<number, string | null>; milestonesError?: string;
-  launches: Map<string, string | undefined>; integrations: Set<string>; notices: Set<string>;
+  launches: Map<string, string | undefined>; integrations: Map<string, number>; notices: Set<string>;
   approvalRetries: Map<string, number>;
   draftQuestionRetries: Map<string, number>;
   expertReassessmentRetries: Map<string, ExpertReassessmentRetry>;
@@ -2363,7 +2363,7 @@ let schedulingAgentWork = false;
 function autoBoardState(watch: BoardWatch) {
   let state = autoBoards.get(watch);
   if (!state) {
-    state = { running: false, milestonesAt: 0, dates: new Map(), launches: new Map(), integrations: new Set(),
+    state = { running: false, milestonesAt: 0, dates: new Map(), launches: new Map(), integrations: new Map(),
       notices: new Set(), approvalRetries: new Map(), draftQuestionRetries: new Map(), expertReassessmentRetries: new Map() };
     autoBoards.set(watch, state);
   }
@@ -2430,7 +2430,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
       if (quotaWait || isManual(board.settings) || boardBudgetFailure(project, board.settings)) return;
       const launchKey = (task: Board["tasks"][number]) => task.id + ":" + task.revision;
       const integrationKey = (task: Board["tasks"][number]) =>
-        JSON.stringify([task.id, task.revision, taskReviewModeVersion(task, board.settings), task.reviewApprovalTargetHead]);
+        JSON.stringify([task.id, task.revision, taskReviewModeVersion(task, board.settings), task.reviewApprovalTargetHead, task.reviewTargetHead]);
       if (queue.launches.size || queue.integrations.size) {
         const currentLaunches = new Set<string>();
         const currentReviews = new Set<string>();
@@ -2441,7 +2441,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         for (const attempt of queue.launches.keys()) {
           if (!currentLaunches.has(attempt)) queue.launches.delete(attempt);
         }
-        for (const attempt of queue.integrations) {
+        for (const attempt of queue.integrations.keys()) {
           if (!currentReviews.has(attempt)) queue.integrations.delete(attempt);
         }
       }
@@ -2536,10 +2536,16 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
       if (board.settings.autoMode) {
         const task = board.tasks.find(task => task.status === "review" && taskReviewMode(task, board.settings) === "reviewer" &&
           !task.expertPlanPending && !task.acceptanceRepair && !task.acceptanceWaitUnchanged && task.reviewApproved && !executorBusy(project, task.id) &&
-          !watch.reviewerRuns.has(task.id) && !deferredIntegrations.has(task.id) && !queue.integrations.has(integrationKey(task)));
+          !watch.reviewerRuns.has(task.id) && !deferredIntegrations.has(task.id) && (queue.integrations.get(integrationKey(task)) ?? 0) <= now);
         if (task) {
           const attempt = integrationKey(task);
-          queue.integrations.add(attempt);
+          const repeated = queue.integrations.has(attempt);
+          queue.integrations.set(attempt, Infinity);
+          const retryStaleSubmission = (message: string) => {
+            // Git can restore the submitted worktree without changing the card revision.
+            queue.integrations.set(attempt, Math.max(now, Date.now()) + 30_000);
+            if (!repeated) failed(message);
+          };
           const review = await callCli<{ revision: number; targetHead: string | null; message?: string; stale: boolean; reviewMode: ReviewMode; reviewModeVersion?: number;
             reviewerApproval?: { targetHead: string | null }; reviewSkillActionIssue?: string }>(project, ["review", task.id, "--compact"]);
           if (!review.ok) {
@@ -2556,7 +2562,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
             continue;
           }
           if (review.data.reviewMode !== "reviewer" || review.data.revision !== task.revision) continue;
-          if (review.data.stale) { failed(task.id + ": submission changed"); continue; }
+          if (review.data.stale) { retryStaleSubmission(task.id + ": submission changed"); continue; }
           if (review.data.reviewerApproval?.targetHead !== review.data.targetHead) {
             if (review.data.reviewSkillActionIssue) continue;
             if (!task.expertReviewPlanned) { queue.integrations.delete(attempt); return; }
@@ -2576,6 +2582,10 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           if (accepted.ok && accepted.data.status === "review" && accepted.data.acceptanceWait) {
             queue.integrations.delete(attempt);
           } else if (!accepted.ok) {
+            if (accepted.error.code === "STALE_SUBMISSION") {
+              retryStaleSubmission("accept " + task.id + ": " + accepted.error.message);
+              continue;
+            }
             if (accepted.error.code === "TARGET_CHANGED") {
               queue.integrations.delete(attempt);
               deferredIntegrations.add(task.id);

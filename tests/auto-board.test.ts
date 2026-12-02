@@ -88,7 +88,7 @@ function fixture(mode = "human") {
       if (args[0] === "review") {
         const error = afterReviewRead?.();
         if (error) return fail(error);
-        return { ok: true, data: { revision: task.revision, targetHead: "target", stale: false,
+        return { ok: true, data: { revision: task.revision, targetHead: "target", stale: task.reviewStale === true,
         reviewMode: taskReviewMode(task, board.settings), reviewModeVersion: taskReviewModeVersion(task, board.settings),
         reviewerApproval: { targetHead: task.approvalTarget ?? "target" } } };
       }
@@ -620,6 +620,33 @@ test("automatic acceptance retries a busy review read on the next dispatch pass"
   assert.deepEqual(f.accepted, ["T-0001"]);
   assert.equal(f.calls.filter(([command]) => command === "review").length, 2);
   assert.deepEqual(f.errors, []);
+});
+
+test("automatic acceptance rechecks a restored submission without changing its revision", async () => {
+  for (const staleAtReview of [true, false]) {
+    const f = fixture("reviewer");
+    f.add("T-0001", { status: "review", reviewApproved: true, reviewStale: staleAtReview });
+    const [task] = f.board.tasks;
+    let staleAtAccept = !staleAtReview;
+    f.beforeAccept(() => staleAtAccept ? "STALE_SUBMISSION" : undefined);
+    const now = Date.now();
+    await f.tick(now);
+    await f.tick(now + 1000);
+    assert.deepEqual(f.accepted, []);
+    assert.equal(f.calls.filter(([command]) => command === "review").length, 1);
+    await f.tick(now + 60_000);
+    assert.deepEqual(f.accepted, []);
+    assert.equal(f.calls.filter(([command]) => command === "review").length, 2);
+    assert.equal(f.errors.length, 1);
+
+    task.reviewStale = false;
+    staleAtAccept = false;
+    await f.tick(now + 120_000);
+    assert.equal(task.revision, 1);
+    assert.deepEqual(f.accepted, ["T-0001"]);
+    assert.equal(f.calls.filter(([command]) => command === "review").length, 3);
+    assert.equal(f.integrationAttempts(), 0);
+  }
 });
 
 test("a moving target defers the affected acceptance without delaying other cards", async () => {
