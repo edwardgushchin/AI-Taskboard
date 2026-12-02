@@ -96,10 +96,14 @@ const accessTool = {
   name: "task_request_executor_access",
   description: "Request full host access for the current execution. Describe the required operation and the sandbox error. " +
     "For a network operation, include the source without credentials and why the operation needs host access. " +
+    "Set windowsGui to true only when an assigned Windows browser or desktop GUI check failed to open. " +
     "On approval the board applies access and continues the same work automatically.",
   inputSchema: {
     type: "object",
-    properties: { reason: { type: "string", minLength: 1, maxLength: 3000 } },
+    properties: {
+      reason: { type: "string", minLength: 1, maxLength: 3000 },
+      windowsGui: { type: "boolean", description: "The blocked operation is a Windows GUI check." },
+    },
     required: ["reason"],
     additionalProperties: false,
   },
@@ -275,7 +279,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     directory(isolatedRoot, true);
   }
   const tools = executorContextTools({ recurring: Boolean(task.schedule), requestAccess: Boolean(desktopProfile && !fullAccess) });
-  let accessDecision: { reason: string; result: Promise<CliReply>; reconsidered: boolean } | undefined;
+  let accessDecision: { reason: string; windowsGui: boolean; result: Promise<CliReply>; reconsidered: boolean } | undefined;
   let accessChange: "approved" | "ready" | "switching" | undefined;
   let guiEvidence: ReturnType<typeof windowsGuiEvidence> | undefined;
   const mcp = await openBoardMcp(tools, async (name, args, requestSignal) => {
@@ -292,20 +296,29 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     if (name === recurringChildTool.name && task.schedule) return worklog.remind(await callCli(project, ["spawn-child", task.id, "--compact"], args));
     if (name === executorResultTool.name) return worklog.remind(await recordExecutorResult(project, task.id, args));
     if (name === accessTool.name && desktopProfile) {
-      const requestAccess = async (checkGui = false) => requestExecutorAccess(desktopProfile, project, task.id, args, settings.data.manager,
+      const input = args as { reason?: unknown; windowsGui?: unknown } | null;
+      const reason = typeof input?.reason === "string" ? input.reason.trim() : "";
+      if (!input || !reason || reason.length > 3000 || Object.keys(input).some(key => key !== "reason" && key !== "windowsGui") ||
+        (input.windowsGui !== undefined && typeof input.windowsGui !== "boolean")) {
+        return worklog.remind({ ok: false, error: { code: "INVALID_INPUT", message: "Describe the required operation and its access error in at most 3000 characters." } });
+      }
+      const windowsGui = input.windowsGui === true;
+      const requestAccess = async () => requestExecutorAccess(desktopProfile, project, task.id, { reason }, settings.data.manager,
         signal ? AbortSignal.any([signal, requestSignal]) : requestSignal,
-        checkGui && process.platform === "win32" && (client.windowsSandbox ?? "mxc") === "mxc"
+        windowsGui && process.platform === "win32" && (client.windowsSandbox ?? "mxc") === "mxc"
           ? await (guiEvidence ??= windowsGuiEvidence(request, profile)) : undefined);
-      const input = args as { reason?: unknown } | null;
-      const reason = typeof input?.reason === "string" && Object.keys(input).length === 1 ? input.reason.trim() : "";
-      if (!reason || reason.length > 3000) return worklog.remind(await requestAccess());
-      let pending = accessDecision ??= { reason, result: requestAccess(true), reconsidered: false };
+      let pending = accessDecision ??= { reason, windowsGui, result: requestAccess(), reconsidered: false };
       let result = await pending.result;
-      if (result.ok && (result.data as { approved?: boolean })?.approved === false && reason !== pending.reason && !pending.reconsidered) {
-        if (pending === accessDecision) accessDecision = { reason, result: requestAccess(true), reconsidered: true };
+      if (result.ok && (result.data as { approved?: boolean })?.approved === false && !pending.reconsidered &&
+        (reason !== pending.reason || windowsGui !== pending.windowsGui)) {
+        if (pending === accessDecision) accessDecision = { reason, windowsGui, result: requestAccess(), reconsidered: true };
         if (accessDecision) { pending = accessDecision; result = await pending.result; }
       }
       if (!result.ok && accessDecision === pending) accessDecision = undefined;
+      if (result.ok && pending.windowsGui && !windowsGui) {
+        const { sandboxEvidence: _evidence, ...data } = result.data as { sandboxEvidence?: unknown };
+        result = { ...result, data };
+      }
       if (result.ok && (result.data as { approved?: boolean })?.approved === true) {
         accessChange ??= "approved";
         return result;

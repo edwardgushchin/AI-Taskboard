@@ -1059,7 +1059,9 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
     '  requests.push({ method, params });',
     '  fs.writeFileSync(capture, JSON.stringify({ cwd: process.cwd(), flags, requests, temp: process.env.TEMP, tmp: process.env.TMP, tmpdir: require("node:os").tmpdir(), electronLog: process.env.ELECTRON_LOG_FILE }));',
     '  let result = {};',
-    '  if (method === "command/exec") {',
+    '  if (method === "command/exec" && params.command.at(-1).includes("TaskboardWindowStation")) {',
+    '    result = { exitCode: 0, stdout: params.permissionProfile === ":danger-full-access" ? "0" : "5" };',
+    '  } else if (method === "command/exec") {',
     '    if (outcome === "spawn-error") {',
     '      send({ id, error: { message: "failed to spawn command (os error 2)" } });',
     '      return;',
@@ -1208,11 +1210,14 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
     '      fs.writeFileSync(capture + ".space", (await space.json()).result.content[0].text);',
     '    }',
     '    if (outcome === "control" || outcome.startsWith("interrupt-")) return;',
-    '    if (outcome === "access-switch") {',
+    '    if (outcome === "access-switch" || outcome === "access-switch-gui") {',
+    '      const windowsGui = outcome === "access-switch-gui";',
     '      const url = flags.find(flag => flag.startsWith("mcp_servers.ai_taskboard=")).match(/http[^"]+/)[0];',
     '      const headers = { authorization: "Bearer " + process.env.AI_TASKBOARD_MCP_TOKEN };',
     '      const response = await fetch(url, { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",',
-    '        params: { name: "task_request_executor_access", arguments: { reason: "Repeat the mandatory local UI check." } } }) });',
+    '        params: { name: "task_request_executor_access", arguments: windowsGui',
+    '          ? { reason: "The mandatory Electron UI check cannot open.", windowsGui: true }',
+    '          : { reason: "The required local git clone failed with NtCreateDirectoryObject." } } }) });',
     '      const { result } = await response.json();',
     '      const access = JSON.parse(result.content[0].text);',
     '      if (!access.data?.approved || access.data.appliesOn !== "current-execution") throw new Error("Unexpected access decision");',
@@ -1821,17 +1826,23 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
   assert.equal((await callCli(folder, ["approve", card.data.id])).ok, true);
   assert.equal((await callCli(folder, ["start", card.data.id])).ok, true);
   executorFullAccess(folder, folder, card.data, true);
-  const switching = await launch("access-switch");
-  const deadline = new AbortController();
-  try {
-    const outcome = await Promise.race([switching.completion,
-      delay(5000, undefined, { signal: deadline.signal }).then(() => { throw new Error("Approval did not interrupt the active turn"); })]);
-    assert.deepEqual(outcome, { reason: "Turn interrupted", interrupted: true });
-    assert.equal(JSON.parse(readFileSync(capture, "utf8")).requests.at(-1).method, "turn/interrupt");
-  } finally {
-    deadline.abort();
-    await switching.interrupt().catch(() => {});
-    await switching.completion;
+  for (const variant of ["access-switch", "access-switch-gui"]) {
+    const switching = await launch(variant);
+    const deadline = new AbortController();
+    try {
+      const outcome = await Promise.race([switching.completion,
+        delay(5000, undefined, { signal: deadline.signal }).then(() => { throw new Error("Approval did not interrupt the active turn"); })]);
+      assert.deepEqual(outcome, { reason: "Turn interrupted", interrupted: true });
+      const calls = JSON.parse(readFileSync(capture, "utf8")).requests;
+      assert.equal(calls.at(-1).method, "turn/interrupt");
+      const guiProbes = calls.filter(({ method, params }: { method: string; params: { command: string[] } }) =>
+        method === "command/exec" && params.command.at(-1)?.includes("TaskboardWindowStation"));
+      assert.equal(guiProbes.length, variant === "access-switch-gui" && process.platform === "win32" ? 2 : 0);
+    } finally {
+      deadline.abort();
+      await switching.interrupt().catch(() => {});
+      await switching.completion;
+    }
   }
   const controller = new AbortController();
   const waiting = await startCodexRun(client("control"), folder, worktree, task, undefined, undefined, controller.signal);
