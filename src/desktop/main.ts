@@ -6850,8 +6850,9 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
           const reconcile = result.error.code === "CODEX_START_UNCONFIRMED";
           const attempts = retry?.manual ? 0 : retry?.providerAttempts ?? 0;
           const fallback = managerRecoveryDelays[attempts];
+          const reason = reconcile && retry?.reconcile ? retry.reason : result.error.message;
           setRetry({
-            binding, reason: reconcile && retry?.reconcile ? retry.reason : result.error.message,
+            binding, reason,
             notBefore: Date.now() + (providerOverload?.retryAfterMs ?? fallback ?? 0),
             providerAttempts: attempts + 1,
             ...(reconcile ? { reconcile: true } : {}),
@@ -6859,7 +6860,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
             ...(fallback === undefined ? { exhausted: true } : {}),
           });
           if (!reconcile && checkpointToRemove) rmSync(checkpointToRemove, { force: true });
-          if (fallback === undefined) notify(result.error.message);
+          if (fallback === undefined) notify(reason);
           return;
         }
         if (!signal.aborted && retry && !transientChange.includes(result.error.code)) {

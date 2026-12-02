@@ -1787,6 +1787,103 @@ test("a board snapshot with auto-review on wakes the manager once per submitted 
   assert.deepEqual(readJson(f.binding), goalBinding);
 });
 
+test("automatic manager review reconciles a timed-out turn before writing one decision", { timeout: 240_000 }, async t => {
+  const f = fixture(t);
+  f.agentSlots.entries = runtimeEntries;
+  assert.equal((await f.cli(["init"])).ok, true);
+  assert.equal((await f.cli(["settings"], { reviewMode: "manager", autoMode: true })).ok, true);
+  const { data: task } = await f.cli(["create"], plannedDraft({ title: "Recover automatic review" }));
+  const plan = await f.cli(["expert-plan", task.id], {
+    phase: "review", revision: task.revision, lead: "independent-reviewer", reason: "Verify the evidence",
+    stages: [{
+      key: "verify", expertId: "independent-reviewer", title: "Verify the evidence",
+      criteria: ["Inspect the evidence"], inputs: [], outputs: ["evidence"], dependsOn: [],
+    }],
+  });
+  assert.equal(plan.ok, true, JSON.stringify(plan));
+  assert.equal((await f.cli(["approve", task.id])).ok, true);
+  assert.equal((await f.cli(["start", task.id])).ok, true);
+  const { data: preview } = await f.cli(["preview", task.id]);
+  const submitted = await f.cli(["submit", task.id], {
+    token: preview.token, noChanges: true, summary: "Saved evidence", checks: ["Inspected the result"],
+  });
+  assert.equal(submitted.ok, true, JSON.stringify(submitted));
+  const { data: board } = await f.cli(["list", "--compact"]);
+  const start = Date.now();
+  const events: { type: string; elapsedMs: number }[] = [];
+  let now = start;
+  const log = (type: string) => events.push({ type, elapsedMs: now - start });
+  let starts = 0;
+  let reviewResult: unknown;
+  let decisionResult: unknown;
+  const watch = f.schedule(board, async (act, _prompt, _images, _thread, _context, _waiting, _signal, session) => {
+    starts++;
+    log("provider attempt");
+    if (starts === 1) {
+      throw new CodexProviderOverload("Model is at capacity", 750);
+    }
+    if (starts === 2) {
+      session!.acceptTurn!(f.dialogueId, "review-timeout");
+      log("turn accepted");
+      throw new CodexResponseTimeout();
+    }
+    assert.equal(starts, 3);
+    const review = await act("task_review", { id: task.id });
+    reviewResult = review;
+    assert.equal(review.ok, true, JSON.stringify(review));
+    const stage = {
+      id: task.id, revision: review.data.revision, targetHead: review.data.targetHead, key: "verify",
+    };
+    const running = await act("expert_stage", { ...stage, state: "running" });
+    assert.equal(running.ok, true, JSON.stringify(running));
+    const finished = await act("expert_stage", {
+      ...stage, state: "done", result: "Verified the submitted evidence.",
+      outputs: { evidence: "The submitted result matches the task criteria." },
+    });
+    decisionResult = finished;
+    assert.equal(finished.ok, true, JSON.stringify(finished));
+    const decision = await act("task_accept", {
+      id: task.id, revision: review.data.revision, targetHead: review.data.targetHead,
+      evidence: ["Confirmed the submitted evidence."],
+    });
+    decisionResult = decision;
+    assert.equal(decision.ok, true, JSON.stringify(decision));
+    log("decision written");
+    return { text: "Review approved." };
+  });
+  const tick = async (elapsedMs: number) => {
+    now = start + elapsedMs;
+    f.setClock(now);
+    watch.tick();
+    watch.tick();
+    await watch.done();
+  };
+  await tick(0);
+  await tick(749);
+  assert.equal(starts, 1);
+  await tick(750);
+  assert.equal(starts, 2);
+  f.setSavedTurn({ status: "inProgress", items: [] }, "review-timeout");
+  await tick(4_750);
+  assert.equal(starts, 2);
+  const stillSubmitted = (await f.cli(["show", task.id])).data;
+  assert.equal(stillSubmitted.status, "review");
+  assert.deepEqual(stillSubmitted.result, submitted.data.result);
+  f.setSavedTurn({ status: "interrupted", items: [] }, "review-timeout");
+  await tick(12_750);
+  assert.equal(starts, 3);
+  f.setSavedTurn({ status: "completed", items: [] }, "review-timeout");
+  await watch.refresh();
+  await tick(20_750);
+  assert.equal(starts, 3);
+  const reviewed = (await f.cli(["show", task.id])).data;
+  assert.equal(reviewed.status, "done", JSON.stringify({ events, reviewResult, decisionResult,
+    commands: f.cliCalls.map(([command]) => command) }));
+  assert.equal(reviewed.history.filter((event: { action: string }) => event.action === "accept").length, 1);
+  assert.equal(Object.keys(watch.reviewing()).length, 0);
+  t.diagnostic(JSON.stringify(events));
+});
+
 test("approved reviewer integration stays disabled with auto mode off while a goal runs and after release", async t => {
   const f = fixture(t);
   assert.equal((await f.cli(["init"])).ok, true);
@@ -3007,11 +3104,16 @@ test("a confirmed pre-start overload keeps the queued dialogue and bounds its at
   const f = fixture(t);
   await f.cli(["init"]);
   const text = "Give me the board summary";
-  const { data: id } = await f.queue("add", undefined, text, false, []);
+  const quotedReferences = "Quote 1: previous board result";
+  const attachments = [file("source.png", "image/png", "saved attachment")];
+  writeJson(f.binding, { provider: "codex", id: f.threadId, goal: { objective: "Saved goal", status: "active" } });
+  const { data: id } = await f.queue("add", undefined, text, false, attachments, undefined, quotedReferences);
+  let now = Date.now();
+  f.setClock(now);
   let calls = 0;
   const reply = async () => {
     calls++;
-    throw new CodexProviderOverload("Model is at capacity.", 0);
+    throw new CodexProviderOverload("Model is at capacity.", 750);
   };
   for (let attempt = 0; attempt < 3; attempt++) {
     const result = await f.run(text, reply, [], false, id);
@@ -3020,8 +3122,12 @@ test("a confirmed pre-start overload keeps the queued dialogue and bounds its at
     const [queued] = (await f.queue("list")).data;
     assert.equal(queued.id, id);
     assert.equal(queued.draft, text);
+    assert.equal(queued.quotedReferences, quotedReferences);
+    assert.equal(new TextDecoder().decode(queued.files[0].bytes), "saved attachment");
     assert.equal(queued.failed, undefined);
-    assert.ok(queued.retryAt <= Date.now());
+    assert.equal(queued.retryAt, now + 750);
+    now = queued.retryAt;
+    f.setClock(now);
   }
   const result = await f.run(text, reply, [], false, id);
   assert.equal(result.ok, false);
