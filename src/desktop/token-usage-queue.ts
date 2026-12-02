@@ -81,10 +81,21 @@ export class TokenUsageQueue {
 
   enqueue(project: string, task: string, report: TokenUsageReport): Promise<void> {
     const path = join(this.directory, randomUUID() + ".json");
-    const entry = { project, task, report };
-    mkdirSync(this.directory, { recursive: true });
-    // Persist before spawning: success with a lost reply can be replayed by ID and sequence.
-    writeJson(path, entry);
+    return this.stageTask(path, { project, task, report }, 0);
+  }
+
+  private async stageTask(path: string, entry: PendingReport, attempt: number): Promise<void> {
+    try {
+      mkdirSync(this.directory, { recursive: true });
+      // Persist before spawning: success with a lost reply can be replayed by ID and sequence.
+      writeJson(path, entry);
+    } catch (error) {
+      console.warn("Could not journal task token usage for %s (%s).",
+        entry.task, (error as NodeJS.ErrnoException).code ?? "UNKNOWN");
+      const delay = this.delays[attempt];
+      if (delay !== undefined) setTimeout(() => void this.stageTask(path, entry, attempt + 1), delay).unref();
+      return;
+    }
     return this.send(path, entry, 0);
   }
 

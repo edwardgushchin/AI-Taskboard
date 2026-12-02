@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import type { SpawnOptions } from "node:child_process";
-import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -171,6 +171,45 @@ test("CLI still checks process closure for a malformed compact reply and for mut
       assert.equal(result.error.code, "CLI_UNAVAILABLE");
     }
   }
+});
+
+test("task token usage survives a temporary failure writing its journal", async t => {
+  const scratch = mkdtempSync(join(tmpdir(), "taskboard-token-journal-"));
+  t.after(() => rmSync(scratch, { recursive: true }));
+  const board = join(scratch, "board");
+  mkdirSync(board);
+  childProcess.execFileSync("git", ["init", "--quiet"], { cwd: board, windowsHide: true });
+  await successful(board, ["init"]);
+  const task = await successful<Task>(board, ["create"], plannedDraft({ title: "Report" }));
+  const profile = join(scratch, "profile");
+  const pending = join(profile, "pending-token-usage");
+  const report = {
+    id: "journal-retry", sequence: 1, records: [
+      { ...emptyTokenCounts(), totalTokens: 17, threadId: "thread", turnId: "turn", model: "model", incomplete: true },
+    ],
+  };
+  const rename = fs.renameSync;
+  let writes = 0;
+  const mock = t.mock.method(fs, "renameSync", (source: string, target: string) => {
+    if (target.startsWith(pending) && ++writes === 1) {
+      throw Object.assign(new Error("Temporary journal failure"), { code: "ENOSPC" });
+    }
+    rename(source, target);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  });
+  let saved = 0;
+  const queue = new TokenUsageQueue(profile, [25], undefined, undefined, () => saved++);
+  await queue.enqueue(board, task.id, report);
+  await until(() => saved === 1);
+  assert.equal(writes, 2);
+  assert.deepEqual(readdirSync(pending), []);
+  const card = await successful<Task>(board, ["show", task.id]);
+  assert.equal(card.tokenUsage?.reports.length, 1);
+  assert.equal(card.tokenUsage?.byModel[0].totalTokens, 17);
 });
 
 test("token reports survive bounded retries and replay once after reopening the queue", async t => {
