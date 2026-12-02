@@ -701,10 +701,6 @@ function run(
     if (id !== undefined) throw new TaskboardError("INVALID_INPUT", "Recovery takes a manifest, not a task ID.");
     return recoverTestData(store, input);
   }
-  if (command === "project-usage") {
-    if (id !== undefined || Object.keys(input).length) throw new TaskboardError("INVALID_INPUT", "Project usage takes no arguments.");
-    return projectUsage(store);
-  }
   if (command === "metrics") {
     const tasks = id ? [readTask(store, id)] : store.snapshot().tasks;
     const now = Date.now();
@@ -1509,6 +1505,9 @@ async function main() {
           const limits = cachedTaskLimits(runtimeEntries(location.root), readProfileTaskLimits(profile)) ?? inheritedLimits;
           syncSettingsNotices(location.root, limits);
           data = { changed: syncTaskStatusNotices(location.root, text(input.language, "language", true)) };
+        } else if (command === "project-usage") {
+          if (id !== undefined || Object.keys(input).length) throw new TaskboardError("INVALID_INPUT", "Project usage takes no arguments.");
+          data = projectUsage(location);
         } else if (command === "manager-usage") {
           if (id !== undefined) throw new TaskboardError("INVALID_INPUT", "Manager usage takes no task ID.");
           readBoardSettings(location);

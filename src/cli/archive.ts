@@ -55,23 +55,49 @@ function closedAt(task: Task): string | undefined {
 }
 
 function openArchive(store: BoardStore, id: string, link: ArchiveLink): ArchivedTask {
-  try {
+  return withArchiveError(id, () => {
     const data = readBinary(archivePath(store, link));
-    const zipped = link.path.endsWith(".zip");
-    const card = zipped
-      ? unzipSync(data, { filter: entry => entry.name === "task.json" && entry.originalSize <= maxCard })["task.json"]
-      : gunzipSync(data, { maxOutputLength: maxCard });
-    if (!card) throw new Error("Archive has no readable task.json.");
-    const bytes = Buffer.from(card);
-    const task = validateCard(JSON.parse(bytes.toString("utf8")), id);
-    const closure = closedAt(task) ?? (task.status === "cancelled" ? task.updatedAt : undefined);
-    if (task.status !== link.status || task.title !== link.title || closure !== link.closedAt ||
-        (link.tags !== undefined && JSON.stringify(link.tags) !== JSON.stringify(task.tags)) ||
-        zipped !== (task.attachments.length > 0) ||
-        task.attachments.reduce((total, entry) => total + (entry.link ? 0 : entry.bytes), 0) > maxAttachmentBytes) {
-      throw new Error("The archived card differs from the archive index.");
+    const zip = link.path.endsWith(".zip") ? data : undefined;
+    const card = zip ? extractZipCard(zip) : gunzipSync(data, { maxOutputLength: maxCard });
+    return { task: validateArchivedCard(card, id, link), card, zip };
+  });
+}
+
+export function captureArchivedCard(store: BoardStore, id: string): () => Task {
+  const link = store.index.archive[id];
+  return withArchiveError(id, () => {
+    const data = readBinary(archivePath(store, link));
+    // Keep only task.json from ZIP archives, which can contain large attachments.
+    if (link.path.endsWith(".zip")) {
+      const card = extractZipCard(data);
+      return () => withArchiveError(id, () => validateArchivedCard(card, id, link));
     }
-    return { task, card: bytes, zip: zipped ? data : undefined };
+    return () => withArchiveError(id, () => validateArchivedCard(
+      gunzipSync(data, { maxOutputLength: maxCard }), id, link));
+  });
+}
+
+function extractZipCard(data: Buffer): Buffer {
+  const card = unzipSync(data, { filter: entry => entry.name === "task.json" && entry.originalSize <= maxCard })["task.json"];
+  if (!card) throw new Error("Archive has no readable task.json.");
+  return Buffer.from(card);
+}
+
+function validateArchivedCard(card: Buffer, id: string, link: ArchiveLink): Task {
+  const task = validateCard(JSON.parse(card.toString("utf8")), id);
+  const closure = closedAt(task) ?? (task.status === "cancelled" ? task.updatedAt : undefined);
+  if (task.status !== link.status || task.title !== link.title || closure !== link.closedAt ||
+      (link.tags !== undefined && JSON.stringify(link.tags) !== JSON.stringify(task.tags)) ||
+      link.path.endsWith(".zip") !== (task.attachments.length > 0) ||
+      task.attachments.reduce((total, entry) => total + (entry.link ? 0 : entry.bytes), 0) > maxAttachmentBytes) {
+    throw new Error("The archived card differs from the archive index.");
+  }
+  return task;
+}
+
+function withArchiveError<T>(id: string, read: () => T): T {
+  try {
+    return read();
   } catch (error) {
     throw new TaskboardError("ARCHIVE_CORRUPT", "Could not read the archive for " + id + ".", {
       cause: (error as Error).message,
