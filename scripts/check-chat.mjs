@@ -17,6 +17,8 @@ const root = resolve(dirname(script), "..");
 const noticesCheck = process.argv.includes("--manager-notices");
 const phases = noticesCheck ? [[], ["--reopen-dialogue"]] : process.argv.includes("--artifact-links") ? [["--live-artifacts"], ["--reopen-artifacts"]] : [[]];
 const nativeClipboard = nativeClipboardCheck();
+const offscreen = !nativeClipboard && ["--manager-board-position", "--dialogue-parity", "--hex-colors-only"]
+  .some(flag => process.argv.includes(flag));
 if (nativeClipboard && !process.argv.includes("--hex-colors-only")) {
   throw new Error("Native clipboard mode requires --hex-colors-only.");
 }
@@ -64,7 +66,7 @@ app.whenReady().then(async () => {
       sandbox: true,
       contextIsolation: true,
       backgroundThrottling: false,
-      offscreen: !nativeClipboard,
+      offscreen,
     },
   });
   const smoke = new BrowserWindow({ show: false, webPreferences: { sandbox: true } });
@@ -123,7 +125,14 @@ app.whenReady().then(async () => {
   })`);
   const capture = async name => {
     await evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
-    writeFileSync(join(artifacts, name), (await window.webContents.capturePage()).toPNG());
+    let image;
+    try {
+      image = await window.webContents.capturePage();
+    } catch (cause) {
+      throw new Error("Cannot capture " + name, { cause });
+    }
+    assert.ok(!image.isEmpty(), "Screenshot must contain pixels: " + name);
+    writeFileSync(join(artifacts, name), image.toPNG());
   };
   const checkHiddenWindows = () => {
     assert.deepEqual(windowEvents, [], "hidden Electron checks never show or focus a native window");
