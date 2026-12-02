@@ -9,17 +9,18 @@ import { activeRunSummary } from "../src/desktop/active-runs.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, hash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join } from "node:path";
-import { test } from "node:test";
+import { after, describe, test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import type { TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
+import { build, stop as stopEsbuild } from "esbuild";
 import MarkdownIt from "markdown-it";
 import { boardReviewMode, taskReviewMode, taskReviewModeVersion, codexThreadPattern, defaultBoardAgents, hexTagColor, maxAttachmentBytes, reviewVerifier, TaskboardError, taskIdPattern, reviewsAcceptanceRepair, usesIndependentReviewer } from "../src/cli/model.ts";
 import { managerInbox, matchesDraftDependency, needsManagerAttention } from "../src/cli/task-messages.ts";
@@ -82,7 +83,7 @@ const dispatcherSource = stripTypeScriptTypes(main.statements.map(node => node.g
   text.startsWith("async function launchDeferredExecutor(") ||
   text.startsWith("function scheduleAutoBoard(")).join("\n"));
 const dispatcherRecovery = { onBoard, runtimeLocation, queueMissingExecutorContinuations, taskWriterId, TaskboardError,
-  notifyRunChange: () => {} };
+  notifyRunChange: () => {}, t: (key: string, parameters = {}) => localization.text(key, parameters, "en") };
 const handlerDependencies = [
   "const managerNoticeKey =", "const managerRecoveryDelays =", "let ownerNotifications:", "let closeToTray =",
   "let quitPending =", "function ownerNotificationStore(", "function publishOwnerNotifications(",
@@ -96,7 +97,25 @@ const handlerSource = stripTypeScriptTypes(main.statements.map(node => node.getT
   text.startsWith('ipcMain.handle("board:retryReview",') ||
   text.startsWith("function interruptedForLimit(") || text.startsWith("function dailyBudgetFailure(") ||
   /^(?:(?:async )?function (?:frame|boardUnread|publishManagerUnread|managerQuestion|publishReviewActivity|isPastedFile|readBoardThread|saveBoardGoal|parseOwnerGoalEdit|addToGoalPoint|goalDirectionTerms|goalDirectionClauses|goalDirectionSubject|namesGoalDirection|contextualGoalEdit|objectiveForGoalDirection|goalIterationAuthority|changeBoardGoal|resumeBoardGoal|boardThreadPath|broadcastBoardChat|prepareBoardAttachments|runBoardRequest|executorBusy|canScheduleAutoReview|autoReviewTab|availableReviewSlots|reviewAttempt|readyReviews|scheduleAutoReview|reviewSubmission|saveTaskTokenUsage|reserveAgent|scheduleAgentWork|continueAcceptance|returnTaskToDraft|scheduleMaintenance|scheduleRecurringTasks|taskRunLimit|readQueuedMessage|queuedFiles|listQueuedMessages)\(|const (?:imageExtensions|imageTypes|boardRequests|boardGoalClears|boardGoalResumes|boardWorkRequests|backgroundManagerRequests|goalReadTool|goalChatTools|goalWorkTools|deferredExecutors|acceptanceWork|maintenanceWork|returningDrafts|reviewOperations|managerReviewOperations|taskOperations|steeringOperations) =|let schedulingAgentWork =|imageTypes\.set\(|ipcMain\.handle\("board:(?:queue|request|stopOrchestrator|answerQuestion|goal|history|readManagerMessages)",)/.test(text)).join("\n"));
-const entry = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
+const cliSource = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
+let cliDirectory: string | undefined;
+let cliEntry: Promise<string> | undefined;
+function fixtureCli() {
+  if (cliEntry) return cliEntry;
+  cliDirectory ??= mkdtempSync(join(realpathSync(tmpdir()), "taskboard-orchestrator-cli-"));
+  const entry = join(cliDirectory, "cli", "main.mjs");
+  symlinkSync(fileURLToPath(new URL("../src/experts/", import.meta.url)), join(cliDirectory, "experts"),
+    process.platform === "win32" ? "junction" : "dir");
+  cliEntry = build({
+    entryPoints: [cliSource], outfile: entry, platform: "node", target: "node24", format: "esm", bundle: true,
+    banner: { js: 'import { createRequire as setupRequire } from "node:module"; const require = setupRequire(import.meta.url);' },
+  }).then(() => entry).finally(stopEsbuild);
+  return cliEntry;
+}
+
+after(() => {
+  if (cliDirectory) rmSync(cliDirectory, { recursive: true, force: true, maxRetries: 5 });
+});
 const cliFailure = (code: string, message: string) => ({ ok: false, error: { code, message } });
 
 function fixture(t: TestContext) {
@@ -130,7 +149,7 @@ function fixture(t: TestContext) {
       const failure = change(input);
       if (failure) return failure;
     }
-    const result = spawnSync(process.execPath, [entry, "--project", cwd, "--json", ...args,
+    const result = spawnSync(process.execPath, [await fixtureCli(), "--project", cwd, "--json", ...args,
       ...(input === undefined ? [] : ["--stdin"])], { env, encoding: "utf8", input: JSON.stringify(input), windowsHide: true });
     assert.ok(result.stdout, result.stderr);
     const reply = JSON.parse(result.stdout);
@@ -840,9 +859,9 @@ test("a goal controls the persistent automatic queue and receives live board cha
   assert.equal(notifications.length, before, "the completed turn removes its live subscription");
 });
 
-test("acceptance of a converted queue hold dispatches once when a slot opens", { timeout: 360_000 }, async t => {
+describe("acceptance of a converted queue hold dispatches once when a slot opens", () => {
   for (const iterative of [true, false]) {
-    await t.test(iterative ? "iterative goal enabled" : "iterative goal disabled", async testContext => {
+    test(iterative ? "iterative goal enabled" : "iterative goal disabled", { timeout: 360_000 }, async testContext => {
       const f = fixture(testContext);
       const cli = async (args: string[], input?: unknown) => {
         const result = await f.cli(args, input);
@@ -1009,8 +1028,8 @@ test("release dispatch rechecks the queue and milestone under the start lock", {
     const task = store.card(id);
     return store.save({ ...task, revision: task.revision + 1, milestone });
   });
-  const create = async (title: string, milestone: Task["milestone"], dependencies?: string[]) => {
-    const draft = await cli(["create"], plannedDraft({ title, dependencies }));
+  const create = async (title: string, milestone: Task["milestone"], options: { dependencies?: string[]; workingDirectory?: string | null } = {}) => {
+    const draft = await cli(["create"], plannedDraft({ title, workingDirectory: f.project, ...options }));
     await cli(["approve", draft.id]);
     return setMilestone(draft.id, milestone);
   };
@@ -1022,6 +1041,7 @@ test("release dispatch rechecks the queue and milestone under the start lock", {
   const slots = createAgentSlots();
   const release = new Map<string, () => void>();
   const attempts: [string, string][] = [];
+  const gitLaunches: string[] = [];
   const errors: string[] = [];
   let beforeStart: (() => Promise<void>) | undefined;
   const window = () => ({ window: { isDestroyed: () => false, webContents: {} } });
@@ -1047,8 +1067,10 @@ test("release dispatch rechecks the queue and milestone under the start lock", {
       beforeStart = undefined;
       await mutate?.();
       const result = await f.cli(["start", id], { revision, scheduled, autoMode, autoQueueRevision });
+      assert.ok(result.ok || ["AUTO_QUEUE_CHANGED", "AUTO_RELEASE_WAIT"].includes(result.error.code), JSON.stringify(result.error));
       attempts.push([id, result.ok ? "started" : result.error.code]);
       if (result.ok) {
+        if (result.data.task.git) gitLaunches.push(id);
         const slot = slots.acquire(f.project, "executor", { executor: 2 });
         assert.ok(slot);
         release.set(id, slot);
@@ -1063,8 +1085,9 @@ test("release dispatch rechecks the queue and milestone under the start lock", {
   };
   const finish = async (id: string) => {
     const { token } = await cli(["preview", id]);
-    await cli(["submit", id], { token, noChanges: true, summary: "Verified result", checks: ["Verified"] });
-    const { revision } = await cli(["show", id]);
+    const { revision } = await cli(["submit", id], {
+      token, noChanges: true, summary: "Verified result", checks: ["Verified"],
+    });
     await cli(["accept", id], { actor: "user", revision });
   };
   const releaseSlot = (id: string) => {
@@ -1089,7 +1112,7 @@ test("release dispatch rechecks the queue and milestone under the start lock", {
   assert.equal(attempts.length, 3, "review alone keeps the early release open");
   await cli(["accept", first.id], { actor: "user", revision: review.revision });
 
-  const dependent = await create("Cross-release dependency", late, [later.id]);
+  const dependent = await create("Cross-release dependency", late, { dependencies: [later.id] });
   beforeStart = async () => { setMilestone(dependent.id, early); };
   await tick();
   assert.deepEqual(attempts.at(-1), [later.id, "AUTO_RELEASE_WAIT"]);
@@ -1113,13 +1136,14 @@ test("release dispatch rechecks the queue and milestone under the start lock", {
     const task = store.card(scheduled.id);
     store.save({ ...task, schedule: { everyMinutes: 60, nextAt: new Date(Date.now() - 1000).toISOString() } });
   });
-  const ordinary = await create("Ordinary later release", late);
+  const ordinary = await create("Ordinary later release", late, { workingDirectory: null });
   await tick();
   assert.deepEqual(attempts.slice(5), [[scheduled.id, "started"]]);
   await finish(dependent.id);
   releaseSlot(dependent.id);
   await tick();
   assert.deepEqual(attempts.slice(5), [[scheduled.id, "started"], [ordinary.id, "started"]]);
+  assert.deepEqual(gitLaunches, [ordinary.id]);
 });
 
 test("the goal dispatcher wakes when release order leaves its ready queue below target", async () => {
@@ -5656,7 +5680,7 @@ test("manager Git branch workflow stays scoped and uses checked commits", { time
   const incoming = git(publisher, "rev-parse", "HEAD");
   git(publisher, "push", "origin", "trunk");
   git(f.folder, "clone", remote, neighbor);
-  const neighborCli = spawnSync(process.execPath, [entry, "--project", neighbor, "--json", "init"], { encoding: "utf8" });
+  const neighborCli = spawnSync(process.execPath, [await fixtureCli(), "--project", neighbor, "--json", "init"], { encoding: "utf8", windowsHide: true });
   assert.equal(neighborCli.status, 0, neighborCli.stdout + neighborCli.stderr);
   const neighborIndex = readFileSync(join(neighbor, ".tasks", "board.json"));
   const neighborRefs = git(neighbor, "show-ref");
