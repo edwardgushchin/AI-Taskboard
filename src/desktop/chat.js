@@ -2080,8 +2080,14 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
     const reason = task.draftDiscussion?.reason;
     const discussion = element("div", undefined, "chat-status");
     discussion.setAttribute("role", "status");
-    discussion.append(element("span", () => t("draft_discussion." + phase, { reason })));
-    if ((phase === "failed" || phase === "unreviewed") && !frame.replyingTasks?.includes(task.id)) {
+    discussion.append(element("span", () => phase === "recovering"
+      ? t("draft_discussion.recovering_" + reason)
+      : t("draft_discussion." + phase, { reason })));
+    if (phase === "recovering") {
+      const retry = button(() => t("draft_discussion.retry"), () => {}, "quiet");
+      retry.disabled = true;
+      discussion.append(" ", retry);
+    } else if ((phase === "failed" || phase === "unreviewed") && !frame.replyingTasks?.includes(task.id)) {
       const retry = button(() => t(phase === "failed" ? "draft_discussion.retry" : "draft_discussion.start"), async () => {
         retry.disabled = true;
         draft.error = "";

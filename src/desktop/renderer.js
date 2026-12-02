@@ -5241,6 +5241,7 @@ async function showTask(id, dialogue = false, source) {
       const phase = task.draftDiscussion?.phase;
       const label = task.questionAudience === "manager" ? "task_question.approval_waiting_for_manager" :
         task.questionAudience === "owner" ? "task_question.approval_blocked" :
+        phase === "recovering" ? "draft_discussion.recovering_" + task.draftDiscussion.reason :
         phase ? "draft_discussion." + phase : "draft_discussion.confirmation_required";
       body.append(element("p", () => t(label, { reason: task.draftDiscussion?.reason }), "muted"));
       if (task.questionAudience !== "manager") {

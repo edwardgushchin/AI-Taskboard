@@ -56,7 +56,7 @@ import { githubReadTool } from "../src/desktop/github-read.ts";
 import { ApplicationUpdates, applicationUpdateTools } from "../src/desktop/installation-updates.ts";
 import { expertActions, expertCommands, leadInstructions, phaseStageReporter } from "../src/desktop/expert-tools.ts";
 import { executorFullAccess, managerAccess, setTaskExecutorAccess } from "../src/desktop/codex.ts";
-import { CodexQuotaExceeded, dailyBudgetInterruption, ProjectClosed } from "../src/desktop/codex-rpc.ts";
+import { CodexQuotaExceeded, CodexRpcRejection, dailyBudgetInterruption, ProjectClosed } from "../src/desktop/codex-rpc.ts";
 import { routingRetryDelayMs } from "../src/desktop/codex-routing-retry.ts";
 import { saveManagerImage } from "../src/desktop/manager-images.ts";
 import { boardIsVisible, OwnerNotifications, windowsOwnerToast } from "../src/desktop/owner-notifications.ts";
@@ -190,7 +190,7 @@ function fixture(t: TestContext) {
     get quotaWait() { return quotaPaused ? {} : undefined; },
     boardBudgetFailure: () => undefined, boardCodexBudget: () => undefined, commonCodexBalance: () => undefined,
     saveDailyUsage: () => {},
-    CodexQuotaExceeded, CodexResponseTimeout, dailyBudgetInterruption, ProjectClosed, routingRetryDelayMs,
+    CodexQuotaExceeded, CodexRpcRejection, CodexResponseTimeout, dailyBudgetInterruption, ProjectClosed, routingRetryDelayMs,
     usageWriter: (_project: string, write: UsageWriter) => write,
     quotaInterruption: new Error("Fixture quota pause"), refreshQuota: async () => [],
     currentActiveGoal: activeManagerGoal, currentManagerGoal: managerGoalState, managerGoalBinding,
@@ -2792,7 +2792,9 @@ test("send now steers the active manager with attachments and releases its execu
   const sent: { text: string; images: string[] }[] = [];
   const pending = f.run("Original request", async (act, _text, _images, _id, _context, _waiting, _signal, goal) => {
     goal!.enableNotifications(async (text, images) => {
-      if (text === "reject") throw new Error("No active turn.");
+      const message = JSON.parse(text).latestUserMessage.text;
+      if (message === "reject") throw new CodexRpcRejection("No active turn.");
+      if (message === "unknown") throw new Error("Provider disconnected.");
       sent.push({ text, images });
     });
     const waiting = act("task_wait", { ids: [task.id] });
@@ -2806,7 +2808,13 @@ test("send now steers the active manager with attachments and releases its execu
   }, [file("old.txt", "text/plain", "old")]);
   try {
     await ready.promise;
-    assert.equal((await f.sendNow("reject")).error.code, "CHAT_SEND_FAILED");
+    const duringRun = readdirSync(f.folder);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      assert.equal((await f.sendNow("reject", [file("discard.png", "image/png", "discard")])).error.code, "CHAT_SEND_FAILED");
+      assert.deepEqual(readdirSync(f.folder), duringRun);
+    }
+    assert.equal((await f.sendNow("unknown", [file("uncertain.png", "image/png", "uncertain")])).error.code, "CHAT_SEND_FAILED");
+    assert.equal(readdirSync(f.folder).length, duringRun.length + 1);
     assert.equal(f.boardListeners.size, 1);
     const id = "00000000-0000-4000-8000-000000000002";
     const attachments = [file("new.png", "image/png", "bytes")];
@@ -2828,6 +2836,7 @@ test("send now steers the active manager with attachments and releases its execu
     release.resolve();
   }
   assert.equal((await pending).ok, true);
+  assert.deepEqual(readdirSync(f.folder), ["project"]);
   assert.equal((await f.sendNow("Too late")).error.code, "CHAT_NOT_RUNNING");
   assert.equal(f.boardListeners.size, 0);
 });
@@ -3904,24 +3913,40 @@ test("manager keeps large file links through queue, provider context and card cr
   assert.equal(restored.data[0].files[0].link.path, link.path);
   assert.equal(restored.data[0].files[0].bytes.byteLength, 0);
   const result = await f.run("Read part", async (act, _prompt, images, _id, context) => {
+    assert.deepEqual(readdirSync(f.folder), ["project"]);
     assert.equal(images.length, 0);
     assert.equal(context.attachments[0].path, link.path);
     assert.equal(context.attachments[0].link.size, link.size);
     const created = await act("task_create", plannedDraft({ title: "Linked", tags: ["Attachments"], attachmentIds: [1] }));
     assert.equal(created.ok, true, JSON.stringify(created));
-    assert.equal(created.data.attachments[0].link.path, link.path);
+    const card = await f.cli(["show", created.data.id]);
+    assert.equal(card.data.attachments[0].link.path, link.path);
     return { text: "Linked" };
   }, files);
   assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.data.answer, "Linked", JSON.stringify(result));
   assert.equal((await f.queue("remove", queued.data)).ok, true);
+  const mixed = await f.run("Read both", async (_act, _prompt, images, _id, context) => {
+    const staging = readdirSync(f.folder).filter(name => name.startsWith("ai-taskboard-orchestrator-"));
+    assert.equal(staging.length, 1);
+    assert.deepEqual(readdirSync(join(f.folder, staging[0])), ["1.png"]);
+    assert.equal(context.attachments[0].path, link.path);
+    assert.deepEqual(context.attachments[1], { id: 2, name: "pasted.png", image: true, imageIndex: 1 });
+    assert.deepEqual(Array.from(images), ["data:image/png;base64,cGFzdGVk"]);
+    return { text: "Read both" };
+  }, [...files, file("pasted.png", "image/png", "pasted")]);
+  assert.equal(mixed.data?.answer, "Read both", JSON.stringify(mixed));
+  assert.deepEqual(readdirSync(f.folder), ["project"]);
   truncateSync(path, 81 * 1024 * 1024);
   const changed = await f.run("Check changed source", async (_act, _prompt, images, _id, context) => {
+    assert.deepEqual(readdirSync(f.folder), ["project"]);
     assert.equal(images.length, 0);
     assert.match(context.attachments[0].error, /changed/);
     assert.equal(context.attachments[0].link.path, link.path);
     return { text: "Source changed; attach it again." };
   }, files);
   assert.equal(changed.ok, true, JSON.stringify(changed));
+  assert.equal(changed.data.answer, "Source changed; attach it again.", JSON.stringify(changed));
   assert.ok(existsSync(path));
 });
 

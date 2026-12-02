@@ -14,6 +14,7 @@ type SavedProject = {
   usageVersion?: number;
   unavailable: boolean;
 };
+type UsageRefresh = { request: Promise<void>; followUp?: { name?: string | null; request: Promise<void> } };
 
 // Bump when the rules for aggregating project usage change.
 const usageVersion = 1;
@@ -22,7 +23,7 @@ const projectKey = (path: string) => process.platform === "win32" ? path.toLower
 export class ApplicationUsage {
   private readonly file: string;
   private readonly projects = new Map<string, SavedProject>();
-  private readonly pending = new Map<string, Promise<void>>();
+  private readonly pending = new Map<string, UsageRefresh>();
 
   constructor(profile: string) {
     this.file = join(profile, "application-usage.json");
@@ -55,18 +56,25 @@ export class ApplicationUsage {
     }
   }
 
-  refresh(path: string, name?: string, afterPending = false): Promise<void> {
+  refresh(path: string, name?: string | null, afterPending = false): Promise<void> {
     const key = projectKey(path);
     const running = this.pending.get(key);
     if (running) {
-      return afterPending ? running.then(() => this.refresh(path, name)) : running;
+      if (!afterPending) return running.request;
+      if (!running.followUp) {
+        const refresh = () => this.refresh(path, running.followUp?.name);
+        running.followUp = { name, request: running.request.then(refresh, refresh) };
+      } else if (name !== undefined) {
+        running.followUp.name = name;
+      }
+      return running.followUp.request;
     }
     const request = this.readProject(path, key, name).finally(() => this.pending.delete(key));
-    this.pending.set(key, request);
+    this.pending.set(key, { request });
     return request;
   }
 
-  private async readProject(path: string, key: string, name?: string) {
+  private async readProject(path: string, key: string, name?: string | null) {
     const previous = this.projects.get(key);
     // A missing board must not fall back to an ancestor board in the CLI.
     const result = existsSync(join(path, ".tasks", "board.json"))
@@ -74,7 +82,7 @@ export class ApplicationUsage {
       : undefined;
     const entry = {
       path,
-      name: name?.trim() || previous?.name || basename(path) || path,
+      name: (name === undefined ? previous?.name : name?.trim()) || basename(path) || path,
       usage: result?.ok ? result.data : previous?.usage,
       usageVersion: result?.ok ? usageVersion : previous?.usageVersion,
       unavailable: !result?.ok,
