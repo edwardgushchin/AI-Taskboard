@@ -3303,9 +3303,7 @@ function parseOwnerGoalEdit(request: string): { replacement?: string } | undefin
 }
 async function prepareBoardAttachments(files: PastedFile[], scratch: Set<string>) {
   const attachments: { path: string; name: string; image?: string; link?: FileLink; error?: string }[] = [];
-  if (!files.length) return attachments;
-  const directory = await mkdtemp(join(tmpdir(), "ai-taskboard-orchestrator-"));
-  scratch.add(directory);
+  let directory: string | undefined;
   for (const [index, file] of files.entries()) {
     if (file.link) {
       let error: string | undefined;
@@ -3313,13 +3311,18 @@ async function prepareBoardAttachments(files: PastedFile[], scratch: Set<string>
       attachments.push({ path: file.link.path, name: file.name, link: file.link, ...(error ? { error } : {}) });
       continue;
     }
+    if (!directory) {
+      directory = await mkdtemp(join(tmpdir(), "ai-taskboard-orchestrator-"));
+      scratch.add(directory);
+    }
     const suffix = extname(file.name.trim()).toLowerCase();
     const extension = imageExtensions.get(file.type) ?? (imageTypes.has(suffix) ? suffix : undefined);
     const path = join(directory, String(index) + (extension ?? ""));
-    await writeFile(path, Buffer.from(file.bytes));
+    const bytes = Buffer.from(file.bytes);
+    await writeFile(path, bytes);
     const mime = extension && imageTypes.get(extension);
     attachments.push({ path, name: file.name.trim(),
-      image: mime ? "data:" + mime + ";base64," + Buffer.from(file.bytes).toString("base64") : undefined });
+      image: mime ? "data:" + mime + ";base64," + bytes.toString("base64") : undefined });
   }
   return attachments;
 }
@@ -5316,9 +5319,11 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           if (recovery) return;
           running.sendNow = (draft, files, messageId, references) => {
             if (sendingNow) throw new Error(t("ui.a_message_is_already_being_sent_ed690319"));
+            const staged = new Set<string>();
+            let keepStaged = false;
             sendingNow = (async () => {
               const text = ownerText(draft);
-              const prepared = await prepareBoardAttachments(files, scratch);
+              const prepared = await prepareBoardAttachments(files, staged);
               signal.throwIfAborted();
               if (messageId && quotaWait) throw quotaInterruption;
               let imageIndex = 0;
@@ -5341,8 +5346,10 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
               previousReviewRequest = undefined;
               reviewConfirmation = undefined;
               try {
+                keepStaged = true;
                 await control.steer(prompt, prepared.flatMap(file => file.image ? [file.image] : []), messageId);
               } catch (error) {
+                keepStaged = !(error instanceof CodexRpcRejection);
                 ownerReviewRequest = previousOwnerRequest;
                 ownerDirectRequest = previousDirectRequest;
                 previousReviewRequest = previousClarification;
@@ -5362,7 +5369,11 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
                 const path = join(project, ".tasks", "manager-queue", messageId + ".json");
                 runtimeTransaction(project, () => rmSync(path, { force: true }));
               }
-            })().finally(() => {
+            })().finally(async () => {
+              for (const directory of staged) {
+                if (keepStaged) scratch.add(directory);
+                else await rm(directory, { recursive: true, force: true, maxRetries: 3 }).catch(() => { scratch.add(directory); });
+              }
               if (messageId) steering.delete(messageId);
               sendingNow = undefined;
             });
