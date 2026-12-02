@@ -918,11 +918,11 @@ export function archiveCodexThread(profile: string, project: string, threadId: s
 export function readLastTaskTurn(profile: string, project: string, threadId: string, signal: AbortSignal) {
   return withServer(profile, project, async ({ request, refreshTimeout }) => {
     refreshTimeout(15_000);
-    const { data } = await request<{ data: { status: string; completedAt?: number | null }[] }>("thread/turns/list", {
+    const { data } = await request<{ data: { id: string; status: string; completedAt?: number | null }[] }>("thread/turns/list", {
       threadId, limit: 1, sortDirection: "desc", itemsView: "notLoaded",
     });
     return data[0];
-  }, async () => undefined, signal);
+  }, async () => undefined, signal, { providerTools: false });
 }
 
 export function readTaskRunHistory(profile: string, project: string,

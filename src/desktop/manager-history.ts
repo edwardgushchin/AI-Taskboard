@@ -370,6 +370,22 @@ export function readManagerRecovery(project: string, file: string) {
     startedAt: Number(file.slice(0, 13)), id: file.slice(14, -5) };
 }
 
+export function latestGoalWorkTurn(project: string) {
+  const folder = join(project, ".tasks", "manager-chat");
+  if (!exists(folder)) return;
+  directory(folder);
+  for (const name of readdirSync(folder).filter(name => filePattern.test(name)).sort().reverse()) {
+    const run = readJson(join(folder, name)) as Run;
+    if (run.lane !== "work" || !run.goalId) continue;
+    const item = run.items.findLast(item => item.providerTurnId);
+    if (!run.ownerStopped && item?.threadId && item.providerTurnId) {
+      return { runId: name.slice(14, -5), goalId: run.goalId, threadId: item.threadId, turnId: item.providerTurnId };
+    }
+    // A newer work request with no provider identity supersedes earlier attempts.
+    return;
+  }
+}
+
 export function stopManagerRecovery(project: string, file: string, reason: string) {
   const recovery = readManagerRecovery(project, file);
   if (!recovery) return;

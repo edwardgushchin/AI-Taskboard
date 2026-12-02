@@ -1,4 +1,5 @@
 {
+  "ui.waiting_for_goal_interruption": "In attesa che Codex confermi l’interruzione del turno precedente",
   "server.chat": "Chat",
   "server.shared_chat": "Chat condivisa",
   "server.manager_chat_read": "Consenti al gestore di leggere la chat condivisa",

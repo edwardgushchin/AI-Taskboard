@@ -89,7 +89,7 @@ import type { GoalEditSource } from "./manager-history.ts";
 import { dependsOn, hasUntrackedTurnEffects, ownerDialogueUnblocks, ownerUnblockSteps, readOnlyUnblockTool,
   type UnblockAttempts } from "./manager-unblock-recovery.ts";
 import { backgroundManagerUnread } from "./manager-unread-background.ts";
-import { backgroundDialogueHistory, backgroundGoalHistory } from "./goal-history-background.ts";
+import { backgroundDialogueHistory, backgroundGoalHistory, backgroundGoalWorkTurn } from "./goal-history-background.ts";
 import { backgroundTaskDetails } from "./task-details-background.ts";
 import { runGoalAction } from "./goal-actions.ts";
 import { appendRuleTool, goalChatTools, goalWorkTools, managerRequestContext, managerRequestInstructions,
@@ -155,6 +155,7 @@ interface WindowState {
 }
 
 interface BoardWatch {
+  goalRecovery?: { key: string; controller: AbortController; retryAt: number };
   unavailable?: boolean;
   maintenanceError?: string;
   managerUsageMtime?: number;
@@ -699,6 +700,7 @@ function subscribe(project: string, board: Board): BoardWatch {
     stop: () => {
       stopped = true;
       watch.unreadMigration?.abort();
+      watch.goalRecovery?.controller.abort();
       if (noticeRetry) clearTimeout(noticeRetry);
       clearInterval(sweep);
       stopWatch();
@@ -3650,7 +3652,7 @@ async function prepareBoardAttachments(files: PastedFile[], scratch: Set<string>
   return attachments;
 }
 
-function broadcastBoardChat(project: string, type: string, details: { id?: string; goalId?: string; goal?: BoardGoal | null; goalRunning?: boolean; goalResuming?: boolean; goalResumeWaiting?: boolean; error?: string;
+function broadcastBoardChat(project: string, type: string, details: { id?: string; goalId?: string; goal?: BoardGoal | null; goalRunning?: boolean; goalResuming?: boolean; goalResumeWaiting?: boolean; goalRecoveryWaiting?: boolean; error?: string;
   question?: ManagerQuestion | null; managerRun?: ManagerRun | null; managerBusy?: boolean;
   managerWork?: ManagerRun | null; items?: RunActivity[] } = {}, except?: Electron.WebContents) {
   for (const { window, tabs } of windowStates.values()) {
@@ -3834,14 +3836,14 @@ function readBoardThread(path: string) {
   if (!existsSync(path)) return;
   const stored = readJson(path) as { provider?: unknown; id?: unknown; history?: "local";
     goal?: BoardGoal | null; goalId?: string; ownerObjective?: string; ownerIteration?: IterationDirective;
-    dialogueEditFingerprint?: string; goalChangeId?: string; budgetDeferred?: boolean; interruptedTurnId?: string } | null;
+    dialogueEditFingerprint?: string; goalChangeId?: string; budgetDeferred?: boolean; interruptedTurnId?: string; resumeRunId?: string } | null;
   if (stored?.provider !== "codex" || typeof stored.id !== "string" || !codexThreadPattern.test(stored.id)) {
     throw new Error(t("ui.invalid_saved_orchestrator_chat_ea530ebe"));
   }
   return { provider: stored.provider, id: stored.id, history: stored.history, goal: stored.goal, goalId: stored.goalId,
     ownerObjective: stored.ownerObjective, ownerIteration: stored.ownerIteration,
     dialogueEditFingerprint: stored.dialogueEditFingerprint, goalChangeId: stored.goalChangeId,
-    budgetDeferred: stored.budgetDeferred === true ? true : undefined,
+    budgetDeferred: stored.budgetDeferred === true ? true : undefined, resumeRunId: stored.resumeRunId,
     interruptedTurnId: typeof stored.interruptedTurnId === "string" && stored.interruptedTurnId
       ? stored.interruptedTurnId : undefined };
 }
@@ -3941,7 +3943,7 @@ ipcMain.handle("board:history", async (event, project?: string, cursor: unknown 
       goal: saved?.goal !== undefined ? saved.goal : (data && "goal" in data ? data.goal : undefined),
       model: data?.model ?? board.settings.manager?.model, goalId: saved?.goalId ?? saved?.id,
       goalLogAvailable, goalRunning, goalResuming: Boolean(resume),
-      goalResumeWaiting: resume?.waiting ?? false } };
+      goalResumeWaiting: resume?.waiting ?? false, goalRecoveryWaiting: Boolean(subscriptions.get(project)?.goalRecovery) } };
   } catch (error) {
     return cliFailure("BOARD_HISTORY_FAILED", (error as Error).message);
   }
@@ -4142,22 +4144,64 @@ async function resumeBoardGoal(sender: Electron.WebContents, board: Board, objec
   }
 }
 
-function resumeWaitingBoardGoal(watch: BoardWatch) {
+const goalRecoveryRetryMs = 60_000;
+
+function reconcileGoalTurn(watch: BoardWatch, saved: NonNullable<ReturnType<typeof readBoardThread>>) {
+  const project = watch.board.project;
+  const key = JSON.stringify([saved.id, saved.goalId, saved.goalChangeId, saved.goal?.objective, saved.resumeRunId]);
+  const previous = watch.goalRecovery;
+  if (previous?.key === key && previous.retryAt > Date.now()) return;
+  previous?.controller.abort();
+  const probe = watch.goalRecovery = { key, controller: new AbortController(), retryAt: Infinity };
+  if (!previous) broadcastBoardChat(project, "orchestrator-goal", { goalRecoveryWaiting: true });
+  const signal = probe.controller.signal;
+  void (async () => {
+    const work = await backgroundGoalWorkTurn(project);
+    if (signal.aborted || !work || work.goalId !== (saved.goalId ?? saved.id) || work.threadId !== saved.id ||
+        (saved.resumeRunId && work.runId !== saved.resumeRunId)) return;
+    const turn = await readLastTaskTurn(app.getPath("userData"), project, saved.id, signal);
+    if (signal.aborted || turn?.id !== work.turnId || turn.status !== "interrupted") return;
+    runtimeTransaction(project, entries => {
+      if (quitPending || applicationUpdates.installing || closingProjects.has(project) || !watch.tabs.size ||
+          subscriptions.get(project) !== watch || entries.some(entry => entry.task === "manager:context")) return;
+      const binding = boardThreadPath(project);
+      const current = readBoardThread(binding);
+      if (current?.goal?.status !== "active" || current.id !== saved.id || current.goalId !== saved.goalId ||
+          current.goalChangeId !== saved.goalChangeId || current.goal.objective !== saved.goal?.objective ||
+          current.resumeRunId !== saved.resumeRunId || current.interruptedTurnId || current.budgetDeferred) return;
+      writeJson(binding, { ...current, interruptedTurnId: turn.id });
+    }, 0);
+  })().catch(() => {
+    // A busy board or unavailable provider leaves the goal eligible for the next check.
+  }).finally(() => { probe.retryAt = Date.now() + goalRecoveryRetryMs; });
+}
+
+function resumeWaitingBoardGoal(watch: BoardWatch, contextBusy: boolean) {
   const { board } = watch;
   const { project, settings } = board;
-  if (quitPending || applicationUpdates.installing || quotaWait || closingProjects.has(project) || isManual(settings) ||
-      settings.autoMode && settings.autoQueue?.paused) return;
   const key = projectIdentity(project);
-  if (boardWorkRequests.has(key) || boardGoalResumes.has(key) || boardGoalClears.has(key)) return;
-  const saved = readBoardThread(boardThreadPath(project));
-  if (saved?.goal?.status !== "active") return;
-  const automatic = saved.interruptedTurnId ? (settings.autoMode ? "interrupted" : undefined)
-    : saved.budgetDeferred ? "budget" : undefined;
-  if (!automatic || boardBudgetFailure(project, settings)) return;
-  if (settings.autoMode && iterativeEnabled(settings, readIterativeGoal(project, saved.goalId ?? saved.id))) return;
+  const available = !quitPending && !applicationUpdates.installing && !quotaWait && !closingProjects.has(project) &&
+    !isManual(settings) && !(settings.autoMode && settings.autoQueue?.paused) &&
+    !boardWorkRequests.has(key) && !boardGoalResumes.has(key) && !boardGoalClears.has(key);
+  const saved = available ? readBoardThread(boardThreadPath(project)) : undefined;
   const tab = [...watch.tabs].find(tab =>
     !tab.window.isDestroyed() && !windowStates.get(tab.window.webContents.id)?.closing);
-  if (tab) void resumeBoardGoal(tab.window.webContents, board, saved.goal.objective, automatic);
+  const eligible = tab && saved?.goal?.status === "active" && (settings.autoMode || saved.budgetDeferred) &&
+    !boardBudgetFailure(project, settings) && !(settings.autoMode && iterativeEnabled(settings, readIterativeGoal(project, saved.goalId ?? saved.id)));
+  if (eligible && !contextBusy && !saved.interruptedTurnId && !saved.budgetDeferred) {
+    reconcileGoalTurn(watch, saved);
+    return;
+  }
+  if (watch.goalRecovery) {
+    watch.goalRecovery.controller.abort();
+    watch.goalRecovery = undefined;
+    broadcastBoardChat(project, "orchestrator-goal", { goalRecoveryWaiting: false });
+  }
+  if (eligible) {
+    const automatic = saved.interruptedTurnId ? (settings.autoMode ? "interrupted" : undefined)
+      : saved.budgetDeferred ? "budget" : undefined;
+    if (automatic) void resumeBoardGoal(tab.window.webContents, board, saved.goal!.objective, automatic);
+  }
 }
 
 async function changeBoardGoal(project: string, key: string, action: BoardGoalAction,
@@ -4349,6 +4393,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   }
   if (closingProjects.has(board.project)) return cliFailure("PROJECT_CLOSING", t("ui.the_project_is_closing_beb637fb"));
   const claimWriter = () => agentSlots.claim(board.project, context);
+  const runId = randomUUID();
   let writer;
   try {
     writer = iteration || (goal === "resume" && resume?.automatic === "interrupted") ||
@@ -4417,7 +4462,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       if (!resume || resume.cancelled || binding !== resume.binding || !current || current.id !== resume.saved.id ||
           current.goalId !== resume.saved.goalId || current.goalChangeId !== resume.saved.goalChangeId ||
           current.goal?.objective !== resume.saved.goal?.objective ||
-          current.interruptedTurnId !== resume.saved.interruptedTurnId ||
+          current.interruptedTurnId !== resume.saved.interruptedTurnId || current.resumeRunId !== resume.saved.resumeRunId ||
           resume.saved.budgetDeferred && !current.budgetDeferred ||
           current.goal?.status !== resume.saved.goal?.status) {
         writer();
@@ -4431,11 +4476,9 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           return cliFailure("AUTO_MODE_DISABLED", "Automatic goal recovery is disabled.");
         }
       }
-      if (current.interruptedTurnId) {
-        // Consume the confirmation while holding the shared writer. If launch becomes
-        // uncertain, another window must not reuse this confirmation for a new attempt.
-        writeJson(binding, { ...current, interruptedTurnId: undefined });
-      }
+      // Only history produced by this attempt can prove a later interruption.
+      // An ambiguous launch must never reuse the preceding run, even after restart.
+      writeJson(binding, { ...current, interruptedTurnId: undefined, resumeRunId: runId });
       resume.started = true;
       if (resume.waiting) {
         resume.waiting = false;
@@ -4520,7 +4563,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   if (managerReviewKey) managerReviewOperations.set(managerReviewKey, operation);
   const startedAt = Date.now();
   const waitForAcceptance = lane === "chat" && queued && !queued.recovery && !queued.acceptedHistory;
-  const managerRun: ManagerRun = { id: randomUUID(), phase: "starting", startedAt, lane: cleanupJob ? "maintenance" : lane };
+  const managerRun: ManagerRun = { id: runId, phase: "starting", startedAt, lane: cleanupJob ? "maintenance" : lane };
   const running: ManagerRequest = { managerRun: waitForAcceptance ? undefined : managerRun };
   const settingsDeliveryController = new AbortController();
   const settingsSignal = AbortSignal.any([signal, settingsDeliveryController.signal]);
@@ -5763,7 +5806,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           if (!saved || saved.id !== threadId) throw new Error("The goal binding disappeared before saving.");
           const snapshot = { objective: confirmed.objective, status: confirmed.status };
           writeJson(binding, { ...saved, goal: snapshot, goalId, goalChangeId: changeId, ownerObjective: requestText,
-            ownerIteration: undefined, dialogueEditFingerprint: undefined, budgetDeferred: undefined, interruptedTurnId: undefined });
+            ownerIteration: undefined, dialogueEditFingerprint: undefined, budgetDeferred: undefined, interruptedTurnId: undefined, resumeRunId: undefined });
         },
         onGoalSet: () => {
           goalSet = true;
@@ -6082,9 +6125,9 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       if (binding === resume.binding && saved && saved.id === resume.saved.id &&
           saved.goalId === resume.saved.goalId && saved.goalChangeId === resume.saved.goalChangeId &&
           saved.goal?.status === "active" && saved.goal.objective === resume.saved.goal?.objective &&
-          !saved.interruptedTurnId) {
+          saved.resumeRunId === runId && !saved.interruptedTurnId) {
         // The shared writer stays held until finally releases it.
-        writeJson(binding, { ...saved, interruptedTurnId: resume.saved.interruptedTurnId });
+        writeJson(binding, { ...saved, interruptedTurnId: resume.saved.interruptedTurnId, resumeRunId: resume.saved.resumeRunId });
       }
     }
     if (queued?.recoveryWait && signal.aborted && closingProjects.has(project)) {
@@ -8820,7 +8863,7 @@ else {
           if (budget !== watch.lastBudget) {
             publishBudget(project);
           }
-          resumeWaitingBoardGoal(watch);
+          resumeWaitingBoardGoal(watch, Boolean(goalContext));
           recoverBoardUsage(watch);
           const next = watch.shared = {
             runtime: JSON.stringify(entries, (key, value) => key === "live" ? undefined : value),

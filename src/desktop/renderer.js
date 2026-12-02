@@ -2515,6 +2515,7 @@ function draftComposer() {
   let goalRunning = false;
   let goalResuming = false;
   let goalResumeWaiting = false;
+  let goalRecoveryWaiting = false;
   let resumeRequest;
   let clearingGoal = false;
   let goalRevision = 0;
@@ -2574,11 +2575,13 @@ function draftComposer() {
     const automatic = settings?.autoMode && frame.goalIteration?.enabled && frame.iterativeGoalId === goalScope;
     const waitingForWork = automatic && currentGoal.status === "active" && !goalRunning;
     const waitingToResume = currentGoal.status === "active" && !goalRunning && !waitingForWork;
-    bindLocalized(goalStatus, "textContent", () => waitingForWork ? t("autoMode.waitingForWork") : waitingToResume ? t("ui.goal_awaiting_continuation_27d0b1c3") :
+    const checkingInterruption = waitingToResume && settings?.autoMode && goalRecoveryWaiting && !goalResuming;
+    bindLocalized(goalStatus, "textContent", () => waitingForWork ? t("autoMode.waitingForWork") :
+      checkingInterruption ? t("ui.waiting_for_goal_interruption") : waitingToResume ? t("ui.goal_awaiting_continuation_27d0b1c3") :
       t(...(goalLabels[currentGoal.status] ?? ["ui.goal_1730d64f"])));
     goalPanel.dataset.status = waitingToResume ? "idle" : currentGoal.status;
-    pauseGoal.hidden = currentGoal.status !== "active" || waitingToResume;
-    resumeGoal.hidden = currentGoal.status === "complete" || !pauseGoal.hidden;
+    pauseGoal.hidden = currentGoal.status !== "active" || (waitingToResume && !checkingInterruption);
+    resumeGoal.hidden = currentGoal.status === "complete" || (!pauseGoal.hidden && !checkingInterruption);
     const resuming = goalResuming || resumeRequest !== undefined;
     resumeGoal.disabled = changingGoal || resuming;
     goalPending.hidden = !clearingGoal && (!resuming || goalRunning);
@@ -2607,6 +2610,7 @@ function draftComposer() {
       resumeRequest = undefined;
     }
     if (metadata.goalResumeWaiting !== undefined) goalResumeWaiting = metadata.goalResumeWaiting;
+    if (metadata.goalRecoveryWaiting !== undefined) goalRecoveryWaiting = metadata.goalRecoveryWaiting;
     if (resuming === true) goalError.textContent = "";
     if (metadata.goalResumeError) goalError.textContent = metadata.goalResumeError;
     if (metadata.goalLogAvailable !== undefined) {
