@@ -90,18 +90,20 @@ function Test-Foreground([string] $Name, [string] $Entry) {
     }
 }
 
+$electronPackage = Join-Path (Get-Location).Path 'node_modules/electron'
+$electronInstall = (Get-Content -LiteralPath (Join-Path $electronPackage 'path.txt') -Raw).Trim()
+$electron = (Get-Item -LiteralPath (Join-Path $electronPackage "dist/$electronInstall")).FullName
 $evidence = [ordered] @{
     date = [DateTime]::UtcNow.ToString('o')
     sha = (git rev-parse HEAD)
     node = (node --version)
-    electron = (node -p "require('electron/package.json').version")
+    electron = (Get-Content -LiteralPath (Join-Path $electronPackage 'package.json') -Raw | ConvertFrom-Json).version
     image = $env:ImageOS
     imageVersion = $env:ImageVersion
     run = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/attempts/$env:GITHUB_RUN_ATTEMPT"
     session = (Get-Process -Id $PID).SessionId
     scenarios = @()
 }
-$electron = node -p "require('electron')"
 $scratch = [IO.Directory]::CreateTempSubdirectory('ai-taskboard-native-').FullName
 try {
     $inputDesktop = [NativeElectronDesktop]::OpenInputDesktop(0, $false, 1)
