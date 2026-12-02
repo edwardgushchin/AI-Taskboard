@@ -4596,15 +4596,40 @@ test("dialogue goal regression: a plain save requires clarification for conflict
   assert.equal(f.idleGoalActions.length, 0);
 });
 
-for (const mode of ["plain", "named"] as const) {
-  test(`dialogue goal regression: ${mode} save preserves comparison operators`, async t => {
+const thresholdCases = [
+  {
+    name: "comparison operators",
+    metric: "в очереди",
+    original: "< 5",
+    conflict: "> 5",
+    incorrect: "<= 5",
+    corrected: "<5",
+  },
+  {
+    name: "threshold signs",
+    metric: "отклонение от порога",
+    original: "< -5",
+    conflict: "< 5",
+    incorrect: "< -5x",
+    corrected: "< −5",
+  },
+];
+
+const thresholdScenarios = thresholdCases.flatMap(threshold => [
+  { mode: "plain", threshold },
+  { mode: "named", threshold },
+]);
+
+for (const { mode, threshold } of thresholdScenarios) {
+  test(`dialogue goal regression: ${mode} save preserves ${threshold.name}`, async t => {
     const f = fixture(t);
     await f.cli(["init"]);
     const objective = "Готовить карточки.";
     const goalId = randomUUID();
     const original = { objective, status: "paused" };
-    const earlier = "Поддерживай резерв карточек, когда в очереди < 5 карточек";
-    const conflicting = "Поддерживай резерв карточек, когда в очереди > 5 карточек";
+    const instruction = "Поддерживай резерв карточек, когда " + threshold.metric + " ";
+    const earlier = instruction + threshold.original + " карточек";
+    const conflicting = instruction + threshold.conflict + " карточек";
     const revised = objective + "\n\n" + earlier;
     const clarification = "Какую правку внести в текст цели?";
     writeJson(f.binding, {
@@ -4615,12 +4640,12 @@ for (const mode of ["plain", "named"] as const) {
       await f.run(direction, async () => ({ text: "Понял." }));
     }
 
-    const reference = "Обнови текст цели с правкой про резерв карточек, когда в очереди ";
+    const reference = "Обнови текст цели с правкой про резерв карточек, когда " + threshold.metric + " ";
     const rejected = mode === "plain" ? ["Обнови текст цели"] : [
-      reference + "> 5 карточек",
-      reference + "<= 5 карточек",
+      reference + threshold.conflict + " карточек",
+      reference + threshold.incorrect + " карточек",
     ];
-    const authorized = reference + "<5 карточек";
+    const authorized = reference + threshold.corrected + " карточек";
     for (const request of [...rejected, authorized]) {
       const matches = request === authorized;
       const proposal = request === "Обнови текст цели" ? objective + "\n\n" + conflicting : revised;
