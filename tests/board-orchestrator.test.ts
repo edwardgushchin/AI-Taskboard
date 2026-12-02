@@ -2118,8 +2118,16 @@ test("T-0416: an unfinished review stays paused across two target updates and a 
   assert.deepEqual(notes[0].reviewNote.missingStages, [{ key: "verify", title: "Verify source evidence" }]);
   assert.equal(paused.history.filter((event: { action: string }) => event.action === "expert-stage").length, 0);
 
-  f.busyDecisions.set("request-changes " + task.id, 1);
+  f.beforeReviewRead(() => {
+    f.busyDecisions.set("review " + task.id, 1);
+  });
   await refreshAndReview(true);
+  assert.equal(providerHeads.length, 1);
+  const retryAfterRead = runtimeEntries(f.project).find(entry => entry.task === "review-retry:" + task.id)?.reviewRetry;
+  assert.ok(retryAfterRead, "The explicit retry must survive BOARD_BUSY while reading the fresh submission");
+  await wait(Math.max(0, retryAfterRead.notBefore - Date.now()));
+  f.busyDecisions.set("request-changes " + task.id, 1);
+  await refreshAndReview();
   assert.equal(providerHeads.length, 2);
   const deferred = readReviewReports(f.folder, f.project).get(task.id)?.pendingDecision;
   assert.ok(deferred);
@@ -2185,10 +2193,13 @@ test("T-0416: an unfinished review stays paused across two target updates and a 
   t.diagnostic("Explicit retry reused the report once the stage was complete for the current target.");
 
   await writeFile(join(worktree, "evidence.txt"), "Comparison updated\n");
+  mkdirSync(join(worktree, ".tasks", "qa"), { recursive: true });
+  await writeFile(join(worktree, ".tasks", "qa", "source.txt"), "Recorded source evidence\n");
   const secondPreview = await f.cli(["preview", task.id]);
   assert.ok(secondPreview.ok, JSON.stringify(secondPreview));
   const second = await f.cli(["submit", task.id], {
     token: secondPreview.data.token, message: "test: update comparison", summary: "Updated", checks: ["Compared sources again"],
+    artifacts: [".tasks/qa/source.txt"],
   });
   assert.ok(second.ok, JSON.stringify(second));
   const newSubmission = await refreshAndReview();
@@ -2196,6 +2207,39 @@ test("T-0416: an unfinished review stays paused across two target updates and a 
   assert.equal(providerHeads.length, 4);
   const secondPause = await refreshAndReview();
   assert.ok(secondPause.reviewStagePause);
+
+  git("commit", "--allow-empty", "-m", "Advance the target before checking a fresh report's evidence");
+  const manifest = join(runtimeLocation(f.project).directory, "artifacts", task.id, "manifest.json");
+  const originalManifest = readJson(manifest) as { source: string; sha256: string }[];
+  assert.equal(originalManifest.length, 1);
+  let firstWriteArtifacts: unknown;
+  f.setReviewer(async ({ targetHead }) => {
+    providerHeads.push(targetHead);
+    const freshStage = { ...stage, revision: secondPause.revision, targetHead };
+    assert.equal((await f.cli(["expert-stage", task.id], { ...freshStage, state: "running" })).ok, true);
+    assert.equal((await f.cli(["expert-stage", task.id], {
+      ...freshStage, state: "done", result: "Verified the evidence", outputs: { evidence: "Source inspected" },
+    })).ok, true);
+    f.beforeReviewDecision(input => {
+      firstWriteArtifacts = (input as { reviewArtifacts?: unknown }).reviewArtifacts;
+      writeJson(manifest, [{ ...originalManifest[0], sha256: "0".repeat(64) }]);
+      return undefined;
+    });
+    return { summary: "Evidence reviewed", findings: [], needsHuman: false, evidence: ["Source inspected"] };
+  });
+  try {
+    await refreshAndReview(true);
+    assert.equal(providerHeads.length, 5);
+    assert.deepEqual(firstWriteArtifacts, reviewArtifacts);
+    const { data: rejectedFresh } = await f.cli(["review", task.id, "--compact"]);
+    assert.equal(rejectedFresh.reviewerApproval, undefined);
+    assert.ok(rejectedFresh.reviewStagePause);
+    assert.equal(rejectedFresh.artifacts.some(({ sha256 }: { sha256: string }) => sha256 === originalManifest[0].sha256), false);
+  } finally {
+    writeJson(manifest, originalManifest);
+  }
+  const { data: restored } = await f.cli(["review", task.id, "--compact"]);
+  assert.equal(restored.artifacts[0].sha256, originalManifest[0].sha256);
 
   const edited = await f.cli(["update", task.id], {
     revision: secondPause.revision, actor: "user", criteria: ["Verify the original and updated sources"],
@@ -2205,7 +2249,7 @@ test("T-0416: an unfinished review stays paused across two target updates and a 
   const newRequirements = await refreshAndReview();
   assert.equal(newRequirements.status, "ready");
   assert.equal(newRequirements.reviewStagePause, undefined);
-  assert.equal(providerHeads.length, 4);
+  assert.equal(providerHeads.length, 5);
 });
 
 test("an unfinished independent review keeps the submission and releases the manager to return it", { timeout: 60_000 }, async t => {

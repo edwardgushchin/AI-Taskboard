@@ -5945,7 +5945,10 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
         result = await review("task_review", { id });
       }
       if (!result.ok) {
-        if (retry && result.error.code === "BOARD_BUSY") return;
+        if (retry && result.error.code === "BOARD_BUSY") {
+          if (resumeStagePause) setRetry({ ...retry, notBefore: Date.now() + 1000 });
+          return;
+        }
         if (!signal.aborted && result.error.code === "REVIEW_REPORT_INVALID" && invalidReportBinding) {
           setRetry({ ...invalidReportBinding, reason: result.error.message, notBefore: 0, exhausted: true });
           if (checkpointToRemove) rmSync(checkpointToRemove, { force: true });
@@ -6006,7 +6009,9 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
         setRetry();
         if (checkpointToRemove) rmSync(checkpointToRemove, { force: true });
       }
-      const decided = await recordDecision(reviewer, decision);
+      const decided = await recordDecision(reviewer, decision, {
+        reviewArtifacts: resumeStagePause ? reviewed.artifacts : undefined,
+      });
       if (!decided.ok && decided.error.code === "BOARD_BUSY") {
         postpone(reviewed, pendingDecision);
         usage = undefined;
