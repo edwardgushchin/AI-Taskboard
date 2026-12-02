@@ -7,7 +7,7 @@ import { rmdir, stat, unlink } from "node:fs/promises";
 import { dirname, isAbsolute, join, parse } from "node:path";
 import { createInterface } from "node:readline";
 import { git, gitSafeDirectoryEnvironment, isolatedWorktreesDirectory } from "../cli/git.ts";
-import { boardReviewMode, codexThreadPattern } from "../cli/model.ts";
+import { boardReviewMode, codexThreadPattern, TaskboardError } from "../cli/model.ts";
 import type { BoardSettings, RunActivity, Task } from "../cli/model.ts";
 import { directory } from "../cli/storage.ts";
 import { boardProjectRulesPrompt } from "../cli/board-agents.ts";
@@ -256,14 +256,16 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   }
   const boardData = realpathSync(join(project, ".tasks"));
   const paths = [...new Set([runDirectory, boardData, ...(task.git ? gitAccessPaths(cwd, task.git.branch) : [])])];
-  const settings = await callCli<BoardSettings>(project, ["settings"]);
-  if (!settings.ok) throw new Error(settings.error.message);
+  const settings = await callCli<BoardSettings>(project, ["settings"], undefined, { retryBusy: false });
+  if (!settings.ok) throw new TaskboardError(settings.error.code, settings.error.message, settings.error.details);
   const plan = task.expertTeam?.work;
   const stages = phaseStageReporter(project, "work", task.id);
   const lead = plan?.lead === undefined ? task.expertId : plan.lead;
   const assigned = new Set([lead, ...(plan?.stages.map(stage => stage.expertId) ?? [])].filter(Boolean));
-  const specialization = lead ? await callCli<Expert[]>(project, ["expert-context"], { ids: [lead] }) : undefined;
-  if (specialization && !specialization.ok) throw new Error(specialization.error.message);
+  const specialization = lead ? await callCli<Expert[]>(project, ["expert-context"], { ids: [lead] }, { retryBusy: false }) : undefined;
+  if (specialization && !specialization.ok) {
+    throw new TaskboardError(specialization.error.code, specialization.error.message, specialization.error.details);
+  }
   const skills = specialization?.ok
     ? await leadSkillInstructions(project, task.id, specialization.data[0], plan, "agent") : [];
   const developerInstructions = executorInstructions() + (specialization?.ok ? "\nAssigned expert package for this run:\n" + JSON.stringify(specialization.data) : "") +

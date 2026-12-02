@@ -10,8 +10,10 @@ import { codexLimitSnapshot } from "../src/desktop/provider-limits.ts";
 import { electronCheck } from "./electron-check.mjs";
 
 const restartOnly = process.argv.includes("--restart-only");
+const acceptedOnly = process.argv.includes("--accepted-only");
+assert.ok(!(restartOnly && acceptedOnly));
 const { scratch, artifacts } = await electronCheck(import.meta.url, "manager-quota-queue",
-  restartOnly ? 180_000 : 120_000, [["save"], ["resume"]]);
+  restartOnly || acceptedOnly ? 180_000 : 120_000, [["save"], ["resume"]]);
 const saving = process.argv.at(-1) === "save";
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog } = require("electron");
@@ -20,8 +22,9 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const project = join(scratch, "board");
 const profile = join(scratch, "profile");
 const receipt = join(scratch, "saved-message.json");
-const report = join(artifacts, "manager-quota-queue.txt");
-const pngName = "manager-quota-wait.png";
+const report = join(artifacts, acceptedOnly ? "manager-quota-accepted.txt" : "manager-quota-queue.txt");
+const pngName = acceptedOnly ? "manager-quota-accepted-wait.png" : "manager-quota-wait.png";
+const recoveredPng = "manager-quota-accepted-recovered.png";
 const picture = "iVBORw0KGgoAAAANSUhEUgAAABQAAAAUCAIAAAAC64paAAAALElEQVR4nGOQy5hFNmIYHJpv//hPEOHTjN+qYasZT1CNOnvU2RTlKlIRRZoBOXg/kxLBIeQAAAAASUVORK5CYII=";
 const expectedImage = "data:image/png;base64," + picture;
 const initialText = "Сообщение менеджеру с вложением";
@@ -33,6 +36,11 @@ const steerHeadText = "Первое сообщение в очереди";
 const steerText = "Отправить сейчас с вложением";
 const steerTailText = "Третье сообщение в очереди";
 const failedText = "Окончательный отказ";
+const acceptedText = "Продолжить ответ с исходным вложением";
+const cancelledText = "Отменить ожидающее продолжение";
+const recoveryLabel = "Ожидает восстановления ответа";
+const finalText = "Ответ продолжен после восстановления квоты.";
+const startedText = "Менеджер начал ответ до исчерпания квоты.";
 const refusal = "Fixture rejected the manager request";
 const unacceptedActivity = "Fixture output from unconfirmed turn";
 const quotaLabel = "Ожидает сброса лимита";
@@ -41,8 +49,9 @@ const calls = [];
 const accepted = [];
 const steerReplies = [];
 const results = [];
-let quota = saving ? 0 : undefined;
+let quota = saving ? acceptedOnly ? 60 : 0 : undefined;
 let rejectBeforeStart = true;
+let permanentlyFailedTurn;
 const resetsAt = Date.now() / 1000 + 3600;
 
 function git(cwd, ...args) {
@@ -88,8 +97,18 @@ const dialogue = async window => {
 
 async function openChat(window) {
   window.setSize(1440, 900);
-  await eventually("board composer", async () => !window.webContents.isLoading() &&
-    await render(window, "Boolean(document.querySelector('#board-draft textarea[name=request]'))"));
+  try {
+    await eventually("board composer", async () => !window.webContents.isLoading() &&
+      await render(window, "Boolean(document.querySelector('#board-draft textarea[name=request]'))"), 60_000);
+  } catch (error) {
+    const state = await render(window, `({
+      ready: document.readyState,
+      shell: Boolean(window.taskboard),
+      title: document.title,
+      status: document.body.innerText.slice(0, 500),
+    })`);
+    throw new Error("Board composer unavailable in window " + window.id + ": " + JSON.stringify(state), { cause: error });
+  }
   await render(window, `document.querySelector('#board-draft textarea[name=request]').dispatchEvent(
     new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })
   )`);
@@ -175,7 +194,7 @@ async function expectQuiet(windows) {
   }
 }
 
-async function capture(window) {
+async function capture(window, name = pngName) {
   const client = window.webContents.debugger;
   client.attach("1.3");
   try {
@@ -187,7 +206,7 @@ async function capture(window) {
     const png = Buffer.from(data, "base64");
     assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [1440, 900]);
     assert.ok(png.length < 4 * 1024 * 1024);
-    writeFileSync(join(artifacts, pngName), png);
+    writeFileSync(join(artifacts, name), png);
   } finally {
     client.detach();
   }
@@ -229,6 +248,13 @@ function loadFixture() {
         primary: { usedPercent: 100 - quota, windowDurationMins: 300, resetsAt }, secondary: null,
       } });
     },
+    async readManagerTurn(_profile, _project, reference) {
+      assert.ok(acceptedOnly);
+      if (permanentlyFailedTurn && reference.turnId === permanentlyFailedTurn) {
+        return { id: reference.turnId, status: "failed", error: { message: refusal }, items: [] };
+      }
+      return { id: reference.turnId, status: "interrupted", items: [] };
+    },
     async manager(_profile, _project, prompt, images, _action, _tools, _instructions, signal, session) {
       const id = session.messageId;
       if (!id) return { text: "Background fixture response" };
@@ -242,12 +268,32 @@ function loadFixture() {
         }]);
         await new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
       }
-      if (prompt === failedText) throw new Error(refusal);
+      if (prompt === failedText && !acceptedOnly) throw new Error(refusal);
       const thread = "10000000-0000-0000-0000-000000000001";
+      const turnId = "turn-" + id;
       session.save(thread);
-      session.onTurnAccepted(thread, "turn-" + id);
-      accepted.push({ id, prompt, images });
+      session.onTurnAccepted(thread, turnId);
+      accepted.push({ id, prompt, images, ...(acceptedOnly ? { recovery: Boolean(session.recovery) } : {}) });
       session.onMessage(id);
+      if (acceptedOnly && (session.recovery || [acceptedText, cancelledText, failedText].includes(prompt))) {
+        if (prompt === failedText) permanentlyFailedTurn = turnId;
+        if (session.recovery) {
+          assert.deepEqual(images, [expectedImage]);
+          assert.equal(session.readOnly, true);
+          if (accepted.filter(call => call.recovery).length === 2) return { text: finalText, model: "Fixture" };
+        }
+        session.onActivity([{
+          id: "started-" + id,
+          at: new Date().toISOString(),
+          type: "agentMessage",
+          title: "",
+          phase: "commentary",
+          text: startedText,
+          status: "completed",
+        }]);
+        signal.throwIfAborted();
+        await new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+      }
       if (prompt === activeText) {
         session.onControl({
           async interrupt() {},
@@ -270,8 +316,11 @@ function loadFixture() {
     .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, sourceUrl).href))
     .replace("readCodexLimits(app.getPath(\"userData\"))", "globalThis.managerQuotaFixture.limits()")
     .replace("replyToBoard, replyToTask", "replyToBoard as unusedReplyToBoard, replyToTask");
-  const windowSource = restartOnly ? source : source.replace("      contextIsolation: true, sandbox: true",
+  const providerSource = acceptedOnly ? source.replace("readManagerTurn, readTaskRunHistory", "readManagerTurn as unusedReadManagerTurn, readTaskRunHistory") : source;
+  const offscreenSource = restartOnly ? providerSource : providerSource.replace("      contextIsolation: true, sandbox: true",
     "      offscreen: true, contextIsolation: true, sandbox: true");
+  const windowSource = acceptedOnly ? offscreenSource.replace("width: 1380, height: 900, minWidth: 720, minHeight: 540,",
+    "width: 1380, height: 900, minWidth: 720, minHeight: 540, show: false,") : offscreenSource;
   const exposed = `
     globalThis.managerQuotaApp = {
       createWindow,
@@ -282,7 +331,9 @@ function loadFixture() {
     };
   `;
   const entry = join(scratch, "manager-quota-main.mjs");
-  writeFileSync(entry, transformSync("const replyToBoard = globalThis.managerQuotaFixture.manager;\n" + windowSource + exposed,
+  const fixtureBindings = "const replyToBoard = globalThis.managerQuotaFixture.manager;\n" +
+    (acceptedOnly ? "const readManagerTurn = globalThis.managerQuotaFixture.readManagerTurn;\n" : "");
+  writeFileSync(entry, transformSync(fixtureBindings + windowSource + exposed,
     { loader: "ts", format: "esm" }).code);
   require(entry);
 }
@@ -526,22 +577,154 @@ async function verifySteering(first, second) {
   pass("После сброса три записи приняты по одному разу в исходном порядке. Вложение сохранилось, принятый исходный ход не отправлен повторно.");
 }
 
+async function expectAttachedMessage(window) {
+  return render(window, `(() => {
+    const messages = [...document.querySelectorAll('#board-draft .chat-entry[data-actor="user"]')]
+      .filter(entry => entry.querySelector('.chat-text')?.textContent === ${JSON.stringify(acceptedText)});
+    return messages.length === 1 && [...messages[0].querySelectorAll('.chat-attachment img')]
+      .filter(img => img.alt === 'пример.png' && img.naturalWidth === 20).length === 1;
+  })()`);
+}
+
+async function verifyAccepted(windows) {
+  const [first, second] = windows;
+  const refresh = () => globalThis.managerQuotaApp.refresh();
+  const setQuota = async value => {
+    quota = value;
+    await refresh();
+  };
+  const idle = async () => (await Promise.all(windows.map(boardFrame)))
+    .every(({ managerRun, managerBusy }) => !managerRun && !managerBusy);
+  const waitForRecovery = async () => {
+    try {
+      await expectWaiting(windows, recoveryLabel);
+    } catch (error) {
+      const evidence = await Promise.all(windows.map(async window => ({
+        id: window.id,
+        waiting: (await boardFrame(window)).managerQuotaWaiting,
+        rows: await rows(window),
+        jobs: (await queue(window)).map(({ id, recovery, retryAt, failed }) => ({ id, recovery, retryAt, failed })),
+        outcomes: (await dialogue(window)).map(({ outcome, recovery }) => ({ outcome, recovery })),
+      })));
+      throw new Error("Recovery not visible in both windows: " + JSON.stringify(evidence), { cause: error });
+    }
+    await eventually("manager dialogue lock released while waiting", idle);
+    for (const window of windows) {
+      const jobs = await queue(window);
+      assert.equal(jobs.length, 1);
+      assert.ok(jobs[0].recovery);
+      assert.equal(jobs[0].failed, undefined);
+    }
+  };
+  await refresh();
+  assert.equal((await boardFrame(first)).board.settings.autoMode, false);
+  if (saving) {
+    await submit(first, acceptedText, true);
+    await eventually("provider accepted the request and started its reply", async () => accepted.length === 1 &&
+      await render(first, `document.querySelector('#board-draft').textContent.includes(${JSON.stringify(startedText)})`));
+    assert.deepEqual(accepted[0].images, [expectedImage]);
+    await setQuota(0);
+    await waitForRecovery();
+    await eventually("original attachment remains visible while waiting", () => expectAttachedMessage(first));
+    await capture(first);
+    writeFileSync(receipt, JSON.stringify(queueEvidence(await queue(first))));
+    assert.equal(calls.length, 1);
+    pass("Два окна показывают ожидание после принятия реплики с PNG и начала ответа. Провайдер вызван один раз. Снимок 1440×900.");
+    return;
+  }
+  await waitForRecovery();
+  const saved = JSON.parse(readFileSync(receipt, "utf8"));
+  assert.deepEqual(queueEvidence(await queue(second)), saved);
+  assert.deepEqual(calls, []);
+  pass("После нового запуска Electron без подтверждения квоты сохранены ID, время и байты вложения. Провайдер ещё не вызван.");
+
+  await setQuota(60);
+  await eventually("recovery accepted after the first reset", () => accepted.length === 1);
+  assert.equal(accepted[0].recovery, true);
+  await setQuota(0);
+  await waitForRecovery();
+  assert.equal(calls.length, 1);
+  pass("Повторное исчерпание квоты после принятия восстановления снова оставляет ответ в очереди.");
+
+  await setQuota(60);
+  await eventually("the final reply is saved and the queue is empty", async () => {
+    const [turn] = await dialogue(first);
+    return turn?.outcome?.status === "completed" && (await queue(first)).length === 0;
+  });
+  for (const window of windows) {
+    const turns = await dialogue(window);
+    assert.equal(turns.length, 1);
+    assert.deepEqual(turns[0].messages.map(({ text, files }) => ({ text, names: files.map(file => file.name) })),
+      [{ text: acceptedText, names: ["пример.png"] }]);
+    assert.deepEqual(turns[0].items.filter(item => item.phase === "final_answer").map(item => item.text), [finalText]);
+    await eventually("one final answer with the original attachment is visible in window " + window.id, async () => {
+      const replies = await render(window, `[...document.querySelectorAll('#board-draft .board-manager-message')]
+        .filter(entry => entry.querySelector('.chat-text')?.textContent.trim() === ${JSON.stringify(finalText)}).length`);
+      return replies === 1 && await expectAttachedMessage(window) && (await queue(window)).length === 0;
+    });
+  }
+  await eventually("manager dialogue lock released after reply", idle);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(accepted.map(call => call.recovery), [true, true]);
+  await capture(first, recoveredPng);
+  pass("После второго сброса при выключенном авторежиме оба окна показывают по одной исходной реплике с PNG и по одному итоговому ответу. Всего три принятых хода между двумя запусками. Снимок 1440×900.");
+
+  await submit(second, cancelledText);
+  await eventually("provider accepted the message that will be cancelled", () =>
+    accepted.some(call => call.prompt === cancelledText));
+  await setQuota(0);
+  await waitForRecovery();
+  await action(second, recoveryLabel, "board-queued-remove");
+  await eventually("explicit stop is recorded and removed from both queues", async () =>
+    (await queue(first)).length === 0 && (await queue(second)).length === 0 &&
+    JSON.stringify(await dialogue(first)).includes("Ответ остановлен."));
+  await setQuota(60);
+  await eventually("cancelled dialogue idle", idle);
+  assert.equal(calls.length, 3);
+  pass("Владелец отменил продолжение из второго окна. После сброса отменённый ответ не запущен.");
+
+  await submit(first, failedText);
+  await eventually("provider accepted the message that will fail", () =>
+    accepted.some(call => call.prompt === failedText));
+  await setQuota(0);
+  await waitForRecovery();
+  await setQuota(60);
+  for (const window of windows) {
+    await eventually("permanent rejection is recorded in history", async () => {
+      const turn = (await dialogue(window)).find(entry => entry.messages.some(message => message.text === failedText));
+      return turn?.outcome?.status === "interrupted" && turn.outcome.reason === refusal && turn.recovery &&
+        (await queue(window)).length === 0;
+    });
+    await eventually("permanent rejection and its manual action are visible", () =>
+      render(window, `[...document.querySelectorAll('#board-draft .manager-recovery')]
+        .some(entry => entry.querySelector('span')?.textContent === ${JSON.stringify(refusal)} &&
+          entry.querySelector('button')?.textContent === 'Восстановить ответ')`));
+  }
+  await eventually("manager dialogue lock released after refusal", idle);
+  assert.equal(calls.length, 4);
+  pass("Сверка выявила окончательный отказ принятого хода. Оба окна показывают причину и ручное восстановление. Блокировка диалога освобождена при ожидании, завершении, остановке и отказе.");
+}
+
 async function run() {
   configureApp();
   loadFixture();
   const first = await eventually("first Electron window", () => BrowserWindow.getAllWindows()[0]);
   await openChat(first);
-  const second = globalThis.managerQuotaApp.createWindow([project]).window;
+  const second = acceptedOnly && BrowserWindow.getAllWindows().find(window => window !== first) ||
+    globalThis.managerQuotaApp.createWindow([project]).window;
   await openChat(second);
   assert.equal(first.webContents.getLastWebPreferences().sandbox, true);
   assert.equal(first.webContents.getLastWebPreferences().contextIsolation, true);
-  if (saving) await verifySave(first, second);
+  if (acceptedOnly) await verifyAccepted([first, second]);
+  else if (saving) await verifySave(first, second);
   else await verifyResume(first, second);
 
   const files = [
     "src/desktop/main.ts", "src/desktop/renderer.js", "src/desktop/chat.js",
     "scripts/check-manager-quota-queue.mjs", "scripts/electron-check.mjs",
   ];
+  if (acceptedOnly) files.push("src/desktop/codex-chat.ts", "src/desktop/manager-history.ts",
+    "src/desktop/locales/ru.json", "scripts/electron-check-windows.ps1");
   const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
   const head = git(root, "rev-parse", "HEAD");
   const sourceHashes = files.map(path => {
@@ -554,7 +737,8 @@ async function run() {
   });
   const header = [
     `Windows Electron ${process.versions.electron}, Node ${process.versions.node}, ${process.platform}/${process.arch}`,
-    "Command: node scripts/check-manager-quota-queue.mjs" + (restartOnly ? " --restart-only" : "") + " --artifacts .tasks/qa",
+    "Command: node scripts/check-manager-quota-queue.mjs" +
+      (restartOnly ? " --restart-only" : acceptedOnly ? " --accepted-only" : "") + " --artifacts .tasks/qa",
     "Git HEAD: " + head,
     restartOnly ? "SHA-256 (Git blob bytes; verified checkout after CRLF to LF):" : "SHA-256 (working-tree file bytes):",
     ...sourceHashes,
@@ -563,7 +747,9 @@ async function run() {
   ].join("\n");
   const previous = saving ? header : readFileSync(report, "utf8");
   assert.ok(previous.startsWith(header), "Both Electron processes must test the same sources");
-  writeFileSync(report, previous + results.join("\n") + "\n");
+  const recoveryHash = acceptedOnly && !saving ?
+    "SHA-256 (recovered PNG): " + sha256(readFileSync(join(artifacts, recoveredPng))) + "\n" : "";
+  writeFileSync(report, previous + results.join("\n") + "\n" + recoveryHash);
 }
 
 run().then(() => app.exit(0), error => {

@@ -243,7 +243,7 @@ export function rememberExecutorTurn(project: string, task: string, turnRequest:
   });
 }
 
-export function queueEarlyExecutor(project: string, task: QueuedTask, slotId: string, cwd: string) {
+export function queueEarlyExecutor(project: string, task: QueuedTask, slotId: string, cwd: string, automaticContinuation?: true) {
   runtimeTransaction(project, entries => {
     const slot = entries.find(entry => entry.id === slotId && entry.kind === "slot" &&
       entry.role === "executor" && entry.task === task.id);
@@ -251,7 +251,7 @@ export function queueEarlyExecutor(project: string, task: QueuedTask, slotId: st
       throw new TaskboardError("CHAT_BUSY", "This executor no longer owns the launch.");
     }
     entries.push({ id: "queue:" + task.id, kind: "queue", owner: 0, task: task.id,
-      revision: task.revision, earlyLaunch: { cwd } });
+      revision: task.revision, earlyLaunch: { cwd }, automaticContinuation });
   });
 }
 

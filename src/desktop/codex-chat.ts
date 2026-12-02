@@ -13,7 +13,7 @@ import { CodexQuotaExceeded, CodexRpcRejection, codexRpc, dailyBudgetInterruptio
 import type { AgentControl, RpcMessage } from "./codex-rpc.ts";
 import { configuredCodex, executorFullAccess, setTaskExecutorAccess } from "./codex.ts";
 import type { ManagerAccess } from "./codex.ts";
-import { codexThreadPattern, taskIdPattern } from "../cli/model.ts";
+import { codexThreadPattern, TaskboardError, taskIdPattern } from "../cli/model.ts";
 import { chatTools, reviewModeInstruction } from "./chat-actions.ts";
 import type { BoardChange } from "./board-actions.ts";
 import { boardToolContent, withBoardMcp } from "./board-mcp.ts";
@@ -262,8 +262,8 @@ export async function reviewWithCodex(profile: string, project: string, settings
   let attempt: ReviewSkillAttempt | undefined;
   const worklog = boardWorklog(project, "reviewer", taskId);
   const stages = taskId && plan ? phaseStageReporter(project, "review", taskId, targetHead) : undefined;
-  const lead = plan?.lead ? await callCli<Expert[]>(project, ["expert-context"], { ids: [plan.lead] }) : undefined;
-  if (lead && !lead.ok) throw new Error(lead.error.message);
+  const lead = plan?.lead ? await callCli<Expert[]>(project, ["expert-context"], { ids: [plan.lead] }, { retryBusy: false }) : undefined;
+  if (lead && !lead.ok) throw new TaskboardError(lead.error.code, lead.error.message, lead.error.details);
   const skills = taskId && lead?.ok ? await leadSkillInstructions(project, taskId, lead.data[0], plan, "reviewer") : [];
   const assignment = [
     ...(plan ? [leadInstructions, "Assigned review plan: " + JSON.stringify(plan)] : unassignedReviewInstructions),
@@ -1436,7 +1436,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
       }
       tokens.queue(tokens.observe(message), onTokenUsage);
       if (data?.threadId !== thread.id) return;
-      if (options.discussionThread && message.method === "error" && data.turnId) {
+      if ((options.discussionThread || session?.onTurnAccepted) && message.method === "error" && data.turnId) {
         const failure = message.params as { willRetry?: boolean; error?: unknown };
         if (!failure.willRetry && isCodexQuotaError(failure.error)) quotaFailedTurn = data.turnId;
       }
@@ -1739,7 +1739,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
       if (boardTurnNeedsInterruptionNotice(turn.status, goalStatus)) {
         session?.onTurnInterrupted?.();
       }
-      if (options.discussionThread && !stopping && turn.status !== "completed" &&
+      if ((options.discussionThread || session?.onTurnAccepted) && !stopping && turn.status !== "completed" &&
           (isCodexQuotaError(turn.error) || quotaFailedTurn === turn.id)) {
         await Promise.all(calls.values());
         throw new CodexQuotaExceeded(turn.error?.message ?? "Codex interrupted the reply because its quota was exhausted.");

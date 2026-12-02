@@ -1,4 +1,5 @@
 import MarkdownIt from "markdown-it";
+import { hasPendingMaintenance } from "../cli/maintenance-state.ts";
 import type { MaintenanceJob } from "../cli/maintenance-state.ts";
 import type { WorklogMigrationIssue } from "../cli/worklog-migration.ts";
 import { isManual } from "../cli/manual-board.ts";
@@ -6,7 +7,7 @@ import { showAbout } from "./about.ts";
 import { checkWebPreferences, checkWindowOptions, hiddenCheckWindows } from "./check-window-mode.ts";
 import { captureFileLink, isFileLink, verifyFileLink } from "../cli/attachment-links.ts";
 import type { FileLink } from "../cli/attachment-links.ts";
-import { CodexQuotaExceeded, CodexRpcRejection, dailyBudgetInterruption, ProjectClosed, watchCodexQuotaExceeded } from "./codex-rpc.ts";
+import { CodexQuotaExceeded, CodexRpcRejection, dailyBudgetInterruption, isCodexQuotaError, ProjectClosed, watchCodexQuotaExceeded } from "./codex-rpc.ts";
 import { archiveAcceptedCodexChats, createCodexArchiveScheduler, hasDueCodexArchives, rememberTaskCodexThread } from "./codex-task-archive.ts";
 import { confirmedQuota, consumeCodexReset, providerLimitSource, readCodexLimits, type QuotaWait } from "./provider-limits.ts";
 import { BoardCodexUsage, dailyWindow, type CodexBudgetRole } from "./codex-daily-budget.ts";
@@ -150,6 +151,7 @@ interface WindowState {
 
 interface BoardWatch {
   unavailable?: boolean;
+  maintenanceError?: string;
   managerUsageMtime?: number;
   usageRecovery?: { nextAt: number; cursor: number; running: boolean; retryAt: Map<string, number> };
   nextStageHistoryCompaction?: number;
@@ -3205,12 +3207,23 @@ async function scheduleMaintenance(project: string, watch: BoardWatch) {
   if (maintenanceWork.has(project)) return;
   maintenanceWork.add(project);
   try {
-    const jobs = await callCli<MaintenanceJob[]>(project, ["maintenance"]);
-    const tab = [...watch.tabs].find(tab => !tab.window.isDestroyed());
-    if (!jobs.ok) {
-      if (jobs.error.code === "CLI_UNAVAILABLE") console.warn("Private maintenance deferred", jobs.error);
+    if (!await hasPendingMaintenance(join(project, ".tasks"))) {
+      delete watch.maintenanceError;
       return;
     }
+    if (subscriptions.get(project) !== watch || closingProjects.has(project) || !watch.tabs.size || isManual(watch.board.settings)) return;
+    const jobs = await callCli<MaintenanceJob[]>(project, ["maintenance"]);
+    if (!jobs.ok) {
+      if (jobs.error.code !== "BOARD_BUSY") {
+        const reason = jobs.error.code + ": " + jobs.error.message;
+        if (watch.maintenanceError !== reason) console.warn("Private maintenance deferred", jobs.error);
+        watch.maintenanceError = reason;
+      }
+      return;
+    }
+    delete watch.maintenanceError;
+    if (subscriptions.get(project) !== watch || closingProjects.has(project) || isManual(watch.board.settings)) return;
+    const tab = [...watch.tabs].find(tab => !tab.window.isDestroyed());
     if (!tab) return;
     for (const job of jobs.data) {
       const result = await runBoardRequest(tab.window.webContents, watch.board,
@@ -4711,9 +4724,9 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     readManagerTurn(app.getPath("userData"), project, reference, strict, strict ? signal : undefined).catch(() => undefined);
   const canRecoverOriginal = () => lane === "chat" && !recovery && queued && providerTurn && historyMessage &&
     !ownerStopped && !items.some(item => item.userMessage);
-  const deferRecovery = (reason: string) => {
+  const deferRecovery = (reason: string, waitingForQuota = false) => {
     if (!queued || !queuedPath) return;
-    const attempt = queued.recoveryWait ? queued.recoveryWait.attempt + 1 : 0;
+    const attempt = Math.max(0, queued.recoveryWait ? queued.recoveryWait.attempt + (waitingForQuota ? 0 : 1) : 0);
     const delay = managerRecoveryDelays[attempt];
     if (delay === undefined) return;
     checkedRecovery = true;
@@ -4882,9 +4895,9 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         if (steps && reference === original.provider && turn && hasUntrackedTurnEffects(turn.items)) {
           potentiallyChanged = true;
         }
-        if (queued?.recoveryWait && turn?.status === "failed" &&
-            turn.error?.message && turn.error.message !== CodexResponseTimeout.reason) {
-          rejection = turn.error.message.slice(0, 1500);
+        if (strict && turn?.status === "failed" && !isCodexQuotaError(turn.error) &&
+            turn.error?.message !== CodexResponseTimeout.reason) {
+          rejection = turn.error?.message?.slice(0, 1500) || t("ui.manager_recovery_unknown");
         }
       }
       let waitingForStep = steps?.[0]?.id;
@@ -5952,9 +5965,27 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       }
       return dailyBudgetFailure(operation.commonBudgetPaused);
     }
-    if (resumeRejectedForQuota || signal.reason === quotaInterruption) {
-      if (waitForAcceptance && !acceptedMessage) return queuedQuotaFailure();
-      if (lane === "chat") outcome = { status: "interrupted", reason: t("ui.codex_reached_its_usage_limit_391a3158") };
+    if (resumeRejectedForQuota || signal.reason === quotaInterruption ||
+        (lane === "chat" && !signal.aborted && error instanceof CodexQuotaExceeded)) {
+      if (cancelledWhileWaiting) return cliFailure("BOARD_WAIT_CANCELLED", "");
+      if (waitForAcceptance && !acceptedMessage) {
+        deferredRecovery = true;
+        return queuedQuotaFailure();
+      }
+      if (lane === "chat") {
+        if (ownerStopped) {
+          const reason = t("ui.reply_stopped_c7fee9e0");
+          outcome = { status: "interrupted", reason };
+          const keepQueued = Boolean(queuedPath && (!acceptedMessage || !saveAcceptedHistory()));
+          return { ok: true as const, data: { answer: "", items: managerChatItems(items), changes, error: reason, keepQueued } };
+        }
+        const reason = t("ui.codex_reached_its_usage_limit_391a3158");
+        if (queued?.recoveryWait || canRecoverOriginal()) {
+          const continuation = deferRecovery(reason, true);
+          if (continuation) return continuation;
+        }
+        outcome = { status: "interrupted", reason };
+      }
       return quotaFailure();
     }
     if (cancelledWhileWaiting) return cliFailure("BOARD_WAIT_CANCELLED", "");
@@ -6384,6 +6415,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
           return report;
         };
 
+        let keepBusyCheckpoint = false;
         try {
           const initial = checkpoint.candidate ?? await reviewPass(settings, context);
           const candidate = initial as Partial<ReviewReport> | null;
@@ -6399,8 +6431,11 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
             status: "completed", phase: "commentary", at: new Date().toISOString() };
           onActivity([verification]);
           return await reviewPass(reviewVerifier, JSON.stringify({ ...evidence, candidateReview: candidate }));
+        } catch (error) {
+          keepBusyCheckpoint = error instanceof TaskboardError && error.code === "BOARD_BUSY" && Boolean(checkpoint.candidate);
+          throw error;
         } finally {
-          if (!retry && !interruptedForLimit(signal)) {
+          if (!retry && !keepBusyCheckpoint && !interruptedForLimit(signal)) {
             try { rmSync(path, { force: true }); }
             catch (error) { console.warn("Could not remove the completed reviewer checkpoint.", error); }
           }
@@ -7491,6 +7526,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
   let recovery: { task: LaunchState; reference: RuntimeEntry["turnRequest"]; rollout?: RolloutEvidence } | undefined;
   let turnStartRejected = false;
   let turnStartUnconfirmed = false;
+  let retryBusyLaunch = false;
   let rejectedWriteProbeTurn: { revision: number; reason: string } | undefined;
   let probeLaunch: Pick<NonNullable<RuntimeEntry["writeProbeRetry"]>, "cwd" | "fullAccess" | "windowsSandbox"> &
     { task: LaunchState; slotId: string } | undefined;
@@ -7847,7 +7883,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       throw new Error("The working directory changed while the Codex retry was queued.");
     }
     // Quota can interrupt this launch before Codex has opened or linked a thread.
-    releaseSlot.run(() => rememberExecutor(project, task, cwd, continuation, threadChoice || undefined, automaticContinuation));
+    releaseSlot.run(() => rememberExecutor(project, task, cwd, continuation, threadChoice || undefined, automaticContinuation ?? (autoMode || undefined)));
     signal.throwIfAborted();
     const slotId = releaseSlot.id;
     const recoveringWriteProbeTurn = Boolean(writeProbeRetry && recoveringThreadId);
@@ -8207,6 +8243,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       return cliFailure("CHAT_BUSY", (error as Error).message);
     }
     if (code === "BOARD_BUSY" || (queued && (code === "INVALID_TRANSITION" || code === "REVISION_CONFLICT"))) {
+      retryBusyLaunch = code === "BOARD_BUSY" && Boolean(probeLaunch) && !runThreadId && !signal.aborted;
       return cliFailure(code, (error as Error).message);
     }
     if (!signal.aborted && !confirmPreviousTurn && !threadChoice && !writeProbeRetry && !manualRetry && probeLaunch &&
@@ -8288,7 +8325,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
   } finally {
     if (!monitoring) {
       launchingTasks.delete(key);
-      release?.(limitPause() || turnStartUnconfirmed || (signal.aborted && closingProjects.has(project)), false, turnStartRejected);
+      release?.(limitPause() || retryBusyLaunch || turnStartUnconfirmed || (signal.aborted && closingProjects.has(project)), false, turnStartRejected);
       notifyRunChange(project);
       operation.finish();
     }
