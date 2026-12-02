@@ -520,7 +520,17 @@ function frame(state: ProjectTab) {
     }).map(task => task.id),
     reviewingTasks,
     waitingReviewTasks,
-    routingRetries: Object.fromEntries(state.board?.tasks.flatMap(task => {
+    routingRetries: Object.fromEntries(state.board?.tasks.flatMap<[string, {
+      reason: string; exhausted: boolean; stoppedExecutor?: true; executorRecovery?: string;
+    }]>(task => {
+      if (task.status === "in_progress") {
+        const stopped = sharedRuns.find(entry => entry.task === task.id && entry.stoppedTurn);
+        if (stopped) {
+          const pending = t("ui.executor_stop_pending");
+          const reason = stopped.stoppedTurnConfirmed ? pending : pending + " " + t("ui.executor_turn_unconfirmed");
+          return [[task.id, { reason, exhausted: false, stoppedExecutor: true }]];
+        }
+      }
       const reviewRetry = reviewRetryFor(task, state.board!.settings, sharedRuns);
       if (reviewRetry) return [[task.id, {
         reason: reviewRetry.reportBinding ? t("ui.review_report_retry_exhausted") : reviewRetry.reason,

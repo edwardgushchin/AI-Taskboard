@@ -44,10 +44,31 @@ const frameDeclaration = parsed.statements.find(node => ts.isFunctionDeclaration
 assert.ok(frameDeclaration && ts.isFunctionDeclaration(frameDeclaration));
 const frameReturn = frameDeclaration.body?.statements.find(ts.isReturnStatement);
 assert.ok(frameReturn?.expression && ts.isObjectLiteralExpression(frameReturn.expression));
-const waitingTasks = frameReturn.expression.properties.find(node =>
-  ts.isPropertyAssignment(node) && node.name.getText(parsed) === "waitingTasks");
-assert.ok(waitingTasks && ts.isPropertyAssignment(waitingTasks));
-const waitingFrame = `(state, sharedRuns) => ${waitingTasks.initializer.getText(parsed)}`;
+const frameProperties = frameReturn.expression.properties;
+function frameValue(name: string) {
+  const property = frameProperties.find(node => ts.isPropertyAssignment(node) && node.name.getText(parsed) === name);
+  assert.ok(property && ts.isPropertyAssignment(property));
+  return stripTypeScriptTypes(`(state, sharedRuns, t) => ${property.initializer.getText(parsed)}`);
+}
+const renderer = readFileSync(new URL("../src/desktop/renderer.js", import.meta.url), "utf8");
+const renderStatusSource = renderer.slice(renderer.indexOf("function renderAgentRunStatus("), renderer.indexOf("\nfunction taskIndicator("));
+const russian = (key: string) => localization.text(key, {}, "ru");
+
+function visibleRunStatus(frame: object, task: Task, compactQueue: boolean) {
+  const render = runInNewContext(renderStatusSource + "\nrenderAgentRunStatus", {
+    frame,
+    t: russian,
+  });
+  const target = {
+    textContent: "",
+    get childNodes() { return this.textContent ? [this.textContent] : []; },
+    firstElementChild: null,
+    hidden: true,
+  };
+  render(target, task, { compactQueue });
+  assert.equal(target.hidden, false);
+  return target.textContent;
+}
 const failure = (code: string, message: string) => ({ ok: false, error: { code, message } });
 const previousThread = "01234567-1234-5678-1234-123456789012";
 const nextThread = "01234567-1234-5678-1234-123456789013";
@@ -109,7 +130,8 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
   };
   const runtime = runInNewContext(stripTypeScriptTypes(lifecycle) +
     `\n({launchTask, returnTaskToDraft, scheduleAgentWork, scheduleRecurringTasks, beginOperation, confirmProjectClose,
-      projectOperations, runningTasks, activeAgents, stopChat, waitingTasks: ${waitingFrame}})`, {
+      projectOperations, runningTasks, activeAgents, stopChat,
+      waitingTasks: ${frameValue("waitingTasks")}, routingRetries: ${frameValue("routingRetries")}})`, {
     applicationUpdates: { installing: false },
     quotaWait: undefined, quotaInterruption: new Error("Fixture quota pause"), refreshQuota: async () => [],
     CodexRpcRejection, TaskboardError, ProjectClosed, dailyBudgetInterruption, routingRetryDelayMs, writeProbeTimeoutCode,
@@ -133,6 +155,7 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
     queueMissingExecutorContinuations: (project: string, tasks: Task[]) =>
       queueMissingExecutorContinuations(location(project), tasks),
     turnRecoveryDue, turnRecoveryExhausted,
+    reviewRetryFor: () => undefined,
     beginTurnRecovery: (project: string, ...args: Parameters<typeof beginTurnRecovery> extends [string, ...infer Rest] ? Rest : never) =>
       beginTurnRecovery(location(project), ...args),
     recordTurnRecoveryFailure: (project: string, ...args: Parameters<typeof recordTurnRecoveryFailure> extends [string, ...infer Rest] ? Rest : never) =>
@@ -712,6 +735,13 @@ test("a block and resume during the turn preserve the follow-up with auto mode o
         assert.deepEqual(pending?.turnRequest, reference);
         assert.match(pending?.turnRecovery?.reason ?? "", /Missing terminal response/);
         assert.equal(f.recovery.reads, 0);
+        const reopened = fixture("started", undefined, true, f);
+        reopened.openBoard({ autoMode: false });
+        const frame = { board: reopened.subscriptions.get(project).board };
+        const routingRetries = reopened.runtime.routingRetries(frame, reopened.slots.entries(project), russian);
+        for (const compactQueue of [true, false]) {
+          assert.match(visibleRunStatus({ ...frame, routingRetries }, task, compactQueue), /Missing terminal response/);
+        }
       } else {
         assert.equal(pending?.turnRequest, undefined);
         occupied();
@@ -756,6 +786,13 @@ test("a failed stop write prevents recovery after the slot has lost its checkpoi
       await wait(80);
       assert.equal(reopened.recovery.reads, 0);
       assert.equal(reopened.launched.length, 0);
+      const frame = { board: reopened.subscriptions.get(project).board };
+      const routingRetries = reopened.runtime.routingRetries(frame, reopened.slots.entries(project), russian);
+      for (const compactQueue of [true, false]) {
+        const status = visibleRunStatus({ ...frame, routingRetries }, task, compactQueue);
+        assert.match(status, /Остановка запрошена/);
+        assert.equal(status.includes("Codex не подтвердил"), unconfirmed);
+      }
       const resumed = await reopened.runtime.launchTask(project, task.id, undefined, false, undefined,
         undefined, false, false, false, false, true);
       assert.equal(resumed.error.code, "INVALID_TRANSITION");
@@ -764,6 +801,7 @@ test("a failed stop write prevents recovery after the slot has lost its checkpoi
       assert.equal(Boolean(task.blocked?.executorStopped), !unconfirmed);
       assert.equal(Boolean(task.blocked?.unconfirmedTurn), unconfirmed);
       assert.ok(reopened.slots.entries(project).every(entry => entry.kind !== "queue" && entry.kind !== "slot"));
+      assert.equal(reopened.runtime.routingRetries(frame, reopened.slots.entries(project), russian)[task.id], undefined);
     });
   }
 });
@@ -781,17 +819,18 @@ test("a reopened dispatcher checks missing work while preserving a neighboring r
   // Reproduce the saved state from before the fix.
   deferExecutor(first.location(project), task.id);
   assert.ok(!first.slots.entries(project).some(entry => entry.task === task.id));
-  const releaseClose = await first.runtime.confirmProjectClose({ window: {} }, [{ project }]);
-  assert.equal(typeof releaseClose, "function");
-  releaseClose();
-
-  const neighbor = { ...task, id: "T-0002", status: "in_progress" as const };
+  const neighbor = { ...task, id: "T-0002", status: "in_progress" as const, codexThreadId: nextThread };
   deferExecutor(first.location(project), neighbor.id, { revision: neighbor.revision, restart: { threadId: nextThread, cwd: "neighbor" } });
-  neighbor.codexThreadId = nextThread;
   runtimeTransaction(first.location(project), entries => {
     const pending = entries.find(entry => entry.task === neighbor.id)!;
     pending.routingRetryAt = Date.now() + 60_000;
   });
+  const originalNeighbor = first.slots.entries(project).filter(entry => entry.kind === "queue" && entry.task === neighbor.id);
+  assert.equal(originalNeighbor.length, 1);
+  const releaseClose = await first.runtime.confirmProjectClose({ window: {} }, [{ project }]);
+  assert.equal(typeof releaseClose, "function");
+  releaseClose();
+
   const peer = fixture("started", undefined, true, first);
   const reopened = fixture("started", undefined, true, first);
   for (const window of [reopened, peer]) {
@@ -803,6 +842,8 @@ test("a reopened dispatcher checks missing work while preserving a neighboring r
   reopened.slots.remember(project);
   const occupied = reopened.slots.acquire(project, "executor", { executor: 1 })!;
   const queues = () => reopened.slots.entries(project).filter(entry => entry.kind === "queue");
+  const neighborRequests = () => queues().filter(entry => entry.task === neighbor.id);
+  assert.deepEqual(neighborRequests(), originalNeighbor);
   reopened.runtime.scheduleAgentWork();
   peer.runtime.scheduleAgentWork();
   await waitFor(() => queues().length === 2, "both tasks wait behind an occupied slot");
@@ -812,7 +853,6 @@ test("a reopened dispatcher checks missing work while preserving a neighboring r
     const waiting = window.runtime.waitingTasks(state, window.slots.entries(project));
     assert.deepEqual(Array.from(waiting), [task.id, neighbor.id]);
   }
-  const originalNeighbor = queues().find(entry => entry.task === neighbor.id);
   occupied();
   reopened.runtime.scheduleAgentWork();
   peer.runtime.scheduleAgentWork();
@@ -820,6 +860,9 @@ test("a reopened dispatcher checks missing work while preserving a neighboring r
   await waitFor(() => Boolean(pending()?.turnRecovery?.reason), "unknown outcome is persisted for both windows");
   assert.equal(reopened.recovery.reads + peer.recovery.reads, 1);
   assert.equal(reopened.launched.length + peer.launched.length, 0);
+  const frame = { board: reopened.subscriptions.get(project).board };
+  const routingRetries = reopened.runtime.routingRetries(frame, reopened.slots.entries(project), russian);
+  assert.equal(visibleRunStatus({ ...frame, routingRetries }, task, true), "The previous turn has no terminal record");
 
   runtimeTransaction(reopened.location(project), entries => {
     entries.find(entry => entry.task === task.id)!.turnRecovery!.notBefore = 0;
@@ -836,7 +879,7 @@ test("a reopened dispatcher checks missing work while preserving a neighboring r
   assert.equal(reopened.launched.length + peer.launched.length, 1);
   assert.equal(owner.launched[0].codexThreadId, previousThread);
   assert.equal(owner.launched[0].git.worktree, task.git?.worktree);
-  assert.deepEqual(queues().find(entry => entry.task === neighbor.id), originalNeighbor);
+  assert.deepEqual(neighborRequests(), originalNeighbor);
   task.status = "review";
   owner.completion.resolve(undefined);
   await waitFor(() => owner.runtime.projectOperations.size === 0, "resumed attempt released its slot");

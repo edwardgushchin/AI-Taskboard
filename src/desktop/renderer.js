@@ -1172,6 +1172,8 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
       status = acceptanceRepairStatus(repair);
     } else if (boardTask?.acceptanceWaitUnchanged === true) {
       status = t("ui.acceptance_wait_local_changes");
+    } else if (routingRetry?.stoppedExecutor) {
+      status = routingRetry.reason;
     } else if (routingRetry) {
       if (routingRetry.exhausted && !compactQueue) {
         const previous = target.querySelector("button");
@@ -1195,7 +1197,8 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
         target.hidden = false;
         return;
       }
-      status = routingRetry.exhausted ? routingRetry.reason : t("ui.waiting_for_codex_retry");
+      status = routingRetry.exhausted || routingRetry.executorRecovery
+        ? routingRetry.reason : t("ui.waiting_for_codex_retry");
     } else if (frame.budgetPausedTasks?.includes(task.id)) {
       status = t("ui.waiting_to_resume");
     } else if (waitsForReview || waitsForExecutor) {
