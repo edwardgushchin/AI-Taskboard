@@ -78,6 +78,27 @@ test("a backup restores active JSON and compressed stage history in the same sna
   assert.deepEqual(readStageRunHistory(restored, id), expected);
 });
 
+test("a backup restores the complete pending specialist journal over an earlier snapshot", async t => {
+  const { project, profile, parent } = fixture(t);
+  const id = "T-0001";
+  const session = randomUUID();
+  const folder = join(project, ".tasks", "stage-run-history", id, "review");
+  mkdirSync(folder, { recursive: true });
+  const path = join(folder, session + ".json");
+  const first = { id: "one", stageSessionId: session, type: "agentMessage", title: "", text: "first", status: "completed" };
+  const items = [first, { ...first, id: "two", text: "last" }];
+  writeFileSync(path, JSON.stringify([first]));
+  writeFileSync(path + ".pending", JSON.stringify(items));
+  writeFileSync(path + ".writer", JSON.stringify(process.pid));
+  const backups = join(profile, "board-backups");
+  const saved = createBackup(backups, project, Date.now());
+  const restored = restoreBackup(backups, saved.id, parent, Date.now());
+  assert.deepEqual(readStageRunHistory(restored, id).review, items);
+  await compactStageRunHistory(restored);
+  assert.deepEqual(readStageRunHistory(restored, id).review, items);
+  assert.deepEqual(fs.readdirSync(join(restored, ".tasks", "stage-run-history", id, "review")), [session + ".json.gz"]);
+});
+
 test("backups restore an archived review before and after unattended compaction", { timeout: 120_000 }, async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const { project, profile, parent, store } = fixture(t);

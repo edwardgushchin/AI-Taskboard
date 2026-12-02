@@ -5,7 +5,7 @@ import fs from "node:fs";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { runInNewContext } from "node:vm";
@@ -94,6 +94,81 @@ test("a reconciliation keeps an open writer and compresses its exact history aft
   assert.equal(existsSync(source), false);
   assert.equal(existsSync(source + ".gz"), true);
   assert.deepEqual(readStageRunHistory(project, id), history);
+});
+
+test("closing work and review keeps the final snapshot when the original cannot be replaced", async t => {
+  const project = mkdtempSync(join(tmpdir(), "taskboard-stage-history-"));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  mkdirSync(join(project, ".tasks"));
+  const id = "T-0001";
+  for (let cycle = 0; cycle < 2; cycle++) {
+    const sources: string[] = [];
+    for (const phase of ["work", "review"] as const) {
+      const session = randomUUID();
+      const journal = stageRunJournal(project, id, phase, session);
+      const source = join(project, ".tasks", "stage-run-history", id, phase, session + ".json");
+      sources.push(source);
+      const item = { id: "first", stageSessionId: session, type: "agentMessage", title: "", text: "", status: "completed" };
+      journal.record(item);
+      journal.flush();
+      fs.renameSync(source, source + ".saved");
+      mkdirSync(source);
+      journal.record({ ...item, id: "last" });
+      journal.close();
+      journal.record({ ...item, id: "late" });
+      journal.close();
+    }
+    await compactStageRunHistory(project, false);
+    const historyModule = new URL("../src/desktop/stage-run-history.ts", import.meta.url).href;
+    const reopened = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", `
+      import { readStageRunHistory } from ${JSON.stringify(historyModule)};
+      console.log(JSON.stringify(readStageRunHistory(process.argv[1], process.argv[2])));
+    `, project, id], { encoding: "utf8", windowsHide: true }));
+    for (const phase of ["work", "review"] as const) {
+      assert.deepEqual(reopened[phase].map((item: RunActivity) => item.id),
+        Array.from({ length: cycle + 1 }).flatMap(() => ["first", "last"]));
+    }
+    for (const source of sources) {
+      assert.equal(JSON.parse(readFileSync(source + ".writer", "utf8")), process.pid);
+      assert.equal(existsSync(source + ".gz"), false);
+      fs.rmdirSync(source);
+      fs.renameSync(source + ".saved", source);
+    }
+    await compactStageRunHistory(project, false);
+    for (const source of sources) {
+      assert.deepEqual(JSON.parse(gunzipSync(readFileSync(source + ".gz")).toString()).map((item: RunActivity) => item.id),
+        ["first", "last"]);
+      assert.deepEqual(fs.readdirSync(dirname(source)).filter(name => name.startsWith(basename(source))),
+        [basename(source) + ".gz"]);
+    }
+  }
+});
+
+test("an unavailable journal directory retains one final snapshot and backs off until it can be saved", async t => {
+  const project = mkdtempSync(join(tmpdir(), "taskboard-stage-history-"));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  const board = join(project, ".tasks");
+  mkdirSync(board);
+  const root = join(board, "stage-run-history");
+  writeFileSync(root, "occupied");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const warnings = t.mock.method(console, "warn", () => {});
+  const id = "T-0001";
+  const journal = stageRunJournal(project, id, "work", randomUUID());
+  journal.record({ id: "last", type: "agentMessage", title: "", text: "", status: "completed" });
+  journal.close();
+  const initial = warnings.mock.callCount();
+  assert.ok(initial > 0);
+  for (let second = 0; second < 120; second++) t.mock.timers.tick(1000);
+  assert.ok(warnings.mock.callCount() > initial && warnings.mock.callCount() <= initial + 3);
+  rmSync(root);
+  t.mock.timers.tick(60_000);
+  await compactStageRunHistory(project, false);
+  assert.deepEqual(readStageRunHistory(project, id).work.map(item => item.id), ["last"]);
+  rmSync(join(root, id), { recursive: true });
+  t.mock.timers.tick(120_000);
+  assert.deepEqual(readStageRunHistory(project, id).work, []);
+  assert.equal(existsSync(join(root, id)), false);
 });
 
 test("a dead reporter can be compacted while a recovered chat writes a new journal", async t => {
