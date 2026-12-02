@@ -173,7 +173,7 @@ test("CLI still checks process closure for a malformed compact reply and for mut
   }
 });
 
-test("task token usage survives a temporary failure writing its journal", async t => {
+test("task token usage survives temporary failures writing and removing its journal", async t => {
   const scratch = mkdtempSync(join(tmpdir(), "taskboard-token-journal-"));
   t.after(() => rmSync(scratch, { recursive: true }));
   const board = join(scratch, "board");
@@ -189,16 +189,25 @@ test("task token usage survives a temporary failure writing its journal", async 
     ],
   };
   const rename = fs.renameSync;
+  const unlink = fs.unlinkSync;
   let writes = 0;
+  let removals = 0;
   const mock = t.mock.method(fs, "renameSync", (source: string, target: string) => {
     if (target.startsWith(pending) && ++writes === 1) {
       throw Object.assign(new Error("Temporary journal failure"), { code: "ENOSPC" });
     }
     rename(source, target);
   });
+  const cleanup = t.mock.method(fs, "unlinkSync", (path: string) => {
+    if (path.startsWith(pending) && path.endsWith(".json") && ++removals === 1) {
+      throw Object.assign(new Error("Temporary removal failure"), { code: "EBUSY" });
+    }
+    unlink(path);
+  });
   syncBuiltinESMExports();
   t.after(() => {
     mock.mock.restore();
+    cleanup.mock.restore();
     syncBuiltinESMExports();
   });
   let saved = 0;
@@ -206,6 +215,9 @@ test("task token usage survives a temporary failure writing its journal", async 
   await queue.enqueue(board, task.id, report);
   await until(() => saved === 1);
   assert.equal(writes, 2);
+  await until(() => readdirSync(pending).length === 0);
+  assert.equal(removals, 2);
+  assert.equal(saved, 1);
   assert.deepEqual(readdirSync(pending), []);
   const card = await successful<Task>(board, ["show", task.id]);
   assert.equal(card.tokenUsage?.reports.length, 1);

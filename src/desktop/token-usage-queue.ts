@@ -119,8 +119,8 @@ export class TokenUsageQueue {
       writeJson(path, entry);
       const changed = recordCodexDailyUsage(entry.project, entry.budgetRole!, entry.report, entry.task, this.budgetProfile,
         entry.budgetDeliveryTime);
-      removeFile(path);
       this.budgetWrites.delete(path);
+      this.removeDelivered(path);
       if (changed || attempt) this.budgetChanged?.(entry.project);
     } catch (error) {
       console.warn("Could not save the board Codex budget (%s).", (error as NodeJS.ErrnoException).code ?? "UNKNOWN");
@@ -134,7 +134,7 @@ export class TokenUsageQueue {
     this.tail = this.tail.then(async () => {
       const result = await callCli(entry.project, ["token-usage", entry.task!, "--compact"], entry.report);
       if (result.ok) {
-        removeFile(path);
+        this.removeDelivered(path);
         this.taskUsageSaved?.(entry.project);
         return;
       }
@@ -151,5 +151,15 @@ export class TokenUsageQueue {
         entry.task, (error as NodeJS.ErrnoException).code ?? "UNKNOWN");
     });
     return this.tail;
+  }
+
+  private removeDelivered(path: string, attempt = 0): void {
+    try {
+      removeFile(path);
+    } catch (error) {
+      console.warn("Could not remove a delivered token usage report (%s).", (error as NodeJS.ErrnoException).code ?? "UNKNOWN");
+      const delay = this.delays[attempt];
+      if (delay !== undefined) setTimeout(() => this.removeDelivered(path, attempt + 1), delay).unref();
+    }
   }
 }
