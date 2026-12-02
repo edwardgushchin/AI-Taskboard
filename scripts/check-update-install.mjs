@@ -1558,11 +1558,16 @@ void (async () => {
     }
     async function input(target, action) {
         const session = target.webContents.debugger;
-        session.attach('1.3');
+        const needsAttach = !session.isAttached();
+        if (needsAttach) {
+            session.attach('1.3');
+        }
         try {
             await action((method, args) => session.sendCommand('Input.' + method, args));
         } finally {
-            session.detach();
+            if (needsAttach) {
+                session.detach();
+            }
         }
     }
     while (!await evaluate('window.taskboard?.bootstrap().then(frame => Boolean(frame.board) && !frame.loading)').catch(() => false)) {
@@ -1635,13 +1640,14 @@ void (async () => {
             }
             else if (command.action === 'motion') {
                 const session = target.webContents.debugger;
-                if (command.reduced) session.attach('1.3');
+                if (!session.isAttached()) {
+                    session.attach('1.3');
+                }
                 const features = [{
                     name: 'prefers-reduced-motion',
                     value: command.reduced ? 'reduce' : 'no-preference',
                 }];
                 await session.sendCommand('Emulation.setEmulatedMedia', { features });
-                if (!command.reduced) session.detach();
                 result = true;
             }
             else if (command.action === 'sample-progress') {
