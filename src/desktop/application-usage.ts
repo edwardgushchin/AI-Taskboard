@@ -55,7 +55,7 @@ export class ApplicationUsage {
     }
   }
 
-  refresh(path: string, name?: string, afterPending = false): Promise<void> {
+  refresh(path: string, name?: string | null, afterPending = false): Promise<void> {
     const key = projectKey(path);
     const running = this.pending.get(key);
     if (running) {
@@ -66,7 +66,7 @@ export class ApplicationUsage {
     return request;
   }
 
-  private async readProject(path: string, key: string, name?: string) {
+  private async readProject(path: string, key: string, name?: string | null) {
     const previous = this.projects.get(key);
     // A missing board must not fall back to an ancestor board in the CLI.
     const result = existsSync(join(path, ".tasks", "board.json"))
@@ -74,7 +74,7 @@ export class ApplicationUsage {
       : undefined;
     const entry = {
       path,
-      name: name?.trim() || previous?.name || basename(path) || path,
+      name: (name === undefined ? previous?.name : name?.trim()) || basename(path) || path,
       usage: result?.ok ? result.data : previous?.usage,
       usageVersion: result?.ok ? usageVersion : previous?.usageVersion,
       unavailable: !result?.ok,

@@ -3718,6 +3718,45 @@ test("watch streams compact cards and sees new messages without a revision chang
   }
 });
 
+test("watch usage stamp changes only for inputs to project statistics", { timeout: 45_000 }, async t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const child = spawn(process.execPath, commandArgs(root, ["watch", "--compact"]), {
+    env, stdio: ["ignore", "pipe", "ignore"], windowsHide: true,
+  });
+  const closed = once(child, "close");
+  const reader = createInterface({ input: child.stdout });
+  t.signal.addEventListener("abort", () => child.kill(), { once: true });
+  const lines = reader[Symbol.asyncIterator]();
+  const frame = async () => {
+    const { value } = await lines.next();
+    assert.ok(value, "watch exited before sending a snapshot");
+    return JSON.parse(value).data;
+  };
+  try {
+    const initial = await frame();
+    cli(root, ["settings"], { showCardPreviews: false });
+    assert.equal((await frame()).cardUsageStamp, initial.cardUsageStamp);
+    const task = cli(root, ["create"], { title: "Card without a token report" });
+    const added = await frame();
+    assert.notEqual(added.cardUsageStamp, initial.cardUsageStamp);
+    cli(root, ["update", task.id], { revision: task.revision, title: "Different card title" });
+    assert.equal((await frame()).cardUsageStamp, added.cardUsageStamp);
+    cli(root, ["token-usage", task.id], {
+      id: "usage", sequence: 1, records: [{ threadId: "thread", turnId: "turn", model: null, incomplete: true,
+        totalTokens: 7, inputTokens: 7, outputTokens: 0, cachedInputTokens: null, cacheWriteInputTokens: null, reasoningOutputTokens: null }],
+    });
+    const reported = await frame();
+    assert.notEqual(reported.cardUsageStamp, added.cardUsageStamp);
+    cli(root, ["settings"], { name: "Renamed project" });
+    assert.notEqual((await frame()).cardUsageStamp, reported.cardUsageStamp);
+  } finally {
+    reader.close();
+    child.kill();
+    await closed;
+  }
+});
+
 test("Git publication state and safe push are independent of tracking counts", async t => {
   const root = fixture(t, true);
   cli(root, ["init"]);

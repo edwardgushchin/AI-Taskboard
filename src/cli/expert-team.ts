@@ -361,10 +361,12 @@ export function reassessExpertPlan(store: BoardStore, id: string, input: Record<
     const legacyPlanWait = task.awaitingAnswer === true && task.awaitingOwnerAnswer === false && !audience;
     if (audience !== "owner" && (planQuestion !== undefined || task.expertPlanReview.awaitingDraftDiscussion || legacyPlanWait ||
         (task.awaitingAnswer !== true && !audience))) {
-      // An active writer still owns its slot, but can no longer save an answer for the old plan.
+      // An answer for the old plan becomes stale, but an unresolved provider turn stays linked.
+      const discussion = task.draftDiscussion;
       updated = invalidateDraftDiscussion({
         ...updated,
-        draftDiscussion: { phase: "queued", managerReply: task.draftDiscussion?.managerReply },
+        draftDiscussion: discussion?.phase === "recovering" || (discussion?.phase === "running" && discussion.request)
+          ? discussion : { phase: "queued", managerReply: discussion?.managerReply },
       });
     }
   }
@@ -696,7 +698,8 @@ export function sendTeamMessage(store: BoardStore, taskId: string, sender: strin
     ...parent,
     ...(planReview ? { expertPlanReview: { ...planReview, question: sequence } } : {}),
     ...(answersDraft && replyTo !== parent.expertPlanReview?.question ? { draftDiscussion: {
-      phase: parent.draftDiscussion?.phase === "running" ? "running" : "queued",
+      ...(parent.draftDiscussion?.phase === "running" || parent.draftDiscussion?.phase === "recovering"
+        ? parent.draftDiscussion : { phase: "queued" as const }),
       managerReply: sequence,
     } } : {}),
     history: [...parent.history, event],

@@ -119,6 +119,7 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
     isManual, runtimeLocation: (project: string) => project,
     readBoardSettings: (project: string) => savedSettings.get(project) ?? subscriptions.get(project)?.board.settings ?? {},
     scheduleMaintenance: async () => {}, scheduleAutoReview: () => {}, scheduleDraftDiscussions: () => {},
+    scheduleDraftDiscussionChecks: () => {},
     scheduleLimitChat: () => {},
     launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
     reviewsAcceptanceRepair, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer,
@@ -686,7 +687,9 @@ test("a reopened dispatcher checks missing work while preserving a neighboring r
   await waitFor(() => first.runtime.projectOperations.size === 0, "old dispatcher released its operations");
   assert.equal(task.status, "in_progress");
   assert.ok(!first.slots.entries(project).some(entry => entry.task === task.id));
-  assert.equal(await first.runtime.confirmProjectClose({ window: {} }, [{ project }]), true);
+  const releaseClose = await first.runtime.confirmProjectClose({ window: {} }, [{ project }]);
+  assert.equal(typeof releaseClose, "function");
+  releaseClose();
 
   const neighbor = { ...task, id: "T-0002", status: "in_progress" as const };
   deferExecutor(first.location(project), neighbor.id, { revision: neighbor.revision, restart: { threadId: nextThread, cwd: "neighbor" } });
@@ -1015,7 +1018,9 @@ test("closing a project leaves its tasks resumable during launch and execution",
     const closing = f.runtime.confirmProjectClose({ window: {} }, [{ project: "project" }]);
     await new Promise(resolve => setImmediate(resolve));
     f.completion.resolve({ reason: "The project was closed." });
-    assert.equal(await closing, true);
+    const releaseClose = await closing;
+    assert.equal(typeof releaseClose, "function");
+    releaseClose();
     assert.equal((await launch).ok, outcome === "started");
     assert.equal(f.task.status, "in_progress");
     assert.equal(f.task.git?.worktree, "worktree");
@@ -1034,7 +1039,9 @@ test("closing a project during continuation does not turn the aborted launch int
   assert.equal((await f.runtime.launchTask("project", f.task.id)).ok, true);
   f.completion.resolve(undefined);
   await waitFor(() => f.launched.length === 2, "follow-up entered provider launch");
-  assert.equal(await f.runtime.confirmProjectClose({ window: {} }, [{ project: "project" }]), true);
+  const releaseClose = await f.runtime.confirmProjectClose({ window: {} }, [{ project: "project" }]);
+  assert.equal(typeof releaseClose, "function");
+  releaseClose();
   assert.equal(f.task.status, "in_progress");
   assert.equal(f.task.codexThreadId, previousThread);
   assert.ok(!f.calls.some(call => call.args[0] === "block"));
@@ -1046,7 +1053,9 @@ test("closing identifies a maintenance operation even with no running executor",
   assert.equal(f.runtime.runningTasks.size, 0);
   const operation = f.runtime.beginOperation("project", "Worktree cleanup · T-0090");
   operation.controller.signal.addEventListener("abort", operation.finish, { once: true });
-  assert.equal(await f.runtime.confirmProjectClose({ window: {} }, [{ project: "project" }]), true);
+  const releaseClose = await f.runtime.confirmProjectClose({ window: {} }, [{ project: "project" }]);
+  assert.equal(typeof releaseClose, "function");
+  releaseClose();
   assert.equal(f.closeDialogs[0]?.detail, "project\nWorktree cleanup · T-0090");
   assert.match(f.closeDialogs[0]?.message ?? "", /operations in progress/);
   assert.equal(f.runtime.projectOperations.size, 0);

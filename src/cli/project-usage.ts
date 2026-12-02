@@ -5,13 +5,13 @@ import { selectTaskUsage, summarizeTokenUsage, totalTokenUsage } from "./token-u
 import type { ModelTokenUsage } from "./token-usage.ts";
 
 export function projectUsage(store: BoardStore) {
-  const tasks = [...Object.keys(store.index.tasks), ...Object.keys(store.index.archive)].map(id => readTask(store, id));
+  const taskIds = [...Object.keys(store.index.tasks), ...Object.keys(store.index.archive)];
   const roles = new Map<string, ModelTokenUsage[]>();
   let missingTasks = 0;
-  for (const task of tasks) {
-    const reports = task.tokenUsage?.reports ?? [];
-    if (!reports.length) missingTasks++;
-    for (const { role, record } of selectTaskUsage(task.tokenUsage)) {
+  for (const id of taskIds) {
+    const usage = readTask(store, id).tokenUsage;
+    if (!usage?.reports?.length) missingTasks++;
+    for (const { role, record } of selectTaskUsage(usage)) {
       const group = roles.get(role) ?? [];
       if (!group.length) roles.set(role, group);
       group.push(record);
@@ -24,6 +24,6 @@ export function projectUsage(store: BoardStore) {
   // Aggregate the disjoint role totals once. Cache and reasoning remain subsets.
   const byModel = totalTokenUsage(Object.values(byRole).flat());
   const summary = summarizeTokenUsage(byModel);
-  return { ...summary, byModel, byRole, tasks: tasks.length, missingTasks,
+  return { ...summary, byModel, byRole, tasks: taskIds.length, missingTasks,
     managerReports: manager.reports, incomplete: summary.incomplete || missingTasks > 0 || !manager.reports };
 }

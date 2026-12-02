@@ -10,7 +10,7 @@ import { once } from "node:events";
 import { syncBuiltinESMExports } from "node:module";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, parse } from "node:path";
@@ -375,7 +375,10 @@ test("Windows executor temp recovery waits for the job, preserves ownership boun
     }
     writeFileSync(recordPath, original);
 
-    const locked = join(crashed.folder, "fixture");
+    const nested = join(crashed.folder, "build", "win-unpacked", "resources", "package", "payload");
+    mkdirSync(nested, { recursive: true });
+    const locked = join(nested, "app.asar");
+    writeFileSync(locked, fixture);
     const ready = join(current, "lock-ready");
     const locker = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `
       $file = [IO.File]::Open($env:TASKBOARD_LOCK_PATH, 'Open', 'Read', 'None')
@@ -387,12 +390,15 @@ test("Windows executor temp recovery waits for the job, preserves ownership boun
       }
     `], { windowsHide: true, env: { ...process.env, TASKBOARD_LOCK_PATH: locked, TASKBOARD_LOCK_READY: ready } });
     const lockExit = once(locker, "close");
+    let blockedRecovery: ReturnType<typeof recoverExecutorTemps> | undefined;
     try {
       await waitForFixture(() => existsSync(ready));
       const messages: unknown[][] = [];
       const warn = t.mock.method(console, "warn", (...args: unknown[]) => { messages.push(args); });
       try {
-        const blocked = await recoverExecutorTemps(roots);
+        blockedRecovery = recoverExecutorTemps(roots);
+        const blocked = await Promise.race([blockedRecovery, delay(10_000, undefined, { ref: false })]);
+        assert.ok(blocked, "one locked file must not stall startup recovery for other directories");
         assert.deepEqual(blocked.retry, [crashed.folder]);
         assert.ok(messages.some(args => args.includes(crashed.folder) && args.some(value => String(value).includes(locked))));
       } finally {
@@ -403,6 +409,7 @@ test("Windows executor temp recovery waits for the job, preserves ownership boun
     } finally {
       locker.stdin.end("\n");
       assert.equal((await lockExit)[0], 0);
+      await blockedRecovery;
     }
 
     const sid = execFileSync("whoami.exe", ["/user", "/fo", "csv", "/nh"], {
@@ -441,7 +448,17 @@ test("Windows executor temp recovery waits for the job, preserves ownership boun
     await live.closed;
     await waitForFixture(() => gone(live.providerPid) && gone(live.descendantPid));
     assert.match(readFileSync(live.folder + ".owner", "utf8").slice(512), / A\n/);
-    assert.deepEqual((await recoverExecutorTemps(roots)).removed, [live.folder]);
+    // A build can leave Electron archives behind. Exercise the real Electron filesystem shim.
+    const electron = fileURLToPath(new URL("../node_modules/electron/dist/electron.exe", import.meta.url));
+    const archive = fileURLToPath(new URL("../node_modules/electron/dist/resources/default_app.asar", import.meta.url));
+    copyFileSync(archive, join(live.folder, "app.asar"));
+    const script = `import { recoverExecutorTemps } from ${JSON.stringify(module)};
+      const result = await recoverExecutorTemps(process.argv.slice(1));
+      console.log(JSON.stringify(result));`;
+    const output = execFileSync(electron, ["--disable-warning=ExperimentalWarning", "--input-type=module", "-e", script, ...roots], {
+      encoding: "utf8", windowsHide: true, timeout: 15_000, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+    });
+    assert.deepEqual(JSON.parse(output).removed, [live.folder]);
     assert.equal(readdirSync(current).some(name => name.startsWith("ai-taskboard-executor-temp-")), false);
     assert.deepEqual(new Set(readdirSync(legacy)), new Set([parse(unknown).base, parse(unknownLink).base]));
     t.diagnostic(JSON.stringify({
@@ -591,7 +608,7 @@ test("crash recovery requires the latest exact turn, matching rollout and exclus
 });
 
 test("recovery without a request ID verifies the same terminal turn with an idle writer", async t => {
-  for (const scenario of ["terminal", "empty", "missing timestamp", "changed turn", "active writer", "writer refused"]) {
+  for (const scenario of ["terminal", "unloaded", "empty", "missing timestamp", "changed turn", "active writer", "writer refused"]) {
     await t.test(scenario, async () => {
       const reference = { threadId: "saved-thread" };
       let claimed = false;
@@ -606,6 +623,7 @@ test("recovery without a request ID verifies the same terminal turn with an idle
               thread: { id: reference.threadId, status: { type: scenario === "active writer" ? "active" : "idle" } },
             } as R;
           case "thread/turns/list":
+            if (scenario === "unloaded" && !claimed) throw new CodexRpcRejection("thread not loaded");
             return {
               data: scenario === "empty" ? [] : [{
                 id: claimed && scenario === "changed turn" ? "another-turn" : "saved-turn",
@@ -618,7 +636,7 @@ test("recovery without a request ID verifies the same terminal turn with an idle
         }
       };
       const result = confirmExecutorTurn(request, reference, AbortSignal.timeout(2000), () => {}, false);
-      if (scenario === "terminal") {
+      if (scenario === "terminal" || scenario === "unloaded") {
         assert.equal(await result, "terminal");
       } else {
         await assert.rejects(result, Error);
