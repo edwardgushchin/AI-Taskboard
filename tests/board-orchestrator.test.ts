@@ -11,7 +11,8 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, hash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync } from "node:fs";
-import { mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { rename, rm, symlink, writeFile } from "node:fs/promises";
+import { createAttachmentScratch, removeAttachmentScratch } from "../src/desktop/attachment-scratch.ts";
 import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join } from "node:path";
@@ -122,6 +123,7 @@ const cliFailure = (code: string, message: string) => ({ ok: false, error: { cod
 function fixture(t: TestContext) {
   const folder = realpathSync(mkdtempSync(join(tmpdir(), "taskboard-orchestrator-test-")));
   const project = join(folder, "project");
+  const attachmentProfile = join(project, ".tasks", "test-profile");
   mkdirSync(project);
   const env = { ...process.env, GIT_CEILING_DIRECTORIES: folder };
   const cliCalls: string[][] = [];
@@ -241,7 +243,7 @@ function fixture(t: TestContext) {
     scheduleDraftDiscussionChecks: () => {},
     boardIsVisible, OwnerNotifications, windowsOwnerToast, syncTrayMenu: () => {},
     activeRunSummary, discussionActivityByTask: new Map(), runActivityByTask: new Map(), replyingTasks: new Set(), projectLabels: () => [], recentBoards: [], russian: true, theme: "dark",
-    captureFileLink, isFileLink, verifyFileLink, AbortSignal, AbortController, ArrayBuffer, Buffer, Error, basename, dirname, extname, join, mkdtemp, rm, writeFile, maxAttachmentBytes, boardActions, boardInstructions, boardTools, callCli,
+    captureFileLink, isFileLink, verifyFileLink, AbortSignal, AbortController, ArrayBuffer, Buffer, Error, basename, dirname, extname, join, writeFile, maxAttachmentBytes, boardActions, boardInstructions, boardTools, callCli,
     githubReadTool, readBoardGitHub: (cwd: string, args: unknown) => callCli(cwd, ["github-read"], args),
     executorFullAccess, managerAccess, setTaskExecutorAccess, phaseStageReporter,
     autoReviewInstructions, autoReviewReadTools, autoReviewTaskTools, manualReviewInstructions, boardReviewMode, taskReviewMode, taskReviewModeVersion,
@@ -338,7 +340,9 @@ function fixture(t: TestContext) {
       const result = await callCli(cwd, ["start", id], { revision, resolveConflicts });
       return result.ok ? { ok: true, data: result.data.task } : result;
     },
-    tmpdir: () => folder, stateOf, windowForFrame: () => ({ active: stateOf(), tabs: [] }),
+    createAttachmentScratch: (_profile: string, kind: "chat" | "orchestrator") => createAttachmentScratch(attachmentProfile, kind, folder),
+    removeAttachmentScratch: (_profile: string, path: string) => removeAttachmentScratch(attachmentProfile, path),
+    stateOf, windowForFrame: () => ({ active: stateOf(), tabs: [] }),
     app: { getPath: () => folder }, cliFailure, t: (key: string, parameters = {}) => localization.text(key, parameters, "en"), localization,
     beginOperation: () => {
       const controller = new AbortController();

@@ -32,8 +32,8 @@ import { showServerBoards } from "./server-boards.ts";
 import { hash, randomUUID } from "node:crypto";
 import { serialize } from "node:v8";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
-import { lstat, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { lstat, writeFile } from "node:fs/promises";
+import { createAttachmentScratch, recoverAttachmentScratch, removeAttachmentScratch } from "./attachment-scratch.ts";
 import { basename, dirname, extname, join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -1872,7 +1872,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
   let scratch: string | undefined;
   const scratchDirectory = async () => {
     if (!scratch) {
-      scratch = await mkdtemp(join(tmpdir(), "ai-taskboard-chat-"));
+      scratch = await createAttachmentScratch(app.getPath("userData"), "chat");
       directories.add(scratch);
     }
     return scratch;
@@ -2296,18 +2296,18 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
     }
     let wasReplying = false;
     if (persistOnly) {
-      if (scratch) await rm(scratch, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
+      if (scratch) await removeAttachmentScratch(app.getPath("userData"), scratch).catch(() => {});
       if (saved) scheduleAgentWork();
     } else if (!active) {
       activeAgents.delete(key);
       wasReplying = replyingTasks.delete(key);
-      for (const directory of directories) await rm(directory, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
+      for (const directory of directories) await removeAttachmentScratch(app.getPath("userData"), directory).catch(() => {});
       chatRuns.delete(key);
       taskOperations.delete(key);
       writer?.();
     } else {
       if (scratch && directories.has(scratch)) {
-        await rm(scratch, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
+        await removeAttachmentScratch(app.getPath("userData"), scratch).catch(() => {});
       }
       writer?.();
       steering?.delete(operation);
@@ -3609,7 +3609,7 @@ async function prepareBoardAttachments(files: PastedFile[], scratch: Set<string>
       continue;
     }
     if (!directory) {
-      directory = await mkdtemp(join(tmpdir(), "ai-taskboard-orchestrator-"));
+      directory = await createAttachmentScratch(app.getPath("userData"), "orchestrator");
       scratch.add(directory);
     }
     const suffix = extname(file.name.trim()).toLowerCase();
@@ -5743,7 +5743,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             })().finally(async () => {
               for (const directory of staged) {
                 if (keepStaged) scratch.add(directory);
-                else await rm(directory, { recursive: true, force: true, maxRetries: 3 }).catch(() => { scratch.add(directory); });
+                else await removeAttachmentScratch(app.getPath("userData"), directory).catch(() => { scratch.add(directory); });
               }
               if (messageId) steering.delete(messageId);
               sendingNow = undefined;
@@ -5921,7 +5921,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     waitWork.abort();
     for (const receipt of steering.values()) receipt.resolve(false);
     await sendingNow?.catch(() => {});
-    for (const directory of scratch) await rm(directory, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
+    for (const directory of scratch) await removeAttachmentScratch(app.getPath("userData"), directory).catch(() => {});
     if (queuedPath && !acceptedMessage && !deferredRecovery && !interruptedForLimit(signal)) {
       try {
         runtimeTransaction(project, () => {
@@ -8059,7 +8059,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     }).finally(async () => {
       if (discussionActivityByTask.has(key)) publishDiscussionActivity(project, id);
       activeAgents.delete(key);
-      for (const directory of directories) await rm(directory, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
+      for (const directory of directories) await removeAttachmentScratch(app.getPath("userData"), directory).catch(() => {});
       runningTasks.delete(key);
       launchingTasks.delete(key);
       try {
@@ -8442,6 +8442,8 @@ else {
     else if (app.isReady()) createWindow();
   });
   void app.whenReady().then(() => {
+    void recoverAttachmentScratch(app.getPath("userData")).catch(error =>
+      console.warn("Could not recover temporary attachments (%s).", (error as NodeJS.ErrnoException).code ?? "UNKNOWN"));
     if (process.platform === "win32") {
       void recoverExecutorTempsOnStartup(join(app.getPath("userData"), "executor-temp-inventory.json"));
     }
