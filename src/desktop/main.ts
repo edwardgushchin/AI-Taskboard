@@ -8097,7 +8097,8 @@ else {
         }
         releases.push(release);
       }
-      await collectClosingProjectUsage(tabs);
+      // Restoring the saved tabs refreshes this derived summary after restart.
+      if (!quitForRestart) await collectClosingProjectUsage(tabs);
       if (!saveSession() && (applicationUpdates.prepared || quitForRestart)) {
         if (applicationUpdates.prepared) await applicationUpdates.cancel();
         return;

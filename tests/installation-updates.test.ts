@@ -469,6 +469,8 @@ test("quit can retry a locked package and handles vetoes of a confirmed installa
     let launched = 0;
     let quits = 0;
     let confirmCalls = 0;
+    let usageCollections = 0;
+    let usageFlushes = 0;
     const closeGuards = new Set<number>();
     const messages: string[] = [];
     const applicationUpdates = new ApplicationUpdates({
@@ -514,8 +516,11 @@ test("quit can retry a locked package and handles vetoes of a confirmed installa
       quitting: false,
       quitPending: false,
       quitForRestart: scenario === "restart request",
-      boardUsage: new Map(),
-      collectClosingProjectUsage: async () => assert.equal(closeGuards.size, scenario === "restart request" ? 1 : 2),
+      boardUsage: new Map([["first", { flush: () => { usageFlushes++; } }]]),
+      collectClosingProjectUsage: async () => {
+        usageCollections++;
+        assert.equal(closeGuards.size, scenario === "restart request" ? 1 : 2);
+      },
       clearTimeout,
       commonBudgetPublication: undefined,
       updateBusy: () => scenario === "busy" || (scenario === "busy after close confirmation" && confirmCalls > 0),
@@ -557,12 +562,15 @@ test("quit can retry a locked package and handles vetoes of a confirmed installa
     if (scenario === "restart request") {
       assert.equal(quits, 1);
       assert.equal(confirmCalls, 1);
+      assert.equal(usageCollections, 0);
+      assert.equal(usageFlushes, 1);
       assert.equal(launched, 0);
       assert.deepEqual(messages, []);
       continue;
     }
     if (scenario === "success") {
       assert.equal(quits, 1);
+      assert.equal(usageCollections, 1);
       assert.equal(launched, 1);
       assert.equal(cleaned, 0);
       continue;
