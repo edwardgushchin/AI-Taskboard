@@ -1,3 +1,4 @@
+import MarkdownIt from "markdown-it";
 import type { MaintenanceJob } from "../cli/maintenance-state.ts";
 import type { WorklogMigrationIssue } from "../cli/worklog-migration.ts";
 import { isManual } from "../cli/manual-board.ts";
@@ -81,6 +82,7 @@ import { reclaimReviewerChats } from "./reviewer-chat-reclaim.ts";
 import { readStageRunHistory } from "./stage-run-history.ts";
 import { compactStageRunHistory } from "./stage-run-compaction.ts";
 import { completedManagerAnswer, goalActivityItems, goalMessages, hasManagerImageView, hasManagerMessage, managerChatItems, managerHistoryFile, managerUnreadSnapshot, managerWorkItems, readDialogueReference, readManagerHistory, readManagerProviderHistory, readManagerRecovery, saveManagerHistory, sendGoalMessage, stopManagerRecovery } from "./manager-history.ts";
+import type { GoalEditSource } from "./manager-history.ts";
 import { backgroundManagerUnread } from "./manager-unread-background.ts";
 import { backgroundDialogueHistory, backgroundGoalHistory } from "./goal-history-background.ts";
 import { backgroundTaskDetails } from "./task-details-background.ts";
@@ -3269,7 +3271,7 @@ function managerQuestion(key: string, id?: unknown) {
   return questions.find(question => question && (id === undefined || question.view.id === id));
 }
 
-function parseOwnerGoalEdit(request: string): { replacement?: string } | undefined {
+function parseOwnerGoalEdit(request: string): { replacement?: string; point?: string; addition?: string } | undefined {
   function withoutCourtesy(text: string) {
     return text.trim()
       .replace(/^(?:пожалуйста|please),?\s+/iu, "")
@@ -3335,16 +3337,22 @@ function parseOwnerGoalEdit(request: string): { replacement?: string } | undefin
   }
 
   const englishAdd = /^(?:add|append)\s+(.+?)\s+to (?:the )?(?:current )?goal[.!]?$/iu.exec(command);
+  const pointTarget = /(?:пункт\s+(?<number>[1-9][0-9]*)|(?<ordinal>первый|второй|третий)\s+пункт)\s+(?:текста\s+)?(?:текущей\s+)?цели/u;
+  const numbered = new RegExp(
+    String.raw`^(?:добавь(?:те)?|впиши(?:те)?|дополни(?:те)?|нужно добавить)\s+(?:в\s+)?${pointTarget.source}(?:\s*:|\s+|$)`, "iu",
+  ).exec(command) ?? new RegExp(
+    String.raw`^в\s+${pointTarget.source}\s+(?:добавь(?:те)?|впиши(?:те)?)(?:\s*:|\s+|$)`, "iu",
+  ).exec(command);
   const russianAdd = /^(?:добавь(?:те)?|впиши(?:те)?) (?:в (?:текущую )?цель|к (?:текущей )?цели)(?=[ :]|$)/iu;
   const russianEdit = /^(?:замени(?:те)?|измени(?:те)?|уточни(?:те)?|обнови(?:те)?|перепиши(?:те)?) (?:(?:текст|формулировку) (?:текущей )?цели|(?:текущую )?цель)(?:\s+в части\s+[^:\s][^:]*(?=:)|\s+(?:на|так)(?=[ :]|$)|(?=:))/iu;
   const englishEdit = /^(?:replace|update|edit|change|clarify) (?:the )?(?:current )?goal(?: text)?(?:\s+(?:to|with|as follows)(?=[ :]|$)|(?=:))/iu;
-  const prefix = russianAdd.exec(command) ?? russianEdit.exec(command) ?? englishEdit.exec(command);
+  const prefix = numbered ?? russianAdd.exec(command) ?? russianEdit.exec(command) ?? englishEdit.exec(command);
   if (!englishAdd && !prefix) {
     return;
   }
 
   const suffix = prefix ? command.slice(prefix[0].length).trim() : "";
-  const detail = englishAdd?.[1] ?? (suffix === ":"
+  const detail = englishAdd?.[1] ?? (suffix === ":" || (numbered && !suffix)
     ? rest.find(line => line.trim())?.trim() ?? ""
     : suffix.replace(/^:\s*/u, ""));
   if (/^[>~\x60]/u.test(detail) || !/[\p{L}\p{N}]/u.test(detail)) {
@@ -3369,7 +3377,199 @@ function parseOwnerGoalEdit(request: string): { replacement?: string } | undefin
   if (isVagueWording(wording)) {
     return;
   }
+  if (numbered?.groups) {
+    const ordinal = ["первый", "второй", "третий"].indexOf(numbered.groups.ordinal?.toLowerCase());
+    const point = numbered.groups.number ?? String(ordinal + 1);
+    const addition = [suffix, ...rest].join(request.includes("\r\n") ? "\r\n" : "\n").trim();
+    return { point, addition };
+  }
+  if (englishAdd || russianAdd.test(command)) return { addition: detail };
   return {};
+}
+
+function addToGoalPoint(objective: string, point: string, addition: string) {
+  const lines = objective.split(/(?<=\n)/u);
+  const tokens = new MarkdownIt().parse(objective, {});
+  const matches = tokens.flatMap((token, index) => {
+    if (token.type !== "list_item_open" || token.level !== 1 || !token.map) return [];
+    const [firstLine] = token.map;
+    const marker = /^[ \t]*([1-9][0-9]*)[.)](?:([ \t]+)|(?=\r?\n|$))/u.exec(lines[firstLine]);
+    return marker?.[1] === point ? [{ index, level: token.level, firstLine, marker }] : [];
+  });
+  if (matches.length !== 1) return;
+  const item = matches[0];
+  let endLine = item.firstLine + 1;
+  const blocks: [number, number][] = [];
+  let ownProse = true;
+  for (const child of tokens.slice(item.index + 1)) {
+    if (child.level <= item.level) break;
+    if (child.level !== item.level + 1 || !child.map) continue;
+    blocks.push(child.map);
+    // Keep the item's own prose together and insert before its first child block.
+    if (child.type !== "paragraph_open") {
+      if (child.map[0] === item.firstLine) return;
+      ownProse = false;
+    }
+    if (ownProse) endLine = child.map[1];
+  }
+
+  let columns = item.marker[2] ? 0 : 1;
+  for (const char of item.marker[0]) {
+    columns += char === "\t" ? 4 - columns % 4 : 1;
+  }
+  const indent = " ".repeat(columns);
+  const blockLines = addition.split(/\r?\n/u).map(line => line.trim() ? indent + line : "");
+  const block = blockLines.join("\n");
+  const blockEnds = new Set(blocks.map(([first, last]) => {
+    while (last > first && !lines[last - 1]?.trim()) last--;
+    return last;
+  }));
+  const alreadyPresent = blocks.some(([first]) => {
+    const last = first + blockLines.length;
+    if (!blockEnds.has(last)) return false;
+    let existing = lines.slice(first, last).join("");
+    if (first === item.firstLine) existing = indent + existing.slice(item.marker[0].length);
+    return existing.replace(/\r\n/gu, "\n").replace(/\n$/u, "").replace(/\n[ \t]+(?=\n)/gu, "\n") === block;
+  });
+  if (alreadyPresent) return objective;
+
+  const end = lines.slice(0, endLine).join("").replace(/\r?\n$/u, "").length;
+  const tail = objective.slice(end);
+  const newline = objective.includes("\r\n") ? "\r\n" : "\n";
+  const separator = tail.trim() && !/^\r?\n[ \t]*\r?\n/u.test(tail) ? newline : "";
+  return objective.slice(0, end) + newline + newline + block.replace(/\n/gu, newline) + separator + tail;
+}
+
+function goalDirectionTerms(text: string) {
+  const inflection = /(?:ами|ями|ого|его|ыми|ими|ах|ях|ых|их|ам|ям|ой|ый|ий|ом|ем|[аеиоуыэюя])$/u;
+  const terms = text.toLowerCase().match(
+    /[<>!=]=|<>|[\p{Sm}*/%^()-]|(?<![\p{L}\p{N}])\p{Nd}+[.,]\p{Nd}+(?![\p{L}\p{N}])|[\p{L}\p{N}]+/gu,
+  ) ?? [];
+  return terms.filter((term, index) => {
+    if (term !== "+") {
+      return true;
+    }
+    // At a comparison boundary the plus prefixes a number. Between operands it is an operator.
+    const startsOperand = index === 0 || /[<>=≤≥≠]/u.test(terms[index - 1]);
+    const next = terms[index + 1] ?? "";
+    return !startsOperand || !/^\p{Nd}+(?:[.,]\p{Nd}+)?$/u.test(next);
+  }).map(term => {
+    if (term === "−") {
+      return "-";
+    }
+    const stem = term.length > 4 ? term.replace(inflection, "") : term;
+    return ["резерв", "запас", "количеств"].includes(stem) ? "резерв" : stem;
+  });
+}
+
+function goalDirectionClauses(text: string) {
+  const marker = /(?:^|[\s,])(?:даже\s+)?(?:при|когда|если|только(?=\s+по))\s+/iu.exec(text);
+  if (!marker) return { subject: text, condition: "" };
+  const start = marker.index + marker[0].length;
+  const tail = text.slice(start);
+  if (marker.index === 0 && !/^(?:даже\s+)?только/iu.test(marker[0])) {
+    // A leading condition can precede the instruction after a comma.
+    const instruction = /,\s*(?=(?:нужно|надо|долж(?:ен|на|но|ны)|следует|необходимо|поддерживай|обеспечь|пополняй|сохраняй)\s)/iu.exec(tail);
+    if (instruction) {
+      return { subject: tail.slice(instruction.index + instruction[0].length), condition: tail.slice(0, instruction.index) };
+    }
+  }
+  const condition = /^\s*только/iu.test(marker[0]) ? "только " + tail : tail;
+  return { subject: text.slice(0, marker.index), condition };
+}
+
+function goalDirectionSubject(text: string) {
+  // Strip only the lead-in to a requirement. Keep its object, limits and negations.
+  const lead = /^(?:(?:нужно|надо|следует|необходимо)\s+)?(?:поддерживай|поддерживать|пополняй|пополнять|обеспечь|обеспечить|сохраняй|сохранять)\s+/iu;
+  const requiredQuantity = /^долж(?:ен|на|но|ны)\s+быть\s+(?:уже\s+)?подготовлен(?:а|о|ы)?\s+нужн(?:ое|ый|ая|ые)\s+(?=количество\s)/iu;
+  return goalDirectionTerms(text.replace(lead, "").replace(requiredQuantity, "")).join(" ");
+}
+
+function namesGoalDirection(reference: string, direction: string) {
+  const named = goalDirectionClauses(reference);
+  const actual = goalDirectionClauses(direction);
+  const subject = goalDirectionSubject(named.subject);
+  if (!subject || subject !== goalDirectionSubject(actual.subject)) return false;
+  if (!named.condition) return subject.includes(" ");
+  const qualifierBoundary = /(?<!\p{Nd}),|,(?!\p{Nd})|\s+(?=(?:только|исключительно|кроме)\s)/iu;
+  const [first, ...qualifiers] = named.condition.split(qualifierBoundary);
+  const [actualFirst, ...actualQualifiers] = actual.condition.split(qualifierBoundary);
+  const primary = goalDirectionTerms(first);
+  const actualPrimary = goalDirectionTerms(actualFirst).filter(term => term !== "все" || primary.includes("все"));
+  if (!primary.length || primary.length !== actualPrimary.length) return false;
+  const reorderable = primary.length === 2 && primary.every(term => /^\p{L}+$/u.test(term));
+  const samePrimary = primary.join(" ") === actualPrimary.join(" ") ||
+    (reorderable && primary[0] === actualPrimary[1] && primary[1] === actualPrimary[0]);
+  return samePrimary &&
+    goalDirectionTerms(qualifiers.join(",")).join(" ") === goalDirectionTerms(actualQualifiers.join(",")).join(" ");
+}
+
+function contextualGoalEdit(request: string, sources: readonly (GoalEditSource | undefined)[],
+  goalId: string, dialogueId: string) {
+  const saveCommand = /^(?:пожалуйста,?\s+)?(?:(?:нужно|надо)\s+)?(?:сохрани(?:те|ть)?|обнови(?:те|ть)?|измени(?:те|ть)?)\s+/iu;
+  const save = saveCommand.exec(request);
+  const repeatedNumberSign = /[+−-]\s*[+−-](?:\s*[+−-])*\s*\p{Nd}/u;
+  if (!save || /[?？]/u.test(request) || repeatedNumberSign.test(request)) return;
+  const goalTextTarget = /^(?:(?:сам|сохран[её]нный)\s+)?(?:текст\s+(?:текущей\s+)?цели|(?:текущую\s+)?цель)(?=$|[\s,.!…])/iu;
+  const target = goalTextTarget.exec(request.slice(save[0].length));
+  if (!target) return;
+  const standing = /(?:^|\s)(?:поддержива(?:й|ть)|обеспеч(?:ь|ить)|пополня(?:й|ть)|сохраня(?:й|ть))(?=\s)/iu;
+  const obligation = /(?:^|\s)(?:нужно|надо|долж(?:ен|на|но|ны)|следует|необходимо)(?=\s)/iu;
+  const oneOff = /^(?:проверь|запусти|собери|посмотри|открой|покажи|выполни)(?:те)?(?=\s)/iu;
+  const ongoing = (text: string) => standing.test(text) ||
+    (obligation.test(text) && Boolean(goalDirectionClauses(text).condition));
+  const eligible = (source: GoalEditSource | undefined): source is GoalEditSource =>
+    source?.goalId === goalId && source.dialogueId === dialogueId &&
+    !/(?:^|\n)\s*[>\x60~«"'“]|[?？]/u.test(source.text) &&
+    (Boolean(parseOwnerGoalEdit(source.text)) || obligation.test(source.text) || oneOff.test(source.text) || ongoing(source.text));
+  const rest = request.slice(save[0].length + target[0].length).trim().replace(/^[,.]\s*|[.!…]+$/gu, "");
+  const reference = /^(?:(?:с уч[её]том|добавив|внеси|с)\s+)?(?:правк(?:у|и|ой)\s+|указани[яе]\s+)?(?:про|о|об|насч[её]т)\s+(.+)$/iu.exec(rest)?.[1];
+  if (reference) {
+    const matches = new Map<string, GoalEditSource>();
+    for (const source of sources) {
+      if (eligible(source) && !repeatedNumberSign.test(source.text) && namesGoalDirection(reference, source.text)) {
+        matches.set(source.text, source);
+      }
+    }
+    if (matches.size === 1) return matches.values().next().value;
+    return;
+  }
+  if (rest && !/^(?:а\s+не\s+передава(?:ть|й)\s+(?:это|сообщение)\s+(?:ходу\s+)?цели|с\s+этой\s+правкой)$/iu.test(rest)) return;
+  const previous = sources.at(-1);
+  if (!eligible(previous) || repeatedNumberSign.test(previous.text)) return;
+  if (parseOwnerGoalEdit(previous.text)) return previous;
+  if (!ongoing(previous.text)) return;
+  const direction = goalDirectionClauses(previous.text);
+  const subject = goalDirectionSubject(direction.subject);
+  if (!subject) return;
+  const condition = goalDirectionTerms(direction.condition).join(" ");
+  const earlier = sources.slice(0, -1);
+  const lastExplicitEdit = earlier.findLastIndex(source => eligible(source) && Boolean(parseOwnerGoalEdit(source.text)));
+  // Repeating a direction does not resolve an intervening change of topic or conditions.
+  const conflictingDirection = earlier.slice(lastExplicitEdit + 1).some(source => {
+    if (!eligible(source)) return false;
+    const saveRequest = saveCommand.exec(source.text);
+    if (saveRequest && goalTextTarget.test(source.text.slice(saveRequest[0].length))) return false;
+    if (repeatedNumberSign.test(source.text)) return true;
+    const prior = goalDirectionClauses(source.text);
+    return goalDirectionSubject(prior.subject) !== subject ||
+      goalDirectionTerms(prior.condition).join(" ") !== condition;
+  });
+  if (conflictingDirection) return;
+  return previous;
+}
+
+function objectiveForGoalDirection(objective: string, direction: string) {
+  const edit = parseOwnerGoalEdit(direction);
+  if (edit?.replacement !== undefined) return edit.replacement;
+  if (edit?.point && edit.addition) return addToGoalPoint(objective, edit.point, edit.addition);
+  // A prior request to rephrase the goal needs owner-supplied wording.
+  if (edit && !edit.addition) return;
+  const addition = edit?.addition ?? direction;
+  const newline = objective.includes("\r\n") ? "\r\n" : "\n";
+  const separator = newline + newline;
+  if ((separator + objective + separator).includes(separator + addition + separator)) return objective;
+  return objective + separator + addition;
 }
 async function prepareBoardAttachments(files: PastedFile[], scratch: Set<string>) {
   const attachments: { path: string; name: string; image?: string; link?: FileLink; error?: string }[] = [];
@@ -3906,7 +4106,7 @@ function resumeWaitingBoardGoal(watch: BoardWatch) {
 }
 
 async function changeBoardGoal(project: string, key: string, action: BoardGoalAction,
-  dialogueEdit?: { goalId: string; request: string }): Promise<CliReply<BoardGoal | null>> {
+  dialogueEdit?: { goalId: string; request: string; source?: string }): Promise<CliReply<BoardGoal | null>> {
   if (applicationUpdates.installing) {
     return cliFailure("UPDATE_IN_PROGRESS", t("updates.preparing"));
   }
@@ -3946,7 +4146,8 @@ async function changeBoardGoal(project: string, key: string, action: BoardGoalAc
           current.goal.objective !== action.expectedObjective || current.goal.status === "complete") {
         return cliFailure("GOAL_CHANGED", "The current goal changed or completed. Read it again.");
       }
-      const fingerprint = hash("sha256", JSON.stringify([dialogueEdit.request, current.goal.objective]));
+      const fingerprint = hash("sha256", JSON.stringify([dialogueEdit.request, current.goal.objective,
+        ...(dialogueEdit.source ? [dialogueEdit.source] : [])]));
       if (current.goal.objective === action.objective || current.dialogueEditFingerprint === fingerprint) {
         return { ok: true, data: current.goal };
       }
@@ -3959,7 +4160,8 @@ async function changeBoardGoal(project: string, key: string, action: BoardGoalAc
       action = { ...action, commit: (goal, changeId) => {
         const edit = dialogueEdit ? {
           iteration: iterationDirectiveAfterEdit(goalIterationAuthority(current), dialogueEdit.request, goal.objective),
-          fingerprint: hash("sha256", JSON.stringify([dialogueEdit.request, goal.objective])),
+          fingerprint: hash("sha256", JSON.stringify([dialogueEdit.request, goal.objective,
+            ...(dialogueEdit.source ? [dialogueEdit.source] : [])])),
         } : undefined;
         saveBoardGoal(binding, goal, true, { ...edit, changeId });
       } };
@@ -4343,6 +4545,17 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   if (draftNotice) requestText = "AI Taskboard queue: answer these draft questions through team_message. " + JSON.stringify(draftQuestions);
   let ownerReviewRequest = !background && !goal ? requestText : "";
   let ownerDirectRequest = directAuthorization(ownerReviewRequest, queued ? quotedReferences : "");
+  let ownerGoalAtMessage: string | undefined;
+  let initialGoalEditSource: { text: string; goalId: string } | undefined;
+  let previousOwnerMessages: (GoalEditSource | undefined)[] = [];
+  const steeredGoalEdits = new Map<string, GoalEditSource>();
+  const readOwnerGoalId = () => {
+    const current = readBoardThread(boardThreadPath(project));
+    return current?.goal ? current.goalId ?? current.id : undefined;
+  };
+  const goalEditSource = (text: string, goalId = ownerGoalAtMessage): GoalEditSource | undefined => {
+    if (goalId && threadId && text) return { dialogueId: threadId, goalId, text };
+  };
   let previousReviewRequest: string | undefined;
   let reviewConfirmation: string | undefined;
   let pendingAction: Promise<unknown> = Promise.resolve();
@@ -4384,7 +4597,13 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       startedAt: original?.startedAt ?? startedAt,
       id: original?.id ?? managerRun.id,
       run: {
-        message: original?.originalMessage ?? (historyAccepted ? historyMessage : undefined),
+        message: original?.originalMessage ?? (historyAccepted && historyMessage ? {
+          ...historyMessage,
+          goalEditSource: initialGoalEditSource && goalEditSource(initialGoalEditSource.text, initialGoalEditSource.goalId),
+        } : undefined),
+        steeredGoalEdits: steeredGoalEdits.size
+          ? { ...original?.steeredGoalEdits, ...Object.fromEntries(steeredGoalEdits) }
+          : original?.steeredGoalEdits,
         items: original ? [...original.items, ...items] : items,
         model: historyModel ?? original?.model,
         durationMs: Date.now() - startedAt,
@@ -4682,6 +4901,14 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     });
     const stages = hasMode("manager") ? phaseStageReporter(project, "review") : undefined;
     const attachments = await prepareBoardAttachments(queued ? queuedFiles(queued) : files, scratch);
+    const allowGoalEdit = lane === "chat" && !background && !goal && !recovery && !reviewIds &&
+      !draftNotice && !autoNotice && !approvalNotices && !repairTask && !cleanupJob;
+    if (allowGoalEdit) {
+      ownerGoalAtMessage = readOwnerGoalId();
+      if (ownerGoalAtMessage && ownerDirectRequest) {
+        initialGoalEditSource = { goalId: ownerGoalAtMessage, text: ownerDirectRequest };
+      }
+    }
     if (!reviewIds && !autoNotice && !draftNotice && !approvalNotices && !iteration && goal !== "resume") {
       historyMessage = {
         at: new Date().toISOString(),
@@ -4704,8 +4931,12 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         error: saved ? undefined : t("ui.manager_history_save_failed"), keepQueued: Boolean(queuedPath && !saved) } };
     }
     const questionId = queued?.displayedReviewModeQuestionId;
-    const previousChat = (allowReviewModeChange && questionId) || (lane === "chat" && !threadId)
+    const previousChat = (allowReviewModeChange && questionId) || (lane === "chat" && !threadId) || ownerGoalAtMessage
       ? readManagerHistory(project, null, "chat")?.turns : undefined;
+    if (allowGoalEdit && threadId && previousChat) {
+      previousOwnerMessages = previousChat.flatMap(turn => turn.lane === "chat"
+        ? turn.messages.map(message => message.goalEditSource) : []).slice(-8);
+    }
     const previousTurn = previousChat?.at(-1);
     const previousQuestion = previousTurn?.items.at(-1);
     if (allowReviewModeChange && previousQuestion?.reviewModeCardQuestion && previousQuestion.id === questionId &&
@@ -4820,6 +5051,14 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         return cliFailure(code, (error as Error).message);
       }
     };
+    function contextualEdit(scope: string | undefined, objective: string | undefined) {
+      if (!allowGoalEdit || !scope || ownerGoalAtMessage !== scope || !threadId || objective === undefined) return;
+      const source = contextualGoalEdit(ownerDirectRequest, previousOwnerMessages, scope, threadId);
+      if (!source) return;
+      const revised = objectiveForGoalDirection(objective, source.text);
+      if (revised !== undefined) return { source, objective: revised };
+    }
+
     async function goalAction(name: string, args: unknown): Promise<CliReply | undefined> {
       if (background || !(goal ? goalWorkTools : goalChatTools).some(tool => tool.name === name)) return;
       const { text, id, status, reply, complete } = (args ?? {}) as Record<string, unknown>;
@@ -4839,7 +5078,9 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         const notices = history.filter(turn => turn.lane === "notice" && turn.goalId === scope).slice(-6).map(turn => ({
             report: turn.items[0]?.text.slice(0, 1500), userReply: turn.messages[0]?.text.slice(0, 1500),
           }));
+        const context = contextualEdit(scope, saved?.goal?.objective);
         return { ok: true, data: { goal: saved?.goal ?? null, goalId: saved?.goal ? scope : null, running: work?.goalRunning === true,
+          ...(context ? { authorizedObjective: context.objective } : {}),
           currentAction: work?.managerRun?.item, recent: recent.filter(item =>
             item.messages?.length || item.taskChanges?.length || item.type === "agentMessage" || item.type === "reasoning")
             .slice(-8).map(({ type, title, text, messages, taskChanges }) => ({
@@ -4864,14 +5105,28 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             typeof input.objective !== "string" || !input.objective.trim()) {
           return cliFailure("INVALID_INPUT", "Pass the goal ID, its exact current text and the revised text.");
         }
-        const edit = input.authorization === ownerDirectRequest ? parseOwnerGoalEdit(ownerDirectRequest) : undefined;
-        if (!edit) {
+        const authorized = allowGoalEdit && ownerDirectRequest && input.authorization === ownerDirectRequest;
+        const edit = authorized ? parseOwnerGoalEdit(ownerDirectRequest) : undefined;
+        const context = authorized && !edit ? contextualEdit(scope, saved.goal.objective) : undefined;
+        if (!edit && !context) {
           return cliFailure("USER_DIRECTION_REQUIRED", "Ask the owner for a direct command specifying what to change in the current goal.");
+        }
+        if (ownerGoalAtMessage !== scope || input.goalId !== scope || input.expectedObjective !== saved.goal.objective) {
+          return cliFailure("GOAL_CHANGED", "The current goal changed. Read it again.");
+        }
+        if (context && input.objective !== context.objective) {
+          return cliFailure("INVALID_INPUT", "Use the exact authorizedObjective returned by goal_read for this contextual edit.");
+        }
+        const objective = edit?.point && edit.addition
+          ? addToGoalPoint(input.expectedObjective, edit.point, edit.addition)
+          : context?.objective ?? edit?.replacement ?? input.objective;
+        if (objective === undefined) {
+          return cliFailure("USER_DIRECTION_REQUIRED", "Ask the owner which numbered point to change in the current goal.");
         }
         signal.throwIfAborted();
         return changeBoardGoal(project, projectKey, {
-          kind: "edit", objective: edit.replacement ?? input.objective, expectedObjective: input.expectedObjective,
-        }, { goalId: input.goalId, request: ownerDirectRequest });
+          kind: "edit", objective, expectedObjective: input.expectedObjective,
+        }, { goalId: input.goalId, request: ownerDirectRequest, source: context?.source.text });
       }
       if (name === "goal_configure_iteration") {
         if (!goal || work !== running || !args || typeof args !== "object" || Array.isArray(args)) {
@@ -5409,19 +5664,30 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
               if (messageId && receipt) steering.set(messageId, receipt);
               const previousOwnerRequest = ownerReviewRequest;
               const previousDirectRequest = ownerDirectRequest;
+              const previousGoal = ownerGoalAtMessage;
+              const previousMessages = previousOwnerMessages;
               const previousClarification = previousReviewRequest;
               const previousConfirmation = reviewConfirmation;
-              ownerReviewRequest = text;
-              ownerDirectRequest = directAuthorization(text, references);
-              previousReviewRequest = undefined;
-              reviewConfirmation = undefined;
               try {
+                ownerReviewRequest = text;
+                ownerDirectRequest = directAuthorization(text, references);
+                if (allowGoalEdit) {
+                  previousOwnerMessages = [...previousOwnerMessages.slice(-7), goalEditSource(previousDirectRequest)];
+                  ownerGoalAtMessage = readOwnerGoalId();
+                  const source = goalEditSource(ownerDirectRequest);
+                  if (source && messageId) steeredGoalEdits.set(messageId, source);
+                }
+                previousReviewRequest = undefined;
+                reviewConfirmation = undefined;
                 keepStaged = true;
                 await control.steer(prompt, prepared.flatMap(file => file.image ? [file.image] : []), messageId);
               } catch (error) {
                 keepStaged = !(error instanceof CodexRpcRejection);
                 ownerReviewRequest = previousOwnerRequest;
                 ownerDirectRequest = previousDirectRequest;
+                ownerGoalAtMessage = previousGoal;
+                previousOwnerMessages = previousMessages;
+                if (messageId) steeredGoalEdits.delete(messageId);
                 previousReviewRequest = previousClarification;
                 reviewConfirmation = previousConfirmation;
                 attachments.length = firstAttachment;
