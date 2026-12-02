@@ -58,7 +58,7 @@ import { githubReadTool } from "../src/desktop/github-read.ts";
 import { ApplicationUpdates, applicationUpdateTools } from "../src/desktop/installation-updates.ts";
 import { expertActions, expertCommands, leadInstructions, phaseStageReporter } from "../src/desktop/expert-tools.ts";
 import { executorFullAccess, managerAccess, setTaskExecutorAccess } from "../src/desktop/codex.ts";
-import { CodexQuotaExceeded, CodexRpcRejection, dailyBudgetInterruption, ProjectClosed } from "../src/desktop/codex-rpc.ts";
+import { CodexQuotaExceeded, CodexRpcRejection, dailyBudgetInterruption, isCodexQuotaError, ProjectClosed } from "../src/desktop/codex-rpc.ts";
 import { routingRetryDelayMs } from "../src/desktop/codex-routing-retry.ts";
 import { saveManagerImage } from "../src/desktop/manager-images.ts";
 import { boardIsVisible, OwnerNotifications, windowsOwnerToast } from "../src/desktop/owner-notifications.ts";
@@ -184,7 +184,8 @@ function fixture(t: TestContext) {
   const chatBinding = join(project, ".tasks", "manager-conversation.json");
   const idleGoalActions: BoardGoalAction[] = [];
   let providerHistoryReads = 0;
-  let savedTurn: { items: { type: string; phase: string; text: string }[] } | undefined;
+  let savedTurn: { status?: string; error?: { message: string; codexErrorInfo?: string };
+    items: { type: string; phase: string; text: string }[] } | undefined;
   let savedTurnId: string | undefined;
   const managerTurnReads: string[] = [];
   let legacyHistory: (cursor: string | null) => ReturnType<typeof readBoardHistory> = async () => {
@@ -220,15 +221,16 @@ function fixture(t: TestContext) {
     prepare: async () => ({ start: async () => {}, cancel: async () => {} }),
   });
   let quotaPaused = false;
+  const quotaInterruption = new Error("Fixture quota pause");
   const operations = new Set<AbortController>();
   const runtime = runInNewContext(handlerSource + "\n({ frame, scheduleAutoReview, boardRequests, boardWorkRequests, backgroundManagerRequests, acceptanceWork, managerQuestion, runBoardRequest, scheduleRecurringTasks, resumeWaitingBoardGoal })", {
     MarkdownIt,
     get quotaWait() { return quotaPaused ? {} : undefined; },
     boardBudgetFailure: () => undefined, boardCodexBudget: () => undefined, commonCodexBalance: () => undefined,
     saveDailyUsage: () => {},
-    CodexQuotaExceeded, CodexRpcRejection, CodexResponseTimeout, dailyBudgetInterruption, ProjectClosed, routingRetryDelayMs,
+    CodexQuotaExceeded, CodexRpcRejection, CodexResponseTimeout, dailyBudgetInterruption, isCodexQuotaError, ProjectClosed, routingRetryDelayMs,
     usageWriter: (_project: string, write: UsageWriter) => write,
-    quotaInterruption: new Error("Fixture quota pause"), refreshQuota: async () => [],
+    quotaInterruption, refreshQuota: async () => [],
     currentActiveGoal: activeManagerGoal, currentManagerGoal: managerGoalState, managerGoalBinding,
     acknowledgeInterval, intervalDeadline, iterativeEnabled, ownerIterationDirective, iterationDirectiveAfterEdit,
     normalizeGoalRules, readIterativeGoal, saveIterativeGoal,
@@ -475,6 +477,11 @@ function fixture(t: TestContext) {
     beforeReviewRead: (change: () => void) => { beforeReviewRead = change; },
     beforeReviewDecision: (change: typeof beforeReviewDecision) => { beforeReviewDecision = change; },
     setQuotaPaused: (paused: boolean) => { quotaPaused = paused; },
+    interruptForQuota: () => {
+      quotaPaused = true;
+      for (const controller of operations) controller.abort(quotaInterruption);
+    },
+    activeOperations: () => operations.size,
     setReviewer: (runner: typeof reviewSubmission) => { reviewSubmission = runner; },
     schedule: (board: any, reply: Reply) => {
       respond = reply;
@@ -2798,6 +2805,116 @@ test("manager recovery uses the selected saved reply and protects applied change
   assert.equal(restored.recovery, undefined);
   assert.equal((await f.cli(["list", "--compact"])).data.tasks.length, 1);
 });
+
+test("manager-quota-continuation reconciles a failed turn before continuing with its attachment", async t => {
+  const f = fixture(t);
+  await f.cli(["init"]);
+  const message = "Create a draft for caching using this attachment";
+  const file = { name: "context.txt", type: "text/plain", bytes: new TextEncoder().encode("original context").buffer };
+  const { data: id } = await f.queue("add", undefined, message, false, [file]);
+  const quotaError = new CodexQuotaExceeded("Account quota exhausted.");
+  const started = await f.run(message, async (act, _prompt, _images, _thread, _context, _waiting, _signal, session) => {
+    session!.acceptTurn!(f.dialogueId, "original-turn");
+    const created = await act("task_create", plannedDraft({ title: "Cache", tags: ["Performance"] }));
+    assert.equal(created.ok, true, created.error?.message);
+    f.setQuotaPaused(true);
+    throw quotaError;
+  }, [file], false, id);
+  assert.equal(started.data?.recoveryDeferred, true, started.data?.error ?? started.error?.message);
+  const [queued] = (await f.queue("list")).data;
+  assert.ok(queued.recovery);
+  assert.deepEqual(new Uint8Array(queued.files[0].bytes), new Uint8Array(file.bytes));
+  const resume = () => f.run(message, async () => assert.fail("No turn should start"), [file], false, queued.id);
+  assert.equal((await resume()).error?.code, "BOARD_QUEUE_QUOTA");
+  f.setQuotaPaused(false);
+  const path = join(f.project, ".tasks", "manager-queue", queued.id + ".json");
+  const makeDue = () => {
+    const pending = readJson(path) as { recoveryWait: { retryAt: number; attempt: number } };
+    pending.recoveryWait.retryAt = 0;
+    writeJson(path, pending);
+    return pending.recoveryWait.attempt;
+  };
+  f.setSavedTurn({ status: "inProgress", items: [] }, "original-turn");
+  makeDue();
+  assert.equal((await resume()).data?.recoveryDeferred, true);
+  f.setSavedTurn({
+    status: "failed", error: { message: quotaError.message, codexErrorInfo: "usageLimitExceeded" }, items: [],
+  }, "original-turn");
+  const attempts = makeDue();
+  const interrupted = await f.run(message, async (act, _prompt, _images, _thread, context, _waiting, signal, session) => {
+    assert.match(JSON.stringify(context), /context\.txt/);
+    const listed = await act("board_list", {});
+    assert.equal(listed.data.tasks.length, 1);
+    const blocked = await act("task_create", { title: "Cache", tags: ["Performance"] });
+    assert.equal(blocked.error.code, "RECOVERY_READ_ONLY");
+    session!.acceptTurn!(f.dialogueId, "continuation-turn");
+    f.interruptForQuota();
+    signal!.throwIfAborted();
+    return assert.fail("Expected a quota interruption");
+  }, [file], false, queued.id);
+  assert.equal(interrupted.data?.recoveryDeferred, true);
+  assert.equal(makeDue(), attempts);
+  assert.equal((await resume()).error?.code, "BOARD_QUEUE_QUOTA");
+  f.setSavedTurn({
+    status: "completed",
+    items: [{ type: "agentMessage", phase: "final_answer", text: "Recovered answer" }],
+  }, "continuation-turn");
+  f.setQuotaPaused(false);
+  const continued = await resume();
+  assert.equal(continued.data?.answer, "Recovered answer", continued.data?.error ?? continued.error?.message);
+  assert.equal((await resume()).data?.answer, "");
+  assert.equal((await f.queue("list")).data.length, 0);
+  const turns = readManagerHistory(f.project, null, "chat")!.turns;
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0].items.filter(item => item.phase === "final_answer").length, 1);
+  assert.equal((await f.cli(["list", "--compact"])).data.tasks.length, 1);
+  assert.equal(f.activeOperations(), 0);
+});
+
+for (const end of ["owner stops the current reply", "owner cancellation", "terminal rejection"]) {
+  test("manager-quota-continuation respects " + end, async t => {
+    const f = fixture(t);
+    await f.cli(["init"]);
+    const message = "Save my request before the pause";
+    const { data: id } = await f.queue("add", undefined, message, false, []);
+    const accepted = await f.run(message, async (_act, _prompt, _images, _thread, _context, _waiting, signal, session) => {
+      session!.acceptTurn!(f.dialogueId, "original-turn");
+      if (end === "owner stops the current reply") {
+        session!.enableNotifications!();
+        assert.equal((await f.stop()).ok, true);
+      }
+      f.interruptForQuota();
+      signal!.throwIfAborted();
+      return assert.fail("Expected a quota interruption");
+    }, [], false, id);
+    if (end === "owner stops the current reply") {
+      assert.match(accepted.data?.error ?? "", /stopped/i);
+      assert.equal((await f.queue("list")).data.length, 0);
+      assert.equal(f.activeOperations(), 0);
+      return;
+    }
+    assert.equal(accepted.data?.recoveryDeferred, true);
+    const [queued] = (await f.queue("list")).data;
+    if (end === "owner cancellation") {
+      assert.equal((await f.queue("remove", queued.id)).ok, true);
+      assert.equal((await f.queue("list")).data.length, 0);
+    } else {
+      const path = join(f.project, ".tasks", "manager-queue", queued.id + ".json");
+      const pending = readJson(path) as { recoveryWait: { retryAt: number } };
+      pending.recoveryWait.retryAt = 0;
+      writeJson(path, pending);
+      f.setSavedTurn({ status: "failed", error: { message: "Access permanently denied." }, items: [] }, "original-turn");
+    }
+    f.setQuotaPaused(false);
+    const result = await f.run(message, async () => assert.fail("The request must stay stopped"), [], false, queued.id);
+    assert.equal(result.ok, true, result.error?.message);
+    assert.equal((await f.queue("list")).data.length, 0);
+    const [turn] = readManagerHistory(f.project, null, "chat")!.turns;
+    assert.equal(turn.outcome?.status, "interrupted");
+    if (end === "terminal rejection") assert.equal(turn.outcome?.reason, "Access permanently denied.");
+    assert.equal(f.activeOperations(), 0);
+  });
+}
 
 test("manager recovers a provider final after losing the connection", async t => {
   const f = fixture(t);

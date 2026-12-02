@@ -1436,7 +1436,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
       }
       tokens.queue(tokens.observe(message), onTokenUsage);
       if (data?.threadId !== thread.id) return;
-      if (options.discussionThread && message.method === "error" && data.turnId) {
+      if ((options.discussionThread || session?.onTurnAccepted) && message.method === "error" && data.turnId) {
         const failure = message.params as { willRetry?: boolean; error?: unknown };
         if (!failure.willRetry && isCodexQuotaError(failure.error)) quotaFailedTurn = data.turnId;
       }
@@ -1739,7 +1739,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
       if (boardTurnNeedsInterruptionNotice(turn.status, goalStatus)) {
         session?.onTurnInterrupted?.();
       }
-      if (options.discussionThread && !stopping && turn.status !== "completed" &&
+      if ((options.discussionThread || session?.onTurnAccepted) && !stopping && turn.status !== "completed" &&
           (isCodexQuotaError(turn.error) || quotaFailedTurn === turn.id)) {
         await Promise.all(calls.values());
         throw new CodexQuotaExceeded(turn.error?.message ?? "Codex interrupted the reply because its quota was exhausted.");
