@@ -506,7 +506,7 @@ export function boardActions(project: string, attachments: { path: string; name:
       revision: snapshot.revision, source: args.source, sha256: args.sha256, offset: args.offset, format: args.format,
     });
   };
-  const run = async (name: string, args: unknown, toolSignal?: AbortSignal): Promise<CliReply> => {
+  const run = async (name: string, args: unknown, toolSignal?: AbortSignal, managerRequestId?: string): Promise<CliReply> => {
     signal.throwIfAborted();
     if (!Object.hasOwn(actions, name) || !args || typeof args !== "object" || Array.isArray(args)) {
       return cliFailure("INVALID_INPUT", "Unknown board action or invalid arguments.");
@@ -979,6 +979,7 @@ export function boardActions(project: string, attachments: { path: string; name:
         await callCli<Task>(project, [command, id], {
           ...fields, actor: "manager", ...(action === "task_block" ? { allowUnstarted: true } : {}),
           ...(action === "task_update" ? { preserveStatus: true } : {}),
+          ...(action === "task_unblock" && managerRequestId ? { managerRequestId } : {}),
           ...(action === "task_approve" && goal?.id ? { managerGoalId: goal.id } : {}),
         });
     }

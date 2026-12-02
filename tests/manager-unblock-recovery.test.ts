@@ -1,0 +1,89 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { changeTask, createTask } from "../src/cli/tasks.ts";
+import { dependsOn, hasUntrackedTurnEffects, ownerUnblockSteps } from "../src/desktop/manager-unblock-recovery.ts";
+
+test("saved authorization requires explicit unblock commands with valid task references", () => {
+  assert.deepEqual(ownerUnblockSteps("разблокируй т50; независимо разблокируй #T-0051"), [
+    { id: "T-0050", independent: false },
+    { id: "T-0051", independent: true },
+  ]);
+  assert.deepEqual(ownerUnblockSteps("unblock T-0050\nthen unblock T-0051"), [
+    { id: "T-0050", independent: false },
+    { id: "T-0051", independent: false },
+  ]);
+  for (const text of [
+    "разблокируй т50a",
+    "разблокируй т5e1",
+    "разблокируй т0x32",
+    "разблокируй т0",
+    "разблокируй т9007199254740992",
+    "разблокируй т50; разблокируй T-0050",
+    "Можно ли разблокировать т50?",
+    "> разблокируй т50",
+  ]) {
+    assert.equal(ownerUnblockSteps(text), undefined, text);
+  }
+  assert.deepEqual(ownerUnblockSteps("разблокируй т50"), [{ id: "T-0050", independent: false }]);
+});
+
+test("independence requires a complete dependency graph with no indirect connection", () => {
+  const graph: Record<string, string[]> = {
+    "T-0050": [],
+    "T-0051": ["T-0052"],
+    "T-0052": ["T-0050"],
+    "T-0053": [],
+    "T-0054": ["T-0055"],
+  };
+  const read = (id: string) => graph[id];
+  assert.equal(dependsOn("T-0051", "T-0050", read), true);
+  assert.equal(dependsOn("T-0053", "T-0050", read), false);
+  assert.equal(dependsOn("T-0054", "T-0050", read), true);
+});
+
+test("provider history with untracked effects does not authorize another write", () => {
+  assert.equal(hasUntrackedTurnEffects([
+    { type: "reasoning" },
+    { type: "dynamicToolCall", tool: "task_show" },
+    { type: "mcpToolCall", tool: "board_auto_queue", server: "ai_taskboard", arguments: {} },
+  ]), false);
+  for (const item of [
+    { type: "commandExecution" },
+    { type: "mcpToolCall", tool: "task_unblock", server: "external" },
+    { type: "mcpToolCall", tool: "board_auto_queue", server: "ai_taskboard", arguments: { paused: true } },
+  ]) {
+    assert.equal(hasUntrackedTurnEffects([item]), true);
+  }
+});
+
+test("unblock records the originating manager request exactly once", () => {
+  const task = createTask("T-0050", { title: "Восстановление", tags: ["проверка"] });
+  const blocked = changeTask(task, "block", {
+    reason: "Ожидает решения",
+    condition: "Команда владельца",
+    actor: "manager",
+    allowUnstarted: true,
+    revision: task.revision,
+  });
+  const input = {
+    actor: "manager",
+    reason: "Поручение владельца",
+    revision: blocked.revision,
+    managerRequestId: "568b2e36-97ce-4a36-a4c9-5452b1972387",
+  };
+  const applied = changeTask(blocked, "unblock", input);
+  const repeated = changeTask(applied, "unblock", input);
+  assert.equal(repeated, applied);
+  assert.equal(applied.status, "draft");
+  assert.equal(applied.history.filter(event => event.action === "unblock").length, 1);
+  assert.equal(applied.history.at(-1)?.managerRequestId, input.managerRequestId);
+
+  const blockedAgain = changeTask(applied, "block", {
+    reason: "Новый блокер",
+    condition: "Решение нового блокера",
+    actor: "manager",
+    allowUnstarted: true,
+    revision: applied.revision,
+  });
+  assert.equal(changeTask(blockedAgain, "unblock", { ...input, revision: blockedAgain.revision }), blockedAgain);
+});

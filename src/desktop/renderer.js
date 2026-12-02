@@ -3681,6 +3681,12 @@ function draftComposer() {
         { dialogue: true, seenMessages: messages, markdownCache, managerIncomplete: Boolean(turn.recovery) });
       const recovering = turn.outcome?.status === "recovering" &&
         (active || managerBusy || queued.some(job => job.recovery === turn.recovery && job.retryAt));
+      if (recovering && turn.outcome?.reason) {
+        const status = element("div", undefined, "manager-recovery");
+        status.append(element("span", turn.outcome.reason));
+        container.append(status);
+        container.hidden = false;
+      }
       if (turn.recovery && !recovering && !(turn.outcome?.status === "running" && (active || managerBusy))) {
         const status = element("div", undefined, "manager-recovery");
         status.append(element("span", turn.outcome?.reason || (() => t("ui.manager_recovery_unknown"))));

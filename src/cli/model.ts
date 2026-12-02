@@ -110,6 +110,7 @@ export interface RunActivity {
 }
 
 export interface TaskEvent {
+  managerRequestId?: string;
   ownerQuestion?: true;
   ownerBriefSource?: number;
   submissionBrief?: Pick<Task, "title" | "description" | "criteria">;

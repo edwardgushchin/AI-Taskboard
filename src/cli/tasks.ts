@@ -242,6 +242,12 @@ export function withoutVerification(task: Task): Task {
 }
 
 export function changeTask(task: Task, action: string, input: Record<string, unknown>): Task {
+  const unblockRequest = action === "unblock" && input.actor === "manager" &&
+    typeof input.managerRequestId === "string" && codexThreadPattern.test(input.managerRequestId)
+    ? input.managerRequestId : undefined;
+  if (unblockRequest && task.history.some(event => event.action === "unblock" && event.managerRequestId === unblockRequest)) {
+    return task;
+  }
   requireRevision(task, input.revision);
   if (action === "return-to-draft") {
     requireState(task, [...activeStates, "done", "cancelled"]);
@@ -335,7 +341,9 @@ export function changeTask(task: Task, action: string, input: Record<string, unk
       const status = blocked?.previousStatus ?? (action === "resume" ? "in_progress" : "ready");
       const updated = action === "unblock" && input.dependencies !== undefined
         ? fields({ ...rest, status }, { dependencies: input.dependencies }) : rest;
-      return record({ ...updated, status: task.status }, action, boardActor(input), status, text(input.reason, "reason", true));
+      const changed = record({ ...updated, status: task.status }, action, boardActor(input), status, text(input.reason, "reason", true));
+      if (unblockRequest) changed.history.at(-1)!.managerRequestId = unblockRequest;
+      return changed;
     }
     case "update": {
       const updated = fields(task, input);
