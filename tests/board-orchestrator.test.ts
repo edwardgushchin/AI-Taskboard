@@ -4655,6 +4655,30 @@ const thresholdCases = [
     corrected: "< +5",
     equivalent: true,
   },
+  {
+    name: "addition operators",
+    metric: "отклонение от порога",
+    original: "< 2 + 5",
+    conflict: "< 2.5",
+    incorrect: "< 2 5",
+    corrected: "< 2+5",
+  },
+  {
+    name: "decimal thresholds",
+    metric: "отклонение от порога",
+    original: "< 2.5",
+    conflict: "< 2 + 5",
+    incorrect: "< 2.5x",
+    corrected: "< +2.5",
+  },
+  {
+    name: "decimal commas",
+    metric: "отклонение от порога",
+    original: "< 2,5",
+    conflict: "< 2 + 5",
+    incorrect: "< 2,5x",
+    corrected: "< +2,5",
+  },
 ];
 
 const thresholdScenarios = thresholdCases.flatMap(threshold => [

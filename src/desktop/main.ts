@@ -3372,8 +3372,18 @@ function addToGoalPoint(objective: string, point: string, addition: string) {
 
 function goalDirectionTerms(text: string) {
   const inflection = /(?:ами|ями|ого|его|ыми|ими|ах|ях|ых|их|ам|ям|ой|ый|ий|ом|ем|[аеиоуыэюя])$/u;
-  const terms = text.toLowerCase().match(/[<>!=]=|<>|[<>=≤≥≠]|[+−-](?=\s*\p{Nd})|[\p{L}\p{N}]+/gu) ?? [];
-  return terms.filter(term => term !== "+").map(term => {
+  const terms = text.toLowerCase().match(
+    /[<>!=]=|<>|[<>=≤≥≠+]|[−-](?=\s*\p{Nd})|(?<![\p{L}\p{N}])\p{Nd}+[.,]\p{Nd}+(?![\p{L}\p{N}])|[\p{L}\p{N}]+/gu,
+  ) ?? [];
+  return terms.filter((term, index) => {
+    if (term !== "+") {
+      return true;
+    }
+    // At a comparison boundary the plus prefixes a number. Between operands it is an operator.
+    const startsOperand = index === 0 || /[<>=≤≥≠]/u.test(terms[index - 1]);
+    const next = terms[index + 1] ?? "";
+    return !startsOperand || !/^\p{Nd}+(?:[.,]\p{Nd}+)?$/u.test(next);
+  }).map(term => {
     if (term === "−") {
       return "-";
     }
@@ -3411,7 +3421,7 @@ function namesGoalDirection(reference: string, direction: string) {
   const subject = goalDirectionSubject(named.subject);
   if (!subject || subject !== goalDirectionSubject(actual.subject)) return false;
   if (!named.condition) return subject.includes(" ");
-  const qualifierBoundary = /,|\s+(?=(?:только|исключительно|кроме)\s)/iu;
+  const qualifierBoundary = /(?<!\p{Nd}),|,(?!\p{Nd})|\s+(?=(?:только|исключительно|кроме)\s)/iu;
   const [first, ...qualifiers] = named.condition.split(qualifierBoundary);
   const [actualFirst, ...actualQualifiers] = actual.condition.split(qualifierBoundary);
   const primary = goalDirectionTerms(first);
