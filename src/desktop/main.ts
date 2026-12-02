@@ -2422,6 +2422,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
   };
   void (async () => {
     const attemptedDeferred = new Set<string>();
+    const deferredIntegrations = new Set<string>();
     // Read again before every decision; watch snapshots can lag a CLI write.
     for (;;) {
       if (quotaWait || closingProjects.has(project) || subscriptions.get(project) !== watch) return;
@@ -2502,13 +2503,17 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           JSON.stringify([task.id, task.revision, taskReviewModeVersion(task, board.settings), task.reviewApprovalTargetHead]);
         const task = board.tasks.find(task => task.status === "review" && taskReviewMode(task, board.settings) === "reviewer" &&
           !task.expertPlanPending && !task.acceptanceRepair && !task.acceptanceWaitUnchanged && task.reviewApproved && !executorBusy(project, task.id) &&
-          !watch.reviewerRuns.has(task.id) && !queue.integrations.has(integrationKey(task)));
+          !watch.reviewerRuns.has(task.id) && !deferredIntegrations.has(task.id) && !queue.integrations.has(integrationKey(task)));
         if (task) {
           const attempt = integrationKey(task);
           queue.integrations.add(attempt);
           const review = await callCli<{ revision: number; targetHead: string | null; message?: string; stale: boolean; reviewMode: ReviewMode; reviewModeVersion?: number;
             reviewerApproval?: { targetHead: string | null }; reviewSkillActionIssue?: string }>(project, ["review", task.id, "--compact"]);
           if (!review.ok) {
+            if (review.error.code === "BOARD_BUSY") {
+              queue.integrations.delete(attempt);
+              return;
+            }
             // The card may have left review after the queue snapshot.
             const details = review.error.details as { id?: string; status?: string } | undefined;
             if (review.error.code !== "INVALID_TRANSITION" || details?.id !== task.id ||
@@ -2538,6 +2543,11 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           if (accepted.ok && accepted.data.status === "review" && accepted.data.acceptanceWait) {
             queue.integrations.delete(attempt);
           } else if (!accepted.ok) {
+            if (accepted.error.code === "TARGET_CHANGED") {
+              queue.integrations.delete(attempt);
+              deferredIntegrations.add(task.id);
+              continue;
+            }
             if (accepted.error.code === "AUTO_MODE_DISABLED") {
               queue.integrations.delete(attempt);
               continue;
@@ -2549,7 +2559,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
               const latest = await callCli<{ status: string; revision: number }>(project, ["show", task.id, "--compact"]);
               if (latest.ok && (latest.data.status !== "review" || latest.data.revision !== review.data.revision)) continue;
             }
-            if (["BOARD_BUSY", "TARGET_CHANGED", "AUTO_REVIEW_DISABLED"].includes(accepted.error.code)) queue.integrations.delete(attempt);
+            if (["BOARD_BUSY", "AUTO_REVIEW_DISABLED"].includes(accepted.error.code)) queue.integrations.delete(attempt);
             else failed("accept " + task.id + ": " + accepted.error.message);
             if (["BOARD_BUSY", "AUTO_REVIEW_DISABLED"].includes(accepted.error.code)) return;
           }
@@ -2802,10 +2812,17 @@ function nextDeferredExecutor(board: Board, watch: BoardWatch, available: { exec
   const { project, tasks, settings } = board;
   const candidates: DeferredCandidate[] = [];
   const now = Date.now();
-  for (const entry of agentSlots.entries(project)) {
+  const queued = agentSlots.entries(project).filter((entry): entry is RuntimeEntry & { task: string; revision: number } =>
+    entry.kind === "queue" && !!entry.task && entry.revision !== undefined && !attempted.has(entry.task));
+  // Small queues avoid allocating an index. Larger queues index only the requested cards.
+  const queuedTasks = queued.length >= 8
+    ? new Map<string, Board["tasks"][number] | undefined>(queued.map(entry => [entry.task, undefined])) : undefined;
+  if (queuedTasks) {
+    for (const task of tasks) if (queuedTasks.has(task.id)) queuedTasks.set(task.id, task);
+  }
+  for (const entry of queued) {
     const { task: id, revision, quotaPaused, reviewReturn, earlyLaunch, manualRetry, writeProbeRetry, routingRetryAt } = entry;
-    if (entry.kind !== "queue" || !id || revision === undefined || attempted.has(id)) continue;
-    const task = tasks.find(task => task.id === id);
+    const task = queuedTasks ? queuedTasks.get(id) : tasks.find(task => task.id === id);
     // The queue can be saved before the snapshot sees the new card revision.
     if (task && task.revision < revision) continue;
     if (!task || !matchesQueuedExecutor(entry, task)) {

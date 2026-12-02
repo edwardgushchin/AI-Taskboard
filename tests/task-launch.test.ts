@@ -130,7 +130,7 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
   };
   const runtime = runInNewContext(stripTypeScriptTypes(lifecycle) +
     `\n({launchTask, returnTaskToDraft, scheduleAgentWork, scheduleRecurringTasks, beginOperation, confirmProjectClose,
-      projectOperations, runningTasks, activeAgents, stopChat,
+      closingProjects, projectOperations, runningTasks, activeAgents, stopChat,
       waitingTasks: ${frameValue("waitingTasks")}, routingRetries: ${frameValue("routingRetries")}})`, {
     applicationUpdates: { installing: false },
     quotaWait: undefined, quotaInterruption: new Error("Fixture quota pause"), refreshQuota: async () => [],
@@ -148,10 +148,11 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
     currentActiveGoal: () => undefined, backgroundManagerRequests: new Map(),
     boardGoalResumes: new Map(), replyingTasks: new Set(), rememberTaskCodexThread: () => {},
     projectIdentity: (project: string) => project, matchesQueuedExecutor, taskWriterId,
-    onBoard: (project: string, read: (store: object) => unknown) => read({
-      index: { tasks: { [task.id]: {} }, settings: subscriptions.get(project)?.board.settings ?? {} },
-      card: () => task,
-    }),
+    onBoard: (project: string, read: (store: object) => unknown) => {
+      const board = subscriptions.get(project)?.board;
+      const cards = new Map<string, Task>((board?.tasks ?? [task]).map((card: Task) => [card.id, card]));
+      return read({ index: { tasks: Object.fromEntries(cards), settings: board?.settings ?? {} }, card: (id: string) => cards.get(id) });
+    },
     queueMissingExecutorContinuations: (project: string, tasks: Task[]) =>
       queueMissingExecutorContinuations(location(project), tasks),
     turnRecoveryDue, turnRecoveryExhausted,
@@ -184,9 +185,10 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
       return previousTurn;
     },
     readExecutorRecovery: async (_profile: string, _project: string, reference: { threadId: string }) => {
-      assert.equal(reference.threadId, previousThread);
+      assert.ok(reference.threadId === previousThread || reference.threadId === nextThread);
       recovery.reads++;
       await recovery.wait;
+      if (reference.threadId === nextThread) throw new Error("The other chat still has no terminal record");
       if (recovery.reason) throw new Error(recovery.reason);
       return recovery.verdict;
     },
@@ -819,14 +821,19 @@ test("a reopened dispatcher checks missing work while preserving a neighboring r
   // Reproduce the saved state from before the fix.
   deferExecutor(first.location(project), task.id);
   assert.ok(!first.slots.entries(project).some(entry => entry.task === task.id));
-  const neighbor = { ...task, id: "T-0002", status: "in_progress" as const, codexThreadId: nextThread };
-  deferExecutor(first.location(project), neighbor.id, { revision: neighbor.revision, restart: { threadId: nextThread, cwd: "neighbor" } });
+  const neighbor = { ...task, id: "T-0002", status: "in_progress" as const,
+    codexThreadId: "01234567-1234-5678-1234-123456789014" };
+  deferExecutor(first.location(project), neighbor.id, {
+    revision: neighbor.revision, restart: { threadId: neighbor.codexThreadId, cwd: "neighbor" },
+  });
   runtimeTransaction(first.location(project), entries => {
     const pending = entries.find(entry => entry.task === neighbor.id)!;
     pending.routingRetryAt = Date.now() + 60_000;
   });
   const originalNeighbor = first.slots.entries(project).filter(entry => entry.kind === "queue" && entry.task === neighbor.id);
   assert.equal(originalNeighbor.length, 1);
+  const other = { ...task, id: "T-0003", status: "in_progress" as const, codexThreadId: nextThread,
+    git: { ...task.git!, worktree: "other-worktree" } };
   const releaseClose = await first.runtime.confirmProjectClose({ window: {} }, [{ project }]);
   assert.equal(typeof releaseClose, "function");
   releaseClose();
@@ -835,7 +842,7 @@ test("a reopened dispatcher checks missing work while preserving a neighboring r
   const reopened = fixture("started", undefined, true, first);
   for (const window of [reopened, peer]) {
     window.openBoard({ autoMode: true, taskLimits: { executor: 1 } });
-    window.subscriptions.get(project).board.tasks.push(neighbor);
+    window.subscriptions.get(project).board.tasks.push(neighbor, other);
     window.recovery.reason = "The previous turn has no terminal record";
   }
   reopened.setSlotLimits({ executor: 1, reviewer: 1 });
@@ -846,19 +853,21 @@ test("a reopened dispatcher checks missing work while preserving a neighboring r
   assert.deepEqual(neighborRequests(), originalNeighbor);
   reopened.runtime.scheduleAgentWork();
   peer.runtime.scheduleAgentWork();
-  await waitFor(() => queues().length === 2, "both tasks wait behind an occupied slot");
+  await waitFor(() => queues().length === 3, "three tasks wait behind an occupied slot");
   assert.equal(reopened.recovery.reads + peer.recovery.reads, 0);
   for (const window of [reopened, peer]) {
     const state = { project, board: window.subscriptions.get(project).board };
     const waiting = window.runtime.waitingTasks(state, window.slots.entries(project));
-    assert.deepEqual(Array.from(waiting), [task.id, neighbor.id]);
+    assert.deepEqual(Array.from(waiting), [task.id, neighbor.id, other.id]);
   }
   occupied();
   reopened.runtime.scheduleAgentWork();
   peer.runtime.scheduleAgentWork();
   const pending = () => queues().find(entry => entry.task === task.id);
-  await waitFor(() => Boolean(pending()?.turnRecovery?.reason), "unknown outcome is persisted for both windows");
-  assert.equal(reopened.recovery.reads + peer.recovery.reads, 1);
+  const otherPending = () => queues().find(entry => entry.task === other.id);
+  await waitFor(() => Boolean(pending()?.turnRecovery?.reason && otherPending()?.turnRecovery?.reason),
+    "unknown outcomes are persisted for both missing requests");
+  assert.equal(reopened.recovery.reads + peer.recovery.reads, 2);
   assert.equal(reopened.launched.length + peer.launched.length, 0);
   const frame = { board: reopened.subscriptions.get(project).board };
   const routingRetries = reopened.runtime.routingRetries(frame, reopened.slots.entries(project), russian);
@@ -879,6 +888,7 @@ test("a reopened dispatcher checks missing work while preserving a neighboring r
   assert.equal(reopened.launched.length + peer.launched.length, 1);
   assert.equal(owner.launched[0].codexThreadId, previousThread);
   assert.equal(owner.launched[0].git.worktree, task.git?.worktree);
+  assert.match(otherPending()?.turnRecovery?.reason ?? "", /other chat still has no terminal record/);
   assert.deepEqual(neighborRequests(), originalNeighbor);
   task.status = "review";
   owner.completion.resolve(undefined);
@@ -1155,9 +1165,11 @@ test("closing a project leaves its tasks resumable during launch and execution",
     const closing = f.runtime.confirmProjectClose({ window: {} }, [{ project: "project" }]);
     await new Promise(resolve => setImmediate(resolve));
     f.completion.resolve({ reason: "The project was closed." });
-    const releaseClose = await closing;
-    assert.equal(typeof releaseClose, "function");
-    releaseClose();
+    const release = await closing;
+    assert.ok(release);
+    assert.equal(f.runtime.closingProjects.get("project"), 1);
+    release();
+    assert.equal(f.runtime.closingProjects.size, 0);
     assert.equal((await launch).ok, outcome === "started");
     assert.equal(f.task.status, "in_progress");
     assert.equal(f.task.git?.worktree, "worktree");
@@ -1176,9 +1188,10 @@ test("closing a project during continuation does not turn the aborted launch int
   assert.equal((await f.runtime.launchTask("project", f.task.id)).ok, true);
   f.completion.resolve(undefined);
   await waitFor(() => f.launched.length === 2, "follow-up entered provider launch");
-  const releaseClose = await f.runtime.confirmProjectClose({ window: {} }, [{ project: "project" }]);
-  assert.equal(typeof releaseClose, "function");
-  releaseClose();
+  const release = await f.runtime.confirmProjectClose({ window: {} }, [{ project: "project" }]);
+  assert.ok(release);
+  release();
+  assert.equal(f.runtime.closingProjects.size, 0);
   assert.equal(f.task.status, "in_progress");
   assert.equal(f.task.codexThreadId, previousThread);
   assert.ok(!f.calls.some(call => call.args[0] === "block"));
@@ -1190,9 +1203,10 @@ test("closing identifies a maintenance operation even with no running executor",
   assert.equal(f.runtime.runningTasks.size, 0);
   const operation = f.runtime.beginOperation("project", "Worktree cleanup · T-0090");
   operation.controller.signal.addEventListener("abort", operation.finish, { once: true });
-  const releaseClose = await f.runtime.confirmProjectClose({ window: {} }, [{ project: "project" }]);
-  assert.equal(typeof releaseClose, "function");
-  releaseClose();
+  const release = await f.runtime.confirmProjectClose({ window: {} }, [{ project: "project" }]);
+  assert.ok(release);
+  release();
+  assert.equal(f.runtime.closingProjects.size, 0);
   assert.equal(f.closeDialogs[0]?.detail, "project\nWorktree cleanup · T-0090");
   assert.match(f.closeDialogs[0]?.message ?? "", /operations in progress/);
   assert.equal(f.runtime.projectOperations.size, 0);
