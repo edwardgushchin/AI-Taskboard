@@ -5,6 +5,7 @@ import fs, { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, 
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { PassThrough } from "node:stream";
 import { setTimeout as wait } from "node:timers/promises";
 import { test } from "node:test";
@@ -25,11 +26,12 @@ async function successful<T = unknown>(board: string, args: string[], input?: un
   return result.data;
 }
 
-async function until(predicate: () => boolean) {
-  for (let attempt = 0; attempt < 200; attempt++) {
+async function until(predicate: () => boolean, timeoutMs = 25_000) {
+  const deadline = performance.now() + timeoutMs;
+  do {
     if (predicate()) return;
     await wait(25);
-  }
+  } while (performance.now() < deadline);
   assert.fail("Timed out waiting for token usage recovery");
 }
 
@@ -222,6 +224,42 @@ test("task token usage survives temporary failures writing and removing its jour
   const card = await successful<Task>(board, ["show", task.id]);
   assert.equal(card.tokenUsage?.reports.length, 1);
   assert.equal(card.tokenUsage?.byModel[0].totalTokens, 17);
+});
+
+test("a locked board does not hold the token delivery queue", async t => {
+  const scratch = mkdtempSync(join(tmpdir(), "taskboard-token-lock-"));
+  t.after(() => rmSync(scratch, { recursive: true }));
+  const first = join(scratch, "first");
+  const second = join(scratch, "second");
+  const [blockedCard, freeCard] = await Promise.all([first, second].map(async board => {
+    mkdirSync(board);
+    childProcess.execFileSync("git", ["init", "--quiet"], { cwd: board, windowsHide: true });
+    await successful(board, ["init"]);
+    return successful<Task>(board, ["create"], plannedDraft({ title: "Report" }));
+  }));
+  const profile = join(scratch, "profile");
+  const queue = new TokenUsageQueue(profile, [100, 500, 1_000, 3_000]);
+  const report = {
+    id: "lock", sequence: 1, records: [
+      { ...emptyTokenCounts(), totalTokens: 17, threadId: "thread", turnId: "turn", model: "model", incomplete: true },
+    ],
+  };
+  const lock = new DatabaseSync(join(first, ".tasks", ".lock.sqlite"));
+  lock.exec("BEGIN IMMEDIATE");
+  const started = performance.now();
+  const writing = Promise.all([queue.enqueue(first, blockedCard.id, report), queue.enqueue(second, freeCard.id, report)]);
+  try {
+    await until(() => readdirSync(join(profile, "pending-token-usage")).length === 1, 12_000);
+    t.diagnostic("Free board delivered while the lock was held in " + Math.round(performance.now() - started) + " ms");
+    const free = await successful<Task>(second, ["show", freeCard.id]);
+    assert.equal(free.tokenUsage?.byModel[0].totalTokens, 17);
+  } finally {
+    lock.close();
+    await writing;
+  }
+  await until(() => readdirSync(join(profile, "pending-token-usage")).length === 0);
+  const saved = await successful<Task>(first, ["show", blockedCard.id]);
+  assert.equal(saved.tokenUsage?.reports.length, 1);
 });
 
 test("token reports survive bounded retries and replay once after reopening the queue", async t => {

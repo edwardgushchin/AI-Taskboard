@@ -1787,7 +1787,8 @@ async function main() {
           } else data = onBoard(location, () => action === "refs" ? repositoryRefs(location) : changeRepository(location, action, input));
         } else {
           data = command === "init" ? initializeBoard(location, store => snapshotBoard(store, values.compact === true), input.boardType) :
-            onBoard(location, (store, lockWaitMs) => run(store, command, id, extra, input, values, lockWaitMs));
+            onBoard(location, (store, lockWaitMs) => run(store, command, id, extra, input, values, lockWaitMs),
+              command === "token-usage" && values.compact ? 0 : undefined);
         }
         if (id && ["accept", "cancel", "submit", "cleanup"].includes(command)) {
           reconcileTaskArtifacts(location, id);

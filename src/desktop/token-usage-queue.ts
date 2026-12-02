@@ -132,7 +132,7 @@ export class TokenUsageQueue {
 
   private send(path: string, entry: PendingReport, attempt: number): Promise<void> {
     this.tail = this.tail.then(async () => {
-      const result = await callCli(entry.project, ["token-usage", entry.task!, "--compact"], entry.report);
+      const result = await callCli(entry.project, ["token-usage", entry.task!, "--compact"], entry.report, { retryBusy: false });
       if (result.ok) {
         this.removeDelivered(path);
         this.taskUsageSaved?.(entry.project);
