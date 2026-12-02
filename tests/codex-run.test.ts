@@ -691,7 +691,7 @@ test("saved writer retry requires an idle chat and a timestamped terminal turn",
     const request = async <Result>(method: string, params: object): Promise<Result> => {
       reads++;
       assert.equal(method, "thread/turns/list");
-      assert.deepEqual(params, { threadId: "saved-chat", sortDirection: "desc", limit: 1, itemsView: "full" });
+      assert.deepEqual(params, { threadId: "saved-chat", sortDirection: "desc", limit: 1, itemsView: "notLoaded" });
       return { data: turn ? [turn] : [] } as Result;
     };
     const check = confirmLatestExecutorTurn(request, "saved-chat", status);
@@ -739,6 +739,7 @@ test("crash recovery requires the latest exact turn, matching rollout and exclus
             if (scenario === "writer") throw new Error("already has an active writer");
             return { thread: { ...thread, status: { type: "idle" } } } as R;
           case "thread/turns/list": {
+            assert.equal((params as { itemsView: string }).itemsView, "full");
             const newest = scenario.startsWith("terminal-behind-") || scenario === "other-latest" ||
               (scenario === "changed-after-resume" && calls.includes("thread/resume"));
             const turn = {
@@ -779,7 +780,7 @@ test("recovery without a request ID verifies the same terminal turn with an idle
     await t.test(scenario, async () => {
       const reference = { threadId: "saved-thread" };
       let claimed = false;
-      const request = async <R>(method: string): Promise<R> => {
+      const request = async <R>(method: string, params: object): Promise<R> => {
         switch (method) {
           case "thread/read":
             return { thread: { id: reference.threadId } } as R;
@@ -790,6 +791,7 @@ test("recovery without a request ID verifies the same terminal turn with an idle
               thread: { id: reference.threadId, status: { type: scenario === "active writer" ? "active" : "idle" } },
             } as R;
           case "thread/turns/list":
+            assert.deepEqual(params, { threadId: reference.threadId, sortDirection: "desc", limit: 1, itemsView: "notLoaded" });
             if (scenario === "unloaded" && !claimed) throw new CodexRpcRejection("thread not loaded");
             return {
               data: scenario === "empty" ? [] : [{

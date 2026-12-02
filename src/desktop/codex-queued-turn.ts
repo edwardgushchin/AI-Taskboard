@@ -20,15 +20,15 @@ type Request = <R>(method: string, params: object) => Promise<R>;
 export type TurnReference = { threadId: string; clientId: string; turnId?: string };
 export type RolloutEvidence = { path: string; stamp: string | undefined };
 
-async function latestExecutorTurn(request: Request, threadId: string) {
+async function latestExecutorTurn(request: Request, threadId: string, itemsView: "notLoaded" | "full") {
   const { data } = await request<{ data: SavedTurn[] }>("thread/turns/list", {
-    threadId, sortDirection: "desc", limit: 1, itemsView: "full",
+    threadId, sortDirection: "desc", limit: 1, itemsView,
   });
   return data[0];
 }
 
 export async function confirmLatestExecutorTurn(request: Request, threadId: string, status?: string) {
-  const turn = status === "idle" ? await latestExecutorTurn(request, threadId) : undefined;
+  const turn = status === "idle" ? await latestExecutorTurn(request, threadId, "notLoaded") : undefined;
   if (!turn || !Number.isFinite(turn.completedAt) || !["completed", "failed", "interrupted"].includes(turn.status)) {
     throw Object.assign(new Error("Codex has not confirmed that the latest turn in the saved chat has ended."),
       { code: "CODEX_START_UNCONFIRMED" });
@@ -125,11 +125,10 @@ export async function confirmExecutorTurn(request: Request, reference: TurnRefer
   if (metadata.thread.id !== threadId) throw new Error("Codex returned an unexpected thread ID.");
   const path = metadata.thread.path;
   if (path && isAbsolute(path)) observeRollout({ path, stamp: rolloutStamp(path) });
-  const latest = () => latestExecutorTurn(request, threadId);
   const terminal = (turn: SavedTurn | undefined) => turn && Number.isFinite(turn.completedAt) &&
     ["completed", "failed", "interrupted"].includes(turn.status);
   if (!("clientId" in reference)) {
-    const previous = await latest().catch(error => {
+    const previous = await latestExecutorTurn(request, threadId, "notLoaded").catch(error => {
       if (error instanceof CodexRpcRejection && error.message === "thread not loaded") return "unloaded" as const;
       throw error;
     });
@@ -141,7 +140,7 @@ export async function confirmExecutorTurn(request: Request, reference: TurnRefer
     if (thread.id !== threadId || thread.status?.type !== "idle") {
       throw new Error("Codex did not confirm that the saved chat is idle.");
     }
-    const current = await latest();
+    const current = await latestExecutorTurn(request, threadId, "notLoaded");
     if (!terminal(current) || (previous !== "unloaded" && current?.id !== previous?.id)) {
       throw new Error("Codex has not confirmed the last turn's completion.");
     }
@@ -150,7 +149,7 @@ export async function confirmExecutorTurn(request: Request, reference: TurnRefer
   const isCrash = (turn: SavedTurn | undefined) => Boolean(reference.turnId && turn &&
     turn.itemsView === "full" && Array.isArray(turn.items) && turn.status === "interrupted" &&
     turn.completedAt === null && matchesQueuedRequest(turn, reference));
-  if (allowCrashRecovery && path && isAbsolute(path) && isCrash(await latest()) &&
+  if (allowCrashRecovery && path && isAbsolute(path) && isCrash(await latestExecutorTurn(request, threadId, "full")) &&
       await rolloutStartedTurn(path, reference, signal)) {
     // A separate, read-only App Server can report a live writer's turn as
     // interrupted. Resume must acquire Codex's writer lock even without a turn.
@@ -158,7 +157,7 @@ export async function confirmExecutorTurn(request: Request, reference: TurnRefer
       "thread/resume", { threadId, excludeTurns: true, permissions: ":read-only" });
     if (thread.id === threadId && thread.status?.type === "idle" && thread.path && isAbsolute(thread.path)) {
       observeRollout({ path: thread.path, stamp: rolloutStamp(thread.path) });
-      if (isCrash(await latest()) && await rolloutStartedTurn(thread.path, reference, signal)) return "crashed";
+      if (isCrash(await latestExecutorTurn(request, threadId, "full")) && await rolloutStartedTurn(thread.path, reference, signal)) return "crashed";
     }
     throw new Error("Codex did not confirm the interrupted turn after acquiring the chat.");
   }
