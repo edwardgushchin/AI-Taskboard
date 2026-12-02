@@ -9,6 +9,7 @@ import { test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { runInNewContext } from "node:vm";
 import { serialize } from "node:v8";
+import { isDeepStrictEqual } from "node:util";
 import ts from "typescript";
 import { changeTask, createTask } from "../src/cli/tasks.ts";
 import { TaskboardError, reviewsAcceptanceRepair, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer, type RunActivity } from "../src/cli/model.ts";
@@ -69,7 +70,7 @@ function fixture(options: { upload?: boolean; writeFailure?: boolean; attachment
     currentManagerGoal: managerGoalState,
     reviewsAcceptanceRepair, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer,
     reviewModeConfirmation, reviewModeQuestion,
-    CodexQuotaExceeded, CodexRpcRejection, dailyBudgetInterruption, serialize,
+    CodexQuotaExceeded, CodexRpcRejection, dailyBudgetInterruption, serialize, isDeepStrictEqual,
     quotaWait: undefined, quotaInterruption: new Error("Fixture quota pause"), refreshQuota: async () => [],
     boardCodexBudget: () => undefined, boardBudgetFailure: () => undefined, commonCodexBalance: () => undefined,
     saveDailyUsage: () => {},

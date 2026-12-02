@@ -64,27 +64,40 @@ test("bootstrap and pushed frames can arrive in either order without losing the 
   const english = { greeting: "Hello" };
   const french = { locale: "fr", preference: "fr", english, messages: { greeting: "Bonjour" } };
   const german = { locale: "de", preference: "de", english, messages: { greeting: "Hallo" } };
+  const initialBoard = { gitInfo: "initial", tasks: [{ id: "T-0001", criteria: ["verified"] }] };
+  const replacement = { ...initialBoard, gitInfo: "changed" };
+  type Snapshot = { version: number; project?: string; localization: Language; board?: typeof initialBoard; boardUnchanged?: boolean };
   for (const fullFirst of [true, false]) {
-    const frame = { version: 0 };
+    const frame: Partial<Snapshot> = {};
     const language = runInNewContext(dictionary + "\nglobalThis.taskboardLocalization", {});
-    let receive!: (value: { version: number; localization: Language }) => void;
+    let receive!: (value: Snapshot) => void;
     const ready = runInNewContext(load.getText(ast) + "\nloadBoardFrames()", {
       frame, localization: language,
       api: { subscribe(listener: typeof receive) { receive = listener; },
-        bootstrap: async () => ({ version: 1, localization: french }) },
+        bootstrap: async () => ({ version: 1, project: "one", board: initialBoard, localization: french }) },
       update(next: Parameters<typeof receive>[0]) {
-        Object.assign(frame, next);
+        Object.assign(frame, { board: undefined }, next);
         language.install(next.localization);
       },
     });
-    if (fullFirst) receive({ version: 2, localization: german });
+    if (fullFirst) receive({ version: 2, project: "two", board: replacement, localization: german });
     const locale = fullFirst ? "de" : "fr";
-    receive({ version: 3, localization: { locale, preference: "system" } });
+    const project = fullFirst ? "two" : "one";
+    const activity = { project, boardUnchanged: true, localization: { locale, preference: "system" } };
+    receive({ ...activity, version: 3 });
     await ready;
     assert.equal(frame.version, 3);
     assert.equal(language.state().preference, "system");
     assert.equal(language.text("greeting"), fullFirst ? "Hallo" : "Bonjour");
-    receive({ version: 4, localization: fullFirst ? french : german });
+    const expected = fullFirst ? replacement : initialBoard;
+    assert.deepEqual({ ...frame.board }, expected);
+    assert.notEqual(frame.board, expected);
+    frame.board!.gitInfo = "optimistic";
+    receive({ ...activity, version: 4 });
+    assert.equal(frame.board?.gitInfo, expected.gitInfo);
+    assert.equal(frame.board?.tasks, expected.tasks);
+    receive({ version: 5, localization: fullFirst ? french : german });
+    assert.equal(frame.board, undefined);
     assert.equal(language.catalogs[locale], undefined);
     assert.equal(language.catalogs.en, english);
   }

@@ -31,6 +31,7 @@ import type { IpcMainInvokeEvent, MessageBoxOptions } from "electron";
 import { showServerBoards } from "./server-boards.ts";
 import { hash, randomUUID } from "node:crypto";
 import { serialize } from "node:v8";
+import { isDeepStrictEqual } from "node:util";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { lstat, writeFile } from "node:fs/promises";
 import { createAttachmentScratch, recoverAttachmentScratch, removeAttachmentScratch } from "./attachment-scratch.ts";
@@ -146,6 +147,7 @@ interface WindowState {
   restoredActive?: ProjectTab;
   lastFrame?: Buffer;
   lastSentLocale?: string;
+  lastBoard?: WeakRef<Board>;
 }
 
 interface BoardWatch {
@@ -609,18 +611,29 @@ function send(state: ProjectTab): void {
       const common = next.commonBudget;
       const { locale, preference } = next.localization;
       const language = { locale, preference };
+      const previousBoard = owner.lastBoard?.deref();
+      // Watch snapshots are replaced as a whole, including after reconnection.
+      const boardChanged = next.board !== previousBoard &&
+        (!next.board || !previousBoard || next.board.project !== previousBoard.project || !isDeepStrictEqual(next.board, previousBoard));
       const serialized = serialize({
         ...next,
+        board: Boolean(next.board),
         localization: language,
         dailyBudget: budget && { limit: budget.limit, resetsAt: budget.resetsAt, reason: budget.reason },
         commonBudget: common && { limit: common.limit, resetsAt: common.resetsAt, reason: common.reason },
       });
-      if (!owner.lastFrame?.equals(serialized)) {
+      const changed = boardChanged || !owner.lastFrame?.equals(serialized);
+      if (changed) {
         const needsCatalogs = !owner.lastFrame || owner.lastSentLocale !== locale;
-        contents.send("board:changed", needsCatalogs ? next : { ...next, localization: language });
+        const reuseBoard = owner.lastFrame && next.board && !boardChanged;
+        contents.send("board:changed", {
+          ...next, localization: needsCatalogs ? next.localization : language,
+          ...(reuseBoard ? { board: undefined, boardUnchanged: true } : {}),
+        });
         owner.lastSentLocale = locale;
         owner.lastFrame = serialized;
       }
+      if (previousBoard !== next.board) owner.lastBoard = next.board ? new WeakRef(next.board) : undefined;
     }
     state.window.setTitle(state.project ? basename(state.project) + " · AI Taskboard" : "AI Taskboard");
   }

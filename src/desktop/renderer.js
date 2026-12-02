@@ -7686,24 +7686,29 @@ sheet.addEventListener("close", () => {
 });
 function loadBoardFrames() {
   let pending;
-  api.subscribe(next => {
-    if (!frame.localization && next.localization && !next.localization.messages) {
+  let board;
+  function receive(next) {
+    if (!next.boardUnchanged) board = next.board;
+    const language = next.localization;
+    if ((next.boardUnchanged && !board) || (language && !language.messages && !localization.catalogs[language.locale])) {
+      if (language?.messages) localization.install(language);
       pending = next;
       return;
     }
     pending = undefined;
-    update(next);
-  });
+    // Keep the IPC snapshot intact when Git commands update the displayed gitInfo.
+    update(board ? { ...next, board: { ...board } } : next);
+  }
+  api.subscribe(receive);
   return api.bootstrap().then(initial => {
-    if (!frame.localization) {
-      if (pending && pending.localization.locale === initial.localization.locale) {
+    if (!frame.localization && pending) {
+      if (pending.boardUnchanged && pending.project === initial.project) board ??= initial.board;
+      if (initial.localization && !pending.localization?.messages && pending.localization?.locale === initial.localization.locale) {
         localization.install(initial.localization);
-        update(pending);
-      } else {
-        update(initial);
       }
+      receive(pending);
     }
-    pending = undefined;
+    if (!frame.localization) receive(initial);
   });
 }
 const initialBoard = loadBoardFrames();
