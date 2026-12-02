@@ -22,4 +22,13 @@ test("application usage returns to the folder name when the project name is clea
   assert.equal(usage.summary([project]).projects[0].name, "Custom name");
   await usage.refresh(project, null);
   assert.equal(new ApplicationUsage(profile).summary([project]).projects[0].name, "Project folder");
+
+  const current = usage.refresh(project, "Original");
+  const fromWatch = usage.refresh(project, "Intermediate", true);
+  const fromRename = usage.refresh(project, null, true);
+  const fromUsageReport = usage.refresh(project, undefined, true);
+  await Promise.all([current, fromWatch, fromRename, fromUsageReport]);
+  assert.equal(new ApplicationUsage(profile).summary([project]).projects[0].name, "Project folder");
+  assert.equal(fromWatch, fromRename);
+  assert.equal(fromRename, fromUsageReport);
 });

@@ -14,6 +14,7 @@ type SavedProject = {
   usageVersion?: number;
   unavailable: boolean;
 };
+type UsageRefresh = { request: Promise<void>; followUp?: { name?: string | null; request: Promise<void> } };
 
 // Bump when the rules for aggregating project usage change.
 const usageVersion = 1;
@@ -22,7 +23,7 @@ const projectKey = (path: string) => process.platform === "win32" ? path.toLower
 export class ApplicationUsage {
   private readonly file: string;
   private readonly projects = new Map<string, SavedProject>();
-  private readonly pending = new Map<string, Promise<void>>();
+  private readonly pending = new Map<string, UsageRefresh>();
 
   constructor(profile: string) {
     this.file = join(profile, "application-usage.json");
@@ -59,10 +60,17 @@ export class ApplicationUsage {
     const key = projectKey(path);
     const running = this.pending.get(key);
     if (running) {
-      return afterPending ? running.then(() => this.refresh(path, name)) : running;
+      if (!afterPending) return running.request;
+      if (!running.followUp) {
+        const refresh = () => this.refresh(path, running.followUp?.name);
+        running.followUp = { name, request: running.request.then(refresh, refresh) };
+      } else if (name !== undefined) {
+        running.followUp.name = name;
+      }
+      return running.followUp.request;
     }
     const request = this.readProject(path, key, name).finally(() => this.pending.delete(key));
-    this.pending.set(key, request);
+    this.pending.set(key, { request });
     return request;
   }
 
