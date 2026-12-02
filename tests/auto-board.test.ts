@@ -143,6 +143,7 @@ function fixture(mode = "human") {
     failNotice: (code: string) => { noticeError = code; },
     setMilestonesError: (code?: string) => { milestonesError = code; },
     expireMilestones: () => { runtime.autoBoards.get(watch).milestonesAt = 0; },
+    integrationAttempts: () => runtime.autoBoards.get(watch)?.integrations.size ?? 0,
     waitForBudget: (value: boolean) => { budgetWaiting = value; },
     afterLaunch: (callback: () => void) => { afterLaunch = callback; },
     beforeAccept: (callback: (id: string) => string | void) => { beforeAccept = callback; },
@@ -527,6 +528,30 @@ test("queue pause preserves reviewer-mode integration while preventing fresh dis
   f.board.settings.autoQueue.paused = false;
   await f.tick();
   assert.deepEqual(f.launches, ["T-0002"]);
+});
+
+test("automatic acceptance retains only attempts for current review snapshots", async () => {
+  const f = fixture("reviewer");
+  f.add("T-0001", { status: "review", reviewApproved: true });
+  const [task] = f.board.tasks;
+  f.beforeAccept(() => "STALE_SUBMISSION");
+  await f.tick();
+  await f.tick();
+  assert.equal(f.calls.filter(([command]) => command === "accept").length, 1);
+  assert.equal(f.integrationAttempts(), 1);
+
+  for (let i = 0; i < 3; i++) {
+    task.revision++;
+    await f.tick();
+    assert.equal(f.calls.filter(([command]) => command === "accept").length, i + 2);
+    assert.equal(f.integrationAttempts(), 1);
+  }
+
+  task.revision++;
+  f.beforeAccept(() => {});
+  await f.tick();
+  assert.deepEqual(f.accepted, ["T-0001"]);
+  assert.equal(f.integrationAttempts(), 0);
 });
 
 test("automatic acceptance retries a busy review read on the next dispatch pass", async () => {
