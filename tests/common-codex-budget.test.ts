@@ -164,6 +164,162 @@ test("every session is verified against its board journal before opening an arch
   assert.equal(budget.get(at)?.reason, undefined);
 });
 
+test("the rollout prefix limit does not treat a truncated line as corruption", async t => {
+  const root = mkdtempSync(join(tmpdir(), "common-codex-prefix-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const at = new Date(2026, 10, 29, 10).getTime();
+  const id = "01900000-0000-7000-8000-000000000001";
+  const path = join(root, "rollout.jsonl");
+  const header = JSON.stringify({ type: "session_meta", payload: { id } }) + "\r\n";
+  const padding = '{"type":"event_msg","payload":{"text":"';
+  const prefixLength = 2 * 1024 * 1024;
+  const line = padding + "a".repeat(prefixLength - Buffer.byteLength(header + padding) - 1) + 'я"}}';
+  const issues: unknown[] = [];
+  const scan = () => discoverBudgetBoards(
+    at,
+    async archived => ({ data: archived ? [] : [{ id, cwd: root, updatedAt: at / 1_000, path }] }),
+    () => false,
+    () => assert.fail("An unrelated chat cannot register a board"),
+    issue => issues.push(issue.error),
+  );
+
+  writeFileSync(path, header + line);
+  assert.equal(await scan(), true);
+  const firstUserInput = JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Unrelated chat" } });
+  writeFileSync(path, header + firstUserInput + "\nmalformed\n");
+  assert.equal(await scan(), true);
+  writeFileSync(path, header + padding + "x".repeat(4 * prefixLength) + '"}}\n');
+  assert.equal(await scan(), true);
+  writeFileSync(path, JSON.stringify({ type: "session_meta", payload: { id, text: "x".repeat(2 * prefixLength) } }));
+  assert.equal(await scan(), true);
+  writeFileSync(path, header + '{"type":"event_msg"}');
+  assert.equal(await scan(), true);
+  assert.deepEqual(issues, []);
+  writeFileSync(path, header + '{"type":');
+  assert.equal(await scan(), false);
+  writeFileSync(path, header + 'malformed\n' + line);
+  assert.equal(await scan(), false);
+  writeFileSync(path, header.replace(id, id.replace(/1$/, "2")) + line);
+  assert.equal(await scan(), false);
+  assert.match(String(issues.at(-1)), /does not match the indexed thread/);
+});
+
+test("rollout ownership resolves a failed working-directory journal lookup", async t => {
+  const root = mkdtempSync(join(tmpdir(), "common-codex-ownership-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cwdBoard = join(root, "working-directory-board");
+  const owner = join(root, "owner");
+  const cwd = join(cwdBoard, "work");
+  for (const board of [cwdBoard, owner]) {
+    mkdirSync(join(board, ".tasks", "codex-daily-usage"), { recursive: true });
+    writeFileSync(join(board, ".tasks", "board.json"), "{}");
+  }
+  mkdirSync(cwd);
+  const at = new Date(2026, 10, 29, 10).getTime();
+  const id = "01900000-0000-7000-8000-000000000001";
+  assert.ok(recordCodexDailyUsage(owner, "executor", terminalReport(id, "owner-turn", at, 25)));
+  const journal = join(cwdBoard, ".tasks", "codex-daily-usage", "2026-11-29.json");
+  const path = join(root, "rollout.jsonl");
+  const header = JSON.stringify({ type: "session_meta", payload: { id } });
+  const prompt = (board: string) =>
+    "Выполни задачу AI Taskboard T-0001 в назначенной рабочей папке.\nКорень доски: " + board + "\n";
+  const registered: string[] = [];
+  const issues: Array<{ project?: string; error: unknown }> = [];
+  function scan(message?: string) {
+    registered.length = 0;
+    issues.length = 0;
+    const hasInput = message !== undefined;
+    if (hasInput) {
+      const user = JSON.stringify({ type: "event_msg", payload: { type: "user_message", message } });
+      writeFileSync(path, header + "\n" + user);
+    }
+    return discoverBudgetBoards(
+      at,
+      async archived => ({ data: archived ? [] : [{ id, cwd, updatedAt: at / 1_000, path: hasInput ? path : undefined }] }),
+      (board, threadId) => new BoardCodexUsage(board).hasRecordedThread(threadId, at),
+      board => registered.push(board),
+      issue => issues.push(issue),
+    );
+  }
+  for (const [contents, diagnostic] of [
+    ["broken", /Invalid JSON/],
+    [JSON.stringify({ version: 99, charges: {} }), /Unsupported Codex usage journal format/],
+  ] as const) {
+    writeFileSync(journal, contents);
+    assert.equal(await scan("Ordinary chat in the board directory"), true);
+    assert.deepEqual(registered, []);
+    assert.equal(issues.at(0), undefined);
+    assert.equal(await scan(prompt(owner)), true);
+    assert.deepEqual(registered, [owner]);
+    assert.equal(issues.at(0), undefined);
+    assert.equal(await scan(prompt(cwdBoard)), false);
+    assert.equal(issues.length, 1);
+    assert.equal(issues[0].project, cwdBoard);
+    assert.match(String(issues[0].error), diagnostic);
+    assert.equal(await scan(), false);
+    assert.match(String(issues[0].error), diagnostic);
+  }
+});
+
+test("an unverified charge keeps import pending without losing or duplicating confirmed charges", async t => {
+  const root = mkdtempSync(join(tmpdir(), "common-codex-unverified-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const board = join(root, "board");
+  mkdirSync(join(board, ".tasks"), { recursive: true });
+  writeFileSync(join(board, ".tasks", "board.json"), "{}");
+  const at = new Date(2026, 10, 29, 10).getTime();
+  const id = "01900000-0000-7000-8000-000000000001";
+  const old = terminalReport(id, "old", at, 30);
+  const unchecked = terminalReport(id, "unchecked", at, 40);
+  const [record] = unchecked.records;
+  assert.ok(recordCodexDailyUsage(board, "executor", old));
+  assert.ok(recordCodexDailyUsage(board, "executor", {
+    ...unchecked,
+    records: [{ ...record, incomplete: true, dailyTokensExcludeCache: undefined }],
+  }));
+  const journal = join(board, ".tasks", "codex-daily-usage", "2026-11-29.json");
+  const oldEntries = JSON.parse(readFileSync(journal, "utf8"));
+  const oldKey = JSON.stringify([id, "old"]);
+  delete oldEntries[oldKey].excludesCache;
+  writeFileSync(journal, JSON.stringify(oldEntries));
+  const usage = (project: string) => new BoardCodexUsage(project);
+  const config = join(root, "codex-common-budget.json");
+  let budget = new CommonCodexBudget(root, usage);
+  budget.setLimit(100, at);
+  const issues: Array<{ project?: string; threadId: string; error: unknown }> = [];
+  async function importOnce() {
+    const complete = await discoverBudgetBoards(
+      at,
+      async archived => ({ data: archived ? [] : [{ id, cwd: board, updatedAt: at / 1_000 }] }),
+      (project, threadId) => usage(project).hasRecordedThread(threadId, at),
+      project => budget.register([project]),
+      issue => issues.push(issue),
+    );
+    if (complete) budget.finishLegacyImport();
+    return complete;
+  }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    assert.equal(await importOnce(), false);
+    assert.equal(issues.at(-1)?.project, board);
+    assert.equal(issues.at(-1)?.threadId, id);
+    assert.match(String(issues.at(-1)?.error), /Cannot verify.*unchecked.*2026-11-29\.json/);
+    const saved = JSON.parse(readFileSync(config, "utf8"));
+    assert.equal(saved.legacyImported, undefined);
+    assert.deepEqual(saved.projects, [board]);
+    budget = new CommonCodexBudget(root, usage);
+    assert.equal(budget.get(at)?.spent, 30);
+    assert.equal(budget.get(at)?.reason, "unavailable");
+  }
+  assert.ok(recordCodexDailyUsage(board, "executor", { ...unchecked, sequence: 2 }));
+  assert.equal(await importOnce(), true);
+  assert.equal(await importOnce(), true);
+  budget = new CommonCodexBudget(root, usage);
+  assert.equal(budget.needsLegacyImport, false);
+  assert.equal(budget.get(at)?.remaining, 30);
+  assert.equal(budget.get(at)?.spent, 70);
+  assert.equal(budget.get(at)?.reason, undefined);
+});
+
 test("external executor directories import only verified board charges and retry isolated journal failures", async t => {
   const root = mkdtempSync(join(tmpdir(), "common-codex-external-work-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -192,7 +348,7 @@ test("external executor directories import only verified board charges and retry
       ? { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: prompt }] } }
       : { type: "event_msg", payload: { type: "user_message", message: prompt } };
     const records = [{ type: "session_meta", payload: { id, cwd } }, message];
-    writeFileSync(path, records.map(record => JSON.stringify(record)).join("\n") + "\n");
+    writeFileSync(path, records.map(record => JSON.stringify(record)).join("\n"));
     return { id, cwd, path, updatedAt: at / 1_000 };
   }
   const threads = [
@@ -211,13 +367,33 @@ test("external executor directories import only verified board charges and retry
   budget.setLimit(100, at);
   assert.equal(budget.get(at)?.reason, "unavailable");
   const calls: string[] = [];
+  const issues: Array<{ project?: string; threadId: string; error: unknown }> = [];
   function attempt() {
     return discoverBudgetBoards(at, async archived => ({ data: archived ? threads : [] }), (board, id) => {
       calls.push(id);
       return usage(board).hasRecordedThread(id, at);
-    }, board => budget.register([board]));
+    }, board => budget.register([board]), issue => issues.push(issue));
   }
   assert.equal(await attempt(), false);
+  assert.equal(issues.at(-1)?.project, broken);
+  assert.equal(issues.at(-1)?.threadId, brokenId);
+  assert.match(String(issues.at(-1)?.error), /Invalid JSON in .*2026-11-29\.json/);
+  writeFileSync(journal, JSON.stringify({ version: 99, charges: {} }));
+  assert.equal(await attempt(), false);
+  assert.equal(issues.at(-1)?.project, broken);
+  assert.equal(issues.at(-1)?.threadId, brokenId);
+  assert.match(String(issues.at(-1)?.error), /Unsupported Codex usage journal format in .*2026-11-29\.json/);
+  const charge = Object.values(JSON.parse(saved.toString("utf8")))[0];
+  for (const key of ["turn-1", JSON.stringify([brokenId, 1]), JSON.stringify([brokenId, "turn", "extra"]),
+    JSON.stringify([brokenId, "turn"]).replace(",", ", ")]) {
+    const issueCount = issues.length;
+    writeFileSync(journal, JSON.stringify({ [key]: charge }));
+    assert.equal(await attempt(), false, key);
+    assert.equal(issues.length, issueCount + 1);
+    assert.equal(issues.at(-1)?.project, broken);
+    assert.equal(issues.at(-1)?.threadId, brokenId);
+    assert.match(String(issues.at(-1)?.error), /Unsupported Codex usage journal format in .*2026-11-29\.json/);
+  }
   assert.deepEqual(JSON.parse(readFileSync(config, "utf8")).projects, [healthy]);
   assert.equal(budget.get(at)?.spent, 20);
   assert.equal(budget.get(at)?.reason, "unavailable");
@@ -265,6 +441,39 @@ test("an unreadable journal cannot clear the shared restriction, and a broken pr
   local.observe({ threadId: "thread", turnId: "turn", tokens: 29, observedAt: at }, brokenBudget.eventTime(at));
   assert.equal(local.get(35, at).remaining, 6);
   assert.equal(local.flush(), true);
+});
+
+test("registering another board reads only its journal until the budget window changes", t => {
+  const root = mkdtempSync(join(tmpdir(), "common-codex-register-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const at = new Date(2026, 10, 29, 10).getTime();
+  const projects = Array.from({ length: 40 }, (_, i) => join(root, `known-${i}`));
+  const added = join(root, "added");
+  const reads: string[] = [];
+  const budget = new CommonCodexBudget(root, project => {
+    reads.push(project);
+    return new BoardCodexUsage(project);
+  });
+  const record = (project: string, tokens: number) => {
+    mkdirSync(join(project, ".tasks"), { recursive: true });
+    recordCodexDailyUsage(project, "manager", terminalReport("thread", "turn", at, tokens));
+  };
+  record(projects[0], 12);
+  record(added, 8);
+  budget.register(projects);
+  budget.setLimit(100, at);
+  budget.finishLegacyImport();
+  assert.equal(budget.get(at)?.spent, 12);
+
+  reads.length = 0;
+  budget.register([added, added]);
+  assert.equal(budget.get(at)?.spent, 20);
+  assert.equal(reads.length, 1, "journal reads after registration");
+  assert.equal(reads[0], added);
+
+  reads.length = 0;
+  assert.equal(budget.get(at + 24 * 60 * 60_000)?.spent, 0);
+  assert.deepEqual(reads, [...projects, added]);
 });
 
 test("terminal-only and reconciled charges use delivery order at a same-millisecond cutoff", t => {

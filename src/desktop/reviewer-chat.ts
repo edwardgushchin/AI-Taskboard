@@ -25,6 +25,10 @@ function historyPath(project: string, id: string) {
   return join(project, ".tasks", "reviewer-chat", id);
 }
 
+export function hasActiveReviewerChat(project: string, id: string) {
+  return active.has(historyPath(project, id));
+}
+
 export function reviewerActivity(project: string, id: string) {
   const attempt = [...(active.get(historyPath(project, id))?.values() ?? [])].at(-1);
   const item = attempt?.items.findLast(entry => !entry.stageChild && entry.status === "inProgress");

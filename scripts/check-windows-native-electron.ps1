@@ -91,8 +91,6 @@ function Test-Foreground([string] $Name, [string] $Entry) {
 }
 
 $electronPackage = Join-Path (Get-Location).Path 'node_modules/electron'
-$electronInstall = (Get-Content -LiteralPath (Join-Path $electronPackage 'path.txt') -Raw).Trim()
-$electron = (Get-Item -LiteralPath (Join-Path $electronPackage "dist/$electronInstall")).FullName
 $evidence = [ordered] @{
     date = [DateTime]::UtcNow.ToString('o')
     sha = (git rev-parse HEAD)
@@ -106,6 +104,13 @@ $evidence = [ordered] @{
 }
 $scratch = [IO.Directory]::CreateTempSubdirectory('ai-taskboard-native-').FullName
 try {
+    # The first import can download Electron and write progress to stdout.
+    $pathFile = Join-Path $scratch 'electron-executable.txt'
+    node -e "require('node:fs').writeFileSync(process.argv[1], require('electron'))" $pathFile
+    if ($LASTEXITCODE -ne 0) {
+        throw "Electron initialization exited with code $LASTEXITCODE."
+    }
+    $electron = (Get-Item -LiteralPath (Get-Content -LiteralPath $pathFile -Raw)).FullName
     $inputDesktop = [NativeElectronDesktop]::OpenInputDesktop(0, $false, 1)
     if ($inputDesktop -eq [IntPtr]::Zero) {
         throw [ComponentModel.Win32Exception]::new()

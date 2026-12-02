@@ -7,6 +7,8 @@ import type { BoardLocation } from "../cli/storage.ts";
 import type { AgentLimits, RunActivity, Task } from "../cli/model.ts";
 import type { PendingLimitChange } from "../cli/settings-notices.ts";
 import type { BoardActivity } from "./codex-chat.ts";
+import { rolloutStamp } from "./codex-queued-turn.ts";
+import type { RolloutEvidence, TurnReference } from "./codex-queued-turn.ts";
 
 const context = new AsyncLocalStorage<string>();
 
@@ -24,9 +26,10 @@ export interface RuntimeEntry {
   pendingLimits?: PendingLimitChange[];
   revision?: number;
   linkedThread?: { revision: number; codexThreadId: string };
-  turnRequest?: { threadId: string; clientId: string; turnId?: string };
+  turnRequest?: TurnReference;
   turnDispatched?: boolean;
   confirmPreviousTurn?: true;
+  turnRecovery?: { attempts: number; notBefore: number; reason?: string; rollout?: RolloutEvidence };
   stoppedTurn?: true;
   restart?: { threadId: string; cwd: string };
   routingRetryAt?: number;
@@ -133,6 +136,7 @@ function queueRestart(entries: RuntimeEntry[], slot: RuntimeEntry, limit?: "quot
       delete queue.turnRequest;
       delete queue.turnDispatched;
       delete queue.confirmPreviousTurn;
+      delete queue.turnRecovery;
     }
     return;
   }
@@ -140,6 +144,7 @@ function queueRestart(entries: RuntimeEntry[], slot: RuntimeEntry, limit?: "quot
   const turnRequest = slot.turnRequest ?? saved;
   if (turnRequest) {
     queue.restart ??= restart;
+    if (saved?.clientId !== turnRequest.clientId) delete queue.turnRecovery;
     queue.turnRequest = saved?.clientId === turnRequest.clientId && saved.turnId ? saved : turnRequest;
     queue.turnDispatched = true;
     queue.confirmPreviousTurn = true;
@@ -237,7 +242,21 @@ export function runtimeTransaction<T>(project: string, action: (entries: Runtime
 
 export function runtimeEntries(project: string) {
   // Atomic replacement gives readers a complete snapshot without waiting for writers.
-  return liveEntries(readEntries(join(runtimeLocation(project).directory, "runtime.json")));
+  try {
+    const local = join(project, ".tasks");
+    const snapshot = join(local, "runtime.json");
+    if (exists(snapshot)) {
+      // An open board can temporarily lose its index while its runtime is intact.
+      // Read the local snapshot without rediscovering Git from the caller's thread.
+      directory(local);
+      return liveEntries(readEntries(snapshot));
+    }
+    return liveEntries(readEntries(join(runtimeLocation(project).directory, "runtime.json")));
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR" || code === "EACCES" || code === "EPERM") return [];
+    throw error;
+  }
 }
 
 export type DeferredExecutor = Pick<RuntimeEntry,
@@ -375,7 +394,77 @@ export function prepareQueuedTurn(project: string, task: QueuedTask, threadId: s
 export function recordQueuedTurn(project: string, task: string, clientId: string, turnId: string) {
   runtimeTransaction(project, entries => {
     const entry = entries.find(entry => entry.kind === "queue" && entry.task === task);
-    if (entry?.turnRequest?.clientId === clientId) entry.turnRequest.turnId = turnId;
+    if (entry?.turnRequest?.clientId === clientId && !entry.turnRequest.turnId) {
+      entry.turnRequest.turnId = turnId;
+      delete entry.turnRecovery;
+    }
+  });
+}
+
+const recoveryDelays = [15_000, 60_000, 300_000];
+
+export function turnRecoveryExhausted(entry: RuntimeEntry) {
+  return (entry.turnRecovery?.attempts ?? 0) > recoveryDelays.length;
+}
+
+function rolloutChanged(evidence: RolloutEvidence | undefined) {
+  if (!evidence) return false;
+  try {
+    const stamp = rolloutStamp(evidence.path);
+    return stamp !== undefined && stamp !== evidence.stamp;
+  } catch {
+    return false;
+  }
+}
+
+export function turnRecoveryDue(entry: RuntimeEntry, now: number) {
+  return !entry.turnRecovery || (!turnRecoveryExhausted(entry) && entry.turnRecovery.notBefore <= now) ||
+    rolloutChanged(entry.turnRecovery.rollout);
+}
+
+function recoveryEntry(entries: RuntimeEntry[], slotId: string | undefined, task: QueuedTask, reference?: TurnReference) {
+  const slot = entries.find(entry => entry.id === slotId && entry.kind === "slot" && entry.task === task.id &&
+    entry.owner === process.pid && !entry.launchStopped);
+  if (!slot) return;
+  return entries.find(entry => matchesQueuedExecutor(entry, task) && (entry.confirmPreviousTurn || entry.turnDispatched) &&
+    entry.turnRequest?.clientId === reference?.clientId && entry.turnRequest?.threadId === reference?.threadId &&
+    entry.turnRequest?.turnId === reference?.turnId);
+}
+
+export function beginTurnRecovery(project: string, slotId: string | undefined, task: QueuedTask,
+  reference: TurnReference | undefined, manual: boolean, now = Date.now()) {
+  return runtimeTransaction(project, entries => {
+    const entry = recoveryEntry(entries, slotId, task, reference);
+    if (!entry || (!manual && !turnRecoveryDue(entry, now))) return false;
+    const previous = entry.turnRecovery;
+    const attempts = rolloutChanged(previous?.rollout) ? 1 :
+      Math.min((previous?.attempts ?? 0) + 1, recoveryDelays.length + 1);
+    entry.turnRecovery = { ...previous, attempts, notBefore: now + (recoveryDelays[attempts - 1] ?? 0) };
+    return true;
+  });
+}
+
+export function recordTurnRecoveryFailure(project: string, slotId: string | undefined, task: QueuedTask,
+  reference: TurnReference | undefined, reason: string, rollout?: RolloutEvidence) {
+  return runtimeTransaction(project, entries => {
+    const entry = recoveryEntry(entries, slotId, task, reference);
+    if (!entry?.turnRecovery) return false;
+    entry.turnRecovery.reason = reason;
+    if (rollout) entry.turnRecovery.rollout = rollout;
+    return true;
+  });
+}
+
+export function settleCrashedExecutorTurn(project: string, slotId: string | undefined, task: QueuedTask,
+  reference: TurnReference) {
+  return runtimeTransaction(project, entries => {
+    const entry = recoveryEntry(entries, slotId, task, reference);
+    if (!entry?.restart || entry.restart.threadId !== reference.threadId || !reference.turnId) return false;
+    delete entry.turnRequest;
+    delete entry.turnDispatched;
+    delete entry.confirmPreviousTurn;
+    delete entry.turnRecovery;
+    return true;
   });
 }
 

@@ -5,6 +5,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSy
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { setTimeout as wait } from "node:timers/promises";
 import { test } from "node:test";
 import type { Task } from "../src/cli/model.ts";
@@ -95,6 +96,81 @@ test("CLI handles EMFILE and ENFILE from a child without stdio", async t => {
     });
   }
   assert.equal(mock.mock.callCount(), 2);
+});
+
+test("a compact list returns a complete reply while its process is still closing", async t => {
+  const child = new childProcess.ChildProcess();
+  const stdout = new PassThrough();
+  child.stdout = stdout;
+  const mock = t.mock.method(childProcess, "spawn", () => child);
+  syncBuiltinESMExports();
+  t.after(() => {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  });
+
+  let settled = false;
+  const reply = callCli(process.cwd(), ["list", "--compact"]).then(result => {
+    settled = true;
+    return result;
+  });
+  try {
+    stdout.write('{"ok":true,"data":');
+    await wait(0);
+    assert.equal(settled, false);
+    stdout.write('{"cards":[]}}\n');
+    await wait(0);
+    assert.equal(settled, true);
+    assert.deepEqual(await reply, { ok: true, data: { cards: [] } });
+  } finally {
+    child.emit("close", 0, null);
+    stdout.end();
+  }
+});
+
+test("CLI still checks process closure for a malformed compact reply and for mutations", async t => {
+  let child: childProcess.ChildProcess;
+  let stdout: PassThrough;
+  const mock = t.mock.method(childProcess, "spawn", () => {
+    child = new childProcess.ChildProcess();
+    stdout = new PassThrough();
+    child.stdout = stdout;
+    return child;
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  });
+
+  const valid = { ok: true, data: { cards: [] } };
+  const cases = [
+    { args: ["list", "--compact"], line: '{"ok":true,}\n', expected: undefined },
+    { args: ["list", "--compact"], line: JSON.stringify(valid), expected: valid },
+    { args: ["init", "--compact"], line: JSON.stringify(valid) + "\n", expected: valid },
+  ];
+  for (const { args, line, expected } of cases) {
+    let settled = false;
+    const reply = callCli(process.cwd(), args).then(result => {
+      settled = true;
+      return result;
+    });
+    try {
+      stdout!.write(line);
+      await wait(0);
+      assert.equal(settled, false);
+    } finally {
+      child!.emit("close", expected ? 0 : 1, null);
+      stdout!.end();
+    }
+    const result = await reply;
+    if (expected) {
+      assert.deepEqual(result, expected);
+    } else {
+      assert.ok(!result.ok);
+      assert.equal(result.error.code, "CLI_UNAVAILABLE");
+    }
+  }
 });
 
 test("token reports survive bounded retries and replay once after reopening the queue", async t => {

@@ -22,6 +22,7 @@ import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { boardReviewMode, taskReviewMode, taskReviewModeVersion, codexThreadPattern, defaultBoardAgents, hexTagColor, maxAttachmentBytes, reviewVerifier, TaskboardError, taskIdPattern, reviewsAcceptanceRepair, usesIndependentReviewer } from "../src/cli/model.ts";
 import { managerInbox, matchesDraftDependency, needsManagerAttention } from "../src/cli/task-messages.ts";
+import { reviewSkillActionIssue } from "../src/cli/expert-team.ts";
 import { usageKey } from "../src/cli/token-usage.ts";
 import type { RunActivity, Task } from "../src/cli/model.ts";
 import type { ChatSettings } from "../src/cli/model.ts";
@@ -33,11 +34,14 @@ import { readReviewReports, saveReviewReports } from "../src/desktop/review-hist
 import { reviewerActivity, withReviewerChat } from "../src/desktop/reviewer-chat.ts";
 import {
   completedManagerAnswer, goalActivityItems, goalMessages, hasGoalHistory, hasManagerMessage, managerChatItems, managerHistoryFile, managerUnread, managerUnreadSnapshot, managerWorkItems,
-  normalizeManagerUnread, readDialogueReference, readManagerHistory, readManagerMessages, readManagerProviderHistory,
+  readDialogueReference, readManagerHistory, readManagerProviderHistory,
   readManagerRecovery, readManagerView, saveManagerHistory, sendGoalMessage, stopManagerRecovery,
 } from "../src/desktop/manager-history.ts";
 import { backgroundDialogueHistory, backgroundGoalHistory } from "../src/desktop/goal-history-background.ts";
+import { backgroundManagerUnread } from "../src/desktop/manager-unread-background.ts";
 import { goalActionTools, runGoalAction } from "../src/desktop/goal-actions.ts";
+import { appendRuleTool, goalChatTools, goalWorkTools, managerRequestContext, managerRequestInstructions,
+  migrateRulesTool } from "../src/desktop/manager-request-context.ts";
 import { russianWriting } from "../src/desktop/russian-writing.ts";
 import { autoQueueSettings, earliestOpenRelease, releaseWait, updateAutoQueue } from "../src/cli/auto-queue.ts";
 import { launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
@@ -51,7 +55,7 @@ import { githubReadTool } from "../src/desktop/github-read.ts";
 import { ApplicationUpdates, applicationUpdateTools } from "../src/desktop/installation-updates.ts";
 import { expertActions, expertCommands, leadInstructions, phaseStageReporter } from "../src/desktop/expert-tools.ts";
 import { executorFullAccess, managerAccess, setTaskExecutorAccess } from "../src/desktop/codex.ts";
-import { CodexQuotaExceeded, dailyBudgetInterruption } from "../src/desktop/codex-rpc.ts";
+import { CodexQuotaExceeded, dailyBudgetInterruption, ProjectClosed } from "../src/desktop/codex-rpc.ts";
 import { routingRetryDelayMs } from "../src/desktop/codex-routing-retry.ts";
 import { saveManagerImage } from "../src/desktop/manager-images.ts";
 import { boardIsVisible, OwnerNotifications, windowsOwnerToast } from "../src/desktop/owner-notifications.ts";
@@ -79,6 +83,7 @@ const handlerDependencies = [
   "let quitPending =", "function ownerNotificationStore(", "function publishOwnerNotifications(",
   "function showOwnerNotification(", "async function openOwnerNotice(", "function showWindow(",
   "function quotaFailure(", "function queuedQuotaFailure(",
+  "function resumeWaitingBoardGoal(",
 ];
 const handlerSource = stripTypeScriptTypes(main.statements.map(node => node.getText(main)).filter(text =>
   handlerDependencies.some(prefix => text.startsWith(prefix)) ||
@@ -128,9 +133,11 @@ function fixture(t: TestContext) {
   );
   type RunAction = (name: string, args: unknown, toolSignal?: AbortSignal) => Promise<any>;
   type GoalControl = (action: BoardGoalAction) => Promise<BoardGoal | null>;
+  type TerminalGoalTurn = { id: string; status: "completed" | "interrupted" | "failed" };
   type GoalRequest = { objective?: string; resume?: boolean; accepted: () => void; delivered: (id: string) => void; controls: (control: GoalControl) => void;
     update: (goal: BoardGoal | null) => void; activity: (items: RunActivity[]) => void; settings?: ChatSettings | null;
-    enableNotifications: (steer?: (text: string, images: string[]) => Promise<void>) => void; endTurn: () => void;
+    enableNotifications: (steer?: (text: string, images: string[]) => Promise<void>) => void; endTurn: (turn?: TerminalGoalTurn) => void;
+    resumeExpectedObjective?: string;
     finishTurn?: () => boolean;
     acceptTurn?: (thread: string, turn: string) => void; retrying?: (reason: string) => void;
     role?: string; access?: ManagerAccess; confirmApproval?: (details: string) => Promise<boolean> };
@@ -176,11 +183,12 @@ function fixture(t: TestContext) {
     prepare: async () => ({ start: async () => {}, cancel: async () => {} }),
   });
   let quotaPaused = false;
-  const runtime = runInNewContext(handlerSource + "\n({ frame, scheduleAutoReview, boardRequests, boardWorkRequests, backgroundManagerRequests, acceptanceWork, managerQuestion, runBoardRequest, scheduleRecurringTasks })", {
+  const operations = new Set<AbortController>();
+  const runtime = runInNewContext(handlerSource + "\n({ frame, scheduleAutoReview, boardRequests, boardWorkRequests, backgroundManagerRequests, acceptanceWork, managerQuestion, runBoardRequest, scheduleRecurringTasks, resumeWaitingBoardGoal })", {
     get quotaWait() { return quotaPaused ? {} : undefined; },
     boardBudgetFailure: () => undefined, boardCodexBudget: () => undefined, commonCodexBalance: () => undefined,
     saveDailyUsage: () => {},
-    CodexQuotaExceeded, CodexResponseTimeout, dailyBudgetInterruption, routingRetryDelayMs,
+    CodexQuotaExceeded, CodexResponseTimeout, dailyBudgetInterruption, ProjectClosed, routingRetryDelayMs,
     usageWriter: (_project: string, write: UsageWriter) => write,
     quotaInterruption: new Error("Fixture quota pause"), refreshQuota: async () => [],
     currentActiveGoal: activeManagerGoal, currentManagerGoal: managerGoalState, managerGoalBinding,
@@ -196,11 +204,12 @@ function fixture(t: TestContext) {
     autoReviewInstructions, autoReviewReadTools, autoReviewTaskTools, manualReviewInstructions, boardReviewMode, taskReviewMode, taskReviewModeVersion,
     boardReviewModeTool, reviewModeCardReply, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
     reviewModeReplyTarget, setReviewModeFromChat,
-    reviewsAcceptanceRepair, usesIndependentReviewer, defaultBoardAgents, reviewVerifier, reviewReportProblem,
+    reviewsAcceptanceRepair, usesIndependentReviewer, defaultBoardAgents, reviewVerifier, reviewReportProblem, reviewSkillActionIssue,
     existsSync, storageDirectory, readdirSync, rmSync, hash, randomUUID, readJson, writeJson, saveReviewReports, withReviewerChat, reviewerActivity,
     backgroundDialogueHistory, backgroundGoalHistory, completedManagerAnswer, goalActivityItems, goalMessages, hasGoalHistory, hasManagerMessage, managerChatItems, managerHistoryFile, managerUnread, managerUnreadSnapshot,
-    managerWorkItems, readDialogueReference, readManagerHistory, readManagerMessages, readManagerProviderHistory, readManagerRecovery, readManagerView,
+    managerWorkItems, readDialogueReference, readManagerHistory, readManagerProviderHistory, readManagerRecovery, readManagerView,
     saveManagerHistory, sendGoalMessage, goalActionTools, runGoalAction,
+    appendRuleTool, goalChatTools, goalWorkTools, managerRequestContext, managerRequestInstructions, migrateRulesTool,
     readManagerTurn: async (_profile: string, _project: string, reference: { turnId?: string }) => {
       managerTurnReads.push(reference.turnId ?? "");
       return !savedTurnId || savedTurnId === reference.turnId ? savedTurn : undefined;
@@ -209,7 +218,7 @@ function fixture(t: TestContext) {
     notifyRunChange() {},
     rememberTaskCodexThread, matchesDraftDependency, matchesQueuedExecutor, pendingReviewApprovals,
     migrateBoardProjectRules, locateBoard, withProjectRulesLock, recentBoardNames: new Map(),
-    saveManagerImage, normalizeManagerUnread, stopManagerRecovery, collectProjectUsage: async () => {},
+    saveManagerImage, backgroundManagerUnread, stopManagerRecovery, collectProjectUsage: async () => {},
     usageKey,
     tokenUsageQueue: () => ({
       enqueue: (cwd: string, id: string, report: unknown) => callCli(cwd, ["token-usage", id], report),
@@ -285,7 +294,11 @@ function fixture(t: TestContext) {
       return result.ok ? { ok: true, data: result.data.task } : result;
     },
     tmpdir: () => folder, stateOf: () => ({ project, board: { project, settings: {} } }), app: { getPath: () => folder }, cliFailure, t: (key: string, parameters = {}) => localization.text(key, parameters, "en"), localization,
-    beginOperation: () => ({ controller: new AbortController(), finish() {} }),
+    beginOperation: () => {
+      const controller = new AbortController();
+      operations.add(controller);
+      return { controller, finish: () => operations.delete(controller) };
+    },
     ipcMain: { handle: (name: string, callback: (...args: unknown[]) => Promise<any>) => { handlers.set(name, callback); } },
     replyToBoard: async (_profile: string, cwd: string, prompt: string, images: string[], action: RunAction,
       _tools: unknown, instructions: string, _signal: AbortSignal,
@@ -293,7 +306,8 @@ function fixture(t: TestContext) {
         role?: "manager" | "reviewer"; separateTurn?: boolean; readOnly?: boolean; recovery?: boolean;
         access?: ManagerAccess; confirmApproval?: (details: string) => Promise<boolean>;
         onTurnAccepted?: (thread: string, turn: string) => void; onProviderRetry?: (reason: string) => void;
-        onWaiting: (waiting: boolean) => void; onTurnEnded: () => void; goal?: string; resumeGoal?: boolean; onGoalSet: () => void;
+        onWaiting: (waiting: boolean) => void; onTurnEnded: (turn?: TerminalGoalTurn) => void;
+        goal?: string; resumeGoal?: boolean; resumeExpectedObjective?: string; onGoalSet: () => void;
         finishGoalTurn?: () => boolean;
         onControl: (control: { steer: (text: string, images: string[], id?: string) => Promise<void>; interrupt: () => Promise<void> }) => void;
         onMessage: (id: string) => void; onActivity: (items: RunActivity[]) => void;
@@ -377,6 +391,7 @@ function fixture(t: TestContext) {
             return updated;
           }), update: session.onGoal, activity: session.onActivity,
           role: session.role, settings: session.settings, endTurn: session.onTurnEnded, access: session.access,
+          resumeExpectedObjective: session.resumeExpectedObjective,
           confirmApproval: session.confirmApproval, finishTurn: session.finishGoalTurn,
           acceptTurn: session.onTurnAccepted, retrying: session.onProviderRetry,
           enableNotifications: steer => session.onControl({
@@ -473,6 +488,15 @@ function fixture(t: TestContext) {
     resume: (objective: string, reply: Reply) => {
       respond = reply;
       return handlers.get("board:goal")!({ sender }, "resume", objective);
+    },
+    interruptForClose: () => {
+      for (const controller of operations) controller.abort(new ProjectClosed("The project was closed."));
+    },
+    recoverGoal: (reply: Reply) => {
+      respond = reply;
+      const window = { isDestroyed: () => false, webContents: sender };
+      const board = { project, settings: readBoardSettings(runtimeLocation(project)), tasks: [] };
+      runtime.resumeWaitingBoardGoal({ board, tabs: new Set([{ window }]) });
     },
     stop: () => handlers.get("board:stopOrchestrator")!({ sender }),
     history: (cursor?: string, view?: string) => handlers.get("board:history")!({ sender }, project, cursor, view),
@@ -773,6 +797,18 @@ test("a goal controls the persistent automatic queue and receives live board cha
   const saved = (await f.cli(["auto-queue"])).data;
   assert.equal(saved.paused, true);
   assert.deepEqual(saved.order, [second.id, first.id]);
+  const third = (await f.cli(["create"], plannedDraft({ title: "Third slice", criteria: ["Third result"] }))).data;
+  assert.equal((await f.cli(["approve", third.id])).ok, true);
+  const order = [...saved.order, third.id];
+  const extended = await f.cli(["auto-queue"], { revision: saved.revision, order });
+  assert.equal(extended.ok, true, JSON.stringify(extended));
+  assert.deepEqual(extended.data.order, order);
+  assert.deepEqual(extended.data.held, [first.id]);
+  assert.equal((await f.cli(["auto-queue"], { revision: saved.revision, order })).error.code, "REVISION_CONFLICT");
+  assert.equal((await f.cli(["auto-queue"], { revision: extended.data.revision, hold: [second.id] })).error.code, "INVALID_TRANSITION");
+  const trimmed = await f.cli(["auto-queue"], { revision: extended.data.revision, order: [first.id, third.id] });
+  assert.equal(trimmed.ok, true, JSON.stringify(trimmed));
+  assert.equal((await f.cli(["auto-queue"], { revision: trimmed.data.revision, order })).error.code, "INVALID_TRANSITION");
   const before = notifications.length;
   await f.pushBoard(); await wait(400);
   assert.equal(notifications.length, before, "the completed turn removes its live subscription");
@@ -867,7 +903,7 @@ test("acceptance of a converted queue hold dispatches once when a slot opens", {
         const watch = { board, tabs: new Set(windows.map(window => ({ window }))), reviewerRuns: new Map() };
         const runtime = runInNewContext(dispatcherSource + "\n({ scheduleAutoBoard, autoBoards })", {
           quotaWait: undefined, boardBudgetFailure: () => undefined, applicationUpdates: { installing: false }, closingProjects: new Set(),
-          subscriptions: new Map([[f.project, watch]]), isManual, taskReviewMode, usesIndependentReviewer,
+          subscriptions: new Map([[f.project, watch]]), isManual, taskReviewMode, usesIndependentReviewer, reviewSkillActionIssue,
           launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals, matchesQueuedExecutor,
           agentSlots: slots, projectIdentity: (project: string) => project,
           currentActiveGoal: activeManagerGoal, readBoardThread: () => goalId ? { id: goalId } : undefined,
@@ -966,7 +1002,7 @@ test("release dispatch rechecks the queue and milestone under the start lock", {
   const watch = { board: await cli(["list", "--compact"]), tabs: new Set(windows), reviewerRuns: new Map() };
   const runtime = runInNewContext(dispatcherSource + "\n({ scheduleAutoBoard, autoBoards })", {
     quotaWait: undefined, boardBudgetFailure: () => undefined, applicationUpdates: { installing: false }, closingProjects: new Set(),
-    subscriptions: new Map([[f.project, watch]]), isManual, taskReviewMode, usesIndependentReviewer,
+    subscriptions: new Map([[f.project, watch]]), isManual, taskReviewMode, usesIndependentReviewer, reviewSkillActionIssue,
     launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals, matchesQueuedExecutor,
     agentSlots: slots, projectIdentity: (project: string) => project,
     chatRuns: new Set(),
@@ -1100,7 +1136,7 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
   const goalWork = new Map();
   const runtime = runInNewContext(dispatcherSource + "\n({ scheduleAutoBoard, autoBoards })", {
     applicationUpdates: { installing: false }, quotaWait: undefined, boardBudgetFailure: () => undefined, closingProjects: new Set(),
-    subscriptions: new Map([[project, watch]]), isManual, taskReviewMode, usesIndependentReviewer,
+    subscriptions: new Map([[project, watch]]), isManual, taskReviewMode, usesIndependentReviewer, reviewSkillActionIssue,
     launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals, matchesQueuedExecutor,
     projectIdentity: (key: string) => key,
     agentSlots: {
@@ -1131,6 +1167,7 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
         "executorReleaseId"> & { due?: number };
       state = {
         ...state, waitFor: receipt.waitFor, handled: receipt.handled,
+        reserveAttempt: reasons.some((reason: { kind: string }) => reason.kind === "reserve") ? "started" : state.reserveAttempt,
         freeExecutorSlots: receipt.freeExecutorSlots, reserveEpoch: receipt.reserveEpoch,
         executorReleaseId: receipt.executorReleaseId,
       };
@@ -1222,6 +1259,74 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
   state = JSON.parse(JSON.stringify(state));
   await tick();
   assert.equal(turns.length, 6, "reading the saved receipt suppresses repeat delivery");
+});
+
+test("the queue requests one repair and waits for a compatible independent review plan", async () => {
+  const project = "legacy-review-plan";
+  const check = { command: "node --test tests/experts.test.ts" };
+  const task = {
+    id: "T-0001", revision: 3, status: "review", expertReviewPlanned: true, reviewSubmissionSequence: 3,
+    reviewHasCommit: true,
+    expertTeam: { review: {
+      lead: "independent-reviewer", reason: "Review the submitted test result.",
+      skills: ["workflow"], skillChecks: { workflow: check }, stages: [],
+    } },
+  };
+  const board = { project, tasks: [task], settings: { autoMode: false, reviewMode: "reviewer-human" } };
+  const watch = {
+    board, reviewerRuns: new Map(), reviewAttempts: new Map(), reviewReports: new Map(),
+    tabs: new Set([{ window: { isDestroyed: () => false, webContents: {} } }]),
+  };
+  const reviewerFunctions = ["reviewAttempt", "reviewRetryBinding", "reviewRetryFor", "readyReviews"];
+  const reviewerSource = stripTypeScriptTypes(main.statements.map(node => node.getText(main)).filter(text =>
+    reviewerFunctions.some(name => text.startsWith("function " + name + "("))).join("\n"));
+  const prompts: string[] = [];
+  const errors: string[] = [];
+  const runtime = runInNewContext(dispatcherSource + "\n" + reviewerSource + "\n({ scheduleAutoBoard, readyReviews, autoBoards })", {
+    quotaWait: undefined, applicationUpdates: { installing: false }, boardBudgetFailure: () => undefined,
+    closingProjects: new Set(), subscriptions: new Map([[project, watch]]),
+    isManual, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer, reviewSkillActionIssue, reviewsAcceptanceRepair,
+    launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
+    autoReviewTab: () => [...watch.tabs][0], currentActiveGoal: () => undefined,
+    agentSlots: { entries: () => [], available: () => 1 }, projectIdentity: (key: string) => key,
+    boardRequests: new Map(), boardWorkRequests: new Map(), backgroundManagerRequests: new Map(), chatRuns: new Map(),
+    executorBusy: () => false,
+    callCli: (_project: string, args: string[]) => {
+      assert.deepEqual([...args], ["list", "--compact"]);
+      return { ok: true, data: board };
+    },
+    runBoardRequest: async (_sender: unknown, _board: unknown, prompt: string) => {
+      prompts.push(prompt);
+      return { ok: true };
+    },
+    broadcastBoardChat: (_project: string, _event: string, { error }: { error: string }) => errors.push(error),
+  });
+  const tick = async () => {
+    runtime.scheduleAutoBoard(watch);
+    while (runtime.autoBoards.get(watch)?.running) await wait(1);
+    assert.deepEqual(errors, []);
+  };
+
+  await tick();
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /reviewSkillActionIssue.*node --test.*task_review_diff/);
+  assert.equal(runtime.readyReviews(watch).length, 0);
+  await tick();
+  task.revision++;
+  board.settings.autoMode = true;
+  await tick();
+  assert.equal(prompts.length, 1);
+  assert.equal(runtime.readyReviews(watch).length, 0);
+
+  task.revision++;
+  Object.assign(task.expertTeam.review, {
+    reason: "Use the submitted diff to check the updated criterion.",
+    skillChecks: { workflow: { tool: "task_review_diff" } },
+  });
+  await tick();
+  assert.equal(prompts.length, 1);
+  assert.equal(runtime.readyReviews(watch)[0], task);
+  assert.equal(task.reviewSubmissionSequence, 3);
 });
 
 test("internal queue wakes preserve sequential questions through the manager inbox", async t => {
@@ -1989,7 +2094,8 @@ test("an unfinished independent review keeps the submission and releases the man
   assert.equal(returned.ok, true, JSON.stringify(returned));
 });
 
-test("reviewers agree to submissions or return defects, and the manager controls integration", { timeout: 240_000 }, async t => {
+// The fixture launches separate CLI processes for submissions, review and integration.
+test("reviewers agree to submissions or return defects, and the manager controls integration", { timeout: 600_000 }, async t => {
   const f = fixture(t);
   const project = join(f.folder, "project");
   const git = (...args: string[]) => {
@@ -2086,6 +2192,7 @@ test("reviewers agree to submissions or return defects, and the manager controls
     if (title.startsWith("hold-")) await release.promise;
     if (title === "fail" && ++failReviews === 1) await releaseFailure.promise;
     if (title === "fail" && failReviews === 2) {
+      assert.notEqual(submitted, tasks[1].git?.submission?.sha);
       assert.deepEqual(previousReview.report.findings, ["Fix the missing content."]);
       assert.equal(previousReview.submitted, tasks[1].git?.submission?.sha);
       assert.deepEqual(previousReview.submissionChanges, { paths: ["fail.txt"], total: 1 });
@@ -2240,7 +2347,20 @@ test("reviewers agree to submissions or return defects, and the manager controls
   await watch.done();
   const repairedCard = (await f.cli(["show", repaired.id])).data;
   assert.equal(repairedCard.status, "review");
-  assert.equal(repairedCard.history.at(-1).action, "review-approve");
+  assert.equal(repairedCard.git.submission.sha, submitted.data.git.submission.sha);
+  const reviewHistory = repairedCard.history.filter((event: Task["history"][number]) =>
+    (event.action === "submit" && event.to === "review") ||
+    event.action === "request-changes" || event.action === "review-approve");
+  assert.deepEqual(reviewHistory.map((event: Task["history"][number]) => [event.action, event.actor, event.from, event.to]), [
+    ["submit", "agent", "in_progress", "review"],
+    ["request-changes", "reviewer", "review", "in_progress"],
+    ["submit", "agent", "in_progress", "review"],
+    ["review-approve", "reviewer", undefined, undefined],
+  ]);
+  assert.equal(reviewHistory[1].text, "Fix the missing content.");
+  assert.equal(reviewHistory[3].reviewApproval.revision, repairedCard.revision);
+  assert.equal(reviewHistory[3].reviewApproval.targetHead, git("rev-parse", "HEAD"));
+  assert.deepEqual(reviewHistory[3].reviewApproval.evidence, ["Fixed file inspected."]);
   assert.deepEqual((await f.cli(["manager-inbox"])).data
     .filter((message: { id: string }) => message.id === repaired.id)
     .map((message: { kind: string }) => message.kind), ["review-approve"]);
@@ -2280,6 +2400,53 @@ test("reviewers agree to submissions or return defects, and the manager controls
   assert.equal(git("rev-list", "--parents", "-n", "1", "HEAD").split(" ").length, 2);
   assert.equal((await f.cli(["show", repaired.id])).data.status, "review");
   assert.equal((await f.cli(["metrics", approved.id])).data.reviews[0].decisionActor, "manager");
+});
+
+test("a busy reviewer decision survives a tag update", { timeout: 150_000 }, async t => {
+  const f = fixture(t);
+  const git = (...args: string[]) => {
+    const result = spawnSync("git", ["-C", f.project, ...args], { encoding: "utf8", windowsHide: true });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  git("init", "-b", "main");
+  git("config", "user.name", "Taskboard");
+  git("config", "user.email", "taskboard@example.invalid");
+  git("commit", "--allow-empty", "-m", "Initial commit");
+  assert.equal((await f.cli(["init"])).ok, true);
+  assert.equal((await f.cli(["settings"], { reviewMode: "reviewer", autoMode: false })).ok, true);
+  const { data: task } = await f.cli(["create"], plannedDraft({ title: "Verify busy review", criteria: ["Checked"] }));
+  assert.equal((await f.cli(["approve", task.id])).ok, true);
+  const { data: started } = await f.cli(["start", task.id]);
+  await writeFile(join(started.worktree, "submission.txt"), "Reviewed\n");
+  const { data: preview } = await f.cli(["preview", task.id]);
+  const submission = await f.cli(["submit", task.id], {
+    token: preview.token, message: "test: supply review evidence", summary: "Ready", checks: ["Verified"],
+  });
+  assert.equal(submission.ok, true, JSON.stringify(submission));
+  let reviews = 0;
+  f.setReviewer(async () => {
+    reviews++;
+    return { summary: "Verified", needsHuman: false, findings: [], evidence: ["Read the submission"] };
+  });
+  const { data: board } = await f.cli(["list", "--compact"]);
+  const watch = f.schedule(board, async () => assert.fail("Unexpected manager run"));
+  f.busyDecisions.set("review-approve " + task.id, 1);
+  watch.tick();
+  await watch.done();
+  assert.equal(reviews, 1);
+  assert.ok(readReviewReports(f.folder, f.project).get(task.id)?.pendingDecision);
+  const retagged = await f.cli(["update", task.id], { revision: submission.data.revision, tags: ["reviewed"] });
+  assert.equal(retagged.ok, true, JSON.stringify(retagged));
+  await watch.refresh();
+  await wait(1000);
+  watch.tick();
+  await watch.done();
+  watch.tick();
+  await watch.done();
+  const { data: review } = await f.cli(["review", task.id, "--compact"]);
+  assert.equal(review.reviewerApproval?.revision, retagged.data.revision);
+  assert.deepEqual(review.reviewerApproval?.evidence, ["Read the submission"]);
+  assert.equal(reviews, 1);
 });
 
 const file = (name: string, type: string, content: string) => ({ name, type, bytes: new TextEncoder().encode(content).buffer });
@@ -3922,6 +4089,104 @@ test("goal actions use the running chat connection and resume requires an existi
   assert.equal(managerRun(), null);
   assert.equal((await f.goal("clear")).data, null);
   assert.equal(f.idleGoalActions[0]?.kind, "clear");
+});
+
+test("automatic goal recovery consumes only a confirmed close interruption", { timeout: 40_000 }, async t => {
+  const f = fixture(t);
+  assert.equal((await f.cli(["init"])).ok, true);
+  assert.equal((await f.cli(["settings"], { autoMode: false })).ok, true);
+  const goal = { objective: "Continue the original goal", status: "active" as const };
+  const binding = { provider: "codex", id: f.threadId, history: "local", goal };
+  writeJson(f.binding, binding);
+  for (const status of [undefined, "completed", "interrupted"] as const) {
+    const connected = Promise.withResolvers<void>();
+    const turn = { id: randomUUID(), status };
+    const running = f.resume(goal.objective, async (_act, _text, _images, _id, _context, _waiting, signal, session) => {
+      const stopped = Promise.withResolvers<void>();
+      signal?.addEventListener("abort", () => stopped.resolve(), { once: true });
+      session!.update(goal);
+      connected.resolve();
+      await stopped.promise;
+      if (turn.status) session!.endTurn({ id: turn.id, status: turn.status });
+      return { interrupted: true };
+    });
+    await Promise.race([connected.promise, running.then(result => assert.fail(JSON.stringify(result)))]);
+    f.interruptForClose();
+    await running;
+    const saved = readJson(f.binding) as typeof binding & { interruptedTurnId?: string };
+    assert.deepEqual(saved, { ...binding, ...(status === "interrupted" ? { interruptedTurnId: turn.id } : {}) });
+  }
+
+  const interrupted = readJson(f.binding);
+  let attempts = 0;
+  let launches = 0;
+  const continueGoal: Parameters<typeof f.recoverGoal>[0] = async (
+    _act, prompt, _images, id, _context, _waiting, _signal, session,
+  ) => {
+    assert.equal(prompt, "");
+    assert.equal(id, f.threadId);
+    assert.equal(session?.resumeExpectedObjective, goal.objective);
+    attempts++;
+    if (attempts === 1) {
+      f.setQuotaPaused(true);
+      throw new CodexQuotaExceeded("Quota rejected before the goal resumed.");
+    }
+    session!.accepted();
+    launches++;
+    return { text: "Continued." };
+  };
+  f.recoverGoal(continueGoal);
+  assert.equal(launches, 0, "Auto mode is off.");
+  assert.equal((await f.cli(["settings"], { autoMode: true })).ok, true);
+  f.setQuotaPaused(true);
+  f.recoverGoal(continueGoal);
+  assert.equal(launches, 0, "Provider quota is exhausted.");
+  f.setQuotaPaused(false);
+  const runtime = registerRuntime(f.project, { kind: "task", task: "manager:context" });
+  assert.ok(runtime);
+  try {
+    f.recoverGoal(continueGoal);
+    f.recoverGoal(continueGoal);
+    assert.equal(launches, 0, "The old writer still holds the context.");
+  } finally {
+    runtime();
+  }
+  for (let attempt = 0; attempt < 100 && attempts === 0; attempt++) await wait(20);
+  assert.equal(attempts, 1);
+  for (let attempt = 0; attempt < 100 && runtimeEntries(f.project).length; attempt++) await wait(20);
+  assert.equal(runtimeEntries(f.project).length, 0);
+  assert.equal(launches, 0);
+  assert.deepEqual(readJson(f.binding), interrupted, "A definite quota rejection preserves the confirmation.");
+  f.recoverGoal(continueGoal);
+  assert.equal(attempts, 1, "The recovery waits while quota is exhausted.");
+  f.setQuotaPaused(false);
+  f.recoverGoal(continueGoal);
+  f.recoverGoal(continueGoal);
+  for (let attempt = 0; attempt < 100 && launches === 0; attempt++) await wait(20);
+  assert.equal(launches, 1);
+  assert.deepEqual(readJson(f.binding), binding);
+  for (let attempt = 0; attempt < 100 && runtimeEntries(f.project).length; attempt++) await wait(20);
+  assert.equal(runtimeEntries(f.project).length, 0);
+  f.recoverGoal(continueGoal);
+  assert.equal(attempts, 2);
+  assert.equal(launches, 1, "A subsequent recovery tick cannot reuse the confirmation.");
+
+  for (const failure of ["uncertain", "accepted", "replaced"] as const) {
+    writeJson(f.binding, interrupted);
+    const returned = Promise.withResolvers<void>();
+    const replacement = { ...binding, goalId: randomUUID() };
+    f.recoverGoal(async (_act, _prompt, _images, _id, _context, _waiting, _signal, session) => {
+      if (failure === "accepted") session!.accepted();
+      if (failure === "replaced") writeJson(f.binding, replacement);
+      returned.resolve();
+      if (failure === "uncertain") throw new Error("Connection lost before receiving the resume result.");
+      throw new CodexQuotaExceeded("Quota exhausted.");
+    });
+    await returned.promise;
+    for (let attempt = 0; attempt < 100 && runtimeEntries(f.project).length; attempt++) await wait(20);
+    assert.equal(runtimeEntries(f.project).length, 0);
+    assert.deepEqual(readJson(f.binding), failure === "replaced" ? replacement : binding, failure);
+  }
 });
 
 test("clearing a paused goal is independent of dialogue and shares duplicate requests", async t => {

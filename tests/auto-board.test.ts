@@ -11,11 +11,12 @@ import { launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/
 import { matchesQueuedExecutor, type RuntimeEntry } from "../src/desktop/board-runtime.ts";
 import { pendingReviewApprovals } from "../src/desktop/automation-delivery.ts";
 import { reviewsAcceptanceRepair, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer } from "../src/cli/model.ts";
+import { reviewSkillActionIssue } from "../src/cli/expert-team.ts";
 
 const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), "utf8");
 const parsed = ts.createSourceFile("main.ts", source, ts.ScriptTarget.Latest, true);
 const dispatcherFunctions = ["autoBoardState", "scheduleAutoBoard", "nextDeferredExecutor",
-  "launchDeferredExecutor", "resumeDeferredBoardGoal"];
+  "launchDeferredExecutor", "resumeWaitingBoardGoal"];
 const dispatcherState = ["autoBoards", "managerNoticeKey", "planNoticeKey", "expertReassessmentRetryDelay"];
 const code = parsed.statements.filter(node => ts.isFunctionDeclaration(node) &&
   dispatcherFunctions.includes(node.name?.text ?? "") ||
@@ -46,6 +47,7 @@ function fixture(mode = "human") {
     backgroundManagerRequests: new Map(), boardGoalResumes: new Map(), chatRuns: new Set(),
     isManual, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
     taskReviewMode, taskReviewModeVersion, reviewsAcceptanceRepair, usesIndependentReviewer,
+    reviewSkillActionIssue,
     currentActiveGoal: () => undefined,
     agentSlots: { ...slots, entries: () => queued },
     matchesQueuedExecutor, queuedRecoveryDelay: new Set(), projectIdentity: (path: string) => path,
@@ -203,8 +205,10 @@ test("a budget-deferred native goal wakes with auto mode off and respects an own
   const launched: string[] = [];
   let budgetWaiting = true;
   let deferred = true;
-  const resume = runInNewContext(stripTypeScriptTypes(code) + "\nresumeDeferredBoardGoal", {
+  const resume = runInNewContext(stripTypeScriptTypes(code) + "\nresumeWaitingBoardGoal", {
     applicationUpdates: { installing: false },
+    quitPending: false,
+    windowStates: new Map(),
     quotaWait: undefined,
     closingProjects: new Set(),
     isManual: () => false,
@@ -215,8 +219,8 @@ test("a budget-deferred native goal wakes with auto mode off and respects an own
     boardThreadPath: () => "binding",
     readBoardThread: () => ({ budgetDeferred: deferred, goal }),
     boardBudgetFailure: () => budgetWaiting ? {} : undefined,
-    resumeBoardGoal: (_sender: unknown, _board: unknown, objective: string, expectedDeferred: boolean) => {
-      assert.equal(expectedDeferred, true);
+    resumeBoardGoal: (_sender: unknown, _board: unknown, objective: string, automatic: string) => {
+      assert.equal(automatic, "budget");
       launched.push(objective);
       resumes.set("project", true);
     },

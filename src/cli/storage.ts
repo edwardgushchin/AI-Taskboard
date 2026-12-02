@@ -1,8 +1,8 @@
 import { defaultColumns, validateColumns, isManual } from "./manual-board.ts";
 import { isFileLink } from "./attachment-links.ts";
 import {
-  closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync,
-  renameSync, statSync, unlinkSync, writeFileSync,
+  closeSync, copyFileSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync,
+  renameSync, rmSync, statSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -11,7 +11,8 @@ import { discoverRepository, excludeBoard, git } from "./git.ts";
 import type { Repository } from "./git.ts";
 import { boardAgentRoles, codexThreadPattern, defaultBoardAgents, defaultCodexDailyResetTime, githubRepositoryPattern, hexTagColor, legacyTagColors, reasoningEffortPattern, registerTags, reviewModes, scheduleTimePattern, tagKey, TaskboardError, taskIdPattern, taskStates, validAgentLimitOverrides, validDueDate, validScheduleDate } from "./model.ts";
 import type { BoardIndex, Task } from "./model.ts";
-import { parseUsageReport, tokenFields, totalTokenUsage } from "./token-usage.ts";
+import { parseMeasurementOrder, parseUsageReport, taskUsageByModel, tokenFields, totalTokenUsage } from "./token-usage.ts";
+import type { ModelTokenUsage } from "./token-usage.ts";
 import { migrateBoardProjectRules } from "./board-agents.ts";
 
 function stat(path: string) {
@@ -423,10 +424,18 @@ export function validateCard(value: unknown, id: string): Task {
       const usage = task.tokenUsage;
       if (!isRecord(usage) || !Array.isArray(usage.reports) || !Array.isArray(usage.byModel)) throw new Error();
       const reports = usage.reports.map(parseUsageReport);
-      const totals = totalTokenUsage(reports.flatMap(report => report.records));
-      if (new Set(reports.map(report => report.id)).size !== reports.length ||
-          usage.byModel.length !== totals.length || usage.byModel.some((entry, index) =>
-            !isRecord(entry) || (["model", "incomplete", ...tokenFields] as const).some(key => entry[key] !== totals[index][key]))) throw new Error();
+      const measurementOrder = usage.measurementOrder === undefined ? undefined : parseMeasurementOrder(usage.measurementOrder, reports);
+      const totals = taskUsageByModel({ reports, measurementOrder });
+      const matches = (models: ModelTokenUsage[]) =>
+        usage.byModel.length === models.length && usage.byModel.every((entry, index) =>
+          isRecord(entry) && (["model", "incomplete", "conflict", ...tokenFields] as const)
+            .every(key => entry[key] === models[index][key]));
+      if (new Set(reports.map(report => report.id)).size !== reports.length) throw new Error();
+      if (!matches(totals)) {
+        const legacy = totalTokenUsage(reports.flatMap(report => report.records));
+        if (measurementOrder || !matches(legacy)) throw new Error();
+        task.tokenUsage = { ...usage, byModel: totals };
+      }
     } catch {
       throw new TaskboardError("CORRUPT_STORAGE", "Invalid token usage for " + id + ".", { id });
     }
@@ -495,7 +504,7 @@ export class BoardStore {
     if (isManual(this.index.settings)) { validateColumns(this.index.settings.manualColumns); this.index.settings.autoMode = false; }
   }
 
-  subdirectory(name: "tasks" | "pending" | "attachments" | "archive", create = false): string {
+  subdirectory(name: "tasks" | "pending" | "attachments" | "archive" | "draft-discussion-inputs", create = false): string {
     const path = join(this.location.directory, name);
     directory(path, create);
     return path;
@@ -505,10 +514,16 @@ export class BoardStore {
     if (!taskIdPattern.test(id) || !Object.hasOwn(this.index.tasks, id)) {
       throw new TaskboardError("TASK_NOT_FOUND", "Unknown task " + id + ".", { id });
     }
+    return this.readIndexedCard(id, this.cardPath(id));
+  }
+
+  private readIndexedCard(id: string, path: string): Task {
     try {
-      const task = this.readCardFile(id);
+      const task = this.readCardFile(id, path);
       // This storage upgrade leaves the plan epoch and card revision intact.
-      if (lockedStores.has(this) && migrateImplicitWorkflow(task)) this.save(task);
+      if (lockedStores.has(this) && migrateImplicitWorkflow(task)) {
+        writeJson(path, task);
+      }
       return task;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
@@ -518,15 +533,16 @@ export class BoardStore {
     }
   }
 
-  *indexedCardStats() {
+  *indexedCards() {
     const ids = Object.keys(this.index.tasks);
     if (!ids.length) return;
     const directory = this.subdirectory("tasks");
     // readIndex has already validated the IDs and their paths.
     for (const id of ids) {
-      const file = requireRegular(join(directory, id + ".json"));
+      const path = join(directory, id + ".json");
+      const file = requireRegular(path);
       if (!file) throw missingTaskFile(id);
-      yield [id, file] as const;
+      yield [id, file, () => this.readIndexedCard(id, path)] as const;
     }
   }
 
@@ -535,12 +551,49 @@ export class BoardStore {
     return join(this.subdirectory("tasks"), id + ".json");
   }
 
-  private readCardFile(id: string): Task {
-    return validateCard(readJson(this.cardPath(id)), id);
+  private readCardFile(id: string, path = this.cardPath(id)): Task {
+    return validateCard(readJson(path), id);
+  }
+
+  saveDraftDiscussionInput(task: Task, clientId: string, prompt: string, sources: string[], images: string[]): Task {
+    const path = join(this.subdirectory("draft-discussion-inputs", true), task.id);
+    // The board lock and the absence of a live request permit replacing an
+    // incomplete directory left by a process that died before saving the card.
+    rmSync(path, { recursive: true, force: true });
+    directory(path, true);
+    try {
+      const files = sources.map((source, index) => {
+        if (!isAbsolute(source) || !requireRegular(source)) {
+          throw new TaskboardError("INVALID_INPUT", "The draft discussion input must be a local file.");
+        }
+        const file = "attachment-" + index;
+        copyFileSync(source, join(path, file));
+        return { source, file };
+      });
+      writeJson(join(path, "request.json"), { clientId, prompt, files, images });
+      return this.save(task);
+    } catch (error) {
+      rmSync(path, { recursive: true, force: true });
+      throw error;
+    }
   }
 
   save(task: Task): Task {
     writeJson(join(this.subdirectory("tasks"), task.id + ".json"), task);
+    const discussion = task.draftDiscussion;
+    const retainsInput = (discussion?.phase === "running" || discussion?.phase === "recovering") &&
+      discussion.request?.inputSnapshot;
+    const inputs = join(this.location.directory, "draft-discussion-inputs");
+    if (!retainsInput) {
+      try {
+        if (exists(inputs)) {
+          directory(inputs);
+          rmSync(join(inputs, task.id), { recursive: true, force: true });
+        }
+      } catch (error) {
+        console.warn("Could not remove the completed draft discussion input.", error);
+      }
+    }
     return task;
   }
 

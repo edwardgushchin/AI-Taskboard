@@ -3513,6 +3513,94 @@ test("compact snapshots report an indexed missing card as corrupt storage", { ti
   }
 });
 
+test("compact snapshots check the task directory once, including cache misses", { timeout: 45000 }, async t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const cards = [];
+  for (let number = 1; number <= 4; number++) {
+    cards.push(cli(root, ["create"], { title: "Indexed card " + number }));
+  }
+  const card = cards[0];
+  const cardPath = join(root, ".tasks", "tasks", card.id + ".json");
+  const preload = `
+    import { BoardStore } from ${JSON.stringify(new URL("../src/cli/storage.ts", import.meta.url).href)};
+    const { archivedCards, subdirectory } = BoardStore.prototype;
+    let snapshotStore;
+    let directoryChecks;
+    // A snapshot reads the archive before it visits active cards. Watch maintenance
+    // uses other stores and may do its own directory checks before emitting a frame.
+    BoardStore.prototype.archivedCards = function () {
+      snapshotStore = this;
+      directoryChecks = 0;
+      return archivedCards.call(this);
+    };
+    BoardStore.prototype.subdirectory = function (name, create) {
+      if (this === snapshotStore && name === "tasks") directoryChecks++;
+      return subdirectory.call(this, name, create);
+    };
+    const write = process.stdout.write.bind(process.stdout);
+    process.stdout.write = function (line, ...options) {
+      const frame = JSON.parse(line);
+      frame.directoryChecks = directoryChecks;
+      return write(JSON.stringify(frame) + "\\n", ...options);
+    };
+  `;
+  const probe = "--import=data:text/javascript;base64," + Buffer.from(preload).toString("base64");
+  const listed = spawnSync(process.execPath, [probe, ...commandArgs(root, ["list", "--compact"])], {
+    env, encoding: "utf8", windowsHide: true, timeout: 15_000,
+  });
+  assert.ifError(listed.error);
+  assert.equal(listed.status, 0, listed.stderr);
+  const list = JSON.parse(listed.stdout);
+  assert.equal(list.ok, true, listed.stdout);
+  assert.equal(list.data.tasks.length, cards.length);
+
+  const child = spawn(process.execPath, [probe, ...commandArgs(root, ["watch", "--compact"])], {
+    env, stdio: ["ignore", "pipe", "inherit"], windowsHide: true,
+  });
+  const closed = once(child, "close");
+  const reader = createInterface({ input: child.stdout });
+  t.signal.addEventListener("abort", () => child.kill(), { once: true });
+  const lines = reader[Symbol.asyncIterator]();
+  const frame = async () => {
+    const { value } = await lines.next();
+    assert.ok(value, "watch exited before sending the expected frame");
+    return JSON.parse(value);
+  };
+  try {
+    const initial = await frame();
+    assert.equal(initial.ok, true, JSON.stringify(initial.error));
+    assert.equal(initial.data.tasks.length, cards.length);
+    const changed = cli(root, ["update", card.id], { title: "Updated indexed card" });
+    const updated = await frame();
+    assert.equal(updated.ok, true, JSON.stringify(updated.error));
+    assert.equal(updated.data.tasks.find((task: Task) => task.id === card.id)?.title, changed.title);
+    assert.equal(updated.data.tasks.length, cards.length);
+    const saved = readFileSync(cardPath);
+    rmSync(cardPath);
+    const missing = await frame();
+    assert.equal(missing.ok, false);
+    assert.equal(missing.error.code, "CORRUPT_STORAGE");
+    assert.deepEqual(missing.error.details, { id: card.id });
+    writeFileSync(cardPath, saved);
+    const restored = await frame();
+    assert.equal(restored.ok, true, JSON.stringify(restored.error));
+    assert.equal(restored.data.tasks.find((task: Task) => task.id === card.id)?.title, changed.title);
+
+    const counts = {
+      list: list.directoryChecks,
+      initial: initial.directoryChecks,
+      updated: updated.directoryChecks,
+    };
+    t.diagnostic(JSON.stringify({ cards: cards.length, directoryChecks: counts }));
+    assert.deepEqual(counts, { list: 1, initial: 1, updated: 1 });
+  } finally {
+    reader.close();
+    child.kill();
+    await closed;
+  }
+});
+
 test("watch streams compact cards and sees new messages without a revision change", { timeout: 45000 }, async t => {
   const root = fixture(t);
   cli(root, ["init"]);
@@ -3630,45 +3718,85 @@ test("watch streams compact cards and sees new messages without a revision chang
   }
 });
 
+test("watch usage stamp changes only for inputs to project statistics", { timeout: 45_000 }, async t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const child = spawn(process.execPath, commandArgs(root, ["watch", "--compact"]), {
+    env, stdio: ["ignore", "pipe", "ignore"], windowsHide: true,
+  });
+  const closed = once(child, "close");
+  const reader = createInterface({ input: child.stdout });
+  t.signal.addEventListener("abort", () => child.kill(), { once: true });
+  const lines = reader[Symbol.asyncIterator]();
+  const frame = async () => {
+    const { value } = await lines.next();
+    assert.ok(value, "watch exited before sending a snapshot");
+    return JSON.parse(value).data;
+  };
+  try {
+    const initial = await frame();
+    cli(root, ["settings"], { showCardPreviews: false });
+    assert.equal((await frame()).cardUsageStamp, initial.cardUsageStamp);
+    const task = cli(root, ["create"], { title: "Card without a token report" });
+    const added = await frame();
+    assert.notEqual(added.cardUsageStamp, initial.cardUsageStamp);
+    cli(root, ["update", task.id], { revision: task.revision, title: "Different card title" });
+    assert.equal((await frame()).cardUsageStamp, added.cardUsageStamp);
+    cli(root, ["token-usage", task.id], {
+      id: "usage", sequence: 1, records: [{ threadId: "thread", turnId: "turn", model: null, incomplete: true,
+        totalTokens: 7, inputTokens: 7, outputTokens: 0, cachedInputTokens: null, cacheWriteInputTokens: null, reasoningOutputTokens: null }],
+    });
+    const reported = await frame();
+    assert.notEqual(reported.cardUsageStamp, added.cardUsageStamp);
+    cli(root, ["settings"], { name: "Renamed project" });
+    assert.notEqual((await frame()).cardUsageStamp, reported.cardUsageStamp);
+  } finally {
+    reader.close();
+    child.kill();
+    await closed;
+  }
+});
+
 test("Git publication state and safe push are independent of tracking counts", async t => {
   const root = fixture(t, true);
   cli(root, ["init"]);
   const { boardGitInfo } = await import(new URL("../src/cli/repository.ts?git-info", import.meta.url).href);
   const info = () => boardGitInfo(locateBoard(root));
   const head = git(root, "rev-parse", "HEAD");
-  assert.deepEqual(info().remotes, []);
-  assert.equal(boardGitInfo({ ...locateBoard(root), root: join(root, "missing") }).gitError, true);
+  assert.deepEqual((await info()).remotes, []);
+  assert.equal((await boardGitInfo({ ...locateBoard(root), root: join(root, "missing") })).gitError, true);
   const remote = fixture(t);
   git(remote, "init", "--bare");
   git(root, "remote", "add", "origin", remote);
-  assert.equal(info().githubRepository, undefined);
-  assert.equal(info().tracking, undefined);
-  assert.deepEqual(info().pushTarget, { remote: "origin", remoteRef: "refs/heads/main" });
-  cli(root, ["git", "push"], { branch: "main", head });
+  assert.equal((await info()).githubRepository, undefined);
+  assert.equal((await info()).tracking, undefined);
+  assert.deepEqual((await info()).pushTarget, { remote: "origin", remoteRef: "refs/heads/main" });
+  const pushed = cli(root, ["git", "push"], { branch: "main", head });
+  assert.equal(pushed.gitInfo.head, head);
   assert.equal(git(remote, "rev-parse", "refs/heads/main"), head);
-  assert.equal(info().upstream, "refs/heads/main");
+  assert.equal((await info()).upstream, "refs/heads/main");
   assert.equal(git(root, "config", "branch.main.remote"), "origin");
   git(root, "branch", "--set-upstream-to", "origin/main");
-  assert.deepEqual(info().tracking, { ahead: 0, behind: 0 });
+  assert.deepEqual((await info()).tracking, { ahead: 0, behind: 0 });
   git(root, "commit", "--allow-empty", "-m", "Local advance");
-  assert.deepEqual(info().tracking, { ahead: 1, behind: 0 });
+  assert.deepEqual((await info()).tracking, { ahead: 1, behind: 0 });
   cli(root, ["git", "push"], { branch: "main", head }, "STALE_REPOSITORY");
   git(root, "update-ref", "-d", "refs/remotes/origin/main");
-  assert.equal(info().trackingError, true);
-  assert.ok(info().pushTarget);
+  assert.equal((await info()).trackingError, true);
+  assert.ok((await info()).pushTarget);
   git(root, "config", "--unset", "branch.main.merge");
-  assert.equal(info().pushError, "destination");
+  assert.equal((await info()).pushError, "destination");
   cli(root, ["git", "push"], { branch: "main", head: git(root, "rev-parse", "HEAD") }, "GIT_REMOTE_REQUIRED");
   git(root, "remote", "set-url", "origin", "https://github.com/example/published.git");
-  assert.equal(info().githubRepository, "example/published");
+  assert.equal((await info()).githubRepository, "example/published");
   cli(root, ["git", "publish"], { branch: "main", head: git(root, "rev-parse", "HEAD"), name: "duplicate", visibility: "private" }, "REMOTE_EXISTS");
   git(root, "switch", "--detach");
-  assert.equal(info().branch, undefined);
-  assert.equal(info().pushTarget, undefined);
+  assert.equal((await info()).branch, undefined);
+  assert.equal((await info()).pushTarget, undefined);
   git(root, "switch", "--orphan", "unborn");
-  assert.equal(info().branch, "unborn");
-  assert.equal(info().head, undefined);
-  assert.equal(info().pushTarget, undefined);
+  assert.equal((await info()).branch, "unborn");
+  assert.equal((await info()).head, undefined);
+  assert.equal((await info()).pushTarget, undefined);
 });
 
 test("watch reports Git tracking counts when only the upstream reference moves", { timeout: 20000 }, async t => {

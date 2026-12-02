@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, readdirSync, unlinkSync, existsSync, rmdirSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
@@ -15,7 +16,8 @@ import { backgroundWorklog } from "../src/desktop/worklog-background.ts";
 
 function fixture(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), "taskboard-journal-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  // A background archive can still hold a file handle when the test returns.
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   mkdirSync(join(root, ".tasks"));
   writeFileSync(join(root, ".tasks", "board.json"), JSON.stringify({ settings: { boardType: "manual" } }));
   return root;
@@ -24,6 +26,112 @@ function read(root: string) {
   return readWorklogBlocks(join(root, ".tasks", "worklog")).map(block => block.text).join("");
 }
 const legacy = (id: string, text: string) => `# Codex Worklog — 2026-11-12\n\n## 2026-11-12 19:48 +03:00 — ${text}\n\n<!-- codex-worklog-session:old turn:old -->\n\nOriginal content\n\n<!-- codex-worklog-entry:${id} -->\n`;
+
+const mixedDay = "2026-11-15";
+const mixedHeader = "# Codex Worklog — " + mixedDay + "\n\n";
+
+function identityMarker(id: string) {
+  return "<!-- codex-worklog-entry:" + id + " -->\n";
+}
+
+function historicalEntry(turn: string, index: number, leading = false, board = false) {
+  const id = worklogHash(["session", turn, index].join("\0")).slice(0, 24);
+  const stamp = leading ? "" : mixedDay + " 19:48 +03:00 — ";
+  const role = board ? "<!-- ai-taskboard-role:executor T-0042 -->\n" : "";
+  const body = "## " + stamp + "Fixture " + turn + " " + index + "\n\n" +
+    "<!-- codex-worklog-session:session turn:" + turn + " -->\n" +
+    role + "\nBody for " + turn + " " + index + "\n";
+  const text = leading ? identityMarker(id) + body : body + "\n" + identityMarker(id);
+  return { id, day: mixedDay, text };
+}
+
+function checksumBackup(project: string, text: string, validChecksum = true) {
+  const directory = join(project, ".tasks", "worklog", "markdown-backup");
+  mkdirSync(directory, { recursive: true });
+  const path = join(directory, (validChecksum ? worklogHash(text) : "0".repeat(64)) + ".md");
+  writeFileSync(path, text);
+  return path;
+}
+
+test("checksum backups bind each mixed diary heading to its historical ID", t => {
+  const project = fixture(t);
+  const prefix = Array.from({ length: 46 }, (_, index) => historicalEntry("early-" + index, 0, true));
+  const suffix = Array.from({ length: 144 }, (_, index) => historicalEntry("late-" + index, 0));
+  suffix.splice(20, 0, historicalEntry("late-19", 1, false, true));
+  suffix.splice(30, 0, historicalEntry("late-28", 1, false, true));
+  const orphan = identityMarker(worklogHash("no recoverable entry").slice(0, 24));
+  const entries = [...prefix, ...suffix];
+  const contents = mixedHeader + prefix.map(row => row.text + "\n").join("") + orphan + "\n" +
+    suffix.map(row => row.text + "\n").join("");
+  assert.equal(contents.match(/^## /gm)?.length, 192);
+  assert.equal(contents.match(/^<!-- codex-worklog-entry:/gm)?.length, 193);
+  const source = checksumBackup(project, contents);
+  for (const added of [192, 0]) {
+    const result = migrateWorklog(project);
+    assert.equal(result.complete, false);
+    assert.deepEqual(result.issues.map(issue => issue.reason), ["boundary"]);
+    assert.equal(result.months[0]?.added, added);
+    assert.deepEqual(readProjectWorklog(project), entries);
+    assert.equal(readFileSync(source, "utf8"), contents);
+  }
+});
+
+test("verified checksum backup cleanup preserves CRLF text and verifies a previously imported entry", t => {
+  const project = fixture(t);
+  const entries = ["early-first", "early-last"].map(turn => {
+    const row = historicalEntry(turn, 0, true);
+    return { ...row, text: row.text.replaceAll("\n", "\r\n") };
+  });
+  const source = checksumBackup(project, mixedHeader.replaceAll("\n", "\r\n") +
+    entries.map(row => row.text + "\r\n").join(""));
+  writeWorklogBlocks(join(project, ".tasks", "worklog"), [entries[0]!]);
+  const result = migrateWorklog(project);
+  assert.equal(result.complete, true);
+  assert.equal(result.months[0]?.added, 1);
+  assert.equal(result.sources[0]?.verified, 2);
+  assert.equal(existsSync(source), false);
+  assert.deepEqual(readProjectWorklog(project), entries);
+  assert.equal(migrateWorklog(project).complete, true);
+  assert.deepEqual(readProjectWorklog(project), entries);
+});
+
+test("checksum backup retains both candidate IDs when their boundary cannot be proved", t => {
+  const project = fixture(t);
+  const confirmed = historicalEntry("confirmed", 0, true);
+  const ambiguous = historicalEntry("shared-turn", 0, true);
+  const other = historicalEntry("shared-turn", 1, true);
+  const contents = mixedHeader + confirmed.text + "\n" + ambiguous.text + identityMarker(other.id);
+  const source = checksumBackup(project, contents);
+  const wrongHash = checksumBackup(project, contents, false);
+  const unknown = checksumBackup(project, "Unknown content\n");
+  const result = migrateWorklog(project);
+  assert.equal(result.complete, false);
+  assert.deepEqual(result.issues.map(issue => issue.reason).sort(), ["boundary", "checksum", "format"]);
+  assert.deepEqual(readProjectWorklog(project), [confirmed]);
+  assert.equal(readFileSync(source, "utf8"), contents);
+  assert.equal(readFileSync(wrongHash, "utf8"), contents);
+  assert.equal(readFileSync(unknown, "utf8"), "Unknown content\n");
+});
+
+test("a checksum backup ID conflict rolls back new entries in that month on every attempt", t => {
+  const project = fixture(t);
+  const conflicting = historicalEntry("conflict", 0, true);
+  const stored = { ...conflicting, text: conflicting.text.replace("Body for", "Previously verified body for") };
+  const pending = historicalEntry("new", 0, true);
+  const independent = historicalEntry("independent", 0);
+  const contents = mixedHeader + pending.text + "\n" + conflicting.text;
+  const source = checksumBackup(project, contents);
+  const otherSource = checksumBackup(project, mixedHeader + independent.text);
+  writeWorklogBlocks(join(project, ".tasks", "worklog"), [stored]);
+  for (let retry = 0; retry < 2; retry++) {
+    const result = migrateWorklog(project);
+    assert.equal(result.complete, false);
+    assert.deepEqual(result.issues.map(issue => [issue.reason, issue.id]), [["conflict", conflicting.id]]);
+    assert.deepEqual(readProjectWorklog(project), [stored, independent]);
+    assert.equal(readFileSync(source, "utf8"), contents);
+    assert.equal(existsSync(otherSource), false);
+  }
+});
 
 test("daily parts migrate and preserve replay, corrections and later imports", t => {
   const root = fixture(t);
@@ -810,21 +918,33 @@ test("archive publication preserves both months across interruption and a late d
   await assert.rejects(archiveWorklog(root, "2026-11"), /Expected a regular Worklog file/);
   assert.ok(existsSync(old.path));
   assert.deepEqual(readWorklogBlocks(root, options), before);
+  assert.equal(readdirSync(root).some(name => name.includes(".sqlite.gz.") && name.includes(".tmp")), false);
   rmdirSync(packed);
 
+  const abandoned = join(root, ".2026-10.sqlite.gz.00000000-0000-4000-8000-000000000000.tmp.sqlite");
+  writeFileSync(abandoned, "interrupted verification");
   const archiving = archiveWorklog(root, "2026-11");
   const current = storage.persist({ ...base, turnId: "current", stamp: "2026-11-01 00:01 +03:00" });
   await archiving;
   assert.ok(existsSync(current.path));
   assert.ok(existsSync(packed));
   assert.equal(existsSync(old.path), false);
+  assert.equal(existsSync(abandoned), false);
   assert.deepEqual(readWorklogBlocks(root, options), before);
 
   storage.persist({ ...base, turnId: "late", stamp: "2026-10-31 23:59 +03:00" });
+  const previousArchive = readFileSync(packed);
+  const racingArchive = archiveWorklog(root, "2026-11");
+  storage.persist({ ...base, turnId: "racing", stamp: "2026-10-31 23:59 +03:00" });
+  await racingArchive;
+  assert.ok(existsSync(old.path));
+  assert.deepEqual(readFileSync(packed), previousArchive);
+  assert.equal(readWorklogBlocks(root, options).length, 3);
+
   await archiveWorklog(root, "2026-11");
   assert.equal(existsSync(old.path), false);
   const after = readWorklogBlocks(root, options);
-  assert.equal(after.length, 2);
+  assert.equal(after.length, 3);
   assert.deepEqual(after[0], before[0]);
   assert.equal(storage.persist({ ...base, stamp: worklogMonth() + "-01 03:02 +03:00" }).path, packed);
 });

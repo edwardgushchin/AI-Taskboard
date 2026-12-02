@@ -73,12 +73,31 @@ function callCliOnce<T>(project: string, args: string[], input?: unknown): Promi
     }
     child.stdout?.setEncoding("utf8");
     child.stderr?.resume();
+    // Opening a board needs the compact snapshot, which the CLI writes as one
+    // JSON line. Process or pipe cleanup can take longer than building it.
+    const compactList = args.length === 2 && args[0] === "list" && args[1] === "--compact";
     let output = "";
-    child.stdout?.on("data", chunk => { output += chunk; });
-    child.once("close", (exitCode, signal) => {
+    let replied = false;
+    function acceptReply(text: string) {
       try {
-        resolve(JSON.parse(output));
+        const reply: CliReply<T> = JSON.parse(text);
+        replied = true;
+        output = "";
+        resolve(reply);
       } catch {
+        // The process close handler reports a missing or invalid reply.
+      }
+    }
+    child.stdout?.on("data", (chunk: string) => {
+      if (replied) return;
+      output += chunk;
+      if (compactList && chunk.includes("\n")) {
+        acceptReply(output.slice(0, output.indexOf("\n")));
+      }
+    });
+    child.once("close", (exitCode, signal) => {
+      if (!replied) acceptReply(output);
+      if (!replied) {
         resolve({ ok: false, error: { code: "CLI_UNAVAILABLE", message: "The CLI returned no result.",
           details: { operation: args[0], phase: "reply", exitCode, signal } } });
       }

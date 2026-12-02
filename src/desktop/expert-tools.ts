@@ -120,6 +120,7 @@ export const managerExpertPlanning = "Before launching or queuing work, save the
   "Read the updated card revision after each plan change. Give each stage explicit inputs, outputs, criteria and dependencies. " +
   "When a brief depends on external facts, make collection of primary excerpts an output of the research stage and an input to the stage that interprets them. Require a compact set of claims that can be checked against the saved evidence from the first submission. " +
   "Assign a skill explicitly in skills only with a concrete action in skillChecks for its ID. Choose the exact command or tool with any required arguments from the skill's actual procedure. The general workflow is already delivered by default. " +
+  "For independent review (reviewer or reviewer-human), this applies to both the lead and every review stage: use task_review_diff or task_review_artifact on the current submission, with no server and no fixed snapshot fields. Omit arguments.id or use the exact ID of this card. The agent copies the live snapshot fields from the review context. Commands that run code belong in work. If the skill has no applicable read-only action, record why in the phase reason or stage description and set skills: []. " +
   "For a visible UI change, plan a verification work stage with PNG outputs for relevant viewports or window sizes and a text report of the key interaction. Specify the screens, sizes, states, and visible outcomes to verify. Let the review phase inspect these materials against those criteria. " +
   "When an owner decision unblocks the card, resume its responsible lead through the normal board lifecycle.";
 
@@ -231,6 +232,7 @@ export function phaseStageReporter(project: string, phase: "work" | "review", id
     } catch {
       // Some providers expose child notifications but do not support listing their threads.
     }
+    if (closed) return;
     items.reverse();
     const taskIds = childTasks.get(child);
     if (complete && taskIds?.size === 1) {
@@ -382,7 +384,7 @@ export function phaseStageReporter(project: string, phase: "work" | "review", id
       const updated = await callCli<{ skills?: string[]; expertId: string; package: Expert; run?: { agentId?: string } }>(project, ["expert-stage", taskId], { ...input, agentId, sessionId, threadId,
         actor: phase === "work" ? "agent" : id ? "reviewer" : "manager", phase,
         targetHead: id ? targetHead : input.targetHead });
-      if (!updated.ok) return updated;
+      if (!updated.ok || closed) return updated;
       const key = taskId + ":" + input.key;
       if (input.state === "running") open.set(key, taskId);
       if (input.state === "running" && updated.data.run?.agentId) {

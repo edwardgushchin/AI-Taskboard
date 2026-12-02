@@ -17,7 +17,7 @@ import type { BoardLocation, BoardStore } from "./storage.ts";
 import { conventionalMessage, noChangesReviewIsStale } from "./submission.ts";
 import { checkProtectedPaths, cleanTaskWorktree, collidingPaths, findWorktree, gitStatus, hasTrackedSubmissionChanges, isolateTaskWorktree, requireNoGitOperation, usableWorktree } from "./worktree.ts";
 import { withoutVerification } from "./tasks.ts";
-import { requireCurrentExpertPlan, requireExpertPlan, requireExpertResults } from "./expert-team.ts";
+import { requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, reviewSkillActionIssue } from "./expert-team.ts";
 import { currentReviewApproval, sendTaskMessage } from "./task-messages.ts";
 
 interface AcceptIntent {
@@ -210,8 +210,10 @@ export function inspectReview(store: BoardStore, task: Task, snapshot: ReturnTyp
   const reviewMode = taskReviewMode(task, store.index.settings);
   const reviewModeVersion = taskReviewModeVersion(task, store.index.settings);
   const approval = currentReviewApproval(task, store.index.settings);
+  const skillActionIssue = reviewSkillActionIssue(task, store.index.settings);
   const approvalState = (head: string | null, stale: boolean) => ({
     reviewMode, reviewModeVersion,
+    ...(skillActionIssue ? { reviewSkillActionIssue: skillActionIssue } : {}),
     ...(task.expertPlanReview ? { expertPlanPending: true as const, expertPlanMissing: task.expertPlanReview.missing } : {}),
     ...(compact && snapshot.pending ? { pending: true } : {}),
     awaitingHumanAcceptance: reviewMode === "reviewer-human" && !stale && approval?.reviewApproval?.targetHead === head,
