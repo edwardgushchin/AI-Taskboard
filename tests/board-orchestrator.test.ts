@@ -100,6 +100,7 @@ function fixture(t: TestContext) {
   const env = { ...process.env, GIT_CEILING_DIRECTORIES: folder };
   const cliCalls: string[][] = [];
   const busyDecisions = new Map<string, number>();
+  let clock: number | undefined;
   const milestoneDeletion = { run: undefined as ((input: Record<string, unknown>, signal: AbortSignal) => unknown) | undefined };
   let beforeReviewRead: (() => void) | undefined;
   const callCli = async (cwd: string, args: string[], input?: unknown, track = true) => {
@@ -244,6 +245,8 @@ function fixture(t: TestContext) {
     },
     launchingTasks: new Set(), runningTasks, chatRuns: new Map(), activeAgents, managerInbox, needsManagerAttention, subscriptions, reviewerTools,
     process, closingProjects: new Set(), setImmediate, setTimeout, clearTimeout, performance, console, agentSlots, wait,
+    Date: class extends Date { static now() { return clock ?? Date.now(); } },
+    scheduleDraftDiscussionChecks: () => {},
     russianWriting, isManual, manualContext, runtimeLocation, runtimeTransaction, onBoard, readBoardSettings, TaskboardError,
     readSettingsNotices, settingsDelivery, syncSettingsNotices, automationDelivery,
     reviewWithCodex: async (_profile: string, cwd: string, settings: ChatSettings | null, context: string,
@@ -429,6 +432,7 @@ function fixture(t: TestContext) {
       return runtime.runBoardRequest(sender, { project, tasks: [] }, "Repair private lifecycle cleanup", [], false, false, undefined, undefined, undefined, false, undefined, job);
     },
     busyDecisions,
+    setClock: (time: number) => { clock = time; },
     beforeReviewRead: (change: () => void) => { beforeReviewRead = change; },
     setQuotaPaused: (paused: boolean) => { quotaPaused = paused; },
     setReviewer: (runner: typeof reviewSubmission) => { reviewSubmission = runner; },
@@ -2430,6 +2434,22 @@ test("a busy reviewer decision survives a tag update", { timeout: 150_000 }, asy
   });
   const { data: board } = await f.cli(["list", "--compact"]);
   const watch = f.schedule(board, async () => assert.fail("Unexpected manager run"));
+  const now = Date.now();
+  f.setClock(now);
+  f.busyDecisions.set("review " + task.id, 2);
+  watch.tick();
+  await watch.done();
+  assert.equal(reviews, 0);
+  assert.equal(f.busyDecisions.get("review " + task.id), 1);
+  watch.tick();
+  await watch.done();
+  assert.equal(f.busyDecisions.get("review " + task.id), 1);
+  f.setClock(now + 1000);
+  watch.tick();
+  await watch.done();
+  assert.equal(reviews, 0);
+  assert.equal(f.busyDecisions.get("review " + task.id), 0);
+  f.setClock(now + 2000);
   f.busyDecisions.set("review-approve " + task.id, 1);
   watch.tick();
   await watch.done();
@@ -2438,7 +2458,7 @@ test("a busy reviewer decision survives a tag update", { timeout: 150_000 }, asy
   const retagged = await f.cli(["update", task.id], { revision: submission.data.revision, tags: ["reviewed"] });
   assert.equal(retagged.ok, true, JSON.stringify(retagged));
   await watch.refresh();
-  await wait(1000);
+  f.setClock(now + 3000);
   watch.tick();
   await watch.done();
   watch.tick();

@@ -156,7 +156,7 @@ interface BoardWatch {
   board: Board;
   runtime?: RuntimeEntry[];
   stop: () => void;
-  reviewAttempts: Map<string, string>;
+  reviewAttempts: Map<string, { key: string; retryAfter?: number }>;
   shared?: { runtime: string; context?: string; goalRunning: boolean; activity: string; queue: number; history: number;
     binding: number; iteration: number; unread: number };
   reviewReports: Map<string, ReviewedSubmission>;
@@ -2568,7 +2568,9 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
             if (!task.expertReviewPlanned) { queue.integrations.delete(attempt); return; }
             const release = reserveAgent(project, "reviewer", "review:" + task.id, undefined, { id: task.id, mode: "reviewer" });
             if (!release) { queue.integrations.delete(attempt); return; }
-            watch.reviewerRuns.set(task.id, release.run(() => reviewSubmission(watch, task.id, 4, "reviewer")).finally(() => {
+            watch.reviewerRuns.set(task.id, release.run(() => reviewSubmission(watch, task.id, 4, "reviewer", retryAfter => {
+              queue.integrations.set(attempt, retryAfter);
+            })).finally(() => {
               watch.reviewerRuns.delete(task.id);
               release();
               publishReviewActivity(project);
@@ -5650,21 +5652,24 @@ function reviewRetryFor(task: Board["tasks"][number], settings: Board["settings"
 function readyReviews(watch: BoardWatch) {
   const { project, tasks, settings } = watch.board;
   const entries = agentSlots.entries(project);
+  const now = Date.now();
   return tasks.filter(task => {
     if (task.status !== "review" || task.expertPlanPending) return false;
     const mode = taskReviewMode(task, settings);
     const independent = usesIndependentReviewer(mode);
     const pending = independent ? watch.reviewReports.get(task.id)?.pendingDecision : undefined;
     const retry = independent ? reviewRetryFor(task, settings, entries) : undefined;
-    const attempt = retry ? !retry.exhausted && retry.notBefore <= Date.now() :
-      watch.reviewAttempts.get(task.id) !== reviewAttempt(task, settings);
+    const previous = watch.reviewAttempts.get(task.id);
+    const retryAfter = previous?.key === reviewAttempt(task, settings) ? previous.retryAfter : 0;
+    if (retryAfter !== undefined && retryAfter > now) return false;
+    const attempt = retry ? !retry.exhausted && retry.notBefore <= now : retryAfter !== undefined;
     return (settings.autoMode || independent) && mode !== "human" && (!task.reviewPending || pending) &&
       !task.acceptanceWaitUnchanged &&
       (!task.acceptanceRepair || reviewsAcceptanceRepair(task, settings)) && !watch.reviewerRuns.has(task.id) &&
       task.expertReviewPlanned && (!independent ||
         (!task.reviewApproved && !task.reviewNoted && !reviewSkillActionIssue(task, settings))) &&
       (pending
-        ? pending.retryAfter <= Date.now()
+        ? pending.retryAfter <= now
         : attempt) &&
       ((independent && task.reviewHasCommit) || !executorBusy(project, task.id));
   });
@@ -5705,7 +5710,7 @@ function scheduleAutoReview(watch: BoardWatch) {
     const mode = modeOf(task);
     const release = reserveAgent(project, "reviewer", "review:" + id, undefined, { id, mode });
     if (!release) continue;
-    watch.reviewAttempts.set(id, reviewAttempt(task, settings));
+    watch.reviewAttempts.set(id, { key: reviewAttempt(task, settings) });
     watch.reviewerRuns.set(id, release.run(() => reviewSubmission(watch, id, 4, mode)).finally(() => {
       watch.reviewerRuns.delete(id);
       release();
@@ -5717,7 +5722,7 @@ function scheduleAutoReview(watch: BoardWatch) {
   if (!managerAvailable || capacity <= independent.length) return;
   const task = ready.find(task => modeOf(task) === "manager");
   if (!task) return;
-  watch.reviewAttempts.set(task.id, reviewAttempt(task, settings));
+  watch.reviewAttempts.set(task.id, { key: reviewAttempt(task, settings) });
   const prompt = t("ui.ai_taskboard_automatic_review_follow_the_board_s_d65f54d4") + task.id;
   const failed = (error: string) => broadcastBoardChat(project, "orchestrator-review-error", { error });
   void runBoardRequest(tab.window.webContents, watch.board, prompt, [], false, false, undefined, [task.id], "manager").then(result => {
@@ -5729,13 +5734,15 @@ function scheduleAutoReview(watch: BoardWatch) {
   }).catch(error => failed((error as Error).message));
 }
 
-async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: number, expectedMode: ReviewMode) {
+async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: number, expectedMode: ReviewMode,
+  onReadBusy?: (retryAfter: number) => void) {
   if (applicationUpdates.installing) {
     return;
   }
   const { board: { project }, reviewReports: reports } = watch;
   const task = watch.board.tasks.find(task => task.id === id);
   if (!task) return;
+  const attemptKey = reviewAttempt(task, watch.board.settings);
   const binding = reviewRetryBinding(task, watch.board.settings);
   const retry = reviewRetryFor(task, watch.board.settings, agentSlots.entries(project));
   if (retry && (retry.exhausted || retry.notBefore > Date.now())) return;
@@ -5773,7 +5780,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
     }
   };
   let usage: TokenUsageReport | undefined;
-  let reviewAttempt: ReviewSkillAttempt | undefined;
+  let skillAttempt: ReviewSkillAttempt | undefined;
   let checkpointToRemove: string | undefined;
   let invalidReportBinding: { binding: string; reportBinding: string } | undefined;
   const review = boardActions(project, [], [], signal, async () => cliFailure("INVALID_INPUT", t("errors.6c4fab5f39631a35")),
@@ -5859,7 +5866,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
                   writeJson(path, checkpoint);
                 },
               } : {}),
-            }, attempt => { reviewAttempt = attempt; });
+            }, attempt => { skillAttempt = attempt; });
 
         const reviewPass = async (model: Parameters<typeof reviewWithCodex>[2], prompt: string) => {
           let report = await runReviewPass(model, prompt);
@@ -5984,7 +5991,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
     for (let attempt = 0; attempt <= retryLimit; attempt++) {
       signal.throwIfAborted();
       const previous = reports.get(id);
-      reviewAttempt = undefined;
+      skillAttempt = undefined;
       const early = executorBusy(project, id);
       let result = await review("task_review", { id });
       if (early && result.ok && (result.data as { stale: boolean }).stale) {
@@ -5993,7 +6000,14 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
         result = await review("task_review", { id });
       }
       if (!result.ok) {
-        if (retry && result.error.code === "BOARD_BUSY") return;
+        if (result.error.code === "BOARD_BUSY") {
+          if (!signal.aborted) {
+            const retryAfter = Date.now() + 1000;
+            watch.reviewAttempts.set(id, { key: attemptKey, retryAfter });
+            onReadBusy?.(retryAfter);
+          }
+          return;
+        }
         if (!signal.aborted && result.error.code === "REVIEW_REPORT_INVALID" && invalidReportBinding) {
           setRetry({ ...invalidReportBinding, reason: result.error.message, notBefore: 0, exhausted: true });
           if (checkpointToRemove) rmSync(checkpointToRemove, { force: true });
@@ -6035,7 +6049,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
       if (!reviewer) return;
       const reviewed = reports.get(id)!;
       if (reviewed !== previous) {
-        reviewed.reviewAttempt = reviewAttempt;
+        reviewed.reviewAttempt = skillAttempt;
         saveReviewReports(project, reports);
       }
       if (!(await waitForExecutor(revision)) || executorBusy(project, id)) return;

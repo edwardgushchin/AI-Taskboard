@@ -36,6 +36,7 @@ function fixture(mode = "human") {
   const launches: string[] = [], accepted: string[] = [], reviews: string[] = [], notices: any[] = [], calls: string[][] = [], errors: string[] = [];
   let afterLaunch: (() => void) | undefined, beforeAccept: ((id: string) => string | void) | undefined;
   let afterReviewRead: (() => string | void) | undefined, launchError: string | undefined;
+  let reviewerReadRetryAt: number | undefined;
   let noticeError: string | undefined, blockError: string | undefined;
   const launchRequests: string[] = [];
   let milestonesError: string | undefined;
@@ -59,8 +60,13 @@ function fixture(mode = "human") {
       !board.settings.autoMode || taskReviewMode(board.tasks.find((task: any) => task.id === review.id), board.settings) !== review.mode
         ? undefined : slots.acquire("project", role, board.settings.taskLimits),
     publishReviewActivity: () => {},
-    reviewSubmission: async (_: unknown, id: string) => {
+    reviewSubmission: async (_: unknown, id: string, _retryLimit: number, _mode: string,
+      onReadBusy?: (retryAfter: number) => void) => {
       reviews.push(id);
+      if (reviewerReadRetryAt !== undefined) {
+        onReadBusy?.(reviewerReadRetryAt);
+        return;
+      }
       const task = board.tasks.find((task: any) => task.id === id);
       if (!task.needsHuman) task.approvalTarget = task.reviewApprovalTargetHead = "target";
     },
@@ -153,6 +159,7 @@ function fixture(mode = "human") {
     afterLaunch: (callback: () => void) => { afterLaunch = callback; },
     beforeAccept: (callback: (id: string) => string | void) => { beforeAccept = callback; },
     afterReviewRead: (callback: () => string | void) => { afterReviewRead = callback; },
+    retryReviewerReadAt: (time?: number) => { reviewerReadRetryAt = time; },
     failLaunch: (code: string) => { launchError = code; } };
 }
 
@@ -742,6 +749,24 @@ test("switching off after reading stale approval prevents reviewer dispatch and 
   f.board.settings.autoMode = true;
   await f.tick();
   assert.deepEqual(f.reviews, ["T-0001"]);
+  assert.deepEqual(f.accepted, ["T-0001"]);
+});
+
+test("automatic integration retries a busy reviewer read after its deadline", async () => {
+  const f = fixture("reviewer");
+  f.add("T-0001", { status: "review", reviewApproved: true, approvalTarget: "old-target" });
+  const now = Date.now();
+  f.retryReviewerReadAt(now + 1000);
+  await f.tick(now);
+  assert.deepEqual(f.reviews, ["T-0001"]);
+  assert.deepEqual(f.accepted, []);
+  assert.equal(f.slots.entries("project").length, 0);
+
+  f.retryReviewerReadAt();
+  await f.tick(now + 999);
+  assert.deepEqual(f.reviews, ["T-0001"]);
+  await f.tick(now + 1000);
+  assert.deepEqual(f.reviews, ["T-0001", "T-0001"]);
   assert.deepEqual(f.accepted, ["T-0001"]);
 });
 
