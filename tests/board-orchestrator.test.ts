@@ -66,9 +66,6 @@ import { CodexProviderOverload, CodexQuotaExceeded, CodexRpcRejection, codexOver
   isCodexQuotaError, ProjectClosed } from "../src/desktop/codex-rpc.ts";
 import { CodexRoutingRetry, routingRetryDelayMs } from "../src/desktop/codex-routing-retry.ts";
 import { saveManagerImage } from "../src/desktop/manager-images.ts";
-import { dependsOn, hasUntrackedTurnEffects, ownerDialogueUnblocks, ownerUnblockSteps,
-  readOnlyUnblockTool } from "../src/desktop/manager-unblock-recovery.ts";
-import { allowsSavedEdit, ownerManagerEdit, remainingBoardTagEdits, savedEditTool } from "../src/desktop/manager-saved-edit.ts";
 import { boardIsVisible, OwnerNotifications, windowsOwnerToast } from "../src/desktop/owner-notifications.ts";
 import type { UsageWriter } from "../src/desktop/codex-token-usage.ts";
 import type { ManagerAccess } from "../src/desktop/codex.ts";
@@ -271,8 +268,6 @@ function fixture(t: TestContext) {
       managerTurnReads.push(reference.turnId ?? "");
       return !savedTurnId || savedTurnId === reference.turnId ? savedTurn : undefined;
     },
-    dependsOn, hasUntrackedTurnEffects, ownerDialogueUnblocks, ownerUnblockSteps, readOnlyUnblockTool,
-    allowsSavedEdit, ownerManagerEdit, remainingBoardTagEdits, savedEditTool,
     send() {},
     notifyRunChange() {},
     rememberTaskCodexThread, matchesDraftDependency, matchesQueuedExecutor, pendingReviewApprovals,
