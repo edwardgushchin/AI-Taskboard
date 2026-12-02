@@ -142,7 +142,7 @@ interface WindowState {
 
 interface BoardWatch {
   unavailable?: boolean;
-  statisticsStamp?: string;
+  managerUsageMtime?: number;
   usageRecovery?: { nextAt: number; cursor: number; running: boolean; retryAt: Map<string, number> };
   nextStageHistoryCompaction?: number;
   lastBudget?: string;
@@ -1616,7 +1616,8 @@ const profileUsage = () => applicationUsage ??= new ApplicationUsage(app.getPath
 
 async function collectProjectUsage(project: string, afterPending = false): Promise<void> {
   try {
-    await profileUsage().refresh(project, subscriptions.get(project)?.board.settings.name, afterPending);
+    const watch = subscriptions.get(project);
+    await profileUsage().refresh(project, watch ? watch.board.settings.name ?? null : undefined, afterPending);
   } catch (error) {
     console.warn("Could not save application token statistics.", error);
   }
@@ -2133,7 +2134,9 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       control => ready.resolve(control), signal, id, items => publishDiscussionActivity(project, id, items),
       automatic === undefined ? undefined : managerReply === undefined ? "initial" : "handoff",
       task.status === "review", Boolean(task.closedAt), inspectDraft, () => {
-        if (!automatic && (quotaWait || boardBudgetFailure(project))) throw deferReply;
+        if (automatic) {
+          signal.throwIfAborted();
+        } else if (quotaWait || boardBudgetFailure(project)) throw deferReply;
       }, automatic ? undefined : {
         id: continuation?.threadId,
         accepted: threadId => { discussionThreadId = threadId; },
@@ -2209,17 +2212,20 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
     discussionFailure = message;
     return { saved, result: cliFailure("CHAT_FAILED", message.slice(0, 1500)) };
   } finally {
-    if (discussionStarted && !signal.aborted) {
+    const needsVerification = discussionPending || discussionCompleted;
+    const retryBeforeStart = interruptedForLimit(signal) && !needsVerification;
+    const canSaveDiscussion = () => (!signal.aborted || retryBeforeStart) && !closingProjects.has(project);
+    if (discussionStarted && canSaveDiscussion()) {
       try {
         const current = await callCli<Task>(project, ["show", id, "--compact"]);
-        if (!signal.aborted && current.ok && current.data.status === "draft" && current.data.draftDiscussion?.phase === "running") {
+        if (canSaveDiscussion() && current.ok && current.data.status === "draft" &&
+            current.data.draftDiscussion?.phase === "running") {
+          const newManagerReply = current.data.draftDiscussion.managerReply;
           const result = await callCli<Task>(project, ["draft-discussion", id], {
             revision: current.data.revision,
-            phase: discussionPending || discussionCompleted ? "recovering" :
-              current.data.draftDiscussion.managerReply !== undefined &&
-              current.data.draftDiscussion.managerReply !== managerReply ? "queued" : "failed",
-            reason: discussionPending || discussionCompleted ? "unconfirmed" :
-              discussionFailure || t("draft_discussion.interrupted"),
+            phase: needsVerification ? "recovering" :
+              retryBeforeStart || (newManagerReply !== undefined && newManagerReply !== managerReply) ? "queued" : "failed",
+            reason: needsVerification ? "unconfirmed" : discussionFailure || t("draft_discussion.interrupted"),
           });
           if (result.ok) savedDiscussionRevision = result.data.revision;
         }
@@ -7887,10 +7893,10 @@ else {
           }
           const stamp = (name: string) => statSync(join(project, ".tasks", name), { throwIfNoEntry: false })?.mtimeMs ?? 0;
           if (watch.tabs.size) {
-            // Also capture reports written by another profile or a direct board CLI.
-            const usageStamp = [stamp("board.json"), stamp("manager-usage")].join(":");
-            if (usageStamp !== watch.statisticsStamp) {
-              watch.statisticsStamp = usageStamp;
+            // Manager reports are stored separately from the snapshot's card usage stamp.
+            const mtime = stamp("manager-usage");
+            if (mtime !== (watch.managerUsageMtime ?? 0)) {
+              watch.managerUsageMtime = mtime;
               void collectProjectUsage(project, true);
             }
           }
