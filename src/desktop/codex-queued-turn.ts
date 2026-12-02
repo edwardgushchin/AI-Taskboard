@@ -7,6 +7,11 @@ export function missingCodexThread(message: string | undefined, threadId: string
   return Boolean(threadId && message === "no rollout found for thread id " + threadId);
 }
 
+export function unloadedCodexThread(error: unknown, threadId: string) {
+  return error instanceof CodexRpcRejection &&
+    (error.message === "thread not loaded" || error.message === "thread not loaded: " + threadId);
+}
+
 type SavedTurn = {
   id: string;
   status: string;
@@ -129,7 +134,7 @@ export async function confirmExecutorTurn(request: Request, reference: TurnRefer
     ["completed", "failed", "interrupted"].includes(turn.status);
   if (!("clientId" in reference)) {
     const previous = await latestExecutorTurn(request, threadId, "notLoaded").catch(error => {
-      if (error instanceof CodexRpcRejection && error.message === "thread not loaded") return "unloaded" as const;
+      if (unloadedCodexThread(error, threadId)) return "unloaded" as const;
       throw error;
     });
     if (previous !== "unloaded" && !terminal(previous)) {

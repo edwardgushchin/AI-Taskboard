@@ -6,7 +6,7 @@ import { trackActiveRun, trackProvider } from "./active-runs.ts";
 import { spawn } from "node:child_process";
 import { createExecutorTemp } from "./executor-temp.ts";
 import { randomUUID } from "node:crypto";
-import { confirmExecutorTurn, findQueuedTurn, missingCodexThread } from "./codex-queued-turn.ts";
+import { confirmExecutorTurn, findQueuedTurn, missingCodexThread, unloadedCodexThread } from "./codex-queued-turn.ts";
 import type { RolloutEvidence, TurnReference } from "./codex-queued-turn.ts";
 import { CodexRoutingRetry, isRoutingDiscoveryFailure } from "./codex-routing-retry.ts";
 import { setTimeout as delay } from "node:timers/promises";
@@ -1036,7 +1036,7 @@ export async function readDraftDiscussion(profile: string, project: string, refe
     const find = () => findQueuedTurn(request, reference.threadId, { ...reference, requireCompletion: true });
     let needsLoad = false;
     const saved = await find().catch(error => {
-      if (!(error.cause instanceof CodexRpcRejection) || error.cause.message !== "thread not loaded") throw error;
+      if (!unloadedCodexThread(error.cause, reference.threadId)) throw error;
       needsLoad = true;
       return undefined;
     });

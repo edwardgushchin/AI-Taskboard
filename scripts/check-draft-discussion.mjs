@@ -165,7 +165,7 @@ globalThis.draftFixtureHistory = async (_profile, _project, work, _notify, signa
       if (verifiedEmpty.has(threadId)) {
         if (!resumed.has(threadId)) {
           emptyHistoryTrace.push("list: thread not loaded");
-          throw new CodexRpcRejection("thread not loaded");
+          throw new CodexRpcRejection("thread not loaded: " + threadId, -32600);
         }
         emptyHistoryTrace.push("list: empty");
         return { data: [], nextCursor: null };
