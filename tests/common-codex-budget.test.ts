@@ -443,6 +443,39 @@ test("an unreadable journal cannot clear the shared restriction, and a broken pr
   assert.equal(local.flush(), true);
 });
 
+test("registering another board reads only its journal until the budget window changes", t => {
+  const root = mkdtempSync(join(tmpdir(), "common-codex-register-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const at = new Date(2026, 10, 29, 10).getTime();
+  const projects = Array.from({ length: 40 }, (_, i) => join(root, `known-${i}`));
+  const added = join(root, "added");
+  const reads: string[] = [];
+  const budget = new CommonCodexBudget(root, project => {
+    reads.push(project);
+    return new BoardCodexUsage(project);
+  });
+  const record = (project: string, tokens: number) => {
+    mkdirSync(join(project, ".tasks"), { recursive: true });
+    recordCodexDailyUsage(project, "manager", terminalReport("thread", "turn", at, tokens));
+  };
+  record(projects[0], 12);
+  record(added, 8);
+  budget.register(projects);
+  budget.setLimit(100, at);
+  budget.finishLegacyImport();
+  assert.equal(budget.get(at)?.spent, 12);
+
+  reads.length = 0;
+  budget.register([added, added]);
+  assert.equal(budget.get(at)?.spent, 20);
+  assert.equal(reads.length, 1, "journal reads after registration");
+  assert.equal(reads[0], added);
+
+  reads.length = 0;
+  assert.equal(budget.get(at + 24 * 60 * 60_000)?.spent, 0);
+  assert.deepEqual(reads, [...projects, added]);
+});
+
 test("terminal-only and reconciled charges use delivery order at a same-millisecond cutoff", t => {
   const root = mkdtempSync(join(tmpdir(), "common-codex-terminal-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));

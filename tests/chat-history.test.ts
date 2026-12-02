@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { runInNewContext } from "node:vm";
 import { addAttachment, addChatMessage, readTask } from "../src/cli/archive.ts";
+import { sendTeamMessage } from "../src/cli/expert-team.ts";
 import { hasDraftConfirmation, type Task, type TaskEvent } from "../src/cli/model.ts";
 import { BoardStore, initializeBoard, validateCard } from "../src/cli/storage.ts";
 import { changeTask, createTask } from "../src/cli/tasks.ts";
@@ -128,6 +129,45 @@ function imageFixture(store: BoardStore) {
   writeFileSync(path, Buffer.from(data, "base64"));
   return path;
 }
+
+test("saved dialogue uses the addressee of a list item or continued request", t => {
+  const store = historyFixture(t);
+  let task = store.create(createTask("T-0001", { title: "Sensor slots" }));
+  const examples = [
+    { text: "- Менеджер, подтвердите формат резервного корпуса", visible: false },
+    { text: "1. Менеджер, подтвердите формат резервного корпуса", visible: false },
+    { text: "+ [ ] Менеджер, какой слот свободен?", visible: false },
+    { text: "Владелец, какой слот свободен? Уточните у менеджера.", letter: true, visible: true },
+    { text: "- Владелец, какой слот свободен?\n  Уточните у менеджера.", letter: true, visible: true },
+    { text: "- Владелец, какой слот свободен?\n- Уточните у менеджера.", letter: true, visible: false },
+    { text: "Владелец, какой слот свободен?\n\nУточните у менеджера.", letter: true, visible: false },
+    { text: "Владелец, какой слот свободен? Менеджер, подтвердите формат.", visible: false },
+    { text: "Менеджер, нужна справка по корпусу. Какой слот свободен?", visible: false },
+    { text: "Менеджер: согласовал один слот.\nВладелец, какой модуль ставим первым?", letter: true, visible: true },
+  ];
+
+  for (const [index, example] of examples.entries()) {
+    task = addChatMessage(store, task, { ...settings, text: `Уточнение ${index + 1}` });
+    task = addChatMessage(store, task, {
+      ...settings,
+      actor: "agent",
+      replyTo: task.history.length - 1,
+      text: example.text,
+    });
+    if (example.letter) {
+      sendTeamMessage(store, task.id, task.id, {
+        to: "manager",
+        kind: "question",
+        text: "Подскажите, какой слот можно использовать.",
+      });
+      task = readTask(store, task.id);
+    }
+  }
+
+  const reopened = readTask(new BoardStore(store.location), task.id);
+  const shown = messages(reopened).filter(message => message.actor === "agent").map(message => message.text);
+  assert.deepEqual(shown, examples.filter(example => example.visible).map(example => example.text));
+});
 
 test("one request stays one message through an update, reply, and reopening", t => {
   const store = historyFixture(t);

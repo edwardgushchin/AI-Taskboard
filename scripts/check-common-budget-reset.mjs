@@ -102,7 +102,7 @@ function loadDesktop(unrelatedThread) {
     ["readTaskRunHistory, replyToBoard, replyToTask", "readTaskRunHistory, replyToTask"],
     ["const window = new BrowserWindow({", "const window = new BrowserWindow({ show: false,"],
     ["contextIsolation: true, sandbox: true", "offscreen: true, contextIsolation: true, sandbox: true"],
-    ["state.ready = window.loadFile(fileURLToPath(html)).then", "state.ready = Promise.resolve().then"],
+    ["window.loadFile(fileURLToPath(html)).then", "Promise.resolve().then"],
     ['const client = await configuredCodex(profile);\n  if (!client) return false;\n  return await withAccountServer(client, rpc => discoverBudgetBoards',
       'return await globalThis.budgetDiscoveryFixture(rpc => discoverBudgetBoards'],
   ]) {

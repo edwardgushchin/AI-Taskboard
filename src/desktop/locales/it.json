@@ -125,6 +125,7 @@
   "worklog.migration_incomplete": "La migrazione di Worklog è incompleta. La cronologia verificata è disponibile. Controlla {source}. {message}",
   "worklog.migration_filename": "Il nome del file Worklog non è riconosciuto.",
   "worklog.migration_format": "Il file non corrisponde a un formato Worklog supportato.",
+  "worklog.migration_boundary": "Non è stato possibile associare tutti i marcatori di Worklog alle voci in modo univoco. Il file sorgente è stato conservato.",
   "worklog.migration_checksum": "La copia di backup non corrisponde al valore SHA-256 nel nome del file.",
   "worklog.migration_conflict": "La data o il testo della voce {id} differiscono.",
   "worklog.migration_failed": "Un passaggio della migrazione non è riuscito. Riapri la bacheca per riprovare.",

@@ -243,7 +243,21 @@ export function runtimeTransaction<T>(project: string, action: (entries: Runtime
 
 export function runtimeEntries(project: string) {
   // Atomic replacement gives readers a complete snapshot without waiting for writers.
-  return liveEntries(readEntries(join(runtimeLocation(project).directory, "runtime.json")));
+  try {
+    const local = join(project, ".tasks");
+    const snapshot = join(local, "runtime.json");
+    if (exists(snapshot)) {
+      // An open board can temporarily lose its index while its runtime is intact.
+      // Read the local snapshot without rediscovering Git from the caller's thread.
+      directory(local);
+      return liveEntries(readEntries(snapshot));
+    }
+    return liveEntries(readEntries(join(runtimeLocation(project).directory, "runtime.json")));
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR" || code === "EACCES" || code === "EPERM") return [];
+    throw error;
+  }
 }
 
 export type DeferredExecutor = Pick<RuntimeEntry,

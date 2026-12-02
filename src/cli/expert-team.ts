@@ -1,4 +1,4 @@
-import { taskReviewMode, invalidateDraftDiscussion, member, object, strings, text, number, record, requireRevision, requireState, reviewsAcceptanceRepair, TaskboardError, usesIndependentReviewer } from "./model.ts";
+import { taskReviewMode, taskReviewModeVersion, invalidateDraftDiscussion, member, object, strings, text, number, record, requireRevision, requireState, reviewsAcceptanceRepair, TaskboardError, usesIndependentReviewer } from "./model.ts";
 import type { BoardSettings, ExpertPhase, ReviewSkillAttempt, SkillCheck, StageOutputSchema, Task, TaskEvent } from "./model.ts";
 import type { BoardStore } from "./storage.ts";
 import { exists } from "./storage.ts";
@@ -11,6 +11,7 @@ import { activeManagerQuestion, currentReviewApproval, draftDependencyDecision, 
 import { runtimeEntries } from "../desktop/board-runtime.ts";
 import { changeTask } from "./tasks.ts";
 import { isDeepStrictEqual } from "node:util";
+import { createHash } from "node:crypto";
 
 type Phase = NonNullable<TaskEvent["expertPhase"]>;
 type StageRun = NonNullable<TaskEvent["expertStageRun"]>;
@@ -360,10 +361,12 @@ export function reassessExpertPlan(store: BoardStore, id: string, input: Record<
     const legacyPlanWait = task.awaitingAnswer === true && task.awaitingOwnerAnswer === false && !audience;
     if (audience !== "owner" && (planQuestion !== undefined || task.expertPlanReview.awaitingDraftDiscussion || legacyPlanWait ||
         (task.awaitingAnswer !== true && !audience))) {
-      // An active writer still owns its slot, but can no longer save an answer for the old plan.
+      // An answer for the old plan becomes stale, but an unresolved provider turn stays linked.
+      const discussion = task.draftDiscussion;
       updated = invalidateDraftDiscussion({
         ...updated,
-        draftDiscussion: { phase: "queued", managerReply: task.draftDiscussion?.managerReply },
+        draftDiscussion: discussion?.phase === "recovering" || (discussion?.phase === "running" && discussion.request)
+          ? discussion : { phase: "queued", managerReply: discussion?.managerReply },
       });
     }
   }
@@ -427,11 +430,22 @@ export function requireExpertResults(task: Task, phase: Phase, targetHead?: stri
     { missingStages: pending.map(({ key, title }) => ({ key, title })) });
 }
 
-export function requireIndependentReviewResults(task: Task, targetHead: string | null, input: unknown) {
+export function reviewSkillBinding(task: Task, settings: BoardSettings) {
+  return createHash("sha256").update(JSON.stringify([
+    task.title, task.description, task.criteria, task.git?.target, task.git?.submission?.sha,
+    task.result, task.artifacts, task.expertTeam?.review, stageEpoch(task, "review"),
+    taskReviewMode(task, settings), taskReviewModeVersion(task, settings), settings.reviewer,
+  ])).digest("hex");
+}
+
+export function requireIndependentReviewResults(task: Task, targetHead: string | null, input: unknown, settings: BoardSettings) {
   if (!task.expertTeam?.review?.skills?.length) return requireExpertResults(task, "review", targetHead);
   const attempt = task.history.slice(stageEpoch(task, "review") + 1).findLast(event => event.expertReviewAttempt)?.expertReviewAttempt;
   const supplied = input as Partial<ReviewSkillAttempt> | null | undefined;
-  if (!attempt || attempt.revision !== task.revision || attempt.targetHead !== targetHead ||
+  const matchesBinding = attempt?.binding === undefined
+    ? attempt?.revision === task.revision
+    : attempt.binding === reviewSkillBinding(task, settings);
+  if (!attempt || !matchesBinding || attempt.targetHead !== targetHead ||
       supplied?.agentId !== attempt.agentId || supplied?.sessionId !== attempt.sessionId) {
     throw new TaskboardError("SKILL_USE_REQUIRED", "Use the current independent review attempt to verify the assigned skill actions.");
   }
@@ -685,7 +699,8 @@ export function sendTeamMessage(store: BoardStore, taskId: string, sender: strin
     ...parent,
     ...(planReview ? { expertPlanReview: { ...planReview, question: sequence } } : {}),
     ...(answersDraft && replyTo !== parent.expertPlanReview?.question ? { draftDiscussion: {
-      phase: parent.draftDiscussion?.phase === "running" ? "running" : "queued",
+      ...(parent.draftDiscussion?.phase === "running" || parent.draftDiscussion?.phase === "recovering"
+        ? parent.draftDiscussion : { phase: "queued" as const }),
       managerReply: sequence,
     } } : {}),
     history: [...parent.history, event],

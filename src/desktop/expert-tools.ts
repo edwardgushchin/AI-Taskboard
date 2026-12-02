@@ -232,6 +232,7 @@ export function phaseStageReporter(project: string, phase: "work" | "review", id
     } catch {
       // Some providers expose child notifications but do not support listing their threads.
     }
+    if (closed) return;
     items.reverse();
     const taskIds = childTasks.get(child);
     if (complete && taskIds?.size === 1) {
@@ -383,7 +384,7 @@ export function phaseStageReporter(project: string, phase: "work" | "review", id
       const updated = await callCli<{ skills?: string[]; expertId: string; package: Expert; run?: { agentId?: string } }>(project, ["expert-stage", taskId], { ...input, agentId, sessionId, threadId,
         actor: phase === "work" ? "agent" : id ? "reviewer" : "manager", phase,
         targetHead: id ? targetHead : input.targetHead });
-      if (!updated.ok) return updated;
+      if (!updated.ok || closed) return updated;
       const key = taskId + ":" + input.key;
       if (input.state === "running") open.set(key, taskId);
       if (input.state === "running" && updated.data.run?.agentId) {

@@ -849,7 +849,12 @@ export function boardActions(project: string, attachments: { path: string; name:
         }
         try {
           const verification = settings.reviewer?.model === defaultBoardAgents.reviewer.model ? [reviewVerifier] : [];
-          const snapshot = submitted && data.submissionSequence > 0 ? JSON.stringify([data, settings.reviewer, ...verification]) : undefined;
+          // Card revisions authorize reads and writes. The reviewer sees the
+          // same evidence after an update that only changes tags.
+          const { revision: _revision, ...evidence } = data;
+          const snapshot = submitted && data.submissionSequence > 0
+            ? JSON.stringify([evidence, settings.reviewer, ...verification])
+            : undefined;
           if (snapshot && prior?.snapshot === snapshot) {
             return { ok: true, data: { ...data, reviewer: prior.report, executorRunning: isTaskRunning(id), reviewerRunning } };
           }
