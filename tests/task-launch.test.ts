@@ -1169,6 +1169,34 @@ test("an unconfirmed App Server disconnect blocks duplicate launches and release
   assert.equal(f.runtime.projectOperations.size, 0);
 });
 
+test("the dispatcher retries a busy skill read in the same executor chat", async () => {
+  const f = fixture("started", undefined, true);
+  const project = "project";
+  f.task.status = "in_progress";
+  f.startupFailures.push(new TaskboardError("BOARD_BUSY", "Could not load the assigned workflow"));
+  const result = await f.runtime.launchTask(project, f.task.id, undefined, false, undefined, {}, false, false, false, true);
+  assert.equal(result.error?.code, "BOARD_BUSY");
+  assert.equal(f.task.status, "in_progress");
+  const entries = f.slots.entries(project);
+  assert.equal(entries.filter(entry => entry.kind === "slot").length, 0);
+  assert.deepEqual(entries.find(entry => entry.kind === "queue")?.restart, { threadId: previousThread, cwd: "worktree" });
+  const settings = { autoMode: true, autoQueue: { held: [f.task.id], order: [], paused: false, revision: 1 } };
+  f.openBoard(settings);
+  assert.equal(entries.find(entry => entry.kind === "queue")?.automaticContinuation, true);
+  f.runtime.scheduleAgentWork();
+  await wait(50);
+  assert.equal(f.launched.length, 1);
+  settings.autoQueue.held = [];
+  f.runtime.scheduleAgentWork();
+  f.runtime.scheduleAgentWork();
+  await waitFor(() => f.launched.length === 2, "The queued preflight should retry once");
+  assert.equal(f.launched[1].codexThreadId, previousThread);
+  f.task.status = "review";
+  f.retryCompletion.resolve(undefined);
+  await waitFor(() => !f.slots.entries(project).some(entry => entry.kind === "slot" || entry.kind === "queue"), "The retry must release its slot");
+  assert.ok(!f.calls.some(call => call.args[0] === "block"));
+});
+
 test("a busy board leaves the task resumable when it cannot link a new executor chat", async () => {
   const f = fixture("board-busy");
   f.task.status = "in_progress";

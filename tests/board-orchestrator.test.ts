@@ -3858,7 +3858,7 @@ test("a goal delegates a bounded slice, waits for submission, and reviews before
   assert.equal(followUp.data.answer, "The prior update is still available.", followUp.data.error);
 });
 
-test("the initial reviewer uses one pass while the legacy reviewer confirms risky reports", { timeout: 120_000 }, async t => {
+test("the initial reviewer uses one pass while the legacy reviewer retries a busy verifier without repeating the first pass", { timeout: 120_000 }, async t => {
   const initial = { provider: "codex", model: "gpt-6.2-sol", effort: "medium" };
   const legacy = defaultBoardAgents.reviewer;
   for (const reviewer of [initial, legacy]) {
@@ -3884,14 +3884,28 @@ test("the initial reviewer uses one pass while the legacy reviewer confirms risk
         calls.push(settings);
         if (settings?.model === reviewVerifier.model) {
           assert.deepEqual(context.candidateReview, report);
+          if (calls.length === 2) throw new TaskboardError("BOARD_BUSY", "The assigned workflow is busy.");
         }
         return report;
       });
       const { data: board } = await f.cli(["list", "--compact"]);
       const watch = f.schedule(board, async () => assert.fail("Unexpected manager run"));
+      const now = Date.now();
+      f.setClock(now);
       watch.tick();
       await watch.done();
-      assert.deepEqual(calls, reviewer === legacy ? [reviewer, reviewVerifier] : [reviewer]);
+      const checkpoint = join(f.project, ".tasks", "reviewer-quota-" + task.id + ".json");
+      if (reviewer === legacy) {
+        assert.deepEqual(JSON.parse(readFileSync(checkpoint, "utf8")).candidate, report);
+        watch.tick();
+        await watch.done();
+        assert.deepEqual(calls, [reviewer, reviewVerifier]);
+        f.setClock(now + 1000);
+        watch.tick();
+        await watch.done();
+      }
+      assert.deepEqual(calls, reviewer === legacy ? [reviewer, reviewVerifier, reviewVerifier] : [reviewer]);
+      assert.equal(existsSync(checkpoint), false);
       const { data: reviewed } = await f.cli(["show", task.id]);
       assert.equal(reviewed.history.at(-1).action, "review-approve");
     });

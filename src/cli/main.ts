@@ -1456,7 +1456,7 @@ function startTask(location: BoardLocation, id: string, input: Record<string, un
   } : launchSlot ? (task: Task) => {
     const cwd = task.git?.worktree ?? task.workingDirectory;
     if (!cwd) throw new TaskboardError("CORRUPT_STORAGE", "The executor has no assigned directory.");
-    queueEarlyExecutor(location.root, task, launchSlot, cwd);
+    queueEarlyExecutor(location.root, task, launchSlot, cwd, input.autoMode === true || undefined);
   } : undefined;
   const reply = <T extends { task: Task }>(store: BoardStore, started: T) => {
     if (!compact) return started;

@@ -6,7 +6,7 @@ import { stageRunJournal } from "./stage-run-history.ts";
 import type { AgentControl, RpcMessage } from "./codex-rpc.ts";
 import type { claimTeamMailNotification } from "../cli/expert-team.ts";
 import type { Expert } from "../cli/experts.ts";
-import { codexThreadPattern } from "../cli/model.ts";
+import { codexThreadPattern, TaskboardError } from "../cli/model.ts";
 import type { ExpertPhase, RunActivity } from "../cli/model.ts";
 
 const s = { type: "string", minLength: 1 };
@@ -88,8 +88,10 @@ export async function leadSkillInstructions(project: string, taskId: string, exp
   const loaded = [];
   for (const skillId of assignedSkillIds(expert, plan?.skills)) {
     const skill = await callCli<{ content: string; directory: string }>(project, ["expert-skill", taskId],
-      { expertId: expert.id, skillId, actor, source: "plan" });
-    if (!skill.ok) throw new Error("Could not load " + expert.id + "/" + skillId + ": " + skill.error.message);
+      { expertId: expert.id, skillId, actor, source: "plan" }, { retryBusy: false });
+    if (!skill.ok) {
+      throw new TaskboardError(skill.error.code, "Could not load " + expert.id + "/" + skillId + ": " + skill.error.message, skill.error.details);
+    }
     loaded.push("Loaded board skill " + skillId + " (" + skill.data.directory + ")\n" + skill.data.content);
   }
   return loaded;

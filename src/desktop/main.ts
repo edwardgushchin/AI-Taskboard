@@ -6234,6 +6234,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
           return report;
         };
 
+        let keepBusyCheckpoint = false;
         try {
           const initial = checkpoint.candidate ?? await reviewPass(settings, context);
           const candidate = initial as Partial<ReviewReport> | null;
@@ -6249,8 +6250,11 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
             status: "completed", phase: "commentary", at: new Date().toISOString() };
           onActivity([verification]);
           return await reviewPass(reviewVerifier, JSON.stringify({ ...evidence, candidateReview: candidate }));
+        } catch (error) {
+          keepBusyCheckpoint = error instanceof TaskboardError && error.code === "BOARD_BUSY" && Boolean(checkpoint.candidate);
+          throw error;
         } finally {
-          if (!retry && !interruptedForLimit(signal)) {
+          if (!retry && !keepBusyCheckpoint && !interruptedForLimit(signal)) {
             try { rmSync(path, { force: true }); }
             catch (error) { console.warn("Could not remove the completed reviewer checkpoint.", error); }
           }
@@ -7341,6 +7345,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
   let recovery: { task: LaunchState; reference: RuntimeEntry["turnRequest"]; rollout?: RolloutEvidence } | undefined;
   let turnStartRejected = false;
   let turnStartUnconfirmed = false;
+  let retryBusyLaunch = false;
   let rejectedWriteProbeTurn: { revision: number; reason: string } | undefined;
   let probeLaunch: Pick<NonNullable<RuntimeEntry["writeProbeRetry"]>, "cwd" | "fullAccess" | "windowsSandbox"> &
     { task: LaunchState; slotId: string } | undefined;
@@ -7697,7 +7702,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       throw new Error("The working directory changed while the Codex retry was queued.");
     }
     // Quota can interrupt this launch before Codex has opened or linked a thread.
-    releaseSlot.run(() => rememberExecutor(project, task, cwd, continuation, threadChoice || undefined, automaticContinuation));
+    releaseSlot.run(() => rememberExecutor(project, task, cwd, continuation, threadChoice || undefined, automaticContinuation ?? (autoMode || undefined)));
     signal.throwIfAborted();
     const slotId = releaseSlot.id;
     const recoveringWriteProbeTurn = Boolean(writeProbeRetry && recoveringThreadId);
@@ -8057,6 +8062,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       return cliFailure("CHAT_BUSY", (error as Error).message);
     }
     if (code === "BOARD_BUSY" || (queued && (code === "INVALID_TRANSITION" || code === "REVISION_CONFLICT"))) {
+      retryBusyLaunch = code === "BOARD_BUSY" && Boolean(probeLaunch) && !runThreadId && !signal.aborted;
       return cliFailure(code, (error as Error).message);
     }
     if (!signal.aborted && !confirmPreviousTurn && !threadChoice && !writeProbeRetry && !manualRetry && probeLaunch &&
@@ -8138,7 +8144,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
   } finally {
     if (!monitoring) {
       launchingTasks.delete(key);
-      release?.(limitPause() || turnStartUnconfirmed || (signal.aborted && closingProjects.has(project)), false, turnStartRejected);
+      release?.(limitPause() || retryBusyLaunch || turnStartUnconfirmed || (signal.aborted && closingProjects.has(project)), false, turnStartRejected);
       notifyRunChange(project);
       operation.finish();
     }
