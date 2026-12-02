@@ -341,7 +341,7 @@ export type PendingReviewDecision = {
   retryAfter: number;
   reviewAttempt?: import("../cli/model.ts").ReviewSkillAttempt;
   reviewerUsage?: import("../cli/token-usage.ts").TokenUsageReport;
-  resumeStagePause?: true;
+  resumeStagePause?: true | "fresh-report";
 };
 export type ReviewedSubmission = Pick<TaskReview, "targetHead" | "submitted" | "mergeBase" | "description" | "criteria" | "artifacts"> & {
   snapshot?: string;

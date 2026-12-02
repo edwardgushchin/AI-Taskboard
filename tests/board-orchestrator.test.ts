@@ -2048,7 +2048,8 @@ test("a saved reviewer note prevents duplicate reviews after restart for both su
   t.diagnostic(JSON.stringify(calls));
 });
 
-test("T-0416: an unfinished review stays paused across two target updates and a restart", { timeout: 180_000 }, async t => {
+// This scenario starts a separate CLI process for each persisted board operation.
+test("T-0416: an unfinished review stays paused across two target updates and a restart", { timeout: 600_000 }, async t => {
   const f = fixture(t);
   const git = (...args: string[]) => {
     const result = spawnSync("git", ["-C", f.project, ...args], { encoding: "utf8", windowsHide: true });
@@ -2117,10 +2118,16 @@ test("T-0416: an unfinished review stays paused across two target updates and a 
   assert.deepEqual(notes[0].reviewNote.missingStages, [{ key: "verify", title: "Verify source evidence" }]);
   assert.equal(paused.history.filter((event: { action: string }) => event.action === "expert-stage").length, 0);
 
+  f.busyDecisions.set("request-changes " + task.id, 1);
   await refreshAndReview(true);
   assert.equal(providerHeads.length, 2);
+  const deferred = readReviewReports(f.folder, f.project).get(task.id)?.pendingDecision;
+  assert.ok(deferred);
+  await wait(Math.max(0, deferred.retryAfter - Date.now()));
+  await refreshAndReview();
   const current = await refreshAndReview();
   assert.equal(providerHeads.length, 2);
+  assert.equal(readReviewReports(f.folder, f.project).get(task.id)?.pendingDecision, undefined);
   assert.equal(current.reviewStagePause.targetHead, current.reviewTargetHead);
   const stage = {
     revision: current.revision, targetHead: current.reviewTargetHead, key: "verify", phase: "review", actor: "reviewer",
@@ -2165,7 +2172,12 @@ test("T-0416: an unfinished review stays paused across two target updates and a 
   assert.equal((await f.cli(["expert-stage", task.id], {
     ...updatedStage, state: "done", result: "Inspected current target", outputs: { evidence: "Current target verified" },
   })).ok, true);
+  f.busyDecisions.set("request-changes " + task.id, 1);
   await refreshAndReview(true);
+  const deferredReuse = readReviewReports(f.folder, f.project).get(task.id)?.pendingDecision;
+  assert.ok(deferredReuse);
+  await wait(Math.max(0, deferredReuse.retryAfter - Date.now()));
+  await refreshAndReview();
   assert.equal(providerHeads.length, 3);
   const { data: returned } = await f.cli(["show", task.id]);
   assert.equal(returned.status, "in_progress");

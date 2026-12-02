@@ -5574,7 +5574,8 @@ function readyReviews(watch: BoardWatch) {
       (!task.acceptanceRepair || reviewsAcceptanceRepair(task, settings)) && !watch.reviewerRuns.has(task.id) &&
       task.expertReviewPlanned && (!independent ||
         (!task.reviewApproved && !task.reviewNoted && !reviewSkillActionIssue(task, settings))) &&
-      (!task.reviewStagePause || retry?.pauseRevision === task.revision || pending?.resumeStagePause) &&
+      (!task.reviewStagePause || retry?.pauseRevision === task.revision ||
+        (pending?.resumeStagePause && pending.revision === task.revision)) &&
       (pending
         ? pending.retryAfter <= Date.now()
         : attempt) &&
@@ -5652,7 +5653,9 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
   const retry = reviewRetryFor(task, watch.board.settings, agentSlots.entries(project));
   if (retry && (retry.exhausted || retry.notBefore > Date.now())) return;
   const resumeStagePause = retry?.pauseRevision === task.revision;
-  if (task.reviewStagePause && !resumeStagePause && !reports.get(id)?.pendingDecision?.resumeStagePause) return;
+  const deferred = reports.get(id)?.pendingDecision;
+  if (task.reviewStagePause && !resumeStagePause &&
+      !(deferred?.resumeStagePause && deferred.revision === task.revision)) return;
   const setRetry = (next?: NonNullable<RuntimeEntry["reviewRetry"]>) => {
     runtimeTransaction(project, entries => {
       const index = entries.findIndex(entry => entry.kind === "review-retry" && entry.task === "review-retry:" + id);
@@ -5838,15 +5841,16 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
     if (!signal.aborted && !quotaWait) broadcastBoardChat(project, "orchestrator-review-error", { id, error: id + " · " + error });
   };
   const queueRetry = { retryBusy: false };
-  const recordDecision = async (report: ReviewReport, pending: PendingReviewDecision, reviewArtifacts?: ReviewedSubmission["artifacts"]) => {
+  const recordDecision = async (report: ReviewReport, pending: PendingReviewDecision,
+    { reviewArtifacts, pauseForStages = true }: { reviewArtifacts?: ReviewedSubmission["artifacts"]; pauseForStages?: boolean } = {}) => {
     const { retryAfter: _retryAfter, resumeStagePause: _resume, ...binding } = pending;
     const input = { ...binding, reviewModeVersion: binding.reviewModeVersion ?? null, actor: "reviewer",
-      ownerQuestion: report.ownerQuestion ?? undefined };
+      ownerQuestion: report.ownerQuestion ?? undefined, reviewArtifacts };
     const note = (summary: string) => callCli<{ reviewStagePause?: unknown }>(project, ["review-note", id, "--compact"], { ...input, summary }, queueRetry);
     const needsMoreEvidence = !report.findings.length && (!report.evidence.length || report.evidence.includes(null));
     if (report.needsHuman || needsMoreEvidence) return note(report.summary);
     const findings = report.findings.join("\n\n");
-    const result = { ...input, summary: report.summary, ...(reviewArtifacts ? { reviewArtifacts } : { pauseForStages: true }) };
+    const result = { ...input, summary: report.summary, pauseForStages };
     const decision = findings
       ? await callCli<{ reviewStagePause?: unknown }>(project, ["request-changes", id, "--compact"], { ...result, reason: findings }, queueRetry)
       : await callCli<{ reviewStagePause?: unknown }>(project, ["review-approve", id, "--compact"], {
@@ -5875,18 +5879,23 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
       signal.throwIfAborted();
       if (executorBusy(project, id)) return;
       const reusingPause = resumeSaved || pending.resumeStagePause === true;
+      const resumingPause = reusingPause || pending.resumeStagePause === "fresh-report";
       const matches = current.ok && !current.data.stale && !current.data.reviewNoted &&
         (!current.data.reviewerApproval || current.data.reviewerApproval.targetHead !== current.data.targetHead) &&
         current.data.submitted === saved.submitted && current.data.revision === pending.revision &&
         current.data.targetHead === pending.targetHead && (current.data.reviewDecision ?? 0) === pending.reviewDecision &&
         current.data.settings.reviewMode === pending.reviewMode &&
         current.data.settings.reviewModeVersion === pending.reviewModeVersion &&
-        (!reusingPause || (current.data.reviewStagePause?.targetHead === pending.targetHead &&
+        (!reusingPause || current.data.reviewStagePause?.targetHead === pending.targetHead) &&
+        (!resumingPause || (
           current.data.description === saved.description &&
           JSON.stringify(current.data.criteria) === JSON.stringify(saved.criteria) &&
           JSON.stringify(current.data.artifacts.map(({ source, sha256 }) => ({ source, sha256 }))) === JSON.stringify(saved.artifacts) &&
           !reviewReportProblem(saved.report, current.data.criteria.length)));
-      const decided = matches ? await recordDecision(saved.report, pending, reusingPause ? saved.artifacts : undefined) : current;
+      const decided = matches ? await recordDecision(saved.report, pending, {
+        reviewArtifacts: resumingPause ? saved.artifacts : undefined,
+        pauseForStages: !reusingPause,
+      }) : current;
       if (!decided.ok && decided.error.code === "BOARD_BUSY") {
         postpone(saved, reusingPause ? { ...pending, resumeStagePause: true } : pending);
         if (resumeSaved) setRetry();
@@ -5896,8 +5905,9 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
       if (!reusingPause && matches && decided.ok && "reviewStagePause" in decided.data && decided.data.reviewStagePause) {
         saved.pausedDecision = pending;
       }
-      const needsFreshReview = reusingPause && (resumeSaved || pending.resumeStagePause) &&
-        (current.ok && !matches || !decided.ok && ["EXPERT_STAGES_INCOMPLETE", "SKILL_USE_REQUIRED", "TARGET_CHANGED", "REVISION_CONFLICT"].includes(decided.error.code));
+      const needsFreshReview = resumingPause && (current.ok && !matches || !decided.ok && (
+        ["TARGET_CHANGED", "REVISION_CONFLICT"].includes(decided.error.code) ||
+        reusingPause && ["EXPERT_STAGES_INCOMPLETE", "SKILL_USE_REQUIRED"].includes(decided.error.code)));
       if (reusingPause && !needsFreshReview) {
         if (resumeSaved) setRetry();
         if (decided.ok) delete saved.pausedDecision;
@@ -5987,15 +5997,18 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
         revision, targetHead, reviewMode, reviewModeVersion, reviewDecision: reviewDecision ?? 0,
         retryAfter: 0, reviewerUsage: usage, reviewAttempt: reviewed.reviewAttempt,
       };
+      const pendingDecision: PendingReviewDecision = resumeStagePause
+        ? { ...decision, resumeStagePause: "fresh-report" }
+        : decision;
       if (retry) {
-        reviewed.pendingDecision = decision;
+        reviewed.pendingDecision = pendingDecision;
         saveReviewReports(project, reports);
         setRetry();
         if (checkpointToRemove) rmSync(checkpointToRemove, { force: true });
       }
       const decided = await recordDecision(reviewer, decision);
       if (!decided.ok && decided.error.code === "BOARD_BUSY") {
-        postpone(reports.get(id)!, decision);
+        postpone(reviewed, pendingDecision);
         usage = undefined;
         return;
       }
