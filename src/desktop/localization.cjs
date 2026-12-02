@@ -14,9 +14,12 @@
     preference = value; locale = value === "system" ? resolve(preferred) : value;
   }
   function install(state) {
+    if (state.messages) {
+      if (typeof module !== "object" && locale !== "en" && locale !== state.locale) delete catalogs[locale];
+      catalogs.en = state.english; catalogs[state.locale] = state.messages;
+      errorRules = undefined;
+    }
     locale = state.locale; preference = state.preference;
-    catalogs.en = state.english; catalogs[locale] = state.messages;
-    errorRules = undefined;
   }
   function state() { return { locale, preference, messages: catalogs[locale], english: catalogs.en }; }
   function text(key, parameters = {}, language = locale) {

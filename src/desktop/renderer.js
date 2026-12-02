@@ -7684,7 +7684,29 @@ sheet.addEventListener("close", () => {
   if (document.activeElement === document.body || sheet.contains(document.activeElement)) focusBeforeSheet?.focus({ preventScroll: true });
   focusBeforeSheet = undefined;
 });
-api.subscribe(update);
+function loadBoardFrames() {
+  let pending;
+  api.subscribe(next => {
+    if (!frame.localization && next.localization && !next.localization.messages) {
+      pending = next;
+      return;
+    }
+    pending = undefined;
+    update(next);
+  });
+  return api.bootstrap().then(initial => {
+    if (!frame.localization) {
+      if (pending && pending.localization.locale === initial.localization.locale) {
+        localization.install(initial.localization);
+        update(pending);
+      } else {
+        update(initial);
+      }
+    }
+    pending = undefined;
+  });
+}
+const initialBoard = loadBoardFrames();
 api.onNotificationSource?.(openNotificationSource);
 api.onChatUpdate(updateChat);
 window.addEventListener("focus", () => {
@@ -7741,8 +7763,7 @@ function receiveAppUpdate(state) {
   if (frame.localization) renderAppUpdate();
 }
 api.onUpdateChanged?.(receiveAppUpdate);
-api.bootstrap().then(initial => {
-  update(initial);
+initialBoard.then(() => {
   return api.updateState?.().then(state => {
     if (!appUpdate) receiveAppUpdate(state);
   });

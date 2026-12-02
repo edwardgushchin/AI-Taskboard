@@ -145,6 +145,7 @@ interface WindowState {
   restoring: boolean;
   restoredActive?: ProjectTab;
   lastFrame?: Buffer;
+  lastSentLocale?: string;
 }
 
 interface BoardWatch {
@@ -606,13 +607,18 @@ function send(state: ProjectTab): void {
       // in the full frame so controls still change when those states change.
       const budget = next.dailyBudget;
       const common = next.commonBudget;
+      const { locale, preference } = next.localization;
+      const language = { locale, preference };
       const serialized = serialize({
         ...next,
+        localization: language,
         dailyBudget: budget && { limit: budget.limit, resetsAt: budget.resetsAt, reason: budget.reason },
         commonBudget: common && { limit: common.limit, resetsAt: common.resetsAt, reason: common.reason },
       });
       if (!owner.lastFrame?.equals(serialized)) {
-        contents.send("board:changed", next);
+        const needsCatalogs = !owner.lastFrame || owner.lastSentLocale !== locale;
+        contents.send("board:changed", needsCatalogs ? next : { ...next, localization: language });
+        owner.lastSentLocale = locale;
         owner.lastFrame = serialized;
       }
     }
