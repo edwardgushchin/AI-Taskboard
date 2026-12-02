@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { changeTask, createTask } from "../src/cli/tasks.ts";
-import { allowsSavedEdit, ownerManagerEdit } from "../src/desktop/manager-saved-edit.ts";
-import { dependsOn, hasUntrackedTurnEffects, ownerUnblockSteps } from "../src/desktop/manager-unblock-recovery.ts";
+import { allowsSavedEdit, ownerManagerEdit, remainingBoardTagEdits } from "../src/desktop/manager-saved-edit.ts";
+import { dependsOn, hasUntrackedTurnEffects, ownerDialogueUnblocks, ownerUnblockSteps } from "../src/desktop/manager-unblock-recovery.ts";
 
 test("saved authorization requires explicit unblock commands with valid task references", () => {
   assert.deepEqual(ownerUnblockSteps("разблокируй т50; независимо разблокируй #T-0051"), [
@@ -49,6 +49,46 @@ test("saved tag edits and pauses constrain the action, target, revision and fiel
   assert.equal(allowsSavedEdit(pause, "board_auto_queue", { revision: 8, hold: ["T-0051"] }), false);
   assert.equal(allowsSavedEdit(pause, "board_auto_queue", { revision: 8, paused: true }), false);
   assert.equal(allowsSavedEdit(pause, "task_set_executor_access", { revision: 8, hold: ["T-0050"] }), false);
+});
+
+test("a read-only follow-up keeps the current dialogue's explicit unblock authority", () => {
+  assert.deepEqual(ownerDialogueUnblocks("Разблокируй T-0050 и покажи её статус"), ["T-0050"]);
+  assert.deepEqual(ownerDialogueUnblocks("Please unblock T-0050; show its status"), ["T-0050"]);
+  assert.equal(ownerUnblockSteps("Разблокируй T-0050 и покажи её статус"), undefined);
+  for (const request of [
+    "Разблокируй T-0050x и покажи её статус",
+    "Не разблокируй T-0050 и покажи её статус",
+    "Покажи статус и процитируй «разблокируй T-0050»",
+    "Обнови теги всей доски",
+  ]) {
+    assert.deepEqual(ownerDialogueUnblocks(request), [], request);
+  }
+});
+
+test("board tag reconciliation requires one recorded review per card in the saved scope", () => {
+  const requestId = "d57a1313-a5f9-4fe9-82d7-dce346d6bc00";
+  const original = createTask("T-0050", { title: "Теги", tags: ["готово"] });
+  const input = {
+    actor: "manager",
+    managerRequestId: requestId,
+    revision: original.revision,
+    preserveStatus: true,
+    tags: original.tags,
+  };
+  const reviewed = changeTask(original, "update", input);
+  assert.deepEqual(reviewed.tags, original.tags);
+  assert.equal(reviewed.history.at(-1)?.managerRequestId, requestId);
+  assert.equal(changeTask(reviewed, "update", input), reviewed);
+  const revisions = { "T-0050": 1, "T-0051": 1, "T-0052": 1, "T-0053": 1 };
+  const cards = {
+    "T-0050": reviewed,
+    "T-0051": original,
+    "T-0052": { ...original, revision: 2 },
+  } as Record<string, typeof original>;
+  assert.deepEqual(remainingBoardTagEdits(revisions, requestId, id => cards[id]), {
+    remaining: 3,
+    eligible: { "T-0051": 1 },
+  });
 });
 
 test("independence requires a complete dependency graph with no indirect connection", () => {

@@ -6,6 +6,22 @@ type Edit =
 
 export type SavedManagerEdit = Edit & { revisions: Record<string, number>; queueRevision: number };
 
+export function remainingBoardTagEdits(
+  revisions: Record<string, number>,
+  requestId: string,
+  read: (id: string) => Pick<Task, "revision" | "history"> | undefined,
+) {
+  const eligible: Record<string, number> = {};
+  let remaining = 0;
+  for (const [id, revision] of Object.entries(revisions)) {
+    const task = read(id);
+    if (task?.history.some(event => event.action === "update" && event.managerRequestId === requestId)) continue;
+    remaining++;
+    if (task?.revision === revision) eligible[id] = revision;
+  }
+  return { remaining, eligible };
+}
+
 export function ownerManagerEdit(text: string, cards: Pick<Task, "id" | "title">[], allowPartialTitle = false): Edit | undefined {
   const request = text.trim().replace(/^(?:пожалуйста,?|please) +/iu, "").replace(/[.!]$/u, "");
   const target = (label: string) => {

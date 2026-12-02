@@ -86,7 +86,7 @@ import { readStageRunHistory } from "./stage-run-history.ts";
 import { compactStageRunHistory } from "./stage-run-compaction.ts";
 import { completedManagerAnswer, goalActivityItems, goalMessages, hasManagerImageView, hasManagerMessage, managerChatItems, managerHistoryFile, managerUnreadSnapshot, managerWorkItems, readDialogueReference, readManagerHistory, readManagerProviderHistory, readManagerRecovery, saveManagerHistory, sendGoalMessage, stopManagerRecovery } from "./manager-history.ts";
 import type { GoalEditSource } from "./manager-history.ts";
-import { dependsOn, hasUntrackedTurnEffects, ownerUnblockSteps, readOnlyUnblockTool,
+import { dependsOn, hasUntrackedTurnEffects, ownerDialogueUnblocks, ownerUnblockSteps, readOnlyUnblockTool,
   type UnblockAttempts } from "./manager-unblock-recovery.ts";
 import { backgroundManagerUnread } from "./manager-unread-background.ts";
 import { backgroundDialogueHistory, backgroundGoalHistory } from "./goal-history-background.ts";
@@ -102,7 +102,7 @@ import { acknowledgeInterval, goalQueueCondition, intervalDeadline, iterativeEna
 import type { taskActivity } from "../cli/task-activity.ts";
 import { launchableTasks, needsExpertReassessment, nextReadyTask } from "./auto-queue.ts";
 import { autoQueueSettings } from "../cli/auto-queue.ts";
-import { allowsSavedEdit, ownerManagerEdit, savedEditTool, type SavedManagerEdit } from "./manager-saved-edit.ts";
+import { allowsSavedEdit, ownerManagerEdit, remainingBoardTagEdits, savedEditTool, type SavedManagerEdit } from "./manager-saved-edit.ts";
 import { automationDelivery, pendingReviewApprovals } from "./automation-delivery.ts";
 import type { AgentRole } from "./agent-limits.ts";
 import { ApplicationUpdates, applicationUpdateTools, prepareWindowsUpdate } from "./installation-updates.ts";
@@ -4303,7 +4303,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   if (immediate) {
     const current = boardRequests.get(projectKey);
     const draft = queuedPath ? readQueuedMessage(queuedPath)?.draft : request;
-    if (!current?.sendNow || current.changingGoal || (draft && ownerUnblockSteps(draft))) {
+    if (!current?.sendNow || current.changingGoal || (draft && ownerDialogueUnblocks(draft).length)) {
       return cliFailure("CHAT_NOT_RUNNING", t("ui.the_manager_has_no_active_reply_the_message_is_s_1148c98d"));
     }
     let claimed = false;
@@ -4645,6 +4645,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   let original: ReturnType<typeof readManagerRecovery>;
   const unblockSteps = queued && !recovery && !goal && lane === "chat" && !quotedReferences && !queued.files.length
     ? ownerUnblockSteps(ownerDirectRequest) : undefined;
+  const dialogueUnblocks = ownerDialogueUnblocks(ownerDirectRequest);
   const edit = queued && !recovery && !goal && lane === "chat" && !quotedReferences && !queued.files.length
     ? ownerManagerEdit(ownerDirectRequest, board.tasks, true) : undefined;
   const savedEdit: SavedManagerEdit | undefined = edit && {
@@ -4654,7 +4655,10 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     queueRevision: autoQueueSettings(board.settings).revision,
   };
   let recoveryEdit: SavedManagerEdit | undefined;
+  let boardTagsRemaining: number | undefined;
   const recoveredEditKeys = new Set<string>();
+  const incompleteRecovery = () => (recoveryUnblock && (!recoveredUnblockApplied || otherUnblocksPending)) ||
+    (recoveryEdit && recoveredEditKeys.size < (boardTagsRemaining ?? 1));
   let recoveryUnblock: { id: string; revision: number } | undefined;
   let otherUnblocksPending = false;
   let unblockUnsafe: true | undefined;
@@ -4953,7 +4957,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       }
       if (priorEdit && !original.ownerStopped && !rejection) {
         if (!unconfirmed && original.provider) {
-          const { confirmed, eligible } = onBoard(runtimeLocation(project), store => {
+          const { confirmed, eligible, remainingTags } = onBoard(runtimeLocation(project), store => {
             const task = priorEdit.id && Object.hasOwn(store.index.tasks, priorEdit.id) ? store.card(priorEdit.id) : undefined;
             if (priorEdit.kind === "pause") {
               if (priorEdit.unresolved) return { confirmed: false, eligible: false };
@@ -4964,15 +4968,20 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
                   task.revision === priorEdit.revisions[task.id]));
               return { confirmed, eligible };
             }
+            if (!priorEdit.id) {
+              const remainingTags = remainingBoardTagEdits(priorEdit.revisions, original!.id,
+                id => Object.hasOwn(store.index.tasks, id) ? store.card(id) : undefined);
+              return { confirmed: remainingTags.remaining === 0, eligible: Object.keys(remainingTags.eligible).length > 0, remainingTags };
+            }
             const confirmed = task && priorEdit.tags &&
               JSON.stringify(task.tags.map(tag => tag.toLowerCase())) === JSON.stringify(priorEdit.tags.map(tag => tag.toLowerCase()));
             return { confirmed, eligible: !priorEdit.id || (task && task.revision === priorEdit.revisions[task.id]) };
           });
           if (confirmed) return restoreAnswer(t("ui.manager_recovery_edit_saved"))!;
-          if (!priorEdit.id && priorEdit.kind === "tags" && previousAnswer && !potentiallyChanged) {
-            return restoreAnswer(previousAnswer)!;
+          if (eligible && !potentiallyChanged) {
+            recoveryEdit = remainingTags ? { ...priorEdit, revisions: remainingTags.eligible } : priorEdit;
+            boardTagsRemaining = remainingTags?.remaining;
           }
-          if (eligible && !potentiallyChanged) recoveryEdit = priorEdit;
         }
         if (!recoveryEdit) {
           const reason = priorEdit.kind === "pause" && priorEdit.unresolved
@@ -5112,7 +5121,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       settings: settings.data, reviewMode, hasMode, goal, reviewIds, draftNotice, approvalNotices,
       cleanupJob, repairTask, autoNotice, background, recovery: Boolean(recovery), recoveryUnblock: recoveryUnblock?.id,
       recoveryEditTool: recoveryEdit && savedEditTool(recoveryEdit),
-      allowDialogueUnblock: lane !== "chat" || Boolean(ownerUnblockSteps(ownerDirectRequest)),
+      allowDialogueUnblock: lane !== "chat" || dialogueUnblocks.length > 0,
     });
     const stages = hasMode("manager") ? phaseStageReporter(project, "review") : undefined;
     const attachments = await prepareBoardAttachments(queued ? queuedFiles(queued) : files, scratch);
@@ -5461,11 +5470,12 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             return cliFailure("RECOVERY_READ_ONLY", "Recovery may only inspect the board.");
           }
           if (!recovery && lane === "chat" && name === "task_unblock" &&
-              !ownerUnblockSteps(ownerDirectRequest)?.some(step => step.id === fields?.id)) {
+              !dialogueUnblocks.some(id => id === fields?.id)) {
             return cliFailure("USER_DIRECTION_REQUIRED",
               "Only the current owner message can authorize this unblock. Earlier messages cannot authorize a write in this turn.");
           }
-          if ((unblockSteps || savedEdit) && !scopedUnblock && !(savedEdit && allowsSavedEdit(savedEdit, name, args)) &&
+          const savedEditAllowed = savedEdit && allowsSavedEdit(savedEdit, name, args);
+          if ((unblockSteps || savedEdit) && !scopedUnblock && !savedEditAllowed &&
               !readOnlyUnblockTool(name, args) &&
               !unblockUnsafe) {
             unblockUnsafe = true;
@@ -5621,10 +5631,14 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
               if (ownerStopped || recoveredEditKeys.has(key)) {
                 return cliFailure("ACTION_FAILED", "The saved action has already been applied or stopped.");
               }
-              return run(name, args, toolSignal).then(result => {
+              const requestId = boardTagsRemaining !== undefined ? original?.id : undefined;
+              return run(name, args, toolSignal, requestId).then(result => {
                 if (result.ok) recoveredEditKeys.add(key);
                 return result;
               });
+            }
+            if (savedEditAllowed && savedEdit.kind === "tags" && !savedEdit.id) {
+              return run(name, args, toolSignal, managerRun.id);
             }
             if (name === "expert_stage" && stages) return stages.report(args);
             if (name === "expert_verify_skills" && stages) return stages.verify(args);
@@ -5658,7 +5672,11 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       }, requestTools, managerRequestInstructions(instructions, initialSettings.text, {
         recovery: Boolean(recovery), recoveryUnblock: recoveryUnblock?.id,
         recoveryEditInstructions: recoveryEdit?.kind === "tags"
-          ? "The saved owner message authorizes only tag edits. Read current cards. Use task_update only for tags and only at unchanged revisions."
+          ? "The saved owner message authorizes only tag edits. Read current cards. Use task_update only for tags and only at unchanged revisions." +
+            (boardTagsRemaining !== undefined
+              ? " Review each remaining authorized card with task_update, even when retaining its tags. Remaining eligible IDs: " +
+                Object.keys(recoveryEdit.revisions).join(", ") + "."
+              : "")
           : recoveryEdit?.kind === "pause"
             ? "The saved owner message authorizes only this pause. Read board_auto_queue and use " +
               (recoveryEdit.id ? "hold for " + recoveryEdit.id : "paused: true") + ". Do not change other controls."
@@ -5994,8 +6012,9 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     signal.throwIfAborted();
     if ("interrupted" in response) {
       const reason = t("ui.reply_stopped_c7fee9e0");
-      if ((canRecoverOriginal() || (queued?.recoveryWait && (original?.unblockSteps || original?.savedEdit))) && !ownerStopped) {
-        const continuation = deferRecovery(t("ui.manager_recovery_unknown"));
+      const continuing = Boolean(queued?.recoveryWait && (original?.unblockSteps || original?.savedEdit));
+      if ((canRecoverOriginal() || continuing) && !ownerStopped) {
+        const continuation = deferRecovery(outcome?.reason ?? t("ui.manager_recovery_unknown"), false, continuing);
         if (continuation) return continuation;
       }
       if (lane === "chat") outcome = { status: "interrupted", reason };
@@ -6004,7 +6023,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         answer: "", items: lane === "chat" ? managerChatItems(items) : items, changes, error: reason, id: threadId, keepQueued,
       } };
     }
-    if ((recoveryUnblock && (!recoveredUnblockApplied || otherUnblocksPending)) || (recoveryEdit && !recoveredEditKeys.size)) {
+    if (incompleteRecovery()) {
       items = items.filter(item => item.phase !== "final_answer");
       const reason = outcome?.reason ?? (recoveryUnblock
         ? t("ui.manager_recovery_unblock_unknown", { id: recoveryUnblock.id })
@@ -6114,20 +6133,21 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     if (changes.length && historyMessage) historyAccepted = acceptedMessage = true;
     const temporaryTimeout = !signal.aborted && (error instanceof CodexResponseTimeout ||
       reason === CodexResponseTimeout.reason);
-    const systemUnblockInterruption = Boolean((unblockSteps || savedEdit) && canRecoverOriginal() &&
+    const continuing = Boolean(queued?.recoveryWait && (original?.unblockSteps || original?.savedEdit) && !original?.ownerStopped);
+    const systemUnblockInterruption = Boolean(((unblockSteps || savedEdit) && canRecoverOriginal() || continuing) &&
       (!signal.aborted || signal.reason instanceof ProjectClosed));
     if ((temporaryTimeout && canRecoverOriginal()) || systemUnblockInterruption || original?.checkedRecovery) {
       historyAccepted = acceptedMessage = true;
     }
     if (lane === "chat" && historyAccepted) {
-      if ((recoveryUnblock && !recoveredUnblockApplied) || (recoveryEdit && !recoveredEditKeys.size)) {
+      if (incompleteRecovery() || (continuing && systemUnblockInterruption)) {
         items = items.filter(item => item.phase !== "final_answer");
       }
       if (completedManagerAnswer(items)) outcome = { status: "completed" };
       else {
         if (!ownerStopped && ((temporaryTimeout && (queued?.recoveryWait || canRecoverOriginal())) ||
             systemUnblockInterruption)) {
-          const waiting = deferRecovery(message, false, Boolean(original?.unblockSteps || original?.savedEdit));
+          const waiting = deferRecovery(outcome?.reason ?? message, false, continuing);
           if (waiting) return waiting;
         }
         const restored = !recoveryUnblock && !recoveryEdit && providerTurn && restoreAnswer(savedAnswer(await inspectTurn(providerTurn)));

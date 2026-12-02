@@ -19,6 +19,19 @@ export function ownerUnblockSteps(text: string): UnblockStep[] | undefined {
   return steps;
 }
 
+export function ownerDialogueUnblocks(text: string): string[] {
+  const direct = ownerUnblockSteps(text);
+  if (direct) return direct.map(step => step.id);
+
+  // A follow-up read can share the request without widening the write scope.
+  const clauses = text.trim().split(/(?: +и +| +and +|; *)/iu);
+  if (clauses.length !== 2 ||
+      !/^(?:покажи(?:те)? (?:её |ее |его )?статус|show (?:its |the )?status)[.!]?$/iu.test(clauses[1].trim())) {
+    return [];
+  }
+  return ownerUnblockSteps(clauses[0])?.map(step => step.id) ?? [];
+}
+
 export function readOnlyUnblockTool(name: string, input: unknown) {
   return ["board_list", "task_show", "manager_inbox"].includes(name) ||
     (name === "board_auto_queue" && Boolean(input && typeof input === "object" && !Object.keys(input).length));

@@ -241,11 +241,21 @@ export function withoutVerification(task: Task): Task {
   };
 }
 
+export function managerTagReviewId(input: Record<string, unknown>) {
+  if (input.actor === "manager" && typeof input.managerRequestId === "string" &&
+      codexThreadPattern.test(input.managerRequestId) && Array.isArray(input.tags) &&
+      Object.keys(input).every(key => ["actor", "managerRequestId", "tags", "revision", "note", "preserveStatus"].includes(key))) {
+    return input.managerRequestId;
+  }
+}
+
 export function changeTask(task: Task, action: string, input: Record<string, unknown>): Task {
   const unblockRequest = action === "unblock" && input.actor === "manager" &&
     typeof input.managerRequestId === "string" && codexThreadPattern.test(input.managerRequestId)
     ? input.managerRequestId : undefined;
-  if (unblockRequest && task.history.some(event => event.action === "unblock" && event.managerRequestId === unblockRequest)) {
+  const tagRequest = action === "update" ? managerTagReviewId(input) : undefined;
+  const requestId = unblockRequest ?? tagRequest;
+  if (requestId && task.history.some(event => event.action === action && event.managerRequestId === requestId)) {
     return task;
   }
   requireRevision(task, input.revision);
@@ -396,8 +406,9 @@ export function changeTask(task: Task, action: string, input: Record<string, unk
       if (input.preserveStatus === true && status !== task.status) {
         throw new TaskboardError("STATUS_CHANGE_REQUIRED", "These requirements would reopen the task. Ask the user to apply the changes on the board.");
       }
-      if (input.preserveStatus === true && isDeepStrictEqual(updated, task)) return task;
+      if (!tagRequest && input.preserveStatus === true && isDeepStrictEqual(updated, task)) return task;
       const result = record(updated, action, actor, status, note);
+      if (tagRequest) result.history.at(-1)!.managerRequestId = tagRequest;
       if (requirementsChanged && typeof source === "number") {
         result.history.at(-1)!.ownerBriefSource = source;
         if (task.status === "review") {

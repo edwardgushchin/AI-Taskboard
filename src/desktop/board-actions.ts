@@ -991,7 +991,7 @@ export function boardActions(project: string, attachments: { path: string; name:
         await callCli<Task>(project, [command, id], {
           ...fields, actor: "manager", ...(action === "task_block" ? { allowUnstarted: true } : {}),
           ...(action === "task_update" ? { preserveStatus: true } : {}),
-          ...(action === "task_unblock" && managerRequestId ? { managerRequestId } : {}),
+          ...((action === "task_unblock" || action === "task_update") && managerRequestId ? { managerRequestId } : {}),
           ...(action === "task_approve" && goal?.id ? { managerGoalId: goal.id } : {}),
         });
     }

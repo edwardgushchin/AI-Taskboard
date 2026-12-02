@@ -31,7 +31,7 @@ import type { BoardLocation, BoardStore } from "./storage.ts";
 import { discoverRepository, invokeGit, resolveCommit, scheduleGitMaintenance, useWatchGitInvoker, type GitResult } from "./git.ts";
 import { boardGitInfo, changeRepository, createGitHubMilestone, deleteGitHubMilestone, githubMilestones, githubRepository, inspectRepository, manageRepositoryBranches, publishRepository, pushRepositoryBranch, readGitHub, repositoryRefs, setGitHubMilestoneDueDate, updateGitHubMilestone } from "./repository.ts";
 import { previewSubmission, previewTask, submitTask } from "./submission.ts";
-import { boardActor, changeTask, createTask, recordRunLog } from "./tasks.ts";
+import { boardActor, changeTask, createTask, managerTagReviewId, recordRunLog } from "./tasks.ts";
 import { recordTokenUsage, taskMetrics } from "./token-usage.ts";
 import type { ReviewDecisionTiming } from "./token-usage.ts";
 import { projectUsage } from "./project-usage.ts";
@@ -459,6 +459,10 @@ function assignTags(store: BoardStore, task: Task, input: Record<string, unknown
 }
 
 function changeTags(store: BoardStore, task: Task, input: Record<string, unknown>, defaultActor: "user" | "agent"): Task {
+  const requestId = managerTagReviewId(input);
+  if (requestId && task.history.some(event => event.action === "update" && event.managerRequestId === requestId)) {
+    return task;
+  }
   requireRevision(task, input.revision);
   if (hasPending(store, task)) {
     throw new TaskboardError("PENDING_OPERATION", "Retry the interrupted Git operation before modifying the task.");
@@ -469,11 +473,12 @@ function changeTags(store: BoardStore, task: Task, input: Record<string, unknown
   const catalog = upgradeTagCatalog(store);
   const previousCount = catalog.length;
   const tags = registerTaskTags(catalog, names, input);
-  if (JSON.stringify(task.tags) === JSON.stringify(tags)) {
+  if (!requestId && JSON.stringify(task.tags) === JSON.stringify(tags)) {
     if (catalog.length !== previousCount) store.saveIndex();
     return task;
   }
   const updated = { ...record({ ...task, tags }, "update", actor, task.status, note), closedAt: task.closedAt };
+  if (requestId) updated.history.at(-1)!.managerRequestId = requestId;
   if (!isArchived(store, task.id)) {
     if (catalog.length !== previousCount) store.saveIndex();
     return store.save(updated);
@@ -1079,7 +1084,7 @@ function run(
   }
   if (command === "restore-changes") return restoreSavedChanges(store, readTask(store, id), input);
   const tagsOnly = command === "update" && input.tags !== undefined && Object.keys(input).every(key =>
-    ["tags", "exactTags", "revision", "actor", "note", "preserveStatus"].includes(key));
+    ["tags", "exactTags", "revision", "actor", "note", "preserveStatus", "managerRequestId"].includes(key));
   const task = tagsOnly || command === "return-to-draft" ? readTask(store, id) : store.card(id);
   let decisionTiming: ReviewDecisionTiming | undefined;
   const withOwnerQuestion = (card: Task) => {

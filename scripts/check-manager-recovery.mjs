@@ -30,6 +30,8 @@ const terminalMarker = join(scratch, "overload-terminal");
 const restartMarker = join(scratch, "restart-provider-ready");
 const lateAnswerMarker = join(scratch, "late-answer-ready");
 const lateUnblockMarker = join(scratch, "late-unblock-terminal");
+const repeatedUnblockMarker = join(scratch, "repeated-unblock-terminal");
+const broadTagPlan = join(scratch, "broad-tag-plan.json");
 const docxPath = join(scratch, "план.docx");
 const pngName = "схема.png";
 const first = process.argv.includes("--first");
@@ -69,6 +71,8 @@ const messages = {
   tagsWhileUnknown: "Обнови тематические теги на доске",
   recoverTags: "Исправь теги T-0062: новые, обзор",
   recoverPause: "Поставь работу над «Проверка разблокировки T-0063» на паузу",
+  broadTags: "Исправь теги всей доски",
+  compound: "Разблокируй T-0064 и покажи её статус",
 };
 const unblockCases = Object.fromEntries([
   [messages.unblock, { next: 50 }],
@@ -124,9 +128,12 @@ function provider() {
   const [log, inputs, ...flags] = process.argv.slice(2);
   const {
     messages, draft, cacheDraft, success, restored, late, reconciled, rejected, capacity,
-    terminalMarker, restartMarker, lateAnswerMarker, lateUnblockMarker, baseline, unblockCases, tagCases, editCases,
+    terminalMarker, restartMarker, lateAnswerMarker, lateUnblockMarker, repeatedUnblockMarker, broadTagPlan,
+    baseline, unblockCases, tagCases, editCases,
   } = JSON.parse(inputs);
   let threadId, turnId, clientId, interruptTimer, toolHeartbeat, mutation, prompt, goal;
+  let broadBatch = [];
+  let broadAttempt;
   const send = event => console.log(JSON.stringify(event));
   const record = (event, details = {}) => appendFileSync(log, JSON.stringify({
     event, threadId, turnId, clientId, prompt, pid: process.pid, ...details,
@@ -134,6 +141,9 @@ function provider() {
   const history = () => existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").map(JSON.parse) : [];
   const savedGoal = id => history().findLast(event => event.event === "goal" && event.threadId === id)?.goal ?? null;
   function status(turn) {
+    if (turn.prompt === messages.lateUnblock && turn.attempt === 2 && !existsSync(repeatedUnblockMarker)) {
+      return "inProgress";
+    }
     if (unblockCases[turn.prompt]?.waitForTerminal && turn.attempt === 1 && !existsSync(lateUnblockMarker)) {
       return "inProgress";
     }
@@ -183,6 +193,29 @@ function provider() {
   }
   async function reply(line) {
     const { id, method, params, result: rpcResult } = JSON.parse(line);
+    if (id === 958 && method === undefined) {
+      const current = broadBatch.shift();
+      record("broad-tag", { card: current.id, success: rpcResult?.success });
+      if (broadBatch.length) {
+        callTool(958, "task_update", broadBatch[0]);
+      } else {
+        clearInterval(toolHeartbeat);
+        if (broadAttempt === 1) {
+          done("interrupted");
+        } else {
+          final("Все теги обновлены.");
+          done("completed");
+        }
+      }
+      return;
+    }
+    if (id === 959 && method === undefined) {
+      clearInterval(toolHeartbeat);
+      record("compound-status", { success: rpcResult?.success });
+      final("Статус карточки проверен.");
+      done("completed");
+      return;
+    }
     if (id === 957 && method === undefined) {
       clearInterval(toolHeartbeat);
       record("saved-edit", {
@@ -215,6 +248,12 @@ function provider() {
         done("interrupted");
       } else if (id === 953) {
         unblock(954, unblockCases[prompt].next, 2);
+      } else if (prompt === messages.lateUnblock) {
+        record("continuation-disconnected");
+        process.exit(0);
+      } else if (prompt === messages.compound) {
+        callTool(959, "task_show", { id: "T-0064" });
+        toolHeartbeat = setInterval(() => notice("turn/fixture-progress", {}), 2000);
       } else {
         final(rpcResult?.success ? "Разблокировка сохранена." : "Разблокировка не сохранена.");
         done("completed");
@@ -283,6 +322,7 @@ function provider() {
         data: turns.map(turn => {
           const state = status(turn);
           const answer = turn.prompt === messages.restore ? restored :
+            turn.prompt === messages.broadTags && turn.attempt === 2 ? "Все теги обновлены." :
             turn.prompt === messages.late && state === "completed" ? late : undefined;
           const items = [{ type: "userMessage", clientId: turn.clientId }];
           if (answer) items.push({ type: "agentMessage", phase: "final_answer", text: answer });
@@ -323,6 +363,14 @@ function provider() {
         } else {
           callTool(953, "task_set_executor_access", { id: "T-0050", fullAccess: true });
         }
+      } else if (prompt === messages.broadTags) {
+        broadAttempt = attempt;
+        const plan = JSON.parse(readFileSync(broadTagPlan, "utf8"));
+        broadBatch = attempt <= 2 ? plan.slice(attempt - 1, attempt) : plan.slice(2);
+        callTool(958, "task_update", broadBatch[0]);
+        toolHeartbeat = setInterval(() => notice("turn/fixture-progress", {}), 2000);
+      } else if (prompt === messages.compound) {
+        unblock(954, 64, 2);
       } else if (tagCases[prompt]) {
         unblock(955, tagCases[prompt].card, 2);
       } else if (editCases[prompt]) {
@@ -394,7 +442,7 @@ if (first) {
   }
   if (unblockOnly) {
     onBoard(locateBoard(project), store => {
-      for (let number = 50; number <= 63; number++) {
+      for (let number = 50; number <= 64; number++) {
         const id = "T-" + String(number).padStart(4, "0");
         const task = createTask(id, { ...draft, title: "Проверка разблокировки " + id });
         store.create(changeTask(task, "block", {
@@ -432,7 +480,8 @@ globalThis.managerRecoveryClient = {
   path: node,
   args: [fake, transcript, JSON.stringify({
     messages, draft, cacheDraft, success, restored, late, reconciled, rejected, capacity,
-    terminalMarker, restartMarker, lateAnswerMarker, lateUnblockMarker, baseline, unblockCases, tagCases, editCases,
+    terminalMarker, restartMarker, lateAnswerMarker, lateUnblockMarker, repeatedUnblockMarker, broadTagPlan,
+    baseline, unblockCases, tagCases, editCases,
   })],
   windowsSandbox: "mxc",
 };
@@ -510,6 +559,7 @@ async function pin(window) {
   await until(() => evaluate(window, "Boolean(document.querySelector('#board-draft[data-pinned]'))"), "pinned dialogue");
 }
 async function prepare(window) {
+  window.webContents.setBackgroundThrottling(false);
   window.setContentSize(1280, 800);
   window.webContents.setZoomFactor(1);
   await until(async () => (await api(window, "bootstrap"))?.board?.project === project, "board loaded");
@@ -767,15 +817,30 @@ async function checkUnblocks(window) {
     job.retryAt > Date.now() + 10_000), "reconciliation persisted past the first three delays");
   assert.equal(unblockEvents("T-0061").length, 0);
   writeFileSync(lateUnblockMarker, "");
+  await until(() => snapshot().some(event => event.event === "continuation-disconnected" && event.prompt === messages.lateUnblock),
+    "second interruption after the write");
+  await until(async () => settled() && (await queueSummary(window)).some(job => job.draft === messages.lateUnblock && job.retryAt),
+    "repeat interruption preserved reconciliation");
+  assert.equal(replyCount(await outcomes(window), messages.lateUnblock).length, 0);
+  assert.equal(unblockEvents("T-0061").length, 1);
+  writeFileSync(repeatedUnblockMarker, "");
   await until(async () => replyCount(await outcomes(window), messages.lateUnblock).length === 1,
     "late result resumed with no owner action");
   assert.equal(replyCount(await outcomes(window), messages.lateUnblock).length, 1);
   assert.equal(unblockEvents("T-0061").length, 1);
+  assert.equal(starts(messages.lateUnblock).length, 2);
   const results = snapshot();
   const lateWrite = results.findIndex(event => event.prompt === messages.lateUnblock && event.operation === 954 && event.success);
   const tagStart = results.findIndex(event => event.prompt === messages.tagsBefore && event.event === "turn/start");
   assert.ok(tagStart >= 0 && lateWrite > tagStart);
   console.log("Tag turns rejected stale unblocks before and after reconciliation, and while the old outcome stayed unknown.");
+  console.log("A transport disconnect during the continuation left the request queued and the existing write was reconciled once.");
+
+  await send(window, messages.compound);
+  await until(async () => settled() && replyCount(await outcomes(window), messages.compound).length === 1,
+    "explicit unblock with a status read");
+  assert.equal(unblockEvents("T-0064").length, 1);
+  assert.ok(snapshot().some(event => event.event === "compound-status" && event.success));
 
   for (const prompt of [messages.recoverTags, messages.recoverPause]) {
     await send(window, prompt);
@@ -824,6 +889,25 @@ async function checkUnblocks(window) {
     assert.equal(starts(prompt).length, 2);
     console.log(first + " was uncertain. " + second + (independent ? " ran before reconciliation." : " waited for reconciliation."));
   }
+  const plan = cli(project, ["list", "--compact"]).tasks.map((task, index) => ({
+    id: task.id,
+    revision: task.revision,
+    tags: index < 2 ? ["проверено " + (index + 1)] : task.tags,
+    note: "Проверка тегов по поручению владельца",
+  }));
+  assert.ok(plan.length > 2);
+  writeFileSync(broadTagPlan, JSON.stringify(plan));
+  await send(window, messages.broadTags);
+  await until(async () => settled() && replyCount(await outcomes(window), messages.broadTags).length === 1, "all board tags reconciled");
+  assert.equal(starts(messages.broadTags).length, 3);
+  const tagWrites = snapshot().filter(event => event.event === "broad-tag");
+  assert.equal(tagWrites.length, plan.length);
+  for (const update of plan) {
+    assert.equal(tagWrites.filter(event => event.card === update.id && event.success).length, 1);
+    assert.deepEqual(card(update.id).tags, update.tags);
+    assert.equal(card(update.id).history.filter(event => event.action === "update" && event.managerRequestId).length, 1);
+  }
+  console.log("The partial board-wide tag update was completed once per card across three attempts.");
   await until(released, "providers and writer released");
   console.log("Unblock recovery: all cases passed.");
 }
@@ -1154,7 +1238,7 @@ function saveReport() {
 
 function saveUnblockReport(outcome) {
   const paths = [
-    "scripts/check-manager-recovery.mjs", "scripts/electron-check.mjs", "src/cli/model.ts", "src/cli/tasks.ts",
+    "scripts/check-manager-recovery.mjs", "scripts/electron-check.mjs", "src/cli/main.ts", "src/cli/model.ts", "src/cli/tasks.ts",
     "src/desktop/main.ts", "src/desktop/codex-chat.ts", "src/desktop/codex-queued-turn.ts", "src/desktop/board-actions.ts",
     "src/desktop/manager-history.ts", "src/desktop/manager-request-context.ts", "src/desktop/manager-unblock-recovery.ts",
     "src/desktop/manager-saved-edit.ts",
