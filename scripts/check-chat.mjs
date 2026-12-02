@@ -1990,16 +1990,27 @@ app.whenReady().then(async () => {
   `);
   await check(`restoredImages.querySelectorAll('.chat-run-images').length === viewedImages.length &&
     liveImages.querySelectorAll('.chat-run-images').length === viewedImages.length`, "reopening and live updates both retain every viewed image");
-  await evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
+  // Finish the initial lazy reads before counting reads caused by refreshing the live run.
+  await evaluate(`
+    const initialImageTiles = [...restoredImages.querySelectorAll('.chat-run-images .chat-attachment'),
+      ...liveImages.querySelectorAll('.chat-run-images .chat-attachment')];
+  `);
+  for (let index = 0; index < 2 * (images.length + 2); index++) {
+    await evaluate(`initialImageTiles[${index}].scrollIntoView({ block: 'nearest' })`);
+    await waitFor(`initialImageTiles[${index}].classList.contains('has-preview') ||
+      initialImageTiles[${index}].querySelector('span').textContent.startsWith(t('ui.image_unavailable_024abc1d'))`,
+      "initial rendered image " + index + " finishes loading");
+  }
   await evaluate(`
     const retainedImageTile = liveImages.querySelector('.chat-attachment');
     retainedImageTile.focus();
-    const readsBeforeUpdate = imageReads.length;
+    const readsBeforeUpdate = imageReads.slice();
     body.querySelector('.task-chat').updateRun(liveImageItems.map(item => ({ ...item })));
   `);
   await check(`liveImages.querySelector('.chat-attachment') === retainedImageTile`, "stream updates retain image tiles");
   await check(`document.activeElement === retainedImageTile`, "stream updates retain image keyboard focus");
-  await check(`imageReads.length === readsBeforeUpdate`, "stream updates do not repeat image reads");
+  await assert.deepEqual(await evaluate('imageReads'), await evaluate('readsBeforeUpdate'),
+    "stream updates do not repeat image reads");
 
   await evaluate(`
     window.markdownReads = [];
@@ -2964,26 +2975,29 @@ app.whenReady().then(async () => {
         var scrollManager = draftComposer(); body.replaceChildren(scrollManager);
         if (!scrollManager.hasAttribute('data-pinned')) scrollManager.querySelector('.board-chat-pin').click();
         scrollManager.revealPinned();
-        scrollManager.querySelector('.draft-input').click();
-        scrollManager.invalidateHistory();
-        new Promise((resolve, reject) => { let tries = 0; const poll = () => {
-          if (scrollManager.querySelectorAll('[data-chat-anchor]').length >= 30) resolve(true);
-          else if (++tries > 100) reject(new Error('History not ready: ' + JSON.stringify(scrollCalls) + ' / ' + scrollManager.textContent.slice(-500)));
-          else setTimeout(poll, 20);
-        }; poll(); });
-      `);
-      await evaluate(`
         var scrollLog = scrollManager.querySelector('.board-chat-log:not(.board-work)');
-        scrollLog.scrollTop = 40;
+      `);
+      await waitFor(`scrollLog.querySelectorAll('time').length === 30 &&
+        !scrollLog.querySelector('.board-chat-older').disabled`, "the recent dialogue page is ready");
+      await evaluate(`document.fonts.ready.then(() =>
+        new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))`);
+      await evaluate(`
+        scrollLog.scrollTop = 200;
+      `);
+      await evaluate(`new Promise(resolve => requestAnimationFrame(resolve))`);
+      await evaluate(`
         var anchor = [...scrollLog.querySelectorAll('[data-chat-anchor]')].find(row => row.getBoundingClientRect().top >= scrollLog.getBoundingClientRect().top);
         if (!anchor) throw new Error('No visible scroll anchor: ' + JSON.stringify({ rows: scrollLog.querySelectorAll('[data-chat-anchor]').length, height: scrollLog.clientHeight, text: scrollManager.textContent.slice(-1000) }));
         var anchorBefore = anchor.getBoundingClientRect().top - scrollLog.getBoundingClientRect().top;
         var heightBefore = scrollLog.scrollHeight;
         scrollLog.querySelector('.board-chat-older').click();
+      `);
+      await waitFor("scrollCalls.includes('scroll-older')", "the earlier dialogue page was requested");
+      await evaluate(`
         olderScroll.resolve({ ok: true, data: { turns: scrollRows('older-', 30), nextCursor: null } });
         void 0;
       `);
-      await waitFor("scrollCalls.includes('scroll-older') && scrollLog.querySelectorAll('time').length === 60",
+      await waitFor("scrollLog.querySelectorAll('time').length === 60",
         "prepending the earlier dialogue page renders all timestamped rows");
       const result = await evaluate(`({ before: anchorBefore, after: anchor.getBoundingClientRect().top - scrollLog.getBoundingClientRect().top,
         heightBefore, heightAfter: scrollLog.scrollHeight, clientHeight: scrollLog.clientHeight,
