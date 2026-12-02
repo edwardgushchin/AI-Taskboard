@@ -3,6 +3,7 @@ import { boardReviewModeTool, reviewModeCardReply, reviewModeConfirmation, revie
   reviewModeReplyTarget, setReviewModeFromChat } from "../src/desktop/chat-actions.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 import { isManual, manualContext } from "../src/cli/manual-board.ts";
+import { hasPendingMaintenance } from "../src/cli/maintenance-state.ts";
 import { captureFileLink, isFileLink, verifyFileLink } from "../src/cli/attachment-links.ts";
 import localization from "../src/desktop/localization.cjs";
 import { activeRunSummary } from "../src/desktop/active-runs.ts";
@@ -223,7 +224,7 @@ function fixture(t: TestContext) {
   let quotaPaused = false;
   const quotaInterruption = new Error("Fixture quota pause");
   const operations = new Set<AbortController>();
-  const runtime = runInNewContext(handlerSource + "\n({ frame, scheduleAutoReview, boardRequests, boardWorkRequests, backgroundManagerRequests, acceptanceWork, managerQuestion, runBoardRequest, scheduleRecurringTasks, resumeWaitingBoardGoal })", {
+  const runtime = runInNewContext(handlerSource + "\n({ frame, scheduleAutoReview, boardRequests, boardWorkRequests, backgroundManagerRequests, acceptanceWork, maintenanceWork, managerQuestion, runBoardRequest, scheduleRecurringTasks, resumeWaitingBoardGoal })", {
     MarkdownIt,
     get quotaWait() { return quotaPaused ? {} : undefined; },
     boardBudgetFailure: () => undefined, boardCodexBudget: () => undefined, commonCodexBalance: () => undefined,
@@ -286,7 +287,7 @@ function fixture(t: TestContext) {
     },
     launchingTasks: new Set(), runningTasks, chatRuns: new Map(), activeAgents, managerInbox, needsManagerAttention, subscriptions, reviewerTools,
     process, closingProjects: new Set(), setImmediate, setTimeout, clearTimeout, performance, console, agentSlots, wait,
-    Date: class extends Date { static now() { return clock ?? Date.now(); } },
+    hasPendingMaintenance, Date: class extends Date { static now() { return clock ?? Date.now(); } },
     russianWriting, isManual, manualContext, runtimeLocation, runtimeTransaction, onBoard, readBoardSettings, TaskboardError,
     readSettingsNotices, settingsDelivery, syncSettingsNotices, automationDelivery,
     reviewWithCodex: async (_profile: string, cwd: string, settings: ChatSettings | null, context: string,
@@ -504,7 +505,7 @@ function fixture(t: TestContext) {
         refresh: async () => { watch.board = (await callCli(project, ["list", "--compact"])).data; },
         done: async () => {
           await Promise.all(watch.reviewerRuns.values());
-          while (runtime.backgroundManagerRequests.has(project) || runtime.acceptanceWork.size) {
+          while (runtime.backgroundManagerRequests.has(project) || runtime.acceptanceWork.size || runtime.maintenanceWork.size) {
             await new Promise<void>(resolve => setTimeout(resolve, 10));
           }
         },
@@ -5667,6 +5668,32 @@ test("manager returns the same card in every review mode and preserves human acc
   }
 });
 
+
+test("recurring maintenance skips idle queues and retries a busy external job on the next tick", async t => {
+  const f = fixture(t);
+  assert.ok((await f.cli(["init"], { git: false })).ok);
+  const { data: board } = await f.cli(["list", "--compact"]);
+  const watch = f.schedule(board, async () => assert.fail("The CLI has not confirmed the job"));
+  const checks = () => f.cliCalls.filter(args => args[0] === "maintenance").length;
+  const poll = async () => {
+    watch.acceptanceTick();
+    watch.acceptanceTick();
+    await watch.done();
+  };
+  await poll();
+  assert.equal(checks(), 0);
+  const path = join(f.project, ".tasks", "maintenance.json");
+  writeJson(path, [{ id: "project:migration", operation: "migration", attempts: 1, retryAt: 0,
+    repairFingerprint: "a".repeat(64), error: { code: "TEST", message: "Migration pending" } }]);
+  f.busyDecisions.set("maintenance", 2);
+  await poll();
+  assert.equal(checks(), 1);
+  await poll();
+  assert.equal(checks(), 2);
+  writeJson(path, []);
+  await poll();
+  assert.equal(checks(), 2);
+});
 
 test("private cleanup repair persists, shares reviewer capacity and preserves a done card without a goal", async t => {
   const f = fixture(t);

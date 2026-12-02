@@ -1,4 +1,5 @@
 import MarkdownIt from "markdown-it";
+import { hasPendingMaintenance } from "../cli/maintenance-state.ts";
 import type { MaintenanceJob } from "../cli/maintenance-state.ts";
 import type { WorklogMigrationIssue } from "../cli/worklog-migration.ts";
 import { isManual } from "../cli/manual-board.ts";
@@ -148,6 +149,7 @@ interface WindowState {
 
 interface BoardWatch {
   unavailable?: boolean;
+  maintenanceError?: string;
   managerUsageMtime?: number;
   usageRecovery?: { nextAt: number; cursor: number; running: boolean; retryAt: Map<string, number> };
   nextStageHistoryCompaction?: number;
@@ -3203,12 +3205,23 @@ async function scheduleMaintenance(project: string, watch: BoardWatch) {
   if (maintenanceWork.has(project)) return;
   maintenanceWork.add(project);
   try {
-    const jobs = await callCli<MaintenanceJob[]>(project, ["maintenance"]);
-    const tab = [...watch.tabs].find(tab => !tab.window.isDestroyed());
-    if (!jobs.ok) {
-      if (jobs.error.code === "CLI_UNAVAILABLE") console.warn("Private maintenance deferred", jobs.error);
+    if (!await hasPendingMaintenance(join(project, ".tasks"))) {
+      delete watch.maintenanceError;
       return;
     }
+    if (subscriptions.get(project) !== watch || closingProjects.has(project) || !watch.tabs.size || isManual(watch.board.settings)) return;
+    const jobs = await callCli<MaintenanceJob[]>(project, ["maintenance"]);
+    if (!jobs.ok) {
+      if (jobs.error.code !== "BOARD_BUSY") {
+        const reason = jobs.error.code + ": " + jobs.error.message;
+        if (watch.maintenanceError !== reason) console.warn("Private maintenance deferred", jobs.error);
+        watch.maintenanceError = reason;
+      }
+      return;
+    }
+    delete watch.maintenanceError;
+    if (subscriptions.get(project) !== watch || closingProjects.has(project) || isManual(watch.board.settings)) return;
+    const tab = [...watch.tabs].find(tab => !tab.window.isDestroyed());
     if (!tab) return;
     for (const job of jobs.data) {
       const result = await runBoardRequest(tab.window.webContents, watch.board,
