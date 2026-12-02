@@ -294,6 +294,18 @@ export async function recoverExecutorTemps(roots = executorTempRoots()) {
   return { ...result, inventory: [...discovered.inventory, ...inventory, ...waiting] };
 }
 
+const cleanupRetryDelay = 35_000;
+const nextCleanupDelay = (delay: number) => Math.min(delay * 2, 300_000);
+
+async function cleanupExecutorTemp(path: string, retryDelay = cleanupRetryDelay, first = true) {
+  const result = await recoverExecutorTempPaths([path], first);
+  if (result.retry.length || result.waiting.length) {
+    setTimeout(() => void cleanupExecutorTemp(path, nextCleanupDelay(retryDelay), false), retryDelay).unref();
+  } else if (result.inventory.length) {
+    console.warn("Executor temporary files retained without a verified drain:", path);
+  }
+}
+
 export async function recoverExecutorTempsOnStartup(report: string, roots = executorTempRoots()) {
   const { inventory, candidates } = await discoverExecutorTemps(roots);
   const removed: string[] = [];
@@ -313,9 +325,9 @@ export async function recoverExecutorTempsOnStartup(report: string, roots = exec
     }
     const outstanding = [...result.retry, ...result.waiting];
     if (!outstanding.length) return;
-    setTimeout(() => void sweep(outstanding, Math.min(delay * 2, 300_000), false), delay).unref();
+    setTimeout(() => void sweep(outstanding, nextCleanupDelay(delay), false), delay).unref();
   }
-  await sweep(candidates, 35_000, true);
+  await sweep(candidates, cleanupRetryDelay, true);
 }
 
 // Match the command-line representation Node supplies to Windows executables without verbatim arguments.
@@ -400,14 +412,7 @@ export async function createExecutorTemp(root = tmpdir()) {
       },
       async cleanup() {
         if (started) {
-          let result = await removeDrained(path);
-          if (typeof result === "object") {
-            const { gone } = await goneJobs([result.token]);
-            result = await removeDrained(path, gone);
-          }
-          if (result !== "removed" && result !== "retry" && result !== "absent") {
-            console.warn("Executor temporary files retained without a verified drain:", path);
-          }
+          await cleanupExecutorTemp(path);
         } else {
           await removeTree(path, { recursive: true, force: true });
           for (const file of sidecars) {

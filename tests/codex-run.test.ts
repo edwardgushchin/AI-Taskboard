@@ -237,6 +237,57 @@ async function waitForFixture(check: () => boolean, detail = () => "") {
   }
 }
 
+test("Windows executor temp retries locked files during the same application session", {
+  skip: process.platform !== "win32", timeout: 90_000,
+}, async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "taskboard-executor-cleanup-retry-")));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5 }));
+  const temp = await createExecutorTemp(root);
+  const child = await temp.start(process.execPath, ["-e", "process.exit(0)"], root, process.env);
+  child.stdout.resume();
+  child.stderr.resume();
+  assert.equal((await once(child, "close"))[0], 0);
+  const locked = join(temp.path, "locked.txt");
+  writeFileSync(locked, "pending removal");
+  const sid = execFileSync("whoami.exe", ["/user", "/fo", "csv", "/nh"], {
+    windowsHide: true, encoding: "utf8",
+  }).match(/S-1-[\d-]+/)?.[0];
+  assert.ok(sid);
+  const options = { windowsHide: true, stdio: "ignore" } as const;
+  const nativeTimeout = setTimeout;
+  let sweep: (() => void) | undefined;
+  const timer = t.mock.method(globalThis, "setTimeout", (callback: () => void, ms: number) => {
+    if (ms < 35_000) return nativeTimeout(callback, ms);
+    assert.equal(sweep, undefined);
+    sweep = callback;
+    return { unref() {} };
+  });
+  function advanceSweep() {
+    const retry = sweep;
+    assert.ok(retry, "cleanup must schedule a retry without waiting for a restart");
+    sweep = undefined;
+    retry();
+  }
+  execFileSync("icacls.exe", [temp.path, "/deny", "*" + sid + ":(D,DC)"], options);
+  try {
+    execFileSync("icacls.exe", [locked, "/deny", "*" + sid + ":(D)"], options);
+    try {
+      await temp.cleanup();
+      assert.ok(existsSync(locked));
+      advanceSweep();
+      await waitForFixture(() => Boolean(sweep));
+    } finally {
+      execFileSync("icacls.exe", [locked, "/remove:d", "*" + sid], options);
+    }
+  } finally {
+    execFileSync("icacls.exe", [temp.path, "/remove:d", "*" + sid], options);
+  }
+  advanceSweep();
+  await waitForFixture(() => readdirSync(root).length === 0);
+  assert.equal(sweep, undefined);
+  timer.mock.restore();
+});
+
 test("Windows executor temp recovery waits for the job, preserves ownership boundaries and retries deletion", {
   skip: process.platform !== "win32",
   timeout: 180_000,
