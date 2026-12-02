@@ -153,6 +153,7 @@ interface BoardWatch {
   managerUsageMtime?: number;
   usageRecovery?: { nextAt: number; cursor: number; running: boolean; retryAt: Map<string, number> };
   nextStageHistoryCompaction?: number;
+  stageScratchInspected?: boolean;
   lastBudget?: string;
   unreadMigration?: AbortController;
   unreadMigrationNeeded?: boolean;
@@ -8505,7 +8506,9 @@ else {
         try {
           if (watch.tabs.size && (watch.nextStageHistoryCompaction ?? 0) <= Date.now()) {
             watch.nextStageHistoryCompaction = Date.now() + 60_000;
-            void compactStageRunHistory(project).catch(error => {
+            void compactStageRunHistory(project, !watch.stageScratchInspected).then(inspected => {
+              if (inspected) watch.stageScratchInspected = true;
+            }).catch(error => {
               console.warn("Could not compact stage history.", project, error);
             });
           }

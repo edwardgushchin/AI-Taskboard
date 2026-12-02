@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { legacyDraftTurn } from "./legacy-draft-discussion.ts";
 import { beginBoardOperation } from "../desktop/board-worklog.ts";
+import { recoverStageJournal } from "../desktop/stage-run-recovery.ts";
 import { legacyWorklogPath, migrateWorklog, readProjectWorklog } from "./worklog-migration.ts";
 import type { WorklogMigrationIssue } from "./worklog-migration.ts";
 import { boardFindings } from "./findings.ts";
@@ -93,6 +94,7 @@ const help = [
   "worklog-read (JSON filters: month YYYY-MM, search, taskId)",
   "findings [TASK-ID] --stdin (query or finding with symptom, environment, cause and verification)",
   "recover-test-data --stdin (manifest, optional apply:true); explicit canonical --project required; defaults to dry-run.",
+  "doctor stage-journal TASK-ID --stdin (phase, file; inspect first, then apply:true with the returned sha256).",
   "Pass one UTF-8 JSON object with --stdin or --input-file PATH.",
 ].join("\n");
 
@@ -895,6 +897,7 @@ function run(
     return addAttachment(store, task, input);
   }
   if (command === "doctor") {
+    if (id === "stage-journal") return recoverStageJournal(store.location, readTask(store, text(extra, "task ID", true)), input);
     const archive = archiveDiagnostics(store, input.repair === true);
     const active = store.doctor(input.repair === true);
     return { issues: [...active.issues, ...archive.issues], recovered: active.recovered, cleanedArchives: archive.cleaned };
@@ -1571,7 +1574,9 @@ async function main() {
     if (values.json) send({ ok: true, data: { help } });
     else process.stdout.write(help + "\n");
   } else {
-    if (unexpected !== undefined || (command !== "attachment" && !(command === "tag" && id === "assign") && extra !== undefined)) {
+    const takesExtra = command === "attachment" || (command === "tag" && id === "assign") ||
+      (command === "doctor" && id === "stage-journal");
+    if (unexpected !== undefined || (extra !== undefined && !takesExtra)) {
       throw new TaskboardError("INVALID_INPUT", "Unexpected positional argument.");
     }
     if (values.archived && command !== "list") throw new TaskboardError("INVALID_INPUT", "Use --archived with list.");
