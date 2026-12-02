@@ -20,6 +20,21 @@ type Request = <R>(method: string, params: object) => Promise<R>;
 export type TurnReference = { threadId: string; clientId: string; turnId?: string };
 export type RolloutEvidence = { path: string; stamp: string | undefined };
 
+async function latestExecutorTurn(request: Request, threadId: string) {
+  const { data } = await request<{ data: SavedTurn[] }>("thread/turns/list", {
+    threadId, sortDirection: "desc", limit: 1, itemsView: "full",
+  });
+  return data[0];
+}
+
+export async function confirmLatestExecutorTurn(request: Request, threadId: string, status?: string) {
+  const turn = status === "idle" ? await latestExecutorTurn(request, threadId) : undefined;
+  if (!turn || !Number.isFinite(turn.completedAt) || !["completed", "failed", "interrupted"].includes(turn.status)) {
+    throw Object.assign(new Error("Codex has not confirmed that the latest turn in the saved chat has ended."),
+      { code: "CODEX_START_UNCONFIRMED" });
+  }
+}
+
 function matchesQueuedRequest(turn: SavedTurn, queued: { clientId?: string; turnId?: string }) {
   if (queued.turnId && turn.id !== queued.turnId) return false;
   if (queued.clientId === undefined) return queued.turnId === turn.id;
@@ -110,12 +125,7 @@ export async function confirmExecutorTurn(request: Request, reference: TurnRefer
   if (metadata.thread.id !== threadId) throw new Error("Codex returned an unexpected thread ID.");
   const path = metadata.thread.path;
   if (path && isAbsolute(path)) observeRollout({ path, stamp: rolloutStamp(path) });
-  const latest = async () => {
-    const { data } = await request<{ data: SavedTurn[] }>("thread/turns/list", {
-      threadId, sortDirection: "desc", limit: 1, itemsView: "full",
-    });
-    return data[0];
-  };
+  const latest = () => latestExecutorTurn(request, threadId);
   const terminal = (turn: SavedTurn | undefined) => turn && Number.isFinite(turn.completedAt) &&
     ["completed", "failed", "interrupted"].includes(turn.status);
   if (!("clientId" in reference)) {

@@ -34,6 +34,7 @@ export interface RuntimeEntry {
   stoppedTurn?: true;
   stoppedTurnConfirmed?: true;
   restart?: { threadId: string; cwd: string };
+  writerRetryAt?: number;
   routingRetryAt?: number;
   routingRetryFailure?: string;
   reviewRetry?: { binding: string; reason: string; notBefore: number; exhausted?: true; manual?: true; reportBinding?: string };
@@ -363,6 +364,26 @@ export function queueExecutorRoutingRetry(project: string, slotId: string, task:
       id: "queue:" + task.id, kind: "queue", owner: 0, task: task.id, revision: task.revision,
       restart: { threadId: task.codexThreadId, cwd }, routingRetryAt: notBefore, continuation,
     });
+    return true;
+  });
+}
+
+export function queueExecutorWriterRetry(project: string, slotId: string, task: QueuedTask, now = Date.now()) {
+  return runtimeTransaction(project, entries => {
+    const slot = entries.find(entry => entry.id === slotId && entry.kind === "slot" && entry.owner === process.pid &&
+      entry.task === task.id && entry.revision === task.revision && !entry.launchStopped);
+    if (!slot?.restart || slot.restart.threadId !== task.codexThreadId || slot.turnRequest) return false;
+    let pending = entries.find(entry => entry.kind === "queue" && entry.task === task.id);
+    if (pending && (!matchesQueuedExecutor(pending, task) || pending.newThread || pending.confirmPreviousTurn ||
+        pending.turnRequest && pending.turnDispatched !== false)) return false;
+    if (!pending) {
+      pending = { id: "queue:" + task.id, kind: "queue", owner: 0, task: task.id, revision: task.revision,
+        continuation: slot.continuation };
+      entries.push(pending);
+    }
+    pending.restart ??= slot.restart;
+    pending.automaticContinuation ??= slot.automaticContinuation;
+    pending.writerRetryAt = now + (pending.writerRetryAt === undefined ? 15_000 : 60_000);
     return true;
   });
 }
