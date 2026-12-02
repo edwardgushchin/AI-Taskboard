@@ -22,6 +22,24 @@ const supervisorFlag = "--electron-check-supervisor";
 const outputFlag = "--electron-check-output";
 const timeoutMarker = ".electron-check-timeout";
 
+export function keepCheckWindowsHidden() {
+  process.env.TASKBOARD_CHECK_WINDOW_MODE = "hidden";
+  const { app, BrowserWindow } = createRequire(import.meta.url)("electron");
+  const verifyHidden = window => {
+    const fail = action => {
+      console.error(`Electron check window ${window.id} ${action} (PID ${process.pid})`);
+      app.exit(1);
+    };
+    window.on("show", () => fail("was shown"));
+    window.on("focus", () => fail("took native focus"));
+    window.webContents.setBackgroundThrottling(false);
+    if (window.isVisible() || window.isFocused()) fail("was created visible or focused");
+  };
+  for (const window of BrowserWindow.getAllWindows()) verifyHidden(window);
+  app.on("browser-window-created", (_event, window) => verifyHidden(window));
+  if (process.platform === "darwin") app.setActivationPolicy("accessory");
+}
+
 async function removeScratch(scratch) {
   if (!scratch || dirname(scratch) !== realpathSync(tmpdir()) || !basename(scratch).startsWith("ai-taskboard-")) {
     throw new Error("Unexpected Electron check directory: " + scratch);
@@ -334,6 +352,7 @@ export async function electronCheck(script, name, timeout, phases = [[]]) {
 
   const scratch = process.env.TASKBOARD_CHECK_DIR;
   if (!scratch) throw new Error("Start this check with Node.js.");
+  keepCheckWindowsHidden();
   const outputIndex = process.argv.indexOf("--artifacts", 2);
   if (outputIndex === -1) return { scratch, artifacts: scratch, keepArtifacts: false };
   const output = process.argv[outputIndex + 1];

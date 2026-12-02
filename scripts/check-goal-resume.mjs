@@ -98,7 +98,7 @@ async function openGoal(window) {
 }
 
 async function capture(window, name) {
-  window.focus();
+  window.webContents.focus();
   await evaluate(window, "new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
   const image = await window.webContents.capturePage();
   assert.deepEqual(image.getSize(), { width: 1280, height: 900 });

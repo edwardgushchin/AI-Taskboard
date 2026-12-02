@@ -17,7 +17,7 @@ const results = [];
 
 app.whenReady().then(async () => {
   const win = new BrowserWindow({
-    width: 900, height: 600, useContentSize: true,
+    width: 900, height: 600, useContentSize: true, show: false,
     webPreferences: { sandbox: true, contextIsolation: true, backgroundThrottling: false },
   });
   const page = win.webContents;

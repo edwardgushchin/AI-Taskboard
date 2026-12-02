@@ -385,7 +385,7 @@ async function run() {
     assert.deepEqual(Buffer.from(saved[0].files[0].bytes), Buffer.from(picture, "base64"));
     assert.equal(requests.length, 1);
     firstAnswer.resolve();
-    wide.focus();
+    wide.webContents.focus();
     await eventually(() => evaluate(wide, `
       (() => {
         const answer = Array.from(document.querySelectorAll(".board-manager-message, .chat-run-final"))

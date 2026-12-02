@@ -1,0 +1,150 @@
+param([Parameter(Mandatory)][string] $Report)
+
+$ErrorActionPreference = 'Stop'
+if (-not $IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or
+    $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_JOB -ne 'windows-native-electron') {
+    throw 'Run this check on the GitHub-hosted Windows job windows-native-electron.'
+}
+
+Add-Type @'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+
+public static class NativeElectronDesktop {
+    [DllImport("kernel32.dll")]
+    public static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetThreadDesktop(uint thread);
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
+    [DllImport("user32.dll")]
+    public static extern bool CloseDesktop(IntPtr desktop);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool GetUserObjectInformation(IntPtr handle, int index, StringBuilder value,
+        int bytes, out uint required);
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")]
+    public static extern bool IsWindowVisible(IntPtr window);
+}
+'@
+
+function Get-DesktopName([IntPtr] $Handle) {
+    $name = [Text.StringBuilder]::new(256)
+    $required = [uint32] 0
+    if (-not [NativeElectronDesktop]::GetUserObjectInformation($Handle, 2, $name, 512, [ref] $required)) {
+        throw [ComponentModel.Win32Exception]::new()
+    }
+    $name.ToString()
+}
+
+function Test-Foreground([string] $Name, [string] $Entry) {
+    $profile = Join-Path $scratch $Name
+    [void] [IO.Directory]::CreateDirectory($profile)
+    $before = [NativeElectronDesktop]::GetForegroundWindow()
+    $check = [ordered] @{ name = $Name; foregroundBefore = $before.ToInt64(); status = 'started' }
+    $evidence.scenarios += $check
+    $environment = @{
+        TASKBOARD_CHECK_WINDOW_MODE = $null
+        ELECTRON_RUN_AS_NODE = $null
+        APPDATA = $profile
+        LOCALAPPDATA = $profile
+    }
+    $process = Start-Process -FilePath $electron -ArgumentList @("`"$Entry`"", "--user-data-dir=`"$profile`"") `
+        -Environment $environment -PassThru
+    try {
+        $check.pid = $process.Id
+        $check.session = $process.SessionId
+        if ($check.session -ne $evidence.session) {
+            throw "$Name launched outside the runner session."
+        }
+        $deadline = [DateTime]::UtcNow.AddSeconds(25)
+        do {
+            $process.Refresh()
+            $window = $process.MainWindowHandle
+            $foreground = [NativeElectronDesktop]::GetForegroundWindow()
+            $visible = $window -ne [IntPtr]::Zero -and [NativeElectronDesktop]::IsWindowVisible($window)
+            if ($visible -and $foreground -eq $window -and $foreground -ne $before) {
+                break
+            }
+            Start-Sleep -Milliseconds 100
+        } until ($process.HasExited -or [DateTime]::UtcNow -ge $deadline)
+        $check.window = $window.ToInt64()
+        $check.visible = $visible
+        $check.foregroundAfter = $foreground.ToInt64()
+        if (-not $visible -or $foreground -ne $window -or $foreground -eq $before) {
+            throw "$Name did not become visible and take foreground focus."
+        }
+        if (-not $process.CloseMainWindow() -or -not $process.WaitForExit(15000) -or $process.ExitCode -ne 0) {
+            throw "$Name did not close cleanly."
+        }
+        $check.status = 'passed'
+    } finally {
+        if (-not $process.HasExited) {
+            $process.Kill($true)
+            $process.WaitForExit()
+        }
+        $check.exitCode = $process.ExitCode
+        $process.Dispose()
+    }
+}
+
+$evidence = [ordered] @{
+    date = [DateTime]::UtcNow.ToString('o')
+    sha = (git rev-parse HEAD)
+    node = (node --version)
+    electron = (node -p "require('electron/package.json').version")
+    image = $env:ImageOS
+    imageVersion = $env:ImageVersion
+    run = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/attempts/$env:GITHUB_RUN_ATTEMPT"
+    session = (Get-Process -Id $PID).SessionId
+    scenarios = @()
+}
+$electron = node -p "require('electron')"
+$scratch = [IO.Directory]::CreateTempSubdirectory('ai-taskboard-native-').FullName
+try {
+    $inputDesktop = [NativeElectronDesktop]::OpenInputDesktop(0, $false, 1)
+    if ($inputDesktop -eq [IntPtr]::Zero) {
+        throw [ComponentModel.Win32Exception]::new()
+    }
+    try {
+        $evidence.inputDesktop = Get-DesktopName $inputDesktop
+        $evidence.threadDesktop = Get-DesktopName ([NativeElectronDesktop]::GetThreadDesktop(
+            [NativeElectronDesktop]::GetCurrentThreadId()))
+        if ($evidence.session -eq 0 -or $evidence.inputDesktop -ne $evidence.threadDesktop) {
+            throw 'The runner thread is outside the active input desktop.'
+        }
+    } finally {
+        [void] [NativeElectronDesktop]::CloseDesktop($inputDesktop)
+    }
+    $probe = Join-Path $scratch 'probe.cjs'
+@'
+const { app, BrowserWindow } = require("electron");
+app.whenReady().then(async () => {
+  const window = new BrowserWindow({ show: false, webPreferences: { sandbox: true } });
+  await window.loadURL("data:text/html,<title>Electron foreground probe</title>");
+  window.show();
+  window.focus();
+}).catch(error => {
+  console.error(error);
+  app.exit(1);
+});
+'@ | Set-Content -LiteralPath $probe -Encoding utf8
+    Test-Foreground 'readiness' $probe
+    $evidence.ready = $true
+    Test-Foreground 'normal-launch' (Get-Location).Path
+    Test-Foreground 'normal-relaunch' (Get-Location).Path
+} catch {
+    $evidence.error = $_.Exception.Message
+    throw
+} finally {
+    try {
+        [IO.Directory]::Delete($scratch, $true)
+        $evidence.profileRemoved = -not (Test-Path -LiteralPath $scratch)
+    } finally {
+        $reportPath = [IO.Path]::GetFullPath($Report)
+        [void] [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($reportPath))
+        $evidence | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $reportPath -Encoding utf8
+    }
+}

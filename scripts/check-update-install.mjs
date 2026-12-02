@@ -776,7 +776,7 @@ async function checkPoll(mode, uninstaller, executable, child, before) {
 }
 
 async function launchInstalledClient(executable) {
-    const environment = { ...process.env };
+    const environment = { ...process.env, TASKBOARD_CHECK_WINDOW_MODE: "hidden" };
     delete environment.ELECTRON_RUN_AS_NODE;
     child = spawn(executable, ["--user-data-dir=" + profile], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env: environment });
     child.stdout.on("data", data => { childLogs += data; });
@@ -1676,8 +1676,6 @@ void (async () => {
                 result = true;
             }
             else if (command.action === 'click' || command.action === 'key') {
-                target.show();
-                target.focus();
                 const element = 'document.getElementById(' + JSON.stringify(command.elementId) + ')';
                 if (command.action === 'key') {
                     target.webContents.focus();
@@ -1837,7 +1835,6 @@ void (async () => {
                 result = true;
             }
             else if (command.action === 'capture') {
-                window.show();
                 await evaluate('document.querySelector("#board-draft textarea[name=request]").focus()');
                 const open = await evaluate('document.querySelector("#board-draft").hasAttribute("data-open")');
                 if (!open) {

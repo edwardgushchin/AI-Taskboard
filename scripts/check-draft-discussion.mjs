@@ -301,15 +301,6 @@ try {
     assert.equal(source.split(readLimits).length, 2);
     source = source.replace(readLimits, "Promise.resolve(undefined)");
   }
-  if (planOnly) {
-    const windowOptions = "const window = new BrowserWindow({";
-    assert.equal(source.split(windowOptions).length, 2);
-    source = source.replace(windowOptions, windowOptions + " show: false, focusable: false, skipTaskbar: true,");
-    for (const reveal of ["state.window.restore();", "state.window.show();", "state.window.focus();", "toast.show();"]) {
-      assert.equal(source.split(reveal).length, 2);
-      source = source.replace(reveal, "void 0;");
-    }
-  }
   if (handoffOnly) {
     source += `
       globalThis.handoffApp = {
@@ -405,9 +396,8 @@ try {
   };
   const capture = async name => {
     if (planOnly) assertHidden(window);
-    else window.focus();
     await evaluate("document.fonts.ready.then(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))))");
-    const image = await window.webContents.capturePage(undefined, planOnly ? { stayHidden: true } : undefined);
+    const image = await window.webContents.capturePage(undefined, { stayHidden: true });
     if (planOnly) assertHidden(window);
     assert.deepEqual(window.getContentSize(), viewport);
     if (handoffOnly || planOnly) {
@@ -1177,7 +1167,7 @@ try {
     const available = (run = evaluate) => run(`Boolean(${button(approvedLabel)})`);
     const sheetHas = value => evaluate(`document.querySelector('#sheet[open]')?.textContent.includes(${JSON.stringify(value)})`);
     const activate = async (label, method) => {
-      window.focus();
+      window.webContents.focus();
       await delay(100);
       const point = await evaluate(`(() => {
         const control = ${button(label)};

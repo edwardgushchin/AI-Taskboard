@@ -162,7 +162,8 @@ function Assert-AppLaunch([string] $Scenario) {
         Remove-Item -LiteralPath $portFile
     }
     $process = Start-Process -FilePath $app `
-        -ArgumentList "--user-data-dir=`"$profile`" --remote-debugging-port=0" -PassThru
+        -ArgumentList "--user-data-dir=`"$profile`" --remote-debugging-port=0" `
+        -Environment @{ TASKBOARD_CHECK_WINDOW_MODE = 'hidden' } -WindowStyle Hidden -PassThru
     try {
         $deadline = [DateTime]::UtcNow.AddSeconds(45)
         $page = $null

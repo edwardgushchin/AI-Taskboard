@@ -23,7 +23,7 @@ let window;
 let checks = 0;
 app.whenReady().then(async () => {
   window = new BrowserWindow({ width: 1380, height: 900, show: false,
-    webPreferences: { sandbox: true, contextIsolation: true, backgroundThrottling: false } });
+    webPreferences: { sandbox: true, contextIsolation: true, backgroundThrottling: false, offscreen: true } });
   window.webContents.on("console-message", event => { if (event.level === "error") console.error(event.message); });
   const html = read("index.html").replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, "")
     .replace(/<link\b[^>]*>/g, "").replace(/<meta http-equiv="Content-Security-Policy"[^>]*>/, "");
@@ -292,8 +292,6 @@ app.whenReady().then(async () => {
         }
       }
     }
-    window.show();
-    window.focus();
     window.webContents.focus();
     window.webContents.sendInputEvent({ type: "keyDown", keyCode: "Tab" });
     window.webContents.sendInputEvent({ type: "keyUp", keyCode: "Tab" });

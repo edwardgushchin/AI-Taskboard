@@ -96,7 +96,7 @@ export async function checkTaskChatSend({
   await until(() => task(other).history.some(event => event.chat), "other card initial discussion");
   await idle(other);
   window.setContentSize(1280, 800);
-  window.focus();
+  window.webContents.focus();
   await open(id);
   control.write = Promise.withResolvers();
   await send(first, { enter: true, packet: true });

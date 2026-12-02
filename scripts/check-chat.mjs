@@ -45,8 +45,6 @@ catch { console.log(JSON.stringify({ok:false,error:{code:'MARKDOWN_UNAVAILABLE',
 });
 let window;
 app.whenReady().then(async () => {
-  const hiddenRun = !["--manager-board-position", "--dialogue-parity", "--hex-colors-only"]
-    .some(flag => process.argv.includes(flag));
   const windowEvents = [];
   const observeWindow = win => {
     win.on("show", () => windowEvents.push("show"));
@@ -54,10 +52,10 @@ app.whenReady().then(async () => {
     assert.equal(win.isVisible(), false);
     assert.equal(win.isFocused(), false);
   };
-  if (hiddenRun) app.on("browser-window-created", (_event, win) => observeWindow(win));
+  app.on("browser-window-created", (_event, win) => observeWindow(win));
   window = new BrowserWindow({
     width: 850, height: 960, show: false,
-    webPreferences: { preload: sourcePreload, sandbox: true, contextIsolation: true, backgroundThrottling: false },
+    webPreferences: { preload: sourcePreload, sandbox: true, contextIsolation: true, backgroundThrottling: false, offscreen: true },
   });
   const smoke = new BrowserWindow({ show: false, webPreferences: { sandbox: true } });
   try {
@@ -124,7 +122,6 @@ app.whenReady().then(async () => {
     console.log("Electron " + process.versions.electron + ": no native window show or focus events");
   };
   if (process.argv.includes("--manager-board-position")) {
-    window.show();
     const settle = () => evaluate("new Promise(resolve => setTimeout(resolve, 120))");
     await evaluate(`
       const boardNames = ['Atlas', 'Orion'];
@@ -344,8 +341,7 @@ app.whenReady().then(async () => {
     await window.webContents.debugger.sendCommand("Emulation.setEmulatedMedia", {
       features: [{ name: "prefers-reduced-motion", value: "reduce" }],
     }).catch(() => {});
-    window.show();
-    window.focus();
+    window.webContents.focus();
     window.setContentSize(1600, 900);
     await evaluate(`
       const sampleAt = '2026-11-19T17:20:00.000Z';
@@ -577,9 +573,9 @@ app.whenReady().then(async () => {
     return;
   }
   if (process.argv.includes("--hex-colors-only")) {
-    const { clipboard } = await import("electron");
-    window.show();
-    window.focus();
+    window.webContents.focus();
+    window.webContents.debugger.attach();
+    await window.webContents.debugger.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: true });
     const colors = ["#FFFFFF", "#0E0E11", "#131316", "#D0D273", "#9161D2", "#5dB08d"];
     const tick = "\x60";
     const sample = "Подойдёт " + colors[0] + "? Palette " + colors.slice(1).map(color => tick + color + tick).join(", ") +
@@ -612,8 +608,8 @@ app.whenReady().then(async () => {
         manager?.dispose();
         manager = draftComposer();
         body.replaceChildren(manager);
+        manager.querySelector('.draft-input textarea').click();
         if (!manager.hasAttribute('data-pinned')) manager.querySelector('.board-chat-pin').click();
-        manager.querySelector('.draft-input textarea').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
       };
       openManager();
       sheet.showModal();
@@ -706,14 +702,19 @@ app.whenReady().then(async () => {
         assert.equal(w, h);
       }
       for (const index of [0, 5]) {
-        const selected = await evaluate("getSelection().selectAllChildren(document.querySelectorAll('.task-work .chat-hex-color')[" + index + "]); getSelection().toString()");
-        await clipboard.clear();
+        await evaluate(`
+          getSelection().selectAllChildren(document.querySelectorAll('.task-work .chat-hex-color')[${index}]);
+          window.copySelection = new Promise(resolve => {
+            document.addEventListener('copy', event => {
+              event.preventDefault();
+              resolve(getSelection().toString());
+            }, { once: true });
+          });
+          void 0;
+        `);
         window.webContents.copy();
-        assert.equal(selected, colors[index]);
-        for (let attempt = 0; attempt < 20 && !await clipboard.readText(); attempt++) {
-          await new Promise(resolve => setTimeout(resolve, 25));
-        }
-        assert.equal(await clipboard.readText(), colors[index]);
+        const copied = await evaluate("Promise.race([copySelection, new Promise(resolve => setTimeout(resolve, 500))])");
+        assert.equal(copied, colors[index]);
       }
       await evaluate("getSelection().removeAllRanges()");
       if (width === (theme === "dark" ? 1000 : 400)) await capture("hex-colors-" + theme + ".png");

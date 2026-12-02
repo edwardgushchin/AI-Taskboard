@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { electronCheck } from './electron-check.mjs';
 
 const { scratch, artifacts } = await electronCheck(import.meta.url, 'chat-digests', 180_000);
-const { app, clipboard, nativeTheme } = await import('electron');
+const { app, nativeTheme } = await import('electron');
 mkdirSync(join(scratch, 'profile'));
 app.setPath('userData', join(scratch, 'profile'));
 app.setPath('appData', scratch);
@@ -32,7 +32,7 @@ async function run() {
     await loaded;
     window.webContents.setBackgroundThrottling(false);
     window.setMinimumSize(320, 300);
-    window.show(); window.focus();
+    window.webContents.focus();
     const evaluate = code => window.webContents.executeJavaScript(code, true);
     await evaluate('api.bootstrap().then(update)');
     if (before) {
@@ -128,19 +128,29 @@ async function run() {
       if (zoom===1 && context==='description') writeFileSync(join(artifacts, `${before?'before':'after'}-alignment-${theme}-${width}-${state}.png`), (await window.webContents.capturePage()).toPNG());
     }
     if (!before) {
+      window.webContents.debugger.attach();
+      await window.webContents.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true });
+      await evaluate(`
+        window.copiedText = '';
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: { writeText: async text => { window.copiedText = text; } },
+        });
+      `);
+      const readCopiedText = () => evaluate('window.copiedText');
       window.webContents.setZoomFactor(1);
       await evaluate(`renderDigestFixture('history')`);
       for (const index of [0,2,3,4]) {
         await evaluate(`document.querySelectorAll('.chat-digest')[${index}].click(); new Promise(r=>setTimeout(r,50))`);
-        assert.equal(await clipboard.readText(), index===0?commit:digest);
+        assert.equal(await readCopiedText(), index===0?commit:digest);
         assert.ok(await evaluate(`document.querySelectorAll('.chat-digest')[${index}].querySelector('.codicon-check') !== null`));
       }
       await evaluate(`document.querySelector('.chat-code-copy').click(); new Promise(r=>setTimeout(r,50))`);
-      assert.equal((await clipboard.readText()).replaceAll('\r\n','\n'), 'long_code_line_'.repeat(20)+'\n');
+      assert.equal((await readCopiedText()).replaceAll('\r\n','\n'), 'long_code_line_'.repeat(20)+'\n');
       await evaluate(`window.originalWrite = navigator.clipboard.writeText.bind(navigator.clipboard); navigator.clipboard.writeText = async () => {throw Error('synthetic denied')}; document.querySelector('.chat-digest').click(); new Promise(r=>setTimeout(r,50))`);
       assert.equal(await evaluate(`document.querySelector('.chat-digest').getAttribute('aria-label') === t('ui.copy_failed_retry_eeb3cc51')`), true);
       await evaluate(`navigator.clipboard.writeText = originalWrite; document.querySelector('.chat-digest').click(); new Promise(r=>setTimeout(r,50))`);
-      assert.equal(await clipboard.readText(),commit);
+      assert.equal(await readCopiedText(), commit);
       assert.ok(await evaluate(`document.querySelector('.chat-digest .codicon-check') !== null`));
       await evaluate(`document.querySelector('.chat-digest').focus()`);
       window.webContents.sendInputEvent({type:'keyDown',keyCode:'Tab'});
@@ -151,28 +161,28 @@ async function run() {
       window.webContents.sendInputEvent({type:'keyUp',keyCode:'Enter'});
       await evaluate('new Promise(r=>setTimeout(r,100))');
       assert.equal(await evaluate(`document.activeElement.matches('.chat-digest:focus-visible') && getComputedStyle(document.activeElement).outlineStyle === 'solid'`),true);
-      assert.equal(await clipboard.readText(),commit);
+      assert.equal(await readCopiedText(), commit);
       window.webContents.sendInputEvent({type:'keyDown',keyCode:'Space'});
       window.webContents.sendInputEvent({type:'keyUp',keyCode:'Space'});
       await evaluate('new Promise(r=>setTimeout(r,50))');
-      assert.equal(await clipboard.readText(),commit);
+      assert.equal(await readCopiedText(), commit);
       assert.equal(await evaluate(`document.querySelector('a[data-task="T-0089"]') !== null`),true);
       for (let index = 0; index < shortIds.length; index++) {
         const selector = `document.querySelectorAll('.chat-digest')[${index + 5}]`;
         await evaluate(`${selector}.focus()`);
-        await clipboard.clear();
+        await evaluate("window.copiedText = ''");
         window.webContents.sendInputEvent({type:'keyDown',keyCode:'Enter'});
         window.webContents.sendInputEvent({type:'char',keyCode:'\r'});
         window.webContents.sendInputEvent({type:'keyUp',keyCode:'Enter'});
         await evaluate('new Promise(r=>setTimeout(r,50))');
-        assert.equal(await clipboard.readText(), shortIds[index]);
+        assert.equal(await readCopiedText(), shortIds[index]);
         assert.equal(await evaluate(`${selector}.title`), shortIds[index]);
         assert.equal(await evaluate(`${selector}.getAttribute('aria-label').includes(t('ui.copy_full_hash_725de55a'))`), false);
-        await clipboard.clear();
+        await evaluate("window.copiedText = ''");
         window.webContents.sendInputEvent({type:'keyDown',keyCode:'Space'});
         window.webContents.sendInputEvent({type:'keyUp',keyCode:'Space'});
         await evaluate('new Promise(r=>setTimeout(r,50))');
-        assert.equal(await clipboard.readText(), shortIds[index]);
+        assert.equal(await readCopiedText(), shortIds[index]);
       }
       report.interactions.push('short IDs: original tooltip and clipboard, Enter/Space, no full-SHA promise');
       await evaluate(`(() => {const range=document.createRange();range.selectNodeContents(document.querySelectorAll('.chat-digest code')[2]);getSelection().removeAllRanges();getSelection().addRange(range)})()`);

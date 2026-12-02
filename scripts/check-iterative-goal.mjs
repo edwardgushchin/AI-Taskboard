@@ -132,7 +132,6 @@ const evaluate = expression => window.webContents.executeJavaScript(expression);
 const read = (selector, expression) => evaluate("document.querySelector(" + JSON.stringify(selector) + ")" + expression);
 
 async function click(selector) {
-  window.focus();
   window.webContents.focus();
   const point = await until(() => evaluate(`(() => {
     const target = document.querySelector(${JSON.stringify(selector)});
@@ -147,7 +146,6 @@ async function click(selector) {
 }
 
 async function key(selector, keyCode) {
-  window.focus();
   window.webContents.focus();
   await read(selector, ".focus()");
   const events = keyCode === "Escape" ? ["keyDown", "keyUp"] : ["keyDown", "char", "keyUp"];
@@ -386,7 +384,6 @@ async function run() {
   await app.whenReady();
   window = await until(() => BrowserWindow.getAllWindows()[0], "startup window");
   window.setContentSize(1280, 900);
-  window.focus();
   window.webContents.focus();
   try {
     await until(async () => !window.webContents.isLoading() && await evaluate("Boolean(window.taskboard)"), "renderer bridge");
