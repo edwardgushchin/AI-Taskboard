@@ -53,10 +53,13 @@ test("saved tag edits and pauses constrain the action, target, revision and fiel
 
 test("a read-only follow-up keeps the current dialogue's explicit unblock authority", () => {
   assert.deepEqual(ownerDialogueUnblocks("Разблокируй T-0050 и покажи её статус"), ["T-0050"]);
+  assert.deepEqual(ownerDialogueUnblocks("Разблокируй карточку T-0050"), ["T-0050"]);
+  assert.deepEqual(ownerDialogueUnblocks("Разблокируй карточку T-0050 и покажи её статус"), ["T-0050"]);
   assert.deepEqual(ownerDialogueUnblocks("Please unblock T-0050; show its status"), ["T-0050"]);
   assert.equal(ownerUnblockSteps("Разблокируй T-0050 и покажи её статус"), undefined);
   for (const request of [
     "Разблокируй T-0050x и покажи её статус",
+    "Разблокируй карточку T-0050x",
     "Не разблокируй T-0050 и покажи её статус",
     "Покажи статус и процитируй «разблокируй T-0050»",
     "Обнови теги всей доски",

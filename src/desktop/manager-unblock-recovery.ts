@@ -1,7 +1,7 @@
 export type UnblockStep = { id: string; independent: boolean };
 export type UnblockAttempts = Record<string, number>;
 
-const command = /^(?:(?:пожалуйста,?|please) +)?(?:разблокируй(?:те)?|сними(?:те)? блокировку(?: с)?|unblock) +#?[tт]-?([0-9]{1,16})(?:,? +(?:пожалуйста|please))?[.!]?$/iu;
+const command = /^(?:(?:пожалуйста,?|please) +)?(?:разблокируй(?:те)?|сними(?:те)? блокировку(?: с)?|unblock) +(?:(?:карточку|карточки|card) +)?#?[tт]-?([0-9]{1,16})(?:,? +(?:пожалуйста|please))?[.!]?$/iu;
 
 export function ownerUnblockSteps(text: string): UnblockStep[] | undefined {
   const steps: UnblockStep[] = [];

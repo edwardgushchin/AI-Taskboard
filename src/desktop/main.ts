@@ -4951,12 +4951,13 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             hasUntrackedTurnEffects(turn.items, (name, args) => allowsSavedEdit(priorEdit, name, args))) {
           potentiallyChanged = true;
         }
-        if (strict && turn?.status === "failed" && !isCodexQuotaError(turn.error) &&
+        // An accepted scoped turn can fail after writing. Its effects are reconciled below.
+        if (!steps && !priorEdit && strict && turn?.status === "failed" && !isCodexQuotaError(turn.error) &&
             turn.error?.message !== CodexResponseTimeout.reason) {
           rejection = turn.error?.message?.slice(0, 1500) || t("ui.manager_recovery_unknown");
         }
       }
-      if (priorEdit && !original.ownerStopped && !rejection) {
+      if (priorEdit && !original.ownerStopped) {
         if (!unconfirmed && original.provider) {
           const { confirmed, eligible, remainingTags } = onBoard(runtimeLocation(project), store => {
             const task = priorEdit.id && Object.hasOwn(store.index.tasks, priorEdit.id) ? store.card(priorEdit.id) : undefined;
@@ -5026,7 +5027,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           return restoreAnswer(steps.map(({ id }) => t("ui.manager_recovery_unblocked", { id })).join("\n\n"))!;
         }
         waitingForStep = pending[0].id;
-        if (!potentiallyChanged && !rejection && next?.task) {
+        if (!potentiallyChanged && next?.task) {
           recoveryUnblock = { id: next.id, revision: next.task.revision };
           otherUnblocksPending = pending.length > 1;
           if (next.id !== waitingForStep) {
@@ -5034,7 +5035,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           }
         }
       }
-      if (waitingForStep && !original.ownerStopped && !recoveryUnblock && !rejection) {
+      if (waitingForStep && !original.ownerStopped && !recoveryUnblock) {
         const reason = t("ui.manager_recovery_unblock_unknown", { id: waitingForStep });
         const waiting = deferRecovery(reason, false, true);
         if (waiting) return waiting;
@@ -6141,7 +6142,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       historyAccepted = acceptedMessage = true;
     }
     if (lane === "chat" && historyAccepted) {
-      if (incompleteRecovery() || (continuing && systemUnblockInterruption)) {
+      if (incompleteRecovery() || systemUnblockInterruption) {
         items = items.filter(item => item.phase !== "final_answer");
       }
       if (completedManagerAnswer(items)) outcome = { status: "completed" };

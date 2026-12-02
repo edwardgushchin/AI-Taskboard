@@ -73,6 +73,8 @@ const messages = {
   recoverPause: "Поставь работу над «Проверка разблокировки T-0063» на паузу",
   broadTags: "Исправь теги всей доски",
   compound: "Разблокируй T-0064 и покажи её статус",
+  unknownFailed: "Разблокируй карточку T-0065",
+  namedCard: "Разблокируй карточку T-0066",
 };
 const unblockCases = Object.fromEntries([
   [messages.unblock, { next: 50 }],
@@ -111,6 +113,7 @@ const restored = "Сохранённый итог провайдера.";
 const late = "Поздний итог прочитан из истории провайдера.";
 const reconciled = "Текущее состояние подтверждено. Продолжение подготовлено.";
 const rejected = "Провайдер окончательно отклонил запрос.";
+const providerFailure = "App Server reported an internal failure after accepting the turn.";
 
 function cli(root, args, input) {
   const reply = JSON.parse(execFileSync(node, [cliPath, "--project", root, "--json", ...args], {
@@ -127,7 +130,7 @@ function provider() {
   const { createInterface } = require("node:readline");
   const [log, inputs, ...flags] = process.argv.slice(2);
   const {
-    messages, draft, cacheDraft, success, restored, late, reconciled, rejected, capacity,
+    messages, draft, cacheDraft, success, restored, late, reconciled, rejected, capacity, providerFailure,
     terminalMarker, restartMarker, lateAnswerMarker, lateUnblockMarker, repeatedUnblockMarker, broadTagPlan,
     baseline, unblockCases, tagCases, editCases,
   } = JSON.parse(inputs);
@@ -156,12 +159,14 @@ function provider() {
     if (turn.prompt === messages.drop && turn.attempt === 1 && !existsSync(restartMarker)) return "inProgress";
     if (turn.prompt === messages.late) return existsSync(lateAnswerMarker) ? "completed" : "inProgress";
     if (turn.prompt === messages.restore) return "completed";
+    const terminal = history().findLast(event => event.event === "terminal" && event.turnId === turn.turnId);
+    if (terminal?.status === "failed") return "failed";
     return "interrupted";
   }
   const notice = (method, params) => send({ method, params: { threadId, turnId, ...params } });
   const done = (status, error) => {
     clearTimeout(interruptTimer);
-    record("terminal", { status });
+    record("terminal", { status, error });
     notice("turn/completed", { turn: { id: turnId, status, ...(error ? { error: { message: error } } : {}) } });
     if (unblockCases[prompt] || tagCases[prompt] || editCases[prompt]) setTimeout(() => process.exit(0), 100);
   };
@@ -222,8 +227,12 @@ function provider() {
         success: rpcResult?.success,
         error: rpcResult?.success ? undefined : rpcResult?.contentItems?.[0]?.text,
       });
-      final("Изменение сохранено.");
-      done("completed");
+      if (prompt === messages.recoverTags) {
+        done("failed", providerFailure);
+      } else {
+        final("Изменение сохранено.");
+        done("completed");
+      }
       return;
     }
     if (id === 955 && method === undefined) {
@@ -245,7 +254,11 @@ function provider() {
       clearInterval(toolHeartbeat);
       record("unblockTool", { operation: id, success: rpcResult?.success });
       if (id === 952) {
-        done("interrupted");
+        if (prompt === messages.partial) {
+          done("failed", providerFailure);
+        } else {
+          done("interrupted");
+        }
       } else if (id === 953) {
         unblock(954, unblockCases[prompt].next, 2);
       } else if (prompt === messages.lateUnblock) {
@@ -325,9 +338,11 @@ function provider() {
             turn.prompt === messages.broadTags && turn.attempt === 2 ? "Все теги обновлены." :
             turn.prompt === messages.late && state === "completed" ? late : undefined;
           const items = [{ type: "userMessage", clientId: turn.clientId }];
+          if (turn.prompt === messages.unknownFailed) items.push({ type: "commandExecution" });
           if (answer) items.push({ type: "agentMessage", phase: "final_answer", text: answer });
           return {
             id: turn.turnId, status: state, completedAt: state === "inProgress" ? null : Date.now(),
+            ...(state === "failed" ? { error: { message: turn.prompt === messages.denied ? rejected : providerFailure } } : {}),
             itemsView: "full", items,
           };
         }),
@@ -371,11 +386,15 @@ function provider() {
         toolHeartbeat = setInterval(() => notice("turn/fixture-progress", {}), 2000);
       } else if (prompt === messages.compound) {
         unblock(954, 64, 2);
+      } else if (prompt === messages.unknownFailed) {
+        done("failed", providerFailure);
+      } else if (prompt === messages.namedCard) {
+        unblock(954, 66, 2);
       } else if (tagCases[prompt]) {
         unblock(955, tagCases[prompt].card, 2);
       } else if (editCases[prompt]) {
-        if (attempt === 1) {
-          interruptTimer = setTimeout(() => done("interrupted"), 250);
+        if (prompt === messages.recoverPause && attempt === 1) {
+          done("failed", providerFailure);
         } else {
           const { tool, args } = editCases[prompt];
           callTool(957, tool, args);
@@ -442,7 +461,7 @@ if (first) {
   }
   if (unblockOnly) {
     onBoard(locateBoard(project), store => {
-      for (let number = 50; number <= 64; number++) {
+      for (let number = 50; number <= 66; number++) {
         const id = "T-" + String(number).padStart(4, "0");
         const task = createTask(id, { ...draft, title: "Проверка разблокировки " + id });
         store.create(changeTask(task, "block", {
@@ -479,7 +498,7 @@ app.requestSingleInstanceLock = () => true;
 globalThis.managerRecoveryClient = {
   path: node,
   args: [fake, transcript, JSON.stringify({
-    messages, draft, cacheDraft, success, restored, late, reconciled, rejected, capacity,
+    messages, draft, cacheDraft, success, restored, late, reconciled, rejected, capacity, providerFailure,
     terminalMarker, restartMarker, lateAnswerMarker, lateUnblockMarker, repeatedUnblockMarker, broadTagPlan,
     baseline, unblockCases, tagCases, editCases,
   })],
@@ -842,10 +861,25 @@ async function checkUnblocks(window) {
   assert.equal(unblockEvents("T-0064").length, 1);
   assert.ok(snapshot().some(event => event.event === "compound-status" && event.success));
 
+  await send(window, messages.namedCard);
+  await until(async () => settled() && replyCount(await outcomes(window), messages.namedCard).length === 1, "explicit card unblock");
+  assert.equal(starts(messages.namedCard).length, 1);
+  assert.equal(unblockEvents("T-0066").length, 1);
+
+  await send(window, messages.unknownFailed);
+  await until(async () => settled() && await contains(window, "Не удалось подтвердить результат разблокировки #T-0065"),
+    "terminal failure with an unknown effect remains queued");
+  const unknownFailedJob = (await queueSummary(window)).find(job => job.draft === messages.unknownFailed && job.retryAt);
+  assert.ok(unknownFailedJob);
+  assert.equal(starts(messages.unknownFailed).length, 1);
+  assert.equal(unblockEvents("T-0065").length, 0);
+  await until(async () => (await api(window, "boardQueue", project, "remove", unknownFailedJob.id)).ok,
+    "cancel waiting for unknown failed scope");
+
   for (const prompt of [messages.recoverTags, messages.recoverPause]) {
     await send(window, prompt);
     await until(async () => settled() && replyCount(await outcomes(window), prompt).length === 1, "recovered tag edit or pause");
-    assert.equal(starts(prompt).length, 2);
+    assert.equal(starts(prompt).length, prompt === messages.recoverTags ? 1 : 2);
     assert.equal(snapshot().filter(event => event.event === "saved-edit" && event.prompt === prompt && event.success).length, 1);
   }
   assert.deepEqual(card("T-0062").tags, ["новые", "обзор"]);
@@ -856,6 +890,8 @@ async function checkUnblocks(window) {
   await until(async () => settled() && replyCount(await outcomes(window), messages.partial).length === 1, "partial recovery");
   assert.equal(unblockEvents("T-0053").length, 1);
   assert.equal(unblockEvents("T-0054").length, 1);
+  assert.ok(snapshot().some(event => event.event === "terminal" && event.prompt === messages.partial && event.status === "failed"));
+  console.log("Terminal failed preserved the confirmed tag edit, resumed the pause and partial unblock, and kept unknown effects queued.");
   assert.equal(starts(messages.partial).length, 2);
 
   for (const [prompt, first, second, independent] of [
