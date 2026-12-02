@@ -5456,6 +5456,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       }), signal, {
         id: threadId,
         separateTurn: reviewIds || draftNotice || recovery ? true : undefined,
+        maintenance: Boolean(cleanupJob),
         keepThread: Boolean(reviewThreadPath || recovery),
         role: cleanupJob || repairTask ? "reviewer" : "manager",
         access: reviewIds ? undefined : managerAccess(app.getPath("userData"), project),

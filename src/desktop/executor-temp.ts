@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rm, statfs, unlink, writeFile } from "node:fs/promises";
@@ -399,7 +399,7 @@ export async function createExecutorTemp(root = tmpdir()) {
         started = child.pid !== undefined;
         return child;
       },
-      async stop(child: ChildProcessWithoutNullStreams, exited: Promise<void>) {
+      async stop(child: ChildProcess, exited: Promise<void>) {
         if (child.exitCode !== null || child.signalCode !== null || !child.pid) return;
         try {
           const handle = await open(path + ".stop", "r+");
@@ -431,6 +431,9 @@ export async function createExecutorTemp(root = tmpdir()) {
             });
           }
         }
+      },
+      async [Symbol.asyncDispose]() {
+        await this.cleanup();
       },
     };
   } catch (error) {

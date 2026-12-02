@@ -4,6 +4,7 @@ import { boardProjectRulesPrompt } from "../cli/board-agents.ts";
 import { responseLanguageInstructions } from "./board-agent-hooks.ts";
 import { trackActiveRun, trackProvider } from "./active-runs.ts";
 import { spawn } from "node:child_process";
+import { createExecutorTemp } from "./executor-temp.ts";
 import { randomUUID } from "node:crypto";
 import { confirmExecutorTurn, findQueuedTurn, missingCodexThread } from "./codex-queued-turn.ts";
 import type { RolloutEvidence, TurnReference } from "./codex-queued-turn.ts";
@@ -76,15 +77,16 @@ async function withServer<T>(
     refreshTimeout: (ms?: number) => void;
     setBudgetInterrupt: (interrupt: () => Promise<void>) => void;
   }) => Promise<T>, onRequest?: ServerRequest, signal?: AbortSignal,
-  { mcp, research, fullAccess, webSearch = research, providerTools = true, confirmGoalInterruption }: {
+  { mcp, research, fullAccess, webSearch = research, providerTools = true, confirmGoalInterruption, maintenance }: {
     mcp?: BoardMcpConnection; research?: boolean; fullAccess?: boolean; webSearch?: boolean; providerTools?: boolean;
     confirmGoalInterruption?: boolean;
+    maintenance?: boolean;
   } = {},
 ): Promise<T> {
   const client = await configuredCodex(profile);
   if (!client) throw new Error("Choose the Codex executable in AI Taskboard settings.");
   signal?.throwIfAborted();
-  const child = spawn(client.path, [
+  const args = [
     ...client.args, ...(providerTools ? managerCodexArgs : boardCodexArgs),
     ...(providerTools ? mcp ? ["-c", mcp.config] : [] :
       ["-c", mcp ? `mcp_servers={${mcp.config.slice("mcp_servers.".length)}}` : "mcp_servers={}"]),
@@ -99,9 +101,16 @@ async function withServer<T>(
         ...(process.platform === "win32" ? ["--disable", "prefer_mxc", "-c", "windows.sandbox=" + JSON.stringify(client.windowsSandbox ?? "mxc")] : []),
       ]),
     ] : []),
-  ], { cwd, env: mcp ? { ...(client.env ?? process.env), ...mcp.env } : client.env, windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
+  ];
+  const env = mcp ? { ...(client.env ?? process.env), ...mcp.env } : client.env;
+  await using runTemp = maintenance && process.platform === "win32" ? await createExecutorTemp() : undefined;
+  signal?.throwIfAborted();
+  const child = runTemp ? await runTemp.start(client.path, args, cwd, env ?? process.env) :
+    spawn(client.path, args, { cwd, env, windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
+  child.stderr?.resume();
   const exited = new Promise<void>(resolve => child.once("close", resolve));
-  const stop = stopCodexProcess(child);
+  let stopping: Promise<void> | undefined;
+  const stop = runTemp ? () => stopping ??= runTemp.stop(child, exited) : stopCodexProcess(child);
   let releaseProvider: ReturnType<typeof trackProvider>;
   try { releaseProvider = trackProvider(cwd, child.pid); }
   catch (error) { await stop(); child.stdout.destroy(); await exited; throw error; }
@@ -155,6 +164,12 @@ async function withServer<T>(
       client, request, receive, refreshTimeout,
       setBudgetInterrupt: interrupt => { budgetInterrupt = interrupt; },
     }));
+  } catch (error) {
+    if (runTemp) {
+      const failure = await runTemp.startupFailure();
+      if (failure) throw new Error(failure, { cause: error });
+    }
+    throw error;
   } finally {
     clearTimeout(timeout);
     clearTimeout(interruptTimeout);
@@ -803,6 +818,7 @@ export function replyToSharedBoard(
 
 interface BoardSession {
   id?: string;
+  maintenance?: boolean;
   keepThread?: boolean;
   access?: ManagerAccess;
   role?: "manager" | "reviewer";
@@ -1827,6 +1843,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
     mcp: options.mcp, research, fullAccess, webSearch: options.webSearch ?? Boolean(session && !session.recovery),
     providerTools: Boolean(session && !session.recovery),
     confirmGoalInterruption: Boolean(session?.goal || session?.resumeGoal),
+    maintenance: session?.maintenance,
   }).catch(error => {
     if (threadId && (session?.goal || session?.resumeGoal || session?.iterativeGoal)) {
       return recoverAfterGoalFailure(profile, project, threadId, error);
