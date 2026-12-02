@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import { join, parse } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import type { TestContext } from "node:test";
 import { startCodexRun, writeProbeTimeoutCode } from "../src/desktop/codex-run.ts";
 import { checkExecutorSpace, createExecutorTemp, executorSpaceError, executorTempRoots, recoverExecutorTemps, recoverExecutorTempsOnStartup } from "../src/desktop/executor-temp.ts";
 import { confirmExecutorTurn, confirmLatestExecutorTurn } from "../src/desktop/codex-queued-turn.ts";
@@ -29,7 +30,7 @@ import { russianWriting } from "../src/desktop/russian-writing.ts";
 import { createTask } from "../src/cli/tasks.ts";
 import { readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
 import { readProjectWorklog } from "../src/cli/worklog-migration.ts";
-import type { RunActivity } from "../src/cli/model.ts";
+import type { RunActivity, Task } from "../src/cli/model.ts";
 import type { TokenUsageReport } from "../src/cli/token-usage.ts";
 
 test("executor temporary space reports the destination volume and only warns above available bytes", async () => {
@@ -1057,7 +1058,7 @@ test("Codex quota rejection keeps the server error when the quota listener abort
   }
 });
 
-test("the Codex launch probes access, applies settings, and monitors the turn", async t => {
+async function codexLaunchFixture(t: TestContext) {
   const folder = realpathSync(mkdtempSync(join(tmpdir(), "ai-taskboard-codex-run-")));
   t.after(() => rm(folder, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const worktree = join(folder, ".worktrees", "T-0001");
@@ -1086,10 +1087,18 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
   const stub = join(folder, "codex.cjs");
   const capture = join(folder, "captured.json");
   const thread = "01234567-1234-5678-1234-123456789012";
+  const skillCommand = "rg -n '^### Староминский|^По каждому пункту' docs/discharge-fieldwork/gosuslugi-requests.md";
   writeFileSync(stub, [
     'const fs = require("node:fs");',
     'const [capture, outcome, ...flags] = process.argv.slice(2);',
     'const thread = ' + JSON.stringify(thread) + ';',
+    'const skillCommand = ' + JSON.stringify(skillCommand) + ';',
+    'const runSkill = ({ command, cwd }) => {',
+    '  const { status, stdout, stderr } = require("node:child_process").spawnSync(command[0], command.slice(1), {',
+    '    cwd, encoding: "utf8", windowsHide: true,',
+    '  });',
+    '  return { exitCode: status, stdout, stderr };',
+    '};',
     'const requests = [];',
     'const send = value => console.log(JSON.stringify(value));',
     'require("node:readline").createInterface({ input: process.stdin }).on("line", async line => {',
@@ -1100,6 +1109,8 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
     '  let result = {};',
     '  if (method === "command/exec" && params.command.at(-1).includes("TaskboardWindowStation")) {',
     '    result = { exitCode: 0, stdout: params.permissionProfile === ":danger-full-access" ? "0" : "5" };',
+    '  } else if (method === "command/exec" && params.command.at(-1) === skillCommand) {',
+    '    result = runSkill(params);',
     '  } else if (method === "command/exec") {',
     '    if (outcome === "spawn-error") {',
     '      send({ id, error: { message: "failed to spawn command (os error 2)" } });',
@@ -1277,6 +1288,83 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
     '    }',
     '    const turnId = result.turn.id;',
     '    const itemEvent = (method, params) => send({ method: "item/" + method, params: { threadId: thread, ...params } });',
+    '    if (outcome === "assigned-command") {',
+    '      try {',
+    '        const assert = require("node:assert/strict");',
+    '        const url = flags.find(flag => flag.startsWith("mcp_servers.ai_taskboard=")).match(/http[^"]+/)[0];',
+    '        const headers = { authorization: "Bearer " + process.env.AI_TASKBOARD_MCP_TOKEN };',
+    '        const call = async (name, args) => {',
+    '          const response = await fetch(url, { method: "POST", headers, body: JSON.stringify({',
+    '            jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args },',
+    '          }) });',
+    '          return (await response.json()).result;',
+    '        };',
+    '        const reply = result => JSON.parse(result.content[0].text);',
+    '        const route = "expert_run_skill_command";',
+    '        const { cwd } = requests.find(request => request.method === "thread/start").params;',
+    '        const { revision, token } = JSON.parse(fs.readFileSync(require("node:path").join(cwd, "fixture.json"), "utf8"));',
+    '        const args = { revision, command: skillCommand };',
+    '        const verify = () => call("expert_verify_skills", { revision }).then(reply);',
+    '        const submit = () => call("task_record_result", { action: "submit", input: { token, noChanges: true,',
+    '          summary: "Checked", checks: ["Matched both sections"], artifacts: ["fixture.json"],',
+    '        } }).then(reply);',
+    '        const command = process.platform === "win32"',
+    '          ? ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", skillCommand]',
+    '          : ["/bin/bash", "-c", skillCommand];',
+    '        const wrapped = runSkill({ command, cwd });',
+    '        assert.equal(wrapped.exitCode, 0, wrapped.stderr);',
+    '        const wrapper = { id: "wrapped", type: "dynamicToolCall", tool: "functions.exec",',
+    '          success: true, contentItems: [{ type: "inputText", text: JSON.stringify(wrapped) }] };',
+    '        itemEvent("started", { turnId, item: wrapper });',
+    '        itemEvent("completed", { turnId, item: wrapper });',
+    '        itemEvent("completed", { turnId, item: { id: "claim", type: "agentMessage", text: JSON.stringify(wrapped) } });',
+    '        assert.match((await verify()).error.message, /no matching command execution event/);',
+    '        assert.equal((await submit()).error.code, "SKILL_USE_REQUIRED");',
+    '        assert.equal(reply(await call(route, { ...args, command: "echo fake" })).error.code, "SKILL_COMMAND_NOT_ASSIGNED");',
+    '        assert.equal(reply(await call(route, { ...args, revision: revision - 1 })).error.code, "REVISION_CONFLICT");',
+    '        const base = { type: "mcpToolCall", server: "ai_taskboard", tool: route, arguments: args };',
+    '        const file = require("node:path").join(cwd, "docs/discharge-fieldwork/gosuslugi-requests.md");',
+    '        const original = fs.readFileSync(file);',
+    '        fs.writeFileSync(file, "No matching headings");',
+    '        const failed = await call(route, args);',
+    '        assert.equal(reply(failed).error.code, "SKILL_COMMAND_FAILED");',
+    '        fs.writeFileSync(file, original);',
+    '        const actual = await call(route, args);',
+    '        assert.equal(reply(actual).data.stdout, wrapped.stdout);',
+    '        for (const event of [',
+    '          { id: "foreign", threadId: "unrelated", result: actual, reason: /another agent/ },',
+    '          { id: "missing-start", result: actual, reason: /did not confirm the command start/ },',
+    '          { id: "stale", arguments: { ...args, revision: revision - 1 }, result: actual, reason: /different card revision/ },',
+    '          { id: "failed", result: failed, reason: /command failed/ },',
+    '          { id: "routed", result: actual },',
+    '        ]) {',
+    '          const { threadId = thread, result, reason, ...details } = event;',
+    '          const item = { ...base, ...details };',
+    '          if (item.id !== "missing-start") {',
+    '            itemEvent("started", { threadId, turnId, item: { ...item, status: "inProgress" } });',
+    '          }',
+    '          itemEvent("completed", { threadId, turnId, item: { ...item, status: "completed", result } });',
+    '          const observed = "observed-" + item.id;',
+    '          itemEvent("completed", { turnId, item: { id: observed, type: "agentMessage", text: "Event delivered" } });',
+    '          const deadline = Date.now() + 5000;',
+    '          while (!fs.existsSync(capture + "." + observed)) {',
+    '            assert.ok(Date.now() < deadline, "Timed out delivering " + item.id);',
+    '            await new Promise(resolve => setTimeout(resolve, 10));',
+    '          }',
+    '          const verified = await verify();',
+    '          if (reason) {',
+    '            assert.equal(verified.error.code, "SKILL_USE_REQUIRED");',
+    '            assert.match(verified.error.message, reason);',
+    '          } else {',
+    '            assert.equal(verified.data.skillItems["anthropics--skills--skills--webapp-testing"], "routed");',
+    '          }',
+    '        }',
+    '        assert.equal((await submit()).data.status, "review");',
+    '      } catch (error) {',
+    '        fs.writeFileSync(capture + ".skill-error", error.stack);',
+    '        throw error;',
+    '      }',
+    '    }',
     '    if (outcome === "legacy-worklog") {',
     '      itemEvent("completed", { turnId, item: { id: "check", type: "commandExecution",',
     '        command: "git status", status: "completed", aggregatedOutput: "private output", exitCode: 0 } });',
@@ -1316,6 +1404,11 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
     path: process.execPath, args: [stub, capture, outcome], version: "test",
     env: { ...process.env, CODEX_HOME: codexHome },
   });
+  return { folder, worktree, git, capture, thread, task, client, skillCommand };
+}
+
+test("the Codex launch probes access, applies settings, and monitors the turn", async t => {
+  const { folder, worktree, git, capture, thread, task, client } = await codexLaunchFixture(t);
   const activity: RunActivity[] = [];
   const launch = (outcome: string, writeUsage?: (report: TokenUsageReport) => Promise<void>) =>
     startCodexRun(client(outcome), folder, worktree, task, item => activity.push(item), writeUsage, undefined, undefined, folder);
@@ -1902,4 +1995,58 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
   assert.equal(realpathSync(worktree), worktree);
   git("worktree", "remove", "--force", worktree);
   assert.deepEqual(readProjectWorklog(folder, { taskId: "T-0001", search: "Исполнитель записал результат" }), authored);
+});
+
+test("assigned rg command can recover verification and submit in the same turn", {
+  skip: childProcess.spawnSync("rg", ["--version"], { windowsHide: true }).status !== 0,
+}, async t => {
+  const { folder, capture, client, skillCommand } = await codexLaunchFixture(t);
+  const directory = join(folder, "skill task");
+  mkdirSync(join(directory, "docs", "discharge-fieldwork"), { recursive: true });
+  writeFileSync(join(directory, "docs", "discharge-fieldwork", "gosuslugi-requests.md"),
+    "### Староминский\nПо каждому пункту\n");
+  const skill = "anthropics--skills--skills--webapp-testing";
+  const draft = await callCli<Task>(folder, ["create"], {
+    title: "Check assigned command evidence",
+    description: "Run the exact command and use its evidence.",
+    criteria: ["The task is submitted after verification."],
+    workingDirectory: directory,
+    expertTeam: {
+      ...plannedDraft({}).expertTeam,
+      work: {
+        lead: "qa-engineer",
+        reason: "Check the command.",
+        stages: [],
+        skills: [skill],
+        skillChecks: { [skill]: { command: skillCommand } },
+      },
+    },
+  });
+  assert.ok(draft.ok, draft.ok ? undefined : JSON.stringify(draft.error));
+  const { id } = draft.data;
+  confirmFixtureDraft(folder, id);
+  assert.ok((await callCli(folder, ["approve", id])).ok);
+  const started = await callCli<{ task: Task }>(folder, ["start", id]);
+  assert.ok(started.ok);
+  const preview = await callCli<{ token: string }>(folder, ["preview", id]);
+  assert.ok(preview.ok);
+  writeFileSync(join(directory, "fixture.json"), JSON.stringify({
+    revision: started.data.task.revision, token: preview.data.token,
+  }));
+  const checked = await startCodexRun(client("assigned-command"), folder, directory, started.data.task, item => {
+    if (item.id.startsWith("observed-")) writeFileSync(capture + "." + item.id, "");
+  });
+  assert.equal(await checked.completion, undefined,
+    existsSync(capture + ".skill-error") ? readFileSync(capture + ".skill-error", "utf8") : undefined);
+  const { requests, temp } = JSON.parse(readFileSync(capture, "utf8"));
+  const starts = requests.filter(({ method }: { method: string }) => method === "turn/start");
+  assert.equal(starts.length, 1);
+  const routed = requests.find(({ method, params }: { method: string; params: { command: string[] } }) =>
+    method === "command/exec" && params.command.at(-1) === skillCommand);
+  assert.equal(routed.params.cwd, directory);
+  assert.equal(routed.params.permissionProfile, "ai-taskboard");
+  if (process.platform === "win32") assert.equal(existsSync(temp), false);
+  const submitted = await callCli<Task>(folder, ["show", id]);
+  assert.ok(submitted.ok);
+  assert.equal(submitted.data.history.filter(event => event.action === "submit").length, 1);
 });

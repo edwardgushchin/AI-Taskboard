@@ -34,6 +34,7 @@ import { CodexTokenUsage, type UsageWriter } from "./codex-token-usage.ts";
 import type { TokenUsageReport } from "../cli/token-usage.ts";
 import type { Expert } from "../cli/experts.ts";
 import { expertCommands, executorExpertTools, leadInstructions, leadSkillInstructions, phaseStageReporter, subagentInstructions, watchTeamMail } from "./expert-tools.ts";
+import { skillCommandTool } from "./skill-evidence.ts";
 import { insideProject } from "./project-files.ts";
 import { confirmLatestExecutorTurn, findQueuedTurn, missingCodexThread } from "./codex-queued-turn.ts";
 import { isRoutingDiscoveryFailure } from "./codex-routing-retry.ts";
@@ -259,6 +260,8 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   const settings = await callCli<BoardSettings>(project, ["settings"], undefined, { retryBusy: false });
   if (!settings.ok) throw new TaskboardError(settings.error.code, settings.error.message, settings.error.details);
   const plan = task.expertTeam?.work;
+  const hasSkillCommand = !!plan && [plan, ...plan.stages].some(scope =>
+    Object.values(scope.skillChecks ?? {}).some(check => "command" in check));
   const stages = phaseStageReporter(project, "work", task.id);
   const lead = plan?.lead === undefined ? task.expertId : plan.lead;
   const assigned = new Set([lead, ...(plan?.stages.map(stage => stage.expertId) ?? [])].filter(Boolean));
@@ -271,6 +274,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   const developerInstructions = executorInstructions() + (specialization?.ok ? "\nAssigned expert package for this run:\n" + JSON.stringify(specialization.data) : "") +
     (skills.length ? "\n" + skills.join("\n\n") : "") +
     (plan ? "\n" + leadInstructions + "\nAssigned work plan: " + JSON.stringify(plan) : "") +
+    (hasSkillCommand ? "\nFor a command in skillChecks, call expert_run_skill_command with its exact text and the current revision. For a stage, bind the specialist first and have that agent call the tool with the stage key. This route produces a verifiable board tool event even when a provider shell wrapper does not expose a command execution event. If verification rejects the proof, retry only the assigned check and verify again before submitting." : "") +
     (task.expertStage ? "\nAssigned stage: " + JSON.stringify(task.expertStage) + ". Read team_inbox for prerequisite results and peer questions. Produce the declared outputs before submitting." : "") +
     (task.schedule ? "\n" + recurringChildTool.description : "") + executorReviewModeInstructions(boardReviewMode(settings.data));
   const worklog = boardWorklog(project, "executor", task.id);
@@ -281,12 +285,23 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     directory(isolatedRoot, true);
   }
   const tools = executorContextTools({ recurring: Boolean(task.schedule), requestAccess: Boolean(desktopProfile && !fullAccess) });
+  if (hasSkillCommand) tools.push(skillCommandTool);
   let accessDecision: { reason: string; windowsGui: boolean; result: Promise<CliReply>; reconsidered: boolean } | undefined;
   let accessChange: "approved" | "ready" | "switching" | undefined;
   let guiEvidence: ReturnType<typeof windowsGuiEvidence> | undefined;
   const mcp = await openBoardMcp(tools, async (name, args, requestSignal) => {
     if (name === "expert_stage") return worklog.remind(await stages.report(args));
     if (name === "expert_verify_skills") return worklog.remind(await stages.verify(args));
+    if (name === skillCommandTool.name && hasSkillCommand) {
+      return worklog.remind(await stages.runCommand(args as Record<string, unknown>, command =>
+        request<{ exitCode: number; stdout: string; stderr: string }>("command/exec", {
+          cwd: runDirectory, permissionProfile: profile, timeoutMs: 120_000,
+          command: process.platform === "win32"
+            ? [join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+              "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command]
+            : ["/bin/bash", "-c", command],
+        })));
+    }
     if (Object.hasOwn(expertCommands, name)) {
       const input = args as Record<string, unknown>;
       if (assigned.size && ((name === "expert_context" && (!Array.isArray(input.ids) || input.ids.some(id => !assigned.has(id)))) ||
@@ -717,7 +732,8 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     const earlyLink = linkBeforeTools ? await beforeTurn?.(threadId, !existing) : undefined;
     signal?.throwIfAborted();
     const localTools = await verifyExecutorTools(request, threadId, task.toolGrants, [
-      ...(assigned.size ? executorExpertTools.map(tool => tool.name) : []), ...(task.schedule ? [recurringChildTool.name] : [])]);
+      ...(assigned.size ? executorExpertTools.map(tool => tool.name) : []), ...(task.schedule ? [recurringChildTool.name] : []),
+      ...(hasSkillCommand ? [skillCommandTool.name] : [])]);
     const githubTools = localTools.filter(name => name.startsWith("github_") || name === milestonesListTool.name);
     const browserTools = (task.toolGrants ?? []).filter(grant => grant.server === computerUseServer);
     signal?.throwIfAborted();
