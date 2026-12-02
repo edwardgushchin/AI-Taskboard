@@ -837,6 +837,7 @@ interface BoardSession {
   onTurnAccepted?: (threadId: string, turnId: string) => void;
   onProviderRetry?: (reason: string) => void;
   onTurnRejected?: () => void;
+  onCloseInterrupted?: (turnId: string) => void;
   onTurnEnded?: (turn: NonNullable<TurnNotification["turn"]>) => void;
   onTokenUsage?: UsageWriter;
   mcpTools: BoardMcpTool[];
@@ -1410,11 +1411,13 @@ function reply(profile: string, project: string, prompt: string, images: string[
     };
     let stopping = false;
     let activeBudgetTurn: string | undefined;
+    let closeInterrupt: string | undefined;
     let notifiedTurn: string | undefined;
     const interruptBudgetTurn = async () => {
       if (!activeBudgetTurn) return;
       const id = activeBudgetTurn;
       activeBudgetTurn = undefined;
+      if (session?.onCloseInterrupted && signal?.reason instanceof ProjectClosed) closeInterrupt = id;
       await turnControl(request, thread.id, id).interrupt();
     };
     setBudgetInterrupt(async () => {
@@ -1433,8 +1436,13 @@ function reply(profile: string, project: string, prompt: string, images: string[
         if (message.method === "turn/started") {
           activeBudgetTurn = notifiedTurn = data.turn.id;
           if (stopping) void interruptBudgetTurn().catch(() => {});
-        } else if (message.method === "turn/completed" && activeBudgetTurn === data.turn.id) {
-          activeBudgetTurn = undefined;
+        } else if (message.method === "turn/completed") {
+          if (activeBudgetTurn === data.turn.id) activeBudgetTurn = undefined;
+          if (closeInterrupt && closeInterrupt === data.turn.id && data.turn.status === "interrupted") {
+            closeInterrupt = undefined;
+            // The turn loop may still be flushing usage for the preceding turn when the board exits.
+            session?.onCloseInterrupted?.(data.turn.id);
+          }
         }
       }
       tokens.queue(tokens.observe(message), onTokenUsage);

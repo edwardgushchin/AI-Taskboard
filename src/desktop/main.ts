@@ -5593,18 +5593,18 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           publishGoal({ goal: updatedGoal, goalRunning });
         },
         onGoalControl: control => { if (goal) running.goal = control; },
-        onTurnEnded: turn => {
+        onCloseInterrupted: goal && !iteration ? turnId => {
+          const saved = readBoardThread(binding);
+          if (signal.reason instanceof ProjectClosed && saved && saved.id === threadId && saved.goal?.status === "active" &&
+              saved.goal.objective === activeGoal?.objective && (saved.goalId ?? saved.id) === goalId &&
+              !iterativeEnabled(readBoardSettings(runtimeLocation(project)), readIterativeGoal(project, goalId ?? saved.id))) {
+            writeJson(binding, { ...saved, budgetDeferred: undefined, interruptedTurnId: turnId });
+          }
+        } : undefined,
+        onTurnEnded: () => {
           if (goal) {
             const saved = readBoardThread(binding);
-            if (saved) {
-              const interruptedTurnId = signal.reason instanceof ProjectClosed && turn?.status === "interrupted" &&
-                !iteration && saved.id === threadId && (saved.goalId ?? saved.id) === goalId && saved.goal?.status === "active" &&
-                !iterativeEnabled(readBoardSettings(runtimeLocation(project)), readIterativeGoal(project, goalId ?? saved.id))
-                ? turn.id : undefined;
-              if (saved.budgetDeferred || interruptedTurnId) {
-                writeJson(binding, { ...saved, budgetDeferred: undefined, interruptedTurnId });
-              }
-            }
+            if (saved?.budgetDeferred) writeJson(binding, { ...saved, budgetDeferred: undefined, interruptedTurnId: undefined });
           }
           endReview();
           saveHistory();
