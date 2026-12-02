@@ -177,7 +177,7 @@ export async function checkTaskChatSend({
 
   await open(id);
   const previous = getProvider();
-  control.delayShow = { id, gate: Promise.withResolvers() };
+  control.delayShow = { id, background: true, gate: Promise.withResolvers() };
   await send(failed);
   await until(() => getProvider() !== previous, "response starts after write");
   const failing = getProvider();
