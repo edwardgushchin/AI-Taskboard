@@ -18,7 +18,7 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { startCodexRun, writeProbeTimeoutCode } from "../src/desktop/codex-run.ts";
 import { checkExecutorSpace, createExecutorTemp, executorSpaceError, executorTempRoots, recoverExecutorTemps, recoverExecutorTempsOnStartup } from "../src/desktop/executor-temp.ts";
-import { confirmExecutorTurn } from "../src/desktop/codex-queued-turn.ts";
+import { confirmExecutorTurn, confirmLatestExecutorTurn } from "../src/desktop/codex-queued-turn.ts";
 import { readExecutorRecovery } from "../src/desktop/codex-chat.ts";
 import { executorFullAccess, setCodexExecutable } from "../src/desktop/codex.ts";
 import { beginTurnRecovery, registerRuntime, runtimeEntries, runtimeTransaction, settleCrashedExecutorTurn } from "../src/desktop/board-runtime.ts";
@@ -661,6 +661,30 @@ test("Windows executor temp leaves zero completed folders after success, error a
     }
   }
   t.diagnostic(JSON.stringify({ volumes: roots.map(root => parse(root).root), elapsedMs: elapsed, remainingFolders: 0, remainingBytes: 0 }));
+});
+
+test("saved writer retry requires an idle chat and a timestamped terminal turn", async () => {
+  for (const [status, turn, allowed] of [
+    ["active", { status: "completed", completedAt: 4 }, false],
+    ["notLoaded", { status: "completed", completedAt: 4 }, false],
+    ["idle", undefined, false],
+    ["idle", { status: "inProgress", completedAt: 4 }, false],
+    ["idle", { status: "interrupted", completedAt: null }, false],
+    ["idle", { status: "completed", completedAt: 4 }, true],
+    ["idle", { status: "failed", completedAt: 4 }, true],
+  ] as const) {
+    let reads = 0;
+    const request = async <Result>(method: string, params: object): Promise<Result> => {
+      reads++;
+      assert.equal(method, "thread/turns/list");
+      assert.deepEqual(params, { threadId: "saved-chat", sortDirection: "desc", limit: 1, itemsView: "full" });
+      return { data: turn ? [turn] : [] } as Result;
+    };
+    const check = confirmLatestExecutorTurn(request, "saved-chat", status);
+    if (allowed) await check;
+    else await assert.rejects(check, { code: "CODEX_START_UNCONFIRMED" });
+    assert.equal(reads, status === "idle" ? 1 : 0);
+  }
 });
 
 test("crash recovery requires the latest exact turn, matching rollout and exclusive idle chat", async t => {
