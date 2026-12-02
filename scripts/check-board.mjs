@@ -135,6 +135,81 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     window.pushBoard({ russian: true, restoring: true });
     void 0;
   `);
+  if (process.argv.includes("--tag-merge-only")) {
+    await evaluate(`
+      fixture.board.tags.push({ name: 'Интерфейс', color: '#217D79' });
+      fixture.board.tasks[1].tags.push('Интерфейс');
+      fixture.board.archived.push(task('T-0101', 'Архивная карточка', { tags: ['UI'], status: 'cancelled' }));
+      let mergeWrites = 0;
+      let lastPreview;
+      api.chatModels = async () => ({
+        ok: true,
+        data: [{ id: 'fixture-model', name: 'Fixture model', effort: 'low', efforts: ['low'] }],
+      });
+      api.command = async (action, _id, input) => {
+        if (action === 'tag-merge-preview') {
+          lastPreview = input;
+          return { ok: true, data: { count: 2, token: 'fixture-merge-token' } };
+        }
+        if (action !== 'tag-merge' || input.token !== 'fixture-merge-token') {
+          throw Error('Unexpected merge command ' + action);
+        }
+        mergeWrites++;
+        for (const card of [...fixture.board.tasks, ...fixture.board.archived]) {
+          card.tags = [...new Set(card.tags.map(tag => tag === input.source ? input.target : tag))];
+        }
+        fixture.board.tags = fixture.board.tags.filter(tag => tag.name !== input.source);
+        push();
+        return { ok: true, data: { count: 2 } };
+      };
+      const mergeForm = () => body.querySelector('.tag-merge');
+      const confirmation = () => mergeForm()?.querySelector('.tag-merge-confirmation');
+      const selectPair = (source, target) => {
+        const [from, to] = mergeForm().querySelectorAll('select');
+        from.value = source;
+        to.value = target;
+        to.dispatchEvent(new Event('change'));
+      };
+      push();
+      boardSettings();
+      void 0;
+    `);
+    await check(`mergeForm().querySelector('button[type=submit]').disabled`, "Choose both tags before previewing");
+    await evaluate(`selectPair('UI', 'UI'); void 0`);
+    await check(`mergeForm().querySelector('button[type=submit]').disabled`, "The same tag cannot be merged into itself");
+    await evaluate(`selectPair('UI', 'Интерфейс'); void 0`);
+    for (const [width, height] of [[1380, 900], [720, 540]]) {
+      window.setContentSize(width, height);
+      await evaluate(`mergeForm().requestSubmit(); waitFor(() => !confirmation().hidden)`);
+      await evaluate(`confirmation().scrollIntoView({ block: 'center' }); settle()`);
+      await check(`(() => {
+        const rect = mergeForm().getBoundingClientRect();
+        return innerWidth === ${width} && innerHeight === ${height} && rect.left >= 0 &&
+          rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight &&
+          confirmation().querySelector('[role=status]').textContent === 'Будет изменено карточек: 2' &&
+          lastPreview.source === 'UI' && lastPreview.target === 'Интерфейс' && mergeWrites === 0;
+      })()`, "Both choices and the pre-confirmation count fit at " + width + " × " + height);
+      if (keepArtifacts) await capture("tag-merge-" + width + ".png");
+      await evaluate(`confirmation().querySelector('button').click(); settle()`);
+      await check(`confirmation().hidden && mergeWrites === 0 && fixture.board.tags.length === 2 &&
+        fixture.board.tasks[1].tags.join('|') === 'UI|Интерфейс' &&
+        fixture.board.archived[0].tags[0] === 'UI'`, "Cancelling preserves the catalog and assignments");
+    }
+    await evaluate(`
+      mergeForm().requestSubmit();
+      waitFor(() => !confirmation().hidden).then(() => {
+        confirmation().querySelectorAll('button')[1].click();
+        return waitFor(() => !mergeForm());
+      });
+    `);
+    await check(`mergeWrites === 1 && fixture.board.tags[0].color === '#217D79' &&
+      findCard('T-0002').querySelectorAll('.tag').length === 1 &&
+      findCard('T-0002').querySelector('.tag').textContent === 'Интерфейс'`,
+      "Confirmation leaves the target badge and color on the refreshed board");
+    assert.equal(window.isVisible(), false);
+    console.log("Hidden tag merge Chromium checks passed: " + checks);
+    return;
+  }
   if (process.argv.includes("--review-loading-only")) {
     assert.equal(window.isVisible(), false);
     await evaluate(`

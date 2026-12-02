@@ -118,9 +118,11 @@ const actions = {
     properties: { ...managerTaskFields,
       tags: { type: "array", minItems: 1, items: { ...string, pattern: "\\S" },
         description: "Required. Choose relevant topic tags from board_list. If none fit, include a new descriptive tag name in this call to register and assign it. Use these rules in dialogue and goal turns on both board types." },
+      exactTags: { type: "array", items: string, description: "Names in tags explicitly requested by the owner. Preserve these names verbatim apart from existing catalog capitalization." },
       attachmentIds, expertTeam }, required: ["title"] },
-  task_update: { description: "Edit an existing task without changing its status. To edit tags on a completed, cancelled, or archived task, send only id, revision, note, and tags. Lists replace existing lists. Propose requirement changes in chat if applying them would reopen a submitted task.",
+  task_update: { description: "Edit an existing task without changing its status. To edit tags on a completed, cancelled, or archived task, send only id, revision, note, tags, and optional exactTags. Lists replace existing lists. Propose requirement changes in chat if applying them would reopen a submitted task.",
     properties: { ...taskReference, ...managerTaskFields,
+      exactTags: { type: "array", items: string, description: "Names in tags explicitly requested by the owner." },
       schedulePaused: { type: "boolean", description: "Pause (true) or resume (false) an existing recurring schedule. Keeps the rule, task status and running executor. Resume sets the next future run; manual starts keep the pause." },
       note: reason }, required: ["id", "revision", "note"] },
   task_comment: { description: "Add a comment to a task.",
@@ -245,8 +247,18 @@ export const autoReviewInstructions = [
 
 export const manualReviewInstructions = "This board uses manual acceptance. If several submissions await a decision, use task_review_queue to see their status in one call and choose which to review first. In the manager chat, give the user one recommendation per reviewed submission with the key evidence or material gap. Surface confirmed Git conflicts and report actionable cards first. A clean merge into the reported HEAD is only a Git check. Use targeted diff excerpts and saved reports when they can resolve a concrete question. Once the recommendation is recorded, acknowledge the handled submission and continue independent work. If further progress depends on a manual decision, include the pending cards in task_wait reviewIds. Revisit a recommendation when the submission, relevant target files, or evidence changes. Keep progress measured on the integrated target.";
 
+export const managerTagInstructions = [
+  "When creating or updating card tags in dialogue or on a goal, read board_list and reuse fitting catalog names.",
+  "The only automatic translation pairs are performance → производительность and tests → автоматические тесты when the Russian tag already exists.",
+  "Preserve owner-specified names using exactTags and keep product names, technology names and distinct topics.",
+  "For a new topical tag, use the language of the topical names in the catalog. Product and technology names do not establish the catalog language.",
+  "If the catalog is empty or mixed, use the language of the request or goal. If unclear, use the language specified by the project rules or the language of those rules.",
+  "If there is no such rule, leave the proposed name as written. Register and assign new tags in the same card request.",
+  "Always supply at least one non-blank tag in task_create.",
+].join(" ");
+
 export const boardInstructions = [
-  "For every new card, use board_list to choose relevant topic tags. Reuse the catalog names when they fit. If none fit, include a new descriptive name in task_create so the board registers and assigns it. Always supply at least one non-blank tag in task_create, including during goal work.",
+  managerTagInstructions,
   "Read board_auto_queue to see automation state. In the manager chat or during a goal, use board_set_auto_mode with enabled and a reason when you decide to take over dispatch or hand it back to the board. No separate confirmation is needed. While automatic mode is enabled, plan and approve slices and use board_auto_queue to order, hold or release waiting work. The automatic queue handles routine dispatch, reviewer launches and integration of approved reviewer-mode submissions. Use live updates to handle questions, blockers, scope and dependencies. In manager review mode, you own review decisions. In human and reviewer-human modes, acceptance stays with the user. Read the latest card before acting on work another agent or automation has advanced. With automatic mode off, orchestrate through normal start and review tools. Pausing or completing the goal leaves the board's automatic setting in effect.",
   "During an active goal with automatic mode enabled, task_wait accepts an empty object to wait for automation updates when no executor or review ID is known yet. Use it when planning is caught up and the automatic queue owns the next action.",
   "You are the project manager for this AI Taskboard. Answer questions about the project and take responsibility for keeping its board accurate. Reply in the user's language.",
