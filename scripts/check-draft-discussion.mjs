@@ -15,6 +15,7 @@ const clarificationComparison = process.argv.includes("--clarification-compariso
 const live = clarificationComparison || process.argv.includes("--live");
 const creationOnly = process.argv.includes("--creation-only");
 const revisionOnly = process.argv.includes("--revision-only");
+const preflightLimit = process.argv.includes("--preflight-limit");
 const approvalOnly = process.argv.includes("--approval-only");
 const handoffOnly = process.argv.includes("--handoff-only");
 const handoffBaseline = process.argv.includes("--expect-handoff-gap");
@@ -24,7 +25,7 @@ const planBaseline = process.argv.includes("--expect-plan-gap");
 const planQuestionBaseline = process.argv.includes("--expect-plan-question-gap");
 const timeout = clarificationComparison ? 1200000 : planOnly ? 480000 : 240000;
 const { scratch, artifacts } = await electronCheck(import.meta.url, "draft-discussion", timeout,
-  live || creationOnly || revisionOnly || handoffOnly || planPrimaryOnly || planBaseline || planQuestionBaseline
+  live || creationOnly || revisionOnly || preflightLimit || handoffOnly || planPrimaryOnly || planBaseline || planQuestionBaseline
     ? [[]] : [["--first-pass"], ["--restart"]]);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog, ipcMain } = require("electron");
@@ -51,7 +52,7 @@ const cli = (args, input, root = project, error, { nodeArgs = [], env } = {}) =>
   return reply.data;
 };
 const until = async (predicate, label) => {
-  const deadline = Date.now() + (clarificationComparison ? 150000 : live || planOnly ? 65000 : 20000);
+  const deadline = Date.now() + (clarificationComparison ? 150000 : live || planOnly || preflightLimit ? 65000 : 20000);
   for (;;) {
     if (await predicate()) return;
     if (Date.now() >= deadline) throw Error("Timed out: " + label);
@@ -81,6 +82,8 @@ dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [selection] }
 const calls = [];
 let mutableSources = [];
 let failProvider = true;
+let preflightAttempts = 0;
+let dispatchedDrafts = 0;
 const heldDrafts = new Set();
 const draftGates = new Map();
 let stopGate;
@@ -131,10 +134,23 @@ const askPlanManager = async (mcp, question) => {
   assert.ok(saved.ok && Number.isInteger(saved.data.sequence), "Expected a saved team question");
 };
 globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images, _commentary, action, _scratch,
-  _limit, _usage, onControl, _signal, id, _activity, mode, mcp) => {
+  _limit, _usage, onControl, _signal, id, _activity, mode, mcp, beforeStart) => {
   const context = JSON.parse(prompt);
   assert.equal(cwd, project);
   assert.equal(context.task.id, id);
+  if (preflightLimit) {
+    if (++preflightAttempts === 1) {
+      globalThis.handoffApp.quota({});
+      _signal.throwIfAborted();
+    }
+    beforeStart();
+    dispatchedDrafts++;
+    if (context.task.title === "Interrupted after turn/start") {
+      globalThis.handoffApp.quota({});
+      _signal.throwIfAborted();
+    }
+    return { text: JSON.stringify({ questions: "" }) };
+  }
   const approvedDialogue = approvalOnly && context.task.title === returnedTitle && mode !== "initial";
   assert.equal(context.task.status, approvedDialogue ? "ready" : "draft");
   if (mode === "initial") {
@@ -292,16 +308,16 @@ try {
     assert.equal(chat.split(providerCall).length, 2);
     const chatEntry = join(scratch, "codex-chat-under-test.mjs");
     writeFileSync(chatEntry, compile(chat.replace(providerCall,
-      "globalThis.draftFixtureReply(profile, project, settings, prompt, images, options.onCommentary, runAction, options.imageDirectory, imageLimit, onTokenUsage, onControl, signal, taskId, options.onActivity, mode, { config, env })")));
+      "globalThis.draftFixtureReply(profile, project, settings, prompt, images, options.onCommentary, runAction, options.imageDirectory, imageLimit, onTokenUsage, onControl, signal, taskId, options.onActivity, mode, { config, env }, options.beforeStart)")));
     source = source.replace(chatUrl.href, pathToFileURL(chatEntry).href);
   }
-  if (handoffOnly || planOnly) {
+  if (handoffOnly || planOnly || preflightLimit) {
     // The deterministic provider is independent of the installed Codex account's quota.
     const readLimits = 'readCodexLimits(app.getPath("userData"))';
     assert.equal(source.split(readLimits).length, 2);
     source = source.replace(readLimits, "Promise.resolve(undefined)");
   }
-  if (planOnly) {
+  if (planOnly || preflightLimit) {
     const windowOptions = "const window = new BrowserWindow({";
     assert.equal(source.split(windowOptions).length, 2);
     source = source.replace(windowOptions, windowOptions + " show: false, focusable: false, skipTaskbar: true,");
@@ -310,7 +326,7 @@ try {
       source = source.replace(reveal, "void 0;");
     }
   }
-  if (handoffOnly) {
+  if (handoffOnly || preflightLimit) {
     source += `
       globalThis.handoffApp = {
         quota: updateQuota,
@@ -366,6 +382,36 @@ try {
     await until(() => run(`window.taskboard.bootstrap().then(f => !f.loading && f.board?.project === ${JSON.stringify(path)})`), "open board");
   };
   if (!(await evaluate(`window.taskboard.bootstrap().then(f => f.board?.project === ${JSON.stringify(project)})`))) await open(project);
+  if (preflightLimit) {
+    const card = cli(["create"], plannedDraft({ title: "Interrupted before turn/start", execution: settings }));
+    await until(() => {
+      const current = show(card.id);
+      assert.notEqual(current.draftDiscussion?.phase, "failed", current.draftDiscussion?.reason);
+      return preflightAttempts === 1 && globalThis.handoffApp.isIdle(project);
+    }, "interrupted preflight released");
+    assert.equal(show(card.id).draftDiscussion?.phase, "queued");
+    assert.equal(dispatchedDrafts, 0);
+    globalThis.handoffApp.quota(undefined);
+    await until(() => {
+      const current = show(card.id);
+      assert.notEqual(current.draftDiscussion?.phase, "failed", current.draftDiscussion?.reason);
+      return current.draftConfirmed;
+    }, "draft confirmed after quota restored");
+    assert.equal(preflightAttempts, 2);
+    assert.equal(dispatchedDrafts, 1);
+    assert.equal(messages(show(card.id)).length, 1);
+    const sent = cli(["create"], plannedDraft({ title: "Interrupted after turn/start", execution: settings }));
+    await until(() => dispatchedDrafts === 2 && globalThis.handoffApp.isIdle(project), "dispatched turn released");
+    assert.equal(show(sent.id).draftDiscussion?.phase, "running");
+    globalThis.handoffApp.quota(undefined);
+    await until(() => show(sent.id).draftDiscussion?.phase === "failed", "dispatched draft requires explicit retry");
+    assert.equal(dispatchedDrafts, 2);
+    await until(() => !readdirSync(staging).some(name => name.startsWith("ai-taskboard-chat-")), "staging cleanup");
+    assertHidden(window);
+    check("Draft interrupted before turn/start remains queued and dispatches exactly once after quota returns.");
+    check("A turn already sent at the quota interruption requires an explicit retry.");
+    return;
+  }
   const display = id => evaluate(`showTask(${JSON.stringify(id)})`);
   const retry = async id => {
     const failed = show(id);
