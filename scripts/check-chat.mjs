@@ -338,6 +338,7 @@ app.whenReady().then(async () => {
 
   if (process.argv.includes("--dialogue-parity")) {
     window.webContents.debugger.attach();
+    await window.webContents.debugger.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: true });
     await window.webContents.debugger.sendCommand("Emulation.setEmulatedMedia", {
       features: [{ name: "prefers-reduced-motion", value: "reduce" }],
     }).catch(() => {});
@@ -470,11 +471,17 @@ app.whenReady().then(async () => {
         const { left, right, top, bottom } = button.getBoundingClientRect();
         return document.activeElement === button && left >= 0 && top >= 0 && right <= innerWidth && bottom <= innerHeight;
       })()`, target + " is reachable in 1000 × 700");
-      window.webContents.sendInputEvent({ type: "keyDown", keyCode: key });
-      if (key === "Enter") {
-        window.webContents.sendInputEvent({ type: "char", keyCode: key });
-      }
-      window.webContents.sendInputEvent({ type: "keyUp", keyCode: key });
+      const input = {
+        key: key === "Space" ? " " : "Enter",
+        code: key,
+        windowsVirtualKeyCode: key === "Space" ? 32 : 13,
+      };
+      await window.webContents.debugger.sendCommand("Input.dispatchKeyEvent", {
+        ...input,
+        type: "keyDown",
+        text: key === "Space" ? " " : "\r",
+      });
+      await window.webContents.debugger.sendCommand("Input.dispatchKeyEvent", { ...input, type: "keyUp" });
       await evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
     };
     await evaluate(`
@@ -509,11 +516,17 @@ app.whenReady().then(async () => {
     `);
     await check(`control(taskSide, 'send').disabled`, "empty card draft keeps send disabled");
     await press(selector("mic"), "Space");
-    await check(`document.activeElement === byId('task-chat-input') &&
-      !taskSide.querySelector('.chat-composer [role=status]').hidden &&
-      taskSide.querySelector('.chat-composer [role=status]').textContent === (api.isWindows
+    const dictation = await evaluate(`(() => {
+      const hint = taskSide.querySelector('.chat-composer > p.chat-status[role=status]');
+      return { active: document.activeElement.id, visible: !hint.hidden, text: hint.textContent };
+    })()`);
+    assert.deepEqual(dictation, {
+      active: "task-chat-input",
+      visible: true,
+      text: await evaluate(`api.isWindows
         ? t('ui.press_win_h_to_start_windows_voice_typing_39244c53')
-        : t('ui.start_system_dictation_while_this_field_is_focus_f77f00e3'))`, "microphone focuses the input and shows the platform dictation hint");
+        : t('ui.start_system_dictation_while_this_field_is_focus_f77f00e3')`),
+    }, "microphone focuses the input and shows the platform dictation hint");
     await press(selector("add"), "Enter");
     await check(`window.pickerClicks === 1 && taskSide.querySelector('.draft-attachments').textContent.includes('sample.txt') &&
       !control(taskSide, 'send').disabled`, "attachment alone enables sending");

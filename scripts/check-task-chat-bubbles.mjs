@@ -166,7 +166,7 @@ void (async () => {
       .replace(chatUrl.href, pathToFileURL(chatEntry).href)
       .replace("missingCodexThread, startCodexRun", "missingCodexThread")
       .replace("codexStatus, configuredCodex,", "codexStatus,")
-      .replace("{ callCli, cliChild", "{ callCli as realCallCli, cliChild");
+      .replace(/import \{ callCli(?=,)/, "import { callCli as realCallCli");
     writeFileSync(entry, compile(`
       const configuredCodex = async () => ({});
       const startCodexRun = globalThis.taskBubbleExecutor;

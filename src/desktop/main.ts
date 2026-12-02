@@ -7820,6 +7820,9 @@ ipcMain.handle("codex:windowsSandbox", (event, mode: unknown) => {
   return codexStatus(profile);
 });
 app.setName(desktopAppName);
+if (hiddenCheckWindows && process.platform === "darwin") {
+  app.setActivationPolicy("accessory");
+}
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
   app.on("second-instance", () => {
