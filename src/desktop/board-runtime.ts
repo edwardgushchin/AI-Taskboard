@@ -48,6 +48,7 @@ export interface RuntimeEntry {
     windowsSandbox?: "mxc" | "elevated";
     threadId?: string;
     notBefore: number;
+    firstTimeout?: string;
     failure?: string;
     unconfirmedTurn?: true;
   };

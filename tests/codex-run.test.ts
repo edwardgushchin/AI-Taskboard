@@ -1108,6 +1108,7 @@ async function codexLaunchFixture(t: TestContext) {
     '  if (id === undefined) return;',
     '  requests.push({ method, params });',
     '  fs.writeFileSync(capture, JSON.stringify({ cwd: process.cwd(), flags, requests, temp: process.env.TEMP, tmp: process.env.TMP, tmpdir: require("node:os").tmpdir(), electronLog: process.env.ELECTRON_LOG_FILE }));',
+    '  if (outcome === "wait:" + method) return;',
     '  let result = {};',
     '  if (method === "command/exec" && params.command.at(-1).includes("TaskboardWindowStation")) {',
     '    result = { exitCode: 0, stdout: params.permissionProfile === ":danger-full-access" ? "0" : "5" };',
@@ -1419,6 +1420,44 @@ async function codexLaunchFixture(t: TestContext) {
   });
   return { folder, worktree, git, capture, thread, task, client, skillCommand };
 }
+
+test("the executor startup deadline distinguishes preflight calls from an unconfirmed turn", async t => {
+  const { folder, worktree, capture, task, client } = await codexLaunchFixture(t);
+  const originalTimer = setTimeout;
+  const missingTimer = () => assert.fail("The executor did not register its startup deadline");
+  let expire: () => void = missingTimer;
+  t.mock.method(globalThis, "setTimeout", (callback: () => void, ms: number, ...args: unknown[]) => {
+    if (ms === 60_000) expire = callback;
+    return originalTimer(callback, ms, ...args);
+  });
+  for (const method of ["initialize", "command/exec", "turn/start"]) {
+    rmSync(capture, { force: true });
+    expire = missingTimer;
+    const controller = new AbortController();
+    const launch = startCodexRun(client("wait:" + method), folder, worktree, task, undefined, undefined,
+      controller.signal, async () => ({ clientId: "request-1", recover: false, accepted: () => {} }));
+    const failure = launch.then(() => assert.fail("The provider is withholding its reply"), (error: NodeJS.ErrnoException) => error);
+    try {
+      await waitForFixture(() => {
+        try { return JSON.parse(readFileSync(capture, "utf8")).requests.at(-1)?.method === method; }
+        catch { return false; }
+      }, () => method);
+      expire();
+      const error = await failure;
+      assert.equal(error.code, method === "turn/start" ? "CODEX_START_UNCONFIRMED" : "CODEX_PREFLIGHT_TIMEOUT");
+      if (method !== "turn/start") {
+        assert.match(error.message, /60 seconds/);
+        assert.ok(error.message.includes(method));
+      }
+      const { requests, temp } = JSON.parse(readFileSync(capture, "utf8"));
+      assert.equal(requests.filter((r: { method: string }) => r.method === "turn/start").length, method === "turn/start" ? 1 : 0);
+      if (process.platform === "win32") assert.equal(existsSync(temp), false);
+    } finally {
+      controller.abort();
+      await failure;
+    }
+  }
+});
 
 test("a rejected write probe cleans its own failed directory and preserves pre-existing files", async t => {
   const { folder, worktree, capture, task, client } = await codexLaunchFixture(t);

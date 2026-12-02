@@ -65,7 +65,7 @@ import { directory as storageDirectory, locateBoard, onBoard, readBoardSettings,
 import { appendBoardProjectRule, boardProjectRuleRequestApplied, migrateBoardProjectRules, projectRuleBlockFromMessage,
   readBoardProjectRules, writeBoardProjectRules } from "../cli/board-agents.ts";
 import { applyDesktopAcceptance } from "../cli/acceptance.ts";
-import { missingCodexThread, startCodexRun, writeProbeTimeoutCode } from "./codex-run.ts";
+import { missingCodexThread, preflightTimeoutCode, startCodexRun, writeProbeTimeoutCode } from "./codex-run.ts";
 import { recoverExecutorTempsOnStartup } from "./executor-temp.ts";
 import type { ExecutorTask } from "./codex-run.ts";
 import { runLog } from "./run-activity.ts";
@@ -8467,15 +8467,20 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       setTimeout(() => queuedRecoveryDelay.delete(key), 5_000).unref();
       return cliFailure("CODEX_START_UNCONFIRMED", (error as Error).message);
     }
-    if (!signal.aborted && probeLaunch && (code === writeProbeTimeoutCode || writeProbeRetry)) {
+    if (!signal.aborted && probeLaunch && (code === writeProbeTimeoutCode || code === preflightTimeoutCode || writeProbeRetry)) {
       const { task, slotId, cwd, fullAccess, windowsSandbox } = probeLaunch;
+      let reason = (error as Error).message;
       if (!writeProbeRetry) {
         const deferred = queueWriteProbeRetry(project, slotId, task, {
-          cwd, fullAccess, windowsSandbox, threadId: task.codexThreadId, notBefore: Date.now() + 5_000,
+          cwd, fullAccess, windowsSandbox, threadId: task.codexThreadId, notBefore: Date.now() + 5_000, firstTimeout: reason,
         }, continuation, threadChoice || undefined);
         return deferred ? { ok: true, data: task } : cliFailure("CHAT_BUSY", "The write probe retry was cancelled.");
       }
-      const reason = code === writeProbeTimeoutCode ? t("ui.write_probe_retry_timed_out") : (error as Error).message;
+      if (writeProbeRetry.firstTimeout && writeProbeRetry.firstTimeout !== reason) {
+        reason = writeProbeRetry.firstTimeout + "\n" + reason;
+      } else if (code === writeProbeTimeoutCode) {
+        reason = t("ui.write_probe_retry_timed_out");
+      }
       if (!recordWriteProbeRetryFailure(project, slotId, task, reason)) {
         return cliFailure("CHAT_BUSY", "The write probe retry was cancelled.");
       }

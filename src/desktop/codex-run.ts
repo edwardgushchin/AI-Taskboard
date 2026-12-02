@@ -137,6 +137,8 @@ function gitAccessPaths(cwd: string, branch: string): string[] {
 
 const writeProbeTimeoutMs = 15_000;
 export const writeProbeTimeoutCode = "CODEX_WRITE_PROBE_TIMEOUT";
+export const preflightTimeoutCode = "CODEX_PREFLIGHT_TIMEOUT";
+const startupTimeoutMs = 60_000;
 const writeProbeOperations = ["mkdir", "create", "overwrite", "unlink", "rmdir"];
 const verifyWrite = `
 const fs = require("node:fs");
@@ -436,11 +438,18 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   const rolloutRead = new AbortController();
   const probeDirectory = ".taskboard-access-" + randomUUID();
   let probeCleanupRoots: string[] = [];
+  let preflight = recoverWriteProbeTurn ? undefined : { method: "initialize", since: performance.now() };
   const timeout = setTimeout(() => {
-    rpc.fail(Object.assign(new Error("Codex did not start the task in time."), { code: "CODEX_START_TIMEOUT" }));
+    if (preflight) {
+      const elapsed = Math.round(performance.now() - preflight.since);
+      rpc.fail(Object.assign(new Error("Codex startup exceeded " + startupTimeoutMs / 1000 + " seconds while waiting for " +
+        preflight.method + " (" + elapsed + " ms in this request)."), { code: preflightTimeoutCode }));
+    } else {
+      rpc.fail(Object.assign(new Error("Codex did not start the task in time."), { code: "CODEX_START_TIMEOUT" }));
+    }
     void stop();
     rpc.close();
-  }, 60_000);
+  }, startupTimeoutMs);
   const close = async (startupError?: unknown) => {
     if (!signal?.aborted && !rpc.failed) await stages.finish();
     stages.close();
@@ -634,13 +643,16 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     });
     send({ method: "initialized" });
     if (!recoverWriteProbeTurn) {
+      preflight = { method: "command/exec", since: performance.now() };
       probeCleanupRoots = paths;
       const probe = await request<{ exitCode: number; stderr: string; stdout: string }>("command/exec", {
         cwd, permissionProfile: profile, timeoutMs: writeProbeTimeoutMs, env: { ELECTRON_RUN_AS_NODE: "1" },
         command: [process.execPath, "-e", verifyWrite, probeDirectory, ...paths],
-      }).catch((error: Error) => {
+      }).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === preflightTimeoutCode) throw error;
         throw new Error("Codex could not run the write probe." + writeProbeDetail(error.message));
       });
+      preflight = undefined;
       signal?.throwIfAborted();
       // Windows MXC can hit the command deadline after the helper has finished and cleaned up.
       const lateMxcResult = probe.exitCode === 124 && !probe.stderr?.trim() &&

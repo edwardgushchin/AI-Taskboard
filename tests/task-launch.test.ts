@@ -12,12 +12,13 @@ import ts from "typescript";
 import { changeTask, createTask } from "../src/cli/tasks.ts";
 import { reviewsAcceptanceRepair, TaskboardError, taskIdPattern, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer } from "../src/cli/model.ts";
 import type { RunActivity, Task } from "../src/cli/model.ts";
-import { missingCodexThread, writeProbeTimeoutCode } from "../src/desktop/codex-run.ts";
+import { missingCodexThread, preflightTimeoutCode, writeProbeTimeoutCode } from "../src/desktop/codex-run.ts";
 import { CodexRpcRejection, dailyBudgetInterruption, ProjectClosed } from "../src/desktop/codex-rpc.ts";
 import { createAgentSlots, parseAgentLimits } from "../src/desktop/agent-limits.ts";
 import type { DeferredExecutor } from "../src/desktop/board-runtime.ts";
 import { beginTurnRecovery, deferExecutor, forgetExecutor, linkQueuedExecutor, matchesQueuedExecutor, prepareQueuedTurn,
-  queueExecutorWriterRetry, queueMissingExecutorContinuations, recordTurnRecoveryFailure, rememberExecutor, runtimeEntries, runtimeTransaction,
+  queueExecutorWriterRetry, queueMissingExecutorContinuations, queueWriteProbeRetry, recordWriteProbeRetryFailure,
+  recordTurnRecoveryFailure, rememberExecutor, runtimeEntries, runtimeTransaction,
   settleCrashedExecutorTurn, taskWriterId, turnRecoveryDue, turnRecoveryExhausted } from "../src/desktop/board-runtime.ts";
 import { initializeBoard, onBoard } from "../src/cli/storage.ts";
 import { launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
@@ -142,7 +143,7 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
       waitingTasks: ${frameValue("waitingTasks")}, routingRetries: ${frameValue("routingRetries")}})`, {
     applicationUpdates: { installing: false },
     quotaWait: undefined, quotaInterruption: new Error("Fixture quota pause"), refreshQuota: async () => [],
-    CodexRpcRejection, TaskboardError, ProjectClosed, dailyBudgetInterruption, routingRetryDelayMs, writeProbeTimeoutCode,
+    CodexRpcRejection, TaskboardError, ProjectClosed, dailyBudgetInterruption, routingRetryDelayMs, preflightTimeoutCode, writeProbeTimeoutCode,
     boardBudgetFailure: () => undefined, commonCodexBalance: () => undefined, saveDailyUsage: () => {},
     usageWriter: (_project: string, write: unknown) => write,
     AbortController, AbortSignal, wait, performance, setTimeout, clearTimeout, setImmediate, subscriptions, agentSlots: slots,
@@ -169,6 +170,10 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
       beginTurnRecovery(location(project), ...args),
     queueExecutorWriterRetry: (project: string, ...args: Parameters<typeof queueExecutorWriterRetry> extends [string, ...infer Rest] ? Rest : never) =>
       queueExecutorWriterRetry(location(project), ...args),
+    queueWriteProbeRetry: (project: string, ...args: Parameters<typeof queueWriteProbeRetry> extends [string, ...infer Rest] ? Rest : never) =>
+      queueWriteProbeRetry(location(project), ...args),
+    recordWriteProbeRetryFailure: (project: string, ...args: Parameters<typeof recordWriteProbeRetryFailure> extends [string, ...infer Rest] ? Rest : never) =>
+      recordWriteProbeRetryFailure(location(project), ...args),
     recordTurnRecoveryFailure: (project: string, ...args: Parameters<typeof recordTurnRecoveryFailure> extends [string, ...infer Rest] ? Rest : never) =>
       recordTurnRecoveryFailure(location(project), ...args),
     settleCrashedExecutorTurn: (project: string, ...args: Parameters<typeof settleCrashedExecutorTurn> extends [string, ...infer Rest] ? Rest : never) =>
@@ -1351,6 +1356,51 @@ test("restart advances when an interrupted operation does not acknowledge cancel
     assert.equal(f.closeDialogs.length, 0);
     assert.equal(f.runtime.projectOperations.size, 0);
     assert.equal(f.runtime.closingProjects.size, 0);
+  }
+});
+
+test("a preflight timeout releases the slot and the dispatcher retries exactly once", async () => {
+  const project = "project";
+  const first = "Codex startup exceeded 60 seconds while waiting for initialize (60001 ms in this request).";
+  const probe = "Codex write probe timed out after 15 seconds.";
+  for (const secondFails of [false, true]) {
+    const f = fixture("started", undefined, true);
+    f.task.status = "in_progress";
+    f.subscriptions.set(project, { board: { project, tasks: [f.task], settings: { autoMode: false } },
+      listeners: [], tabs: [], reviewerRuns: new Map() });
+    f.startupFailures.push(Object.assign(new Error(first), { code: preflightTimeoutCode }));
+    if (secondFails) f.startupFailures.push(Object.assign(new Error(probe), { code: writeProbeTimeoutCode }));
+    assert.equal((await f.runtime.launchTask(project, f.task.id)).ok, true);
+    const entries = f.slots.entries(project);
+    const pending = entries.find(entry => entry.kind === "queue");
+    assert.ok(pending?.writeProbeRetry);
+    assert.equal(pending.writeProbeRetry.firstTimeout, first);
+    assert.equal(pending.turnRequest, undefined);
+    assert.ok(pending.writeProbeRetry.notBefore > Date.now());
+    assert.equal(entries.filter(entry => entry.kind === "slot").length, 0);
+    runtimeTransaction(f.location(project), rows => {
+      const retry = rows.find(row => row.id === pending.id)?.writeProbeRetry;
+      assert.ok(retry);
+      retry.notBefore = 0;
+    });
+    f.runtime.scheduleAgentWork();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(f.automationErrors, []);
+    assert.equal(f.launched.length, 2);
+    assert.equal(f.launched[1].codexThreadId, previousThread);
+    if (secondFails) {
+      assert.equal(f.task.status, "blocked");
+      assert.equal(f.task.blocked?.reason, first + "\n" + probe);
+    } else {
+      assert.equal(f.runtime.activeAgents.size, 1);
+      f.task.status = "review";
+      f.retryCompletion.resolve(undefined);
+    }
+    f.runtime.scheduleAgentWork();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.launched.length, 2);
+    assert.equal(f.runtime.activeAgents.size, 0);
+    assert.ok(!f.slots.entries(project).some(row => row.kind === "queue" || row.kind === "slot"));
   }
 });
 
