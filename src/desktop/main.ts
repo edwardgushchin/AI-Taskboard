@@ -3107,8 +3107,9 @@ function addToGoalPoint(objective: string, point: string, addition: string) {
 
 function goalDirectionTerms(text: string) {
   const inflection = /(?:ами|ями|ого|его|ыми|ими|ах|ях|ых|их|ам|ям|ой|ый|ий|ом|ем|[аеиоуыэюя])$/u;
-  return (text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).map(word => {
-    const stem = word.length > 4 ? word.replace(inflection, "") : word;
+  const terms = text.toLowerCase().match(/[<>!=]=|<>|[<>=≤≥≠]|[\p{L}\p{N}]+/gu) ?? [];
+  return terms.map(term => {
+    const stem = term.length > 4 ? term.replace(inflection, "") : term;
     return ["резерв", "запас", "количеств"].includes(stem) ? "резерв" : stem;
   });
 }
@@ -3148,8 +3149,9 @@ function namesGoalDirection(reference: string, direction: string) {
   const primary = goalDirectionTerms(first);
   const actualPrimary = goalDirectionTerms(actualFirst).filter(term => term !== "все" || primary.includes("все"));
   if (!primary.length || primary.length !== actualPrimary.length) return false;
+  const reorderable = primary.length === 2 && primary.every(term => /^\p{L}+$/u.test(term));
   const samePrimary = primary.join(" ") === actualPrimary.join(" ") ||
-    (primary.length === 2 && primary[0] === actualPrimary[1] && primary[1] === actualPrimary[0]);
+    (reorderable && primary[0] === actualPrimary[1] && primary[1] === actualPrimary[0]);
   return samePrimary &&
     goalDirectionTerms(qualifiers.join(",")).join(" ") === goalDirectionTerms(actualQualifiers.join(",")).join(" ");
 }

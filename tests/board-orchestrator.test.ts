@@ -4596,6 +4596,71 @@ test("dialogue goal regression: a plain save requires clarification for conflict
   assert.equal(f.idleGoalActions.length, 0);
 });
 
+for (const mode of ["plain", "named"] as const) {
+  test(`dialogue goal regression: ${mode} save preserves comparison operators`, async t => {
+    const f = fixture(t);
+    await f.cli(["init"]);
+    const objective = "Готовить карточки.";
+    const goalId = randomUUID();
+    const original = { objective, status: "paused" };
+    const earlier = "Поддерживай резерв карточек, когда в очереди < 5 карточек";
+    const conflicting = "Поддерживай резерв карточек, когда в очереди > 5 карточек";
+    const revised = objective + "\n\n" + earlier;
+    const clarification = "Какую правку внести в текст цели?";
+    writeJson(f.binding, {
+      provider: "codex", id: f.threadId, goalId, history: "local", goal: original,
+    });
+    const other = mode === "plain" ? conflicting : "Надо проверить сборку Linux";
+    for (const direction of [earlier, other]) {
+      await f.run(direction, async () => ({ text: "Понял." }));
+    }
+
+    const reference = "Обнови текст цели с правкой про резерв карточек, когда в очереди ";
+    const rejected = mode === "plain" ? ["Обнови текст цели"] : [
+      reference + "> 5 карточек",
+      reference + "<= 5 карточек",
+    ];
+    const authorized = reference + "<5 карточек";
+    for (const request of [...rejected, authorized]) {
+      const matches = request === authorized;
+      const proposal = request === "Обнови текст цели" ? objective + "\n\n" + conflicting : revised;
+      const result = await f.run(request, async act => {
+        const before = (await act("goal_read", {})).data;
+        const response = await act("goal_edit", {
+          goalId,
+          expectedObjective: objective,
+          objective: proposal,
+          authorization: request,
+        });
+        const after = (await act("goal_read", {})).data;
+        const answer = response.ok ? response.data.objective : clarification;
+        t.diagnostic(JSON.stringify({
+          ownerMessages: [earlier, other, request],
+          authorizedObjective: before.authorizedObjective,
+          before: before.goal,
+          response,
+          after: after.goal,
+          answer,
+        }));
+        if (matches) {
+          assert.equal(response.ok, true, JSON.stringify(response));
+          assert.equal(before.authorizedObjective, revised);
+          assert.deepEqual(after.goal, { objective: revised, status: "paused" });
+        } else {
+          assert.equal(response.error?.code, "USER_DIRECTION_REQUIRED", JSON.stringify(response));
+          assert.equal(before.authorizedObjective, undefined);
+          assert.deepEqual(after.goal, original);
+          assert.equal(f.idleGoalActions.length, 0);
+        }
+        assert.equal(after.goalId, goalId);
+        return { text: answer };
+      });
+      assert.equal(result.data?.answer, matches ? revised : clarification, JSON.stringify(result));
+    }
+    assert.equal(f.idleGoalActions.length, 1);
+  });
+}
+
 test("dialogue goal regression: a named direction matches the entire condition", async t => {
   const f = fixture(t);
   await f.cli(["init"]);
