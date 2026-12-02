@@ -161,7 +161,7 @@ async function runWorker() {
 
 async function runPhase({ electron, script, args, timeout, controller, stdout, stdoutReader, stderr, stderrReader, scratch, cwd }) {
   const child = spawn(electron, [script, ...args], {
-    cwd, detached: !windows, windowsHide: true, stdio: ["ignore", stdout, stderr],
+    cwd, detached: !windows, windowsHide: !args.includes("--native-clipboard"), stdio: ["ignore", stdout, stderr],
   });
   let requestStop;
   const interrupted = new Promise(resolveStop => { requestStop = resolveStop; });
@@ -354,6 +354,16 @@ export function nativeClipboardCheck() {
     throw new Error("Native clipboard checks require the verified Windows Electron foreground job.");
   }
   return true;
+}
+
+export async function focusNativeClipboardWindow(window) {
+  window.show();
+  window.focus();
+  const deadline = Date.now() + 5000;
+  while (!window.isVisible() || !window.isFocused()) {
+    if (Date.now() >= deadline) throw new Error("Clipboard window did not become visible and focused.");
+    await delay(50);
+  }
 }
 
 export async function electronCheck(script, name, timeout, phases = [[]], { nativeClipboard = false } = {}) {

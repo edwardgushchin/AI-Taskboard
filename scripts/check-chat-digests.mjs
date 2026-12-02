@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
-import { electronCheck, nativeClipboardCheck } from './electron-check.mjs';
+import { electronCheck, focusNativeClipboardWindow, nativeClipboardCheck } from './electron-check.mjs';
 
 const nativeClipboard = nativeClipboardCheck();
 const before = process.argv.includes('--baseline');
@@ -131,8 +131,7 @@ async function run() {
     }
     if (!before) {
       if (nativeClipboard) {
-        window.focus();
-        assert.ok(window.isVisible() && window.isFocused(), 'Clipboard window must have native focus');
+        await focusNativeClipboardWindow(window);
       } else {
         window.webContents.debugger.attach();
         await window.webContents.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true });

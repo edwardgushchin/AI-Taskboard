@@ -10,7 +10,7 @@ import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { electronCheck, localizationFixture, nativeClipboardCheck } from "./electron-check.mjs";
+import { electronCheck, focusNativeClipboardWindow, localizationFixture, nativeClipboardCheck } from "./electron-check.mjs";
 
 const script = fileURLToPath(import.meta.url);
 const root = resolve(dirname(script), "..");
@@ -598,9 +598,7 @@ app.whenReady().then(async () => {
   if (process.argv.includes("--hex-colors-only")) {
     window.webContents.focus();
     if (nativeClipboard) {
-      window.show();
-      window.focus();
-      assert.ok(window.isVisible() && window.isFocused(), "Clipboard window must have native focus");
+      await focusNativeClipboardWindow(window);
     } else {
       window.webContents.debugger.attach();
       await window.webContents.debugger.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: true });
