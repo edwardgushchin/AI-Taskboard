@@ -4433,7 +4433,7 @@ test("dialogue goal regression: contextual edit with a manager reply", async t =
     assert.equal(after.objective, response.data.objective);
     return { text: response.data.objective };
   });
-  assert.equal(numbered.data?.answer, objective + " проверку сборки Linux\n\n" + reserveDirection);
+  assert.equal(numbered.data?.answer, objective + "\n\n   проверку сборки Linux\n\n" + reserveDirection);
 });
 
 test("dialogue goal regression: a plain save command uses the immediately preceding direction", async t => {
@@ -4470,18 +4470,23 @@ test("dialogue goal regression: a save correction cannot authorize a topic chang
   const goalId = randomUUID();
   writeJson(f.binding, { provider: "codex", id: f.threadId, goalId, history: "local", goal: { objective, status: "paused" } });
   const direction = "Поддерживай резерв карточек при занятых слотах";
+  const oneOff = "Надо проверить сборку Linux";
   const clarification = "Какую правку внести в текст цели?";
-  await f.run(direction, async () => ({ text: "Понял про резерв." }));
   const save = "Обнови текст цели";
   const correction = save + ", а не передавай это ходу цели";
   const switches = [
-    { topic: "Надо проверить сборку Linux", request: save },
-    { topic: "Надо проверить сборку Linux", request: correction },
+    { prior: oneOff, topic: "Поддерживай актуальность документации", request: save },
     { topic: "Поддерживай актуальность документации", request: correction },
-    { topic: "Нужно проверить архив карточек при следующей сборке", request: save },
+    { prior: direction, topic: oneOff, request: save },
+    { topic: oneOff, request: correction },
+    { topic: "Поддерживай актуальность документации", request: correction },
+    { prior: direction, topic: "Нужно проверить архив карточек при следующей сборке", request: save },
     { topic: "Нужно проверить архив карточек при следующей сборке", request: correction },
   ];
-  for (const { topic, request } of switches) {
+  for (const { prior, topic, request } of switches) {
+    if (prior) {
+      await f.run(prior, async () => ({ text: "Понял." }));
+    }
     const switched = await f.run(topic, async () => ({ text: "Понял новую тему." }));
     assert.equal(switched.data?.answer, "Понял новую тему.");
     const result = await f.run(request, async act => {
@@ -4590,6 +4595,7 @@ test("dialogue goal regression: a topic change requires a named earlier directio
   await converse(weekend, "Понял про выходные.");
   await edit(named, goalId, false);
   await converse(reserveDirection, "Понял про резерв.");
+  await converse(reserveDirection, "Учту это требование.");
   await converse(otherTopic, managerReply);
   await edit(ambiguous, goalId, false);
   await edit("Обнови текст цели с правкой про отмену резерва карточек при занятых слотах.", goalId, false);
@@ -4624,7 +4630,7 @@ test("dialogue goal regression: numbered edit preserves other points and can be 
   const f = fixture(t);
   await f.cli(["init"]);
   const objective = "1. Проверить API.\n2. Готовить карточки.\n   1. Проверить API.\n   2. Сверить очередь.\n3. Проверить сборку.";
-  const revised = objective.replace("Готовить карточки.", "Готовить карточки. " + reserveInPoint);
+  const revised = objective.replace("Готовить карточки.\n", "Готовить карточки.\n\n   " + reserveInPoint + "\n\n");
   const goalId = randomUUID();
   writeJson(f.binding, { provider: "codex", id: f.threadId, goalId, history: "local", goal: { objective, status: "paused" } });
   const authorization = "Добавь в пункт 2 текста цели: " + reserveInPoint;
@@ -4662,7 +4668,7 @@ test("dialogue goal regression: numbered edit preserves other points and can be 
   }
   assert.equal(f.idleGoalActions.length, 1);
   const noColon = "Добавь в пункт 2 текста цели проверку сборки Linux";
-  const withLinux = revised.replace(reserveInPoint, reserveInPoint + " проверку сборки Linux");
+  const withLinux = revised.replace(reserveInPoint, reserveInPoint + "\n\n   проверку сборки Linux");
   const result = await f.run(noColon, async act => {
     const response = await act("goal_edit", {
       goalId,
@@ -4676,6 +4682,51 @@ test("dialogue goal regression: numbered edit preserves other points and can be 
   });
   assert.equal(result.data?.answer, withLinux, JSON.stringify(result));
   assert.equal((await f.history()).data.goal.objective, withLinux);
+});
+
+test("dialogue goal regression: multiline additions belong to the point and repeat as complete blocks", async t => {
+  const f = fixture(t);
+  await f.cli(["init"]);
+  const objective = "1. Проверить API.\r\n2. При сбое сохраняй отчёт.\r\n   1. Сверить очередь.\r\n3. Проверить сборку.";
+  const goalId = randomUUID();
+  writeJson(f.binding, { provider: "codex", id: f.threadId, goalId, history: "local", goal: { objective, status: "paused" } });
+  const command = "Добавь в пункт 2 текста цели:";
+  const single = "сохраняй отчёт.";
+  const multi = "Проверяй сборку Linux.\n\nСохраняй журнал проверки.";
+  const savedSingle = objective.replace("При сбое сохраняй отчёт.\r\n",
+    "При сбое сохраняй отчёт.\r\n\r\n   " + single + "\r\n\r\n");
+  const savedBoth = savedSingle.replace("   " + single + "\r\n\r\n",
+    "   " + single + "\r\n\r\n   Проверяй сборку Linux.\r\n\r\n   Сохраняй журнал проверки.\r\n\r\n");
+  const requests = [
+    { authorization: command + " " + single, expected: savedSingle },
+    { authorization: command + "\n\n" + multi, expected: savedBoth },
+    { authorization: "В пункт 2 цели добавь:\n" + multi, expected: savedBoth },
+    { authorization: "Дополни второй пункт цели: " + single, expected: savedBoth },
+  ];
+  let previous = objective;
+  for (const { authorization, expected } of requests) {
+    const result = await f.run(authorization, async act => {
+      const response = await act("goal_edit", {
+        goalId,
+        expectedObjective: previous,
+        objective: previous,
+        authorization,
+      });
+      assert.equal(response.ok, true, JSON.stringify(response));
+      const saved = (await act("goal_read", {})).data.goal.objective;
+      t.diagnostic(JSON.stringify({ authorization, before: previous, after: saved }));
+      assert.equal(saved, expected);
+      return { text: saved };
+    });
+    assert.equal(result.data?.answer, expected, JSON.stringify(result));
+    previous = expected;
+  }
+  const hierarchy = new MarkdownIt().parse(savedBoth, {});
+  const ownParagraphs = hierarchy.flatMap((token, index) => token.type === "paragraph_open" && token.level === 2
+    ? [hierarchy[index + 1].content] : []);
+  assert.ok(ownParagraphs.includes("Проверяй сборку Linux."));
+  assert.ok(ownParagraphs.includes("Сохраняй журнал проверки."));
+  assert.equal(f.idleGoalActions.length, 2);
 });
 
 test("the active goal can read the saved edit but cannot apply invented iteration commands", async t => {

@@ -3055,27 +3055,54 @@ function parseOwnerGoalEdit(request: string): { replacement?: string; point?: st
 function addToGoalPoint(objective: string, point: string, addition: string) {
   const lines = objective.split(/(?<=\n)/u);
   const tokens = new MarkdownIt().parse(objective, {});
-  const matches = tokens.filter(token => {
-    if (token.type !== "list_item_open" || token.level !== 1 || !token.map) return false;
-    const marker = /^[ \t]*([1-9][0-9]*)[.)](?:[ \t]+|(?=\r?\n|$))/u.exec(lines[token.map[0]]);
-    return marker?.[1] === point;
+  const matches = tokens.flatMap((token, index) => {
+    if (token.type !== "list_item_open" || token.level !== 1 || !token.map) return [];
+    const [firstLine] = token.map;
+    const marker = /^[ \t]*([1-9][0-9]*)[.)](?:([ \t]+)|(?=\r?\n|$))/u.exec(lines[firstLine]);
+    return marker?.[1] === point ? [{ index, level: token.level, firstLine, marker }] : [];
   });
   if (matches.length !== 1) return;
   const item = matches[0];
-  const firstLine = item.map![0];
-  let endLine = firstLine + 1;
-  for (const child of tokens.slice(tokens.indexOf(item) + 1)) {
+  let endLine = item.firstLine + 1;
+  const blocks: [number, number][] = [];
+  let ownProse = true;
+  for (const child of tokens.slice(item.index + 1)) {
     if (child.level <= item.level) break;
     if (child.level !== item.level + 1 || !child.map) continue;
+    blocks.push(child.map);
     // Keep the item's own prose together and insert before its first child block.
-    if (child.type !== "paragraph_open") break;
-    endLine = child.map[1];
+    if (child.type !== "paragraph_open") {
+      if (child.map[0] === item.firstLine) return;
+      ownProse = false;
+    }
+    if (ownProse) endLine = child.map[1];
   }
-  const before = lines.slice(0, firstLine).join("");
-  const body = lines.slice(firstLine, endLine).join("").trimEnd();
-  if (body.replace(/^[ \t]*[1-9][0-9]*[.)][ \t]*/u, "").includes(addition)) return objective;
-  const end = before.length + body.length;
-  return objective.slice(0, end) + " " + addition + objective.slice(end);
+
+  let columns = item.marker[2] ? 0 : 1;
+  for (const char of item.marker[0]) {
+    columns += char === "\t" ? 4 - columns % 4 : 1;
+  }
+  const indent = " ".repeat(columns);
+  const blockLines = addition.split(/\r?\n/u).map(line => line.trim() ? indent + line : "");
+  const block = blockLines.join("\n");
+  const blockEnds = new Set(blocks.map(([first, last]) => {
+    while (last > first && !lines[last - 1]?.trim()) last--;
+    return last;
+  }));
+  const alreadyPresent = blocks.some(([first]) => {
+    const last = first + blockLines.length;
+    if (!blockEnds.has(last)) return false;
+    let existing = lines.slice(first, last).join("");
+    if (first === item.firstLine) existing = indent + existing.slice(item.marker[0].length);
+    return existing.replace(/\r\n/gu, "\n").replace(/\n$/u, "").replace(/\n[ \t]+(?=\n)/gu, "\n") === block;
+  });
+  if (alreadyPresent) return objective;
+
+  const end = lines.slice(0, endLine).join("").replace(/\r?\n$/u, "").length;
+  const tail = objective.slice(end);
+  const newline = objective.includes("\r\n") ? "\r\n" : "\n";
+  const separator = tail.trim() && !/^\r?\n[ \t]*\r?\n/u.test(tail) ? newline : "";
+  return objective.slice(0, end) + newline + newline + block.replace(/\n/gu, newline) + separator + tail;
 }
 
 function goalDirectionTerms(text: string) {
@@ -3129,24 +3156,31 @@ function namesGoalDirection(reference: string, direction: string) {
 
 function contextualGoalEdit(request: string, sources: readonly (GoalEditSource | undefined)[],
   goalId: string, dialogueId: string) {
-  const save = /^(?:пожалуйста,?\s+)?(?:(?:нужно|надо)\s+)?(?:сохрани(?:те|ть)?|обнови(?:те|ть)?|измени(?:те|ть)?)\s+/iu.exec(request);
+  const saveCommand = /^(?:пожалуйста,?\s+)?(?:(?:нужно|надо)\s+)?(?:сохрани(?:те|ть)?|обнови(?:те|ть)?|измени(?:те|ть)?)\s+/iu;
+  const save = saveCommand.exec(request);
   if (!save || /[?？]/u.test(request)) return;
-  const target = /^(?:(?:сам|сохран[её]нный)\s+)?(?:текст\s+(?:текущей\s+)?цели|(?:текущую\s+)?цель)(?=$|[\s,.!…])/iu
-    .exec(request.slice(save[0].length));
+  const goalTextTarget = /^(?:(?:сам|сохран[её]нный)\s+)?(?:текст\s+(?:текущей\s+)?цели|(?:текущую\s+)?цель)(?=$|[\s,.!…])/iu;
+  const target = goalTextTarget.exec(request.slice(save[0].length));
   if (!target) return;
   const standing = /(?:^|\s)(?:поддержива(?:й|ть)|обеспеч(?:ь|ить)|пополня(?:й|ть)|сохраня(?:й|ть))(?=\s)/iu;
   const obligation = /(?:^|\s)(?:нужно|надо|долж(?:ен|на|но|ны)|следует|необходимо)(?=\s)/iu;
+  const oneOff = /^(?:проверь|запусти|собери|посмотри|открой|покажи|выполни)(?:те)?(?=\s)/iu;
   const ongoing = (text: string) => standing.test(text) ||
     (obligation.test(text) && Boolean(goalDirectionClauses(text).condition));
   const eligible = (source: GoalEditSource | undefined): source is GoalEditSource =>
     source?.goalId === goalId && source.dialogueId === dialogueId &&
     !/(?:^|\n)\s*[>\x60~«"'“]|[?？]/u.test(source.text) &&
-    (Boolean(parseOwnerGoalEdit(source.text)) || obligation.test(source.text) || ongoing(source.text));
+    (Boolean(parseOwnerGoalEdit(source.text)) || obligation.test(source.text) || oneOff.test(source.text) || ongoing(source.text));
   const rest = request.slice(save[0].length + target[0].length).trim().replace(/^[,.]\s*|[.!…]+$/gu, "");
   const reference = /^(?:(?:с уч[её]том|добавив|внеси|с)\s+)?(?:правк(?:у|и|ой)\s+|указани[яе]\s+)?(?:про|о|об|насч[её]т)\s+(.+)$/iu.exec(rest)?.[1];
   if (reference) {
-    const matches = sources.filter(eligible).filter(source => namesGoalDirection(reference, source.text));
-    if (matches.length === 1) return matches[0];
+    const matches = new Map<string, GoalEditSource>();
+    for (const source of sources) {
+      if (eligible(source) && namesGoalDirection(reference, source.text)) {
+        matches.set(source.text, source);
+      }
+    }
+    if (matches.size === 1) return matches.values().next().value;
     return;
   }
   if (rest && !/^(?:а\s+не\s+передава(?:ть|й)\s+(?:это|сообщение)\s+(?:ходу\s+)?цели|с\s+этой\s+правкой)$/iu.test(rest)) return;
@@ -3159,9 +3193,11 @@ function contextualGoalEdit(request: string, sources: readonly (GoalEditSource |
   const earlier = sources.slice(0, -1);
   const lastExplicitEdit = earlier.findLastIndex(source => eligible(source) && Boolean(parseOwnerGoalEdit(source.text)));
   // Repeating a direction does not resolve a topic change. Check the owner turns
-  // after the last explicit goal edit, not only the most recent matching turn.
+  // after the last explicit goal edit, including one-off instructions.
   const changedTopic = earlier.slice(lastExplicitEdit + 1).some(source => {
-    if (!eligible(source) || !ongoing(source.text)) return false;
+    if (!eligible(source)) return false;
+    const saveRequest = saveCommand.exec(source.text);
+    if (saveRequest && goalTextTarget.test(source.text.slice(saveRequest[0].length))) return false;
     return goalDirectionSubject(goalDirectionClauses(source.text).subject) !== subject;
   });
   if (changedTopic) return;
