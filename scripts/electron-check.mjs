@@ -161,7 +161,7 @@ async function runWorker() {
 
 async function runPhase({ electron, script, args, timeout, controller, stdout, stdoutReader, stderr, stderrReader, scratch, cwd }) {
   const child = spawn(electron, [script, ...args], {
-    cwd, detached: !windows, windowsHide: !args.includes("--native-clipboard"), stdio: ["ignore", stdout, stderr],
+    cwd, detached: !windows, windowsHide: true, stdio: ["ignore", stdout, stderr],
   });
   let requestStop;
   const interrupted = new Promise(resolveStop => { requestStop = resolveStop; });
@@ -368,6 +368,9 @@ export async function focusNativeClipboardWindow(window) {
 
 export async function electronCheck(script, name, timeout, phases = [[]], { nativeClipboard = false } = {}) {
   if (!process.versions.electron) {
+    if (nativeClipboard) {
+      throw new Error("Launch native clipboard checks through check-windows-native-electron.ps1.");
+    }
     process.exit(await launchCheck(script, name, timeout, phases));
   }
 

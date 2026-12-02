@@ -146,18 +146,45 @@ app.whenReady().then(async () => {
     $env:TASKBOARD_NATIVE_DESKTOP_READY = '1'
     $clipboardArtifacts = Join-Path ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Report))) 'clipboard'
     $clipboardChecks = @(
-        @{ script = 'scripts/check-chat-digests.mjs'; arguments = @(); evidence = 'after.json' }
-        @{ script = 'scripts/check-chat.mjs'; arguments = @('--hex-colors-only'); evidence = 'hex-colors-check.txt' }
+        @{ name = 'digests'; script = 'scripts/check-chat-digests.mjs'; arguments = @(); evidence = 'after.json' }
+        @{ name = 'hex'; script = 'scripts/check-chat.mjs'; arguments = @('--hex-colors-only'); evidence = 'hex-colors-check.txt' }
     )
     $evidence.clipboard = @()
     foreach ($check in $clipboardChecks) {
-        $arguments = $check.arguments
-        node $check.script @arguments --native-clipboard --artifacts $clipboardArtifacts
-        $exitCode = $LASTEXITCODE
-        $evidence.clipboard += @{ script = $check.script; exitCode = $exitCode; evidence = $check.evidence }
-        if ($exitCode -ne 0) {
-            throw "$($check.script) failed its system clipboard check."
+        $checkDir = Join-Path $scratch $check.name
+        [void] [IO.Directory]::CreateDirectory($checkDir)
+        $entry = (Get-Item -LiteralPath $check.script).FullName
+        $log = Join-Path $checkDir 'stderr.txt'
+        $arguments = @("`"$entry`"", '--native-clipboard', '--artifacts', "`"$clipboardArtifacts`"") + $check.arguments
+        $environment = @{
+            TASKBOARD_CHECK_DIR = $checkDir
+            TASKBOARD_CHECK_NODE = (Get-Command node -CommandType Application).Source
+            TASKBOARD_CHECK_WINDOW_MODE = $null
+            ELECTRON_RUN_AS_NODE = $null
+            APPDATA = $checkDir
+            LOCALAPPDATA = $checkDir
         }
+        $process = Start-Process -FilePath $electron -ArgumentList $arguments -Environment $environment `
+            -RedirectStandardError $log -PassThru
+        try {
+            if (-not $process.WaitForExit(180000)) {
+                throw "$($check.script) timed out."
+            }
+            $evidence.clipboard += @{ script = $check.script; exitCode = $process.ExitCode; evidence = $check.evidence }
+            if ($process.ExitCode -ne 0) {
+                Get-Content -LiteralPath $log
+            }
+        } finally {
+            if (-not $process.HasExited) {
+                $process.Kill($true)
+                $process.WaitForExit()
+            }
+            $process.Dispose()
+        }
+    }
+    $failedChecks = @($evidence.clipboard | Where-Object { $_.exitCode -ne 0 })
+    if ($failedChecks.Count -gt 0) {
+        throw ('System clipboard check failed: ' + ($failedChecks.script -join ', '))
     }
 } catch {
     $evidence.error = $_.Exception.Message
