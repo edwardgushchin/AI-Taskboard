@@ -2406,6 +2406,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
   };
   void (async () => {
     const attemptedDeferred = new Set<string>();
+    const deferredIntegrations = new Set<string>();
     // Read again before every decision; watch snapshots can lag a CLI write.
     for (;;) {
       if (quotaWait || closingProjects.has(project) || subscriptions.get(project) !== watch) return;
@@ -2485,7 +2486,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           JSON.stringify([task.id, task.revision, taskReviewModeVersion(task, board.settings), task.reviewApprovalTargetHead]);
         const task = board.tasks.find(task => task.status === "review" && taskReviewMode(task, board.settings) === "reviewer" &&
           !task.expertPlanPending && !task.acceptanceRepair && !task.acceptanceWaitUnchanged && task.reviewApproved && !executorBusy(project, task.id) &&
-          !watch.reviewerRuns.has(task.id) && !queue.integrations.has(integrationKey(task)));
+          !watch.reviewerRuns.has(task.id) && !deferredIntegrations.has(task.id) && !queue.integrations.has(integrationKey(task)));
         if (task) {
           const attempt = integrationKey(task);
           queue.integrations.add(attempt);
@@ -2525,6 +2526,11 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           if (accepted.ok && accepted.data.status === "review" && accepted.data.acceptanceWait) {
             queue.integrations.delete(attempt);
           } else if (!accepted.ok) {
+            if (accepted.error.code === "TARGET_CHANGED") {
+              queue.integrations.delete(attempt);
+              deferredIntegrations.add(task.id);
+              continue;
+            }
             if (accepted.error.code === "AUTO_MODE_DISABLED") {
               queue.integrations.delete(attempt);
               continue;
@@ -2536,7 +2542,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
               const latest = await callCli<{ status: string; revision: number }>(project, ["show", task.id, "--compact"]);
               if (latest.ok && (latest.data.status !== "review" || latest.data.revision !== review.data.revision)) continue;
             }
-            if (["BOARD_BUSY", "TARGET_CHANGED", "AUTO_REVIEW_DISABLED"].includes(accepted.error.code)) queue.integrations.delete(attempt);
+            if (["BOARD_BUSY", "AUTO_REVIEW_DISABLED"].includes(accepted.error.code)) queue.integrations.delete(attempt);
             else failed("accept " + task.id + ": " + accepted.error.message);
             if (["BOARD_BUSY", "AUTO_REVIEW_DISABLED"].includes(accepted.error.code)) return;
           }
