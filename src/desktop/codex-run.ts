@@ -529,6 +529,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     }, 5_000);
   }
   signal?.addEventListener("abort", interrupt, { once: true });
+  if (signal?.aborted) interrupt();
   async function monitor(turnId: string) {
     const finishRun = turns.has(turnId) ? () => {} : trackActiveRun(project);
     let failure: RunFailure | undefined;

@@ -150,6 +150,56 @@ test("Windows executor temp diagnoses compiler ENOSPC on the host TEMP volume", 
   t.diagnostic(JSON.stringify({ compilerVolume: parse(host).root, executorVolume: parse(work).root }));
 });
 
+test("Windows executor startup observes cancellation during the job launcher spawn", {
+  skip: process.platform !== "win32", timeout: 90_000,
+}, async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "taskboard-executor-start-abort-")));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5 }));
+  const location = { root, directory: join(root, ".tasks"), repository: null };
+  initializeBoard(location, () => {});
+  const temporary = join(root, "temp");
+  mkdirSync(temporary);
+  const previousTemp = process.env.TEMP;
+  process.env.TEMP = temporary;
+  const provider = join(root, "provider.cjs");
+  writeFileSync(provider, [
+    'const readline = require("node:readline");',
+    'readline.createInterface({ input: process.stdin }).on("line", line => {',
+    '  const message = JSON.parse(line);',
+    '  process.stdout.write(JSON.stringify({ id: message.id, error: { message: "Unexpected RPC after cancellation" } }) + "\\n");',
+    '});',
+  ].join("\n"));
+  const task = { ...createTask("T-0001", { title: "Cancelled startup" }), workingDirectory: root, fullAccess: true };
+  const reason = new Error("Project closed during executor startup");
+  let controller = new AbortController();
+  let launches = 0;
+  const originalSpawn = childProcess.spawn;
+  const intercepted = t.mock.method(childProcess, "spawn", ((file: string, args: string[], options: SpawnOptions) => {
+    const child = originalSpawn(file, args, options);
+    if (options?.env?.TASKBOARD_EXECUTOR_JOB_PROBE === "0") {
+      launches++;
+      controller.abort(reason);
+    }
+    return child;
+  }) as typeof childProcess.spawn);
+  syncBuiltinESMExports();
+  try {
+    for (let cycle = 0; cycle < 2; cycle++) {
+      controller = new AbortController();
+      await assert.rejects(startCodexRun({ path: process.execPath, args: [provider], version: "test", env: process.env },
+        root, root, task, undefined, undefined, controller.signal), error => error === reason);
+      assert.deepEqual(readdirSync(temporary), []);
+      assert.equal(runtimeEntries(root).some(entry => entry.kind === "provider"), false);
+    }
+    assert.equal(launches, 2);
+  } finally {
+    intercepted.mock.restore();
+    syncBuiltinESMExports();
+    if (previousTemp === undefined) delete process.env.TEMP;
+    else process.env.TEMP = previousTemp;
+  }
+});
+
 test("Windows executor temp reports Add-Type ENOSPC through the production entry points", {
   skip: process.platform !== "win32", timeout: 120_000,
 }, async t => {
