@@ -5803,7 +5803,10 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             };
           }
           if (background) return;
-          if (recovery || unblockSteps) return;
+          if (recovery || unblockSteps) {
+            if (running.managerRun) notify("orchestrator-ready", { model });
+            return;
+          }
           running.sendNow = (draft, files, messageId, references) => {
             if (sendingNow) throw new Error(t("ui.a_message_is_already_being_sent_ed690319"));
             const staged = new Set<string>();
