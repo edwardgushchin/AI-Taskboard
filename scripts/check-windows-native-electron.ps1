@@ -150,6 +150,7 @@ app.whenReady().then(async () => {
         @{ name = 'hex'; script = 'scripts/check-chat.mjs'; arguments = @('--hex-colors-only'); evidence = 'hex-colors-check.txt' }
     )
     $evidence.clipboard = @()
+    $node = (Get-Command node -CommandType Application | Select-Object -First 1).Source
     foreach ($check in $clipboardChecks) {
         $checkDir = Join-Path $scratch $check.name
         [void] [IO.Directory]::CreateDirectory($checkDir)
@@ -158,7 +159,7 @@ app.whenReady().then(async () => {
         $arguments = @("`"$entry`"", '--native-clipboard', '--artifacts', "`"$clipboardArtifacts`"") + $check.arguments
         $environment = @{
             TASKBOARD_CHECK_DIR = $checkDir
-            TASKBOARD_CHECK_NODE = (Get-Command node -CommandType Application).Source
+            TASKBOARD_CHECK_NODE = $node
             TASKBOARD_CHECK_WINDOW_MODE = $null
             ELECTRON_RUN_AS_NODE = $null
             APPDATA = $checkDir

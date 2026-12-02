@@ -734,12 +734,14 @@ app.whenReady().then(async () => {
           void 0;
         `);
         if (nativeClipboard) {
-          clipboard.writeText("clipboard sentinel");
+          await clipboard.writeText("clipboard sentinel");
           window.webContents.copy();
-          for (let attempt = 0; attempt < 20 && clipboard.readText() === "clipboard sentinel"; attempt++) {
+          let copied = await clipboard.readText();
+          for (let attempt = 0; attempt < 20 && copied === "clipboard sentinel"; attempt++) {
             await new Promise(resolve => setTimeout(resolve, 25));
+            copied = await clipboard.readText();
           }
-          assert.equal(clipboard.readText(), colors[index]);
+          assert.equal(copied, colors[index]);
           continue;
         }
         await evaluate(`

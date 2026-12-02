@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -23,8 +23,10 @@ const reportName = slowScenario ? "windows-slow-update.json"
 assert.ok(outputOption >= 0, "Supply --artifacts with a review directory.");
 const artifacts = resolve(process.argv[outputOption + 1]);
 mkdirSync(artifacts, { recursive: true });
+// Keep the installed app and Chromium on the same path when TEMP uses an 8.3 alias.
+const tempRoot = realpathSync.native(tmpdir());
 if (!process.env.TASKBOARD_UPDATE_QA_SCRATCH) {
-    const directory = mkdtempSync(join(tmpdir(), "taskboard-update-install-"));
+    const directory = mkdtempSync(join(tempRoot, "taskboard-update-install-"));
     let status = 1;
     try {
         const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url), ...process.argv.slice(2)], {
@@ -38,10 +40,10 @@ if (!process.env.TASKBOARD_UPDATE_QA_SCRATCH) {
     }
     finally {
         // Native packaging helpers can retain directory handles until their Node owner exits.
-        assert.equal(dirname(directory), resolve(tmpdir()));
+        assert.equal(dirname(directory), tempRoot);
         const cleanup = spawnSync(process.execPath, ["--input-type=module", "-e",
             'import { rm } from "node:fs/promises"; await rm(process.argv[1], { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });',
-            directory], { cwd: tmpdir(), windowsHide: true, stdio: "inherit" });
+            directory], { cwd: tempRoot, windowsHide: true, stdio: "inherit" });
         assert.equal(cleanup.status, 0, "Temporary QA directory cleanup failed");
         assert.equal(existsSync(directory), false);
         const path = join(artifacts, reportName);
@@ -55,7 +57,7 @@ if (!process.env.TASKBOARD_UPDATE_QA_SCRATCH) {
     process.exit(status);
 }
 const scratch = process.env.TASKBOARD_UPDATE_QA_SCRATCH;
-assert.equal(dirname(scratch), resolve(tmpdir()));
+assert.equal(dirname(scratch), tempRoot);
 if (slowScenario) {
     const scopedTemp = join(scratch, "runtime-temp");
     mkdirSync(scopedTemp);
