@@ -640,6 +640,7 @@ async function checkPoll(mode, uninstaller, executable, child, before) {
     await waitForOffer(newerVersion);
     await capture("progress", "light");
     await capture("progress", "dark");
+    await command({ action: "motion", reduced: false });
     await command({ action: "motion", reduced: true, second: true });
     const pixelSample = await command({ action: "sample-progress-pixels" });
     const pacedSample = await beginSampling(2500);
@@ -1635,7 +1636,10 @@ void (async () => {
             else if (command.action === 'motion') {
                 const session = target.webContents.debugger;
                 if (command.reduced) session.attach('1.3');
-                const features = command.reduced ? [{ name: 'prefers-reduced-motion', value: 'reduce' }] : [];
+                const features = [{
+                    name: 'prefers-reduced-motion',
+                    value: command.reduced ? 'reduce' : 'no-preference',
+                }];
                 await session.sendCommand('Emulation.setEmulatedMedia', { features });
                 if (!command.reduced) session.detach();
                 result = true;
