@@ -139,7 +139,6 @@ async function open(window, id) {
 }
 
 async function send(window, message, enter, withFile = true) {
-  window.focus();
   window.webContents.focus();
   const file = withFile ? "const data = new DataTransfer();\n" +
     "data.items.add(new File(['fixture attachment'], " + JSON.stringify(filename) + ", { type: 'text/plain' }));\n" +

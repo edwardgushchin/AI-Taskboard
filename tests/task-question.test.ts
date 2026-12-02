@@ -14,7 +14,7 @@ import { acknowledgeTaskMessages, draftDependencyDecision, draftDependencyReques
 import { changeTask, createTask } from "../src/cli/tasks.ts";
 
 const source = readFileSync(new URL("../src/desktop/codex-chat.ts", import.meta.url), "utf8");
-const start = source.indexOf("export function replyToTask(");
+const start = source.indexOf("function parseTaskDiscussion(");
 const end = source.indexOf("\nexport async function requestExecutorAccess", start);
 assert.ok(start >= 0 && end > start);
 
@@ -618,7 +618,8 @@ function providerResult(result: object, mode?: "initial" | "handoff", onActivity
   draft = false, prompt = "{}", withTeamMail = true) {
   let options: any;
   let tools: { name: string }[] = [];
-  const replyToTask = runInNewContext(stripTypeScriptTypes(source.slice(start, end).replace("export ", "")) + "\nreplyToTask", {
+  const functions = source.slice(start, end).replace(/^export (?=function )/gm, "");
+  const replyToTask = runInNewContext(stripTypeScriptTypes(functions) + "\nreplyToTask", {
     boardWorklog: () => ({}),
     readBoardSettings: () => ({}),
     locateBoard: () => ({}),

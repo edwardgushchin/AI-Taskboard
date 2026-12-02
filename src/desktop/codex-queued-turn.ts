@@ -20,8 +20,24 @@ type Request = <R>(method: string, params: object) => Promise<R>;
 export type TurnReference = { threadId: string; clientId: string; turnId?: string };
 export type RolloutEvidence = { path: string; stamp: string | undefined };
 
-function matchesQueuedRequest(turn: SavedTurn, queued: Pick<TurnReference, "clientId" | "turnId">) {
+async function latestExecutorTurn(request: Request, threadId: string) {
+  const { data } = await request<{ data: SavedTurn[] }>("thread/turns/list", {
+    threadId, sortDirection: "desc", limit: 1, itemsView: "full",
+  });
+  return data[0];
+}
+
+export async function confirmLatestExecutorTurn(request: Request, threadId: string, status?: string) {
+  const turn = status === "idle" ? await latestExecutorTurn(request, threadId) : undefined;
+  if (!turn || !Number.isFinite(turn.completedAt) || !["completed", "failed", "interrupted"].includes(turn.status)) {
+    throw Object.assign(new Error("Codex has not confirmed that the latest turn in the saved chat has ended."),
+      { code: "CODEX_START_UNCONFIRMED" });
+  }
+}
+
+function matchesQueuedRequest(turn: SavedTurn, queued: { clientId?: string; turnId?: string }) {
   if (queued.turnId && turn.id !== queued.turnId) return false;
+  if (queued.clientId === undefined) return queued.turnId === turn.id;
   // Later user messages in this turn can have their own IDs from turn/steer.
   const origin = Array.isArray(turn.items) ? turn.items.find(item => item.type === "userMessage") : undefined;
   if (!queued.turnId) return origin?.clientId === queued.clientId;
@@ -37,7 +53,8 @@ export function rolloutStamp(path: string) {
 }
 
 export async function findQueuedTurn(request: Request,
-  threadId: string, queued: { clientId: string; turnId?: string; requireCompletion?: boolean }, allowMissingThread = false): Promise<SavedTurn | undefined> {
+  threadId: string, queued: { clientId?: string; turnId?: string; requireCompletion?: boolean; requireTerminal?: boolean },
+  allowMissingThread = false): Promise<SavedTurn | undefined> {
   let cursor: string | undefined;
   const seen = new Set<string>();
   let active = false;
@@ -57,6 +74,10 @@ export async function findQueuedTurn(request: Request,
           }
           return turn;
         }
+        if (queued.requireTerminal && (!Number.isFinite(turn.completedAt) ||
+            !["completed", "failed", "interrupted"].includes(turn.status))) {
+          throw new Error("Codex has not confirmed the completion of a newer turn in the chat.");
+        }
         active ||= turn.status === "inProgress";
       }
       cursor = page.nextCursor ?? undefined;
@@ -66,7 +87,7 @@ export async function findQueuedTurn(request: Request,
     if (queued.turnId || active) throw new Error("Codex has not confirmed the queued turn in history.");
   } catch (error) {
     if (allowMissingThread && error instanceof CodexRpcRejection && missingCodexThread(error.message, threadId)) throw error;
-    throw Object.assign(new Error((error as Error).message), { code: "CODEX_START_UNCONFIRMED" });
+    throw Object.assign(new Error((error as Error).message, { cause: error }), { code: "CODEX_START_UNCONFIRMED" });
   }
 }
 
@@ -95,7 +116,7 @@ async function rolloutStartedTurn(path: string, reference: TurnReference, signal
   }
 }
 
-export async function confirmExecutorTurn(request: Request, reference: TurnReference, signal: AbortSignal,
+export async function confirmExecutorTurn(request: Request, reference: TurnReference | { threadId: string }, signal: AbortSignal,
   observeRollout: (evidence: RolloutEvidence) => void, allowCrashRecovery: boolean): Promise<"terminal" | "crashed"> {
   const threadId = reference.threadId;
   const metadata = await request<{ thread: { id: string; path?: string | null } }>("thread/read", {
@@ -104,12 +125,28 @@ export async function confirmExecutorTurn(request: Request, reference: TurnRefer
   if (metadata.thread.id !== threadId) throw new Error("Codex returned an unexpected thread ID.");
   const path = metadata.thread.path;
   if (path && isAbsolute(path)) observeRollout({ path, stamp: rolloutStamp(path) });
-  const latest = async () => {
-    const { data } = await request<{ data: SavedTurn[] }>("thread/turns/list", {
-      threadId, sortDirection: "desc", limit: 1, itemsView: "full",
+  const latest = () => latestExecutorTurn(request, threadId);
+  const terminal = (turn: SavedTurn | undefined) => turn && Number.isFinite(turn.completedAt) &&
+    ["completed", "failed", "interrupted"].includes(turn.status);
+  if (!("clientId" in reference)) {
+    const previous = await latest().catch(error => {
+      if (error instanceof CodexRpcRejection && error.message === "thread not loaded") return "unloaded" as const;
+      throw error;
     });
-    return data[0];
-  };
+    if (previous !== "unloaded" && !terminal(previous)) {
+      throw new Error("Codex has not confirmed the last turn's completion.");
+    }
+    const { thread } = await request<{ thread: { id: string; status?: { type: string } } }>(
+      "thread/resume", { threadId, excludeTurns: true, permissions: ":read-only" });
+    if (thread.id !== threadId || thread.status?.type !== "idle") {
+      throw new Error("Codex did not confirm that the saved chat is idle.");
+    }
+    const current = await latest();
+    if (!terminal(current) || (previous !== "unloaded" && current?.id !== previous?.id)) {
+      throw new Error("Codex has not confirmed the last turn's completion.");
+    }
+    return "terminal";
+  }
   const isCrash = (turn: SavedTurn | undefined) => Boolean(reference.turnId && turn &&
     turn.itemsView === "full" && Array.isArray(turn.items) && turn.status === "interrupted" &&
     turn.completedAt === null && matchesQueuedRequest(turn, reference));
@@ -125,8 +162,8 @@ export async function confirmExecutorTurn(request: Request, reference: TurnRefer
     }
     throw new Error("Codex did not confirm the interrupted turn after acquiring the chat.");
   }
-  const turn = await findQueuedTurn(request, threadId, { ...reference, requireCompletion: true });
-  if (!turn || !Number.isFinite(turn.completedAt) || !["completed", "failed", "interrupted"].includes(turn.status)) {
+  const turn = await findQueuedTurn(request, threadId, { ...reference, requireCompletion: true, requireTerminal: true });
+  if (!terminal(turn)) {
     throw new Error("Codex has not confirmed the queued turn's completion.");
   }
   return "terminal";

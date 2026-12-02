@@ -1065,7 +1065,10 @@ test("a review specialist must read the submitted Git diff at the current target
       assert.match((diff.data as { diff: string }).diff, /\+Result added/);
       const item = { id: "diff", type: "mcpToolCall", server: "ai_taskboard", tool: "task_review_diff", status: "completed" };
       const outputs = { "verify.md": "Confirmed the result at " + targetHead };
+      const oldAnswer = { id: "old-answer", type: "agentMessage", text: JSON.stringify({ outputs: { "verify.md": "Old result" } }) };
+      emit("completed", child, oldAnswer);
       emit("completed", child, { id: "answer", type: "agentMessage", text: JSON.stringify({ outputs }) });
+      emit("completed", child, oldAnswer);
       emit("completed", lead, { type: "collabAgentToolCall", tool: "wait", agentsStates: { [child]: { status: "completed" } } });
       const done = { ...stageInput, state: "done", result: "Checked Git diff", outputs };
       const old = { ...item, id: "stale", arguments: { ...args, targetHead: base }, result: { isError: false } };

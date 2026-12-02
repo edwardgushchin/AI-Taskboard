@@ -318,6 +318,7 @@ export type BoardChange = TaskLink & { action: string; reason?: string };
 type ReviewChanges = { paths: string[]; total: number };
 type TaskReview = { revision: number; targetHead: string | null; stale: boolean; criteria: string[]; title: string; description: string;
   reviewNoted?: boolean;
+  reviewStagePause?: { targetHead: string | null; missingStages: { key: string; title: string }[] };
   result?: Task["result"];
   reviewerApproval?: NonNullable<Task["history"][number]["reviewApproval"]> & { summary?: string };
   artifacts: Pick<NonNullable<Task["artifacts"]>[number], "source" | "sha256">[];
@@ -340,12 +341,14 @@ export type PendingReviewDecision = {
   retryAfter: number;
   reviewAttempt?: import("../cli/model.ts").ReviewSkillAttempt;
   reviewerUsage?: import("../cli/token-usage.ts").TokenUsageReport;
+  resumeStagePause?: true | "fresh-report";
 };
 export type ReviewedSubmission = Pick<TaskReview, "targetHead" | "submitted" | "mergeBase" | "description" | "criteria" | "artifacts"> & {
   snapshot?: string;
   report: ReviewReport;
   reviewAttempt?: PendingReviewDecision["reviewAttempt"];
   pendingDecision?: PendingReviewDecision;
+  pausedDecision?: PendingReviewDecision;
 };
 type ReviewRunner = (settings: BoardAgentSettings | null | undefined, context: string,
   runAction: (name: string, args: unknown) => Promise<CliReply>, signal: AbortSignal, submissionSequence: number) => Promise<unknown>;
@@ -475,7 +478,8 @@ export function boardActions(project: string, attachments: { path: string; name:
   activeGoal: () => { threadId: string; id?: string; objective: string; signal: AbortSignal } | undefined,
   isTaskRunning: (id: string) => boolean, observe: ObserveTasks, notifyExecutor: (id: string, sequence: number) => Promise<boolean>,
   deliveredMessages: Set<string> | undefined, waitInterrupt: () => AbortSignal,
-  runReview?: ReviewRunner, reviewReports = new Map<string, ReviewedSubmission>(),
+  reviewRunner?: ReviewRunner | { run: ReviewRunner; resumeStagePause: boolean },
+  reviewReports = new Map<string, ReviewedSubmission>(),
   returnToDraft?: (id: string, revision: number) => Promise<CliReply<Task>>,
   allowAutoModeChange = false,
   confirmMilestoneDeletion?: (details: string, signal: AbortSignal) => Promise<boolean>,
@@ -828,9 +832,12 @@ export function boardActions(project: string, attachments: { path: string; name:
           reviewerApproved: Boolean(data.reviewerApproval),
         });
         const reviewerRunning = usesIndependentReviewer(data.reviewMode) && (isReviewRunning?.(id) ?? false);
+        const runReview = typeof reviewRunner === "function" ? reviewRunner : reviewRunner?.run;
+        const resumeStagePause = typeof reviewRunner === "object" && reviewRunner.resumeStagePause;
         if (reviewerRunning || !runReview || !usesIndependentReviewer(data.reviewMode) || data.stale ||
             data.expertPlanPending || data.reviewSkillActionIssue ||
-            data.reviewNoted || data.reviewerApproval?.targetHead === targetHead) {
+            data.reviewNoted || (data.reviewStagePause && !resumeStagePause) ||
+            data.reviewerApproval?.targetHead === targetHead) {
           const current = { ...data, targetChangesSinceApproval: data.reviewerApproval ? targetChangesSinceReview : undefined,
             executorRunning: isTaskRunning(id), reviewerRunning };
           if (!data.stale && fields.knownRevision === revision && previousRead?.revision === revision &&

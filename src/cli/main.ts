@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { legacyDraftTurn } from "./legacy-draft-discussion.ts";
 import { beginBoardOperation } from "../desktop/board-worklog.ts";
 import { legacyWorklogPath, migrateWorklog, readProjectWorklog } from "./worklog-migration.ts";
 import type { WorklogMigrationIssue } from "./worklog-migration.ts";
@@ -36,7 +37,7 @@ import { projectUsage } from "./project-usage.ts";
 import { managerUsage } from "./manager-usage.ts";
 import { dependencyStatus, unfinishedDependencies, validateDependencies } from "./dependencies.ts";
 import { checkoutTaskWorktree, cleanTaskWorktree, finishTaskStart, hasPending, inspectCleanup, prepareTaskStart, taskWithCurrentWorktree } from "./worktree.ts";
-import { openReviewArtifact, readReviewArtifact } from "./artifacts.ts";
+import { openReviewArtifact, readReviewArtifact, reviewArtifactFiles } from "./artifacts.ts";
 import { addAcceptedTreeDetails, collectTaskDetails } from "./task-details.ts";
 import { acknowledgeTaskMessages, currentReviewApproval, draftDependencyDecision, draftDependencyRequest, draftManagerQuestion, draftManagerReply, managerInbox, matchesDraftDependency, pendingDraftDependency, sendTaskMessage, taskMessages, taskNoticeHistory, taskQuestionAudience } from "./task-messages.ts";
 import { taskActivity } from "./task-activity.ts";
@@ -168,18 +169,21 @@ function taskLaunchState(task: Task) {
 
 function currentReviewNote(task: Task) {
   if (task.status !== "review") return;
-  const note = task.history.findLast(event => event.actor === "reviewer" && event.action === "review-note")?.reviewNote;
+  const note = task.history.findLast(event => event.actor === "reviewer" &&
+    (event.action === "review-note" || event.action === "review-approve"))?.reviewNote;
   if (note?.revision === task.revision) return note;
 }
 
 function reviewWithSettings(store: BoardStore, task: Task, review: ReturnType<typeof inspectReview>, input: Record<string, unknown>) {
-  if (input.includeReviewerSettings !== true) return review;
   const note = currentReviewNote(task);
   const reviewDecision = reviewDecisionSequence(task);
-  const reviewNoted = note && note.decision === reviewDecision &&
+  const currentNote = note && note.decision === reviewDecision &&
     note.reviewMode === review.reviewMode && note.reviewModeVersion === review.reviewModeVersion &&
-    note.targetHead === review.targetHead;
-  return { ...review, ...(reviewNoted ? { reviewNoted: true } : {}), reviewTeam: task.expertTeam?.review,
+    (note.missingStages || note.targetHead === review.targetHead) ? note : undefined;
+  const details = { ...review, ...(currentNote?.missingStages
+    ? { reviewStagePause: { targetHead: currentNote.targetHead, missingStages: currentNote.missingStages } } : {}) };
+  if (input.includeReviewerSettings !== true) return details;
+  return { ...details, ...(currentNote && !currentNote.missingStages ? { reviewNoted: true } : {}), reviewTeam: task.expertTeam?.review,
     reviewDecision: reviewDecision || undefined, settings: {
     reviewMode: review.reviewMode,
     reviewModeVersion: review.reviewModeVersion,
@@ -263,12 +267,14 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
       } else if (approval && approval.reviewModeVersion !== taskReviewModeVersion(task, header.settings)) {
         task = { ...task, reviewApproved: false };
       }
-      const reviewNoted = note && note.decision === task.reviewDecision &&
-        note.reviewMode === mode && note.reviewModeVersion === taskReviewModeVersion(task, header.settings) &&
-        note.targetHead === reviewTargetHead;
+      const currentNote = note && note.decision === task.reviewDecision &&
+        note.reviewMode === mode && note.reviewModeVersion === taskReviewModeVersion(task, header.settings) ? note : undefined;
+      const reviewStagePause = !task.reviewApproved && currentNote?.missingStages
+        ? { targetHead: currentNote.targetHead, missingStages: currentNote.missingStages } : undefined;
+      const reviewNoted = currentNote && !currentNote.missingStages && currentNote.targetHead === reviewTargetHead;
       const ownerAcceptanceReady = review && !reviewPending && !task.acceptanceRepair &&
         (mode === "human" || mode === "reviewer-human" && task.reviewApproved) && reviewSubmissionIsCurrent(store, review);
-      return { ...task, reviewTargetHead, reviewPending, reviewApprovalTargetHead: approval?.targetHead,
+      return { ...task, reviewTargetHead, reviewPending, reviewStagePause, reviewApprovalTargetHead: approval?.targetHead,
         acceptanceWaitUnchanged: waitUnchanged,
         ...(ownerAcceptanceReady ? { ownerAcceptanceReady: true as const } : {}),
         ...(reviewNoted ? { reviewNoted: true } : {}), ...(task.dependencies?.length
@@ -527,10 +533,12 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
       }
       nextCleanup = Date.now() + 15_000;
     }
-    // Token reports can change independently of the compact cards and board index.
-    const cardUsageStamp = compact ? sha256(Buffer.from(JSON.stringify([...cards]
-      .filter(([, card]) => card.usageVersion !== undefined)
-      .map(([id, card]) => [id, card.usageVersion])))) : undefined;
+    // Counting missing reports also depends on the roster of cards without usage.
+    const cardUsageStamp = compact ? sha256(Buffer.from(JSON.stringify([
+      board.settings.name,
+      board.tasks.map(({ id }) => [id, cards.get(id)?.usageVersion]),
+      board.archived.map(({ id, path, archivedAt }) => [id, path, archivedAt]),
+    ]))) : undefined;
     return { ok: true, data: { ...board, gitInfo, cleanedTasks: [...cleanedTasks], cardUsageStamp, worklogMigrationIssue } };
   };
   let previous: string | undefined;
@@ -730,10 +738,6 @@ function run(
   if (command === "recover-test-data") {
     if (id !== undefined) throw new TaskboardError("INVALID_INPUT", "Recovery takes a manifest, not a task ID.");
     return recoverTestData(store, input);
-  }
-  if (command === "project-usage") {
-    if (id !== undefined || Object.keys(input).length) throw new TaskboardError("INVALID_INPUT", "Project usage takes no arguments.");
-    return projectUsage(store);
   }
   if (command === "metrics") {
     const tasks = id ? [readTask(store, id)] : store.snapshot().tasks;
@@ -1084,11 +1088,46 @@ function run(
       const verificationStarted = performance.now();
       const targetHead = verifyReviewDecision(store, task, input.targetHead);
       decisionTiming = { lockWaitMs, verificationMs: Math.round(performance.now() - verificationStarted) };
+      if (input.reviewArtifacts !== undefined && actor === "reviewer") {
+        const artifacts = reviewArtifactFiles(store, task).map(({ source, sha256 }) => ({ source, sha256 }));
+        if (!isDeepStrictEqual(input.reviewArtifacts, artifacts)) {
+          throw new TaskboardError("REVISION_CONFLICT", "The submitted review evidence changed. Review the submission again.");
+        }
+      }
+      const version = taskReviewModeVersion(task, store.index.settings);
+      const saveNote = (summary: string, missingStages?: NonNullable<Task["history"][number]["reviewNote"]>["missingStages"]) => {
+        const previous = task.history.findLast(event => event.actor === "reviewer" && event.action === "review-note");
+        const binding = { revision: task.revision, targetHead, reviewMode: mode, decision,
+          ...(version === undefined ? {} : { reviewModeVersion: version }),
+          ...(missingStages ? { missingStages } : {}) };
+        let noted = task;
+        if (previous?.text !== summary || !isDeepStrictEqual(previous?.reviewNote, binding)) {
+          noted = { ...record(task, "review-note", "reviewer", task.status, summary), revision: task.revision };
+          noted.history.at(-1)!.reviewNote = binding;
+        }
+        const recorded = withReviewerUsage(withOwnerQuestion(noted));
+        if (recorded !== task) store.save(recorded);
+        const receipt = filters.compact ? taskReceipt(recorded) : recorded;
+        return missingStages ? { ...receipt, reviewStagePause: { targetHead, missingStages } } : receipt;
+      };
+      const independentResult = () => {
+        requireReviewSkillActions(task, store.index.settings);
+        try {
+          requireIndependentReviewResults(task, targetHead, input.reviewAttempt, store.index.settings);
+        } catch (error) {
+          if (!(error instanceof TaskboardError) || error.code !== "EXPERT_STAGES_INCOMPLETE" ||
+              input.pauseForStages !== true) throw error;
+          const { missingStages } = error.details as { missingStages: { key: string; title: string }[] };
+          const summary = text(input.summary, "review summary", true);
+          const findings = command === "request-changes" ? text(input.reason, "reason", true) : "";
+          return saveNote([error.message, summary, findings].filter(Boolean).join("\n\n"), missingStages);
+        }
+      };
       if (command === "request-changes" && mode !== "human" && input.actor === (usesIndependentReviewer(mode) ? "reviewer" : mode)) {
         requireExpertPlan(task, "review");
         if (usesIndependentReviewer(mode)) {
-          requireReviewSkillActions(task, store.index.settings);
-          requireIndependentReviewResults(task, targetHead, input.reviewAttempt, store.index.settings);
+          const paused = independentResult();
+          if (paused) return paused;
         } else {
           requireExpertResults(task, "review", targetHead);
         }
@@ -1099,14 +1138,13 @@ function run(
         if (command === "review-approve") {
           requireCurrentExpertPlan(task);
           requireExpertPlan(task, "review");
-          requireReviewSkillActions(task, store.index.settings);
-          requireIndependentReviewResults(task, targetHead, input.reviewAttempt, store.index.settings);
           const evidence = input.evidence;
           if (!Array.isArray(evidence) || !evidence.length || evidence.length !== task.criteria.length ||
               evidence.some(entry => typeof entry !== "string" || !entry.trim())) {
             throw new TaskboardError("VERIFICATION_REQUIRED", "Provide evidence for each criterion.");
           }
-          const version = taskReviewModeVersion(task, store.index.settings);
+          const paused = independentResult();
+          if (paused) return paused;
           const approval = currentReviewApproval(task, store.index.settings)?.reviewApproval;
           if (approval?.targetHead === targetHead) {
             const recorded = withReviewerUsage(withOwnerQuestion(task));
@@ -1118,18 +1156,7 @@ function run(
           const saved = store.save(withReviewerUsage(withOwnerQuestion({ ...approved, revision: task.revision })));
           return filters.compact ? taskReceipt(saved) : saved;
         }
-        const version = taskReviewModeVersion(task, store.index.settings);
-        const previous = task.history.findLast(event => event.actor === "reviewer" && event.action === "review-note");
-        const note = previous?.reviewNote;
-        let noted = task;
-        if (previous?.text !== summary || !note || note.revision !== task.revision || note.targetHead !== targetHead ||
-            note.reviewMode !== mode || note.reviewModeVersion !== version || note.decision !== decision) {
-          noted = { ...record(task, "review-note", "reviewer", task.status, summary), revision: task.revision };
-          noted.history.at(-1)!.reviewNote = { revision: task.revision, targetHead, reviewMode: mode, reviewModeVersion: version, decision };
-        }
-        const recorded = withReviewerUsage(withOwnerQuestion(noted));
-        if (recorded !== task) store.save(recorded);
-        return filters.compact ? taskReceipt(recorded) : recorded;
+        return saveNote(summary);
       }
     }
   }
@@ -1193,19 +1220,88 @@ function run(
     return task;
   }
   if (command === "draft-discussion") {
+    const discussion = task.draftDiscussion;
+    const phase = discussion?.phase;
+    const managerReply = discussion?.managerReply;
+    if (input.turnId !== undefined || input.request !== undefined) {
+      if (isManual(store.index.settings) || task.status !== "draft" || task.closedAt || discussion?.phase !== "running") {
+        throw new TaskboardError("CHAT_CHANGED", "The draft discussion is no longer running.");
+      }
+      const identity = (value: unknown, name: string) => {
+        if (typeof value !== "string" || !codexThreadPattern.test(value)) {
+          throw new TaskboardError("INVALID_INPUT", "Invalid draft discussion " + name + ".");
+        }
+        return value;
+      };
+      if (input.turnId !== undefined) {
+        const request = discussion.request;
+        const turnId = identity(input.turnId, "turn ID");
+        if (!request || request.clientId !== input.clientId || (request.turnId && request.turnId !== turnId)) {
+          throw new TaskboardError("CHAT_CHANGED", "The draft discussion request changed.");
+        }
+        return store.save({ ...task, draftDiscussion: { ...discussion, request: { ...request, turnId } } });
+      }
+      requireRevision(task, input.revision, true);
+      if (discussion.request) throw new TaskboardError("CHAT_CHANGED", "The draft discussion already has a request.");
+      const inputRequest = object(input.request);
+      if (inputRequest.managerReply !== managerReply) {
+        throw new TaskboardError("CHAT_CHANGED", "The pending manager reply changed before dispatch.");
+      }
+      const request = {
+        threadId: identity(inputRequest.threadId, "thread ID"),
+        clientId: identity(inputRequest.clientId, "request ID"),
+        model: text(inputRequest.model, "model", true),
+        effort: text(inputRequest.effort, "effort", true),
+        revision: task.revision,
+        managerReply,
+        inputSnapshot: true as const,
+      };
+      const snapshot = object(input.snapshot);
+      if (typeof snapshot.prompt !== "string" || !snapshot.prompt.trim()) {
+        throw new TaskboardError("INVALID_INPUT", "Supply the original draft discussion prompt.");
+      }
+      const files = strings(snapshot.files, "snapshot files");
+      const images = strings(snapshot.images, "snapshot images");
+      if (images.some(image => !files.includes(image))) {
+        throw new TaskboardError("INVALID_INPUT", "Every draft discussion image must have a snapshot file.");
+      }
+      // This checkpoint identifies a provider request without changing the reviewed card revision.
+      return store.saveDraftDiscussionInput(
+        { ...task, draftDiscussion: { ...discussion, request } }, request.clientId, snapshot.prompt, files, images,
+      );
+    }
     requireRevision(task, input.revision, true);
-    const phase = task.draftDiscussion?.phase;
-    const managerReply = task.draftDiscussion?.managerReply;
     const canStart = input.phase === "running" && (phase === "queued" || phase === "failed" ||
       (phase === undefined && task.awaitingAnswer !== true && !hasDraftConfirmation(task)));
-    const canFinish = phase === "running" && (input.phase === "failed" || input.phase === "completed" ||
-      (input.phase === "queued" && managerReply !== undefined));
-    if (isManual(store.index.settings) || task.status !== "draft" || !(canStart || canFinish)) {
+    const canRecover = (phase === "running" || phase === "failed") && input.phase === "recovering";
+    const canFinish = (phase === "running" || phase === "recovering") &&
+      (input.phase === "failed" || input.phase === "completed" || input.phase === "queued");
+    if (isManual(store.index.settings) || task.status !== "draft" || task.closedAt || !(canStart || canRecover || canFinish)) {
       throw new TaskboardError("CHAT_CHANGED", "The draft discussion is no longer in this state.");
     }
-    const draftDiscussion: Task["draftDiscussion"] = input.phase === "failed"
-      ? { phase: "failed", reason: text(input.reason, "reason", true).slice(0, 1500), managerReply }
-      : input.phase === "running" || input.phase === "queued" ? { phase: input.phase, managerReply } : undefined;
+    let draftDiscussion: Task["draftDiscussion"];
+    const readOnlyReplay = discussion?.readOnlyReplay;
+    if (input.phase === "recovering" || input.phase === "failed") {
+      const reason = text(input.reason, "reason", true).slice(0, 1500);
+      const legacy = input.phase === "recovering" && phase === "failed" && reason === "unlinked" &&
+        !readOnlyReplay && legacyDraftTurn(task);
+      draftDiscussion = input.phase === "recovering" ? {
+        phase: "recovering", reason: legacy ? "unconfirmed" : reason, managerReply, readOnlyReplay,
+        request: discussion?.phase === "running" ? discussion.request : undefined,
+        ...(legacy ? { legacyTurn: true } : {}),
+      } : { phase: "failed", reason, managerReply, readOnlyReplay };
+    } else if (input.phase === "running") {
+      draftDiscussion = { phase: "running", managerReply, readOnlyReplay,
+        ...(input.checkpoints === true ? { checkpoints: true } : {}) };
+    } else if (input.phase === "queued") {
+      const legacy = input.legacyTurnId !== undefined && discussion?.phase === "recovering" && discussion.legacyTurn
+        ? legacyDraftTurn(task) : undefined;
+      if (input.legacyTurnId !== undefined &&
+          (!legacy?.terminal || legacy.turnId !== input.legacyTurnId || managerReply !== undefined)) {
+        throw new TaskboardError("CHAT_CHANGED", "The legacy draft turn is no longer eligible for read-only replay.");
+      }
+      draftDiscussion = { phase: "queued", managerReply, readOnlyReplay: legacy ? true : readOnlyReplay };
+    }
     return store.save(record({ ...task, draftDiscussion, draftConfirmed: false }, "draft-discussion-" + input.phase, "agent"));
   }
   if (command === "run-log") {
@@ -1541,6 +1637,9 @@ async function main() {
           const limits = cachedTaskLimits(runtimeEntries(location.root), readProfileTaskLimits(profile)) ?? inheritedLimits;
           syncSettingsNotices(location.root, limits);
           data = { changed: syncTaskStatusNotices(location.root, text(input.language, "language", true)) };
+        } else if (command === "project-usage") {
+          if (id !== undefined || Object.keys(input).length) throw new TaskboardError("INVALID_INPUT", "Project usage takes no arguments.");
+          data = projectUsage(location);
         } else if (command === "manager-usage") {
           if (id !== undefined) throw new TaskboardError("INVALID_INPUT", "Manager usage takes no task ID.");
           readBoardSettings(location);
@@ -1716,7 +1815,8 @@ async function main() {
           } else data = onBoard(location, () => action === "refs" ? repositoryRefs(location) : changeRepository(location, action, input));
         } else {
           data = command === "init" ? initializeBoard(location, store => snapshotBoard(store, values.compact === true), input.boardType) :
-            onBoard(location, (store, lockWaitMs) => run(store, command, id, extra, input, values, lockWaitMs));
+            onBoard(location, (store, lockWaitMs) => run(store, command, id, extra, input, values, lockWaitMs),
+              command === "token-usage" && values.compact ? 0 : undefined);
         }
         if (id && ["accept", "cancel", "submit", "cleanup"].includes(command)) {
           reconcileTaskArtifacts(location, id);

@@ -29,7 +29,6 @@ export async function checkSubtaskFill({ window, evaluate, check, artifacts, roo
   log("The fixture delivers snapshots through taskboard.subscribe; production card(), update(), CSS and accessibility are unchanged. No provider or real board writes.");
   window.setContentSize(1280, 800);
   // Windows throttles compositor frames for a hidden native window.
-  window.showInactive();
   const cdp = window.webContents.debugger;
   cdp.attach("1.3");
   const motion = value => cdp.sendCommand("Emulation.setEmulatedMedia", {

@@ -28,6 +28,8 @@ function fixture(projects = ["slow", "active", "broken"], selected = "active", h
   const bound = new Set<any>();
   const navigationErrors: Error[] = [];
   const windowStates = new Map();
+  let closingGuard = false;
+  let released = 0;
   let nextId = 0;
   class Window extends EventEmitter {
     webContents = Object.assign(new EventEmitter(), { id: ++nextId, setWindowOpenHandler() {} });
@@ -63,8 +65,17 @@ function fixture(projects = ["slow", "active", "broken"], selected = "active", h
     },
     cliFailure: (code: string, message: string) => ({ ok: false, error: { code, message } }), lang: (v: string) => v,
     bind: (tab: any, board: any) => { tab.board = board; tab.project = board.project; bound.add(tab); },
-    unbind: (tab: any) => bound.delete(tab), confirmProjectClose: async () => true, saveSession() {},
-    quitPending: false, collectClosingProjectUsage: async () => {},
+    unbind: (tab: any) => bound.delete(tab),
+    confirmProjectClose: async () => {
+      closingGuard = true;
+      return () => {
+        closingGuard = false;
+        released++;
+      };
+    },
+    saveSession() {},
+    quitPending: false,
+    collectClosingProjectUsage: async () => assert.equal(closingGuard, true),
     send: (tab: any) => {
       if (tab.window.isDestroyed() || tab.window.loadingMainFrame) return;
       const owner = windowStates.get(tab.window.webContents.id);
@@ -84,7 +95,7 @@ function fixture(projects = ["slow", "active", "broken"], selected = "active", h
     requests.get(project)!.resolve(ok ? { ok, data: { project, tasks: [], tags: [] } } : { ok, error: { code: "PROJECT_UNAVAILABLE" } });
     await new Promise(resolve => setImmediate(resolve));
   };
-  return { api, state, requests, calls, frames, bound, finish, htmlLoad, windowStates, navigationErrors };
+  return { api, state, requests, calls, frames, bound, finish, htmlLoad, windowStates, navigationErrors, released: () => released };
 }
 
 test("a snapshot read during navigation is published only after HTML, with other tabs still pending", async () => {
@@ -213,6 +224,7 @@ for (const action of ["switch", "close-background", "close-active"]) {
     assert.equal(f.state.active, chosen);
     assert.equal(f.state.tabs.length, action === "switch" ? 3 : 2);
     assert.equal(f.bound.size, action === "switch" ? 2 : 1);
+    assert.equal(f.released(), action === "switch" ? 0 : 1);
   });
 }
 

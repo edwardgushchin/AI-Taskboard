@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -23,8 +23,10 @@ const reportName = slowScenario ? "windows-slow-update.json"
 assert.ok(outputOption >= 0, "Supply --artifacts with a review directory.");
 const artifacts = resolve(process.argv[outputOption + 1]);
 mkdirSync(artifacts, { recursive: true });
+// Keep the installed app and Chromium on the same path when TEMP uses an 8.3 alias.
+const tempRoot = realpathSync.native(tmpdir());
 if (!process.env.TASKBOARD_UPDATE_QA_SCRATCH) {
-    const directory = mkdtempSync(join(tmpdir(), "taskboard-update-install-"));
+    const directory = mkdtempSync(join(tempRoot, "taskboard-update-install-"));
     let status = 1;
     try {
         const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url), ...process.argv.slice(2)], {
@@ -38,10 +40,10 @@ if (!process.env.TASKBOARD_UPDATE_QA_SCRATCH) {
     }
     finally {
         // Native packaging helpers can retain directory handles until their Node owner exits.
-        assert.equal(dirname(directory), resolve(tmpdir()));
+        assert.equal(dirname(directory), tempRoot);
         const cleanup = spawnSync(process.execPath, ["--input-type=module", "-e",
             'import { rm } from "node:fs/promises"; await rm(process.argv[1], { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });',
-            directory], { cwd: tmpdir(), windowsHide: true, stdio: "inherit" });
+            directory], { cwd: tempRoot, windowsHide: true, stdio: "inherit" });
         assert.equal(cleanup.status, 0, "Temporary QA directory cleanup failed");
         assert.equal(existsSync(directory), false);
         const path = join(artifacts, reportName);
@@ -55,7 +57,7 @@ if (!process.env.TASKBOARD_UPDATE_QA_SCRATCH) {
     process.exit(status);
 }
 const scratch = process.env.TASKBOARD_UPDATE_QA_SCRATCH;
-assert.equal(dirname(scratch), resolve(tmpdir()));
+assert.equal(dirname(scratch), tempRoot);
 if (slowScenario) {
     const scopedTemp = join(scratch, "runtime-temp");
     mkdirSync(scopedTemp);
@@ -638,6 +640,7 @@ async function checkPoll(mode, uninstaller, executable, child, before) {
     await waitForOffer(newerVersion);
     await capture("progress", "light");
     await capture("progress", "dark");
+    await command({ action: "motion", reduced: false });
     await command({ action: "motion", reduced: true, second: true });
     const pixelSample = await command({ action: "sample-progress-pixels" });
     const pacedSample = await beginSampling(2500);
@@ -776,7 +779,7 @@ async function checkPoll(mode, uninstaller, executable, child, before) {
 }
 
 async function launchInstalledClient(executable) {
-    const environment = { ...process.env };
+    const environment = { ...process.env, TASKBOARD_CHECK_WINDOW_MODE: "hidden" };
     delete environment.ELECTRON_RUN_AS_NODE;
     child = spawn(executable, ["--user-data-dir=" + profile], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env: environment });
     child.stdout.on("data", data => { childLogs += data; });
@@ -1555,11 +1558,16 @@ void (async () => {
     }
     async function input(target, action) {
         const session = target.webContents.debugger;
-        session.attach('1.3');
+        const needsAttach = !session.isAttached();
+        if (needsAttach) {
+            session.attach('1.3');
+        }
         try {
             await action((method, args) => session.sendCommand('Input.' + method, args));
         } finally {
-            session.detach();
+            if (needsAttach) {
+                session.detach();
+            }
         }
     }
     while (!await evaluate('window.taskboard?.bootstrap().then(frame => Boolean(frame.board) && !frame.loading)').catch(() => false)) {
@@ -1632,10 +1640,14 @@ void (async () => {
             }
             else if (command.action === 'motion') {
                 const session = target.webContents.debugger;
-                if (command.reduced) session.attach('1.3');
-                const features = command.reduced ? [{ name: 'prefers-reduced-motion', value: 'reduce' }] : [];
+                if (!session.isAttached()) {
+                    session.attach('1.3');
+                }
+                const features = [{
+                    name: 'prefers-reduced-motion',
+                    value: command.reduced ? 'reduce' : 'no-preference',
+                }];
                 await session.sendCommand('Emulation.setEmulatedMedia', { features });
-                if (!command.reduced) session.detach();
                 result = true;
             }
             else if (command.action === 'sample-progress') {
@@ -1676,8 +1688,6 @@ void (async () => {
                 result = true;
             }
             else if (command.action === 'click' || command.action === 'key') {
-                target.show();
-                target.focus();
                 const element = 'document.getElementById(' + JSON.stringify(command.elementId) + ')';
                 if (command.action === 'key') {
                     target.webContents.focus();
@@ -1837,7 +1847,6 @@ void (async () => {
                 result = true;
             }
             else if (command.action === 'capture') {
-                window.show();
                 await evaluate('document.querySelector("#board-draft textarea[name=request]").focus()');
                 const open = await evaluate('document.querySelector("#board-draft").hasAttribute("data-open")');
                 if (!open) {

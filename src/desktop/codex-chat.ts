@@ -5,7 +5,7 @@ import { responseLanguageInstructions } from "./board-agent-hooks.ts";
 import { trackActiveRun, trackProvider } from "./active-runs.ts";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { confirmExecutorTurn, findQueuedTurn } from "./codex-queued-turn.ts";
+import { confirmExecutorTurn, findQueuedTurn, missingCodexThread } from "./codex-queued-turn.ts";
 import type { RolloutEvidence, TurnReference } from "./codex-queued-turn.ts";
 import { CodexRoutingRetry, isRoutingDiscoveryFailure } from "./codex-routing-retry.ts";
 import { setTimeout as delay } from "node:timers/promises";
@@ -414,6 +414,61 @@ interface TurnNotification {
   tokenUsage?: { last?: { totalTokens?: number }; modelContextWindow?: number };
 }
 
+type DraftDiscussionTurn = {
+  prepare(threadId: string, clientId: string): Promise<void>;
+  accepted(clientId: string, turnId: string): Promise<void>;
+  settled(): void;
+};
+
+function parseTaskDiscussion(response: string, mode: "initial" | "handoff" | undefined,
+  tracksExpertPlan: boolean, draftDialogue = false, replyAt?: string, sentManagerQuestion?: boolean) {
+  const output = JSON.parse(response) as {
+    questions?: unknown; text?: unknown; awaitingAnswer?: unknown; awaitingOwnerAnswer?: unknown;
+    awaitingExpertPlan?: unknown; confirmsDraft?: unknown; dialogueAudience?: unknown;
+  } | null;
+  const owner = output?.awaitingOwnerAnswer;
+  if (owner !== undefined && typeof owner !== "boolean") {
+    throw new Error("Codex returned an invalid question audience.");
+  }
+  const audience = output?.dialogueAudience;
+  if (audience !== undefined && audience !== "owner" && audience !== "manager") {
+    throw new Error("Codex returned an invalid dialogue audience.");
+  }
+  const dialogueAudience = owner ? "owner" : audience ??
+    (sentManagerQuestion === undefined ? undefined :
+      sentManagerQuestion && (mode === "initial" || output?.awaitingAnswer === true) ? "manager" : "owner");
+  const planWait = output?.awaitingExpertPlan;
+  if (planWait !== undefined && (!tracksExpertPlan || typeof planWait !== "boolean" ||
+      (planWait && typeof owner !== "boolean"))) {
+    throw new Error("Codex returned an invalid expert plan wait.");
+  }
+  const expertPlanWait = planWait ? { awaitingExpertPlan: true } : {};
+  if (mode === "initial") {
+    if (typeof output?.questions !== "string") {
+      throw new Error("Codex returned an invalid draft discussion result.");
+    }
+    const text = output.questions.trim();
+    if ((owner || planWait) && !text) throw new Error("Codex did not provide the reason for waiting.");
+    return { text, awaitingAnswer: Boolean(text) || sentManagerQuestion === true, awaitingOwnerAnswer: owner,
+      dialogueAudience, ...expertPlanWait, commentary: [] };
+  }
+  if (typeof output?.text !== "string" || typeof output.awaitingAnswer !== "boolean" ||
+      ((owner || planWait) && (!output.awaitingAnswer || !output.text.trim())) ||
+      (mode === "handoff" && !output.text.trim()) ||
+      (draftDialogue && (typeof output.confirmsDraft !== "boolean" || (output.confirmsDraft && output.awaitingAnswer)))) {
+    throw new Error("Codex returned an invalid task discussion result.");
+  }
+  return {
+    text: output.text.trim(),
+    awaitingAnswer: output.awaitingAnswer,
+    awaitingOwnerAnswer: owner,
+    dialogueAudience,
+    ...expertPlanWait,
+    ...(draftDialogue ? { confirmsDraft: output.confirmsDraft === true } : {}),
+    ...(replyAt ? { at: replyAt } : {}),
+  };
+}
+
 export function boardTurnNeedsInterruptionNotice(turnStatus: string, goalStatus?: GoalStatus | "cleared") {
   return (turnStatus === "interrupted" && goalStatus !== "cleared") || turnStatus === "failed";
 }
@@ -422,7 +477,7 @@ export function replyToTask(
   profile: string, project: string, settings: ChatSettings, prompt: string, images: string[],
   onCommentary: (text: string) => void,
   runAction: RunAction,
-  imageDirectory: string, imageLimit: number,
+  imageDirectory: string | (() => Promise<string>), imageLimit: number,
   onTokenUsage?: UsageWriter,
   onControl?: (control: AgentControl) => void,
   signal?: AbortSignal,
@@ -434,6 +489,8 @@ export function replyToTask(
   draft = false,
   beforeStart?: () => void,
   discussionThread?: { id?: string; accepted: (threadId: string) => void },
+  draftTurn?: DraftDiscussionTurn,
+  readOnlyReplay = false,
 ) {
   const worklog = boardWorklog(project, "executor", taskId);
   const draftDialogue = draft && mode === undefined;
@@ -516,6 +573,7 @@ export function replyToTask(
     onActivity: mode === "initial" || !onActivity ? undefined : discussionActivity,
     beforeStart,
     taskDiscussion: true,
+    draftTurn,
     discussionThread,
     onTokenUsage, onControl, signal,
     imageDirectory: mode === "initial" ? undefined : imageDirectory, imageLimit,
@@ -545,7 +603,11 @@ export function replyToTask(
     },
   };
   // sendChat owns the board writer through preparation, this turn and saving the reply.
-  return withBoardMcp([worklogTool, githubReadTool, ...specialistTools], async (name, args) => {
+  const boardTools = readOnlyReplay
+    ? [githubReadTool, ...specialistTools.filter(tool => tool.name === "team_inbox")]
+    : [worklogTool, githubReadTool, ...specialistTools];
+  return withBoardMcp(boardTools, async (name, args) => {
+    if (!boardTools.some(tool => tool.name === name)) throw new Error("This discussion tool is unavailable.");
     if (Object.hasOwn(expertCommands, name)) {
       const mail = args as { to?: string; kind?: string } | undefined;
       const saved = await callCli(project,
@@ -561,51 +623,7 @@ export function replyToTask(
     if ("interrupted" in result) {
       return result;
     }
-    const output = JSON.parse(result.text) as {
-      questions?: unknown; text?: unknown; awaitingAnswer?: unknown; awaitingOwnerAnswer?: unknown;
-      awaitingExpertPlan?: unknown; confirmsDraft?: unknown; dialogueAudience?: unknown;
-    } | null;
-    const owner = output?.awaitingOwnerAnswer;
-    if (owner !== undefined && typeof owner !== "boolean") {
-      throw new Error("Codex returned an invalid question audience.");
-    }
-    const audience = output?.dialogueAudience;
-    if (audience !== undefined && audience !== "owner" && audience !== "manager") {
-      throw new Error("Codex returned an invalid dialogue audience.");
-    }
-    const dialogueAudience = owner ? "owner" : audience ??
-      (sentManagerQuestion && (mode === "initial" || output?.awaitingAnswer === true) ? "manager" : "owner");
-    const planWait = output?.awaitingExpertPlan;
-    if (planWait !== undefined && (!tracksExpertPlan || typeof planWait !== "boolean" ||
-        (planWait && typeof owner !== "boolean"))) {
-      throw new Error("Codex returned an invalid expert plan wait.");
-    }
-    const expertPlanWait = planWait ? { awaitingExpertPlan: true } : {};
-    if (mode === "initial") {
-      if (typeof output?.questions !== "string") {
-        throw new Error("Codex returned an invalid draft discussion result.");
-      }
-      const text = output.questions.trim();
-      if ((owner || planWait) && !text) throw new Error("Codex did not provide the reason for waiting.");
-      return { ...result, text, awaitingAnswer: Boolean(text) || sentManagerQuestion, awaitingOwnerAnswer: owner,
-        dialogueAudience, ...expertPlanWait, commentary: [] };
-    }
-    if (typeof output?.text !== "string" || typeof output.awaitingAnswer !== "boolean" ||
-        ((owner || planWait) && (!output.awaitingAnswer || !output.text.trim())) ||
-        (mode === "handoff" && !output.text.trim()) ||
-        (draftDialogue && (typeof output.confirmsDraft !== "boolean" || (output.confirmsDraft && output.awaitingAnswer)))) {
-      throw new Error("Codex returned an invalid task discussion result.");
-    }
-    return {
-      ...result,
-      text: output.text.trim(),
-      awaitingAnswer: output.awaitingAnswer,
-      awaitingOwnerAnswer: owner,
-      dialogueAudience,
-      ...expertPlanWait,
-      ...(draftDialogue ? { confirmsDraft: output.confirmsDraft === true } : {}),
-      ...(replyAt ? { at: replyAt } : {}),
-    };
+    return { ...result, ...parseTaskDiscussion(result.text, mode, tracksExpertPlan, draftDialogue, replyAt, sentManagerQuestion) };
   });
 }
 
@@ -991,7 +1009,81 @@ export function readManagerTurn(profile: string, project: string, reference: { t
     undefined, signal ? AbortSignal.any([signal, timeout]) : timeout, { providerTools: false });
 }
 
-export function readExecutorRecovery(profile: string, project: string, reference: TurnReference,
+export async function readDraftDiscussion(profile: string, project: string, reference: TurnReference,
+  mode: "initial" | "handoff", signal: AbortSignal, sentManagerQuestion: boolean) {
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
+  const turn = await withServer(profile, project, async ({ request }) => {
+    const find = () => findQueuedTurn(request, reference.threadId, { ...reference, requireCompletion: true });
+    let needsLoad = false;
+    const saved = await find().catch(error => {
+      if (!(error.cause instanceof CodexRpcRejection) || error.cause.message !== "thread not loaded") throw error;
+      needsLoad = true;
+      return undefined;
+    });
+    if (saved) return saved;
+    // A read-only view can omit a writer's in-flight start. Prove the dedicated
+    // thread is empty after obtaining the provider's exclusive writer.
+    const { thread } = await request<{ thread: { id: string; status?: { type: string } } }>(
+      "thread/resume", { threadId: reference.threadId, excludeTurns: true, permissions: ":read-only" });
+    if (thread.id !== reference.threadId || thread.status?.type !== "idle") {
+      throw new Error("Codex has not granted the saved discussion thread for verification.");
+    }
+    if (needsLoad) {
+      const loaded = await find();
+      if (loaded) return loaded;
+    }
+    const { data, nextCursor } = await request<{ data: unknown[]; nextCursor?: string | null }>("thread/turns/list", {
+      threadId: thread.id, sortDirection: "desc", limit: 1, itemsView: "full",
+    });
+    if (data.length || nextCursor) throw new Error("Codex has not confirmed the saved discussion request.");
+    return undefined;
+  }, undefined, deadline, { providerTools: false });
+  if (!turn) return { status: "not-started" as const };
+  return draftDiscussionOutcome(turn, mode, sentManagerQuestion);
+}
+
+export async function readLegacyDraftDiscussion(profile: string, project: string,
+  reference: { threadId: string; turnId: string }, mode: "initial" | "handoff", signal: AbortSignal, sentManagerQuestion: boolean) {
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
+  return withServer(profile, project, async ({ request }) => {
+    const find = () => findQueuedTurn(request, reference.threadId, { turnId: reference.turnId, requireCompletion: true });
+    let turn = await find().catch(() => undefined);
+    if (!turn) {
+      try {
+        const { thread } = await request<{ thread: { id: string } }>("thread/resume", {
+          threadId: reference.threadId, excludeTurns: true, permissions: ":read-only",
+        });
+        if (thread.id !== reference.threadId) throw new Error("Codex returned an unexpected thread ID.");
+      } catch (error) {
+        if (error instanceof CodexRpcRejection && missingCodexThread(error.message, reference.threadId)) {
+          return { status: "missing-history" as const };
+        }
+        throw error;
+      }
+      turn = await find();
+    }
+    return turn ? draftDiscussionOutcome(turn, mode, sentManagerQuestion) : { status: "pending" as const };
+  }, undefined, deadline, { providerTools: false });
+}
+
+function draftDiscussionOutcome(turn: NonNullable<Awaited<ReturnType<typeof findQueuedTurn>>>,
+  mode: "initial" | "handoff", sentManagerQuestion: boolean) {
+  if (turn.status === "inProgress") return { status: "pending" as const };
+  if (turn.status === "failed" || turn.status === "interrupted") {
+    return { status: "failed" as const, reason: turn.error?.message ?? "Codex did not complete the reply." };
+  }
+  if (turn.status !== "completed") return { status: "pending" as const };
+  try {
+    const text = turn.items.filter(item => item.type === "agentMessage" && item.phase !== "commentary")
+      .map(item => item.text).filter(Boolean).join("\n\n");
+    return { status: "completed" as const, answer: parseTaskDiscussion(text, mode, true, false, undefined,
+      mode === "initial" ? sentManagerQuestion : undefined) };
+  } catch (error) {
+    return { status: "failed" as const, reason: (error as Error).message };
+  }
+}
+
+export function readExecutorRecovery(profile: string, project: string, reference: TurnReference | { threadId: string },
   signal: AbortSignal, observeRollout: (evidence: RolloutEvidence) => void, allowCrashRecovery: boolean) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
   return withServer(profile, project,
@@ -1150,7 +1242,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
   settings?: ChatSettings | null; tools: object[]; instructions: string;
   onCommentary?: (text: string) => void; onTokenUsage?: UsageWriter;
   onActivity?: (items: RunActivity[]) => void;
-  onControl?: (control: AgentControl) => void; signal?: AbortSignal; imageDirectory?: string; imageLimit?: number;
+  onControl?: (control: AgentControl) => void; signal?: AbortSignal; imageDirectory?: string | (() => Promise<string>); imageLimit?: number;
   session?: BoardSession;
   reviewThread?: ReviewThread;
   reviewSkill?: { sessionId: string; select: (attempt: ReviewSkillAttempt, recovered: boolean) => void };
@@ -1167,6 +1259,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
   sharedBoardTurn?: boolean;
   taskDiscussion?: boolean;
   discussionThread?: { id?: string; accepted: (threadId: string) => void };
+  draftTurn?: DraftDiscussionTurn;
 }) {
   const { onCommentary, onTokenUsage, onControl, onActivity, signal, imageDirectory, imageLimit = 0, session } = options;
   const settings = session ? session.settings : options.settings;
@@ -1207,7 +1300,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
     const params = {
       ...(existing ? { threadId: existing, excludeTurns: true } : {
         // Native subagents fork from the provider's saved parent rollout.
-        ephemeral: !options.reviewThread && !options.discussionThread && !session?.keepThread &&
+        ephemeral: !options.draftTurn && !options.reviewThread && !options.discussionThread && !session?.keepThread &&
           !options.specialistDelegation && (!session || session.separateTurn === true),
         dynamicTools: options.tools,
         ...(session && !session.separateTurn ? { historyMode: "paginated" } : {}),
@@ -1482,12 +1575,15 @@ function reply(profile: string, project: string, prompt: string, images: string[
         if (reviewClientId) reviewThread?.saveTurn?.({ clientId: reviewClientId, skillAttempt });
         if (skillAttempt) options.reviewSkill?.select(skillAttempt, false);
         options.beforeStart?.();
+        const draftClientId = options.draftTurn && randomUUID();
+        if (draftClientId) await options.draftTurn?.prepare(thread.id, draftClientId);
+        signal?.throwIfAborted();
         const response = await request<{ turn: NonNullable<TurnNotification["turn"]> }>("turn/start", {
           threadId: thread.id, effort,
           ...(!research ? { sandboxPolicy: { type: "readOnly", networkAccess: false } } : {}),
           ...(options.finalAnswerSchema ? { outputSchema: options.finalAnswerSchema } : {}),
           ...(session?.messageId ? { clientUserMessageId: session.messageId } : {}),
-          ...(reviewClientId ? { clientUserMessageId: reviewClientId } : {}),
+          ...(reviewClientId || draftClientId ? { clientUserMessageId: reviewClientId ?? draftClientId } : {}),
           ...(options.worklog || session?.attachmentContext || projectRules ? { additionalContext: {
             ...(options.worklog ? { ai_taskboard_worklog: { value: worklogReminder, kind: "application" } } : {}),
             ...(projectRules ? { ai_taskboard_project_rules: { value: projectRules, kind: "application" } } : {}),
@@ -1498,6 +1594,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
           input: [{ type: "text", text: launchChange && launchChange.next !== session?.goal ? launchChange.next : prompt, text_elements: [] },
             ...images.map(image => session ? { type: "image", url: image } : { type: "localImage", path: image })],
         }, notify).catch(error => {
+          if (error instanceof CodexRpcRejection) options.draftTurn?.settled();
           if (session?.onTurnRejected && error instanceof CodexRpcRejection) {
             session.onTurnRejected();
           }
@@ -1507,6 +1604,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
           throw error;
         });
         turn = response.turn;
+        if (draftClientId) await options.draftTurn?.accepted(draftClientId, turn.id);
         options.discussionThread?.accepted(thread.id);
         const needsBudgetTurn = !notifiedTurn && turn.status === "inProgress";
         if (needsBudgetTurn) {
@@ -1636,6 +1734,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
         }
       }
       const goalStatus: GoalStatus | "cleared" | undefined = followingGoal ? currentGoal?.status ?? "cleared" : undefined;
+      if (["completed", "failed", "interrupted"].includes(turn.status)) options.draftTurn?.settled();
       const goalStopped = turn.status === "interrupted" && (goalStatus === "paused" || goalStatus === "cleared");
       if (boardTurnNeedsInterruptionNotice(turn.status, goalStatus)) {
         session?.onTurnInterrupted?.();
@@ -1653,8 +1752,8 @@ function reply(profile: string, project: string, prompt: string, images: string[
       const hasManagerImages = [...activity.values()].some(item => item.generatedImage);
       if (!text && !generated.size && !hasManagerImages && goalStatus === undefined) throw new Error("Codex returned no message.");
       signal?.throwIfAborted();
-      const attachmentSources = imageDirectory === undefined ? [] :
-        await saveChatImages([...generated.values()], imageDirectory, imageLimit);
+      const attachmentSources = !imageDirectory || !generated.size ? [] :
+        await saveChatImages([...generated.values()], typeof imageDirectory === "string" ? imageDirectory : await imageDirectory(), imageLimit);
       const run = onActivity && !reviewer
         ? runLog(new Map([...activity].filter(([, item]) => item.phase !== "final_answer")), 96_000)
         : [];

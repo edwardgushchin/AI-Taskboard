@@ -37,7 +37,7 @@ let window;
 let checks = 0;
 if (!multiBoardCheck) app.whenReady().then(async () => {
   window = new BrowserWindow({ width: 1380, height: 900, show: false,
-    webPreferences: { sandbox: true, contextIsolation: true, backgroundThrottling: false } });
+    webPreferences: { sandbox: true, contextIsolation: true, backgroundThrottling: false, offscreen: true } });
   window.webContents.on("console-message", event => { if (event.level === "error") console.error(event.message); });
   const html = read("index.html").replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, "")
     .replace(/<link\b[^>]*>/g, "").replace(/<meta http-equiv="Content-Security-Policy"[^>]*>/, "");
@@ -166,6 +166,58 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     await check(`!!body.querySelector('form button[type=submit]')`, "Retry produces the normal acceptance form");
     assert.equal(window.isVisible(), false);
     console.log("Hidden review loading Chromium checks passed: " + checks);
+    return;
+  }
+  if (process.argv.includes("--review-stage-pause")) {
+    window.setContentSize(1380, 900);
+    await evaluate(`
+      const pausedId = 'T-0416';
+      const stageTitle = 'Проверить фильтр диалога';
+      const retryCalls = [];
+      const reviewCard = task(pausedId, 'Скрыть вопросы менеджеру в «Диалоге»', {
+        status: 'review',
+        revision: 29,
+        reviewTargetHead: 'a'.repeat(40),
+        reviewStagePause: {
+          targetHead: 'a'.repeat(40),
+          missingStages: [{ key: 'review-dialog-filter', title: stageTitle }],
+        },
+      });
+      fixture.board.settings.reviewMode = 'reviewer';
+      fixture.board.tasks = [reviewCard];
+      api.command = async (action, id) => {
+        if (action === 'show' && id === pausedId) return { ok: true, data: structuredClone(reviewCard) };
+        throw Error('Unexpected command ' + action);
+      };
+      api.retryReview = async id => {
+        retryCalls.push(id);
+        fixture.reviewingTasks = { [id]: 'reviewer' };
+        push();
+      };
+      const pauseStatus = () => findCard(pausedId)?.querySelector('.task-run-status');
+      const retryButton = () => byId('task-agent-run')?.querySelector('button');
+      const showsPause = () => lane('review').contains(findCard(pausedId)) &&
+        pauseStatus().textContent.includes(t('ui.review_waiting_for_stages', { stages: stageTitle })) &&
+        !pauseStatus().hidden;
+      push();
+      settle();
+    `);
+    assert.equal(window.isVisible(), false);
+    await check(`innerWidth === 1380 && innerHeight === 900 && showsPause()`, "The review lane shows the missing-stage title");
+    if (keepArtifacts) await capture("review-stage-pause.png");
+    for (const head of ["b", "c"]) {
+      await evaluate(`reviewCard.reviewTargetHead = ${JSON.stringify(head.repeat(40))}; push(); settle()`);
+      await check(`showsPause() && retryCalls.length === 0`, "A target-only refresh leaves the card paused");
+    }
+    if (keepArtifacts) await capture("review-stage-pause-after-head.png");
+    await evaluate(`findCard(pausedId).click(); waitFor(() => sheet.open && taskInSheet?.id === pausedId)`);
+    await check(`retryButton()?.textContent === t('ui.retry_review')`, "The open card offers an explicit retry");
+    await evaluate(`retryButton().click(); settle()`);
+    await check(`retryCalls.length === 1 && retryCalls[0] === pausedId && sheet.open &&
+      pauseStatus().querySelector('.agent-spinner')?.getAttribute('aria-label') === t('ui.reviewer_is_reviewing_d6afb5da')`,
+    "Explicit retry calls the board once and displays the active reviewer");
+    assert.equal(window.isVisible(), false);
+    console.log("Hidden review stage pause Chromium checks passed: " + checks);
     return;
   }
   if (process.argv.includes("--card-movement-only")) {
@@ -306,8 +358,6 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
         }
       }
     }
-    window.show();
-    window.focus();
     window.webContents.focus();
     window.webContents.sendInputEvent({ type: "keyDown", keyCode: "Tab" });
     window.webContents.sendInputEvent({ type: "keyUp", keyCode: "Tab" });

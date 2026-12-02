@@ -81,10 +81,21 @@ export class TokenUsageQueue {
 
   enqueue(project: string, task: string, report: TokenUsageReport): Promise<void> {
     const path = join(this.directory, randomUUID() + ".json");
-    const entry = { project, task, report };
-    mkdirSync(this.directory, { recursive: true });
-    // Persist before spawning: success with a lost reply can be replayed by ID and sequence.
-    writeJson(path, entry);
+    return this.stageTask(path, { project, task, report }, 0);
+  }
+
+  private async stageTask(path: string, entry: PendingReport, attempt: number): Promise<void> {
+    try {
+      mkdirSync(this.directory, { recursive: true });
+      // Persist before spawning: success with a lost reply can be replayed by ID and sequence.
+      writeJson(path, entry);
+    } catch (error) {
+      console.warn("Could not journal task token usage for %s (%s).",
+        entry.task, (error as NodeJS.ErrnoException).code ?? "UNKNOWN");
+      const delay = this.delays[attempt];
+      if (delay !== undefined) setTimeout(() => void this.stageTask(path, entry, attempt + 1), delay).unref();
+      return;
+    }
     return this.send(path, entry, 0);
   }
 
@@ -108,8 +119,8 @@ export class TokenUsageQueue {
       writeJson(path, entry);
       const changed = recordCodexDailyUsage(entry.project, entry.budgetRole!, entry.report, entry.task, this.budgetProfile,
         entry.budgetDeliveryTime);
-      removeFile(path);
       this.budgetWrites.delete(path);
+      this.removeDelivered(path);
       if (changed || attempt) this.budgetChanged?.(entry.project);
     } catch (error) {
       console.warn("Could not save the board Codex budget (%s).", (error as NodeJS.ErrnoException).code ?? "UNKNOWN");
@@ -121,23 +132,34 @@ export class TokenUsageQueue {
 
   private send(path: string, entry: PendingReport, attempt: number): Promise<void> {
     this.tail = this.tail.then(async () => {
-      const result = await callCli(entry.project, ["token-usage", entry.task!, "--compact"], entry.report);
+      const result = await callCli(entry.project, ["token-usage", entry.task!, "--compact"], entry.report, { retryBusy: false });
       if (result.ok) {
-        removeFile(path);
+        this.removeDelivered(path);
         this.taskUsageSaved?.(entry.project);
         return;
       }
       const failure = pendingFailure(result.error);
-      writeJson(path, { ...entry, failure });
       console.warn("Task token usage deferred for %s (%s).", entry.task, failure.code);
       const delay = this.delays[attempt];
       if (delay !== undefined && retryable.has(failure.code)) {
         setTimeout(() => void this.send(path, entry, attempt + 1), delay).unref();
       }
+      // The report is already durable. A failed diagnostic update cannot cancel delivery.
+      writeJson(path, { ...entry, failure });
     }).catch(error => {
       console.warn("Could not process a pending token usage report for %s (%s).",
         entry.task, (error as NodeJS.ErrnoException).code ?? "UNKNOWN");
     });
     return this.tail;
+  }
+
+  private removeDelivered(path: string, attempt = 0): void {
+    try {
+      removeFile(path);
+    } catch (error) {
+      console.warn("Could not remove a delivered token usage report (%s).", (error as NodeJS.ErrnoException).code ?? "UNKNOWN");
+      const delay = this.delays[attempt];
+      if (delay !== undefined) setTimeout(() => this.removeDelivered(path, attempt + 1), delay).unref();
+    }
   }
 }

@@ -487,7 +487,6 @@ async function openAttachments(window) {
   await until(() => globalThis.managerRecoveryCheck.openedFile === docxPath, "verified DOCX path passed to shell");
 }
 async function capture(window, name) {
-  window.show();
   await evaluate(window, `(async () => {
     const resize = document.querySelector("#board-draft .board-chat-resize");
     for (let i = 0; i < 5; i++) {
@@ -611,8 +610,7 @@ void app.whenReady().then(async () => {
           return snapshot.history.length === 1 && snapshot.history[0].finals.length === 1 &&
             snapshot.dom.runs.some(row => row.content.includes(reconciled));
         }, "one persisted answer mounted in each window");
-        view.show();
-        view.focus();
+        view.webContents.focus();
         await until(async () => {
           const visible = await text(view);
           return visible.split(messages.overload).length === 2 && visible.split(reconciled).length === 2;

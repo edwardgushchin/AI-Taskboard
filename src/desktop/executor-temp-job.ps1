@@ -145,12 +145,13 @@ public static class ExecutorTempJob
         return @"Global\AI-Taskboard-Executor-" + token;
     }
 
-    public static bool JobIsGone(string token)
+    public static string JobState(string token)
     {
         const uint jobObjectQuery = 4;
         const int fileNotFound = 2;
         using (SafeFileHandle job = OpenJobObject(jobObjectQuery, false, JobName(token))) {
-            return job.IsInvalid && Marshal.GetLastWin32Error() == fileNotFound;
+            if (!job.IsInvalid) return "present";
+            return Marshal.GetLastWin32Error() == fileNotFound ? "gone" : "unverified";
         }
     }
 
@@ -285,8 +286,10 @@ public static class ExecutorTempJob
     $compiling = $false
     if ($probe) {
         while ($null -ne ($line = [Console]::ReadLine())) {
-            if ($line -cmatch '^[0-9a-f-]{36}$' -and [ExecutorTempJob]::JobIsGone($line)) {
-                [Console]::WriteLine($line)
+            if ($line -cmatch '^[0-9a-f-]{36}$') {
+                $state = [ExecutorTempJob]::JobState($line)
+                if ($state -eq 'gone') { [Console]::WriteLine($line) }
+                elseif ($state -eq 'present') { [Console]::WriteLine('present ' + $line) }
             }
         }
         exit 0
