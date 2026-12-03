@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rm, statfs, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rm, statfs, unlink } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, parse, resolve } from "node:path";
@@ -318,7 +318,27 @@ async function cleanupExecutorTemp(path: string, retryDelay = cleanupRetryDelay,
   }
 }
 
-export async function recoverExecutorTempsOnStartup(report: string, roots = executorTempRoots()) {
+let startupRegistration: Promise<string[]> | undefined;
+
+export async function recoverExecutorTempsOnStartup(report: string, currentRoots = executorTempRoots()) {
+  const storage = import("../cli/storage.ts");
+  const registration = startupRegistration = (async () => {
+    let saved: { roots?: unknown } | undefined;
+    try { saved = JSON.parse(await readFile(report, "utf8")); }
+    catch (error) { if (errorCode(error) !== "ENOENT") warn("inventory read failed", report, error); }
+    const previous = Array.isArray(saved?.roots)
+      ? saved.roots.filter((root): root is string => typeof root === "string" && isAbsolute(root)) : [];
+    const roots = [...new Set([...currentRoots, ...previous])];
+    try {
+      if (roots.length !== previous.length || roots.some((root, index) => root !== previous[index])) {
+        await mkdir(dirname(report), { recursive: true });
+        (await storage).writeJson(report, { ...saved, roots });
+      }
+    } catch (error) { warn("inventory roots could not be saved", report, error); }
+    return roots;
+  })();
+  const roots = await registration;
+  const { writeJson } = await storage;
   const { retained, candidates } = await discoverExecutorTemps(roots);
   const removed: string[] = [];
   let jobQueryError: string | undefined;
@@ -330,9 +350,9 @@ export async function recoverExecutorTempsOnStartup(report: string, roots = exec
     try {
       await mkdir(dirname(report), { recursive: true });
       const reasons = { ...retained, ...result.waitingReasons };
-      await writeFile(report, JSON.stringify({ time: new Date().toISOString(),
+      writeJson(report, { time: new Date().toISOString(), roots,
         inventory: Object.keys(reasons), reasons, removed, retry: result.retry,
-        pending: result.pending, jobQueryError }, null, 2) + "\n");
+        pending: result.pending, jobQueryError });
     } catch (error) {
       warn("inventory report failed", report, error);
     }
@@ -350,6 +370,8 @@ function windowsArgument(value: string) {
 }
 
 export async function createExecutorTemp(root = tmpdir()) {
+  // Record the current root before any new run can leave files there.
+  await startupRegistration;
   const directory = await realpath(root);
   const path = await mkdtemp(join(directory, prefix)).catch(error => { throw executorSpaceError(error, directory); });
   const token = randomUUID();

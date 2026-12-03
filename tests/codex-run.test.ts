@@ -108,6 +108,36 @@ test("Windows executor temp cleans a proven early CreateProcess failure normally
   }
 });
 
+test("Windows startup recovers verified executor scratch from the previous TEMP root", {
+  skip: process.platform !== "win32", timeout: 90_000,
+}, async t => {
+  const profile = realpathSync(mkdtempSync(join(tmpdir(), "taskboard-executor-root-change-")));
+  t.after(() => rm(profile, { recursive: true, force: true, maxRetries: 5 }));
+  const roots = [join(profile, "first-temp"), join(profile, "second-temp")];
+  for (const root of roots) mkdirSync(root);
+  const report = join(profile, "inventory.json");
+  const unowned = mkdtempSync(join(roots[0], "ai-taskboard-executor-temp-"));
+  writeFileSync(join(unowned, "sentinel"), "keep");
+
+  for (let cycle = 0; cycle < roots.length; cycle++) {
+    const previous = roots[cycle];
+    const current = roots[1 - cycle];
+    await recoverExecutorTempsOnStartup(report, [previous]);
+    const temp = await createExecutorTemp(previous);
+    const child = await temp.start(join(profile, "missing-codex.exe"), [], profile, process.env);
+    child.stdout.resume();
+    child.stderr.resume();
+    assert.equal((await once(child, "close"))[0], 1);
+    assert.match(await temp.startupFailure() ?? "", /CreateProcess, Win32 error 2/);
+
+    await recoverExecutorTempsOnStartup(report, [current]);
+    assert.equal(existsSync(temp.path), false);
+    assert.equal(existsSync(temp.path + ".owner"), false);
+    assert.equal(existsSync(temp.path + ".stop"), false);
+    assert.equal(readFileSync(join(unowned, "sentinel"), "utf8"), "keep");
+  }
+});
+
 test("Windows executor temp diagnoses compiler ENOSPC on the host TEMP volume", {
   skip: process.platform !== "win32", timeout: 90_000,
 }, async t => {
