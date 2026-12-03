@@ -24,6 +24,8 @@ const preflightLimit = process.argv.includes("--preflight-limit");
 const approvalOnly = process.argv.includes("--approval-only");
 const handoffOnly = process.argv.includes("--handoff-only");
 const handoffBaseline = process.argv.includes("--expect-handoff-gap");
+const dialogueOrder = process.argv.includes("--dialogue-order");
+const dialogueBaseline = process.argv.includes("--expect-dialogue-order-gap");
 const planOnly = process.argv.includes("--plan-only");
 const planPrimaryOnly = process.argv.includes("--plan-primary-only");
 const planBaseline = process.argv.includes("--expect-plan-gap");
@@ -31,15 +33,22 @@ const planQuestionBaseline = process.argv.includes("--expect-plan-question-gap")
 const crashOnly = process.argv.includes("--crash-recovery-only");
 const missingHistoryOnly = process.argv.includes("--missing-history-only");
 const recoveryOnly = process.argv.includes("--recovery-only");
-const defaultRun = !live && !creationOnly && !revisionOnly && !approvalOnly && !handoffOnly && !planOnly;
+const defaultRun = !live && !creationOnly && !revisionOnly && !approvalOnly && !handoffOnly && !planOnly && !dialogueOrder;
 const wideViewport = defaultRun || planOnly || preflightLimit || handoffOnly;
 // Recovery restores the board several times and materializes the fixture through
 // real CLI calls. Keep the per-transition deadlines inside the outer watchdog.
 const timeout = clarificationComparison ? 1200000 : recoveryOnly ? 720000 : planOnly || defaultRun ? 480000 : 240000;
-const { scratch, artifacts } = await electronCheck(import.meta.url, "draft-discussion", timeout,
-  live || creationOnly || revisionOnly || preflightLimit || handoffOnly || planPrimaryOnly || planBaseline || planQuestionBaseline || crashOnly || missingHistoryOnly
-    ? [[]] : defaultRun ? [["--first-pass"], ["--restart"], ["--legacy-restart"], ["--close-recovery"]]
-      : [["--first-pass"], ["--restart"]]);
+const singlePass = live || creationOnly || revisionOnly || preflightLimit || handoffOnly || planPrimaryOnly ||
+  planBaseline || planQuestionBaseline || crashOnly || missingHistoryOnly;
+let passes = [["--first-pass"], ["--restart"]];
+if (dialogueOrder) {
+  if (dialogueBaseline) passes = [[]];
+} else if (singlePass) {
+  passes = [[]];
+} else if (defaultRun) {
+  passes.push(["--legacy-restart"], ["--close-recovery"]);
+}
+const { scratch, artifacts } = await electronCheck(import.meta.url, "draft-discussion", timeout, passes);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog, ipcMain } = require("electron");
 const closeRecovery = process.argv.includes("--close-recovery");
@@ -49,7 +58,7 @@ const restart = process.argv.includes("--restart") || closeRecovery || legacyRes
 const project = join(scratch, legacyRestart ? "legacy-board" : "board");
 const manual = join(scratch, "personal");
 const profile = join(scratch, legacyPeer ? "peer-profile" : legacyRestart ? "legacy-profile" : "profile");
-const evidence = join(approvalOnly || planOnly ? scratch : artifacts, "draft-discussion.json");
+const evidence = join(approvalOnly || planOnly || dialogueOrder ? scratch : artifacts, "draft-discussion.json");
 const cliPath = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
 const cli = (args, input, root = project, error, { nodeArgs = [], env } = {}) => {
   const result = spawnSync(process.env.TASKBOARD_CHECK_NODE, [
@@ -214,6 +223,7 @@ const neutralReply = "Здесь можно обсуждать постанов�
 const legacyTitle = "Черновик с подтверждением в старом формате";
 let releaseLegacyNeutral;
 const handoffTurns = new Map();
+let dialogueWrite;
 const historyGates = new Map();
 const planGates = new Map();
 const planWait = "Жду, пока менеджер пересмотрит экспертный план.";
@@ -243,6 +253,7 @@ const askPlanManager = async (mcp, question) => {
   assert.equal(payload.result?.isError, false, payload.result?.content?.[0]?.text);
   const saved = JSON.parse(payload.result.content[0].text);
   assert.ok(saved.ok && Number.isInteger(saved.data.sequence), "Expected a saved team question");
+  return saved.data.sequence;
 };
 globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images, _commentary, action, _scratch,
   _limit, _usage, onControl, _signal, id, _activity, mode, mcp, draftTurn, boardTools, beforeStart) => {
@@ -370,9 +381,9 @@ globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images,
     }
     return { text: JSON.stringify({ questions: "", awaitingOwnerAnswer: false }) };
   }
-  if (handoffOnly) {
+  if (handoffOnly || dialogueOrder) {
     const finish = Promise.withResolvers();
-    const turn = { finish, mode, request, activity: _activity };
+    const turn = { finish, mode, request, activity: _activity, mcp, context };
     handoffTurns.set(id, turn);
     onControl({ interrupt: async () => finish.resolve({ interrupted: true }) });
     return finish.promise;
@@ -563,7 +574,7 @@ try {
       "globalThis.draftFixtureReply(profile, project, settings, prompt, images, options.onCommentary, runAction, options.imageDirectory, imageLimit, onTokenUsage, onControl, signal, taskId, options.onActivity, mode, { config, env }, draftTurn, boardTools.map(tool => tool.name), options.beforeStart)")));
     source = source.replace(chatUrl.href, pathToFileURL(chatEntry).href);
   }
-  if (handoffOnly || planOnly || defaultRun || preflightLimit) {
+  if (handoffOnly || planOnly || defaultRun || preflightLimit || dialogueOrder) {
     // The deterministic provider is independent of the installed Codex account's quota.
     const readLimits = 'readCodexLimits(app.getPath("userData"))';
     assert.equal(source.split(readLimits).length, 2);
@@ -619,7 +630,7 @@ try {
         return checkingDraftDiscussions;
       };`;
   }
-  if (handoffOnly || preflightLimit) {
+  if (handoffOnly || preflightLimit || dialogueOrder) {
     source += `
       globalThis.handoffApp = {
         quota: updateQuota,
@@ -627,6 +638,19 @@ try {
         closeProject: project => confirmProjectClose(undefined, [{ project }]),
       };
     `;
+  }
+  if (dialogueOrder) {
+    const writeReply = 'const result = await callCli<Task>(project, ["chat", id], {\n      ...answer,';
+    assert.equal(source.split(writeReply).length, 2);
+    globalThis.dialogueWrite = id => dialogueWrite?.id === id ? dialogueWrite : undefined;
+    source = source.replace(writeReply, `const gate = globalThis.dialogueWrite(id);
+    if (gate) {
+      gate.waiting = true;
+      await gate.release.promise;
+    }
+    const result = gate?.failure ? cliFailure("INTERNAL", gate.failure) :
+      await callCli<Task>(project, ["chat", id], {
+      ...answer,`);
   }
   const entry = join(scratch, legacyPeer ? "peer-main.mjs" : "main-under-test.mjs");
   writeFileSync(entry, compile(source));
@@ -866,11 +890,21 @@ try {
     const image = await window.webContents.capturePage(undefined, { stayHidden: true });
     assertHidden(window);
     assert.deepEqual(window.getContentSize(), viewport);
-    if (wideViewport) {
+    if (wideViewport || dialogueOrder) {
       assert.deepEqual(image.getSize(), { width: viewport[0], height: viewport[1] });
     }
     writeFileSync(join(artifacts, name), image.toPNG());
   };
+  if (dialogueOrder) {
+    const { verifyDraftDialogueOrder } = await import("./draft-dialogue-order-check.mjs");
+    await verifyDraftDialogueOrder({
+      artifacts, askManager: askPlanManager, baseline: dialogueBaseline, capture, check, cli, display, evaluate,
+      evidence, handoffTurns, messages,
+      openWrite: gate => { dialogueWrite = gate; }, project, reopen, report, restart, settings,
+      show, staging, until, viewport, window,
+    });
+    return;
+  }
   const questions = card => card.history.flatMap((event, index) =>
     event.messageKind === "question" && event.expertMessage?.to === "manager" ? [index + 1] : []);
   const verifyCrashedDrafts = async () => {

@@ -320,8 +320,10 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
     if (recoveredLegacy && (legacy.revised || draftRevision < task.revision)) {
       return store.save(resumeLegacyDraft(task, legacy.first));
     }
-    if (draftRevision < task.revision) {
-      // Discard the answer and requeue under the same board lock.
+    const managerAnsweredDuringInitialReview = managerReply === undefined && pendingManagerReply !== undefined &&
+      input.awaitingAnswer === false;
+    if (draftRevision < task.revision || managerAnsweredDuringInitialReview) {
+      // Let the queued turn explain the new decision before publishing readiness.
       return store.save(record({
         ...task, draftConfirmed: false, draftDiscussion: {
           phase: "queued", managerReply: pendingManagerReply, readOnlyReplay: state?.readOnlyReplay,
@@ -391,17 +393,22 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
     queuedDuringReply = onlyQueuedMessages && typeof input.revision === "number" &&
       task.revision === input.revision + newerPending.length;
   }
-  if (!queuedDuringReply) {
+  const ordinaryDraftReply = !draftDiscussion && actor === "agent" && task.status === "draft";
+  const replyRevision = ordinaryDraftReply && input.revision !== undefined
+    ? number(input.revision, "revision") : undefined;
+  const staleDraftReply = replyRevision !== undefined && replyRevision < task.revision && !queuedDuringReply;
+  if (!queuedDuringReply && !staleDraftReply) {
     const revisableDraftReply = !draftDiscussion && actor === "agent" && task.status === "draft" && input.awaitingAnswer === false;
     requireRevision(task, draftRevision ?? input.revision, draftDiscussion || revisableDraftReply || awaitingExpertPlan === true);
   }
-  if (awaitingExpertPlan && !task.expertPlanReview) {
+  if (awaitingExpertPlan && !staleDraftReply && !task.expertPlanReview) {
     throw new TaskboardError("CHAT_CHANGED", "The expert plan no longer awaits reassessment.");
   }
   const requiresChoice = managerReply !== undefined && task.history[managerReply - 1].draftDependencyRequiresChoice;
   const awaitingAnswer = requiresChoice ? true : input.awaitingAnswer;
   const waitsForOwner = requiresChoice ? true : awaitingOwnerAnswer;
   const savedAudience = waitsForOwner ? "owner" : dialogueAudience;
+  const preserveOwnerQuestion = draftDiscussion && task.awaitingOwnerAnswer === true;
   const draftReply = actor === "agent" && task.status === "draft" && typeof awaitingAnswer === "boolean";
   const confirmsDraft = awaitingAnswer === false && (draftDiscussion || input.confirmsDraft === true);
   const usage = actor === "agent" && input.usage !== undefined ? object(input.usage) : undefined;
@@ -435,16 +442,18 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
         current.draftDiscussion = undefined;
       }
     }
-    if (typeof awaitingAnswer === "boolean") {
-      current.awaitingAnswer = awaitingAnswer;
-      current.awaitingOwnerAnswer = waitsForOwner;
+    if (typeof awaitingAnswer === "boolean" && (!staleDraftReply || waitsForOwner)) {
+      current.awaitingAnswer = awaitingAnswer || preserveOwnerQuestion;
+      current.awaitingOwnerAnswer = preserveOwnerQuestion || waitsForOwner;
     }
-    if (draftReply) {
+    // A completed dialogue reply belongs to its owner message. Its verdict
+    // about readiness belongs to the brief it reviewed.
+    if (draftReply && !staleDraftReply) {
       if (current.expertPlanReview && (awaitingExpertPlan || current.expertPlanReview.awaitingDraftDiscussion)) {
         current.expertPlanReview = { ...current.expertPlanReview, awaitingDraftDiscussion: awaitingExpertPlan };
       }
-      current.draftConfirmed = confirmsDraft || (!draftDiscussion && awaitingAnswer === false &&
-        current.draftConfirmed === true);
+      current.draftConfirmed = !preserveOwnerQuestion && (confirmsDraft || (!draftDiscussion && awaitingAnswer === false &&
+        current.draftConfirmed === true));
       if (draftDiscussion) {
         current.draftDiscussion = pendingManagerReply === managerReply
           ? undefined : { phase: "queued", managerReply: pendingManagerReply };
@@ -454,6 +463,9 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
           current.draftDiscussion?.phase !== "recovering") {
         current.draftDiscussion = undefined;
       }
+    }
+    if (preserveOwnerQuestion && managerReply === undefined && awaitingAnswer === false) {
+      return store.save(record(current, "draft-discussion-settled", actor));
     }
     const updated = record(current, "chat", actor, task.status, message);
     const event = updated.history.at(-1)!;

@@ -2290,11 +2290,30 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
     signal.throwIfAborted();
     const emptyDraftReply = automatic && managerReply === undefined && !answer.text;
     const waitingForManager = "awaitingAnswer" in answer && answer.awaitingAnswer === true;
+    const replyText = replyTarget.reviewConfirmation ??
+      (emptyDraftReply ? draftDiscussionReplyText(answer.text, waitingForManager) : answer.text);
+    // Team mail can be available in a normal turn. Publish only the validated
+    // owner reply, with the same text and first-event time used by storage.
+    if (inspectDraft && !automatic && "dialogueAudience" in answer && answer.dialogueAudience === "owner" &&
+        replyText && "at" in answer && typeof answer.at === "string") {
+      const items = discussionActivityByTask.get(key) ?? [];
+      publishDiscussionActivity(project, id, [
+        ...items.filter(item => item.phase !== "final_answer"),
+        {
+          id: "discussion-reply",
+          type: "agentMessage",
+          title: "",
+          text: replyText,
+          at: answer.at,
+          status: "completed",
+          phase: "final_answer",
+        },
+      ]);
+    }
     const result = await callCli<Task>(project, ["chat", id], {
       ...answer,
       ...(replyTarget.reviewConfirmation ? { dialogueAudience: "owner" } : {}),
-      text: replyTarget.reviewConfirmation ??
-        (emptyDraftReply ? draftDiscussionReplyText(answer.text, waitingForManager) : answer.text),
+      text: replyText,
       actor: "agent", model, effort, replyTo: replyTarget.index, durationMs: Math.round(performance.now() - replyStarted),
       ...(ownerDiscussion ? { queueUnsteered: true } : {}),
       ...(inspectDraft ? { revision: replyTarget.revision } : {}),
