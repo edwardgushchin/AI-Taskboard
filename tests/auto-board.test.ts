@@ -43,7 +43,7 @@ function fixture(mode = "human") {
   let noticeError: string | undefined, blockError: string | undefined;
   const launchRequests: string[] = [];
   const blockReasons: string[] = [];
-  let milestonesError: string | undefined;
+  let milestonesError: string | undefined, listError: string | undefined;
   let budgetWaiting = false;
   const fail = (code: string) => ({ ok: false, error: { code, message: code } });
   const runtime = runInNewContext(stripTypeScriptTypes(code) + "\n({scheduleAutoBoard, autoBoards})", {
@@ -98,6 +98,7 @@ function fixture(mode = "human") {
       calls.push(args);
       const task = board.tasks.find((task: any) => task.id === args[1]);
       if (args[0] === "list") {
+        if (listError) { const error = listError; listError = undefined; return fail(error); }
         for (const task of board.tasks) task.unfinishedDependencies = (task.dependencies ?? []).filter((id: string) =>
           board.tasks.find((task: any) => task.id === id)?.status !== "done");
         return { ok: true, data: structuredClone(board) };
@@ -167,6 +168,7 @@ function fixture(mode = "human") {
   return { board, watch, slots, queued, launches, accepted, reviews, notices, calls, errors, tick, add, finish, managers, dialogues,
     launchRequests, blockReasons, failBlock: (code: string) => { blockError = code; },
     failNotice: (code: string) => { noticeError = code; },
+    failList: (code: string) => { listError = code; },
     setMilestonesError: (code?: string) => { milestonesError = code; },
     expireMilestones: () => { runtime.autoBoards.get(watch).milestonesAt = 0; },
     integrationAttempts: () => runtime.autoBoards.get(watch)?.integrations.size ?? 0,
@@ -178,6 +180,20 @@ function fixture(mode = "human") {
     retryReviewerReadAt: (time?: number) => { reviewerReadRetryAt = time; },
     failLaunch: (code: string) => { launchError = code; } };
 }
+
+test("a busy board snapshot defers dispatch without reporting a review failure", async () => {
+  const f = fixture();
+  f.add("T-0001");
+  f.failList("BOARD_BUSY");
+  await f.tick();
+  assert.deepEqual(f.errors, []);
+  assert.deepEqual(f.launches, []);
+  await f.tick();
+  assert.deepEqual(f.launches, ["T-0001"]);
+  f.failList("BOARD_CORRUPT");
+  await f.tick();
+  assert.deepEqual(f.errors, ["BOARD_CORRUPT"]);
+});
 
 test("review-return-launch-recovery preserves a failed return while the board cannot record it", async () => {
   const f = fixture();

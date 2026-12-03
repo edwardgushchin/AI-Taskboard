@@ -2529,7 +2529,10 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
     for (;;) {
       if (quotaWait || closingProjects.has(project) || subscriptions.get(project) !== watch) return;
       const current = await callCli<Board>(project, ["list", "--compact"]);
-      if (!current.ok) { failed(current.error.message); return; }
+      if (!current.ok) {
+        if (current.error.code !== "BOARD_BUSY") failed(current.error.message);
+        return;
+      }
       const board = current.data;
       if (quotaWait || isManual(board.settings) || boardBudgetFailure(project, board.settings)) return;
       const launchKey = (task: Board["tasks"][number]) => task.id + ":" + task.revision;
