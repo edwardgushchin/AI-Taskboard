@@ -899,7 +899,7 @@ try {
     const { verifyDraftDialogueOrder } = await import("./draft-dialogue-order-check.mjs");
     await verifyDraftDialogueOrder({
       artifacts, askManager: askPlanManager, baseline: dialogueBaseline, capture, check, cli, display, evaluate,
-      evidence, handoffTurns, idle: () => globalThis.handoffApp.isIdle(project), messages,
+      evidence, handoffTurns, messages,
       openWrite: gate => { dialogueWrite = gate; }, project, reopen, report, restart, settings,
       show, staging, until, viewport, window,
     });

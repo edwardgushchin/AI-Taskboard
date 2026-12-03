@@ -48,7 +48,7 @@ function evidenceSources() {
 }
 
 export async function verifyDraftDialogueOrder({
-  artifacts, askManager, baseline, capture, check, cli, display, evaluate, evidence, handoffTurns, idle, messages,
+  artifacts, askManager, baseline, capture, check, cli, display, evaluate, evidence, handoffTurns, messages,
   openWrite, project, reopen, report, restart, settings, show, staging, until, viewport, window,
 }) {
   assert.equal(process.platform, "win32");
@@ -94,11 +94,27 @@ export async function verifyDraftDialogueOrder({
     check(label + ": поле ввода в кадре, над ним " +
       (state.beforeInput.length ? state.beforeInput.join(" / ") : "нет служебного текста") + ".");
   };
-  const released = id => until(async () =>
-    idle() && !runtimeEntries(project).some(entry => entry.task === id) &&
-      await evaluate(`window.taskboard.bootstrap().then(state =>
-        !state.replyingTasks?.includes(${JSON.stringify(id)}) &&
-        !Object.hasOwn(state.discussionActivity ?? {}, ${JSON.stringify(id)}))`), "discussion released " + id);
+  const released = async id => {
+    const activity = () => evaluate(`window.taskboard.bootstrap().then(state => ({
+      replying: state.replyingTasks?.includes(${JSON.stringify(id)}),
+      live: Object.hasOwn(state.discussionActivity ?? {}, ${JSON.stringify(id)}),
+    }))`);
+    try {
+      await until(async () => {
+        const { replying, live } = await activity();
+        return !replying && !live && !runtimeEntries(project).some(entry => entry.task === id);
+      }, "discussion released " + id);
+    } catch (error) {
+      console.error({
+        id,
+        phase: show(id).draftDiscussion?.phase,
+        providerMode: handoffTurns.get(id)?.mode,
+        activity: await activity(),
+        runtime: runtimeEntries(project).filter(entry => entry.task === id).map(entry => entry.kind),
+      });
+      throw error;
+    }
+  };
   const turnFor = async (id, mode) => {
     try {
       await until(() => handoffTurns.has(id), "provider turn " + id);
