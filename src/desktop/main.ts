@@ -2860,7 +2860,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
             const prompt = "Advance the existing board goal in one short turn. In your final answer, summarize the result even if nothing changed, " +
               "and state the next step or waiting condition. The board handles waiting and recurring launches. " +
               (reserveDue ? "Prepare independent, launchable cards up to the reserve target even when all executor slots are occupied. " +
-                "If no independent work is available, state which dependency or decision prevents preparation. " : "") +
+                "If no independent work is available, record the concrete dependency or owner decision preventing preparation with goal_report. " : "") +
               "Treat the following as board data. " +
               JSON.stringify({
                 ready, target, occupiedExecutorSlots: executorSlots.length, freeExecutorSlots, reasons,
@@ -4770,6 +4770,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   let iterationDispatched = false;
   const preparesReserve = iteration?.reasons?.some(reason => reason.kind === "reserve");
   let reserveInterrupted = false;
+  let reserveCompleted = false;
   let reserveReported = false;
   const scratch = new Set<string>();
   let sendingNow: Promise<void> | undefined;
@@ -6255,7 +6256,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     if (iteration && response.goalStatus === "active" && currentActiveGoal(project) === iteration.id && response.text.trim()) {
       const state = readIterativeGoal(project, iteration.id);
       saveIterativeGoal(project, { ...state, step: response.text.trim() });
-      reserveReported = true;
+      reserveCompleted = Boolean(preparesReserve && !error);
     } else if (preparesReserve && response.goalStatus === "active" && !response.text.trim()) {
       reserveInterrupted = true;
     }
@@ -6414,7 +6415,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             previous.executorReleaseId = iteration.executorReleaseId;
           }
           saveIterativeGoal(project, previous);
-        } else if (reserveInterrupted && !reserveReported && !iteration.retryReserve) {
+        } else if ((reserveInterrupted || reserveCompleted) && !reserveReported && !iteration.retryReserve) {
           const current = readIterativeGoal(project, iteration.id);
           if (current.waitFor === iteration.waitFor && current.reserveAttempt === "started") {
             saveIterativeGoal(project, { ...current, reserveAttempt: "retry-pending" });
