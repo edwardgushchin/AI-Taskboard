@@ -1608,9 +1608,9 @@ function reply(profile: string, project: string, prompt: string, images: string[
         const skillAttempt = options.reviewSkill && { agentId: thread.id, sessionId: options.reviewSkill.sessionId };
         if (reviewClientId) reviewThread?.saveTurn?.({ clientId: reviewClientId, skillAttempt });
         if (skillAttempt) options.reviewSkill?.select(skillAttempt, false);
-        options.beforeStart?.();
         const draftClientId = options.draftTurn && randomUUID();
         if (draftClientId) await options.draftTurn?.prepare(thread.id, draftClientId);
+        options.beforeStart?.();
         signal?.throwIfAborted();
         const response = await request<{ turn: NonNullable<TurnNotification["turn"]> }>("turn/start", {
           threadId: thread.id, effort,

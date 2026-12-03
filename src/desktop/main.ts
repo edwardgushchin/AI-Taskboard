@@ -1911,6 +1911,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
   let saved = request.retryAt !== undefined;
   let discussionStarted = false;
   let startRevision: number | undefined;
+  let preparedDiscussionId: string | undefined;
   let discussionPending = false;
   let discussionCompleted = false;
   let discussionFailure = t("draft_discussion.interrupted");
@@ -2236,6 +2237,8 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       task.status === "review", Boolean(task.closedAt), inspectDraft, () => {
         if (automatic) {
           signal.throwIfAborted();
+          discussionPending = true;
+          preparedDiscussionId = undefined;
         } else if (quotaWait || boardBudgetFailure(project)) throw deferReply;
       }, automatic ? undefined : {
         id: continuation?.threadId,
@@ -2253,7 +2256,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
             },
           });
           if (!result.ok) throw new Error(result.error.message);
-          discussionPending = true;
+          preparedDiscussionId = clientId;
         },
         async accepted(clientId, turnId) {
           signal.throwIfAborted();
@@ -2313,8 +2316,9 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
     return { saved, result: cliFailure("CHAT_FAILED", message.slice(0, 1500)) };
   } finally {
     const needsVerification = discussionPending || discussionCompleted;
-    const retryBeforeStart = interruptedForLimit(signal) && !needsVerification;
-    const canSaveDiscussion = () => (!signal.aborted || retryBeforeStart) && !closingProjects.has(project);
+    const closingBeforeDispatch = signal.reason instanceof ProjectClosed && preparedDiscussionId !== undefined;
+    const retryBeforeStart = (interruptedForLimit(signal) || closingBeforeDispatch) && !needsVerification;
+    const canSaveDiscussion = () => (!signal.aborted || retryBeforeStart) && (!closingProjects.has(project) || closingBeforeDispatch);
     if (discussionStarted && canSaveDiscussion()) {
       try {
         const current = await callCli<Task>(project, ["show", id, "--compact"]);
@@ -2326,6 +2330,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
             revision: current.data.revision,
             phase: needsVerification ? "recovering" :
               retryBeforeStart || changedBeforeDispatch || (newManagerReply !== undefined && newManagerReply !== managerReply) ? "queued" : "failed",
+            ...(retryBeforeStart && preparedDiscussionId && { unsentClientId: preparedDiscussionId }),
             reason: needsVerification ? "unconfirmed" : discussionFailure || t("draft_discussion.interrupted"),
           });
           if (result.ok) savedDiscussionRevision = result.data.revision;

@@ -103,6 +103,7 @@ const calls = [];
 let mutableSources = [];
 let failProvider = true;
 let preflightAttempts = 0;
+let preflightClose;
 let dispatchedDrafts = 0;
 const restartFirstTitle = "Restart first discussion";
 const restartManagerQuestion = "Which delivery date should the draft use?";
@@ -243,19 +244,27 @@ globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images,
   assert.equal(cwd, project);
   assert.equal(context.task.id, id);
   if (preflightLimit) {
+    const clientId = randomUUID();
+    await draftTurn.prepare(randomUUID(), clientId);
     if (++preflightAttempts === 1) {
+      cli(["draft-discussion", id], { revision: show(id).revision, phase: "queued", unsentClientId: randomUUID() }, project, "CHAT_CHANGED");
       globalThis.handoffApp.quota({});
+      _signal.throwIfAborted();
+    }
+    if (context.task.title === "Close before turn/start" && !preflightClose) {
+      preflightClose = globalThis.handoffApp.closeProject(project);
       _signal.throwIfAborted();
     }
     beforeStart();
     dispatchedDrafts++;
     if (context.task.title === "Interrupted after turn/start") {
-      const clientId = randomUUID();
-      await draftTurn.prepare(randomUUID(), clientId);
       await draftTurn.accepted(clientId, randomUUID());
+      cli(["draft-discussion", id], { revision: show(id).revision, phase: "queued", unsentClientId: clientId }, project, "CHAT_CHANGED");
       globalThis.handoffApp.quota({});
       _signal.throwIfAborted();
     }
+    await draftTurn.accepted(clientId, randomUUID());
+    draftTurn.settled();
     return { text: JSON.stringify({ questions: "" }) };
   }
   const approvedDialogue = approvalOnly && context.task.title === returnedTitle && mode !== "initial";
@@ -275,6 +284,7 @@ globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images,
   if (context.task.title === "Replay after crash" || context.task.title === "Mail before crash") {
     const clientId = randomUUID();
     await draftTurn.prepare(randomUUID(), clientId);
+    beforeStart();
     await draftTurn.accepted(clientId, randomUUID());
     draftTurn.settled();
     if (mode === "handoff") {
@@ -296,6 +306,7 @@ globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images,
     assert.deepEqual(boardTools.toSorted(), ["github_read", "team_inbox"]);
     const clientId = randomUUID();
     await draftTurn.prepare(randomUUID(), clientId);
+    beforeStart();
     await draftTurn.accepted(clientId, randomUUID());
     draftTurn.settled();
     return { text: JSON.stringify({ questions: "", awaitingOwnerAnswer: false }) };
@@ -314,6 +325,7 @@ globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images,
       const snapshot = join(project, ".tasks", "draft-discussion-inputs", id, file);
       assert.deepEqual(readFileSync(snapshot), readFileSync(source));
     }
+    beforeStart();
     await draftTurn.accepted(clientId, randomUUID());
     if (context.task.title === restartFirstTitle) {
       await askPlanManager(mcp, { to: "manager", kind: "question", text: restartManagerQuestion });
@@ -606,6 +618,7 @@ try {
       globalThis.handoffApp = {
         quota: updateQuota,
         isIdle: project => !projectOperations.get(project)?.size,
+        closeProject: project => confirmProjectClose(undefined, [{ project }]),
       };
     `;
   }
@@ -673,26 +686,24 @@ try {
     assert.equal(await evaluate('Boolean(document.querySelector("#sheet[open]"))'), false);
     return;
   }
+  const watchCard = id => evaluate(`window.taskboard.bootstrap().then(frame =>
+    frame.board?.tasks.find(card => card.id === ${JSON.stringify(id)}))`);
   if (preflightLimit) {
     const card = cli(["create"], plannedDraft({ title: "Interrupted before turn/start", execution: settings }));
-    await until(() => {
-      const current = show(card.id);
-      assert.notEqual(current.draftDiscussion?.phase, "failed", current.draftDiscussion?.reason);
-      return preflightAttempts === 1 && globalThis.handoffApp.isIdle(project);
-    }, "interrupted preflight released");
+    await until(() => preflightAttempts === 1 && globalThis.handoffApp.isIdle(project), "interrupted preflight released");
     assert.equal(show(card.id).draftDiscussion?.phase, "queued");
     assert.equal(dispatchedDrafts, 0);
     globalThis.handoffApp.quota(undefined);
-    await until(() => {
-      const current = show(card.id);
-      assert.notEqual(current.draftDiscussion?.phase, "failed", current.draftDiscussion?.reason);
-      return current.draftConfirmed;
+    await until(async () => {
+      const current = await watchCard(card.id);
+      assert.notEqual(current?.draftDiscussion?.phase, "failed", current?.draftDiscussion?.reason);
+      return current?.draftConfirmed;
     }, "draft confirmed after quota restored");
     assert.equal(preflightAttempts, 2);
     assert.equal(dispatchedDrafts, 1);
     assert.equal(messages(show(card.id)).length, 1);
     const sent = cli(["create"], plannedDraft({ title: "Interrupted after turn/start", execution: settings }));
-    await until(() => show(sent.id).draftDiscussion?.phase === "recovering", "dispatched turn awaits verification");
+    await until(async () => (await watchCard(sent.id))?.draftDiscussion?.phase === "recovering", "dispatched turn awaits verification");
     const request = show(sent.id).draftDiscussion.request;
     assert.ok(request?.turnId);
     await until(() => recoveryCalls.some(call => call.threadId === request.threadId), "dispatched turn verified");
@@ -707,12 +718,23 @@ try {
       error: { message: "Fixture confirms a failed turn." },
     });
     globalThis.handoffApp.quota(undefined);
-    await until(() => show(sent.id).draftDiscussion?.phase === "failed", "confirmed failure permits explicit retry");
+    await until(async () => (await watchCard(sent.id))?.draftDiscussion?.phase === "failed", "confirmed failure permits explicit retry");
     assert.equal(dispatchedDrafts, 2);
+    const closing = cli(["create"], plannedDraft({ title: "Close before turn/start", execution: settings }));
+    await until(() => Boolean(preflightClose), "project close during draft preflight");
+    const release = await preflightClose;
+    try {
+      assert.equal(show(closing.id).draftDiscussion?.phase, "queued");
+      assert.equal(dispatchedDrafts, 2);
+    } finally { release(); }
+    await until(async () => (await watchCard(closing.id))?.draftConfirmed, "closed project resumes its prepared draft");
+    assert.equal(dispatchedDrafts, 3);
+    assert.equal(messages(show(closing.id)).length, 1);
     await until(() => !readdirSync(staging).some(name => name.startsWith("ai-taskboard-chat-")), "staging cleanup");
     assertHidden(window);
     check("Draft interrupted before turn/start remains queued and dispatches exactly once after quota returns.");
     check("A turn sent before quota interruption is checked without replay; a confirmed failure permits explicit retry.");
+    check("Closing after the checkpoint and before dispatch preserves one queued discussion and one eventual reply.");
     return;
   }
   const display = id => evaluate(`showTask(${JSON.stringify(id)})`);
@@ -725,8 +747,6 @@ try {
       return false;
     }, "visible draft retry " + id);
   };
-  const watchCard = id => evaluate(`window.taskboard.bootstrap().then(frame =>
-    frame.board?.tasks.find(card => card.id === ${JSON.stringify(id)}))`);
   const fetchCard = id => evaluate(`window.taskboard.command("show", ${JSON.stringify(id)})`);
   const waitReply = (id, count = 1) => until(async () => {
     const card = await fetchCard(id);
