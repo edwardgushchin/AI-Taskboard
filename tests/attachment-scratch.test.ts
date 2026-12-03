@@ -54,14 +54,14 @@ test("restart reclaims only the previous owner's registered scratch", async t =>
     for (let cycle = 0; cycle < 2; cycle++) {
       const child = await stagedChild(profile, root);
       await child.kill();
-      await recoverAttachmentScratch(profile, root);
+      await recoverAttachmentScratch(profile);
       assert.deepEqual(await readdir(join(profile, "attachment-scratch")), [basename(live.ready)]);
       await assert.rejects(stat(child.ready), { code: "ENOENT" });
       assert.equal((await stat(join(live.ready, "0.png"))).size, 4096);
       assert.equal(await readFile(original, "utf8"), "original");
     }
   } finally { await live.kill(); }
-  await recoverAttachmentScratch(profile, root);
+  await recoverAttachmentScratch(profile);
   assert.deepEqual(await readdir(join(profile, "attachment-scratch")), []);
   assert.deepEqual((await readdir(root)).sort(), [basename(foreign), "profile"].sort());
 });
@@ -73,8 +73,23 @@ test("cleanup preserves a replacement directory even when its name matches a dea
   await rename(child.ready, join(root, "original"));
   await mkdir(child.ready);
   await writeFile(join(child.ready, "user-file"), "keep");
-  await recoverAttachmentScratch(profile, root);
+  await recoverAttachmentScratch(profile);
   assert.equal(await readFile(join(child.ready, "user-file"), "utf8"), "keep");
+});
+
+test("restart reclaims registered scratch after the temporary directory changes", async t => {
+  const { profile, root } = await fixture(t);
+  const previousTemp = await mkdtemp(join(root, "previous-"));
+  const nextTemp = await mkdtemp(join(root, "next-"));
+  const owner = await stagedChild(profile, previousTemp);
+  await owner.kill();
+  const unrelated = join(nextTemp, basename(owner.ready));
+  await mkdir(unrelated);
+
+  await recoverAttachmentScratch(profile);
+  await assert.rejects(stat(owner.ready), { code: "ENOENT" });
+  assert.ok((await stat(unrelated)).isDirectory());
+  assert.deepEqual(await readdir(join(profile, "attachment-scratch")), []);
 });
 
 test("a locked attachment is retried and its receipt survives until cleanup succeeds", { skip: process.platform !== "win32" }, async t => {
@@ -97,11 +112,11 @@ test("a locked attachment is retried and its receipt survives until cleanup succ
     await owner.kill();
     const second = await lock(join(owner.ready, "0.png"));
     try {
-      await recoverAttachmentScratch(profile, root);
+      await recoverAttachmentScratch(profile);
       assert.equal((await stat(join(owner.ready, "0.png"))).size, 4096);
       assert.deepEqual(await readdir(join(profile, "attachment-scratch")), [basename(owner.ready)]);
     } finally { await second.kill(); }
-    await recoverAttachmentScratch(profile, root);
+    await recoverAttachmentScratch(profile);
     assert.deepEqual(await readdir(join(profile, "attachment-scratch")), []);
     assert.deepEqual(await readdir(root), ["profile"]);
   }
