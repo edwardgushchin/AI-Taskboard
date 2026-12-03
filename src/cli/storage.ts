@@ -341,6 +341,7 @@ function readIndex(path: string): BoardIndex {
         !["archive/" + id + ".json.gz", "archive/" + id + ".zip"].includes(String(entry.path)) ||
         typeof entry.title !== "string" || !["done", "cancelled"].includes(String(entry.status)) ||
         typeof entry.closedAt !== "string" || typeof entry.archivedAt !== "string" ||
+        (entry.usageVersion !== undefined && (!Number.isSafeInteger(entry.usageVersion) || Number(entry.usageVersion) < 1)) ||
         (entry.updatedAt !== undefined && typeof entry.updatedAt !== "string") ||
         (entry.tags !== undefined && !isTagList(entry.tags))) {
       throw new TaskboardError("CORRUPT_STORAGE", "Invalid archive link in the board index.", { id });
@@ -604,6 +605,11 @@ export class BoardStore {
   cardPath(id: string): string {
     if (!taskIdPattern.test(id)) throw new TaskboardError("TASK_NOT_FOUND", "Invalid task ID.");
     return join(this.subdirectory("tasks"), id + ".json");
+  }
+
+  archivedUsagePath(id: string, version: number): string {
+    if (!taskIdPattern.test(id)) throw new TaskboardError("TASK_NOT_FOUND", "Invalid task ID.");
+    return join(this.subdirectory("archive"), id + ".usage-" + (version % 2) + ".json");
   }
 
   private readCardFile(id: string, path = this.cardPath(id)): Task {

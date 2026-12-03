@@ -415,6 +415,7 @@ export interface ArchiveLink {
   status: "done" | "cancelled";
   closedAt: string;
   archivedAt: string;
+  usageVersion?: number;
   updatedAt?: string;
   tags?: string[];
   milestone?: GitHubMilestone;

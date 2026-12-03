@@ -18,7 +18,7 @@ import { acceptanceWaitUnchanged, applyAcceptance, cleanAcceptedTask, inspectRev
 import { restoreSavedChanges } from "./saved-changes.ts";
 import {
   addAttachment, addChatMessage, archiveCancelled, archiveDiagnostics, createWithAttachments, isArchived, reactivateArchivedTask, readAttachment, readTask, restoreReplyImages, sweepArchives,
-  setAttachmentCover, upgradeTagCatalog,
+  saveArchivedUsage, setAttachmentCover, upgradeTagCatalog,
 } from "./archive.ts";
 import { boardAgentRoles, boardReviewMode, taskReviewMode, taskReviewModeVersion, hexTagColor, hasDraftConfirmation, invalidateDraftDiscussion, member, number, object, reasoningEffortPattern, record, registerTags, registerTaskTags, requireRevision, requireState, reviewModes, scheduleTimePattern, strings, tagKey, taskIdPattern, TaskboardError, text, usesIndependentReviewer, validAgentLimitOverrides } from "./model.ts";
 import { activeManagerGoal } from "./manager-goal.ts";
@@ -603,7 +603,7 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
     const cardUsageStamp = compact ? sha256(Buffer.from(JSON.stringify([
       board.settings.name,
       board.tasks.map(({ id }) => [id, cards.get(id)?.usageVersion]),
-      board.archived.map(({ id, path, archivedAt }) => [id, path, archivedAt]),
+      board.archived.map(({ id, path, archivedAt, usageVersion }) => [id, path, archivedAt, usageVersion]),
     ]))) : undefined;
     return { ok: true, data: { ...board, gitInfo, cleanedTasks: [...cleanedTasks], cardUsageStamp, worklogMigrationIssue } };
   };
@@ -1089,7 +1089,7 @@ function run(
   if (command === "restore-changes") return restoreSavedChanges(store, readTask(store, id), input);
   const tagsOnly = command === "update" && input.tags !== undefined && Object.keys(input).every(key =>
     ["tags", "exactTags", "revision", "actor", "note", "preserveStatus", "managerRequestId"].includes(key));
-  const task = tagsOnly || command === "return-to-draft" ? readTask(store, id) : store.card(id);
+  const task = tagsOnly || command === "return-to-draft" || command === "token-usage" ? readTask(store, id) : store.card(id);
   let decisionTiming: ReviewDecisionTiming | undefined;
   const withOwnerQuestion = (card: Task) => {
     if (input.ownerQuestion === undefined) return card;
@@ -1230,7 +1230,10 @@ function run(
   }
   if (command === "token-usage") {
     const recorded = recordTokenUsage(task, input);
-    if (recorded !== task) store.save(recorded);
+    if (recorded !== task) {
+      if (isArchived(store, id)) saveArchivedUsage(store, recorded);
+      else store.save(recorded);
+    }
     return filters.compact ? taskReceipt(recorded) : recorded;
   }
   if (command === "submit") {
