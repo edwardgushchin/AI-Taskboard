@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { release } from "node:os";
@@ -9,7 +9,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { runtimeEntries, registerRuntime, runtimeTransaction } from "../src/desktop/board-runtime.ts";
 import { CodexResponseTimeout } from "../src/desktop/codex-chat.ts";
-import { readManagerHistory } from "../src/desktop/manager-history.ts";
+import { CodexRpcRejection, turnControl } from "../src/desktop/codex-rpc.ts";
+import { readManagerHistory, saveManagerHistory } from "../src/desktop/manager-history.ts";
 import { codexLimitSnapshot } from "../src/desktop/provider-limits.ts";
 import { electronCheck } from "./electron-check.mjs";
 
@@ -25,6 +26,7 @@ const requests = [];
 const events = [];
 const inspections = [];
 const preparation = [];
+const boardRequests = [];
 const time = () => performance.now();
 const picture = "iVBORw0KGgoAAAANSUhEUgAAABQAAAAUCAIAAAAC64paAAAALElEQVR4nGOQy5hFNmIYHJpv//hPEOHTjN+qYasZT1CNOnvU2RTlKlIRRZoBOXg/kxLBIeQAAAAASUVORK5CYII=";
 const screenshot = "manager-dialogue-queue.png";
@@ -39,6 +41,8 @@ const recovered = "Ответ восстановлен из истории пр�
 const fixtureThread = "10000000-0000-4000-8000-000000000041";
 const goalThread = "10000000-0000-4000-8000-000000000042";
 const goalPrompt = "Активная цель для проверки очереди";
+const sendNowCheck = process.argv.includes("--send-now-turn-ended");
+const sendNowCaptures = new Map();
 let screenshotHash;
 const evaluate = (window, source) => window.webContents.executeJavaScript(source);
 
@@ -103,6 +107,275 @@ async function queue(window) {
   return result.data;
 }
 
+async function enqueueWithQuote(window, draft, quote) {
+  const id = randomUUID();
+  const result = await evaluate(window, `
+    window.taskboard.boardQueue(${JSON.stringify(board)}, "add", ${JSON.stringify(id)}, ${JSON.stringify(draft)},
+      false, [{
+        name: "queue-fixture.png", type: "image/png",
+        bytes: Uint8Array.from(atob(${JSON.stringify(picture)}), character => character.charCodeAt(0)).buffer,
+      }], undefined, ${JSON.stringify(quote)})
+  `);
+  assert.equal(result.ok, true, JSON.stringify(result));
+  return id;
+}
+
+async function captureSendNow(window, label) {
+  await evaluate(window, "new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+  const image = await window.webContents.capturePage();
+  assert.deepEqual(image.getSize(), { width: 1440, height: 900 });
+  const png = image.toPNG();
+  const name = `manager-send-now-${label}.png`;
+  writeFileSync(join(artifacts, name), png);
+  sendNowCaptures.set(name, createHash("sha256").update(png).digest("hex"));
+}
+
+function chatMessages() {
+  return readManagerHistory(board, null, "chat")?.turns.flatMap(turn => turn.messages) ?? [];
+}
+
+async function verifySendNow(window, second, scenario) {
+  const activeDraft = `Предыдущий ход · ${scenario.subject}`;
+  const olderDraft = `Первая в очереди · ${scenario.subject}`;
+  const selectedDraft = `Проверь PNG · ${scenario.subject}`;
+  const quote = "Цитата: учти цвет.";
+  const quoteData = "Quote 1:\n```\n" + quote + "\n```";
+  const opened = Promise.withResolvers();
+  const enteredSteer = Promise.withResolvers();
+  const handleSteer = Promise.withResolvers();
+  const publishTerminal = Promise.withResolvers();
+  const providerTurn = { id: randomUUID(), status: "inProgress", completedAt: undefined };
+  const steers = [];
+  const startIndex = requests.length;
+  const ended = scenario.mode === "rejected";
+  let selected;
+  scenario.active = {
+    draft: activeDraft,
+    publishTerminal: publishTerminal.promise,
+    onControl(session) {
+      opened.resolve(session);
+      return turnControl(async (method, params) => {
+        enteredSteer.resolve();
+        await handleSteer.promise;
+        assert.equal(method, "turn/steer");
+        assert.equal(params.threadId, fixtureThread);
+        assert.equal(params.expectedTurnId, providerTurn.id);
+        assert.equal(params.clientUserMessageId, selected);
+        assert.equal(params.input[0]?.type, "text");
+        const steer = {
+          method,
+          id: params.clientUserMessageId,
+          prompt: params.input[0].text,
+          images: params.input.slice(1),
+          handledAt: time(),
+          status: providerTurn.status,
+        };
+        steers.push(steer);
+        if (providerTurn.status !== "inProgress") {
+          steer.rejection = "No active turn.";
+          throw new CodexRpcRejection(steer.rejection);
+        }
+        throw new Error("Fixture transport disconnected before settlement.");
+      }, fixtureThread, providerTurn.id, true);
+    },
+  };
+  try {
+    await submit(window, activeDraft);
+    const session = await eventually(async () => requests[startIndex]?.prompt === activeDraft && opened.promise,
+      "активный ход " + scenario.label, 40_000);
+    const active = requests[startIndex];
+    await submit(second, olderDraft);
+    const older = await eventually(async () => (await queue(window)).find(job => job.draft === olderDraft)?.id,
+      "сохранение более ранней реплики");
+    // The IPC add notifies other windows. The normal composer adds its own
+    // row locally; refresh the seeding window because this add bypasses it.
+    selected = await enqueueWithQuote(second, selectedDraft, quoteData);
+    await evaluate(second, 'document.querySelector("#board-draft").refreshQueue()');
+    assert.deepEqual((await queue(window)).map(job => job.id), [older, selected]);
+    const click = `
+      (() => {
+        const row = [...document.querySelectorAll(".board-queued-row")]
+          .find(node => node.textContent.includes(${JSON.stringify(selectedDraft)}));
+        const action = [...(row?.querySelectorAll("button") ?? [])]
+          .find(button => ["Отправить сейчас", "Send now"].includes(button.textContent.trim()));
+        if (!action) return false;
+        action.click();
+        if (${!ended}) action.click();
+        return true;
+      })()
+    `;
+    await eventually(() => evaluate(window, click), "кнопка «Отправить сейчас» для второй реплики");
+    await eventually(() => boardRequests.some(entry => entry.id === selected && entry.immediate),
+      "вход ручной отправки из renderer в IPC");
+    if (ended) {
+      assert.equal(providerTurn.status, "inProgress");
+      providerTurn.status = "completed";
+      providerTurn.completedAt = time();
+      assert.equal(steers.length, 0);
+      for (const renderer of [window, second]) {
+        assert.ok(await evaluate(renderer, `
+          frame.managerRun?.phase === "running" &&
+          document.querySelector("#board-draft .chat-thinking")?.getClientRects().length === 1
+        `), "После завершения у провайдера окно " + renderer.id + " всё ещё показывает активный ход");
+      }
+      assert.ok(dialogueWriter(), "Приложение ещё удерживает писателя диалога");
+    }
+    await enteredSteer.promise;
+    if (!ended) {
+      const repeat = await evaluate(second, `
+        window.taskboard.boardRequest(${JSON.stringify(selectedDraft)}, [], ${JSON.stringify(board)},
+          false, true, ${JSON.stringify(selected)})
+      `);
+      assert.equal(repeat.error?.code, "CHAT_DELIVERY_PENDING");
+    }
+    handleSteer.resolve();
+    const steer = await eventually(() => steers[0], "фикстура обработала turn/steer");
+    assert.equal(steer.status, ended ? "completed" : "inProgress");
+    assert.equal(JSON.parse(steer.prompt).latestUserMessage.quotedReferences, quoteData);
+    assert.deepEqual(steer.images, [{ type: "image", url: "data:image/png;base64," + picture }]);
+
+    const confirm = () => {
+      const userMessage = {
+        text: [selectedDraft, quoteData].join("\n\n"),
+        files: [{ name: "queue-fixture.png", url: "data:image/png;base64," + picture }],
+      };
+      if (scenario.mode === "late-receipt") {
+        session.onActivity([{
+          id: selected, at: new Date().toISOString(), type: "userMessage", title: "",
+          text: userMessage.text, status: "completed", userMessage,
+        }]);
+        session.onMessage(selected);
+      } else {
+        saveManagerHistory(board, Date.now(), randomUUID(), {
+          lane: "chat", items: [], message: { ...userMessage, clientId: selected },
+        });
+        globalThis.queueFixture.repeat(board, "orchestrator-history", {});
+      }
+    };
+
+    if (ended) {
+      assert.equal(steer.rejection, "No active turn.");
+      await eventually(async () => (await queue(window))[0]?.steerNext, "приоритет после подтверждённого отказа");
+      assert.equal(requests.length - startIndex, 1);
+      publishTerminal.resolve();
+    } else {
+      for (const renderer of [window, second]) {
+        await eventually(() => evaluate(renderer, `
+          [...document.querySelectorAll(".board-queued-row")].some(row =>
+            row.textContent.includes(${JSON.stringify(selectedDraft)}) &&
+            row.textContent.includes(${JSON.stringify(quote)}) &&
+            /Ожидает подтверждения доставки|Waiting for delivery confirmation/.test(row.textContent) &&
+            row.querySelector(".board-queued-thumbnail img")?.naturalWidth === 20)
+        `), "статус, оригинальная цитата и PNG в очереди");
+      }
+      if (scenario.mode === "late-history") {
+        publishTerminal.resolve();
+        await releasedAfter(active);
+        assert.equal(dialogueWriter(), undefined);
+      }
+      const stillQueued = await queue(second);
+      assert.deepEqual(stillQueued.map(job => job.id), [older, selected]);
+      assert.equal(stillQueued[1].steerPending, true);
+      assert.equal(stillQueued[1].quotedReferences, quoteData);
+      assert.deepEqual(Buffer.from(stillQueued[1].files[0].bytes), Buffer.from(picture, "base64"));
+      assert.equal(chatMessages().filter(message => message.clientId === selected).length, 0);
+      // Give both renderers a fresh queue/history signal after the empty query.
+      globalThis.queueFixture.repeat(board, "orchestrator-queue", {});
+      if (scenario.mode === "late-history") await captureSendNow(window, "waiting");
+      assert.equal(requests.length - startIndex, 1);
+      confirm();
+      publishTerminal.resolve();
+    }
+
+    const expected = ended ? [active.id, selected, older] : [active.id, older];
+    try {
+      await eventually(async () => {
+        const launched = requests.slice(startIndex).map(request => request.id);
+        return launched.length >= expected.length && !dialogueWriter() && !(await queue(window)).length;
+      }, "автоматическая доставка после " + scenario.label, 45_000);
+    } catch (error) {
+      const pending = (await queue(window)).map(({ id, draft, failed, inFlight, steerNext, steerPending }) => ({
+        id, draft, failed, inFlight, steerNext, steerPending,
+      }));
+      const state = {
+        pending,
+        writer: dialogueWriter(),
+        runs: requests.slice(startIndex).map(({ id, prompt }) => ({ id, prompt })),
+        ipc: boardRequests.filter(request => [active.id, selected, older].includes(request.id)),
+        events: events.filter(event => event.at >= active.at).slice(-12),
+        frame: await evaluate(window, "({ busy: frame.managerBusy, run: frame.managerRun?.id })"),
+        dialogue: await evaluate(window, 'document.querySelector("#board-draft").innerText.slice(-1200)'),
+        preparation: preparationReport(selected, active.at),
+      };
+      const details = JSON.stringify(state);
+      report.push(details);
+      console.error(details);
+      throw error;
+    }
+    assert.deepEqual(requests.slice(startIndex).map(request => request.id), expected);
+    assert.equal(steers.length, 1);
+    const selectedRequests = boardRequests.filter(request => request.id === selected && request.immediate);
+    assert.deepEqual(selectedRequests.map(request => request.result),
+      ended ? ["CHAT_TURN_ENDED"] : ["CHAT_DELIVERY_PENDING", "CHAT_DELIVERY_PENDING"]);
+    const delivered = chatMessages().filter(message => [selected, older].includes(message.clientId));
+    assert.deepEqual(delivered.map(message => message.clientId), [selected, older]);
+    assert.equal(delivered[0].files.length, 1);
+    assert.deepEqual(delivered[0].files[0], { name: "queue-fixture.png", url: "data:image/png;base64," + picture });
+    assert.ok(delivered[0].text.includes(selectedDraft) && delivered[0].text.includes(quote));
+    for (const renderer of [window, second]) {
+      const present = `
+        (() => {
+          const composer = document.querySelector("#board-draft");
+          const users = [...composer.querySelectorAll('.chat-entry[data-actor="user"]')];
+          const delivered = users.filter(entry => entry.innerText.includes(${JSON.stringify(selectedDraft)}));
+          return !composer.querySelector(".board-queued-row") && delivered.length === 1 &&
+            delivered[0].innerText.includes(${JSON.stringify(quote)}) &&
+            [...delivered[0].querySelectorAll("img")].some(image => image.naturalWidth === 20);
+        })()
+      `;
+      await eventually(() => evaluate(renderer, present), "реплика с цитатой и PNG в истории окна " + renderer.id);
+    }
+    if (ended) {
+      const released = await releasedAfter(active);
+      const [selectedRun, olderRun] = requests.slice(startIndex + 1);
+      const timeline = [
+        ["Один клик → IPC «Отправить сейчас»", selectedRequests[0].at],
+        ["Провайдер завершил ход, оба окна ещё показывают активный ход", providerTurn.completedAt],
+        ["Провайдер обработал turn/steer и вернул No active turn.", steer.handledAt],
+        ["Приложение освободило писателя", released.at],
+        ["Старт выбранной реплики " + selectedRun.id, selectedRun.at],
+        ["Старт ранее поставленной реплики " + olderRun.id, olderRun.at],
+      ];
+      assert.ok(timeline.every(([, at], index) => index === 0 || at > timeline[index - 1][1]),
+        "Завершение хода предшествует обработке RPC, а высвобождение писателя — обоим запускам");
+      report.push("Гонка по часам performance.now() процесса main:", ...timeline.map(([label, at]) =>
+        `  +${(at - timeline[0][1]).toFixed(3)} мс · ${label}`));
+      const selectedImage = `
+        [...document.querySelectorAll('.chat-entry[data-actor="user"]')]
+          .find(entry => entry.innerText.includes(${JSON.stringify(selectedDraft)}))
+          ?.querySelector("img")
+      `;
+      await evaluate(window, `(${selectedImage})?.closest(".chat-entry").scrollIntoView({ block: "center" })`);
+      await eventually(() => evaluate(window, `
+        (() => {
+          const image = ${selectedImage};
+          if (!image) return false;
+          const { left, top, width, height } = image.getBoundingClientRect();
+          return image === document.elementFromPoint(left + width / 2, top + height / 2);
+        })()
+      `), "видимая миниатюра в доставленной реплике");
+      await captureSendNow(window, "delivered");
+    }
+    const input = ended ? "Один клик в двух открытых окнах дал один steer" : "Повтор в двух окнах дал один steer";
+    pass(`${scenario.label}. ${input}, новых запусков после освобождения ${expected.length - 1}, ` +
+      `доставок выбранной реплики 1, второй 1. Порядок истории ${selected} → ${older}, очередь пуста, писатель освобождён.`);
+  } finally {
+    handleSteer.resolve();
+    publishTerminal.resolve();
+    scenario.active = undefined;
+  }
+}
+
 function installFixture() {
   const sourceUrl = new URL("../src/desktop/main.ts", import.meta.url);
   const original = readFileSync(sourceUrl, "utf8");
@@ -111,9 +384,10 @@ function installFixture() {
   const pollBody = /setInterval\(\(\) => \{\r?\n      updateCommonBudget\(\);\r?\n      retryBudgetImport\(\);/;
   const settingsRead = 'const settings = await callCli<BoardSettings>(board.project, ["settings"]);';
   const prepareAttachments = "const attachments = await prepareBoardAttachments(queued ? queuedFiles(queued) : files, scratch);";
+  const requestEntry = "return runBoardRequest(event.sender, board, request, files, goal, immediate, messageId);";
   assert.ok(original.includes(providerImport) && original.includes(providerLimits) && pollBody.test(original),
     "Найдены подменяемые границы стенда");
-  assert.ok(original.includes(settingsRead) && original.includes(prepareAttachments),
+  assert.ok(original.includes(settingsRead) && original.includes(prepareAttachments) && original.includes(requestEntry),
     "Найдены границы подготовки запроса");
   const source = original
     .replace(providerImport, "readTaskRunHistory, replyToTask")
@@ -130,6 +404,13 @@ function installFixture() {
       prepareAttachments,
       'globalThis.queuePreparation(queued?.id, "attachments:end");',
     ].join("\n"))
+    .replace(requestEntry, sendNowCheck ? [
+      "const trace = { id: messageId, immediate, sender: event.sender.id };",
+      "globalThis.queueRequestIpc(trace);",
+      "const result = await runBoardRequest(event.sender, board, request, files, goal, immediate, messageId);",
+      "trace.result = result.ok ? 'ok' : result.error.code;",
+      "return result;",
+    ].join("\n") : requestEntry)
     .replaceAll("import.meta.url", JSON.stringify(sourceUrl.href))
     .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, sourceUrl).href));
   const instrumentation = `
@@ -276,8 +557,13 @@ async function run() {
   const firstAnswer = Promise.withResolvers();
   const finishGoal = Promise.withResolvers();
   let goalProviderPending = false;
+  let sendNowScenario;
 
   globalThis.queuePreparation = (id, phase) => preparation.push({ id, phase, at: time() });
+  globalThis.queueRequestIpc = request => {
+    request.at = time();
+    boardRequests.push(request);
+  };
   globalThis.queueProvider = async (_profile, _project, prompt, images, _action, _tools, _instructions, _signal, session) => {
     if (session.goal === goalPrompt) {
       session.save(goalThread);
@@ -295,6 +581,14 @@ async function run() {
         .some(entry => entry.task === "manager:context" && entry.state?.goalRunning),
     };
     requests.push(request);
+    const attempt = sendNowScenario?.active;
+    if (prompt === attempt?.draft) {
+      session.onControl(attempt.onControl(session), "Queue fixture");
+      session.onMessage(session.messageId);
+      await attempt.publishTerminal;
+      request.respondedAt = time();
+      return { text: "Ответ: " + prompt, model: "Queue fixture" };
+    }
     session.onControl({ interrupt() {} }, "Queue fixture");
     if (prompt === interrupted) {
       session.save(fixtureThread);
@@ -338,6 +632,29 @@ async function run() {
   globalThis.suspendQueuePoll = true;
   const baselineObservers = globalThis.queueFixture.observerCount(board);
   assert.equal(baselineObservers, 2);
+
+  if (sendNowCheck) {
+    for (const window of [wide, second]) {
+      await evaluate(window, 'document.querySelector("#board-draft textarea[name=request]").click()');
+      await eventually(() => evaluate(window, 'document.querySelector("#board-draft").hasAttribute("data-open")'),
+        "открытие диалога в окне " + window.id);
+    }
+    for (const [mode, label, subject] of [
+      ["rejected", "Подтверждённый отказ завершённого хода", "отказ"],
+      ["late-history", "Поздняя запись по ID", "запись"],
+      ["late-receipt", "Позднее подтверждение провайдера", "подтверждение"],
+    ]) {
+      sendNowScenario = { mode, label, subject };
+      await verifySendNow(wide, second, sendNowScenario);
+    }
+    second.close();
+    await eventually(() => second.isDestroyed(), "закрытие второго окна", 25_000);
+    assert.equal(globalThis.queueFixture.observerCount(board), baselineObservers - 1);
+    assert.equal(runtimeEntries(board).filter(entry => entry.task?.startsWith("manager:")).length, 0);
+    assert.equal(BrowserWindow.getAllWindows().length, 1);
+    pass("Три цикла освободили диалог. Закрытое второе окно освободило свою подписку.");
+    return;
+  }
 
   const background = registerRuntime(board, { task: "manager:background", kind: "task" });
   assert.ok(background);
@@ -508,12 +825,20 @@ async function verifyExternalWriterRelease(window) {
 function saveReport() {
   const files = ["src/desktop/main.ts", "src/desktop/renderer.js", "src/desktop/chat.js",
     "scripts/electron-check.mjs", "scripts/check-manager-dialogue-queue.mjs"];
+  if (sendNowCheck) {
+    files.push("src/desktop/codex-chat.ts", "src/desktop/codex-rpc.ts", "src/desktop/manager-history.ts",
+      "src/desktop/preload.cjs", "src/desktop/locales/en.json", "src/desktop/locales/ru.json");
+  }
   const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
   const commit = git(root, "rev-parse", "HEAD");
+  const changed = git(root, "status", "--porcelain", "--untracked-files=no");
   const hashes = files.map(file => {
     const checkout = readFileSync(join(root, file));
     const blob = execFileSync("git", ["cat-file", "blob", commit + ":" + file], { cwd: root, windowsHide: true });
     const normal = Buffer.from(checkout.toString("utf8").replaceAll("\r\n", "\n"), "utf8");
+    if (sendNowCheck && changed) {
+      return `${file}: SHA-256 UTF-8 с LF ${sha256(normal)}; SHA-256 рабочей копии ${sha256(checkout)}`;
+    }
     assert.ok(checkout.equals(blob) || normal.equals(blob), "Расходятся байты вне CRLF: " + file);
     return `${file}: Git SHA-256 ${sha256(blob)}; рабочая копия SHA-256 ${sha256(checkout)}; ` +
       (checkout.equals(blob) ? "байты совпадают" : "рабочая копия CRLF → Git LF");
@@ -521,12 +846,14 @@ function saveReport() {
   const head = [
     process.platform + " " + release() + " (" + process.arch + "), Electron " + process.versions.electron +
       ", Node " + process.versions.node,
-    "Git HEAD проверенного клона: " + commit,
+    (sendNowCheck && changed ? "Git HEAD базового checkout: " : "Git HEAD проверенного клона: ") + commit,
     "Git tree: " + git(root, "rev-parse", "HEAD^{tree}"),
-    "SHA-256 байтов Git и Windows checkout:",
+    "SHA-256 исходников и Windows checkout:",
     ...hashes,
     ...(screenshotHash ? ["SHA-256 снимка 1440×900: " + screenshotHash] : []),
-    "Команда: node scripts/check-manager-dialogue-queue.mjs --artifacts .tasks/qa",
+    ...[...sendNowCaptures].map(([name, hash]) => `SHA-256 снимка 1440×900 ${name}: ${hash}`),
+    "Команда: node scripts/check-manager-dialogue-queue.mjs" +
+      (sendNowCheck ? " --send-now-turn-ended --artifacts .tasks/qa/T-0476" : " --artifacts .tasks/qa"),
     "",
   ];
   writeFileSync(join(artifacts, reportName), [...head, ...report, ""].join("\n"));

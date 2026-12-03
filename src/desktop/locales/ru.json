@@ -92,6 +92,7 @@
   "ui.manager_history_pending": "История не записалась",
   "ui.manager_history_save_failed": "Реплика принята, но история диалога не записалась. Повторите сохранение из очереди.",
   "ui.manager_recovery_unknown": "Итог хода не подтверждён.",
+  "ui.manager_steer_pending": "Ожидает подтверждения доставки",
   "ui.manager_recovery_unblock_unknown": "Не удалось подтвердить результат разблокировки #{id}. Действие ждёт сверки.",
   "ui.manager_recovery_unblocked": "Карточка #{id} разблокирована.",
   "ui.manager_recovery_edit_wait": "Исход изменения тегов или паузы пока не подтверждён. Поручение ждёт сверки.",

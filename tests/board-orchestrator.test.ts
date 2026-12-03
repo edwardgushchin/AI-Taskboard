@@ -89,7 +89,8 @@ const dispatcherSource = stripTypeScriptTypes(main.statements.map(node => node.g
 const dispatcherRecovery = { onBoard, runtimeLocation, queueMissingExecutorContinuations, taskWriterId, TaskboardError,
   notifyRunChange: () => {}, t: (key: string, parameters = {}) => localization.text(key, parameters, "en") };
 const handlerDependencies = [
-  "const managerNoticeKey =", "const managerRecoveryDelays =", "let ownerNotifications:", "let closeToTray =",
+  "const managerNoticeKey =", "const managerRecoveryDelays =", "function reconcileQueuedSteering(", "function managerSteeringTurnEnded(",
+  "let ownerNotifications:", "let closeToTray =",
   "let quitPending =", "function ownerNotificationStore(", "function publishOwnerNotifications(",
   "function showOwnerNotification(", "async function openOwnerNotice(", "function showWindow(",
   "function quotaFailure(", "function queuedQuotaFailure(",
@@ -174,7 +175,8 @@ function fixture(t: TestContext) {
   type TerminalGoalTurn = { id: string; status: "completed" | "interrupted" | "failed" };
   type GoalRequest = { objective?: string; resume?: boolean; accepted: () => void; delivered: (id: string) => void; controls: (control: GoalControl) => void;
     update: (goal: BoardGoal | null) => void; activity: (items: RunActivity[]) => void; settings?: ChatSettings | null;
-    enableNotifications: (steer?: (text: string, images: string[]) => Promise<void>) => void; endTurn: (turn?: TerminalGoalTurn) => void;
+    enableNotifications: (steer?: (text: string, images: string[]) => Promise<void>, emitReceipt?: boolean) => void;
+    endTurn: (turn?: TerminalGoalTurn) => void;
     resumeExpectedObjective?: string;
     closeInterrupted?: (turnId: string) => void;
     finishTurn?: () => boolean;
@@ -297,7 +299,7 @@ function fixture(t: TestContext) {
     launchingTasks: new Set(), runningTasks, chatRuns: new Map(), activeAgents, managerInbox, needsManagerAttention, subscriptions, reviewerTools,
     process, closingProjects: new Set(), setImmediate, setTimeout, clearTimeout, performance, console, agentSlots, wait,
     hasPendingMaintenance, Date: class extends Date { static now() { return clock ?? Date.now(); } },
-    russianWriting, isManual, manualContext, runtimeLocation, runtimeTransaction, onBoard, readBoardSettings, TaskboardError,
+    russianWriting, isManual, manualContext, runtimeEntries, runtimeLocation, runtimeTransaction, onBoard, readBoardSettings, TaskboardError,
     readSettingsNotices, settingsDelivery, syncSettingsNotices, automationDelivery,
     reviewWithCodex: async (_profile: string, cwd: string, settings: ChatSettings | null, context: string,
       tools: { name: string }[], call: RunAction, _signal: AbortSignal,
@@ -453,11 +455,11 @@ function fixture(t: TestContext) {
           closeInterrupted: session.onCloseInterrupted,
           confirmApproval: session.confirmApproval, finishTurn: session.finishGoalTurn,
           acceptTurn: session.onTurnAccepted, retrying: session.onProviderRetry,
-          enableNotifications: steer => session.onControl({
+          enableNotifications: (steer, emitReceipt = true) => session.onControl({
             steer: async (text, images, id) => {
               if (steer) await steer(text, images);
               else managerNotifications.push(text);
-              if (id) {
+              if (id && emitReceipt) {
                 const user = { text, files: [] };
                 session.onActivity([{ id, title: "", text, type: "userMessage", status: "completed", userMessage: user } as RunActivity]);
                 session.onMessage(id);
@@ -3189,7 +3191,7 @@ test("only a background goal uses the longer board wait", async t => {
   assert.deepEqual(delays, [90_000, 300_000]);
 });
 
-test("send now steers the active manager with attachments and releases its executor wait", { timeout: 15_000 }, async t => {
+test("send-now-turn-ended leaves the active steering path unchanged", { timeout: 15_000 }, async t => {
   const f = fixture(t);
   await f.cli(["init"]);
   const { data: task } = await f.cli(["create"], plannedDraft({ title: "Running task" }));
@@ -3247,6 +3249,136 @@ test("send now steers the active manager with attachments and releases its execu
   assert.equal((await f.sendNow("Too late")).error.code, "CHAT_NOT_RUNNING");
   assert.equal(f.boardListeners.size, 0);
 });
+
+for (const outcome of ["ended", "late receipt", "late history", "quota", "rejected"] as const) {
+  test("send-now-turn-ended handles " + outcome, { timeout: 30_000 }, async t => {
+    const f = fixture(t);
+    await f.cli(["init"]);
+    const ready = Promise.withResolvers<void>();
+    const steered = Promise.withResolvers<void>();
+    const reject = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const earlier = "00000000-0000-4000-8000-000000000001";
+    const selected = "00000000-0000-4000-8000-000000000002";
+    const attachments = [file("selected.png", "image/png", "original bytes")];
+    const quoted = "Quote 1:\n```\nOriginal reference\n```";
+    const errors = {
+      ended: new CodexRpcRejection("No active turn."),
+      "late receipt": new Error("Provider disconnected."),
+      "late history": new Error("Provider disconnected."),
+      quota: new CodexQuotaExceeded("Quota exhausted."),
+      rejected: new CodexRpcRejection("Invalid input."),
+    };
+    let steeringCalls = 0;
+    let publishReceipt: () => void;
+    let activeSnapshot: ReturnType<typeof runtimeEntries> = [];
+    const run = f.run("Active turn", async (_act, _text, _images, _id, _context, _waiting, _signal, session) => {
+      const item = { id: selected, title: "", text: "Selected", type: "userMessage", status: "completed",
+        userMessage: { text: "Selected", files: [{ name: "selected.png" }] } } as RunActivity;
+      publishReceipt = () => {
+        session!.activity([item]);
+        session!.delivered(selected);
+      };
+      session!.enableNotifications(async prompt => {
+        steeringCalls++;
+        assert.equal(JSON.parse(prompt).latestUserMessage.quotedReferences, quoted);
+        steered.resolve();
+        await reject.promise;
+        if (outcome !== "late history") throw errors[outcome];
+      }, outcome !== "late history");
+      ready.resolve();
+      await finish.promise;
+      return { text: "Finished" };
+    });
+    try {
+      await ready.promise;
+      assert.equal((await f.queue("add", earlier, "Earlier", false, [])).ok, true);
+      assert.equal((await f.queue("add", selected, "Selected", false, attachments, undefined, quoted)).ok, true);
+      const send = f.sendNow("Selected", attachments, selected);
+      await steered.promise;
+      activeSnapshot = runtimeEntries(f.project);
+      assert.equal((await f.queue("list")).data.find((job: any) => job.id === selected).inFlight, true);
+      assert.equal((await f.sendNow("Selected", attachments, selected)).ok, false);
+      assert.equal(steeringCalls, 1);
+      reject.resolve();
+      if (outcome === "late history") finish.resolve();
+      const result = await send;
+      if (outcome === "ended") {
+        assert.equal(result.error.code, "CHAT_TURN_ENDED");
+        assert.equal((await f.sendNow("Selected", attachments, selected)).error.code, "CHAT_TURN_ENDED");
+        assert.equal(steeringCalls, 1);
+      } else if (outcome === "quota" || outcome === "rejected") {
+        assert.equal(result.error.code, outcome === "quota" ? "BOARD_QUEUE_QUOTA" : "CHAT_SEND_FAILED");
+      } else {
+        assert.equal(result.error.code, "CHAT_DELIVERY_PENDING");
+      }
+      if (outcome === "late receipt") {
+        assert.equal((await f.queue("list")).data.find((job: any) => job.id === selected).steerPending, true);
+        publishReceipt!();
+      }
+    } finally {
+      reject.resolve();
+      finish.resolve();
+      await run;
+    }
+    // The release event can reach the windows before the board watcher's runtime update.
+    if (outcome === "ended") f.agentSlots.entries = () => activeSnapshot;
+    const runNext = async (id: string, text: string, files: unknown[] = []) => {
+      let starts = 0;
+      const result = await f.run(text, async (_act, _prompt, _images, _id, _context, _waiting, _signal, session) => {
+        starts++;
+        session!.delivered(id);
+        return { text: "Delivered" };
+      }, files, false, id);
+      return { result, starts };
+    };
+    const jobs = (await f.queue("list")).data;
+    if (outcome === "late history") {
+      assert.equal(jobs.length, 2);
+      const saved = jobs.find((job: any) => job.id === selected);
+      assert.equal(saved.steerPending, true);
+      assert.equal(saved.draft, "Selected");
+      assert.equal(saved.quotedReferences, quoted);
+      assert.equal(saved.files.length, 1);
+      assert.equal(saved.files[0].name, attachments[0].name);
+      assert.equal(saved.files[0].type, attachments[0].type);
+      assert.deepEqual(new Uint8Array(saved.files[0].bytes), new Uint8Array(attachments[0].bytes));
+      for (const [id, draft, files] of [[earlier, "Earlier", []], [selected, "Selected", attachments]] as const) {
+        const attempt = await runNext(id, draft, [...files]);
+        assert.equal(attempt.result.error.code, "BOARD_QUEUE_CHANGED");
+        assert.equal(attempt.starts, 0);
+      }
+      saveManagerHistory(f.project, Date.now(), randomUUID(), {
+        lane: "chat", items: [], message: { text: "Selected", clientId: selected, files: [{ name: "selected.png" }] },
+      });
+    } else if (outcome === "ended") {
+      assert.deepEqual(jobs.map((job: any) => job.id), [selected, earlier]);
+      assert.equal(jobs[0].inFlight, false);
+      assert.equal((await runNext(earlier, "Earlier")).starts, 0);
+      const next = await runNext(selected, "Selected", attachments);
+      assert.equal(next.result.ok, true, next.result.error?.message);
+      assert.equal(next.starts, 1, next.result.data?.error);
+    } else if (outcome === "quota" || outcome === "rejected") {
+      assert.deepEqual(jobs.map((job: any) => job.id), [earlier, selected]);
+      assert.equal(Boolean(jobs[1].failed), outcome === "rejected");
+      assert.equal(Boolean(jobs[1].steerPending), false);
+    }
+    const next = await runNext(earlier, "Earlier");
+    assert.equal(next.result.ok, true, next.result.error?.message);
+    assert.equal(next.starts, 1, next.result.data?.error);
+    if (outcome === "ended" || outcome.startsWith("late")) {
+      assert.equal((await runNext(selected, "Selected", attachments)).starts, 0);
+      const history = (await f.history()).data.turns;
+      const delivered = history.flatMap((turn: any) => [
+        ...turn.messages.filter((message: any) => message.clientId === selected),
+        ...turn.items.filter((item: any) => item.id === selected && item.userMessage),
+      ]);
+      assert.equal(delivered.length, 1);
+    }
+    assert.equal(steeringCalls, 1);
+    assert.equal(f.boardListeners.size, 0);
+  });
+}
 
 test("manager reads Git information without modifying the repository", async t => {
   const f = fixture(t);

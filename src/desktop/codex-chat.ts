@@ -1701,7 +1701,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
         session?.onGoalControl?.(runGoalChange);
         const control = {
           async steer(text: string, images: string[], clientUserMessageId?: string) {
-            if (!turn || turn.status !== "inProgress") throw new Error("No active turn.");
+            if (!turn || turn.status !== "inProgress") throw new CodexRpcRejection("No active turn.");
             await turnControl(request, thread.id, turn.id, Boolean(session)).steer(text, images, clientUserMessageId);
           },
           async interrupt() {
