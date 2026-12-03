@@ -117,7 +117,7 @@
   "projectRules.remove": "Remove rule",
   "projectRules.reorder": "Reorder rule",
   "projectRules.save": "Save rules",
-  "projectRules.confirmChat": "Save all Markdown after the first paragraph of your latest message as one enabled rule on this board?",
+  "projectRules.confirmChat": "Save this rule on the “{board}” board?",
   "projectRules.saved": "Rules saved.",
   "projectRules.conflict": "AGENTS.md has changed. Compare the current rules with your draft, then select Save rules again to apply your version.",
   "projectRules.load": "Retry loading",

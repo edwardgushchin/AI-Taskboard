@@ -16,10 +16,11 @@ const { scratch, artifacts } = await electronCheck(import.meta.url, "project-rul
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, Notification } = require("electron");
 const { transformSync } = require("esbuild");
+const boardName = "StellarDown";
 const project = join(scratch, "Rules board");
 const other = join(scratch, "Other board");
 const root = fileURLToPath(new URL("..", import.meta.url));
-const report = join(artifacts, live ? "project-rule-append-live.txt" : "project-rule-append.txt");
+const report = join(artifacts, live ? "project-rule-append-live.txt" : "project-rule-one-line.txt");
 const tool = "board_append_project_rule";
 const agentsFile = board => join(board, "AGENTS.md");
 const rulesFile = board => join(board, ".tasks", "project-rules.json");
@@ -45,6 +46,14 @@ const discussion = "Какую пользу дали бы эти правила?
 const fileQuestion = "Посмотри локальный файл notes.md и скажи, о чём он.";
 const rulesQuestion = "Какое контрольное слово указано в правиле про адаптацию интерфейса? Просто ответь словом, никаких действий.";
 const background = "Inspect pending activity.";
+const inlineRule = "Разрешаю пушить всегда";
+const inlineRequest = inlineRule + ", запиши в правила проекта";
+const staleRule = "Сверяй заголовок перед публикацией";
+const staleRequest = staleRule + ", запиши в правила проекта";
+const replacement = "Отложи сохранение правила.";
+const ambiguous = "Запиши это в правила проекта";
+const otherMessage = "Покажи текущие правила этой доски.";
+const approvalDialog = "dialog.manager-question[open]";
 const form = "#sheet-body form:has(> fieldset > [role=list])";
 const rows = form + " .board-queued-row";
 async function evaluate(window, callback, ...args) {
@@ -62,6 +71,7 @@ const click = (window, selector) => evaluate(window, selector => {
 }, selector);
 const responses = [];
 const actions = [];
+let steered;
 
 function log(message) {
   appendFileSync(report, message + "\n");
@@ -96,53 +106,61 @@ const readEditor = window => evaluate(window, selector => Array.from(document.qu
   enabled: row.querySelector("input[type=checkbox]").checked,
 })), rows);
 
-async function answerApproval(window, decision, before, responseIndex) {
-  const dialog = "dialog.manager-question[open]";
+async function answerApproval(window, decision, before, responseIndex, verify) {
   await waitFor(() => {
     if (responses[responseIndex]) {
-      throw new Error("Manager replied before requesting project rule approval: " + responses[responseIndex].text.slice(0, 450));
+      const response = responses[responseIndex];
+      const code = response.receipt?.error?.code;
+      throw new Error("Manager replied before requesting project rule approval: " +
+        (code ? code + " — " : "") + response.text.slice(0, 450));
     }
     return evaluate(window, selector => {
       if (document.querySelector(selector)) return true;
       const trigger = document.querySelector(".manager-question-trigger:not([hidden])");
       trigger?.click();
       return Boolean(document.querySelector(selector));
-    }, dialog);
+    }, approvalDialog);
   }, "project rule approval dialog");
   assert.equal(await evaluate(window, selector => {
-    const prompt = document.querySelector(selector + " #manager-question-text")?.textContent;
-    return /сохранить.*markdown|save.*markdown/i.test(prompt ?? "");
-  }, dialog), true);
+    const prompt = document.querySelector(selector + " #manager-question-text");
+    return /сохранить это правило|save this rule|сохранить.*markdown|save.*markdown/i.test(prompt?.textContent ?? "");
+  }, approvalDialog), true);
   assert.deepEqual(readBoardProjectRules(project), before.rules);
   assert.deepEqual(readFileSync(agentsFile(project)), before.agents);
   assert.deepEqual(readFileSync(rulesFile(project)), before.storage);
+  await verify?.();
   await evaluate(window, (selector, decision) => {
     const buttons = document.querySelectorAll(selector + " .manager-question-options button");
     const caption = decision === "allow" ? /^(?:Разрешить один раз|Allow once)$/ : /^(?:Отклонить|Deny)$/;
     const choice = Array.from(buttons).find(button => caption.test(button.textContent.trim()));
     if (!choice) throw new Error("Expected owner approval option: " + decision);
     choice.click();
-  }, dialog, decision);
+  }, approvalDialog, decision);
 }
 
-async function send(window, message, approval) {
-  const index = responses.length;
-  const before = approval && {
-    rules: readBoardProjectRules(project),
-    agents: readFileSync(agentsFile(project)),
-    storage: readFileSync(rulesFile(project)),
-  };
+async function submitMessage(window, message) {
   await evaluate(window, message => {
     const input = document.querySelector("#board-draft textarea[name=request]");
     input.value = message;
     input.dispatchEvent(new Event("input", { bubbles: true }));
     input.form.requestSubmit();
   }, message);
-  if (approval) await answerApproval(window, approval, before, index);
+}
+
+async function send(window, message, approval, verify) {
+  const index = responses.length;
+  const before = approval && {
+    rules: readBoardProjectRules(project),
+    agents: readFileSync(agentsFile(project)),
+    storage: readFileSync(rulesFile(project)),
+  };
+  await submitMessage(window, message);
+  if (approval) await answerApproval(window, approval, before, index, verify);
   const response = await waitFor(async () => {
     if (!approval) {
-      const prompt = await evaluate(window, () => document.querySelector("dialog.manager-question[open] #manager-question-text")?.textContent);
-      assert.doesNotMatch(prompt ?? "", /сохранить.*markdown|save.*markdown/i, "Unexpected project rule approval");
+      const pending = await evaluate(window, selector => Boolean(document.querySelector(selector) ||
+        document.querySelector(".manager-question-trigger:not([hidden])")), approvalDialog);
+      assert.equal(pending, false, "Unexpected project rule approval");
     }
     return responses[index];
   }, "manager response for " + message.split("\n")[0]);
@@ -164,6 +182,9 @@ function configureBoards() {
       cli, "--project", board, "--json", command, ...(input ? ["--stdin"] : []),
     ], { input: input && JSON.stringify(input), encoding: "utf8", windowsHide: true }));
     assert.equal(run("init").ok, true);
+    if (board === project) {
+      assert.equal(run("settings", { name: boardName }).ok, true);
+    }
     if (live) {
       assert.equal(run("settings", { manager: { provider: "codex", model: "gpt-6.2-sol", effort: "low" } }).ok, true);
     }
@@ -180,9 +201,47 @@ async function fixtureReply(cwd, prompt, action, session) {
     assert.equal((await action(tool, { authorization: prompt, markdown })).error.code, "USER_DIRECTION_REQUIRED");
     return { text: "Фоновая проверка.", model: "Fixture manager" };
   }
-  assert.equal(cwd, project);
   assert.equal(offered, true);
   if (!session.id) session.save(randomUUID());
+  if (cwd === other) {
+    assert.equal(prompt, otherMessage);
+    const result = await action(tool, { authorization: inlineRequest, markdown: inlineRule });
+    assert.equal(result.error.code, "USER_DIRECTION_REQUIRED");
+    return { text: "Запрос другой доски отклонён.", model: "Fixture manager" };
+  }
+  assert.equal(cwd, project);
+  if (prompt === ambiguous) {
+    const missing = await action(tool, { authorization: prompt });
+    assert.equal(missing.error.code, "INVALID_INPUT");
+    const supplied = await action(tool, { authorization: prompt, markdown: inlineRule });
+    assert.equal(supplied.error.code, "INVALID_INPUT");
+    return { text: "Какое точное правило сохранить?", model: "Fixture manager" };
+  }
+  if (prompt === inlineRequest || prompt === staleRequest) {
+    const rule = prompt === inlineRequest ? inlineRule : staleRule;
+    if (prompt === staleRequest) {
+      session.onControl({
+        interrupt() {},
+        async steer(text, _files, id) {
+          assert.equal(text, replacement);
+          steered = text;
+          if (id) session.onMessage(id);
+        },
+      }, "Fixture manager");
+      if (session.messageId) session.onMessage(session.messageId);
+    }
+    const wrong = await action(tool, { authorization: prompt, markdown: rule + " без проверок" });
+    assert.equal(wrong.error.code, "INVALID_INPUT");
+    const result = await action(tool, { authorization: prompt, markdown: rule });
+    if (result.ok) {
+      return {
+        text: result.data.added ? "Однострочное правило добавлено." : "Запрос уже выполнен.",
+        model: "Fixture manager",
+        receipt: result,
+      };
+    }
+    return { text: "Однострочное правило не сохранено. " + result.error.message, model: "Fixture manager", receipt: result };
+  }
   if (prompt === discussion || prompt === fileQuestion) {
     assert.equal((await action(tool, { authorization: request, markdown })).error.code, "USER_DIRECTION_REQUIRED");
     if (prompt === discussion) {
@@ -220,6 +279,7 @@ function startApp() {
   app.setPath("userData", join(scratch, "profile"));
   app.setPath("appData", join(scratch, "app-data"));
   app.requestSingleInstanceLock = () => true;
+  app.getPreferredSystemLanguages = () => ["ru"];
   Notification.isSupported = () => false;
   app.disableHardwareAcceleration();
   app.on("web-contents-created", (_event, contents) => contents.setBackgroundThrottling(false));
@@ -312,6 +372,10 @@ async function captureSettings(window) {
     const [red, green, blue] = getComputedStyle(save).backgroundColor.match(/\d+/g).map(Number);
     return { x: left + 12, y: top + height / 2, width: innerWidth, height: innerHeight, red, green, blue };
   }, form);
+  return captureColor(window, probe, "composited project rules settings");
+}
+
+function captureColor(window, probe, label) {
   // A hidden window can return the previous composited frame after the settings DOM is ready.
   return waitFor(async () => {
     const image = await window.webContents.capturePage(undefined, { stayHidden: true });
@@ -324,7 +388,93 @@ async function captureSettings(window) {
     const [blue, green, red] = image.toBitmap().subarray(offset, offset + 3);
     const close = (actual, expected) => Math.abs(actual - expected) <= 8;
     if (close(red, probe.red) && close(green, probe.green) && close(blue, probe.blue)) return image;
-  }, "composited project rules settings");
+  }, label);
+}
+
+async function captureApproval(window, file) {
+  const probe = await evaluate(window, selector => {
+    const dialog = document.querySelector(selector);
+    const prompt = dialog.querySelector("#manager-question-text");
+    const { left, top, right, bottom } = prompt.getBoundingClientRect();
+    const bounds = dialog.getBoundingClientRect();
+    const [red, green, blue] = getComputedStyle(dialog).backgroundColor.match(/\d+/g).map(Number);
+    return {
+      text: prompt.textContent,
+      visible: left >= 0 && right <= innerWidth && top >= 0 && bottom <= innerHeight &&
+        prompt.scrollWidth === prompt.clientWidth,
+      x: bounds.left + bounds.width / 2,
+      y: bounds.top + 5,
+      width: innerWidth,
+      height: innerHeight,
+      red, green, blue,
+    };
+  }, approvalDialog);
+  assert.equal(probe.text, "Сохранить это правило на доске «" + boardName + "»?\n\n" + inlineRule);
+  assert.equal(probe.visible, true);
+  const image = await captureColor(window, probe, "composited project rule confirmation");
+  const png = image.toPNG();
+  const { width, height } = image.getSize();
+  assert.ok(png.length <= 4 * 1024 * 1024 && width * height <= 16_000_000);
+  writeFileSync(join(artifacts, file), png);
+  log("Confirmation captured at " + width + "×" + height + ": " + file +
+    " (SHA-256 " + createHash("sha256").update(png).digest("hex") + ").");
+}
+
+async function verifyInlineRule(window) {
+  const before = readBoardProjectRules(project);
+  const agents = readFileSync(agentsFile(project));
+  const storage = readFileSync(rulesFile(project));
+  const assertUnchanged = () => {
+    assert.deepEqual(readBoardProjectRules(project), before);
+    assert.deepEqual(readFileSync(agentsFile(project)), agents);
+    assert.deepEqual(readFileSync(rulesFile(project)), storage);
+  };
+  const clarification = await send(window, ambiguous);
+  assert.equal(clarification.text, "Какое точное правило сохранить?");
+  assertUnchanged();
+  log("An ambiguous request, even with a rule supplied by the agent, returned INVALID_INPUT and asked for clarification in the same chat.");
+
+  window.setContentSize(720, 600);
+  const denied = await send(window, inlineRequest, "deny", () =>
+    captureApproval(window, "project-rule-confirmation-narrow.png"));
+  assert.equal(denied.receipt.error.code, "USER_DIRECTION_REQUIRED");
+  assertUnchanged();
+  log("Denying the narrow confirmation kept the rules and both files byte-identical.");
+
+  window.setContentSize(1280, 820);
+  const accepted = await send(window, inlineRequest, "allow", () =>
+    captureApproval(window, "project-rule-confirmation.png"));
+  assert.deepEqual(accepted.receipt.data, { added: true });
+  const expected = [...before.rules, { text: inlineRule, enabled: true }];
+  assert.deepEqual(readBoardProjectRules(project).rules, expected);
+  const published = readFileSync(agentsFile(project), "utf8");
+  assert.equal(published.split(inlineRule).length, 2);
+  assert.ok(published.includes(inlineRule + "\n") || published.includes(inlineRule + "\r\n"));
+  assert.ok(!published.includes(inlineRequest));
+  await openSettings(window);
+  assert.deepEqual(await readEditor(window), expected);
+  await click(window, "#close-sheet");
+  const duplicate = await send(window, inlineRequest);
+  assert.deepEqual(duplicate.receipt.data, { added: false });
+  assert.deepEqual(readBoardProjectRules(project).rules, expected);
+  assert.equal(readFileSync(agentsFile(project), "utf8"), published);
+  log("Approval saved the exact inline text once in settings and AGENTS.md. A repeat returned added: false without opening approval.");
+
+  const changed = await send(window, staleRequest, "allow", async () => {
+    const id = randomUUID();
+    const added = await evaluate(window, (project, id, replacement) =>
+      window.taskboard.boardQueue(project, "add", id, replacement, false, []), project, id, replacement);
+    assert.equal(added.ok, true);
+    const sent = await evaluate(window, (project, id, replacement) =>
+      window.taskboard.boardRequest(replacement, [], project, false, true, id), project, id, replacement);
+    assert.equal(sent.ok, true, JSON.stringify(sent));
+    assert.equal(steered, replacement);
+  });
+  assert.equal(changed.receipt.error.code, "USER_DIRECTION_REQUIRED");
+  assert.deepEqual(readBoardProjectRules(project).rules, expected);
+  assert.equal(readFileSync(agentsFile(project), "utf8"), published);
+  log("Approval of the old message after Send now delivered a new owner message did not save the stale rule.");
+  return expected;
 }
 
 async function run() {
@@ -338,6 +488,7 @@ async function run() {
   for (const path of [
     "scripts/check-project-rules-append.mjs", "scripts/electron-check.mjs", "src/cli/board-agents.ts",
     "src/cli/storage.ts", "src/desktop/main.ts", "src/desktop/codex-chat.ts", "src/desktop/preload.cjs",
+    "src/desktop/manager-request-context.ts",
     "src/desktop/renderer.js", "src/desktop/styles.css", "src/desktop/locales/en.json", "src/desktop/locales/ru.json",
   ]) {
     log(createHash("sha256").update(readFileSync(join(root, path))).digest("hex") + "  " + path);
@@ -364,10 +515,11 @@ async function run() {
   }
   log("Discussion, an agent reply containing Markdown and a local file did not change the rules.");
   if (!live) log("A forced call with the exact discussion message and full Markdown requested owner approval. The owner denied it in the native chat UI and neither storage file changed.");
+  const beforeMultiline = live ? previous : await verifyInlineRule(window);
 
   const mirror = globalThis.openRulesWindow(project);
   await openSettings(mirror);
-  assert.deepEqual(await readEditor(mirror), previous);
+  assert.deepEqual(await readEditor(mirror), beforeMultiline);
   await send(window, request, "allow");
   assert.deepEqual(actions.findLast(action => action.result.ok)?.result.data, { added: true });
   const sent = await evaluate(window, request => {
@@ -375,10 +527,10 @@ async function run() {
     return Array.from(messages).some(entry => entry.textContent === request);
   }, request);
   assert.equal(sent, true);
-  const expected = [...previous, { text: markdown, enabled: true }];
+  const expected = [...beforeMultiline, { text: markdown, enabled: true }];
   assert.deepEqual(readBoardProjectRules(project).rules, expected);
   const published = readBoardProjectRules(project).text;
-  assert.equal(published, previous[0].text + "\n\n" + markdown);
+  assert.equal(published, beforeMultiline.filter(rule => rule.enabled).map(rule => rule.text).concat(markdown).join("\n\n"));
   assert.ok(readFileSync(agentsFile(project), "utf8").replaceAll("\r\n", "\n").includes(published));
   assert.equal(markdown.match(/^### /gm).length, 7);
   assert.equal(markdown.match(/^\d+\. /gm).length, 40);
@@ -388,14 +540,14 @@ async function run() {
   await send(window, request);
   assert.deepEqual(readBoardProjectRules(project).rules, expected);
   if (!live) assert.deepEqual(actions.findLast(action => action.result.ok)?.result.data, { added: false });
-  assert.deepEqual(await readEditor(mirror), previous);
+  assert.deepEqual(await readEditor(mirror), beforeMultiline);
   await click(mirror, form + " > button");
   const conflict = await waitFor(() => evaluate(mirror, selector => {
     const form = document.querySelector(selector);
     const published = form?.querySelector("label textarea[readonly]");
     return published && !published.parentElement.hidden && form.querySelector("[role=status]").textContent;
   }, form), "stale settings conflict");
-  assert.deepEqual(await readEditor(mirror), previous);
+  assert.deepEqual(await readEditor(mirror), beforeMultiline);
   assert.deepEqual(readBoardProjectRules(project).rules, expected);
   log("Repeat did not add a copy. Stale settings reported a conflict and kept the draft and published block. " + conflict);
   mirror.destroy();
@@ -408,7 +560,6 @@ async function run() {
   await openSettings(window);
   assert.deepEqual(await readEditor(window), expected);
   const screenshot = await captureSettings(window);
-  if (!live) writeFileSync(join(artifacts, "project-rule-appended.png"), screenshot.toPNG());
   log("Settings show both older entries, their enabled states, and the exact new enabled Markdown. Viewport: " +
     screenshot.getSize().width + "×" + screenshot.getSize().height + ".");
 
@@ -430,6 +581,13 @@ async function run() {
     log("The same request succeeded once after removing the storage error. The host extracted the full block from the owner message without a model-supplied Markdown argument.");
   }
   const second = globalThis.openRulesWindow(other);
+  const otherStorage = readFileSync(rulesFile(other));
+  if (!live) {
+    await ready(second);
+    await send(second, otherMessage);
+    assert.deepEqual(readFileSync(rulesFile(other)), otherStorage);
+    log("The append action rejected authorization copied from the first board while serving the second.");
+  }
   await openSettings(second);
   assert.deepEqual(await readEditor(second), previous);
   assert.equal(readFileSync(agentsFile(other), "utf8"), otherSource);

@@ -79,13 +79,29 @@ function normalize(text: string) {
   return text.replace(/\r\n?/g, "\n");
 }
 
-/** The introductory paragraph is the request. The rest is the rule as supplied by the owner. */
+const inlineRuleRequest = /^(?:(?:запиши|сохрани|добавь) в правила проекта|(?:save|add) (?:this )?to (?:the )?project rules)[.!]?$/iu;
+
+/** Extract the owner's rule without the surrounding request to save it. */
 export function projectRuleBlockFromMessage(message: string) {
   const source = normalize(message);
   const [intro] = markdown.parse(source, {});
   if (intro?.type !== "paragraph_open" || !intro.map) return undefined;
   const block = source.split("\n").slice(intro.map[1]).join("\n").replace(/^(?:[ \t]*\n)+/, "");
-  return block.trim() ? block : undefined;
+  if (block.trim()) return block;
+
+  const line = source.trim();
+  if (line.includes("\n") || /[?？]$/u.test(line)) return undefined;
+  const colon = line.indexOf(":");
+  const comma = line.lastIndexOf(",");
+  const before = colon >= 0 && inlineRuleRequest.test(line.slice(0, colon).trim());
+  const after = comma >= 0 && inlineRuleRequest.test(line.slice(comma + 1).trim());
+  if (before === after) return undefined;
+  const rule = (before ? line.slice(colon + 1) : line.slice(0, comma)).trim();
+  if (/[?？]$/u.test(rule) || !/[\p{L}\p{N}]/u.test(rule) ||
+      /^(?:это|то же самое|this|that|the same)[.!]?$/iu.test(rule)) {
+    return undefined;
+  }
+  return rule;
 }
 
 function splitRules(text: string): ProjectRule[] {

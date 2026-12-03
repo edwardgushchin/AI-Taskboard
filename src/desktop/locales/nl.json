@@ -1387,7 +1387,7 @@
   "projectRules.remove": "Verwijder de regel",
   "projectRules.reorder": "Reorder regels",
   "projectRules.save": "Save de regels",
-  "projectRules.confirmChat": "Alle Markdown na de eerste alinea van je laatste bericht als één ingeschakelde regel op dit bord opslaan?",
+  "projectRules.confirmChat": "Deze regel opslaan op het bord ‘{board}’?",
   "projectRules.saved": "De regels worden gered.",
   "projectRules.conflict": "AGENTS.md is gewijzigd. Vergelijk de huidige regels met uw concept en kies opnieuw ‘Regels opslaan’ om uw versie toe te passen.",
   "projectRules.load": "Probeer opnieuw te laden",

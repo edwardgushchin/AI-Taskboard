@@ -1387,7 +1387,7 @@
   "projectRules.remove": "Eliminar la regla",
   "projectRules.reorder": "Regla de reordenamiento",
   "projectRules.save": "salvando las reglas",
-  "projectRules.confirmChat": "¿Guardar todo el Markdown que sigue al primer párrafo de tu último mensaje como una sola regla activa en este tablero?",
+  "projectRules.confirmChat": "¿Guardar esta regla en el tablero «{board}»?",
   "projectRules.saved": "Las reglas se salvaron.",
   "projectRules.conflict": "AGENTS.md ha cambiado. Compare las reglas vigentes con su borrador y vuelva a seleccionar «Guardar reglas» para aplicar su versión.",
   "projectRules.load": "Reintentar cargar",

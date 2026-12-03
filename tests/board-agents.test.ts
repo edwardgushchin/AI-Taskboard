@@ -248,6 +248,34 @@ test("the chat rule includes every block after the introductory paragraph", () =
   assert.equal(projectRuleBlockFromMessage(block), undefined);
 });
 
+test("a one-line request contributes only the owner's rule", () => {
+  assert.equal(projectRuleBlockFromMessage("Разрешаю пушить всегда, запиши в правила проекта"), "Разрешаю пушить всегда");
+  assert.equal(
+    projectRuleBlockFromMessage("Сохрани в правила проекта: Запускай `npm test`, если менялся код."),
+    "Запускай `npm test`, если менялся код.",
+  );
+  assert.equal(projectRuleBlockFromMessage("Run tests, save to project rules."), "Run tests");
+  assert.equal(projectRuleBlockFromMessage("Add to the project rules: Run tests."), "Run tests.");
+});
+
+test("a one-line rule needs both explicit wording and a direct request", () => {
+  const messages = [
+    "Запиши в правила проекта",
+    "Это, запиши в правила проекта",
+    "Запиши в правила проекта: то же самое.",
+    "Какие тесты запускать?, запиши в правила проекта",
+    "Запускай тесты, не записывай в правила проекта",
+    "Запускай тесты, запиши в правила проекта StellarDown",
+    "«Запускай тесты, запиши в правила проекта»",
+    "> Запускай тесты, запиши в правила проекта",
+    "Сохрани в правила проекта: ***",
+    "Run tests, save to project rules?",
+  ];
+  for (const message of messages) {
+    assert.equal(projectRuleBlockFromMessage(message), undefined, message);
+  }
+});
+
 test("chat append publishes one Markdown block and remembers the request across settings saves", t => {
   const root = mkdtempSync(join(tmpdir(), "taskboard-append-rule-"));
   t.after(() => rmSync(root, { recursive: true }));
