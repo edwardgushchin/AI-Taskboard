@@ -3184,6 +3184,34 @@ function scheduleDraftDiscussionChecks() {
   }
 }
 
+const releaseMaintenance = new Map<string, { pending: boolean }>();
+async function scheduleReleaseMaintenance(project: string) {
+  const key = projectIdentity(project);
+  const active = releaseMaintenance.get(key);
+  if (active) {
+    active.pending = true;
+    return;
+  }
+  const state = { pending: false };
+  releaseMaintenance.set(key, state);
+  try {
+    do {
+      state.pending = false;
+      try {
+        // Only another release requests a follow-up, including after BOARD_BUSY.
+        const result = await callCli(project, ["maintain"], undefined, { retryBusy: false });
+        if (!result.ok) {
+          console.warn("Private lifecycle maintenance deferred", result.error);
+        }
+      } catch (error) {
+        console.warn("Private lifecycle maintenance deferred", error);
+      }
+    } while (state.pending);
+  } finally {
+    releaseMaintenance.delete(key);
+  }
+}
+
 function reserveAgent(project: string, role: AgentRole, task?: string, queuedRevision?: number,
   review?: { id: string; mode: ReviewMode }, operation?: import("./board-runtime.ts").RuntimeEntry["operation"],
   checkDeferredQueue = false) {
@@ -3229,7 +3257,7 @@ function reserveAgent(project: string, role: AgentRole, task?: string, queuedRev
     followUp?: ExecutorFollowUp) => {
     release(restart, budgetPaused, turnSettled, followUp);
     scheduleAgentWork();
-    void callCli(project, ["maintain"]).catch(error => console.warn("Private lifecycle maintenance deferred", error));
+    void scheduleReleaseMaintenance(project);
   }, { id: release.id, run: release.run });
 }
 
