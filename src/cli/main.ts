@@ -589,7 +589,7 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
         ...snapshotBoard(store, compact, cards),
         managerSettingsSequence: store.index.managerSettings?.events.at(-1)?.sequence ?? 0,
       };
-    });
+    }, refreshRuntime ? 0 : 15_000);
     if (previousRepository !== location.repository) observeGit();
     if (Date.now() >= nextCleanup) {
       try { for (const id of maintainBoard(location)) cleanedTasks.add(id); }
@@ -624,6 +624,7 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
     if (refreshTimer) clearTimeout(refreshTimer);
     refreshTimer = undefined;
     if (gitWork.signal.aborted) return;
+    refreshRuntime?.();
     let current: string;
     try {
       current = JSON.stringify(read(refreshGit));
@@ -638,7 +639,6 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
       publish(current);
       previous = current;
     }
-    refreshRuntime?.();
   };
   const schedule = (gitEvent: boolean) => {
     gitChanged ||= gitEvent;
@@ -681,7 +681,12 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
   };
   try {
     observeGit();
-    if (!preparing) read(true);
+    if (!preparing) {
+      try { read(true); }
+      catch (error) {
+        if (!refreshRuntime || !(error instanceof TaskboardError && error.code === "BOARD_BUSY")) throw error;
+      }
+    }
     await refreshGitInfo();
     observe(location.directory, name => name === "board.json" || Boolean(refreshRuntime && name === "runtime.json"));
     observe(join(location.directory, "tasks"), name => /^T-[0-9]{4,}\.json$/.test(name));
@@ -2028,6 +2033,7 @@ async function watchInWorker(port: NonNullable<typeof parentPort>, project: stri
         console.warn("Could not read board runtime.", project, error);
       }
     };
+    refreshRuntime();
     await watchBoard(location, true, snapshot => publish({ snapshot }), runGit, refreshRuntime, preparing);
   } catch (error) {
     const snapshot = JSON.stringify({ ok: false, error: describe(error) });

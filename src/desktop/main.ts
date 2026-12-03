@@ -756,6 +756,7 @@ function subscribe(project: string, board: Board): BoardWatch {
     if (runtime) {
       const first = watch.runtime === undefined;
       watch.runtime = runtime;
+      for (const state of tabs) send(state);
       if (first) scheduleAutoBoard(watch);
       return;
     }

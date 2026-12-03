@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, utimesSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { Worker } from "node:worker_threads";
 import { fileURLToPath } from "node:url";
 import type { Task } from "../src/cli/model.ts";
 import { initializeBoard, locateBoard, onBoard, withLock } from "../src/cli/storage.ts";
@@ -14,6 +15,7 @@ import { beginTurnRecovery, forgetExecutor, matchesQueuedExecutor, prepareQueued
   registerRuntime, runtimeEntries, runtimeTransaction, settleCrashedExecutorTurn, turnRecoveryDue,
   turnRecoveryExhausted } from "../src/desktop/board-runtime.ts";
 import { rolloutStamp } from "../src/desktop/codex-queued-turn.ts";
+import type { BoardWatchWorkerUpdate } from "../src/desktop/board-watch-protocol.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 
 function initializeInheritingBoard(project: string) {
@@ -611,6 +613,50 @@ test("runtime snapshots and reservations stay responsive during a board transact
     assert.equal(runtimeEntries(project).some(entry => entry.task === "T-0001"), true);
     release();
     assert.equal(runtimeEntries(project).some(entry => entry.task === "T-0001"), false);
+  });
+});
+
+test("board watcher publishes queued requests before and during a busy board read", async t => {
+  const project = mkdtempSync(join(tmpdir(), "taskboard-runtime-watch-"));
+  let watch: Worker | undefined;
+  t.after(async () => {
+    await watch?.terminate();
+    rmSync(project, { recursive: true, maxRetries: 5 });
+  });
+  initializeBoard(locateBoard(project, true, false, true), () => {}, "manual");
+  const location = locateBoard(project);
+  let expected = "T-0001";
+  const queue = (task: string) => runtimeTransaction(project, entries => {
+    entries.push({ id: "queue:" + task, kind: "queue", owner: 0, task, revision: 1 });
+  });
+  queue(expected);
+  const worker = watch = new Worker(new URL("../src/cli/main.ts", import.meta.url), {
+    workerData: { boardWatchProject: project },
+  });
+  const waitFor = (label: string, predicate: (message: BoardWatchWorkerUpdate) => boolean) => new Promise<void>((resolve, reject) => {
+    const timeout = setTimeout(() => finish(new Error("Watcher did not publish " + label)), 8000);
+    const receive = (message: BoardWatchWorkerUpdate) => {
+      if ("snapshot" in message && message.startupFailed) finish(new Error(message.snapshot));
+      else if (predicate(message)) finish();
+    };
+    function finish(error?: Error) {
+      clearTimeout(timeout);
+      worker.off("message", receive);
+      worker.off("error", finish);
+      if (error) reject(error);
+      else resolve();
+    }
+    worker.on("message", receive);
+    worker.once("error", finish);
+  });
+  const queuePublished = (message: BoardWatchWorkerUpdate) =>
+    "runtime" in message && message.runtime.some(entry => entry.kind === "queue" && entry.task === expected);
+  await withLock(location.directory, () => waitFor(expected, queuePublished));
+  await waitFor("the board after releasing its lock", message => "snapshot" in message && JSON.parse(message.snapshot).ok);
+  await withLock(location.directory, () => {
+    expected = "T-0002";
+    queue(expected);
+    return waitFor(expected, queuePublished);
   });
 });
 
