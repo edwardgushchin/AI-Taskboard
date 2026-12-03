@@ -57,6 +57,7 @@ export interface RuntimeEntry {
   quotaPaused?: boolean;
   budgetPaused?: true;
   reviewReturn?: true;
+  reviewReturnFailure?: { reason: string; condition: string; retryExecutor?: true; providerDiscovery?: unknown };
   newThread?: "user" | "manager";
   queuedMessageId?: string;
   steeringMessageId?: string;
@@ -474,6 +475,25 @@ export function recordQueuedTurn(project: string, task: string, clientId: string
   });
 }
 
+export function recordReviewReturnFailure(project: string, task: QueuedTask,
+  failure: NonNullable<RuntimeEntry["reviewReturnFailure"]>, rejectedSlot?: string) {
+  return runtimeTransaction(project, entries => {
+    const queue = entries.find(entry => entry.reviewReturn && matchesQueuedExecutor(entry, task));
+    if (!queue) return false;
+    if (queue.turnDispatched) {
+      const slot = entries.find(entry => entry.id === rejectedSlot && entry.task === task.id && !entry.launchStopped);
+      if (!slot?.turnRequest || !queue.turnRequest || slot.turnRequest.clientId !== queue.turnRequest.clientId ||
+          queue.turnRequest.turnId) return false;
+      delete slot.turnRequest;
+      delete queue.turnRequest;
+      delete queue.turnDispatched;
+    }
+    if (queue.confirmPreviousTurn) return false;
+    queue.reviewReturnFailure ??= failure;
+    return true;
+  });
+}
+
 const recoveryDelays = [15_000, 60_000, 300_000];
 
 function waitingForWriter(entry: RuntimeEntry) {
@@ -528,7 +548,9 @@ export function recordTurnRecoveryFailure(project: string, slotId: string | unde
   reference: TurnReference | undefined, reason: string, rollout?: RolloutEvidence, writerBusy = false) {
   return runtimeTransaction(project, entries => {
     const entry = recoveryEntry(entries, slotId, task, reference);
-    if (!entry?.turnRecovery) return false;
+    if (!entry) return false;
+    if (entry.reviewReturn) entry.turnRecovery ??= { attempts: 0, notBefore: 0 };
+    if (!entry.turnRecovery) return false;
     entry.turnRecovery.reason = reason;
     entry.turnRecovery.writerBusy = writerBusy ? true : undefined;
     if (rollout) entry.turnRecovery.rollout = rollout;
@@ -537,10 +559,14 @@ export function recordTurnRecoveryFailure(project: string, slotId: string | unde
 }
 
 export function settleCrashedExecutorTurn(project: string, slotId: string | undefined, task: QueuedTask,
-  reference: TurnReference | undefined) {
+  reference: TurnReference | undefined, withoutExecution = false) {
   return runtimeTransaction(project, entries => {
     const entry = recoveryEntry(entries, slotId, task, reference);
-    if (!entry?.restart || (reference
+    if (!entry) return false;
+    if (withoutExecution) {
+      if (!entry.reviewReturn || !reference || reference.threadId !== task.codexThreadId) return false;
+      if (entry.writeProbeRetry) delete entry.writeProbeRetry.failure;
+    } else if (!entry.restart || (reference
       ? entry.restart.threadId !== reference.threadId || !reference.turnId
       : !entry.automaticContinuation)) return false;
     delete entry.turnRequest;

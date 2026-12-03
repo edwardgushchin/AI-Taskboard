@@ -21,7 +21,7 @@ import { backgroundWorklogArchive } from "./worklog-background.ts";
 import { activeRunSummary, observeActiveRuns, enableSharedRuns } from "./active-runs.ts";
 import { beginTurnRecovery, exhaustExecutorRoutingRetry, forgetExecutor, isRuntimeRecord, matchesQueuedExecutor, prepareQueuedTurn,
   queueExecutorRoutingRetry, queueExecutorWriterRetry,
-  queueMissingExecutorContinuations, queueWriteProbeRetry, recordQueuedTurn, recordWriteProbeRetryFailure,
+  queueMissingExecutorContinuations, queueWriteProbeRetry, recordQueuedTurn, recordReviewReturnFailure, recordWriteProbeRetryFailure,
   recordTurnRecoveryFailure, registerRuntime, rememberExecutor, rememberExecutorTurn, runtimeEntries, runtimeLocation, runtimeTransaction,
   settleCrashedExecutorTurn, taskWriterId, turnRecoveryDue, turnRecoveryExhausted } from "./board-runtime.ts";
 import type { ExecutorFollowUp, RuntimeEntry } from "./board-runtime.ts";
@@ -559,9 +559,12 @@ function frame(state: ProjectTab) {
         reason: reviewRetry.reportBinding ? t("ui.review_report_retry_exhausted") : reviewRetry.reason,
         exhausted: Boolean(reviewRetry.exhausted),
       }]];
-      const recovery = sharedRuns.find(entry => entry.turnRecovery && matchesQueuedExecutor(entry, task));
+      const recovery = sharedRuns.find(entry => matchesQueuedExecutor(entry, task) &&
+        (entry.turnRecovery || (entry.reviewReturn && (entry.turnDispatched || entry.confirmPreviousTurn))));
       if (recovery) return [[task.id, {
-        reason: recovery.turnRecovery!.reason ?? t("ui.executor_turn_unconfirmed"),
+        reason: recovery.reviewReturn
+          ? [t("ui.executor_turn_unconfirmed"), recovery.turnRecovery?.reason].filter(Boolean).join("\n\n")
+          : recovery.turnRecovery?.reason ?? t("ui.executor_turn_unconfirmed"),
         exhausted: turnRecoveryExhausted(recovery),
         executorRecovery: recovery.turnRequest?.clientId ?? recovery.id,
       }]];
@@ -2960,7 +2963,12 @@ function nextDeferredExecutor(board: Board, watch: BoardWatch, available: { exec
       notifyRunChange(project);
       continue;
     }
-    if (task.expertPlanPending || (entry.automaticContinuation &&
+    const queuePaused = settings.autoMode && (settings.autoQueue?.paused || settings.autoQueue?.held.includes(id));
+    if (entry.reviewReturnFailure && !executorBusy(project, id)) {
+      candidates.push({ task, entry });
+      continue;
+    }
+    if (task.expertPlanPending || (entry.reviewReturn && queuePaused) || (entry.automaticContinuation &&
         (!settings.autoMode || settings.autoQueue?.paused || settings.autoQueue?.held.includes(id))) ||
         (quotaPaused && !settings.autoMode && !reviewReturn && !earlyLaunch && !manualRetry &&
         !writeProbeRetry && !routingRetryAt && writerRetryAt === undefined && !entry.confirmPreviousTurn) ||
@@ -2984,14 +2992,26 @@ function nextDeferredExecutor(board: Board, watch: BoardWatch, available: { exec
 
 async function launchDeferredExecutor(project: string, { task, entry }: DeferredCandidate, queueRevision?: number) {
   const { id } = task;
+  if (entry?.reviewReturnFailure) {
+    // A board lock can delay the write. Keep the original failure without acquiring another executor.
+    await callCli(project, ["block", id, "--compact"], { ...entry.reviewReturnFailure, revision: task.revision });
+    return;
+  }
   const autoQueueRevision = entry?.automaticContinuation || entry?.writerRetryAt !== undefined ? queueRevision : undefined;
   const result = await launchTask(project, id, undefined, false, entry && task.revision, entry?.continuation,
-    false, false, false, Boolean(entry?.automaticContinuation || autoQueueRevision !== undefined), false, autoQueueRevision, entry?.revision,
+    false, false, false, Boolean(entry?.automaticContinuation || autoQueueRevision !== undefined), false,
+    entry?.reviewReturn ? queueRevision : autoQueueRevision, entry?.revision,
     entry ? undefined : task.discussionReturn);
   if (result.ok) return;
   if (entry && !["EXECUTOR_LIMIT", "REVIEWER_LIMIT", "BOARD_BUSY", "CHAT_BUSY", "BOARD_CODEX_BUDGET",
     "LAUNCH_IN_PROGRESS", "PROJECT_CLOSING", "REVISION_CONFLICT", "INVALID_TRANSITION", "CODEX_START_UNCONFIRMED", "PROVIDER_QUOTA",
-    "EXPERT_PLAN_STALE", "AUTO_MODE_DISABLED", "AUTO_QUEUE_PAUSED", "AUTO_QUEUE_CHANGED"].includes(result.error.code)) {
+    "EXPERT_PLAN_STALE", "AUTO_MODE_DISABLED", "AUTO_QUEUE_PAUSED", "AUTO_QUEUE_CHANGED", "UPDATE_IN_PROGRESS"].includes(result.error.code)) {
+    if (entry.reviewReturn) {
+      recordReviewReturnFailure(project, task, { reason: result.error.message,
+        condition: t("ui.resolve_the_reported_issue_and_resume_the_task_2b49bf6d") });
+      notifyRunChange(project);
+      return;
+    }
     agentSlots.defer(project, id, undefined, entry.revision);
     notifyRunChange(project);
     broadcastBoardChat(project, "orchestrator-review-error", { error: id + " · " + result.error.message });
@@ -7783,7 +7803,8 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
   let runThreadId: string | undefined;
   const runStarted = performance.now();
   let prepared = false;
-  let returnedRevision: number | undefined;
+  let returnTask: LaunchState | undefined;
+  let observedActiveReturn = false;
   let monitoring = false;
   let retrySavedChat = false;
   let recoveringThreadId: string | undefined;
@@ -7925,6 +7946,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       const task = current.data;
       queuedRevision = task.reviewReturn;
       queued = true;
+      returnTask = task;
       if (waitingForQuota || interruptedForLimit(signal)) {
         // The CLI saved the return before this operation could reserve a slot.
         runtimeTransaction(project, entries => {
@@ -8003,9 +8025,12 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       if (manualRecovery && ((pending.turnRequest?.clientId ?? pending.id) !== manualRecovery || !turnRecoveryExhausted(pending))) {
         return cliFailure("INVALID_TRANSITION", t("ui.reopen_the_current_task_before_retrying_d2ee7142"));
       }
-      if (pending.reviewReturn) returnedRevision = task.revision;
-      recoveringThreadId = pending.turnRequest?.threadId;
+      if (pending.reviewReturn) {
+        returnTask = task;
+      }
+      if (pending.reviewReturnFailure) return current;
       confirmPreviousTurn = pending.confirmPreviousTurn === true || pending.turnDispatched === true;
+      if (!returnTask || confirmPreviousTurn) recoveringThreadId = pending.turnRequest?.threadId;
       restart = pending.restart;
       automaticContinuation = pending.automaticContinuation;
       manualRetry = pending.manualRetry;
@@ -8018,10 +8043,11 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       writerRetryAt = pending.writerRetryAt;
       continuation = pending.continuation ?? continuation;
       if (pending.routingRetryFailure) return await blockRoutingRetry(task.revision, pending.routingRetryFailure);
-      if (writeProbeRetry?.unconfirmedTurn && writeProbeRetry.failure) {
+      if (!returnTask && writeProbeRetry?.unconfirmedTurn && writeProbeRetry.failure) {
         return await blockUnconfirmedTurn(task.revision, writeProbeRetry.failure);
       }
       if (writeProbeRetry?.failure && !recoveringThreadId) {
+        if (returnTask) throw new Error(writeProbeRetry.failure);
         return await callCli<LaunchState>(project, ["block", id, "--compact"], {
           revision: task.revision, reason: writeProbeRetry.failure, retryExecutor: true,
           condition: t("ui.write_probe_retry_condition"),
@@ -8041,10 +8067,11 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         }
         const verdict = await releaseSlot.run(() => readExecutorRecovery(app.getPath("userData"), project, reference ?? { threadId },
           signal, rollout => { checkpoint.rollout = rollout; },
-          Boolean(restart?.threadId === threadId && !writeProbeRetry && routingRetryAt === undefined)));
+          Boolean(!returnTask && restart?.threadId === threadId && !writeProbeRetry && routingRetryAt === undefined), Boolean(returnTask)));
         signal.throwIfAborted();
-        if (verdict === "crashed" || !reference) {
-          if (!settleCrashedExecutorTurn(project, releaseSlot.id, task, reference)) {
+        observedActiveReturn = Boolean(returnTask && verdict === "active");
+        if (verdict === "crashed" || verdict === "without-execution" || !reference) {
+          if (!settleCrashedExecutorTurn(project, releaseSlot.id, task, reference, verdict === "without-execution")) {
             return cliFailure("CHAT_BUSY", "The queued turn changed during confirmation.");
           }
           // Release the recovery slot before the normal queue starts a fresh turn.
@@ -8070,7 +8097,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     let client = await configuredCodex(app.getPath("userData"));
     if (!client) {
       const reason = t("ui.choose_the_codex_executable_in_settings_06a08a7e");
-      if (prepared || recoveringThreadId || restart || earlyLaunch || manualRetry || returnedRevision !== undefined) throw new Error(reason);
+      if (prepared || recoveringThreadId || restart || earlyLaunch || manualRetry || returnTask) throw new Error(reason);
       await failDiscussionStart("CODEX_UNAVAILABLE", reason);
       return cliFailure("CODEX_UNAVAILABLE", reason);
     }
@@ -8129,13 +8156,14 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         ...(queued ? { queuedExecutor: true } : {}),
         ...(launchSlot ? { launchSlot } : {}),
         ...(discussionReturn !== undefined ? { discussionReturn } : {}),
-        ...(autoMode ? { autoMode: true, autoQueueRevision } : {}),
+        ...(autoMode ? { autoMode: true, autoQueueRevision } :
+          returnTask && autoQueueRevision !== undefined ? { autoQueueRevision } : {}),
         ...(resolveConflicts ? { resolveConflicts } : {}),
         ...(process.platform === "win32" && client.windowsSandbox === "elevated" ? { isolatedWorktree: true } : {}) });
     if (!started.ok) {
       if (queued && ["BOARD_BUSY", "REVISION_CONFLICT", "INVALID_TRANSITION", "CHAT_BUSY", "LAUNCH_IN_PROGRESS",
         "PROJECT_CLOSING", "AUTO_MODE_DISABLED", "AUTO_QUEUE_PAUSED", "AUTO_QUEUE_CHANGED"].includes(started.error.code)) return started;
-      if (restart || earlyLaunch || manualRetry || returnedRevision !== undefined || writeProbeRetry) {
+      if (restart || earlyLaunch || manualRetry || returnTask || writeProbeRetry) {
         throw new Error(started.error.code + ": " + started.error.message);
       }
       if (prepared && started.error.code !== "BOARD_BUSY") throw new Error(started.error.message);
@@ -8146,13 +8174,14 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     if (launchSlot) queued = earlyLaunch = true;
     const desktopProfile = app.getPath("userData");
     const fullAccess = executorFullAccess(desktopProfile, project, started.data.task);
+    const waitForReturnedChat = Boolean(returnTask && !confirmPreviousTurn);
     const task = { ...started.data.task, fullAccess: writeProbeRetry?.fullAccess ?? fullAccess,
-      requireIdleSavedChat: continuation.afterMalformedMessage || automaticContinuation ? "confirmed" as const : retrySavedChat,
-      confirmLatestTurn: writerRetryAt !== undefined,
+      requireIdleSavedChat: continuation.afterMalformedMessage || automaticContinuation ||
+        (waitForReturnedChat && writerRetryAt !== undefined) ? "confirmed" as const : retrySavedChat || waitForReturnedChat,
+      confirmLatestTurn: writerRetryAt !== undefined && !waitForReturnedChat,
       ...(threadChoice ? { codexThreadId: undefined } : earlyThreadId ? { codexThreadId: earlyThreadId } : {}) };
     let linked: LaunchState = started.data.task;
     currentRevisionAfterStart = linked.revision;
-    if (returnedRevision !== undefined) returnedRevision = linked.revision;
     const cwd = "cwd" in started.data ? started.data.cwd : started.data.worktree;
     if ((routingRetryAt !== undefined || writerRetryAt !== undefined) && restart && projectIdentity(restart.cwd) !== projectIdentity(cwd)) {
       throw new Error("The working directory changed while the Codex retry was queued.");
@@ -8162,12 +8191,13 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     signal.throwIfAborted();
     const slotId = releaseSlot.id;
     const recoveringWriteProbeTurn = Boolean(writeProbeRetry && recoveringThreadId);
+    const recoveringReviewReturn = Boolean(returnTask && recovery && recoveringThreadId);
     if (role === "executor" && slotId) {
       probeLaunch = { task: linked, slotId, cwd, fullAccess: task.fullAccess, windowsSandbox: client.windowsSandbox };
     }
     if (writeProbeRetry) {
       // Persist the claim before starting Codex so a desktop exit cannot grant another automatic attempt.
-      if (!recoveringWriteProbeTurn && (!slotId ||
+      if (!returnTask && !recoveringWriteProbeTurn && (!slotId ||
           !recordWriteProbeRetryFailure(project, slotId, linked, t("ui.write_probe_retry_interrupted")))) {
         return cliFailure("CHAT_BUSY", "The queued write probe retry is no longer pending.");
       }
@@ -8205,7 +8235,6 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       });
       linked = saved.data;
       currentRevisionAfterStart = linked.revision;
-      if (returnedRevision !== undefined) returnedRevision = linked.revision;
       if (created) rememberTaskCodexThread(project, id, codexThreadId);
       rememberExecutor(project, linked, cwd, continuation, undefined, automaticContinuation);
       if (!queued) return;
@@ -8214,27 +8243,27 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       if (pending.threadId !== codexThreadId) {
         throw Object.assign(new Error("The queued start belongs to another Codex thread."), { code: "CODEX_START_UNCONFIRMED" });
       }
-      if (writeProbeRetry) recoveringThreadId = pending.threadId;
+      if (writeProbeRetry && !returnTask) recoveringThreadId = pending.threadId;
       confirmPreviousTurn ||= pending.requireTerminal === true;
       return {
         ...pending,
         requireCompletion: routingRetryAt !== undefined || confirmPreviousTurn,
-        requireTerminal: confirmPreviousTurn,
+        requireTerminal: confirmPreviousTurn && !recoveringReviewReturn,
         accepted: (turnId: string) => recordQueuedTurn(project, id, pending.clientId, turnId),
-        rejected: writeProbeRetry && slotId ? (reason: string) => {
+        rejected: writeProbeRetry && !returnTask && slotId ? (reason: string) => {
           // An explicit RPC rejection settles this request even if the server closes next.
           if (recordWriteProbeRetryFailure(project, slotId, linked, reason, { rejectedClientId: pending.clientId })) {
             rejectedWriteProbeTurn = { revision: linked.revision, reason };
           }
         } : undefined,
       };
-    }, desktopProfile, recoveringThreadId, Boolean(restart || earlyThreadId || continuation.afterMalformedMessage || retrySavedChat), clientId => {
+    }, desktopProfile, recoveringThreadId, Boolean(returnTask || restart || earlyThreadId || continuation.afterMalformedMessage || retrySavedChat), clientId => {
       const reply = pendingReplies.get(clientId);
       if (!reply) return;
       pendingReplies.delete(clientId);
       if (!steeredReply || reply.index > steeredReply.index) steeredReply = reply;
       publishReply();
-    }, earlyLaunch && !writeProbeRetry, recoveringWriteProbeTurn,
+    }, earlyLaunch && !writeProbeRetry, recoveringWriteProbeTurn || recoveringReviewReturn,
     turnRequest => rememberExecutorTurn(project, id, turnRequest)));
     const { threadId: codexThreadId, completion } = run;
     const directories = new Set<string>();
@@ -8310,6 +8339,17 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         await saveActivity(outcome?.interrupted);
         return;
       }
+      if (returnTask && !stopRequested && !signal.aborted) {
+        if (outcome?.unconfirmed || observedActiveReturn) {
+          const pending = runtimeEntries(project).find(entry => matchesQueuedExecutor(entry, linked));
+          if (pending && outcome?.unconfirmed) {
+            recordTurnRecoveryFailure(project, slotId, linked, pending.turnRequest, outcome.reason);
+          }
+          await saveActivity();
+          return;
+        }
+        agentSlots.defer(project, id, undefined, queuedRevision);
+      }
       if (routingRetryAt !== undefined && outcome?.unconfirmed && !stopRequested && !signal.aborted) {
         queuedRecoveryDelay.add(key);
         setTimeout(() => queuedRecoveryDelay.delete(key), routingRetryDelayMs).unref();
@@ -8343,7 +8383,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
           return;
         }
       }
-      if (run.recovered && !stopRequested && (!outcome || outcome.interrupted) &&
+      if (run.recovered && !recoveringReviewReturn && !stopRequested && (!outcome || outcome.interrupted) &&
           (routingRetryAt !== undefined || recoveringWriteProbeTurn || !restart || outcome?.interrupted)) {
         requeueRecoveredTurn = Boolean(routingRetryAt === undefined && !recoveringWriteProbeTurn && restart && outcome?.interrupted);
         await saveActivity();
@@ -8394,7 +8434,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       const accessGranted = !task.fullAccess && !signal.aborted && !stopRequested && executorFullAccess(desktopProfile, project, task);
       let unfinishedRevision: number | undefined;
       const providerInterrupted = role === "executor" && !task.schedule && outcome?.interrupted && !outcome.unconfirmed;
-      if ((!run.recovered || (restart && !recoveringWriteProbeTurn)) &&
+      if ((!run.recovered || (restart && !recoveringWriteProbeTurn && !recoveringReviewReturn)) &&
           (accessGranted || recoverMessage || providerInterrupted || (!outcome && !task.schedule)) &&
           !signal.aborted && !stopRequested && (!rejected || accessGranted)) {
         const current = await callCli<LaunchState>(project, ["show", id, "--compact"], { launchDetails: true });
@@ -8489,7 +8529,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         }
       }
     });
-    if (queued && routingRetryAt === undefined && !interruptedForLimit(signal)) {
+    if (queued && routingRetryAt === undefined && !returnTask && !interruptedForLimit(signal)) {
       try {
         const pending = runtimeEntries(project).find(entry => matchesQueuedExecutor(entry, linked));
         if (pending?.revision !== undefined) agentSlots.defer(project, id, undefined, pending.revision);
@@ -8522,9 +8562,20 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       retryBusyLaunch = code === "BOARD_BUSY" && Boolean(probeLaunch) && !runThreadId && !signal.aborted;
       return cliFailure(code, (error as Error).message);
     }
-    if (!signal.aborted && !confirmPreviousTurn && !threadChoice && !writeProbeRetry && !manualRetry && probeLaunch &&
-        (code === "CODEX_THREAD_BUSY" || (writerRetryAt !== undefined && code === "CODEX_START_UNCONFIRMED")) &&
-        queueExecutorWriterRetry(project, probeLaunch.slotId, probeLaunch.task, code)) {
+    if (returnTask && !turnStartRejected && !recovery) {
+      const pending = runtimeEntries(project).find(entry => matchesQueuedExecutor(entry, returnTask!));
+      if (pending?.turnDispatched) {
+        const reason = (error as Error).message;
+        recordTurnRecoveryFailure(project, release?.id, returnTask, pending.turnRequest, reason);
+        turnStartUnconfirmed = true;
+        return cliFailure("CODEX_START_UNCONFIRMED", reason);
+      }
+    }
+    const writerRetryCode = returnTask && code === "CODEX_CHAT_IDLE_UNCONFIRMED" ? "CODEX_START_UNCONFIRMED" : code;
+    if (!signal.aborted && !turnStartRejected && !confirmPreviousTurn && !threadChoice &&
+        (!writeProbeRetry || returnTask) && !manualRetry && probeLaunch &&
+        (writerRetryCode === "CODEX_THREAD_BUSY" || (writerRetryAt !== undefined && writerRetryCode === "CODEX_START_UNCONFIRMED")) &&
+        queueExecutorWriterRetry(project, probeLaunch.slotId, probeLaunch.task, writerRetryCode)) {
       await saveActivity();
       return { ok: true, data: probeLaunch.task };
     }
@@ -8553,7 +8604,8 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       setTimeout(() => queuedRecoveryDelay.delete(key), 5_000).unref();
       return cliFailure("CODEX_START_UNCONFIRMED", (error as Error).message);
     }
-    if (!signal.aborted && probeLaunch && (code === writeProbeTimeoutCode || code === preflightTimeoutCode || writeProbeRetry)) {
+    if (!signal.aborted && !turnStartRejected && probeLaunch &&
+        (code === writeProbeTimeoutCode || code === preflightTimeoutCode || (returnTask && code === "CODEX_START_TIMEOUT") || writeProbeRetry)) {
       const { task, slotId, cwd, fullAccess, windowsSandbox } = probeLaunch;
       let reason = (error as Error).message;
       if (!writeProbeRetry) {
@@ -8570,6 +8622,11 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       if (!recordWriteProbeRetryFailure(project, slotId, task, reason)) {
         return cliFailure("CHAT_BUSY", "The write probe retry was cancelled.");
       }
+      if (returnTask) {
+        recordReviewReturnFailure(project, task, { reason, retryExecutor: true,
+          condition: t("ui.write_probe_retry_condition"), providerDiscovery });
+        return { ok: true, data: task };
+      }
       await saveActivity();
       return await callCli<LaunchState>(project, ["block", id, "--compact"], {
         revision: task.revision, reason, retryExecutor: true, condition: t("ui.write_probe_retry_condition"), providerDiscovery,
@@ -8580,12 +8637,20 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     const errorMessage = (error as Error).message;
     const reason = busy ? t("ui.this_codex_chat_is_already_open_in_another_proce_9d6a0201") + "\n\n" + errorMessage
       : recoveryFailed ? t("ui.codex_malformed_message") + "\n\n" + errorMessage : errorMessage;
-    await saveActivity();
     const canRetry = recoveryFailed || retrySavedChat;
     const condition = busy ? t("ui.continue_in_the_existing_chat_or_stop_work_there_635dd251")
       : canRetry ? t("ui.codex_malformed_message_retry") : undefined;
-    const failedRevision = returnedRevision ?? (queued && (restart || earlyLaunch || manualRetry || writeProbeRetry)
-      ? currentRevisionAfterStart : undefined);
+    if (returnTask && !signal.aborted) {
+      const failure = { reason, providerDiscovery,
+        ...(canRetry || writeProbeRetry ? { retryExecutor: true as const } : {}),
+        condition: condition ?? t("ui.resolve_the_reported_issue_and_resume_the_task_2b49bf6d") };
+      recordReviewReturnFailure(project, returnTask, failure, turnStartRejected ? release?.id : undefined);
+      await saveActivity();
+      return { ok: true, data: returnTask };
+    }
+    await saveActivity();
+    const failedRevision = queued && (restart || earlyLaunch || manualRetry || writeProbeRetry)
+      ? currentRevisionAfterStart : undefined;
     if (failedRevision !== undefined && !signal.aborted) {
       const blocked = await callCli<LaunchState>(project, ["block", id, "--compact"], {
         revision: failedRevision,

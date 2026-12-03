@@ -1618,6 +1618,9 @@ function startTask(location: BoardLocation, id: string, input: Record<string, un
         }
       }
       checkAutomaticStart(store, task);
+      if (queued?.reviewReturn && input.autoMode !== true && input.autoQueueRevision !== undefined) {
+        requireAutoQueue(store.index.settings, id, input.autoQueueRevision);
+      }
       if ((input.scheduled === true || input.autoMode === true) && task.schedule?.paused) {
         throw new TaskboardError("INVALID_TRANSITION", "The recurring schedule is paused.");
       }
