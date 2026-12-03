@@ -8,7 +8,7 @@ import {
   writeWorklogBlocks, readWorklogBlocks, sameWorklogMigrationText, scheduleWorklogArchive,
   worklogEmptySessionId, worklogHash, WorklogConflict, WorklogVerificationError,
 } from "./worklog-sqlite.ts";
-import type { WorklogBlock } from "./worklog-sqlite.ts";
+import type { LegacyWorklogShift, WorklogBlock } from "./worklog-sqlite.ts";
 
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const dailyName = /^(\d{4}-\d{2}-\d{2})(?:\.part-([2-9]|[1-9]\d+))?\.md$/;
@@ -62,7 +62,12 @@ const turnTime = new RegExp(
 );
 
 type Diary = { path: string; day?: string; part?: number; session?: RegExpExecArray; backup?: { checksum?: string } };
-type ParsedDiary = { blocks: WorklogBlock[]; incomplete?: "boundary" | "timestamp" };
+type ParsedDiary = {
+  blocks: WorklogBlock[];
+  incomplete?: "boundary" | "timestamp";
+  legacyShifts?: LegacyWorklogShift[];
+  shiftedBoundary?: string;
+};
 type Source = Diary & ParsedDiary & { sha256: string; failed?: true };
 export type WorklogMigrationIssue = {
   source: string;
@@ -164,7 +169,7 @@ function dailyBlockDate(block: string, heading: RegExpMatchArray, date: string) 
 }
 
 function recoverDailyBackup(body: string, markers: RegExpExecArray[], day: string): ParsedDiary {
-  const candidates: { marker: number; block: WorklogBlock }[] = [];
+  const candidates: { marker: number; block: WorklogBlock; legacy?: WorklogBlock }[] = [];
   const claims = new Map<number, number>();
   let incomplete: ParsedDiary["incomplete"];
   const claim = (index: number) => claims.set(index, (claims.get(index) ?? 0) + 1);
@@ -208,11 +213,24 @@ function recoverDailyBackup(body: string, markers: RegExpExecArray[], day: strin
     const text = leading
       ? left[0] + interval.slice(0, heading.index) + stripBlockSeparator(content)
       : content + markerText;
-    candidates.push({ marker: leading ? index : index + 1, block: { id: marker[1]!, day, text } });
+    const legacy = leading && right ? {
+      id: right[1]!, day,
+      text: content + right[0] + (body[right.index + right[0].length] === "\n" ? "\n" : ""),
+    } : undefined;
+    candidates.push({ marker: leading ? index : index + 1, block: { id: marker[1]!, day, text }, legacy });
   }
   const confirmed = candidates.filter(({ marker }) => claims.get(marker) === 1);
+  const confirmedMarkers = new Set(confirmed.map(({ marker }) => marker));
+  // An old importer treated the separator between the two writer formats as
+  // the closing marker of the last leading entry. Require both adjacent
+  // entries and confirmation of the old row before accepting that separator.
+  const separator = !incomplete && confirmed.length + 1 === markers.length
+    ? confirmed.find(({ marker, legacy }) => legacy && !claims.has(marker + 1) && confirmedMarkers.has(marker + 2))
+    : undefined;
+  const legacyShifts = confirmed.flatMap(({ marker, block, legacy }) =>
+    legacy && (confirmedMarkers.has(marker + 1) || legacy === separator?.legacy) ? [{ id: block.id, legacy }] : []);
   if (confirmed.length !== markers.length) incomplete ??= "boundary";
-  return { blocks: confirmed.map(({ block }) => block), incomplete };
+  return { blocks: confirmed.map(({ block }) => block), incomplete, legacyShifts, shiftedBoundary: separator?.legacy?.id };
 }
 
 function parseDiary(bytes: Buffer, diary: Diary): ParsedDiary {
@@ -494,10 +512,15 @@ function migrateLocked(project: string, root: string, selected?: string[]) {
         for (const [month, rows] of groups) {
           writingMonth = month;
           const blocks = [...new Map(rows.map(block => [block.id, block])).values()];
-          const { path: destination, added } = writeWorklogBlocks(root, blocks, {
+          const boundary = source.shiftedBoundary && !seen.has(source.shiftedBoundary) ? source.shiftedBoundary : undefined;
+          const { path: destination, added, recoveredBoundary } = writeWorklogBlocks(root, blocks, {
             verifyIntegrity: true,
             allowCheckoutLineEndings: true,
+            legacyShifts: source.legacyShifts?.filter(({ legacy }) => legacy.day.startsWith(month) &&
+              (legacy.id !== source.shiftedBoundary || legacy.id === boundary)),
+            legacyBoundary: boundary ? { id: boundary, backup: source.sha256 } : undefined,
           });
+          if (recoveredBoundary) source.incomplete = undefined;
           const result = monthly.get(month) ?? { destination, added: 0, blocks: new Map() };
           result.destination = destination;
           result.added += added;

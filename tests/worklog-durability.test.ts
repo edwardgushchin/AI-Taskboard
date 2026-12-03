@@ -95,6 +95,33 @@ test("checksum backups bind each mixed diary heading to its historical ID", t =>
   }
 });
 
+test("a mixed backup repairs archived rows imported with the following marker", async t => {
+  const project = fixture(t);
+  const journal = join(project, ".tasks", "worklog");
+  const first = historicalEntry("first-legacy", 0, true);
+  const second = historicalEntry("second-legacy", 0, true);
+  const current = historicalEntry("current-writer", 0, false, true);
+  const extraId = worklogHash("legacy boundary").slice(0, 24);
+  const contents = mixedHeader + first.text + "\n" + second.text + "\n" +
+    identityMarker(extraId) + "\n" + current.text;
+  const wrongRows = [first, second].map((row, index) => {
+    const id = index === 0 ? second.id : extraId;
+    return { id, day: row.day, text: row.text.slice(identityMarker(row.id).length) + "\n" + identityMarker(id) };
+  });
+  checksumBackup(project, contents);
+  writeWorklogBlocks(journal, [...wrongRows, current]);
+  await archiveWorklog(journal, "2026-12");
+  assert.ok(existsSync(join(journal, "2026-11.sqlite.gz")));
+  for (let pass = 0; pass < 2; pass++) {
+    const source = checksumBackup(project, contents);
+    const result = migrateWorklog(project);
+    assert.deepEqual(result.issues, []);
+    assert.equal(result.complete, true);
+    assert.deepEqual(readProjectWorklog(project), [first, second, current]);
+    assert.equal(existsSync(source), false);
+  }
+});
+
 test("verified checksum backup cleanup preserves CRLF text and verifies a previously imported entry", t => {
   const project = fixture(t);
   const entries = ["early-first", "early-last"].map(turn => {
