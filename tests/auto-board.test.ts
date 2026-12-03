@@ -1,4 +1,5 @@
 import { isManual } from "../src/cli/manual-board.ts";
+import { autoQueuePaused } from "../src/cli/auto-queue.ts";
 import localization from "../src/desktop/localization.cjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -15,7 +16,7 @@ import { reviewSkillActionIssue } from "../src/cli/expert-team.ts";
 
 const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), "utf8");
 const parsed = ts.createSourceFile("main.ts", source, ts.ScriptTarget.Latest, true);
-const dispatcherFunctions = ["autoBoardState", "scheduleAutoBoard", "nextDeferredExecutor",
+const dispatcherFunctions = ["autoBoardState", "scheduleAutoBoard", "deferredExecutorGate", "nextDeferredExecutor",
   "launchDeferredExecutor", "resumeWaitingBoardGoal"];
 const dispatcherState = ["autoBoards", "managerNoticeKey", "planNoticeKey", "expertReassessmentRetryDelay"];
 const code = parsed.statements.filter(node => ts.isFunctionDeclaration(node) &&
@@ -49,7 +50,7 @@ function fixture(mode = "human") {
     restoreMissingExecutorContinuations: () => {},
     subscriptions: new Map([["project", watch]]), closingProjects: new Set(), boardWorkRequests: managers, boardRequests: dialogues,
     backgroundManagerRequests: new Map(), boardGoalResumes: new Map(), chatRuns: new Set(),
-    isManual, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
+    isManual, autoQueuePaused, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
     taskReviewMode, taskReviewModeVersion, reviewsAcceptanceRepair, usesIndependentReviewer,
     reviewSkillActionIssue,
     currentActiveGoal: () => undefined,
