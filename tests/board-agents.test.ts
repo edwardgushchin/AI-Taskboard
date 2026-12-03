@@ -260,6 +260,13 @@ test("a one-line request contributes only the owner's rule", () => {
     projectRuleBlockFromMessage("Сохрани в правила проекта: Это правило действует только в черновиках."),
     "Это правило действует только в черновиках.",
   );
+  const ruleWithReference = "Правило из предыдущего сообщения действует только в черновиках.";
+  assert.equal(projectRuleBlockFromMessage("Запиши в правила проекта: " + ruleWithReference), ruleWithReference);
+  const englishRuleWithReference = "The rule from the previous message applies only to drafts.";
+  assert.equal(
+    projectRuleBlockFromMessage("Save to project rules: " + englishRuleWithReference),
+    englishRuleWithReference,
+  );
 });
 
 test("a one-line rule needs both explicit wording and a direct request", () => {
@@ -272,7 +279,14 @@ test("a one-line rule needs both explicit wording and a direct request", () => {
     "Запиши в правила проекта: «это правило».",
     "Сохрани в правила проекта: **это же правило**.",
     "Сохрани в правила проекта: предыдущее правило.",
+    "Запиши в правила проекта: правило из предыдущего сообщения.",
+    "Текст из моего последнего ответа, добавь в правила проекта",
+    "Сохрани в правила проекта: **формулировка из прошлого комментария**.",
+    "Сохрани в правила проекта: как в предыдущем сообщении.",
+    "Сохрани в правила проекта: правило из вложения.",
     "Add to project rules: this rule.",
+    "Add to project rules: the rule from the previous message.",
+    "The wording from your last reply, save to project rules",
     "The same rule, save to project rules",
     "Какие тесты запускать?, запиши в правила проекта",
     "Запускай тесты, не записывай в правила проекта",

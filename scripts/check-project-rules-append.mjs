@@ -52,8 +52,18 @@ const staleRule = "Сверяй заголовок перед публикаци
 const staleRequest = staleRule + ", запиши в правила проекта";
 const replacement = "Отложи сохранение правила.";
 const ambiguous = "Запиши это в правила проекта";
-const reference = "Запиши в правила проекта: это правило.";
-const referenceQuestion = "Как звучит правило, на которое вы ссылаетесь?";
+const referenceRequests = [
+  {
+    text: "Запиши в правила проекта: это правило.",
+    reference: "это правило.",
+    question: "Как звучит правило, на которое вы ссылаетесь?",
+  },
+  {
+    text: "Запиши в правила проекта: правило из предыдущего сообщения.",
+    reference: "правило из предыдущего сообщения.",
+    question: "Напишите точную формулировку правила из предыдущего сообщения.",
+  },
+];
 const otherMessage = "Покажи текущие правила этой доски.";
 const approvalDialog = "dialog.manager-question[open]";
 const form = "#sheet-body form:has(> fieldset > [role=list])";
@@ -219,12 +229,13 @@ async function fixtureReply(cwd, prompt, action, session) {
     assert.equal(supplied.error.code, "INVALID_INPUT");
     return { text: "Какое точное правило сохранить?", model: "Fixture manager" };
   }
-  if (prompt === reference) {
+  const referenceRequest = referenceRequests.find(request => request.text === prompt);
+  if (referenceRequest) {
     const missing = await action(tool, { authorization: prompt });
-    assert.equal(missing.error.code, "INVALID_INPUT");
-    const supplied = await action(tool, { authorization: prompt, markdown: "это правило." });
-    assert.equal(supplied.error.code, "INVALID_INPUT");
-    return { text: referenceQuestion, model: "Fixture manager" };
+    assert.equal(missing.error?.code, "INVALID_INPUT");
+    const supplied = await action(tool, { authorization: prompt, markdown: referenceRequest.reference });
+    assert.equal(supplied.error?.code, "INVALID_INPUT");
+    return { text: referenceRequest.question, model: "Fixture manager" };
   }
   if (prompt === inlineRequest || prompt === staleRequest) {
     const rule = prompt === inlineRequest ? inlineRule : staleRule;
@@ -442,12 +453,14 @@ async function verifyInlineRule(window) {
   assert.equal(clarification.text, "Какое точное правило сохранить?");
   assertUnchanged();
   log("An ambiguous request, even with a rule supplied by the agent, returned INVALID_INPUT and asked for clarification in the same chat.");
-  log("Checking a request that only refers to a rule without stating it: " + reference);
-  const referencedRule = await send(window, reference);
-  assert.equal(referencedRule.text, referenceQuestion);
-  assertUnchanged();
-  log("The reference-only request returned INVALID_INPUT before approval, asked for the exact text in the same chat, " +
-    "and left AGENTS.md and the settings file byte-identical.");
+  for (const referenceRequest of referenceRequests) {
+    log("Checking a request that only refers to a rule without stating it: " + referenceRequest.text);
+    const clarification = await send(window, referenceRequest.text);
+    assert.equal(clarification.text, referenceRequest.question);
+    assertUnchanged();
+    log("Omitted and explicit Markdown arguments both returned INVALID_INPUT before approval. " +
+      "The exact text was requested in the same chat. AGENTS.md and the settings file stayed byte-identical.");
+  }
 
   window.setContentSize(720, 600);
   const denied = await send(window, inlineRequest, "deny", () =>

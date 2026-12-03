@@ -80,7 +80,14 @@ function normalize(text: string) {
 }
 
 const inlineRuleRequest = /^(?:(?:запиши|сохрани|добавь) в правила проекта|(?:save|add) (?:this )?to (?:the )?project rules)[.!]?$/iu;
-const inlineRuleReference = /^(?:это(?: (?:же )?правило)?|то правило|то же самое|то же правило|(?:предыдущее|вышеуказанное) правило|(?:this|that|the same)(?: rule)?|the (?:previous|above) rule)$/iu;
+const inlineRuleReferences = [
+  /^(?:это(?: (?:же )?правило)?|то(?: же)? правило|то же самое|(?:предыдущее|вышеуказанное) правило)$/iu,
+  /^(?:(?:это|то) )?(?:правило|текст|формулировка) (?:выше|ниже|из (?:цитаты|вложения|истории чата))$/iu,
+  /^(?:(?:это|то) )?(?:правило|текст|формулировка) из (?:(?:моего|твоего|вашего) )?(?:этого|предыдущего|прошлого|последнего) (?:сообщения|ответа|комментария)$/iu,
+  /^(?:как (?:выше|в (?:предыдущем|прошлом|последнем) сообщении)|то,? что (?:выше|ниже))$/iu,
+  /^(?:(?:this|that|the same)(?: rule)?|the (?:previous|above) rule)$/iu,
+  /^(?:(?:this|that|the) )?(?:rule|text|wording) (?:above|below|from (?:this|the|my|your) (?:(?:previous|last) )?(?:message|reply|comment|quote|attachment))$/iu,
+];
 
 /** Extract the owner's rule without the surrounding request to save it. */
 export function projectRuleBlockFromMessage(message: string) {
@@ -102,7 +109,7 @@ export function projectRuleBlockFromMessage(message: string) {
   const reference = rule
     .replace(/^[\s"'«»“”‘’*_\x60]+|[\s"'«»“”‘’*_\x60.!…]+$/gu, "")
     .replace(/\s+/gu, " ");
-  return inlineRuleReference.test(reference) ? undefined : rule;
+  return inlineRuleReferences.some(pattern => pattern.test(reference)) ? undefined : rule;
 }
 
 function splitRules(text: string): ProjectRule[] {
