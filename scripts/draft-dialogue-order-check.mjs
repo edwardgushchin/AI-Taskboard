@@ -201,12 +201,19 @@ export async function verifyDraftDialogueOrder({
   const checkDecisionDuringInitialReview = async () => {
     const draft = cli(["create"], plannedDraft({ title: "Проверить ответ менеджера во время разбора", execution: settings }));
     const initial = await turnFor(draft.id, "initial");
-    const request = await askManager(initial.mcp, { to: "manager", kind: "question", text: question });
+    // The manager answers a question from another turn. The initial review
+    // can otherwise classify its own freshly sent question as a wait.
+    const request = cli(["expert-message", draft.id], {
+      actor: "agent",
+      to: "manager",
+      kind: "question",
+      text: question,
+    });
     cli(["expert-message", draft.id], {
       actor: "manager",
       to: draft.id,
       kind: "decision",
-      replyTo: request,
+      replyTo: request.sequence,
       text: decision,
     });
     initial.finish.resolve({
