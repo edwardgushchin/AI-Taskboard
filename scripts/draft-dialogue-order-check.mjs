@@ -4,7 +4,9 @@ import { createHash } from "node:crypto";
 import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { planNewTask } from "../src/cli/expert-team.ts";
 import { locateBoard, onBoard } from "../src/cli/storage.ts";
+import { createTask } from "../src/cli/tasks.ts";
 import { runtimeEntries } from "../src/desktop/board-runtime.ts";
 import { plannedDraft } from "../tests/fixtures/planned-draft.ts";
 
@@ -52,6 +54,12 @@ export async function verifyDraftDialogueOrder({
   assert.equal(process.platform, "win32");
   assert.deepEqual(viewport, [1280, 800]);
   assert.deepEqual(window.getContentSize(), viewport);
+  const fixtureDraft = title => onBoard(locateBoard(project), store => {
+    const brief = plannedDraft({ title, execution: settings });
+    const draft = createTask(store.allocateId(), brief);
+    planNewTask(store, draft, brief.expertTeam);
+    return store.create(draft);
+  });
   const probe = () => evaluate(`(() => {
     const panel = document.querySelector(".task-dialogue:not([hidden])");
     const input = document.querySelector("#task-chat-input");
@@ -97,7 +105,10 @@ export async function verifyDraftDialogueOrder({
     } catch (error) {
       const card = show(id);
       const feedback = await evaluate('document.querySelector(".chat-composer .chat-status:not([hidden])")?.innerText');
-      console.error({ id, mode, phase: card.draftDiscussion, feedback, messages: messages(card).map(event => event.actor) });
+      const request = await evaluate(`Promise.race([
+        window.dialogueSend, new Promise(resolve => setTimeout(() => resolve("pending"), 250)),
+      ])`);
+      console.error(JSON.stringify({ id, mode, phase: card.draftDiscussion, feedback, request }));
       throw error;
     }
     const turn = handoffTurns.get(id);
@@ -163,7 +174,7 @@ export async function verifyDraftDialogueOrder({
     writeFileSync(join(artifacts, name), [
       "Регрессия T-0499. Сценарий StellarDown/T-0059 воспроизведён на тестовой доске.",
       "Команда: " + command,
-      `Профиль: Windows ${process.getSystemVersion()}, Electron ${report.electron}, Chromium ${report.chromium}, Node ${process.versions.node}.`,
+      `Профиль: Windows ${process.getSystemVersion()}, Electron ${report.electron}, Chromium ${report.chromium}, встроенный Node ${process.versions.node}.`,
       `Скрытое нативное окно, содержимое и PNG ${viewport.join(" × ")}. Chromium sandbox включён.`,
       "SHA-256 текста исходников после приведения CRLF к LF:",
       ...evidenceSources(),
@@ -217,11 +228,8 @@ export async function verifyDraftDialogueOrder({
     return;
   }
 
-  // Create a legacy unconfirmed draft without a real review operation.
-  const card = cli(["create"], plannedDraft({ title: "Уточнить размеры корабельных установок", execution: settings }));
-  onBoard(locateBoard(project), store => {
-    store.save({ ...store.card(card.id), draftDiscussion: undefined });
-  });
+  // Materialize an unconfirmed draft without allowing a queued review to claim it.
+  const card = fixtureDraft("Уточнить размеры корабельных установок");
   await display(card.id);
   if (baseline) {
     const state = await probe();
@@ -300,10 +308,7 @@ export async function verifyDraftDialogueOrder({
 
   const failureText = "Тестовый отказ записи ответа.";
   const failureAnswer = "Этот ответ ещё не сохранён.";
-  const failedCard = cli(["create"], plannedDraft({ title: "Проверить отказ сохранения", execution: settings }));
-  onBoard(locateBoard(project), store => {
-    store.save({ ...store.card(failedCard.id), draftDiscussion: undefined });
-  });
+  const failedCard = fixtureDraft("Проверить отказ сохранения");
   await display(failedCard.id);
   cli(["chat", failedCard.id], { ...settings, text: "Проверь обработку отказа записи." });
   await display(failedCard.id);
