@@ -14,7 +14,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdir
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, parse } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
 import { startCodexRun, writeProbeTimeoutCode } from "../src/desktop/codex-run.ts";
@@ -50,6 +50,29 @@ test("executor temporary space reports the destination volume and only warns abo
     await assert.rejects(checkExecutorSpace(path, value as number), /nonnegative integer/);
   }
   assert.equal((await checkExecutorSpace(path, 1)).requestedBytes, 1);
+});
+
+test("executor temp retries a failed launcher read and keeps the successful script", async t => {
+  const root = mkdtempSync(join(tmpdir(), "taskboard-launcher-read-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const desktop = join(root, "desktop");
+  const cli = join(root, "cli");
+  const runs = join(root, "runs");
+  for (const directory of [desktop, cli, runs]) mkdirSync(directory);
+  copyFileSync(new URL("../src/desktop/executor-temp.ts", import.meta.url), join(desktop, "executor-temp.ts"));
+  copyFileSync(new URL("../src/cli/redact.ts", import.meta.url), join(cli, "redact.ts"));
+  const isolated: typeof import("../src/desktop/executor-temp.ts") =
+    await import(pathToFileURL(join(desktop, "executor-temp.ts")).href);
+
+  await assert.rejects(isolated.createExecutorTemp(runs), { code: "ENOENT" });
+  assert.deepEqual(readdirSync(runs), []);
+  const script = join(desktop, "executor-temp-job.ps1");
+  copyFileSync(new URL("../src/desktop/executor-temp-job.ps1", import.meta.url), script);
+  const parallel = await Promise.all([isolated.createExecutorTemp(runs), isolated.createExecutorTemp(runs)]);
+  await Promise.all(parallel.map(temp => temp.cleanup()));
+  rmSync(script);
+  await (await isolated.createExecutorTemp(runs)).cleanup();
+  assert.deepEqual(readdirSync(runs), []);
 });
 
 test("Windows executor temp cleans a proven early CreateProcess failure normally and after restart", {

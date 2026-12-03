@@ -1353,6 +1353,10 @@ function run(
     if (isManual(store.index.settings) || task.status !== "draft" || task.closedAt || !(canStart || canRecover || canFinish)) {
       throw new TaskboardError("CHAT_CHANGED", "The draft discussion is no longer in this state.");
     }
+    if (input.unsentClientId !== undefined && (input.phase !== "queued" || discussion?.phase !== "running" ||
+        !discussion.request || discussion.request.clientId !== input.unsentClientId || discussion.request.turnId)) {
+      throw new TaskboardError("CHAT_CHANGED", "The draft discussion request changed.");
+    }
     let draftDiscussion: Task["draftDiscussion"];
     const readOnlyReplay = discussion?.readOnlyReplay;
     const replayInput = discussion?.replayInput;

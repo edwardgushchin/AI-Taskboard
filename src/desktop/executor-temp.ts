@@ -189,6 +189,9 @@ try { $source = $reader.ReadToEnd() } finally { $reader.Dispose() }
 exit $LASTEXITCODE
 `;
       return Buffer.from(bootstrap, "utf16le").toString("base64");
+    }).catch(error => {
+      encodedLauncher = undefined;
+      throw error;
     });
   return encodedLauncher;
 }
