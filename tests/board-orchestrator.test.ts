@@ -4533,11 +4533,13 @@ test("orchestrator preserves selected attachments, restores blocked drafts, and 
     assert.equal((await act("task_block", { id, revision: draft.revision, reason: "No layout", condition: "Get layout" })).data.status, "blocked");
     return { text: "Заблокирована." };
   });
-  const unblocked = await f.run("Макет готов, разблокируй", async act => {
+  const unblocked = await f.run(`Разблокируй ${id}.`, async act => {
     const result = await act("task_unblock", { id, revision: blocked.data.changes[0].revision, reason: "Layout is ready" });
+    assert.equal(result.ok, true, JSON.stringify(result.error));
     assert.equal(result.data.status, "draft");
     return { text: "Черновик разблокирован." };
   });
+  assert.equal(unblocked.ok, true, JSON.stringify(unblocked.error));
   assert.equal(unblocked.data.changes[0].status, "draft");
   const draft = (await f.cli(["show", id])).data;
   assert.equal(draft.blocked, undefined);
