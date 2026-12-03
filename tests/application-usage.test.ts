@@ -86,12 +86,19 @@ test("duplicate receipts reuse only a verified summary after a restart", async t
   await usage.refresh(project, undefined, "if-stale");
   assert.equal(scans, 2);
 
-  managerUsage(location.directory, { ...report(3), id: "0722789f-53f5-4468-a963-8c11ca266485" });
+  const managerReport = (sequence: number) => ({ ...report(sequence), id: "0722789f-53f5-4468-a963-8c11ca266485" });
+  managerUsage(location.directory, managerReport(3));
   const managerStamp = () => statSync(join(location.directory, "manager-usage"), { bigint: true }).mtimeNs;
   const published = managerStamp();
-  await usage.refresh(project, undefined, "if-stale");
+  const managerNotification = () => usage.refresh(project, undefined, "if-stale");
+  await Promise.all([managerNotification(), managerNotification()]);
   assert.equal(usage.summary([]).total, 5);
   assert.equal(managerStamp(), published, "reading manager reports must not wake the project usage watcher");
+  assert.equal(scans, 3);
+  usage = new ApplicationUsage(profile);
+  managerUsage(location.directory, managerReport(2));
+  await managerNotification();
+  assert.equal(usage.summary([]).total, 5);
   assert.equal(scans, 3);
   afterCapture = () => {
     afterCapture = undefined;
@@ -114,4 +121,13 @@ test("duplicate receipts reuse only a verified summary after a restart", async t
   const opened = usage.refresh(project);
   await Promise.all([duplicate, repeated, opened]);
   assert.equal(scans, 7);
+
+  managerUsage(location.directory, managerReport(5));
+  afterCapture = () => {
+    afterCapture = undefined;
+    managerUsage(location.directory, managerReport(6));
+  };
+  await Promise.all([managerNotification(), managerNotification()]);
+  assert.equal(new ApplicationUsage(profile).summary([]).total, 10);
+  assert.equal(scans, 9, "the follow-up must collect a report published during the first scan");
 });
