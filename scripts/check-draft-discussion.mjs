@@ -29,6 +29,7 @@ const planPrimaryOnly = process.argv.includes("--plan-primary-only");
 const planBaseline = process.argv.includes("--expect-plan-gap");
 const planQuestionBaseline = process.argv.includes("--expect-plan-question-gap");
 const crashOnly = process.argv.includes("--crash-recovery-only");
+const missingHistoryOnly = process.argv.includes("--missing-history-only");
 const recoveryOnly = process.argv.includes("--recovery-only");
 const defaultRun = !live && !creationOnly && !revisionOnly && !approvalOnly && !handoffOnly && !planOnly;
 const wideViewport = defaultRun || planOnly || preflightLimit || handoffOnly;
@@ -36,7 +37,7 @@ const wideViewport = defaultRun || planOnly || preflightLimit || handoffOnly;
 // real CLI calls. Keep the per-transition deadlines inside the outer watchdog.
 const timeout = clarificationComparison ? 1200000 : recoveryOnly ? 720000 : planOnly || defaultRun ? 480000 : 240000;
 const { scratch, artifacts } = await electronCheck(import.meta.url, "draft-discussion", timeout,
-  live || creationOnly || revisionOnly || preflightLimit || handoffOnly || planPrimaryOnly || planBaseline || planQuestionBaseline || crashOnly
+  live || creationOnly || revisionOnly || preflightLimit || handoffOnly || planPrimaryOnly || planBaseline || planQuestionBaseline || crashOnly || missingHistoryOnly
     ? [[]] : defaultRun ? [["--first-pass"], ["--restart"], ["--legacy-restart"], ["--close-recovery"]]
       : [["--first-pass"], ["--restart"]]);
 const require = createRequire(import.meta.url);
@@ -111,6 +112,7 @@ const restartManagerAnswer = "Use the date already in the brief.";
 const restartHandoffTitle = "Restart manager handoff";
 const lateAnswers = new Map();
 const recoveryCalls = [];
+const missingHistories = new Map();
 const verifiedEmpty = new Set();
 const crashedDrafts = new Map();
 const emptyHistoryTrace = [];
@@ -125,6 +127,10 @@ globalThis.draftFixtureHistory = async (_profile, _project, work, _notify, signa
     async request(method, { threadId }) {
       signal.throwIfAborted();
       recoveryCalls.push({ method, threadId });
+      if (missingHistories.has(threadId)) {
+        throw new CodexRpcRejection(method === "thread/resume"
+          ? "no rollout found for thread id " + missingHistories.get(threadId) : "thread not loaded");
+      }
       const crash = crashedDrafts.get(threadId);
       if (crash) {
         if (method === "thread/read" || method === "thread/resume") {
@@ -575,7 +581,7 @@ try {
     source = source.replace(budgetCheck, budgetCheck + `
       if (globalThis.draftFixtureBudget && project === ${JSON.stringify(project)}) return dailyBudgetFailure();
     `);
-    if (closeRecovery) {
+    if (closeRecovery || missingHistoryOnly) {
       const collectUsage = "async function collectClosingProjectUsage(tabs: ProjectTab[]): Promise<void> {";
       assert.equal(source.split(collectUsage).length, 2);
       source = source.replace(collectUsage, collectUsage + "\n  await globalThis.draftFixtureCloseUsage?.();");
@@ -599,8 +605,8 @@ try {
         quota: Boolean(quotaWait),
         budget: boardBudgetFailure(project),
         checkingDrafts: checkingDraftDiscussions,
-        draftCheckTimes: [...subscriptions.get(project)?.draftDiscussionChecks ?? []],
-        drafts: subscriptions.get(project)?.board.tasks.map(card => [card.id, card.draftDiscussion?.phase]),
+        draftCheckTimes: Array.from(subscriptions.get(project)?.draftDiscussionChecks ?? [], ([id, check]) => [id, check.due]),
+        drafts: subscriptions.get(project)?.board.tasks.map(card => [card.id, card.draftDiscussion?.phase, card.revision]),
         writers: agentSlots.entries(project).map(entry => [entry.kind, entry.task]),
       });
       globalThis.draftFixtureWakeRecovery = project => {
@@ -688,6 +694,73 @@ try {
   }
   const watchCard = id => evaluate(`window.taskboard.bootstrap().then(frame =>
     frame.board?.tasks.find(card => card.id === ${JSON.stringify(id)}))`);
+  if (missingHistoryOnly) {
+    globalThis.draftFixtureLimits({ quota: true, budget: false });
+    recoveryClock = 100_000;
+    const rows = [];
+    for (let n = 0; n < 2; n++) {
+      const card = cli(["create"], plannedDraft({ title: "Missing provider journal " + n, execution: settings }));
+      const run = cli(["draft-discussion", card.id], { revision: card.revision, phase: "running", checkpoints: true });
+      const reference = { threadId: randomUUID(), clientId: randomUUID() };
+      cli(["draft-discussion", card.id], { revision: run.revision, request: { ...settings, ...reference },
+        snapshot: { prompt: "Recover this draft.", files: [], images: [] } });
+      cli(["draft-discussion", card.id], { revision: run.revision, phase: "recovering", reason: "unconfirmed" });
+      missingHistories.set(reference.threadId, reference.threadId);
+      rows.push({ id: card.id, ...reference });
+    }
+    await until(() => {
+      const phases = new Map(globalThis.draftFixtureState(project).drafts);
+      return rows.every(row => phases.get(row.id) === "recovering");
+    }, "saved requests in the scheduler");
+    async function pulse(time, count) {
+      recoveryClock = time;
+      recoveryPulse = true;
+      try {
+        for (let i = 0; i < count; i++) {
+          const active = globalThis.draftFixturePulseRecovery();
+          assert.equal(active, i + 1, "at " + time + ": " + JSON.stringify(globalThis.draftFixtureState(project)));
+        }
+        assert.equal(globalThis.draftFixturePulseRecovery(), count, "admitted checks at " + time);
+      } finally { recoveryPulse = false; }
+      await until(() => {
+        const state = globalThis.draftFixtureState(project);
+        return state.checkingDrafts === 0 && !state.writers.some(([, id]) => rows.some(row => row.id === id));
+      }, "checks and their writers released");
+    }
+    const [first, second] = rows;
+    await pulse(100_000, 2);
+    await pulse(109_999, 0);
+    await pulse(110_000, 2);
+    await pulse(120_000, 0);
+    assert.equal(recoveryCalls.filter(call => call.method === "thread/resume").length, 4);
+    // A new revision is immediately eligible, and a rejection about another thread keeps ordinary cadence.
+    const revised = cli(["update", second.id], { revision: show(second.id).revision, title: "Revised missing journal" });
+    missingHistories.set(second.threadId, first.threadId);
+    await until(() => globalThis.draftFixtureState(project).drafts.some(([id, , revision]) =>
+      id === second.id && revision === revised.revision), "new card revision in the scheduler");
+    await pulse(121_000, 1);
+    await pulse(131_000, 1);
+    missingHistories.delete(second.threadId);
+    lateAnswers.set(second.threadId, { id: randomUUID(), status: "inProgress", itemsView: "full",
+      items: [{ type: "userMessage", clientId: second.clientId }] });
+    await pulse(141_000, 1);
+    await pulse(151_000, 1);
+    // A late original answer is saved once, without running the discussion again.
+    for (const row of rows) {
+      missingHistories.delete(row.threadId);
+      lateAnswers.set(row.threadId, { id: randomUUID(), status: "completed", completedAt: Date.now(),
+        itemsView: "full", items: [{ type: "userMessage", clientId: row.clientId },
+          { type: "agentMessage", phase: "final_answer", text: JSON.stringify({ questions: "", awaitingOwnerAnswer: false }) }] });
+    }
+    await pulse(170_000, 2);
+    assert.equal(messages(show(first.id)).length, 1);
+    assert.equal(calls.some(call => call.context.task.id === first.id), false);
+    await until(() => !new Map(globalThis.draftFixtureState(project).drafts).get(first.id), "completed draft leaves recovery");
+    await pulse(171_000, 0);
+    assert.ok(!globalThis.draftFixtureState(project).draftCheckTimes.some(([id]) => id === first.id));
+    check("Two missing journals get one quick retry; repeated absence waits a minute, changed inputs and unrelated errors stay responsive, and a late reply is saved once");
+    return;
+  }
   if (preflightLimit) {
     const card = cli(["create"], plannedDraft({ title: "Interrupted before turn/start", execution: settings }));
     await until(() => preflightAttempts === 1 && globalThis.handoffApp.isIdle(project), "interrupted preflight released");

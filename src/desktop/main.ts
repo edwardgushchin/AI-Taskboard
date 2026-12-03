@@ -167,7 +167,7 @@ interface BoardWatch {
   unreadMigrationNeeded?: boolean;
   failedDiscussionStarts?: Map<string, number>;
   draftDiscussionCursor?: number;
-  draftDiscussionChecks?: Map<string, number>;
+  draftDiscussionChecks?: Map<string, { requestKey: string; due: number; missingHistory: boolean }>;
   tabs: Set<ProjectTab>;
   listeners: Set<(board: Board, runChanged?: boolean) => void>;
   board: Board;
@@ -1981,13 +1981,15 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
             });
             return { saved, result };
           }
-          return { saved, result: current };
+          return { saved, result: current, missingHistory: outcome?.status === "missing-history" };
         }
         const mode = request.managerReply === undefined ? "initial" : "handoff";
         const outcome = await readDraftDiscussion(app.getPath("userData"), project, request, mode, signal,
           mode === "initial" && savedDraftManagerQuestion(task))
-          .catch(() => undefined);
+          .catch((error: unknown) => error instanceof CodexRpcRejection && missingCodexThread(error.message, request.threadId)
+            ? { status: "missing-history" as const } : undefined);
         signal.throwIfAborted();
+        if (outcome?.status === "missing-history") return { saved, result: current, missingHistory: true };
         if (!outcome || outcome.status === "pending") return { saved, result: current };
         if (outcome.status === "completed") {
           const result = await callCli<Task>(project, ["chat", id], {
@@ -3121,11 +3123,15 @@ function scheduleDraftDiscussionChecks() {
     const { project, settings, tasks } = watch.board;
     if (isManual(settings) || closingProjects.has(project)) continue;
     const checks = watch.draftDiscussionChecks ??= new Map();
-    const candidates = tasks.flatMap<{ id: string; phase: DraftDiscussionRun }>(task => {
+    const candidates = tasks.flatMap<{ id: string; phase: DraftDiscussionRun; requestKey?: string }>(task => {
       if (task.status !== "draft" || task.closedAt) return [];
       const state = task.draftDiscussion;
       if (state?.phase === "running") return [{ id: task.id, phase: "running" }];
-      if (state?.phase === "recovering" && (state.request || state.legacyTurn)) return [{ id: task.id, phase: "recovering" }];
+      if (state?.phase === "recovering" && (state.request || state.legacyTurn)) {
+        const request = state.request;
+        const requestKey = [task.revision, request?.threadId ?? task.codexThreadId, request?.clientId, request?.turnId].join("/");
+        return [{ id: task.id, phase: "recovering", requestKey }];
+      }
       return legacyInterruptedDiscussion(state) ? [{ id: task.id, phase: "interrupted" }] : [];
     });
     const pending = new Set(candidates.map(task => task.id));
@@ -3139,7 +3145,9 @@ function scheduleDraftDiscussionChecks() {
     let task: typeof candidates[number] | undefined;
     let earliest = Infinity;
     for (const candidate of candidates) {
-      const due = checks.get(candidate.id) ?? 0;
+      const previous = checks.get(candidate.id);
+      if (previous && previous.requestKey !== candidate.requestKey) checks.delete(candidate.id);
+      const due = checks.get(candidate.id)?.due ?? 0;
       if (due > now || writers.has(candidate.id)) continue;
       if (candidate.phase !== "recovering") {
         task = candidate;
@@ -3151,14 +3159,17 @@ function scheduleDraftDiscussionChecks() {
       }
     }
     if (!task) continue;
-    const { id, phase } = task;
-    if (phase === "recovering") checks.set(id, Infinity);
+    const { id, phase, requestKey } = task;
+    const previous = checks.get(id);
+    const check = requestKey === undefined ? undefined : { requestKey, due: Infinity, missingHistory: false };
+    if (check) checks.set(id, check);
     checkingDraftDiscussions++;
     void runDraftDiscussion(project, id, phase)
+      .then(reply => { if (check) check.missingHistory = reply.missingHistory === true; })
       .catch(error => console.warn("Could not check the saved draft discussion", error))
       .finally(() => {
         checkingDraftDiscussions--;
-        if (checks.get(id) === Infinity) checks.set(id, Date.now() + 10_000);
+        if (check) check.due = Date.now() + (check.missingHistory && previous?.missingHistory ? 60_000 : 10_000);
       });
   }
 }
