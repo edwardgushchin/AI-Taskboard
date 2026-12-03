@@ -429,6 +429,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   const tokens = new CodexTokenUsage(onTokenUsage?.observe, onTokenUsage?.recover);
   let activeThreadId: string | undefined;
   let activeTurnId: string | undefined;
+  let startingTurn: { clientId: string; accept(turnId: string): void } | undefined;
   let rolloutPath: string | null | undefined;
   let control: AgentControl | undefined;
   let stopMail: (() => void) | undefined;
@@ -508,6 +509,15 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     if (activeThreadId && params?.threadId === activeThreadId) {
       worklog.observe(message, activeThreadId);
       const item = params.item;
+      const pending = startingTurn;
+      if (pending && message.method === "item/completed" && typeof params.turnId === "string" && params.turnId &&
+          item?.type === "userMessage" && item.clientId === pending.clientId) {
+        try {
+          pending.accept(params.turnId);
+        } catch {
+          // Let the start reply retry the write if the runtime store is busy.
+        }
+      }
       if (message.method === "item/completed" && params.turnId === activeTurnId && activeTurnId &&
           item?.type === "userMessage" && item.clientId) {
         onUserMessage?.(item.clientId);
@@ -816,7 +826,18 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     signal?.throwIfAborted();
     const projectRules = recovered ? "" : boardProjectRulesPrompt(project);
     const clientId = queued?.clientId ?? (onTurnRequest ? randomUUID() : undefined);
-    if (!recovered && clientId) onTurnRequest?.({ threadId, clientId });
+    let acceptedTurnId: string | undefined;
+    const accept = (turnId: string) => {
+      if (!clientId || acceptedTurnId === turnId) return;
+      if (acceptedTurnId) throw new Error("Codex reported different turn IDs for the same executor request.");
+      onTurnRequest?.({ threadId, clientId, turnId });
+      queued?.accepted(turnId);
+      acceptedTurnId = turnId;
+    };
+    if (!recovered && clientId) {
+      onTurnRequest?.({ threadId, clientId });
+      startingTurn = { clientId, accept };
+    }
     const { turn } = recovered ? { turn: recovered } : await request<{ turn: Turn }>("turn/start", {
       threadId, effort: task.execution?.effort,
       input: [{ type: "text", text: prompt, text_elements: [] }],
@@ -834,14 +855,13 @@ export async function startCodexRun(client: Client, project: string, cwd: string
         throw Object.assign(error as Error, { code: "CODEX_START_UNCONFIRMED" });
       }
       throw error;
+    }).finally(() => {
+      startingTurn = undefined;
     });
-    if (clientId) {
-      try {
-        onTurnRequest?.({ threadId, clientId, turnId: turn.id });
-        queued?.accepted(turn.id);
-      } catch (error) {
-        throw Object.assign(error as Error, { code: "CODEX_START_UNCONFIRMED" });
-      }
+    try {
+      accept(turn.id);
+    } catch (error) {
+      throw Object.assign(error as Error, { code: "CODEX_START_UNCONFIRMED" });
     }
     worklog.start(threadId, turn.id);
     activeTurnId = turn.id;

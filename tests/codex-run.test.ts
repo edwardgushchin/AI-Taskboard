@@ -1274,6 +1274,14 @@ async function codexLaunchFixture(t: TestContext) {
     '    result = { data: outcome === "orphan-missing" ? [] : [turn] };',
     '  } else if (method === "turn/start") {',
     '    if (outcome === "disconnect-before-ack") process.exit(0);',
+    '    if (outcome === "disconnect-after-user-message") {',
+    '      for (const [turnId, clientId, threadId] of [',
+    '        ["foreign-turn", "foreign-request", thread],',
+    '        ["foreign-thread-turn", params.clientUserMessageId, "foreign-thread"],',
+    '        ["confirmed-turn", params.clientUserMessageId, thread],',
+    '      ]) send({ method: "item/completed", params: { threadId, turnId, item: { type: "userMessage", clientId } } });',
+    '      return process.stdout.write("", () => process.exit(0));',
+    '    }',
     '    const turnId = outcome === "resumed" || outcome === "legacy-worklog" ? outcome + "-turn" : "turn-1";',
     '    result = { turn: { id: turnId, status: "inProgress" } };',
     '  }',
@@ -1529,6 +1537,15 @@ test("the executor startup deadline distinguishes preflight calls from an unconf
       await failure;
     }
   }
+});
+
+test("an executor binds the original user message to its turn when the start reply is lost", async t => {
+  const { folder, worktree, task, client } = await codexLaunchFixture(t);
+  const accepted: string[] = [];
+  await assert.rejects(startCodexRun(client("disconnect-after-user-message"), folder, worktree, task, undefined, undefined,
+    undefined, async () => ({ clientId: "request-1", recover: false, accepted: turnId => { accepted.push(turnId); } })),
+  { code: "CODEX_START_UNCONFIRMED" });
+  assert.deepEqual(accepted, ["confirmed-turn"]);
 });
 
 test("a review return reports an active saved chat as busy and starts once when it is idle", async t => {
