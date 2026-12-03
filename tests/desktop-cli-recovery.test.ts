@@ -328,6 +328,71 @@ test("a locked board does not hold the token delivery queue", async t => {
   assert.equal(saved.tokenUsage?.reports.length, 1);
 });
 
+test("one probe per busy board resumes delivery after its fast retries run out", async t => {
+  const root = mkdtempSync(join(tmpdir(), "taskboard-busy-recovery-"));
+  t.after(() => rmSync(root, { recursive: true }));
+  const boards = ["busy", "free-a", "free-b", "free-c"].map(name => {
+    const project = join(root, name);
+    mkdirSync(project);
+    const location = locateBoard(project, true);
+    const cards = initializeBoard(location, store => ["first", "second"].map(title =>
+      store.create(createTask(store.allocateId(), { title })).id));
+    return { project, location, cards };
+  });
+  const [busy, ...free] = boards;
+  const starts: string[] = [];
+  let concurrent = 0;
+  let peak = 0;
+  const spawn = t.mock.method(childProcess, "spawn", (file: string, args: string[], options: SpawnOptions) => {
+    const child = nativeSpawn(file, args, options);
+    if (args.includes("token-usage")) {
+      peak = Math.max(peak, ++concurrent);
+      if (args.includes(busy.project)) starts.push(args[args.indexOf("token-usage") + 1]);
+      child.once("close", () => { concurrent--; });
+    }
+    return child;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { spawn.mock.restore(); syncBuiltinESMExports(); });
+  const profile = join(root, "profile");
+  const pending = join(profile, "pending-token-usage");
+  const queue = new TokenUsageQueue(profile, [40, 80]);
+  const report = (sequence: number) => ({ id: "snapshot", sequence, records: [
+    { ...emptyTokenCounts(), totalTokens: sequence, threadId: "thread", turnId: "turn", model: "model", incomplete: true },
+  ] });
+  for (const firstSequence of [1, 4]) {
+    const offset = starts.length;
+    const lock = new DatabaseSync(join(busy.location.directory, ".lock.sqlite"));
+    lock.exec("BEGIN IMMEDIATE");
+    try {
+      await queue.enqueue(busy.project, busy.cards[0], report(firstSequence));
+      await Promise.all([
+        queue.enqueue(busy.project, busy.cards[1], report(firstSequence)),
+        queue.enqueue(busy.project, busy.cards[0], report(firstSequence + 1)),
+        queue.enqueue(busy.project, busy.cards[0], report(firstSequence)),
+        ...free.map(board => queue.enqueue(board.project, board.cards[0], report(firstSequence))),
+      ]);
+      await until(() => starts.length >= offset + 4 && concurrent === 0, 60_000);
+      assert.ok(starts.slice(offset).every(id => id === busy.cards[0]));
+      for (const board of free) {
+        assert.equal(onBoard(board.location, store => readTask(store, board.cards[0])).tokenUsage?.byModel[0].totalTokens, firstSequence);
+      }
+      assert.equal(readdirSync(pending).length, 4);
+    } finally {
+      lock.close();
+    }
+    await until(() => readdirSync(pending).length === 0, 60_000);
+    const saved = onBoard(busy.location, store => busy.cards.map(id => readTask(store, id).tokenUsage!));
+    assert.deepEqual(saved.map(usage => usage.reports.length), [1, 1]);
+    assert.deepEqual(saved.map(usage => usage.byModel[0].totalTokens), [firstSequence + 1, firstSequence]);
+    const attempts = starts.length;
+    await wait(200);
+    assert.equal(starts.length, attempts);
+    assert.equal(concurrent, 0);
+  }
+  assert.equal(peak, 1);
+});
+
 test("token reports survive bounded retries and replay once after reopening the queue", async t => {
   const scratch = mkdtempSync(join(tmpdir(), "taskboard-token-recovery-"));
   t.after(() => rmSync(scratch, { recursive: true }));
