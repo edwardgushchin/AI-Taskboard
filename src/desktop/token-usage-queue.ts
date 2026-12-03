@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { readJson, removeFile, writeJson } from "../cli/storage.ts";
-import { parseUsageReport } from "../cli/token-usage.ts";
+import { maxTokenUsageBatch, parseUsageReport } from "../cli/token-usage.ts";
 import type { TokenUsageReport } from "../cli/token-usage.ts";
 import { callCli } from "./cli.ts";
 import type { CliError } from "./cli.ts";
@@ -18,6 +18,7 @@ type PendingReport = {
   failure?: CliError;
 };
 
+type PendingFile = { attempt: number; single?: boolean };
 const retryable = new Set(["CLI_UNAVAILABLE", "GIT_FAILED", "GIT_UNAVAILABLE"]);
 
 function readPending(path: string): PendingReport {
@@ -51,14 +52,15 @@ export class TokenUsageQueue {
   private readonly delays: readonly number[];
   private readonly budgetChanged?: (project: string) => void;
   private readonly budgetProfile?: string;
-  private readonly taskUsageSaved?: (project: string) => void;
+  private readonly taskUsageSaved?: (project: string, changed: boolean) => void;
   private tail = Promise.resolve();
-  private busyBoards = new Map<string, Set<string>>();
+  private boards = new Map<string, Map<string, Map<string, PendingFile>>>();
+  private lastJournalOrder = 0;
   private budgetWrites = new Map<string, PendingReport>();
 
   constructor(profile: string, delays: readonly number[] = [5_000, 30_000],
     budgetChanged?: (project: string) => void, budgetProfile?: string,
-    taskUsageSaved?: (project: string) => void) {
+    taskUsageSaved?: (project: string, changed: boolean) => void) {
     this.directory = join(profile, "pending-token-usage");
     this.delays = delays;
     this.budgetChanged = budgetChanged;
@@ -68,31 +70,38 @@ export class TokenUsageQueue {
 
   restore(): void {
     if (!existsSync(this.directory)) return;
-    for (const name of readdirSync(this.directory, { withFileTypes: true })) {
-      if (!name.isFile() || !name.name.endsWith(".json")) continue;
-      const path = join(this.directory, name.name);
+    // Legacy UUID journals precede ordered journals and retain their previous replay order.
+    const names = readdirSync(this.directory, { withFileTypes: true })
+      .filter(item => item.isFile() && item.name.endsWith(".json")).map(item => item.name);
+    const ordered = names.filter(name => name.startsWith("t-")).sort();
+    for (const name of [...names.filter(name => !name.startsWith("t-")), ...ordered]) {
+      const path = join(this.directory, name);
+      const order = /^t-(\d{16})-/.exec(name);
+      if (order) this.lastJournalOrder = Math.max(this.lastJournalOrder, Number(order[1]));
       try {
         const parsed = readPending(path);
         if (parsed.budgetRole) {
           this.budgetWrites.set(path, parsed);
           this.sendBudget(path, parsed, 0);
         } else {
-          void this.send(path, parsed, 0);
+          this.schedule(parsed.project, parsed.task!, path);
         }
       } catch {
-        console.warn("Could not read a pending token usage report (%s).", name.name);
+        console.warn("Could not read a pending token usage report (%s).", name);
       }
     }
   }
 
   async enqueue(project: string, task: string, report: TokenUsageReport): Promise<void> {
-    const path = join(this.directory, randomUUID() + ".json");
     const entry = { project, task, report };
     for (let attempt = 0; ; attempt++) {
+      this.lastJournalOrder = Math.max(Date.now() * 1000, this.lastJournalOrder + 1);
+      const path = join(this.directory, "t-" + this.lastJournalOrder + "-" + randomUUID() + ".json");
       try {
         mkdirSync(this.directory, { recursive: true });
         writeJson(path, entry);
-        break;
+        this.schedule(project, task, path);
+        return;
       } catch (error) {
         console.warn("Could not journal task token usage for %s (%s).",
           task, (error as NodeJS.ErrnoException).code ?? "UNKNOWN");
@@ -101,8 +110,6 @@ export class TokenUsageQueue {
         await wait(delay, undefined, { ref: false });
       }
     }
-    // The journal owns delivery from here, including after a restart.
-    void this.send(path, entry, 0);
   }
 
   hasPendingBudget(project: string, midnight: number, now: number): boolean {
@@ -136,79 +143,98 @@ export class TokenUsageQueue {
     }
   }
 
-  private send(path: string, entry: PendingReport, attempt: number): Promise<void> {
-    return this.serialize(async () => {
-      const pending = this.busyBoards.get(entry.project);
-      if (pending) pending.add(path);
-      else if (await this.deliver(path, entry, attempt) === "BOARD_BUSY") {
-        const paths = new Set([path]);
-        this.busyBoards.set(entry.project, paths);
-        void this.retryBusyBoard(entry.project, paths);
-      }
-    });
+  private schedule(project: string, task: string, path: string): void {
+    let cards = this.boards.get(project);
+    const start = !cards;
+    if (!cards) this.boards.set(project, cards = new Map());
+    let files = cards.get(task);
+    if (!files) cards.set(task, files = new Map());
+    if (!files.has(path)) files.set(path, { attempt: 0 });
+    if (start) void this.drain(project, cards);
   }
 
-  private serialize(operation: () => Promise<void>): Promise<void> {
-    this.tail = this.tail.then(operation).catch(error => {
-      console.warn("Could not process a pending token usage report (%s).", (error as NodeJS.ErrnoException).code ?? "UNKNOWN");
-    });
-    return this.tail;
-  }
-
-  private async retryBusyBoard(project: string, paths: Set<string>): Promise<void> {
-    let busyAttempts = 1;
-    while (paths.size) {
-      if (busyAttempts) {
-        const delay = this.delays[Math.min(busyAttempts, this.delays.length) - 1] ?? 30_000;
-        await wait(delay, undefined, { ref: false });
-      }
-      const path = paths.values().next().value!;
-      let stillBusy = false;
-      await this.serialize(async () => {
-        let entry: PendingReport;
-        try {
-          entry = readPending(path);
-        } catch (error) {
-          const code = (error as NodeJS.ErrnoException).code;
-          if (code !== "ENOENT") console.warn("Could not read deferred task token usage (%s).", code ?? "UNKNOWN");
-          if (code && ["EBUSY", "EACCES", "EPERM", "EMFILE", "ENFILE", "EIO"].includes(code)) {
-            // A locked journal file should not strand the other reports from this board.
-            paths.delete(path);
-            paths.add(path);
-            stillBusy = true;
-          }
+  private async drain(project: string, cards: Map<string, Map<string, PendingFile>>): Promise<void> {
+    let busyAttempts = 0;
+    while (cards.size) {
+      let delay: number | undefined;
+      this.tail = this.tail.then(async () => {
+        const [task, files] = cards.entries().next().value!;
+        const status = await this.deliver(project, task, files);
+        if (status === "busy") {
+          delay = this.delays[Math.min(busyAttempts++, this.delays.length - 1)] ?? 30_000;
           return;
         }
-        stillBusy = await this.deliver(path, entry, 0) === "BOARD_BUSY";
+        busyAttempts = 0;
+        delay = status;
+        cards.delete(task);
+        if (files.size) cards.set(task, files);
+      }).catch(error => {
+        console.warn("Could not process pending token usage (%s).", (error as NodeJS.ErrnoException).code ?? "UNKNOWN");
+        delay = this.delays[0] ?? 30_000;
       });
-      if (!stillBusy) paths.delete(path);
-      busyAttempts = stillBusy ? busyAttempts + 1 : 0;
+      await this.tail;
+      // Each project queues one bounded CLI call and waits outside the shared queue.
+      if (delay !== undefined) await wait(delay, undefined, { ref: false });
     }
-    this.busyBoards.delete(project);
+    this.boards.delete(project);
   }
 
-  private async deliver(path: string, entry: PendingReport, attempt: number): Promise<string | undefined> {
-    const result = await callCli(entry.project, ["token-usage", entry.task!, "--compact"], entry.report, { retryBusy: false });
+  private async deliver(project: string, task: string, files: Map<string, PendingFile>): Promise<"busy" | number | undefined> {
+    const batch: { path: string; entry: PendingReport; file: PendingFile }[] = [];
+    let readDelay: number | undefined;
+    for (const [path, file] of files) {
+      if (batch.length && file.single) break;
+      try {
+        batch.push({ path, file, entry: readPending(path) });
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== "ENOENT") console.warn("Could not read pending task token usage (%s).", code ?? "UNKNOWN");
+        if (code && ["EBUSY", "EACCES", "EPERM", "EMFILE", "ENFILE", "EIO"].includes(code)) {
+          readDelay = this.delays[0] ?? 30_000;
+          break;
+        }
+        files.delete(path);
+      }
+      if (file.single || batch.length === maxTokenUsageBatch) break;
+    }
+    if (!batch.length) return readDelay;
+    const input = batch.length === 1 ? batch[0].entry.report : { reports: batch.map(item => item.entry.report) };
+    const result = await callCli<{ usageChanged?: boolean }>(project, ["token-usage", task, "--compact"], input, { retryBusy: false });
     if (result.ok) {
-      this.removeDelivered(path);
-      this.taskUsageSaved?.(entry.project);
-      return;
+      for (const { path } of batch) {
+        files.delete(path);
+        this.removeDelivered(path);
+      }
+      this.taskUsageSaved?.(project, result.data?.usageChanged !== false);
+      return readDelay;
     }
     const failure = pendingFailure(result.error);
-    const delay = this.delays[attempt];
-    if (delay !== undefined && retryable.has(failure.code)) {
-      setTimeout(() => void this.send(path, entry, attempt + 1), delay).unref();
+    if (failure.code === "INVALID_INPUT" && batch.length > 1) {
+      for (const { file } of batch) file.single = true;
+      return;
     }
-    if (failure.code !== "BOARD_BUSY" || entry.failure?.code !== "BOARD_BUSY") {
-      console.warn("Task token usage deferred for %s (%s).", entry.task, failure.code);
-      try {
-        writeJson(path, { ...entry, failure });
-      } catch (error) {
-        // The original report is durable even when recording the diagnostic fails.
-        console.warn("Could not record token usage failure for %s (%s).", entry.task, (error as NodeJS.ErrnoException).code ?? "UNKNOWN");
-      }
+    if (failure.code === "BOARD_BUSY") {
+      const { path, entry } = batch[0];
+      if (entry.failure?.code !== "BOARD_BUSY") this.recordFailure(path, entry, failure);
+      return "busy";
     }
-    return failure.code;
+    let delay: number | undefined;
+    for (const { path, entry, file } of batch) {
+      this.recordFailure(path, entry, failure);
+      const retry = this.delays[file.attempt++];
+      if (retry !== undefined && retryable.has(failure.code)) delay = retry;
+      else files.delete(path);
+    }
+    return delay;
+  }
+
+  private recordFailure(path: string, entry: PendingReport, failure: CliError): void {
+    console.warn("Task token usage deferred for %s (%s).", entry.task, failure.code);
+    try {
+      writeJson(path, { ...entry, failure });
+    } catch (error) {
+      console.warn("Could not record token usage failure for %s (%s).", entry.task, (error as NodeJS.ErrnoException).code ?? "UNKNOWN");
+    }
   }
 
   private removeDelivered(path: string, attempt = 0): void {

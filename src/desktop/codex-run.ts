@@ -248,7 +248,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   onActivity?: (item: RunActivity, currentTurn: boolean) => void, onTokenUsage?: UsageWriter, signal?: AbortSignal,
   beforeTurn?: (threadId: string, created: boolean) => Promise<void | QueuedTurn>, desktopProfile?: string,
   recoveringThreadId?: string, requireSavedThread = false, onUserMessage?: (clientId: string) => void,
-  linkBeforeTools = false, recoverWriteProbeTurn = false,
+  linkBeforeTools = false, recoverTurnWithoutProbe = false,
   onTurnRequest?: (request: { threadId: string; clientId: string; turnId?: string }) => void): Promise<Run> {
   signal?.throwIfAborted();
   const fullAccess = task.fullAccess === true;
@@ -438,7 +438,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   const rolloutRead = new AbortController();
   const probeDirectory = ".taskboard-access-" + randomUUID();
   let probeCleanupRoots: string[] = [];
-  let preflight = recoverWriteProbeTurn ? undefined : { method: "initialize", since: performance.now() };
+  let preflight = recoverTurnWithoutProbe ? undefined : { method: "initialize", since: performance.now() };
   const timeout = setTimeout(() => {
     if (preflight) {
       const elapsed = Math.round(performance.now() - preflight.since);
@@ -642,7 +642,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
       capabilities: { experimentalApi: true },
     });
     send({ method: "initialized" });
-    if (!recoverWriteProbeTurn) {
+    if (!recoverTurnWithoutProbe) {
       preflight = { method: "command/exec", since: performance.now() };
       probeCleanupRoots = paths;
       const probe = await request<{ exitCode: number; stderr: string; stdout: string }>("command/exec", {
@@ -724,10 +724,11 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     started ??= await request<ThreadReply>("thread/start", threadOptions);
     const savedChatStatus = started.thread.status?.type;
     if (task.requireIdleSavedChat === "confirmed" && savedChatStatus !== "idle" && savedChatStatus !== "active") {
-      throw new Error("Codex did not confirm that the saved chat is idle.");
+      throw Object.assign(new Error("Codex did not confirm that the saved chat is idle."),
+        { code: "CODEX_CHAT_IDLE_UNCONFIRMED" });
     }
     if (task.requireIdleSavedChat && savedChatStatus === "active") {
-      throw new Error("The previous Codex turn is still active.");
+      throw Object.assign(new Error("The previous Codex turn is still active."), { code: "CODEX_THREAD_BUSY" });
     }
     if (started.activePermissionProfile?.id !== profile) {
       throw new Error(fullAccess ? "Codex did not apply full access for this task." : "Codex did not apply the write permissions for this task.");
@@ -804,8 +805,8 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     stages.bind(request, threadId);
     if (onActivity) stages.listen(item => onActivity(item, false));
     tokens.track(threadId, started.model ?? started.thread.model ?? null, true);
-    const recovered = queued?.recover ? await findQueuedTurn(request, threadId, queued, recoverWriteProbeTurn) : undefined;
-    const missingTurn = (recoverWriteProbeTurn || queued?.recover && queued.requireCompletion) && !recovered;
+    const recovered = queued?.recover ? await findQueuedTurn(request, threadId, queued, recoverTurnWithoutProbe) : undefined;
+    const missingTurn = (recoverTurnWithoutProbe || queued?.recover && queued.requireCompletion) && !recovered;
     const waitingForTerminal = queued?.requireTerminal && (!recovered || !Number.isFinite(recovered.completedAt) ||
       !["completed", "failed", "interrupted"].includes(recovered.status));
     if (missingTurn || waitingForTerminal) {

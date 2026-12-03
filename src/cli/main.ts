@@ -32,7 +32,7 @@ import { discoverRepository, invokeGit, resolveCommit, scheduleGitMaintenance, u
 import { boardGitInfo, changeRepository, createGitHubMilestone, deleteGitHubMilestone, githubMilestones, githubRepository, inspectRepository, manageRepositoryBranches, publishRepository, pushRepositoryBranch, readGitHub, repositoryRefs, setGitHubMilestoneDueDate, updateGitHubMilestone } from "./repository.ts";
 import { previewSubmission, previewTask, submitTask } from "./submission.ts";
 import { boardActor, changeTask, createTask, managerTagReviewId, recordRunLog } from "./tasks.ts";
-import { recordTokenUsage, taskMetrics } from "./token-usage.ts";
+import { recordTokenUsage, recordTokenUsageInput, taskMetrics } from "./token-usage.ts";
 import type { ReviewDecisionTiming } from "./token-usage.ts";
 import { projectUsage } from "./project-usage.ts";
 import { managerUsage } from "./manager-usage.ts";
@@ -67,7 +67,7 @@ const help = [
   "          review-artifact TASK-ID --stdin (revision, source, sha256 and optional offset)",
   "          review-queue (Git status and submission time for tasks in review)",
   "          attachment cover TASK-ID --stdin (file and revision)",
-  "          token-usage TASK-ID --stdin (id, sequence and records with threadId, turnId, model and token breakdown)",
+  "          token-usage TASK-ID --stdin (one usage report or an ordered batch in reports)",
   "          metrics [TASK-ID] (cycle time, submissions, returns, and known token usage)",
   "          project-usage (all available project token usage, including archived tasks and manager)",
   "          manager-usage (known board manager token usage) or manager-usage --stdin (record a run snapshot)",
@@ -1229,12 +1229,12 @@ function run(
     }
   }
   if (command === "token-usage") {
-    const recorded = recordTokenUsage(task, input);
+    const recorded = recordTokenUsageInput(task, input);
     if (recorded !== task) {
       if (isArchived(store, id)) saveArchivedUsage(store, recorded);
       else store.save(recorded);
     }
-    return filters.compact ? taskReceipt(recorded) : recorded;
+    return filters.compact ? { ...taskReceipt(recorded), usageChanged: recorded !== task } : recorded;
   }
   if (command === "submit") {
     const submitted = submitTask(store, task, input);
@@ -1618,6 +1618,9 @@ function startTask(location: BoardLocation, id: string, input: Record<string, un
         }
       }
       checkAutomaticStart(store, task);
+      if (queued?.reviewReturn && input.autoMode !== true && input.autoQueueRevision !== undefined) {
+        requireAutoQueue(store.index.settings, id, input.autoQueueRevision);
+      }
       if ((input.scheduled === true || input.autoMode === true) && task.schedule?.paused) {
         throw new TaskboardError("INVALID_TRANSITION", "The recurring schedule is paused.");
       }

@@ -13,7 +13,7 @@ import type { Task } from "../src/cli/model.ts";
 import { archiveCancelled, archiveDiagnostics, captureArchivedCard, createWithAttachments, readTask, saveArchivedUsage } from "../src/cli/archive.ts";
 import { initializeBoard, locateBoard, onBoard } from "../src/cli/storage.ts";
 import { changeTask, createTask } from "../src/cli/tasks.ts";
-import { emptyTokenCounts } from "../src/cli/token-usage.ts";
+import { emptyTokenCounts, maxTokenUsageBatch, recordTokenUsage } from "../src/cli/token-usage.ts";
 import { callCli } from "../src/desktop/cli.ts";
 import { TokenUsageQueue } from "../src/desktop/token-usage-queue.ts";
 import { plannedDraft } from "./fixtures/planned-draft.ts";
@@ -250,6 +250,7 @@ test("deferred usage survives archiving, duplicate delivery, failed publication 
   ] };
   const { id, revision, history } = initializeBoard(location, store => {
     const task = createWithAttachments(store, createTask(store.allocateId(), { title: "Archive" }), [{ path: attachment }]);
+    writeFileSync(join(journal, "earlier.json"), JSON.stringify({ project, task: task.id, report: { ...report, sequence: 1 } }));
     writeFileSync(join(journal, "queued.json"), JSON.stringify({ project, task: task.id, report }));
     const closed = store.save(changeTask(task, "cancel", { reason: "Fixture" }));
     assert.deepEqual(archiveCancelled(store).archived, [task.id]);
@@ -295,6 +296,54 @@ test("deferred usage survives archiving, duplicate delivery, failed publication 
   const missing = await callCli(project, ["token-usage", "T-9999", "--compact"], report);
   assert.ok(!missing.ok);
   assert.equal(missing.error.code, "TASK_NOT_FOUND");
+});
+
+test("ordered batches survive a lost acknowledgement and isolate an invalid report", async t => {
+  const root = mkdtempSync(join(tmpdir(), "taskboard-token-batch-"));
+  t.after(() => rmSync(root, { recursive: true }));
+  const project = join(root, "board");
+  const profile = join(root, "profile");
+  const pending = join(profile, "pending-token-usage");
+  mkdirSync(project);
+  mkdirSync(pending, { recursive: true });
+  const location = locateBoard(project, true);
+  const task = initializeBoard(location, store => store.create(createTask(store.allocateId(), { title: "Batch" })));
+  const report = (id: string, sequence: number, totalTokens: number | null) => ({
+    id, sequence, records: [{ ...emptyTokenCounts(), totalTokens, threadId: "thread", turnId: "turn", model: "model", incomplete: true }],
+  });
+  const terminal = report("terminal", 1, 41);
+  const reports = [
+    report("A", 1, 10), report("B", 1, 20), report("A", 2, 30), report("B", 0, 3),
+    { ...report("review", 1, null), role: "reviewer" },
+    { ...report("review", 2, 52), role: "reviewer" },
+    { ...terminal, role: "discussion", records: [{ ...terminal.records[0], inputTokens: 40, outputTokens: 1,
+      cachedInputTokens: 0, cacheWriteInputTokens: 0, reasoningOutputTokens: 0, incomplete: false, completedAt: 10 }] },
+  ];
+  const expected = reports.reduce((card, item) => recordTokenUsage(card, item), task).tokenUsage!;
+  assert.equal(expected.byModel.some(row => row.conflict), true);
+  const conflict = reports.slice(0, 3).reduce((card, item) => recordTokenUsage(card, item), task);
+  assert.equal(conflict.tokenUsage!.byModel[0].totalTokens, 10);
+  const invalid = { ...report("bad", 1, 7), role: "reviewer",
+    reviewTiming: { submissionSequence: 1, startedAtMs: 100, durationMs: 2 } };
+  for (const input of [{ reports: [] }, { reports: Array(maxTokenUsageBatch + 1).fill(reports[0]) },
+    { reports: [reports[0], invalid] }]) {
+    const result = await callCli(project, ["token-usage", task.id, "--compact"], input);
+    assert.ok(!result.ok && result.error.code === "INVALID_INPUT");
+    assert.equal(onBoard(location, store => readTask(store, task.id)).tokenUsage, undefined);
+  }
+  const writeEntry = (name: string, item: unknown) =>
+    writeFileSync(join(pending, name + ".json"), JSON.stringify({ project, task: task.id, report: item }));
+  for (let pass = 0; pass < 2; pass++) {
+    reports.forEach((item, i) => writeEntry(String(i), item));
+    if (pass === 0) {
+      writeEntry("2a", invalid);
+      writeFileSync(join(pending, "broken.json"), "{");
+    }
+    new TokenUsageQueue(profile, []).restore();
+    await until(() => readdirSync(pending).length === 2 &&
+      JSON.parse(readFileSync(join(pending, "2a.json"), "utf8")).failure?.code === "INVALID_INPUT", 60_000);
+    assert.deepEqual(onBoard(location, store => readTask(store, task.id)).tokenUsage, expected);
+  }
 });
 
 test("a locked board does not hold the token delivery queue", async t => {

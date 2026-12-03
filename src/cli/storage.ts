@@ -191,6 +191,8 @@ function acquireSqliteLock(lockPath: string, timeoutMs: 0 | 15_000) {
     lock.exec("PRAGMA busy_timeout=" + timeoutMs);
     const waiting = performance.now();
     try {
+      // This database holds only the interprocess lock. A disk journal would notify directory watchers on every read.
+      lock.exec("PRAGMA journal_mode=MEMORY");
       lock.exec("BEGIN IMMEDIATE");
     } catch (error) {
       const code = (error as { errcode?: number }).errcode;
