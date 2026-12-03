@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { runtimeEntries, registerRuntime, runtimeTransaction } from "../src/desktop/board-runtime.ts";
 import { CodexResponseTimeout } from "../src/desktop/codex-chat.ts";
-import { CodexRpcRejection } from "../src/desktop/codex-rpc.ts";
+import { CodexRpcRejection, turnControl } from "../src/desktop/codex-rpc.ts";
 import { readManagerHistory, saveManagerHistory } from "../src/desktop/manager-history.ts";
 import { codexLimitSnapshot } from "../src/desktop/provider-limits.ts";
 import { electronCheck } from "./electron-check.mjs";
@@ -142,25 +142,41 @@ async function verifySendNow(window, second, scenario) {
   const quoteData = "Quote 1:\n```\n" + quote + "\n```";
   const opened = Promise.withResolvers();
   const enteredSteer = Promise.withResolvers();
-  const resolveSteer = Promise.withResolvers();
-  const finishTurn = Promise.withResolvers();
+  const handleSteer = Promise.withResolvers();
+  const publishTerminal = Promise.withResolvers();
+  const providerTurn = { id: randomUUID(), status: "inProgress", completedAt: undefined };
   const steers = [];
   const startIndex = requests.length;
+  const ended = scenario.mode === "rejected";
+  let selected;
   scenario.active = {
     draft: activeDraft,
-    finishTurn: finishTurn.promise,
+    publishTerminal: publishTerminal.promise,
     onControl(session) {
       opened.resolve(session);
-      return {
-        async steer(prompt, images, id) {
-          steers.push({ prompt, images, id });
-          enteredSteer.resolve();
-          await resolveSteer.promise;
-          if (scenario.mode === "rejected") throw new CodexRpcRejection("No active turn.");
-          throw new Error("Fixture transport disconnected before settlement.");
-        },
-        interrupt() {},
-      };
+      return turnControl(async (method, params) => {
+        enteredSteer.resolve();
+        await handleSteer.promise;
+        assert.equal(method, "turn/steer");
+        assert.equal(params.threadId, fixtureThread);
+        assert.equal(params.expectedTurnId, providerTurn.id);
+        assert.equal(params.clientUserMessageId, selected);
+        assert.equal(params.input[0]?.type, "text");
+        const steer = {
+          method,
+          id: params.clientUserMessageId,
+          prompt: params.input[0].text,
+          images: params.input.slice(1),
+          handledAt: time(),
+          status: providerTurn.status,
+        };
+        steers.push(steer);
+        if (providerTurn.status !== "inProgress") {
+          steer.rejection = "No active turn.";
+          throw new CodexRpcRejection(steer.rejection);
+        }
+        throw new Error("Fixture transport disconnected before settlement.");
+      }, fixtureThread, providerTurn.id, true);
     },
   };
   try {
@@ -173,7 +189,7 @@ async function verifySendNow(window, second, scenario) {
       "сохранение более ранней реплики");
     // The IPC add notifies other windows. The normal composer adds its own
     // row locally; refresh the seeding window because this add bypasses it.
-    const selected = await enqueueWithQuote(second, selectedDraft, quoteData);
+    selected = await enqueueWithQuote(second, selectedDraft, quoteData);
     await evaluate(second, 'document.querySelector("#board-draft").refreshQueue()');
     assert.deepEqual((await queue(window)).map(job => job.id), [older, selected]);
     const click = `
@@ -184,22 +200,39 @@ async function verifySendNow(window, second, scenario) {
           .find(button => ["Отправить сейчас", "Send now"].includes(button.textContent.trim()));
         if (!action) return false;
         action.click();
-        action.click();
+        if (${!ended}) action.click();
         return true;
       })()
     `;
     await eventually(() => evaluate(window, click), "кнопка «Отправить сейчас» для второй реплики");
+    await eventually(() => boardRequests.some(entry => entry.id === selected && entry.immediate),
+      "вход ручной отправки из renderer в IPC");
+    if (ended) {
+      assert.equal(providerTurn.status, "inProgress");
+      providerTurn.status = "completed";
+      providerTurn.completedAt = time();
+      assert.equal(steers.length, 0);
+      for (const renderer of [window, second]) {
+        assert.ok(await evaluate(renderer, `
+          frame.managerRun?.phase === "running" &&
+          document.querySelector("#board-draft .chat-thinking")?.getClientRects().length === 1
+        `), "После завершения у провайдера окно " + renderer.id + " всё ещё показывает активный ход");
+      }
+      assert.ok(dialogueWriter(), "Приложение ещё удерживает писателя диалога");
+    }
     await enteredSteer.promise;
-    const repeat = await evaluate(second, `
-      window.taskboard.boardRequest(${JSON.stringify(selectedDraft)}, [], ${JSON.stringify(board)},
-        false, true, ${JSON.stringify(selected)})
-    `);
-    assert.equal(repeat.error?.code, "CHAT_DELIVERY_PENDING");
-    resolveSteer.resolve();
-    const steer = steers[0];
-    assert.equal(steer.id, selected);
+    if (!ended) {
+      const repeat = await evaluate(second, `
+        window.taskboard.boardRequest(${JSON.stringify(selectedDraft)}, [], ${JSON.stringify(board)},
+          false, true, ${JSON.stringify(selected)})
+      `);
+      assert.equal(repeat.error?.code, "CHAT_DELIVERY_PENDING");
+    }
+    handleSteer.resolve();
+    const steer = await eventually(() => steers[0], "фикстура обработала turn/steer");
+    assert.equal(steer.status, ended ? "completed" : "inProgress");
     assert.equal(JSON.parse(steer.prompt).latestUserMessage.quotedReferences, quoteData);
-    assert.deepEqual(steer.images, ["data:image/png;base64," + picture]);
+    assert.deepEqual(steer.images, [{ type: "image", url: "data:image/png;base64," + picture }]);
 
     const confirm = () => {
       const userMessage = {
@@ -220,10 +253,11 @@ async function verifySendNow(window, second, scenario) {
       }
     };
 
-    if (scenario.mode === "rejected") {
+    if (ended) {
+      assert.equal(steer.rejection, "No active turn.");
       await eventually(async () => (await queue(window))[0]?.steerNext, "приоритет после подтверждённого отказа");
       assert.equal(requests.length - startIndex, 1);
-      finishTurn.resolve();
+      publishTerminal.resolve();
     } else {
       for (const renderer of [window, second]) {
         await eventually(() => evaluate(renderer, `
@@ -235,7 +269,7 @@ async function verifySendNow(window, second, scenario) {
         `), "статус, оригинальная цитата и PNG в очереди");
       }
       if (scenario.mode === "late-history") {
-        finishTurn.resolve();
+        publishTerminal.resolve();
         await releasedAfter(active);
         assert.equal(dialogueWriter(), undefined);
       }
@@ -250,10 +284,10 @@ async function verifySendNow(window, second, scenario) {
       if (scenario.mode === "late-history") await captureSendNow(window, "waiting");
       assert.equal(requests.length - startIndex, 1);
       confirm();
-      finishTurn.resolve();
+      publishTerminal.resolve();
     }
 
-    const expected = scenario.mode === "rejected" ? [active.id, selected, older] : [active.id, older];
+    const expected = ended ? [active.id, selected, older] : [active.id, older];
     try {
       await eventually(async () => {
         const launched = requests.slice(startIndex).map(request => request.id);
@@ -281,10 +315,8 @@ async function verifySendNow(window, second, scenario) {
     assert.deepEqual(requests.slice(startIndex).map(request => request.id), expected);
     assert.equal(steers.length, 1);
     const selectedRequests = boardRequests.filter(request => request.id === selected && request.immediate);
-    assert.deepEqual(selectedRequests.map(request => request.result), [
-      scenario.mode === "rejected" ? "CHAT_TURN_ENDED" : "CHAT_DELIVERY_PENDING",
-      "CHAT_DELIVERY_PENDING",
-    ]);
+    assert.deepEqual(selectedRequests.map(request => request.result),
+      ended ? ["CHAT_TURN_ENDED"] : ["CHAT_DELIVERY_PENDING", "CHAT_DELIVERY_PENDING"]);
     const delivered = chatMessages().filter(message => [selected, older].includes(message.clientId));
     assert.deepEqual(delivered.map(message => message.clientId), [selected, older]);
     assert.equal(delivered[0].files.length, 1);
@@ -303,7 +335,21 @@ async function verifySendNow(window, second, scenario) {
       `;
       await eventually(() => evaluate(renderer, present), "реплика с цитатой и PNG в истории окна " + renderer.id);
     }
-    if (scenario.mode === "rejected") {
+    if (ended) {
+      const released = await releasedAfter(active);
+      const [selectedRun, olderRun] = requests.slice(startIndex + 1);
+      const timeline = [
+        ["Один клик → IPC «Отправить сейчас»", selectedRequests[0].at],
+        ["Провайдер завершил ход, оба окна ещё показывают активный ход", providerTurn.completedAt],
+        ["Провайдер обработал turn/steer и вернул No active turn.", steer.handledAt],
+        ["Приложение освободило писателя", released.at],
+        ["Старт выбранной реплики " + selectedRun.id, selectedRun.at],
+        ["Старт ранее поставленной реплики " + olderRun.id, olderRun.at],
+      ];
+      assert.ok(timeline.every(([, at], index) => index === 0 || at > timeline[index - 1][1]),
+        "Завершение хода предшествует обработке RPC, а высвобождение писателя — обоим запускам");
+      report.push("Гонка по часам performance.now() процесса main:", ...timeline.map(([label, at]) =>
+        `  +${(at - timeline[0][1]).toFixed(3)} мс · ${label}`));
       const selectedImage = `
         [...document.querySelectorAll('.chat-entry[data-actor="user"]')]
           .find(entry => entry.innerText.includes(${JSON.stringify(selectedDraft)}))
@@ -320,11 +366,12 @@ async function verifySendNow(window, second, scenario) {
       `), "видимая миниатюра в доставленной реплике");
       await captureSendNow(window, "delivered");
     }
-    pass(`${scenario.label}. Повтор в двух окнах дал один steer, новых запусков после освобождения ${expected.length - 1}, ` +
+    const input = ended ? "Один клик в двух открытых окнах дал один steer" : "Повтор в двух окнах дал один steer";
+    pass(`${scenario.label}. ${input}, новых запусков после освобождения ${expected.length - 1}, ` +
       `доставок выбранной реплики 1, второй 1. Порядок истории ${selected} → ${older}, очередь пуста, писатель освобождён.`);
   } finally {
-    resolveSteer.resolve();
-    finishTurn.resolve();
+    handleSteer.resolve();
+    publishTerminal.resolve();
     scenario.active = undefined;
   }
 }
@@ -513,7 +560,10 @@ async function run() {
   let sendNowScenario;
 
   globalThis.queuePreparation = (id, phase) => preparation.push({ id, phase, at: time() });
-  globalThis.queueRequestIpc = request => boardRequests.push(request);
+  globalThis.queueRequestIpc = request => {
+    request.at = time();
+    boardRequests.push(request);
+  };
   globalThis.queueProvider = async (_profile, _project, prompt, images, _action, _tools, _instructions, _signal, session) => {
     if (session.goal === goalPrompt) {
       session.save(goalThread);
@@ -535,7 +585,7 @@ async function run() {
     if (prompt === attempt?.draft) {
       session.onControl(attempt.onControl(session), "Queue fixture");
       session.onMessage(session.messageId);
-      await attempt.finishTurn;
+      await attempt.publishTerminal;
       request.respondedAt = time();
       return { text: "Ответ: " + prompt, model: "Queue fixture" };
     }

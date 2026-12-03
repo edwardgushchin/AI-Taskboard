@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { saveManagerHistory } from "../src/desktop/manager-history.ts";
 import { codexLimitSnapshot } from "../src/desktop/provider-limits.ts";
 import { electronCheck } from "./electron-check.mjs";
 
@@ -44,6 +45,7 @@ const startedText = "Менеджер начал ответ до исчерпа�
 const refusal = "Fixture rejected the manager request";
 const unacceptedActivity = "Fixture output from unconfirmed turn";
 const quotaLabel = "Ожидает сброса лимита";
+const deliveryLabel = "Ожидает подтверждения доставки";
 const restartDrafts = [initialText, "Вторая реплика в очереди", "Третья реплика в очереди"];
 const calls = [];
 const accepted = [];
@@ -52,6 +54,7 @@ const results = [];
 let quota = saving ? acceptedOnly ? 60 : 0 : undefined;
 let rejectBeforeStart = true;
 let permanentlyFailedTurn;
+let interruptedSteeringTurn;
 const resetsAt = Date.now() / 1000 + 3600;
 
 function git(cwd, ...args) {
@@ -249,6 +252,13 @@ function loadFixture() {
       } });
     },
     async readManagerTurn(_profile, _project, reference) {
+      if (reference.turnId === interruptedSteeringTurn) {
+        return {
+          id: reference.turnId,
+          status: "completed",
+          items: [{ type: "agentMessage", phase: "final_answer", text: "Исходный ответ сохранён." }],
+        };
+      }
       assert.ok(acceptedOnly);
       if (permanentlyFailedTurn && reference.turnId === permanentlyFailedTurn) {
         return { id: reference.turnId, status: "failed", error: { message: refusal }, items: [] };
@@ -295,6 +305,7 @@ function loadFixture() {
         await new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
       }
       if (prompt === activeText) {
+        interruptedSteeringTurn = turnId;
         session.onControl({
           async interrupt() {},
           async steer(steerPrompt, steerImages, steerId) {
@@ -316,7 +327,7 @@ function loadFixture() {
     .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, sourceUrl).href))
     .replace("readCodexLimits(app.getPath(\"userData\"))", "globalThis.managerQuotaFixture.limits()")
     .replace("replyToBoard, replyToTask", "replyToBoard as unusedReplyToBoard, replyToTask");
-  const providerSource = acceptedOnly ? source.replace("readManagerTurn, readTaskRunHistory", "readManagerTurn as unusedReadManagerTurn, readTaskRunHistory") : source;
+  const providerSource = source.replace("readManagerTurn, readTaskRunHistory", "readManagerTurn as unusedReadManagerTurn, readTaskRunHistory");
   const offscreenSource = restartOnly ? providerSource : providerSource.replace("      contextIsolation: true, sandbox: true",
     "      offscreen: true, contextIsolation: true, sandbox: true");
   const windowSource = acceptedOnly ? offscreenSource.replace("width: 1380, height: 900, minWidth: 720, minHeight: 540,",
@@ -332,7 +343,7 @@ function loadFixture() {
   `;
   const entry = join(scratch, "manager-quota-main.mjs");
   const fixtureBindings = "const replyToBoard = globalThis.managerQuotaFixture.manager;\n" +
-    (acceptedOnly ? "const readManagerTurn = globalThis.managerQuotaFixture.readManagerTurn;\n" : "");
+    "const readManagerTurn = globalThis.managerQuotaFixture.readManagerTurn;\n";
   writeFileSync(entry, transformSync(fixtureBindings + windowSource + exposed,
     { loader: "ts", format: "esm" }).code);
   require(entry);
@@ -542,14 +553,29 @@ async function verifySteering(first, second) {
 
   quota = 0;
   await globalThis.managerQuotaApp.refresh();
-  await expectWaiting(windows, steerHeadText, steerText, steerTailText);
   const restored = await eventually("steering and dialogue claims released", async () => {
     const jobs = await queue(first);
-    if (jobs.length === 3 && jobs.every(job => !job.inFlight) && !(await boardFrame(first)).managerBusy) {
+    if (jobs.length === 4 && jobs.every(job => !job.inFlight) && !(await boardFrame(first)).managerBusy) {
       return jobs;
     }
+  }).catch(async error => {
+    const jobs = (await queue(first)).map(({ id, draft, inFlight, steerPending, recovery }) => ({
+      id, draft, inFlight, steerPending, recovery,
+    }));
+    const { managerBusy } = await boardFrame(first);
+    throw new Error(JSON.stringify({ managerBusy, jobs }), { cause: error });
   });
-  assert.deepEqual(restored, pending);
+  const [recovery, ...queued] = restored;
+  assert.ok(recovery.recovery && recovery.draft === activeText);
+  assert.deepEqual(queued, [pending[0], { ...selected, steerPending: true }, pending[2]]);
+  for (const window of windows) {
+    await eventually("quota for ordinary rows and delivery confirmation for the steered row", async () => {
+      const current = await rows(window);
+      return current.length === 4 &&
+        current[2].status.includes(deliveryLabel) &&
+        current.filter((_, index) => index !== 2).every(row => row.status.includes(quotaLabel));
+    });
+  }
   const steeringError = await render(second, `({
     error: document.querySelector('#board-draft .draft-progress:not([hidden])')?.innerText,
     failed: Boolean(document.querySelector('#board-draft .board-queued-failed')),
@@ -561,20 +587,43 @@ async function verifySteering(first, second) {
   const acceptedBeforeReset = accepted.length;
   assert.equal(accepted.filter(entry => entry.id === activeTurn.id).length, 1);
   assert.ok(pending.every(job => !calls.some(call => call.id === job.id)));
-  pass("После успешного ответа turn/steer квота исчерпалась до onMessage. В двух окнах запись осталась второй с тем же ID и PNG. В окне отправки нет ошибки, в истории нет неподтверждённой реплики.");
+  pass("Квота исчерпалась после ответа turn/steer. В обоих окнах выбранная реплика с тем же ID и PNG ждёт подтверждения доставки, соседние реплики ждут квоту.");
 
   quota = 60;
   await globalThis.managerQuotaApp.refresh();
-  await eventually("the three steering-race records are delivered after quota recovery", async () =>
-    accepted.length === acceptedBeforeReset + pending.length &&
+  for (const window of windows) {
+    await eventually("after quota recovery only the delivery confirmation remains", async () => {
+      const current = await rows(window);
+      return current.length === 4 && current[2].status.includes(deliveryLabel) &&
+        current.every(row => !row.status.includes(quotaLabel));
+    });
+  }
+  assert.deepEqual(await queue(first), restored);
+  assert.equal(accepted.length, acceptedBeforeReset);
+  assert.ok(pending.every(job => !calls.some(call => call.id === job.id)));
+
+  saveManagerHistory(project, Date.now(), randomUUID(), {
+    lane: "chat",
+    items: [],
+    message: {
+      clientId: selected.id,
+      text: steerText,
+      files: [{ name: selected.files[0].name, url: expectedImage }],
+    },
+  });
+  await eventually("the two other rows are delivered after the late history write", async () =>
+    accepted.length === acceptedBeforeReset + 2 &&
     (await queue(first)).length === 0 && (await queue(second)).length === 0);
-  assert.deepEqual(accepted.slice(acceptedBeforeReset).map(entry => entry.id), pending.map(job => job.id));
-  assert.deepEqual(accepted.find(entry => entry.id === selected.id).images, [expectedImage]);
-  assert.equal(calls.filter(call => call.id === selected.id).length, 1);
-  assert.equal(accepted.filter(entry => entry.id === selected.id).length, 1);
+  assert.deepEqual(accepted.slice(acceptedBeforeReset).map(entry => entry.id), [pending[0].id, pending[2].id]);
+  assert.equal(calls.filter(call => call.id === selected.id).length, 0);
   assert.equal(accepted.filter(entry => entry.id === activeTurn.id).length, 1);
   assert.equal(steerReplies.length, 1);
-  pass("После сброса три записи приняты по одному разу в исходном порядке. Вложение сохранилось, принятый исходный ход не отправлен повторно.");
+  for (const window of windows) {
+    const delivered = (await dialogue(window)).flatMap(turn => turn.messages).filter(message => message.clientId === selected.id);
+    assert.equal(delivered.length, 1);
+    assert.deepEqual(delivered[0].files, [{ name: selected.files[0].name, url: expectedImage }]);
+  }
+  pass("После сброса квоты очередь дождалась записи по ID. В обоих окнах выбранная реплика с PNG появилась один раз, остальные ушли в сохранённом порядке.");
 }
 
 async function expectAttachedMessage(window) {
