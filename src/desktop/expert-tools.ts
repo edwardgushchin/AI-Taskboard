@@ -51,6 +51,7 @@ export const expertActions = {
       ...task, to: s, stage: s, text: { ...s, maxLength: 4000 },
       kind: { type: "string", enum: ["update", "question", "decision"] },
       replyTo: { type: "integer", minimum: 1 },
+      ownerAnswerSequence: { type: "integer", minimum: 1, description: "Manager only. When relaying a real owner answer from the task Dialogue, pass the saved owner chat sequence, set replyTo to the quoted team question and to its original sender. The saved reply must quote that question unambiguously." },
       expertPlanQuestion: { type: "boolean", description: "Set true only for a draft agent's question to the manager about the card's pending expert plan reassessment." },
     },
     required: ["id", "to", "text"] },

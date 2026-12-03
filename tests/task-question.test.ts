@@ -569,6 +569,106 @@ test("team questions use the saved recipient and close only on a linked reply fr
   assert.equal(audience(), undefined);
 });
 
+test("manager relay saves the owner chat source and closes only the quoted question", t => {
+  const root = mkdtempSync(join(tmpdir(), "task-owner-answer-relay-"));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const location = { root, directory: join(root, ".tasks"), repository: null };
+  const store = initializeBoard(location, store => store);
+  const id = "T-0001";
+  store.create({ ...createTask(id, { title: "Report" }), status: "in_progress" });
+  const read = () => readTask(new BoardStore(location), id);
+  const open = () => taskQuestionState(read()).openOwnerQuestionSequences;
+  const prompt = "Publish the verified report?";
+  const question = sendTeamMessage(store, id, id, { to: "owner", kind: "question", text: prompt });
+  const other = sendTeamMessage(store, id, "reviewer", { to: "owner", kind: "question", text: "Keep the draft?" });
+  assert.deepEqual(open(), [other.sequence, question.sequence]);
+
+  const chat = (text: string) => addChatMessage(store, read(), { model: "fixture", effort: "low", text }).history.length;
+  const ordinary = chat("Thanks for the update.");
+  const quoteOnly = chat(["Quote 1:", "```", prompt, "```"].join("\n"));
+  const ownerAnswerSequence = chat(["Quote 1:", "```", prompt, "```", "User comment:", "```", "Yes", "```"].join("\n"));
+  const relay = { to: id, kind: "decision", replyTo: question.sequence, text: "The owner approved publication." };
+  assert.deepEqual(open(), [other.sequence, question.sequence]);
+  sendTeamMessage(store, id, "manager", relay);
+  assert.deepEqual(open(), [other.sequence, question.sequence]);
+
+  function reject(sender: string, input: Record<string, unknown>) {
+    assert.throws(() => sendTeamMessage(store, id, sender, { ...relay, ownerAnswerSequence, ...input }),
+      (error: unknown) => error instanceof TaskboardError && error.code === "INVALID_INPUT");
+  }
+  reject("manager", { to: "reviewer" });
+  reject("manager", { to: "reviewer", replyTo: other.sequence });
+  reject("manager", { kind: "question" });
+  reject("owner", {});
+  for (const invalid of [ordinary, quoteOnly, question.sequence, read().history.length + 1, "3letters", "0x3", "3e0", 3.5]) {
+    reject("manager", { ownerAnswerSequence: invalid });
+  }
+  assert.deepEqual(open(), [other.sequence, question.sequence]);
+
+  const sent = sendTeamMessage(store, id, "manager", { ...relay, ownerAnswerSequence });
+  assert.deepEqual(open(), [other.sequence]);
+  assert.equal(read().history[sent.sequence - 1].expertMessage?.ownerAnswerSequence, ownerAnswerSequence);
+  assert.deepEqual(sendTeamMessage(store, id, "manager", { ...relay, ownerAnswerSequence }), sent);
+  sendTeamMessage(store, id, "owner", { to: "reviewer", replyTo: other.sequence, text: "Keep the draft." });
+  assert.deepEqual(taskQuestionState(read()), { openOwnerQuestionSequences: [] });
+});
+
+test("legacy owner relay requires an unambiguous quotation and a prior accepted chat source", t => {
+  const root = mkdtempSync(join(tmpdir(), "task-owner-legacy-relay-"));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const location = { root, directory: join(root, ".tasks"), repository: null };
+  const store = initializeBoard(location, store => store);
+  const id = "T-0001";
+  const task = { ...createTask(id, { title: "Report" }), status: "in_progress" as const };
+  const at = task.createdAt;
+  const quote = "Publish the report in the shared folder?";
+  const answer = ["Quote 1:", "```", quote, "```", "User comment:", "```", "Yes", "```"].join("\n");
+  const question = {
+    at, action: "coordination", actor: "agent", messageKind: "question",
+    expertMessage: { from: id, to: "owner" }, text: `${quote} The report is ready.`,
+  } as const;
+  task.history.push(...Array.from({ length: 68 }, () => ({ at, action: "comment", actor: "agent" } as const)));
+  task.history.push(
+    question,
+    { at, action: "comment", actor: "agent" },
+    { at, action: "comment", actor: "agent" },
+    { at, action: "chat", actor: "user", text: answer, chat: { model: "fixture", effort: "low" } },
+    { at, action: "update", actor: "user", text: answer, ownerBriefSource: 73 },
+    { at, action: "comment", actor: "agent" },
+    { at, action: "coordination", actor: "manager", messageKind: "decision", text: "Publish it.",
+      expertMessage: { from: "manager", to: id, replyTo: 70 } },
+  );
+  assert.equal(task.history.length, 76);
+  store.create(task);
+  const saved = readTask(new BoardStore(location), id);
+  const open = (history = saved.history) => taskQuestionState({ ...saved, history }).openOwnerQuestionSequences;
+  assert.deepEqual(open(), []);
+  assert.deepEqual(open(saved.history.slice(0, 75)), [70]);
+
+  const update = saved.history[73];
+  const relay = saved.history[75];
+  for (const [index, event] of [
+    [72, { ...saved.history[72], actor: "agent" }],
+    [73, { ...update, ownerBriefSource: 72 }],
+    [73, { ...update, text: "Unrelated brief edit." }],
+    [75, { ...relay, expertMessage: { from: "manager", to: "reviewer", replyTo: 70 } }],
+  ] as const) {
+    const history = [...saved.history];
+    history[index] = event;
+    assert.deepEqual(open(history), [70]);
+  }
+  const ambiguous = [...saved.history];
+  ambiguous[70] = { ...question, text: `${quote} The draft also needs approval.` };
+  assert.deepEqual(open(ambiguous), [71, 70]);
+
+  const beforeRelay = saved.history.slice(0, 75);
+  store.save({ ...saved, history: beforeRelay });
+  const result = sendTeamMessage(store, id, "manager", { to: id, kind: "decision", replyTo: 70, text: "Publish it." });
+  const reloaded = readTask(new BoardStore(location), id);
+  assert.equal(reloaded.history[result.sequence - 1].expertMessage?.ownerAnswerSequence, 73);
+  assert.deepEqual(open(reloaded.history), []);
+});
+
 test("manager inbox keeps read team questions replyable and delivers one linked answer to each sender", t => {
   const root = mkdtempSync(join(tmpdir(), "active-manager-reply-"));
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
