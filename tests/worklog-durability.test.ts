@@ -72,6 +72,25 @@ function checksumBackup(project: string, text: string, validChecksum = true) {
   return path;
 }
 
+test("an original dated diary with leading markers migrates and cleans its verified copy", t => {
+  const project = fixture(t);
+  const journal = join(project, ".tasks", "worklog");
+  const month = join(journal, "2026", "11");
+  const source = join(month, mixedDay + ".md");
+  mkdirSync(month, { recursive: true });
+  const entries = [historicalEntry("early-first", 0, true), historicalEntry("early-last", 0, true)];
+  const contents = mixedHeader + entries.map(row => row.text + "\n").join("");
+  writeFileSync(source, contents);
+  const result = migrateWorklog(project);
+  assert.deepEqual(result.issues, []);
+  assert.equal(result.complete, true);
+  assert.equal(result.sources[0]?.verified, entries.length);
+  assert.deepEqual(readProjectWorklog(project), entries);
+  assert.equal(existsSync(source), false);
+  assert.equal(existsSync(join(journal, "markdown-backup", worklogHash(contents) + ".md")), false);
+  assert.deepEqual(migrateWorklog(project).sources, []);
+});
+
 test("checksum backups bind each mixed diary heading to its historical ID", t => {
   const project = fixture(t);
   const prefix = Array.from({ length: 46 }, (_, index) => historicalEntry("early-" + index, 0, true));

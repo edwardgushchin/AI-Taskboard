@@ -168,7 +168,7 @@ function dailyBlockDate(block: string, heading: RegExpMatchArray, date: string) 
   return date;
 }
 
-function recoverDailyBackup(body: string, markers: RegExpExecArray[], day: string): ParsedDiary {
+function recoverDailyWithLeadingMarker(body: string, markers: RegExpExecArray[], day: string): ParsedDiary {
   const candidates: { marker: number; block: WorklogBlock; legacy?: WorklogBlock }[] = [];
   const claims = new Map<number, number>();
   let incomplete: ParsedDiary["incomplete"];
@@ -239,11 +239,11 @@ function parseDiary(bytes: Buffer, diary: Diary): ParsedDiary {
   const date = header?.[1];
   if (!diary.session && date && validDay(date) && (!diary.day || date === diary.day)) {
     const headerEnd = header![0].length;
-    if (diary.backup?.checksum) {
-      const body = text.slice(headerEnd);
+    const body = text.slice(headerEnd);
+    if (body.trimStart().startsWith("<!-- codex-worklog-entry:")) {
       const markers = [...body.matchAll(dailyMarker)];
       if (markers.length && !body.slice(0, markers[0]!.index).trim()) {
-        return recoverDailyBackup(body, markers, date);
+        return recoverDailyWithLeadingMarker(body, markers, date);
       }
     }
     return { blocks: parseBlocks(text, headerEnd, dailyHeading, dailyMarker,
