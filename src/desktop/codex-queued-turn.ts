@@ -122,7 +122,7 @@ async function rolloutStartedTurn(path: string, reference: TurnReference, signal
 }
 
 export async function confirmExecutorTurn(request: Request, reference: TurnReference | { threadId: string }, signal: AbortSignal,
-  observeRollout: (evidence: RolloutEvidence) => void, allowCrashRecovery: boolean): Promise<"terminal" | "crashed"> {
+  observeRollout: (evidence: RolloutEvidence) => void, allowCrashRecovery: boolean, allowActive = false) {
   const threadId = reference.threadId;
   const metadata = await request<{ thread: { id: string; path?: string | null } }>("thread/read", {
     threadId, includeTurns: false,
@@ -166,9 +166,23 @@ export async function confirmExecutorTurn(request: Request, reference: TurnRefer
     }
     throw new Error("Codex did not confirm the interrupted turn after acquiring the chat.");
   }
-  const turn = await findQueuedTurn(request, threadId, { ...reference, requireCompletion: true, requireTerminal: true });
+  const find = () => findQueuedTurn(request, threadId, {
+    ...reference, requireCompletion: true, requireTerminal: !allowActive,
+  });
+  const turn = await find().catch(async error => {
+    if (!allowActive || !unloadedCodexThread(error.cause, threadId)) throw error;
+    const { thread } = await request<{ thread: { id: string } }>(
+      "thread/resume", { threadId, excludeTurns: true, permissions: ":read-only" });
+    if (thread.id !== threadId) throw new Error("Codex returned an unexpected thread ID.");
+    return find();
+  });
+  if (allowActive && turn?.status === "inProgress") return "active" as const;
   if (!terminal(turn)) {
-    throw new Error("Codex has not confirmed the queued turn's completion.");
+    throw new Error(allowActive && !turn ? "Codex has not confirmed the queued turn in history." :
+      "Codex has not confirmed the queued turn's completion.");
+  }
+  if (allowActive && turn && turn.items.every(item => item.type === "userMessage")) {
+    return "without-execution" as const;
   }
   return "terminal";
 }

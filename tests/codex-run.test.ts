@@ -1434,7 +1434,12 @@ test("the executor startup deadline distinguishes preflight calls from an unconf
     if (ms === 60_000) expire = callback;
     return originalTimer(callback, ms, ...args);
   });
-  for (const method of ["initialize", "command/exec", "turn/start"]) {
+  for (const [method, expectedCode] of [
+    ["initialize", "CODEX_PREFLIGHT_TIMEOUT"],
+    ["command/exec", "CODEX_PREFLIGHT_TIMEOUT"],
+    ["thread/start", "CODEX_START_TIMEOUT"],
+    ["turn/start", "CODEX_START_UNCONFIRMED"],
+  ]) {
     rmSync(capture, { force: true });
     expire = missingTimer;
     const controller = new AbortController();
@@ -1448,8 +1453,8 @@ test("the executor startup deadline distinguishes preflight calls from an unconf
       }, () => method);
       expire();
       const error = await failure;
-      assert.equal(error.code, method === "turn/start" ? "CODEX_START_UNCONFIRMED" : "CODEX_PREFLIGHT_TIMEOUT");
-      if (method !== "turn/start") {
+      assert.equal(error.code, expectedCode);
+      if (expectedCode === "CODEX_PREFLIGHT_TIMEOUT") {
         assert.match(error.message, /60 seconds/);
         assert.ok(error.message.includes(method));
       }
@@ -1461,6 +1466,33 @@ test("the executor startup deadline distinguishes preflight calls from an unconf
       await failure;
     }
   }
+});
+
+test("a review return attaches to the late live turn and releases it without starting another turn", async t => {
+  const { folder, worktree, capture, thread, task, client } = await codexLaunchFixture(t);
+  const references: { threadId: string; clientId: string; turnId?: string }[] = [];
+  const run = await startCodexRun(client("orphan-live"), folder, worktree, { ...task, codexThreadId: thread },
+    undefined, undefined, undefined, async () => ({
+      clientId: "orphan-request",
+      recover: true,
+      requireCompletion: true,
+      accepted: id => assert.equal(id, "turn-1"),
+    }), undefined, thread, true, undefined, false, true, reference => references.push(reference));
+  try {
+    assert.equal(run.recovered, true);
+    assert.deepEqual(references, [{ threadId: thread, clientId: "orphan-request", turnId: "turn-1" }]);
+    await run.steer("Continue the observed turn", [], "steer-1");
+  } finally {
+    await run.interrupt();
+  }
+  assert.deepEqual(await run.completion, { reason: "Turn interrupted", interrupted: true });
+  const { requests, temp } = JSON.parse(readFileSync(capture, "utf8"));
+  assert.deepEqual(requests.map((request: { method: string }) => request.method),
+    ["initialize", "config/read", "thread/resume", "mcpServerStatus/list", "thread/turns/list", "turn/steer", "turn/interrupt"]);
+  assert.equal(requests.at(-2).params.expectedTurnId, "turn-1");
+  assert.equal(requests.at(-1).params.turnId, "turn-1");
+  assert.equal(activeRunSummary().total, 0);
+  if (process.platform === "win32") assert.equal(existsSync(temp), false);
 });
 
 test("a rejected write probe cleans its own failed directory and preserves pre-existing files", async t => {

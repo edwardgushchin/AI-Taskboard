@@ -9,6 +9,8 @@ import ts from "typescript";
 import { createAgentSlots } from "../src/desktop/agent-limits.ts";
 import { launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
 import { matchesQueuedExecutor, type RuntimeEntry } from "../src/desktop/board-runtime.ts";
+import { confirmExecutorTurn } from "../src/desktop/codex-queued-turn.ts";
+import { CodexRpcRejection } from "../src/desktop/codex-rpc.ts";
 import { pendingReviewApprovals } from "../src/desktop/automation-delivery.ts";
 import { reviewsAcceptanceRepair, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer } from "../src/cli/model.ts";
 import { reviewSkillActionIssue } from "../src/cli/expert-team.ts";
@@ -39,6 +41,7 @@ function fixture(mode = "human") {
   let reviewerReadRetryAt: number | undefined;
   let noticeError: string | undefined, blockError: string | undefined;
   const launchRequests: string[] = [];
+  const blockReasons: string[] = [];
   let milestonesError: string | undefined;
   let budgetWaiting = false;
   const fail = (code: string) => ({ ok: false, error: { code, message: code } });
@@ -53,7 +56,17 @@ function fixture(mode = "human") {
     taskReviewMode, taskReviewModeVersion, reviewsAcceptanceRepair, usesIndependentReviewer,
     reviewSkillActionIssue,
     currentActiveGoal: () => undefined,
-    agentSlots: { ...slots, entries: () => queued },
+    agentSlots: { ...slots, entries: () => queued, defer: (_: string, id: string) => {
+      const index = queued.findIndex(entry => entry.task === id);
+      if (index >= 0) queued.splice(index, 1);
+    } },
+    notifyRunChange: () => {},
+    recordReviewReturnFailure: (_: string, task: RuntimeEntry & { id: string }, failure: RuntimeEntry["reviewReturnFailure"]) => {
+      const entry = queued.find(entry => entry.task === task.id && entry.reviewReturn);
+      assert.ok(entry);
+      entry.reviewReturnFailure = failure;
+      return true;
+    },
     matchesQueuedExecutor, queuedRecoveryDelay: new Set(), projectIdentity: (path: string) => path,
     executorBusy: (_: string, id: string) => busy.has(id), t: (key: string) => localization.text(key, {}, "en"),
     broadcastBoardChat: (_: string, __: string, value: any) => errors.push(value.error),
@@ -107,6 +120,7 @@ function fixture(mode = "human") {
         accepted.push(task.id); task.status = "done";
       }
       if (args[0] === "block") {
+        blockReasons.push(input.reason);
         if (blockError) { const error = blockError; blockError = undefined; return fail(error); }
         task.status = "blocked";
         board.managerInbox.push({ id: task.id, sequence: 1, kind: "block", blocked: { reason: input.reason, condition: input.condition } });
@@ -150,7 +164,7 @@ function fixture(mode = "human") {
     task.status = "review"; task.revision++; task.reviewApproved = mode === "reviewer";
   };
   return { board, watch, slots, queued, launches, accepted, reviews, notices, calls, errors, tick, add, finish, managers, dialogues,
-    launchRequests, failBlock: (code: string) => { blockError = code; },
+    launchRequests, blockReasons, failBlock: (code: string) => { blockError = code; },
     failNotice: (code: string) => { noticeError = code; },
     setMilestonesError: (code?: string) => { milestonesError = code; },
     expireMilestones: () => { runtime.autoBoards.get(watch).milestonesAt = 0; },
@@ -163,6 +177,85 @@ function fixture(mode = "human") {
     retryReviewerReadAt: (time?: number) => { reviewerReadRetryAt = time; },
     failLaunch: (code: string) => { launchError = code; } };
 }
+
+test("review-return-launch-recovery preserves a failed return while the board cannot record it", async () => {
+  const f = fixture();
+  f.add("T-0001", { status: "in_progress", revision: 3, reviewReturn: 1 });
+  f.add("T-0002");
+  f.queued.push({
+    id: "queue:T-0001", owner: 0, kind: "queue", task: "T-0001", revision: 1, reviewReturn: true,
+  });
+  f.failLaunch("CODEX_LAUNCH_FAILED");
+  await f.tick();
+  assert.equal(f.queued[0]?.task, "T-0001", "the dispatcher must retain the return for recovery");
+  assert.deepEqual(f.errors, []);
+  assert.deepEqual(f.launches, ["T-0002"]);
+  f.failBlock("BOARD_BUSY");
+  await f.tick();
+  assert.equal(f.queued[0]?.reviewReturnFailure?.reason, "CODEX_LAUNCH_FAILED");
+  assert.equal(f.board.tasks[0].status, "in_progress");
+  f.board.tasks[0].revision++;
+  await f.tick();
+  assert.equal(f.board.tasks[0].status, "blocked");
+  assert.deepEqual(f.blockReasons, ["CODEX_LAUNCH_FAILED", "CODEX_LAUNCH_FAILED"]);
+  assert.deepEqual(f.launchRequests, ["T-0001", "T-0002"]);
+});
+
+test("review-return-launch-recovery retries a busy launch after the operator resumes the queue", async () => {
+  const f = fixture();
+  f.add("T-0001", { status: "in_progress", reviewReturn: 1 });
+  f.queued.push({
+    id: "queue:T-0001", owner: 0, kind: "queue", task: "T-0001", revision: 1, reviewReturn: true,
+  });
+  f.failLaunch("BOARD_BUSY");
+  await f.tick();
+  f.board.settings.autoQueue = { paused: true, held: [], order: [], revision: 1 };
+  f.board.tasks[0].revision++;
+  await f.tick();
+  assert.deepEqual(f.launchRequests, ["T-0001"]);
+  f.board.settings.autoQueue = { paused: false, held: [], order: [], revision: 2 };
+  await f.tick();
+  assert.deepEqual(f.launchRequests, ["T-0001", "T-0001"]);
+  assert.deepEqual(f.launches, ["T-0001"]);
+  assert.deepEqual(f.errors, []);
+});
+
+test("review-return-launch-recovery requires evidence for the same request before starting again", async () => {
+  const reference = { threadId: "thread", clientId: "original-request" };
+  const original = {
+    id: "original-turn", status: "inProgress", completedAt: null as number | null,
+    items: [{ type: "userMessage", clientId: reference.clientId }],
+  };
+  let turns: object[] = [];
+  let loaded = false;
+  const request = async <T>(method: string, params: object) => {
+    if (method === "thread/read") {
+      return { thread: { id: reference.threadId } } as T;
+    }
+    if (method === "thread/resume") {
+      assert.deepEqual(params, { threadId: reference.threadId, excludeTurns: true, permissions: ":read-only" });
+      loaded = true;
+      return { thread: { id: reference.threadId } } as T;
+    }
+    assert.equal(method, "thread/turns/list");
+    assert.equal((params as { itemsView: string }).itemsView, "full");
+    if (!loaded) throw new CodexRpcRejection("thread not loaded: " + reference.threadId);
+    return { data: turns } as T;
+  };
+  const confirm = (turnId?: string) =>
+    confirmExecutorTurn(request, { ...reference, turnId }, AbortSignal.timeout(2_000), () => {}, false, true);
+  await assert.rejects(confirm(), /has not confirmed the queued turn in history/);
+  turns = [original];
+  assert.equal(await confirm(), "active");
+  assert.equal(await confirm(original.id), "active");
+  await assert.rejects(confirm("other-turn"), /has not confirmed the queued turn in history/);
+  original.status = "interrupted";
+  await assert.rejects(confirm(), /has not confirmed the queued turn's completion/);
+  original.completedAt = 42;
+  assert.equal(await confirm(), "without-execution");
+  original.items.push({ type: "commandExecution", clientId: "" });
+  assert.equal(await confirm(), "terminal");
+});
 
 test("a free executor slot goes to the eligible urgent card across ready and persisted starts", async () => {
   for (const urgentReturn of [false, true]) {
