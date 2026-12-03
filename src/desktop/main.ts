@@ -162,7 +162,7 @@ interface BoardWatch {
   usageRecovery?: { nextAt: number; cursor: number; running: boolean; retryAt: Map<string, number> };
   nextStageHistoryCompaction?: number;
   stageScratchInspected?: boolean;
-  lastBudget?: string;
+  lastBudget?: ReturnType<typeof boardCodexBudget>;
   unreadMigration?: AbortController;
   unreadMigrationNeeded?: boolean;
   failedDiscussionStarts?: Map<string, number>;
@@ -769,6 +769,7 @@ function subscribe(project: string, board: Board): BoardWatch {
     }
     watch.unavailable = !result.ok;
     let activitySettingsChanged = false;
+    let budgetSettingsChanged = false;
     if (result.ok) {
       queueNotices(result.data);
       if ((result.data.managerSettingsSequence ?? 0) > (watch.board.managerSettingsSequence ?? 0)) {
@@ -779,6 +780,8 @@ function subscribe(project: string, board: Board): BoardWatch {
       }
       activitySettingsChanged = watch.board.settings.name !== result.data.settings.name ||
         JSON.stringify(watch.board.settings.taskLimits) !== JSON.stringify(result.data.settings.taskLimits);
+      budgetSettingsChanged = watch.board.settings.codexDailyTokens !== result.data.settings.codexDailyTokens ||
+        watch.board.settings.codexDailyResetTime !== result.data.settings.codexDailyResetTime;
       const usageChanged = watch.board.cardUsageStamp !== result.data.cardUsageStamp;
       watch.board = result.data;
       notifyTeamMail(project, result.data.tasks);
@@ -792,6 +795,7 @@ function subscribe(project: string, board: Board): BoardWatch {
       state.error = result.ok ? undefined : { ...result.error, operation: "refresh" };
       send(state);
     }
+    if (budgetSettingsChanged) publishBudget(project);
     if (result.ok) observeBoardNotices(result.data);
     if (activitySettingsChanged) {
       for (const state of windowStates.values()) {
@@ -1642,9 +1646,11 @@ function publishBudget(project: string) {
   const watch = subscriptions.get(project);
   if (!watch) return;
   const budget = boardCodexBudget(project, watch.board.settings);
-  const wasExhausted = watch.lastBudget?.includes('"exhausted"') ?? false;
-  const changedAdmission = (budget?.reason === "exhausted") !== wasExhausted;
-  watch.lastBudget = JSON.stringify(budget);
+  if (isDeepStrictEqual(budget, watch.lastBudget)) return;
+  const exhausted = budget?.reason === "exhausted";
+  const changedAdmission = exhausted !== (watch.lastBudget?.reason === "exhausted");
+  watch.lastBudget = budget;
+  if (exhausted && changedAdmission) pauseBoardBudgetOperations(project);
   for (const tab of watch.tabs) {
     if (!tab.window.isDestroyed() && windowStates.get(tab.window.webContents.id)?.active === tab) {
       tab.window.webContents.send("providers:budgetChanged", budget);
@@ -1653,20 +1659,22 @@ function publishBudget(project: string) {
   }
 }
 
+function pauseBoardBudgetOperations(project: string) {
+  let interrupted = false;
+  for (const operation of projectOperations.get(project) ?? []) {
+    if (operation.budgeted && !operation.controller.signal.aborted) {
+      operation.controller.abort(dailyBudgetInterruption);
+      interrupted = true;
+    }
+  }
+  return interrupted;
+}
+
 function budgetUpdated(project: string) {
   updateCommonBudget(project);
   if (!subscriptions.has(project) && !projectOperations.has(project)) return;
   const budget = boardCodexBudget(project, subscriptions.get(project)?.board.settings);
-  let interrupted = false;
-  if (budget?.reason === "exhausted") {
-    for (const operation of projectOperations.get(project) ?? []) {
-      if (operation.budgeted && !operation.controller.signal.aborted) {
-        operation.controller.abort(dailyBudgetInterruption);
-        interrupted = true;
-      }
-    }
-  }
-  if (interrupted) {
+  if (budget?.reason === "exhausted" && pauseBoardBudgetOperations(project)) {
     for (const tab of subscriptions.get(project)?.tabs ?? []) send(tab);
   }
   if (!budgetPublications.has(project)) {
@@ -9057,10 +9065,7 @@ else {
           const backgroundLive = background?.owner !== process.pid ? background?.state?.live : undefined;
           const goalLive = goalContext?.owner !== process.pid ? goalContext?.state?.live : undefined;
           const previous = watch.shared;
-          const budget = JSON.stringify(boardCodexBudget(project, watch.board.settings));
-          if (budget !== watch.lastBudget) {
-            publishBudget(project);
-          }
+          publishBudget(project);
           resumeWaitingBoardGoal(watch, Boolean(goalContext));
           recoverBoardUsage(watch);
           const next = watch.shared = {
