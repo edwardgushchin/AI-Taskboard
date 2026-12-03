@@ -60,6 +60,30 @@ test("shortening streamed output frees SQLite pages without truncating the file 
   t.diagnostic(JSON.stringify({ baseline: measured }));
 });
 
+test("reclaim compresses large reviewer entries without free pages and preserves every byte", async t => {
+  const project = await mkdtemp(join(tmpdir(), "taskboard-reviewer-chat-"));
+  t.after(() => rm(project, { recursive: true, force: true }));
+  await mkdir(join(project, ".tasks"));
+  const id = "T-0042";
+  const compact = { id: "note", type: "agentMessage", title: "", text: "Результат проверки", status: "completed" };
+  const output = { ...compact, id: "output", type: "commandExecution", text: "Проверка ✓\n".repeat(128 * 1024) };
+  for (let cycle = 0; cycle < 2; cycle++) {
+    await withReviewerChat(project, id, () => {}, async publish => publish([compact, output]));
+    const original = readReviewerChat(project, id);
+    const file = chatFile(project, id);
+    const before = sqliteMetrics(file);
+    assert.equal(before.freePages, 0);
+    assert.deepEqual(await reclaimReviewerChats(project), { reclaimed: 1, deferred: 0, errors: [] });
+    const after = sqliteMetrics(file);
+    assert.ok(after.bytes < before.bytes / 8);
+    assert.equal(after.integrity, "ok");
+    assert.deepEqual(readReviewerChatPage(project, id).attempts, original);
+    assert.deepEqual(await reclaimReviewerChats(project), { reclaimed: 0, deferred: 0, errors: [] });
+    assert.deepEqual(await readdir(join(project, ".tasks", reclaimScratchDirectory)), [".lock.sqlite"]);
+    t.diagnostic(JSON.stringify({ before: before.bytes, after: after.bytes }));
+  }
+});
+
 test("reclaim scans completed attempts, skips open transactions and preserves paginated mixed history", { timeout: 120_000 }, async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const project = await mkdtemp(join(tmpdir(), "taskboard-reviewer-chat-"));

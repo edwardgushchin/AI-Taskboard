@@ -107,7 +107,8 @@ test("backups restore an archived review before and after unattended compaction"
   store.index.settings.archiveAfterDays = 0;
   store.saveIndex();
   assert.deepEqual(sweepArchives(store, new Date(Date.now() + backupHour)).archived, [archived.id]);
-  const reviewItem = { id: "check", type: "commandExecution", title: "Review check", text: "OK", status: "completed" };
+  const reviewItem = { id: "check", type: "commandExecution", title: "Review check",
+    text: "Output retained after compaction\n".repeat(16 * 1024), status: "completed" };
   await withReviewerChat(project, archived.id, () => {}, async publish => {
     publish([{ ...reviewItem, status: "inProgress", text: "x".repeat(8 * 1024 * 1024) }]);
     t.mock.timers.tick(250);
