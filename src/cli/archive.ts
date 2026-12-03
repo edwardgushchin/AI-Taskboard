@@ -1,5 +1,5 @@
 import { beginBoardOperation } from "../desktop/board-worklog.ts";
-import { legacyDraftTurn } from "./legacy-draft-discussion.ts";
+import { recoveringLegacyDraftTurn, resumeLegacyDraft } from "./legacy-draft-discussion.ts";
 import { captureFileLink, isFileLink, snapshotFileLink, verifyFileLink } from "./attachment-links.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { readdirSync, realpathSync, rmdirSync, statSync, writeFileSync } from "node:fs";
@@ -280,8 +280,7 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
     const state = task.draftDiscussion;
     const recovery = state?.phase === "recovering" ? state.request : undefined;
     const recovered = recovery && input.draftRequestId === recovery.clientId;
-    const legacy = state?.phase === "recovering" && state.legacyTurn && input.legacyDraftTurnId !== undefined
-      ? legacyDraftTurn(task) : undefined;
+    const legacy = input.legacyDraftTurnId !== undefined ? recoveringLegacyDraftTurn(task) : undefined;
     const recoveredLegacy = legacy && input.legacyDraftTurnId === legacy.turnId &&
       input.legacyDraftThreadId === legacy.threadId && managerReply === pendingManagerReply;
     if (actor !== "agent" || task.status !== "draft" || task.closedAt ||
@@ -293,6 +292,9 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
     }
     // Entering recovery records one transition after the original request.
     draftRevision = recovered ? recovery.revision + 1 : number(input.revision, "revision");
+    if (recoveredLegacy && (legacy.revised || draftRevision < task.revision)) {
+      return store.save(resumeLegacyDraft(task, legacy.first));
+    }
     if (draftRevision < task.revision) {
       // Discard the answer and requeue under the same board lock.
       return store.save(record({

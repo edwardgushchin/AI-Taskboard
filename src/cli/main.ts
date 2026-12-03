@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { legacyDraftTurn } from "./legacy-draft-discussion.ts";
+import { legacyDraftTurn, recoveringLegacyDraftTurn, resumeLegacyDraft } from "./legacy-draft-discussion.ts";
 import { beginBoardOperation } from "../desktop/board-worklog.ts";
 import { recoverStageJournal } from "../desktop/stage-run-recovery.ts";
 import { legacyWorklogPath, migrateWorklog, readProjectWorklog } from "./worklog-migration.ts";
@@ -127,6 +127,10 @@ function isMergeRepair(task: Task) {
 }
 
 function compactTask(task: Task) {
+  let draftDiscussion = task.status === "draft" ? task.draftDiscussion : undefined;
+  if (draftDiscussion?.phase === "recovering" && !draftDiscussion.legacyTurn && recoveringLegacyDraftTurn(task)) {
+    draftDiscussion = { ...draftDiscussion, legacyTurn: true, reason: "unconfirmed" };
+  }
   const ownerNoticeHistory = taskNoticeHistory(task);
   const { id, title, description, status, revision, tags, priority, attachments, coverAttachment, codexThreadId,
     createdAt, updatedAt, blocked, subtasks, goalThreadId, managerGoalId, summary, nextStep, dependencies, milestone, workingDirectory, schedule, origin, launchRequested } = task;
@@ -141,7 +145,7 @@ function compactTask(task: Task) {
     awaitingAnswer: task.awaitingAnswer, draftConfirmed: task.draftConfirmed, reviewReturn: task.reviewReturn,
     questionAudience: taskQuestionAudience(task),
     ...(ownerNoticeHistory.length ? { ownerNoticeHistory } : {}),
-    draftDiscussion: status === "draft" ? task.draftDiscussion : undefined, historyLength: task.history.length,
+    draftDiscussion, historyLength: task.history.length,
     pendingLimitChat: task.pendingLimitChat,
     activity: taskActivity(task),
     expertWorkPlanned: Boolean(task.expertTeam?.work?.lead || task.expertStage),
@@ -1386,13 +1390,17 @@ function run(
       draftDiscussion = { phase: "running", managerReply, readOnlyReplay, replayInput,
         ...(input.checkpoints === true ? { checkpoints: true } : {}) };
     } else if (input.phase === "queued") {
-      const legacy = input.legacyTurnId !== undefined && discussion?.phase === "recovering" && discussion.legacyTurn
-        ? legacyDraftTurn(task) : undefined;
-      if (input.legacyTurnId !== undefined &&
-          (!legacy?.terminal || legacy.turnId !== input.legacyTurnId || managerReply !== undefined)) {
-        throw new TaskboardError("CHAT_CHANGED", "The legacy draft turn is no longer eligible for read-only replay.");
+      if (input.legacyTurnId !== undefined) {
+        const legacy = recoveringLegacyDraftTurn(task);
+        if (!legacy || legacy.turnId !== input.legacyTurnId ||
+            (input.completedLegacyThreadId !== undefined
+              ? !legacy.revised || input.completedLegacyThreadId !== legacy.threadId
+              : !legacy.terminal || !legacy.first)) {
+          throw new TaskboardError("CHAT_CHANGED", "The legacy draft turn is no longer eligible for read-only replay.");
+        }
+        return store.save(resumeLegacyDraft(task, legacy.first));
       }
-      draftDiscussion = { phase: "queued", managerReply, replayInput, readOnlyReplay: legacy ? true : readOnlyReplay };
+      draftDiscussion = { phase: "queued", managerReply, replayInput, readOnlyReplay };
     }
     return store.save(record({ ...task, draftDiscussion, draftConfirmed: false }, "draft-discussion-" + input.phase, "agent"));
   }

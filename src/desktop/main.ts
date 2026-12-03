@@ -46,7 +46,7 @@ import { TokenUsageQueue } from "./token-usage-queue.ts";
 import { githubReadTool, readBoardGitHub } from "./github-read.ts";
 import { codexAuthMode, codexStatus, configuredCodex, executorFullAccess, isManagerAccess, managerAccess, setCodexAuth, setCodexExecutable, setCodexWindowsSandbox, setTaskExecutorAccess, withAccountServer } from "./codex.ts";
 import { chatModels, CodexResponseTimeout, readBoardHistory, readDraftDiscussion, readExecutorRecovery, readLastTaskTurn, readLegacyDraftDiscussion, readManagerTurn, readTaskRunHistory, replyToBoard, replyToTask, reviewWithCodex, updateBoardGoal } from "./codex-chat.ts";
-import { legacyDraftTurn } from "../cli/legacy-draft-discussion.ts";
+import { recoveringLegacyDraftTurn } from "../cli/legacy-draft-discussion.ts";
 import type { BoardActivity, BoardGoal, BoardGoalAction, ReviewTurn } from "./codex-chat.ts";
 import { boardReviewModeTool, reviewModeCardReply, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
   reviewModeReplyTarget, setReviewModeFromChat, taskChatActions } from "./chat-actions.ts";
@@ -1947,9 +1947,9 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       if (discussion?.phase === "recovering") {
         const request = discussion.request;
         if (!request) {
-          const legacy = discussion.legacyTurn && legacyDraftTurn(task);
+          const legacy = recoveringLegacyDraftTurn(task);
           if (!legacy) return { saved, result: current };
-          const mode = discussion.managerReply === undefined ? "initial" : "handoff";
+          const mode = legacy.first ? "initial" : "handoff";
           const outcome = await readLegacyDraftDiscussion(app.getPath("userData"), project, legacy, mode, signal,
             mode === "initial" && savedDraftManagerQuestion(task))
             .catch(() => undefined);
@@ -1964,9 +1964,10 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
             });
             return { saved, result };
           }
-          if (outcome?.status === "missing-history" && mode === "initial" && legacy.terminal) {
+          if (outcome?.status === "superseded" || (outcome?.status === "missing-history" && mode === "initial" && legacy.terminal)) {
             const result = await callCli<Task>(project, ["draft-discussion", id], {
               revision: task.revision, phase: "queued", legacyTurnId: legacy.turnId,
+              completedLegacyThreadId: outcome.status === "superseded" ? legacy.threadId : undefined,
             });
             return { saved, result };
           }

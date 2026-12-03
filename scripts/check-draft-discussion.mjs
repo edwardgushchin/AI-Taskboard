@@ -12,6 +12,7 @@ import { electronCheck } from "./electron-check.mjs";
 import { CodexRpcRejection } from "../src/desktop/codex-rpc.ts";
 import { locateBoard, onBoard } from "../src/cli/storage.ts";
 import { legacyDraftTurn } from "../src/cli/legacy-draft-discussion.ts";
+import { record } from "../src/cli/model.ts";
 import { emptyTokenCounts, recordTokenUsage } from "../src/cli/token-usage.ts";
 import localization from "../src/desktop/localization.cjs";
 
@@ -143,7 +144,8 @@ globalThis.draftFixtureHistory = async (_profile, _project, work, _notify, signa
         assert.equal(method, "thread/turns/list");
         return { data: [{ id: legacy.turnId, completedAt: Date.now(), status: "completed", itemsView: "full",
           items: [{ type: "agentMessage", phase: "final_answer",
-            text: JSON.stringify({ questions: "Recovered original question", awaitingOwnerAnswer: true }) }],
+            text: legacy.revised ? "Old provider reply in a retired format" :
+              JSON.stringify({ questions: "Recovered original question", awaitingOwnerAnswer: true }) }],
         }], nextCursor: null };
       }
       const closing = closingProbes.get(threadId);
@@ -286,7 +288,8 @@ globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images,
   const legacy = report.legacyTurns?.find(turn => turn.id === id);
   if (legacy) {
     appendFileSync(legacyTrace, JSON.stringify({ id, method: "turn/start", pid: process.pid }) + "\n");
-    assert.equal(legacy.outcome, "missing");
+    assert.ok(legacy.outcome === "missing" || legacy.revised);
+    if (legacy.revised) assert.equal(context.task.description, legacy.description);
     assert.equal(legacy.terminal, true);
     assert.equal(mode, "initial");
     assert.equal(request, undefined);
@@ -482,7 +485,9 @@ try {
       source: "Electron2D T-0177",
     });
     writeFileSync(join(artifacts, "electron2d-t0177-pre-retry.json"), exported);
-    for (const [outcome, terminal] of [["completed", true], ["missing", false], ["unavailable", true]]) {
+    for (const [outcome, terminal, revised] of [
+      ["completed", true], ["missing", false], ["unavailable", true], ["completed", true, true], ["missing", true, true],
+    ]) {
       const card = cli(["create"], plannedDraft({ title: `Electron2D legacy fixture ${outcome}/${terminal}`, execution: settings }));
       cli(["chat", card.id], { ...settings, text: "The owner answer was saved before the interrupted discussion." });
       const seed = show(card.id);
@@ -502,6 +507,15 @@ try {
       assert.deepEqual(failed.draftDiscussion, {
         phase: "failed", reason: localization.text("draft_discussion.interrupted", {}, "ru"),
       });
+      if (revised) {
+        const description = "Review the edited brief after the original provider turn ended.";
+        // Snapshot from the old release: revised after failure, already recovering without the usage marker.
+        const updated = record({ ...failed, description }, "update", "manager");
+        const recovering = record({ ...updated, draftDiscussion: { phase: "recovering", reason: "unlinked" } },
+          "draft-discussion-recovering", "agent");
+        onBoard(locateBoard(project), store => store.save(record(recovering, "comment", "agent")));
+        Object.assign(turn, { revised, description });
+      }
       report.legacyTurns.push({ ...turn, owners: messages(failed), expertTeam: failed.expertTeam });
     }
     assert.ok(cli(["list", "--compact"]).tasks.some(card => card.id === source.id));
@@ -2219,7 +2233,8 @@ try {
     assert.notEqual(Number(readFileSync(legacyPeerReady, "utf8")), process.pid);
     for (const entry of report.legacyTurns) {
       const old = show(entry.id).draftDiscussion;
-      assert.equal(old.phase, "failed");
+      assert.equal(old.phase, entry.revised ? "recovering" : "failed");
+      if (entry.revised) assert.equal(old.legacyTurn, undefined);
       assert.equal(old.request, undefined);
     }
     writeFileSync(legacyGate, "");
@@ -2230,7 +2245,7 @@ try {
       const migrated = show(entry.id);
       assert.deepEqual(messages(migrated).slice(0, -1), entry.owners);
       assert.equal(messages(migrated).at(-1).actor, "agent");
-      assert.equal(messages(migrated).at(-1).text, entry.outcome === "completed" ? "Recovered original question" : readyText);
+      assert.equal(messages(migrated).at(-1).text, entry.outcome === "completed" && !entry.revised ? "Recovered original question" : readyText);
       assert.deepEqual(migrated.expertTeam, entry.expertTeam);
       assert.equal(migrated.draftDiscussion, undefined);
     }
@@ -2248,13 +2263,14 @@ try {
       const methods = trace.filter(event => event.threadId === entry.threadId).map(event => event.method);
       assert.ok(methods.includes("thread/turns/list"));
       assert.equal(trace.filter(event => event.id === entry.id && event.method === "turn/start").length,
-        entry.outcome === "missing" && entry.terminal ? 1 : 0);
+        (entry.outcome === "missing" || entry.revised) && entry.terminal ? 1 : 0);
       if (entry.source === "Electron2D T-0177") {
         assert.deepEqual(methods, ["thread/turns/list", "thread/resume"]);
         check("The anonymized T-0177 export links the historical usage row to the interrupted attempt; one read-only restart applies its result");
       }
     }
     check("Two hidden Electron processes recover an old failed draft once with its chat closed and saved owner reply intact");
+    check("Already recovering legacy drafts with later edits review the current brief once, with or without the original provider answer");
     check("A terminal legacy attempt without provider history replays once with read-only tools; unconfirmed or unavailable attempts never replay");
 
   } else if (closeRecovery) {

@@ -1068,7 +1068,7 @@ export async function readDraftDiscussion(profile: string, project: string, refe
 }
 
 export async function readLegacyDraftDiscussion(profile: string, project: string,
-  reference: { threadId: string; turnId: string }, mode: "initial" | "handoff", signal: AbortSignal, sentManagerQuestion: boolean) {
+  reference: { threadId: string; turnId: string; revised?: boolean }, mode: "initial" | "handoff", signal: AbortSignal, sentManagerQuestion: boolean) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
   return withServer(profile, project, async ({ request }) => {
     const find = () => findQueuedTurn(request, reference.threadId, { turnId: reference.turnId, requireCompletion: true });
@@ -1087,6 +1087,8 @@ export async function readLegacyDraftDiscussion(profile: string, project: string
       }
       turn = await find();
     }
+    // An obsolete answer can have an obsolete format too. Its terminal status is sufficient.
+    if (turn?.status === "completed" && reference.revised) return { status: "superseded" as const };
     return turn ? draftDiscussionOutcome(turn, mode, sentManagerQuestion) : { status: "pending" as const };
   }, undefined, deadline, { providerTools: false, experimentalApi: true });
 }
