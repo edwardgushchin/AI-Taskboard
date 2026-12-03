@@ -84,6 +84,33 @@ test("reclaim compresses large reviewer entries without free pages and preserves
   }
 });
 
+test("reclaim retries a busy board gate during inspection and publication", async t => {
+  const project = await mkdtemp(join(tmpdir(), "taskboard-reviewer-chat-"));
+  t.after(() => rm(project, { recursive: true, force: true }));
+  const board = join(project, ".tasks");
+  await mkdir(board);
+  const id = "T-0042";
+  const item = { id: "output", type: "commandExecution", title: "", text: "Output\n".repeat(64 * 1024), status: "completed" };
+  await withReviewerChat(project, id, () => {}, async publish => publish([item]));
+  const compact = join(board, reclaimScratchDirectory, "compact.sqlite");
+  const visits = { inspect: 0, publish: 0 };
+  const result = await reclaimReviewerChats(project, {
+    canContinue: () => {
+      const phase = existsSync(compact) ? "publish" : "inspect";
+      if (++visits[phase] === 1) {
+        const lock = new DatabaseSync(join(board, ".lock.sqlite"));
+        lock.exec("BEGIN IMMEDIATE");
+        setImmediate(() => lock.close());
+      }
+      return true;
+    },
+  });
+  assert.deepEqual(result, { reclaimed: 1, deferred: 0, errors: [] });
+  assert.deepEqual(visits, { inspect: 2, publish: 2 });
+  assert.deepEqual(readReviewerChatPage(project, id).attempts[0]?.items, [item]);
+  assert.deepEqual(await readdir(join(board, reclaimScratchDirectory)), [".lock.sqlite"]);
+});
+
 test("reclaim scans completed attempts, skips open transactions and preserves paginated mixed history", { timeout: 120_000 }, async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const project = await mkdtemp(join(tmpdir(), "taskboard-reviewer-chat-"));

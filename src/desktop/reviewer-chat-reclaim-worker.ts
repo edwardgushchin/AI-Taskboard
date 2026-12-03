@@ -1,6 +1,7 @@
 import { chmodSync, closeSync, copyFileSync, lstatSync, openSync, readdirSync, readSync, statfsSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { TaskboardError, taskIdPattern } from "../cli/model.ts";
 import { directory, exists, removeFile, withLock } from "../cli/storage.ts";
@@ -85,6 +86,17 @@ function ask(message: ReclaimRequest) {
   });
 }
 
+async function askWithBoardRetry(message: ReclaimRequest) {
+  // The main process probes without waiting. Retry only contention on the board
+  // gate, keeping any prepared image for a repeated publication check.
+  for (let backoff = 25; ; backoff *= 2) {
+    const reply = await ask(message);
+    if (reply !== "board-busy") return reply;
+    if (backoff > 400) return "defer";
+    await delay(backoff);
+  }
+}
+
 function prepare(file: string, snapshot: NonNullable<ReturnType<typeof reviewerSnapshot>>, pack: boolean) {
   const space = statfsSync(scratch, { bigint: true });
   // Budget for the full snapshot plus a second image on the same volume.
@@ -135,7 +147,7 @@ async function run(): Promise<ReclaimResult> {
           if (!snapshot) continue;
           const pack = hasLargeEntries(file, snapshot.bytes);
           if (!pack && !freePages(file)) continue;
-          const inspect = await ask({ action: "inspect", id });
+          const inspect = await askWithBoardRetry({ action: "inspect", id });
           if (inspect === "stop") break;
           if (inspect === "defer") {
             result.deferred++;
@@ -146,7 +158,7 @@ async function run(): Promise<ReclaimResult> {
             result.deferred++;
             continue;
           }
-          const publish = await ask({ action: "publish", id, version: snapshot.version });
+          const publish = await askWithBoardRetry({ action: "publish", id, version: snapshot.version });
           if (publish === "stop") break;
           if (publish === "proceed") result.reclaimed++;
           else result.deferred++;
