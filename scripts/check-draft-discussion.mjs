@@ -648,7 +648,7 @@ try {
       gate.waiting = true;
       await gate.release.promise;
     }
-    const result = gate?.failure ? cliFailure("BOARD_BUSY", gate.failure) :
+    const result = gate?.failure ? cliFailure("INTERNAL", gate.failure) :
       await callCli<Task>(project, ["chat", id], {
       ...answer,`);
   }
