@@ -4571,35 +4571,6 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       }
       pendingIteration = { before: state, questions };
     }
-    if (goal === "resume") {
-      const binding = boardThreadPath(board.project);
-      const current = readBoardThread(binding);
-      if (!resume || resume.cancelled || binding !== resume.binding || !current || current.id !== resume.saved.id ||
-          current.goalId !== resume.saved.goalId || current.goalChangeId !== resume.saved.goalChangeId ||
-          current.goal?.objective !== resume.saved.goal?.objective ||
-          current.interruptedTurnId !== resume.saved.interruptedTurnId || current.resumeRunId !== resume.saved.resumeRunId ||
-          resume.saved.budgetDeferred && !current.budgetDeferred ||
-          current.goal?.status !== resume.saved.goal?.status) {
-        writer();
-        return cliFailure("INVALID_INPUT", t("ui.there_is_no_saved_goal_67c98597"));
-      }
-      if (resume.automatic === "interrupted") {
-        const settings = readBoardSettings(runtimeLocation(board.project));
-        if (!settings.autoMode || settings.autoQueue?.paused ||
-            iterativeEnabled(settings, readIterativeGoal(board.project, current.goalId ?? current.id))) {
-          writer();
-          return cliFailure("AUTO_MODE_DISABLED", "Automatic goal recovery is disabled.");
-        }
-      }
-      // Only history produced by this attempt can prove a later interruption.
-      // An ambiguous launch must never reuse the preceding run, even after restart.
-      writeJson(binding, { ...current, interruptedTurnId: undefined, resumeRunId: runId });
-      resume.started = true;
-      if (resume.waiting) {
-        resume.waiting = false;
-        broadcastBoardChat(board.project, "orchestrator-goal", { goalResumeWaiting: false });
-      }
-    }
     if (queuedPath) {
       const selection = runtimeTransaction(board.project, entries => {
         const directory = dirname(queuedPath);
@@ -5618,6 +5589,33 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       broadcastMaintenanceSafe(project, "orchestrator-work-history");
       if (work?.goalRunning) work.wakeGoal?.();
       return { ok: true, data: message };
+    }
+    if (goal === "resume") {
+      signal.throwIfAborted();
+      const current = readBoardThread(binding);
+      if (!resume || resume.cancelled || binding !== resume.binding || !current || current.id !== resume.saved.id ||
+          current.goalId !== resume.saved.goalId || current.goalChangeId !== resume.saved.goalChangeId ||
+          current.goal?.objective !== resume.saved.goal?.objective ||
+          current.interruptedTurnId !== resume.saved.interruptedTurnId || current.resumeRunId !== resume.saved.resumeRunId ||
+          resume.saved.budgetDeferred && !current.budgetDeferred ||
+          current.goal?.status !== resume.saved.goal?.status) {
+        return cliFailure("INVALID_INPUT", t("ui.there_is_no_saved_goal_67c98597"));
+      }
+      if (resume.automatic === "interrupted") {
+        const settings = readBoardSettings(runtimeLocation(board.project));
+        if (!settings.autoMode || settings.autoQueue?.paused ||
+            iterativeEnabled(settings, readIterativeGoal(board.project, current.goalId ?? current.id))) {
+          return cliFailure("AUTO_MODE_DISABLED", "Automatic goal recovery is disabled.");
+        }
+      }
+      // Local preparation can still fail without contacting the provider. Consume the
+      // interruption only when dispatching, so an ambiguous launch cannot be replayed.
+      writeJson(binding, { ...current, interruptedTurnId: undefined, resumeRunId: runId });
+      resume.started = true;
+      if (resume.waiting) {
+        resume.waiting = false;
+        broadcastBoardChat(board.project, "orchestrator-goal", { goalResumeWaiting: false });
+      }
     }
     const response = await release.run(() => replyToBoard(app.getPath("userData"), board.project,
       goal === "resume" ? "" : requestText || t("ui.see_attachments_863aa6f1"),
