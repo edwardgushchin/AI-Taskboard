@@ -299,6 +299,21 @@ test("a free executor slot goes to the eligible urgent card across ready and per
   }
 });
 
+test("the executor active before reopening resumes ahead of older pending requests", async () => {
+  const f = fixture();
+  f.add("T-0001", { status: "in_progress", priority: "urgent" });
+  f.add("T-0002", { status: "in_progress" });
+  f.queued.push(
+    { id: "queue:T-0001", kind: "queue", task: "T-0001", owner: 0, revision: 1 },
+    { id: "queue:T-0002", kind: "queue", task: "T-0002", owner: 0, revision: 1, resumeOnReopen: true },
+  );
+  await f.tick();
+  assert.deepEqual(f.launches, ["T-0002"]);
+  f.finish("T-0002");
+  await f.tick();
+  assert.deepEqual(f.launches, ["T-0002", "T-0001"]);
+});
+
 test("a long deferred queue skips newer revisions and preserves urgent priority and FIFO order", async () => {
   const f = fixture();
   f.board.settings.autoMode = false;

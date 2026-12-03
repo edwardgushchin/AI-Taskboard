@@ -156,18 +156,20 @@ export async function confirmExecutorTurn(request: Request, reference: TurnRefer
     }
     return "terminal";
   }
-  const isCrash = (turn: SavedTurn | undefined) => Boolean(reference.turnId && turn &&
+  const isCrash = (turn: SavedTurn | undefined): turn is SavedTurn => Boolean(turn?.id &&
     turn.itemsView === "full" && Array.isArray(turn.items) && turn.status === "interrupted" &&
     turn.completedAt === null && matchesQueuedRequest(turn, reference));
-  if (allowCrashRecovery && path && isAbsolute(path) && isCrash(await latestExecutorTurn(request, threadId, "full")) &&
-      await rolloutStartedTurn(path, reference, signal)) {
+  const latest = allowCrashRecovery && path && isAbsolute(path) ? await latestExecutorTurn(request, threadId, "full") : undefined;
+  if (path && isCrash(latest) && await rolloutStartedTurn(path, { ...reference, turnId: latest.id }, signal)) {
     // A separate, read-only App Server can report a live writer's turn as
     // interrupted. Resume must acquire Codex's writer lock even without a turn.
     const { thread } = await request<{ thread: { id: string; path?: string | null; status?: { type: string } } }>(
       "thread/resume", { threadId, excludeTurns: true, permissions: ":read-only" });
     if (thread.id === threadId && thread.status?.type === "idle" && thread.path && isAbsolute(thread.path)) {
       observeRollout({ path: thread.path, stamp: rolloutStamp(thread.path) });
-      if (isCrash(await latestExecutorTurn(request, threadId, "full")) && await rolloutStartedTurn(thread.path, reference, signal)) return "crashed";
+      const confirmed = await latestExecutorTurn(request, threadId, "full");
+      if (isCrash(confirmed) && confirmed.id === latest.id &&
+          await rolloutStartedTurn(thread.path, { ...reference, turnId: confirmed.id }, signal)) return "crashed";
     }
     throw new Error("Codex did not confirm the interrupted turn after acquiring the chat.");
   }

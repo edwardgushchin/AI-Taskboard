@@ -176,6 +176,7 @@ test("an orphaned executor keeps its request until the old turn is confirmed", t
     const [pending, extra] = entries();
     assert.equal(extra, undefined);
     assert.ok(pending && matchesQueuedExecutor(pending, task));
+    assert.equal(pending.resumeOnReopen, true);
     assert.equal(pending.confirmPreviousTurn, true);
     assert.deepEqual(pending.turnRequest, turnRequest);
     assert.deepEqual(prepareQueuedTurn(project, task, threadId), { ...turnRequest, recover: true, requireTerminal: true });
@@ -253,7 +254,7 @@ test("releasing a slot carries only unsettled sent requests into restart reconci
   const task = { id: "T-0001", revision: 4, status: "in_progress" as const, codexThreadId: threadId };
   const restart = { threadId, cwd: project };
 
-  for (const reason of [true, "quota", "budget"] as const) {
+  for (const reason of [true, "quota", "budget", "reopen"] as const) {
     for (const outcome of ["unsent", "before-ack", "after-ack", "settled"] as const) {
       const release = registerRuntime(project, {
         kind: "slot", role: "executor", task: task.id, revision: task.revision, restart,
@@ -285,6 +286,7 @@ test("releasing a slot carries only unsettled sent requests into restart reconci
       const [queue, extra] = runtimeEntries(project).filter(entry => entry.task === task.id);
       assert.equal(extra, undefined);
       assert.ok(queue && matchesQueuedExecutor(queue, task));
+      assert.equal(queue.resumeOnReopen, reason === "reopen" ? true : undefined);
       assert.equal(queue.quotaPaused, reason === "quota" ? true : undefined);
       assert.equal(queue.budgetPaused, reason === "budget" && outcome === "settled" ? true : undefined);
       if (outcome === "before-ack" || outcome === "after-ack") {

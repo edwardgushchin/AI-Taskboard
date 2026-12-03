@@ -24,7 +24,7 @@ import { beginTurnRecovery, exhaustExecutorRoutingRetry, forgetExecutor, isManua
   queueMissingExecutorContinuations, queueWriteProbeRetry, recordQueuedTurn, recordReviewReturnFailure, recordWriteProbeRetryFailure,
   recordTurnRecoveryFailure, registerRuntime, rememberExecutor, rememberExecutorTurn, runtimeEntries, runtimeLocation, runtimeTransaction,
   settleCrashedExecutorTurn, taskWriterId, turnRecoveryDue, turnRecoveryExhausted } from "./board-runtime.ts";
-import type { ExecutorFollowUp, RuntimeEntry } from "./board-runtime.ts";
+import type { ExecutorFollowUp, ExecutorRequeueReason, RuntimeEntry } from "./board-runtime.ts";
 import type { RolloutEvidence } from "./codex-queued-turn.ts";
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, Notification, protocol, session, shell, Tray } from "electron";
 import type { IpcMainInvokeEvent, MessageBoxOptions } from "electron";
@@ -561,13 +561,18 @@ function frame(state: ProjectTab) {
       }]];
       const recovery = sharedRuns.find(entry => matchesQueuedExecutor(entry, task) &&
         (entry.turnRecovery || (entry.reviewReturn && (entry.turnDispatched || entry.confirmPreviousTurn))));
-      if (recovery) return [[task.id, {
-        reason: recovery.reviewReturn
-          ? [t("ui.executor_turn_unconfirmed"), recovery.turnRecovery?.reason].filter(Boolean).join("\n\n")
-          : recovery.turnRecovery?.reason ?? t("ui.executor_turn_unconfirmed"),
-        exhausted: turnRecoveryExhausted(recovery),
-        executorRecovery: recovery.turnRequest?.clientId ?? recovery.id,
-      }]];
+      if (recovery) {
+        const diagnostic = recovery.turnRecovery?.reason;
+        const reason = diagnostic === "Codex has not confirmed the queued turn's completion."
+          ? t("ui.executor_latest_turn_unconfirmed") : diagnostic;
+        return [[task.id, {
+          reason: recovery.reviewReturn
+            ? [t("ui.executor_turn_unconfirmed"), reason].filter(Boolean).join("\n\n")
+            : reason ?? t("ui.executor_turn_unconfirmed"),
+          exhausted: turnRecoveryExhausted(recovery),
+          executorRecovery: recovery.turnRequest?.clientId ?? recovery.id,
+        }]];
+      }
       const writerRetry = sharedRuns.find(entry => entry.writerRetryAt !== undefined && matchesQueuedExecutor(entry, task));
       if (writerRetry) {
         let key = "ui.waiting_for_codex_retry";
@@ -3030,7 +3035,8 @@ function nextDeferredExecutor(board: Board, watch: BoardWatch, available: { exec
       candidates.push({ task });
     }
   }
-  return candidates.find(candidate => candidate.task.priority === "urgent") ?? candidates[0];
+  return candidates.find(candidate => candidate.entry?.resumeOnReopen) ??
+    candidates.find(candidate => candidate.task.priority === "urgent") ?? candidates[0];
 }
 
 async function launchDeferredExecutor(project: string, { task, entry }: DeferredCandidate, queueRevision?: number) {
@@ -3248,7 +3254,7 @@ function reserveAgent(project: string, role: AgentRole, task?: string, queuedRev
     throw error;
   }
   if (!release) return;
-  return Object.assign((restart: boolean | "quota" | "budget" = false, budgetPaused = false, turnSettled = false,
+  return Object.assign((restart: ExecutorRequeueReason = false, budgetPaused = false, turnSettled = false,
     followUp?: ExecutorFollowUp) => {
     release(restart, budgetPaused, turnSettled, followUp);
     scheduleAgentWork();
@@ -8594,7 +8600,8 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         }
       } finally {
         try {
-          releaseSlot((!stopRequested && limitPause()) || requeueRecoveredTurn || (signal.aborted && closingProjects.has(project)),
+          releaseSlot((!stopRequested && limitPause()) ||
+            (!stopRequested && signal.aborted && closingProjects.has(project) ? "reopen" : requeueRecoveredTurn),
             !stopRequested && budgetPaused, turnSettled, !stopRequested && !returningDrafts.has(key) ? retry : undefined);
         } finally {
           notifyRunChange(project);
@@ -8745,7 +8752,8 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
   } finally {
     if (!monitoring) {
       launchingTasks.delete(key);
-      release?.(limitPause() || retryBusyLaunch || turnStartUnconfirmed || (signal.aborted && closingProjects.has(project)), false, turnStartRejected);
+      release?.(limitPause() || (signal.aborted && closingProjects.has(project) ? "reopen" : retryBusyLaunch || turnStartUnconfirmed),
+        false, turnStartRejected);
       notifyRunChange(project);
       operation.finish();
     }

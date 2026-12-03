@@ -766,7 +766,8 @@ test("crash recovery requires the latest exact turn, matching rollout and exclus
   const candidate = { id: reference.turnId, status: "interrupted", completedAt: null, itemsView: "full", items: [] };
   for (const scenario of ["crash", "terminal", "writer", "active", "wrong-thread", "other-rollout", "other-latest",
     "other-client", "missing-rollout", "missing-turn-id", "missing-time-field", "changed-after-resume", "incomplete",
-    "crash-with-steering", "terminal-with-steering", "terminal-foreign-origin", "crash-foreign-origin",
+    "crash-with-steering", "crash-without-turn-id", "crash-foreign-without-turn-id",
+    "terminal-with-steering", "terminal-foreign-origin", "crash-foreign-origin",
     "crash-legacy-origin", "terminal-without-turn-id", "terminal-steering-without-turn-id",
     "terminal-behind-active", "terminal-behind-unconfirmed", "terminal-behind-completed"]) {
     await t.test(scenario, async () => {
@@ -774,7 +775,7 @@ test("crash recovery requires the latest exact turn, matching rollout and exclus
       if (scenario === "missing-rollout") rmSync(path);
       const calls: string[] = [];
       const terminal = scenario.startsWith("terminal");
-      const foreign = scenario.includes("foreign-origin") || scenario === "other-client";
+      const foreign = scenario.includes("foreign-") || scenario === "other-client";
       const withMessages = foreign || scenario.includes("steering") || scenario.endsWith("without-turn-id") ||
         scenario === "crash-legacy-origin";
       const originalClient = foreign || scenario === "terminal-steering-without-turn-id" ? "another" : reference.clientId;
@@ -815,7 +816,7 @@ test("crash recovery requires the latest exact turn, matching rollout and exclus
       const saved = scenario === "missing-turn-id" || scenario.endsWith("without-turn-id")
         ? { ...reference, turnId: undefined } : reference;
       const result = confirmExecutorTurn(request, saved, AbortSignal.timeout(2000), () => {}, true);
-      const crash = ["crash", "crash-with-steering", "crash-legacy-origin"].includes(scenario);
+      const crash = ["crash", "crash-with-steering", "crash-legacy-origin", "crash-without-turn-id"].includes(scenario);
       if (crash || ["terminal", "terminal-with-steering", "terminal-without-turn-id", "terminal-behind-completed"].includes(scenario)) {
         assert.equal(await result, crash ? "crashed" : "terminal", scenario);
         assert.equal(readFileSync(path, "utf8"), original);
