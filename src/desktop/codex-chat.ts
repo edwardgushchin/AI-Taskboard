@@ -1860,8 +1860,10 @@ function reply(profile: string, project: string, prompt: string, images: string[
     finishRun?.();
     try { options.worklog?.finish(); }
     finally {
-      await options.worklog?.drain();
-      await tokens.save(tokens.finish(!completed), onTokenUsage);
+      await Promise.all([
+        options.worklog?.drainTurn(),
+        tokens.save(tokens.finish(!completed), onTokenUsage),
+      ]);
     }
   });
 }

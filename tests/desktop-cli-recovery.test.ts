@@ -217,9 +217,14 @@ test("task token usage survives temporary failures writing and removing its jour
   });
   let saved = 0;
   const queue = new TokenUsageQueue(profile, [25], undefined, undefined, () => saved++);
-  await queue.enqueue(board, task.id, report);
-  await until(() => saved === 1);
+  const accepted = queue.enqueue(board, task.id, report);
+  assert.equal(writes, 1);
+  await accepted;
   assert.equal(writes, 2);
+  assert.equal(saved, 0, "the journal accepts the report before the CLI delivers it");
+  const [file] = readdirSync(pending);
+  assert.deepEqual(JSON.parse(readFileSync(join(pending, file), "utf8")).report, report);
+  await until(() => saved === 1);
   await until(() => readdirSync(pending).length === 0);
   assert.equal(removals, 2);
   assert.equal(saved, 1);
@@ -460,7 +465,7 @@ test("token reports survive bounded retries and replay once after reopening the 
   restarted.restore();
   await restarted.enqueue(board, second.id, report);
   await restarted.enqueue(board, first.id, report);
-  assert.deepEqual(readdirSync(pending), []);
+  await until(() => readdirSync(pending).length === 0);
   for (const task of [first, second]) {
     const result = await successful<Task>(board, ["show", task.id]);
     assert.equal(result.tokenUsage?.reports.length, 1);
@@ -479,6 +484,8 @@ test("token reports survive bounded retries and replay once after reopening the 
     assert.equal(details.exitCode, 128);
     assert.match(details.output, /fatal: bad config line/);
     await new TokenUsageQueue(profile, []).enqueue(board, first.id, report);
+    await until(() => readdirSync(pending).some(file =>
+      JSON.parse(readFileSync(join(pending, file), "utf8")).failure?.code === "GIT_FAILED"));
     const files = readdirSync(pending);
     assert.equal(files.length, 1);
     const deferred = JSON.parse(readFileSync(join(pending, files[0]), "utf8"));

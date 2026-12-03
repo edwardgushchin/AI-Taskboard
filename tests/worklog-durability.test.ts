@@ -1054,8 +1054,16 @@ test("current Worklog submissions commit while a closed month waits for its rest
         }),
       ]);
       assert.equal(receipt.ok, true);
+      current.fact("checked", "Current turn verification finished");
+      current.finish("completed");
+      await Promise.race([
+        current.drainTurn(),
+        wait(6000, undefined, { signal: timeout.signal }).then(() => {
+          throw new Error("Finishing the turn waited for unrelated Worklog recovery.");
+        }),
+      ]);
       assert.equal(lateFinished, false);
-      assert.equal(readWorklogBlocks(root, { month: worklogMonth() }).length, 1);
+      assert.equal(readWorklogBlocks(root, { month: worklogMonth() }).length, 3);
     } finally {
       timeout.abort();
     }

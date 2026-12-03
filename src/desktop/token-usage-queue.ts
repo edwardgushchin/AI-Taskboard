@@ -85,24 +85,24 @@ export class TokenUsageQueue {
     }
   }
 
-  enqueue(project: string, task: string, report: TokenUsageReport): Promise<void> {
+  async enqueue(project: string, task: string, report: TokenUsageReport): Promise<void> {
     const path = join(this.directory, randomUUID() + ".json");
-    return this.stageTask(path, { project, task, report }, 0);
-  }
-
-  private async stageTask(path: string, entry: PendingReport, attempt: number): Promise<void> {
-    try {
-      mkdirSync(this.directory, { recursive: true });
-      // Persist before spawning: success with a lost reply can be replayed by ID and sequence.
-      writeJson(path, entry);
-    } catch (error) {
-      console.warn("Could not journal task token usage for %s (%s).",
-        entry.task, (error as NodeJS.ErrnoException).code ?? "UNKNOWN");
-      const delay = this.delays[attempt];
-      if (delay !== undefined) setTimeout(() => void this.stageTask(path, entry, attempt + 1), delay).unref();
-      return;
+    const entry = { project, task, report };
+    for (let attempt = 0; ; attempt++) {
+      try {
+        mkdirSync(this.directory, { recursive: true });
+        writeJson(path, entry);
+        break;
+      } catch (error) {
+        console.warn("Could not journal task token usage for %s (%s).",
+          task, (error as NodeJS.ErrnoException).code ?? "UNKNOWN");
+        const delay = this.delays[attempt];
+        if (delay === undefined) throw error;
+        await wait(delay, undefined, { ref: false });
+      }
     }
-    return this.send(path, entry, 0);
+    // The journal owns delivery from here, including after a restart.
+    void this.send(path, entry, 0);
   }
 
   hasPendingBudget(project: string, midnight: number, now: number): boolean {
