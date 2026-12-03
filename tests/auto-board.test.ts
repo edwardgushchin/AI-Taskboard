@@ -1,4 +1,5 @@
 import { isManual } from "../src/cli/manual-board.ts";
+import { autoQueuePaused } from "../src/cli/auto-queue.ts";
 import localization from "../src/desktop/localization.cjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -8,7 +9,7 @@ import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { createAgentSlots } from "../src/desktop/agent-limits.ts";
 import { launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
-import { matchesQueuedExecutor, type RuntimeEntry } from "../src/desktop/board-runtime.ts";
+import { isManualExecutorRequest, matchesQueuedExecutor, type RuntimeEntry } from "../src/desktop/board-runtime.ts";
 import { confirmExecutorTurn } from "../src/desktop/codex-queued-turn.ts";
 import { CodexRpcRejection } from "../src/desktop/codex-rpc.ts";
 import { pendingReviewApprovals } from "../src/desktop/automation-delivery.ts";
@@ -17,7 +18,7 @@ import { reviewSkillActionIssue } from "../src/cli/expert-team.ts";
 
 const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), "utf8");
 const parsed = ts.createSourceFile("main.ts", source, ts.ScriptTarget.Latest, true);
-const dispatcherFunctions = ["autoBoardState", "scheduleAutoBoard", "nextDeferredExecutor",
+const dispatcherFunctions = ["autoBoardState", "scheduleAutoBoard", "deferredExecutorGate", "nextDeferredExecutor",
   "launchDeferredExecutor", "resumeWaitingBoardGoal"];
 const dispatcherState = ["autoBoards", "managerNoticeKey", "planNoticeKey", "expertReassessmentRetryDelay"];
 const code = parsed.statements.filter(node => ts.isFunctionDeclaration(node) &&
@@ -52,7 +53,7 @@ function fixture(mode = "human") {
     restoreMissingExecutorContinuations: () => {},
     subscriptions: new Map([["project", watch]]), closingProjects: new Set(), boardWorkRequests: managers, boardRequests: dialogues,
     backgroundManagerRequests: new Map(), boardGoalResumes: new Map(), chatRuns: new Set(),
-    isManual, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
+    isManual, autoQueuePaused, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
     taskReviewMode, taskReviewModeVersion, reviewsAcceptanceRepair, usesIndependentReviewer,
     reviewSkillActionIssue,
     currentActiveGoal: () => undefined,
@@ -67,7 +68,7 @@ function fixture(mode = "human") {
       entry.reviewReturnFailure = failure;
       return true;
     },
-    matchesQueuedExecutor, queuedRecoveryDelay: new Set(), projectIdentity: (path: string) => path,
+    isManualExecutorRequest, matchesQueuedExecutor, queuedRecoveryDelay: new Set(), projectIdentity: (path: string) => path,
     executorBusy: (_: string, id: string) => busy.has(id), t: (key: string) => localization.text(key, {}, "en"),
     broadcastBoardChat: (_: string, __: string, value: any) => errors.push(value.error),
     reserveAgent: (_: string, role: "reviewer", _task: string, _revision: number | undefined, review: { id: string; mode: string }) =>

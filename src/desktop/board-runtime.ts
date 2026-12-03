@@ -42,6 +42,7 @@ export interface RuntimeEntry {
     reportBinding?: string; pauseRevision?: number };
   earlyLaunch?: { cwd: string };
   manualRetry?: { cwd: string; threadId?: string };
+  manualStart?: true;
   writeProbeRetry?: {
     cwd: string;
     fullAccess: boolean;
@@ -245,7 +246,8 @@ export function rememberExecutorTurn(project: string, task: string, turnRequest:
   });
 }
 
-export function queueEarlyExecutor(project: string, task: QueuedTask, slotId: string, cwd: string, automaticContinuation?: true) {
+export function queueEarlyExecutor(project: string, task: QueuedTask, slotId: string, cwd: string,
+  origin: Pick<RuntimeEntry, "automaticContinuation" | "manualStart">) {
   runtimeTransaction(project, entries => {
     const slot = entries.find(entry => entry.id === slotId && entry.kind === "slot" &&
       entry.role === "executor" && entry.task === task.id);
@@ -253,7 +255,7 @@ export function queueEarlyExecutor(project: string, task: QueuedTask, slotId: st
       throw new TaskboardError("CHAT_BUSY", "This executor no longer owns the launch.");
     }
     entries.push({ id: "queue:" + task.id, kind: "queue", owner: 0, task: task.id,
-      revision: task.revision, earlyLaunch: { cwd }, automaticContinuation });
+      revision: task.revision, earlyLaunch: { cwd }, ...origin });
   });
 }
 
@@ -290,7 +292,11 @@ export function runtimeEntries(project: string) {
 }
 
 export type DeferredExecutor = Pick<RuntimeEntry,
-  "continuation" | "quotaPaused" | "newThread" | "reviewReturn" | "earlyLaunch" | "restart" | "manualRetry"> & { revision: number };
+  "continuation" | "quotaPaused" | "newThread" | "reviewReturn" | "earlyLaunch" | "restart" | "manualRetry" | "manualStart"> & { revision: number };
+
+export function isManualExecutorRequest(entry: RuntimeEntry) {
+  return Boolean(entry.manualStart || entry.manualRetry);
+}
 
 type QueuedTask = Pick<Task, "id" | "revision" | "status" | "codexThreadId" | "reviewReturn">;
 

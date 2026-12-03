@@ -19,7 +19,7 @@ import localization from "./localization.cjs";
 import { BackupService } from "./backup-service.ts";
 import { backgroundWorklogArchive } from "./worklog-background.ts";
 import { activeRunSummary, observeActiveRuns, enableSharedRuns } from "./active-runs.ts";
-import { beginTurnRecovery, exhaustExecutorRoutingRetry, forgetExecutor, isRuntimeRecord, matchesQueuedExecutor, prepareQueuedTurn,
+import { beginTurnRecovery, exhaustExecutorRoutingRetry, forgetExecutor, isManualExecutorRequest, isRuntimeRecord, matchesQueuedExecutor, prepareQueuedTurn,
   queueExecutorRoutingRetry, queueExecutorWriterRetry,
   queueMissingExecutorContinuations, queueWriteProbeRetry, recordQueuedTurn, recordReviewReturnFailure, recordWriteProbeRetryFailure,
   recordTurnRecoveryFailure, registerRuntime, rememberExecutor, rememberExecutorTurn, runtimeEntries, runtimeLocation, runtimeTransaction,
@@ -101,7 +101,7 @@ import { acknowledgeInterval, goalQueueCondition, intervalDeadline, iterativeEna
   type GoalReason, type IterationDirective, type IterativeGoalState } from "./iterative-goal.ts";
 import type { taskActivity } from "../cli/task-activity.ts";
 import { launchableTasks, needsExpertReassessment, nextReadyTask } from "./auto-queue.ts";
-import { autoQueueSettings } from "../cli/auto-queue.ts";
+import { autoQueuePaused, autoQueueSettings } from "../cli/auto-queue.ts";
 import { allowsSavedEdit, ownerManagerEdit, remainingBoardTagEdits, savedEditTool, type SavedManagerEdit } from "./manager-saved-edit.ts";
 import { automationDelivery, pendingReviewApprovals } from "./automation-delivery.ts";
 import type { AgentRole } from "./agent-limits.ts";
@@ -537,7 +537,7 @@ function frame(state: ProjectTab) {
       const failedRevision = subscriptions.get(state.project ?? "")?.failedDiscussionStarts?.get(task.id);
       return task.status === "in_progress" && ((task.discussionReturn !== undefined && (failedRevision ?? -1) < task.revision) ||
         sharedRuns.some(entry => matchesQueuedExecutor(entry, task) &&
-          (!entry.quotaPaused || entry.reviewReturn || entry.earlyLaunch || entry.manualRetry || entry.writeProbeRetry || entry.confirmPreviousTurn ||
+          (!entry.quotaPaused || entry.reviewReturn || entry.earlyLaunch || isManualExecutorRequest(entry) || entry.writeProbeRetry || entry.confirmPreviousTurn ||
             entry.routingRetryAt || entry.writerRetryAt !== undefined || quotaWait || state.board?.settings.autoMode))) &&
         !runningTasks.has(key) && !replyingTasks.has(key) && !sharedRuns.some(entry => entry.kind === "slot" && entry.task === task.id);
     }).map(task => task.id),
@@ -2918,6 +2918,12 @@ const queuedRecoveryDelay = new Set<string>();
 
 type DeferredCandidate = { task: Board["tasks"][number]; entry?: RuntimeEntry };
 
+function deferredExecutorGate(settings: BoardSettings, id: string, entry: RuntimeEntry) {
+  if (isManualExecutorRequest(entry)) return;
+  if (entry.automaticContinuation && !settings.autoMode) return "AUTO_MODE_DISABLED";
+  if (autoQueuePaused(settings, id)) return "AUTO_QUEUE_PAUSED";
+}
+
 function restoreMissingExecutorContinuations(board: Board) {
   const { project } = board;
   const occupied = new Set(agentSlots.entries(project).map(entry => taskWriterId(entry.task)));
@@ -2954,7 +2960,7 @@ function nextDeferredExecutor(board: Board, watch: BoardWatch, available: { exec
     for (const task of tasks) if (queuedTasks.has(task.id)) queuedTasks.set(task.id, task);
   }
   for (const entry of queued) {
-    const { task: id, revision, quotaPaused, reviewReturn, earlyLaunch, manualRetry, writeProbeRetry, routingRetryAt, writerRetryAt } = entry;
+    const { task: id, revision, quotaPaused, reviewReturn, earlyLaunch, writeProbeRetry, routingRetryAt, writerRetryAt } = entry;
     const task = queuedTasks ? queuedTasks.get(id) : tasks.find(task => task.id === id);
     // The queue can be saved before the snapshot sees the new card revision.
     if (task && task.revision < revision) continue;
@@ -2963,18 +2969,15 @@ function nextDeferredExecutor(board: Board, watch: BoardWatch, available: { exec
       notifyRunChange(project);
       continue;
     }
-    const queuePaused = settings.autoMode && (settings.autoQueue?.paused || settings.autoQueue?.held.includes(id));
     if (entry.reviewReturnFailure && !executorBusy(project, id)) {
       candidates.push({ task, entry });
       continue;
     }
-    if (task.expertPlanPending || (entry.reviewReturn && queuePaused) || (entry.automaticContinuation &&
-        (!settings.autoMode || settings.autoQueue?.paused || settings.autoQueue?.held.includes(id))) ||
-        (quotaPaused && !settings.autoMode && !reviewReturn && !earlyLaunch && !manualRetry &&
+    if (task.expertPlanPending || deferredExecutorGate(settings, id, entry) ||
+        (quotaPaused && !settings.autoMode && !reviewReturn && !earlyLaunch && !isManualExecutorRequest(entry) &&
         !writeProbeRetry && !routingRetryAt && writerRetryAt === undefined && !entry.confirmPreviousTurn) ||
         Math.max(writeProbeRetry?.notBefore ?? 0, routingRetryAt ?? 0, writerRetryAt ?? 0) > now ||
-        (writerRetryAt !== undefined && (task.schedule?.paused ||
-          (settings.autoMode && (settings.autoQueue?.paused || settings.autoQueue?.held.includes(id))))) ||
+        (writerRetryAt !== undefined && task.schedule?.paused) ||
         queuedRecoveryDelay.has(project + "\0" + id) || (entry.turnRecovery && !turnRecoveryDue(entry, now)) ||
         !available[task.mergeRepair ? "reviewer" : "executor"] || executorBusy(project, id)) continue;
     candidates.push({ task, entry });
@@ -2997,9 +3000,11 @@ async function launchDeferredExecutor(project: string, { task, entry }: Deferred
     await callCli(project, ["block", id, "--compact"], { ...entry.reviewReturnFailure, revision: task.revision });
     return;
   }
-  const autoQueueRevision = entry?.automaticContinuation || entry?.writerRetryAt !== undefined ? queueRevision : undefined;
+  const automatic = entry && !isManualExecutorRequest(entry) &&
+    (entry.automaticContinuation || entry.writerRetryAt !== undefined && queueRevision !== undefined);
+  const autoQueueRevision = automatic ? queueRevision : undefined;
   const result = await launchTask(project, id, undefined, false, entry && task.revision, entry?.continuation,
-    false, false, false, Boolean(entry?.automaticContinuation || autoQueueRevision !== undefined), false,
+    false, false, false, Boolean(automatic), false,
     entry?.reviewReturn ? queueRevision : autoQueueRevision, entry?.revision,
     entry ? undefined : task.discussionReturn);
   if (result.ok) return;
@@ -3154,7 +3159,8 @@ function scheduleDraftDiscussionChecks() {
 }
 
 function reserveAgent(project: string, role: AgentRole, task?: string, queuedRevision?: number,
-  review?: { id: string; mode: ReviewMode }, operation?: import("./board-runtime.ts").RuntimeEntry["operation"]) {
+  review?: { id: string; mode: ReviewMode }, operation?: import("./board-runtime.ts").RuntimeEntry["operation"],
+  checkDeferredQueue = false) {
   if (applicationUpdates.installing) {
     return;
   }
@@ -3163,19 +3169,28 @@ function reserveAgent(project: string, role: AgentRole, task?: string, queuedRev
   agentSlots.remember(project);
   // A tool call can race the watch snapshot after CLI settings were saved.
   const location = runtimeLocation(project);
-  const acquire = (settings: BoardSettings) =>
-    agentSlots.acquire(projectIdentity(project), role, settings.taskLimits, task, queuedRevision, operation);
+  const acquire = (settings: BoardSettings, checkQueued?: (entry: RuntimeEntry) => void) =>
+    agentSlots.acquire(projectIdentity(project), role, settings.taskLimits, task, queuedRevision, operation, checkQueued);
   let release;
   try {
-    release = review
+    release = review || checkDeferredQueue
       ? onBoard(location, store => {
-        if (!Object.hasOwn(store.index.tasks, review.id)) return;
-        const card = store.card(review.id);
         const { settings } = store.index;
-        const mode = taskReviewMode(card, settings);
-        if (card.status !== "review" || mode !== review.mode || !usesIndependentReviewer(mode) ||
-            (card.acceptanceRepair && !reviewsAcceptanceRepair(card, settings))) return;
-        return acquire(settings);
+        if (review) {
+          if (!Object.hasOwn(store.index.tasks, review.id)) return;
+          const card = store.card(review.id);
+          const mode = taskReviewMode(card, settings);
+          if (card.status !== "review" || mode !== review.mode || !usesIndependentReviewer(mode) ||
+              (card.acceptanceRepair && !reviewsAcceptanceRepair(card, settings))) return;
+        }
+        // Keep the queue controls stable until the shared slot has been acquired.
+        return acquire(settings, checkDeferredQueue && task ? pending => {
+          const gate = deferredExecutorGate(settings, task, pending);
+          if (gate === "AUTO_MODE_DISABLED") throw new TaskboardError(gate, "Automatic starts are disabled.");
+          if (gate === "AUTO_QUEUE_PAUSED") {
+            throw new TaskboardError(gate, "The automatic queue or task is paused by its manager.");
+          }
+        } : undefined);
       }, 0)
       : acquire(readBoardSettings(location));
   } catch (error) {
@@ -8002,7 +8017,17 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       scheduleAgentWork();
       return { ok: true, data: pending.data.task };
     }
-    const releaseSlot = reserveAgent(project, role, id, queuedRevision, undefined, role === "reviewer" ? "mergeRepair" : undefined);
+    let releaseSlot: ReturnType<typeof reserveAgent>;
+    try {
+      releaseSlot = reserveAgent(project, role, id, queuedRevision, undefined,
+        role === "reviewer" ? "mergeRepair" : undefined, queued && !manual);
+    } catch (error) {
+      if (queued && error instanceof TaskboardError &&
+          ["AUTO_MODE_DISABLED", "AUTO_QUEUE_PAUSED"].includes(error.code)) {
+        return revisionRequest ? current : cliFailure(error.code, error.message);
+      }
+      throw error;
+    }
     release = releaseSlot;
     if (!releaseSlot) {
       if (!revisionRequest && !queued) {
