@@ -83,10 +83,21 @@ const inlineRuleRequest = /^(?:(?:запиши|сохрани|добавь) в �
 const inlineRuleReferences = [
   /^(?:это(?: (?:же )?правило)?|то(?: же)? правило|то же самое|(?:предыдущее|вышеуказанное) правило)$/iu,
   /^(?:(?:это|то) )?(?:правило|текст|формулировка) (?:выше|ниже|из (?:цитаты|вложения|истории чата))$/iu,
-  /^(?:(?:это|то) )?(?:правило|текст|формулировка) из (?:(?:моего|твоего|вашего) )?(?:этого|предыдущего|прошлого|последнего) (?:сообщения|ответа|комментария)$/iu,
+  new RegExp(
+    "^(?:(?:это|то) )?(?:правило|текст|формулировка) из " +
+      "(?:(?:моего|твоего|вашего|этого|предыдущего|прошлого|последнего|вышеуказанного) ){0,2}" +
+      "(?:сообщения|ответа|комментария)(?: № ?[0-9]+)?(?: (?:выше|ниже))?(?: в чате)?$",
+    "iu",
+  ),
   /^(?:как (?:выше|в (?:предыдущем|прошлом|последнем) сообщении)|то,? что (?:выше|ниже))$/iu,
   /^(?:(?:this|that|the same)(?: rule)?|the (?:previous|above) rule)$/iu,
-  /^(?:(?:this|that|the) )?(?:rule|text|wording) (?:above|below|from (?:this|the|my|your) (?:(?:previous|last) )?(?:message|reply|comment|quote|attachment))$/iu,
+  /^(?:(?:this|that|the) )?(?:rule|text|wording) (?:above|below)$/iu,
+  new RegExp(
+    "^(?:(?:this|that|the) )?(?:rule|text|wording) from " +
+      "(?:(?:this|the|my|your) )?(?:(?:previous|last|above|following) )?" +
+      "(?:message|reply|comment|quote|attachment)(?: #[0-9]+)?(?: (?:above|below))?(?: in (?:the|this) chat)?$",
+    "iu",
+  ),
 ];
 
 /** Extract the owner's rule without the surrounding request to save it. */
