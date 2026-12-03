@@ -5986,7 +5986,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           if (cleanupJob) return;
           const saved = await callCli(project, ["manager-usage"], report);
           if (!saved.ok) console.warn("Could not save manager token usage (%s).", saved.error.code);
-          else await collectProjectUsage(project, true);
+          else await collectProjectUsage(project, "if-stale");
         }),
         title: t("ui.project_manager_for_3f3547d6") + (basename(board.project) || board.project),
         save: id => {
@@ -9026,7 +9026,7 @@ else {
             const mtime = stamp("manager-usage");
             if (mtime !== (watch.managerUsageMtime ?? 0)) {
               watch.managerUsageMtime = mtime;
-              void collectProjectUsage(project, true);
+              void collectProjectUsage(project, "if-stale");
             }
           }
           if (watch.unreadMigrationNeeded && !watch.unreadMigration && watch.tabs.size) boardUnread(project);
