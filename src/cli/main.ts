@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { legacyDraftTurn } from "./legacy-draft-discussion.ts";
+import { legacyDraftTurn, recoveringLegacyDraftTurn, resumeLegacyDraft } from "./legacy-draft-discussion.ts";
 import { beginBoardOperation } from "../desktop/board-worklog.ts";
 import { recoverStageJournal } from "../desktop/stage-run-recovery.ts";
 import { legacyWorklogPath, migrateWorklog, readProjectWorklog } from "./worklog-migration.ts";
@@ -18,7 +18,7 @@ import { acceptanceWaitUnchanged, applyAcceptance, cleanAcceptedTask, inspectRev
 import { restoreSavedChanges } from "./saved-changes.ts";
 import {
   addAttachment, addChatMessage, archiveCancelled, archiveDiagnostics, createWithAttachments, isArchived, reactivateArchivedTask, readAttachment, readTask, restoreReplyImages, sweepArchives,
-  setAttachmentCover, upgradeTagCatalog,
+  saveArchivedUsage, setAttachmentCover, upgradeTagCatalog,
 } from "./archive.ts";
 import { boardAgentRoles, boardReviewMode, taskReviewMode, taskReviewModeVersion, hexTagColor, hasDraftConfirmation, invalidateDraftDiscussion, member, number, object, reasoningEffortPattern, record, registerTags, registerTaskTags, requireRevision, requireState, reviewModes, scheduleTimePattern, strings, tagKey, taskIdPattern, TaskboardError, text, usesIndependentReviewer, validAgentLimitOverrides } from "./model.ts";
 import { activeManagerGoal } from "./manager-goal.ts";
@@ -127,6 +127,10 @@ function isMergeRepair(task: Task) {
 }
 
 function compactTask(task: Task) {
+  let draftDiscussion = task.status === "draft" ? task.draftDiscussion : undefined;
+  if (draftDiscussion?.phase === "recovering" && !draftDiscussion.legacyTurn && recoveringLegacyDraftTurn(task)) {
+    draftDiscussion = { ...draftDiscussion, legacyTurn: true, reason: "unconfirmed" };
+  }
   const ownerNoticeHistory = taskNoticeHistory(task);
   const { id, title, description, status, revision, tags, priority, attachments, coverAttachment, codexThreadId,
     createdAt, updatedAt, blocked, subtasks, goalThreadId, managerGoalId, summary, nextStep, dependencies, milestone, workingDirectory, schedule, origin, launchRequested } = task;
@@ -141,7 +145,7 @@ function compactTask(task: Task) {
     awaitingAnswer: task.awaitingAnswer, draftConfirmed: task.draftConfirmed, reviewReturn: task.reviewReturn,
     questionAudience: taskQuestionAudience(task),
     ...(ownerNoticeHistory.length ? { ownerNoticeHistory } : {}),
-    draftDiscussion: status === "draft" ? task.draftDiscussion : undefined, historyLength: task.history.length,
+    draftDiscussion, historyLength: task.history.length,
     pendingLimitChat: task.pendingLimitChat,
     activity: taskActivity(task),
     expertWorkPlanned: Boolean(task.expertTeam?.work?.lead || task.expertStage),
@@ -599,7 +603,7 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
     const cardUsageStamp = compact ? sha256(Buffer.from(JSON.stringify([
       board.settings.name,
       board.tasks.map(({ id }) => [id, cards.get(id)?.usageVersion]),
-      board.archived.map(({ id, path, archivedAt }) => [id, path, archivedAt]),
+      board.archived.map(({ id, path, archivedAt, usageVersion }) => [id, path, archivedAt, usageVersion]),
     ]))) : undefined;
     return { ok: true, data: { ...board, gitInfo, cleanedTasks: [...cleanedTasks], cardUsageStamp, worklogMigrationIssue } };
   };
@@ -1085,7 +1089,7 @@ function run(
   if (command === "restore-changes") return restoreSavedChanges(store, readTask(store, id), input);
   const tagsOnly = command === "update" && input.tags !== undefined && Object.keys(input).every(key =>
     ["tags", "exactTags", "revision", "actor", "note", "preserveStatus", "managerRequestId"].includes(key));
-  const task = tagsOnly || command === "return-to-draft" ? readTask(store, id) : store.card(id);
+  const task = tagsOnly || command === "return-to-draft" || command === "token-usage" ? readTask(store, id) : store.card(id);
   let decisionTiming: ReviewDecisionTiming | undefined;
   const withOwnerQuestion = (card: Task) => {
     if (input.ownerQuestion === undefined) return card;
@@ -1226,7 +1230,10 @@ function run(
   }
   if (command === "token-usage") {
     const recorded = recordTokenUsage(task, input);
-    if (recorded !== task) store.save(recorded);
+    if (recorded !== task) {
+      if (isArchived(store, id)) saveArchivedUsage(store, recorded);
+      else store.save(recorded);
+    }
     return filters.compact ? taskReceipt(recorded) : recorded;
   }
   if (command === "submit") {
@@ -1320,6 +1327,9 @@ function run(
         managerReply,
         inputSnapshot: true as const,
       };
+      if (discussion.replayInput) {
+        return store.save({ ...task, draftDiscussion: { ...discussion, request } });
+      }
       const snapshot = object(input.snapshot);
       if (typeof snapshot.prompt !== "string" || !snapshot.prompt.trim()) {
         throw new TaskboardError("INVALID_INPUT", "Supply the original draft discussion prompt.");
@@ -1345,26 +1355,55 @@ function run(
     }
     let draftDiscussion: Task["draftDiscussion"];
     const readOnlyReplay = discussion?.readOnlyReplay;
+    const replayInput = discussion?.replayInput;
+    if (input.crashedTurnId !== undefined) {
+      const request = discussion?.phase === "recovering" ? discussion.request : undefined;
+      if (input.phase !== "queued" || !request?.turnId || request.turnId !== input.crashedTurnId) {
+        throw new TaskboardError("CHAT_CHANGED", "The interrupted draft turn changed.");
+      }
+      const start = task.history.findLastIndex(event => event.action === "draft-discussion-running");
+      const sentMail = task.history.slice(start + 1).filter(event => event.expertMessage?.from === task.id);
+      if (start >= 0 && sentMail.some(event => event.messageKind === "question" && event.expertMessage?.to === "manager")) {
+        // The durable question takes precedence over the missing assistant reply.
+        const nextReply = managerReply !== request.managerReply;
+        return store.save(record({ ...task, draftConfirmed: false, awaitingAnswer: true,
+          draftManagerReplyThrough: request.managerReply ?? task.draftManagerReplyThrough,
+          draftDiscussion: nextReply ? { phase: "queued", managerReply } : undefined,
+        }, "draft-discussion-" + (nextReply ? "queued" : "completed"), "agent"));
+      }
+      const sameBrief = task.revision === request.revision + 1 && managerReply === request.managerReply;
+      draftDiscussion = { phase: "queued", managerReply,
+        readOnlyReplay: readOnlyReplay || (sentMail.length > 0 || start < 0 ? true : undefined),
+        replayInput: sameBrief && request.inputSnapshot ? replayInput ?? {
+          clientId: request.clientId, model: request.model, effort: request.effort,
+        } : undefined,
+      };
+      return store.save(record({ ...task, draftConfirmed: false, draftDiscussion }, "draft-discussion-queued", "agent"));
+    }
     if (input.phase === "recovering" || input.phase === "failed") {
       const reason = text(input.reason, "reason", true).slice(0, 1500);
       const legacy = input.phase === "recovering" && phase === "failed" && reason === "unlinked" &&
         !readOnlyReplay && legacyDraftTurn(task);
       draftDiscussion = input.phase === "recovering" ? {
-        phase: "recovering", reason: legacy ? "unconfirmed" : reason, managerReply, readOnlyReplay,
+        phase: "recovering", reason: legacy ? "unconfirmed" : reason, managerReply, readOnlyReplay, replayInput,
         request: discussion?.phase === "running" ? discussion.request : undefined,
         ...(legacy ? { legacyTurn: true } : {}),
-      } : { phase: "failed", reason, managerReply, readOnlyReplay };
+      } : { phase: "failed", reason, managerReply, readOnlyReplay, replayInput };
     } else if (input.phase === "running") {
-      draftDiscussion = { phase: "running", managerReply, readOnlyReplay,
+      draftDiscussion = { phase: "running", managerReply, readOnlyReplay, replayInput,
         ...(input.checkpoints === true ? { checkpoints: true } : {}) };
     } else if (input.phase === "queued") {
-      const legacy = input.legacyTurnId !== undefined && discussion?.phase === "recovering" && discussion.legacyTurn
-        ? legacyDraftTurn(task) : undefined;
-      if (input.legacyTurnId !== undefined &&
-          (!legacy?.terminal || legacy.turnId !== input.legacyTurnId || managerReply !== undefined)) {
-        throw new TaskboardError("CHAT_CHANGED", "The legacy draft turn is no longer eligible for read-only replay.");
+      if (input.legacyTurnId !== undefined) {
+        const legacy = recoveringLegacyDraftTurn(task);
+        if (!legacy || legacy.turnId !== input.legacyTurnId ||
+            (input.completedLegacyThreadId !== undefined
+              ? !legacy.revised || input.completedLegacyThreadId !== legacy.threadId
+              : !legacy.terminal || !legacy.first)) {
+          throw new TaskboardError("CHAT_CHANGED", "The legacy draft turn is no longer eligible for read-only replay.");
+        }
+        return store.save(resumeLegacyDraft(task, legacy.first));
       }
-      draftDiscussion = { phase: "queued", managerReply, readOnlyReplay: legacy ? true : readOnlyReplay };
+      draftDiscussion = { phase: "queued", managerReply, replayInput, readOnlyReplay };
     }
     return store.save(record({ ...task, draftDiscussion, draftConfirmed: false }, "draft-discussion-" + input.phase, "agent"));
   }

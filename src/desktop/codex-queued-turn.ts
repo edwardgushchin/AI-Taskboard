@@ -25,6 +25,8 @@ type Request = <R>(method: string, params: object) => Promise<R>;
 export type TurnReference = { threadId: string; clientId: string; turnId?: string };
 export type RolloutEvidence = { path: string; stamp: string | undefined };
 
+export class InterruptedCodexTurn extends Error {}
+
 async function latestExecutorTurn(request: Request, threadId: string, itemsView: "notLoaded" | "full") {
   const { data } = await request<{ data: SavedTurn[] }>("thread/turns/list", {
     threadId, sortDirection: "desc", limit: 1, itemsView,
@@ -75,6 +77,9 @@ export async function findQueuedTurn(request: Request,
         }
         if (matchesQueuedRequest(turn, queued)) {
           if (queued.requireCompletion && turn.status !== "inProgress" && !Number.isFinite(turn.completedAt)) {
+            if (turn.id === queued.turnId && turn.itemsView === "full" && turn.status === "interrupted" && turn.completedAt === null) {
+              throw new InterruptedCodexTurn("Codex has not confirmed the queued turn's completion.");
+            }
             throw new Error("Codex has not confirmed the queued turn's completion.");
           }
           return turn;

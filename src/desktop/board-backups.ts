@@ -24,9 +24,12 @@ const files = new Set([
 
 function validateBoard(store: BoardStore): void {
   for (const taskId of Object.keys(store.index.tasks)) store.card(taskId);
-  for (const entry of Object.values(store.index.archive)) {
+  for (const [id, entry] of Object.entries(store.index.archive)) {
     if (!exists(join(store.location.directory, entry.path))) {
       throw new Error("Missing archived card: " + entry.path);
+    }
+    if (entry.usageVersion !== undefined && !exists(store.archivedUsagePath(id, entry.usageVersion))) {
+      throw new Error("Missing archived token usage: " + id);
     }
   }
 }

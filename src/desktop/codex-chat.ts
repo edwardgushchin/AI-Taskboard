@@ -6,7 +6,7 @@ import { trackActiveRun, trackProvider } from "./active-runs.ts";
 import { spawn } from "node:child_process";
 import { createExecutorTemp } from "./executor-temp.ts";
 import { randomUUID } from "node:crypto";
-import { confirmExecutorTurn, findQueuedTurn, missingCodexThread, unloadedCodexThread } from "./codex-queued-turn.ts";
+import { confirmExecutorTurn, findQueuedTurn, InterruptedCodexTurn, missingCodexThread, unloadedCodexThread } from "./codex-queued-turn.ts";
 import type { RolloutEvidence, TurnReference } from "./codex-queued-turn.ts";
 import { CodexRoutingRetry, isRoutingDiscoveryFailure } from "./codex-routing-retry.ts";
 import { setTimeout as delay } from "node:timers/promises";
@@ -77,9 +77,9 @@ async function withServer<T>(
     refreshTimeout: (ms?: number) => void;
     setBudgetInterrupt: (interrupt: () => Promise<void>) => void;
   }) => Promise<T>, onRequest?: ServerRequest, signal?: AbortSignal,
-  { mcp, research, fullAccess, webSearch = research, providerTools = true, confirmGoalInterruption, maintenance }: {
+  { mcp, research, fullAccess, webSearch = research, providerTools = true, experimentalApi = Boolean(onRequest), confirmGoalInterruption, maintenance }: {
     mcp?: BoardMcpConnection; research?: boolean; fullAccess?: boolean; webSearch?: boolean; providerTools?: boolean;
-    confirmGoalInterruption?: boolean;
+    confirmGoalInterruption?: boolean; experimentalApi?: boolean;
     maintenance?: boolean;
   } = {},
 ): Promise<T> {
@@ -157,7 +157,7 @@ async function withServer<T>(
   try {
     await request("initialize", {
       clientInfo: { name: "ai_taskboard", title: "AI Taskboard", version: "0.1.0" },
-      ...(onRequest ? { capabilities: { experimentalApi: true, requestAttestation: false } } : {}),
+      ...(experimentalApi ? { capabilities: { experimentalApi: true, requestAttestation: false } } : {}),
     });
     send({ method: "initialized" });
     return await releaseProvider.run(() => callback({
@@ -1033,7 +1033,11 @@ export async function readDraftDiscussion(profile: string, project: string, refe
   mode: "initial" | "handoff", signal: AbortSignal, sentManagerQuestion: boolean) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
   const turn = await withServer(profile, project, async ({ request }) => {
-    const find = () => findQueuedTurn(request, reference.threadId, { ...reference, requireCompletion: true });
+    const find = () => findQueuedTurn(request, reference.threadId, { ...reference, requireCompletion: true }).catch(async error => {
+      if (error.cause instanceof InterruptedCodexTurn &&
+          await confirmExecutorTurn(request, reference, deadline, () => {}, true) === "crashed") return "crashed" as const;
+      throw error;
+    });
     let needsLoad = false;
     const saved = await find().catch(error => {
       if (!unloadedCodexThread(error.cause, reference.threadId)) throw error;
@@ -1057,13 +1061,14 @@ export async function readDraftDiscussion(profile: string, project: string, refe
     });
     if (data.length || nextCursor) throw new Error("Codex has not confirmed the saved discussion request.");
     return undefined;
-  }, undefined, deadline, { providerTools: false });
+  }, undefined, deadline, { providerTools: false, experimentalApi: true });
   if (!turn) return { status: "not-started" as const };
+  if (turn === "crashed") return { status: "crashed" as const };
   return draftDiscussionOutcome(turn, mode, sentManagerQuestion);
 }
 
 export async function readLegacyDraftDiscussion(profile: string, project: string,
-  reference: { threadId: string; turnId: string }, mode: "initial" | "handoff", signal: AbortSignal, sentManagerQuestion: boolean) {
+  reference: { threadId: string; turnId: string; revised?: boolean }, mode: "initial" | "handoff", signal: AbortSignal, sentManagerQuestion: boolean) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
   return withServer(profile, project, async ({ request }) => {
     const find = () => findQueuedTurn(request, reference.threadId, { turnId: reference.turnId, requireCompletion: true });
@@ -1082,8 +1087,10 @@ export async function readLegacyDraftDiscussion(profile: string, project: string
       }
       turn = await find();
     }
+    // An obsolete answer can have an obsolete format too. Its terminal status is sufficient.
+    if (turn?.status === "completed" && reference.revised) return { status: "superseded" as const };
     return turn ? draftDiscussionOutcome(turn, mode, sentManagerQuestion) : { status: "pending" as const };
-  }, undefined, deadline, { providerTools: false });
+  }, undefined, deadline, { providerTools: false, experimentalApi: true });
 }
 
 function draftDiscussionOutcome(turn: NonNullable<Awaited<ReturnType<typeof findQueuedTurn>>>,
@@ -1108,7 +1115,7 @@ export function readExecutorRecovery(profile: string, project: string, reference
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
   return withServer(profile, project,
     ({ request }) => confirmExecutorTurn(request, reference, deadline, observeRollout, allowCrashRecovery, allowActive),
-    async () => undefined, deadline, { providerTools: false });
+    undefined, deadline, { providerTools: false, experimentalApi: true });
 }
 
 export function readBoardHistory(profile: string, project: string, threadId: string, cursor: string | null = null) {
@@ -1696,7 +1703,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
         session?.onGoalControl?.(runGoalChange);
         const control = {
           async steer(text: string, images: string[], clientUserMessageId?: string) {
-            if (!turn || turn.status !== "inProgress") throw new Error("No active turn.");
+            if (!turn || turn.status !== "inProgress") throw new CodexRpcRejection("No active turn.");
             await turnControl(request, thread.id, turn.id, Boolean(session)).steer(text, images, clientUserMessageId);
           },
           async interrupt() {
@@ -1853,8 +1860,10 @@ function reply(profile: string, project: string, prompt: string, images: string[
     finishRun?.();
     try { options.worklog?.finish(); }
     finally {
-      await options.worklog?.drain();
-      await tokens.save(tokens.finish(!completed), onTokenUsage);
+      await Promise.all([
+        options.worklog?.drainTurn(),
+        tokens.save(tokens.finish(!completed), onTokenUsage),
+      ]);
     }
   });
 }

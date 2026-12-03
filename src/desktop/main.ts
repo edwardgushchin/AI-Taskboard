@@ -46,7 +46,7 @@ import { TokenUsageQueue } from "./token-usage-queue.ts";
 import { githubReadTool, readBoardGitHub } from "./github-read.ts";
 import { codexAuthMode, codexStatus, configuredCodex, executorFullAccess, isManagerAccess, managerAccess, setCodexAuth, setCodexExecutable, setCodexWindowsSandbox, setTaskExecutorAccess, withAccountServer } from "./codex.ts";
 import { chatModels, CodexResponseTimeout, readBoardHistory, readDraftDiscussion, readExecutorRecovery, readLastTaskTurn, readLegacyDraftDiscussion, readManagerTurn, readTaskRunHistory, replyToBoard, replyToTask, reviewWithCodex, updateBoardGoal } from "./codex-chat.ts";
-import { legacyDraftTurn } from "../cli/legacy-draft-discussion.ts";
+import { recoveringLegacyDraftTurn } from "../cli/legacy-draft-discussion.ts";
 import type { BoardActivity, BoardGoal, BoardGoalAction, ReviewTurn } from "./codex-chat.ts";
 import { boardReviewModeTool, reviewModeCardReply, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
   reviewModeReplyTarget, setReviewModeFromChat, taskChatActions } from "./chat-actions.ts";
@@ -61,7 +61,7 @@ import { executionModels } from "./codex-models.ts";
 import type { ArchiveLink, BoardSettings, BoardTag, ReviewMode, ReviewSkillAttempt, RunActivity, Task } from "../cli/model.ts";
 import { boardReviewMode, taskReviewMode, taskReviewModeVersion, codexThreadPattern, defaultBoardAgents, maxAttachmentBytes, reviewsAcceptanceRepair, reviewVerifier, taskIdPattern, TaskboardError, usesIndependentReviewer } from "../cli/model.ts";
 import { managerGoalBinding, managerGoalState } from "../cli/manager-goal.ts";
-import { directory as storageDirectory, locateBoard, onBoard, readBoardSettings, readJson, withProjectRulesLock, writeJson } from "../cli/storage.ts";
+import { directory as storageDirectory, locateBoard, onBoard, readBoardSettings, readDraftReplayInput, readJson, withProjectRulesLock, writeJson } from "../cli/storage.ts";
 import { appendBoardProjectRule, boardProjectRuleRequestApplied, migrateBoardProjectRules, projectRuleBlockFromMessage,
   readBoardProjectRules, writeBoardProjectRules } from "../cli/board-agents.ts";
 import { applyDesktopAcceptance } from "../cli/acceptance.ts";
@@ -1910,6 +1910,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
   };
   let saved = request.retryAt !== undefined;
   let discussionStarted = false;
+  let startRevision: number | undefined;
   let discussionPending = false;
   let discussionCompleted = false;
   let discussionFailure = t("draft_discussion.interrupted");
@@ -1949,9 +1950,9 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       if (discussion?.phase === "recovering") {
         const request = discussion.request;
         if (!request) {
-          const legacy = discussion.legacyTurn && legacyDraftTurn(task);
+          const legacy = recoveringLegacyDraftTurn(task);
           if (!legacy) return { saved, result: current };
-          const mode = discussion.managerReply === undefined ? "initial" : "handoff";
+          const mode = legacy.first ? "initial" : "handoff";
           const outcome = await readLegacyDraftDiscussion(app.getPath("userData"), project, legacy, mode, signal,
             mode === "initial" && savedDraftManagerQuestion(task))
             .catch(() => undefined);
@@ -1966,9 +1967,10 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
             });
             return { saved, result };
           }
-          if (outcome?.status === "missing-history" && mode === "initial" && legacy.terminal) {
+          if (outcome?.status === "superseded" || (outcome?.status === "missing-history" && mode === "initial" && legacy.terminal)) {
             const result = await callCli<Task>(project, ["draft-discussion", id], {
               revision: task.revision, phase: "queued", legacyTurnId: legacy.turnId,
+              completedLegacyThreadId: outcome.status === "superseded" ? legacy.threadId : undefined,
             });
             return { saved, result };
           }
@@ -1997,7 +1999,8 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
           return { saved, result };
         }
         const result = await callCli<Task>(project, ["draft-discussion", id], {
-          revision: task.revision, phase: outcome.status === "not-started" ? "queued" : "failed",
+          revision: task.revision, phase: outcome.status === "failed" ? "failed" : "queued",
+          crashedTurnId: outcome.status === "crashed" ? request.turnId : undefined,
           reason: outcome.status === "failed" ? outcome.reason : undefined,
         });
         return { saved, result };
@@ -2007,10 +2010,11 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       });
       if (!reply.ok) return { saved, result: reply };
       discussionStarted = true;
+      startRevision = reply.data.revision;
       replyingTasks.add(key);
       publishDiscussionActivity(project, id, []);
       notifyRunChange(project);
-      const configured = task.execution ?? readBoardSettings(runtimeLocation(project)).executor;
+      const configured = discussion?.replayInput ?? task.execution ?? readBoardSettings(runtimeLocation(project)).executor;
       if (configured?.effort) ({ model, effort } = { model: configured.model, effort: configured.effort });
       else {
         const models = await chatModels(app.getPath("userData"), project);
@@ -2084,10 +2088,12 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
     }
     const activeFiles = new Set(message?.chat?.files);
     const inspectDraft = task.status === "draft";
-    const images: string[] = [];
+    const replay = automatic && task.draftDiscussion?.replayInput
+      ? await readDraftReplayInput(runtimeLocation(project), id, task.draftDiscussion.replayInput.clientId, scratchDirectory) : undefined;
+    const images: string[] = replay?.images ?? [];
     const snapshotFiles: string[] = [];
     const attachments = [];
-    for (const [index, file] of task.attachments.entries()) {
+    for (const [index, file] of (replay ? [] : task.attachments).entries()) {
       let path = join(project, ".tasks", "attachments", id, file.file);
       const extension = extname(file.name).toLowerCase();
       const safeExtension = /^\.[a-z0-9]{1,10}$/.test(extension) ? extension : "";
@@ -2111,13 +2117,13 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       }
       attachments.push({ id: file.file, name: file.name, path, bytes: file.bytes, ...(file.link ? { linked: true } : {}) });
     }
-    const context = inspectDraft ? await Promise.all((task.dependencies ?? []).map(async dependency => {
+    const context = inspectDraft && !replay ? await Promise.all((task.dependencies ?? []).map(async dependency => {
       const result = await callCli<Task>(project, ["show", dependency, "--compact"]);
       return result.ok ? { id: dependency, title: result.data.title, status: result.data.status,
         description: result.data.description, criteria: result.data.criteria, summary: result.data.summary } :
         { id: dependency, error: result.error.message };
     })) : undefined;
-    const prompt = JSON.stringify({
+    const prompt = replay?.prompt ?? JSON.stringify({
       continuation: continuation ?
         "Finish the interrupted reply in this conversation. Use the current saved card below. Preserve changes already made and do not repeat successful actions." :
         undefined,
@@ -2315,10 +2321,11 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
         if (canSaveDiscussion() && current.ok && current.data.status === "draft" &&
             current.data.draftDiscussion?.phase === "running") {
           const newManagerReply = current.data.draftDiscussion.managerReply;
+          const changedBeforeDispatch = !current.data.draftDiscussion.request && current.data.revision !== startRevision;
           const result = await callCli<Task>(project, ["draft-discussion", id], {
             revision: current.data.revision,
             phase: needsVerification ? "recovering" :
-              retryBeforeStart || (newManagerReply !== undefined && newManagerReply !== managerReply) ? "queued" : "failed",
+              retryBeforeStart || changedBeforeDispatch || (newManagerReply !== undefined && newManagerReply !== managerReply) ? "queued" : "failed",
             reason: needsVerification ? "unconfirmed" : discussionFailure || t("draft_discussion.interrupted"),
           });
           if (result.ok) savedDiscussionRevision = result.data.revision;
@@ -3702,6 +3709,8 @@ function boardThreadPath(project: string, dialogue = false) {
 
 type QueuedBoardMessage = {
   id: string; draft: string; goal: boolean; created: number; failed?: boolean;
+  steerPending?: true;
+  steerNext?: true;
   recovery?: string;
   acceptedUnblock?: string;
   recoveryWait?: { attempt: number; retryAt: number; reason: string };
@@ -3731,9 +3740,22 @@ function listQueuedMessages(directory: string) {
   return readdirSync(directory).filter(name => name.endsWith(".json")).flatMap(name => {
     const job = readQueuedMessage(join(directory, name));
     return job ? [job] : [];
-  }).sort((left, right) => Number(Boolean(right.recoveryWait)) - Number(Boolean(left.recoveryWait)) ||
+  }).sort((left, right) => Number(Boolean(right.steerNext)) - Number(Boolean(left.steerNext)) ||
+    Number(Boolean(right.recoveryWait)) - Number(Boolean(left.recoveryWait)) ||
     (order.get(left.id) ?? order.size) - (order.get(right.id) ?? order.size) ||
     left.created - right.created || left.id.localeCompare(right.id));
+}
+
+function reconcileQueuedSteering(project: string, directory: string, jobs: QueuedBoardMessage[]) {
+  return jobs.filter(job => {
+    if (!job.steerPending || !hasManagerMessage(project, job.id, job.created)) return true;
+    rmSync(join(directory, job.id + ".json"), { force: true });
+    return false;
+  });
+}
+
+function managerSteeringTurnEnded(error: unknown) {
+  return error instanceof CodexRpcRejection && /^No active turn\.?$/i.test(error.message.trim());
 }
 
 ipcMain.handle("board:queue", async (event, project: string, action: unknown, id?: unknown, draft?: unknown,
@@ -3746,8 +3768,18 @@ ipcMain.handle("board:queue", async (event, project: string, action: unknown, id
   try {
     if (existsSync(directory)) storageDirectory(directory);
     if (action === "list") {
-      const context = agentSlots.entries(board.project).find(entry => entry.task === "manager:dialogue");
-      return { ok: true, data: listQueuedMessages(directory).map(({ acceptedHistory, recoveryWait, ...job }) => ({
+      let jobs = listQueuedMessages(directory);
+      if (!jobs.length) return { ok: true, data: [] };
+      // Queue updates can arrive before the board watcher refreshes its runtime snapshot.
+      let context = runtimeEntries(board.project).find(entry => entry.task === "manager:dialogue");
+      if (jobs.some(job => job.steerPending) && !context) {
+        jobs = runtimeTransaction(board.project, entries => {
+          const current = listQueuedMessages(directory);
+          context = entries.find(entry => entry.task === "manager:dialogue");
+          return context ? current : reconcileQueuedSteering(board.project, directory, current);
+        });
+      }
+      return { ok: true, data: jobs.map(({ acceptedHistory, recoveryWait, ...job }) => ({
         ...job, historyPending: Boolean(acceptedHistory), retryAt: recoveryWait?.retryAt, files: queuedFiles(job),
         inFlight: context?.queuedMessageId === job.id || context?.steeringMessageId === job.id,
       })) };
@@ -3790,7 +3822,7 @@ ipcMain.handle("board:queue", async (event, project: string, action: unknown, id
       runtimeTransaction(board.project, entries => {
         const context = entries.find(entry => entry.task === "manager:dialogue");
         const jobs = listQueuedMessages(directory);
-        const canMove = (job: QueuedBoardMessage) => !job.goal && !job.recoveryWait && !job.acceptedUnblock &&
+        const canMove = (job: QueuedBoardMessage) => !job.goal && !job.steerNext && !job.steerPending && !job.recoveryWait && !job.acceptedUnblock &&
           job.id !== context?.queuedMessageId && job.id !== context?.steeringMessageId;
         const pending = jobs.filter(canMove);
         const index = pending.findIndex(job => job.id === id);
@@ -3808,6 +3840,7 @@ ipcMain.handle("board:queue", async (event, project: string, action: unknown, id
         const context = entries.find(entry => entry.task === "manager:dialogue");
         const job = readQueuedMessage(path);
         if (!job) return;
+        if (job.steerPending) return cliFailure("CHAT_DELIVERY_PENDING", t("ui.manager_steer_pending"));
         if (context?.queuedMessageId === id || context?.steeringMessageId === id) {
           if (job.recoveryWait && action === "remove") {
             return cliFailure("BOARD_REQUEST_IN_PROGRESS", t("ui.the_agent_is_already_handling_a_request_72b4da49"));
@@ -4368,33 +4401,53 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   }
   if (immediate) {
     const current = boardRequests.get(projectKey);
-    const draft = queuedPath ? readQueuedMessage(queuedPath)?.draft : request;
-    if (!current?.sendNow || current.changingGoal || (draft && ownerDialogueUnblocks(draft).length)) {
-      return cliFailure("CHAT_NOT_RUNNING", t("ui.the_manager_has_no_active_reply_the_message_is_s_1148c98d"));
-    }
+    const notRunning = () => cliFailure("CHAT_NOT_RUNNING", t("ui.the_manager_has_no_active_reply_the_message_is_s_1148c98d"));
+    if (current?.changingGoal || (!queuedPath && (!current?.sendNow || ownerDialogueUnblocks(request).length))) return notRunning();
     let claimed = false;
+    const turnEnded = () => cliFailure("CHAT_TURN_ENDED", t("ui.the_manager_has_no_active_reply_the_message_is_s_1148c98d"));
+    const awaitingReceipt = () => cliFailure("CHAT_DELIVERY_PENDING", t("ui.manager_steer_pending"));
     try {
       const queued = queuedPath && runtimeTransaction(board.project, entries => {
         const writer = entries.find(entry => entry.task === context && entry.owner === process.pid);
-        if (!writer || writer.steeringMessageId || writer.queuedMessageId === messageId) {
-          throw new Error(t("ui.a_message_is_already_being_sent_ed690319"));
-        }
         const pending = readQueuedMessage(queuedPath);
-        if (pending?.recovery || pending?.acceptedHistory) throw new Error(t("ui.manager_recovery_action"));
-        if (pending) {
+        if (!pending) return;
+        if (ownerDialogueUnblocks(pending.draft).length) return "unsupported";
+        const jobs = listQueuedMessages(dirname(queuedPath));
+        if (writer?.steeringMessageId || entries.some(entry => entry.task === context && entry.queuedMessageId === messageId) ||
+            jobs.some(job => job.steerPending)) return "waiting";
+        if (jobs.some(job => job.steerNext && !job.failed)) return "scheduled";
+        if (pending.recovery || pending.acceptedHistory) throw new Error(t("ui.manager_recovery_action"));
+        if (!current?.sendNow) {
+          writeJson(queuedPath, { ...pending, steerNext: true, failed: undefined });
+          return "scheduled";
+        }
+        if (writer) {
           writer.steeringMessageId = pending.id;
           claimed = true;
+          return pending;
         }
-        return pending;
+        return "waiting";
       });
+      if (queued === "waiting") return awaitingReceipt();
+      if (queued === "unsupported") return notRunning();
+      if (queued === "scheduled") {
+        broadcastBoardChat(board.project, "orchestrator-queue");
+        return turnEnded();
+      }
       if (!queuedPath || queued) {
         if (claimed) broadcastBoardChat(board.project, "orchestrator-queue", {}, sender);
-        await current.sendNow(queued ? queued.draft : request, queued ? queuedFiles(queued) : files,
+        await current!.sendNow!(queued ? queued.draft : request, queued ? queuedFiles(queued) : files,
           typeof messageId === "string" ? messageId : undefined, queued ? queued.quotedReferences : "");
       }
       return { ok: true as const, data: null };
     } catch (error) {
       if (queuedPath && (error === quotaInterruption || error instanceof CodexQuotaExceeded)) return queuedQuotaFailure();
+      if (claimed && queuedPath) {
+        const pending = readQueuedMessage(queuedPath);
+        if (!pending) return { ok: true as const, data: null };
+        if (pending.steerNext && managerSteeringTurnEnded(error)) return turnEnded();
+        if (pending.steerPending) return awaitingReceipt();
+      }
       return cliFailure("CHAT_SEND_FAILED", (error as Error).message);
     } finally {
       if (claimed) {
@@ -4508,6 +4561,12 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     }
     if (queuedPath) {
       const selection = runtimeTransaction(board.project, entries => {
+        const directory = dirname(queuedPath);
+        let jobs: QueuedBoardMessage[] | undefined;
+        if (!goal) {
+          jobs = reconcileQueuedSteering(board.project, directory, listQueuedMessages(directory));
+          if (jobs.some(job => job.steerPending)) return "changed";
+        }
         let pending = readQueuedMessage(queuedPath);
         if (!pending) return;
         if (pending.acceptedUnblock && !pending.recovery && !pending.acceptedHistory) {
@@ -4519,6 +4578,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           pending = { ...pending, acceptedUnblock: undefined, recovery: pending.acceptedUnblock, failed: undefined,
             recoveryWait: { attempt: -1, retryAt: Date.now(), reason: t("ui.manager_recovery_unknown") } };
           writeJson(queuedPath, pending);
+          jobs = undefined;
         }
         if (!pending.recovery && !pending.acceptedHistory && hasManagerMessage(board.project, pending.id, pending.created)) {
           rmSync(queuedPath, { force: true });
@@ -4526,7 +4586,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         }
         if (pending.failed) return "failed";
         const now = Date.now();
-        if (!pending.goal && listQueuedMessages(dirname(queuedPath)).find(job =>
+        if (!pending.goal && (jobs ?? listQueuedMessages(directory)).find(job =>
           !job.goal && !job.failed && (job.recoveryWait?.retryAt ?? 0) <= now)?.id !== pending.id) {
           return "changed";
         }
@@ -4785,7 +4845,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           runtimeTransaction(project, () => {
             // A successful running-state write may have removed this job already.
             const pending = readQueuedMessage(deliveryPath) ?? (deliveryPath === queuedPath ? queued : undefined);
-            if (pending) writeJson(deliveryPath, { ...pending, acceptedHistory: record, failed: true });
+            if (pending) writeJson(deliveryPath, { ...pending, steerPending: undefined, acceptedHistory: record, failed: true });
           });
         } catch (queueError) {
           console.warn("Could not preserve accepted manager history in the queue.", (queueError as Error).message);
@@ -5857,9 +5917,13 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           }
           const receipt = steering.get(id);
           if (receipt) {
-            const saved = saveHistory(join(project, ".tasks", "manager-queue", id + ".json"));
+            const path = join(project, ".tasks", "manager-queue", id + ".json");
+            const saved = saveHistory(path);
             if (!saved) unsavedSteering.add(id);
+            else delivered(path);
             receipt.resolve(Boolean(saved));
+            steering.delete(id);
+            broadcastBoardChat(project, "orchestrator-queue");
           }
         },
         onGoal: updatedGoal => {
@@ -6002,12 +6066,14 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           running.sendNow = (draft, files, messageId, references) => {
             if (sendingNow) throw new Error(t("ui.a_message_is_already_being_sent_ed690319"));
             const staged = new Set<string>();
+            const path = messageId && join(project, ".tasks", "manager-queue", messageId + ".json");
             let keepStaged = false;
             sendingNow = (async () => {
               const text = ownerText(draft);
               const prepared = await prepareBoardAttachments(files, staged);
-              signal.throwIfAborted();
               if (messageId && quotaWait) throw quotaInterruption;
+              if (!running.sendNow) throw new CodexRpcRejection("No active turn.");
+              signal.throwIfAborted();
               let imageIndex = 0;
               const firstAttachment = attachments.length;
               const prompt = prepared.length || references ? JSON.stringify({ latestUserMessage: {
@@ -6036,10 +6102,16 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
                 }
                 previousReviewRequest = undefined;
                 reviewConfirmation = undefined;
+                if (path) {
+                  runtimeTransaction(project, () => {
+                    const pending = readQueuedMessage(path);
+                    if (pending) writeJson(path, { ...pending, steerPending: true });
+                  });
+                }
                 keepStaged = true;
                 await control.steer(prompt, prepared.flatMap(file => file.image ? [file.image] : []), messageId);
               } catch (error) {
-                keepStaged = !(error instanceof CodexRpcRejection);
+                if (error instanceof CodexRpcRejection) keepStaged = false;
                 ownerReviewRequest = previousOwnerRequest;
                 ownerDirectRequest = previousDirectRequest;
                 ownerGoalAtMessage = previousGoal;
@@ -6054,20 +6126,34 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
               waitWork = new AbortController();
               if (receipt && !await receipt.promise) {
                 const historySaveFailed = messageId && unsavedSteering.has(messageId);
-                if (!historySaveFailed && signal.reason === quotaInterruption) throw quotaInterruption;
                 throw new Error(t(historySaveFailed ? "ui.manager_history_save_failed" :
                   "ui.the_active_reply_ended_before_the_message_was_de_d8eae951"));
               }
-              if (messageId) {
-                const path = join(project, ".tasks", "manager-queue", messageId + ".json");
-                runtimeTransaction(project, () => rmSync(path, { force: true }));
+            })().catch(error => {
+              if (path) {
+                // Publish the outcome while the active turn still owns the writer.
+                const awaitingReceipt = runtimeTransaction(project, () => {
+                  const pending = readQueuedMessage(path);
+                  if (!pending || pending.acceptedHistory) return false;
+                  if (error === quotaInterruption || error instanceof CodexQuotaExceeded) {
+                    writeJson(path, { ...pending, steerPending: undefined });
+                  } else if (managerSteeringTurnEnded(error)) {
+                    writeJson(path, { ...pending, steerPending: undefined, steerNext: true, failed: undefined });
+                  } else if (error instanceof CodexRpcRejection || !pending.steerPending) {
+                    writeJson(path, { ...pending, steerPending: undefined, failed: true });
+                  } else {
+                    return true;
+                  }
+                  return false;
+                });
+                if (messageId && !awaitingReceipt) steering.delete(messageId);
               }
-            })().finally(async () => {
+              throw error;
+            }).finally(async () => {
               for (const directory of staged) {
                 if (keepStaged) scratch.add(directory);
                 else await removeAttachmentScratch(app.getPath("userData"), directory).catch(() => { scratch.add(directory); });
               }
-              if (messageId) steering.delete(messageId);
               sendingNow = undefined;
             });
             return sendingNow;
@@ -6269,7 +6355,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       try {
         runtimeTransaction(project, () => {
           const pending = readQueuedMessage(queuedPath);
-          if (pending) writeJson(queuedPath, { ...pending, failed: true });
+          if (pending) writeJson(queuedPath, { ...pending, steerNext: undefined, failed: true });
         });
       } catch (error) { console.warn("Could not save the queued message failure.", error); }
     }

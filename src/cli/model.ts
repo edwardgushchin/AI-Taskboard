@@ -271,7 +271,7 @@ export type DraftDiscussion = (
   { phase: "running"; checkpoints?: true; request?: DraftDiscussionRequest } |
   { phase: "recovering"; reason: string; request?: DraftDiscussionRequest; legacyTurn?: true } |
   { phase: "failed"; reason: string }
-) & { managerReply?: number; readOnlyReplay?: true };
+) & { managerReply?: number; readOnlyReplay?: true; replayInput?: Pick<DraftDiscussionRequest, "clientId" | "model" | "effort"> };
 
 export interface Task {
   awaitingAnswer?: boolean;
@@ -415,6 +415,7 @@ export interface ArchiveLink {
   status: "done" | "cancelled";
   closedAt: string;
   archivedAt: string;
+  usageVersion?: number;
   updatedAt?: string;
   tags?: string[];
   milestone?: GitHubMilestone;
@@ -501,14 +502,15 @@ export function invalidateDraftDiscussion(task: Task): Task {
       awaitingAnswer: task.awaitingAnswer === true ? true : undefined,
     };
   }
+  const prior = task.draftDiscussion;
+  const keepRequest = prior?.phase === "recovering" || prior?.phase === "running";
   return {
     ...task,
     draftConfirmed: false,
     awaitingAnswer: task.awaitingAnswer === true ? true : undefined,
-    draftDiscussion: task.draftDiscussion?.phase === "running" || task.draftDiscussion?.phase === "recovering"
-      ? task.draftDiscussion
-      : { phase: "queued", managerReply: task.draftDiscussion?.managerReply,
-        readOnlyReplay: task.draftDiscussion?.readOnlyReplay },
+    draftDiscussion: keepRequest
+      ? prior.replayInput && !prior.request ? { ...prior, replayInput: undefined } : prior
+      : { phase: "queued", managerReply: prior?.managerReply, readOnlyReplay: prior?.readOnlyReplay },
   };
 }
 
