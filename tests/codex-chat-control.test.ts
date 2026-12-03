@@ -714,7 +714,8 @@ test("board chat keeps a goal streaming across turns and times out only after in
   assert.match(requests[6].params.developerInstructions, /documentation impact in task planning and goal work/);
   assert.match(requests[6].params.developerInstructions, /These rules apply.*worklog_record/s);
   assert.match(requests[6].params.developerInstructions, /Internally verify recorded:true and staged:false/);
-  assert.doesNotMatch(requests[6].params.developerInstructions, /Ponytail|humanizer-ru|Codex Worklog/);
+  assert.match(requests[6].params.developerInstructions, /Apply Ponytail before the first save/);
+  assert.doesNotMatch(requests[6].params.developerInstructions, /Ponytail SKILL\.md|humanizer-ru|Codex Worklog/);
   assert.match(requests[6].params.developerInstructions, /Format substantial progress updates in Markdown/);
   assert.ok(requests[6].params.developerInstructions.includes(russianWriting));
   const worklogReceipt = JSON.parse(readFileSync(join(directory, "worklog-receipt.json"), "utf8"));

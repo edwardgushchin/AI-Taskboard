@@ -142,7 +142,8 @@ test("board roles may mention skills while preserving supplied text and keeping 
       const instructions = boardAgentInstructions(role, supplied, { dialogue });
       assert.ok(instructions.startsWith(supplied));
       const rules = instructions.slice(supplied.length);
-      assert.doesNotMatch(rules, /Ponytail|humanizer-ru|Codex Worklog|THIRD_PARTY_NOTICES/);
+      assert.equal(rules.includes("Apply Ponytail before"), role === "manager");
+      assert.doesNotMatch(rules, /Ponytail SKILL\.md|humanizer-ru|Codex Worklog|THIRD_PARTY_NOTICES/);
       assert.match(rules, /You may mention skills and methods used when relevant to the work/);
       assert.doesNotMatch(rules, /Apply built-in rules silently|Do not announce skill/i);
       assert.match(rules, /Answer direct questions about a specific skill or journal substantively/);

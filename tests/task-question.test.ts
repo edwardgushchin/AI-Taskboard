@@ -12,6 +12,7 @@ import { BoardStore, initializeBoard, validateCard } from "../src/cli/storage.ts
 import { acknowledgeTaskMessages, draftDependencyDecision, draftDependencyRequest, draftDependencySubject, managerInbox,
   sendTaskMessage, taskQuestionAudience, taskQuestionState } from "../src/cli/task-messages.ts";
 import { changeTask, createTask } from "../src/cli/tasks.ts";
+import { boardAgentInstructions } from "../src/desktop/board-agent-hooks.ts";
 
 const source = readFileSync(new URL("../src/desktop/codex-chat.ts", import.meta.url), "utf8");
 const start = source.indexOf("function parseTaskDiscussion(");
@@ -623,7 +624,7 @@ function providerResult(result: object, mode?: "initial" | "handoff", onActivity
     boardWorklog: () => ({}),
     readBoardSettings: () => ({}),
     locateBoard: () => ({}),
-    boardAgentInstructions: (_role: string, instructions: string) => instructions,
+    boardAgentInstructions,
     manualContext: () => "",
     chatTools: [],
     executorExpertTools: ["team_inbox", "team_message", "expert_stage", "expert_list"].map(name => ({ name })),
@@ -697,6 +698,20 @@ test("clarification instructions reach automatic review, manager handoff and res
     assert.equal(instructions.includes("Verify relevant attachments and available project files before asking"), usesDraftClarification);
     assert.equal(instructions.includes("recommend a specific option and briefly explain what choosing it would change"), usesDraftClarification);
     assert.equal(instructions.includes("If a question depends on a decision still open, wait for that answer before asking it"), usesDraftClarification);
+  }
+});
+
+test("draft review checks expensive requirements before confirming the saved brief", async () => {
+  for (const [mode, answer] of [
+    ["initial", { questions: "" }],
+    ["handoff", { text: "The draft is ready.", awaitingAnswer: false }],
+    [undefined, { text: "The draft is ready.", awaitingAnswer: false, confirmsDraft: true }],
+  ] as const) {
+    const fixture = providerResult({ text: JSON.stringify(answer) }, mode, undefined, true);
+    await fixture.pending;
+    assert.ok(fixture.tools().includes("team_message"));
+    assert.match(fixture.options().instructions, /Apply Ponytail before the first save/);
+    assert.match(fixture.options().instructions, /disproportionate mandatory check.*team_message/);
   }
 });
 

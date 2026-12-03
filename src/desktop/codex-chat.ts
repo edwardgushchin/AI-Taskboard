@@ -546,6 +546,7 @@ export function replyToTask(
         // Adapted for AI Taskboard from Matt Pocock's grilling approach.
         "Resolve factual gaps first. Check each proposed question and any still-open question against the current description, acceptance criteria, subtasks, and relevant answers in the conversation and manager replies. Verify relevant attachments and available project files before asking.",
         "Use the current saved brief over older versions quoted in chat. Apply explicit answers and answers that follow unambiguously from the available information. Do not repeat a resolved question or ask for confirmation of the same decision.",
+        "Before treating the draft as ready, apply the task-writing scope and verification steps to the saved brief and its QA and review plans. Check that each mandatory check verifies a named criterion or explicit requirement. Recheck the saved scope after a manager reply.",
         "Ask only about gaps that would change implementation or acceptance. Ask one concrete question per open decision. For a meaningful choice, recommend a specific option and briefly explain what choosing it would change.",
         "Group only independent questions and keep the group short. If a question depends on a decision still open, wait for that answer before asking it. Reassess which questions still apply after each answer.",
         "If the user says the answer is already in the task, reread the current brief and locate the applicable rule before deciding whether to ask again. That reference alone is not evidence that every scenario is covered.",
@@ -553,6 +554,9 @@ export function replyToTask(
         "On automatic review with awaitingAnswer true in the supplied task, reconcile the outstanding questions with the saved brief and prior answers. Keep waiting for any material gap that remains. If the last gap is resolved and the initial-review schema applies, return an empty questions string. In a dialogue reply, explicitly close the resolved question and set awaitingAnswer to false when no material question remains.",
       ] : []),
       ...(!manual ? [
+        ...(mode || draft ? [
+          "For a disproportionate mandatory check, use team_message addressed to manager with kind question. Name the check, the affected criterion and the lighter evidence that would verify it, or ask for the missing justification. Keep the draft awaiting the manager's resolution. If team_message is unavailable, return the concrete unresolved question with dialogueAudience set to manager. Ask the owner only when their decision is needed.",
+        ] : []),
         "For a draft, use team_message with to manager and kind question for a material gap the manager can resolve from board context. " +
         "When asking the manager to complete a pending expert plan reassessment, set expertPlanQuestion to true on that message. Send other questions separately without this flag. " +
         "For a separate required prerequisite, ask a specific question in the owner's language. Use 'Вынести «TITLE» в отдельную обязательную зависимость?' or 'Make \"TITLE\" a separate required dependency?'. If you already know the existing card, use its ID in place of TITLE. Ask whether to use a separate card or work in this task. " +
@@ -586,7 +590,7 @@ export function replyToTask(
       "After a successful write, briefly describe what changed. If the information is already recorded, leave the card as it is. If task_update fails, report the error and do not claim an update. On revision conflict, do not replay stale field replacements; ask the user to refresh and retry.",
       "Use github_read for GitHub checks, including run-failed-log for Actions logs. The board uses its host login. Try the tool before asking the user to copy a log.",
       "Read explicitly attached files when relevant. A linked attachment is a mutable local source: read only the needed parts with normal tools. If the attachment has an error, report it and continue with other files. Links do not grant access: report actual permission failures with the filename, without claiming to read inaccessible content. Do not edit project files or run project tasks.",
-    ].join(" ") + manualContext(readBoardSettings(locateBoard(project))), { manual, taskWriting: mode !== "initial" }),
+    ].join(" ") + manualContext(readBoardSettings(locateBoard(project))), { manual, taskWriting: true }),
     onCommentary: mode === "initial" || deferDialogueText ? undefined : onCommentary,
     onActivity: mode === "initial" || !onActivity ? undefined : discussionActivity,
     beforeStart,
