@@ -3253,7 +3253,8 @@ test("the goal manager registers and reuses tags through task creation", async t
   assert.equal(result.data?.answer, "Coverage tags saved.", JSON.stringify(result.error ?? result.data?.error));
 });
 
-test("a goal delegates a bounded slice, waits for submission, and reviews before local integration", { timeout: 150_000 }, async t => {
+// Each board operation starts a CLI process, which can be slow in the Windows sandbox.
+test("a goal delegates a bounded slice, waits for submission, and reviews before local integration", { timeout: 600_000 }, async t => {
   const f = fixture(t);
   assert.equal((await f.cli(["init"])).ok, true);
   assert.equal((await f.cli(["settings"], { reviewMode: "manager" })).ok, true);
