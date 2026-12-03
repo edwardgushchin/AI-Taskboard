@@ -52,7 +52,7 @@ export class TokenUsageQueue {
   private readonly delays: readonly number[];
   private readonly budgetChanged?: (project: string) => void;
   private readonly budgetProfile?: string;
-  private readonly taskUsageSaved?: (project: string) => void;
+  private readonly taskUsageSaved?: (project: string, changed: boolean) => void;
   private tail = Promise.resolve();
   private boards = new Map<string, Map<string, Map<string, PendingFile>>>();
   private lastJournalOrder = 0;
@@ -60,7 +60,7 @@ export class TokenUsageQueue {
 
   constructor(profile: string, delays: readonly number[] = [5_000, 30_000],
     budgetChanged?: (project: string) => void, budgetProfile?: string,
-    taskUsageSaved?: (project: string) => void) {
+    taskUsageSaved?: (project: string, changed: boolean) => void) {
     this.directory = join(profile, "pending-token-usage");
     this.delays = delays;
     this.budgetChanged = budgetChanged;
@@ -199,13 +199,13 @@ export class TokenUsageQueue {
     }
     if (!batch.length) return readDelay;
     const input = batch.length === 1 ? batch[0].entry.report : { reports: batch.map(item => item.entry.report) };
-    const result = await callCli(project, ["token-usage", task, "--compact"], input, { retryBusy: false });
+    const result = await callCli<{ usageChanged?: boolean }>(project, ["token-usage", task, "--compact"], input, { retryBusy: false });
     if (result.ok) {
       for (const { path } of batch) {
         files.delete(path);
         this.removeDelivered(path);
       }
-      this.taskUsageSaved?.(project);
+      this.taskUsageSaved?.(project, result.data?.usageChanged !== false);
       return readDelay;
     }
     const failure = pendingFailure(result.error);

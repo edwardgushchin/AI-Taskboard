@@ -1701,7 +1701,7 @@ let applicationUsage: ApplicationUsage | undefined;
 let importingApplicationUsage: Promise<void> | undefined;
 const profileUsage = () => applicationUsage ??= new ApplicationUsage(app.getPath("userData"));
 
-async function collectProjectUsage(project: string, afterPending = false): Promise<void> {
+async function collectProjectUsage(project: string, afterPending: boolean | "if-stale" = false): Promise<void> {
   try {
     const watch = subscriptions.get(project);
     await profileUsage().refresh(project, watch ? watch.board.settings.name ?? null : undefined, afterPending);
@@ -1731,7 +1731,7 @@ const tokenUsageQueue = () => tokenUsage ??= new TokenUsageQueue(app.getPath("us
   boardUsage.get(project)?.invalidateLegacy();
   budgetUpdated(project);
   scheduleAgentWork();
-}, budgetProfile(), project => collectProjectUsage(projectPath(project), true));
+}, budgetProfile(), (project, changed) => collectProjectUsage(projectPath(project), changed ? true : "if-stale"));
 
 function boardCodexBudget(project: string, settings?: BoardSettings) {
   try {

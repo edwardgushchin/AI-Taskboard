@@ -1234,7 +1234,7 @@ function run(
       if (isArchived(store, id)) saveArchivedUsage(store, recorded);
       else store.save(recorded);
     }
-    return filters.compact ? taskReceipt(recorded) : recorded;
+    return filters.compact ? { ...taskReceipt(recorded), usageChanged: recorded !== task } : recorded;
   }
   if (command === "submit") {
     const submitted = submitTask(store, task, input);
