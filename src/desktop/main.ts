@@ -754,7 +754,9 @@ function subscribe(project: string, board: Board): BoardWatch {
   const stopWatch = boardWatchProcess.subscribe(project, (snapshot, runtime) => {
     if (stopped) return;
     if (runtime) {
+      const first = watch.runtime === undefined;
       watch.runtime = runtime;
+      if (first) scheduleAutoBoard(watch);
       return;
     }
     let result: CliReply<Board>;
@@ -2809,7 +2811,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           }
         }
       }
-      if (iterative && iterativeId && state && tab) {
+      if (iterative && iterativeId && state && tab && watch.runtime) {
         const work = boardWorkRequests.get(key);
         if (work) {
           if (state.enabled === undefined && !work.changingGoal) work.switchToIterative?.();

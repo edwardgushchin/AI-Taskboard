@@ -222,9 +222,10 @@ function loadFixtureCli() {
   const source = readFileSync(url, "utf8");
   const entry = "void main().catch(fail);";
   assert.ok(source.includes(entry));
-  const module = source.replace(entry, "export { run, startTask };")
+  const module = source.replace(entry, "")
     .replaceAll("import.meta.url", JSON.stringify(url.href))
-    .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, url).href));
+    .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, url).href))
+    .concat("\nexport { run, startTask };\n");
   const path = join(scratch, "cli-under-test.mjs");
   writeFileSync(path, transformSync(module, { loader: "ts", format: "esm" }).code);
   fixtureCli = require(path);
@@ -290,7 +291,7 @@ function prepare() {
   assert.doesNotMatch(source, /readTaskRunHistory, replyToBoard,/);
   if (busyReserve) {
     const windowOptions = /(title: "AI Taskboard",\r?\n)(    \.\.\.\(customTitleBar)/;
-    const cliImport = "import { callCli, cliChild, cliFailure, cliSpawnFailure }";
+    const cliImport = "import { callCli,";
     assert.match(source, windowOptions);
     assert.ok(source.includes(cliImport));
     source = source.replace(windowOptions, "$1    show: false,\n$2")
