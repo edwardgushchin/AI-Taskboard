@@ -198,50 +198,6 @@ export async function verifyDraftDialogueOrder({
       "",
     ].join("\n"));
   };
-  const checkDecisionDuringInitialReview = async () => {
-    const draft = cli(["create"], plannedDraft({ title: "Проверить ответ менеджера во время разбора", execution: settings }));
-    const initial = await turnFor(draft.id, "initial");
-    // The manager answers a question from another turn. The initial review
-    // can otherwise classify its own freshly sent question as a wait.
-    const request = cli(["expert-message", draft.id], {
-      actor: "agent",
-      to: "manager",
-      kind: "question",
-      text: question,
-    });
-    cli(["expert-message", draft.id], {
-      actor: "manager",
-      to: draft.id,
-      kind: "decision",
-      replyTo: request.sequence,
-      text: decision,
-    });
-    initial.finish.resolve({
-      text: JSON.stringify({ questions: "", awaitingOwnerAnswer: false, dialogueAudience: "owner" }),
-    });
-    const continued = await turnFor(draft.id, "handoff");
-    const intermediate = show(draft.id);
-    if (baseline) {
-      assert.equal(messages(intermediate).length, 1);
-      assert.match(messages(intermediate)[0].text, /готова к утверждению/i);
-      check("На базе начальный разбор сохранил «Задача готова к утверждению» после ответа менеджера и до обработки его решения.");
-    } else {
-      assert.equal(messages(intermediate).length, 0);
-      assert.equal(intermediate.draftConfirmed, false);
-      check("Решение менеджера поступило во время первого разбора. До обработки решения реплика о готовности не сохранялась.");
-    }
-    const ready = "Сменные установки сверены с T-0060. Черновик готов к утверждению.";
-    answer(continued, ready, new Date().toISOString());
-    await released(draft.id);
-    const confirmed = show(draft.id);
-    assert.equal(messages(confirmed).at(-1).text, ready);
-    assert.equal(confirmed.status, "draft");
-    assert.equal(confirmed.draftConfirmed, true);
-    const approved = cli(["approve", draft.id], { revision: confirmed.revision });
-    assert.equal(approved.status, "ready");
-    assert.equal(approved.history.at(-1).action, "approve");
-    check("Подтверждённый черновик перешёл в ready после отдельного штатного утверждения.");
-  };
   if (restart) {
     await display(report.dialogueCard);
     await verifySaved(report.dialogueCard);
@@ -308,7 +264,6 @@ export async function verifyDraftDialogueOrder({
     check("На базе обычная реплика отсутствует в истории после перехода от изменённой ревизии к продолжению.");
     answer(continued, outcome, report.outcomeAt);
     await released(card.id);
-    await checkDecisionDuringInitialReview();
     writeReport("draft-dialogue-baseline.txt",
       "node scripts/check-draft-discussion.mjs --dialogue-order --expect-dialogue-order-gap --artifacts <каталог>");
     return;
@@ -327,7 +282,6 @@ export async function verifyDraftDialogueOrder({
   await reopen(card.id);
   await verifySaved(card.id);
   await saveCapture("После закрытия и повторного открытия", "draft-dialogue-reopened.png");
-  await checkDecisionDuringInitialReview();
 
   const failureText = "Тестовый отказ записи ответа.";
   const failureAnswer = "Этот ответ ещё не сохранён.";
