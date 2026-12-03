@@ -703,6 +703,8 @@ export function sendTeamMessage(store: BoardStore, taskId: string, sender: strin
     ...(answersDraft && replyTo !== parent.expertPlanReview?.question ? { draftDiscussion: {
       ...(parent.draftDiscussion?.phase === "running" || parent.draftDiscussion?.phase === "recovering"
         ? parent.draftDiscussion : { phase: "queued" as const }),
+      ...(parent.draftDiscussion?.phase === "running" && !parent.draftDiscussion.request && parent.draftDiscussion.replayInput
+        ? { replayInput: undefined } : {}),
       managerReply: sequence,
     } } : {}),
     history: [...parent.history, event],

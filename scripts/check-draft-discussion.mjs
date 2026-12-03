@@ -27,6 +27,7 @@ const planOnly = process.argv.includes("--plan-only");
 const planPrimaryOnly = process.argv.includes("--plan-primary-only");
 const planBaseline = process.argv.includes("--expect-plan-gap");
 const planQuestionBaseline = process.argv.includes("--expect-plan-question-gap");
+const crashOnly = process.argv.includes("--crash-recovery-only");
 const recoveryOnly = process.argv.includes("--recovery-only");
 const defaultRun = !live && !creationOnly && !revisionOnly && !approvalOnly && !handoffOnly && !planOnly;
 const wideViewport = defaultRun || planOnly || preflightLimit || handoffOnly;
@@ -34,7 +35,7 @@ const wideViewport = defaultRun || planOnly || preflightLimit || handoffOnly;
 // real CLI calls. Keep the per-transition deadlines inside the outer watchdog.
 const timeout = clarificationComparison ? 1200000 : recoveryOnly ? 720000 : planOnly || defaultRun ? 480000 : 240000;
 const { scratch, artifacts } = await electronCheck(import.meta.url, "draft-discussion", timeout,
-  live || creationOnly || revisionOnly || preflightLimit || handoffOnly || planPrimaryOnly || planBaseline || planQuestionBaseline
+  live || creationOnly || revisionOnly || preflightLimit || handoffOnly || planPrimaryOnly || planBaseline || planQuestionBaseline || crashOnly
     ? [[]] : defaultRun ? [["--first-pass"], ["--restart"], ["--legacy-restart"], ["--close-recovery"]]
       : [["--first-pass"], ["--restart"]]);
 const require = createRequire(import.meta.url);
@@ -109,6 +110,7 @@ const restartHandoffTitle = "Restart manager handoff";
 const lateAnswers = new Map();
 const recoveryCalls = [];
 const verifiedEmpty = new Set();
+const crashedDrafts = new Map();
 const emptyHistoryTrace = [];
 const closingProbes = new Map();
 const timedRecoveryThreads = new Set();
@@ -121,6 +123,14 @@ globalThis.draftFixtureHistory = async (_profile, _project, work, _notify, signa
     async request(method, { threadId }) {
       signal.throwIfAborted();
       recoveryCalls.push({ method, threadId });
+      const crash = crashedDrafts.get(threadId);
+      if (crash) {
+        if (method === "thread/read" || method === "thread/resume") {
+          return { thread: { id: threadId, path: crash.path, status: { type: "idle" } } };
+        }
+        assert.equal(method, "thread/turns/list");
+        return { data: [{ id: crash.turnId, status: "interrupted", completedAt: null, itemsView: "full", items: [] }] };
+      }
       const legacy = report.legacyTurns?.find(turn => turn.threadId === threadId);
       if (legacy) {
         appendFileSync(legacyTrace, JSON.stringify({ threadId, method, pid: process.pid }) + "\n");
@@ -260,6 +270,19 @@ globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images,
   calls.push({ context, configured, mode, images: images.map(path => readFileSync(path).toString("base64")),
     documents: context.attachments.filter(file => file.path && file.name.endsWith(".txt")).map(file => readFileSync(file.path, "utf8")) });
   const request = context.latestUserMessage?.text;
+  if (context.task.title === "Replay after crash" || context.task.title === "Mail before crash") {
+    const clientId = randomUUID();
+    await draftTurn.prepare(randomUUID(), clientId);
+    await draftTurn.accepted(clientId, randomUUID());
+    draftTurn.settled();
+    if (mode === "handoff") {
+      assert.deepEqual(context.managerReplies.map(reply => reply.text), ["Second answer"]);
+      return { text: JSON.stringify({ text: readyText, awaitingAnswer: false }) };
+    }
+    assert.equal(context.marker, "immutable prompt");
+    assert.deepEqual(calls.at(-1).documents, ["Original snapshot"]);
+    return { text: JSON.stringify({ questions: "" }) };
+  }
   const legacy = report.legacyTurns?.find(turn => turn.id === id);
   if (legacy) {
     appendFileSync(legacyTrace, JSON.stringify({ id, method: "turn/start", pid: process.pid }) + "\n");
@@ -740,6 +763,55 @@ try {
       assert.deepEqual(image.getSize(), { width: viewport[0], height: viewport[1] });
     }
     writeFileSync(join(artifacts, name), image.toPNG());
+  };
+  const questions = card => card.history.flatMap((event, index) =>
+    event.messageKind === "question" && event.expertMessage?.to === "manager" ? [index + 1] : []);
+  const verifyCrashedDrafts = async () => {
+    globalThis.draftFixtureLimits({ quota: false, budget: true });
+    const crashTurn = (card, managerReply) => {
+      const threadId = randomUUID(), clientId = randomUUID(), turnId = randomUUID();
+      const path = join(scratch, threadId + ".jsonl");
+      writeFileSync(path, [
+        { type: "session_meta", payload: { id: threadId } },
+        { type: "event_msg", payload: { type: "task_started", turn_id: turnId } },
+      ].map(row => JSON.stringify(row)).join("\n"));
+      const running = cli(["draft-discussion", card.id], { revision: card.revision, phase: "running", checkpoints: true });
+      const source = join(staging, "saved-input.txt");
+      writeFileSync(source, "Original snapshot");
+      const prompt = JSON.stringify({ task: { id: card.id, status: "draft", title: card.title }, marker: "immutable prompt",
+        attachments: [{ name: "saved-input.txt", path: source }] });
+      cli(["draft-discussion", card.id], { revision: running.revision, request: { ...settings, threadId, clientId, managerReply },
+        snapshot: { prompt, files: [source], images: [] } });
+      cli(["draft-discussion", card.id], { clientId, turnId });
+      writeFileSync(source, "Changed after dispatch");
+      crashedDrafts.set(threadId, { path, turnId });
+    };
+    const replay = cli(["create"], plannedDraft({ title: "Replay after crash", execution: settings }));
+    const mail = cli(["create"], plannedDraft({ title: "Mail before crash", execution: settings }));
+    const questionToManager = text => cli(["expert-message", mail.id], { actor: "agent", to: "manager", kind: "question", text });
+    const answerQuestion = (question, text) => cli(["expert-message", mail.id], { actor: "manager", to: mail.id, replyTo: question.sequence, text });
+    crashTurn(replay);
+    crashTurn(mail);
+    const firstQuestion = questionToManager("First saved question");
+    await until(async () => (await watchCard(replay.id))?.draftDiscussion?.phase === "queued", "confirmed crash queued under budget");
+    await until(async () => (await watchCard(mail.id))?.awaitingAnswer === true, "persisted question waits for manager");
+    assert.equal(show(mail.id).draftDiscussion, undefined);
+    assert.equal(messages(show(mail.id)).length, 0);
+    const firstAnswer = answerQuestion(firstQuestion, "First answer");
+    crashTurn(show(mail.id), firstAnswer.sequence);
+    const secondQuestion = questionToManager("Second saved question");
+    const secondAnswer = answerQuestion(secondQuestion, "Second answer");
+    await until(async () => (await fetchCard(mail.id)).data?.draftManagerReplyThrough === firstAnswer.sequence, "crashed handoff consumed once");
+    assert.equal(show(mail.id).draftDiscussion.managerReply, secondAnswer.sequence);
+    globalThis.draftFixtureLimits({ quota: false, budget: false });
+    await waitReady(replay.id);
+    await waitReady(mail.id);
+    assert.equal(show(mail.id).draftManagerReplyThrough, secondAnswer.sequence);
+    assert.deepEqual(calls.filter(call => call.context.task.id === mail.id).map(call => call.mode), ["handoff"]);
+    assert.equal(calls.filter(call => call.context.task.id === replay.id).length, 1);
+    assert.deepEqual(questions(show(mail.id)), [firstQuestion.sequence, secondQuestion.sequence]);
+    assert.equal(existsSync(join(project, ".tasks", "draft-discussion-inputs", replay.id)), false);
+    check("An exact crash replays its saved prompt and attachment once; two interrupted questions preserve the unanswered and answered handoffs");
   };
   const prepareRestart = async runtimeEntries => {
     const result = await evaluate(`window.taskboard.command("create", undefined, ${JSON.stringify(
@@ -2358,8 +2430,6 @@ try {
     assert.equal(waiting.draftConfirmed, false);
     assert.equal(waiting.awaitingOwnerAnswer, false);
     assert.equal(messages(waiting).at(-1).text, localization.text("task_question.waiting_for_manager", {}, "ru"));
-    const questions = card => card.history.flatMap((event, index) =>
-      event.messageKind === "question" && event.expertMessage?.to === "manager" ? [index + 1] : []);
     assert.equal(questions(waiting).length, 1);
     const [question] = questions(waiting);
     assert.equal(waiting.history[question - 1].text, restartManagerQuestion);
@@ -2455,9 +2525,13 @@ try {
     assert.equal(attemptCount(), 1);
     failProvider = false;
     await retry(failure.id);
+    const retryRevision = show(failure.id).revision;
+    await until(async () => (await watchCard(failure.id))?.revision >= retryRevision, "renderer received the retry");
     await waitReady(failure.id);
     assert.equal(attemptCount(), 2);
     check("A confirmed provider refusal stays failed until one explicit retry succeeds");
+
+    await verifyCrashedDrafts();
 
     if (report.ui) {
       await waitReady(report.ui);
@@ -2472,6 +2546,8 @@ try {
       assert.equal(show(report.question).git, undefined);
       check("Restart retains previously ready cards, saved answers and original timestamps");
     }
+  } else if (crashOnly) {
+    await verifyCrashedDrafts();
   } else if (recoveryOnly) {
     const { runtimeEntries } = await import("../src/desktop/board-runtime.ts");
     await prepareRestart(runtimeEntries);

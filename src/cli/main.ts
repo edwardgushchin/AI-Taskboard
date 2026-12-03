@@ -1320,6 +1320,9 @@ function run(
         managerReply,
         inputSnapshot: true as const,
       };
+      if (discussion.replayInput) {
+        return store.save({ ...task, draftDiscussion: { ...discussion, request } });
+      }
       const snapshot = object(input.snapshot);
       if (typeof snapshot.prompt !== "string" || !snapshot.prompt.trim()) {
         throw new TaskboardError("INVALID_INPUT", "Supply the original draft discussion prompt.");
@@ -1345,17 +1348,42 @@ function run(
     }
     let draftDiscussion: Task["draftDiscussion"];
     const readOnlyReplay = discussion?.readOnlyReplay;
+    const replayInput = discussion?.replayInput;
+    if (input.crashedTurnId !== undefined) {
+      const request = discussion?.phase === "recovering" ? discussion.request : undefined;
+      if (input.phase !== "queued" || !request?.turnId || request.turnId !== input.crashedTurnId) {
+        throw new TaskboardError("CHAT_CHANGED", "The interrupted draft turn changed.");
+      }
+      const start = task.history.findLastIndex(event => event.action === "draft-discussion-running");
+      const sentMail = task.history.slice(start + 1).filter(event => event.expertMessage?.from === task.id);
+      if (start >= 0 && sentMail.some(event => event.messageKind === "question" && event.expertMessage?.to === "manager")) {
+        // The durable question takes precedence over the missing assistant reply.
+        const nextReply = managerReply !== request.managerReply;
+        return store.save(record({ ...task, draftConfirmed: false, awaitingAnswer: true,
+          draftManagerReplyThrough: request.managerReply ?? task.draftManagerReplyThrough,
+          draftDiscussion: nextReply ? { phase: "queued", managerReply } : undefined,
+        }, "draft-discussion-" + (nextReply ? "queued" : "completed"), "agent"));
+      }
+      const sameBrief = task.revision === request.revision + 1 && managerReply === request.managerReply;
+      draftDiscussion = { phase: "queued", managerReply,
+        readOnlyReplay: readOnlyReplay || (sentMail.length > 0 || start < 0 ? true : undefined),
+        replayInput: sameBrief && request.inputSnapshot ? replayInput ?? {
+          clientId: request.clientId, model: request.model, effort: request.effort,
+        } : undefined,
+      };
+      return store.save(record({ ...task, draftConfirmed: false, draftDiscussion }, "draft-discussion-queued", "agent"));
+    }
     if (input.phase === "recovering" || input.phase === "failed") {
       const reason = text(input.reason, "reason", true).slice(0, 1500);
       const legacy = input.phase === "recovering" && phase === "failed" && reason === "unlinked" &&
         !readOnlyReplay && legacyDraftTurn(task);
       draftDiscussion = input.phase === "recovering" ? {
-        phase: "recovering", reason: legacy ? "unconfirmed" : reason, managerReply, readOnlyReplay,
+        phase: "recovering", reason: legacy ? "unconfirmed" : reason, managerReply, readOnlyReplay, replayInput,
         request: discussion?.phase === "running" ? discussion.request : undefined,
         ...(legacy ? { legacyTurn: true } : {}),
-      } : { phase: "failed", reason, managerReply, readOnlyReplay };
+      } : { phase: "failed", reason, managerReply, readOnlyReplay, replayInput };
     } else if (input.phase === "running") {
-      draftDiscussion = { phase: "running", managerReply, readOnlyReplay,
+      draftDiscussion = { phase: "running", managerReply, readOnlyReplay, replayInput,
         ...(input.checkpoints === true ? { checkpoints: true } : {}) };
     } else if (input.phase === "queued") {
       const legacy = input.legacyTurnId !== undefined && discussion?.phase === "recovering" && discussion.legacyTurn
@@ -1364,7 +1392,7 @@ function run(
           (!legacy?.terminal || legacy.turnId !== input.legacyTurnId || managerReply !== undefined)) {
         throw new TaskboardError("CHAT_CHANGED", "The legacy draft turn is no longer eligible for read-only replay.");
       }
-      draftDiscussion = { phase: "queued", managerReply, readOnlyReplay: legacy ? true : readOnlyReplay };
+      draftDiscussion = { phase: "queued", managerReply, replayInput, readOnlyReplay: legacy ? true : readOnlyReplay };
     }
     return store.save(record({ ...task, draftDiscussion, draftConfirmed: false }, "draft-discussion-" + input.phase, "agent"));
   }

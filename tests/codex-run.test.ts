@@ -20,7 +20,7 @@ import type { TestContext } from "node:test";
 import { startCodexRun, writeProbeTimeoutCode } from "../src/desktop/codex-run.ts";
 import { checkExecutorSpace, createExecutorTemp, executorSpaceError, executorTempRoots, recoverExecutorTemps, recoverExecutorTempsOnStartup } from "../src/desktop/executor-temp.ts";
 import { confirmExecutorTurn, confirmLatestExecutorTurn } from "../src/desktop/codex-queued-turn.ts";
-import { readExecutorRecovery } from "../src/desktop/codex-chat.ts";
+import { readDraftDiscussion, readExecutorRecovery, readLegacyDraftDiscussion } from "../src/desktop/codex-chat.ts";
 import { executorFullAccess, setCodexExecutable } from "../src/desktop/codex.ts";
 import { beginTurnRecovery, registerRuntime, runtimeEntries, runtimeTransaction, settleCrashedExecutorTurn } from "../src/desktop/board-runtime.ts";
 import { initializeBoard } from "../src/cli/storage.ts";
@@ -835,6 +835,11 @@ test("native app-server preserves history through two owner crashes", { skip: !n
   });
   initializeBoard({ root: project, directory: join(project, ".tasks"), repository: null }, () => {});
   setCodexExecutable(profile, nativeCodex);
+  const missing = { threadId: randomUUID(), turnId: randomUUID(), clientId: randomUUID() };
+  assert.deepEqual(await readLegacyDraftDiscussion(profile, project, missing, "initial", AbortSignal.timeout(8000), false),
+    { status: "missing-history" });
+  await assert.rejects(readDraftDiscussion(profile, project, missing, "initial", AbortSignal.timeout(8000), false),
+    /no rollout found for thread id/);
   const threadId = "019ad9cf-733e-7c36-ba6d-582a25a47c99";
   const path = join(sessions, "rollout-2025-12-01T09-00-00-" + threadId + ".jsonl");
   const task = { id: "T-0001", revision: 4, status: "in_progress" as const, codexThreadId: threadId };
@@ -880,6 +885,7 @@ test("native app-server preserves history through two owner crashes", { skip: !n
       assert.equal(turn.data[0]?.completedAt, null);
       await releaseProcess(owner, ownerClosed);
       assert.ok(runtimeEntries(project).some(entry => entry.id === "old-slot"));
+      await assert.rejects(readDraftDiscussion(profile, project, reference, "initial", AbortSignal.timeout(8000), false), /active writer/);
       await assert.rejects(readExecutorRecovery(profile, project, reference, AbortSignal.timeout(8000), () => {}, true), /active writer/);
     } finally {
       rpc.close();
@@ -893,6 +899,8 @@ test("native app-server preserves history through two owner crashes", { skip: !n
     assert.ok(release);
     try {
       assert.equal(beginTurnRecovery(project, release.id, task, reference, false), true);
+      assert.deepEqual(await readDraftDiscussion(profile, project, reference, "initial", AbortSignal.timeout(8000), false),
+        { status: "crashed" });
       assert.equal(await readExecutorRecovery(profile, project, reference, AbortSignal.timeout(8000), () => {}, true), "crashed");
       assert.equal(settleCrashedExecutorTurn(project, release.id, task, reference), true);
       assert.equal(settleCrashedExecutorTurn(project, release.id, task, reference), false);

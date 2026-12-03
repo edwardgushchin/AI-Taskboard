@@ -61,7 +61,7 @@ import { executionModels } from "./codex-models.ts";
 import type { ArchiveLink, BoardSettings, BoardTag, ReviewMode, ReviewSkillAttempt, RunActivity, Task } from "../cli/model.ts";
 import { boardReviewMode, taskReviewMode, taskReviewModeVersion, codexThreadPattern, defaultBoardAgents, maxAttachmentBytes, reviewsAcceptanceRepair, reviewVerifier, taskIdPattern, TaskboardError, usesIndependentReviewer } from "../cli/model.ts";
 import { managerGoalBinding, managerGoalState } from "../cli/manager-goal.ts";
-import { directory as storageDirectory, locateBoard, onBoard, readBoardSettings, readJson, withProjectRulesLock, writeJson } from "../cli/storage.ts";
+import { directory as storageDirectory, locateBoard, onBoard, readBoardSettings, readDraftReplayInput, readJson, withProjectRulesLock, writeJson } from "../cli/storage.ts";
 import { appendBoardProjectRule, boardProjectRuleRequestApplied, migrateBoardProjectRules, projectRuleBlockFromMessage,
   readBoardProjectRules, writeBoardProjectRules } from "../cli/board-agents.ts";
 import { applyDesktopAcceptance } from "../cli/acceptance.ts";
@@ -1907,6 +1907,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
   };
   let saved = request.retryAt !== undefined;
   let discussionStarted = false;
+  let startRevision: number | undefined;
   let discussionPending = false;
   let discussionCompleted = false;
   let discussionFailure = t("draft_discussion.interrupted");
@@ -1994,7 +1995,8 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
           return { saved, result };
         }
         const result = await callCli<Task>(project, ["draft-discussion", id], {
-          revision: task.revision, phase: outcome.status === "not-started" ? "queued" : "failed",
+          revision: task.revision, phase: outcome.status === "failed" ? "failed" : "queued",
+          crashedTurnId: outcome.status === "crashed" ? request.turnId : undefined,
           reason: outcome.status === "failed" ? outcome.reason : undefined,
         });
         return { saved, result };
@@ -2004,10 +2006,11 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       });
       if (!reply.ok) return { saved, result: reply };
       discussionStarted = true;
+      startRevision = reply.data.revision;
       replyingTasks.add(key);
       publishDiscussionActivity(project, id, []);
       notifyRunChange(project);
-      const configured = task.execution ?? readBoardSettings(runtimeLocation(project)).executor;
+      const configured = discussion?.replayInput ?? task.execution ?? readBoardSettings(runtimeLocation(project)).executor;
       if (configured?.effort) ({ model, effort } = { model: configured.model, effort: configured.effort });
       else {
         const models = await chatModels(app.getPath("userData"), project);
@@ -2081,10 +2084,12 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
     }
     const activeFiles = new Set(message?.chat?.files);
     const inspectDraft = task.status === "draft";
-    const images: string[] = [];
+    const replay = automatic && task.draftDiscussion?.replayInput
+      ? await readDraftReplayInput(runtimeLocation(project), id, task.draftDiscussion.replayInput.clientId, scratchDirectory) : undefined;
+    const images: string[] = replay?.images ?? [];
     const snapshotFiles: string[] = [];
     const attachments = [];
-    for (const [index, file] of task.attachments.entries()) {
+    for (const [index, file] of (replay ? [] : task.attachments).entries()) {
       let path = join(project, ".tasks", "attachments", id, file.file);
       const extension = extname(file.name).toLowerCase();
       const safeExtension = /^\.[a-z0-9]{1,10}$/.test(extension) ? extension : "";
@@ -2108,13 +2113,13 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       }
       attachments.push({ id: file.file, name: file.name, path, bytes: file.bytes, ...(file.link ? { linked: true } : {}) });
     }
-    const context = inspectDraft ? await Promise.all((task.dependencies ?? []).map(async dependency => {
+    const context = inspectDraft && !replay ? await Promise.all((task.dependencies ?? []).map(async dependency => {
       const result = await callCli<Task>(project, ["show", dependency, "--compact"]);
       return result.ok ? { id: dependency, title: result.data.title, status: result.data.status,
         description: result.data.description, criteria: result.data.criteria, summary: result.data.summary } :
         { id: dependency, error: result.error.message };
     })) : undefined;
-    const prompt = JSON.stringify({
+    const prompt = replay?.prompt ?? JSON.stringify({
       continuation: continuation ?
         "Finish the interrupted reply in this conversation. Use the current saved card below. Preserve changes already made and do not repeat successful actions." :
         undefined,
@@ -2312,10 +2317,11 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
         if (canSaveDiscussion() && current.ok && current.data.status === "draft" &&
             current.data.draftDiscussion?.phase === "running") {
           const newManagerReply = current.data.draftDiscussion.managerReply;
+          const changedBeforeDispatch = !current.data.draftDiscussion.request && current.data.revision !== startRevision;
           const result = await callCli<Task>(project, ["draft-discussion", id], {
             revision: current.data.revision,
             phase: needsVerification ? "recovering" :
-              retryBeforeStart || (newManagerReply !== undefined && newManagerReply !== managerReply) ? "queued" : "failed",
+              retryBeforeStart || changedBeforeDispatch || (newManagerReply !== undefined && newManagerReply !== managerReply) ? "queued" : "failed",
             reason: needsVerification ? "unconfirmed" : discussionFailure || t("draft_discussion.interrupted"),
           });
           if (result.ok) savedDiscussionRevision = result.data.revision;
