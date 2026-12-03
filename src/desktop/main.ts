@@ -19,7 +19,7 @@ import localization from "./localization.cjs";
 import { BackupService } from "./backup-service.ts";
 import { backgroundWorklogArchive } from "./worklog-background.ts";
 import { activeRunSummary, observeActiveRuns, enableSharedRuns } from "./active-runs.ts";
-import { beginTurnRecovery, exhaustExecutorRoutingRetry, forgetExecutor, isRuntimeRecord, matchesQueuedExecutor, prepareQueuedTurn,
+import { beginTurnRecovery, exhaustExecutorRoutingRetry, forgetExecutor, isManualExecutorRequest, isRuntimeRecord, matchesQueuedExecutor, prepareQueuedTurn,
   queueExecutorRoutingRetry, queueExecutorWriterRetry,
   queueMissingExecutorContinuations, queueWriteProbeRetry, recordQueuedTurn, recordReviewReturnFailure, recordWriteProbeRetryFailure,
   recordTurnRecoveryFailure, registerRuntime, rememberExecutor, rememberExecutorTurn, runtimeEntries, runtimeLocation, runtimeTransaction,
@@ -537,7 +537,7 @@ function frame(state: ProjectTab) {
       const failedRevision = subscriptions.get(state.project ?? "")?.failedDiscussionStarts?.get(task.id);
       return task.status === "in_progress" && ((task.discussionReturn !== undefined && (failedRevision ?? -1) < task.revision) ||
         sharedRuns.some(entry => matchesQueuedExecutor(entry, task) &&
-          (!entry.quotaPaused || entry.reviewReturn || entry.earlyLaunch || entry.manualRetry || entry.writeProbeRetry || entry.confirmPreviousTurn ||
+          (!entry.quotaPaused || entry.reviewReturn || entry.earlyLaunch || isManualExecutorRequest(entry) || entry.writeProbeRetry || entry.confirmPreviousTurn ||
             entry.routingRetryAt || entry.writerRetryAt !== undefined || quotaWait || state.board?.settings.autoMode))) &&
         !runningTasks.has(key) && !replyingTasks.has(key) && !sharedRuns.some(entry => entry.kind === "slot" && entry.task === task.id);
     }).map(task => task.id),
@@ -2919,8 +2919,9 @@ const queuedRecoveryDelay = new Set<string>();
 type DeferredCandidate = { task: Board["tasks"][number]; entry?: RuntimeEntry };
 
 function deferredExecutorGate(settings: BoardSettings, id: string, entry: RuntimeEntry) {
+  if (isManualExecutorRequest(entry)) return;
   if (entry.automaticContinuation && !settings.autoMode) return "AUTO_MODE_DISABLED";
-  if (!entry.manualRetry && autoQueuePaused(settings, id)) return "AUTO_QUEUE_PAUSED";
+  if (autoQueuePaused(settings, id)) return "AUTO_QUEUE_PAUSED";
 }
 
 function restoreMissingExecutorContinuations(board: Board) {
@@ -2959,7 +2960,7 @@ function nextDeferredExecutor(board: Board, watch: BoardWatch, available: { exec
     for (const task of tasks) if (queuedTasks.has(task.id)) queuedTasks.set(task.id, task);
   }
   for (const entry of queued) {
-    const { task: id, revision, quotaPaused, reviewReturn, earlyLaunch, manualRetry, writeProbeRetry, routingRetryAt, writerRetryAt } = entry;
+    const { task: id, revision, quotaPaused, reviewReturn, earlyLaunch, writeProbeRetry, routingRetryAt, writerRetryAt } = entry;
     const task = queuedTasks ? queuedTasks.get(id) : tasks.find(task => task.id === id);
     // The queue can be saved before the snapshot sees the new card revision.
     if (task && task.revision < revision) continue;
@@ -2973,7 +2974,7 @@ function nextDeferredExecutor(board: Board, watch: BoardWatch, available: { exec
       continue;
     }
     if (task.expertPlanPending || deferredExecutorGate(settings, id, entry) ||
-        (quotaPaused && !settings.autoMode && !reviewReturn && !earlyLaunch && !manualRetry &&
+        (quotaPaused && !settings.autoMode && !reviewReturn && !earlyLaunch && !isManualExecutorRequest(entry) &&
         !writeProbeRetry && !routingRetryAt && writerRetryAt === undefined && !entry.confirmPreviousTurn) ||
         Math.max(writeProbeRetry?.notBefore ?? 0, routingRetryAt ?? 0, writerRetryAt ?? 0) > now ||
         (writerRetryAt !== undefined && task.schedule?.paused) ||
@@ -2999,9 +3000,11 @@ async function launchDeferredExecutor(project: string, { task, entry }: Deferred
     await callCli(project, ["block", id, "--compact"], { ...entry.reviewReturnFailure, revision: task.revision });
     return;
   }
-  const autoQueueRevision = entry?.automaticContinuation || entry?.writerRetryAt !== undefined ? queueRevision : undefined;
+  const automatic = entry && !isManualExecutorRequest(entry) &&
+    (entry.automaticContinuation || entry.writerRetryAt !== undefined && queueRevision !== undefined);
+  const autoQueueRevision = automatic ? queueRevision : undefined;
   const result = await launchTask(project, id, undefined, false, entry && task.revision, entry?.continuation,
-    false, false, false, Boolean(entry?.automaticContinuation || autoQueueRevision !== undefined), false,
+    false, false, false, Boolean(automatic), false,
     entry?.reviewReturn ? queueRevision : autoQueueRevision, entry?.revision,
     entry ? undefined : task.discussionReturn);
   if (result.ok) return;

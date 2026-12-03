@@ -19,7 +19,7 @@ import { missingCodexThread, preflightTimeoutCode, writeProbeTimeoutCode } from 
 import { CodexRpcRejection, dailyBudgetInterruption, ProjectClosed } from "../src/desktop/codex-rpc.ts";
 import { createAgentSlots, parseAgentLimits } from "../src/desktop/agent-limits.ts";
 import type { DeferredExecutor } from "../src/desktop/board-runtime.ts";
-import { beginTurnRecovery, deferExecutor, forgetExecutor, linkQueuedExecutor, matchesQueuedExecutor, prepareQueuedTurn,
+import { beginTurnRecovery, deferExecutor, forgetExecutor, isManualExecutorRequest, linkQueuedExecutor, matchesQueuedExecutor, prepareQueuedTurn,
   queueExecutorWriterRetry, queueMissingExecutorContinuations, queueWriteProbeRetry, recordWriteProbeRetryFailure,
   recordReviewReturnFailure, recordTurnRecoveryFailure, rememberExecutor, runtimeEntries, runtimeTransaction,
   settleCrashedExecutorTurn, taskWriterId, turnRecoveryDue, turnRecoveryExhausted } from "../src/desktop/board-runtime.ts";
@@ -167,7 +167,7 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
     reviewsAcceptanceRepair, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer,
     currentActiveGoal: () => undefined, backgroundManagerRequests: new Map(),
     boardGoalResumes: new Map(), replyingTasks: new Set(), rememberTaskCodexThread: () => {},
-    projectIdentity: (project: string) => project, matchesQueuedExecutor, taskWriterId,
+    projectIdentity: (project: string) => project, isManualExecutorRequest, matchesQueuedExecutor, taskWriterId,
     onBoard: (project: string, read: (store: object) => unknown, timeout?: 0 | 15_000) => {
       if (faults.useDiskSettings) {
         const root = location(project);
@@ -254,6 +254,15 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
         task.status = "in_progress";
         task.blocked = undefined;
         task.revision++;
+        if (input.queueExecutor && task.codexThreadId) {
+          const cwd = task.git?.worktree;
+          assert.ok(cwd);
+          deferExecutor(location(project), task.id, {
+            revision: task.revision,
+            manualStart: true,
+            restart: { threadId: task.codexThreadId, cwd },
+          });
+        }
       }
       if (args[0] === "start") {
         if (faults.attempts > 0) {
@@ -271,6 +280,13 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
             revision: task.revision,
             manualRetry: { threadId: task.codexThreadId, cwd },
           });
+        }
+        if (input.queueExecutor && !input.retryExecutor && task.status === "ready") {
+          const cwd = task.git?.worktree;
+          assert.ok(cwd);
+          task.status = "in_progress";
+          task.revision++;
+          deferExecutor(location(project), task.id, { revision: task.revision, manualStart: true, earlyLaunch: { cwd } });
         }
         if (input.scheduled) { task.status = "in_progress"; task.revision++; }
         if (input.resolveConflicts && task.status === "review") {
@@ -757,6 +773,50 @@ test("an explicit manual retry can use a free slot despite queue controls", asyn
   f.task.status = "review";
   f.completion.resolve(undefined);
   await waitFor(() => f.runtime.projectOperations.size === 0, "the manual retry released its slot");
+});
+
+test("queued user starts and resumes run despite pause and hold", async t => {
+  for (const { action, waitForSlot } of [
+    { action: "start", waitForSlot: true },
+    { action: "resume", waitForSlot: true },
+    { action: "resume", waitForSlot: false },
+  ]) {
+    await t.test(`${action}, ${waitForSlot ? "occupied" : "free"} slot`, async () => {
+      const project = "project";
+      const f = fixture("started", undefined, true);
+      if (action === "resume") {
+        f.task.status = "blocked";
+        f.task.blocked = { reason: "Stopped", condition: "Resume explicitly", executorStopped: true };
+      } else {
+        f.task.status = "ready";
+        delete f.task.codexThreadId;
+      }
+      f.openBoard({ autoMode: true, autoQueue: { revision: 1, paused: true, order: [], held: [f.task.id] } });
+      f.setSlotLimits({ executor: 1, reviewer: 1 });
+      const occupied = waitForSlot ? f.slots.acquire(project, "executor") : undefined;
+      if (waitForSlot) assert.ok(occupied);
+      const queued = await f.runtime.launchTask(project, f.task.id, undefined, false, undefined, {},
+        false, false, false, false, true);
+      assert.equal(queued.ok, true);
+      assert.equal(f.calls.find(({ args }) => args[0] === action)?.input.queueExecutor, true);
+      assert.equal(f.task.status, "in_progress");
+      const pending = () => f.slots.entries(project).find(entry => matchesQueuedExecutor(entry, f.task));
+      assert.equal(pending()?.manualStart, true);
+      assert.equal(f.launched.length, 0);
+      occupied?.();
+      f.runtime.scheduleAgentWork();
+      await waitFor(() => f.launched.length === 1, "the explicit request launched under pause and hold");
+      assert.equal(f.launched[0].codexThreadId, action === "resume" ? previousThread : undefined);
+      assert.equal(f.launched[0].git.worktree, "worktree");
+      f.task.status = "review";
+      f.completion.resolve(undefined);
+      await waitFor(() => f.runtime.projectOperations.size === 0, "the explicit request released the slot");
+      f.runtime.scheduleAgentWork();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(f.launched.length, 1);
+      assert.ok(f.slots.entries(project).every(entry => entry.kind !== "queue" && entry.kind !== "slot"));
+    });
+  }
 });
 
 test("an approved snapshot skips the redundant card read while the CLI checks the launch revision", async () => {

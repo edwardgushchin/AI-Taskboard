@@ -1512,6 +1512,7 @@ function run(
     const cwd = task.git?.worktree ?? task.workingDirectory;
     const pending = {
       revision: updated.revision,
+      manualStart: true as const,
       restart: cwd && task.codexThreadId ? { cwd, threadId: task.codexThreadId } : undefined,
       earlyLaunch: cwd && !task.codexThreadId ? { cwd } : undefined,
     };
@@ -1556,6 +1557,7 @@ function startTask(location: BoardLocation, id: string, input: Record<string, un
     if (retry && !cwd) throw new TaskboardError("CORRUPT_STORAGE", "The executor has no assigned directory.");
     const pending = {
       revision: task.revision,
+      manualStart: true as const,
       earlyLaunch: !task.codexThreadId && cwd ? { cwd } : undefined,
       manualRetry: retry && cwd ? { cwd, threadId: task.codexThreadId } : undefined,
     };
@@ -1565,7 +1567,10 @@ function startTask(location: BoardLocation, id: string, input: Record<string, un
   } : launchSlot ? (task: Task) => {
     const cwd = task.git?.worktree ?? task.workingDirectory;
     if (!cwd) throw new TaskboardError("CORRUPT_STORAGE", "The executor has no assigned directory.");
-    queueEarlyExecutor(location.root, task, launchSlot, cwd, input.autoMode === true || undefined);
+    queueEarlyExecutor(location.root, task, launchSlot, cwd, {
+      automaticContinuation: input.autoMode === true || undefined,
+      manualStart: input.actor === "user" && input.autoMode !== true && !input.scheduled || undefined,
+    });
   } : undefined;
   const reply = <T extends { task: Task }>(store: BoardStore, started: T) => {
     if (!compact) return started;

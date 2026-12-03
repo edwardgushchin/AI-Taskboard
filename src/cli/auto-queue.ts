@@ -5,7 +5,7 @@ import type { BoardStore } from "./storage.ts";
 import { isManual } from "./manual-board.ts";
 import { validateDependencies } from "./dependencies.ts";
 import { changeTask } from "./tasks.ts";
-import { matchesQueuedExecutor, runtimeEntries } from "../desktop/board-runtime.ts";
+import { isManualExecutorRequest, matchesQueuedExecutor, runtimeEntries } from "../desktop/board-runtime.ts";
 
 type ReleaseTask = Pick<Task, "id" | "status" | "milestone" | "schedule" | "launchRequested"> & { mergeRepair?: boolean };
 
@@ -90,7 +90,7 @@ export function updateAutoQueue(store: BoardStore, input: Record<string, unknown
       if (!["draft", "ready", "blocked"].includes(task.status)) {
         if (name === "hold" && task.status === "in_progress") {
           pendingExecutors ??= runtimeEntries(store.location.root);
-          if (pendingExecutors.some(entry => !entry.manualRetry && matchesQueuedExecutor(entry, task))) continue;
+          if (pendingExecutors.some(entry => !isManualExecutorRequest(entry) && matchesQueuedExecutor(entry, task))) continue;
         }
         throw new TaskboardError("INVALID_TRANSITION", "Only waiting tasks can be reordered or held. Read " + id + " again.");
       }

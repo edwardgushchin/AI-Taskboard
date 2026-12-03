@@ -62,4 +62,47 @@ test("queue controls persist, reject stale edits and gate an automatic start und
   assert.equal(cli(["auto-queue"], { revision: 5, release: [task.id] }).ok, true);
   assert.deepEqual(cli(["auto-queue"]).data.held, []);
   assert.deepEqual(pending(), request);
+
+  const manual = cli(["create"], plannedDraft({ title: "Manual start and resume", criteria: ["Done"] })).data;
+  confirmFixtureDraft(project, manual.id);
+  const manualReady = cli(["approve", manual.id]).data;
+  assert.equal(cli(["auto-queue"], { revision: 6, paused: true, hold: [manual.id] }).ok, true);
+  const started = cli(["start", manual.id], {
+    revision: manualReady.revision,
+    actor: "user",
+    queueExecutor: true,
+  });
+  assert.equal(started.ok, true, started.error?.message);
+  const manualRequest = () => runtimeEntries(project).find(entry => entry.kind === "queue" && entry.task === manual.id);
+  assert.equal(manualRequest()?.manualStart, true);
+  assert.ok(manualRequest()?.earlyLaunch);
+  const threadId = "01234567-1234-5678-1234-123456789012";
+  const linked = cli(["update", manual.id], {
+    revision: started.data.task.revision,
+    actor: "agent",
+    codexThreadId: threadId,
+    queuedExecutor: true,
+  });
+  assert.equal(linked.ok, true, linked.error?.message);
+  assert.equal(manualRequest()?.manualStart, true);
+  const stopped = cli(["block", manual.id], {
+    revision: linked.data.revision,
+    actor: "agent",
+    reason: "Stopped",
+    condition: "Resume explicitly",
+    executorStopped: true,
+  });
+  assert.equal(stopped.ok, true, stopped.error?.message);
+  assert.equal(manualRequest(), undefined);
+  const resumed = cli(["resume", manual.id], {
+    revision: stopped.data.revision,
+    actor: "user",
+    queueExecutor: true,
+    reason: "Resume explicitly",
+  });
+  assert.equal(resumed.ok, true, resumed.error?.message);
+  assert.equal(manualRequest()?.manualStart, true);
+  assert.equal(manualRequest()?.restart?.threadId, threadId);
+  assert.equal(cli(["auto-queue"]).data.paused, true);
+  assert.deepEqual(cli(["auto-queue"]).data.held, [manual.id]);
 });
