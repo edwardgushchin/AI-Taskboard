@@ -187,6 +187,9 @@ export async function confirmExecutorTurn(request: Request, reference: TurnRefer
       "Codex has not confirmed the queued turn's completion.");
   }
   if (allowActive && turn && turn.items.every(item => item.type === "userMessage")) {
+    if (turn.items[0]?.clientId !== reference.clientId) {
+      throw new Error("Codex did not return the original user message for the queued turn.");
+    }
     return "without-execution" as const;
   }
   return "terminal";

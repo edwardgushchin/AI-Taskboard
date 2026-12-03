@@ -34,6 +34,7 @@ const markerName = "unsaved-local-change.txt";
 const feedback = "Проверь сохранение замечаний при восстановлении запуска.";
 const unknownReason = "Ожидание подтверждения запуска: App Server разорвал соединение после отправки хода.";
 const unavailableReason = "App Server не может прочитать историю прежнего хода.";
+const missingOriginReason = "Codex did not return the original user message for the queued turn.";
 
 function git(cwd, ...args) {
   return execFileSync("git", args, { cwd, encoding: "utf8", windowsHide: true }).trim();
@@ -148,6 +149,7 @@ function seed() {
         reviewed("unavailable", "Доработка с недоступной историей"),
         reviewed("failure", "Доработка после окончательного отказа"),
         reviewed("paused", "Ручная остановка ожидающей доработки"),
+        reviewed("busy-chat", "Доработка после освобождения чата"),
       ],
     };
   }
@@ -175,7 +177,7 @@ function fixtureHistory(testCase, phase, signal) {
       return { thread: { id: testCase.threadId, status: { type: phase === "active" ? "active" : "idle" } } };
     }
     assert.equal(method, "thread/turns/list");
-    const items = [{ type: "userMessage", clientId: testCase.starts[0].clientId }];
+    const items = phase === "no items" ? [] : [{ type: "userMessage", clientId: testCase.starts[0].clientId }];
     return { data: phase === "missing" ? [] : [{
       id: testCase.starts[0].turnId, status: phase === "active" ? "inProgress" : "interrupted",
       completedAt: phase === "active" ? null : Date.now(), itemsView: "full", items,
@@ -189,8 +191,12 @@ globalThis.retryFixtureRecovery = async (_profile, board, reference, signal, obs
   const testCase = state.returned.find(candidate => candidate.threadId === reference.threadId);
   assert.ok(testCase, "Unexpected recovery " + reference.threadId);
   assert.equal(reference.clientId, testCase.starts[0]?.clientId);
-  const phase = testCase.scenario === "unavailable" ? "history unavailable"
-    : testCase.scenario === "empty" ? "empty" : restart ? "active" : "missing";
+  let phase = restart ? "active" : "missing";
+  if (testCase.scenario === "unavailable") phase = "history unavailable";
+  if (testCase.scenario === "empty") {
+    assert.equal(reference.turnId, testCase.starts[0].turnId);
+    phase = testCase.fullHistory ? "complete" : "no items";
+  }
   const verdict = await confirmExecutorTurn(fixtureHistory(testCase, phase, signal), reference, signal, observe, crashed, allowActive);
   console.log(testCase.scenario + ": confirmed " + verdict);
   return verdict;
@@ -223,8 +229,12 @@ async function launchReturned(testCase, task, pending, onTurnRequest, signal) {
   testCase.starts.push(reference);
   console.log(testCase.scenario + ": dispatched request " + testCase.starts.length);
   onTurnRequest({ threadId: task.codexThreadId, clientId: reference.clientId });
-  if (["late", "unavailable", "paused"].includes(testCase.scenario) ||
-      testCase.scenario === "empty" && testCase.starts.length === 1) {
+  if (testCase.scenario === "empty" && testCase.starts.length === 1) {
+    onTurnRequest({ threadId: task.codexThreadId, ...reference });
+    pending.accepted(reference.turnId);
+    throw Object.assign(new Error(unknownReason), { code: "CODEX_START_UNCONFIRMED" });
+  }
+  if (["late", "unavailable", "paused"].includes(testCase.scenario)) {
     throw Object.assign(new Error(unknownReason), { code: "CODEX_START_UNCONFIRMED" });
   }
   pending.accepted(reference.turnId);
@@ -246,6 +256,13 @@ globalThis.retryFixtureProvider = async (_client, board, cwd, task, _activity, _
   executorSlots.add(slot.id);
   const change = join(cwd, markerName);
   assert.equal(readFileSync(change, "utf8"), expected.title);
+  if (expected.scenario === "busy-chat") {
+    assert.ok(task.requireIdleSavedChat);
+    expected.chatChecks = (expected.chatChecks ?? 0) + 1;
+    if (!expected.chatIdle) {
+      throw Object.assign(new Error("The previous Codex turn is still active."), { code: "CODEX_THREAD_BUSY" });
+    }
+  }
   const threadId = task.codexThreadId ?? randomUUID();
   const pending = await beforeTurn(threadId, !task.codexThreadId);
   assert.ok(pending, "The deferred launch has a persisted turn request");
@@ -520,7 +537,7 @@ function savedReturn(testCase) {
 }
 
 async function checkReviewReturn(first) {
-  const [late, timeout, empty, unavailable, failure, paused] = state.returned;
+  const [late, timeout, empty, unavailable, failure, paused, busyChat] = state.returned;
   const second = globalThis.retryFixture.createWindow([project], project).window;
   await until(async () => (await frame(second))?.board, "second board window");
   if (!restart) {
@@ -587,9 +604,35 @@ async function checkReviewReturn(first) {
   assert.equal(savedReturn(late).status, "in_progress");
   await until(async () => (await frame(second))?.runningTasks.includes(late.id), "restored activity in second window");
   console.log("PASS observing the original turn in both windows after restart");
-  for (const testCase of [failure, timeout, empty, unavailable]) returnForReview(testCase);
+  for (const testCase of [failure, timeout, empty, unavailable, busyChat]) returnForReview(testCase);
   late.finish();
-  for (const [testCase, expected] of [[late, "review"], [timeout, "review"], [empty, "review"], [failure, "blocked"]]) {
+
+  const busyRequest = await until(() => requests(busyChat.id).find(entry => entry.writerRetryReason === "CODEX_THREAD_BUSY"),
+    "active chat kept the review return waiting", 120_000);
+  assert.ok(busyRequest.reviewReturn);
+  assert.ok(busyRequest.writerRetryAt > 0);
+  assert.equal(busyRequest.turnRequest, undefined);
+  assert.equal(busyChat.starts.length, 0);
+  await waitStatus(first, busyChat.id, "in_progress");
+  busyChat.chatIdle = true;
+
+  const unfinishedHistory = await until(() => requests(empty.id).find(entry =>
+    entry.turnRecovery?.reason === missingOriginReason), "terminal turn with no items kept its request", 120_000);
+  assert.ok(unfinishedHistory.reviewReturn);
+  assert.deepEqual(unfinishedHistory.turnRequest, { threadId: empty.threadId, ...empty.starts[0] });
+  assert.equal(empty.starts.length, 1);
+  await waitStatus(first, empty.id, "in_progress");
+  await until(async () => (await frame(first))?.routingRetries?.[empty.id]?.reason.includes(missingOriginReason),
+    "card explains why the terminal turn is still waiting");
+  empty.fullHistory = true;
+  runtimeTransaction(project, entries => {
+    const request = entries.find(entry => entry.kind === "queue" && entry.task === empty.id);
+    assert.ok(request.turnRecovery);
+    request.turnRecovery.notBefore = 0;
+  });
+
+  for (const [testCase, expected] of [[late, "review"], [timeout, "review"], [empty, "review"],
+    [busyChat, "review"], [failure, "blocked"]]) {
     try {
       await waitStatus(first, testCase.id, expected, 240_000);
     } catch (error) {
@@ -606,11 +649,14 @@ async function checkReviewReturn(first) {
 
   assert.equal(timeout.timedOut, true);
   assert.equal(timeout.starts.length, 1);
+  assert.ok(busyChat.chatChecks >= 2);
+  assert.equal(busyChat.starts.length, 1);
+  assert.equal(requests(busyChat.id).length, 0);
   assert.equal(empty.starts.length, 2);
   assert.notEqual(empty.starts[0].clientId, empty.starts[1].clientId);
   assert.equal(failure.starts.length, 0);
   assert.equal(savedReturn(failure).blocked.reason, stableFailure);
-  for (const testCase of [late, timeout, empty, unavailable, paused]) savedReturn(testCase);
+  for (const testCase of [late, timeout, empty, unavailable, paused, busyChat]) savedReturn(testCase);
   assert.equal(paused.starts.length, 0);
   assert.equal(requests(paused.id).length, 0);
   for (let attempt = 0; attempt < 4; attempt++) {
@@ -644,7 +690,9 @@ async function checkReviewReturn(first) {
     "",
     `- До перезапуска оба окна показали причину ожидания. Снимок ${state.viewport.width}×${state.viewport.height} PNG, масштаб 1. Причина в карточке: «${state.viewport.text}».`,
     `- После позднего подтверждения и перезапуска восстановлено наблюдение за ходом ${late.observations[0]}. Запрос ${late.starts[0].clientId} сервер получил один раз. Изменение приоритета сохранило возврат. Прежний ход завершён, карточка снова на ревью.`,
-    "- Тайм-аут до отправки: один фактически отправленный ход. Завершение без выполнения: два разных запроса, второй отправлен после чтения подтверждённого завершения первого.",
+    "- Тайм-аут до отправки: один фактически отправленный ход.",
+    `- Активный чат: карточка в работе, запрос на доработку в очереди, отправок нет. После перехода чата в idle: ${busyChat.starts.length} автоматическая отправка, выполнено ${busyChat.chatChecks} проверок состояния чата.`,
+    `- Терминальный ход ${unfinishedHistory.turnRequest.turnId} с items: []: прежний clientId сохранён, повторной отправки нет. Причина: «${unfinishedHistory.turnRecovery.reason}». После получения исходного userMessage из полной истории без действий исполнителя выполнена одна новая отправка с другим clientId.`,
     `- История недоступна: ${unavailable.starts.length} отправленный ход, запрос остался на диске с прежним clientId и причиной «${unknown.reason}» после исчерпания проверок.`,
     "- Окончательный отказ записан в карточку. Другие карточки автоматически прошли очередь. Ручная остановка сняла ожидающий запуск до отправки. В каждом сценарии сохранены чат, замечания и worktree. Слоты освобождены.",
     "",

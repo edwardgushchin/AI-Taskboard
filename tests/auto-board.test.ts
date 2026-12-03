@@ -252,7 +252,13 @@ test("review-return-launch-recovery requires evidence for the same request befor
   original.status = "interrupted";
   await assert.rejects(confirm(), /has not confirmed the queued turn's completion/);
   original.completedAt = 42;
+  turns = [{ ...original, items: [] }];
+  await assert.rejects(confirm(original.id), /did not return the original user message/);
+  turns = [{ ...original, items: [{ type: "userMessage" }] }];
+  await assert.rejects(confirm(original.id), /did not return the original user message/);
+  turns = [original];
   assert.equal(await confirm(), "without-execution");
+  assert.equal(await confirm(original.id), "without-execution");
   original.items.push({ type: "commandExecution", clientId: "" });
   assert.equal(await confirm(), "terminal");
 });

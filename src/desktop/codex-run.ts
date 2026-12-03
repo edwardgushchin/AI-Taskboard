@@ -724,10 +724,11 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     started ??= await request<ThreadReply>("thread/start", threadOptions);
     const savedChatStatus = started.thread.status?.type;
     if (task.requireIdleSavedChat === "confirmed" && savedChatStatus !== "idle" && savedChatStatus !== "active") {
-      throw new Error("Codex did not confirm that the saved chat is idle.");
+      throw Object.assign(new Error("Codex did not confirm that the saved chat is idle."),
+        { code: "CODEX_CHAT_IDLE_UNCONFIRMED" });
     }
     if (task.requireIdleSavedChat && savedChatStatus === "active") {
-      throw new Error("The previous Codex turn is still active.");
+      throw Object.assign(new Error("The previous Codex turn is still active."), { code: "CODEX_THREAD_BUSY" });
     }
     if (started.activePermissionProfile?.id !== profile) {
       throw new Error(fullAccess ? "Codex did not apply full access for this task." : "Codex did not apply the write permissions for this task.");

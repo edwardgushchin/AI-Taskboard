@@ -8174,10 +8174,11 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     if (launchSlot) queued = earlyLaunch = true;
     const desktopProfile = app.getPath("userData");
     const fullAccess = executorFullAccess(desktopProfile, project, started.data.task);
+    const waitForReturnedChat = Boolean(returnTask && !confirmPreviousTurn);
     const task = { ...started.data.task, fullAccess: writeProbeRetry?.fullAccess ?? fullAccess,
-      requireIdleSavedChat: continuation.afterMalformedMessage || automaticContinuation ? "confirmed" as const :
-        retrySavedChat || Boolean(returnTask && !confirmPreviousTurn),
-      confirmLatestTurn: writerRetryAt !== undefined,
+      requireIdleSavedChat: continuation.afterMalformedMessage || automaticContinuation ||
+        (waitForReturnedChat && writerRetryAt !== undefined) ? "confirmed" as const : retrySavedChat || waitForReturnedChat,
+      confirmLatestTurn: writerRetryAt !== undefined && !waitForReturnedChat,
       ...(threadChoice ? { codexThreadId: undefined } : earlyThreadId ? { codexThreadId: earlyThreadId } : {}) };
     let linked: LaunchState = started.data.task;
     currentRevisionAfterStart = linked.revision;
@@ -8570,9 +8571,11 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         return cliFailure("CODEX_START_UNCONFIRMED", reason);
       }
     }
-    if (!signal.aborted && !confirmPreviousTurn && !threadChoice && !writeProbeRetry && !manualRetry && probeLaunch &&
-        (code === "CODEX_THREAD_BUSY" || (writerRetryAt !== undefined && code === "CODEX_START_UNCONFIRMED")) &&
-        queueExecutorWriterRetry(project, probeLaunch.slotId, probeLaunch.task, code)) {
+    const writerRetryCode = returnTask && code === "CODEX_CHAT_IDLE_UNCONFIRMED" ? "CODEX_START_UNCONFIRMED" : code;
+    if (!signal.aborted && !turnStartRejected && !confirmPreviousTurn && !threadChoice &&
+        (!writeProbeRetry || returnTask) && !manualRetry && probeLaunch &&
+        (writerRetryCode === "CODEX_THREAD_BUSY" || (writerRetryAt !== undefined && writerRetryCode === "CODEX_START_UNCONFIRMED")) &&
+        queueExecutorWriterRetry(project, probeLaunch.slotId, probeLaunch.task, writerRetryCode)) {
       await saveActivity();
       return { ok: true, data: probeLaunch.task };
     }

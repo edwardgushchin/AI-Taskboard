@@ -1208,7 +1208,8 @@ async function codexLaunchFixture(t: TestContext) {
     '      return;',
     '    }',
     '    const path = outcome === "usage-closed" ? capture + ".rollout.jsonl" : undefined;',
-    '    result = { model: "resolved-model", thread: { id: params.threadId ?? thread, path },',
+    '    const status = outcome.startsWith("saved-chat-") ? { type: outcome.slice("saved-chat-".length) } : undefined;',
+    '    result = { model: "resolved-model", thread: { id: params.threadId ?? thread, path, status },',
     '      approvalPolicy: params.approvalPolicy, approvalsReviewer: outcome === "manual-review" ? "user" : params.approvalsReviewer,',
     '      activePermissionProfile: { id: outcome === "readonly" ? ":read-only" : params.permissions } };',
     '  } else if (method === "thread/turns/list" && outcome === "recover-usage") {',
@@ -1474,6 +1475,21 @@ test("the executor startup deadline distinguishes preflight calls from an unconf
       await failure;
     }
   }
+});
+
+test("a review return reports an active saved chat as busy and starts once when it is idle", async t => {
+  const { folder, worktree, capture, thread, task, client } = await codexLaunchFixture(t);
+  const returned = { ...task, codexThreadId: thread, requireIdleSavedChat: true };
+  const start = (status: "active" | "idle") => startCodexRun(client("saved-chat-" + status), folder, worktree, returned);
+  const starts = () => {
+    const { requests } = JSON.parse(readFileSync(capture, "utf8"));
+    return requests.filter((request: { method: string }) => request.method === "turn/start");
+  };
+  await assert.rejects(start("active"), { code: "CODEX_THREAD_BUSY", message: "The previous Codex turn is still active." });
+  assert.equal(starts().length, 0);
+  assert.equal(await (await start("idle")).completion, undefined);
+  assert.equal(starts().length, 1);
+  assert.equal(activeRunSummary().total, 0);
 });
 
 test("a review return attaches to the late live turn and releases it without starting another turn", async t => {
