@@ -80,6 +80,7 @@ function normalize(text: string) {
 }
 
 const inlineRuleRequest = /^(?:(?:запиши|сохрани|добавь) в правила проекта|(?:save|add) (?:this )?to (?:the )?project rules)[.!]?$/iu;
+const inlineRuleReference = /^(?:это(?: (?:же )?правило)?|то правило|то же самое|то же правило|(?:предыдущее|вышеуказанное) правило|(?:this|that|the same)(?: rule)?|the (?:previous|above) rule)$/iu;
 
 /** Extract the owner's rule without the surrounding request to save it. */
 export function projectRuleBlockFromMessage(message: string) {
@@ -97,11 +98,11 @@ export function projectRuleBlockFromMessage(message: string) {
   const after = comma >= 0 && inlineRuleRequest.test(line.slice(comma + 1).trim());
   if (before === after) return undefined;
   const rule = (before ? line.slice(colon + 1) : line.slice(0, comma)).trim();
-  if (/[?？]$/u.test(rule) || !/[\p{L}\p{N}]/u.test(rule) ||
-      /^(?:это|то же самое|this|that|the same)[.!]?$/iu.test(rule)) {
-    return undefined;
-  }
-  return rule;
+  if (/[?？]$/u.test(rule) || !/[\p{L}\p{N}]/u.test(rule)) return undefined;
+  const reference = rule
+    .replace(/^[\s"'«»“”‘’*_\x60]+|[\s"'«»“”‘’*_\x60.!…]+$/gu, "")
+    .replace(/\s+/gu, " ");
+  return inlineRuleReference.test(reference) ? undefined : rule;
 }
 
 function splitRules(text: string): ProjectRule[] {

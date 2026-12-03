@@ -256,6 +256,10 @@ test("a one-line request contributes only the owner's rule", () => {
   );
   assert.equal(projectRuleBlockFromMessage("Run tests, save to project rules."), "Run tests");
   assert.equal(projectRuleBlockFromMessage("Add to the project rules: Run tests."), "Run tests.");
+  assert.equal(
+    projectRuleBlockFromMessage("Сохрани в правила проекта: Это правило действует только в черновиках."),
+    "Это правило действует только в черновиках.",
+  );
 });
 
 test("a one-line rule needs both explicit wording and a direct request", () => {
@@ -263,6 +267,13 @@ test("a one-line rule needs both explicit wording and a direct request", () => {
     "Запиши в правила проекта",
     "Это, запиши в правила проекта",
     "Запиши в правила проекта: то же самое.",
+    "Запиши в правила проекта: это правило.",
+    "ЭТО  ПРАВИЛО, запиши в правила проекта",
+    "Запиши в правила проекта: «это правило».",
+    "Сохрани в правила проекта: **это же правило**.",
+    "Сохрани в правила проекта: предыдущее правило.",
+    "Add to project rules: this rule.",
+    "The same rule, save to project rules",
     "Какие тесты запускать?, запиши в правила проекта",
     "Запускай тесты, не записывай в правила проекта",
     "Запускай тесты, запиши в правила проекта StellarDown",
