@@ -21,7 +21,7 @@ import { createAgentSlots, parseAgentLimits } from "../src/desktop/agent-limits.
 import type { DeferredExecutor } from "../src/desktop/board-runtime.ts";
 import { beginTurnRecovery, deferExecutor, forgetExecutor, linkQueuedExecutor, matchesQueuedExecutor, prepareQueuedTurn,
   queueExecutorWriterRetry, queueMissingExecutorContinuations, queueWriteProbeRetry, recordWriteProbeRetryFailure,
-  recordTurnRecoveryFailure, rememberExecutor, runtimeEntries, runtimeTransaction,
+  recordReviewReturnFailure, recordTurnRecoveryFailure, rememberExecutor, runtimeEntries, runtimeTransaction,
   settleCrashedExecutorTurn, taskWriterId, turnRecoveryDue, turnRecoveryExhausted } from "../src/desktop/board-runtime.ts";
 import { initializeBoard, onBoard, readBoardSettings } from "../src/cli/storage.ts";
 import { launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
@@ -191,6 +191,8 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
       recordWriteProbeRetryFailure(location(project), ...args),
     recordTurnRecoveryFailure: (project: string, ...args: Parameters<typeof recordTurnRecoveryFailure> extends [string, ...infer Rest] ? Rest : never) =>
       recordTurnRecoveryFailure(location(project), ...args),
+    recordReviewReturnFailure: (project: string, ...args: Parameters<typeof recordReviewReturnFailure> extends [string, ...infer Rest] ? Rest : never) =>
+      recordReviewReturnFailure(location(project), ...args),
     settleCrashedExecutorTurn: (project: string, ...args: Parameters<typeof settleCrashedExecutorTurn> extends [string, ...infer Rest] ? Rest : never) =>
       settleCrashedExecutorTurn(location(project), ...args),
     rememberExecutor: (project: string, ...args: Parameters<typeof rememberExecutor> extends [string, ...infer Rest] ? Rest : never) =>
@@ -543,10 +545,11 @@ test("a full board preserves review feedback and another board can still launch"
   assert.equal(f.launched[1].description, "Updated while waiting.");
   assert.deepEqual(f.launched[1].criteria, ["Use the updated requirements."]);
   assert.equal(f.launched[1].feedback, "Fix the result.");
-  assert.equal(f.slots.entries("full").length, 0);
+  assert.ok(f.slots.entries("full").some(entry => entry.reviewReturn && entry.turnRequest));
   f.task.status = "review";
   f.retryCompletion.resolve(undefined);
   await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.slots.entries("full").length, 0);
   assert.equal(f.slots.available("full", "executor", settings.taskLimits), 1);
 });
 
@@ -576,7 +579,7 @@ test("deferred executors wait for two occupied slots, follow limit changes and d
     await new Promise(resolve => setImmediate(resolve));
     const waits = ["decrease", "revision", "watch-lag"].includes(action);
     const invalid = ["cancel", "delete"].includes(action);
-    assert.equal(f.slots.entries("project").length, waits ? 1 : 0, action);
+    assert.equal(f.slots.entries("project").length, invalid ? 0 : 1, action);
     assert.equal(f.launched.length, waits || invalid ? 0 : 1, action);
     if (waits) { board.tasks = [f.task]; first(); second(); f.runtime.scheduleAgentWork(); }
     await new Promise(resolve => setImmediate(resolve));
@@ -585,6 +588,7 @@ test("deferred executors wait for two occupied slots, follow limit changes and d
     f.completion.resolve(undefined);
     first(); second();
     await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.slots.entries("project").length, 0, action);
   }
 });
 
@@ -643,13 +647,18 @@ test("saved automatic restarts and review returns wait for both queue controls",
     await tick();
     assert.equal(f.launched.length, 1);
     assert.equal(f.launched[0].codexThreadId, previousThread);
-    if (kind === "review-return") assert.equal(f.launched[0].feedback, feedback);
-    assert.equal(pending(), undefined);
+    if (kind === "review-return") {
+      assert.equal(f.launched[0].feedback, feedback);
+      assert.ok(pending()?.turnRequest);
+    } else {
+      assert.equal(pending(), undefined);
+    }
     f.task.status = "review";
     f.completion.resolve(undefined);
     await waitFor(() => f.runtime.projectOperations.size === 0, "the deferred executor released its slot");
     await tick();
     assert.equal(f.launched.length, 1);
+    assert.equal(pending(), undefined);
     assert.ok(f.slots.entries(project).every(entry => entry.kind !== "slot"));
   };
   for (const kind of ["restart", "review-return"]) {
@@ -1667,11 +1676,19 @@ test("the first writer refusal queues the same chat and only resumes after histo
 test("saved review feedback survives a pending or failed follow-up launch", async () => {
   for (const outcome of ["busy", "failed"] as const) {
     const f = fixture(outcome, undefined, true);
+    f.openBoard();
     const result = await f.runtime.launchTask("project", f.task.id, { input: { revision: f.task.revision, reason: "Keep board images loaded" } });
     assert.equal(result.ok, true);
-    assert.equal(result.data.status, outcome === "busy" ? "in_progress" : "blocked");
-    assert.equal(result.data.revision, f.task.revision);
-    assert.equal(f.task.history.at(-1)?.text, "Keep board images loaded");
+    assert.equal(result.data.status, "in_progress");
+    if (outcome === "failed") {
+      await waitFor(() => f.task.status === "blocked", "the dispatcher records the saved failure");
+      assert.equal(f.task.blocked?.reason, "Provider disconnected");
+    } else {
+      assert.ok(f.slots.entries("project").some(entry => entry.reviewReturn && entry.writerRetryAt !== undefined));
+      assert.equal(f.task.status, "in_progress");
+    }
+    assert.equal(f.task.history.findLast(event => event.action === "request-changes")?.text, "Keep board images loaded");
+    assert.equal(f.launched.length, 1);
     assert.equal(f.calls.filter(call => call.args[0] === "request-changes").length, 1);
     assert.equal(f.runtime.projectOperations.size, 0);
   }
