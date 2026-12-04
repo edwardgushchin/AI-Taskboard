@@ -137,6 +137,8 @@ function gitAccessPaths(cwd: string, branch: string): string[] {
 
 const writeProbeTimeoutMs = 15_000;
 export const writeProbeTimeoutCode = "CODEX_WRITE_PROBE_TIMEOUT";
+export const preflightTimeoutCode = "CODEX_PREFLIGHT_TIMEOUT";
+const startupTimeoutMs = 60_000;
 const writeProbeOperations = ["mkdir", "create", "overwrite", "unlink", "rmdir"];
 const verifyWrite = `
 const fs = require("node:fs");
@@ -183,7 +185,7 @@ for (const [index, root] of roots.entries()) {
 if (!process.exitCode) console.log("taskboard-write-probe ok");
 `;
 
-function writeProbeFileFailure(stdout: string, paths: string[]): string | undefined {
+function writeProbeFileFailure(stdout: string, paths: string[]) {
   const record = stdout.trim().split(/\r?\n/).at(-1);
   const prefix = "taskboard-write-probe ";
   if (!record?.startsWith(prefix)) return;
@@ -196,7 +198,10 @@ function writeProbeFileFailure(stdout: string, paths: string[]): string | undefi
       return operation + " (" + (typeof code === "string" && /^[A-Z][A-Z0-9_]{1,39}$/.test(code) ? code : "unknown error") + ")";
     });
     const volume = failures.some(({ code }) => code === "ENOSPC") ? " on volume " + parse(paths[index]).root : "";
-    return "Codex write probe failed in " + JSON.stringify(paths[index]) + volume + ": " + operations.join(", ") + ".";
+    return {
+      message: "Codex write probe failed in " + JSON.stringify(paths[index]) + volume + ": " + operations.join(", ") + ".",
+      cleanupRoot: failures.some(({ operation }) => operation === "unlink" || operation === "rmdir") ? paths[index] : undefined,
+    };
   } catch {
     return undefined;
   }
@@ -243,7 +248,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   onActivity?: (item: RunActivity, currentTurn: boolean) => void, onTokenUsage?: UsageWriter, signal?: AbortSignal,
   beforeTurn?: (threadId: string, created: boolean) => Promise<void | QueuedTurn>, desktopProfile?: string,
   recoveringThreadId?: string, requireSavedThread = false, onUserMessage?: (clientId: string) => void,
-  linkBeforeTools = false, recoverWriteProbeTurn = false,
+  linkBeforeTools = false, recoverTurnWithoutProbe = false,
   onTurnRequest?: (request: { threadId: string; clientId: string; turnId?: string }) => void): Promise<Run> {
   signal?.throwIfAborted();
   const fullAccess = task.fullAccess === true;
@@ -424,6 +429,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   const tokens = new CodexTokenUsage(onTokenUsage?.observe, onTokenUsage?.recover);
   let activeThreadId: string | undefined;
   let activeTurnId: string | undefined;
+  let startingTurn: { clientId: string; accept(turnId: string): void } | undefined;
   let rolloutPath: string | null | undefined;
   let control: AgentControl | undefined;
   let stopMail: (() => void) | undefined;
@@ -432,12 +438,19 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   let rolloutCheck: NodeJS.Timeout | undefined;
   const rolloutRead = new AbortController();
   const probeDirectory = ".taskboard-access-" + randomUUID();
-  let probePending = false;
+  let probeCleanupRoots: string[] = [];
+  let preflight = recoverTurnWithoutProbe ? undefined : { method: "initialize", since: performance.now() };
   const timeout = setTimeout(() => {
-    rpc.fail(Object.assign(new Error("Codex did not start the task in time."), { code: "CODEX_START_TIMEOUT" }));
+    if (preflight) {
+      const elapsed = Math.round(performance.now() - preflight.since);
+      rpc.fail(Object.assign(new Error("Codex startup exceeded " + startupTimeoutMs / 1000 + " seconds while waiting for " +
+        preflight.method + " (" + elapsed + " ms in this request)."), { code: preflightTimeoutCode }));
+    } else {
+      rpc.fail(Object.assign(new Error("Codex did not start the task in time."), { code: "CODEX_START_TIMEOUT" }));
+    }
     void stop();
     rpc.close();
-  }, 60_000);
+  }, startupTimeoutMs);
   const close = async (startupError?: unknown) => {
     if (!signal?.aborted && !rpc.failed) await stages.finish();
     stages.close();
@@ -453,9 +466,9 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     await exited;
     const earlyFailure = startupError && await runTemp?.startupFailure();
     try {
-      if (probePending) {
+      if (probeCleanupRoots.length) {
         const cleanupErrors: Error[] = [];
-        for (const root of paths) {
+        for (const root of probeCleanupRoots) {
           const directory = join(root, probeDirectory);
           try {
             await unlink(join(directory, "probe")).catch(error => {
@@ -496,6 +509,15 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     if (activeThreadId && params?.threadId === activeThreadId) {
       worklog.observe(message, activeThreadId);
       const item = params.item;
+      const pending = startingTurn;
+      if (pending && message.method === "item/completed" && typeof params.turnId === "string" && params.turnId &&
+          item?.type === "userMessage" && item.clientId === pending.clientId) {
+        try {
+          pending.accept(params.turnId);
+        } catch {
+          // Let the start reply retry the write if the runtime store is busy.
+        }
+      }
       if (message.method === "item/completed" && params.turnId === activeTurnId && activeTurnId &&
           item?.type === "userMessage" && item.clientId) {
         onUserMessage?.(item.clientId);
@@ -630,14 +652,17 @@ export async function startCodexRun(client: Client, project: string, cwd: string
       capabilities: { experimentalApi: true },
     });
     send({ method: "initialized" });
-    if (!recoverWriteProbeTurn) {
-      probePending = true;
+    if (!recoverTurnWithoutProbe) {
+      preflight = { method: "command/exec", since: performance.now() };
+      probeCleanupRoots = paths;
       const probe = await request<{ exitCode: number; stderr: string; stdout: string }>("command/exec", {
         cwd, permissionProfile: profile, timeoutMs: writeProbeTimeoutMs, env: { ELECTRON_RUN_AS_NODE: "1" },
         command: [process.execPath, "-e", verifyWrite, probeDirectory, ...paths],
-      }).catch((error: Error) => {
+      }).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === preflightTimeoutCode) throw error;
         throw new Error("Codex could not run the write probe." + writeProbeDetail(error.message));
       });
+      preflight = undefined;
       signal?.throwIfAborted();
       // Windows MXC can hit the command deadline after the helper has finished and cleaned up.
       const lateMxcResult = probe.exitCode === 124 && !probe.stderr?.trim() &&
@@ -646,8 +671,10 @@ export async function startCodexRun(client: Client, project: string, cwd: string
       if (probe.exitCode === 1 || lateMxcResult) {
         const failure = writeProbeFileFailure(probe.stdout ?? "", paths);
         if (failure) {
-          probePending = lateMxcResult;
-          throw new Error(failure);
+          // A completed helper stops on its first failing root. A timed-out helper may need wider cleanup.
+          if (!failure.cleanupRoot) probeCleanupRoots = [];
+          else if (!lateMxcResult) probeCleanupRoots = [failure.cleanupRoot];
+          throw new Error(failure.message);
         }
       }
       const completedDespiteTimeout = lateMxcResult && confirmed;
@@ -655,7 +682,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
         throw Object.assign(new Error("Codex write probe timed out after " + writeProbeTimeoutMs / 1000 + " seconds."),
           { code: writeProbeTimeoutCode });
       }
-      probePending = false;
+      probeCleanupRoots = [];
       if (probe.exitCode !== 0 && !completedDespiteTimeout) {
         const detail = writeProbeDetail(probe.stderr?.trim() || probe.stdout || "");
         if (probe.stderr?.startsWith("MXC launcher: CreateProcessW failed with error code ")) {
@@ -707,10 +734,11 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     started ??= await request<ThreadReply>("thread/start", threadOptions);
     const savedChatStatus = started.thread.status?.type;
     if (task.requireIdleSavedChat === "confirmed" && savedChatStatus !== "idle" && savedChatStatus !== "active") {
-      throw new Error("Codex did not confirm that the saved chat is idle.");
+      throw Object.assign(new Error("Codex did not confirm that the saved chat is idle."),
+        { code: "CODEX_CHAT_IDLE_UNCONFIRMED" });
     }
     if (task.requireIdleSavedChat && savedChatStatus === "active") {
-      throw new Error("The previous Codex turn is still active.");
+      throw Object.assign(new Error("The previous Codex turn is still active."), { code: "CODEX_THREAD_BUSY" });
     }
     if (started.activePermissionProfile?.id !== profile) {
       throw new Error(fullAccess ? "Codex did not apply full access for this task." : "Codex did not apply the write permissions for this task.");
@@ -787,8 +815,8 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     stages.bind(request, threadId);
     if (onActivity) stages.listen(item => onActivity(item, false));
     tokens.track(threadId, started.model ?? started.thread.model ?? null, true);
-    const recovered = queued?.recover ? await findQueuedTurn(request, threadId, queued, recoverWriteProbeTurn) : undefined;
-    const missingTurn = (recoverWriteProbeTurn || queued?.recover && queued.requireCompletion) && !recovered;
+    const recovered = queued?.recover ? await findQueuedTurn(request, threadId, queued, recoverTurnWithoutProbe) : undefined;
+    const missingTurn = (recoverTurnWithoutProbe || queued?.recover && queued.requireCompletion) && !recovered;
     const waitingForTerminal = queued?.requireTerminal && (!recovered || !Number.isFinite(recovered.completedAt) ||
       !["completed", "failed", "interrupted"].includes(recovered.status));
     if (missingTurn || waitingForTerminal) {
@@ -798,7 +826,18 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     signal?.throwIfAborted();
     const projectRules = recovered ? "" : boardProjectRulesPrompt(project);
     const clientId = queued?.clientId ?? (onTurnRequest ? randomUUID() : undefined);
-    if (!recovered && clientId) onTurnRequest?.({ threadId, clientId });
+    let acceptedTurnId: string | undefined;
+    const accept = (turnId: string) => {
+      if (!clientId || acceptedTurnId === turnId) return;
+      if (acceptedTurnId) throw new Error("Codex reported different turn IDs for the same executor request.");
+      onTurnRequest?.({ threadId, clientId, turnId });
+      queued?.accepted(turnId);
+      acceptedTurnId = turnId;
+    };
+    if (!recovered && clientId) {
+      onTurnRequest?.({ threadId, clientId });
+      startingTurn = { clientId, accept };
+    }
     const { turn } = recovered ? { turn: recovered } : await request<{ turn: Turn }>("turn/start", {
       threadId, effort: task.execution?.effort,
       input: [{ type: "text", text: prompt, text_elements: [] }],
@@ -816,14 +855,13 @@ export async function startCodexRun(client: Client, project: string, cwd: string
         throw Object.assign(error as Error, { code: "CODEX_START_UNCONFIRMED" });
       }
       throw error;
+    }).finally(() => {
+      startingTurn = undefined;
     });
-    if (clientId) {
-      try {
-        onTurnRequest?.({ threadId, clientId, turnId: turn.id });
-        queued?.accepted(turn.id);
-      } catch (error) {
-        throw Object.assign(error as Error, { code: "CODEX_START_UNCONFIRMED" });
-      }
+    try {
+      accept(turn.id);
+    } catch (error) {
+      throw Object.assign(error as Error, { code: "CODEX_START_UNCONFIRMED" });
     }
     worklog.start(threadId, turn.id);
     activeTurnId = turn.id;

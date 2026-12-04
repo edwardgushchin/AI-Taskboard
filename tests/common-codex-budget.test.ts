@@ -44,6 +44,7 @@ test("migration finds a closed board outside the legacy ten, using archived sess
   const otherThread = "01900000-0000-7000-8000-000000000002";
   assert.equal(recordCodexDailyUsage(project, "reviewer", terminalReport(thread, "recorded", at, 55)), true);
   const recent = Array.from({ length: 10 }, (_, index) => join(root, "recent-" + index));
+  for (const board of recent) mkdirSync(board);
   writeFileSync(join(profile, "recent-boards.json"), JSON.stringify(recent));
   assert.deepEqual(readRecentBoards(root, profile), recent);
   assert.ok(!readKnownRecentBoards(root, profile).includes(project));

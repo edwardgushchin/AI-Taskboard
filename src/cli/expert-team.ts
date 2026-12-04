@@ -7,7 +7,7 @@ import { isManual } from "./manual-board.ts";
 import { readExpert } from "./experts.ts";
 import { readTask } from "./archive.ts";
 import { artifactSource } from "./artifacts.ts";
-import { activeManagerQuestion, currentReviewApproval, draftDependencyDecision, draftDependencySubject, draftManagerQuestion, draftManagerReply, pendingDraftDependency, taskQuestionAudience } from "./task-messages.ts";
+import { acceptedOwnerAnswer, activeManagerQuestion, currentReviewApproval, draftDependencyDecision, draftDependencySubject, draftManagerQuestion, draftManagerReply, matchesOwnerAnswer, ownerRelayQuestion, pendingDraftDependency, taskQuestionAudience } from "./task-messages.ts";
 import { runtimeEntries } from "../desktop/board-runtime.ts";
 import { changeTask } from "./tasks.ts";
 import { isDeepStrictEqual } from "node:util";
@@ -691,18 +691,41 @@ export function sendTeamMessage(store: BoardStore, taskId: string, sender: strin
       throw new TaskboardError("PENDING_OPERATION", "Finish the saved dependency action before answering this question.");
     }
   }
+  const sequence = parent.history.length + 1;
+  const relayQuestion = sender === "manager" && kind !== "question"
+    ? ownerRelayQuestion(parent.history, replyTo, to) : undefined;
+  let ownerAnswerSequence: number | undefined;
+  if (input.ownerAnswerSequence !== undefined) {
+    ownerAnswerSequence = number(input.ownerAnswerSequence, "ownerAnswerSequence");
+    if (relayQuestion === undefined || !matchesOwnerAnswer(parent.history, relayQuestion, ownerAnswerSequence, sequence)) {
+      throw new TaskboardError("INVALID_INPUT", "An owner answer relay requires a saved owner chat reply quoting this question unambiguously and delivery to its sender.");
+    }
+  } else if (relayQuestion !== undefined && kind === "decision") {
+    ownerAnswerSequence = acceptedOwnerAnswer(parent.history, relayQuestion, sequence);
+  }
+  if (ownerAnswerSequence !== undefined) {
+    const existing = parent.history.findIndex(event => event.action === "coordination" && event.actor === "manager" &&
+      event.messageKind === kind && event.text === message && event.expertMessage?.from === "manager" &&
+      event.expertMessage.to === to && event.expertMessage.replyTo === replyTo &&
+      event.expertMessage.ownerAnswerSequence === ownerAnswerSequence);
+    if (existing !== -1) {
+      return { parentId: parent.id, sequence: existing + 1, at: parent.history[existing].at };
+    }
+  }
   const event: Task["history"][number] = { at: new Date().toISOString(), action: "coordination",
     actor: sender === "owner" ? "user" : sender === "manager" || sender === "reviewer" ? sender : "agent", text: message,
-    messageKind: kind as "update", expertMessage: { from: sender, to, replyTo },
+    messageKind: kind as "update", expertMessage: { from: sender, to, replyTo,
+      ...(ownerAnswerSequence === undefined ? {} : { ownerAnswerSequence }) },
     ...(dependency?.id ? { draftDependencyId: dependency.id } : {}),
     ...(dependency?.requiresChoice ? { draftDependencyRequiresChoice: true } : {}) };
-  const sequence = parent.history.length + 1;
   store.save({
     ...parent,
     ...(planReview ? { expertPlanReview: { ...planReview, question: sequence } } : {}),
     ...(answersDraft && replyTo !== parent.expertPlanReview?.question ? { draftDiscussion: {
       ...(parent.draftDiscussion?.phase === "running" || parent.draftDiscussion?.phase === "recovering"
         ? parent.draftDiscussion : { phase: "queued" as const }),
+      ...(parent.draftDiscussion?.phase === "running" && !parent.draftDiscussion.request && parent.draftDiscussion.replayInput
+        ? { replayInput: undefined } : {}),
       managerReply: sequence,
     } } : {}),
     history: [...parent.history, event],

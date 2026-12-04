@@ -142,7 +142,7 @@ export interface TaskEvent {
   draftDependencySource?: { id: string; question: number };
   draftDependencyId?: string;
   draftDependencyRequiresChoice?: true;
-  expertMessage?: { from: string; to: string; replyTo?: number };
+  expertMessage?: { from: string; to: string; replyTo?: number; ownerAnswerSequence?: number };
   expertSkill?: { expertId: string; skillId: string; name: string; source: "plan" | "tool" };
   expertSkillProof?: { phase: "work" | "review"; key?: string; targetHead?: string | null;
     agentId: string; sessionId: string; expertId: string; expertRevision: number; items: Record<string, string>;
@@ -271,7 +271,7 @@ export type DraftDiscussion = (
   { phase: "running"; checkpoints?: true; request?: DraftDiscussionRequest } |
   { phase: "recovering"; reason: string; request?: DraftDiscussionRequest; legacyTurn?: true } |
   { phase: "failed"; reason: string }
-) & { managerReply?: number; readOnlyReplay?: true; timeoutReplay?: true };
+) & { managerReply?: number; readOnlyReplay?: true; timeoutReplay?: true; replayInput?: Pick<DraftDiscussionRequest, "clientId" | "model" | "effort"> };
 
 export interface Task {
   awaitingAnswer?: boolean;
@@ -415,6 +415,7 @@ export interface ArchiveLink {
   status: "done" | "cancelled";
   closedAt: string;
   archivedAt: string;
+  usageVersion?: number;
   updatedAt?: string;
   tags?: string[];
   milestone?: GitHubMilestone;
@@ -501,14 +502,15 @@ export function invalidateDraftDiscussion(task: Task): Task {
       awaitingAnswer: task.awaitingAnswer === true ? true : undefined,
     };
   }
-  const discussion = task.draftDiscussion;
-  if (discussion?.phase === "queued" && discussion.timeoutReplay) {
+  const prior = task.draftDiscussion;
+  const keepRequest = prior?.phase === "recovering" || prior?.phase === "running";
+  if (prior?.phase === "queued" && prior.timeoutReplay) {
     return {
       ...task,
       draftConfirmed: false,
       awaitingAnswer: task.awaitingAnswer === true ? true : undefined,
       draftDiscussion: {
-        ...discussion,
+        ...prior,
         phase: "failed",
         reason: "The draft changed before its automatic retry after a Codex timeout.",
       },
@@ -518,10 +520,9 @@ export function invalidateDraftDiscussion(task: Task): Task {
     ...task,
     draftConfirmed: false,
     awaitingAnswer: task.awaitingAnswer === true ? true : undefined,
-    draftDiscussion: task.draftDiscussion?.phase === "running" || task.draftDiscussion?.phase === "recovering"
-      ? task.draftDiscussion
-      : { phase: "queued", managerReply: task.draftDiscussion?.managerReply,
-        readOnlyReplay: task.draftDiscussion?.readOnlyReplay, timeoutReplay: task.draftDiscussion?.timeoutReplay },
+    draftDiscussion: keepRequest
+      ? prior.replayInput && !prior.request ? { ...prior, replayInput: undefined } : prior
+      : { phase: "queued", managerReply: prior?.managerReply, readOnlyReplay: prior?.readOnlyReplay, timeoutReplay: prior?.timeoutReplay },
   };
 }
 

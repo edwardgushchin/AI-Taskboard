@@ -72,6 +72,25 @@ function checksumBackup(project: string, text: string, validChecksum = true) {
   return path;
 }
 
+test("an original dated diary with leading markers migrates and cleans its verified copy", t => {
+  const project = fixture(t);
+  const journal = join(project, ".tasks", "worklog");
+  const month = join(journal, "2026", "11");
+  const source = join(month, mixedDay + ".md");
+  mkdirSync(month, { recursive: true });
+  const entries = [historicalEntry("early-first", 0, true), historicalEntry("early-last", 0, true)];
+  const contents = mixedHeader + entries.map(row => row.text + "\n").join("");
+  writeFileSync(source, contents);
+  const result = migrateWorklog(project);
+  assert.deepEqual(result.issues, []);
+  assert.equal(result.complete, true);
+  assert.equal(result.sources[0]?.verified, entries.length);
+  assert.deepEqual(readProjectWorklog(project), entries);
+  assert.equal(existsSync(source), false);
+  assert.equal(existsSync(join(journal, "markdown-backup", worklogHash(contents) + ".md")), false);
+  assert.deepEqual(migrateWorklog(project).sources, []);
+});
+
 test("checksum backups bind each mixed diary heading to its historical ID", t => {
   const project = fixture(t);
   const prefix = Array.from({ length: 46 }, (_, index) => historicalEntry("early-" + index, 0, true));
@@ -92,6 +111,33 @@ test("checksum backups bind each mixed diary heading to its historical ID", t =>
     assert.equal(result.months[0]?.added, added);
     assert.deepEqual(readProjectWorklog(project), entries);
     assert.equal(readFileSync(source, "utf8"), contents);
+  }
+});
+
+test("a mixed backup repairs archived rows imported with the following marker", async t => {
+  const project = fixture(t);
+  const journal = join(project, ".tasks", "worklog");
+  const first = historicalEntry("first-legacy", 0, true);
+  const second = historicalEntry("second-legacy", 0, true);
+  const current = historicalEntry("current-writer", 0, false, true);
+  const extraId = worklogHash("legacy boundary").slice(0, 24);
+  const contents = mixedHeader + first.text + "\n" + second.text + "\n" +
+    identityMarker(extraId) + "\n" + current.text;
+  const wrongRows = [first, second].map((row, index) => {
+    const id = index === 0 ? second.id : extraId;
+    return { id, day: row.day, text: row.text.slice(identityMarker(row.id).length) + "\n" + identityMarker(id) };
+  });
+  checksumBackup(project, contents);
+  writeWorklogBlocks(journal, [...wrongRows, current]);
+  await archiveWorklog(journal, "2026-12");
+  assert.ok(existsSync(join(journal, "2026-11.sqlite.gz")));
+  for (let pass = 0; pass < 2; pass++) {
+    const source = checksumBackup(project, contents);
+    const result = migrateWorklog(project);
+    assert.deepEqual(result.issues, []);
+    assert.equal(result.complete, true);
+    assert.deepEqual(readProjectWorklog(project), [first, second, current]);
+    assert.equal(existsSync(source), false);
   }
 });
 
@@ -1054,8 +1100,16 @@ test("current Worklog submissions commit while a closed month waits for its rest
         }),
       ]);
       assert.equal(receipt.ok, true);
+      current.fact("checked", "Current turn verification finished");
+      current.finish("completed");
+      await Promise.race([
+        current.drainTurn(),
+        wait(6000, undefined, { signal: timeout.signal }).then(() => {
+          throw new Error("Finishing the turn waited for unrelated Worklog recovery.");
+        }),
+      ]);
       assert.equal(lateFinished, false);
-      assert.equal(readWorklogBlocks(root, { month: worklogMonth() }).length, 1);
+      assert.equal(readWorklogBlocks(root, { month: worklogMonth() }).length, 3);
     } finally {
       timeout.abort();
     }

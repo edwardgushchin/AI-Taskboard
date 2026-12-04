@@ -90,7 +90,8 @@ const dispatcherSource = stripTypeScriptTypes(main.statements.map(node => node.g
 const dispatcherRecovery = { onBoard, runtimeLocation, queueMissingExecutorContinuations, taskWriterId, TaskboardError,
   notifyRunChange: () => {}, t: (key: string, parameters = {}) => localization.text(key, parameters, "en") };
 const handlerDependencies = [
-  "const managerNoticeKey =", "const managerRecoveryDelays =", "let ownerNotifications:", "let closeToTray =",
+  "const managerNoticeKey =", "const managerRecoveryDelays =", "function reconcileQueuedSteering(", "function managerSteeringTurnEnded(",
+  "let ownerNotifications:", "let closeToTray =",
   "let quitPending =", "function ownerNotificationStore(", "function publishOwnerNotifications(",
   "function showOwnerNotification(", "async function openOwnerNotice(", "function showWindow(",
   "function quotaFailure(", "function queuedQuotaFailure(", "function writeReviewRetry(",
@@ -101,7 +102,7 @@ const handlerSource = stripTypeScriptTypes(main.statements.map(node => node.getT
   text.startsWith("function reviewRetryBinding(") || text.startsWith("function reviewRetryFor(") ||
   text.startsWith('ipcMain.handle("board:retryReview",') ||
   text.startsWith("function interruptedForLimit(") || text.startsWith("function dailyBudgetFailure(") ||
-  /^(?:(?:async )?function (?:frame|boardUnread|publishManagerUnread|managerQuestion|publishReviewActivity|isPastedFile|readBoardThread|saveBoardGoal|parseOwnerGoalEdit|addToGoalPoint|goalDirectionTerms|goalDirectionClauses|goalDirectionSubject|namesGoalDirection|contextualGoalEdit|objectiveForGoalDirection|goalIterationAuthority|changeBoardGoal|resumeBoardGoal|boardThreadPath|broadcastBoardChat|prepareBoardAttachments|runBoardRequest|executorBusy|canScheduleAutoReview|autoReviewTab|availableReviewSlots|reviewAttempt|readyReviews|scheduleAutoReview|reviewSubmission|saveTaskTokenUsage|reserveAgent|scheduleAgentWork|continueAcceptance|returnTaskToDraft|scheduleMaintenance|scheduleRecurringTasks|taskRunLimit|readQueuedMessage|queuedFiles|listQueuedMessages)\(|const (?:imageExtensions|imageTypes|boardRequests|boardGoalClears|boardGoalResumes|boardWorkRequests|backgroundManagerRequests|goalReadTool|goalChatTools|goalWorkTools|deferredExecutors|acceptanceWork|maintenanceWork|returningDrafts|reviewOperations|managerReviewOperations|taskOperations|steeringOperations) =|let schedulingAgentWork =|imageTypes\.set\(|ipcMain\.handle\("board:(?:queue|request|stopOrchestrator|answerQuestion|goal|history|readManagerMessages)",)/.test(text)).join("\n"));
+  /^(?:(?:async )?function (?:frame|boardUnread|publishManagerUnread|managerQuestion|publishReviewActivity|isPastedFile|readBoardThread|saveBoardGoal|parseOwnerGoalEdit|addToGoalPoint|goalDirectionTerms|goalDirectionClauses|goalDirectionSubject|namesGoalDirection|contextualGoalEdit|objectiveForGoalDirection|goalIterationAuthority|changeBoardGoal|resumeBoardGoal|boardThreadPath|broadcastBoardChat|prepareBoardAttachments|runBoardRequest|executorBusy|canScheduleAutoReview|autoReviewTab|availableReviewSlots|reviewAttempt|readyReviews|scheduleAutoReview|reviewSubmission|saveTaskTokenUsage|reserveAgent|scheduleReleaseMaintenance|scheduleAgentWork|continueAcceptance|returnTaskToDraft|scheduleMaintenance|scheduleRecurringTasks|taskRunLimit|readQueuedMessage|queuedFiles|listQueuedMessages)\(|const (?:imageExtensions|imageTypes|boardRequests|boardGoalClears|boardGoalResumes|boardWorkRequests|backgroundManagerRequests|goalReadTool|goalChatTools|goalWorkTools|deferredExecutors|acceptanceWork|maintenanceWork|releaseMaintenance|returningDrafts|reviewOperations|managerReviewOperations|taskOperations|steeringOperations) =|let schedulingAgentWork =|imageTypes\.set\(|ipcMain\.handle\("board:(?:queue|request|stopOrchestrator|answerQuestion|goal|history|readManagerMessages)",)/.test(text)).join("\n"));
 const cliSource = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
 let cliDirectory: string | undefined;
 let cliEntry: Promise<string> | undefined;
@@ -175,7 +176,8 @@ function fixture(t: TestContext) {
   type TerminalGoalTurn = { id: string; status: "completed" | "interrupted" | "failed" };
   type GoalRequest = { objective?: string; resume?: boolean; accepted: () => void; delivered: (id: string) => void; controls: (control: GoalControl) => void;
     update: (goal: BoardGoal | null) => void; activity: (items: RunActivity[]) => void; settings?: ChatSettings | null;
-    enableNotifications: (steer?: (text: string, images: string[]) => Promise<void>) => void; endTurn: (turn?: TerminalGoalTurn) => void;
+    enableNotifications: (steer?: (text: string, images: string[]) => Promise<void>, emitReceipt?: boolean) => void;
+    endTurn: (turn?: TerminalGoalTurn) => void;
     resumeExpectedObjective?: string;
     closeInterrupted?: (turnId: string) => void;
     finishTurn?: () => boolean;
@@ -249,7 +251,7 @@ function fixture(t: TestContext) {
     applicationUpdates, applicationUpdateTools, updateOwner: undefined, updateProject: undefined,
     scheduleAutoBoard: () => {}, scheduleDraftDiscussions: () => {}, scheduleLimitChat: () => {},
     scheduleDraftDiscussionChecks: () => {},
-    boardIsVisible, OwnerNotifications, windowsOwnerToast, syncTrayMenu: () => {},
+    boardIsVisible, OwnerNotifications, windowsOwnerToast, hiddenCheckWindows: false, syncTrayMenu: () => {},
     activeRunSummary, discussionActivityByTask: new Map(), runActivityByTask: new Map(), replyingTasks: new Set(), projectLabels: () => [], recentBoards: [], russian: true, theme: "dark",
     captureFileLink, isFileLink, verifyFileLink, AbortSignal, AbortController, ArrayBuffer, Buffer, Error, basename, dirname, extname, join, writeFile, maxAttachmentBytes, boardActions, boardInstructions, boardTools, callCli,
     githubReadTool, readBoardGitHub: (cwd: string, args: unknown) => callCli(cwd, ["github-read"], args),
@@ -299,7 +301,7 @@ function fixture(t: TestContext) {
     launchingTasks: new Set(), runningTasks, chatRuns: new Map(), activeAgents, managerInbox, needsManagerAttention, subscriptions, reviewerTools,
     process, closingProjects: new Set(), setImmediate, setTimeout, clearTimeout, performance, console, agentSlots, wait,
     hasPendingMaintenance, Date: class extends Date { static now() { return clock ?? Date.now(); } },
-    russianWriting, isManual, manualContext, runtimeLocation, runtimeTransaction, onBoard, readBoardSettings, TaskboardError,
+    russianWriting, isManual, manualContext, runtimeEntries, runtimeLocation, runtimeTransaction, onBoard, readBoardSettings, TaskboardError,
     readSettingsNotices, settingsDelivery, syncSettingsNotices, automationDelivery,
     reviewWithCodex: async (_profile: string, cwd: string, settings: ChatSettings | null, context: string,
       tools: { name: string }[], call: RunAction, _signal: AbortSignal,
@@ -455,11 +457,11 @@ function fixture(t: TestContext) {
           closeInterrupted: session.onCloseInterrupted,
           confirmApproval: session.confirmApproval, finishTurn: session.finishGoalTurn,
           acceptTurn: session.onTurnAccepted, retrying: session.onProviderRetry,
-          enableNotifications: steer => session.onControl({
+          enableNotifications: (steer, emitReceipt = true) => session.onControl({
             steer: async (text, images, id) => {
               if (steer) await steer(text, images);
               else managerNotifications.push(text);
-              if (id) {
+              if (id && emitReceipt) {
                 const user = { text, files: [] };
                 session.onActivity([{ id, title: "", text, type: "userMessage", status: "completed", userMessage: user } as RunActivity]);
                 session.onMessage(id);
@@ -969,7 +971,7 @@ describe("acceptance of a converted queue hold dispatches once when a slot opens
       const windows = [{ isDestroyed: () => false, webContents: {} }, { isDestroyed: () => false, webContents: {} }];
       const openDispatcher = async () => {
         const board = await cli(["list", "--compact"]);
-        const watch = { board, tabs: new Set(windows.map(window => ({ window }))), reviewerRuns: new Map() };
+        const watch = { board, runtime: [], tabs: new Set(windows.map(window => ({ window }))), reviewerRuns: new Map() };
         const runtime = runInNewContext(dispatcherSource + "\n({ scheduleAutoBoard, autoBoards })", {
           ...dispatcherRecovery,
           quotaWait: undefined, boardBudgetFailure: () => undefined, applicationUpdates: { installing: false }, closingProjects: new Set(),
@@ -1195,8 +1197,11 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
       activity?: { blocked?: { at: string; sequence: number } };
     })[],
   };
+  let slots: { kind: string; role: string; task: string }[] | undefined;
+  let executorRelease: { kind: string; id: string; releasedAt: number } | undefined;
   const watch = {
     board,
+    get runtime() { return slots && (executorRelease ? [...slots, executorRelease] : slots); },
     tabs: new Set([{ window: { isDestroyed: () => false, webContents: {} } }]),
     reviewerRuns: new Map(),
   };
@@ -1205,8 +1210,6 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
   const launches: string[] = [];
   const errors: string[] = [];
   let state: ReturnType<typeof readIterativeGoal> = { goalId, questions: [] };
-  let slots: { kind: string; role: string; task: string }[] = [];
-  let executorRelease: { kind: string; id: string; releasedAt: number } | undefined;
   let active = true;
   let automationPaused = false;
   const goalWork = new Map();
@@ -1217,7 +1220,7 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
     launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals, matchesQueuedExecutor,
     projectIdentity: (key: string) => key,
     agentSlots: {
-      entries: () => executorRelease ? [...slots, executorRelease] : slots,
+      entries: () => watch.runtime ?? [],
       available: () => !automationPaused,
       claim: () => () => {},
     },
@@ -1263,6 +1266,9 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
     while (runtime.autoBoards.get(watch)?.running) await wait(1);
     assert.deepEqual(errors, []);
   };
+  await tick();
+  assert.deepEqual(turns, [], "Wait for the first runtime snapshot before reporting free slots.");
+  slots = [];
   await tick();
   await tick();
   assert.deepEqual(launches, []);
@@ -3418,7 +3424,7 @@ test("only a background goal uses the longer board wait", async t => {
   assert.deepEqual(delays, [90_000, 300_000]);
 });
 
-test("send now steers the active manager with attachments and releases its executor wait", { timeout: 15_000 }, async t => {
+test("send-now-turn-ended leaves the active steering path unchanged", { timeout: 15_000 }, async t => {
   const f = fixture(t);
   await f.cli(["init"]);
   const { data: task } = await f.cli(["create"], plannedDraft({ title: "Running task" }));
@@ -3476,6 +3482,136 @@ test("send now steers the active manager with attachments and releases its execu
   assert.equal((await f.sendNow("Too late")).error.code, "CHAT_NOT_RUNNING");
   assert.equal(f.boardListeners.size, 0);
 });
+
+for (const outcome of ["ended", "late receipt", "late history", "quota", "rejected"] as const) {
+  test("send-now-turn-ended handles " + outcome, { timeout: 30_000 }, async t => {
+    const f = fixture(t);
+    await f.cli(["init"]);
+    const ready = Promise.withResolvers<void>();
+    const steered = Promise.withResolvers<void>();
+    const reject = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const earlier = "00000000-0000-4000-8000-000000000001";
+    const selected = "00000000-0000-4000-8000-000000000002";
+    const attachments = [file("selected.png", "image/png", "original bytes")];
+    const quoted = "Quote 1:\n```\nOriginal reference\n```";
+    const errors = {
+      ended: new CodexRpcRejection("No active turn."),
+      "late receipt": new Error("Provider disconnected."),
+      "late history": new Error("Provider disconnected."),
+      quota: new CodexQuotaExceeded("Quota exhausted."),
+      rejected: new CodexRpcRejection("Invalid input."),
+    };
+    let steeringCalls = 0;
+    let publishReceipt: () => void;
+    let activeSnapshot: ReturnType<typeof runtimeEntries> = [];
+    const run = f.run("Active turn", async (_act, _text, _images, _id, _context, _waiting, _signal, session) => {
+      const item = { id: selected, title: "", text: "Selected", type: "userMessage", status: "completed",
+        userMessage: { text: "Selected", files: [{ name: "selected.png" }] } } as RunActivity;
+      publishReceipt = () => {
+        session!.activity([item]);
+        session!.delivered(selected);
+      };
+      session!.enableNotifications(async prompt => {
+        steeringCalls++;
+        assert.equal(JSON.parse(prompt).latestUserMessage.quotedReferences, quoted);
+        steered.resolve();
+        await reject.promise;
+        if (outcome !== "late history") throw errors[outcome];
+      }, outcome !== "late history");
+      ready.resolve();
+      await finish.promise;
+      return { text: "Finished" };
+    });
+    try {
+      await ready.promise;
+      assert.equal((await f.queue("add", earlier, "Earlier", false, [])).ok, true);
+      assert.equal((await f.queue("add", selected, "Selected", false, attachments, undefined, quoted)).ok, true);
+      const send = f.sendNow("Selected", attachments, selected);
+      await steered.promise;
+      activeSnapshot = runtimeEntries(f.project);
+      assert.equal((await f.queue("list")).data.find((job: any) => job.id === selected).inFlight, true);
+      assert.equal((await f.sendNow("Selected", attachments, selected)).ok, false);
+      assert.equal(steeringCalls, 1);
+      reject.resolve();
+      if (outcome === "late history") finish.resolve();
+      const result = await send;
+      if (outcome === "ended") {
+        assert.equal(result.error.code, "CHAT_TURN_ENDED");
+        assert.equal((await f.sendNow("Selected", attachments, selected)).error.code, "CHAT_TURN_ENDED");
+        assert.equal(steeringCalls, 1);
+      } else if (outcome === "quota" || outcome === "rejected") {
+        assert.equal(result.error.code, outcome === "quota" ? "BOARD_QUEUE_QUOTA" : "CHAT_SEND_FAILED");
+      } else {
+        assert.equal(result.error.code, "CHAT_DELIVERY_PENDING");
+      }
+      if (outcome === "late receipt") {
+        assert.equal((await f.queue("list")).data.find((job: any) => job.id === selected).steerPending, true);
+        publishReceipt!();
+      }
+    } finally {
+      reject.resolve();
+      finish.resolve();
+      await run;
+    }
+    // The release event can reach the windows before the board watcher's runtime update.
+    if (outcome === "ended") f.agentSlots.entries = () => activeSnapshot;
+    const runNext = async (id: string, text: string, files: unknown[] = []) => {
+      let starts = 0;
+      const result = await f.run(text, async (_act, _prompt, _images, _id, _context, _waiting, _signal, session) => {
+        starts++;
+        session!.delivered(id);
+        return { text: "Delivered" };
+      }, files, false, id);
+      return { result, starts };
+    };
+    const jobs = (await f.queue("list")).data;
+    if (outcome === "late history") {
+      assert.equal(jobs.length, 2);
+      const saved = jobs.find((job: any) => job.id === selected);
+      assert.equal(saved.steerPending, true);
+      assert.equal(saved.draft, "Selected");
+      assert.equal(saved.quotedReferences, quoted);
+      assert.equal(saved.files.length, 1);
+      assert.equal(saved.files[0].name, attachments[0].name);
+      assert.equal(saved.files[0].type, attachments[0].type);
+      assert.deepEqual(new Uint8Array(saved.files[0].bytes), new Uint8Array(attachments[0].bytes));
+      for (const [id, draft, files] of [[earlier, "Earlier", []], [selected, "Selected", attachments]] as const) {
+        const attempt = await runNext(id, draft, [...files]);
+        assert.equal(attempt.result.error.code, "BOARD_QUEUE_CHANGED");
+        assert.equal(attempt.starts, 0);
+      }
+      saveManagerHistory(f.project, Date.now(), randomUUID(), {
+        lane: "chat", items: [], message: { text: "Selected", clientId: selected, files: [{ name: "selected.png" }] },
+      });
+    } else if (outcome === "ended") {
+      assert.deepEqual(jobs.map((job: any) => job.id), [selected, earlier]);
+      assert.equal(jobs[0].inFlight, false);
+      assert.equal((await runNext(earlier, "Earlier")).starts, 0);
+      const next = await runNext(selected, "Selected", attachments);
+      assert.equal(next.result.ok, true, next.result.error?.message);
+      assert.equal(next.starts, 1, next.result.data?.error);
+    } else if (outcome === "quota" || outcome === "rejected") {
+      assert.deepEqual(jobs.map((job: any) => job.id), [earlier, selected]);
+      assert.equal(Boolean(jobs[1].failed), outcome === "rejected");
+      assert.equal(Boolean(jobs[1].steerPending), false);
+    }
+    const next = await runNext(earlier, "Earlier");
+    assert.equal(next.result.ok, true, next.result.error?.message);
+    assert.equal(next.starts, 1, next.result.data?.error);
+    if (outcome === "ended" || outcome.startsWith("late")) {
+      assert.equal((await runNext(selected, "Selected", attachments)).starts, 0);
+      const history = (await f.history()).data.turns;
+      const delivered = history.flatMap((turn: any) => [
+        ...turn.messages.filter((message: any) => message.clientId === selected),
+        ...turn.items.filter((item: any) => item.id === selected && item.userMessage),
+      ]);
+      assert.equal(delivered.length, 1);
+    }
+    assert.equal(steeringCalls, 1);
+    assert.equal(f.boardListeners.size, 0);
+  });
+}
 
 test("manager reads Git information without modifying the repository", async t => {
   const f = fixture(t);
@@ -4626,11 +4762,13 @@ test("orchestrator preserves selected attachments, restores blocked drafts, and 
     assert.equal((await act("task_block", { id, revision: draft.revision, reason: "No layout", condition: "Get layout" })).data.status, "blocked");
     return { text: "Заблокирована." };
   });
-  const unblocked = await f.run("Макет готов, разблокируй", async act => {
+  const unblocked = await f.run(`Разблокируй ${id}.`, async act => {
     const result = await act("task_unblock", { id, revision: blocked.data.changes[0].revision, reason: "Layout is ready" });
+    assert.equal(result.ok, true, JSON.stringify(result.error));
     assert.equal(result.data.status, "draft");
     return { text: "Черновик разблокирован." };
   });
+  assert.equal(unblocked.ok, true, JSON.stringify(unblocked.error));
   assert.equal(unblocked.data.changes[0].status, "draft");
   const draft = (await f.cli(["show", id])).data;
   assert.equal(draft.blocked, undefined);
@@ -4827,6 +4965,8 @@ test("automatic goal recovery consumes only a confirmed close interruption", { t
   f.recoverGoal(continueGoal);
   assert.equal(launches, 0, "Provider quota is exhausted.");
   f.setQuotaPaused(false);
+  // The first local settings read fails before the provider receives a request.
+  f.busyDecisions.set("settings", 1);
   const runtime = registerRuntime(f.project, { kind: "task", task: "manager:context" });
   assert.ok(runtime);
   try {
@@ -4837,7 +4977,8 @@ test("automatic goal recovery consumes only a confirmed close interruption", { t
     runtime();
   }
   for (let attempt = 0; attempt < 100 && attempts === 0; attempt++) await wait(20);
-  assert.equal(attempts, 1);
+  assert.equal(f.busyDecisions.get("settings"), 0);
+  assert.equal(attempts, 1, "Recovery retries local contention before dispatching once.");
   for (let attempt = 0; attempt < 100 && runtimeEntries(f.project).length; attempt++) await wait(20);
   assert.equal(runtimeEntries(f.project).length, 0);
   assert.equal(launches, 0);

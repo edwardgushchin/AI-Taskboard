@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { legacyDraftTurn } from "./legacy-draft-discussion.ts";
+import { legacyDraftTurn, recoveringLegacyDraftTurn, resumeLegacyDraft } from "./legacy-draft-discussion.ts";
 import { beginBoardOperation } from "../desktop/board-worklog.ts";
 import { recoverStageJournal } from "../desktop/stage-run-recovery.ts";
 import { legacyWorklogPath, migrateWorklog, readProjectWorklog } from "./worklog-migration.ts";
@@ -18,7 +18,7 @@ import { acceptanceWaitUnchanged, applyAcceptance, cleanAcceptedTask, inspectRev
 import { restoreSavedChanges } from "./saved-changes.ts";
 import {
   addAttachment, addChatMessage, archiveCancelled, archiveDiagnostics, createWithAttachments, isArchived, reactivateArchivedTask, readAttachment, readTask, restoreReplyImages, sweepArchives,
-  setAttachmentCover, upgradeTagCatalog,
+  saveArchivedUsage, setAttachmentCover, upgradeTagCatalog,
 } from "./archive.ts";
 import { boardAgentRoles, boardReviewMode, taskReviewMode, taskReviewModeVersion, hexTagColor, hasDraftConfirmation, invalidateDraftDiscussion, member, number, object, reasoningEffortPattern, record, registerTags, registerTaskTags, requireRevision, requireState, reviewModes, scheduleTimePattern, strings, tagKey, taskIdPattern, TaskboardError, text, usesIndependentReviewer, validAgentLimitOverrides } from "./model.ts";
 import { activeManagerGoal } from "./manager-goal.ts";
@@ -32,7 +32,7 @@ import { discoverRepository, invokeGit, resolveCommit, scheduleGitMaintenance, u
 import { boardGitInfo, changeRepository, createGitHubMilestone, deleteGitHubMilestone, githubMilestones, githubRepository, inspectRepository, manageRepositoryBranches, publishRepository, pushRepositoryBranch, readGitHub, repositoryRefs, setGitHubMilestoneDueDate, updateGitHubMilestone } from "./repository.ts";
 import { previewSubmission, previewTask, submitTask } from "./submission.ts";
 import { boardActor, changeTask, createTask, managerTagReviewId, recordRunLog } from "./tasks.ts";
-import { recordTokenUsage, taskMetrics } from "./token-usage.ts";
+import { recordTokenUsage, recordTokenUsageInput, taskMetrics } from "./token-usage.ts";
 import type { ReviewDecisionTiming } from "./token-usage.ts";
 import { projectUsage } from "./project-usage.ts";
 import { managerUsage } from "./manager-usage.ts";
@@ -67,7 +67,7 @@ const help = [
   "          review-artifact TASK-ID --stdin (revision, source, sha256 and optional offset)",
   "          review-queue (Git status and submission time for tasks in review)",
   "          attachment cover TASK-ID --stdin (file and revision)",
-  "          token-usage TASK-ID --stdin (id, sequence and records with threadId, turnId, model and token breakdown)",
+  "          token-usage TASK-ID --stdin (one usage report or an ordered batch in reports)",
   "          metrics [TASK-ID] (cycle time, submissions, returns, and known token usage)",
   "          project-usage (all available project token usage, including archived tasks and manager)",
   "          manager-usage (known board manager token usage) or manager-usage --stdin (record a run snapshot)",
@@ -127,6 +127,10 @@ function isMergeRepair(task: Task) {
 }
 
 function compactTask(task: Task) {
+  let draftDiscussion = task.status === "draft" ? task.draftDiscussion : undefined;
+  if (draftDiscussion?.phase === "recovering" && !draftDiscussion.legacyTurn && recoveringLegacyDraftTurn(task)) {
+    draftDiscussion = { ...draftDiscussion, legacyTurn: true, reason: "unconfirmed" };
+  }
   const ownerNoticeHistory = taskNoticeHistory(task);
   const { id, title, description, status, revision, tags, priority, attachments, coverAttachment, codexThreadId,
     createdAt, updatedAt, blocked, subtasks, goalThreadId, managerGoalId, summary, nextStep, dependencies, milestone, workingDirectory, schedule, origin, launchRequested } = task;
@@ -141,7 +145,7 @@ function compactTask(task: Task) {
     awaitingAnswer: task.awaitingAnswer, draftConfirmed: task.draftConfirmed, reviewReturn: task.reviewReturn,
     questionAudience: taskQuestionAudience(task),
     ...(ownerNoticeHistory.length ? { ownerNoticeHistory } : {}),
-    draftDiscussion: status === "draft" ? task.draftDiscussion : undefined, historyLength: task.history.length,
+    draftDiscussion, historyLength: task.history.length,
     pendingLimitChat: task.pendingLimitChat,
     activity: taskActivity(task),
     expertWorkPlanned: Boolean(task.expertTeam?.work?.lead || task.expertStage),
@@ -585,7 +589,7 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
         ...snapshotBoard(store, compact, cards),
         managerSettingsSequence: store.index.managerSettings?.events.at(-1)?.sequence ?? 0,
       };
-    });
+    }, refreshRuntime ? 0 : 15_000);
     if (previousRepository !== location.repository) observeGit();
     if (Date.now() >= nextCleanup) {
       try { for (const id of maintainBoard(location)) cleanedTasks.add(id); }
@@ -599,7 +603,7 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
     const cardUsageStamp = compact ? sha256(Buffer.from(JSON.stringify([
       board.settings.name,
       board.tasks.map(({ id }) => [id, cards.get(id)?.usageVersion]),
-      board.archived.map(({ id, path, archivedAt }) => [id, path, archivedAt]),
+      board.archived.map(({ id, path, archivedAt, usageVersion }) => [id, path, archivedAt, usageVersion]),
     ]))) : undefined;
     return { ok: true, data: { ...board, gitInfo, cleanedTasks: [...cleanedTasks], cardUsageStamp, worklogMigrationIssue } };
   };
@@ -620,6 +624,7 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
     if (refreshTimer) clearTimeout(refreshTimer);
     refreshTimer = undefined;
     if (gitWork.signal.aborted) return;
+    refreshRuntime?.();
     let current: string;
     try {
       current = JSON.stringify(read(refreshGit));
@@ -634,7 +639,6 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
       publish(current);
       previous = current;
     }
-    refreshRuntime?.();
   };
   const schedule = (gitEvent: boolean) => {
     gitChanged ||= gitEvent;
@@ -677,7 +681,12 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
   };
   try {
     observeGit();
-    if (!preparing) read(true);
+    if (!preparing) {
+      try { read(true); }
+      catch (error) {
+        if (!refreshRuntime || !(error instanceof TaskboardError && error.code === "BOARD_BUSY")) throw error;
+      }
+    }
     await refreshGitInfo();
     observe(location.directory, name => name === "board.json" || Boolean(refreshRuntime && name === "runtime.json"));
     observe(join(location.directory, "tasks"), name => /^T-[0-9]{4,}\.json$/.test(name));
@@ -1085,7 +1094,7 @@ function run(
   if (command === "restore-changes") return restoreSavedChanges(store, readTask(store, id), input);
   const tagsOnly = command === "update" && input.tags !== undefined && Object.keys(input).every(key =>
     ["tags", "exactTags", "revision", "actor", "note", "preserveStatus", "managerRequestId"].includes(key));
-  const task = tagsOnly || command === "return-to-draft" ? readTask(store, id) : store.card(id);
+  const task = tagsOnly || command === "return-to-draft" || command === "token-usage" ? readTask(store, id) : store.card(id);
   let decisionTiming: ReviewDecisionTiming | undefined;
   const withOwnerQuestion = (card: Task) => {
     if (input.ownerQuestion === undefined) return card;
@@ -1225,9 +1234,12 @@ function run(
     }
   }
   if (command === "token-usage") {
-    const recorded = recordTokenUsage(task, input);
-    if (recorded !== task) store.save(recorded);
-    return filters.compact ? taskReceipt(recorded) : recorded;
+    const recorded = recordTokenUsageInput(task, input);
+    if (recorded !== task) {
+      if (isArchived(store, id)) saveArchivedUsage(store, recorded);
+      else store.save(recorded);
+    }
+    return filters.compact ? { ...taskReceipt(recorded), usageChanged: recorded !== task } : recorded;
   }
   if (command === "submit") {
     const submitted = submitTask(store, task, input);
@@ -1320,6 +1332,9 @@ function run(
         managerReply,
         inputSnapshot: true as const,
       };
+      if (discussion.replayInput) {
+        return store.save({ ...task, draftDiscussion: { ...discussion, request } });
+      }
       const snapshot = object(input.snapshot);
       if (typeof snapshot.prompt !== "string" || !snapshot.prompt.trim()) {
         throw new TaskboardError("INVALID_INPUT", "Supply the original draft discussion prompt.");
@@ -1343,20 +1358,49 @@ function run(
     if (isManual(store.index.settings) || task.status !== "draft" || task.closedAt || !(canStart || canRecover || canFinish)) {
       throw new TaskboardError("CHAT_CHANGED", "The draft discussion is no longer in this state.");
     }
+    if (input.unsentClientId !== undefined && (input.phase !== "queued" || discussion?.phase !== "running" ||
+        !discussion.request || discussion.request.clientId !== input.unsentClientId || discussion.request.turnId)) {
+      throw new TaskboardError("CHAT_CHANGED", "The draft discussion request changed.");
+    }
     let draftDiscussion: Task["draftDiscussion"];
     const readOnlyReplay = discussion?.readOnlyReplay;
     const timeoutReplay = discussion?.timeoutReplay;
+    const replayInput = discussion?.replayInput;
+    if (input.crashedTurnId !== undefined) {
+      const request = discussion?.phase === "recovering" ? discussion.request : undefined;
+      if (input.phase !== "queued" || !request?.turnId || request.turnId !== input.crashedTurnId) {
+        throw new TaskboardError("CHAT_CHANGED", "The interrupted draft turn changed.");
+      }
+      const start = task.history.findLastIndex(event => event.action === "draft-discussion-running");
+      const sentMail = task.history.slice(start + 1).filter(event => event.expertMessage?.from === task.id);
+      if (start >= 0 && sentMail.some(event => event.messageKind === "question" && event.expertMessage?.to === "manager")) {
+        // The durable question takes precedence over the missing assistant reply.
+        const nextReply = managerReply !== request.managerReply;
+        return store.save(record({ ...task, draftConfirmed: false, awaitingAnswer: true,
+          draftManagerReplyThrough: request.managerReply ?? task.draftManagerReplyThrough,
+          draftDiscussion: nextReply ? { phase: "queued", managerReply } : undefined,
+        }, "draft-discussion-" + (nextReply ? "queued" : "completed"), "agent"));
+      }
+      const sameBrief = task.revision === request.revision + 1 && managerReply === request.managerReply;
+      draftDiscussion = { phase: "queued", managerReply,
+        readOnlyReplay: readOnlyReplay || (sentMail.length > 0 || start < 0 ? true : undefined),
+        replayInput: sameBrief && request.inputSnapshot ? replayInput ?? {
+          clientId: request.clientId, model: request.model, effort: request.effort,
+        } : undefined,
+      };
+      return store.save(record({ ...task, draftConfirmed: false, draftDiscussion }, "draft-discussion-queued", "agent"));
+    }
     if (input.phase === "recovering" || input.phase === "failed") {
       const reason = text(input.reason, "reason", true).slice(0, 1500);
       const legacy = input.phase === "recovering" && phase === "failed" && reason === "unlinked" &&
         !readOnlyReplay && legacyDraftTurn(task);
       draftDiscussion = input.phase === "recovering" ? {
-        phase: "recovering", reason: legacy ? "unconfirmed" : reason, managerReply, readOnlyReplay, timeoutReplay,
+        phase: "recovering", reason: legacy ? "unconfirmed" : reason, managerReply, readOnlyReplay, replayInput, timeoutReplay,
         request: discussion?.phase === "running" ? discussion.request : undefined,
         ...(legacy ? { legacyTurn: true } : {}),
-      } : { phase: "failed", reason, managerReply, readOnlyReplay, timeoutReplay };
+      } : { phase: "failed", reason, managerReply, readOnlyReplay, replayInput, timeoutReplay };
     } else if (input.phase === "running") {
-      draftDiscussion = { phase: "running", managerReply, readOnlyReplay,
+      draftDiscussion = { phase: "running", managerReply, readOnlyReplay, replayInput,
         timeoutReplay: phase === "failed" ? undefined : timeoutReplay,
         ...(input.checkpoints === true ? { checkpoints: true } : {}) };
     } else if (input.phase === "queued") {
@@ -1373,13 +1417,17 @@ function run(
           throw new TaskboardError("CHAT_CHANGED", "The draft changed or already used its automatic retry.");
         }
       }
-      const legacy = input.legacyTurnId !== undefined && discussion?.phase === "recovering" && discussion.legacyTurn
-        ? legacyDraftTurn(task) : undefined;
-      if (input.legacyTurnId !== undefined &&
-          (!legacy?.terminal || legacy.turnId !== input.legacyTurnId || managerReply !== undefined)) {
-        throw new TaskboardError("CHAT_CHANGED", "The legacy draft turn is no longer eligible for read-only replay.");
+      if (input.legacyTurnId !== undefined) {
+        const legacy = recoveringLegacyDraftTurn(task);
+        if (!legacy || legacy.turnId !== input.legacyTurnId ||
+            (input.completedLegacyThreadId !== undefined
+              ? !legacy.revised || input.completedLegacyThreadId !== legacy.threadId
+              : !legacy.terminal || !legacy.first)) {
+          throw new TaskboardError("CHAT_CHANGED", "The legacy draft turn is no longer eligible for read-only replay.");
+        }
+        return store.save(resumeLegacyDraft(task, legacy.first));
       }
-      draftDiscussion = { phase: "queued", managerReply, readOnlyReplay: legacy ? true : readOnlyReplay,
+      draftDiscussion = { phase: "queued", managerReply, replayInput, readOnlyReplay,
         timeoutReplay: input.timeoutRequestId !== undefined ? true : timeoutReplay };
     }
     return store.save(record({ ...task, draftDiscussion, draftConfirmed: false }, "draft-discussion-" + input.phase, "agent"));
@@ -1489,6 +1537,7 @@ function run(
     const cwd = task.git?.worktree ?? task.workingDirectory;
     const pending = {
       revision: updated.revision,
+      manualStart: true as const,
       restart: cwd && task.codexThreadId ? { cwd, threadId: task.codexThreadId } : undefined,
       earlyLaunch: cwd && !task.codexThreadId ? { cwd } : undefined,
     };
@@ -1533,6 +1582,7 @@ function startTask(location: BoardLocation, id: string, input: Record<string, un
     if (retry && !cwd) throw new TaskboardError("CORRUPT_STORAGE", "The executor has no assigned directory.");
     const pending = {
       revision: task.revision,
+      manualStart: true as const,
       earlyLaunch: !task.codexThreadId && cwd ? { cwd } : undefined,
       manualRetry: retry && cwd ? { cwd, threadId: task.codexThreadId } : undefined,
     };
@@ -1542,7 +1592,10 @@ function startTask(location: BoardLocation, id: string, input: Record<string, un
   } : launchSlot ? (task: Task) => {
     const cwd = task.git?.worktree ?? task.workingDirectory;
     if (!cwd) throw new TaskboardError("CORRUPT_STORAGE", "The executor has no assigned directory.");
-    queueEarlyExecutor(location.root, task, launchSlot, cwd, input.autoMode === true || undefined);
+    queueEarlyExecutor(location.root, task, launchSlot, cwd, {
+      automaticContinuation: input.autoMode === true || undefined,
+      manualStart: input.actor === "user" && input.autoMode !== true && !input.scheduled || undefined,
+    });
   } : undefined;
   const reply = <T extends { task: Task }>(store: BoardStore, started: T) => {
     if (!compact) return started;
@@ -1595,6 +1648,9 @@ function startTask(location: BoardLocation, id: string, input: Record<string, un
         }
       }
       checkAutomaticStart(store, task);
+      if (queued?.reviewReturn && input.autoMode !== true && input.autoQueueRevision !== undefined) {
+        requireAutoQueue(store.index.settings, id, input.autoQueueRevision);
+      }
       if ((input.scheduled === true || input.autoMode === true) && task.schedule?.paused) {
         throw new TaskboardError("INVALID_TRANSITION", "The recurring schedule is paused.");
       }
@@ -1993,6 +2049,7 @@ async function watchInWorker(port: NonNullable<typeof parentPort>, project: stri
         console.warn("Could not read board runtime.", project, error);
       }
     };
+    refreshRuntime();
     await watchBoard(location, true, snapshot => publish({ snapshot }), runGit, refreshRuntime, preparing);
   } catch (error) {
     const snapshot = JSON.stringify({ ok: false, error: describe(error) });

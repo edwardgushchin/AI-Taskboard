@@ -816,6 +816,99 @@ test("manual boards move tasks without draft discussion", t => {
   assert.equal(moved.draftDiscussion, undefined);
 });
 
+test("a draft reply survives a brief change and a manager decision preserves the owner question", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const chat = { model: "fixture", effort: "low" };
+  const draft = cli(root, ["create"], { title: "Reactor sizes" });
+  const id = draft.id;
+  const user = cli(root, ["chat", id], { ...chat, text: "Use the documented reactor sizes." });
+  const revised = cli(root, ["update", id], { revision: user.revision, description: "Use the new size matrix." });
+  const question = cli(root, ["expert-message", id], {
+    actor: "agent", to: "manager", kind: "question", text: "Which matrix version applies?",
+  });
+  const decision = cli(root, ["expert-message", id], {
+    actor: "manager", to: id, kind: "decision", replyTo: question.sequence, text: "Use the current matrix.",
+  });
+
+  const originalTime = "2026-12-01T12:41:18.055Z";
+  const reply = {
+    ...chat,
+    actor: "agent",
+    revision: user.revision,
+    replyTo: user.history.length - 1,
+    text: "Updated the sizes. Which limit should apply in overdrive?",
+    at: originalTime,
+    awaitingAnswer: true,
+    awaitingOwnerAnswer: true,
+    dialogueAudience: "owner",
+  };
+  const saved = cli(root, ["chat", id], reply);
+  assert.equal(saved.revision, revised.revision + 1);
+  assert.equal(saved.draftDiscussion.managerReply, decision.sequence);
+  assert.equal(saved.history.at(-1).at, originalTime);
+  assert.equal(saved.history.at(-1).ownerQuestion, true);
+  cli(root, ["chat", id], reply, "CHAT_CHANGED");
+
+  const running = cli(root, ["draft-discussion", id], { phase: "running", revision: saved.revision });
+  const outcome = cli(root, ["chat", id], {
+    ...chat,
+    actor: "agent",
+    draftDiscussion: true,
+    revision: running.revision,
+    managerReply: decision.sequence,
+    text: "The latest size matrix applies.",
+    dialogueAudience: "owner",
+    awaitingAnswer: false,
+    awaitingOwnerAnswer: false,
+  });
+  assert.equal(outcome.history.at(-1).text, "The latest size matrix applies.");
+  assert.equal(outcome.history.at(-1).ownerQuestion, undefined);
+  assert.equal(outcome.awaitingOwnerAnswer, true);
+  assert.equal(outcome.draftConfirmed, false);
+  assert.equal(outcome.draftDiscussion, undefined);
+  cli(root, ["approve", id], { revision: outcome.revision }, "TASK_AWAITING_ANSWER");
+});
+
+test("a manager decision arriving during initial draft review is explained before readiness", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const draft = cli(root, ["create"], { title: "Reactor sizes" });
+  const id = draft.id;
+  const run = cli(root, ["draft-discussion", id], { phase: "running", revision: draft.revision });
+  const question = cli(root, ["expert-message", id], {
+    actor: "agent", to: "manager", kind: "question", text: "Which matrix version applies?",
+  });
+  const decision = cli(root, ["expert-message", id], {
+    actor: "manager", to: id, kind: "decision", replyTo: question.sequence, text: "Use the current matrix.",
+  });
+  const result = {
+    model: "fixture",
+    effort: "low",
+    actor: "agent",
+    draftDiscussion: true,
+    awaitingAnswer: false,
+    awaitingOwnerAnswer: false,
+    dialogueAudience: "owner",
+  };
+  const queued: Task = cli(root, ["chat", id], { ...result, revision: run.revision, text: "Ready for approval." });
+  assert.equal(queued.history.some(event => event.text === "Ready for approval."), false);
+  assert.equal(queued.draftDiscussion?.managerReply, decision.sequence);
+  cli(root, ["approve", id], { revision: queued.revision }, "TASK_AWAITING_ANSWER");
+
+  const handoff = cli(root, ["draft-discussion", id], { phase: "running", revision: queued.revision });
+  const explained = cli(root, ["chat", id], {
+    ...result,
+    revision: handoff.revision,
+    managerReply: decision.sequence,
+    text: "The latest size matrix applies. The draft is ready for approval.",
+  });
+  assert.equal(explained.status, "draft");
+  assert.equal(explained.draftConfirmed, true);
+  assert.equal(explained.draftManagerReplyThrough, decision.sequence);
+  assert.equal(cli(root, ["approve", id], { revision: explained.revision }).status, "ready");
+});
+
 test("legacy draft confirmation survives metadata edits and expires on a brief change", t => {
   const root = fixture(t);
   cli(root, ["init"]);
@@ -908,10 +1001,12 @@ test("a neutral dialogue preserves confirmation only for the unchanged draft", t
     assert.equal(returned.draftConfirmed, true);
     const newRequest = send("Use XLSX instead of CSV.");
     const edited = cli(root, ["update", id], { revision: newRequest.revision, description: "Export as XLSX." });
-    neutral(newRequest, newRequest.revision, "REVISION_CONFLICT");
-    const afterEdit = neutral(newRequest, edited.revision);
+    neutral(newRequest, edited.revision + 1, "REVISION_CONFLICT");
+    const afterEdit = neutral(newRequest);
+    assert.equal(afterEdit.history.at(-1).text, "You're welcome.");
     assert.equal(afterEdit.draftConfirmed, false);
     assert.equal(afterEdit.draftDiscussion?.phase, "queued");
+    neutral(newRequest, edited.revision, "CHAT_CHANGED");
     cli(root, ["approve", id], { revision: afterEdit.revision }, "DRAFT_DISCUSSION_REQUIRED");
   }
 });

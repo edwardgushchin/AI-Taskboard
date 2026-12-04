@@ -5,7 +5,8 @@ import {
   renameSync, rmSync, statSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { copyFile } from "node:fs/promises";
+import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { discoverRepository, excludeBoard, git } from "./git.ts";
 import type { Repository } from "./git.ts";
@@ -190,6 +191,8 @@ function acquireSqliteLock(lockPath: string, timeoutMs: 0 | 15_000) {
     lock.exec("PRAGMA busy_timeout=" + timeoutMs);
     const waiting = performance.now();
     try {
+      // This database holds only the interprocess lock. A disk journal would notify directory watchers on every read.
+      lock.exec("PRAGMA journal_mode=MEMORY");
       lock.exec("BEGIN IMMEDIATE");
     } catch (error) {
       const code = (error as { errcode?: number }).errcode;
@@ -340,6 +343,7 @@ function readIndex(path: string): BoardIndex {
         !["archive/" + id + ".json.gz", "archive/" + id + ".zip"].includes(String(entry.path)) ||
         typeof entry.title !== "string" || !["done", "cancelled"].includes(String(entry.status)) ||
         typeof entry.closedAt !== "string" || typeof entry.archivedAt !== "string" ||
+        (entry.usageVersion !== undefined && (!Number.isSafeInteger(entry.usageVersion) || Number(entry.usageVersion) < 1)) ||
         (entry.updatedAt !== undefined && typeof entry.updatedAt !== "string") ||
         (entry.tags !== undefined && !isTagList(entry.tags))) {
       throw new TaskboardError("CORRUPT_STORAGE", "Invalid archive link in the board index.", { id });
@@ -503,6 +507,39 @@ function missingTaskFile(id: string) {
   return new TaskboardError("CORRUPT_STORAGE", "The index points to a missing task file.", { id });
 }
 
+export async function readDraftReplayInput(location: BoardLocation, id: string, clientId: string, scratch: () => Promise<string>) {
+  if (!taskIdPattern.test(id)) throw new TaskboardError("INVALID_INPUT", "Invalid draft discussion card.");
+  const root = join(location.directory, "draft-discussion-inputs");
+  const path = join(root, id);
+  directory(root);
+  directory(path);
+  const saved = readJson(join(path, "request.json")) as {
+    clientId: string; prompt: string; files: { source: string; file: string }[]; images: string[];
+  };
+  if (saved.clientId !== clientId) throw new TaskboardError("CHAT_CHANGED", "The saved draft input changed.");
+  if (!saved.files.length && !saved.images.length) return { prompt: saved.prompt, images: [] as string[] };
+  const destination = await scratch();
+  const files = new Map<string, string>();
+  for (const [i, { source, file }] of saved.files.entries()) {
+    const copy = join(path, "attachment-" + i);
+    if (file !== "attachment-" + i || !requireRegular(copy)) throw new Error("Invalid saved draft attachment.");
+    const ext = extname(source);
+    const restored = join(destination, file + (/^\.[a-z0-9]{1,10}$/i.test(ext) ? ext : ""));
+    await copyFile(copy, restored);
+    files.set(source, restored);
+  }
+  const attachmentPath = (source: string) => {
+    const copy = files.get(source);
+    if (!copy) throw new Error("Missing saved draft attachment.");
+    return copy;
+  };
+  const prompt = JSON.parse(saved.prompt);
+  for (const attachment of prompt.attachments ?? []) {
+    if (attachment.path) attachment.path = attachmentPath(attachment.path);
+  }
+  return { prompt: JSON.stringify(prompt), images: saved.images.map(attachmentPath) };
+}
+
 export class BoardStore {
   location: BoardLocation;
   index: BoardIndex;
@@ -572,6 +609,11 @@ export class BoardStore {
     return join(this.subdirectory("tasks"), id + ".json");
   }
 
+  archivedUsagePath(id: string, version: number): string {
+    if (!taskIdPattern.test(id)) throw new TaskboardError("TASK_NOT_FOUND", "Invalid task ID.");
+    return join(this.subdirectory("archive"), id + ".usage-" + (version % 2) + ".json");
+  }
+
   private readCardFile(id: string, path = this.cardPath(id)): Task {
     return validateCard(readJson(path), id);
   }
@@ -602,7 +644,7 @@ export class BoardStore {
   save(task: Task): Task {
     writeJson(join(this.subdirectory("tasks"), task.id + ".json"), task);
     const discussion = task.draftDiscussion;
-    const retainsInput = (discussion?.phase === "running" || discussion?.phase === "recovering") &&
+    const retainsInput = discussion?.replayInput || (discussion?.phase === "running" || discussion?.phase === "recovering") &&
       discussion.request?.inputSnapshot;
     const inputs = join(this.location.directory, "draft-discussion-inputs");
     if (!retainsInput) {

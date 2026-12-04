@@ -264,7 +264,7 @@ test("task discussion streams task usage before success, provider failure, or a 
   for (const outcome of [
     "ok", "unknown", "failed", "closed", "storage-failed", "review", "review-resume", "review-storage-failed", "review-malformed",
     "review-recovered", "quota-failed", "quota-interrupted", "quota-resume",
-    "stop-active", "stop-finished", "stop-race", "stop-no-ack",
+    "stop-active", "stop-finished", "stop-race", "stop-no-ack", "draft-checkpoint",
   ]) {
     const reports: TokenUsageReport[] = [];
     const runtime = runInNewContext(stripTypeScriptTypes(source) + "\n({ replyToTask, reviewWithCodex })", {
@@ -337,6 +337,20 @@ test("task discussion streams task usage before success, provider failure, or a 
       }
       assert.equal(activeRunSummary().total, 0);
       assert.ok(counts.includes(1));
+      continue;
+    }
+    if (outcome === "draft-checkpoint") {
+      const events: string[] = [];
+      const stopBeforeSend = new Error("Draft paused before dispatch");
+      await assert.rejects(runtime.replyToTask("profile", folder, { model: "selected", effort: "low" }, "Prompt", [],
+        () => {}, async () => ({ ok: true }), folder, 1024, undefined, undefined, undefined, undefined, undefined,
+        "initial", false, false, true, () => { events.push("beforeStart"); throw stopBeforeSend; }, undefined, {
+          async prepare() { events.push("prepared"); },
+          async accepted() { assert.fail("The paused draft must not start"); },
+          settled() {},
+        }), error => error === stopBeforeSend);
+      assert.deepEqual(events, ["prepared", "beforeStart"]);
+      assert.equal(activeRunSummary().total, 0);
       continue;
     }
     const discussionThread = outcome.startsWith("quota") ? {

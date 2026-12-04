@@ -307,6 +307,17 @@ export function taskUsageByModel(usage: TaskUsageSource) {
   return totalTokenUsage(selectTaskUsage(usage).map(entry => entry.record));
 }
 
+export const maxTokenUsageBatch = 16;
+
+export function recordTokenUsageInput(task: Task, input: Record<string, unknown>): Task {
+  if ("id" in input || !("reports" in input)) return recordTokenUsage(task, input);
+  if (!Array.isArray(input.reports) || !input.reports.length || input.reports.length > maxTokenUsageBatch) {
+    throw new TaskboardError("INVALID_INPUT", `Supply between 1 and ${maxTokenUsageBatch} token usage reports.`);
+  }
+  for (const report of input.reports) task = recordTokenUsage(task, object(report));
+  return task;
+}
+
 export function recordTokenUsage(task: Task, input: Record<string, unknown>): Task {
   const report = parseUsageReport(input);
   if (report.reviewTiming) {

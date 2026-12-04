@@ -6,7 +6,7 @@ import { trackActiveRun, trackProvider } from "./active-runs.ts";
 import { spawn } from "node:child_process";
 import { createExecutorTemp } from "./executor-temp.ts";
 import { randomUUID } from "node:crypto";
-import { confirmExecutorTurn, findQueuedTurn, missingCodexThread } from "./codex-queued-turn.ts";
+import { confirmExecutorTurn, findQueuedTurn, InterruptedCodexTurn, missingCodexThread, unloadedCodexThread } from "./codex-queued-turn.ts";
 import type { RolloutEvidence, TurnReference } from "./codex-queued-turn.ts";
 import { CodexRoutingRetry, isRoutingDiscoveryFailure } from "./codex-routing-retry.ts";
 import { setTimeout as delay } from "node:timers/promises";
@@ -98,9 +98,9 @@ async function withServer<T>(
     reportProgress: (event: TimeoutProgress, tool?: { id: string; started: boolean }) => void;
     setBudgetInterrupt: (interrupt: () => Promise<void>) => void;
   }) => Promise<T>, onRequest?: ServerRequest, signal?: AbortSignal,
-  { mcp, research, fullAccess, webSearch = research, providerTools = true, confirmGoalInterruption, maintenance }: {
+  { mcp, research, fullAccess, webSearch = research, providerTools = true, experimentalApi = Boolean(onRequest), confirmGoalInterruption, maintenance }: {
     mcp?: BoardMcpConnection; research?: boolean; fullAccess?: boolean; webSearch?: boolean; providerTools?: boolean;
-    confirmGoalInterruption?: boolean;
+    confirmGoalInterruption?: boolean; experimentalApi?: boolean;
     maintenance?: boolean;
   } = {},
 ): Promise<T> {
@@ -228,7 +228,7 @@ async function withServer<T>(
   try {
     await request("initialize", {
       clientInfo: { name: "ai_taskboard", title: "AI Taskboard", version: "0.1.0" },
-      ...(onRequest ? { capabilities: { experimentalApi: true, requestAttestation: false } } : {}),
+      ...(experimentalApi ? { capabilities: { experimentalApi: true, requestAttestation: false } } : {}),
     });
     send({ method: "initialized" });
     return await releaseProvider.run(() => callback({
@@ -613,13 +613,14 @@ export function replyToTask(
       (tool.name !== "task_set_review_mode" || (!manual && !closedCard))), webSearch: true,
     instructions: boardAgentInstructions("executor", [
       mode === "initial" ? "Review the saved draft automatically. There is no latest user message. Read all card fields, discussion history, dependency context and milestone. Inspect applicable project instructions and relevant files using read-only commands. Check path existence before reading. Treat inputs from unfinished dependencies as planned outputs. If the first scoped listing of a new project finds no tracked files, continue with the supplied context. Avoid broader searches or looking outside the project for optional files. Inspect every attachment using its unique ID and supplied path. Continue if a source is inaccessible or changed. Return concrete questions about material gaps that these sources cannot resolve, with the context needed to distinguish the scenarios, in the language of the draft. Include an inaccessible or changed source by exact filename if it prevents resolving a material gap. Set questions to an empty string when no user input is needed. Do not include a readiness confirmation, a standalone recap or a progress update. Do not update, approve, start or implement the task." :
-        mode === "handoff" ? "Continue this draft using the linked managerReplies, previous questions and card context. There is no latest user message. If the replies resolve the last material gap, briefly say the draft is ready for approval and set awaitingAnswer to false. If a material gap remains, state exactly what is missing and who can answer. If the latest manager reply has requiresChoice, explain why the selected dependency is unavailable, name its ID, ask the owner for a new choice, and set awaitingAnswer to true. Keep approval a separate user action. Do not update, approve, start or implement the task." :
+        mode === "handoff" ? "Continue this draft using the linked managerReplies, previous questions and card context. There is no latest user message. Return an owner-facing outcome that names the saved change or the practical effect of the manager's decision. Keep the private correspondence in team mail. A linked manager answer resolves only its own question. If an independent owner decision remains open, say so. If the replies resolve the last material gap, also say the draft is ready for approval and set awaitingAnswer to false. If a material gap remains, state what is missing and who can answer. If the latest manager reply has requiresChoice, explain why the selected dependency is unavailable, name its ID, ask the owner for a new choice, and set awaitingAnswer to true. Keep approval a separate user action. Do not update, approve, start or implement the task." :
         "You are the agent in an AI Taskboard task discussion. Answer the latest user message in their language. When continuing a draft discussion, use the previous questions, the user's answers and the project and attachment context. Ask only about remaining material gaps. When the user's answer resolves the last material gap in a draft, briefly say the task is ready for approval without recapping its description or criteria. Approval remains a separate user action; do not approve or start the task.",
       "Use the supplied card and conversation as context. Ask unresolved questions in your reply when needed.",
       ...(mode || draft ? [
         // Adapted for AI Taskboard from Matt Pocock's grilling approach.
         "Resolve factual gaps first. Check each proposed question and any still-open question against the current description, acceptance criteria, subtasks, and relevant answers in the conversation and manager replies. Verify relevant attachments and available project files before asking.",
         "Use the current saved brief over older versions quoted in chat. Apply explicit answers and answers that follow unambiguously from the available information. Do not repeat a resolved question or ask for confirmation of the same decision.",
+        "Before treating the draft as ready, apply the task-writing scope and verification steps to the saved brief and its QA and review plans. Check that each mandatory check verifies a named criterion or explicit requirement. Recheck the saved scope after a manager reply.",
         "Ask only about gaps that would change implementation or acceptance. Ask one concrete question per open decision. For a meaningful choice, recommend a specific option and briefly explain what choosing it would change.",
         "Group only independent questions and keep the group short. If a question depends on a decision still open, wait for that answer before asking it. Reassess which questions still apply after each answer.",
         "If the user says the answer is already in the task, reread the current brief and locate the applicable rule before deciding whether to ask again. That reference alone is not evidence that every scenario is covered.",
@@ -627,6 +628,9 @@ export function replyToTask(
         "On automatic review with awaitingAnswer true in the supplied task, reconcile the outstanding questions with the saved brief and prior answers. Keep waiting for any material gap that remains. If the last gap is resolved and the initial-review schema applies, return an empty questions string. In a dialogue reply, explicitly close the resolved question and set awaitingAnswer to false when no material question remains.",
       ] : []),
       ...(!manual ? [
+        ...(mode || draft ? [
+          "For a disproportionate mandatory check, use team_message addressed to manager with kind question. Name the check, the affected criterion and the lighter evidence that would verify it, or ask for the missing justification. Keep the draft awaiting the manager's resolution. If team_message is unavailable, return the concrete unresolved question with dialogueAudience set to manager. Ask the owner only when their decision is needed.",
+        ] : []),
         "For a draft, use team_message with to manager and kind question for a material gap the manager can resolve from board context. " +
         "When asking the manager to complete a pending expert plan reassessment, set expertPlanQuestion to true on that message. Send other questions separately without this flag. " +
         "For a separate required prerequisite, ask a specific question in the owner's language. Use 'Вынести «TITLE» в отдельную обязательную зависимость?' or 'Make \"TITLE\" a separate required dependency?'. If you already know the existing card, use its ID in place of TITLE. Ask whether to use a separate card or work in this task. " +
@@ -638,6 +642,9 @@ export function replyToTask(
         "Keep questions for the manager and the manager's answers in team mail. Set dialogueAudience to manager if the result itself contains a question for the manager or their reply. Set it to owner for a standalone summary, a waiting status without the question, or a question addressed to the owner. Never combine private mail and a question for the owner in the same result. Set awaitingAnswer to true in a normal reply when you still need an answer. Do not resend a question already waiting for the manager.",
       ] : []),
       "For a normal reply, return text and awaitingAnswer. Set awaitingAnswer to true when a concrete clarification from the owner or manager is still needed.",
+      ...(draftDialogue ? [
+        "Make the normal reply a standalone answer to the owner, including the concrete outcome of changes already saved. Keep technical narration about reading the card in commentary and requests for the manager in team mail.",
+      ] : []),
       "Keep it true if any such question remains, including a follow-up after a partial answer. Set it false when the clarification is sufficient or you explicitly close the last question as no longer needed. Reading the chat or receiving a user message alone does not close a question.",
       "In every result set awaitingOwnerAnswer to true only if a concrete question for the user remains open in the task dialogue, including when a separate manager question is open. Set it to false when waiting only for the manager or when all questions are resolved.",
       ...(tracksExpertPlan ? [
@@ -660,7 +667,7 @@ export function replyToTask(
       "After a successful write, briefly describe what changed. If the information is already recorded, leave the card as it is. If task_update fails, report the error and do not claim an update. On revision conflict, do not replay stale field replacements; ask the user to refresh and retry.",
       "Use github_read for GitHub checks, including run-failed-log for Actions logs. The board uses its host login. Try the tool before asking the user to copy a log.",
       "Read explicitly attached files when relevant. A linked attachment is a mutable local source: read only the needed parts with normal tools. If the attachment has an error, report it and continue with other files. Links do not grant access: report actual permission failures with the filename, without claiming to read inaccessible content. Do not edit project files or run project tasks.",
-    ].join(" ") + manualContext(readBoardSettings(locateBoard(project))), { manual, taskWriting: mode !== "initial" }),
+    ].join(" ") + manualContext(readBoardSettings(locateBoard(project))), { manual, taskWriting: true }),
     onCommentary: mode === "initial" || deferDialogueText ? undefined : onCommentary,
     onActivity: mode === "initial" || !onActivity ? undefined : discussionActivity,
     beforeStart,
@@ -1107,10 +1114,14 @@ export async function readDraftDiscussion(profile: string, project: string, refe
   mode: "initial" | "handoff", signal: AbortSignal, sentManagerQuestion: boolean) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
   const turn = await withServer(profile, project, async ({ request }) => {
-    const find = () => findQueuedTurn(request, reference.threadId, { ...reference, requireCompletion: true });
+    const find = () => findQueuedTurn(request, reference.threadId, { ...reference, requireCompletion: true }).catch(async error => {
+      if (error.cause instanceof InterruptedCodexTurn &&
+          await confirmExecutorTurn(request, reference, deadline, () => {}, true) === "crashed") return "crashed" as const;
+      throw error;
+    });
     let needsLoad = false;
     const saved = await find().catch(error => {
-      if (!(error.cause instanceof CodexRpcRejection) || error.cause.message !== "thread not loaded") throw error;
+      if (!unloadedCodexThread(error.cause, reference.threadId)) throw error;
       needsLoad = true;
       return undefined;
     });
@@ -1131,13 +1142,14 @@ export async function readDraftDiscussion(profile: string, project: string, refe
     });
     if (data.length || nextCursor) throw new Error("Codex has not confirmed the saved discussion request.");
     return undefined;
-  }, undefined, deadline, { providerTools: false });
+  }, undefined, deadline, { providerTools: false, experimentalApi: true });
   if (!turn) return { status: "not-started" as const };
+  if (turn === "crashed") return { status: "crashed" as const };
   return draftDiscussionOutcome(turn, mode, sentManagerQuestion);
 }
 
 export async function readLegacyDraftDiscussion(profile: string, project: string,
-  reference: { threadId: string; turnId: string }, mode: "initial" | "handoff", signal: AbortSignal, sentManagerQuestion: boolean) {
+  reference: { threadId: string; turnId: string; revised?: boolean }, mode: "initial" | "handoff", signal: AbortSignal, sentManagerQuestion: boolean) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
   return withServer(profile, project, async ({ request }) => {
     const find = () => findQueuedTurn(request, reference.threadId, { turnId: reference.turnId, requireCompletion: true });
@@ -1156,8 +1168,10 @@ export async function readLegacyDraftDiscussion(profile: string, project: string
       }
       turn = await find();
     }
+    // An obsolete answer can have an obsolete format too. Its terminal status is sufficient.
+    if (turn?.status === "completed" && reference.revised) return { status: "superseded" as const };
     return turn ? draftDiscussionOutcome(turn, mode, sentManagerQuestion) : { status: "pending" as const };
-  }, undefined, deadline, { providerTools: false });
+  }, undefined, deadline, { providerTools: false, experimentalApi: true });
 }
 
 function draftDiscussionOutcome(turn: NonNullable<Awaited<ReturnType<typeof findQueuedTurn>>>,
@@ -1179,11 +1193,11 @@ function draftDiscussionOutcome(turn: NonNullable<Awaited<ReturnType<typeof find
 }
 
 export function readExecutorRecovery(profile: string, project: string, reference: TurnReference | { threadId: string },
-  signal: AbortSignal, observeRollout: (evidence: RolloutEvidence) => void, allowCrashRecovery: boolean) {
+  signal: AbortSignal, observeRollout: (evidence: RolloutEvidence) => void, allowCrashRecovery: boolean, allowActive = false) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
   return withServer(profile, project,
-    ({ request }) => confirmExecutorTurn(request, reference, deadline, observeRollout, allowCrashRecovery),
-    async () => undefined, deadline, { providerTools: false });
+    ({ request }) => confirmExecutorTurn(request, reference, deadline, observeRollout, allowCrashRecovery, allowActive),
+    undefined, deadline, { providerTools: false, experimentalApi: true });
 }
 
 export function readBoardHistory(profile: string, project: string, threadId: string, cursor: string | null = null) {
@@ -1697,9 +1711,9 @@ function reply(profile: string, project: string, prompt: string, images: string[
         const skillAttempt = options.reviewSkill && { agentId: thread.id, sessionId: options.reviewSkill.sessionId };
         if (reviewClientId) reviewThread?.saveTurn?.({ clientId: reviewClientId, skillAttempt });
         if (skillAttempt) options.reviewSkill?.select(skillAttempt, false);
-        options.beforeStart?.();
         const draftClientId = options.draftTurn && randomUUID();
         if (draftClientId) await options.draftTurn?.prepare(thread.id, draftClientId);
+        options.beforeStart?.();
         signal?.throwIfAborted();
         const response = await request<{ turn: NonNullable<TurnNotification["turn"]> }>("turn/start", {
           threadId: thread.id, effort,
@@ -1793,7 +1807,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
         session?.onGoalControl?.(runGoalChange);
         const control = {
           async steer(text: string, images: string[], clientUserMessageId?: string) {
-            if (!turn || turn.status !== "inProgress") throw new Error("No active turn.");
+            if (!turn || turn.status !== "inProgress") throw new CodexRpcRejection("No active turn.");
             await turnControl(request, thread.id, turn.id, Boolean(session)).steer(text, images, clientUserMessageId);
           },
           async interrupt() {
@@ -1983,8 +1997,10 @@ function reply(profile: string, project: string, prompt: string, images: string[
     finishRun?.();
     try { options.worklog?.finish(); }
     finally {
-      await options.worklog?.drain();
-      await tokens.save(tokens.finish(!completed), onTokenUsage);
+      await Promise.all([
+        options.worklog?.drainTurn(),
+        tokens.save(tokens.finish(!completed), onTokenUsage),
+      ]);
     }
   });
 }

@@ -3,6 +3,9 @@
 !include "WinMessages.nsh"
 !include "x64.nsh"
 
+# Taskboard downloads and verifies a full installer for each update.
+!define TASKBOARD_FULL_INSTALLER_UPDATES
+
 !macro preInit
   !ifndef TASKBOARD_EARLY_PREINIT
     !error "Run node scripts/prepare-nsis.mjs before building the Windows installer."

@@ -21,7 +21,7 @@ export function reviewerSnapshot(file: string) {
 }
 
 export type ReclaimRequest = { id: string } & ({ action: "inspect" } | { action: "publish"; version: string });
-export type ReclaimReply = "proceed" | "defer" | "stop";
+export type ReclaimReply = "proceed" | "defer" | "board-busy" | "stop";
 export type ReclaimResult = { reclaimed: number; deferred: number; errors: string[] };
 
 function sqliteBusy(error: unknown) {
@@ -107,8 +107,9 @@ export async function reclaimReviewerChats(project: string, {
         }
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
-        if (!(error instanceof TaskboardError && error.code === "BOARD_BUSY") &&
-            !["ENOENT", "EPERM", "EBUSY", "EACCES"].includes(code ?? "")) {
+        if (error instanceof TaskboardError && error.code === "BOARD_BUSY") {
+          reply = "board-busy";
+        } else if (!["ENOENT", "EPERM", "EBUSY", "EACCES"].includes(code ?? "")) {
           errors.push(id + ": " + (error as Error).message);
         }
       }
