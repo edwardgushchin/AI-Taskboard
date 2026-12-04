@@ -1,7 +1,7 @@
 import { plannedDraft } from "./fixtures/planned-draft.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -10,7 +10,7 @@ import { CodexTokenUsage } from "../src/desktop/codex-token-usage.ts";
 import { recordTokenUsage, taskMetrics, totalTokenUsage } from "../src/cli/token-usage.ts";
 import type { TokenUsageRecord, TokenUsageReport } from "../src/cli/token-usage.ts";
 import { createTask } from "../src/cli/tasks.ts";
-import { initializeBoard, validateCard } from "../src/cli/storage.ts";
+import { initializeBoard, onBoard, sha256, validateCard } from "../src/cli/storage.ts";
 import { projectUsage } from "../src/cli/project-usage.ts";
 import { managerUsage } from "../src/cli/manager-usage.ts";
 
@@ -677,27 +677,86 @@ test("project totals distinguish zero from missing and partial records on closed
   const root = mkdtempSync(join(realpathSync(tmpdir()), "ai-taskboard-project-usage-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const location = { root, directory: join(root, ".tasks"), repository: null };
-  initializeBoard(location, store => {
-    assert.equal(projectUsage(store).total, null);
-    const zero = { ...counts(0, 0), threadId: "zero", turnId: "zero", model: null, incomplete: false };
-    store.create(recordTokenUsage({ ...createTask("T-0001", { title: "Completed zero" }), status: "done" },
-      { id: "zero", sequence: 1, role: "executor", records: [zero] }));
-    managerUsage(location.directory, { id: "00000000-0000-0000-0000-000000000001", sequence: 1, records: [zero] });
-    const complete = projectUsage(store);
-    assert.equal(complete.total, 0);
-    assert.equal(complete.incomplete, false);
-    assert.equal(complete.byRole.executor[0].model, null);
-    store.create(recordTokenUsage({ ...createTask("T-0002", { title: "Cancelled partial" }), status: "cancelled" },
-      { id: "partial", sequence: 1, records: [{ ...zero, model: "future-model", totalTokens: null, inputTokens: 5,
-        outputTokens: null, reasoningOutputTokens: null, incomplete: true }] }));
-    store.create(createTask("T-0003", { title: "Legacy without reports" }));
-    const partial = projectUsage(store);
-    assert.equal(partial.total, 0);
-    assert.equal(partial.incomplete, true);
-    assert.equal(partial.missingTasks, 1);
-    assert.equal(partial.tasks, 3);
-    assert.equal(partial.byRole.unattributed[0].totalTokens, null);
-    assert.equal(partial.byRole.unattributed[0].inputTokens, 5);
-    assert.equal(partial.byModel.find(model => model.model === "future-model")?.totalTokens, null);
+  const store = initializeBoard(location, store => store);
+  assert.equal(projectUsage(location).total, null);
+  const zero = { ...counts(0, 0), threadId: "zero", turnId: "zero", model: null, incomplete: false };
+  store.create(recordTokenUsage({ ...createTask("T-0001", { title: "Completed zero" }), status: "done" },
+    { id: "zero", sequence: 1, role: "executor", records: [zero] }));
+  managerUsage(location.directory, { id: "00000000-0000-0000-0000-000000000001", sequence: 1, records: [zero] });
+  const complete = projectUsage(location);
+  assert.equal(complete.total, 0);
+  assert.equal(complete.incomplete, false);
+  assert.equal(complete.byRole.executor[0].model, null);
+  store.create(recordTokenUsage({ ...createTask("T-0002", { title: "Cancelled partial" }), status: "cancelled" },
+    { id: "partial", sequence: 1, records: [{ ...zero, model: "future-model", totalTokens: null, inputTokens: 5,
+      outputTokens: null, reasoningOutputTokens: null, incomplete: true }] }));
+  store.create(createTask("T-0003", { title: "Legacy without reports" }));
+  const partial = projectUsage(location);
+  assert.equal(partial.total, 0);
+  assert.equal(partial.incomplete, true);
+  assert.equal(partial.missingTasks, 1);
+  assert.equal(partial.tasks, 3);
+  assert.equal(partial.byRole.unattributed[0].totalTokens, null);
+  assert.equal(partial.byRole.unattributed[0].inputTokens, 5);
+  assert.equal(partial.byModel.find(model => model.model === "future-model")?.totalTokens, null);
+});
+
+test("waiting for manager usage leaves the card writer lock free", t => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "ai-taskboard-usage-lock-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const location = { root, directory: join(root, ".tasks"), repository: null };
+  initializeBoard(location, () => {});
+  managerUsage(location.directory, { id: "00000000-0000-0000-0000-000000000001", sequence: 1,
+    records: [{ ...counts(2, 3), threadId: "manager", turnId: "turn", model: null, incomplete: false }] });
+  const managerLockPath = join(location.directory, "manager-usage", ".lock.sqlite");
+  const exec = DatabaseSync.prototype.exec;
+  let writesWhileReadingUsage = 0;
+  t.mock.method(DatabaseSync.prototype, "exec", function (this: DatabaseSync, sql: string) {
+    if (sql === "BEGIN IMMEDIATE" && this.location() === managerLockPath) {
+      onBoard(location, store => { store.create(createTask("T-0001", { title: "Concurrent writer" })); }, 0);
+      writesWhileReadingUsage++;
+    }
+    return exec.call(this, sql);
   });
+  const usage = projectUsage(location);
+  assert.equal(writesWhileReadingUsage, 1);
+  assert.equal(usage.tasks, 0, "the card group uses the earlier consistent snapshot");
+  assert.equal(usage.total, 5);
+});
+
+test("project usage finishes board recovery and persists the legacy workflow migration", t => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "ai-taskboard-usage-recovery-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const location = { root, directory: join(root, ".tasks"), repository: null };
+  const card = createTask("T-0001", { title: "Legacy workflow" });
+  const store = initializeBoard(location, store => {
+    store.create(card);
+    return store;
+  });
+  const cardPath = store.cardPath(card.id);
+  const plan = { lead: "performance-engineer", skills: ["workflow"], stages: [] };
+  writeFileSync(cardPath, JSON.stringify({ ...card, expertTeam: { work: plan } }));
+  const indexPath = join(location.directory, "board.json");
+  const journalPath = join(location.directory, "test-recovery.json");
+  const orphan = join(location.directory, "tasks", "T-0002.json");
+  const orphanBytes = Buffer.from(JSON.stringify(createTask("T-0002", { title: "Already removed from index" })));
+  writeFileSync(orphan, orphanBytes);
+  const recovery = {
+    root,
+    before: "0".repeat(64),
+    after: sha256(readFileSync(indexPath)),
+    files: [{ path: "tasks/T-0002.json", sha256: sha256(orphanBytes) }],
+  };
+  writeFileSync(journalPath, JSON.stringify({ ...recovery, after: "1".repeat(64) }));
+  assert.throws(() => projectUsage(location), { code: "RECOVERY_CONFLICT" });
+  assert.equal(existsSync(orphan), true);
+  assert.deepEqual(JSON.parse(readFileSync(cardPath, "utf8")).expertTeam.work.skills, ["workflow"]);
+
+  writeFileSync(journalPath, JSON.stringify(recovery));
+  assert.equal(projectUsage(location).tasks, 1);
+  assert.equal(existsSync(orphan), false);
+  assert.equal(existsSync(journalPath), false);
+  const migrated = JSON.parse(readFileSync(cardPath, "utf8"));
+  assert.deepEqual(migrated.expertTeam.work.skills, []);
+  assert.equal(migrated.revision, card.revision);
 });

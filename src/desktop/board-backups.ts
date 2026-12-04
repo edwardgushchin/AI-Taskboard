@@ -14,7 +14,7 @@ const temporaryFile = /^\..+\.[0-9a-f-]{36}\.tmp$/;
 const folders = new Set([
   "tasks", "archive", "attachments", "artifacts", "saved-artifacts", "worklog", "experts", "manager-chat",
   "manager-images", "manager-usage", "reviewer-chat", "maintenance-runs", "stage-run-history",
-  "codex-daily-usage",
+  "codex-daily-usage", "draft-discussion-inputs",
 ]);
 const files = new Set([
   "board.json", "findings.json", "goal-messages.json", "manager-conversation.json", "manager-dialog.json",
@@ -24,9 +24,12 @@ const files = new Set([
 
 function validateBoard(store: BoardStore): void {
   for (const taskId of Object.keys(store.index.tasks)) store.card(taskId);
-  for (const entry of Object.values(store.index.archive)) {
+  for (const [id, entry] of Object.entries(store.index.archive)) {
     if (!exists(join(store.location.directory, entry.path))) {
       throw new Error("Missing archived card: " + entry.path);
+    }
+    if (entry.usageVersion !== undefined && !exists(store.archivedUsagePath(id, entry.usageVersion))) {
+      throw new Error("Missing archived token usage: " + id);
     }
   }
 }
@@ -259,7 +262,7 @@ export function restoreBackup(root: string, id: string, parent: string, now: num
         if (task.reviewModeOverride?.mode === "reviewer-human") {
           task.reviewModeOverride.mode = "human";
         }
-        writeJson(join(board, "tasks", taskId + ".json"), task);
+        store.save(task);
       }
       mkdirSync(destination);
       try {

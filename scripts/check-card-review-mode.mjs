@@ -519,7 +519,7 @@ const callCli = (...args) => globalThis.fixtureCli(realCallCli, ...args);
     await waitFor(() => win.webContents.executeJavaScript(marker), "the visible personal acceptance marker");
   }
   if (autoMode) {
-    second.focus();
+    second.webContents.focus();
     await second.webContents.executeJavaScript("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))");
     await delay(350);
     writeFileSync(join(artifacts, "card-review-mode.png"), (await second.webContents.capturePage()).toPNG());

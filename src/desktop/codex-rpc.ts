@@ -24,11 +24,17 @@ export interface RpcMessage {
   id?: number | string;
   method?: string;
   result?: unknown;
-  error?: { message?: string };
+  error?: { message?: string; code?: number };
   params?: unknown;
 }
 
-export class CodexRpcRejection extends Error {}
+export class CodexRpcRejection extends Error {
+  readonly rpcCode?: number;
+  constructor(message: string, rpcCode?: number) {
+    super(message);
+    if (Number.isSafeInteger(rpcCode)) this.rpcCode = rpcCode;
+  }
+}
 
 export class CodexMalformedMessage extends Error {
   constructor(bytes: number) {
@@ -99,7 +105,7 @@ export function codexRpc(child: ChildProcess,
         if (reply) logReply(message.id, reply, message.error ? "error" : "ok", receivedAt);
         if (message.error) {
           const Rejection = quotaExceeded ? CodexQuotaExceeded : CodexRpcRejection;
-          reply?.reject(new Rejection(message.error.message ?? "Codex rejected the request."));
+          reply?.reject(new Rejection(message.error.message ?? "Codex rejected the request.", message.error.code));
         }
         else reply?.resolve(message.result);
         // The quota listener may synchronously abort the connection. Keep this reply authoritative.
@@ -127,7 +133,7 @@ export function codexRpc(child: ChildProcess,
     const receivedAt = traceRpc.enabled ? performance.now() : 0;
     processing = processing.then(() => route(line, receivedAt));
   });
-  reader.once("close", () => { void processing.then(() => fail(new Error("The Codex process closed."))); });
+  reader.once("close", () => { void processing.then(() => fail(Object.assign(new Error("The Codex process closed."), { code: "CODEX_PROCESS_CLOSED" }))); });
   child.once("error", fail);
   child.stdin!.on("error", fail);
   return {
@@ -142,10 +148,11 @@ export function codexRpc(child: ChildProcess,
       child.stdout?.destroy();
       child.stderr?.destroy();
     },
-    request<R>(method: string, params: object): Promise<R> {
+    request<R>(method: string, params: object, beforeSend?: () => void): Promise<R> {
       if (failure) return Promise.reject(failure);
       const id = nextId++;
       return new Promise<R>((resolve, reject) => {
+        beforeSend?.();
         pending.set(id, { resolve: value => resolve(value as R), reject, method, startedAt: traceRpc.enabled ? performance.now() : 0 });
         try { send({ id, method, params }); } catch (error) { fail(error as Error); }
       });

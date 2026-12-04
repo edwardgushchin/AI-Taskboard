@@ -91,11 +91,11 @@ function showChatPreview(tile, src) {
   preview.src = src;
 }
 
-function renderChatTurn(list, draft, items, taskId) {
+function renderChatTurn(list, draft, items, taskId, draftDiscussion) {
   const turn = list.querySelector(".chat-turn");
   turn.hidden = items === undefined;
   const visible = (items ?? []).filter(item => taskDialogueItem(item) && !item.messagesOnly && item.type !== "reasoning" &&
-    (item.type !== "agentMessage" || item.text.trim()));
+    (item.type !== "agentMessage" || ((!draftDiscussion || item.phase === "final_answer") && item.text.trim())));
   if (visible.length) {
     renderRunActivity(turn, visible, false, undefined, taskId, { taskId, taskDiscussion: true });
   } else if (turn.hidden) {
@@ -839,7 +839,7 @@ function renderRunActivity(container, items, completed = false, durationMs, task
   }
 }
 
-function updateChat({ project, id, type, text, items, requestId, savedRevision, savedRun, runThreadId, goal, goalId, goalRunning, goalResuming, goalResumeWaiting, error, errorCode, question, managerRun, managerBusy, managerWork, at }) {
+function updateChat({ project, id, type, text, items, requestId, savedRevision, savedRun, runThreadId, goal, goalId, goalRunning, goalResuming, goalResumeWaiting, goalRecoveryWaiting, error, errorCode, question, managerRun, managerBusy, managerWork, at }) {
   if (type === "orchestrator-question") {
     if (frame.project === project) {
       frame.managerQuestion = question;
@@ -874,6 +874,7 @@ function updateChat({ project, id, type, text, items, requestId, savedRevision, 
       composer?.updateGoal?.(goal, goalRunning, goalResuming, {
         goalId,
         goalResumeWaiting,
+        goalRecoveryWaiting,
         goalResumeError: error,
         goalResumeEvent: goalResuming !== undefined,
       });
@@ -1572,6 +1573,7 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
   let day;
   let lastMessage;
   let lastMessageIndex = -1;
+  const savedReplyTimes = new Set();
   let latestOwnerQuestion;
   let notificationQuestion;
   const openOwnerQuestions = new Set(task.openOwnerQuestionSequences);
@@ -1637,11 +1639,24 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
       }
     }
     if (!conversation) continue;
+    if (event.action === "chat" && event.actor === "agent" && event.run?.length) {
+      const log = element("li", undefined, "chat-run");
+      savedWork.push(() => {
+        registerWorkLog(log, "discussion:" + eventKey, event.run, rank(event.at, index + 1), (row, items) => {
+          renderRunActivity(row, items, false, event.durationMs, task.id, {
+            taskId: task.id,
+            taskWork: true,
+            workAuthor: () => t("ui.agent_262834de"),
+          });
+        });
+      });
+    }
     if (event.chat) {
       lastMessage = event;
       lastMessageIndex = index;
     }
     if (managerReply) continue;
+    if (event.chat && event.actor === "agent" && event.at) savedReplyTimes.add(event.at);
     const timestamp = new Date(event.at);
     const eventDay = !event.at || Number.isNaN(+timestamp) ? "" : dayFormat.format(timestamp);
     if (conversation && eventDay && eventDay !== day) {
@@ -2007,9 +2022,9 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
   };
   if (discussionHandoff?.revision > task.revision) area.discussionHandoff = discussionHandoff;
   area.updateDiscussion = () => {
-    const items = frame.discussionActivity?.[task.id] ?? area.discussionHandoff?.items;
-    const savedReply = lastMessage?.actor === "agent" && items?.some(item =>
-      item.type === "agentMessage" && item.phase === "final_answer" && item.at === lastMessage.at);
+    const items = area.discussionHandoff?.items ?? frame.discussionActivity?.[task.id];
+    const savedReply = items?.some(item =>
+      item.type === "agentMessage" && item.phase === "final_answer" && savedReplyTimes.has(item.at));
     for (const [message, row] of outgoingRows) {
       // Activity already visible before an unconfirmed send belongs to the previous turn.
       const afterTurn = !message.saved && Boolean(items) && !savedReply;
@@ -2019,7 +2034,7 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
       if (afterTurn) list.append(row);
       else turn.before(row);
     }
-    renderChatTurn(list, draft, savedReply ? undefined : items, task.id);
+    renderChatTurn(list, draft, savedReply ? undefined : items, task.id, task.status === "draft");
   };
   stages?.restoreSaved(previousWork?.stageHistory);
   area.updateRun(frame.runActivity?.[task.id]);
@@ -2071,30 +2086,47 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
   }, "quiet chat-mic");
   microphone.append(icon("mic"));
   controlLabelForIcon(microphone, () => t("ui.voice_input_a05b7480"));
-  controls.append(attach, microphone, retryReply, send);
+  controls.append(attach, microphone, retryReply);
+  const discussionPhase = task.draftDiscussion?.phase;
+  const agentDraft = !manualBoard() && task.status === "draft";
+  const canStartReview = !discussionPhase && task.awaitingAnswer !== true && !hasDraftConfirmation(task);
+  function draftReviewButton(retry) {
+    const control = button(() => t(retry ? "draft_discussion.retry" : "draft_discussion.start"), async () => {
+      control.disabled = true;
+      draft.error = "";
+      try {
+        const result = await api.retryDraftDiscussion(task.id, !retry);
+        if (!result.ok) draft.error = boardError(result.error);
+      } catch (error) {
+        draft.error = error.message;
+      } finally {
+        control.disabled = false;
+        if (frame.project === project && sheet.open && sheetKind === "task" && taskInSheet?.id === task.id) {
+          await showTask(task.id);
+        }
+      }
+    }, "quiet");
+    return control;
+  }
+  if (agentDraft && canStartReview && !frame.replyingTasks?.includes(task.id)) {
+    controls.append(draftReviewButton(false));
+  }
+  controls.append(send);
   composer.append(quoteDraft.root, pendingFiles, input, fileInput, controls, feedback);
-  const discussionPhase = task.draftDiscussion?.phase ??
-    (task.awaitingAnswer !== true && !hasDraftConfirmation(task) ? "unreviewed" : undefined);
-  if (!manualBoard() && task.status === "draft" && discussionPhase && discussionPhase !== "running") {
+  if (agentDraft && (discussionPhase === "failed" || discussionPhase === "recovering")) {
     const phase = discussionPhase;
     const reason = task.draftDiscussion?.reason;
     const discussion = element("div", undefined, "chat-status");
     discussion.setAttribute("role", "status");
-    discussion.append(element("span", () => t("draft_discussion." + phase, { reason })));
-    if ((phase === "failed" || phase === "unreviewed") && !frame.replyingTasks?.includes(task.id)) {
-      const retry = button(() => t(phase === "failed" ? "draft_discussion.retry" : "draft_discussion.start"), async () => {
-        retry.disabled = true;
-        draft.error = "";
-        try {
-          const result = await api.retryDraftDiscussion(task.id, phase === "unreviewed");
-          if (!result.ok) draft.error = boardError(result.error);
-        } catch (error) { draft.error = error.message; }
-        finally {
-          retry.disabled = false;
-          if (frame.project === project && sheet.open && sheetKind === "task" && taskInSheet?.id === task.id) await showTask(task.id);
-        }
-      }, "quiet");
+    discussion.append(element("span", () => phase === "recovering"
+      ? t("draft_discussion.recovering_" + reason)
+      : t("draft_discussion." + phase, { reason })));
+    if (phase === "recovering") {
+      const retry = button(() => t("draft_discussion.retry"), () => {}, "quiet");
+      retry.disabled = true;
       discussion.append(" ", retry);
+    } else if (!frame.replyingTasks?.includes(task.id)) {
+      discussion.append(" ", draftReviewButton(true));
     }
     composer.prepend(discussion);
   }

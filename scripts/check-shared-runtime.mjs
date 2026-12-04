@@ -13,6 +13,7 @@ import { DatabaseSync } from "node:sqlite";
 import { checkMemoryCycles, memoryWindowAction } from "./memory-cycles.mjs";
 import { checkSettingsDelivery, settingsDeliveryFixture } from "./settings-delivery-check.mjs";
 import { registerRuntime } from "../src/desktop/board-runtime.ts";
+import { keepCheckWindowsHidden } from "./electron-check.mjs";
 const require = createRequire(import.meta.url);
 const root = fileURLToPath(new URL("../", import.meta.url));
 const script = fileURLToPath(import.meta.url);
@@ -1098,6 +1099,7 @@ if (!process.versions.electron) {
     console.log("PASS: private profiles, boards and fixture providers cleaned");
   }
 } else {
+  keepCheckWindowsHidden();
   const { app, BrowserWindow, dialog } = require("electron"), { transformSync } = require("esbuild");
   const scratch = process.argv[3], name = process.argv[4], project = join(scratch, "board"), other = join(scratch, "other");
   app.setPath("userData", join(scratch, name)); app.setPath("appData", join(scratch, "app-data-" + name));
@@ -1584,7 +1586,6 @@ if (!process.versions.electron) {
       if (command.action === "failNext") { failNext = true; data = true; }
       if (command.action === "screenshot") {
         const win = BrowserWindow.getAllWindows()[0];
-        win.showInactive();
         if (command.earlyViewport) {
           win.setContentSize(1280, 800);
           win.webContents.setZoomFactor(1);

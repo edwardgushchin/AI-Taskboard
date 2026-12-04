@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, utimesSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { Worker } from "node:worker_threads";
 import { fileURLToPath } from "node:url";
 import type { Task } from "../src/cli/model.ts";
 import { initializeBoard, locateBoard, onBoard, withLock } from "../src/cli/storage.ts";
@@ -14,6 +15,7 @@ import { beginTurnRecovery, forgetExecutor, matchesQueuedExecutor, prepareQueued
   registerRuntime, runtimeEntries, runtimeTransaction, settleCrashedExecutorTurn, turnRecoveryDue,
   turnRecoveryExhausted } from "../src/desktop/board-runtime.ts";
 import { rolloutStamp } from "../src/desktop/codex-queued-turn.ts";
+import type { BoardWatchWorkerUpdate } from "../src/desktop/board-watch-protocol.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 
 function initializeInheritingBoard(project: string) {
@@ -174,6 +176,7 @@ test("an orphaned executor keeps its request until the old turn is confirmed", t
     const [pending, extra] = entries();
     assert.equal(extra, undefined);
     assert.ok(pending && matchesQueuedExecutor(pending, task));
+    assert.equal(pending.resumeOnReopen, true);
     assert.equal(pending.confirmPreviousTurn, true);
     assert.deepEqual(pending.turnRequest, turnRequest);
     assert.deepEqual(prepareQueuedTurn(project, task, threadId), { ...turnRequest, recover: true, requireTerminal: true });
@@ -201,6 +204,7 @@ test("unconfirmed recovery backs off, releases the executor slot and rechecks ne
   const pending = () => runtimeEntries(project).find(entry => entry.kind === "queue" && entry.task === task.id)!;
   let now = 0;
   for (const pause of [15000, 60000, 300000, undefined]) {
+    const previousRelease = runtimeEntries(project).find(entry => entry.kind === "executor-release");
     assert.equal(turnRecoveryDue(pending(), now), true);
     const release = slots.acquire(project, "executor", undefined, task.id, task.revision)!;
     try {
@@ -213,9 +217,12 @@ test("unconfirmed recovery backs off, releases the executor slot and rechecks ne
     } finally {
       release();
     }
+    assert.deepEqual(runtimeEntries(project).find(entry => entry.kind === "executor-release"), previousRelease);
     const other = slots.acquire(project, "executor", undefined, "T-0002");
     assert.ok(other);
+    other.run(() => rememberExecutorTurn(project, "T-0002", { threadId, clientId: "other-request", turnId: "other-turn" }));
     other();
+    assert.equal(runtimeEntries(project).find(entry => entry.kind === "executor-release")?.id, "executor-release:" + other.id);
     now += pause ?? 0;
   }
   assert.equal(turnRecoveryExhausted(pending()), true);
@@ -251,7 +258,7 @@ test("releasing a slot carries only unsettled sent requests into restart reconci
   const task = { id: "T-0001", revision: 4, status: "in_progress" as const, codexThreadId: threadId };
   const restart = { threadId, cwd: project };
 
-  for (const reason of [true, "quota", "budget"] as const) {
+  for (const reason of [true, "quota", "budget", "reopen"] as const) {
     for (const outcome of ["unsent", "before-ack", "after-ack", "settled"] as const) {
       const release = registerRuntime(project, {
         kind: "slot", role: "executor", task: task.id, revision: task.revision, restart,
@@ -283,6 +290,7 @@ test("releasing a slot carries only unsettled sent requests into restart reconci
       const [queue, extra] = runtimeEntries(project).filter(entry => entry.task === task.id);
       assert.equal(extra, undefined);
       assert.ok(queue && matchesQueuedExecutor(queue, task));
+      assert.equal(queue.resumeOnReopen, reason === "reopen" ? true : undefined);
       assert.equal(queue.quotaPaused, reason === "quota" ? true : undefined);
       assert.equal(queue.budgetPaused, reason === "budget" && outcome === "settled" ? true : undefined);
       if (outcome === "before-ack" || outcome === "after-ack") {
@@ -611,6 +619,50 @@ test("runtime snapshots and reservations stay responsive during a board transact
     assert.equal(runtimeEntries(project).some(entry => entry.task === "T-0001"), true);
     release();
     assert.equal(runtimeEntries(project).some(entry => entry.task === "T-0001"), false);
+  });
+});
+
+test("board watcher publishes queued requests before and during a busy board read", async t => {
+  const project = mkdtempSync(join(tmpdir(), "taskboard-runtime-watch-"));
+  let watch: Worker | undefined;
+  t.after(async () => {
+    await watch?.terminate();
+    rmSync(project, { recursive: true, maxRetries: 5 });
+  });
+  initializeBoard(locateBoard(project, true, false, true), () => {}, "manual");
+  const location = locateBoard(project);
+  let expected = "T-0001";
+  const queue = (task: string) => runtimeTransaction(project, entries => {
+    entries.push({ id: "queue:" + task, kind: "queue", owner: 0, task, revision: 1 });
+  });
+  queue(expected);
+  const worker = watch = new Worker(new URL("../src/cli/main.ts", import.meta.url), {
+    workerData: { boardWatchProject: project },
+  });
+  const waitFor = (label: string, predicate: (message: BoardWatchWorkerUpdate) => boolean) => new Promise<void>((resolve, reject) => {
+    const timeout = setTimeout(() => finish(new Error("Watcher did not publish " + label)), 8000);
+    const receive = (message: BoardWatchWorkerUpdate) => {
+      if ("snapshot" in message && message.startupFailed) finish(new Error(message.snapshot));
+      else if (predicate(message)) finish();
+    };
+    function finish(error?: Error) {
+      clearTimeout(timeout);
+      worker.off("message", receive);
+      worker.off("error", finish);
+      if (error) reject(error);
+      else resolve();
+    }
+    worker.on("message", receive);
+    worker.once("error", finish);
+  });
+  const queuePublished = (message: BoardWatchWorkerUpdate) =>
+    "runtime" in message && message.runtime.some(entry => entry.kind === "queue" && entry.task === expected);
+  await withLock(location.directory, () => waitFor(expected, queuePublished));
+  await waitFor("the board after releasing its lock", message => "snapshot" in message && JSON.parse(message.snapshot).ok);
+  await withLock(location.directory, () => {
+    expected = "T-0002";
+    queue(expected);
+    return waitFor(expected, queuePublished);
   });
 });
 

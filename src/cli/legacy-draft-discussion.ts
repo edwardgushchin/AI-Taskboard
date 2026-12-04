@@ -1,0 +1,62 @@
+import { codexThreadPattern, record, type Task } from "./model.ts";
+import { draftManagerQuestion, draftManagerReply, linkedDraftManagerReply } from "./task-messages.ts";
+
+// Old automatic discussions did not save dispatch IDs. Accept a usage
+// candidate only from the interrupted attempt. Later edits invalidate its answer.
+export function legacyDraftTurn(task: Task) {
+  const failed = task.history.findLastIndex(event => event.action === "draft-discussion-failed" && event.actor === "agent");
+  if (failed < 0 || task.limitChatContinuation) return undefined;
+  const running = task.history.slice(0, failed).findLastIndex(event =>
+    event.action === "draft-discussion-running" && event.actor === "agent");
+  if (running < 0) return undefined;
+  let revised = false;
+  for (let index = running + 1; index < task.history.length; index++) {
+    const { action } = task.history[index];
+    if (index === failed || action === "coordination" || action === "draft-discussion-recovering") continue;
+    if (index <= failed || (action !== "update" && action !== "comment")) return undefined;
+    revised = true;
+  }
+  const start = Date.parse(task.history[running].at);
+  const end = Date.parse(task.history[failed].at);
+  const discussionThread = (task as Task & { discussionThread?: string }).discussionThread;
+  const matches = new Map<string, { threadId: string; turnId: string; model: string; terminal: boolean }>();
+  for (const report of task.tokenUsage?.reports ?? []) {
+    if (report.role !== "discussion") continue;
+    for (const row of report.records) {
+      if (!row.model || !codexThreadPattern.test(row.threadId) || !codexThreadPattern.test(row.turnId) ||
+          !(row.completedAt !== undefined && row.completedAt >= start && row.completedAt <= end) ||
+          (discussionThread && row.threadId !== discussionThread)) continue;
+      const key = row.threadId + "/" + row.turnId;
+      const previous = matches.get(key);
+      matches.set(key, {
+        threadId: row.threadId, turnId: row.turnId, model: row.model,
+        terminal: previous?.terminal === true || row.dailyTerminal === true,
+      });
+    }
+  }
+  const turn = matches.size === 1 && matches.values().next().value;
+  if (!turn) return undefined;
+  const managerReply = task.draftDiscussion?.managerReply;
+  const reply = managerReply && linkedDraftManagerReply(task, task.history[managerReply - 1]);
+  const first = managerReply === undefined || Boolean(reply && reply.replyTo > running + 1 &&
+    !task.history.slice(task.draftManagerReplyThrough ?? 0, running).some(event => linkedDraftManagerReply(task, event)));
+  return { ...turn, revised: revised || (first && managerReply !== undefined), first };
+}
+
+export function recoveringLegacyDraftTurn(task: Task) {
+  const state = task.draftDiscussion;
+  if (state?.phase === "recovering" && !state.request && !state.readOnlyReplay &&
+      (state.legacyTurn || state.reason === "unlinked")) return legacyDraftTurn(task);
+}
+
+// Called under the card lock after the provider check. Only a new manager
+// handoff can write mail again. A repeated computation uses read-only tools.
+export function resumeLegacyDraft(task: Task, first: boolean) {
+  const managerReply = task.draftDiscussion?.managerReply;
+  const handoff = first && managerReply !== undefined;
+  const waiting = first && !handoff && task.history.some((_, index) =>
+    draftManagerQuestion(task, index + 1)?.from === task.id && !draftManagerReply(task, index + 1, task.id));
+  return record({ ...task, draftConfirmed: false, awaitingAnswer: waiting || task.awaitingAnswer,
+    draftDiscussion: waiting ? undefined : { phase: "queued", managerReply, readOnlyReplay: handoff ? undefined : true },
+  }, waiting ? "draft-discussion-completed" : "draft-discussion-queued", "agent");
+}

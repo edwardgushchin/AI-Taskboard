@@ -106,9 +106,8 @@ function installMain(scratch, boards, snapshots, ipc, frames) {
     .replace('await chatModels(app.getPath("userData"), project)', "[]")
     .replace("void applicationUpdates.check(true);", "")
     .replace("const next = frame(state);", "const started = performance.now(); const next = frame(state);")
-    .replace("if (!owner.lastFrame?.equals(serialized)) {",
-      "globalThis.measureBoardFrame(performance.now() - started, !owner.lastFrame?.equals(serialized));" +
-      "if (!owner.lastFrame?.equals(serialized)) {");
+    .replace("const changed = boardChanged || !owner.lastFrame?.equals(serialized);",
+      "$& globalThis.measureBoardFrame(performance.now() - started, changed);");
   assert.ok(source.includes("show: false, focusable: false,"));
   assert.ok(source.includes("await globalThis.initialBoardSnapshot(project)"));
   assert.ok(source.includes("release.run(() => globalThis.fixtureManagerReply("));

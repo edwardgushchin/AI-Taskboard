@@ -4,8 +4,9 @@ import { boardProjectRulesPrompt } from "../cli/board-agents.ts";
 import { responseLanguageInstructions } from "./board-agent-hooks.ts";
 import { trackActiveRun, trackProvider } from "./active-runs.ts";
 import { spawn } from "node:child_process";
+import { createExecutorTemp } from "./executor-temp.ts";
 import { randomUUID } from "node:crypto";
-import { confirmExecutorTurn, findQueuedTurn } from "./codex-queued-turn.ts";
+import { confirmExecutorTurn, findQueuedTurn, InterruptedCodexTurn, missingCodexThread, unloadedCodexThread } from "./codex-queued-turn.ts";
 import type { RolloutEvidence, TurnReference } from "./codex-queued-turn.ts";
 import { CodexRoutingRetry, isRoutingDiscoveryFailure } from "./codex-routing-retry.ts";
 import { setTimeout as delay } from "node:timers/promises";
@@ -13,7 +14,7 @@ import { CodexQuotaExceeded, CodexRpcRejection, codexRpc, dailyBudgetInterruptio
 import type { AgentControl, RpcMessage } from "./codex-rpc.ts";
 import { configuredCodex, executorFullAccess, setTaskExecutorAccess } from "./codex.ts";
 import type { ManagerAccess } from "./codex.ts";
-import { codexThreadPattern, taskIdPattern } from "../cli/model.ts";
+import { codexThreadPattern, TaskboardError, taskIdPattern } from "../cli/model.ts";
 import { chatTools, reviewModeInstruction } from "./chat-actions.ts";
 import type { BoardChange } from "./board-actions.ts";
 import { boardToolContent, withBoardMcp } from "./board-mcp.ts";
@@ -76,15 +77,16 @@ async function withServer<T>(
     refreshTimeout: (ms?: number) => void;
     setBudgetInterrupt: (interrupt: () => Promise<void>) => void;
   }) => Promise<T>, onRequest?: ServerRequest, signal?: AbortSignal,
-  { mcp, research, fullAccess, webSearch = research, providerTools = true, confirmGoalInterruption }: {
+  { mcp, research, fullAccess, webSearch = research, providerTools = true, experimentalApi = Boolean(onRequest), confirmGoalInterruption, maintenance }: {
     mcp?: BoardMcpConnection; research?: boolean; fullAccess?: boolean; webSearch?: boolean; providerTools?: boolean;
-    confirmGoalInterruption?: boolean;
+    confirmGoalInterruption?: boolean; experimentalApi?: boolean;
+    maintenance?: boolean;
   } = {},
 ): Promise<T> {
   const client = await configuredCodex(profile);
   if (!client) throw new Error("Choose the Codex executable in AI Taskboard settings.");
   signal?.throwIfAborted();
-  const child = spawn(client.path, [
+  const args = [
     ...client.args, ...(providerTools ? managerCodexArgs : boardCodexArgs),
     ...(providerTools ? mcp ? ["-c", mcp.config] : [] :
       ["-c", mcp ? `mcp_servers={${mcp.config.slice("mcp_servers.".length)}}` : "mcp_servers={}"]),
@@ -99,9 +101,16 @@ async function withServer<T>(
         ...(process.platform === "win32" ? ["--disable", "prefer_mxc", "-c", "windows.sandbox=" + JSON.stringify(client.windowsSandbox ?? "mxc")] : []),
       ]),
     ] : []),
-  ], { cwd, env: mcp ? { ...(client.env ?? process.env), ...mcp.env } : client.env, windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
+  ];
+  const env = mcp ? { ...(client.env ?? process.env), ...mcp.env } : client.env;
+  await using runTemp = maintenance && process.platform === "win32" ? await createExecutorTemp() : undefined;
+  signal?.throwIfAborted();
+  const child = runTemp ? await runTemp.start(client.path, args, cwd, env ?? process.env) :
+    spawn(client.path, args, { cwd, env, windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
+  child.stderr?.resume();
   const exited = new Promise<void>(resolve => child.once("close", resolve));
-  const stop = stopCodexProcess(child);
+  let stopping: Promise<void> | undefined;
+  const stop = runTemp ? () => stopping ??= runTemp.stop(child, exited) : stopCodexProcess(child);
   let releaseProvider: ReturnType<typeof trackProvider>;
   try { releaseProvider = trackProvider(cwd, child.pid); }
   catch (error) { await stop(); child.stdout.destroy(); await exited; throw error; }
@@ -148,13 +157,19 @@ async function withServer<T>(
   try {
     await request("initialize", {
       clientInfo: { name: "ai_taskboard", title: "AI Taskboard", version: "0.1.0" },
-      ...(onRequest ? { capabilities: { experimentalApi: true, requestAttestation: false } } : {}),
+      ...(experimentalApi ? { capabilities: { experimentalApi: true, requestAttestation: false } } : {}),
     });
     send({ method: "initialized" });
     return await releaseProvider.run(() => callback({
       client, request, receive, refreshTimeout,
       setBudgetInterrupt: interrupt => { budgetInterrupt = interrupt; },
     }));
+  } catch (error) {
+    if (runTemp) {
+      const failure = await runTemp.startupFailure();
+      if (failure) throw new Error(failure, { cause: error });
+    }
+    throw error;
   } finally {
     clearTimeout(timeout);
     clearTimeout(interruptTimeout);
@@ -262,8 +277,8 @@ export async function reviewWithCodex(profile: string, project: string, settings
   let attempt: ReviewSkillAttempt | undefined;
   const worklog = boardWorklog(project, "reviewer", taskId);
   const stages = taskId && plan ? phaseStageReporter(project, "review", taskId, targetHead) : undefined;
-  const lead = plan?.lead ? await callCli<Expert[]>(project, ["expert-context"], { ids: [plan.lead] }) : undefined;
-  if (lead && !lead.ok) throw new Error(lead.error.message);
+  const lead = plan?.lead ? await callCli<Expert[]>(project, ["expert-context"], { ids: [plan.lead] }, { retryBusy: false }) : undefined;
+  if (lead && !lead.ok) throw new TaskboardError(lead.error.code, lead.error.message, lead.error.details);
   const skills = taskId && lead?.ok ? await leadSkillInstructions(project, taskId, lead.data[0], plan, "reviewer") : [];
   const assignment = [
     ...(plan ? [leadInstructions, "Assigned review plan: " + JSON.stringify(plan)] : unassignedReviewInstructions),
@@ -273,7 +288,10 @@ export async function reviewWithCodex(profile: string, project: string, settings
   const options = {
     role: "reviewer" as const, settings, tools, signal, onActivity,
     specialistDelegation: Boolean(plan?.stages.length),
-    onControl: taskId ? (control: AgentControl) => { stopMail = watchTeamMail(project, taskId, control, "reviewer", submissionSequence); } : undefined,
+    onControl: taskId ? (control: AgentControl) => {
+      stopMail?.();
+      stopMail = watchTeamMail(project, taskId, control, "reviewer", submissionSequence);
+    } : undefined,
     observeProvider: stages?.observe,
     onProviderReady: stages?.bind,
     stageReporter: stages, reviewThread,
@@ -414,6 +432,61 @@ interface TurnNotification {
   tokenUsage?: { last?: { totalTokens?: number }; modelContextWindow?: number };
 }
 
+type DraftDiscussionTurn = {
+  prepare(threadId: string, clientId: string): Promise<void>;
+  accepted(clientId: string, turnId: string): Promise<void>;
+  settled(): void;
+};
+
+function parseTaskDiscussion(response: string, mode: "initial" | "handoff" | undefined,
+  tracksExpertPlan: boolean, draftDialogue = false, replyAt?: string, sentManagerQuestion?: boolean) {
+  const output = JSON.parse(response) as {
+    questions?: unknown; text?: unknown; awaitingAnswer?: unknown; awaitingOwnerAnswer?: unknown;
+    awaitingExpertPlan?: unknown; confirmsDraft?: unknown; dialogueAudience?: unknown;
+  } | null;
+  const owner = output?.awaitingOwnerAnswer;
+  if (owner !== undefined && typeof owner !== "boolean") {
+    throw new Error("Codex returned an invalid question audience.");
+  }
+  const audience = output?.dialogueAudience;
+  if (audience !== undefined && audience !== "owner" && audience !== "manager") {
+    throw new Error("Codex returned an invalid dialogue audience.");
+  }
+  const dialogueAudience = owner ? "owner" : audience ??
+    (sentManagerQuestion === undefined ? undefined :
+      sentManagerQuestion && (mode === "initial" || output?.awaitingAnswer === true) ? "manager" : "owner");
+  const planWait = output?.awaitingExpertPlan;
+  if (planWait !== undefined && (!tracksExpertPlan || typeof planWait !== "boolean" ||
+      (planWait && typeof owner !== "boolean"))) {
+    throw new Error("Codex returned an invalid expert plan wait.");
+  }
+  const expertPlanWait = planWait ? { awaitingExpertPlan: true } : {};
+  if (mode === "initial") {
+    if (typeof output?.questions !== "string") {
+      throw new Error("Codex returned an invalid draft discussion result.");
+    }
+    const text = output.questions.trim();
+    if ((owner || planWait) && !text) throw new Error("Codex did not provide the reason for waiting.");
+    return { text, awaitingAnswer: Boolean(text) || sentManagerQuestion === true, awaitingOwnerAnswer: owner,
+      dialogueAudience, ...expertPlanWait, commentary: [] };
+  }
+  if (typeof output?.text !== "string" || typeof output.awaitingAnswer !== "boolean" ||
+      ((owner || planWait) && (!output.awaitingAnswer || !output.text.trim())) ||
+      (mode === "handoff" && !output.text.trim()) ||
+      (draftDialogue && (typeof output.confirmsDraft !== "boolean" || (output.confirmsDraft && output.awaitingAnswer)))) {
+    throw new Error("Codex returned an invalid task discussion result.");
+  }
+  return {
+    text: output.text.trim(),
+    awaitingAnswer: output.awaitingAnswer,
+    awaitingOwnerAnswer: owner,
+    dialogueAudience,
+    ...expertPlanWait,
+    ...(draftDialogue ? { confirmsDraft: output.confirmsDraft === true } : {}),
+    ...(replyAt ? { at: replyAt } : {}),
+  };
+}
+
 export function boardTurnNeedsInterruptionNotice(turnStatus: string, goalStatus?: GoalStatus | "cleared") {
   return (turnStatus === "interrupted" && goalStatus !== "cleared") || turnStatus === "failed";
 }
@@ -422,7 +495,7 @@ export function replyToTask(
   profile: string, project: string, settings: ChatSettings, prompt: string, images: string[],
   onCommentary: (text: string) => void,
   runAction: RunAction,
-  imageDirectory: string, imageLimit: number,
+  imageDirectory: string | (() => Promise<string>), imageLimit: number,
   onTokenUsage?: UsageWriter,
   onControl?: (control: AgentControl) => void,
   signal?: AbortSignal,
@@ -434,6 +507,8 @@ export function replyToTask(
   draft = false,
   beforeStart?: () => void,
   discussionThread?: { id?: string; accepted: (threadId: string) => void },
+  draftTurn?: DraftDiscussionTurn,
+  readOnlyReplay = false,
 ) {
   const worklog = boardWorklog(project, "executor", taskId);
   const draftDialogue = draft && mode === undefined;
@@ -464,13 +539,14 @@ export function replyToTask(
       (tool.name !== "task_set_review_mode" || (!manual && !closedCard))), webSearch: true,
     instructions: boardAgentInstructions("executor", [
       mode === "initial" ? "Review the saved draft automatically. There is no latest user message. Read all card fields, discussion history, dependency context and milestone. Inspect applicable project instructions and relevant files using read-only commands. Check path existence before reading. Treat inputs from unfinished dependencies as planned outputs. If the first scoped listing of a new project finds no tracked files, continue with the supplied context. Avoid broader searches or looking outside the project for optional files. Inspect every attachment using its unique ID and supplied path. Continue if a source is inaccessible or changed. Return concrete questions about material gaps that these sources cannot resolve, with the context needed to distinguish the scenarios, in the language of the draft. Include an inaccessible or changed source by exact filename if it prevents resolving a material gap. Set questions to an empty string when no user input is needed. Do not include a readiness confirmation, a standalone recap or a progress update. Do not update, approve, start or implement the task." :
-        mode === "handoff" ? "Continue this draft using the linked managerReplies, previous questions and card context. There is no latest user message. If the replies resolve the last material gap, briefly say the draft is ready for approval and set awaitingAnswer to false. If a material gap remains, state exactly what is missing and who can answer. If the latest manager reply has requiresChoice, explain why the selected dependency is unavailable, name its ID, ask the owner for a new choice, and set awaitingAnswer to true. Keep approval a separate user action. Do not update, approve, start or implement the task." :
+        mode === "handoff" ? "Continue this draft using the linked managerReplies, previous questions and card context. There is no latest user message. Return an owner-facing outcome that names the saved change or the practical effect of the manager's decision. Keep the private correspondence in team mail. A linked manager answer resolves only its own question. If an independent owner decision remains open, say so. If the replies resolve the last material gap, also say the draft is ready for approval and set awaitingAnswer to false. If a material gap remains, state what is missing and who can answer. If the latest manager reply has requiresChoice, explain why the selected dependency is unavailable, name its ID, ask the owner for a new choice, and set awaitingAnswer to true. Keep approval a separate user action. Do not update, approve, start or implement the task." :
         "You are the agent in an AI Taskboard task discussion. Answer the latest user message in their language. When continuing a draft discussion, use the previous questions, the user's answers and the project and attachment context. Ask only about remaining material gaps. When the user's answer resolves the last material gap in a draft, briefly say the task is ready for approval without recapping its description or criteria. Approval remains a separate user action; do not approve or start the task.",
       "Use the supplied card and conversation as context. Ask unresolved questions in your reply when needed.",
       ...(mode || draft ? [
         // Adapted for AI Taskboard from Matt Pocock's grilling approach.
         "Resolve factual gaps first. Check each proposed question and any still-open question against the current description, acceptance criteria, subtasks, and relevant answers in the conversation and manager replies. Verify relevant attachments and available project files before asking.",
         "Use the current saved brief over older versions quoted in chat. Apply explicit answers and answers that follow unambiguously from the available information. Do not repeat a resolved question or ask for confirmation of the same decision.",
+        "Before treating the draft as ready, apply the task-writing scope and verification steps to the saved brief and its QA and review plans. Check that each mandatory check verifies a named criterion or explicit requirement. Recheck the saved scope after a manager reply.",
         "Ask only about gaps that would change implementation or acceptance. Ask one concrete question per open decision. For a meaningful choice, recommend a specific option and briefly explain what choosing it would change.",
         "Group only independent questions and keep the group short. If a question depends on a decision still open, wait for that answer before asking it. Reassess which questions still apply after each answer.",
         "If the user says the answer is already in the task, reread the current brief and locate the applicable rule before deciding whether to ask again. That reference alone is not evidence that every scenario is covered.",
@@ -478,6 +554,9 @@ export function replyToTask(
         "On automatic review with awaitingAnswer true in the supplied task, reconcile the outstanding questions with the saved brief and prior answers. Keep waiting for any material gap that remains. If the last gap is resolved and the initial-review schema applies, return an empty questions string. In a dialogue reply, explicitly close the resolved question and set awaitingAnswer to false when no material question remains.",
       ] : []),
       ...(!manual ? [
+        ...(mode || draft ? [
+          "For a disproportionate mandatory check, use team_message addressed to manager with kind question. Name the check, the affected criterion and the lighter evidence that would verify it, or ask for the missing justification. Keep the draft awaiting the manager's resolution. If team_message is unavailable, return the concrete unresolved question with dialogueAudience set to manager. Ask the owner only when their decision is needed.",
+        ] : []),
         "For a draft, use team_message with to manager and kind question for a material gap the manager can resolve from board context. " +
         "When asking the manager to complete a pending expert plan reassessment, set expertPlanQuestion to true on that message. Send other questions separately without this flag. " +
         "For a separate required prerequisite, ask a specific question in the owner's language. Use 'Вынести «TITLE» в отдельную обязательную зависимость?' or 'Make \"TITLE\" a separate required dependency?'. If you already know the existing card, use its ID in place of TITLE. Ask whether to use a separate card or work in this task. " +
@@ -489,6 +568,9 @@ export function replyToTask(
         "Keep questions for the manager and the manager's answers in team mail. Set dialogueAudience to manager if the result itself contains a question for the manager or their reply. Set it to owner for a standalone summary, a waiting status without the question, or a question addressed to the owner. Never combine private mail and a question for the owner in the same result. Set awaitingAnswer to true in a normal reply when you still need an answer. Do not resend a question already waiting for the manager.",
       ] : []),
       "For a normal reply, return text and awaitingAnswer. Set awaitingAnswer to true when a concrete clarification from the owner or manager is still needed.",
+      ...(draftDialogue ? [
+        "Make the normal reply a standalone answer to the owner, including the concrete outcome of changes already saved. Keep technical narration about reading the card in commentary and requests for the manager in team mail.",
+      ] : []),
       "Keep it true if any such question remains, including a follow-up after a partial answer. Set it false when the clarification is sufficient or you explicitly close the last question as no longer needed. Reading the chat or receiving a user message alone does not close a question.",
       "In every result set awaitingOwnerAnswer to true only if a concrete question for the user remains open in the task dialogue, including when a separate manager question is open. Set it to false when waiting only for the manager or when all questions are resolved.",
       ...(tracksExpertPlan ? [
@@ -511,11 +593,12 @@ export function replyToTask(
       "After a successful write, briefly describe what changed. If the information is already recorded, leave the card as it is. If task_update fails, report the error and do not claim an update. On revision conflict, do not replay stale field replacements; ask the user to refresh and retry.",
       "Use github_read for GitHub checks, including run-failed-log for Actions logs. The board uses its host login. Try the tool before asking the user to copy a log.",
       "Read explicitly attached files when relevant. A linked attachment is a mutable local source: read only the needed parts with normal tools. If the attachment has an error, report it and continue with other files. Links do not grant access: report actual permission failures with the filename, without claiming to read inaccessible content. Do not edit project files or run project tasks.",
-    ].join(" ") + manualContext(readBoardSettings(locateBoard(project))), { manual, taskWriting: mode !== "initial" }),
+    ].join(" ") + manualContext(readBoardSettings(locateBoard(project))), { manual, taskWriting: true }),
     onCommentary: mode === "initial" || deferDialogueText ? undefined : onCommentary,
     onActivity: mode === "initial" || !onActivity ? undefined : discussionActivity,
     beforeStart,
     taskDiscussion: true,
+    draftTurn,
     discussionThread,
     onTokenUsage, onControl, signal,
     imageDirectory: mode === "initial" ? undefined : imageDirectory, imageLimit,
@@ -545,7 +628,11 @@ export function replyToTask(
     },
   };
   // sendChat owns the board writer through preparation, this turn and saving the reply.
-  return withBoardMcp([worklogTool, githubReadTool, ...specialistTools], async (name, args) => {
+  const boardTools = readOnlyReplay
+    ? [githubReadTool, ...specialistTools.filter(tool => tool.name === "team_inbox")]
+    : [worklogTool, githubReadTool, ...specialistTools];
+  return withBoardMcp(boardTools, async (name, args) => {
+    if (!boardTools.some(tool => tool.name === name)) throw new Error("This discussion tool is unavailable.");
     if (Object.hasOwn(expertCommands, name)) {
       const mail = args as { to?: string; kind?: string } | undefined;
       const saved = await callCli(project,
@@ -561,51 +648,7 @@ export function replyToTask(
     if ("interrupted" in result) {
       return result;
     }
-    const output = JSON.parse(result.text) as {
-      questions?: unknown; text?: unknown; awaitingAnswer?: unknown; awaitingOwnerAnswer?: unknown;
-      awaitingExpertPlan?: unknown; confirmsDraft?: unknown; dialogueAudience?: unknown;
-    } | null;
-    const owner = output?.awaitingOwnerAnswer;
-    if (owner !== undefined && typeof owner !== "boolean") {
-      throw new Error("Codex returned an invalid question audience.");
-    }
-    const audience = output?.dialogueAudience;
-    if (audience !== undefined && audience !== "owner" && audience !== "manager") {
-      throw new Error("Codex returned an invalid dialogue audience.");
-    }
-    const dialogueAudience = owner ? "owner" : audience ??
-      (sentManagerQuestion && (mode === "initial" || output?.awaitingAnswer === true) ? "manager" : "owner");
-    const planWait = output?.awaitingExpertPlan;
-    if (planWait !== undefined && (!tracksExpertPlan || typeof planWait !== "boolean" ||
-        (planWait && typeof owner !== "boolean"))) {
-      throw new Error("Codex returned an invalid expert plan wait.");
-    }
-    const expertPlanWait = planWait ? { awaitingExpertPlan: true } : {};
-    if (mode === "initial") {
-      if (typeof output?.questions !== "string") {
-        throw new Error("Codex returned an invalid draft discussion result.");
-      }
-      const text = output.questions.trim();
-      if ((owner || planWait) && !text) throw new Error("Codex did not provide the reason for waiting.");
-      return { ...result, text, awaitingAnswer: Boolean(text) || sentManagerQuestion, awaitingOwnerAnswer: owner,
-        dialogueAudience, ...expertPlanWait, commentary: [] };
-    }
-    if (typeof output?.text !== "string" || typeof output.awaitingAnswer !== "boolean" ||
-        ((owner || planWait) && (!output.awaitingAnswer || !output.text.trim())) ||
-        (mode === "handoff" && !output.text.trim()) ||
-        (draftDialogue && (typeof output.confirmsDraft !== "boolean" || (output.confirmsDraft && output.awaitingAnswer)))) {
-      throw new Error("Codex returned an invalid task discussion result.");
-    }
-    return {
-      ...result,
-      text: output.text.trim(),
-      awaitingAnswer: output.awaitingAnswer,
-      awaitingOwnerAnswer: owner,
-      dialogueAudience,
-      ...expertPlanWait,
-      ...(draftDialogue ? { confirmsDraft: output.confirmsDraft === true } : {}),
-      ...(replyAt ? { at: replyAt } : {}),
-    };
+    return { ...result, ...parseTaskDiscussion(result.text, mode, tracksExpertPlan, draftDialogue, replyAt, sentManagerQuestion) };
   });
 }
 
@@ -782,6 +825,7 @@ export function replyToSharedBoard(
 
 interface BoardSession {
   id?: string;
+  maintenance?: boolean;
   keepThread?: boolean;
   access?: ManagerAccess;
   role?: "manager" | "reviewer";
@@ -816,6 +860,7 @@ interface BoardSession {
   onTurnAccepted?: (threadId: string, turnId: string) => void;
   onProviderRetry?: (reason: string) => void;
   onTurnRejected?: () => void;
+  onCloseInterrupted?: (turnId: string) => void;
   onTurnEnded?: (turn: NonNullable<TurnNotification["turn"]>) => void;
   onTokenUsage?: UsageWriter;
   mcpTools: BoardMcpTool[];
@@ -880,11 +925,11 @@ export function archiveCodexThread(profile: string, project: string, threadId: s
 export function readLastTaskTurn(profile: string, project: string, threadId: string, signal: AbortSignal) {
   return withServer(profile, project, async ({ request, refreshTimeout }) => {
     refreshTimeout(15_000);
-    const { data } = await request<{ data: { status: string; completedAt?: number | null }[] }>("thread/turns/list", {
+    const { data } = await request<{ data: { id: string; status: string; completedAt?: number | null }[] }>("thread/turns/list", {
       threadId, limit: 1, sortDirection: "desc", itemsView: "notLoaded",
     });
     return data[0];
-  }, async () => undefined, signal);
+  }, async () => undefined, signal, { providerTools: false });
 }
 
 export function readTaskRunHistory(profile: string, project: string,
@@ -991,12 +1036,93 @@ export function readManagerTurn(profile: string, project: string, reference: { t
     undefined, signal ? AbortSignal.any([signal, timeout]) : timeout, { providerTools: false });
 }
 
-export function readExecutorRecovery(profile: string, project: string, reference: TurnReference,
-  signal: AbortSignal, observeRollout: (evidence: RolloutEvidence) => void, allowCrashRecovery: boolean) {
+export async function readDraftDiscussion(profile: string, project: string, reference: TurnReference,
+  mode: "initial" | "handoff", signal: AbortSignal, sentManagerQuestion: boolean) {
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
+  const turn = await withServer(profile, project, async ({ request }) => {
+    const find = () => findQueuedTurn(request, reference.threadId, { ...reference, requireCompletion: true }).catch(async error => {
+      if (error.cause instanceof InterruptedCodexTurn &&
+          await confirmExecutorTurn(request, reference, deadline, () => {}, true) === "crashed") return "crashed" as const;
+      throw error;
+    });
+    let needsLoad = false;
+    const saved = await find().catch(error => {
+      if (!unloadedCodexThread(error.cause, reference.threadId)) throw error;
+      needsLoad = true;
+      return undefined;
+    });
+    if (saved) return saved;
+    // A read-only view can omit a writer's in-flight start. Prove the dedicated
+    // thread is empty after obtaining the provider's exclusive writer.
+    const { thread } = await request<{ thread: { id: string; status?: { type: string } } }>(
+      "thread/resume", { threadId: reference.threadId, excludeTurns: true, permissions: ":read-only" });
+    if (thread.id !== reference.threadId || thread.status?.type !== "idle") {
+      throw new Error("Codex has not granted the saved discussion thread for verification.");
+    }
+    if (needsLoad) {
+      const loaded = await find();
+      if (loaded) return loaded;
+    }
+    const { data, nextCursor } = await request<{ data: unknown[]; nextCursor?: string | null }>("thread/turns/list", {
+      threadId: thread.id, sortDirection: "desc", limit: 1, itemsView: "full",
+    });
+    if (data.length || nextCursor) throw new Error("Codex has not confirmed the saved discussion request.");
+    return undefined;
+  }, undefined, deadline, { providerTools: false, experimentalApi: true });
+  if (!turn) return { status: "not-started" as const };
+  if (turn === "crashed") return { status: "crashed" as const };
+  return draftDiscussionOutcome(turn, mode, sentManagerQuestion);
+}
+
+export async function readLegacyDraftDiscussion(profile: string, project: string,
+  reference: { threadId: string; turnId: string; revised?: boolean }, mode: "initial" | "handoff", signal: AbortSignal, sentManagerQuestion: boolean) {
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
+  return withServer(profile, project, async ({ request }) => {
+    const find = () => findQueuedTurn(request, reference.threadId, { turnId: reference.turnId, requireCompletion: true });
+    let turn = await find().catch(() => undefined);
+    if (!turn) {
+      try {
+        const { thread } = await request<{ thread: { id: string } }>("thread/resume", {
+          threadId: reference.threadId, excludeTurns: true, permissions: ":read-only",
+        });
+        if (thread.id !== reference.threadId) throw new Error("Codex returned an unexpected thread ID.");
+      } catch (error) {
+        if (error instanceof CodexRpcRejection && missingCodexThread(error.message, reference.threadId)) {
+          return { status: "missing-history" as const };
+        }
+        throw error;
+      }
+      turn = await find();
+    }
+    // An obsolete answer can have an obsolete format too. Its terminal status is sufficient.
+    if (turn?.status === "completed" && reference.revised) return { status: "superseded" as const };
+    return turn ? draftDiscussionOutcome(turn, mode, sentManagerQuestion) : { status: "pending" as const };
+  }, undefined, deadline, { providerTools: false, experimentalApi: true });
+}
+
+function draftDiscussionOutcome(turn: NonNullable<Awaited<ReturnType<typeof findQueuedTurn>>>,
+  mode: "initial" | "handoff", sentManagerQuestion: boolean) {
+  if (turn.status === "inProgress") return { status: "pending" as const };
+  if (turn.status === "failed" || turn.status === "interrupted") {
+    return { status: "failed" as const, reason: turn.error?.message ?? "Codex did not complete the reply." };
+  }
+  if (turn.status !== "completed") return { status: "pending" as const };
+  try {
+    const text = turn.items.filter(item => item.type === "agentMessage" && item.phase !== "commentary")
+      .map(item => item.text).filter(Boolean).join("\n\n");
+    return { status: "completed" as const, answer: parseTaskDiscussion(text, mode, true, false, undefined,
+      mode === "initial" ? sentManagerQuestion : undefined) };
+  } catch (error) {
+    return { status: "failed" as const, reason: (error as Error).message };
+  }
+}
+
+export function readExecutorRecovery(profile: string, project: string, reference: TurnReference | { threadId: string },
+  signal: AbortSignal, observeRollout: (evidence: RolloutEvidence) => void, allowCrashRecovery: boolean, allowActive = false) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
   return withServer(profile, project,
-    ({ request }) => confirmExecutorTurn(request, reference, deadline, observeRollout, allowCrashRecovery),
-    async () => undefined, deadline, { providerTools: false });
+    ({ request }) => confirmExecutorTurn(request, reference, deadline, observeRollout, allowCrashRecovery, allowActive),
+    undefined, deadline, { providerTools: false, experimentalApi: true });
 }
 
 export function readBoardHistory(profile: string, project: string, threadId: string, cursor: string | null = null) {
@@ -1150,7 +1276,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
   settings?: ChatSettings | null; tools: object[]; instructions: string;
   onCommentary?: (text: string) => void; onTokenUsage?: UsageWriter;
   onActivity?: (items: RunActivity[]) => void;
-  onControl?: (control: AgentControl) => void; signal?: AbortSignal; imageDirectory?: string; imageLimit?: number;
+  onControl?: (control: AgentControl) => void; signal?: AbortSignal; imageDirectory?: string | (() => Promise<string>); imageLimit?: number;
   session?: BoardSession;
   reviewThread?: ReviewThread;
   reviewSkill?: { sessionId: string; select: (attempt: ReviewSkillAttempt, recovered: boolean) => void };
@@ -1167,6 +1293,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
   sharedBoardTurn?: boolean;
   taskDiscussion?: boolean;
   discussionThread?: { id?: string; accepted: (threadId: string) => void };
+  draftTurn?: DraftDiscussionTurn;
 }) {
   const { onCommentary, onTokenUsage, onControl, onActivity, signal, imageDirectory, imageLimit = 0, session } = options;
   const settings = session ? session.settings : options.settings;
@@ -1207,7 +1334,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
     const params = {
       ...(existing ? { threadId: existing, excludeTurns: true } : {
         // Native subagents fork from the provider's saved parent rollout.
-        ephemeral: !options.reviewThread && !options.discussionThread && !session?.keepThread &&
+        ephemeral: !options.draftTurn && !options.reviewThread && !options.discussionThread && !session?.keepThread &&
           !options.specialistDelegation && (!session || session.separateTurn === true),
         dynamicTools: options.tools,
         ...(session && !session.separateTurn ? { historyMode: "paginated" } : {}),
@@ -1314,11 +1441,13 @@ function reply(profile: string, project: string, prompt: string, images: string[
     };
     let stopping = false;
     let activeBudgetTurn: string | undefined;
+    let closeInterrupt: string | undefined;
     let notifiedTurn: string | undefined;
     const interruptBudgetTurn = async () => {
       if (!activeBudgetTurn) return;
       const id = activeBudgetTurn;
       activeBudgetTurn = undefined;
+      if (session?.onCloseInterrupted && signal?.reason instanceof ProjectClosed) closeInterrupt = id;
       await turnControl(request, thread.id, id).interrupt();
     };
     setBudgetInterrupt(async () => {
@@ -1337,13 +1466,18 @@ function reply(profile: string, project: string, prompt: string, images: string[
         if (message.method === "turn/started") {
           activeBudgetTurn = notifiedTurn = data.turn.id;
           if (stopping) void interruptBudgetTurn().catch(() => {});
-        } else if (message.method === "turn/completed" && activeBudgetTurn === data.turn.id) {
-          activeBudgetTurn = undefined;
+        } else if (message.method === "turn/completed") {
+          if (activeBudgetTurn === data.turn.id) activeBudgetTurn = undefined;
+          if (closeInterrupt && closeInterrupt === data.turn.id && data.turn.status === "interrupted") {
+            closeInterrupt = undefined;
+            // The turn loop may still be flushing usage for the preceding turn when the board exits.
+            session?.onCloseInterrupted?.(data.turn.id);
+          }
         }
       }
       tokens.queue(tokens.observe(message), onTokenUsage);
       if (data?.threadId !== thread.id) return;
-      if (options.discussionThread && message.method === "error" && data.turnId) {
+      if ((options.discussionThread || session?.onTurnAccepted) && message.method === "error" && data.turnId) {
         const failure = message.params as { willRetry?: boolean; error?: unknown };
         if (!failure.willRetry && isCodexQuotaError(failure.error)) quotaFailedTurn = data.turnId;
       }
@@ -1481,13 +1615,16 @@ function reply(profile: string, project: string, prompt: string, images: string[
         const skillAttempt = options.reviewSkill && { agentId: thread.id, sessionId: options.reviewSkill.sessionId };
         if (reviewClientId) reviewThread?.saveTurn?.({ clientId: reviewClientId, skillAttempt });
         if (skillAttempt) options.reviewSkill?.select(skillAttempt, false);
+        const draftClientId = options.draftTurn && randomUUID();
+        if (draftClientId) await options.draftTurn?.prepare(thread.id, draftClientId);
         options.beforeStart?.();
+        signal?.throwIfAborted();
         const response = await request<{ turn: NonNullable<TurnNotification["turn"]> }>("turn/start", {
           threadId: thread.id, effort,
           ...(!research ? { sandboxPolicy: { type: "readOnly", networkAccess: false } } : {}),
           ...(options.finalAnswerSchema ? { outputSchema: options.finalAnswerSchema } : {}),
           ...(session?.messageId ? { clientUserMessageId: session.messageId } : {}),
-          ...(reviewClientId ? { clientUserMessageId: reviewClientId } : {}),
+          ...(reviewClientId || draftClientId ? { clientUserMessageId: reviewClientId ?? draftClientId } : {}),
           ...(options.worklog || session?.attachmentContext || projectRules ? { additionalContext: {
             ...(options.worklog ? { ai_taskboard_worklog: { value: worklogReminder, kind: "application" } } : {}),
             ...(projectRules ? { ai_taskboard_project_rules: { value: projectRules, kind: "application" } } : {}),
@@ -1498,6 +1635,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
           input: [{ type: "text", text: launchChange && launchChange.next !== session?.goal ? launchChange.next : prompt, text_elements: [] },
             ...images.map(image => session ? { type: "image", url: image } : { type: "localImage", path: image })],
         }, notify).catch(error => {
+          if (error instanceof CodexRpcRejection) options.draftTurn?.settled();
           if (session?.onTurnRejected && error instanceof CodexRpcRejection) {
             session.onTurnRejected();
           }
@@ -1507,6 +1645,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
           throw error;
         });
         turn = response.turn;
+        if (draftClientId) await options.draftTurn?.accepted(draftClientId, turn.id);
         options.discussionThread?.accepted(thread.id);
         const needsBudgetTurn = !notifiedTurn && turn.status === "inProgress";
         if (needsBudgetTurn) {
@@ -1571,7 +1710,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
         session?.onGoalControl?.(runGoalChange);
         const control = {
           async steer(text: string, images: string[], clientUserMessageId?: string) {
-            if (!turn || turn.status !== "inProgress") throw new Error("No active turn.");
+            if (!turn || turn.status !== "inProgress") throw new CodexRpcRejection("No active turn.");
             await turnControl(request, thread.id, turn.id, Boolean(session)).steer(text, images, clientUserMessageId);
           },
           async interrupt() {
@@ -1636,11 +1775,12 @@ function reply(profile: string, project: string, prompt: string, images: string[
         }
       }
       const goalStatus: GoalStatus | "cleared" | undefined = followingGoal ? currentGoal?.status ?? "cleared" : undefined;
+      if (["completed", "failed", "interrupted"].includes(turn.status)) options.draftTurn?.settled();
       const goalStopped = turn.status === "interrupted" && (goalStatus === "paused" || goalStatus === "cleared");
       if (boardTurnNeedsInterruptionNotice(turn.status, goalStatus)) {
         session?.onTurnInterrupted?.();
       }
-      if (options.discussionThread && !stopping && turn.status !== "completed" &&
+      if ((options.discussionThread || session?.onTurnAccepted) && !stopping && turn.status !== "completed" &&
           (isCodexQuotaError(turn.error) || quotaFailedTurn === turn.id)) {
         await Promise.all(calls.values());
         throw new CodexQuotaExceeded(turn.error?.message ?? "Codex interrupted the reply because its quota was exhausted.");
@@ -1653,8 +1793,8 @@ function reply(profile: string, project: string, prompt: string, images: string[
       const hasManagerImages = [...activity.values()].some(item => item.generatedImage);
       if (!text && !generated.size && !hasManagerImages && goalStatus === undefined) throw new Error("Codex returned no message.");
       signal?.throwIfAborted();
-      const attachmentSources = imageDirectory === undefined ? [] :
-        await saveChatImages([...generated.values()], imageDirectory, imageLimit);
+      const attachmentSources = !imageDirectory || !generated.size ? [] :
+        await saveChatImages([...generated.values()], typeof imageDirectory === "string" ? imageDirectory : await imageDirectory(), imageLimit);
       const run = onActivity && !reviewer
         ? runLog(new Map([...activity].filter(([, item]) => item.phase !== "final_answer")), 96_000)
         : [];
@@ -1717,6 +1857,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
     mcp: options.mcp, research, fullAccess, webSearch: options.webSearch ?? Boolean(session && !session.recovery),
     providerTools: Boolean(session && !session.recovery),
     confirmGoalInterruption: Boolean(session?.goal || session?.resumeGoal),
+    maintenance: session?.maintenance,
   }).catch(error => {
     if (threadId && (session?.goal || session?.resumeGoal || session?.iterativeGoal)) {
       return recoverAfterGoalFailure(profile, project, threadId, error);
@@ -1726,8 +1867,10 @@ function reply(profile: string, project: string, prompt: string, images: string[
     finishRun?.();
     try { options.worklog?.finish(); }
     finally {
-      await options.worklog?.drain();
-      await tokens.save(tokens.finish(!completed), onTokenUsage);
+      await Promise.all([
+        options.worklog?.drainTurn(),
+        tokens.save(tokens.finish(!completed), onTokenUsage),
+      ]);
     }
   });
 }

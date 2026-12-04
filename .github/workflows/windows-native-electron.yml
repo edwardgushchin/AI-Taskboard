@@ -1,0 +1,50 @@
+name: Windows Electron foreground
+
+on:
+  push:
+    branches: ['**']
+    paths:
+      - .github/workflows/windows-native-electron.yml
+      - package.json
+      - package-lock.json
+      - scripts/check-windows-native-electron.ps1
+      - scripts/check-windows-installed-windows.py
+      - scripts/check-update-install.mjs
+      - scripts/check-chat*.mjs
+      - scripts/electron-check.mjs
+      - src/desktop/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-native-electron:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24.14.0
+          package-manager-cache: false
+      - run: npm ci
+      - id: desktop
+        shell: pwsh
+        run: ./scripts/check-windows-native-electron.ps1 -Report ci-results/windows-native-electron.json
+      - if: ${{ !cancelled() && steps.desktop.outputs.desktop-ready == 'true' }}
+        shell: pwsh
+        run: python -B scripts/check-windows-installed-windows.py ci-results/installed
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report-windows-native-electron
+          path: |
+            ci-results/windows-native-electron.json
+            ci-results/clipboard/after.json
+            ci-results/clipboard/hex-colors-check.txt
+            ci-results/installed/update-poll-report.json
+            ci-results/installed/windows.json

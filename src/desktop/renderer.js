@@ -279,6 +279,26 @@ function projectName() {
   return frame.tabs?.find(tab => tab.path === frame.project)?.name ?? frame.project?.split(/[\\/]/).at(-1);
 }
 
+const gitErrorKeys = {
+  STALE_REPOSITORY: "ui.the_branch_changed_retry_with_its_current_revisi_f09480d6",
+  GIT_WORKTREE_REQUIRED: "ui.open_a_repository_with_a_main_worktree_31b281c4",
+  WORKING_DIRECTORY_UNAVAILABLE: "ui.the_selected_working_directory_is_unavailable_or_43dc81fb",
+  GIT_COMMIT_REQUIRED: "ui.select_a_branch_with_a_commit_first_6f14dd57",
+  GITHUB_UNAVAILABLE: "ui.install_github_cli_gh_and_sign_in_with_gh_auth_l_a1832f3d",
+  GITHUB_CLI_MISSING: "ui.install_github_cli_gh_on_the_host_and_make_it_av_af2f59c3",
+  GITHUB_AUTH_REQUIRED: "ui.github_cli_has_no_usable_login_in_the_host_profi_6912b192",
+  GITHUB_AUTH_STORAGE: "ui.github_cli_cannot_access_the_saved_credential_in_3651b110",
+  GITHUB_AUTH_OVERRIDE: "ui.github_rejected_the_credential_supplied_by_gh_to_45e56c03",
+  GITHUB_AUTH_REJECTED: "ui.github_rejected_the_host_credential_check_whethe_bb325ce4",
+  GITHUB_AUTH_SCOPE: "ui.check_the_credential_permissions_and_your_github_6cf04c8e",
+  GITHUB_RESOURCE_ACCESS: "ui.check_that_the_resource_exists_and_the_current_g_453062ba",
+  GITHUB_RATE_LIMIT: "ui.github_s_api_rate_limit_was_reached_retry_after__38f6e72a",
+  GITHUB_REMOTE_REQUIRED: "ui.use_a_milestone_from_the_github_repository_confi_3adf5b21",
+  GITHUB_MILESTONES_FAILED: "ui.could_not_load_github_milestones_check_your_conn_1a4e6e9b",
+  GITHUB_PUBLISH_FAILED: "ui.github_publication_failed_check_your_connection__39a77538",
+  GITHUB_PUSH_FAILED: "ui.the_repository_and_origin_were_created_but_the_p_c2c2798f",
+};
+
 function boardError(error) {
   if (error.code === "EXPERT_PLAN_STALE") {
     return t("ui.expert_reassessment_waiting");
@@ -303,27 +323,12 @@ function boardError(error) {
   if (error.code === "ARTIFACT_UNAVAILABLE") {
     return t("ui.this_review_file_is_no_longer_available_cce7f583");
   }
-  const gitMessages = {
-    STALE_REPOSITORY: t("ui.the_branch_changed_retry_with_its_current_revisi_f09480d6"),
-    GIT_WORKTREE_REQUIRED: t("ui.open_a_repository_with_a_main_worktree_31b281c4"),
-    WORKING_DIRECTORY_UNAVAILABLE: t("ui.the_selected_working_directory_is_unavailable_or_43dc81fb"),
-    GIT_COMMIT_REQUIRED: t("ui.select_a_branch_with_a_commit_first_6f14dd57"),
-    REMOTE_EXISTS: localization.errorText(error.message),
-    GITHUB_UNAVAILABLE: t("ui.install_github_cli_gh_and_sign_in_with_gh_auth_l_a1832f3d"),
-    GITHUB_CLI_MISSING: t("ui.install_github_cli_gh_on_the_host_and_make_it_av_af2f59c3"),
-    GITHUB_AUTH_REQUIRED: t("ui.github_cli_has_no_usable_login_in_the_host_profi_6912b192"),
-    GITHUB_AUTH_STORAGE: t("ui.github_cli_cannot_access_the_saved_credential_in_3651b110"),
-    GITHUB_AUTH_OVERRIDE: t("ui.github_rejected_the_credential_supplied_by_gh_to_45e56c03"),
-    GITHUB_AUTH_REJECTED: t("ui.github_rejected_the_host_credential_check_whethe_bb325ce4"),
-    GITHUB_AUTH_SCOPE: t("ui.check_the_credential_permissions_and_your_github_6cf04c8e"),
-    GITHUB_RESOURCE_ACCESS: t("ui.check_that_the_resource_exists_and_the_current_g_453062ba"),
-    GITHUB_RATE_LIMIT: t("ui.github_s_api_rate_limit_was_reached_retry_after__38f6e72a"),
-    GITHUB_REMOTE_REQUIRED: t("ui.use_a_milestone_from_the_github_repository_confi_3adf5b21"),
-    GITHUB_MILESTONES_FAILED: t("ui.could_not_load_github_milestones_check_your_conn_1a4e6e9b"),
-    GITHUB_PUBLISH_FAILED: t("ui.github_publication_failed_check_your_connection__39a77538"),
-    GITHUB_PUSH_FAILED: t("ui.the_repository_and_origin_were_created_but_the_p_c2c2798f"),
-  };
-  if (gitMessages[error.code]) return [gitMessages[error.code], error.details?.output].filter(Boolean).join("\n");
+  if (error.code === "REMOTE_EXISTS" && error.message) {
+    return [localization.errorText(error.message), error.details?.output].filter(Boolean).join("\n");
+  }
+  if (Object.hasOwn(gitErrorKeys, error.code)) {
+    return [t(gitErrorKeys[error.code]), error.details?.output].filter(Boolean).join("\n");
+  }
   if (error.code === "DEPENDENCIES_INCOMPLETE") {
     return t("ui.complete_the_dependencies_first_4d0beead") + " " +
       (error.details?.dependencies ?? []).join(", ");
@@ -1149,7 +1154,11 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
     return;
   }
   const review = frame.reviewingTasks?.[task.id];
-  const routingRetry = frame.routingRetries?.[task.id];
+  const stagePause = boardTask?.reviewStagePause;
+  const routingRetry = frame.routingRetries?.[task.id] ?? (stagePause && {
+    reason: t("ui.review_waiting_for_stages", { stages: stagePause.missingStages.map(stage => stage.title).join(", ") }),
+    exhausted: true,
+  });
   const label = review === "reviewer" ? t("ui.reviewer_is_reviewing_d6afb5da") :
     review === "manager" ? t("ui.project_manager_is_reviewing_730137f9") :
     frame.runningTasks?.includes(task.id) ? t("ui.agent_is_working_28ccd334") : "";
@@ -1168,10 +1177,12 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
     const waitsForExecutor = frame.waitingTasks?.includes(task.id);
     const reviewerSlotLabel = "ui.waiting_for_a_reviewer_slot_8918dd95";
     let status = "";
-    if (repair && !(hybridReview && repair.phase === "checking" && !task.reviewApproved)) {
+    if (repair && !stagePause && !(hybridReview && repair.phase === "checking" && !task.reviewApproved)) {
       status = acceptanceRepairStatus(repair);
     } else if (boardTask?.acceptanceWaitUnchanged === true) {
       status = t("ui.acceptance_wait_local_changes");
+    } else if (routingRetry?.stoppedExecutor || routingRetry?.waitingForChat) {
+      status = routingRetry.reason;
     } else if (routingRetry) {
       if (routingRetry.exhausted && !compactQueue) {
         const previous = target.querySelector("button");
@@ -1195,7 +1206,8 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
         target.hidden = false;
         return;
       }
-      status = routingRetry.exhausted ? routingRetry.reason : t("ui.waiting_for_codex_retry");
+      status = routingRetry.exhausted || routingRetry.executorRecovery
+        ? routingRetry.reason : t("ui.waiting_for_codex_retry");
     } else if (frame.budgetPausedTasks?.includes(task.id)) {
       status = t("ui.waiting_to_resume");
     } else if (waitsForReview || waitsForExecutor) {
@@ -1293,7 +1305,7 @@ function cardSignature(task, cover) {
     frame.runningTasks?.includes(task.id) ?? false, frame.waitingTasks?.includes(task.id) ?? false,
     frame.reviewingTasks?.[task.id], frame.waitingReviewTasks?.includes(task.id), frame.routingRetries?.[task.id],
     frame.budgetPausedTasks?.includes(task.id), task.status, task.mergeRepair, task.acceptanceRepair,
-    task.acceptanceWaitUnchanged, task.expertPlanPending, task.expertPlanMissing, Boolean(task.codexThreadId),
+    task.acceptanceWaitUnchanged, task.expertPlanPending, task.expertPlanMissing, task.reviewStagePause, Boolean(task.codexThreadId),
     task.reviewModeOverride?.mode ?? frame.board?.settings.reviewMode, task.reviewApproved,
     task.unfinishedDependencies, task.blocked, task.subtasks?.map(entry => entry.done),
     task.attachments?.length, task.priority, task.dueDate, task.milestone, task.schedule, task.questionAudience,
@@ -2503,6 +2515,7 @@ function draftComposer() {
   let goalRunning = false;
   let goalResuming = false;
   let goalResumeWaiting = false;
+  let goalRecoveryWaiting = false;
   let resumeRequest;
   let clearingGoal = false;
   let goalRevision = 0;
@@ -2562,11 +2575,13 @@ function draftComposer() {
     const automatic = settings?.autoMode && frame.goalIteration?.enabled && frame.iterativeGoalId === goalScope;
     const waitingForWork = automatic && currentGoal.status === "active" && !goalRunning;
     const waitingToResume = currentGoal.status === "active" && !goalRunning && !waitingForWork;
-    bindLocalized(goalStatus, "textContent", () => waitingForWork ? t("autoMode.waitingForWork") : waitingToResume ? t("ui.goal_awaiting_continuation_27d0b1c3") :
+    const checkingInterruption = waitingToResume && settings?.autoMode && goalRecoveryWaiting && !goalResuming;
+    bindLocalized(goalStatus, "textContent", () => waitingForWork ? t("autoMode.waitingForWork") :
+      checkingInterruption ? t("ui.waiting_for_goal_interruption") : waitingToResume ? t("ui.goal_awaiting_continuation_27d0b1c3") :
       t(...(goalLabels[currentGoal.status] ?? ["ui.goal_1730d64f"])));
     goalPanel.dataset.status = waitingToResume ? "idle" : currentGoal.status;
-    pauseGoal.hidden = currentGoal.status !== "active" || waitingToResume;
-    resumeGoal.hidden = currentGoal.status === "complete" || !pauseGoal.hidden;
+    pauseGoal.hidden = currentGoal.status !== "active" || (waitingToResume && !checkingInterruption);
+    resumeGoal.hidden = currentGoal.status === "complete" || (!pauseGoal.hidden && !checkingInterruption);
     const resuming = goalResuming || resumeRequest !== undefined;
     resumeGoal.disabled = changingGoal || resuming;
     goalPending.hidden = !clearingGoal && (!resuming || goalRunning);
@@ -2595,6 +2610,7 @@ function draftComposer() {
       resumeRequest = undefined;
     }
     if (metadata.goalResumeWaiting !== undefined) goalResumeWaiting = metadata.goalResumeWaiting;
+    if (metadata.goalRecoveryWaiting !== undefined) goalRecoveryWaiting = metadata.goalRecoveryWaiting;
     if (resuming === true) goalError.textContent = "";
     if (metadata.goalResumeError) goalError.textContent = metadata.goalResumeError;
     if (metadata.goalLogAvailable !== undefined) {
@@ -3674,6 +3690,12 @@ function draftComposer() {
         { dialogue: true, seenMessages: messages, markdownCache, managerIncomplete: Boolean(turn.recovery) });
       const recovering = turn.outcome?.status === "recovering" &&
         (active || managerBusy || queued.some(job => job.recovery === turn.recovery && job.retryAt));
+      if (recovering && turn.outcome?.reason) {
+        const status = element("div", undefined, "manager-recovery");
+        status.append(element("span", turn.outcome.reason));
+        container.append(status);
+        container.hidden = false;
+      }
       if (turn.recovery && !recovering && !(turn.outcome?.status === "running" && (active || managerBusy))) {
         const status = element("div", undefined, "manager-recovery");
         status.append(element("span", turn.outcome?.reason || (() => t("ui.manager_recovery_unknown"))));
@@ -3999,6 +4021,7 @@ function draftComposer() {
   };
   editor.revealPinned = () => { if (pinned && !loadingHistory && !historyLoaded) revealHistory(); };
   editor.invalidateHistory = () => {
+    if (queued.some(job => job.steerPending)) editor.refreshQueue();
     if (loadingHistory) {
       reloadAfterHistory = true;
       return;
@@ -4132,7 +4155,8 @@ function draftComposer() {
   let movingQueue = false;
   let draggedJob;
   let dropRow;
-  const canMove = job => !job.goal && !job.retryAt && !job.editing && !job.sending && !job.inFlight && queued.includes(job);
+  const canMove = job => !job.goal && !job.steerNext && !job.steerPending &&
+    !job.retryAt && !job.editing && !job.sending && !job.inFlight && queued.includes(job);
   function clearQueueDrop() {
     dropRow?.removeAttribute("data-queue-drop");
     dropRow = undefined;
@@ -4198,20 +4222,24 @@ function draftComposer() {
       for (const job of [...queued]) {
         if (job.id && !ids.has(job.id) && !job.sending && !job.editing) removeWork(job);
       }
-      for (const { id, draft, quotedReferences, goal, files, failed = false, inFlight, recovery, historyPending, retryAt } of jobs) {
+      for (const { id, draft, quotedReferences, goal, files, failed = false, inFlight, recovery, historyPending, retryAt,
+        steerPending, steerNext } of jobs) {
         if (active?.id === id) continue;
         const job = queued.find(job => job.id === id);
         if (!job) {
           const submitted = files.map(file => file.link
             ? { ...file, size: file.link.size }
             : new File([file.bytes], file.name, { type: file.type }));
-          enqueue(id, draft, goal, submitted, failed, inFlight, quotedReferences, recovery, historyPending, retryAt);
+          enqueue(id, draft, goal, submitted, failed, inFlight, quotedReferences, recovery, historyPending, retryAt,
+            steerPending, steerNext);
           continue;
         }
-        const changedFlight = job.inFlight !== inFlight;
+        const changedFlight = job.inFlight !== inFlight || job.steerPending !== steerPending || job.steerNext !== steerNext;
         const changedHistory = Boolean(job.historyPending) !== Boolean(historyPending);
         const changedRetry = job.retryAt !== retryAt;
         job.inFlight = inFlight;
+        job.steerPending = steerPending;
+        job.steerNext = steerNext;
         job.historyPending = historyPending;
         job.retryAt = retryAt;
         if (!job.editing && !job.sending) {
@@ -4250,12 +4278,16 @@ function draftComposer() {
     const { status } = job;
     status.replaceChildren();
     if (job.handle) {
-      job.handle.draggable = !job.inFlight;
-      job.handle.setAttribute("aria-disabled", String(Boolean(job.inFlight)));
+      job.handle.draggable = canMove(job);
+      job.handle.setAttribute("aria-disabled", String(!job.handle.draggable));
     }
     const waitingForQuota = managerQuotaWaiting && !job.goal && !job.failed;
     if (job.inFlight) {
       status.append(element("span", () => t(waitingForQuota ? "task_chat.waiting_for_limit" : "ui.sending_15dba7c5")));
+      return;
+    }
+    if (job.steerPending) {
+      status.append(element("span", () => t("ui.manager_steer_pending")));
       return;
     }
     if (job.waitForBudget || waitingForQuota) {
@@ -4275,7 +4307,7 @@ function draftComposer() {
     }, "quiet"));
     if (!job.recovery && !job.historyPending) {
       status.append(button(() => t("ui.edit_086d59cf"), () => editQueuedMessage(job), "quiet"));
-      if (!job.goal) status.append(button(() => t("ui.send_now_84358b1c"), () => sendQueuedNow(job), "quiet"));
+      if (!job.goal && !job.steerNext) status.append(button(() => t("ui.send_now_84358b1c"), () => sendQueuedNow(job), "quiet"));
     }
     const remove = button("", async () => {
       if (!queued.includes(job) || job.sending || job.editing) return;
@@ -4353,7 +4385,8 @@ function draftComposer() {
     edit.focus({ preventScroll: true });
   }
   async function sendQueuedNow(job) {
-    if (disposed || managerQuotaWaiting || sendingQueuedMessage || job.sending || job.editing || !queued.includes(job)) return;
+    if (disposed || managerQuotaWaiting || sendingQueuedMessage || job.sending || job.inFlight || job.steerNext ||
+        job.editing || !queued.includes(job) || queued.some(candidate => candidate.steerPending)) return;
     const turn = active;
     if (!turn) {
       await loadHistory()?.catch(() => {});
@@ -4378,6 +4411,11 @@ function draftComposer() {
         renderQueuedActions(job);
         return;
       }
+      if (!result.ok && (result.error.code === "CHAT_TURN_ENDED" || result.error.code === "CHAT_DELIVERY_PENDING")) {
+        turn.deliveries.delete(job.id);
+        editor.refreshQueue();
+        return;
+      }
       if (!result.ok) throw new Error(boardError(result.error));
       const index = queued.indexOf(job);
       if (index >= 0) queued.splice(index, 1);
@@ -4393,12 +4431,13 @@ function draftComposer() {
     } catch (error) {
       if (turn && !turn.items.some(item => item.userMessage && item.id === job.id)) turn.deliveries.delete(job.id);
       if (!disposed) {
-        renderQueuedActions(job);
+        editor.refreshQueue();
         message(error.message);
       }
     } finally {
       job.sending = false;
       sendingQueuedMessage = false;
+      if (!disposed && queued.includes(job)) renderQueuedActions(job);
       sendNext();
     }
   }
@@ -4552,13 +4591,14 @@ function draftComposer() {
     if (refreshingQueue || movingQueue) return;
     clearTimeout(recoveryTimer);
     sendWorkNext();
-    const next = queued.find(job => !job.goal && !job.failed);
+    if (queued.some(job => job.steerPending)) return;
+    const now = Date.now();
+    const next = queued.find(job => !job.goal && !job.failed && (job.retryAt ?? 0) <= now);
+    const retryAt = queued.reduce((earliest, job) =>
+      !job.goal && !job.failed && job.retryAt > now ? Math.min(earliest, job.retryAt) : earliest, Infinity);
+    if (Number.isFinite(retryAt)) recoveryTimer = setTimeout(sendNext, retryAt - now);
     if (disposed || managerQuotaWaiting || queueRetry || managerBusy || active || startingDialogue ||
         sendingQueuedMessage || !next || next.editing || next.sending || next.inFlight) return;
-    if (next.retryAt > Date.now()) {
-      recoveryTimer = setTimeout(sendNext, next.retryAt - Date.now());
-      return;
-    }
     const { request, goal, submitted } = next;
     next.sending = true;
     let turn;
@@ -4715,7 +4755,8 @@ function draftComposer() {
     job.preview.title = job.preview.textContent.slice(0, 180);
     if (job.handle) controlLabelForIcon(job.handle, () => t("ui.reorder_queued_message", { message: job.preview.title }));
   }
-  function enqueue(id, draft, goal, submitted, failed = false, inFlight = false, quotedReferences, recovery, historyPending, retryAt) {
+  function enqueue(id, draft, goal, submitted, failed = false, inFlight = false, quotedReferences, recovery, historyPending, retryAt,
+    steerPending, steerNext) {
     const messageFiles = (retryAt ? [] : submitted).map(file => {
       if (!previewSource(file)) return { name: file.name, size: file.size, link: file.link };
       const url = URL.createObjectURL(file);
@@ -4745,7 +4786,7 @@ function draftComposer() {
     row.append(status);
     queue.append(row);
     const job = { id, row, preview, status, handle, draft, quotedReferences, goal, submitted, messageFiles,
-      failed, inFlight, recovery, historyPending, retryAt };
+      failed, inFlight, recovery, historyPending, retryAt, steerPending, steerNext };
     queued.push(job);
     if (handle) {
       handle.addEventListener("dragstart", event => {
@@ -5241,6 +5282,7 @@ async function showTask(id, dialogue = false, source) {
       const phase = task.draftDiscussion?.phase;
       const label = task.questionAudience === "manager" ? "task_question.approval_waiting_for_manager" :
         task.questionAudience === "owner" ? "task_question.approval_blocked" :
+        phase === "recovering" ? "draft_discussion.recovering_" + task.draftDiscussion.reason :
         phase ? "draft_discussion." + phase : "draft_discussion.confirmation_required";
       body.append(element("p", () => t(label, { reason: task.draftDiscussion?.reason }), "muted"));
       if (task.questionAudience !== "manager") {
@@ -5785,6 +5827,82 @@ function tagColorInput(value, label) {
   return { control, hex, picker, set };
 }
 
+function renderTagMerge(tags) {
+  const form = element("form", undefined, "tag-merge");
+  const fields = element("fieldset");
+  const choice = key => {
+    const label = element("label");
+    const select = element("select");
+    select.required = true;
+    select.append(new Option(t("tagMerge.choose"), ""));
+    for (const { name } of tags) select.append(new Option(name, name));
+    label.append(element("span", () => t(key)), select);
+    fields.append(label);
+    return select;
+  };
+  fields.append(element("legend", () => t("tagMerge.title")));
+  const source = choice("tagMerge.source");
+  const target = choice("tagMerge.target");
+  const preview = element("button", () => t("tagMerge.preview"), "button");
+  preview.type = "submit";
+  fields.append(preview);
+
+  const confirmation = element("div", undefined, "tag-merge-confirmation");
+  confirmation.hidden = true;
+  const count = element("p");
+  count.setAttribute("role", "status");
+  const cancel = element("button", () => t("tagMerge.cancel"), "button");
+  const confirm = element("button", () => t("tagMerge.confirm"), "button");
+  cancel.type = confirm.type = "button";
+  confirmation.append(count, cancel, confirm);
+  form.append(fields, confirmation);
+  let plan;
+
+  const reset = () => {
+    plan = undefined;
+    confirmation.hidden = true;
+    fields.disabled = false;
+    preview.focus();
+  };
+  const validate = () => {
+    preview.disabled = !source.value || !target.value || source.value === target.value;
+  };
+  source.addEventListener("change", validate);
+  target.addEventListener("change", validate);
+  validate();
+  cancel.addEventListener("click", reset);
+  confirm.addEventListener("click", protect(async () => {
+    if (!plan) return;
+    confirm.disabled = cancel.disabled = true;
+    try {
+      await command("tag-merge", undefined, plan);
+    } finally {
+      confirm.disabled = cancel.disabled = false;
+      if (form.isConnected) reset();
+    }
+  }));
+  const prepare = protect(async () => {
+    if (fields.disabled || preview.disabled) return;
+    fields.disabled = true;
+    const pair = { source: source.value, target: target.value };
+    try {
+      const result = await command("tag-merge-preview", undefined, pair);
+      if (!result || !form.isConnected) return;
+      plan = { ...pair, token: result.token };
+      count.textContent = t("tagMerge.count", { count: result.count });
+      confirmation.hidden = false;
+      cancel.focus();
+    } finally {
+      if (!plan) fields.disabled = false;
+    }
+  });
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    prepare();
+  });
+  return form;
+}
+
 function renderTagSettings(panel) {
   const focusedTag = panel.contains(document.activeElement) ? document.activeElement.dataset.tag : undefined;
   const add = element("form", undefined, "tag-create");
@@ -5807,6 +5925,7 @@ function renderTagSettings(panel) {
   });
   panel.replaceChildren(element("h3", () => t("ui.board_tags_3fd0e833")), add);
   const tags = [...boardTags.values()].sort((a, b) => a.name.localeCompare(b.name));
+  if (tags.length > 1) panel.append(renderTagMerge(tags));
   for (const tag of tags) {
     const row = element("div", undefined, "tag-setting");
     const badge = tagBadge(tag.name, tag.color);
@@ -6581,6 +6700,10 @@ function boardSettings() {
     modelStatus.hidden = !modelStatus.textContent;
   });
   body.append(button(() => t("ui.check_archives_now_511c7ff2"), () => command("archive")));
+  appendTagSettings();
+}
+
+function appendTagSettings() {
   const tags = element("section", undefined, "tag-settings");
   tags.id = "tag-settings";
   renderTagSettings(tags);
@@ -7590,7 +7713,34 @@ sheet.addEventListener("close", () => {
   if (document.activeElement === document.body || sheet.contains(document.activeElement)) focusBeforeSheet?.focus({ preventScroll: true });
   focusBeforeSheet = undefined;
 });
-api.subscribe(update);
+function loadBoardFrames() {
+  let pending;
+  let board;
+  function receive(next) {
+    if (!next.boardUnchanged) board = next.board;
+    const language = next.localization;
+    if ((next.boardUnchanged && !board) || (language && !language.messages && !localization.catalogs[language.locale])) {
+      if (language?.messages) localization.install(language);
+      pending = next;
+      return;
+    }
+    pending = undefined;
+    // Keep the IPC snapshot intact when Git commands update the displayed gitInfo.
+    update(board ? { ...next, board: { ...board } } : next);
+  }
+  api.subscribe(receive);
+  return api.bootstrap().then(initial => {
+    if (!frame.localization && pending) {
+      if (pending.boardUnchanged && pending.project === initial.project) board ??= initial.board;
+      if (initial.localization && !pending.localization?.messages && pending.localization?.locale === initial.localization.locale) {
+        localization.install(initial.localization);
+      }
+      receive(pending);
+    }
+    if (!frame.localization) receive(initial);
+  });
+}
+const initialBoard = loadBoardFrames();
 api.onNotificationSource?.(openNotificationSource);
 api.onChatUpdate(updateChat);
 window.addEventListener("focus", () => {
@@ -7647,8 +7797,7 @@ function receiveAppUpdate(state) {
   if (frame.localization) renderAppUpdate();
 }
 api.onUpdateChanged?.(receiveAppUpdate);
-api.bootstrap().then(initial => {
-  update(initial);
+initialBoard.then(() => {
   return api.updateState?.().then(state => {
     if (!appUpdate) receiveAppUpdate(state);
   });
@@ -7742,6 +7891,7 @@ function manualBoardSettings() {
     }, "primary"));
     if (projectRules) body.append(projectRules);
     else projectRules = appendProjectRules(project);
+    appendTagSettings();
   }
   render();
 }

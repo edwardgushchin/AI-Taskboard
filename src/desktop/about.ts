@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import localization from "./localization.cjs";
 import { repositoryUrl } from "./updates.ts";
+import { checkWebPreferences, checkWindowOptions, hiddenCheckWindows } from "./check-window-mode.ts";
 
 const title = "AI Taskboard";
 const openDialogs = new WeakMap<BrowserWindow, BrowserWindow>();
@@ -175,10 +176,12 @@ export async function showAbout(parent: BrowserWindow) {
     minimizable: false,
     maximizable: false,
     show: false,
+    ...checkWindowOptions,
     webPreferences: {
       sandbox: true,
       contextIsolation: true,
       nodeIntegration: false,
+      ...checkWebPreferences,
       preload: fileURLToPath(new URL("./about-preload.cjs", import.meta.url)),
     },
   });
@@ -205,7 +208,7 @@ export async function showAbout(parent: BrowserWindow) {
   window.webContents.ipc.on("about:close", () => window.close());
   try {
     await window.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(html));
-    if (!window.isDestroyed()) window.show();
+    if (!window.isDestroyed() && !hiddenCheckWindows) window.show();
   } catch (error) {
     if (window.isDestroyed()) return;
     window.destroy();

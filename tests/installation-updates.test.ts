@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { readdir } from "node:fs/promises";
+import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
@@ -461,13 +462,16 @@ test("quit can retry a locked package and handles vetoes of a confirmed installa
   context.mock.method(globalThis, "fetch", async () => Response.json([{ tag_name: candidate.tag }]));
   const scenarios = [
     "locked installer", "window closing", "confirmation declined", "busy", "busy after close confirmation",
-    "session failed", "launch failed", "success",
+    "session failed", "launch failed", "success", "restart request",
   ];
   for (const scenario of scenarios) {
     let cleaned = 0;
     let launched = 0;
     let quits = 0;
     let confirmCalls = 0;
+    let usageCollections = 0;
+    let usageFlushes = 0;
+    const closeGuards = new Set<number>();
     const messages: string[] = [];
     const applicationUpdates = new ApplicationUpdates({
       version: () => "0.1.0-alpha",
@@ -490,11 +494,11 @@ test("quit can retry a locked package and handles vetoes of a confirmed installa
     await applicationUpdates.check();
     if (scenario === "locked installer") {
       await applicationUpdates.download(version);
-    } else {
+    } else if (scenario !== "restart request") {
       assert.equal((await applicationUpdates.install(version, signal())).ok, true);
     }
     let beforeQuit: (() => void) | undefined;
-    runInNewContext(source.slice(start, end), {
+    runInNewContext(stripTypeScriptTypes(source.slice(start, end)), {
       app: {
         on(name: string, handler: (event: { preventDefault(): void }) => void) {
           assert.equal(name, "before-quit");
@@ -506,19 +510,30 @@ test("quit can retry a locked package and handles vetoes of a confirmed installa
       },
       applicationUpdates,
       windowStates: new Map([
-        [1, { closing: false, tabs: [] }],
-        [2, { closing: scenario === "window closing", tabs: [] }],
+        [1, { closing: false, tabs: [{ project: "first" }] }],
+        [2, { closing: scenario === "window closing", tabs: [{ project: "second" }] }],
       ]),
       quitting: false,
       quitPending: false,
-      boardUsage: new Map(),
-      collectClosingProjectUsage: async () => {},
+      quitForRestart: scenario === "restart request",
+      boardUsage: new Map([["first", { flush: () => { usageFlushes++; } }]]),
+      collectClosingProjectUsage: async () => {
+        usageCollections++;
+        assert.equal(closeGuards.size, scenario === "restart request" ? 1 : 2);
+      },
       clearTimeout,
       commonBudgetPublication: undefined,
       updateBusy: () => scenario === "busy" || (scenario === "busy after close confirmation" && confirmCalls > 0),
-      confirmProjectClose: async () => {
-        confirmCalls++;
-        return scenario !== "confirmation declined";
+      confirmProjectClose: async (state: unknown, tabs: { project: string }[], settleTimeoutMs?: number) => {
+        assert.equal(settleTimeoutMs, scenario === "restart request" ? 8_000 : undefined);
+        if (scenario === "restart request") {
+          assert.equal(state, undefined);
+          assert.deepEqual(Array.from(tabs, tab => tab.project), ["first", "second"]);
+        }
+        const id = ++confirmCalls;
+        if (scenario === "confirmation declined") return;
+        closeGuards.add(id);
+        return () => { closeGuards.delete(id); };
       },
       saveSession: () => scenario !== "session failed",
       t: (key: string, { reason }: { reason: string }) => key + ": " + reason,
@@ -529,6 +544,7 @@ test("quit can retry a locked package and handles vetoes of a confirmed installa
     assert.ok(beforeQuit);
     beforeQuit();
     await new Promise(resolve => setImmediate(resolve));
+    assert.equal(closeGuards.size, 0, scenario);
 
     if (scenario === "locked installer") {
       assert.equal(quits, 0);
@@ -537,14 +553,25 @@ test("quit can retry a locked package and handles vetoes of a confirmed installa
       assert.deepEqual(messages, ["updates.cleanup_failed: Error: EBUSY"]);
       beforeQuit();
       await new Promise(resolve => setImmediate(resolve));
+      assert.equal(closeGuards.size, 0, scenario);
       assert.equal(quits, 1);
       assert.equal(cleaned, 2);
       assert.equal(launched, 0);
       assert.equal(applicationUpdates.state.phase, "available");
       continue;
     }
+    if (scenario === "restart request") {
+      assert.equal(quits, 1);
+      assert.equal(confirmCalls, 1);
+      assert.equal(usageCollections, 0);
+      assert.equal(usageFlushes, 1);
+      assert.equal(launched, 0);
+      assert.deepEqual(messages, []);
+      continue;
+    }
     if (scenario === "success") {
       assert.equal(quits, 1);
+      assert.equal(usageCollections, 1);
       assert.equal(launched, 1);
       assert.equal(cleaned, 0);
       continue;
