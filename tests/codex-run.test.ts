@@ -1123,14 +1123,19 @@ test("Codex quota rejection keeps the server error when the quota listener abort
   const closed = once(child, "close");
   const rpc = codexRpc(child, () => {});
   const interruption = new Error("Local quota interruption");
+  const saveFailure = new Error("Could not save the queued request");
+  const beforeSend: string[] = [];
   watchCodexQuotaExceeded(() => rpc.fail(interruption));
   try {
-    await assert.rejects(rpc.request("turn/start", {}), error => {
+    await assert.rejects(rpc.request("turn/start", {}, () => { throw saveFailure; }), saveFailure);
+    assert.equal(rpc.failed, false);
+    await assert.rejects(rpc.request("turn/start", {}, () => { beforeSend.push("first"); }), error => {
       assert.ok(error instanceof CodexRpcRejection);
       assert.equal(error.message, "Quota exhausted");
       return true;
     });
-    await assert.rejects(rpc.request("turn/start", {}), interruption);
+    await assert.rejects(rpc.request("turn/start", {}, () => { beforeSend.push("second"); }), interruption);
+    assert.deepEqual(beforeSend, ["first"]);
   } finally {
     watchCodexQuotaExceeded(() => {});
     rpc.close();
