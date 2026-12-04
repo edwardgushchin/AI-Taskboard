@@ -3,10 +3,11 @@ import { codexThreadPattern, type Task } from "./model.ts";
 export function taskCodexThreads(task: Task) {
   const threads = new Set<string>();
   function add(id: string | undefined) {
-    if (id && codexThreadPattern.test(id) && id !== task.goalThreadId) threads.add(id);
+    if (typeof id === "string" && codexThreadPattern.test(id) && id !== task.goalThreadId) threads.add(id);
   }
   task.codexServiceThreads?.forEach(add);
   add(task.codexThreadId);
+  add(task.discussionThread);
   add(task.limitChatContinuation?.threadId);
   const discussion = task.draftDiscussion;
   if (discussion && "request" in discussion) add(discussion.request?.threadId);

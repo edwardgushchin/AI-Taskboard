@@ -315,6 +315,8 @@ export interface Task {
   coverAttachment?: string;
   status: TaskState;
   codexThreadId?: string;
+  /** Saved discussion binding on older cards. */
+  discussionThread?: string;
   codexServiceThreads?: string[];
   codexArchiveReconciled?: true;
   codexArchivePending?: string[];

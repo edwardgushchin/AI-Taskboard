@@ -16,6 +16,33 @@ import { registerRuntime, runtimeEntries } from "../src/desktop/board-runtime.ts
 import { archiveAcceptedCodexChats, createCodexArchiveScheduler, hasDueCodexArchives, rememberTaskCodexThread } from "../src/desktop/codex-task-archive.ts";
 import { readSettingsNotices, settingsDelivery, syncSettingsNotices } from "../src/desktop/settings-notices.ts";
 
+test("reconciles an accepted card whose only Codex link is the old discussion field", async t => {
+  const project = realpathSync(mkdtempSync(join(tmpdir(), "taskboard-legacy-discussion-")));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  const location = locateBoard(project, true);
+  const discussionThread = randomUUID();
+  const task = initializeBoard(location, store => {
+    const card = { ...createTask(store.allocateId(), { title: "Accepted legacy discussion" }), discussionThread };
+    return store.create(record(card, "accept", "user", "done"));
+  });
+  const card = () => onBoard(location, store => readTask(store, task.id));
+  assert.equal(card().codexServiceThreads, undefined);
+  assert.equal(card().codexArchivePending, undefined);
+  const calls: string[] = [];
+  const run = () => archiveAcceptedCodexChats(project, project, task.id, async (_profile, _project, threadId) => {
+    calls.push(threadId);
+    return true;
+  });
+  await run();
+  await run();
+  assert.deepEqual(calls, [discussionThread]);
+  const saved = card();
+  assert.deepEqual(saved.codexServiceThreads, [discussionThread]);
+  assert.equal(hasDueCodexArchives(saved, Date.now()), false);
+  assert.deepEqual(saved.history, task.history);
+  assert.equal(saved.revision, task.revision);
+});
+
 test("completed cards recover historical bindings once and archive late bindings even in the board archive", async t => {
   const project = realpathSync(mkdtempSync(join(tmpdir(), "taskboard-codex-reconcile-")));
   t.after(() => rmSync(project, { recursive: true, force: true }));
