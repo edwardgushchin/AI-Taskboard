@@ -204,6 +204,7 @@ test("unconfirmed recovery backs off, releases the executor slot and rechecks ne
   const pending = () => runtimeEntries(project).find(entry => entry.kind === "queue" && entry.task === task.id)!;
   let now = 0;
   for (const pause of [15000, 60000, 300000, undefined]) {
+    const previousRelease = runtimeEntries(project).find(entry => entry.kind === "executor-release");
     assert.equal(turnRecoveryDue(pending(), now), true);
     const release = slots.acquire(project, "executor", undefined, task.id, task.revision)!;
     try {
@@ -216,9 +217,12 @@ test("unconfirmed recovery backs off, releases the executor slot and rechecks ne
     } finally {
       release();
     }
+    assert.deepEqual(runtimeEntries(project).find(entry => entry.kind === "executor-release"), previousRelease);
     const other = slots.acquire(project, "executor", undefined, "T-0002");
     assert.ok(other);
+    other.run(() => rememberExecutorTurn(project, "T-0002", { threadId, clientId: "other-request", turnId: "other-turn" }));
     other();
+    assert.equal(runtimeEntries(project).find(entry => entry.kind === "executor-release")?.id, "executor-release:" + other.id);
     now += pause ?? 0;
   }
   assert.equal(turnRecoveryExhausted(pending()), true);

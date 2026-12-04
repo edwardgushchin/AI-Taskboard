@@ -628,8 +628,8 @@ export function registerRuntime(project: string, value: Omit<RuntimeEntry, "id" 
     const index = entries.findIndex(entry => entry.id === id);
     if (index >= 0) {
       const [entry] = entries.splice(index, 1);
-      if (entry.kind === "slot" && entry.role === "executor") {
-        // Keep one receipt even if acquire and release happen between dispatcher passes.
+      if (entry.kind === "slot" && entry.role === "executor" && entry.turnRequest?.turnId) {
+        // An admission or recovery probe alone is not a completed executor run.
         const previous = entries.findIndex(candidate => candidate.kind === "executor-release");
         if (previous >= 0) entries.splice(previous, 1);
         entries.push({ id: "executor-release:" + entry.id, owner: 0, kind: "executor-release", releasedAt: Date.now() });
