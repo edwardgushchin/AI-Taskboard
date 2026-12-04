@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
+import { readTask } from "../cli/archive.ts";
+import { addTaskCodexThreads, taskCodexThreads } from "../cli/codex-service-threads.ts";
 import { codexThreadPattern, taskIdPattern, TaskboardError, type ArchiveLink, type CodexArchiveRetry, type Task } from "../cli/model.ts";
 import { exists, onBoard, readJson, removeFile, writeJson, type BoardStore } from "../cli/storage.ts";
 import { registerRuntime, runtimeLocation, taskWriterId } from "./board-runtime.ts";
@@ -8,7 +10,7 @@ import { archiveCodexThread } from "./codex-chat.ts";
 const firstDelay = 60_000;
 const maxDelay = 60 * firstDelay;
 
-type ArchiveQueue = Pick<Task, "status" | "codexArchivePending" | "codexArchiveRetry">;
+type ArchiveQueue = Pick<Task, "status" | "codexArchivePending" | "codexArchiveRetry" | "codexArchiveReconciled">;
 
 function boardBusy(error: unknown) {
   return error instanceof TaskboardError && error.code === "BOARD_BUSY";
@@ -20,7 +22,8 @@ function dueThread(task: ArchiveQueue, id: string, now: number) {
 }
 
 export function hasDueCodexArchives(task: ArchiveQueue, now: number) {
-  return task.status === "done" && (task.codexArchivePending?.some(id => dueThread(task, id, now)) ?? false);
+  return task.status === "done" &&
+    (!task.codexArchiveReconciled || (task.codexArchivePending?.some(id => dueThread(task, id, now)) ?? false));
 }
 
 export async function runArchiveQueue<T>(items: Iterable<T>, run: (item: T) => Promise<void>) {
@@ -106,16 +109,29 @@ function saveArchiveResults(store: BoardStore, id: string, results: ArchiveResul
   return link;
 }
 
-// Called only for IDs returned by Codex when the board creates a dedicated thread.
+function saveThreadBindings(store: BoardStore, task: Task) {
+  const link = store.index.archive[task.id];
+  if (!link) return store.save(task);
+  const updated = {
+    ...link,
+    codexServiceThreads: task.codexServiceThreads,
+    codexArchiveReconciled: task.codexArchiveReconciled,
+    codexArchivePending: task.codexArchivePending,
+  };
+  store.index.archive[task.id] = updated;
+  store.saveIndex();
+  return updated;
+}
+
+// Called only when Codex returns a thread for a dedicated card session.
 export function rememberTaskCodexThread(project: string, id: string, threadId: string) {
   if (!codexThreadPattern.test(threadId)) throw new Error("Codex returned an invalid task thread ID.");
   const location = runtimeLocation(project);
   if (location.root !== project) throw new Error("The task board root changed.");
   onBoard(location, store => {
-    const task = store.card(id);
-    if (task.status === "done" || task.status === "cancelled") return;
-    const threads = task.codexServiceThreads ?? [];
-    if (!threads.includes(threadId)) store.save({ ...task, codexServiceThreads: [...threads, threadId] });
+    const task = readTask(store, id);
+    const updated = addTaskCodexThreads(task, [threadId]);
+    if (updated !== task) saveThreadBindings(store, updated);
   });
 }
 
@@ -132,11 +148,16 @@ export async function archiveAcceptedCodexChats(profile: string, project: string
     const resultPath = join(location.directory, "codex-archive-" + id + ".json");
     const deferred = exists(resultPath) ? readJson(resultPath) as ArchiveResult[] : [];
     const task = onBoard(location, store => {
-      if (!deferred.length) return archiveTask(store, id);
-      const updated = saveArchiveResults(store, id, deferred);
-      removeFile(resultPath);
-      deferred.length = 0;
-      return updated;
+      let current = archiveTask(store, id);
+      if (deferred.length) {
+        current = saveArchiveResults(store, id, deferred);
+        removeFile(resultPath);
+        deferred.length = 0;
+      }
+      if (current.status !== "done" || current.codexArchiveReconciled) return current;
+      const saved = "history" in current ? current : readTask(store, id);
+      const updated = addTaskCodexThreads(saved, taskCodexThreads(saved));
+      return saveThreadBindings(store, { ...updated, codexArchiveReconciled: true });
     }, 0);
     if (task.status !== "done") return;
     const startedAt = now();

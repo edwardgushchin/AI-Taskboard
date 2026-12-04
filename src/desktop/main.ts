@@ -2253,7 +2253,8 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       usageWriter(project, report => saveTaskTokenUsage(project, id, "discussion", report, automatic ? "draft" : "discussion")),
       control => ready.resolve(control), signal, id, items => publishDiscussionActivity(project, id, items),
       automatic === undefined ? undefined : managerReply === undefined ? "initial" : "handoff",
-      task.status === "review", Boolean(task.closedAt), inspectDraft, () => {
+      task.status === "review", Boolean(task.closedAt), inspectDraft, threadId => {
+        rememberTaskCodexThread(project, id, threadId);
         if (automatic) {
           signal.throwIfAborted();
           discussionPending = true;

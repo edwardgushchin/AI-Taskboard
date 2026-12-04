@@ -242,6 +242,7 @@ export function restoreBackup(root: string, id: string, parent: string, now: num
       if (store.index.settings.reviewMode === "reviewer-human") store.index.settings.reviewMode = "human";
       // Archived cards take their outstanding Codex archive requests from the index.
       for (const entry of Object.values(store.index.archive)) {
+        entry.codexArchiveReconciled = true;
         delete entry.codexArchivePending;
         delete entry.codexArchiveRetry;
       }
@@ -251,6 +252,7 @@ export function restoreBackup(root: string, id: string, parent: string, now: num
         delete task.launchRequested;
         delete task.acceptanceRepair;
         delete task.discussionReturn;
+        task.codexArchiveReconciled = true;
         delete task.codexArchivePending;
         delete task.codexArchiveRetry;
         if (task.draftDiscussion?.phase === "queued" || task.draftDiscussion?.phase === "running") {

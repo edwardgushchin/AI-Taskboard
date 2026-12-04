@@ -397,5 +397,5 @@ test("restoring clears pending Codex archival for completed cards and archive en
     assert.deepEqual(readTask(new BoardStore(source), task.id).codexArchivePending, task.codexArchivePending);
     await archiveAcceptedCodexChats(profile, source.root, task.id, archive, () => now + backupHour);
   }
-  assert.deepEqual(calls, [archivedThread, completedThread]);
+  assert.deepEqual(calls, [archivedThread, archived.codexThreadId, completedThread, completed.codexThreadId]);
 });
