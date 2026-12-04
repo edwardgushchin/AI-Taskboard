@@ -21,16 +21,21 @@ type SavedTurn = {
   items: { type: string; clientId?: string; text?: string; phase?: string; tool?: string; server?: string; arguments?: unknown }[];
 };
 
+type TurnPage = { data: SavedTurn[]; nextCursor?: string | null };
 type Request = <R>(method: string, params: object) => Promise<R>;
 export type TurnReference = { threadId: string; clientId: string; turnId?: string };
 export type RolloutEvidence = { path: string; stamp: string | undefined };
 
 export class InterruptedCodexTurn extends Error {}
 
-async function latestExecutorTurn(request: Request, threadId: string, itemsView: "notLoaded" | "full") {
-  const { data } = await request<{ data: SavedTurn[] }>("thread/turns/list", {
+function latestExecutorTurns(request: Request, threadId: string, itemsView: "notLoaded" | "full") {
+  return request<TurnPage>("thread/turns/list", {
     threadId, sortDirection: "desc", limit: 1, itemsView,
   });
+}
+
+async function latestExecutorTurn(request: Request, threadId: string, itemsView: "notLoaded" | "full") {
+  const { data } = await latestExecutorTurns(request, threadId, itemsView);
   return data[0];
 }
 
@@ -61,15 +66,16 @@ export function rolloutStamp(path: string) {
 
 export async function findQueuedTurn(request: Request,
   threadId: string, queued: { clientId?: string; turnId?: string; requireCompletion?: boolean; requireTerminal?: boolean },
-  allowMissingThread = false): Promise<SavedTurn | undefined> {
+  allowMissingThread = false, firstPage?: TurnPage): Promise<SavedTurn | undefined> {
   let cursor: string | undefined;
   const seen = new Set<string>();
   let active = false;
   try {
     do {
-      const page: { data: SavedTurn[]; nextCursor?: string | null } = await request("thread/turns/list", {
+      const page: TurnPage = firstPage ?? await request<TurnPage>("thread/turns/list", {
         threadId, cursor, sortDirection: "desc", limit: 10, itemsView: "full",
       });
+      firstPage = undefined;
       for (const turn of page.data) {
         const completeItems = Array.isArray(turn.items) && turn.itemsView !== "summary" && turn.itemsView !== "notLoaded";
         if (!completeItems && (queued.requireCompletion || turn.id !== queued.turnId)) {
@@ -159,7 +165,8 @@ export async function confirmExecutorTurn(request: Request, reference: TurnRefer
   const isCrash = (turn: SavedTurn | undefined): turn is SavedTurn => Boolean(turn?.id &&
     turn.itemsView === "full" && Array.isArray(turn.items) && turn.status === "interrupted" &&
     turn.completedAt === null && matchesQueuedRequest(turn, reference));
-  const latest = allowCrashRecovery && path && isAbsolute(path) ? await latestExecutorTurn(request, threadId, "full") : undefined;
+  const firstPage = allowCrashRecovery && path && isAbsolute(path) ? await latestExecutorTurns(request, threadId, "full") : undefined;
+  const latest = firstPage?.data[0];
   if (path && isCrash(latest) && await rolloutStartedTurn(path, { ...reference, turnId: latest.id }, signal)) {
     // A separate, read-only App Server can report a live writer's turn as
     // interrupted. Resume must acquire Codex's writer lock even without a turn.
@@ -173,10 +180,10 @@ export async function confirmExecutorTurn(request: Request, reference: TurnRefer
     }
     throw new Error("Codex did not confirm the interrupted turn after acquiring the chat.");
   }
-  const find = () => findQueuedTurn(request, threadId, {
+  const find = (page?: TurnPage) => findQueuedTurn(request, threadId, {
     ...reference, requireCompletion: true, requireTerminal: !allowActive,
-  });
-  const turn = await find().catch(async error => {
+  }, false, page);
+  const turn = await find(firstPage).catch(async error => {
     if (!allowActive || !unloadedCodexThread(error.cause, threadId)) throw error;
     const { thread } = await request<{ thread: { id: string } }>(
       "thread/resume", { threadId, excludeTurns: true, permissions: ":read-only" });

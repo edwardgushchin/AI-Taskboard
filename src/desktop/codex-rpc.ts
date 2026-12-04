@@ -185,10 +185,11 @@ export function codexRpc(child: ChildProcess,
       child.stdout?.destroy();
       child.stderr?.destroy();
     },
-    request<R>(method: string, params: object): Promise<R> {
+    request<R>(method: string, params: object, beforeSend?: () => void): Promise<R> {
       if (failure) return Promise.reject(failure);
       const id = nextId++;
       return new Promise<R>((resolve, reject) => {
+        beforeSend?.();
         pending.set(id, { resolve: value => resolve(value as R), reject, method, startedAt: traceRpc.enabled ? performance.now() : 0 });
         try { send({ id, method, params }); } catch (error) { fail(error as Error); }
       });

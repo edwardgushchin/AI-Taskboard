@@ -834,10 +834,6 @@ export async function startCodexRun(client: Client, project: string, cwd: string
       queued?.accepted(turnId);
       acceptedTurnId = turnId;
     };
-    if (!recovered && clientId) {
-      onTurnRequest?.({ threadId, clientId });
-      startingTurn = { clientId, accept };
-    }
     const { turn } = recovered ? { turn: recovered } : await request<{ turn: Turn }>("turn/start", {
       threadId, effort: task.execution?.effort,
       input: [{ type: "text", text: prompt, text_elements: [] }],
@@ -846,12 +842,17 @@ export async function startCodexRun(client: Client, project: string, cwd: string
         ai_taskboard_worklog: { value: worklogReminder, kind: "application" },
         ...(projectRules ? { ai_taskboard_project_rules: { value: projectRules, kind: "application" } } : {}),
       },
+    }, () => {
+      if (clientId) {
+        onTurnRequest?.({ threadId, clientId });
+        startingTurn = { clientId, accept };
+      }
     }).catch(error => {
       if (error instanceof CodexRpcRejection) {
         queued?.rejected?.(error.message.trim() || "Codex rejected the turn start.");
         throw Object.assign(error, { turnStartRejected: true });
       }
-      if (clientId && rpc.failed) {
+      if (startingTurn && rpc.failed) {
         throw Object.assign(error as Error, { code: "CODEX_START_UNCONFIRMED" });
       }
       throw error;

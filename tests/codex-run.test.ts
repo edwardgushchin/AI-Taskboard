@@ -22,7 +22,7 @@ import { checkExecutorSpace, createExecutorTemp, executorSpaceError, executorTem
 import { confirmExecutorTurn, confirmLatestExecutorTurn } from "../src/desktop/codex-queued-turn.ts";
 import { readDraftDiscussion, readExecutorRecovery, readLegacyDraftDiscussion } from "../src/desktop/codex-chat.ts";
 import { executorFullAccess, setCodexExecutable } from "../src/desktop/codex.ts";
-import { beginTurnRecovery, registerRuntime, runtimeEntries, runtimeTransaction, settleCrashedExecutorTurn } from "../src/desktop/board-runtime.ts";
+import { beginTurnRecovery, prepareQueuedTurn, registerRuntime, runtimeEntries, runtimeTransaction, settleCrashedExecutorTurn } from "../src/desktop/board-runtime.ts";
 import { initializeBoard } from "../src/cli/storage.ts";
 import { CodexMalformedMessage, CodexRpcRejection, codexRpc, dailyBudgetInterruption,
   stopCodexProcess, watchCodexQuotaExceeded } from "../src/desktop/codex-rpc.ts";
@@ -769,11 +769,13 @@ test("crash recovery requires the latest exact turn, matching rollout and exclus
     "crash-with-steering", "crash-without-turn-id", "crash-foreign-without-turn-id",
     "terminal-with-steering", "terminal-foreign-origin", "crash-foreign-origin",
     "crash-legacy-origin", "terminal-without-turn-id", "terminal-steering-without-turn-id",
-    "terminal-behind-active", "terminal-behind-unconfirmed", "terminal-behind-completed"]) {
+    "terminal-behind-active", "terminal-behind-unconfirmed", "terminal-behind-completed",
+    "terminal-behind-completed-without-turn-id"]) {
     await t.test(scenario, async () => {
       writeFileSync(path, scenario === "other-rollout" ? original.replace(reference.threadId, "other-thread") : original);
       if (scenario === "missing-rollout") rmSync(path);
       const calls: string[] = [];
+      let historyBytes = 0;
       const terminal = scenario.startsWith("terminal");
       const foreign = scenario.includes("foreign-") || scenario === "other-client";
       const withMessages = foreign || scenario.includes("steering") || scenario.endsWith("without-turn-id") ||
@@ -782,6 +784,7 @@ test("crash recovery requires the latest exact turn, matching rollout and exclus
       const items = withMessages ? [
         { type: "userMessage", clientId: scenario === "crash-legacy-origin" ? undefined : originalClient },
         { type: "userMessage", clientId: foreign || scenario === "terminal-steering-without-turn-id" ? reference.clientId : "steering" },
+        ...(scenario === "crash-foreign-without-turn-id" ? [{ type: "agentMessage", text: "x".repeat(535_000) }] : []),
       ] : [];
       const thread = { id: reference.threadId, path };
       const request = async <R>(method: string, params: object): Promise<R> => {
@@ -805,9 +808,14 @@ test("crash recovery requires the latest exact turn, matching rollout and exclus
             };
             const newer = { ...candidate, id: "another",
               status: scenario === "terminal-behind-active" ? "inProgress" : candidate.status,
-              completedAt: scenario === "terminal-behind-completed" ? 124 : null };
+              completedAt: scenario.startsWith("terminal-behind-completed") ? 124 : null };
             const data = newest ? [newer, turn] : [turn];
-            return { data: data.slice(0, (params as { limit: number }).limit) } as R;
+            const { limit, cursor } = params as { limit: number; cursor?: string };
+            const start = cursor === "second" ? 1 : 0;
+            const page = { data: data.slice(start, start + limit),
+              ...(start + limit < data.length ? { nextCursor: "second" } : {}) };
+            historyBytes += Buffer.byteLength(JSON.stringify(page));
+            return page as R;
           }
           default:
             throw new Error("Unexpected RPC: " + method);
@@ -817,7 +825,8 @@ test("crash recovery requires the latest exact turn, matching rollout and exclus
         ? { ...reference, turnId: undefined } : reference;
       const result = confirmExecutorTurn(request, saved, AbortSignal.timeout(2000), () => {}, true);
       const crash = ["crash", "crash-with-steering", "crash-legacy-origin", "crash-without-turn-id"].includes(scenario);
-      if (crash || ["terminal", "terminal-with-steering", "terminal-without-turn-id", "terminal-behind-completed"].includes(scenario)) {
+      if (crash || ["terminal", "terminal-with-steering", "terminal-without-turn-id", "terminal-behind-completed",
+        "terminal-behind-completed-without-turn-id"].includes(scenario)) {
         assert.equal(await result, crash ? "crashed" : "terminal", scenario);
         assert.equal(readFileSync(path, "utf8"), original);
       } else {
@@ -825,6 +834,31 @@ test("crash recovery requires the latest exact turn, matching rollout and exclus
       }
       assert.equal(calls.includes("thread/resume"), crash || ["writer", "changed-after-resume"].includes(scenario), scenario);
       assert.ok(calls.every(method => method !== "turn/start"), scenario);
+      if (scenario === "crash-without-turn-id") {
+        initializeBoard({ root: home, directory: join(home, ".tasks"), repository: null }, () => {});
+        const task = { id: "T-0001", revision: 4, status: "in_progress" as const, codexThreadId: saved.threadId };
+        runtimeTransaction(home, entries => {
+          entries.push({ id: "queue:" + task.id, kind: "queue", owner: 0, task: task.id, revision: task.revision,
+            restart: { threadId: saved.threadId, cwd: home }, turnRequest: saved, confirmPreviousTurn: true });
+        });
+        const slot = registerRuntime(home, { kind: "slot", role: "executor", task: task.id });
+        assert.ok(slot);
+        try {
+          assert.equal(beginTurnRecovery(home, slot.id, task, saved, false), true);
+          assert.equal(settleCrashedExecutorTurn(home, slot.id, task, { ...saved, clientId: "other-request" }), false);
+          assert.equal(settleCrashedExecutorTurn(home, slot.id, task, saved), true);
+          assert.equal(settleCrashedExecutorTurn(home, slot.id, task, saved), false);
+          const next = prepareQueuedTurn(home, task, saved.threadId);
+          assert.equal(next?.recover, false);
+          assert.notEqual(next?.clientId, saved.clientId);
+        } finally {
+          slot();
+        }
+      }
+      if (scenario === "crash-foreign-without-turn-id") {
+        t.diagnostic(JSON.stringify({ reads: calls.filter(method => method === "thread/turns/list").length, historyBytes }));
+        assert.deepEqual(calls, ["thread/read", "thread/turns/list"]);
+      }
     });
   }
 });
@@ -1110,14 +1144,19 @@ test("Codex quota rejection keeps the server error when the quota listener abort
   const closed = once(child, "close");
   const rpc = codexRpc(child, () => {});
   const interruption = new Error("Local quota interruption");
+  const saveFailure = new Error("Could not save the queued request");
+  const beforeSend: string[] = [];
   watchCodexQuotaExceeded(() => rpc.fail(interruption));
   try {
-    await assert.rejects(rpc.request("turn/start", {}), error => {
+    await assert.rejects(rpc.request("turn/start", {}, () => { throw saveFailure; }), saveFailure);
+    assert.equal(rpc.failed, false);
+    await assert.rejects(rpc.request("turn/start", {}, () => { beforeSend.push("first"); }), error => {
       assert.ok(error instanceof CodexRpcRejection);
       assert.equal(error.message, "Quota exhausted");
       return true;
     });
-    await assert.rejects(rpc.request("turn/start", {}), interruption);
+    await assert.rejects(rpc.request("turn/start", {}, () => { beforeSend.push("second"); }), interruption);
+    assert.deepEqual(beforeSend, ["first"]);
   } finally {
     watchCodexQuotaExceeded(() => {});
     rpc.close();

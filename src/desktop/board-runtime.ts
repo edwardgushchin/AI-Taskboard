@@ -583,6 +583,7 @@ export function recordTurnRecoveryFailure(project: string, slotId: string | unde
 
 export function settleCrashedExecutorTurn(project: string, slotId: string | undefined, task: QueuedTask,
   reference: TurnReference | undefined, withoutExecution = false) {
+  // The caller has verified the turn in Codex, possibly using only the saved client ID.
   return runtimeTransaction(project, entries => {
     const entry = recoveryEntry(entries, slotId, task, reference);
     if (!entry) return false;
@@ -590,7 +591,7 @@ export function settleCrashedExecutorTurn(project: string, slotId: string | unde
       if (!entry.reviewReturn || !reference || reference.threadId !== task.codexThreadId) return false;
       if (entry.writeProbeRetry) delete entry.writeProbeRetry.failure;
     } else if (!entry.restart || (reference
-      ? entry.restart.threadId !== reference.threadId || !reference.turnId
+      ? entry.restart.threadId !== reference.threadId
       : !entry.automaticContinuation)) return false;
     delete entry.turnRequest;
     delete entry.turnDispatched;
