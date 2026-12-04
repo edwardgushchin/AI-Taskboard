@@ -25,7 +25,7 @@ import { beginTurnRecovery, exhaustExecutorRoutingRetry, forgetExecutor, isManua
   recordTurnRecoveryFailure, registerRuntime, rememberExecutor, rememberExecutorTurn, runtimeEntries, runtimeLocation, runtimeTransaction,
   settleCrashedExecutorTurn, taskWriterId, turnRecoveryDue, turnRecoveryExhausted } from "./board-runtime.ts";
 import type { ExecutorFollowUp, ExecutorRequeueReason, RuntimeEntry } from "./board-runtime.ts";
-import type { RolloutEvidence } from "./codex-queued-turn.ts";
+import { queuedRequestMissing, type RolloutEvidence } from "./codex-queued-turn.ts";
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, Notification, protocol, session, shell, Tray } from "electron";
 import type { IpcMainInvokeEvent, MessageBoxOptions } from "electron";
 import { showServerBoards } from "./server-boards.ts";
@@ -563,8 +563,9 @@ function frame(state: ProjectTab) {
         (entry.turnRecovery || (entry.reviewReturn && (entry.turnDispatched || entry.confirmPreviousTurn))));
       if (recovery) {
         const diagnostic = recovery.turnRecovery?.reason;
-        const reason = diagnostic === "Codex has not confirmed the queued turn's completion."
-          ? t("ui.executor_latest_turn_unconfirmed") : diagnostic;
+        const reason = diagnostic === queuedRequestMissing ? t("ui.executor_queued_request_missing")
+          : diagnostic === "Codex has not confirmed the queued turn's completion."
+            ? t("ui.executor_latest_turn_unconfirmed") : diagnostic;
         return [[task.id, {
           reason: recovery.reviewReturn
             ? [t("ui.executor_turn_unconfirmed"), reason].filter(Boolean).join("\n\n")

@@ -27,6 +27,7 @@ export type TurnReference = { threadId: string; clientId: string; turnId?: strin
 export type RolloutEvidence = { path: string; stamp: string | undefined };
 
 export class InterruptedCodexTurn extends Error {}
+export const queuedRequestMissing = "The queued request was not found in the Codex turn history.";
 
 function latestExecutorTurns(request: Request, threadId: string, itemsView: "notLoaded" | "full") {
   return request<TurnPage>("thread/turns/list", {
@@ -190,12 +191,12 @@ export async function confirmExecutorTurn(request: Request, reference: TurnRefer
     if (thread.id !== threadId) throw new Error("Codex returned an unexpected thread ID.");
     return find();
   });
-  if (allowActive && turn?.status === "inProgress") return "active" as const;
+  if (!turn) throw new Error(queuedRequestMissing);
+  if (allowActive && turn.status === "inProgress") return "active" as const;
   if (!terminal(turn)) {
-    throw new Error(allowActive && !turn ? "Codex has not confirmed the queued turn in history." :
-      "Codex has not confirmed the queued turn's completion.");
+    throw new Error("Codex has not confirmed the queued turn's completion.");
   }
-  if (allowActive && turn && turn.items.every(item => item.type === "userMessage")) {
+  if (allowActive && turn.items.every(item => item.type === "userMessage")) {
     if (turn.items[0]?.clientId !== reference.clientId) {
       throw new Error("Codex did not return the original user message for the queued turn.");
     }

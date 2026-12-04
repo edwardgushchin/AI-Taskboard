@@ -684,6 +684,7 @@
   "ui.executor_turn_unconfirmed": "O Codex não confirmou o resultado do último turno.",
   "ui.executor_writer_busy": "O chat salvo do Codex está ocupado.",
   "ui.executor_latest_turn_unconfirmed": "O Codex não confirmou que o último turno terminou.",
+  "ui.executor_queued_request_missing": "A solicitação da fila não foi encontrada no histórico de turnos do Codex.",
   "ui.executor_stop_pending": "Parada solicitada. O bloqueio da tarefa ainda está pendente.",
   "ui.this_codex_chat_is_already_open_in_another_proce_9d6a0201": "Este chat do Codex já está aberto em outro processo. A diretoria não conseguiu iniciar o agente.",
   "ui.reopen_the_current_task_before_retrying_d2ee7142": "Reabra a tarefa atual antes de tentar novamente.",

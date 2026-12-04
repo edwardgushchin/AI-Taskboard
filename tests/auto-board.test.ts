@@ -261,7 +261,7 @@ test("review-return-launch-recovery requires evidence for the same request befor
   };
   const confirm = (turnId?: string) =>
     confirmExecutorTurn(request, { ...reference, turnId }, AbortSignal.timeout(2_000), () => {}, false, true);
-  await assert.rejects(confirm(), /has not confirmed the queued turn in history/);
+  await assert.rejects(confirm(), /The queued request was not found in the Codex turn history/);
   turns = [original];
   assert.equal(await confirm(), "active");
   assert.equal(await confirm(original.id), "active");
@@ -278,6 +278,23 @@ test("review-return-launch-recovery requires evidence for the same request befor
   assert.equal(await confirm(original.id), "without-execution");
   original.items.push({ type: "commandExecution", clientId: "" });
   assert.equal(await confirm(), "terminal");
+});
+
+test("executor recovery distinguishes an absent request from an unfinished newer turn", async () => {
+  const reference = { threadId: "thread", clientId: "queued-request" };
+  const foreign = {
+    id: "foreign-turn", status: "interrupted", completedAt: 42 as number | null,
+    items: [{ type: "userMessage", clientId: "another-request" }],
+  };
+  const request = async <T>(method: string) => {
+    if (method === "thread/read") return { thread: { id: reference.threadId } } as T;
+    assert.equal(method, "thread/turns/list");
+    return { data: [foreign] } as T;
+  };
+  const confirm = () => confirmExecutorTurn(request, reference, AbortSignal.timeout(2_000), () => {}, false);
+  await assert.rejects(confirm(), /The queued request was not found in the Codex turn history/);
+  foreign.completedAt = null;
+  await assert.rejects(confirm(), /has not confirmed the completion of a newer turn/);
 });
 
 test("a free executor slot goes to the eligible urgent card across ready and persisted starts", async () => {
