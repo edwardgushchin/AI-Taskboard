@@ -86,12 +86,12 @@ function ask(message: ReclaimRequest) {
   });
 }
 
-async function askWithBoardRetry(message: ReclaimRequest) {
-  // The main process probes without waiting. Retry only contention on the board
-  // gate, keeping any prepared image for a repeated publication check.
+async function askWithRetry(message: ReclaimRequest) {
+  // The main process probes without waiting. Keep the prepared image while
+  // the worker retries contention on the board gate or the journal.
   for (let backoff = 25; ; backoff *= 2) {
     const reply = await ask(message);
-    if (reply !== "board-busy") return reply;
+    if (reply !== "busy") return reply;
     if (backoff > 400) return "defer";
     await delay(backoff);
   }
@@ -147,7 +147,7 @@ async function run(): Promise<ReclaimResult> {
           if (!snapshot) continue;
           const pack = hasLargeEntries(file, snapshot.bytes);
           if (!pack && !freePages(file)) continue;
-          const inspect = await askWithBoardRetry({ action: "inspect", id });
+          const inspect = await askWithRetry({ action: "inspect", id });
           if (inspect === "stop") break;
           if (inspect === "defer") {
             result.deferred++;
@@ -158,7 +158,7 @@ async function run(): Promise<ReclaimResult> {
             result.deferred++;
             continue;
           }
-          const publish = await askWithBoardRetry({ action: "publish", id, version: snapshot.version });
+          const publish = await askWithRetry({ action: "publish", id, version: snapshot.version });
           if (publish === "stop") break;
           if (publish === "proceed") result.reclaimed++;
           else result.deferred++;
