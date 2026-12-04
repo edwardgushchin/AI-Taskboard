@@ -2022,7 +2022,8 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
         const timedOut = discussion.reason === CodexResponseTimeout.reason ||
           discussion.reason.startsWith(CodexResponseTimeout.reason + " (");
         if (timedOut) {
-          if (!discussion.timeoutReplay && (outcome.status === "not-started" || outcome.interrupted)) {
+          if (!discussion.timeoutReplay && (outcome.status === "not-started" || outcome.status === "crashed" ||
+              (outcome.status === "failed" && outcome.interrupted))) {
             const result = await callCli<Task>(project, ["draft-discussion", id], {
               revision: task.revision, phase: "queued", timeoutRequestId: request.clientId,
             });
@@ -3828,7 +3829,7 @@ type QueuedBoardMessage = {
   steerNext?: true;
   recovery?: string;
   acceptedUnblock?: string;
-  recoveryWait?: { attempt: number; retryAt: number; reason: string };
+  recoveryWait?: { attempt: number; retryAt: number; reason: string; overloadClientId?: string };
   providerWait?: { attempt: number; retryAt: number };
   acceptedHistory?: { startedAt: number; id: string; run: Parameters<typeof saveManagerHistory>[3] };
   quotedReferences?: string;
@@ -4990,7 +4991,8 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     readManagerTurn(app.getPath("userData"), project, reference, strict, strict ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000)).catch(() => undefined);
   const canRecoverOriginal = () => lane === "chat" && !recovery && queued && providerTurn && historyMessage &&
     !ownerStopped && !items.some(item => item.userMessage);
-  const deferRecovery = (reason: string, waitingForQuota = false, reconcile = false, retryAfterMs?: number) => {
+  const deferRecovery = (reason: string, waitingForQuota = false, reconcile = false,
+    overload?: { retryAfterMs?: number; clientId?: string }) => {
     if (!queued || !queuedPath) return;
     const attempt = Math.min(managerRecoveryDelays.length,
       Math.max(0, queued.recoveryWait ? queued.recoveryWait.attempt + (waitingForQuota ? 0 : 1) : 0));
@@ -5005,7 +5007,10 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         writeJson(join(dirname(queuedPath), id + ".json"), {
           ...queued, id, failed: undefined, acceptedHistory: undefined,
           recovery: recovery ?? managerHistoryFile(startedAt, managerRun.id),
-          recoveryWait: { attempt, retryAt: Date.now() + (retryAfterMs ?? delay), reason },
+          recoveryWait: {
+            attempt, retryAt: Date.now() + (overload?.retryAfterMs ?? delay), reason,
+            overloadClientId: overload?.clientId ?? queued.recoveryWait?.overloadClientId,
+          },
         });
         if (!recovery) rmSync(queuedPath, { force: true });
       });
@@ -5149,6 +5154,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       let unconfirmed = false;
       let potentiallyChanged = Boolean(original.unblockUnsafe);
       let rejection: string | undefined;
+      let recoveredOverload: { error: CodexProviderOverload; clientId: string } | undefined;
       for (const reference of references) {
         const turn = reference && await inspectTurn(reference, strict);
         signal.throwIfAborted();
@@ -5172,7 +5178,14 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         // An accepted scoped turn can fail after writing. Its effects are reconciled below.
         if (!steps && !priorEdit && strict && turn?.status === "failed" && !isCodexQuotaError(turn.error) &&
             turn.error?.message !== CodexResponseTimeout.reason) {
-          rejection = turn.error?.message?.slice(0, 1500) || t("ui.manager_recovery_unknown");
+          const overload = codexOverload(turn.error);
+          if (overload) {
+            if (reference && reference === references[0]) {
+              recoveredOverload = { error: overload, clientId: reference.clientId };
+            }
+          } else {
+            rejection = turn.error?.message?.slice(0, 1500) || t("ui.manager_recovery_unknown");
+          }
         }
       }
       if (priorEdit && !original.ownerStopped) {
@@ -5272,6 +5285,17 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         outcome = { status: "interrupted", reason: queued?.recoveryWait && unconfirmed
           ? [reason, t("ui.manager_recovery_unknown")].filter(Boolean).join("\n")
           : reason ?? t("ui.manager_recovery_unknown") };
+        const saved = saveAcceptedHistory();
+        return { ok: true as const, data: { answer: "", changes, keepQueued: !saved,
+          error: saved ? undefined : t("ui.manager_history_save_failed") } };
+      }
+      if (recoveredOverload && queued?.recoveryWait && !original.ownerStopped &&
+          queued.recoveryWait.overloadClientId !== recoveredOverload.clientId) {
+        const { error, clientId } = recoveredOverload;
+        const waiting = deferRecovery(error.message.slice(0, 1500), false, false, { retryAfterMs: error.retryAfterMs, clientId });
+        if (waiting) return waiting;
+        historyAccepted = acceptedMessage = true;
+        outcome = { status: "interrupted", reason: error.message.slice(0, 1500) };
         const saved = saveAcceptedHistory();
         return { ok: true as const, data: { answer: "", changes, keepQueued: !saved,
           error: saved ? undefined : t("ui.manager_history_save_failed") } };
@@ -6475,7 +6499,8 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       else {
         if (!ownerStopped && (((temporaryTimeout || overload) && (queued?.recoveryWait || canRecoverOriginal())) ||
             systemUnblockInterruption)) {
-          const waiting = deferRecovery(outcome?.reason ?? message, false, continuing, overload?.retryAfterMs);
+          const waiting = deferRecovery(outcome?.reason ?? message, false, continuing,
+            overload && { retryAfterMs: overload.retryAfterMs, clientId: providerTurn?.clientId });
           if (waiting) return waiting;
         }
         const restored = !recoveryUnblock && !recoveryEdit && providerTurn && restoreAnswer(savedAnswer(await inspectTurn(providerTurn)));
@@ -6830,11 +6855,12 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
         reviewSignal.throwIfAborted();
         // A manual retry starts fresh even if shutdown left the exhausted turn's checkpoint behind.
         const path = join(runtimeLocation(project).directory, "reviewer-quota-" + id + ".json");
-        const binding = JSON.stringify([
+        const identity = [
           submissionSequence, evidence.revision, evidence.reviewDecision, evidence.targetHead, evidence.submitted,
           expectedMode, evidence.reviewModeVersion, settings,
-          ...(retry?.manual && !retry.reconcile ? ["manual"] : []),
-        ]);
+        ];
+        const manualBinding = JSON.stringify([...identity, "manual"]);
+        const binding = retry?.manual && !retry.reconcile ? manualBinding : JSON.stringify(identity);
         let checkpoint: { binding: string; threadId?: string; candidate?: Partial<ReviewReport>; correctionUsed?: true;
           turn?: ReviewTurn } = { binding };
         try {
@@ -6843,7 +6869,9 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
           const canRecover = !saved.turn || !evidence.reviewTeam?.skills?.length ||
             (attempt && typeof saved.threadId === "string" && attempt.agentId === saved.threadId &&
               typeof attempt.sessionId === "string" && attempt.sessionId.length > 0);
-          if (saved.binding === binding && canRecover) checkpoint = saved;
+          if (canRecover && (saved.binding === binding || (retry?.reconcile && saved.binding === manualBinding))) {
+            checkpoint = saved;
+          }
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
         }
@@ -6915,7 +6943,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
           if (settings?.model !== defaultBoardAgents.reviewer.model || candidate?.needsHuman !== false ||
               (!candidate.verifyRisk && !candidate.findings?.length)) return initial;
           if (!checkpoint.candidate) {
-            checkpoint = { binding, candidate, correctionUsed: checkpoint.correctionUsed };
+            checkpoint = { binding: checkpoint.binding, candidate, correctionUsed: checkpoint.correctionUsed };
             writeJson(path, checkpoint);
           }
           reviewSignal.throwIfAborted();
@@ -7108,6 +7136,16 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
           });
           if (!reconcile && checkpointToRemove) rmSync(checkpointToRemove, { force: true });
           if (fallback === undefined) notify(reason);
+          return;
+        }
+        if (!signal.aborted && result.error.code === "REVIEW_FAILED") {
+          setRetry({
+            binding, reason: result.error.message, exhausted: true, notBefore: 0,
+            reportBinding: JSON.stringify([task.revision, task.reviewTargetHead, task.reviewSubmitted]),
+            ...(resumeStagePause ? { pauseRevision: task.revision } : {}),
+          });
+          if (checkpointToRemove) rmSync(checkpointToRemove, { force: true });
+          notify(result.error.message);
           return;
         }
         if (!signal.aborted && retry && !transientChange.includes(result.error.code)) {

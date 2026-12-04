@@ -1,10 +1,10 @@
+import { rpcWatchdogFixture } from "./fixtures/codex-rpc-watchdog.ts";
 import localization from "../src/desktop/localization.cjs";
 import { trackActiveRun, trackProvider, claimDiscussion } from "../src/desktop/active-runs.ts";
 import { providerActions } from "../src/desktop/provider-tools.ts";
 import assert from "node:assert/strict";
 import { ChildProcess, spawn } from "node:child_process";
 import type { SpawnOptions } from "node:child_process";
-import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { hash } from "node:crypto";
 import { stripTypeScriptTypes } from "node:module";
@@ -37,51 +37,6 @@ import { chatTools, reviewModeInstruction } from "../src/desktop/chat-actions.ts
 
 const source = readFileSync(new URL("../src/desktop/codex-chat.ts", import.meta.url), "utf8")
   .replace(/^import[\s\S]*?;\r?\n/gm, "").replace(/^export /gm, "");
-
-function rpcWatchdogFixture(answer: (message: RpcMessage, fixture: {
-  advance: (ms: number) => void; send: (message: RpcMessage) => void;
-}) => void) {
-  const stdin = new PassThrough();
-  const stdout = new PassThrough();
-  const child = Object.assign(new EventEmitter(), { stdin, stdout, pid: undefined, exitCode: null, signalCode: null });
-  stdin.once("end", () => child.emit("close"));
-  let now = 0;
-  type Timer = { at: number; callback: () => void; refresh: () => void };
-  const timers = new Set<Timer>();
-  const advance = (ms: number) => {
-    const end = now + ms;
-    for (;;) {
-      const next = [...timers].filter(timer => timer.at <= end).sort((a, b) => a.at - b.at)[0];
-      if (!next) break;
-      now = next.at;
-      timers.delete(next);
-      next.callback();
-    }
-    now = end;
-  };
-  const send = (message: RpcMessage) => stdout.write(JSON.stringify(message) + "\n");
-  stdin.on("data", (line: Buffer) => {
-    answer(JSON.parse(line.toString()), { advance, send });
-  });
-  const runtime = runInNewContext(stripTypeScriptTypes(source) + "\n({ withServer, reply })", {
-    configuredCodex: async () => ({ path: process.execPath, args: [] }),
-    spawn: () => child,
-    trackProvider: () => Object.assign(() => {}, { run: (callback: () => unknown) => callback() }),
-    codexRpc, codexOverload, CodexTokenUsage, turnControl, stopCodexProcess,
-    boardCodexArgs, managerCodexArgs, process, AbortController,
-    performance: { now: () => now },
-    clearTimeout: (timer: Timer) => timers.delete(timer),
-    setTimeout: (callback: () => void, ms: number) => {
-      const handle = { at: now + ms, callback, refresh: () => {
-        handle.at = now + ms;
-        timers.add(handle);
-      } };
-      timers.add(handle);
-      return handle;
-    },
-  });
-  return { ...runtime, advance, send, now: () => now, timers };
-}
 
 test("App Server replies renew the inactivity deadline between successive RPCs", { timeout: 15_000 }, async t => {
   const fixture = rpcWatchdogFixture(({ id, method }, { advance, send }) => {

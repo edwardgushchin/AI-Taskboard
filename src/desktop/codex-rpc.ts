@@ -24,7 +24,7 @@ export interface RpcMessage {
   id?: number | string;
   method?: string;
   result?: unknown;
-  error?: { message?: string; code?: number };
+  error?: { message?: string; code?: number; data?: unknown };
   params?: unknown;
 }
 

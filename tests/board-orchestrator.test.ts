@@ -1,3 +1,4 @@
+import { rpcWatchdogFixture, watchdogTransportSource } from "./fixtures/codex-rpc-watchdog.ts";
 import { activeManagerGoal, managerGoalBinding, managerGoalState } from "../src/cli/manager-goal.ts";
 import { boardReviewModeTool, reviewModeCardReply, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
   reviewModeReplyTarget, setReviewModeFromChat } from "../src/desktop/chat-actions.ts";
@@ -33,7 +34,8 @@ import type { ChatSettings } from "../src/cli/model.ts";
 import { directory as storageDirectory, locateBoard, onBoard, readBoardSettings, readJson, withProjectRulesLock, writeJson } from "../src/cli/storage.ts";
 import { matchesQueuedExecutor, queueMissingExecutorContinuations, registerRuntime, runtimeEntries, runtimeLocation, runtimeTransaction,
   taskWriterId } from "../src/desktop/board-runtime.ts";
-import { CodexResponseTimeout, type BoardGoal, type BoardGoalAction, type readBoardHistory } from "../src/desktop/codex-chat.ts";
+import { CodexResponseTimeout, type BoardGoal, type BoardGoalAction, type readBoardHistory,
+  type reviewWithCodex } from "../src/desktop/codex-chat.ts";
 import { commitFileHashes, inspectProjectPath, projectSha256 } from "../src/desktop/project-files.ts";
 import { readReviewReports, saveReviewReports } from "../src/desktop/review-history.ts";
 import { reviewerActivity, withReviewerChat } from "../src/desktop/reviewer-chat.ts";
@@ -193,7 +195,7 @@ function fixture(t: TestContext) {
   const chatBinding = join(project, ".tasks", "manager-conversation.json");
   const idleGoalActions: BoardGoalAction[] = [];
   let providerHistoryReads = 0;
-  let savedTurn: { status?: string; error?: { message: string; codexErrorInfo?: string };
+  let savedTurn: { status?: string; error?: { message: string; codexErrorInfo?: string; retryAfterMs?: number };
     items: { type: string; phase: string; text: string }[] } | undefined;
   let savedTurnId: string | undefined;
   const managerTurnReads: string[] = [];
@@ -216,7 +218,8 @@ function fixture(t: TestContext) {
   const questionNotifications: { title: string; body: string; click?: () => void | Promise<void>; closed?: boolean }[] = [];
   const windowStates = new Map();
   const stateOf = () => ({ project, board: subscriptions.get(project)?.board ?? { project, settings: {} } });
-  let reviewSubmission = async (context: any, _call: RunAction, _settings?: ChatSettings | null): Promise<unknown> => ({
+  let reviewSubmission = async (context: any, _call: RunAction, _settings?: ChatSettings | null,
+    _checkpoint?: Parameters<typeof reviewWithCodex>[13]): Promise<unknown> => ({
     summary: "Reviewed submission.", findings: [], needsHuman: false,
     evidence: context.criteria.map(() => "Independently verified by the reviewer fixture."),
   });
@@ -305,11 +308,13 @@ function fixture(t: TestContext) {
     readSettingsNotices, settingsDelivery, syncSettingsNotices, automationDelivery,
     reviewWithCodex: async (_profile: string, cwd: string, settings: ChatSettings | null, context: string,
       tools: { name: string }[], call: RunAction, _signal: AbortSignal,
-      onUsage: (report: import("../src/cli/token-usage.ts").TokenUsageReport) => Promise<void>) => {
+      onUsage: (report: import("../src/cli/token-usage.ts").TokenUsageReport) => Promise<void>,
+      _taskId: unknown, _activity: unknown, _plan: unknown, _target: unknown, _sequence: unknown,
+      checkpoint: Parameters<typeof reviewWithCodex>[13]) => {
       assert.equal(cwd, project);
       assert.deepEqual(Array.from(tools, tool => tool.name), ["task_review_diff", "task_review_artifact", "project_git", "project_path", "project_sha256"]);
       const task = JSON.parse(context);
-      const report = await reviewSubmission(task, call, settings);
+      const report = await reviewSubmission(task, call, settings, checkpoint);
       const confirmation = task.candidateReview || (report as { verifyRisk?: boolean })?.verifyRisk;
       if (task.title === "pass" || task.title === "fail" || confirmation) {
         const id = randomUUID();
@@ -1793,9 +1798,18 @@ test("a board snapshot with auto-review on wakes the manager once per submitted 
   assert.deepEqual(readJson(f.binding), goalBinding);
 });
 
-test("automatic manager review reconciles a timed-out turn before writing one decision", { timeout: 240_000 }, async t => {
+test("automatic manager review reconciles a timed-out Git submission through RPC", { timeout: 420_000 }, async t => {
   const f = fixture(t);
   f.agentSlots.entries = runtimeEntries;
+  function git(cwd: string, ...args: string[]) {
+    const result = spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8", windowsHide: true });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  }
+  git(f.project, "init", "-b", "main");
+  git(f.project, "config", "user.name", "Taskboard");
+  git(f.project, "config", "user.email", "taskboard@example.invalid");
+  git(f.project, "commit", "--allow-empty", "-m", "Initial commit");
   assert.equal((await f.cli(["init"])).ok, true);
   assert.equal((await f.cli(["settings"], { reviewMode: "manager", autoMode: true })).ok, true);
   const { data: task } = await f.cli(["create"], plannedDraft({ title: "Recover automatic review" }));
@@ -1808,34 +1822,81 @@ test("automatic manager review reconciles a timed-out turn before writing one de
   });
   assert.equal(plan.ok, true, JSON.stringify(plan));
   assert.equal((await f.cli(["approve", task.id])).ok, true);
-  assert.equal((await f.cli(["start", task.id])).ok, true);
-  const { data: preview } = await f.cli(["preview", task.id]);
-  const submitted = await f.cli(["submit", task.id], {
-    token: preview.token, noChanges: true, summary: "Saved evidence", checks: ["Inspected the result"],
-  });
-  assert.equal(submitted.ok, true, JSON.stringify(submitted));
+  const entered = await f.cli(["start", task.id]);
+  assert.equal(entered.ok, true, JSON.stringify(entered));
+  const worktree = entered.data.worktree as string;
+  const submit = async (contents: string) => {
+    await writeFile(join(worktree, "evidence.txt"), contents);
+    const preview = await f.cli(["preview", task.id]);
+    assert.equal(preview.ok, true, JSON.stringify(preview));
+    const result = await f.cli(["submit", task.id], {
+      token: preview.data.token, message: preview.data.commitMessage ?? "test: save Git evidence",
+      summary: contents, checks: ["Inspected the result"],
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    return result.data;
+  };
+  const submitted = await submit("Original evidence");
   const { data: board } = await f.cli(["list", "--compact"]);
   const start = Date.now();
   const events: { type: string; elapsedMs: number }[] = [];
   let now = start;
   const log = (type: string) => events.push({ type, elapsedMs: now - start });
   let starts = 0;
+  let pageReplies = 0;
   let reviewResult: unknown;
   let decisionResult: unknown;
   const watch = f.schedule(board, async (act, _prompt, _images, _thread, _context, _waiting, _signal, session) => {
     starts++;
     log("provider attempt");
-    if (starts === 1) {
-      throw new CodexProviderOverload("Model is at capacity", 750);
-    }
-    if (starts === 2) {
-      session!.acceptTurn!(f.dialogueId, "review-timeout");
-      log("turn accepted");
-      throw new CodexResponseTimeout();
+    if (starts <= 2) {
+      const previous = process.env.TASKBOARD_TEST_WATCHDOG_SOURCE;
+      const source = previous ? watchdogTransportSource(readFileSync(previous, "utf8")) : undefined;
+      const transport = rpcWatchdogFixture((request, peer) => {
+        if (request.method === "initialize") {
+          peer.advance(10);
+          peer.send({ id: request.id, result: {} });
+        } else if (request.method === "turn/start" && starts === 1) {
+          peer.send({ id: request.id, error: {
+            code: -32000, message: "Model is at capacity",
+            data: { codexErrorInfo: "serverOverloaded", retryAfterMs: 750 },
+          } });
+        } else if (request.method === "turn/start") {
+          peer.send({ id: request.id, result: { id: "review-timeout" } });
+        } else if (request.method === "thread/turns/list") {
+          if (pageReplies < 4) {
+            peer.advance(70_000);
+            peer.send({ id: request.id, result: { data: [] } });
+          } else {
+            peer.advance(180_000);
+          }
+        }
+      }, source);
+      try {
+        await transport.withServer("profile", f.project, async ({ request }: {
+          request: <T>(method: string, params: object) => Promise<T>;
+        }) => {
+          const turn = await request<{ id: string }>("turn/start", {});
+          session!.acceptTurn!(f.dialogueId, turn.id);
+          log("turn accepted");
+          for (let page = 0; page < 5; page++) {
+            await request("thread/turns/list", {});
+            pageReplies++;
+            t.diagnostic("thread/turns/list replied at " + transport.now() + " ms");
+          }
+        });
+      } catch (error) {
+        t.diagnostic("Transport outcome at " + transport.now() + " ms: " + (error as Error).message);
+        throw error;
+      } finally {
+        assert.equal(transport.timers.size, 0);
+      }
+      assert.fail("The last request did not have a response");
     }
     assert.equal(starts, 3);
     const review = await act("task_review", { id: task.id });
     reviewResult = review;
+    assert.notEqual(review.data.submitted, submitted.git.submission.sha);
     assert.equal(review.ok, true, JSON.stringify(review));
     const stage = {
       id: task.id, revision: review.data.revision, targetHead: review.data.targetHead, key: "verify",
@@ -1869,23 +1930,46 @@ test("automatic manager review reconciles a timed-out turn before writing one de
   assert.equal(starts, 1);
   await tick(750);
   assert.equal(starts, 2);
+  assert.equal(pageReplies, 4, "The watchdog must treat intervening RPC replies as progress");
+  const waitEntry = () => runtimeEntries(f.project).find(entry => entry.task === "review-retry:" + task.id)?.reviewRetry;
   f.setSavedTurn({ status: "inProgress", items: [] }, "review-timeout");
-  await tick(4_750);
-  assert.equal(starts, 2);
+  while (!waitEntry()?.exhausted) {
+    const retry = waitEntry();
+    assert.ok(retry);
+    await tick(retry.notBefore - start);
+    assert.equal(starts, 2);
+    assert.equal(f.activeOperations(), 0);
+  }
+  assert.match(waitEntry()!.reason, /thread\/turns\/list/);
   const stillSubmitted = (await f.cli(["show", task.id])).data;
   assert.equal(stillSubmitted.status, "review");
-  assert.deepEqual(stillSubmitted.result, submitted.data.result);
-  f.setSavedTurn({ status: "interrupted", items: [] }, "review-timeout");
-  await tick(12_750);
-  assert.equal(starts, 3);
+  assert.equal(stillSubmitted.git.submission.sha, submitted.git.submission.sha);
+  assert.equal(git(worktree, "rev-parse", "HEAD"), submitted.git.submission.sha);
+  assert.equal(readFileSync(join(worktree, "evidence.txt"), "utf8"), "Original evidence");
+
+  const currentReview = (await f.cli(["review", task.id])).data;
+  const returned = await f.cli(["request-changes", task.id], {
+    revision: currentReview.revision, targetHead: currentReview.targetHead, actor: "user", reason: "Replace the evidence",
+  });
+  assert.equal(returned.ok, true, JSON.stringify(returned));
+  const restarted = await f.cli(["start", task.id]);
+  assert.equal(restarted.ok, true, JSON.stringify(restarted));
+  assert.equal(restarted.data.worktree, worktree);
+  const replacement = await submit("Current evidence");
+  assert.notEqual(replacement.git.submission.sha, submitted.git.submission.sha);
   f.setSavedTurn({ status: "completed", items: [] }, "review-timeout");
+  const reads = f.managerTurnReads.length;
   await watch.refresh();
-  await tick(20_750);
+  await tick(now - start + 1);
+  await watch.refresh();
+  await tick(now - start + 1);
   assert.equal(starts, 3);
+  assert.equal(f.managerTurnReads.length, reads, "The old turn must not be used for a different submission");
   const reviewed = (await f.cli(["show", task.id])).data;
   assert.equal(reviewed.status, "done", JSON.stringify({ events, reviewResult, decisionResult,
     commands: f.cliCalls.map(([command]) => command) }));
   assert.equal(reviewed.history.filter((event: { action: string }) => event.action === "accept").length, 1);
+  assert.equal(readFileSync(join(f.project, "evidence.txt"), "utf8"), "Current evidence");
   assert.equal(Object.keys(watch.reviewing()).length, 0);
   t.diagnostic(JSON.stringify(events));
 });
@@ -2213,53 +2297,110 @@ test("a saved reviewer note prevents duplicate reviews after restart for both su
   t.diagnostic(JSON.stringify(calls));
 });
 
-test("an independent review returns to the queue after an unconfirmed turn", { timeout: 180_000 }, async t => {
+test("a manual independent review keeps its saved turn across automatic reconciliation", { timeout: 300_000 }, async t => {
   const f = fixture(t);
   f.agentSlots.entries = runtimeEntries;
   assert.equal((await f.cli(["init"])).ok, true);
   assert.equal((await f.cli(["settings"], {
-    reviewMode: "reviewer", autoMode: true, reviewer: { model: "fixture", effort: "low" },
+    reviewMode: "reviewer", autoMode: true, taskLimits: { reviewer: 1 }, reviewer: { model: "fixture", effort: "low" },
   })).ok, true);
-  const { data: task } = await f.cli(["create"], plannedDraft({ title: "Review after interruption" }));
-  const plan = await f.cli(["expert-plan", task.id], {
-    phase: "review", revision: task.revision, lead: "independent-reviewer", reason: "Verify the evidence",
-    stages: [{ key: "verify", expertId: "independent-reviewer", title: "Verify the evidence",
-      criteria: ["Inspect the evidence"], inputs: [], outputs: ["evidence"], dependsOn: [] }],
-  });
-  assert.equal(plan.ok, true, JSON.stringify(plan));
-  assert.equal((await f.cli(["approve", task.id])).ok, true);
-  assert.equal((await f.cli(["start", task.id])).ok, true);
-  const { data: preview } = await f.cli(["preview", task.id]);
-  const submission = await f.cli(["submit", task.id], {
-    token: preview.token, noChanges: true, summary: "Evidence and report", checks: ["Inspected the evidence"],
-  });
-  assert.equal(submission.ok, true, JSON.stringify(submission));
+  const submit = async (title: string) => {
+    const { data: task } = await f.cli(["create"], plannedDraft({ title }));
+    const plan = await f.cli(["expert-plan", task.id], {
+      phase: "review", revision: task.revision, lead: "independent-reviewer", reason: "Verify the evidence",
+      stages: [{ key: "verify", expertId: "independent-reviewer", title: "Verify the evidence",
+        criteria: ["Inspect the evidence"], inputs: [], outputs: ["evidence"], dependsOn: [] }],
+    });
+    assert.equal(plan.ok, true, JSON.stringify(plan));
+    assert.equal((await f.cli(["approve", task.id])).ok, true);
+    assert.equal((await f.cli(["start", task.id])).ok, true);
+    const { data: preview } = await f.cli(["preview", task.id]);
+    const submission = await f.cli(["submit", task.id], {
+      token: preview.token, noChanges: true, summary: "Evidence and report", checks: ["Inspected the evidence"],
+    });
+    assert.equal(submission.ok, true, JSON.stringify(submission));
+    return task.id as string;
+  };
+  const id = await submit("Review after interruption");
   const { data: board } = await f.cli(["list", "--compact"]);
-  let calls = 0;
-  f.setReviewer(async () => {
-    if (++calls === 1) {
-      throw Object.assign(new CodexResponseTimeout(), { code: "CODEX_START_UNCONFIRMED" });
-    }
-    return { summary: "Check the missing source", findings: [], needsHuman: true, evidence: [null] };
-  });
-  const watch = f.schedule(board, async () => assert.fail("The independent review still needs a decision."));
-  watch.tick();
-  await watch.done();
-  assert.equal(calls, 1);
-  assert.deepEqual(Object.keys(watch.reviewing()), []);
+  const card = board.tasks.find((task: Task) => task.id === id);
+  const binding = JSON.stringify([card.reviewSubmissionSequence, card.reviewDecision, "reviewer",
+    taskReviewModeVersion(card, board.settings)]);
   runtimeTransaction(f.project, entries => {
-    const retry = entries.find(entry => entry.kind === "review-retry")?.reviewRetry;
-    assert.equal(retry?.reconcile, true);
-    assert.match(retry!.reason, /Codex did not respond in time/);
-    retry!.notBefore = 0;
+    entries.push({
+      id: "review-retry:" + id, task: "review-retry:" + id, kind: "review-retry", owner: 0,
+      reviewRetry: { binding, reason: "Initial reviewer exhaustion", notBefore: 0, exhausted: true },
+    });
   });
+  const source = { clientId: "manual-client", turnId: "manual-turn" };
+  const observed: string[] = [];
+  let late = false;
+  let otherId: string;
+  const permanent = "Provider permanently refused the second submission.";
+  f.setReviewer(async (context, _call, _settings, checkpoint) => {
+    assert.ok(checkpoint);
+    if (context.id === otherId) {
+      observed.push("second submission");
+      throw new Error(permanent);
+    }
+    if (!observed.length) {
+      observed.push("manual start");
+      checkpoint.save(f.threadId);
+      checkpoint.saveTurn!(source);
+      throw new CodexResponseTimeout();
+    }
+    assert.deepEqual(checkpoint.turn, source);
+    assert.equal(checkpoint.id, f.threadId);
+    observed.push("reconciled " + checkpoint.turn!.turnId);
+    if (!late) {
+      throw Object.assign(new Error("The previous turn is still running"), { code: "CODEX_START_UNCONFIRMED" });
+    }
+    return { summary: "Recovered the late review", findings: [], needsHuman: true, evidence: [null] };
+  });
+  const reply = async () => assert.fail("The independent review needs a human decision.");
+  const watch = f.schedule(board, reply);
+  await watch.retryReview(id);
   watch.tick();
   await watch.done();
-  assert.equal(calls, 2);
-  const { data: reviewed } = await f.cli(["show", task.id]);
+  assert.deepEqual(observed, ["manual start"]);
+  assert.deepEqual(Object.keys(watch.reviewing()), []);
+  const waitEntry = () => runtimeEntries(f.project).find(entry => entry.task === "review-retry:" + id)?.reviewRetry;
+  assert.equal(waitEntry()?.reconcile, true);
+  assert.match(waitEntry()!.reason, /Codex did not respond in time/);
+  const saved = readJson(join(f.project, ".tasks", "reviewer-quota-" + id + ".json")) as { binding: string };
+  assert.equal(JSON.parse(saved.binding).at(-1), "manual");
+
+  otherId = await submit("Another review after slot release");
+  await watch.refresh();
+  f.setClock(waitEntry()!.notBefore - 1);
+  watch.tick();
+  await watch.done();
+  assert.deepEqual(observed, ["manual start", "second submission"]);
+  const other = (await f.cli(["show", otherId])).data;
+  assert.equal(other.status, "review");
+  assert.equal(other.history.some((event: { action: string }) => event.action === "review-note"), false);
+  const otherFailure = runtimeEntries(f.project).find(entry => entry.task === "review-retry:" + otherId)?.reviewRetry;
+  assert.equal(otherFailure?.exhausted, true);
+  assert.equal(otherFailure.reason, permanent);
+
+  const { data: reopenedBoard } = await f.cli(["list", "--compact"]);
+  const reopened = f.schedule(reopenedBoard, reply);
+  f.setClock(waitEntry()!.notBefore);
+  reopened.tick();
+  await reopened.done();
+  assert.equal(observed.at(-1), "reconciled manual-turn");
+  late = true;
+  f.setClock(waitEntry()!.notBefore);
+  reopened.tick();
+  await reopened.done();
+  await reopened.refresh();
+  reopened.tick();
+  await reopened.done();
+  assert.deepEqual(observed, ["manual start", "second submission", "reconciled manual-turn", "reconciled manual-turn"]);
+  const { data: reviewed } = await f.cli(["show", id]);
   assert.equal(reviewed.status, "review");
   assert.equal(reviewed.history.filter((event: { action: string }) => event.action === "review-note").length, 1);
-  assert.ok(!runtimeEntries(f.project).some(entry => entry.kind === "review-retry"));
+  assert.equal(waitEntry(), undefined);
 });
 
 // This scenario starts a separate CLI process for each persisted board operation.
@@ -3184,6 +3325,54 @@ test("dialogue verifies a timed-out accepted turn before trying a new one", { ti
   assert.equal(turns.length, 1);
   assert.equal(turns[0].messages.length, 1);
   assert.equal(turns[0].outcome?.status, "completed");
+});
+
+test("dialogue verifies overload on an accepted turn before recovering without a second write", { timeout: 120_000 }, async t => {
+  const f = fixture(t);
+  assert.equal((await f.cli(["init"])).ok, true);
+  const draft = await f.cli(["create"], plannedDraft({ title: "Track applied action" }));
+  assert.equal(draft.ok, true);
+  const text = "Record the evidence on the card and summarize it";
+  const quote = "Quote 1: previous result";
+  const attachments = [file("source.png", "image/png", "original attachment")];
+  const goal = { provider: "codex", id: f.threadId, goal: { objective: "Saved goal", status: "active" } };
+  writeJson(f.binding, goal);
+  const start = Date.now();
+  f.setClock(start);
+  const { data: id } = await f.queue("add", undefined, text, false, attachments, undefined, quote);
+  const accepted = await f.run(text, async (act, _prompt, _images, _thread, _context, _waiting, _signal, session) => {
+    session!.acceptTurn!(f.dialogueId, "overloaded");
+    const result = await act("task_comment", { id: draft.data.id, text: "Evidence already recorded." });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    throw new CodexResponseTimeout();
+  }, [], false, id);
+  assert.equal(accepted.data?.recoveryDeferred, true, JSON.stringify(accepted));
+  let [queued] = (await f.queue("list")).data;
+  f.setSavedTurn({
+    status: "failed", error: { message: "Model is at capacity", codexErrorInfo: "serverOverloaded", retryAfterMs: 750 }, items: [],
+  }, "overloaded");
+  f.setClock(queued.retryAt);
+  const verified = await f.run(text, async () => assert.fail("The provider's delay has not elapsed"), [], false, queued.id);
+  assert.equal(verified.data?.recoveryDeferred, true, JSON.stringify(verified));
+  const due = queued.retryAt + 750;
+  [queued] = (await f.queue("list")).data;
+  assert.equal(queued.retryAt, due);
+  assert.equal(queued.quotedReferences, quote);
+  assert.equal(new TextDecoder().decode(queued.files[0].bytes), "original attachment");
+  f.setClock(due);
+  const done = await f.run(text, async (act, _prompt, images) => {
+    assert.equal(images.length, 1);
+    const duplicate = await act("task_comment", { id: draft.data.id, text: "Evidence already recorded." });
+    assert.equal(duplicate.error?.code, "RECOVERY_READ_ONLY");
+    return { text: "Evidence was recorded." };
+  }, [], false, queued.id);
+  assert.equal(done.data?.answer, "Evidence was recorded.", JSON.stringify(done));
+  const card = (await f.cli(["show", draft.data.id])).data;
+  assert.equal(card.history.filter((event: { action: string }) => event.action === "comment").length, 1);
+  const { turns } = readManagerHistory(f.project, null, "chat")!;
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0].messages.length, 1);
+  assert.deepEqual(readJson(f.binding), goal);
 });
 
 test("an accepted manager message remains durable when writing history fails", async t => {
