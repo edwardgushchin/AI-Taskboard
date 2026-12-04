@@ -22,7 +22,7 @@ import { checkExecutorSpace, createExecutorTemp, executorSpaceError, executorTem
 import { confirmExecutorTurn, confirmLatestExecutorTurn } from "../src/desktop/codex-queued-turn.ts";
 import { readDraftDiscussion, readExecutorRecovery, readLegacyDraftDiscussion } from "../src/desktop/codex-chat.ts";
 import { executorFullAccess, setCodexExecutable } from "../src/desktop/codex.ts";
-import { beginTurnRecovery, registerRuntime, runtimeEntries, runtimeTransaction, settleCrashedExecutorTurn } from "../src/desktop/board-runtime.ts";
+import { beginTurnRecovery, prepareQueuedTurn, registerRuntime, runtimeEntries, runtimeTransaction, settleCrashedExecutorTurn } from "../src/desktop/board-runtime.ts";
 import { initializeBoard } from "../src/cli/storage.ts";
 import { CodexMalformedMessage, CodexRpcRejection, codexRpc, dailyBudgetInterruption,
   stopCodexProcess, watchCodexQuotaExceeded } from "../src/desktop/codex-rpc.ts";
@@ -834,6 +834,27 @@ test("crash recovery requires the latest exact turn, matching rollout and exclus
       }
       assert.equal(calls.includes("thread/resume"), crash || ["writer", "changed-after-resume"].includes(scenario), scenario);
       assert.ok(calls.every(method => method !== "turn/start"), scenario);
+      if (scenario === "crash-without-turn-id") {
+        initializeBoard({ root: home, directory: join(home, ".tasks"), repository: null }, () => {});
+        const task = { id: "T-0001", revision: 4, status: "in_progress" as const, codexThreadId: saved.threadId };
+        runtimeTransaction(home, entries => {
+          entries.push({ id: "queue:" + task.id, kind: "queue", owner: 0, task: task.id, revision: task.revision,
+            restart: { threadId: saved.threadId, cwd: home }, turnRequest: saved, confirmPreviousTurn: true });
+        });
+        const slot = registerRuntime(home, { kind: "slot", role: "executor", task: task.id });
+        assert.ok(slot);
+        try {
+          assert.equal(beginTurnRecovery(home, slot.id, task, saved, false), true);
+          assert.equal(settleCrashedExecutorTurn(home, slot.id, task, { ...saved, clientId: "other-request" }), false);
+          assert.equal(settleCrashedExecutorTurn(home, slot.id, task, saved), true);
+          assert.equal(settleCrashedExecutorTurn(home, slot.id, task, saved), false);
+          const next = prepareQueuedTurn(home, task, saved.threadId);
+          assert.equal(next?.recover, false);
+          assert.notEqual(next?.clientId, saved.clientId);
+        } finally {
+          slot();
+        }
+      }
       if (scenario === "crash-foreign-without-turn-id") {
         t.diagnostic(JSON.stringify({ reads: calls.filter(method => method === "thread/turns/list").length, historyBytes }));
         assert.deepEqual(calls, ["thread/read", "thread/turns/list"]);
