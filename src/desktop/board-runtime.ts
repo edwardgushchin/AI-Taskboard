@@ -332,6 +332,17 @@ export function matchesQueuedExecutor(entry: RuntimeEntry, task: QueuedTask) {
     entry.linkedThread.codexThreadId === task.codexThreadId);
 }
 
+export function markQueuedExecutorManual(project: string, task: QueuedTask, requestId: string) {
+  return runtimeTransaction(project, entries => {
+    const queued = entries.find(entry => entry.id === requestId && matchesQueuedExecutor(entry, task));
+    if (!queued || queued.reviewReturn) return false;
+    if (isManualExecutorRequest(queued)) return true;
+    if (entries.some(entry => entry.kind !== "queue" && taskWriterId(entry.task) === task.id)) return false;
+    queued.manualStart = true;
+    return true;
+  });
+}
+
 export function queueMissingExecutorContinuations(project: string, tasks: readonly Task[]) {
   return runtimeTransaction(project, entries => {
     const occupied = new Set(entries.map(entry => taskWriterId(entry.task)));

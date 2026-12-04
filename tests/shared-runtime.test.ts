@@ -403,6 +403,36 @@ test("blocked executor retry uses the saved directory and checks authorization a
   assert.deepEqual(resumed.expertStageStatus.work[0].run.outputs, { evidence: "One completed action" });
   forgetExecutor(project, id);
   command(start, { actor: "agent", queuedExecutor: true, revision: edited.revision }, "INVALID_TRANSITION");
+
+  const automatic = {
+    id: "automatic-checkpoint", owner: 0, kind: "queue" as const, task: id, revision: resumed.revision,
+    restart: { cwd: project, threadId: codexThreadId }, automaticContinuation: true as const,
+    continuation: { afterDisconnect: true }, confirmPreviousTurn: true as const,
+    turnRecovery: { attempts: 2, notBefore: Date.now() + 15_000 },
+  };
+  runtimeTransaction(project, entries => {
+    entries.push(automatic);
+  });
+  const manualStart = { actor: "manager", queueExecutor: true, revision: resumed.revision };
+  command(start, { ...manualStart, revision: resumed.revision - 1 }, "REVISION_CONFLICT");
+  setDependencies([dependency.id]);
+  command(start, manualStart, "DEPENDENCIES_INCOMPLETE");
+  assert.deepEqual(queue(), [automatic]);
+  setDependencies([]);
+
+  const slots = createAgentSlots(true);
+  const occupied = slots.acquire(project, "executor", undefined, id, resumed.revision);
+  assert.ok(occupied);
+  try {
+    command(start, manualStart, "CHAT_BUSY");
+    assert.deepEqual(queue(), [automatic]);
+  } finally {
+    occupied();
+  }
+  command(start, manualStart);
+  assert.deepEqual(queue(), [{ ...automatic, manualStart: true }]);
+  command(start, manualStart);
+  assert.deepEqual(queue(), [{ ...automatic, manualStart: true }]);
 });
 
 test("write probe retry persists its delay and respects shared slots and cancellation", t => {

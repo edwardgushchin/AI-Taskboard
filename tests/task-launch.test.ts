@@ -19,7 +19,8 @@ import { missingCodexThread, preflightTimeoutCode, writeProbeTimeoutCode } from 
 import { CodexRpcRejection, dailyBudgetInterruption, ProjectClosed } from "../src/desktop/codex-rpc.ts";
 import { createAgentSlots, parseAgentLimits } from "../src/desktop/agent-limits.ts";
 import type { DeferredExecutor } from "../src/desktop/board-runtime.ts";
-import { beginTurnRecovery, deferExecutor, forgetExecutor, isManualExecutorRequest, linkQueuedExecutor, matchesQueuedExecutor, prepareQueuedTurn,
+import { beginTurnRecovery, deferExecutor, forgetExecutor, isManualExecutorRequest, linkQueuedExecutor, markQueuedExecutorManual,
+  matchesQueuedExecutor, prepareQueuedTurn,
   queueExecutorWriterRetry, queueMissingExecutorContinuations, queueWriteProbeRetry, recordWriteProbeRetryFailure,
   recordReviewReturnFailure, recordTurnRecoveryFailure, rememberExecutor, runtimeEntries, runtimeTransaction,
   settleCrashedExecutorTurn, taskWriterId, turnRecoveryDue, turnRecoveryExhausted } from "../src/desktop/board-runtime.ts";
@@ -293,9 +294,14 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
             task.status = "in_progress";
             task.revision++;
           }
-          deferExecutor(location(project), task.id, {
-            revision: task.revision, manualStart: true, earlyLaunch: task.codexThreadId ? undefined : { cwd },
-          });
+          const pending = runtimeEntries(location(project)).find(entry => matchesQueuedExecutor(entry, task));
+          if (pending) {
+            assert.ok(markQueuedExecutorManual(location(project), task, pending.id));
+          } else {
+            deferExecutor(location(project), task.id, {
+              revision: task.revision, manualStart: true, earlyLaunch: task.codexThreadId ? undefined : { cwd },
+            });
+          }
         }
         if (input.scheduled) { task.status = "in_progress"; task.revision++; }
         if (input.resolveConflicts && task.status === "review") {
@@ -918,6 +924,92 @@ test("manager task_start saves and dispatches one request through an occupied ex
         await new Promise(resolve => setImmediate(resolve));
         assert.equal(first.launched.length, 0);
         assert.equal(reopened.launched.length, scenario === "cancel" ? 0 : 1);
+        assert.ok(reopened.slots.entries(project).every(entry => entry.kind !== "queue" && entry.kind !== "slot"));
+      } finally {
+        occupied();
+      }
+    });
+  }
+});
+
+test("manager task_start makes an existing automatic request explicit without replacing its checkpoint", async t => {
+  for (const restriction of ["disabled", "paused", "held", "legacy checkpoint"] as const) {
+    await t.test(restriction, async () => {
+      const project = "project";
+      const first = fixture("started", undefined, true);
+      const { task } = first;
+      task.status = "in_progress";
+      const settings = {
+        autoMode: restriction === "paused" || restriction === "held",
+        autoQueue: { revision: 1, paused: restriction === "paused", order: [], held: restriction === "held" ? [task.id] : [] },
+      };
+      first.openBoard(settings);
+      first.setSlotLimits({ executor: 1, reviewer: 1 });
+      const occupied = first.slots.acquire(project, "executor");
+      assert.ok(occupied);
+      const pending = () => first.slots.entries(project).filter(entry => matchesQueuedExecutor(entry, task));
+      const boardDirectory = first.location(project);
+      execFileSync("git", ["init", "-q", boardDirectory], { windowsHide: true });
+      const reference = restriction === "legacy checkpoint" ? undefined :
+        { threadId: previousThread, clientId: "saved-client", turnId: "saved-turn" };
+      runtimeTransaction(boardDirectory, entries => {
+        entries.push({
+          id: "saved-automatic-request", owner: 0, kind: "queue", task: task.id, revision: task.revision,
+          automaticContinuation: true, continuation: { afterDisconnect: true },
+          restart: { cwd: "worktree", threadId: previousThread }, turnRequest: reference,
+          turnDispatched: reference ? true : undefined, confirmPreviousTurn: true,
+          turnRecovery: { attempts: 0, notBefore: 0 },
+        });
+      });
+      const signal = new AbortController().signal;
+      const act = boardActions(boardDirectory, [], [], signal,
+        (id, revision, options) => first.runtime.launchManagerTask(project, id, revision, options?.newThread, options?.resolveConflicts),
+        () => undefined, () => false, () => () => {}, async () => false, undefined, () => signal);
+      const start = () => act("task_start", { id: task.id, revision: task.revision });
+      try {
+        const before = pending();
+        assert.equal(before.length, 1);
+        const result = await start();
+        assert.deepEqual(result, { ok: true, data: {
+          id: task.id, title: task.title, status: "in_progress", revision: task.revision, queued: true,
+        } });
+        const explicit = [{ ...before[0], manualStart: true }];
+        assert.deepEqual(pending(), explicit);
+        assert.deepEqual(await start(), result);
+        assert.deepEqual(pending(), explicit);
+        assert.equal(first.recovery.reads, 0);
+        first.subscriptions.clear();
+
+        const reopened = fixture("started", undefined, true, first);
+        reopened.openBoard(settings);
+        assert.deepEqual(reopened.slots.entries(project).filter(entry => matchesQueuedExecutor(entry, task)), explicit);
+        reopened.recovery.reason = "The previous turn has no confirmed outcome.";
+        occupied();
+        reopened.runtime.scheduleAgentWork();
+        await waitFor(() => pending()[0]?.turnRecovery?.reason === reopened.recovery.reason &&
+          reopened.runtime.projectOperations.size === 0, "the unconfirmed turn is still pending");
+        assert.equal(reopened.launched.length, 0);
+        assert.deepEqual(pending()[0].turnRequest, reference);
+        assert.equal(pending()[0].manualStart, true);
+        assert.equal(reopened.recovery.reads, 1);
+
+        reopened.recovery.reason = "";
+        reopened.recovery.verdict = "crashed";
+        runtimeTransaction(boardDirectory, entries => {
+          const queued = entries.find(entry => matchesQueuedExecutor(entry, task));
+          assert.ok(queued?.turnRecovery);
+          queued.turnRecovery.notBefore = 0;
+        });
+        reopened.runtime.scheduleAgentWork();
+        await waitFor(() => reopened.launched.length === 1, "one delivery after confirmation");
+        assert.equal(reopened.recovery.reads, 2);
+        assert.equal(reopened.launched[0].git.worktree, "worktree");
+        assert.equal(reopened.launched[0].codexThreadId, previousThread);
+        task.status = "review";
+        reopened.completion.resolve(undefined);
+        await waitFor(() => reopened.runtime.projectOperations.size === 0, "the executor released its operation");
+        assert.equal(first.launched.length, 0);
+        assert.equal(reopened.launched.length, 1);
         assert.ok(reopened.slots.entries(project).every(entry => entry.kind !== "queue" && entry.kind !== "slot"));
       } finally {
         occupied();

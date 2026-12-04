@@ -8132,8 +8132,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     }
     release = releaseSlot;
     if (!releaseSlot) {
-      if (!revisionRequest && !queued) {
-        if (!ordinaryManualStart || role !== "executor") return dailyWait ?? taskRunLimit(role);
+      if (!revisionRequest && ordinaryManualStart && role === "executor") {
         signal.throwIfAborted();
         const pending = await callCli<{ task: LaunchState }>(project, ["start", id, "--compact"], {
           revision: current.data.revision, actor, launchDetails: true, queueExecutor: true,
@@ -8142,9 +8141,9 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         scheduleAgentWork();
         return { ok: true, data: { ...pending.data.task, queued: true } };
       }
-      scheduleAgentWork();
+      if (revisionRequest || queued) scheduleAgentWork();
       if (revisionRequest) return current;
-      return ordinaryManualStart ? { ok: true, data: { ...current.data, queued: true } } : taskRunLimit(role);
+      return queued ? taskRunLimit(role) : dailyWait ?? taskRunLimit(role);
     }
     if (queued) {
       const task = current.data;
