@@ -794,7 +794,7 @@ function renderRunActivity(container, items, completed = false, durationMs, task
     if (context?.dialogue) {
       final.classList.add("board-manager-message");
       final.dataset.messageId = item.id;
-      if (item.reviewModeCardQuestion) final.dataset.reviewModeCardQuestion = item.id;
+      if (item.reviewModeRequest || item.reviewModeCardQuestion) final.dataset.reviewModeQuestion = item.id;
     }
     final.append(chatText(item.text, messageContext));
     appendAnswerImages(final, item);
