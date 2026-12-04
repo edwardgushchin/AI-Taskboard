@@ -7572,7 +7572,7 @@ ipcMain.handle("board:command", async (event, command: unknown, id: unknown, inp
   if (command === "show" && typeof id === "string") {
     const project = state.project;
     const result = input === undefined
-      ? await backgroundTaskDetails(project, id).catch(() => callCli<Task>(project, [...args, id]))
+      ? await backgroundTaskDetails(project, id).catch(() => callCli<Task>(project, [...args, id], undefined, { retryBusy: false }))
       : await callCli<Task>(project, [...args, id], input);
     if (!result.ok) return result;
     return { ok: true, data: { ...result.data, executorFullAccess: executorFullAccess(app.getPath("userData"), project, result.data) } };
