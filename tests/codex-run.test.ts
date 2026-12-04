@@ -769,11 +769,13 @@ test("crash recovery requires the latest exact turn, matching rollout and exclus
     "crash-with-steering", "crash-without-turn-id", "crash-foreign-without-turn-id",
     "terminal-with-steering", "terminal-foreign-origin", "crash-foreign-origin",
     "crash-legacy-origin", "terminal-without-turn-id", "terminal-steering-without-turn-id",
-    "terminal-behind-active", "terminal-behind-unconfirmed", "terminal-behind-completed"]) {
+    "terminal-behind-active", "terminal-behind-unconfirmed", "terminal-behind-completed",
+    "terminal-behind-completed-without-turn-id"]) {
     await t.test(scenario, async () => {
       writeFileSync(path, scenario === "other-rollout" ? original.replace(reference.threadId, "other-thread") : original);
       if (scenario === "missing-rollout") rmSync(path);
       const calls: string[] = [];
+      let historyBytes = 0;
       const terminal = scenario.startsWith("terminal");
       const foreign = scenario.includes("foreign-") || scenario === "other-client";
       const withMessages = foreign || scenario.includes("steering") || scenario.endsWith("without-turn-id") ||
@@ -782,6 +784,7 @@ test("crash recovery requires the latest exact turn, matching rollout and exclus
       const items = withMessages ? [
         { type: "userMessage", clientId: scenario === "crash-legacy-origin" ? undefined : originalClient },
         { type: "userMessage", clientId: foreign || scenario === "terminal-steering-without-turn-id" ? reference.clientId : "steering" },
+        ...(scenario === "crash-foreign-without-turn-id" ? [{ type: "agentMessage", text: "x".repeat(535_000) }] : []),
       ] : [];
       const thread = { id: reference.threadId, path };
       const request = async <R>(method: string, params: object): Promise<R> => {
@@ -805,9 +808,14 @@ test("crash recovery requires the latest exact turn, matching rollout and exclus
             };
             const newer = { ...candidate, id: "another",
               status: scenario === "terminal-behind-active" ? "inProgress" : candidate.status,
-              completedAt: scenario === "terminal-behind-completed" ? 124 : null };
+              completedAt: scenario.startsWith("terminal-behind-completed") ? 124 : null };
             const data = newest ? [newer, turn] : [turn];
-            return { data: data.slice(0, (params as { limit: number }).limit) } as R;
+            const { limit, cursor } = params as { limit: number; cursor?: string };
+            const start = cursor === "second" ? 1 : 0;
+            const page = { data: data.slice(start, start + limit),
+              ...(start + limit < data.length ? { nextCursor: "second" } : {}) };
+            historyBytes += Buffer.byteLength(JSON.stringify(page));
+            return page as R;
           }
           default:
             throw new Error("Unexpected RPC: " + method);
@@ -817,7 +825,8 @@ test("crash recovery requires the latest exact turn, matching rollout and exclus
         ? { ...reference, turnId: undefined } : reference;
       const result = confirmExecutorTurn(request, saved, AbortSignal.timeout(2000), () => {}, true);
       const crash = ["crash", "crash-with-steering", "crash-legacy-origin", "crash-without-turn-id"].includes(scenario);
-      if (crash || ["terminal", "terminal-with-steering", "terminal-without-turn-id", "terminal-behind-completed"].includes(scenario)) {
+      if (crash || ["terminal", "terminal-with-steering", "terminal-without-turn-id", "terminal-behind-completed",
+        "terminal-behind-completed-without-turn-id"].includes(scenario)) {
         assert.equal(await result, crash ? "crashed" : "terminal", scenario);
         assert.equal(readFileSync(path, "utf8"), original);
       } else {
@@ -825,6 +834,10 @@ test("crash recovery requires the latest exact turn, matching rollout and exclus
       }
       assert.equal(calls.includes("thread/resume"), crash || ["writer", "changed-after-resume"].includes(scenario), scenario);
       assert.ok(calls.every(method => method !== "turn/start"), scenario);
+      if (scenario === "crash-foreign-without-turn-id") {
+        t.diagnostic(JSON.stringify({ reads: calls.filter(method => method === "thread/turns/list").length, historyBytes }));
+        assert.deepEqual(calls, ["thread/read", "thread/turns/list"]);
+      }
     });
   }
 });
