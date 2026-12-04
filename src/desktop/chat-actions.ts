@@ -78,6 +78,7 @@ const reviewModeCommand = new RegExp(
 );
 
 const reviewModeQuotes = new Map([['"', '"'], ["«", "»"], ["„", "“"], ["“", "”"], ["‘", "’"], ["'", "'"], ["\x60", "\x60"]]);
+const reviewModeLeadIn = /^(?:(?:пожалуйста|please|будьте добры|будь добра?|да|yes)[,:]? )+/u;
 
 function withoutReviewModeQuotes(value: string) {
   const closing = reviewModeQuotes.get(value[0]);
@@ -107,7 +108,7 @@ function requestedReviewMode(message: string): { target?: string; mode: ReviewMo
   const text = reviewModeText(message).replace(/[.!]+$/u, "");
   const sentence = text.startsWith("\x60") ? text : withoutReviewModeQuotes(text);
   const command = sentence.replace(/[.!]+$/u, "")
-    .replace(/^(?:(?:пожалуйста|please|будьте добры|будь добра?|да|yes)[,:]? )+/u, "")
+    .replace(reviewModeLeadIn, "")
     .replace(/, (?:пожалуйста|please)$/u, "");
   const match = reviewModeCommand.exec(command);
   if (!match) return;
@@ -130,6 +131,11 @@ function requestedReviewMode(message: string): { target?: string; mode: ReviewMo
     ? namedReviewMode(selection[1]) ?? namedReviewMode(selection[1].replace(/^ревью[: ]+/u, ""))
     : namedReviewMode(name);
   if (mode) return { target, mode };
+
+  const alternatives = (selection?.[1] ?? name).split(/,? (?:или|or) /u).map(namedReviewMode);
+  if (alternatives.every(Boolean) && new Set(alternatives).size > 1) {
+    return { target, mode: undefined };
+  }
 }
 
 export function reviewModeQuestion(message: string, cardId?: string) {
@@ -149,7 +155,9 @@ export function reviewModeReply(message: string, previousRequest: string) {
   const original = requestedReviewMode(previousRequest);
   if (!original || /[\r\n]/u.test(message.trim())) return;
   if (original.mode === undefined && original.target?.startsWith("T-")) {
-    const name = reviewModeText(message).replace(/[.!]+$/u, "").replace(/^режим /u, "");
+    const name = reviewModeText(message).replace(/[.!]+$/u, "")
+      .replace(reviewModeLeadIn, "")
+      .replace(/^режим /u, "");
     const mode = namedReviewMode(name);
     if (mode) return { target: original.target, mode };
   } else if (original.mode !== undefined && (!original.target || original.target === "current")) {

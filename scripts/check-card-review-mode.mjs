@@ -297,14 +297,14 @@ const callCli = (...args) => globalThis.fixtureCli(realCallCli, ...args);
   log("PASS: the reported request saved reviewer-human on the first card chat attempt and the card confirmed the saved mode.");
   const rejected = [
     [hybrid + " currently uses reviewer mode.", "reviewer-human"],
-    ["Set " + hybrid + " to reviewer-human or manager", "reviewer-human"],
+    ["Set " + hybrid + " to reviewer-human or manager?", "reviewer-human"],
     ["Set " + hybrid + " to reviewer-human", "manager"],
     ["Set " + hybrid + " to reviewer-human", null],
     ["Что будет, если " + hybrid + " поставить на ревью + человек?", "reviewer-human"],
     ["Нужно поставить " + hybrid + " на ревью + человек?", "reviewer-human"],
     ["Для справки: «Карточку " + hybrid + " нужно поставить на ревью + человек».", "reviewer-human"],
     ["> Назначь " + hybrid + " режим «Ревью + человек»", "reviewer-human"],
-    ["Карточку " + hybrid + " нужно поставить на ревью + человек или только ревью", "reviewer-human"],
+    ["Карточку " + hybrid + " нужно поставить на ревью + человек или только ревью?", "reviewer-human"],
   ];
   for (const [prompt, mode] of rejected) {
     const before = show(hybrid).revision;
@@ -497,25 +497,36 @@ const callCli = (...args) => globalThis.fixtureCli(realCallCli, ...args);
   const naturalReply = "Да, карточке 319.";
   await sendNumber(managerInput(naturalReply, "reviewer-human"), "Эту карточку надо поставить на ревью + человек.");
   assert.equal(show(hybrid).reviewModeOverride.mode, "reviewer-human");
-  const modeReply = "«Ревьюер»";
-  const unlinkedMode = await manager(modeReply, managerInput(modeReply, "reviewer"));
-  assert.equal(unlinkedMode.error.code, "USER_DIRECTION_REQUIRED");
-  assert.equal(show(hybrid).reviewModeOverride.mode, "reviewer-human");
-  const modeClarification = await managerRequest("Для T-0319 надо выбрать режим ревью.");
-  assert.equal(modeClarification.answer, modeQuestion.answer);
-  const modeQuestionId = modeClarification.items[0].id;
-  await window.webContents.executeJavaScript("document.querySelector('#board-draft').invalidateHistory()");
-  await waitFor(async () => (await questionGeometry(modeQuestionId, "end"))?.fullyInside,
-    "the mode question inside the chat viewport");
-  const modeOffset = queueAdds.length;
-  replies.set(modeReply, managerInput(modeReply, "reviewer"));
-  await submitForm(modeReply);
-  const queuedMode = await waitForAdd(modeOffset);
-  assert.equal(queuedMode.questionId, modeQuestionId);
-  await waitForQueue();
-  assert.equal(show(hybrid).reviewModeOverride.mode, "reviewer");
-  assert.deepEqual((await queuedTurn(queuedMode.id)).items.filter(item => item.type === "agentMessage").map(item => item.text),
-    ["Для T-0319 сохранён режим «Ревьюер»."]);
+  const answerMode = async (request, answer, mode, confirmation) => {
+    const before = show(hybrid);
+    const unlinked = await manager(answer, managerInput(answer, mode));
+    assert.equal(unlinked.error.code, "USER_DIRECTION_REQUIRED");
+    assert.equal(show(hybrid).revision, before.revision);
+
+    const clarification = await managerRequest(request);
+    assert.equal(clarification.answer, modeQuestion.answer);
+    assert.equal(show(hybrid).revision, before.revision);
+    const questionId = clarification.items[0].id;
+    await window.webContents.executeJavaScript("document.querySelector('#board-draft').invalidateHistory()");
+    await waitFor(async () => (await questionGeometry(questionId, "end"))?.fullyInside,
+      "the mode question inside the chat viewport");
+
+    const offset = queueAdds.length;
+    replies.set(answer, managerInput(answer, mode));
+    await submitForm(answer);
+    const queued = await waitForAdd(offset);
+    assert.equal(queued.questionId, questionId);
+    await waitForQueue();
+    assert.equal(show(hybrid).reviewModeOverride.mode, mode);
+    assert.equal(show(hybrid).revision, before.revision + 1);
+    assert.deepEqual((await queuedTurn(queued.id)).items.filter(item => item.type === "agentMessage").map(item => item.text),
+      [confirmation]);
+  };
+  await answerMode("Карточку T-0319 нужно поставить на ревью + человек или только ревью", "Ревьюер", "reviewer",
+    "Для T-0319 сохранён режим «Ревьюер».");
+  await answerMode("Для T-0319 надо выбрать режим ревью.", "Да, ревью + человек.", "reviewer-human",
+    "Для T-0319 сохранён режим «Ревью + человек».");
+  log("PASS: named alternatives preserved the target for clarification. A plain choice and a choice with Да saved only after a visible question.");
   log("PASS: natural manager request, quoted command and linked answers for both missing card and missing mode saved their selected mode. A standalone mode answer was rejected.");
   log("PASS: the form submitted 319 before a question appeared and wrote it only after the question appeared. The card and revision stayed unchanged. The form accepted a fresh reply after the question was visible. Both chats used one application-generated mode question and confirmed the saved mode.");
   log("PASS: the original 319 request, accented negation, full ID, current card and adjacent card-number clarification saved the exact review mode. Wrong mode, stale revision, invalid number, quote, forged question and authorization mismatch were rejected.");
