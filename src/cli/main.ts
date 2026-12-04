@@ -140,7 +140,7 @@ function compactTask(task: Task) {
     acceptanceRepair: task.acceptanceRepair, acceptanceWait: task.acceptanceWait,
     id, title, description: description.slice(0, 512), status, revision, tags, priority, attachments,
     coverAttachment, codexThreadId, codexArchivePending: task.codexArchivePending, createdAt, updatedAt, blocked, subtasks, criteria: task.criteria, goalThreadId, managerGoalId, summary, nextStep,
-    codexArchiveRetry: task.codexArchiveRetry,
+    codexArchiveRetry: task.codexArchiveRetry, codexArchiveReconciled: task.codexArchiveReconciled,
     dependencies, milestone, dueDate: task.dueDate, workingDirectory, schedule, origin, launchRequested, discussionReturn: task.discussionReturn,
     awaitingAnswer: task.awaitingAnswer, draftConfirmed: task.draftConfirmed, reviewReturn: task.reviewReturn,
     questionAudience: taskQuestionAudience(task),

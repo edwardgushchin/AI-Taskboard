@@ -6,6 +6,7 @@ import { closeSync, lstatSync, openSync, readlinkSync, readSync } from "node:fs"
 import { beginBoardOperation } from "../desktop/board-worklog.ts";
 import { dirname, join, relative } from "node:path";
 import { reviewArtifactFiles } from "./artifacts.ts";
+import { taskCodexThreads } from "./codex-service-threads.ts";
 import { reconcileTaskArtifacts } from "./artifact-lifecycle.ts";
 import { isolatedWorktreesDirectory, excludeBoard, git, inspectMergeTree, isAncestor, localBranch, mergeTree, requireRepository, resolveCommit, scheduleGitMaintenance, skipAutoMaintenance, worktrees } from "./git.ts";
 import type { Repository, Worktree } from "./git.ts";
@@ -514,8 +515,11 @@ function parseIntent(value: unknown, task: Task, target: string, submitted: stri
 }
 
 function recordAcceptance(task: Task, actor: "user" | "manager" | "reviewer", sha?: string) {
-  const codexArchivePending = task.codexServiceThreads?.length ? [...task.codexServiceThreads] : undefined;
-  return withoutVerification(record({ ...task, codexArchivePending }, "accept", actor, "done", sha));
+  const threads = taskCodexThreads(task);
+  const codexServiceThreads = threads.length ? threads : undefined;
+  return withoutVerification(record({
+    ...task, codexServiceThreads, codexArchivePending: codexServiceThreads, codexArchiveReconciled: true,
+  }, "accept", actor, "done", sha));
 }
 
 function finish(store: BoardStore, task: Task, sha: string, restoreLocalChanges = false, actor: "user" | "manager" | "reviewer" = "user") {

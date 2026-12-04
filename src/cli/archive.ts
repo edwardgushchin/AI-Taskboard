@@ -145,7 +145,11 @@ export function saveArchivedUsage(store: BoardStore, task: Task): void {
   const next = store.archivedUsagePath(task.id, version);
   // Publish under the board lock. Readers of the old index keep their complete snapshot on failure.
   writeJson(next, task.tokenUsage);
-  store.index.archive[task.id] = { ...link, usageVersion: version };
+  store.index.archive[task.id] = {
+    ...link, usageVersion: version,
+    codexServiceThreads: task.codexServiceThreads,
+    codexArchivePending: task.codexArchivePending,
+  };
   try {
     store.saveIndex();
   } catch (error) {
@@ -160,6 +164,8 @@ export function readTask(store: BoardStore, id: string): Task {
   if (!isArchived(store, id)) return store.card(id);
   const link = store.index.archive[id];
   const { task } = openArchive(store, id, link);
+  if (link.codexServiceThreads) task.codexServiceThreads = link.codexServiceThreads;
+  if (link.codexArchiveReconciled) task.codexArchiveReconciled = true;
   if (link.codexArchivePending) task.codexArchivePending = link.codexArchivePending;
   else delete task.codexArchivePending;
   if (link.codexArchiveRetry) task.codexArchiveRetry = link.codexArchiveRetry;
@@ -595,6 +601,7 @@ function archiveTask(store: BoardStore, task: Task, now: Date, closure: string):
     const link: ArchiveLink = {
       path: "archive/" + task.id + (task.attachments.length ? ".zip" : ".json.gz"),
       title: task.title, status: task.status, closedAt: closure, archivedAt: now.toISOString(),
+      codexArchiveReconciled: task.codexArchiveReconciled,
       codexArchivePending: task.codexArchivePending,
       codexArchiveRetry: task.codexArchiveRetry,
       updatedAt: task.updatedAt,
