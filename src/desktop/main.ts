@@ -73,7 +73,7 @@ import { hasRunImage, imageViewPath, runImagePaths, readReviewerImage, readRunIm
 import { projectIdentity, projectLabels, projectPath, savedWindows } from "./project-tabs.ts";
 import { readMarkdownFile } from "./markdown-files.ts";
 import { readSavedPng } from "../cli/artifacts.ts";
-import { normalizeRecentBoards, readKnownRecentBoards, readRecentBoards, rememberRecentBoard } from "./recent-boards.ts";
+import { availableRecentBoards, normalizeRecentBoards, readKnownRecentBoards, readRecentBoards, rememberRecentBoard } from "./recent-boards.ts";
 import { transcribeVoice } from "./voice-transcription.ts";
 import { startWindowsDictation } from "./windows-dictation.ts";
 import { draftManagerQuestion, draftManagerReply, linkedDraftManagerReply, matchesDraftDependency, needsManagerAttention } from "../cli/task-messages.ts";
@@ -248,7 +248,7 @@ function rememberBoard(path: string, current: ProjectTab): void {
   try {
     recentBoards = rememberRecentBoard(app.getPath("appData"), app.getPath("userData"), path);
   } catch {
-    recentBoards = normalizeRecentBoards([path, ...recentBoards]);
+    recentBoards = availableRecentBoards(normalizeRecentBoards([path, ...recentBoards], Infinity));
   }
   const name = current.board?.settings.name?.trim() || basename(path);
   void collectProjectUsage(path);
