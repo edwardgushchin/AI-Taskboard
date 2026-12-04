@@ -7,7 +7,7 @@ import type { CliReply } from "./cli.ts";
 const { project, id } = workerData as { project: string; id: string };
 let reply: CliReply<ReturnType<typeof readTaskDetails>>;
 try {
-  reply = { ok: true, data: readTaskDetails(locateBoard(project), id) };
+  reply = { ok: true, data: readTaskDetails(locateBoard(project), id, 1000) };
 } catch (error) {
   reply = {
     ok: false,

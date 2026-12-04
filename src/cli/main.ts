@@ -39,7 +39,7 @@ import { managerUsage } from "./manager-usage.ts";
 import { dependencyStatus, unfinishedDependencies, validateDependencies } from "./dependencies.ts";
 import { checkoutTaskWorktree, cleanTaskWorktree, finishTaskStart, hasPending, inspectCleanup, prepareTaskStart, taskWithCurrentWorktree } from "./worktree.ts";
 import { openReviewArtifact, readReviewArtifact, reviewArtifactFiles } from "./artifacts.ts";
-import { addAcceptedTreeDetails, collectTaskDetails } from "./task-details.ts";
+import { readTaskDetails } from "./task-details.ts";
 import { acknowledgeTaskMessages, currentReviewApproval, draftDependencyDecision, draftDependencyRequest, draftManagerQuestion, draftManagerReply, managerInbox, matchesDraftDependency, pendingDraftDependency, sendTaskMessage, taskMessages, taskNoticeHistory, taskQuestionAudience } from "./task-messages.ts";
 import { taskActivity } from "./task-activity.ts";
 import packageInfo from "../../package.json" with { type: "json" };
@@ -172,6 +172,21 @@ function taskLaunchState(task: Task) {
   return { expertId: task.expertId, expertTeam: task.expertTeam, expertStage: task.expertStage, expertStages: task.expertStages, acceptanceRepair: task.acceptanceRepair, discussionReturn: task.discussionReturn, id, title, status, revision, createdAt, codexThreadId, codexServiceThreads: task.codexServiceThreads, blocked, summary, nextStep,
     reviewReturn: task.reviewReturn, expertPlanPending: task.expertPlanReview ? true as const : undefined,
     ...(isMergeRepair(task) ? { mergeRepair: true as const } : {}) };
+}
+
+function compactTaskDetails(task: ReturnType<typeof readTaskDetails>, input: Record<string, unknown>) {
+  const { history, tokenUsage: _tokenUsage, ...current } = task;
+  const limit = input.historyLimit === undefined ? 0 : number(input.historyLimit, "historyLimit", 1);
+  const before = input.beforeSequence === undefined ? history.length + 1 : number(input.beforeSequence, "beforeSequence", 1);
+  if (limit > 20 || (input.beforeSequence !== undefined && !limit)) {
+    throw new TaskboardError("INVALID_INPUT", "Request 1 to 20 history entries to page through history.");
+  }
+  const end = Math.min(history.length, before - 1);
+  const start = Math.max(0, end - limit);
+  const entries = history.slice(start, end).map(({ run: _run, chat, ...entry }, index) => ({
+    ...entry, sequence: start + index + 1, ...(chat?.files?.length ? { files: chat.files } : {}),
+  }));
+  return { ...current, historyLength: history.length, ...(limit ? { history: entries } : {}) };
 }
 
 function currentReviewNote(task: Task) {
@@ -1069,28 +1084,10 @@ function run(
     return store.index.settings;
   }
   const reviewerReport = command === "review-note" || command === "review-approve";
-  if (command !== "show" && command !== "cleanup" && command !== "cleanup-status" && command !== "submit" && command !== "review" && !reviewerReport && command !== "accept" && command !== "restore-changes" && command !== "chat" && command !== "draft-discussion" && command !== "run-log" && command !== "token-usage" && !taskActions.has(command)) {
+  if (command !== "cleanup" && command !== "cleanup-status" && command !== "submit" && command !== "review" && !reviewerReport && command !== "accept" && command !== "restore-changes" && command !== "chat" && command !== "draft-discussion" && command !== "run-log" && command !== "token-usage" && !taskActions.has(command)) {
     throw new TaskboardError("UNKNOWN_COMMAND", "Unknown command " + command + ".");
   }
   if (!id) throw new TaskboardError("INVALID_INPUT", "Supply a task ID.");
-  if (command === "show") {
-    const stored = readTask(store, id);
-    if (filters.compact && input.launchDetails === true) return taskLaunchState(stored);
-    const { task, details } = collectTaskDetails(store, stored);
-    if (!filters.compact && input.compact !== true) return { ...task, ...details };
-    const { history, tokenUsage: _tokenUsage, ...current } = task;
-    const limit = input.historyLimit === undefined ? 0 : number(input.historyLimit, "historyLimit", 1);
-    const before = input.beforeSequence === undefined ? history.length + 1 : number(input.beforeSequence, "beforeSequence", 1);
-    if (limit > 20 || (input.beforeSequence !== undefined && !limit)) {
-      throw new TaskboardError("INVALID_INPUT", "Request 1 to 20 history entries to page through history.");
-    }
-    const end = Math.min(history.length, before - 1);
-    const start = Math.max(0, end - limit);
-    const entries = history.slice(start, end).map(({ run: _run, chat, ...entry }, index) => ({
-      ...entry, sequence: start + index + 1, ...(chat?.files?.length ? { files: chat.files } : {}),
-    }));
-    return { ...current, ...details, historyLength: history.length, ...(limit ? { history: entries } : {}) };
-  }
   if (command === "restore-changes") return restoreSavedChanges(store, readTask(store, id), input);
   const tagsOnly = command === "update" && input.tags !== undefined && Object.keys(input).every(key =>
     ["tags", "exactTags", "revision", "actor", "note", "preserveStatus", "managerRequestId"].includes(key));
@@ -1914,6 +1911,14 @@ async function main() {
           if (!id) throw new TaskboardError("INVALID_INPUT", "Supply a task ID.");
           const task = onBoard(location, store => store.card(id));
           data = inspectReviewDiff(location.repository, task, input);
+        } else if (command === "show") {
+          if (!id) throw new TaskboardError("INVALID_INPUT", "Supply a task ID.");
+          if (values.compact && input.launchDetails === true) {
+            data = onBoard(location, store => taskLaunchState(readTask(store, id)));
+          } else {
+            const task = readTaskDetails(location, id);
+            data = values.compact || input.compact === true ? compactTaskDetails(task, input) : task;
+          }
         } else if (command === "review") {
           if (!id) throw new TaskboardError("INVALID_INPUT", "Supply a task ID.");
           const compact = values.compact === true || input.compact === true;
@@ -1953,10 +1958,6 @@ async function main() {
           for (const archived of new Set([...result.archived, ...(result.cleaned ?? [])])) {
             reconcileTaskArtifacts(location, archived);
           }
-        }
-        if (command === "show") {
-          const task = data as Pick<Task, "status" | "git">;
-          if (task.status === "done") data = { ...task, ...addAcceptedTreeDetails(location, task) };
         }
         finishOperation?.("completed");
         send({ ok: true, data });

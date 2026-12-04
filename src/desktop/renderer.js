@@ -942,6 +942,8 @@ function openSheet(kind, title) {
   byId("task-side").hidden = true;
   if (typeof title === "function") bindLocalized(byId("sheet-title"), "textContent", title);
   else byId("sheet-title").textContent = title;
+  byId("task-details-loading")?.remove();
+  byId("task-details-load-error")?.remove();
   byId("task-retry-load")?.remove();
   body.replaceChildren();
   byId("sheet-notice").hidden = true;
@@ -5103,60 +5105,75 @@ async function showBoardTask(board, id) {
   }
 }
 
-async function showTask(id, dialogue = false, source) {
+async function showTask(id, dialogue = false, source, retryStale = true) {
   const request = ++taskSheetRequest;
   const project = frame.project;
+  const isCurrentRequest = () => request === taskSheetRequest && project === frame.project && sheet.open && sheetKind === "task";
+  const activeAtRequest = frame.board?.tasks.find(card => card.id === id);
   const archivedAtRequest = frame.board?.archived?.find(card => card.id === id);
   const refresh = sheet.open && sheetKind === "task" && taskInSheet?.id === id;
-  let loading;
-  if (!refresh && !source) {
-    const preview = frame.board?.tasks.find(task => task.id === id) ??
-      frame.board?.archived?.find(task => task.id === id) ?? { id };
+  if (!refresh) {
+    const card = activeAtRequest ?? archivedAtRequest;
+    const preview = card && (!source?.task.createdAt || source.task.createdAt === card.createdAt) ? card : { id };
     taskInSheet = undefined;
     openTaskSheet(preview);
     taskBriefSections(preview);
-    loading = element("p", () => t("ui.loading_task_details_35f0b01e"), "muted");
-    loading.setAttribute("role", "status");
-    body.append(loading);
     body.scrollTop = 0;
   }
-  const result = await api.command("show", id).catch(error => ({ ok: false, error }));
-  if (request !== taskSheetRequest || project !== frame.project || (!source && !sheet.open)) return;
-  if (source && (!result.ok || (source.task.createdAt && result.data.createdAt !== source.task.createdAt))) {
-    if (sheet.open) sheet.close();
+  const oldRetry = byId("task-retry-load");
+  const close = byId("close-sheet");
+  if (oldRetry && document.activeElement === oldRetry) close.focus({ preventScroll: true });
+  oldRetry?.remove();
+  byId("task-details-load-error")?.remove();
+  byId("task-details-loading")?.remove();
+  const loading = element("span", () => t("ui.loading_task_details_35f0b01e"), "muted");
+  loading.id = "task-details-loading";
+  loading.setAttribute("role", "status");
+  close.before(loading);
+
+  let result;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    result = await api.command("show", id).catch(error => ({
+      ok: false, error: { code: "IO_ERROR", message: error.message ?? String(error) },
+    }));
+    if (!isCurrentRequest()) return;
+    if (result.ok || result.error.code !== "BOARD_BUSY") break;
+  }
+  loading.remove();
+  if (source && ((!result.ok && result.error.code === "TASK_NOT_FOUND") ||
+      (result.ok && source.task.createdAt && result.data.createdAt !== source.task.createdAt))) {
+    sheet.close();
     windowNotice(t("notifications.taskUnavailable", { id }), "AI Taskboard");
     return;
   }
-  if (!result.ok) {
-    notice(boardError(result.error));
-    if (loading) {
-      loading.replaceWith(button(() => t("ui.retry_loading_d44dbc69"), () => showTask(id, dialogue)));
-    } else if (!byId("task-retry-load")) {
-      const retry = button(() => t("ui.retry_loading_d44dbc69"), async () => {
-        if (retry.disabled) return;
-        retry.disabled = true;
-        try {
-          await showTask(id, dialogue);
-        } finally {
-          retry.disabled = false;
-        }
-      }, "quiet");
-      retry.id = "task-retry-load";
-      byId("close-sheet").before(retry);
+  if (result.ok) {
+    const task = result.data;
+    const current = frame.board?.tasks.find(card => card.id === id);
+    const archived = frame.board?.archived?.find(card => card.id === id);
+    const archiveChanged = archived && (
+      archived.updatedAt !== archivedAtRequest?.updatedAt ||
+      JSON.stringify(archived.tags) !== JSON.stringify(archivedAtRequest?.tags)
+    );
+    const activeChanged = current && (
+      current.createdAt !== task.createdAt || current.revision > task.revision ||
+      (current !== activeAtRequest && (current.historyLength ?? current.history?.length) > task.history.length)
+    );
+    if (activeChanged || archiveChanged || (refresh && task.revision < taskInSheet.revision)) {
+      if (retryStale) return showTask(id, dialogue, source, false);
+      result = { ok: false, error: { code: "REVISION_CONFLICT", message: "The task changed. Read it again before retrying." } };
     }
+  }
+  if (!result.ok) {
+    const error = element("div", () => [boardError(result.error), result.error.code].filter(Boolean).join(" · "), "notice");
+    error.id = "task-details-load-error";
+    error.setAttribute("role", "status");
+    byId("sheet-notice").after(error);
+    const retry = button(() => t("ui.retry_loading_d44dbc69"), () => showTask(id, dialogue, source), "quiet");
+    retry.id = "task-retry-load";
+    close.before(retry);
     return;
   }
   const task = result.data;
-  const current = frame.board?.tasks.find(card => card.id === id);
-  const archived = frame.board?.archived?.find(card => card.id === id);
-  const archiveChanged = archived && (
-    archived.updatedAt !== archivedAtRequest?.updatedAt ||
-    JSON.stringify(archived.tags) !== JSON.stringify(archivedAtRequest?.tags)
-  );
-  if ((current && current.createdAt === task.createdAt && current.revision > task.revision) || archiveChanged) {
-    return showTask(id, dialogue, source);
-  }
-  if (refresh && task.revision < taskInSheet.revision) return;
   const scroll = refresh ? body.scrollTop : 0;
   const previousMail = refresh ? byId("expert-team-mail") : undefined;
   const focusedMail = previousMail?.firstElementChild === document.activeElement;
@@ -7497,6 +7514,7 @@ function update(next) {
     const task = frame.board?.tasks.find(entry => entry.id === taskInSheet.id);
     const archived = frame.board?.archived.find(entry => entry.id === taskInSheet.id);
     const cleaned = taskInSheet.cleanupAvailable && frame.board?.cleanedTasks?.includes(taskInSheet.id);
+    if (byId("task-details-loading") || byId("task-details-load-error")) return;
     if (Boolean(byId("task-unconfirmed-launch")) !== showUnconfirmedLaunch(taskInSheet) ||
         Boolean(byId("acceptance-local-wait")) !== (task?.acceptanceWaitUnchanged === true) ||
         (task?.acceptanceWaitUnchanged === true && task.acceptanceWait?.fingerprint !== taskInSheet.acceptanceWait?.fingerprint) ||
@@ -7704,6 +7722,8 @@ sheet.addEventListener("close", () => {
     releaseLocalizedTree(body);
     body.replaceChildren();
   }
+  byId("task-details-loading")?.remove();
+  byId("task-details-load-error")?.remove();
   byId("task-retry-load")?.remove();
   taskSheetRequest++;
   sheetKind = "";
