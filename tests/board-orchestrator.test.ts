@@ -1,6 +1,6 @@
 import { activeManagerGoal, managerGoalBinding, managerGoalState } from "../src/cli/manager-goal.ts";
-import { boardReviewModeTool, reviewModeCardReply, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
-  reviewModeReplyTarget, setReviewModeFromChat } from "../src/desktop/chat-actions.ts";
+import { boardReviewModeTool, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
+  reviewModeReply, setReviewModeFromChat } from "../src/desktop/chat-actions.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 import { isManual, manualContext } from "../src/cli/manual-board.ts";
 import { hasPendingMaintenance } from "../src/cli/maintenance-state.ts";
@@ -255,8 +255,8 @@ function fixture(t: TestContext) {
     githubReadTool, readBoardGitHub: (cwd: string, args: unknown) => callCli(cwd, ["github-read"], args),
     executorFullAccess, managerAccess, setTaskExecutorAccess, phaseStageReporter,
     autoReviewInstructions, autoReviewReadTools, autoReviewTaskTools, manualReviewInstructions, boardReviewMode, taskReviewMode, taskReviewModeVersion,
-    boardReviewModeTool, reviewModeCardReply, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
-    reviewModeReplyTarget, setReviewModeFromChat,
+    boardReviewModeTool, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
+    reviewModeReply, setReviewModeFromChat,
     reviewsAcceptanceRepair, usesIndependentReviewer, defaultBoardAgents, reviewVerifier, reviewReportProblem, reviewSkillActionIssue,
     taskIdPattern, reviewDecisionSequence,
     existsSync, storageDirectory, readdirSync, rmSync, hash, randomUUID, readJson, writeJson, saveReviewReports, withReviewerChat, reviewerActivity,

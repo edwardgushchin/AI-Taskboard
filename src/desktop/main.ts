@@ -48,8 +48,8 @@ import { codexAuthMode, codexStatus, configuredCodex, executorFullAccess, isMana
 import { chatModels, CodexResponseTimeout, readBoardHistory, readDraftDiscussion, readExecutorRecovery, readLastTaskTurn, readLegacyDraftDiscussion, readManagerTurn, readTaskRunHistory, replyToBoard, replyToTask, reviewWithCodex, updateBoardGoal } from "./codex-chat.ts";
 import { recoveringLegacyDraftTurn } from "../cli/legacy-draft-discussion.ts";
 import type { BoardActivity, BoardGoal, BoardGoalAction, ReviewTurn } from "./codex-chat.ts";
-import { boardReviewModeTool, reviewModeCardReply, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
-  reviewModeReplyTarget, setReviewModeFromChat, taskChatActions } from "./chat-actions.ts";
+import { boardReviewModeTool, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
+  reviewModeReply, setReviewModeFromChat, taskChatActions } from "./chat-actions.ts";
 import { autoReviewReadTools, boardActions, reviewerTools, reviewReportProblem } from "./board-actions.ts";
 import { notifyTeamMail, phaseStageReporter } from "./expert-tools.ts";
 import type { BoardChange, PendingReviewDecision, ReviewedSubmission, ReviewReport } from "./board-actions.ts";
@@ -2191,14 +2191,16 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       if (!returned.ok) return returned;
       return { ok: true, data: { ...returned.data, feedback: reason, executorState: "waiting_for_discussion" } };
     };
-    const actionsFor = (card: Task, target: typeof replyTarget) => taskChatActions(
-      project, card, card.history[target.index]?.text ?? "", revision => {
+    const actionsFor = (card: Task, target: typeof replyTarget) => {
+      const event = card.history[target.index];
+      const ownerText = event?.action === "chat" && event.actor === "user" ? event.text ?? "" : "";
+      return taskChatActions(project, card, ownerText, revision => {
         target.revision = revision;
         notify({ type: "changed" });
       }, requestChanges, target.index + 1, receipt => {
         target.reviewConfirmation = reviewModeConfirmation(receipt);
-      },
-    );
+      });
+    };
     let runAction = actionsFor(task, replyTarget);
     const ready = Promise.withResolvers<AgentControl>();
     void ready.promise.catch(() => {});
@@ -3886,10 +3888,13 @@ ipcMain.handle("board:queue", async (event, project: string, action: unknown, id
         Array.isArray(files) && files.every(isPastedFile) && (draft.trim() || quotedReferences || (!goal && files.length)) &&
         files.reduce((total, file) => total + file.bytes.byteLength, 0) <= maxAttachmentBytes) {
       storageDirectory(directory, true);
-      const question = !goal && typeof displayedQuestionId === "string" && reviewModeReplyTarget(draft)
-        ? readManagerHistory(project, null, "chat")?.turns.at(-1)?.items.at(-1) : undefined;
-      const displayedReviewModeQuestionId = question?.reviewModeCardQuestion && question.id === displayedQuestionId
-        ? question.id : undefined;
+      const turn = !goal && typeof displayedQuestionId === "string"
+        ? readManagerHistory(project, null, "chat")?.turns.at(-1) : undefined;
+      const question = turn?.items.at(-1);
+      const reviewRequest = question?.reviewModeRequest ??
+        (question?.reviewModeCardQuestion ? turn?.messages[0]?.text : undefined);
+      const displayedReviewModeQuestionId = question && question.id === displayedQuestionId &&
+        turn?.messages.length === 1 && reviewRequest && reviewModeReply(draft, reviewRequest) ? question.id : undefined;
       writeJson(path, { id, draft, quotedReferences, goal, created: Date.now(), displayedReviewModeQuestionId,
         files: files.map(file => ({ name: file.name, type: file.type, ...(file.link ? { link: file.link } : {}), bytes: Buffer.from(file.bytes).toString("base64") })) });
     } else return cliFailure("INVALID_INPUT", t("errors.ef091a00af0e1a46"));
@@ -5282,13 +5287,13 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         clientId: typeof messageId === "string" ? messageId : undefined,
       };
     }
-    const reviewQuestion = allowReviewModeChange && reviewModeQuestion(ownerReviewRequest);
+    const reviewQuestion = allowReviewModeChange && reviewModeQuestion(ownerDirectRequest);
     if (historyMessage && reviewQuestion) {
       const answer = t(reviewQuestion === "card" ? "review_mode.card_question" : "review_mode.mode_question");
       items = [{
         id: managerRun.id, at: new Date().toISOString(), type: "agentMessage", title: "",
         phase: "final_answer", text: answer, status: "completed",
-        reviewModeCardQuestion: reviewQuestion === "card" ? true : undefined,
+        reviewModeRequest: ownerDirectRequest,
       }];
       historyAccepted = acceptedMessage = true;
       const saved = saveAcceptedHistory();
@@ -5304,11 +5309,12 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     }
     const previousTurn = previousChat?.at(-1);
     const previousQuestion = previousTurn?.items.at(-1);
-    if (allowReviewModeChange && previousQuestion?.reviewModeCardQuestion && previousQuestion.id === questionId &&
+    if (allowReviewModeChange && previousQuestion && previousQuestion.id === questionId &&
         previousTurn?.messages.length === 1) {
-      previousReviewRequest = previousTurn.messages[0]?.text;
+      previousReviewRequest = previousQuestion.reviewModeRequest ??
+        (previousQuestion.reviewModeCardQuestion ? previousTurn.messages[0]?.text : undefined);
     }
-    const clarifiedReview = previousReviewRequest && reviewModeCardReply(ownerReviewRequest, previousReviewRequest);
+    const clarifiedReview = previousReviewRequest && reviewModeReply(ownerDirectRequest, previousReviewRequest);
     let imageIndex = 0;
     const unread = draftNotice ? draftQuestions : cleanupJob || reviewIds || approvalNotices || (!goal && boardWorkRequests.get(projectKey)?.goalRunning) ? [] :
       (subscriptions.get(project)?.board ?? board).managerInbox ?? [];
@@ -5393,7 +5399,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         if (name === boardReviewModeTool.name) {
           if (!allowReviewModeChange) return cliFailure("USER_DIRECTION_REQUIRED", "Use the owner's manager chat to change review mode.");
           signal.throwIfAborted();
-          const result = setReviewModeFromChat(board.project, ownerReviewRequest, args, undefined, previousReviewRequest);
+          const result = setReviewModeFromChat(board.project, ownerDirectRequest, args, undefined, previousReviewRequest);
           if (!result.ok) return result;
           const { id, status, title, revision } = result.data;
           changes.push({ id, status, title, revision, action: "set_review_mode" });

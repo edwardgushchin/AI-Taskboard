@@ -4709,7 +4709,7 @@ function draftComposer() {
     const submitted = [...files];
     const replies = log.querySelectorAll(".board-manager-message[data-message-id]");
     const lastReply = replies[replies.length - 1];
-    const questionId = lastReply?.dataset.reviewModeCardQuestion;
+    const questionId = lastReply?.dataset.reviewModeQuestion;
     const reviewModeQuestionId = questionId && canBrowseHistory() && managerMessageInView(lastReply, log.getBoundingClientRect())
       ? questionId : undefined;
     let id;

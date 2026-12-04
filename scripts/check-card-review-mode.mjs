@@ -8,13 +8,15 @@ import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { electronCheck } from "./electron-check.mjs";
-import { locateBoard, onBoard } from "../src/cli/storage.ts";
+import { readTask } from "../src/cli/archive.ts";
+import { locateBoard, onBoard, readBoardSettings } from "../src/cli/storage.ts";
 
-const { scratch, artifacts } = await electronCheck(import.meta.url, "card-review-mode", 240_000,
-  [["auto-on"], ["auto-off"], ["restart"]]);
+const ownerRequestsOnly = process.argv.includes("--owner-requests");
+const phases = ownerRequestsOnly ? [["auto-on"], ["restart"]] : [["auto-on"], ["auto-off"], ["restart"]];
+const { scratch, artifacts } = await electronCheck(import.meta.url, "card-review-mode", 900_000, phases);
 const phase = process.argv.at(-1);
 const autoMode = phase === "auto-on";
-const project = join(scratch, phase === "restart" ? "auto-off" : phase);
+const project = join(scratch, phase === "restart" ? phases.at(-2)[0] : phase);
 const reportFile = join(artifacts, "card-review-mode-check.txt");
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog, ipcMain } = require("electron");
@@ -47,7 +49,7 @@ function git(...args) {
   return result.stdout.trim();
 }
 
-const show = id => cli(["show", id]);
+const show = id => onBoard(locateBoard(project), store => readTask(store, id));
 const review = id => cli(["review", id, "--compact"]);
 const action = "task_set_review_mode";
 const evidence = ["The submitted file contains the result."];
@@ -73,6 +75,7 @@ async function run() {
       "src/desktop/locales/en.json",
       "src/desktop/locales/ru.json",
       "src/desktop/main.ts",
+      "src/desktop/manager-request-context.ts",
       "src/desktop/preload.cjs",
       "src/desktop/renderer.js",
     ];
@@ -85,7 +88,7 @@ async function run() {
     });
     assert.equal(base.status, 0, base.stderr);
     writeFileSync(reportFile, [
-      "Command: node scripts/check-card-review-mode.mjs --artifacts .tasks/qa",
+      "Command: node scripts/check-card-review-mode.mjs" + (ownerRequestsOnly ? " --owner-requests" : "") + " --artifacts .tasks/qa",
       "Tested worktree HEAD: " + base.stdout.trim(),
       "SHA-256 (UTF-8 with LF line endings):",
       ...hashes,
@@ -154,6 +157,10 @@ async function run() {
     });
   };
   globalThis.fixtureCli = async (call, board, args, input) => {
+    // Reuse the CLI's read-only settings implementation without starting a child for each chat turn.
+    if (args[0] === "settings" && args.length === 1 && input === undefined) {
+      return { ok: true, data: readBoardSettings(locateBoard(board)) };
+    }
     if (autoMode && !held && args[0] === "accept" && args[1] === hybrid && input?.autoMode) {
       held = input;
       await release.promise;
@@ -249,6 +256,10 @@ const callCli = (...args) => globalThis.fixtureCli(realCallCli, ...args);
     const { board } = await bootstrap(window);
     assert.equal(board.tasks.find(card => card.id === hybrid)?.reviewModeOverride.mode, "reviewer-human");
     assert.equal(board.tasks.find(card => card.id === normal)?.reviewModeOverride, undefined);
+    if (ownerRequestsOnly) {
+      assert.equal(show(hybrid).status, "review");
+      assert.equal(review(hybrid).awaitingHumanAcceptance, true);
+    }
     log("PASS: a new Electron process loaded the persisted assignment and inheritance.");
     return;
   }
@@ -275,12 +286,25 @@ const callCli = (...args) => globalThis.fixtureCli(realCallCli, ...args);
     assert.ok(result.saved && result.result.ok, JSON.stringify(result));
     return receipts.at(-1);
   };
-  assert.equal((await discussion("Use reviewer-human for " + normal, { mode: "reviewer-human" })).error.code, "USER_DIRECTION_REQUIRED");
+  const reportedRequest = "Эту карточку нужно поставить на ревью + человек";
+  const reportedReceipt = await discussion(reportedRequest, { mode: "reviewer-human" });
+  assert.ok(reportedReceipt.ok, JSON.stringify(reportedReceipt));
+  assert.equal(reportedReceipt.data.reviewMode, "reviewer-human");
+  assert.equal(show(hybrid).reviewModeOverride.mode, "reviewer-human");
+  assert.equal(show(hybrid).history.filter(event => event.chat).at(-1).text, "Для T-0319 сохранён режим «Ревью + человек».");
+  const wrongCard = "Карточку " + normal + " нужно поставить на ревью + человек";
+  assert.equal((await discussion(wrongCard, { mode: "reviewer-human" })).error.code, "USER_DIRECTION_REQUIRED");
+  log("PASS: the reported request saved reviewer-human on the first card chat attempt and the card confirmed the saved mode.");
   const rejected = [
     [hybrid + " currently uses reviewer mode.", "reviewer-human"],
     ["Set " + hybrid + " to reviewer-human or manager", "reviewer-human"],
     ["Set " + hybrid + " to reviewer-human", "manager"],
     ["Set " + hybrid + " to reviewer-human", null],
+    ["Что будет, если " + hybrid + " поставить на ревью + человек?", "reviewer-human"],
+    ["Нужно поставить " + hybrid + " на ревью + человек?", "reviewer-human"],
+    ["Для справки: «Карточку " + hybrid + " нужно поставить на ревью + человек».", "reviewer-human"],
+    ["> Назначь " + hybrid + " режим «Ревью + человек»", "reviewer-human"],
+    ["Карточку " + hybrid + " нужно поставить на ревью + человек или только ревью", "reviewer-human"],
   ];
   for (const [prompt, mode] of rejected) {
     const before = show(hybrid).revision;
@@ -291,13 +315,23 @@ const callCli = (...args) => globalThis.fixtureCli(realCallCli, ...args);
   assert.equal((await discussion("Установи режим «Ревью + человек» для этой карточки", { mode: "reviewer-human" })).data.inherited, false);
   const original = "поставь карточке 319 только ревью, без человеческой приемки";
   const managerInput = (authorization, mode, revision = show(hybrid).revision) => ({ id: hybrid, mode, revision, authorization });
+  const inherit = "Да, для этой карточки нужно вернуть режим по умолчанию.";
+  const inherited = await discussion(inherit, { mode: null });
+  assert.equal(inherited.data.inherited, true);
+  assert.equal(show(hybrid).reviewModeOverride, undefined);
+  const natural = "Будьте добры, карточку T-0319 нужно переключить на режим: «Ревью + человек»!";
+  const naturalReceipt = await manager(natural, managerInput(natural, "reviewer-human"));
+  assert.equal(naturalReceipt.data.reviewMode, "reviewer-human");
+  assert.equal(naturalReceipt.answer, "Для T-0319 сохранён режим «Ревью + человек».");
+  assert.equal(show(normal).reviewModeOverride, undefined);
   const originalReceipt = await manager(original, managerInput(original, "reviewer"));
   assert.ok(originalReceipt.ok, JSON.stringify(originalReceipt));
   assert.equal(originalReceipt.data.reviewMode, "reviewer");
   assert.equal(originalReceipt.answer, "Для T-0319 сохранён режим «Ревьюер».");
   assert.equal(originalReceipt.items.filter(item => item.type === "agentMessage").at(-1).text, originalReceipt.answer);
   const mixed = "Назначь T-0319 режим «Ревью + человек»";
-  assert.equal((await manager(mixed, managerInput(mixed, "reviewer-human"))).data.reviewMode, "reviewer-human");
+  const quotedCommand = "«Назначь T-0319 режим „Ревью + человек“».";
+  assert.equal((await manager(quotedCommand, managerInput(quotedCommand, "reviewer-human"))).data.reviewMode, "reviewer-human");
   const scoped = "Поставь только ревью, без человеческой приёмки";
   assert.equal((await discussion(scoped, { mode: "reviewer-human" })).error.code, "USER_DIRECTION_REQUIRED");
   assert.equal((await discussion(scoped, { mode: "reviewer" })).data.reviewMode, "reviewer");
@@ -335,9 +369,9 @@ const callCli = (...args) => globalThis.fixtureCli(realCallCli, ...args);
       };
     })()
   `);
-  const askForCard = async () => {
+  const askForCard = async request => {
     const previous = await visibleQuestion();
-    const result = await managerRequest(scoped);
+    const result = await managerRequest(request);
     assert.equal(result.answer, "Какой карточке?");
     assert.equal(result.items.filter(item => item.type === "agentMessage").length, 1);
     await window.webContents.executeJavaScript("document.querySelector('#board-draft').invalidateHistory()");
@@ -395,7 +429,7 @@ const callCli = (...args) => globalThis.fixtureCli(realCallCli, ...args);
     await submitForm("319", true);
     await waitFor(() => Promise.race([gate.started.promise.then(() => true), delay(50, false)]), "attachment preparation to pause");
     assert.equal(queueAdds.length, beforeAdd);
-    firstQuestion = await askForCard();
+    firstQuestion = await askForCard(scoped);
     assert.equal(queueAdds.length, beforeAdd);
   } finally {
     gate.release.resolve();
@@ -412,7 +446,7 @@ const callCli = (...args) => globalThis.fixtureCli(realCallCli, ...args);
   assert.equal(receipts.at(-1).error.code, "USER_DIRECTION_REQUIRED");
   assert.equal(show(hybrid).revision, beforePremature);
   assert.equal(show(hybrid).reviewModeOverride.mode, "reviewer-human");
-  const clippedQuestion = await askForCard();
+  const clippedQuestion = await askForCard(scoped);
   const clipped = await questionGeometry(clippedQuestion, "start");
   assert.deepEqual(clipped, { displayed: true, below: true, fullyInside: false });
   const beforeClipped = show(hybrid).revision;
@@ -425,13 +459,13 @@ const callCli = (...args) => globalThis.fixtureCli(realCallCli, ...args);
   assert.equal(show(hybrid).revision, beforeClipped);
   assert.equal(clippedAnswer.questionId, undefined);
   assert.equal(receipts.at(-1).error?.code, "USER_DIRECTION_REQUIRED");
-  const sendNumber = async input => {
-    const question = await askForCard();
+  const sendNumber = async (input, request = scoped) => {
+    const question = await askForCard(request);
     await waitFor(async () => (await questionGeometry(question, "end"))?.fullyInside,
       "the complete question inside the chat viewport");
     const offset = queueAdds.length;
-    replies.set("319", input);
-    await submitForm("319");
+    replies.set(input.authorization, input);
+    await submitForm(input.authorization);
     const queued = await waitForAdd(offset);
     assert.equal(queued.questionId, question);
     await waitForQueue();
@@ -447,7 +481,7 @@ const callCli = (...args) => globalThis.fixtureCli(realCallCli, ...args);
   await sendNumber(managerInput("319", "reviewer", show(hybrid).revision - 1));
   assert.equal(receipts.at(-1).error.code, "REVISION_CONFLICT");
   assert.equal(show(hybrid).reviewModeOverride.mode, "reviewer-human");
-  await askForCard();
+  await askForCard(scoped);
   assert.equal((await manager("319x", managerInput("319x", "reviewer"))).error.code, "USER_DIRECTION_REQUIRED");
   assert.equal((await manager("319", managerInput("319", "reviewer"))).error.code, "USER_DIRECTION_REQUIRED");
   await sendNumber(managerInput("319", "reviewer"));
@@ -456,10 +490,33 @@ const callCli = (...args) => globalThis.fixtureCli(realCallCli, ...args);
   assert.equal(receipt.data.revision, show(hybrid).revision);
   await manager("Покажи карточку 319", "Какой карточке?");
   assert.equal((await manager("319", managerInput("319", "human"))).error.code, "USER_DIRECTION_REQUIRED");
-  for (const invalid of ["Поставь карточке 319x только ревью", "«" + original + "»", "Поставь карточке 3e2 только ревью"]) {
+  for (const invalid of ["Поставь карточке 319x только ревью", "Пример: «" + original + "»", "Поставь карточке 3e2 только ревью"]) {
     assert.equal((await manager(invalid, managerInput(invalid, "reviewer"))).error.code, "USER_DIRECTION_REQUIRED");
   }
   assert.equal((await manager(original, managerInput(mixed, "reviewer"))).error.code, "USER_DIRECTION_REQUIRED");
+  const naturalReply = "Да, карточке 319.";
+  await sendNumber(managerInput(naturalReply, "reviewer-human"), "Эту карточку надо поставить на ревью + человек.");
+  assert.equal(show(hybrid).reviewModeOverride.mode, "reviewer-human");
+  const modeReply = "«Ревьюер»";
+  const unlinkedMode = await manager(modeReply, managerInput(modeReply, "reviewer"));
+  assert.equal(unlinkedMode.error.code, "USER_DIRECTION_REQUIRED");
+  assert.equal(show(hybrid).reviewModeOverride.mode, "reviewer-human");
+  const modeClarification = await managerRequest("Для T-0319 надо выбрать режим ревью.");
+  assert.equal(modeClarification.answer, modeQuestion.answer);
+  const modeQuestionId = modeClarification.items[0].id;
+  await window.webContents.executeJavaScript("document.querySelector('#board-draft').invalidateHistory()");
+  await waitFor(async () => (await questionGeometry(modeQuestionId, "end"))?.fullyInside,
+    "the mode question inside the chat viewport");
+  const modeOffset = queueAdds.length;
+  replies.set(modeReply, managerInput(modeReply, "reviewer"));
+  await submitForm(modeReply);
+  const queuedMode = await waitForAdd(modeOffset);
+  assert.equal(queuedMode.questionId, modeQuestionId);
+  await waitForQueue();
+  assert.equal(show(hybrid).reviewModeOverride.mode, "reviewer");
+  assert.deepEqual((await queuedTurn(queuedMode.id)).items.filter(item => item.type === "agentMessage").map(item => item.text),
+    ["Для T-0319 сохранён режим «Ревьюер»."]);
+  log("PASS: natural manager request, quoted command and linked answers for both missing card and missing mode saved their selected mode. A standalone mode answer was rejected.");
   log("PASS: the form submitted 319 before a question appeared and wrote it only after the question appeared. The card and revision stayed unchanged. The form accepted a fresh reply after the question was visible. Both chats used one application-generated mode question and confirmed the saved mode.");
   log("PASS: the original 319 request, accented negation, full ID, current card and adjacent card-number clarification saved the exact review mode. Wrong mode, stale revision, invalid number, quote, forged question and authorization mismatch were rejected.");
   assert.equal((await discussion("Верни наследование режима доски", { mode: null })).data.inherited, true);
@@ -491,6 +548,19 @@ const callCli = (...args) => globalThis.fixtureCli(realCallCli, ...args);
   assert.equal(raced.error.code, "REVIEW_MODE_CHANGED");
   assert.deepEqual(show(hybrid).history.slice(0, history.length), history);
   log("PASS: both chats rejected mentions, ambiguity, a different mode and an unrequested reset without changing the revision. Assignment, inheritance and stale acceptance (" + raced.error.code + ") verified.");
+
+  if (ownerRequestsOnly) {
+    const waiting = await waitFor(() => {
+      const snapshot = review(hybrid);
+      return snapshot.awaitingHumanAcceptance && snapshot;
+    }, "the card to await personal acceptance");
+    assert.equal(show(hybrid).status, "review");
+    assert.equal(reply(["accept", hybrid], {
+      actor: "manager", revision: waiting.revision, targetHead: waiting.targetHead, reviewModeVersion: waiting.reviewModeVersion,
+    }).error.code, "HUMAN_ACCEPTANCE_REQUIRED");
+    log("PASS: the card remained in review for personal acceptance and the manager acceptance command was rejected.");
+    return;
+  }
 
   const second = globalThis.fixtureWindow([project]).window;
   await waitFor(async () => !second.webContents.isLoading() && (await bootstrap(second)).board, "the second board window");
