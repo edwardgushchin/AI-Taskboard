@@ -112,29 +112,75 @@ test("Windows startup recovers verified executor scratch from the previous TEMP 
   skip: process.platform !== "win32", timeout: 90_000,
 }, async t => {
   const profile = realpathSync(mkdtempSync(join(tmpdir(), "taskboard-executor-root-change-")));
-  t.after(() => rm(profile, { recursive: true, force: true, maxRetries: 5 }));
-  const roots = [join(profile, "first-temp"), join(profile, "second-temp")];
-  for (const root of roots) mkdirSync(root);
+  t.after(async () => {
+    await rm(profile, { recursive: true, force: true, maxRetries: 5 });
+    assert.equal(existsSync(profile), false);
+  });
+  const first = join(profile, "first-temp");
+  const second = join(profile, "second-temp");
+  const third = join(profile, "third-temp");
+  const localTemp = join(profile, "Temp");
+  for (const root of [first, second, third, localTemp]) {
+    mkdirSync(root);
+  }
   const report = join(profile, "inventory.json");
-  const unowned = mkdtempSync(join(roots[0], "ai-taskboard-executor-temp-"));
+  const unowned = mkdtempSync(join(first, "ai-taskboard-executor-temp-"));
   writeFileSync(join(unowned, "sentinel"), "keep");
+  const outside = join(profile, "outside.txt");
+  writeFileSync(outside, "outside");
 
-  for (let cycle = 0; cycle < roots.length; cycle++) {
-    const previous = roots[cycle];
-    const current = roots[1 - cycle];
-    await recoverExecutorTempsOnStartup(report, [previous]);
-    const temp = await createExecutorTemp(previous);
-    const child = await temp.start(join(profile, "missing-codex.exe"), [], profile, process.env);
-    child.stdout.resume();
+  const source = new URL("../src/desktop/executor-temp.ts", import.meta.url).href;
+  function reopen(root: string) {
+    const startup = `
+      import { recoverExecutorTempsOnStartup } from ${JSON.stringify(source)};
+      await recoverExecutorTempsOnStartup(${JSON.stringify(report)});
+    `;
+    execFileSync(process.execPath, ["--input-type=module", "-e", startup], {
+      windowsHide: true,
+      timeout: 25_000,
+      env: { ...process.env, TEMP: root, TMP: root, LOCALAPPDATA: profile },
+    });
+    return JSON.parse(readFileSync(report, "utf8"));
+  }
+
+  assert.deepEqual(reopen(first).roots, [first, localTemp]);
+  const temp = await createExecutorTemp(first);
+  try {
+    const provider = `
+      console.log("ready");
+      setInterval(() => {}, 1000);
+    `;
+    const child = await temp.start(process.execPath, ["-e", provider], profile, process.env);
     child.stderr.resume();
-    assert.equal((await once(child, "close"))[0], 1);
-    assert.match(await temp.startupFailure() ?? "", /CreateProcess, Win32 error 2/);
-
-    await recoverExecutorTempsOnStartup(report, [current]);
-    assert.equal(existsSync(temp.path), false);
-    assert.equal(existsSync(temp.path + ".owner"), false);
-    assert.equal(existsSync(temp.path + ".stop"), false);
+    const closed = once(child, "close");
+    const exited = closed.then(() => {});
+    const ownedPaths = [temp.path, temp.path + ".owner", temp.path + ".stop"];
+    try {
+      const ready = await Promise.race([
+        once(child.stdout, "data", { signal: t.signal }).then(([data]) => String(data)),
+        closed.then(([code]) => {
+          throw new Error("Early fixture exit: " + code);
+        }),
+      ]);
+      assert.match(ready, /ready/);
+      const stillActive = reopen(second);
+      assert.deepEqual(stillActive.roots, [second, localTemp, first]);
+      assert.equal(stillActive.reasons[temp.path], "job-present");
+      assert.ok(ownedPaths.every(path => existsSync(path)));
+    } finally {
+      await temp.stop(child, exited);
+      await exited;
+    }
+    assert.ok(ownedPaths.every(path => existsSync(path)));
+    const recovered = reopen(third);
+    assert.deepEqual(recovered.roots, [third, localTemp, second, first]);
+    assert.deepEqual(recovered.removed, [temp.path]);
+    assert.ok(ownedPaths.every(path => !existsSync(path)));
+    assert.equal(recovered.reasons[unowned], "owner-missing");
     assert.equal(readFileSync(join(unowned, "sentinel"), "utf8"), "keep");
+    assert.equal(readFileSync(outside, "utf8"), "outside");
+  } finally {
+    await temp.cleanup();
   }
 });
 
