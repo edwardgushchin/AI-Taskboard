@@ -115,7 +115,7 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
     wait: undefined as Promise<void> | undefined,
     writerBusy: false,
   };
-  const startupFailures: Error[] = [];
+  const startupFailures: Array<Error & { afterLink?: boolean }> = [];
   type Completion = { reason: string; disconnected?: boolean; interrupted?: boolean; unconfirmed?: boolean } | undefined;
   const completion = Promise.withResolvers<Completion>();
   const retryCompletion = Promise.withResolvers<Completion>();
@@ -331,7 +331,7 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
       launched.push(snapshot);
       const launchNumber = launched.length;
       const failure = startupFailures.shift();
-      if (failure) throw failure;
+      if (failure && !failure.afterLink) throw failure;
       if (outcome === "busy") throw Object.assign(new Error("thread " + previousThread + " already has an active writer"), { code: "CODEX_THREAD_BUSY" });
       if (outcome === "failed") throw new Error("Provider disconnected");
       if (outcome === "closing" || (outcome === "closing-on-retry" && launched.length === 2)) await new Promise((_, reject) => {
@@ -339,6 +339,7 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
       });
       const threadId = outcome === "missing" ? nextThread : snapshot.codexThreadId ?? nextThread;
       await beforeTurn?.(threadId);
+      if (failure) throw failure;
       if (activity && (!snapshot.fullAccess || activity.type !== "autoApprovalReview")) onActivity(activity);
       return { threadId, recovered: outcome === "recovered",
         completion: completions[launchNumber - 1]!.promise,
@@ -1619,21 +1620,44 @@ test("restart advances when an interrupted operation does not acknowledge cancel
 
 test("a preflight timeout releases the slot and the dispatcher retries exactly once", async () => {
   const project = "project";
-  const first = "Codex startup exceeded 60 seconds while waiting for initialize (60001 ms in this request).";
   const probe = "Codex write probe timed out after 15 seconds.";
-  for (const secondFails of [false, true]) {
+  for (const [method, afterLink, secondFails] of [
+    ["initialize", false, false],
+    ["command/exec", false, true],
+    ["mcpServerStatus/list", true, false],
+    ["mcpServerStatus/list", true, true],
+  ] as const) {
+    const first = "Codex startup exceeded 60 seconds while waiting for " + method + " (18001 ms in this request).";
     const f = fixture("started", undefined, true);
     f.task.status = "in_progress";
     f.subscriptions.set(project, { board: { project, tasks: [f.task], settings: { autoMode: false } },
       listeners: [], tabs: [], reviewerRuns: new Map() });
-    f.startupFailures.push(Object.assign(new Error(first), { code: preflightTimeoutCode }));
+    f.startupFailures.push(Object.assign(new Error(first), { code: preflightTimeoutCode, afterLink }));
     if (secondFails) f.startupFailures.push(Object.assign(new Error(probe), { code: writeProbeTimeoutCode }));
-    assert.equal((await f.runtime.launchTask(project, f.task.id)).ok, true);
+    if (afterLink) {
+      f.task.codexThreadId = undefined;
+      assert.ok(f.task.git?.worktree);
+      deferExecutor(f.location(project), f.task.id, {
+        revision: f.task.revision,
+        manualStart: true,
+        earlyLaunch: { cwd: f.task.git.worktree },
+      });
+      f.runtime.scheduleAgentWork();
+      await waitFor(() => f.slots.entries(project).some(entry => entry.writeProbeRetry) &&
+        f.slots.entries(project).every(entry => entry.kind !== "slot"), "The linked launch releases its slot");
+    } else {
+      assert.equal((await f.runtime.launchTask(project, f.task.id)).ok, true);
+    }
     const entries = f.slots.entries(project);
     const pending = entries.find(entry => entry.kind === "queue");
     assert.ok(pending?.writeProbeRetry);
     assert.equal(pending.writeProbeRetry.firstTimeout, first);
-    assert.equal(pending.turnRequest, undefined);
+    if (afterLink) {
+      assert.equal(pending.turnRequest?.threadId, nextThread);
+      assert.equal(pending.turnDispatched, false);
+    } else {
+      assert.equal(pending.turnRequest, undefined);
+    }
     assert.ok(pending.writeProbeRetry.notBefore > Date.now());
     assert.equal(entries.filter(entry => entry.kind === "slot").length, 0);
     runtimeTransaction(f.location(project), rows => {
@@ -1642,15 +1666,17 @@ test("a preflight timeout releases the slot and the dispatcher retries exactly o
       retry.notBefore = 0;
     });
     f.runtime.scheduleAgentWork();
+    f.runtime.scheduleAgentWork();
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(f.automationErrors, []);
     assert.equal(f.launched.length, 2);
-    assert.equal(f.launched[1].codexThreadId, previousThread);
+    assert.equal(f.launched[1].codexThreadId, afterLink ? nextThread : previousThread);
     if (secondFails) {
       assert.equal(f.task.status, "blocked");
       assert.equal(f.task.blocked?.reason, first + "\n" + probe);
     } else {
       assert.equal(f.runtime.activeAgents.size, 1);
+      assert.equal(f.slots.entries(project).filter(row => row.kind === "slot").length, 1);
       f.task.status = "review";
       f.retryCompletion.resolve(undefined);
     }

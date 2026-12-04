@@ -8145,7 +8145,9 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       }
       if (pending.reviewReturnFailure) return current;
       confirmPreviousTurn = pending.confirmPreviousTurn === true || pending.turnDispatched === true;
-      if (!returnTask || confirmPreviousTurn) recoveringThreadId = pending.turnRequest?.threadId;
+      if (confirmPreviousTurn || (!returnTask && (!pending.writeProbeRetry || pending.turnDispatched !== false))) {
+        recoveringThreadId = pending.turnRequest?.threadId;
+      }
       restart = pending.restart;
       automaticContinuation = pending.automaticContinuation;
       manualRetry = pending.manualRetry;
@@ -8349,6 +8351,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
           (queued && ["INVALID_TRANSITION", "REVISION_CONFLICT"].includes(saved.error.code)) ? saved.error.code : "CODEX_LINK_FAILED",
       });
       linked = saved.data;
+      if (probeLaunch) probeLaunch.task = linked;
       currentRevisionAfterStart = linked.revision;
       if (created) rememberTaskCodexThread(project, id, codexThreadId);
       rememberExecutor(project, linked, cwd, continuation, undefined, automaticContinuation);
