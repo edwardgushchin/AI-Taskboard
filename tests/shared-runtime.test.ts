@@ -69,7 +69,7 @@ test("comments and priority changes retain saved manual executor requests", t =>
 
   const codexThreadId = "01234567-1234-5678-1234-123456789012";
   const linked = taskCommand(["update", id], { codexThreadId });
-  taskCommand(["start", id], { actor: "user", queueExecutor: true, revision: linked.revision });
+  taskCommand(["start", id], { actor: "manager", queueExecutor: true, revision: linked.revision });
   const pending = queued();
   assert.ok(pending && matchesQueuedExecutor(pending, linked));
   const promoted = taskCommand(["update", id], { revision: linked.revision, priority: "urgent" });
@@ -350,7 +350,7 @@ test("blocked executor retry uses the saved directory and checks authorization a
   const codexThreadId = "01234567-1234-5678-1234-123456789012";
   command(["update", id], { codexThreadId });
   const start = ["start", id, "--compact"];
-  const retry = { actor: "user", queueExecutor: true, retryExecutor: true };
+  const retry = { actor: "manager", queueExecutor: true, retryExecutor: true };
   const block = { reason: "Original executor error", condition: "Fix the cause and retry" };
   const queue = () => runtimeEntries(project).filter(entry => entry.kind === "queue" && entry.task === id);
 

@@ -1609,7 +1609,8 @@ function startTask(location: BoardLocation, id: string, input: Record<string, un
           "expert-plan-launch-requested", actor));
         return { started: { task: taskLaunchState(waiting) } };
       }
-      if (input.queueExecutor === true && (input.actor !== "user" || input.autoMode || input.scheduled || input.resolveConflicts ||
+      if (input.queueExecutor === true && ((input.actor !== "user" && input.actor !== "manager") ||
+          input.autoMode || input.scheduled || input.resolveConflicts ||
           isMergeRepair(task) || task.acceptanceRepair)) {
         throw new TaskboardError("INVALID_INPUT", "Only manual executor starts can be queued.");
       }
@@ -1645,7 +1646,8 @@ function startTask(location: BoardLocation, id: string, input: Record<string, un
       if (task.status !== "in_progress" && input.resolveConflicts === true) {
         return { started: reply(store, reopenConflictingReview(store, task, input)) };
       }
-      const result = prepareTaskStart(store, task, queued?.manualRetry ? { ...input, actor: "user" } : input,
+      const manualDispatch = input.actor === "agent" && queued?.manualStart;
+      const result = prepareTaskStart(store, task, queued?.manualRetry || manualDispatch ? { ...input, actor: "user" } : input,
         startLockWaitMs + lockWaitMs, enqueue,
         queued?.manualRetry?.cwd ?? queued?.writeProbeRetry?.cwd ?? queued?.restart?.cwd ?? queued?.earlyLaunch?.cwd);
       if ("task" in result && task.status === "in_progress") enqueue?.(result.task);

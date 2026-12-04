@@ -27,10 +27,12 @@ import { initializeBoard, onBoard, readBoardSettings } from "../src/cli/storage.
 import { launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
 import { pendingReviewApprovals } from "../src/desktop/automation-delivery.ts";
 import { routingRetryDelayMs } from "../src/desktop/codex-routing-retry.ts";
+import { queuedRequestMissing } from "../src/desktop/codex-queued-turn.ts";
+import { boardActions } from "../src/desktop/board-actions.ts";
 
 const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), "utf8");
 const parsed = ts.createSourceFile("main.ts", source, ts.ScriptTarget.Latest, true);
-const names = new Set(["launchTask", "recordRunFailure", "publishRunActivity", "notifyRunChange", "saveTaskTokenUsage",
+const names = new Set(["launchTask", "launchManagerTask", "recordRunFailure", "publishRunActivity", "notifyRunChange", "saveTaskTokenUsage",
   "beginOperation", "confirmProjectClose", "projectOperations", "closingProjects", "launchingTasks", "runningTasks", "runActivityByTask",
   "activeAgents", "chatRuns", "windowStates", "executorBusy", "reserveAgent", "scheduleAgentWork", "scheduleRecurringTasks",
   "releaseMaintenance", "scheduleReleaseMaintenance",
@@ -150,12 +152,13 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
       deferExecutor(location(project), id, pending, expectedRevision),
   };
   const runtime = runInNewContext(stripTypeScriptTypes(lifecycle) +
-    `\n({launchTask, returnTaskToDraft, scheduleAgentWork, scheduleRecurringTasks, beginOperation, confirmProjectClose,
+    `\n({launchTask, launchManagerTask, returnTaskToDraft, scheduleAgentWork, scheduleRecurringTasks, beginOperation, confirmProjectClose,
       closingProjects, projectOperations, runningTasks, activeAgents, stopChat, nextDeferredExecutor, launchDeferredExecutor,
       waitingTasks: ${frameValue("waitingTasks")}, routingRetries: ${frameValue("routingRetries")}})`, {
     applicationUpdates: { installing: false },
     quotaWait: undefined, quotaInterruption: new Error("Fixture quota pause"), refreshQuota: async () => [],
     CodexRpcRejection, TaskboardError, ProjectClosed, dailyBudgetInterruption, routingRetryDelayMs, preflightTimeoutCode, writeProbeTimeoutCode,
+    queuedRequestMissing,
     boardBudgetFailure: () => undefined, commonCodexBalance: () => undefined, saveDailyUsage: () => {},
     usageWriter: (_project: string, write: unknown) => write,
     AbortController, AbortSignal, wait, performance, setTimeout, clearTimeout, setImmediate, subscriptions, agentSlots: slots,
@@ -279,15 +282,20 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
           task.revision++;
           deferExecutor(location(project), task.id, {
             revision: task.revision,
+            manualStart: true,
             manualRetry: { threadId: task.codexThreadId, cwd },
           });
         }
-        if (input.queueExecutor && !input.retryExecutor && task.status === "ready") {
+        if (input.queueExecutor && !input.retryExecutor && ["ready", "in_progress"].includes(task.status)) {
           const cwd = task.git?.worktree;
           assert.ok(cwd);
-          task.status = "in_progress";
-          task.revision++;
-          deferExecutor(location(project), task.id, { revision: task.revision, manualStart: true, earlyLaunch: { cwd } });
+          if (task.status === "ready") {
+            task.status = "in_progress";
+            task.revision++;
+          }
+          deferExecutor(location(project), task.id, {
+            revision: task.revision, manualStart: true, earlyLaunch: task.codexThreadId ? undefined : { cwd },
+          });
         }
         if (input.scheduled) { task.status = "in_progress"; task.revision++; }
         if (input.resolveConflicts && task.status === "review") {
@@ -346,7 +354,7 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
     },
   });
   const openBoard = (settings: Partial<import("../src/cli/model.ts").BoardSettings> = {}) => {
-    subscriptions.set("project", { board: { project: "project", tasks: [task], settings }, listeners: [] });
+    subscriptions.set("project", { board: { project: "project", tasks: [task], settings }, listeners: [], tabs: [] });
   };
   const setSlotLimits = (taskLimits: { executor: number; reviewer: number }) => {
     const root = location("project");
@@ -816,6 +824,104 @@ test("queued user starts and resumes run despite pause and hold", async t => {
       await new Promise(resolve => setImmediate(resolve));
       assert.equal(f.launched.length, 1);
       assert.ok(f.slots.entries(project).every(entry => entry.kind !== "queue" && entry.kind !== "slot"));
+    });
+  }
+});
+
+test("manager task_start saves and dispatches one request through an occupied executor slot", async t => {
+  for (const scenario of ["ready", "in_progress", "retry", "blocked", "cancel"] as const) {
+    await t.test(scenario, async () => {
+      const project = "project";
+      const first = fixture("started", undefined, true);
+      const { task } = first;
+      const initialStatus = { ready: "ready", in_progress: "in_progress", retry: "blocked", blocked: "blocked", cancel: "ready" } as const;
+      task.status = initialStatus[scenario];
+      if (task.status === "ready") delete task.codexThreadId;
+      if (task.status === "blocked") {
+        task.blocked = {
+          reason: "The earlier launch failed.", condition: "Check the earlier launch.",
+          ...(scenario === "retry" ? { retryExecutor: true } : {}),
+        };
+      }
+      const oldThread = task.codexThreadId;
+      const worktree = task.git?.worktree;
+      task.criteria = ["Preserve the original criteria."];
+      task.execution = { model: "saved-model", effort: "high" };
+      const settings = { autoMode: false, autoQueue: { revision: 1, paused: true, order: [], held: [task.id] } };
+      first.openBoard(settings);
+      first.setSlotLimits({ executor: 1, reviewer: 1 });
+      const occupied = first.slots.acquire(project, "executor");
+      assert.ok(occupied);
+      const signal = new AbortController().signal;
+      const boardDirectory = first.location(project);
+      execFileSync("git", ["init", "-q", boardDirectory], { windowsHide: true });
+      const act = boardActions(boardDirectory, [], [], signal,
+        (id, revision, options) => first.runtime.launchManagerTask(project, id, revision, options?.newThread, options?.resolveConflicts),
+        () => undefined, () => false, () => () => {}, async () => false, undefined, () => signal);
+      const start = (revision = task.revision) => act("task_start", { id: task.id, revision });
+      const pending = (f: typeof first) => f.slots.entries(project).filter(entry => matchesQueuedExecutor(entry, task));
+
+      try {
+        const stale = await start(task.revision + 1);
+        assert.ok(!stale.ok);
+        assert.equal(stale.error.code, "REVISION_CONFLICT");
+        const result = await start();
+        if (scenario === "blocked") {
+          assert.ok(!result.ok);
+          assert.equal(result.error.code, "INVALID_TRANSITION");
+          assert.equal(task.status, "blocked");
+          assert.equal(first.slots.entries(project).filter(entry => entry.kind === "queue").length, 0);
+          return;
+        }
+        assert.ok(result.ok, JSON.stringify(result));
+        assert.deepEqual(result.data, { id: task.id, title: task.title, status: "in_progress", revision: task.revision, queued: true });
+        const requested = pending(first);
+        assert.equal(requested.length, 1);
+        assert.equal(requested[0].manualStart, true);
+        if (scenario === "retry") {
+          assert.deepEqual(requested[0].manualRetry, { cwd: worktree, threadId: oldThread });
+        }
+        assert.equal(first.calls.find(({ input }) => input?.queueExecutor)?.input.actor, "manager");
+        const repeated = await start();
+        assert.ok(repeated.ok);
+        assert.deepEqual(repeated.data, result.data);
+        assert.deepEqual(pending(first), requested);
+        assert.equal(first.launched.length, 0);
+
+        first.subscriptions.clear();
+        const reopened = fixture("started", undefined, true, first);
+        reopened.openBoard(settings);
+        reopened.access.full = scenario === "retry";
+        assert.deepEqual(pending(reopened), requested);
+        if (scenario === "cancel") {
+          assert.equal((await reopened.runtime.stopChat(project, task.id)).ok, true);
+          assert.equal(pending(reopened).length, 0);
+        }
+        occupied();
+        assert.equal(reopened.slots.available(project, "executor", { executor: 1 }), 1);
+        reopened.runtime.scheduleAgentWork();
+        if (scenario !== "cancel") {
+          await waitFor(() => reopened.launched.length === 1 || reopened.automationErrors.length > 0,
+            "the queue dispatched exactly one saved request");
+          assert.deepEqual(reopened.automationErrors, []);
+          const [launch] = reopened.launched;
+          assert.equal(launch.git.worktree, worktree);
+          assert.equal(launch.codexThreadId, oldThread);
+          assert.deepEqual(launch.execution, task.execution);
+          assert.deepEqual(launch.criteria, task.criteria);
+          assert.equal(launch.fullAccess, scenario === "retry");
+          task.status = "review";
+          reopened.completion.resolve(undefined);
+          await waitFor(() => reopened.runtime.projectOperations.size === 0, "the executor released its operation");
+        }
+        reopened.runtime.scheduleAgentWork();
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(first.launched.length, 0);
+        assert.equal(reopened.launched.length, scenario === "cancel" ? 0 : 1);
+        assert.ok(reopened.slots.entries(project).every(entry => entry.kind !== "queue" && entry.kind !== "slot"));
+      } finally {
+        occupied();
+      }
     });
   }
 });
