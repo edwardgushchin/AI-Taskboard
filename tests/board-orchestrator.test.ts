@@ -507,8 +507,15 @@ function fixture(t: TestContext) {
     },
     activeOperations: () => operations.size,
     setReviewer: (runner: typeof reviewSubmission) => { reviewSubmission = runner; },
-    schedule: (board: any, reply: Reply) => {
+    schedule: (board: any, reply: Reply, notifications?: { type: string; error?: string }[]) => {
       respond = reply;
+      if (notifications) {
+        const tab = { project };
+        const window = { isDestroyed: () => false, webContents: {
+          send: (_channel: string, notice: { type: string; error?: string }) => notifications.push(notice),
+        } };
+        windowStates.set(1, { window, tabs: [tab], active: tab });
+      }
       const watch = { board, managerAutoReviewRunning: false, reviewerRuns: new Map<string, Promise<void>>(), reviewAttempts: new Map(),
         integrationAttempts: new Map(), reviewReports: new Map(), tabs: new Set([{
         window: { isDestroyed: () => false, webContents: { isDestroyed: () => false, send() {} } },
@@ -1825,11 +1832,11 @@ test("automatic manager review reconciles a timed-out Git submission through RPC
   const entered = await f.cli(["start", task.id]);
   assert.equal(entered.ok, true, JSON.stringify(entered));
   const worktree = entered.data.worktree as string;
-  const submit = async (contents: string) => {
-    await writeFile(join(worktree, "evidence.txt"), contents);
-    const preview = await f.cli(["preview", task.id]);
+  const submit = async (contents: string, id = task.id, directory = worktree) => {
+    await writeFile(join(directory, "evidence.txt"), contents);
+    const preview = await f.cli(["preview", id]);
     assert.equal(preview.ok, true, JSON.stringify(preview));
-    const result = await f.cli(["submit", task.id], {
+    const result = await f.cli(["submit", id], {
       token: preview.data.token, message: preview.data.commitMessage ?? "test: save Git evidence",
       summary: contents, checks: ["Inspected the result"],
     });
@@ -1846,10 +1853,13 @@ test("automatic manager review reconciles a timed-out Git submission through RPC
   let pageReplies = 0;
   let reviewResult: unknown;
   let decisionResult: unknown;
+  const notifications: { type: string; error?: string }[] = [];
+  const permanent = "The provider rejected the authorization.";
+  const reviewErrors = () => notifications.filter(notice => notice.type === "orchestrator-review-error" && notice.error);
   const watch = f.schedule(board, async (act, _prompt, _images, _thread, _context, _waiting, _signal, session) => {
     starts++;
     log("provider attempt");
-    if (starts <= 2) {
+    if (starts <= 3) {
       const previous = process.env.TASKBOARD_TEST_WATCHDOG_SOURCE;
       const source = previous ? watchdogTransportSource(readFileSync(previous, "utf8")) : undefined;
       const transport = rpcWatchdogFixture((request, peer) => {
@@ -1861,6 +1871,8 @@ test("automatic manager review reconciles a timed-out Git submission through RPC
             code: -32000, message: "Model is at capacity",
             data: { codexErrorInfo: "serverOverloaded", retryAfterMs: 750 },
           } });
+        } else if (request.method === "turn/start" && starts === 3) {
+          peer.send({ id: request.id, error: { code: -32000, message: permanent } });
         } else if (request.method === "turn/start") {
           peer.send({ id: request.id, result: { id: "review-timeout" } });
         } else if (request.method === "thread/turns/list") {
@@ -1893,7 +1905,7 @@ test("automatic manager review reconciles a timed-out Git submission through RPC
       }
       assert.fail("The last request did not have a response");
     }
-    assert.equal(starts, 3);
+    assert.equal(starts, 4);
     const review = await act("task_review", { id: task.id });
     reviewResult = review;
     assert.notEqual(review.data.submitted, submitted.git.submission.sha);
@@ -1917,7 +1929,7 @@ test("automatic manager review reconciles a timed-out Git submission through RPC
     assert.equal(decision.ok, true, JSON.stringify(decision));
     log("decision written");
     return { text: "Review approved." };
-  });
+  }, notifications);
   const tick = async (elapsedMs: number) => {
     now = start + elapsedMs;
     f.setClock(now);
@@ -1931,21 +1943,41 @@ test("automatic manager review reconciles a timed-out Git submission through RPC
   await tick(750);
   assert.equal(starts, 2);
   assert.equal(pageReplies, 4, "The watchdog must treat intervening RPC replies as progress");
+  assert.deepEqual(reviewErrors(), []);
   const waitEntry = () => runtimeEntries(f.project).find(entry => entry.task === "review-retry:" + task.id)?.reviewRetry;
   f.setSavedTurn({ status: "inProgress", items: [] }, "review-timeout");
-  while (!waitEntry()?.exhausted) {
+  for (let attempt = 0; attempt < 3 && !waitEntry()?.exhausted; attempt++) {
     const retry = waitEntry();
     assert.ok(retry);
     await tick(retry.notBefore - start);
     assert.equal(starts, 2);
     assert.equal(f.activeOperations(), 0);
   }
+  assert.equal(waitEntry()?.exhausted, true);
   assert.match(waitEntry()!.reason, /thread\/turns\/list/);
+  assert.equal(reviewErrors().length, 1);
   const stillSubmitted = (await f.cli(["show", task.id])).data;
   assert.equal(stillSubmitted.status, "review");
   assert.equal(stillSubmitted.git.submission.sha, submitted.git.submission.sha);
   assert.equal(git(worktree, "rev-parse", "HEAD"), submitted.git.submission.sha);
   assert.equal(readFileSync(join(worktree, "evidence.txt"), "utf8"), "Original evidence");
+
+  const { data: denied } = await f.cli(["create"], plannedDraft({ title: "Separate Git submission" }));
+  assert.equal((await f.cli(["expert-plan", denied.id], { ...plan.data, phase: "review", revision: denied.revision,
+    lead: "independent-reviewer", reason: "Verify the evidence", stages: [{
+      key: "verify", expertId: "independent-reviewer", title: "Verify the evidence",
+      criteria: ["Inspect the evidence"], inputs: [], outputs: ["evidence"], dependsOn: [],
+    }],
+  })).ok, true);
+  assert.equal((await f.cli(["approve", denied.id])).ok, true);
+  const deniedStart = await f.cli(["start", denied.id]);
+  assert.equal(deniedStart.ok, true, JSON.stringify(deniedStart));
+  const deniedSubmission = await submit("Other evidence", denied.id, deniedStart.data.worktree);
+  await watch.refresh();
+  await tick(now - start + 1);
+  assert.equal(starts, 3);
+  assert.match(reviewErrors().at(-1)?.error ?? "", /provider rejected the authorization/);
+  assert.equal(git(deniedStart.data.worktree, "rev-parse", "HEAD"), deniedSubmission.git.submission.sha);
 
   const currentReview = (await f.cli(["review", task.id])).data;
   const returned = await f.cli(["request-changes", task.id], {
@@ -1963,7 +1995,7 @@ test("automatic manager review reconciles a timed-out Git submission through RPC
   await tick(now - start + 1);
   await watch.refresh();
   await tick(now - start + 1);
-  assert.equal(starts, 3);
+  assert.equal(starts, 4);
   assert.equal(f.managerTurnReads.length, reads, "The old turn must not be used for a different submission");
   const reviewed = (await f.cli(["show", task.id])).data;
   assert.equal(reviewed.status, "done", JSON.stringify({ events, reviewResult, decisionResult,
