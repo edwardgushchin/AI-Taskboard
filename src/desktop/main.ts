@@ -468,7 +468,8 @@ function frame(state: ProjectTab) {
   const commonBudget = commonCodexBalance();
   const reviewerRuns = watch?.reviewerRuns;
   const sharedRuns = state.board ? agentSlots.entries(state.board.project) : [];
-  const managerContext = sharedRuns.find(entry => entry.task === "manager:dialogue");
+  // Local runs are current even when the board watcher still has the previous writer.
+  const managerContext = sharedRuns.find(entry => entry.task === "manager:dialogue" && entry.owner !== process.pid);
   const sharedManager = managerContext?.state && { ...managerContext.state, live: undefined };
   const sharedGoal = sharedRuns.find(entry => entry.task === "manager:context")?.state;
   const background = sharedRuns.find(entry => entry.task === "manager:background")?.state;
@@ -503,7 +504,7 @@ function frame(state: ProjectTab) {
     closeToTray,
     managerQuestion: key ? managerQuestion(key)?.view : undefined,
     managerAccess: state.project ? managerAccess(app.getPath("userData"), state.project) : "auto",
-    managerBusy: Boolean(managerContext),
+    managerBusy: Boolean(request || managerContext),
     iterativeGoalId: goal?.iterativeGoalId,
     goalIteration: goalIteration && state.board && {
       status: goal?.status,
@@ -4582,7 +4583,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         let pending = readQueuedMessage(queuedPath);
         if (!pending) return;
         if (pending.acceptedUnblock && !pending.recovery && !pending.acceptedHistory) {
-          const saved = readManagerRecovery(project, pending.acceptedUnblock);
+          const saved = readManagerRecovery(board.project, pending.acceptedUnblock);
           if (!saved || saved.ownerStopped) {
             rmSync(queuedPath, { force: true });
             return;
@@ -4616,6 +4617,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     }
   } catch (error) {
     writer();
+    if (error instanceof TaskboardError && error.code === "BOARD_BUSY") return cliFailure(error.code, error.message);
     return cliFailure("BOARD_QUEUE_FAILED", (error as Error).message);
   }
   if (queuedPath && !queued) {

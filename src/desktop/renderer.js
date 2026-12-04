@@ -4230,8 +4230,9 @@ function draftComposer() {
           const submitted = files.map(file => file.link
             ? { ...file, size: file.link.size }
             : new File([file.bytes], file.name, { type: file.type }));
-          enqueue(id, draft, goal, submitted, failed, inFlight, quotedReferences, recovery, historyPending, retryAt,
-            steerPending, steerNext);
+          enqueue(id, draft, goal, submitted, quotedReferences, {
+            failed, inFlight, recovery, historyPending, retryAt, steerPending, steerNext,
+          });
           continue;
         }
         const changedFlight = job.inFlight !== inFlight || job.steerPending !== steerPending || job.steerNext !== steerNext;
@@ -4260,7 +4261,7 @@ function draftComposer() {
       const focused = document.activeElement;
       let row = queue.firstElementChild;
       for (const job of queued) {
-        if (!job.row) continue;
+        if (!job.row || (job.sending && !job.row.parentNode)) continue;
         if (row === job.row) row = row.nextElementSibling;
         else queue.insertBefore(job.row, row);
       }
@@ -4599,6 +4600,9 @@ function draftComposer() {
     if (Number.isFinite(retryAt)) recoveryTimer = setTimeout(sendNext, retryAt - now);
     if (disposed || managerQuotaWaiting || queueRetry || managerBusy || active || startingDialogue ||
         sendingQueuedMessage || !next || next.editing || next.sending || next.inFlight) return;
+    startDialogue(next);
+  }
+  function startDialogue(next, pastedFiles) {
     const { request, goal, submitted } = next;
     next.sending = true;
     let turn;
@@ -4625,7 +4629,7 @@ function draftComposer() {
     let recoveryDeferred = false;
     void (async () => {
       void loadHistory()?.catch(() => {});
-      const pasted = await pasteFiles(submitted);
+      const pasted = pastedFiles ?? await pasteFiles(submitted);
       if (disposed) return;
       const result = await api.boardRequest(request, pasted, project, goal, false, next.id);
       if (disposed) return;
@@ -4633,8 +4637,9 @@ function draftComposer() {
         orderChanged = deferred = true;
         return;
       }
-      if (!result.ok && ["BOARD_REQUEST_IN_PROGRESS", "BOARD_CODEX_BUDGET", "PROVIDER_QUOTA"].includes(result.error.code)) {
+      if (!result.ok && ["BOARD_REQUEST_IN_PROGRESS", "BOARD_BUSY", "BOARD_CODEX_BUDGET", "PROVIDER_QUOTA"].includes(result.error.code)) {
         deferred = true;
+        next.waitForBudget = result.error.code === "BOARD_CODEX_BUDGET" || result.error.code === "PROVIDER_QUOTA";
         retryQueue(result.error.code === "BOARD_REQUEST_IN_PROGRESS");
         return;
       }
@@ -4685,7 +4690,7 @@ function draftComposer() {
             log.childElementCount - olderNodes.length - 2 > 120) {
           editor.invalidateHistory();
         }
-        if (recoveryDeferred) editor.refreshQueue();
+        if (recoveryDeferred || !turn) editor.refreshQueue();
         else sendNext();
         return;
       }
@@ -4694,6 +4699,8 @@ function draftComposer() {
         queued.splice(index, 0, next);
         turn.entry?.remove();
         queue.insertBefore(next.row, followingRow?.parentNode === queue ? followingRow : null);
+      } else if (!next.row.parentNode) {
+        queue.append(next.row);
       }
       renderQueuedActions(next);
       if (orderChanged || !deferred) editor.refreshQueue();
@@ -4713,11 +4720,12 @@ function draftComposer() {
     const reviewModeQuestionId = questionId && canBrowseHistory() && managerMessageInView(lastReply, log.getBoundingClientRect())
       ? questionId : undefined;
     let id;
+    let pasted;
     savingQueuedMessage = true;
     quoteDraft.sync();
     try {
-      await restoreQueue();
-      id = await queueStorage("add", undefined, text, goal, await pasteFiles(submitted), reviewModeQuestionId, quotedReferences);
+      pasted = await pasteFiles(submitted);
+      id = await queueStorage("add", undefined, text, goal, pasted, reviewModeQuestionId, quotedReferences);
     } catch (error) {
       if (!disposed) message(error.message);
       return;
@@ -4739,12 +4747,16 @@ function draftComposer() {
     dismissedMention = undefined;
     attachments.hidden = !files.length;
     if (goalMode === goal) setGoalMode(false);
-    if (active?.id !== id && !queued.some(job => job.id === id)) {
-      enqueue(id, text, goal, submitted, false, false, quotedReferences);
-    }
     openChat();
     showWork(goal);
-    sendNext();
+    if (active?.id !== id && !queued.some(job => job.id === id)) {
+      // The main process checks the saved order and owns the dialogue lock.
+      const direct = !goal && !managerQuotaWaiting && !active && !startingDialogue &&
+        !sendingQueuedMessage && !movingQueue && !queued.some(job => !job.goal);
+      const job = enqueue(id, text, goal, submitted, quotedReferences, { direct });
+      if (direct) startDialogue(job, pasted);
+    }
+    if (!startingDialogue) sendNext();
     syncAction();
   });
   function updateQueuedPreview(job) {
@@ -4755,8 +4767,9 @@ function draftComposer() {
     job.preview.title = job.preview.textContent.slice(0, 180);
     if (job.handle) controlLabelForIcon(job.handle, () => t("ui.reorder_queued_message", { message: job.preview.title }));
   }
-  function enqueue(id, draft, goal, submitted, failed = false, inFlight = false, quotedReferences, recovery, historyPending, retryAt,
-    steerPending, steerNext) {
+  function enqueue(id, draft, goal, submitted, quotedReferences, {
+    failed = false, inFlight = false, recovery, historyPending, retryAt, steerPending, steerNext, direct = false,
+  }) {
     const messageFiles = (retryAt ? [] : submitted).map(file => {
       if (!previewSource(file)) return { name: file.name, size: file.size, link: file.link };
       const url = URL.createObjectURL(file);
@@ -4784,7 +4797,7 @@ function draftComposer() {
     if (messageFiles.length) row.title = messageFiles.map(file => file.name).join("\n");
     const status = element("div", undefined, "board-queued-status");
     row.append(status);
-    queue.append(row);
+    if (!direct) queue.append(row);
     const job = { id, row, preview, status, handle, draft, quotedReferences, goal, submitted, messageFiles,
       failed, inFlight, recovery, historyPending, retryAt, steerPending, steerNext };
     queued.push(job);
@@ -4807,6 +4820,7 @@ function draftComposer() {
     }
     updateQueuedPreview(job);
     renderQueuedActions(job);
+    return job;
   }
   function addFiles(pasted) {
     message("");

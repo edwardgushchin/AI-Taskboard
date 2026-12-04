@@ -16,7 +16,7 @@ import { electronCheck } from "./electron-check.mjs";
 
 const { scratch, artifacts } = await electronCheck(import.meta.url, "manager-dialogue-queue", 240_000);
 const require = createRequire(import.meta.url);
-const { app, BrowserWindow } = require("electron");
+const { app, BrowserWindow, ipcMain } = require("electron");
 const { transformSync } = require("esbuild");
 const root = fileURLToPath(new URL("../", import.meta.url));
 const board = join(scratch, "dialogue-board");
@@ -30,6 +30,7 @@ const boardRequests = [];
 const time = () => performance.now();
 const picture = "iVBORw0KGgoAAAANSUhEUgAAABQAAAAUCAIAAAAC64paAAAALElEQVR4nGOQy5hFNmIYHJpv//hPEOHTjN+qYasZT1CNOnvU2RTlKlIRRZoBOXg/kxLBIeQAAAAASUVORK5CYII=";
 const screenshot = "manager-dialogue-queue.png";
+const idleScreenshot = "manager-dialogue-idle.png";
 const reportName = "manager-dialogue-queue.txt";
 const initial = "Первый вопрос менеджеру";
 const withImage = "Следующая реплика с изображением";
@@ -43,7 +44,7 @@ const goalThread = "10000000-0000-4000-8000-000000000042";
 const goalPrompt = "Активная цель для проверки очереди";
 const sendNowCheck = process.argv.includes("--send-now-turn-ended");
 const sendNowCaptures = new Map();
-let screenshotHash;
+const screenshotHashes = new Map();
 const evaluate = (window, source) => window.webContents.executeJavaScript(source);
 
 function pass(message) {
@@ -83,10 +84,11 @@ async function ready(window, project = board) {
   `), "редактор доски", 30_000);
 }
 
-async function submit(window, text, image) {
-  await evaluate(window, `
+async function submit(window, text, image, { enter = false, measure = false, staleRun = false } = {}) {
+  return evaluate(window, `
     (() => {
       const input = document.querySelector("#board-draft textarea[name=request]");
+      if (${JSON.stringify(staleRun)}) input.form.updateManagerRun(null);
       input.value = ${JSON.stringify(text)};
       input.dispatchEvent(new Event("input", { bubbles: true }));
       const picture = ${JSON.stringify(image ?? null)};
@@ -96,9 +98,66 @@ async function submit(window, text, image) {
         clipboardData.items.add(new File([bytes], "queue-fixture.png", { type: "image/png" }));
         input.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, clipboardData }));
       }
-      input.form.requestSubmit();
+      if (${JSON.stringify(measure)}) {
+        const form = input.form;
+        form.updateManagerBusy(true);
+        const evidence = { queuedRows: 0 };
+        const userRow = '.board-chat-log:not(.board-work) [data-actor="user"]';
+        const matchingRows = () => [...form.querySelectorAll(userRow)]
+          .filter(row => row.textContent.includes(${JSON.stringify(text)}));
+        const observer = new MutationObserver(records => {
+          for (const record of records) {
+            for (const added of record.addedNodes) {
+              if (added.nodeType !== Node.ELEMENT_NODE) continue;
+              if (added.matches(".board-queued-row") || added.querySelector(".board-queued-row")) {
+                evidence.queuedRows++;
+              }
+            }
+          }
+          const rows = matchingRows();
+          if (rows.length && evidence.enteredFeed === undefined) {
+            evidence.enteredFeed = performance.timeOrigin + performance.now();
+          }
+        });
+        observer.observe(form, { childList: true, subtree: true });
+        window.idleDialogueEvidence = () => ({
+          ...evidence,
+          count: matchingRows().length,
+          body: matchingRows()[0]?.textContent,
+          imageWidth: matchingRows()[0]?.querySelector('img[alt="queue-fixture.png"]')?.naturalWidth,
+        });
+        window.stopIdleDialogueObserver = () => observer.disconnect();
+        evidence.submittedAt = performance.timeOrigin + performance.now();
+      }
+      if (${JSON.stringify(enter)}) {
+        input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+      } else {
+        input.form.querySelector(".chat-send").click();
+      }
     })()
   `);
+}
+
+async function attachQuote(window, text) {
+  const selected = await evaluate(window, `
+    (() => {
+      const source = [...document.querySelectorAll(
+        ".board-chat-log:not(.board-work) :is(.chat-text, .chat-run-final, .board-manager-message)"
+      )].find(node => node.textContent.trim() === ${JSON.stringify(text)});
+      if (!source) return false;
+      const range = document.createRange();
+      range.selectNodeContents(source);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      source.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+      return true;
+    })()
+  `);
+  assert.ok(selected, "Ответ для цитаты отсутствует: " + text);
+  const confirm = 'document.querySelector(".chat-quote-editor:popover-open button")';
+  await eventually(() => evaluate(window, "Boolean(" + confirm + ")"), "подтверждение цитаты");
+  await evaluate(window, confirm + ".click()");
 }
 
 async function queue(window) {
@@ -389,6 +448,9 @@ function installFixture() {
     "Найдены подменяемые границы стенда");
   assert.ok(original.includes(settingsRead) && original.includes(prepareAttachments) && original.includes(requestEntry),
     "Найдены границы подготовки запроса");
+  const handle = ipcMain.handle;
+  ipcMain.handle = (channel, handler) =>
+    handle.call(ipcMain, channel, channel === "menu:manager-edit" ? () => true : handler);
   const source = original
     .replace(providerImport, "readTaskRunHistory, replyToTask")
     .replace(providerLimits, "globalThis.queueProviderLimits()")
@@ -404,13 +466,13 @@ function installFixture() {
       prepareAttachments,
       'globalThis.queuePreparation(queued?.id, "attachments:end");',
     ].join("\n"))
-    .replace(requestEntry, sendNowCheck ? [
+    .replace(requestEntry, [
       "const trace = { id: messageId, immediate, sender: event.sender.id };",
       "globalThis.queueRequestIpc(trace);",
       "const result = await runBoardRequest(event.sender, board, request, files, goal, immediate, messageId);",
       "trace.result = result.ok ? 'ok' : result.error.code;",
       "return result;",
-    ].join("\n") : requestEntry)
+    ].join("\n"))
     .replaceAll("import.meta.url", JSON.stringify(sourceUrl.href))
     .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, sourceUrl).href));
   const instrumentation = `
@@ -430,7 +492,11 @@ function installFixture() {
     ${instrumentation}
   `;
   writeFileSync(entry, transformSync(input, { loader: "ts", format: "esm" }).code);
-  require(entry);
+  try {
+    require(entry);
+  } finally {
+    ipcMain.handle = handle;
+  }
 }
 
 function dialogueWriter() {
@@ -556,6 +622,7 @@ async function run() {
   const first = Promise.withResolvers();
   const firstAnswer = Promise.withResolvers();
   const finishGoal = Promise.withResolvers();
+  const finishIdle = Promise.withResolvers();
   let goalProviderPending = false;
   let sendNowScenario;
 
@@ -577,6 +644,7 @@ async function run() {
     }
     const request = {
       prompt, images, id: session.messageId, at: time(), wall: new Date().toISOString(),
+      startedAt: performance.timeOrigin + time(),
       goalRunning: goalProviderPending && runtimeEntries(board)
         .some(entry => entry.task === "manager:context" && entry.state?.goalRunning),
     };
@@ -605,6 +673,7 @@ async function run() {
       }]);
       await first.promise;
     }
+    if (prompt.startsWith(idle)) await finishIdle.promise;
     request.respondedAt = time();
     return { text: answer, model: "Queue fixture" };
   };
@@ -629,6 +698,7 @@ async function run() {
   wide.setContentSize(1440, 900);
   const second = globalThis.queueFixture.openWindow(board);
   await ready(second);
+  second.setContentSize(1440, 900);
   globalThis.suspendQueuePoll = true;
   const baselineObservers = globalThis.queueFixture.observerCount(board);
   assert.equal(baselineObservers, 2);
@@ -722,7 +792,7 @@ async function run() {
     const image = await wide.webContents.capturePage();
     assert.deepEqual(image.getSize(), { width: 1440, height: 900 });
     const png = image.toPNG();
-    screenshotHash = createHash("sha256").update(png).digest("hex");
+    screenshotHashes.set(screenshot, createHash("sha256").update(png).digest("hex"));
     writeFileSync(join(artifacts, screenshot), png);
     pass("Три реплики видны под предыдущим ответом и сохранены в порядке подачи с исходными байтами PNG.");
 
@@ -755,11 +825,48 @@ async function run() {
     await delay(250);
     assert.deepEqual(requests.map(request => request.prompt), [initial, withImage, middle, tail]);
     assert.deepEqual(requests.slice(1).map(request => request.id), saved.map(job => job.id));
-    await submit(second, idle, picture);
+    await attachQuote(second, "Ответ: " + withImage);
+    await submit(second, idle, picture, { enter: true, measure: true });
+    const evidence = await eventually(async () => {
+      const state = await evaluate(second, "window.idleDialogueEvidence()");
+      return state.enteredFeed && state.imageWidth === 20 && state;
+    }, "одна реплика с цитатой и PNG до ответа провайдера");
+    const attempt = requests.at(-1);
+    assert.equal(evidence.count, 1);
+    assert.equal(evidence.queuedRows, 0);
+    assert.match(evidence.body, /Следующая реплика с изображением/);
+    assert.equal(attempt.prompt, idle);
+    assert.equal(attempt.respondedAt, undefined);
+    assert.deepEqual(attempt.images, ["data:image/png;base64," + picture]);
+    await evaluate(second, "new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+    const idleImage = await second.webContents.capturePage();
+    assert.deepEqual(idleImage.getSize(), { width: 1440, height: 900 });
+    const idlePng = idleImage.toPNG();
+    writeFileSync(join(artifacts, idleScreenshot), idlePng);
+    screenshotHashes.set(idleScreenshot, createHash("sha256").update(idlePng).digest("hex"));
+    finishIdle.resolve();
     await eventually(async () => requests.length === 5 && !dialogueWriter() && !(await queue(wide)).length,
       "доставка новой реплики на свободном диалоге", 40_000);
     assert.deepEqual(requests.at(-1).images, ["data:image/png;base64," + picture]);
     assert.equal(new Set(requests.map(request => request.id)).size, 5);
+    const completed = await evaluate(second, "window.idleDialogueEvidence()");
+    await evaluate(second, "window.stopIdleDialogueObserver()");
+    assert.equal(completed.count, 1);
+    assert.equal(completed.queuedRows, 0);
+    const savedIdle = chatMessages().filter(message => message.clientId === attempt.id);
+    assert.equal(savedIdle.length, 1);
+    assert.match(savedIdle[0].text, /Quote 1:[\s\S]*Следующая реплика с изображением/);
+    assert.deepEqual(savedIdle[0].files, [{ name: "queue-fixture.png", url: "data:image/png;base64," + picture }]);
+    const dispatch = boardRequests.find(request => request.id === attempt.id && request.sender === second.webContents.id);
+    assert.ok(dispatch, "Окно отправителя сразу запрашивает допуск");
+    assert.equal(dispatch.immediate, false);
+    assert.equal(requests.filter(request => request.id === attempt.id).length, 1);
+    report.push("Отправка Enter при устаревшем индикаторе занятости без периодического опроса: " +
+      "до запроса в main " + (performance.timeOrigin + dispatch.at - evidence.submittedAt).toFixed(1) + " мс, " +
+      "до ленты " + (evidence.enteredFeed - evidence.submittedAt).toFixed(1) + " мс, " +
+      "до вызова провайдера " + (attempt.startedAt - evidence.submittedAt).toFixed(1) + " мс, " +
+      "время управляемого ответа " + (attempt.respondedAt - attempt.at).toFixed(1) + " мс. " +
+      "Строк ожидания 0, запусков 1.");
     pass("Два окна, переключение досок и повторные сигналы не создали дублей; новый PNG также доставлен один раз.");
     await verifyRecovery(second);
     assert.deepEqual(requests.map(request => request.prompt), [initial, withImage, middle, tail, idle, interrupted]);
@@ -767,6 +874,7 @@ async function run() {
     firstAnswer.resolve();
     first.resolve();
     finishGoal.resolve();
+    finishIdle.resolve();
     background();
   }
   await goalTurn;
@@ -801,9 +909,11 @@ async function verifyExternalWriterRelease(window) {
   try {
     await eventually(() => evaluate(window, `frame.managerBusy && frame.managerRun?.id === ${JSON.stringify(writerId)}`),
       "состояние внешнего писателя в окне");
-    await submit(window, draft);
+    await submit(window, draft, undefined, { staleRun: true });
     const job = await eventually(async () => (await queue(window)).find(entry => entry.draft === draft),
       "сохранение реплики при занятом диалоге");
+    await eventually(() => boardRequests.some(entry => entry.id === job.id && entry.result === "BOARD_REQUEST_IN_PROGRESS"),
+      "отказ в захвате занятого диалога");
     await globalThis.queueFixture.openBoard(window, otherBoard);
     await ready(window, otherBoard);
     assert.ok(await evaluate(window, `boardViews.get(${JSON.stringify(board)})?.composer[0]` +
@@ -816,7 +926,9 @@ async function verifyExternalWriterRelease(window) {
       "сохранение ответа и освобождение диалога на неактивной вкладке");
     const messages = readManagerHistory(board, null, "chat").turns.flatMap(turn => turn.messages);
     assert.equal(messages.filter(message => message.clientId === job.id).length, 1);
-    pass("Реплика " + job.id + " доставлена один раз на неактивной вкладке после освобождения внешнего писателя.");
+    assert.equal(requests.filter(request => request.id === job.id).length, 1);
+    pass("После отказа в захвате контекста реплика " + job.id + " запустилась один раз " +
+      "на неактивной вкладке после освобождения внешнего писателя.");
   } finally {
     releaseWriter();
   }
@@ -836,7 +948,7 @@ function saveReport() {
     const checkout = readFileSync(join(root, file));
     const blob = execFileSync("git", ["cat-file", "blob", commit + ":" + file], { cwd: root, windowsHide: true });
     const normal = Buffer.from(checkout.toString("utf8").replaceAll("\r\n", "\n"), "utf8");
-    if (sendNowCheck && changed) {
+    if (changed) {
       return `${file}: SHA-256 UTF-8 с LF ${sha256(normal)}; SHA-256 рабочей копии ${sha256(checkout)}`;
     }
     assert.ok(checkout.equals(blob) || normal.equals(blob), "Расходятся байты вне CRLF: " + file);
@@ -846,14 +958,14 @@ function saveReport() {
   const head = [
     process.platform + " " + release() + " (" + process.arch + "), Electron " + process.versions.electron +
       ", Node " + process.versions.node,
-    (sendNowCheck && changed ? "Git HEAD базового checkout: " : "Git HEAD проверенного клона: ") + commit,
+    (changed ? "Git HEAD базовой рабочей копии: " : "Git HEAD проверенного клона: ") + commit,
     "Git tree: " + git(root, "rev-parse", "HEAD^{tree}"),
     "SHA-256 исходников и Windows checkout:",
     ...hashes,
-    ...(screenshotHash ? ["SHA-256 снимка 1440×900: " + screenshotHash] : []),
+    ...[...screenshotHashes].map(([name, hash]) => `SHA-256 снимка 1440×900 ${name}: ${hash}`),
     ...[...sendNowCaptures].map(([name, hash]) => `SHA-256 снимка 1440×900 ${name}: ${hash}`),
     "Команда: node scripts/check-manager-dialogue-queue.mjs" +
-      (sendNowCheck ? " --send-now-turn-ended --artifacts .tasks/qa/T-0476" : " --artifacts .tasks/qa"),
+      (sendNowCheck ? " --send-now-turn-ended --artifacts .tasks/qa/T-0476" : " --artifacts .tasks/qa/T-0520"),
     "",
   ];
   writeFileSync(join(artifacts, reportName), [...head, ...report, ""].join("\n"));
