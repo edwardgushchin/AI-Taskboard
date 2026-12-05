@@ -1,4 +1,5 @@
 import { beginBoardOperation } from "../desktop/board-worklog.ts";
+import { recoveringLegacyDraftTurn, resumeLegacyDraft } from "./legacy-draft-discussion.ts";
 import { captureFileLink, isFileLink, snapshotFileLink, verifyFileLink } from "./attachment-links.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { readdirSync, realpathSync, rmdirSync, statSync, writeFileSync } from "node:fs";
@@ -7,7 +8,7 @@ import { gzipSync, gunzipSync } from "node:zlib";
 import { unzipSync, zipSync } from "fflate";
 import { hasDraftConfirmation, imageAttachmentPattern, invalidateDraftDiscussion, maxAttachmentBytes, number, object, record, registerTags, requireRevision, requireState, strings, TaskboardError, text } from "./model.ts";
 import type { ArchiveLink, Attachment, BoardTag, Task } from "./model.ts";
-import { directory, exists, readBinary, removeFile, validateCard, writeAtomic } from "./storage.ts";
+import { directory, exists, readBinary, removeFile, validateCard, writeAtomic, writeJson } from "./storage.ts";
 import type { BoardStore } from "./storage.ts";
 import { linkedDraftManagerReply, managerInbox, taskNoticeHistory } from "./task-messages.ts";
 import { actorFor, parseRunEntries, withoutVerification } from "./tasks.ts";
@@ -37,6 +38,10 @@ function archivePath(store: BoardStore, link: ArchiveLink): string {
   return join(store.subdirectory("archive"), basename(link.path));
 }
 
+function archivedUsage(store: BoardStore, id: string, link: ArchiveLink): Buffer | undefined {
+  return link.usageVersion === undefined ? undefined : readBinary(store.archivedUsagePath(id, link.usageVersion));
+}
+
 function attachmentFolder(store: BoardStore, task: Task, create = false): string {
   const path = join(store.subdirectory("attachments"), task.id);
   if (create || exists(path)) directory(path, create);
@@ -55,23 +60,52 @@ function closedAt(task: Task): string | undefined {
 }
 
 function openArchive(store: BoardStore, id: string, link: ArchiveLink): ArchivedTask {
-  try {
+  return withArchiveError(id, () => {
     const data = readBinary(archivePath(store, link));
-    const zipped = link.path.endsWith(".zip");
-    const card = zipped
-      ? unzipSync(data, { filter: entry => entry.name === "task.json" && entry.originalSize <= maxCard })["task.json"]
-      : gunzipSync(data, { maxOutputLength: maxCard });
-    if (!card) throw new Error("Archive has no readable task.json.");
-    const bytes = Buffer.from(card);
-    const task = validateCard(JSON.parse(bytes.toString("utf8")), id);
-    const closure = closedAt(task) ?? (task.status === "cancelled" ? task.updatedAt : undefined);
-    if (task.status !== link.status || task.title !== link.title || closure !== link.closedAt ||
-        (link.tags !== undefined && JSON.stringify(link.tags) !== JSON.stringify(task.tags)) ||
-        zipped !== (task.attachments.length > 0) ||
-        task.attachments.reduce((total, entry) => total + (entry.link ? 0 : entry.bytes), 0) > maxAttachmentBytes) {
-      throw new Error("The archived card differs from the archive index.");
+    const zip = link.path.endsWith(".zip") ? data : undefined;
+    const card = zip ? extractZipCard(zip) : gunzipSync(data, { maxOutputLength: maxCard });
+    return { task: validateArchivedCard(card, id, link, archivedUsage(store, id, link)), card, zip };
+  });
+}
+
+export function captureArchivedCard(store: BoardStore, id: string): () => Task {
+  const link = store.index.archive[id];
+  return withArchiveError(id, () => {
+    const data = readBinary(archivePath(store, link));
+    const usage = archivedUsage(store, id, link);
+    // Keep only task.json from ZIP archives, which can contain large attachments.
+    if (link.path.endsWith(".zip")) {
+      const card = extractZipCard(data);
+      return () => withArchiveError(id, () => validateArchivedCard(card, id, link, usage));
     }
-    return { task, card: bytes, zip: zipped ? data : undefined };
+    return () => withArchiveError(id, () => validateArchivedCard(
+      gunzipSync(data, { maxOutputLength: maxCard }), id, link, usage));
+  });
+}
+
+function extractZipCard(data: Buffer): Buffer {
+  const card = unzipSync(data, { filter: entry => entry.name === "task.json" && entry.originalSize <= maxCard })["task.json"];
+  if (!card) throw new Error("Archive has no readable task.json.");
+  return Buffer.from(card);
+}
+
+function validateArchivedCard(card: Buffer, id: string, link: ArchiveLink, usage?: Buffer): Task {
+  const stored = JSON.parse(card.toString("utf8"));
+  if (usage) stored.tokenUsage = JSON.parse(usage.toString("utf8"));
+  const task = validateCard(stored, id);
+  const closure = closedAt(task) ?? (task.status === "cancelled" ? task.updatedAt : undefined);
+  if (task.status !== link.status || task.title !== link.title || closure !== link.closedAt ||
+      (link.tags !== undefined && JSON.stringify(link.tags) !== JSON.stringify(task.tags)) ||
+      link.path.endsWith(".zip") !== (task.attachments.length > 0) ||
+      task.attachments.reduce((total, entry) => total + (entry.link ? 0 : entry.bytes), 0) > maxAttachmentBytes) {
+    throw new Error("The archived card differs from the archive index.");
+  }
+  return task;
+}
+
+function withArchiveError<T>(id: string, read: () => T): T {
+  try {
+    return read();
   } catch (error) {
     throw new TaskboardError("ARCHIVE_CORRUPT", "Could not read the archive for " + id + ".", {
       cause: (error as Error).message,
@@ -105,10 +139,33 @@ export function isArchived(store: BoardStore, id: string): boolean {
   return Object.hasOwn(store.index.archive, id);
 }
 
+export function saveArchivedUsage(store: BoardStore, task: Task): void {
+  const link = store.index.archive[task.id];
+  const version = (link.usageVersion ?? 0) + 1;
+  const next = store.archivedUsagePath(task.id, version);
+  // Publish under the board lock. Readers of the old index keep their complete snapshot on failure.
+  writeJson(next, task.tokenUsage);
+  store.index.archive[task.id] = {
+    ...link, usageVersion: version,
+    codexServiceThreads: task.codexServiceThreads,
+    codexArchivePending: task.codexArchivePending,
+  };
+  try {
+    store.saveIndex();
+  } catch (error) {
+    store.index.archive[task.id] = link;
+    removeFile(next);
+    throw error;
+  }
+  if (link.usageVersion !== undefined) removeFile(store.archivedUsagePath(task.id, link.usageVersion));
+}
+
 export function readTask(store: BoardStore, id: string): Task {
   if (!isArchived(store, id)) return store.card(id);
   const link = store.index.archive[id];
   const { task } = openArchive(store, id, link);
+  if (link.codexServiceThreads) task.codexServiceThreads = link.codexServiceThreads;
+  if (link.codexArchiveReconciled) task.codexArchiveReconciled = true;
   if (link.codexArchivePending) task.codexArchivePending = link.codexArchivePending;
   else delete task.codexArchivePending;
   if (link.codexArchiveRetry) task.codexArchiveRetry = link.codexArchiveRetry;
@@ -131,6 +188,7 @@ export function reactivateArchivedTask(store: BoardStore, draft: Task): Task {
   delete store.index.archive[draft.id];
   store.index.tasks[draft.id] = "tasks/" + draft.id + ".json";
   store.saveIndex();
+  if (link.usageVersion !== undefined) removeFile(store.archivedUsagePath(draft.id, link.usageVersion));
   return draft;
 }
 
@@ -248,15 +306,34 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
   const pendingManagerReply = task.draftDiscussion?.managerReply;
   const managerReply = draftDiscussion && input.managerReply !== undefined
     ? number(input.managerReply, "managerReply") : undefined;
+  let draftRevision: number | undefined;
   if (draftDiscussion) {
-    if (actor !== "agent" || task.status !== "draft" || task.draftDiscussion?.phase !== "running") {
+    const state = task.draftDiscussion;
+    const recovery = state?.phase === "recovering" ? state.request : undefined;
+    const recovered = recovery && input.draftRequestId === recovery.clientId;
+    const legacy = input.legacyDraftTurnId !== undefined ? recoveringLegacyDraftTurn(task) : undefined;
+    const recoveredLegacy = legacy && input.legacyDraftTurnId === legacy.turnId &&
+      input.legacyDraftThreadId === legacy.threadId && managerReply === pendingManagerReply;
+    if (actor !== "agent" || task.status !== "draft" || task.closedAt ||
+        (state?.phase !== "running" && !recovered && !recoveredLegacy)) {
       throw new TaskboardError("CHAT_CHANGED", "The draft discussion is no longer awaiting a reply.");
     }
-    const revision = number(input.revision, "revision");
-    if (revision < task.revision) {
-      // Discard the answer and requeue under the same board lock.
+    if (recovered && (input.revision !== recovery.revision || managerReply !== recovery.managerReply)) {
+      throw new TaskboardError("CHAT_CHANGED", "The saved draft discussion request changed.");
+    }
+    // Entering recovery records one transition after the original request.
+    draftRevision = recovered ? recovery.revision + 1 : number(input.revision, "revision");
+    if (recoveredLegacy && (legacy.revised || draftRevision < task.revision)) {
+      return store.save(resumeLegacyDraft(task, legacy.first));
+    }
+    const managerAnsweredDuringInitialReview = managerReply === undefined && pendingManagerReply !== undefined &&
+      input.awaitingAnswer === false;
+    if (draftRevision < task.revision || managerAnsweredDuringInitialReview) {
+      // Let the queued turn explain the new decision before publishing readiness.
       return store.save(record({
-        ...task, draftConfirmed: false, draftDiscussion: { phase: "queued", managerReply: pendingManagerReply },
+        ...task, draftConfirmed: false, draftDiscussion: {
+          phase: "queued", managerReply: pendingManagerReply, readOnlyReplay: state?.readOnlyReplay,
+        },
       }, "draft-discussion-queued", "agent"));
     }
     if (managerReply !== undefined && (managerReply > (pendingManagerReply ?? 0) ||
@@ -322,17 +399,22 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
     queuedDuringReply = onlyQueuedMessages && typeof input.revision === "number" &&
       task.revision === input.revision + newerPending.length;
   }
-  if (!queuedDuringReply) {
+  const ordinaryDraftReply = !draftDiscussion && actor === "agent" && task.status === "draft";
+  const replyRevision = ordinaryDraftReply && input.revision !== undefined
+    ? number(input.revision, "revision") : undefined;
+  const staleDraftReply = replyRevision !== undefined && replyRevision < task.revision && !queuedDuringReply;
+  if (!queuedDuringReply && !staleDraftReply) {
     const revisableDraftReply = !draftDiscussion && actor === "agent" && task.status === "draft" && input.awaitingAnswer === false;
-    requireRevision(task, input.revision, draftDiscussion || revisableDraftReply || awaitingExpertPlan === true);
+    requireRevision(task, draftRevision ?? input.revision, draftDiscussion || revisableDraftReply || awaitingExpertPlan === true);
   }
-  if (awaitingExpertPlan && !task.expertPlanReview) {
+  if (awaitingExpertPlan && !staleDraftReply && !task.expertPlanReview) {
     throw new TaskboardError("CHAT_CHANGED", "The expert plan no longer awaits reassessment.");
   }
   const requiresChoice = managerReply !== undefined && task.history[managerReply - 1].draftDependencyRequiresChoice;
   const awaitingAnswer = requiresChoice ? true : input.awaitingAnswer;
   const waitsForOwner = requiresChoice ? true : awaitingOwnerAnswer;
   const savedAudience = waitsForOwner ? "owner" : dialogueAudience;
+  const preserveOwnerQuestion = draftDiscussion && task.awaitingOwnerAnswer === true;
   const draftReply = actor === "agent" && task.status === "draft" && typeof awaitingAnswer === "boolean";
   const confirmsDraft = awaitingAnswer === false && (draftDiscussion || input.confirmsDraft === true);
   const usage = actor === "agent" && input.usage !== undefined ? object(input.usage) : undefined;
@@ -360,28 +442,36 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
       // Keep the proof for an unchanged brief while awaiting the outcome of the dialogue.
       current.draftConfirmed = current.draftConfirmed === true || hasDraftConfirmation(current);
       current.awaitingAnswer = task.awaitingAnswer === true ? true : undefined;
-      if (pendingManagerReply === undefined && task.draftDiscussion?.phase !== "failed") {
+      if (pendingManagerReply === undefined && task.draftDiscussion?.phase !== "failed" &&
+          task.draftDiscussion?.phase !== "recovering" &&
+          !(task.draftDiscussion?.phase === "running" && task.draftDiscussion.request)) {
         current.draftDiscussion = undefined;
       }
     }
-    if (typeof awaitingAnswer === "boolean") {
-      current.awaitingAnswer = awaitingAnswer;
-      current.awaitingOwnerAnswer = waitsForOwner;
+    if (typeof awaitingAnswer === "boolean" && (!staleDraftReply || waitsForOwner)) {
+      current.awaitingAnswer = awaitingAnswer || preserveOwnerQuestion;
+      current.awaitingOwnerAnswer = preserveOwnerQuestion || waitsForOwner;
     }
-    if (draftReply) {
+    // A completed dialogue reply belongs to its owner message. Its verdict
+    // about readiness belongs to the brief it reviewed.
+    if (draftReply && !staleDraftReply) {
       if (current.expertPlanReview && (awaitingExpertPlan || current.expertPlanReview.awaitingDraftDiscussion)) {
         current.expertPlanReview = { ...current.expertPlanReview, awaitingDraftDiscussion: awaitingExpertPlan };
       }
-      current.draftConfirmed = confirmsDraft || (!draftDiscussion && awaitingAnswer === false &&
-        current.draftConfirmed === true);
+      current.draftConfirmed = !preserveOwnerQuestion && (confirmsDraft || (!draftDiscussion && awaitingAnswer === false &&
+        current.draftConfirmed === true));
       if (draftDiscussion) {
         current.draftDiscussion = pendingManagerReply === managerReply
           ? undefined : { phase: "queued", managerReply: pendingManagerReply };
         if (managerReply !== undefined) current.draftManagerReplyThrough = managerReply;
       } else if (pendingManagerReply === undefined && input.revision !== undefined &&
-          (confirmsDraft || input.awaitingAnswer === true) && current.draftDiscussion?.phase !== "running") {
+          (confirmsDraft || input.awaitingAnswer === true) && current.draftDiscussion?.phase !== "running" &&
+          current.draftDiscussion?.phase !== "recovering") {
         current.draftDiscussion = undefined;
       }
+    }
+    if (preserveOwnerQuestion && managerReply === undefined && awaitingAnswer === false) {
+      return store.save(record(current, "draft-discussion-settled", actor));
     }
     const updated = record(current, "chat", actor, task.status, message);
     const event = updated.history.at(-1)!;
@@ -511,6 +601,7 @@ function archiveTask(store: BoardStore, task: Task, now: Date, closure: string):
     const link: ArchiveLink = {
       path: "archive/" + task.id + (task.attachments.length ? ".zip" : ".json.gz"),
       title: task.title, status: task.status, closedAt: closure, archivedAt: now.toISOString(),
+      codexArchiveReconciled: task.codexArchiveReconciled,
       codexArchivePending: task.codexArchivePending,
       codexArchiveRetry: task.codexArchiveRetry,
       updatedAt: task.updatedAt,
@@ -551,6 +642,19 @@ function archiveTask(store: BoardStore, task: Task, now: Date, closure: string):
 export function archiveDiagnostics(store: BoardStore, repair: boolean, inspectAll = true) {
   const issues: { id: string; problem: string }[] = [];
   const cleaned: string[] = [];
+  // Reclaim the unpublished or superseded slot after a process exits between file and index writes.
+  for (const name of readdirSync(store.subdirectory("archive"))) {
+    const match = /^(T-\d+)\.usage-([01])\.json$/.exec(name);
+    if (!match) continue;
+    const [, id, slot] = match;
+    const version = store.index.archive[id]?.usageVersion;
+    if (version !== undefined && version % 2 === Number(slot)) continue;
+    if (!repair) issues.push({ id, problem: "An unreferenced archived usage file remains." });
+    else {
+      try { removeFile(store.archivedUsagePath(id, Number(slot))); }
+      catch (error) { issues.push({ id, problem: (error as Error).message }); }
+    }
+  }
   for (const [id, link] of Object.entries(store.index.archive)) {
     try {
       const originals = exists(store.cardPath(id)) || exists(join(store.subdirectory("attachments"), id));

@@ -79,7 +79,6 @@ const content = (selector, target) => read(selector, "?.textContent.trim()", tar
 const api = (name, ...args) => evaluate("window.taskboard." + name + "(..." + JSON.stringify(args) + ")");
 
 async function click(selector) {
-  window.focus();
   window.webContents.focus();
   const point = await until(() => evaluate(`(() => {
     const target = document.querySelector(${JSON.stringify(selector)});

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { lstatSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { gunzipSync } from "node:zlib";
 import type { RunActivity } from "../cli/model.ts";
 import { directory, exists, readJson } from "../cli/storage.ts";
 
@@ -20,6 +21,7 @@ export type ReviewerAttempt = {
 type AttemptHeader = Omit<ReviewerAttempt, "items">;
 const active = new Map<string, Map<string, ReviewerAttempt>>();
 const saveIntervalMs = 250;
+export const maxPackedReviewerEntryBytes = 128 * 1024 * 1024;
 
 function historyPath(project: string, id: string) {
   return join(project, ".tasks", "reviewer-chat", id);
@@ -117,7 +119,9 @@ function readHistory(project: string, id: string, before?: string, limit?: numbe
         if (live) return live;
         const old = legacy.get(header.id);
         if (old) return old;
-        const items = selectItems?.all(header.id).map(row => JSON.parse(row.item as string) as RunActivity) ?? [];
+        const items = selectItems?.all(header.id).map(row => JSON.parse(row.item instanceof Uint8Array
+          ? gunzipSync(row.item, { maxOutputLength: maxPackedReviewerEntryBytes }).toString("utf8")
+          : row.item as string) as RunActivity) ?? [];
         // A persisted start without a finish belongs to an interrupted process.
         if (header.durationMs === undefined) return { ...header, items, interrupted: true };
         return { ...header, items };

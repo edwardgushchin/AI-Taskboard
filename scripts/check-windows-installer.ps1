@@ -53,6 +53,11 @@ function Get-Digest([string] $Path) {
     (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 
+function Get-InstallerCacheHash {
+    $path = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'ai-taskboard-updater/installer.exe'
+    if (Test-Path -LiteralPath $path) { Get-Digest $path }
+}
+
 function Get-PublishedInstaller([string] $Arch) {
     $name = "ai-taskboard-${publishedVersion}-windows-${Arch}.exe"
     $url = "https://github.com/edwardgushchin/AI-Taskboard/releases/download/v$publishedVersion/$name"
@@ -162,7 +167,8 @@ function Assert-AppLaunch([string] $Scenario) {
         Remove-Item -LiteralPath $portFile
     }
     $process = Start-Process -FilePath $app `
-        -ArgumentList "--user-data-dir=`"$profile`" --remote-debugging-port=0" -PassThru
+        -ArgumentList "--user-data-dir=`"$profile`" --remote-debugging-port=0" `
+        -Environment @{ TASKBOARD_CHECK_WINDOW_MODE = 'hidden' } -WindowStyle Hidden -PassThru
     try {
         $deadline = [DateTime]::UtcNow.AddSeconds(45)
         $page = $null
@@ -237,7 +243,9 @@ try {
         Remove-TemporaryDirectory $installDir $scratch
     }
 
+    $cacheBefore = Get-InstallerCacheHash
     Assert-Check ((Invoke-Installer $Installer) -eq 0) 'Compatible installer failed on a clean runner.'
+    Assert-Check ((Get-InstallerCacheHash) -ceq $cacheBefore) 'Clean installation wrote to the installer cache.'
     Assert-Installed
     $builtArchiveHash = Get-Digest $appArchive
     Assert-AppLaunch 'Clean compatible installation'
@@ -256,7 +264,9 @@ try {
         Assert-ArchitectureRejection 'Existing x64 installation rejected rebuilt ARM64'
     }
 
+    $cacheBefore = Get-InstallerCacheHash
     Assert-Check ((Invoke-Installer $Installer '/S /currentuser --updated') -eq 0) 'Compatible update failed.'
+    Assert-Check ((Get-InstallerCacheHash) -ceq $cacheBefore) 'Upgrade modified the legacy installer cache.'
     Assert-Installed
     Assert-Check ((Get-Digest $appArchive) -eq $builtArchiveHash) 'The update did not install the rebuilt application.'
     Assert-Check ((Get-Digest $marker) -eq $markerHash) 'The update modified the profile fixture.'

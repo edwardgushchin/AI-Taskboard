@@ -4,7 +4,9 @@ import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { spawnSync } from "node:child_process";
+import childProcess, { spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { syncBuiltinESMExports } from "node:module";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -13,11 +15,11 @@ import { expertAssets, expertContext, expertSkill, listExperts, readExpert, save
 import { createTask } from "../src/cli/tasks.ts";
 import { createExpertPlan, expertStagesStatus, reviewDecisionSequence, reviewSkillActionIssue, sendTeamMessage, skillProofScope, teamInbox, updateExpertStage } from "../src/cli/expert-team.ts";
 import { managerInbox } from "../src/cli/task-messages.ts";
-import { callCli } from "../src/desktop/cli.ts";
+import { callCli, type CliReply } from "../src/desktop/cli.ts";
 import { boardActions } from "../src/desktop/board-actions.ts";
 import { turnControl } from "../src/desktop/codex-rpc.ts";
-import { leadSkillInstructions, phaseStageReporter, watchTeamMail } from "../src/desktop/expert-tools.ts";
-import { registerReviewSkillAttempt } from "../src/desktop/skill-evidence.ts";
+import { leadSkillInstructions, notifyTeamMail, phaseStageReporter, watchTeamMail } from "../src/desktop/expert-tools.ts";
+import { registerReviewSkillAttempt, skillEvidence } from "../src/desktop/skill-evidence.ts";
 import { readStageRunHistory } from "../src/desktop/stage-run-history.ts";
 import type { RunActivity, Task } from "../src/cli/model.ts";
 
@@ -31,6 +33,94 @@ function fixture(t: TestContext) {
 const brief = (key: string, expertId = "business-analyst", dependsOn: string[] = []) => ({ key, expertId, title: key,
   description: "A concrete stage", inputs: ["Project brief"], outputs: [key + ".md"], criteria: ["Verified result"], dependsOn });
 const builtinIds = readJson(join(expertAssets(), "catalog.json")) as string[];
+
+test("routed command evidence follows the bound stage attempt", async t => {
+  const f = fixture(t);
+  const skill = "anthropics--skills--skills--webapp-testing";
+  const command = "node check.mjs";
+  const task = f.run(store => store.create({
+    ...createTask(store.allocateId(), { title: "Verify the assigned command" }),
+    status: "in_progress",
+    expertTeam: { work: {
+      lead: "product-owner",
+      reason: "Coordinate the check.",
+      stages: [{
+        ...brief("verify", "qa-engineer"),
+        skills: [skill],
+        skillChecks: { [skill]: { command } },
+        skillExpertRevision: readExpert(store, "qa-engineer").revision,
+      }],
+    } },
+  }));
+  const { id, revision } = task;
+  const lead = "lead";
+  const child = "child";
+  const sessionId = "current-session";
+  const key = "verify";
+  const args = { revision, key, command };
+  const outputs = { "verify.md": "Checked" };
+  const evidence = skillEvidence(f.root, "work", sessionId, id);
+  evidence.bind(async <T>() => ({ data: [], nextCursor: null }) as T, lead);
+  const stage = (state: "running" | "blocked") => f.run(store => updateExpertStage(store, id, "work", {
+    revision, key, state, sessionId, threadId: lead, agentId: child, result: "Retry the check.",
+  }));
+  const item = {
+    id: "routed",
+    type: "mcpToolCall",
+    server: "ai_taskboard",
+    tool: "expert_run_skill_command",
+    arguments: args,
+    status: "completed",
+    result: { isError: false },
+  };
+  const observe = (threadId: string, method: string, action: object) =>
+    evidence.observe({ method, params: { threadId, item: action } }, lead);
+  const execute = async (exact: string) => {
+    assert.equal(exact, command);
+    return { exitCode: 0, stdout: "Checked", stderr: "" };
+  };
+  const verify = () => evidence.verify({ revision, outputs }, key, child);
+  const failure = (reply: CliReply) => {
+    assert.ok(!reply.ok, "Expected the command proof to be rejected.");
+    return reply.error;
+  };
+  assert.equal(failure(await evidence.runCommand(args, execute)).code, "EXPERT_STAGE_NOT_RUNNING");
+  stage("running");
+  assert.ok((await evidence.runCommand(args, execute)).ok);
+  observe(child, "item/started", item);
+  observe(child, "item/completed", item);
+  await delay(5);
+  stage("blocked");
+  stage("running");
+  assert.match(failure(await verify()).message, /outside this attempt/);
+  const fresh = { ...item, id: "fresh" };
+  observe(lead, "item/started", fresh);
+  observe(lead, "item/completed", fresh);
+  assert.equal(failure(await verify()).code, "SKILL_USE_REQUIRED");
+  assert.ok((await evidence.runCommand(args, execute)).ok);
+  observe(child, "item/started", fresh);
+  observe(child, "item/completed", fresh);
+  observe(child, "item/completed", { id: "answer", type: "agentMessage", text: JSON.stringify({ outputs }) });
+  assert.ok((await verify()).ok);
+  const proof = f.run(store => store.card(id).history.at(-1)?.expertSkillProof);
+  assert.equal(proof?.items[skill], fresh.id);
+  assert.equal(proof?.sessionId, sessionId);
+  assert.equal(proof?.agentId, child);
+  assert.equal(proof?.key, key);
+  await delay(5);
+  stage("blocked");
+  stage("running");
+  const direct = { id: "direct", type: "commandExecution", command, status: "completed", exitCode: 7 };
+  observe(child, "item/started", direct);
+  observe(child, "item/completed", direct);
+  assert.match(failure(await verify()).message, /exited with code 7/);
+  const success = { ...direct, id: "direct-success", exitCode: 0 };
+  observe(child, "item/started", success);
+  observe(child, "item/completed", success);
+  observe(child, "item/completed", { id: "direct-answer", type: "agentMessage", text: JSON.stringify({ outputs }) });
+  assert.ok((await verify()).ok);
+  assert.equal(f.run(store => store.card(id).history.at(-1)?.expertSkillProof?.items[skill]), success.id);
+});
 
 test("the active reviewer gets a signal for newly addressed mail and can read it", { timeout: 15_000 }, async t => {
   const f = fixture(t);
@@ -61,6 +151,72 @@ test("the active reviewer gets a signal for newly addressed mail and can read it
   assert.doesNotMatch(notification, /loading state/);
   const inbox = f.run(store => teamInbox(store, task.id, "reviewer", boundary));
   assert.deepEqual(inbox.messages.map(m => m.text), ["Reviewer asks for evidence", "Verify the missing loading state."]);
+});
+
+test("a legacy child receives team mail written during delivery and after a missed board event", { timeout: 45_000 }, async t => {
+  const f = fixture(t);
+  const { parent, child } = f.run(store => {
+    const parent = store.create(createTask(store.allocateId(), { title: "Parent mailbox" }));
+    const child = store.create({ ...createTask(store.allocateId(), { title: "Legacy stage" }),
+      expertStage: { parentId: parent.id, key: "check", inputs: [], outputs: [] } });
+    return { parent, child };
+  });
+  const received = [Promise.withResolvers<string>(), Promise.withResolvers<string>(), Promise.withResolvers<string>()];
+  const resume = Promise.withResolvers<void>();
+  let count = 0;
+  const stop = watchTeamMail(f.root, child.id, {
+    interrupt: async () => {},
+    steer: async text => {
+      received[count++].resolve(text);
+      if (count === 1) await resume.promise;
+    },
+  }, "agent");
+  const post = async (text: string) => {
+    const result = await callCli<{ sequence: number }>(f.root, ["expert-message", parent.id], {
+      actor: "manager", to: "team", text,
+    });
+    assert.ok(result.ok, JSON.stringify(result));
+    return result.data.sequence;
+  };
+  try {
+    const first = await post("First");
+    assert.match(await received[0].promise, new RegExp("sequence " + first + "\\b"));
+    const second = await post("During first delivery");
+    notifyTeamMail(f.root, [{ id: parent.id, historyLength: second }]);
+    resume.resolve();
+    assert.match(await received[1].promise, new RegExp("sequence " + second + "\\b"));
+    const third = await post("Only the external writer sees this change");
+    assert.match(await received[2].promise, new RegExp("sequence " + third + "\\b"));
+    assert.equal(f.run(store => store.card(child.id).teamMailNotifiedThrough?.agent), third);
+  } finally {
+    resume.resolve();
+    stop();
+  }
+});
+
+test("unchanged team mail does not spawn CLI processes after the initial claim", async t => {
+  const f = fixture(t);
+  const task = f.run(store => store.create(createTask(store.allocateId(), { title: "Quiet mailbox" })));
+  const spawn = t.mock.method(childProcess, "spawn");
+  syncBuiltinESMExports();
+  const stop = watchTeamMail(f.root, task.id, { interrupt: async () => {}, steer: async () => assert.fail() }, "agent");
+  try {
+    assert.equal(spawn.mock.callCount(), 1);
+    await once(spawn.mock.calls[0].result!, "close");
+    const snapshot = [{ id: task.id, historyLength: task.history.length }];
+    for (let tick = 0; tick < 3; tick++) {
+      notifyTeamMail(f.root, snapshot);
+      await delay(1500);
+    }
+    assert.equal(spawn.mock.callCount(), 1);
+    stop();
+    notifyTeamMail(f.root, [{ id: task.id, historyLength: task.history.length + 1 }]);
+    assert.equal(spawn.mock.callCount(), 1);
+  } finally {
+    stop();
+    spawn.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
 
 test("executor team mail signals survive a restart and new replies reach the same session", { timeout: 30_000 }, async t => {
@@ -107,10 +263,6 @@ test("executor team mail signals survive a restart and new replies reach the sam
 
   const nextQuestion = ask("Which separator should I use?");
   const nextAnswer = reply(nextQuestion.sequence, "Use commas.");
-  for (const invalid of ["1x", "0x1", "1", -1]) {
-    const result = await checkClaim(invalid);
-    assert.equal(result.ok ? "" : result.error.code, "INVALID_INPUT");
-  }
   const inbox = await callCli<ReturnType<typeof teamInbox>>(f.root, ["expert-inbox", task.id], {
     actor: "agent", afterSequence: nextQuestion.sequence,
   });
@@ -129,6 +281,18 @@ test("executor team mail signals survive a restart and new replies reach the sam
   const saved = f.run(store => store.card(task.id));
   assert.equal(saved.revision, task.revision);
   assert.equal(saved.codexThreadId, threadId);
+});
+
+test("expert-notify rejects malformed cursors without claiming a pending reply", async t => {
+  const f = fixture(t);
+  const task = f.run(store => store.create(createTask(store.allocateId(), { title: "Validate the notification cursor" })));
+  const mail = f.run(store => sendTeamMessage(store, task.id, "manager", { to: task.id, text: "Pending reply" }));
+  const claim = (afterSequence: unknown) => callCli(f.root, ["expert-notify", task.id], { actor: "agent", afterSequence });
+  for (const invalid of ["1x", "0x1", "1", -1]) {
+    const result = await claim(invalid);
+    assert.equal(result.ok ? "" : result.error.code, "INVALID_INPUT");
+  }
+  assert.deepEqual(await claim(0), { ok: true, data: { sequence: mail.sequence } });
 });
 
 test("board-local expert packages can be edited, disabled and extended without changing provider profiles", t => {
@@ -1065,7 +1229,10 @@ test("a review specialist must read the submitted Git diff at the current target
       assert.match((diff.data as { diff: string }).diff, /\+Result added/);
       const item = { id: "diff", type: "mcpToolCall", server: "ai_taskboard", tool: "task_review_diff", status: "completed" };
       const outputs = { "verify.md": "Confirmed the result at " + targetHead };
+      const oldAnswer = { id: "old-answer", type: "agentMessage", text: JSON.stringify({ outputs: { "verify.md": "Old result" } }) };
+      emit("completed", child, oldAnswer);
       emit("completed", child, { id: "answer", type: "agentMessage", text: JSON.stringify({ outputs }) });
+      emit("completed", child, oldAnswer);
       emit("completed", lead, { type: "collabAgentToolCall", tool: "wait", agentsStates: { [child]: { status: "completed" } } });
       const done = { ...stageInput, state: "done", result: "Checked Git diff", outputs };
       const old = { ...item, id: "stale", arguments: { ...args, targetHead: base }, result: { isError: false } };

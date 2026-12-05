@@ -6,16 +6,22 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { runtimeEntries } from "../src/desktop/board-runtime.ts";
+import { record } from "../src/cli/model.ts";
+import { locateBoard, onBoard } from "../src/cli/storage.ts";
+import { createTask } from "../src/cli/tasks.ts";
+import { runtimeEntries, runtimeTransaction } from "../src/desktop/board-runtime.ts";
+import { confirmExecutorTurn, findQueuedTurn } from "../src/desktop/codex-queued-turn.ts";
 import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts } = await electronCheck(import.meta.url, "queued-executor-retry", 300_000,
+const { scratch, artifacts } = await electronCheck(import.meta.url, "queued-executor-retry",
+  process.argv.includes("--review-return") ? 540_000 : 300_000,
   [["--queue"], ["--restart"]]);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow } = require("electron");
 const { transformSync } = require("esbuild");
 const restart = process.argv.includes("--restart");
+const reviewReturn = process.argv.includes("--review-return");
 const root = fileURLToPath(new URL("../", import.meta.url));
 const cliPath = join(root, "src", "cli", "main.ts");
 const project = join(scratch, "board");
@@ -25,6 +31,10 @@ const node = process.env.TASKBOARD_CHECK_NODE;
 const initialReason = "Initial fixture error: workspace routing discovery failed";
 const stableFailure = "Repeated fixture error: workspace routing discovery failed";
 const markerName = "unsaved-local-change.txt";
+const feedback = "Проверь сохранение замечаний при восстановлении запуска.";
+const unknownReason = "Ожидание подтверждения запуска: App Server разорвал соединение после отправки хода.";
+const unavailableReason = "App Server не может прочитать историю прежнего хода.";
+const missingOriginReason = "Codex did not return the original user message for the queued turn.";
 
 function git(cwd, ...args) {
   return execFileSync("git", args, { cwd, encoding: "utf8", windowsHide: true }).trim();
@@ -61,6 +71,45 @@ function blocked(title, withSavedChat) {
   return { id: card.id, cwd: started.git.worktree, threadId, title };
 }
 
+function submit(id) {
+  const preview = cli(["preview", id, "--compact"]);
+  return cli(["submit", id, "--compact"], {
+    token: preview.token, noChanges: true, summary: "Fixture executor finished.",
+    checks: ["Confirmed the original worktree and draft file."],
+  });
+}
+
+function reviewed(scenario, title) {
+  return onBoard(locateBoard(project), store => {
+    const id = store.allocateId();
+    const fields = plannedDraft({ title });
+    const draft = store.create({ ...createTask(id, fields), expertTeam: fields.expertTeam });
+    const branch = "ai-taskboard/" + id;
+    const cwd = join(project, ".worktrees", id);
+    git(project, "worktree", "add", "-q", "-b", branch, cwd, "main");
+    const threadId = randomUUID();
+    const base = git(project, "rev-parse", "main");
+    const approved = record({ ...draft, draftConfirmed: true }, "approve", "user", "ready");
+    const started = record({
+      ...approved, codexThreadId: threadId,
+      git: { target: "refs/heads/main", branch: "refs/heads/" + branch, base, worktree: cwd },
+    }, "start", "agent", "in_progress");
+    store.save(record(started, "submit", "agent", "review"));
+    writeFileSync(join(cwd, markerName), title);
+    return { id, cwd, threadId, title, scenario, starts: [], observations: [] };
+  });
+}
+
+function completeReturned(testCase) {
+  onBoard(locateBoard(project), store => {
+    const task = store.card(testCase.id);
+    assert.equal(task.status, "in_progress");
+    assert.equal(task.git.worktree, testCase.cwd);
+    rmSync(join(testCase.cwd, markerName));
+    store.save(record({ ...task, reviewReturn: undefined }, "submit", "agent", "review"));
+  });
+}
+
 const sourceFiles = [
   "scripts/check-queued-executor-retry.mjs", "scripts/electron-check.mjs",
   "src/cli/main.ts", "src/cli/worktree.ts", "src/desktop/board-runtime.ts",
@@ -69,10 +118,14 @@ const sourceFiles = [
 ];
 
 function sourceSnapshot() {
+  const paths = sourceFiles.concat(reviewReturn ? [
+    "src/desktop/codex-chat.ts", "src/desktop/codex-queued-turn.ts", "src/desktop/codex-run.ts",
+  ] : []);
   return {
     base: git(root, "rev-parse", "HEAD"),
-    hashes: sourceFiles.map(path => {
-      const sha256 = createHash("sha256").update(readFileSync(join(root, path))).digest("hex");
+    hashes: paths.map(path => {
+      const source = readFileSync(join(root, path), "utf8").replace(/\r\n/g, "\n");
+      const sha256 = createHash("sha256").update(source).digest("hex");
       return sha256 + "  " + path;
     }),
   };
@@ -86,6 +139,20 @@ function seed() {
   git(project, "commit", "--allow-empty", "-m", "Initial fixture");
   cli(["init"]);
   cli(["settings"], { reviewMode: "human", autoMode: false, taskLimits: { executor: 1, reviewer: 1 } });
+  if (reviewReturn) {
+    return {
+      snapshot: sourceSnapshot(),
+      returned: [
+        reviewed("late", "Доработка после позднего подтверждения"),
+        reviewed("timeout", "Доработка после тайм-аута перед отправкой"),
+        reviewed("empty", "Доработка после хода без выполнения"),
+        reviewed("unavailable", "Доработка с недоступной историей"),
+        reviewed("failure", "Доработка после окончательного отказа"),
+        reviewed("paused", "Ручная остановка ожидающей доработки"),
+        reviewed("busy-chat", "Доработка после освобождения чата"),
+      ],
+    };
+  }
   return {
     snapshot: sourceSnapshot(),
     success: blocked("Повтор запуска после освобождения слота", true),
@@ -99,9 +166,84 @@ const state = restart ? JSON.parse(readFileSync(statePath, "utf8")) : seed();
 const starts = [];
 const executorSlots = new Set();
 const { success, stopped, failure, restored } = state;
-const cases = new Map([[success.id, success], [failure.id, failure], [restored.id, restored]]);
+const cases = new Map((state.returned ?? [success, failure, restored]).map(testCase => [testCase.id, testCase]));
 
-globalThis.retryFixtureProvider = async (_client, board, cwd, task, _activity, _usage, _signal, beforeTurn) => {
+function fixtureHistory(testCase, phase, signal) {
+  return async (method, params) => {
+    signal?.throwIfAborted();
+    assert.equal(params.threadId, testCase.threadId);
+    if (phase === "history unavailable") throw new Error(unavailableReason);
+    if (method === "thread/read" || method === "thread/resume") {
+      return { thread: { id: testCase.threadId, status: { type: phase === "active" ? "active" : "idle" } } };
+    }
+    assert.equal(method, "thread/turns/list");
+    const items = phase === "no items" ? [] : [{ type: "userMessage", clientId: testCase.starts[0].clientId }];
+    return { data: phase === "missing" ? [] : [{
+      id: testCase.starts[0].turnId, status: phase === "active" ? "inProgress" : "interrupted",
+      completedAt: phase === "active" ? null : Date.now(), itemsView: "full", items,
+    }] };
+  };
+}
+
+globalThis.retryFixtureRecovery = async (_profile, board, reference, signal, observe, crashed, allowActive) => {
+  assert.equal(board, project);
+  assert.equal(allowActive, true);
+  const testCase = state.returned.find(candidate => candidate.threadId === reference.threadId);
+  assert.ok(testCase, "Unexpected recovery " + reference.threadId);
+  assert.equal(reference.clientId, testCase.starts[0]?.clientId);
+  let phase = restart ? "active" : "missing";
+  if (testCase.scenario === "unavailable") phase = "history unavailable";
+  if (testCase.scenario === "empty") {
+    assert.equal(reference.turnId, testCase.starts[0].turnId);
+    phase = testCase.fullHistory ? "complete" : "no items";
+  }
+  const verdict = await confirmExecutorTurn(fixtureHistory(testCase, phase, signal), reference, signal, observe, crashed, allowActive);
+  console.log(testCase.scenario + ": confirmed " + verdict);
+  return verdict;
+};
+
+async function launchReturned(testCase, task, pending, onTurnRequest, signal) {
+  assert.equal(task.feedback, feedback);
+  if (testCase.scenario === "failure") throw new Error(stableFailure);
+  if (testCase.scenario === "timeout" && !testCase.timedOut) {
+    testCase.timedOut = true;
+    console.log("timeout: confirmed failure before dispatch");
+    throw Object.assign(new Error("Codex did not start the task in time."), { code: "CODEX_START_TIMEOUT" });
+  }
+  if (testCase.scenario === "late" && restart) {
+    const previous = await findQueuedTurn(fixtureHistory(testCase, "active", signal), task.codexThreadId, pending);
+    assert.equal(previous.id, testCase.starts[0].turnId);
+    assert.equal(previous.items[0].clientId, testCase.starts[0].clientId);
+    onTurnRequest({ threadId: task.codexThreadId, clientId: pending.clientId, turnId: previous.id });
+    pending.accepted(previous.id);
+    testCase.observations.push(previous.id);
+    const completion = new Promise(resolve => {
+      testCase.finish = () => {
+        completeReturned(testCase);
+        resolve();
+      };
+    });
+    return { threadId: task.codexThreadId, recovered: true, interrupt() {}, completion };
+  }
+  const reference = { clientId: pending.clientId, turnId: randomUUID() };
+  testCase.starts.push(reference);
+  console.log(testCase.scenario + ": dispatched request " + testCase.starts.length);
+  onTurnRequest({ threadId: task.codexThreadId, clientId: reference.clientId });
+  if (testCase.scenario === "empty" && testCase.starts.length === 1) {
+    onTurnRequest({ threadId: task.codexThreadId, ...reference });
+    pending.accepted(reference.turnId);
+    throw Object.assign(new Error(unknownReason), { code: "CODEX_START_UNCONFIRMED" });
+  }
+  if (["late", "unavailable", "paused"].includes(testCase.scenario)) {
+    throw Object.assign(new Error(unknownReason), { code: "CODEX_START_UNCONFIRMED" });
+  }
+  pending.accepted(reference.turnId);
+  const completion = delay(0).then(() => completeReturned(testCase));
+  return { threadId: task.codexThreadId, interrupt() {}, completion };
+}
+
+globalThis.retryFixtureProvider = async (_client, board, cwd, task, _activity, _usage, signal, beforeTurn,
+  _profile, _thread, _mustUseThread, _steer, _linkBeforeTools, _recover, onTurnRequest) => {
   assert.equal(board, project);
   const expected = cases.get(task.id);
   assert.ok(expected, "Unexpected launch " + task.id);
@@ -114,9 +256,17 @@ globalThis.retryFixtureProvider = async (_client, board, cwd, task, _activity, _
   executorSlots.add(slot.id);
   const change = join(cwd, markerName);
   assert.equal(readFileSync(change, "utf8"), expected.title);
+  if (expected.scenario === "busy-chat") {
+    assert.ok(task.requireIdleSavedChat);
+    expected.chatChecks = (expected.chatChecks ?? 0) + 1;
+    if (!expected.chatIdle) {
+      throw Object.assign(new Error("The previous Codex turn is still active."), { code: "CODEX_THREAD_BUSY" });
+    }
+  }
   const threadId = task.codexThreadId ?? randomUUID();
   const pending = await beforeTurn(threadId, !task.codexThreadId);
   assert.ok(pending, "The deferred launch has a persisted turn request");
+  if (reviewReturn) return launchReturned(expected, task, pending, onTurnRequest, signal);
   pending.accepted(randomUUID());
   starts.push(task.id);
   if (task.id === failure.id) {
@@ -126,11 +276,7 @@ globalThis.retryFixtureProvider = async (_client, board, cwd, task, _activity, _
     };
   }
   rmSync(change);
-  const preview = cli(["preview", task.id, "--compact"]);
-  cli(["submit", task.id, "--compact"], {
-    token: preview.token, noChanges: true, summary: "Fixture executor finished.",
-    checks: ["Confirmed the original worktree and draft file."],
-  });
+  submit(task.id);
   return { threadId, interrupt() {}, completion: Promise.resolve() };
 };
 
@@ -144,6 +290,8 @@ const source = readFileSync(sourceUrl, "utf8")
   .replace("codexStatus, configuredCodex,", "codexStatus,")
   .replace("providerLimitSource, readCodexLimits,", "providerLimitSource,")
   .replace("missingCodexThread, startCodexRun,", "missingCodexThread,")
+  .replace("readDraftDiscussion, readExecutorRecovery, readLastTaskTurn", "readDraftDiscussion, readLastTaskTurn")
+  .replace('from "markdown-it"', "from " + JSON.stringify(import.meta.resolve("markdown-it")))
   .replaceAll("import.meta.url", JSON.stringify(sourceUrl.href))
   .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, sourceUrl).href));
 const entry = join(scratch, "queued-executor-retry-main.mjs");
@@ -151,6 +299,7 @@ writeFileSync(entry, transformSync(source + `
 const configuredCodex = async () => ({});
 const readCodexLimits = async () => ({ provider: "Codex", state: "unknown", windows: [] });
 const startCodexRun = globalThis.retryFixtureProvider;
+const readExecutorRecovery = globalThis.retryFixtureRecovery;
 globalThis.retryFixture = { createWindow, reserveAgent };
 `, { loader: "ts", format: "esm" }).code);
 
@@ -188,9 +337,9 @@ function waiting(window, id) {
   return until(async () => (await frame(window))?.waitingTasks.includes(id), "waiting " + id);
 }
 
-function waitStatus(window, id, status) {
+function waitStatus(window, id, status, timeout) {
   return until(async () =>
-    (await frame(window))?.board?.tasks.find(task => task.id === id)?.status === status, status + " " + id);
+    (await frame(window))?.board?.tasks.find(task => task.id === id)?.status === status, status + " " + id, timeout);
 }
 
 function openCard(window, id) {
@@ -352,7 +501,7 @@ async function checkRestart(window) {
     "",
     "Главный процесс Electron, IPC, renderer, CLI, Git worktree и очередь работают штатно. Фикстура заменяет запуск Codex и чтение лимитов провайдера. Живой Codex, Linux, macOS и установщики не проверялись.",
     "",
-    "Git HEAD проверенной рабочей копии — " + state.snapshot.base + ". SHA-256 по байтам файлов рабочей копии:",
+    "Git HEAD проверенной рабочей копии — " + state.snapshot.base + ". SHA-256 по UTF-8 с нормализованными LF:",
     "",
     ...state.snapshot.hashes.map(line => "    " + line),
     "",
@@ -370,11 +519,201 @@ async function run() {
   window.setContentSize(1440, 900);
   window.webContents.setZoomFactor(1);
   window.webContents.setBackgroundThrottling(false);
-  if (restart) {
+  if (reviewReturn) {
+    await checkReviewReturn(window);
+  } else if (restart) {
     await checkRestart(window);
   } else {
     await checkQueue(window);
   }
+}
+
+function savedReturn(testCase) {
+  const card = cli(["show", testCase.id], { historyLimit: 20 });
+  assert.equal(card.codexThreadId, testCase.threadId);
+  assert.equal(card.git.worktree, testCase.cwd);
+  assert.equal(card.history.filter(event => event.action === "request-changes" && event.text === feedback).length, 1);
+  return card;
+}
+
+async function checkReviewReturn(first) {
+  const [late, timeout, empty, unavailable, failure, paused, busyChat] = state.returned;
+  const second = globalThis.retryFixture.createWindow([project], project).window;
+  await until(async () => (await frame(second))?.board, "second board window");
+  if (!restart) {
+    const hold = await until(() => globalThis.retryFixture.reserveAgent(project, "executor", "fixture-occupied"),
+      "hold one slot before review returns");
+    returnForReview(late);
+    returnForReview(paused);
+    const returned = show(late.id);
+    cli(["update", late.id], { revision: returned.revision, priority: "urgent" });
+    assert.equal(show(late.id).reviewReturn, returned.reviewReturn);
+    await openCard(second, paused.id);
+    await click(second, "#task-stop-waiting");
+    await until(() => requests(paused.id).length === 0, "manual stop cleared the queued launch");
+    assert.equal(paused.starts.length, 0);
+    hold();
+
+    const waiting = async window => until(async () => {
+      const reason = (await frame(window))?.routingRetries?.[late.id]?.reason;
+      return reason && (reason.includes(unknownReason) || reason.includes("Codex has not confirmed the queued turn in history.")) && reason;
+    }, "retained reason for unconfirmed launch", 120_000);
+    try {
+      await Promise.all([waiting(first), waiting(second)]);
+    } catch (error) {
+      const card = show(late.id);
+      console.error("Review return at timeout", {
+        status: card.status, blocked: card.blocked, starts: late.starts,
+        requests: requests(late.id), retry: (await frame(first))?.routingRetries?.[late.id],
+      });
+      throw error;
+    }
+    await openCard(first, late.id);
+    const reason = await waiting(first);
+    const detail = reason.split("\n\n").at(-1);
+    const label = await until(() => evaluate(first, `(() => {
+      const label = document.querySelector("#task-agent-run");
+      if (!label?.checkVisibility() || !label.innerText.includes(${JSON.stringify(detail)})) return null;
+      return { text: label.innerText.trim(), width: innerWidth, height: innerHeight };
+    })()`), "card reason visible");
+    assert.equal(label.width, 1440);
+    assert.equal(label.height, 900);
+    await first.webContents.capturePage();
+    const image = await first.webContents.capturePage();
+    assert.equal(image.isEmpty(), false);
+    assert.deepEqual(image.getSize(), { width: 1440, height: 900 });
+    writeFileSync(join(artifacts, "review-return-waiting.png"), image.toPNG());
+    state.viewport = label;
+    const [request] = requests(late.id);
+    assert.ok(request.reviewReturn);
+    assert.equal(request.turnRequest.clientId, late.starts[0].clientId);
+    assert.equal(savedReturn(late).status, "in_progress");
+    assert.equal(late.starts.length, 1);
+    runtimeTransaction(project, entries => {
+      const queued = entries.find(entry => entry.kind === "queue" && entry.task === late.id);
+      queued.turnRecovery.notBefore = Date.now() + 5_000;
+    });
+    writeFileSync(statePath, JSON.stringify(state));
+    console.log("PASS retaining the request and its reason in two windows before restarting Electron");
+    return;
+  }
+
+  await until(() => late.observations.length === 1, "observation of the original turn after restart", 120_000);
+  assert.equal(late.observations[0], late.starts[0].turnId);
+  assert.equal(late.starts.length, 1);
+  assert.equal(savedReturn(late).status, "in_progress");
+  await until(async () => (await frame(second))?.runningTasks.includes(late.id), "restored activity in second window");
+  console.log("PASS observing the original turn in both windows after restart");
+  for (const testCase of [failure, timeout, empty, unavailable, busyChat]) returnForReview(testCase);
+  late.finish();
+
+  const busyRequest = await until(() => requests(busyChat.id).find(entry => entry.writerRetryReason === "CODEX_THREAD_BUSY"),
+    "active chat kept the review return waiting", 120_000);
+  assert.ok(busyRequest.reviewReturn);
+  assert.ok(busyRequest.writerRetryAt > 0);
+  assert.equal(busyRequest.turnRequest, undefined);
+  assert.equal(busyChat.starts.length, 0);
+  await waitStatus(first, busyChat.id, "in_progress");
+  busyChat.chatIdle = true;
+
+  const unfinishedHistory = await until(() => requests(empty.id).find(entry =>
+    entry.turnRecovery?.reason === missingOriginReason), "terminal turn with no items kept its request", 120_000);
+  assert.ok(unfinishedHistory.reviewReturn);
+  assert.deepEqual(unfinishedHistory.turnRequest, { threadId: empty.threadId, ...empty.starts[0] });
+  assert.equal(empty.starts.length, 1);
+  await waitStatus(first, empty.id, "in_progress");
+  await until(async () => (await frame(first))?.routingRetries?.[empty.id]?.reason.includes(missingOriginReason),
+    "card explains why the terminal turn is still waiting");
+  empty.fullHistory = true;
+  runtimeTransaction(project, entries => {
+    const request = entries.find(entry => entry.kind === "queue" && entry.task === empty.id);
+    assert.ok(request.turnRecovery);
+    request.turnRecovery.notBefore = 0;
+  });
+
+  for (const [testCase, expected] of [[late, "review"], [timeout, "review"], [empty, "review"],
+    [busyChat, "review"], [failure, "blocked"]]) {
+    try {
+      await waitStatus(first, testCase.id, expected, 240_000);
+    } catch (error) {
+      const card = show(testCase.id);
+      console.error(testCase.scenario + " at timeout", {
+        status: card.status, blocked: card.blocked, starts: testCase.starts, requests: requests(testCase.id),
+        retry: (await frame(first))?.routingRetries?.[testCase.id],
+      });
+      throw error;
+    }
+  }
+  await assertExecutorsReleased();
+  console.log("PASS completed the confirmed retries and saved the permanent refusal");
+
+  assert.equal(timeout.timedOut, true);
+  assert.equal(timeout.starts.length, 1);
+  assert.ok(busyChat.chatChecks >= 2);
+  assert.equal(busyChat.starts.length, 1);
+  assert.equal(requests(busyChat.id).length, 0);
+  assert.equal(empty.starts.length, 2);
+  assert.notEqual(empty.starts[0].clientId, empty.starts[1].clientId);
+  assert.equal(failure.starts.length, 0);
+  assert.equal(savedReturn(failure).blocked.reason, stableFailure);
+  for (const testCase of [late, timeout, empty, unavailable, paused, busyChat]) savedReturn(testCase);
+  assert.equal(paused.starts.length, 0);
+  assert.equal(requests(paused.id).length, 0);
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const previous = await until(() => requests(unavailable.id).find(entry => entry.turnRecovery?.reason?.includes(unavailableReason)),
+      "recorded unconfirmed outcome");
+    if (previous.turnRecovery.attempts > 3) break;
+    runtimeTransaction(project, entries => {
+      const request = entries.find(entry => entry.kind === "queue" && entry.task === unavailable.id);
+      request.turnRecovery.notBefore = 0;
+    });
+    await until(() => requests(unavailable.id).some(entry => entry.turnRecovery?.attempts > previous.turnRecovery.attempts),
+      "retry persisted turn confirmation");
+    await assertExecutorsReleased();
+  }
+  const unknown = await until(async () => {
+    const activity = (await frame(first))?.routingRetries?.[unavailable.id];
+    return activity?.exhausted && activity;
+  }, "exhausted recovery in the card");
+  assert.match(unknown.reason, new RegExp(unavailableReason));
+  assert.equal(savedReturn(unavailable).status, "in_progress");
+  assert.equal(unavailable.starts.length, 1);
+  assert.equal(requests(unavailable.id)[0].turnRequest.clientId, unavailable.starts[0].clientId);
+  assert.equal(late.starts.length, 1);
+  assert.deepEqual(sourceSnapshot(), state.snapshot);
+  const report = [
+    "# Восстановление запуска после возврата с ревью",
+    "",
+    "Команда: node scripts/check-queued-executor-retry.mjs --review-return --artifacts .tasks/qa/T-0479",
+    "",
+    `${process.platform} ${process.arch} ${process.getSystemVersion()}; Electron ${process.versions.electron}; Chromium ${process.versions.chrome}; Node Electron ${process.versions.node}; Node хоста ${execFileSync(node, ["--version"], { encoding: "utf8", windowsHide: true }).trim()}.`,
+    "",
+    `- До перезапуска оба окна показали причину ожидания. Снимок ${state.viewport.width}×${state.viewport.height} PNG, масштаб 1. Причина в карточке: «${state.viewport.text}».`,
+    `- После позднего подтверждения и перезапуска восстановлено наблюдение за ходом ${late.observations[0]}. Запрос ${late.starts[0].clientId} сервер получил один раз. Изменение приоритета сохранило возврат. Прежний ход завершён, карточка снова на ревью.`,
+    "- Тайм-аут до отправки: один фактически отправленный ход.",
+    `- Активный чат: карточка в работе, запрос на доработку в очереди, отправок нет. После перехода чата в idle: ${busyChat.starts.length} автоматическая отправка, выполнено ${busyChat.chatChecks} проверок состояния чата.`,
+    `- Терминальный ход ${unfinishedHistory.turnRequest.turnId} с items: []: прежний clientId сохранён, повторной отправки нет. Причина: «${unfinishedHistory.turnRecovery.reason}». После получения исходного userMessage из полной истории без действий исполнителя выполнена одна новая отправка с другим clientId.`,
+    `- История недоступна: ${unavailable.starts.length} отправленный ход, запрос остался на диске с прежним clientId и причиной «${unknown.reason}» после исчерпания проверок.`,
+    "- Окончательный отказ записан в карточку. Другие карточки автоматически прошли очередь. Ручная остановка сняла ожидающий запуск до отправки. В каждом сценарии сохранены чат, замечания и worktree. Слоты освобождены.",
+    "",
+    "Главный процесс, IPC, renderer, CLI возврата и запуска, Git worktree и обработка истории работают штатно. Фикстура управляет RPC-историей, ответом запуска и лимитами. После выполнения фикстура сохраняет переход на ревью через хранилище доски. Ускорено ожидание повторных чтений при недоступной истории. Живой провайдер не подключался.",
+    "",
+    "Git HEAD проверенной рабочей копии — " + state.snapshot.base + ". SHA-256 по UTF-8 с нормализованными LF:",
+    "",
+    ...state.snapshot.hashes.map(line => "    " + line),
+    "",
+  ];
+  writeFileSync(join(artifacts, "review-return-report.md"), report.join("\n"));
+  console.log("PASS restored observation, definitive retry and failure, and retained unconfirmed outcome");
+}
+
+function returnForReview(testCase) {
+  const current = show(testCase.id);
+  const returned = cli(["request-changes", testCase.id, "--compact"], {
+    revision: current.revision, actor: "user", reason: feedback,
+  });
+  assert.equal(returned.status, "in_progress");
+  assert.equal(requests(testCase.id).length, 1);
 }
 
 run().then(() => app.exit(0), error => {

@@ -54,6 +54,22 @@ export function registerTags(tags: BoardTag[], names: string[]): string[] {
   return [...assigned];
 }
 
+const translatedManagerTags = new Map([
+  ["performance", "производительность"],
+  ["tests", "автоматические тесты"],
+]);
+
+export function registerTaskTags(catalog: BoardTag[], names: string[], input: Record<string, unknown>): string[] {
+  if (input.actor !== "manager") return registerTags(catalog, names);
+  const exact = new Set((input.exactTags === undefined ? [] : strings(input.exactTags, "exactTags")).map(tagKey));
+  const existing = new Set(catalog.map(tag => tagKey(tag.name)));
+  return registerTags(catalog, names.map(name => {
+    const key = tagKey(name);
+    const canonical = translatedManagerTags.get(key);
+    return canonical && !exact.has(key) && existing.has(canonical) ? canonical : name;
+  }));
+}
+
 export interface Attachment {
   name: string;
   file: string;
@@ -110,6 +126,8 @@ export interface RunActivity {
 }
 
 export interface TaskEvent {
+  managerRequestId?: string;
+  providerDiscovery?: { method: "mcpServerStatus/list"; reason: string; attempt: 1 | 2 };
   ownerQuestion?: true;
   ownerBriefSource?: number;
   submissionBrief?: Pick<Task, "title" | "description" | "criteria">;
@@ -124,7 +142,7 @@ export interface TaskEvent {
   draftDependencySource?: { id: string; question: number };
   draftDependencyId?: string;
   draftDependencyRequiresChoice?: true;
-  expertMessage?: { from: string; to: string; replyTo?: number };
+  expertMessage?: { from: string; to: string; replyTo?: number; ownerAnswerSequence?: number };
   expertSkill?: { expertId: string; skillId: string; name: string; source: "plan" | "tool" };
   expertSkillProof?: { phase: "work" | "review"; key?: string; targetHead?: string | null;
     agentId: string; sessionId: string; expertId: string; expertRevision: number; items: Record<string, string>;
@@ -146,7 +164,8 @@ export interface TaskEvent {
   mergedInto?: { id: string; title: string; transferred: string };
   messageKind?: "question" | "update" | "decision";
   reviewApproval?: { reviewModeVersion?: number; revision: number; targetHead: string | null; evidence: string[] };
-  reviewNote?: { reviewMode: ReviewMode; reviewModeVersion?: number; revision: number; targetHead: string | null; decision: number };
+  reviewNote?: { reviewMode: ReviewMode; reviewModeVersion?: number; revision: number; targetHead: string | null; decision: number;
+    missingStages?: { key: string; title: string }[] };
   replyToMessage?: number;
   attachment?: string;
   from?: TaskState;
@@ -236,12 +255,30 @@ export interface ExpertPhase {
 
 export type ArtifactKind = "png" | "text";
 
+export interface DraftDiscussionRequest {
+  inputSnapshot?: true;
+  threadId: string;
+  clientId: string;
+  turnId?: string;
+  revision: number;
+  managerReply?: number;
+  model: string;
+  effort: string;
+}
+
+export type DraftDiscussion = (
+  { phase: "queued" } |
+  { phase: "running"; checkpoints?: true; request?: DraftDiscussionRequest } |
+  { phase: "recovering"; reason: string; request?: DraftDiscussionRequest; legacyTurn?: true } |
+  { phase: "failed"; reason: string }
+) & { managerReply?: number; readOnlyReplay?: true; replayInput?: Pick<DraftDiscussionRequest, "clientId" | "model" | "effort"> };
+
 export interface Task {
   awaitingAnswer?: boolean;
   awaitingOwnerAnswer?: boolean;
   draftConfirmed?: boolean;
   reviewModeOverride?: { mode: ReviewMode; version: number };
-  draftDiscussion?: ({ phase: "queued" | "running" } | { phase: "failed"; reason: string }) & { managerReply?: number };
+  draftDiscussion?: DraftDiscussion;
   pendingLimitChat?: number[];
   limitChatContinuation?: { index: number; threadId: string };
   draftManagerReplyThrough?: number;
@@ -278,7 +315,10 @@ export interface Task {
   coverAttachment?: string;
   status: TaskState;
   codexThreadId?: string;
+  /** Saved discussion binding on older cards. */
+  discussionThread?: string;
   codexServiceThreads?: string[];
+  codexArchiveReconciled?: true;
   codexArchivePending?: string[];
   codexArchiveRetry?: Record<string, CodexArchiveRetry>;
   goalThreadId?: string;
@@ -371,6 +411,8 @@ export interface CodexArchiveRetry {
 
 export interface ArchiveLink {
   ownerNotices?: { createdAt: string; events: import("./task-messages.ts").TaskNotice[] };
+  codexServiceThreads?: string[];
+  codexArchiveReconciled?: true;
   codexArchivePending?: string[];
   codexArchiveRetry?: Record<string, CodexArchiveRetry>;
   path: string;
@@ -378,6 +420,7 @@ export interface ArchiveLink {
   status: "done" | "cancelled";
   closedAt: string;
   archivedAt: string;
+  usageVersion?: number;
   updatedAt?: string;
   tags?: string[];
   milestone?: GitHubMilestone;
@@ -464,13 +507,15 @@ export function invalidateDraftDiscussion(task: Task): Task {
       awaitingAnswer: task.awaitingAnswer === true ? true : undefined,
     };
   }
+  const prior = task.draftDiscussion;
+  const keepRequest = prior?.phase === "recovering" || prior?.phase === "running";
   return {
     ...task,
     draftConfirmed: false,
     awaitingAnswer: task.awaitingAnswer === true ? true : undefined,
-    draftDiscussion: task.draftDiscussion?.phase === "running"
-      ? task.draftDiscussion
-      : { phase: "queued", managerReply: task.draftDiscussion?.managerReply },
+    draftDiscussion: keepRequest
+      ? prior.replayInput && !prior.request ? { ...prior, replayInput: undefined } : prior
+      : { phase: "queued", managerReply: prior?.managerReply, readOnlyReplay: prior?.readOnlyReplay },
   };
 }
 
