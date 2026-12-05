@@ -27,6 +27,7 @@ const events = [];
 const inspections = [];
 const preparation = [];
 const boardRequests = [];
+const queueListCounts = new Map();
 const time = () => performance.now();
 const picture = "iVBORw0KGgoAAAANSUhEUgAAABQAAAAUCAIAAAAC64paAAAALElEQVR4nGOQy5hFNmIYHJpv//hPEOHTjN+qYasZT1CNOnvU2RTlKlIRRZoBOXg/kxLBIeQAAAAASUVORK5CYII=";
 const screenshot = "manager-dialogue-queue.png";
@@ -99,35 +100,8 @@ async function submit(window, text, image, { enter = false, measure = false, sta
         input.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, clipboardData }));
       }
       if (${JSON.stringify(measure)}) {
-        const form = input.form;
-        form.updateManagerBusy(true);
-        const evidence = { queuedRows: 0 };
-        const userRow = '.board-chat-log:not(.board-work) [data-actor="user"]';
-        const matchingRows = () => [...form.querySelectorAll(userRow)]
-          .filter(row => row.textContent.includes(${JSON.stringify(text)}));
-        const observer = new MutationObserver(records => {
-          for (const record of records) {
-            for (const added of record.addedNodes) {
-              if (added.nodeType !== Node.ELEMENT_NODE) continue;
-              if (added.matches(".board-queued-row") || added.querySelector(".board-queued-row")) {
-                evidence.queuedRows++;
-              }
-            }
-          }
-          const rows = matchingRows();
-          if (rows.length && evidence.enteredFeed === undefined) {
-            evidence.enteredFeed = performance.timeOrigin + performance.now();
-          }
-        });
-        observer.observe(form, { childList: true, subtree: true });
-        window.idleDialogueEvidence = () => ({
-          ...evidence,
-          count: matchingRows().length,
-          body: matchingRows()[0]?.textContent,
-          imageWidth: matchingRows()[0]?.querySelector('img[alt="queue-fixture.png"]')?.naturalWidth,
-        });
-        window.stopIdleDialogueObserver = () => observer.disconnect();
-        evidence.submittedAt = performance.timeOrigin + performance.now();
+        input.form.updateManagerBusy(true);
+        window.markIdleDialogueSubmit();
       }
       if (${JSON.stringify(enter)}) {
         input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
@@ -136,6 +110,128 @@ async function submit(window, text, image, { enter = false, measure = false, sta
       }
     })()
   `);
+}
+
+async function observeIdleDialogue(window) {
+  await evaluate(window, `
+    (() => {
+      const form = document.querySelector("#board-draft");
+      const userRow = '.board-chat-log:not(.board-work) [data-actor="user"]';
+      const evidence = { queuedRows: 0 };
+      const matchingRows = () => [...form.querySelectorAll(userRow)]
+        .filter(row => row.textContent.includes(${JSON.stringify(idle)}));
+      const observer = new MutationObserver(records => {
+        for (const record of records) {
+          for (const added of record.addedNodes) {
+            if (added.nodeType !== Node.ELEMENT_NODE) continue;
+            if (added.matches(".board-queued-row") || added.querySelector(".board-queued-row")) {
+              evidence.queuedRows++;
+            }
+          }
+        }
+        if (evidence.enteredFeed === undefined && matchingRows().length) {
+          evidence.enteredFeed = performance.timeOrigin + performance.now();
+        }
+      });
+      observer.observe(form, { childList: true, subtree: true });
+      window.markIdleDialogueSubmit = () => {
+        evidence.submittedAt = performance.timeOrigin + performance.now();
+      };
+      window.idleDialogueEvidence = () => {
+        const rows = matchingRows();
+        return {
+          ...evidence,
+          count: rows.length,
+          visibleQueueRows: form.querySelectorAll(".board-queued-row").length,
+          body: rows[0]?.textContent,
+          imageWidth: rows[0]?.querySelector('img[alt="queue-fixture.png"]')?.naturalWidth,
+        };
+      };
+      window.stopIdleDialogueObserver = () => observer.disconnect();
+    })()
+  `);
+}
+
+async function readIdleDialogue(window) {
+  return evaluate(window, "window.idleDialogueEvidence()");
+}
+
+async function paint(window) {
+  await evaluate(window, "new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+}
+
+async function verifyIdleDialogue(sender, peer, accept, finish) {
+  const windows = [sender, peer];
+  await Promise.all(windows.map(observeIdleDialogue));
+  try {
+    await submit(sender, idle, picture, { enter: true, measure: true });
+    const attempt = await eventually(() => requests.find(request => request.prompt === idle),
+      "вход в тестовый провайдер перед подтверждением");
+    assert.deepEqual(attempt.images, ["data:image/png;base64," + picture]);
+    const dispatch = boardRequests.find(request => request.id === attempt.id && request.sender === sender.webContents.id);
+    assert.ok(dispatch, "Окно отправителя сразу запрашивает допуск");
+    assert.equal(dispatch.immediate, false);
+
+    const listCount = queueListCounts.get(peer.webContents.id) ?? 0;
+    globalThis.queueFixture.repeat(board, "orchestrator-queue", {});
+    await eventually(() => queueListCounts.get(peer.webContents.id) > listCount,
+      "ответ main на обновление очереди в соседнем окне до подтверждения");
+    await Promise.all(windows.map(paint));
+    for (const [index, window] of windows.entries()) {
+      const state = await readIdleDialogue(window);
+      const role = index === 0 ? "окно отправителя" : "соседнее окно";
+      assert.equal(state.queuedRows, 0, role + ": строка очереди появилась до подтверждения провайдера");
+      assert.equal(state.visibleQueueRows, 0, role + ": очередь видна до подтверждения провайдера");
+      assert.equal(state.count, 0, role + ": реплика до подтверждения провайдера");
+    }
+    pass("До подтверждения провайдера в обоих окнах отсутствовали даже краткие строки очереди. Соседнее окно получило обновление очереди через IPC.");
+
+    accept.resolve();
+    const evidence = await Promise.all(windows.map(window => eventually(async () => {
+      const state = await readIdleDialogue(window);
+      return state.enteredFeed && state.imageWidth === 20 && state;
+    }, "реплика с цитатой и PNG до ответа в окне " + window.id)));
+    for (const state of evidence) {
+      assert.equal(state.count, 1);
+      assert.equal(state.queuedRows, 0);
+      assert.equal(state.visibleQueueRows, 0);
+      assert.match(state.body, /Следующая реплика с изображением/);
+    }
+    assert.equal(attempt.respondedAt, undefined);
+    assert.equal(requests.filter(request => request.id === attempt.id).length, 1);
+    await paint(sender);
+    const image = await sender.webContents.capturePage();
+    assert.deepEqual(image.getSize(), { width: 1440, height: 900 });
+    const png = image.toPNG();
+    writeFileSync(join(artifacts, idleScreenshot), png);
+    screenshotHashes.set(idleScreenshot, createHash("sha256").update(png).digest("hex"));
+    finish.resolve();
+
+    await eventually(async () => !dialogueWriter() && !(await queue(sender)).length,
+      "доставка новой реплики на свободном диалоге", 40_000);
+    for (const window of windows) {
+      const completed = await readIdleDialogue(window);
+      assert.equal(completed.count, 1);
+      assert.equal(completed.queuedRows, 0);
+    }
+    const saved = chatMessages().filter(message => message.clientId === attempt.id);
+    assert.equal(saved.length, 1);
+    assert.match(saved[0].text, /Quote 1:[\s\S]*Следующая реплика с изображением/);
+    assert.deepEqual(saved[0].files, [{ name: "queue-fixture.png", url: "data:image/png;base64," + picture }]);
+    const [sent, observed] = evidence;
+    report.push("Отправка Enter при устаревшем индикаторе занятости без периодического опроса: " +
+      "до запроса в main " + (performance.timeOrigin + dispatch.at - sent.submittedAt).toFixed(1) + " мс, " +
+      "до вызова провайдера " + (attempt.startedAt - sent.submittedAt).toFixed(1) + " мс, " +
+      "до ленты отправителя " + (sent.enteredFeed - sent.submittedAt).toFixed(1) + " мс, " +
+      "до соседней ленты " + (observed.enteredFeed - sent.submittedAt).toFixed(1) + " мс. " +
+      "Управляемая задержка подтверждения " + (attempt.acceptedAt - attempt.at).toFixed(1) + " мс, " +
+      "управляемое время ответа после подтверждения " + (attempt.respondedAt - attempt.acceptedAt).toFixed(1) + " мс.");
+    pass("В каждой ленте появилась одна полная реплика до ответа; запусков провайдера 1, строк ожидания 0, цитата и байты PNG сохранены.");
+  } finally {
+    accept.resolve();
+    finish.resolve();
+    await Promise.all(windows.map(window => evaluate(window, "window.stopIdleDialogueObserver()")));
+  }
 }
 
 async function attachQuote(window, text) {
@@ -449,8 +545,18 @@ function installFixture() {
   assert.ok(original.includes(settingsRead) && original.includes(prepareAttachments) && original.includes(requestEntry),
     "Найдены границы подготовки запроса");
   const handle = ipcMain.handle;
-  ipcMain.handle = (channel, handler) =>
-    handle.call(ipcMain, channel, channel === "menu:manager-edit" ? () => true : handler);
+  ipcMain.handle = (channel, handler) => {
+    if (channel === "menu:manager-edit") return handle.call(ipcMain, channel, () => true);
+    if (channel !== "board:queue") return handle.call(ipcMain, channel, handler);
+    return handle.call(ipcMain, channel, async (event, project, action, ...args) => {
+      const result = await handler(event, project, action, ...args);
+      if (project === board && action === "list") {
+        const sender = event.sender.id;
+        queueListCounts.set(sender, (queueListCounts.get(sender) ?? 0) + 1);
+      }
+      return result;
+    });
+  };
   const source = original
     .replace(providerImport, "readTaskRunHistory, replyToTask")
     .replace(providerLimits, "globalThis.queueProviderLimits()")
@@ -622,6 +728,7 @@ async function run() {
   const first = Promise.withResolvers();
   const firstAnswer = Promise.withResolvers();
   const finishGoal = Promise.withResolvers();
+  const acceptIdle = Promise.withResolvers();
   const finishIdle = Promise.withResolvers();
   let goalProviderPending = false;
   let sendNowScenario;
@@ -663,6 +770,10 @@ async function run() {
       session.onTurnAccepted(fixtureThread, "queue-recovery-turn");
       throw new CodexResponseTimeout();
     }
+    if (prompt === idle) {
+      await acceptIdle.promise;
+      request.acceptedAt = time();
+    }
     session.onMessage(session.messageId);
     const answer = "Ответ: " + prompt;
     if (prompt === initial) {
@@ -673,7 +784,7 @@ async function run() {
       }]);
       await first.promise;
     }
-    if (prompt.startsWith(idle)) await finishIdle.promise;
+    if (prompt === idle) await finishIdle.promise;
     request.respondedAt = time();
     return { text: answer, model: "Queue fixture" };
   };
@@ -763,6 +874,7 @@ async function run() {
     pass("Новая реплика запустилась при свободном диалоге одновременно с работой цели и фонового менеджера.");
 
     const saved = [];
+    const waitingDrafts = [withImage, middle, tail];
     for (const [window, draft, image] of [[wide, withImage, picture], [second, middle], [wide, tail]]) {
       await submit(window, draft, image);
       saved.push(await eventually(async () => (await queue(wide)).find(job => job.draft === draft),
@@ -770,6 +882,13 @@ async function run() {
     }
     assert.deepEqual((await queue(wide)).map(job => job.id), saved.map(job => job.id));
     assert.deepEqual(Buffer.from(saved[0].files[0].bytes), Buffer.from(picture, "base64"));
+    await Promise.all([wide, second].map(window => eventually(() => evaluate(window, `
+      (() => {
+        const drafts = [...document.querySelectorAll("#board-draft .board-queued-preview")]
+          .map(node => node.textContent);
+        return JSON.stringify(drafts) === JSON.stringify(${JSON.stringify(waitingDrafts)});
+      })()
+    `), "порядок трёх записей в занятом окне " + window.id)));
     assert.equal(requests.length, 1);
     firstAnswer.resolve();
     wide.webContents.focus();
@@ -794,7 +913,7 @@ async function run() {
     const png = image.toPNG();
     screenshotHashes.set(screenshot, createHash("sha256").update(png).digest("hex"));
     writeFileSync(join(artifacts, screenshot), png);
-    pass("Три реплики видны под предыдущим ответом и сохранены в порядке подачи с исходными байтами PNG.");
+    pass("Пока диалог занят, в обоих окнах видны три ожидающие реплики в порядке подачи. Исходные байты PNG сохранены.");
 
     await globalThis.queueFixture.openBoard(second, otherBoard);
     await ready(second, otherBoard);
@@ -826,47 +945,8 @@ async function run() {
     assert.deepEqual(requests.map(request => request.prompt), [initial, withImage, middle, tail]);
     assert.deepEqual(requests.slice(1).map(request => request.id), saved.map(job => job.id));
     await attachQuote(second, "Ответ: " + withImage);
-    await submit(second, idle, picture, { enter: true, measure: true });
-    const evidence = await eventually(async () => {
-      const state = await evaluate(second, "window.idleDialogueEvidence()");
-      return state.enteredFeed && state.imageWidth === 20 && state;
-    }, "одна реплика с цитатой и PNG до ответа провайдера");
-    const attempt = requests.at(-1);
-    assert.equal(evidence.count, 1);
-    assert.equal(evidence.queuedRows, 0);
-    assert.match(evidence.body, /Следующая реплика с изображением/);
-    assert.equal(attempt.prompt, idle);
-    assert.equal(attempt.respondedAt, undefined);
-    assert.deepEqual(attempt.images, ["data:image/png;base64," + picture]);
-    await evaluate(second, "new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
-    const idleImage = await second.webContents.capturePage();
-    assert.deepEqual(idleImage.getSize(), { width: 1440, height: 900 });
-    const idlePng = idleImage.toPNG();
-    writeFileSync(join(artifacts, idleScreenshot), idlePng);
-    screenshotHashes.set(idleScreenshot, createHash("sha256").update(idlePng).digest("hex"));
-    finishIdle.resolve();
-    await eventually(async () => requests.length === 5 && !dialogueWriter() && !(await queue(wide)).length,
-      "доставка новой реплики на свободном диалоге", 40_000);
-    assert.deepEqual(requests.at(-1).images, ["data:image/png;base64," + picture]);
+    await verifyIdleDialogue(second, wide, acceptIdle, finishIdle);
     assert.equal(new Set(requests.map(request => request.id)).size, 5);
-    const completed = await evaluate(second, "window.idleDialogueEvidence()");
-    await evaluate(second, "window.stopIdleDialogueObserver()");
-    assert.equal(completed.count, 1);
-    assert.equal(completed.queuedRows, 0);
-    const savedIdle = chatMessages().filter(message => message.clientId === attempt.id);
-    assert.equal(savedIdle.length, 1);
-    assert.match(savedIdle[0].text, /Quote 1:[\s\S]*Следующая реплика с изображением/);
-    assert.deepEqual(savedIdle[0].files, [{ name: "queue-fixture.png", url: "data:image/png;base64," + picture }]);
-    const dispatch = boardRequests.find(request => request.id === attempt.id && request.sender === second.webContents.id);
-    assert.ok(dispatch, "Окно отправителя сразу запрашивает допуск");
-    assert.equal(dispatch.immediate, false);
-    assert.equal(requests.filter(request => request.id === attempt.id).length, 1);
-    report.push("Отправка Enter при устаревшем индикаторе занятости без периодического опроса: " +
-      "до запроса в main " + (performance.timeOrigin + dispatch.at - evidence.submittedAt).toFixed(1) + " мс, " +
-      "до ленты " + (evidence.enteredFeed - evidence.submittedAt).toFixed(1) + " мс, " +
-      "до вызова провайдера " + (attempt.startedAt - evidence.submittedAt).toFixed(1) + " мс, " +
-      "время управляемого ответа " + (attempt.respondedAt - attempt.at).toFixed(1) + " мс. " +
-      "Строк ожидания 0, запусков 1.");
     pass("Два окна, переключение досок и повторные сигналы не создали дублей; новый PNG также доставлен один раз.");
     await verifyRecovery(second);
     assert.deepEqual(requests.map(request => request.prompt), [initial, withImage, middle, tail, idle, interrupted]);
@@ -874,6 +954,7 @@ async function run() {
     firstAnswer.resolve();
     first.resolve();
     finishGoal.resolve();
+    acceptIdle.resolve();
     finishIdle.resolve();
     background();
   }
@@ -935,7 +1016,7 @@ async function verifyExternalWriterRelease(window) {
 }
 
 function saveReport() {
-  const files = ["src/desktop/main.ts", "src/desktop/renderer.js", "src/desktop/chat.js",
+  const files = ["src/desktop/main.ts", "src/desktop/agent-limits.ts", "src/desktop/renderer.js", "src/desktop/chat.js",
     "scripts/electron-check.mjs", "scripts/check-manager-dialogue-queue.mjs"];
   if (sendNowCheck) {
     files.push("src/desktop/codex-chat.ts", "src/desktop/codex-rpc.ts", "src/desktop/manager-history.ts",
