@@ -92,7 +92,8 @@ const dispatcherSource = stripTypeScriptTypes(main.statements.map(node => node.g
 const dispatcherRecovery = { onBoard, runtimeLocation, queueMissingExecutorContinuations, taskWriterId, TaskboardError,
   notifyRunChange: () => {}, t: (key: string, parameters = {}) => localization.text(key, parameters, "en") };
 const handlerDependencies = [
-  "const managerNoticeKey =", "const managerRecoveryDelays =", "function reconcileQueuedSteering(", "function managerSteeringTurnEnded(",
+  "const managerNoticeKey =", "const managerRecoveryDelays =", "function nextQueuedDialogue(",
+  "function reconcileQueuedSteering(", "function managerSteeringTurnEnded(",
   "let ownerNotifications:", "let closeToTray =",
   "let quitPending =", "function ownerNotificationStore(", "function publishOwnerNotifications(",
   "function showOwnerNotification(", "async function openOwnerNotice(", "function showWindow(",
