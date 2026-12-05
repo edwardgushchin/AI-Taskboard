@@ -67,7 +67,7 @@ function fixture(mode = "human") {
     reviewSubmission: async (_: unknown, id: string) => {
       reviews.push(id);
       const task = board.tasks.find((task: any) => task.id === id);
-      if (!task.needsHuman) task.approvalTarget = task.reviewApprovalTargetHead = "target";
+      if (!task.needsHuman) task.approvalTarget = task.reviewApprovalTargetHead = task.reviewTargetHead ?? "target";
     },
     runBoardRequest: async (...args: any[]) => {
       notices.push(args);
@@ -92,7 +92,7 @@ function fixture(mode = "human") {
       }
       if (args[0] === "review") {
         afterReviewRead?.();
-        return { ok: true, data: { revision: task.revision, targetHead: "target", stale: false,
+        return { ok: true, data: { revision: task.revision, targetHead: task.reviewTargetHead ?? "target", stale: false,
         reviewMode: taskReviewMode(task, board.settings), reviewModeVersion: taskReviewModeVersion(task, board.settings),
         reviewerApproval: { targetHead: task.approvalTarget ?? "target" } } };
       }
@@ -102,7 +102,7 @@ function fixture(mode = "human") {
         assert.equal(input.actor, "manager");
         assert.equal(input.autoMode, true);
         assert.equal(input.revision, task.revision);
-        assert.equal(input.targetHead, "target");
+        assert.equal(input.targetHead, task.reviewTargetHead ?? "target");
         assert.equal(input.reviewModeVersion, taskReviewModeVersion(task, board.settings));
         accepted.push(task.id); task.status = "done";
       }
@@ -571,6 +571,36 @@ for (const limit of ["exhausted", "accounting", "quota", "during-review"] as con
     assert.deepEqual(f.errors, []);
   });
 }
+
+test("a stale approval is checked once per paused target and reconsidered after resuming", async () => {
+  const f = fixture("reviewer");
+  f.add("T-0001", { status: "review", reviewApproved: true, approvalTarget: "old-target", reviewTargetHead: "target" });
+  f.waitForBudget(true);
+  const reviewReads = () => f.calls.filter(([command]) => command === "review").length;
+  await f.tick();
+  await f.tick();
+  assert.equal(reviewReads(), 1);
+  assert.deepEqual(f.reviews, []);
+  assert.deepEqual(f.accepted, []);
+
+  f.board.tasks[0].reviewTargetHead = "new-target";
+  await f.tick();
+  await f.tick();
+  assert.equal(reviewReads(), 2);
+  assert.deepEqual(f.reviews, []);
+  assert.deepEqual(f.accepted, []);
+
+  f.board.tasks[0].revision++;
+  await f.tick();
+  await f.tick();
+  assert.equal(reviewReads(), 3);
+  assert.deepEqual(f.reviews, []);
+
+  f.waitForBudget(false);
+  await f.tick();
+  assert.deepEqual(f.reviews, ["T-0001"]);
+  assert.deepEqual(f.accepted, ["T-0001"]);
+});
 
 test("a review-mode change during integration leaves the submission for the human", async () => {
   const f = fixture("reviewer"); f.add("T-0001", { status: "review", reviewApproved: true });
