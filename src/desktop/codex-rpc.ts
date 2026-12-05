@@ -18,6 +18,7 @@ interface PendingReply {
   reject: (error: Error) => void;
   method: string;
   startedAt: number;
+  timeout?: NodeJS.Timeout;
 }
 
 export interface RpcMessage {
@@ -75,6 +76,7 @@ export function codexRpc(child: ChildProcess,
   function fail(error: Error) {
     failure ??= error;
     for (const [id, reply] of pending) {
+      if (reply.timeout) clearTimeout(reply.timeout);
       logReply(id, reply, "connection-failed");
       reply.reject(failure);
     }
@@ -101,13 +103,15 @@ export function codexRpc(child: ChildProcess,
         message.method === "turn/completed" ? notification?.turn?.error : undefined));
       if (!message.method && typeof message.id === "number") {
         const reply = pending.get(message.id);
+        if (!reply) return;
         pending.delete(message.id);
-        if (reply) logReply(message.id, reply, message.error ? "error" : "ok", receivedAt);
+        if (reply.timeout) clearTimeout(reply.timeout);
+        logReply(message.id, reply, message.error ? "error" : "ok", receivedAt);
         if (message.error) {
           const Rejection = quotaExceeded ? CodexQuotaExceeded : CodexRpcRejection;
-          reply?.reject(new Rejection(message.error.message ?? "Codex rejected the request.", message.error.code));
+          reply.reject(new Rejection(message.error.message ?? "Codex rejected the request.", message.error.code));
         }
-        else reply?.resolve(message.result);
+        else reply.resolve(message.result);
         // The quota listener may synchronously abort the connection. Keep this reply authoritative.
         if (quotaExceeded) onQuotaExceeded?.();
         return;
@@ -148,12 +152,21 @@ export function codexRpc(child: ChildProcess,
       child.stdout?.destroy();
       child.stderr?.destroy();
     },
-    request<R>(method: string, params: object, beforeSend?: () => void): Promise<R> {
+    request<R>(method: string, params: object, beforeSend?: () => void, timeoutMs?: number): Promise<R> {
       if (failure) return Promise.reject(failure);
       const id = nextId++;
       return new Promise<R>((resolve, reject) => {
         beforeSend?.();
-        pending.set(id, { resolve: value => resolve(value as R), reject, method, startedAt: traceRpc.enabled ? performance.now() : 0 });
+        const reply: PendingReply = { resolve: value => resolve(value as R), reject, method,
+          startedAt: traceRpc.enabled ? performance.now() : 0 };
+        if (timeoutMs !== undefined) {
+          reply.timeout = setTimeout(() => {
+            pending.delete(id);
+            logReply(id, reply, "timeout");
+            reject(Object.assign(new Error("Codex did not answer the request in time."), { code: "ETIMEDOUT" }));
+          }, timeoutMs);
+        }
+        pending.set(id, reply);
         try { send({ id, method, params }); } catch (error) { fail(error as Error); }
       });
     },

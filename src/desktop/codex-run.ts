@@ -139,6 +139,7 @@ const writeProbeTimeoutMs = 15_000;
 export const writeProbeTimeoutCode = "CODEX_WRITE_PROBE_TIMEOUT";
 export const preflightTimeoutCode = "CODEX_PREFLIGHT_TIMEOUT";
 const startupTimeoutMs = 60_000;
+const toolDiscoveryPageTimeoutMs = 15_000;
 const writeProbeOperations = ["mkdir", "create", "overwrite", "unlink", "rmdir"];
 const verifyWrite = `
 const fs = require("node:fs");
@@ -759,7 +760,9 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     // Codex returns its ID, before tool discovery can be interrupted by closing.
     const earlyLink = linkBeforeTools ? await beforeTurn?.(threadId, !existing) : undefined;
     signal?.throwIfAborted();
-    const localTools = await verifyExecutorTools(request, threadId, task.toolGrants, [
+    const discoveryRequest = <T>(method: string, params: object) =>
+      request<T>(method, params, undefined, toolDiscoveryPageTimeoutMs);
+    const localTools = await verifyExecutorTools(discoveryRequest, threadId, task.toolGrants, [
       ...(assigned.size ? executorExpertTools.map(tool => tool.name) : []), ...(task.schedule ? [recurringChildTool.name] : []),
       ...(hasSkillCommand ? [skillCommandTool.name] : [])], signal);
     const githubTools = localTools.filter(name => name.startsWith("github_") || name === milestonesListTool.name);
