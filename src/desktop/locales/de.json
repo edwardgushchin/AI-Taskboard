@@ -1396,6 +1396,7 @@
   "ui.manager_recovery_pause_target": "Für „{title}“ ließ sich keine eindeutige Karte zum Pausieren bestimmen. Die Anfrage wartet auf den Abgleich.",
   "ui.manager_recovery_wait": "Wiederherstellung der Antwort ausstehend",
   "ui.manager_recovery_stop": "Wiederholung stoppen",
+  "ui.manager_recovery_stopped_risk": "Das Ergebnis ist unbestätigt. Beim Fortsetzen kann eine bereits ausgeführte Aktion wiederholt werden.",
   "ui.manager_recovery_action": "Wiederherstellung Antworten",
   "review_mode.card_question": "Welche Karte ?",
   "review_mode.mode_question": "Welcher Revision Mode?",

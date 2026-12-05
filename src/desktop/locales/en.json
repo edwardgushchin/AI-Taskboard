@@ -100,6 +100,7 @@
   "ui.manager_recovery_pause_target": "Could not identify a unique card to pause for “{title}”. The request is awaiting reconciliation.",
   "ui.manager_recovery_wait": "Waiting to recover the reply",
   "ui.manager_recovery_stop": "Stop retrying",
+  "ui.manager_recovery_stopped_risk": "The turn’s outcome is unconfirmed. Continuing may repeat an action that already ran.",
   "ui.manager_recovery_action": "Recover reply",
   "review_mode.card_question": "Which card?",
   "review_mode.mode_question": "Which review mode?",

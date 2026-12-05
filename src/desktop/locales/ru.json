@@ -100,6 +100,7 @@
   "ui.manager_recovery_pause_target": "Не удалось однозначно определить карточку для паузы «{title}». Поручение ждёт сверки.",
   "ui.manager_recovery_wait": "Ожидает восстановления ответа",
   "ui.manager_recovery_stop": "Остановить повтор",
+  "ui.manager_recovery_stopped_risk": "Итог хода не подтверждён. Продолжение может повторить уже выполненное действие.",
   "ui.manager_recovery_action": "Восстановить ответ",
   "review_mode.card_question": "Какой карточке?",
   "review_mode.mode_question": "Какой режим ревью выбрать?",

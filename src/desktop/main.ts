@@ -3823,6 +3823,11 @@ type QueuedBoardMessage = {
 };
 
 const managerRecoveryDelays = [2000, 4000, 8000];
+const managerRecoveryRecheckMs = 60_000;
+
+function managerRecoveryStoppedReason() {
+  return t("ui.reply_stopped_c7fee9e0") + "\n" + t("ui.manager_recovery_stopped_risk");
+}
 
 function readQueuedMessage(path: string) {
   try { return readJson(path) as QueuedBoardMessage; }
@@ -3842,8 +3847,8 @@ function listQueuedMessages(directory: string) {
   return readdirSync(directory).filter(name => name.endsWith(".json")).flatMap(name => {
     const job = readQueuedMessage(join(directory, name));
     return job ? [job] : [];
-  }).sort((left, right) => Number(Boolean(right.steerNext)) - Number(Boolean(left.steerNext)) ||
-    Number(Boolean(right.recoveryWait)) - Number(Boolean(left.recoveryWait)) ||
+  }).sort((left, right) => Number(Boolean(right.recoveryWait)) - Number(Boolean(left.recoveryWait)) ||
+    Number(Boolean(right.steerNext)) - Number(Boolean(left.steerNext)) ||
     (order.get(left.id) ?? order.size) - (order.get(right.id) ?? order.size) ||
     left.created - right.created || left.id.localeCompare(right.id));
 }
@@ -3951,7 +3956,7 @@ ipcMain.handle("board:queue", async (event, project: string, action: unknown, id
         }
         if (action === "remove") {
           if (job.recoveryWait && job.recovery) {
-            stopManagerRecovery(project, job.recovery, t("ui.reply_stopped_c7fee9e0"));
+            stopManagerRecovery(project, job.recovery, managerRecoveryStoppedReason());
           }
           rmSync(path, { force: true });
           if (job.recoveryWait) broadcastBoardChat(project, "orchestrator-history");
@@ -4519,7 +4524,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         if (ownerDialogueUnblocks(pending.draft).length) return "unsupported";
         const jobs = listQueuedMessages(dirname(queuedPath));
         if (writer?.steeringMessageId || entries.some(entry => entry.task === context && entry.queuedMessageId === messageId) ||
-            jobs.some(job => job.steerPending)) return "waiting";
+            jobs.some(job => job.steerPending || job.recoveryWait)) return "waiting";
         if (jobs.some(job => job.steerNext && !job.failed)) return "scheduled";
         if (pending.recovery || pending.acceptedHistory) throw new Error(t("ui.manager_recovery_action"));
         if (!current?.sendNow) {
@@ -4662,11 +4667,10 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         }
         if (pending.failed) return "failed";
         const now = Date.now();
-        if (!pending.goal && (jobs ?? listQueuedMessages(directory)).find(job =>
-          !job.goal && !job.failed && (job.recoveryWait?.retryAt ?? 0) <= now)?.id !== pending.id) {
+        if (!pending.goal && (jobs ?? listQueuedMessages(directory)).find(job => !job.goal && !job.failed)?.id !== pending.id) {
           return "changed";
         }
-        if (pending.recoveryWait && pending.recoveryWait.retryAt > Date.now()) return "changed";
+        if (pending.recoveryWait && pending.recoveryWait.retryAt > now) return "changed";
         const claim = entries.find(entry => entry.task === context && entry.owner === process.pid);
         if (claim) claim.queuedMessageId = pending.id;
         return pending;
@@ -4973,12 +4977,11 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     readManagerTurn(app.getPath("userData"), project, reference, strict, strict ? signal : undefined).catch(() => undefined);
   const canRecoverOriginal = () => lane === "chat" && !recovery && queued && providerTurn && historyMessage &&
     !ownerStopped && !items.some(item => item.userMessage);
-  const deferRecovery = (reason: string, waitingForQuota = false, reconcile = false) => {
+  const deferRecovery = (reason: string, waitingForQuota = false) => {
     if (!queued || !queuedPath) return;
     const attempt = Math.min(managerRecoveryDelays.length,
       Math.max(0, queued.recoveryWait ? queued.recoveryWait.attempt + (waitingForQuota ? 0 : 1) : 0));
-    const delay = managerRecoveryDelays[attempt] ?? (reconcile ? 60_000 : undefined);
-    if (delay === undefined) return;
+    const delay = managerRecoveryDelays[attempt] ?? managerRecoveryRecheckMs;
     checkedRecovery = true;
     outcome = { status: "recovering", reason };
     if (!saveHistory()) return;
@@ -5190,7 +5193,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           const reason = priorEdit.kind === "pause" && priorEdit.unresolved
             ? t("ui.manager_recovery_pause_target", { title: priorEdit.unresolved })
             : t("ui.manager_recovery_edit_wait");
-          const waiting = deferRecovery(reason, false, true);
+          const waiting = deferRecovery(reason);
           if (waiting) return waiting;
           historyAccepted = acceptedMessage = true;
           outcome = { status: "interrupted", reason };
@@ -5238,7 +5241,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       }
       if (waitingForStep && !original.ownerStopped && !recoveryUnblock) {
         const reason = t("ui.manager_recovery_unblock_unknown", { id: waitingForStep });
-        const waiting = deferRecovery(reason, false, true);
+        const waiting = deferRecovery(reason);
         if (waiting) return waiting;
         historyAccepted = acceptedMessage = true;
         outcome = { status: "interrupted", reason };
@@ -6269,10 +6272,10 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     await pendingAction;
     signal.throwIfAborted();
     if ("interrupted" in response) {
-      const reason = t("ui.reply_stopped_c7fee9e0");
-      const continuing = Boolean(queued?.recoveryWait && (original?.unblockSteps || original?.savedEdit));
+      const reason = ownerStopped && queued?.recoveryWait ? managerRecoveryStoppedReason() : t("ui.reply_stopped_c7fee9e0");
+      const continuing = Boolean(queued?.recoveryWait && (providerTurn || original?.unblockSteps || original?.savedEdit));
       if ((canRecoverOriginal() || continuing) && !ownerStopped) {
-        const continuation = deferRecovery(outcome?.reason ?? t("ui.manager_recovery_unknown"), false, continuing);
+        const continuation = deferRecovery(outcome?.reason ?? t("ui.manager_recovery_unknown"));
         if (continuation) return continuation;
       }
       if (lane === "chat") outcome = { status: "interrupted", reason };
@@ -6286,7 +6289,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       const reason = outcome?.reason ?? (recoveryUnblock
         ? t("ui.manager_recovery_unblock_unknown", { id: recoveryUnblock.id })
         : t("ui.manager_recovery_edit_wait"));
-      const waiting = deferRecovery(reason, false, true);
+      const waiting = deferRecovery(reason);
       if (waiting) return waiting;
       outcome = { status: "interrupted", reason };
       const saved = saveAcceptedHistory();
@@ -6370,7 +6373,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       }
       if (lane === "chat") {
         if (ownerStopped) {
-          const reason = t("ui.reply_stopped_c7fee9e0");
+          const reason = queued?.recoveryWait ? managerRecoveryStoppedReason() : t("ui.reply_stopped_c7fee9e0");
           outcome = { status: "interrupted", reason };
           const keepQueued = Boolean(queuedPath && (!acceptedMessage || !saveAcceptedHistory()));
           return { ok: true as const, data: { answer: "", items: managerChatItems(items), changes, error: reason, keepQueued } };
@@ -6389,12 +6392,13 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     const message = [t("ui.could_not_complete_the_board_request_91ea559c"), reason,
       providerRetry !== reason ? providerRetry : undefined].filter(Boolean).join("\n");
     if (changes.length && historyMessage) historyAccepted = acceptedMessage = true;
-    const temporaryTimeout = !signal.aborted && (error instanceof CodexResponseTimeout ||
-      reason === CodexResponseTimeout.reason);
+    const errorCode = (error as NodeJS.ErrnoException | undefined)?.code;
+    const providerDisconnected = !signal.aborted && (error instanceof CodexResponseTimeout ||
+      reason === CodexResponseTimeout.reason || errorCode === "CODEX_PROCESS_CLOSED" || errorCode === "EPIPE");
     const continuing = Boolean(queued?.recoveryWait && (original?.unblockSteps || original?.savedEdit) && !original?.ownerStopped);
     const systemUnblockInterruption = Boolean(((unblockSteps || savedEdit) && canRecoverOriginal() || continuing) &&
       (!signal.aborted || signal.reason instanceof ProjectClosed));
-    if ((temporaryTimeout && canRecoverOriginal()) || systemUnblockInterruption || original?.checkedRecovery) {
+    if ((providerDisconnected && canRecoverOriginal()) || systemUnblockInterruption || original?.checkedRecovery) {
       historyAccepted = acceptedMessage = true;
     }
     if (lane === "chat" && historyAccepted) {
@@ -6403,14 +6407,17 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       }
       if (completedManagerAnswer(items)) outcome = { status: "completed" };
       else {
-        if (!ownerStopped && ((temporaryTimeout && (queued?.recoveryWait || canRecoverOriginal())) ||
+        if (!ownerStopped && ((providerDisconnected && (queued?.recoveryWait || canRecoverOriginal())) ||
             systemUnblockInterruption)) {
-          const waiting = deferRecovery(outcome?.reason ?? message, false, continuing);
+          const recoveryReason = providerDisconnected ? t("ui.manager_recovery_unknown") : message;
+          const waiting = deferRecovery(outcome?.reason ?? recoveryReason);
           if (waiting) return waiting;
         }
         const restored = !recoveryUnblock && !recoveryEdit && providerTurn && restoreAnswer(savedAnswer(await inspectTurn(providerTurn)));
         if (restored) return restored;
-        outcome = { status: "interrupted", reason: signal.aborted ? t("ui.reply_stopped_c7fee9e0") : message };
+        const stoppedReason = ownerStopped && queued?.recoveryWait
+          ? managerRecoveryStoppedReason() : t("ui.reply_stopped_c7fee9e0");
+        outcome = { status: "interrupted", reason: signal.aborted ? stoppedReason : message };
       }
       if (outcome.status === "completed") {
         const keepQueued = Boolean(queuedPath && !saveAcceptedHistory());
