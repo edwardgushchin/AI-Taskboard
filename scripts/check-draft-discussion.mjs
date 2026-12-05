@@ -261,8 +261,9 @@ globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images,
   assert.equal(cwd, project);
   assert.equal(context.task.id, id);
   if (preflightLimit) {
+    const threadId = randomUUID();
     const clientId = randomUUID();
-    await draftTurn.prepare(randomUUID(), clientId);
+    await draftTurn.prepare(threadId, clientId);
     if (++preflightAttempts === 1) {
       cli(["draft-discussion", id], { revision: show(id).revision, phase: "queued", unsentClientId: randomUUID() }, project, "CHAT_CHANGED");
       globalThis.handoffApp.quota({});
@@ -272,7 +273,7 @@ globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images,
       preflightClose = globalThis.handoffApp.closeProject(project);
       _signal.throwIfAborted();
     }
-    beforeStart();
+    beforeStart(threadId);
     dispatchedDrafts++;
     if (context.task.title === "Interrupted after turn/start") {
       await draftTurn.accepted(clientId, randomUUID());
@@ -299,9 +300,10 @@ globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images,
     documents: context.attachments.filter(file => file.path && file.name.endsWith(".txt")).map(file => readFileSync(file.path, "utf8")) });
   const request = context.latestUserMessage?.text;
   if (context.task.title === "Replay after crash" || context.task.title === "Mail before crash") {
+    const threadId = randomUUID();
     const clientId = randomUUID();
-    await draftTurn.prepare(randomUUID(), clientId);
-    beforeStart();
+    await draftTurn.prepare(threadId, clientId);
+    beforeStart(threadId);
     await draftTurn.accepted(clientId, randomUUID());
     draftTurn.settled();
     if (mode === "handoff") {
@@ -321,9 +323,10 @@ globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images,
     assert.equal(mode, "initial");
     assert.equal(request, undefined);
     assert.deepEqual(boardTools.toSorted(), ["github_read", "team_inbox"]);
+    const threadId = randomUUID();
     const clientId = randomUUID();
-    await draftTurn.prepare(randomUUID(), clientId);
-    beforeStart();
+    await draftTurn.prepare(threadId, clientId);
+    beforeStart(threadId);
     await draftTurn.accepted(clientId, randomUUID());
     draftTurn.settled();
     return { text: JSON.stringify({ questions: "", awaitingOwnerAnswer: false }) };
@@ -342,7 +345,7 @@ globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images,
       const snapshot = join(project, ".tasks", "draft-discussion-inputs", id, file);
       assert.deepEqual(readFileSync(snapshot), readFileSync(source));
     }
-    beforeStart();
+    beforeStart(threadId);
     await draftTurn.accepted(clientId, randomUUID());
     if (context.task.title === restartFirstTitle) {
       await askPlanManager(mcp, { to: "manager", kind: "question", text: restartManagerQuestion });
