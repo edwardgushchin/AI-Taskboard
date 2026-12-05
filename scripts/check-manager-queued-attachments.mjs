@@ -147,19 +147,20 @@ export async function verifyQueuedAttachments({
     await submit(second, "Сообщение со снимком перед правкой", picture);
     const editable = await eventually(async () => (await queue(wide)).find(job => job.draft.includes("перед правкой")),
       "сохранение редактируемого сообщения");
-    assert.equal(await evaluate(second, `
-      (() => {
+    await eventually(() => evaluate(second, `
+      (async () => {
         const row = [...document.querySelectorAll(".board-queued-row")].find(row => row.innerText.includes("перед правкой"));
         const edit = [...(row?.querySelectorAll("button") ?? [])].find(button => button.textContent.trim() === "Изменить");
         if (!edit) return false;
         edit.click();
+        await Promise.resolve();
         const input = row.querySelector(".board-queued-edit");
         input.value = ${quote(editedText)};
         input.dispatchEvent(new Event("input", { bubbles: true }));
         [...row.querySelectorAll("button")].find(button => button.textContent.trim() === "Сохранить").click();
         return true;
       })()
-    `), true);
+    `), "редактирование строки очереди во втором окне");
     await eventually(() => read(editable.id).draft === editedText, "записанная правка текста");
     assert.equal(read(editable.id).files[0].bytes, picture);
 
@@ -187,11 +188,13 @@ export async function verifyQueuedAttachments({
     logRequests("Запросы примеров со снимком и локальной ссылкой", start);
   });
 
-  for (const { label, draft, rest, replace, local, expectedImages } of [
+  for (const { label, draft, rest, replace, local, invalidBase64, expectedImages } of [
     { label: "замена", draft: "Сохранить текст и исправное вложение", rest: [healthy], replace: true,
       expectedImages: [source] },
     { label: "удаление с текстом", draft: "Оставить текст без вложений", rest: [], expectedImages: [] },
     { label: "удаление с исправным PNG без текста", draft: "", rest: [healthy], expectedImages: [source] },
+    { label: "удаление повреждённых данных", draft: "Оставить текст после повреждения", rest: [],
+      invalidBase64: true, expectedImages: [] },
     { label: "удаление пустой записи", draft: "", rest: [], expectedImages: null },
     { label: "удаление недоступной локальной ссылки", draft: "После удаления локальной ссылки",
       rest: [], local: true, expectedImages: [] },
@@ -209,7 +212,7 @@ export async function verifyQueuedAttachments({
       } else {
         brokenId = await seed(draft, [{ ...healthy, name: "image.png" }, ...rest]);
         const saved = read(brokenId);
-        saved.files[0].bytes = "";
+        saved.files[0].bytes = invalidBase64 ? "a!b=" : "";
         const temporary = disk(brokenId) + ".tmp";
         writeFileSync(temporary, JSON.stringify(saved));
         renameSync(temporary, disk(brokenId));
@@ -226,11 +229,21 @@ export async function verifyQueuedAttachments({
           return actions.join("/") === "Заменить вложение/Удалить вложение" && row.querySelector("span").innerText;
         })()
       `), "причина и оба действия для " + label);
-      assert.match(failure, local ? /linked-image\.png.*Attachment unavailable/ : /image\.png.*Вложение пустое/);
+      const reason = local ? /linked-image\.png.*Attachment unavailable/ :
+        invalidBase64 ? /image\.png.*Сохранённые данные вложения повреждены/ : /image\.png.*Вложение пустое/;
+      assert.match(failure, reason);
       if (replace) await capture("queued-image-unavailable.png");
 
       hold.resolve();
       await eventually(() => !dialogueWriter(), "освобождение диалога перед проверкой паузы");
+      const blocked = await evaluate(wide,
+        `window.taskboard.boardRequest(${quote(draft)}, [], ${quote(board)}, false, false, ${quote(brokenId)})`);
+      assert.equal(blocked.error?.code, "BOARD_ATTACHMENT_UNAVAILABLE", JSON.stringify(blocked));
+      if (replace) {
+        const rejected = await queueIpc(wide, `"repair-attachment", ${quote(brokenId)}, "0x0", null, []`);
+        assert.equal(rejected.error?.code, "INVALID_INPUT", JSON.stringify(rejected));
+        report.push("Индекс исправления строкой 0x0 отклонён с INVALID_INPUT. Рабочее исправление ниже выполнено из интерфейса.");
+      }
       for (let count = 0; count < 3; count++) notify();
       await delay(350);
       for (const window of [wide, second]) {
@@ -239,7 +252,7 @@ export async function verifyQueuedAttachments({
       assert.equal(readFileSync(disk(brokenId), "utf8"), saved);
       assert.deepEqual(requestIds().slice(start), []);
       report.push(label + " до решения: порядок " + JSON.stringify([brokenId, followingId]) +
-        ", JSON первой записи совпал побайтово, запросов 0, причина " + failure);
+        ", прямой IPC вернул BOARD_ATTACHMENT_UNAVAILABLE, JSON первой записи совпал побайтово, запросов 0, причина " + failure);
 
       if (replace) {
         await evaluate(wide, `
