@@ -1,5 +1,6 @@
 import { member, number, object, text, TaskboardError } from "./model.ts";
 import type { Task, TaskEvent, TaskState } from "./model.ts";
+import { addTaskCodexThreads } from "./codex-service-threads.ts";
 
 // Input includes cache reads/writes; output includes reasoning. These subsets
 // must not be added to totalTokens a second time.
@@ -383,7 +384,8 @@ export function recordTokenUsage(task: Task, input: Record<string, unknown>): Ta
     ...(Object.keys(measurementOrder).length ? { measurementOrder } : {}),
   };
   // Telemetry does not change the content revision or invalidate a submission preview.
-  return { ...task, tokenUsage: { ...usage, byModel: taskUsageByModel(usage) } };
+  const updated = { ...task, tokenUsage: { ...usage, byModel: taskUsageByModel(usage) } };
+  return report.role ? addTaskCodexThreads(updated, report.records.map(record => record.threadId)) : updated;
 }
 
 function reviewMetrics(task: Task, selected: ReturnType<typeof selectTaskUsage>) {

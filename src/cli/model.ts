@@ -142,7 +142,7 @@ export interface TaskEvent {
   draftDependencySource?: { id: string; question: number };
   draftDependencyId?: string;
   draftDependencyRequiresChoice?: true;
-  expertMessage?: { from: string; to: string; replyTo?: number };
+  expertMessage?: { from: string; to: string; replyTo?: number; ownerAnswerSequence?: number };
   expertSkill?: { expertId: string; skillId: string; name: string; source: "plan" | "tool" };
   expertSkillProof?: { phase: "work" | "review"; key?: string; targetHead?: string | null;
     agentId: string; sessionId: string; expertId: string; expertRevision: number; items: Record<string, string>;
@@ -315,7 +315,10 @@ export interface Task {
   coverAttachment?: string;
   status: TaskState;
   codexThreadId?: string;
+  /** Saved discussion binding on older cards. */
+  discussionThread?: string;
   codexServiceThreads?: string[];
+  codexArchiveReconciled?: true;
   codexArchivePending?: string[];
   codexArchiveRetry?: Record<string, CodexArchiveRetry>;
   goalThreadId?: string;
@@ -408,6 +411,8 @@ export interface CodexArchiveRetry {
 
 export interface ArchiveLink {
   ownerNotices?: { createdAt: string; events: import("./task-messages.ts").TaskNotice[] };
+  codexServiceThreads?: string[];
+  codexArchiveReconciled?: true;
   codexArchivePending?: string[];
   codexArchiveRetry?: Record<string, CodexArchiveRetry>;
   path: string;

@@ -246,7 +246,7 @@ export function managerRequestInstructions(instructions: string, settingsText: s
         ". Read its current revision, use task_unblock for this card if blocked, and report the actual result."
       : recoveryEditInstructions ?? "Report what is confirmed and which actions still need verification. This recovery is read-only.") : "") +
     (allowReviewModeChange ? "\n" + boardReviewModeTool.description : "") +
-    (clarifiedReview ? "\nThe application verified the owner's answer to its card question: " + JSON.stringify(clarifiedReview) +
+    (clarifiedReview ? "\nThe application verified the owner's answer to its review mode question: " + JSON.stringify(clarifiedReview) +
         ". Use the latest owner message as authorization." : "") + "\n" + settingsText + (iteration ?
       "\nThis is a single planning turn. Handle the specified goal questions and owner instructions. Only acknowledge the specified questions. " +
       "When ready work is below target, prepare approved work to reach the ready target after free executor slots fill. " +

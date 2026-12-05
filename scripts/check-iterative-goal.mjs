@@ -20,7 +20,7 @@ const reserveBase = baseIndex < 0 ? undefined : process.argv[baseIndex + 1];
 if (baseIndex >= 0) assert.match(reserveBase ?? "", /^[0-9a-f]{40}$/i, "Pass a full Git commit after --base-ref.");
 const phases = reserveBase ? [[]] : [[], ["--restart"]];
 if (busyReserve && !reserveBase) phases.push(["--restart", "--retry-checked"]);
-const { scratch, artifacts } = await electronCheck(import.meta.url, "iterative-goal", busyReserve ? 300_000 : 120_000, phases);
+const { scratch, artifacts, keepArtifacts } = await electronCheck(import.meta.url, "iterative-goal", busyReserve ? 300_000 : 120_000, phases);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog } = require("electron");
 const { transformSync } = require("esbuild");
@@ -222,9 +222,10 @@ function loadFixtureCli() {
   const source = readFileSync(url, "utf8");
   const entry = "void main().catch(fail);";
   assert.ok(source.includes(entry));
-  const module = source.replace(entry, "export { run, startTask };")
+  const module = source.replace(entry, "")
     .replaceAll("import.meta.url", JSON.stringify(url.href))
-    .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, url).href));
+    .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, url).href))
+    .concat("\nexport { run, startTask };\n");
   const path = join(scratch, "cli-under-test.mjs");
   writeFileSync(path, transformSync(module, { loader: "ts", format: "esm" }).code);
   fixtureCli = require(path);
@@ -290,7 +291,7 @@ function prepare() {
   assert.doesNotMatch(source, /readTaskRunHistory, replyToBoard,/);
   if (busyReserve) {
     const windowOptions = /(title: "AI Taskboard",\r?\n)(    \.\.\.\(customTitleBar)/;
-    const cliImport = "import { callCli, cliChild, cliFailure, cliSpawnFailure }";
+    const cliImport = "import { callCli,";
     assert.match(source, windowOptions);
     assert.ok(source.includes(cliImport));
     source = source.replace(windowOptions, "$1    show: false,\n$2")
@@ -362,6 +363,9 @@ async function prepareBusyReserve(context, session, action) {
     return { interrupted: true };
   }
   if (previousTurns === 4) throw new Error("Fixture: provider start response lost");
+  if (previousTurns === 7 || previousTurns === 8) {
+    return { text: previousTurns === 7 ? firstFinal : checkpoint, model: "QA fixture", goalStatus: "active" };
+  }
   assert.ok(previousTurns === 1 || previousTurns === 2, "Unexpected reserve attempt");
   const number = previousTurns === 1 ? 1 : 3;
   for (let index = 0; index < number; index++) {
@@ -534,6 +538,14 @@ async function runBusyReserve() {
   if (restarted) {
     await unchanged(7, "restart keeps the used retry");
     log("Второй перезапуск сохранил исчерпанную попытку. Вызовов +0, всего 7.");
+    createReady("Четвёртая зависимая карточка", { dependencies: [ids.ordinary] });
+    await settled(9, "a finished turn without a checkpoint retries the unchanged deficit once");
+    await unchanged(9, "a second finished turn cannot start an endless planning cycle");
+    const finalState = JSON.parse(readFileSync(iterationFile, "utf8"));
+    assert.equal(finalState.reserveAttempt, "retry-used");
+    assert.equal(finalState.step, checkpoint);
+    log("Два завершённых ответа без изменения резерва дали один повтор и сохранили последний отчёт. Всего 9 вызовов.");
+    if (!keepArtifacts) return;
     const paths = [
       "docs/reference/board.md", "scripts/check-iterative-goal.mjs", "scripts/electron-check.mjs",
       "src/cli/main.ts", "src/cli/storage.ts", "src/desktop/main.ts", "src/desktop/codex-chat.ts",

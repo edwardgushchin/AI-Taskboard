@@ -429,6 +429,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   const tokens = new CodexTokenUsage(onTokenUsage?.observe, onTokenUsage?.recover);
   let activeThreadId: string | undefined;
   let activeTurnId: string | undefined;
+  let startingTurn: { clientId: string; accept(turnId: string): void } | undefined;
   let rolloutPath: string | null | undefined;
   let control: AgentControl | undefined;
   let stopMail: (() => void) | undefined;
@@ -438,12 +439,14 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   const rolloutRead = new AbortController();
   const probeDirectory = ".taskboard-access-" + randomUUID();
   let probeCleanupRoots: string[] = [];
-  let preflight = recoverTurnWithoutProbe ? undefined : { method: "initialize", since: performance.now() };
+  let preflight: { method: string; since: number } | undefined;
+  let preflightTimeout: NodeJS.ErrnoException | undefined;
   const timeout = setTimeout(() => {
     if (preflight) {
       const elapsed = Math.round(performance.now() - preflight.since);
-      rpc.fail(Object.assign(new Error("Codex startup exceeded " + startupTimeoutMs / 1000 + " seconds while waiting for " +
-        preflight.method + " (" + elapsed + " ms in this request)."), { code: preflightTimeoutCode }));
+      preflightTimeout = Object.assign(new Error("Codex startup exceeded " + startupTimeoutMs / 1000 + " seconds while waiting for " +
+        preflight.method + " (" + elapsed + " ms in this request)."), { code: preflightTimeoutCode });
+      rpc.fail(preflightTimeout);
     } else {
       rpc.fail(Object.assign(new Error("Codex did not start the task in time."), { code: "CODEX_START_TIMEOUT" }));
     }
@@ -508,6 +511,15 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     if (activeThreadId && params?.threadId === activeThreadId) {
       worklog.observe(message, activeThreadId);
       const item = params.item;
+      const pending = startingTurn;
+      if (pending && message.method === "item/completed" && typeof params.turnId === "string" && params.turnId &&
+          item?.type === "userMessage" && item.clientId === pending.clientId) {
+        try {
+          pending.accept(params.turnId);
+        } catch {
+          // Let the start reply retry the write if the runtime store is busy.
+        }
+      }
       if (message.method === "item/completed" && params.turnId === activeTurnId && activeTurnId &&
           item?.type === "userMessage" && item.clientId) {
         onUserMessage?.(item.clientId);
@@ -527,7 +539,16 @@ export async function startCodexRun(client: Client, project: string, cwd: string
       if (message.method === "turn/completed") turns.set(params.turn.id, params.turn);
     }
   });
-  const { request, send } = rpc;
+  const { send } = rpc;
+  async function request<R>(method: string, params: object): Promise<R> {
+    if (recoverTurnWithoutProbe) return rpc.request<R>(method, params);
+    preflight = { method, since: performance.now() };
+    try {
+      return await rpc.request<R>(method, params);
+    } finally {
+      preflight = undefined;
+    }
+  }
   function interrupt() {
     if (interruptTimeout) return;
     const reason = signal?.reason instanceof Error ? signal.reason : new Error("The task run was interrupted.");
@@ -643,7 +664,6 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     });
     send({ method: "initialized" });
     if (!recoverTurnWithoutProbe) {
-      preflight = { method: "command/exec", since: performance.now() };
       probeCleanupRoots = paths;
       const probe = await request<{ exitCode: number; stderr: string; stdout: string }>("command/exec", {
         cwd, permissionProfile: profile, timeoutMs: writeProbeTimeoutMs, env: { ELECTRON_RUN_AS_NODE: "1" },
@@ -802,10 +822,13 @@ export async function startCodexRun(client: Client, project: string, cwd: string
       ...(task.feedback ? ["Замечание к последней сдаче: " + task.feedback] : []),
     ].join("\n");
     activeThreadId = threadId;
-    stages.bind(request, threadId);
+    stages.bind(rpc.request, threadId);
     if (onActivity) stages.listen(item => onActivity(item, false));
     tokens.track(threadId, started.model ?? started.thread.model ?? null, true);
-    const recovered = queued?.recover ? await findQueuedTurn(request, threadId, queued, recoverTurnWithoutProbe) : undefined;
+    const sentTurn = recoveringThreadId || queued?.turnId || queued?.requireCompletion || queued?.requireTerminal;
+    const recovered = queued?.recover
+      ? await findQueuedTurn(sentTurn ? rpc.request : request, threadId, queued, recoverTurnWithoutProbe)
+      : undefined;
     const missingTurn = (recoverTurnWithoutProbe || queued?.recover && queued.requireCompletion) && !recovered;
     const waitingForTerminal = queued?.requireTerminal && (!recovered || !Number.isFinite(recovered.completedAt) ||
       !["completed", "failed", "interrupted"].includes(recovered.status));
@@ -816,8 +839,15 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     signal?.throwIfAborted();
     const projectRules = recovered ? "" : boardProjectRulesPrompt(project);
     const clientId = queued?.clientId ?? (onTurnRequest ? randomUUID() : undefined);
-    if (!recovered && clientId) onTurnRequest?.({ threadId, clientId });
-    const { turn } = recovered ? { turn: recovered } : await request<{ turn: Turn }>("turn/start", {
+    let acceptedTurnId: string | undefined;
+    const accept = (turnId: string) => {
+      if (!clientId || acceptedTurnId === turnId) return;
+      if (acceptedTurnId) throw new Error("Codex reported different turn IDs for the same executor request.");
+      onTurnRequest?.({ threadId, clientId, turnId });
+      queued?.accepted(turnId);
+      acceptedTurnId = turnId;
+    };
+    const { turn } = recovered ? { turn: recovered } : await rpc.request<{ turn: Turn }>("turn/start", {
       threadId, effort: task.execution?.effort,
       input: [{ type: "text", text: prompt, text_elements: [] }],
       ...(clientId ? { clientUserMessageId: clientId } : {}),
@@ -825,27 +855,31 @@ export async function startCodexRun(client: Client, project: string, cwd: string
         ai_taskboard_worklog: { value: worklogReminder, kind: "application" },
         ...(projectRules ? { ai_taskboard_project_rules: { value: projectRules, kind: "application" } } : {}),
       },
+    }, () => {
+      if (clientId) {
+        onTurnRequest?.({ threadId, clientId });
+        startingTurn = { clientId, accept };
+      }
     }).catch(error => {
       if (error instanceof CodexRpcRejection) {
         queued?.rejected?.(error.message.trim() || "Codex rejected the turn start.");
         throw Object.assign(error, { turnStartRejected: true });
       }
-      if (clientId && rpc.failed) {
+      if (startingTurn && rpc.failed) {
         throw Object.assign(error as Error, { code: "CODEX_START_UNCONFIRMED" });
       }
       throw error;
+    }).finally(() => {
+      startingTurn = undefined;
     });
-    if (clientId) {
-      try {
-        onTurnRequest?.({ threadId, clientId, turnId: turn.id });
-        queued?.accepted(turn.id);
-      } catch (error) {
-        throw Object.assign(error as Error, { code: "CODEX_START_UNCONFIRMED" });
-      }
+    try {
+      accept(turn.id);
+    } catch (error) {
+      throw Object.assign(error as Error, { code: "CODEX_START_UNCONFIRMED" });
     }
     worklog.start(threadId, turn.id);
     activeTurnId = turn.id;
-    control = turnControl(request, threadId, turn.id);
+    control = turnControl(rpc.request, threadId, turn.id);
     stopMail = watchTeamMail(project, task.id, control, "agent");
     const startedUsage = recovered ? tokens.recover(threadId, recovered) : tokens.begin(threadId, turn.id);
     const terminal = turns.get(turn.id) ?? (turn.status !== "inProgress" ? turn : undefined);
@@ -866,10 +900,11 @@ export async function startCodexRun(client: Client, project: string, cwd: string
       ...(recovered ? { recovered: true as const } : {}),
     };
   } catch (error) {
-    let failure = error;
+    // Configuration and discovery can replace the RPC error with their own diagnostic.
+    let failure = signal?.aborted ? error : preflightTimeout ?? error;
     try { worklog.finish(); }
     finally {
-      failure = await close(error) ?? error;
+      failure = await close(failure) ?? failure;
       await worklog.drain();
       await tokens.save(tokens.finish(true), onTokenUsage);
     }

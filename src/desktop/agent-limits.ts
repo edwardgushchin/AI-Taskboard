@@ -140,8 +140,8 @@ export function createAgentSlots(shared = false, snapshot?: (path: string) => Ru
         projects.set(projectIdentity(project), project);
       }
     },
-    claim(project: string, task: string) {
-      if (sharedProject) return registerRuntime(sharedProject(project), { kind: "task", task },
+    claim(project: string, task: string, queuedMessageId?: string) {
+      if (sharedProject) return registerRuntime(sharedProject(project), { kind: "task", task, queuedMessageId },
         entries => !entries.some(entry => entry.kind !== "queue" && entry.task === task));
       return Object.assign(() => {}, { id: undefined, run: <T>(callback: () => T) => callback() });
     },
@@ -198,13 +198,15 @@ export function createAgentSlots(shared = false, snapshot?: (path: string) => Ru
     },
     available,
     acquire(project: string, role: AgentRole, overrides?: Partial<AgentLimits>, task?: string, queuedRevision?: number,
-      operation?: RuntimeEntry["operation"]) {
+      operation?: RuntimeEntry["operation"], checkQueued?: (entry: RuntimeEntry) => void) {
       if (sharedProject) {
         const path = sharedProject(project);
         return registerRuntime(path, { kind: "slot", role, task, operation }, entries => {
           const limit = role === "manager" ? 0 : readBoardSettings(runtimeLocation(path)).taskLimits?.[role] ?? cachedTaskLimits(entries)?.[role] ?? limits[role];
           const queued = entries.find(entry => entry.kind === "queue" && entry.task === task);
-          return queued?.revision === queuedRevision && (queued?.writeProbeRetry?.notBefore ?? 0) <= Date.now() &&
+          if (queued?.revision !== queuedRevision) return false;
+          if (queued) checkQueued?.(queued);
+          return (queued?.writeProbeRetry?.notBefore ?? 0) <= Date.now() &&
             (queued?.routingRetryAt ?? 0) <= Date.now() &&
             (!task || !entries.some(entry => entry.kind !== "queue" && (entry.task === task ||
             entry.kind === "slot" && entry.role === role && taskId(entry.task) === taskId(task)))) &&

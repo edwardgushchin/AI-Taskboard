@@ -34,6 +34,7 @@ export interface RuntimeEntry {
   stoppedTurn?: true;
   stoppedTurnConfirmed?: true;
   restart?: { threadId: string; cwd: string };
+  resumeOnReopen?: true;
   writerRetryAt?: number;
   writerRetryReason?: "CODEX_THREAD_BUSY" | "CODEX_START_UNCONFIRMED";
   routingRetryAt?: number;
@@ -42,6 +43,7 @@ export interface RuntimeEntry {
     reportBinding?: string; pauseRevision?: number };
   earlyLaunch?: { cwd: string };
   manualRetry?: { cwd: string; threadId?: string };
+  manualStart?: true;
   writeProbeRetry?: {
     cwd: string;
     fullAccess: boolean;
@@ -79,6 +81,7 @@ export type ExecutorFollowUp = Pick<RuntimeEntry, "continuation" | "automaticCon
   binding: { revision: number; restart: NonNullable<RuntimeEntry["restart"]> };
   unconfirmedReason?: string;
 };
+export type ExecutorRequeueReason = boolean | "quota" | "budget" | "reopen";
 
 function alive(pid: number) {
   try { process.kill(pid, 0); return true; }
@@ -124,21 +127,26 @@ function liveEntries(entries: RuntimeEntry[]) {
   });
   const retained = new Set(live);
   for (const entry of entries) {
-    if (!retained.has(entry)) queueRestart(live, entry);
+    if (!retained.has(entry)) queueRestart(live, entry, "reopen");
   }
   return live;
 }
 
-function queueRestart(entries: RuntimeEntry[], slot: RuntimeEntry, limit?: "quota" | "budget",
+function queueRestart(entries: RuntimeEntry[], slot: RuntimeEntry, reason?: "quota" | "budget" | "reopen",
   budgetPaused = false, turnSettled = false, followUp?: ExecutorFollowUp) {
   const { task, continuation, newThread, automaticContinuation } = slot;
   const revision = followUp?.binding.revision ?? slot.revision;
   const restart = followUp?.binding.restart ?? slot.restart;
-  if (slot.kind !== "slot" || !task || revision === undefined || (!restart && !limit)) return;
+  if (slot.kind !== "slot" || !task || revision === undefined || (!restart && !reason)) return;
+  const limit = reason === "reopen" ? undefined : reason;
   let queue = entries.find(entry => entry.kind === "queue" && entry.task === task);
   if (queue?.stoppedTurn) return;
-  if (queue && followUp) return;
+  if (queue && followUp) {
+    if (reason === "reopen" && slot.role === "executor") queue.resumeOnReopen = true;
+    return;
+  }
   if (!queue) {
+    if (!restart && !limit) return;
     queue = {
       id: slot.id, kind: "queue", owner: 0, task, revision, restart, newThread,
       continuation: followUp?.continuation ?? continuation,
@@ -146,6 +154,7 @@ function queueRestart(entries: RuntimeEntry[], slot: RuntimeEntry, limit?: "quot
     };
     entries.push(queue);
   }
+  if (reason === "reopen" && slot.role === "executor") queue.resumeOnReopen = true;
   if (limit) {
     queue.quotaPaused = limit === "quota" || undefined;
     if (budgetPaused) queue.budgetPaused = true;
@@ -245,7 +254,8 @@ export function rememberExecutorTurn(project: string, task: string, turnRequest:
   });
 }
 
-export function queueEarlyExecutor(project: string, task: QueuedTask, slotId: string, cwd: string, automaticContinuation?: true) {
+export function queueEarlyExecutor(project: string, task: QueuedTask, slotId: string, cwd: string,
+  origin: Pick<RuntimeEntry, "automaticContinuation" | "manualStart">) {
   runtimeTransaction(project, entries => {
     const slot = entries.find(entry => entry.id === slotId && entry.kind === "slot" &&
       entry.role === "executor" && entry.task === task.id);
@@ -253,7 +263,7 @@ export function queueEarlyExecutor(project: string, task: QueuedTask, slotId: st
       throw new TaskboardError("CHAT_BUSY", "This executor no longer owns the launch.");
     }
     entries.push({ id: "queue:" + task.id, kind: "queue", owner: 0, task: task.id,
-      revision: task.revision, earlyLaunch: { cwd }, automaticContinuation });
+      revision: task.revision, earlyLaunch: { cwd }, ...origin });
   });
 }
 
@@ -290,7 +300,11 @@ export function runtimeEntries(project: string) {
 }
 
 export type DeferredExecutor = Pick<RuntimeEntry,
-  "continuation" | "quotaPaused" | "newThread" | "reviewReturn" | "earlyLaunch" | "restart" | "manualRetry"> & { revision: number };
+  "continuation" | "quotaPaused" | "newThread" | "reviewReturn" | "earlyLaunch" | "restart" | "manualRetry" | "manualStart"> & { revision: number };
+
+export function isManualExecutorRequest(entry: RuntimeEntry) {
+  return Boolean(entry.manualStart || entry.manualRetry);
+}
 
 type QueuedTask = Pick<Task, "id" | "revision" | "status" | "codexThreadId" | "reviewReturn">;
 
@@ -316,6 +330,17 @@ export function matchesQueuedExecutor(entry: RuntimeEntry, task: QueuedTask) {
   }
   return entry.revision === task.revision || (entry.linkedThread?.revision === task.revision &&
     entry.linkedThread.codexThreadId === task.codexThreadId);
+}
+
+export function markQueuedExecutorManual(project: string, task: QueuedTask, requestId: string) {
+  return runtimeTransaction(project, entries => {
+    const queued = entries.find(entry => entry.id === requestId && matchesQueuedExecutor(entry, task));
+    if (!queued) return false;
+    if (isManualExecutorRequest(queued)) return true;
+    if (entries.some(entry => entry.kind !== "queue" && taskWriterId(entry.task) === task.id)) return false;
+    queued.manualStart = true;
+    return true;
+  });
 }
 
 export function queueMissingExecutorContinuations(project: string, tasks: readonly Task[]) {
@@ -560,6 +585,7 @@ export function recordTurnRecoveryFailure(project: string, slotId: string | unde
 
 export function settleCrashedExecutorTurn(project: string, slotId: string | undefined, task: QueuedTask,
   reference: TurnReference | undefined, withoutExecution = false) {
+  // The caller has verified the turn in Codex, possibly using only the saved client ID.
   return runtimeTransaction(project, entries => {
     const entry = recoveryEntry(entries, slotId, task, reference);
     if (!entry) return false;
@@ -567,7 +593,7 @@ export function settleCrashedExecutorTurn(project: string, slotId: string | unde
       if (!entry.reviewReturn || !reference || reference.threadId !== task.codexThreadId) return false;
       if (entry.writeProbeRetry) delete entry.writeProbeRetry.failure;
     } else if (!entry.restart || (reference
-      ? entry.restart.threadId !== reference.threadId || !reference.turnId
+      ? entry.restart.threadId !== reference.threadId
       : !entry.automaticContinuation)) return false;
     delete entry.turnRequest;
     delete entry.turnDispatched;
@@ -608,19 +634,19 @@ export function registerRuntime(project: string, value: Omit<RuntimeEntry, "id" 
     return true;
   });
   if (!accepted) return;
-  const release = (restart: boolean | "quota" | "budget" = false, budgetPaused = false, turnSettled = false,
+  const release = (restart: ExecutorRequeueReason = false, budgetPaused = false, turnSettled = false,
     followUp?: ExecutorFollowUp) => runtimeTransaction(project, entries => {
     const index = entries.findIndex(entry => entry.id === id);
     if (index >= 0) {
       const [entry] = entries.splice(index, 1);
-      if (entry.kind === "slot" && entry.role === "executor") {
-        // Keep one receipt even if acquire and release happen between dispatcher passes.
+      if (entry.kind === "slot" && entry.role === "executor" && entry.turnRequest?.turnId) {
+        // An admission or recovery probe alone is not a completed executor run.
         const previous = entries.findIndex(candidate => candidate.kind === "executor-release");
         if (previous >= 0) entries.splice(previous, 1);
         entries.push({ id: "executor-release:" + entry.id, owner: 0, kind: "executor-release", releasedAt: Date.now() });
       }
-      const limit = typeof restart === "string" ? restart : undefined;
-      if (restart || followUp) queueRestart(entries, entry, limit, budgetPaused, turnSettled, followUp);
+      const reason = typeof restart === "string" ? restart : undefined;
+      if (restart || followUp) queueRestart(entries, entry, reason, budgetPaused, turnSettled, followUp);
     }
   });
   return Object.assign(release, { id, run: <T>(callback: () => T) => context.run(id, callback) });

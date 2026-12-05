@@ -1,6 +1,6 @@
 import { lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rm, rmdir, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 const scratchName = /^ai-taskboard-(?:chat|orchestrator)-[a-zA-Z0-9]{6}$/;
@@ -42,16 +42,18 @@ function ownerExited(pid: number) {
   return false;
 }
 
-async function removeRegistered(profile: string, directory: string, recovery: boolean) {
-  const name = basename(directory);
+async function removeRegistered(profile: string, name: string, requestedDirectory?: string) {
   if (!scratchName.test(name)) return;
   const receipt = join(records(profile), name);
   try {
     const info = await lstat(receipt);
     if (!info.isFile() || info.size > 4096) return;
     const { parent, id, pid } = JSON.parse(await readFile(receipt, "utf8"));
-    if (parent !== dirname(directory) || typeof id !== "string" ||
-        (recovery ? id.split("/")[1] === "0" || !ownerExited(pid) : pid !== process.pid)) return;
+    if (typeof parent !== "string" || !isAbsolute(parent) || typeof id !== "string" ||
+        (requestedDirectory === undefined
+          ? id.split("/")[1] === "0" || !ownerExited(pid) || await realpath(parent) !== parent
+          : parent !== dirname(requestedDirectory) || pid !== process.pid)) return;
+    const directory = join(parent, name);
     // A partial removal must keep its receipt. Recheck identity even after a sharing violation.
     for (let attempt = 0; ; attempt++) {
       const current = await identity(directory).catch(error => { if (!missing(error)) throw error; return null; });
@@ -69,19 +71,18 @@ async function removeRegistered(profile: string, directory: string, recovery: bo
 }
 
 export function removeAttachmentScratch(profile: string, directory: string) {
-  return removeRegistered(profile, directory, false);
+  return removeRegistered(profile, basename(directory), directory);
 }
 
-export async function recoverAttachmentScratch(profile: string, root = tmpdir()) {
+export async function recoverAttachmentScratch(profile: string) {
   const registry = records(profile);
   let entries;
   try { entries = await readdir(registry, { withFileTypes: true }); }
   catch (error) { if (missing(error)) return; throw error; }
-  const parent = await realpath(root);
   for (const entry of entries) {
     if (!entry.isFile() || !scratchName.test(entry.name)) continue;
     try {
-      await removeRegistered(profile, join(parent, entry.name), true);
+      await removeRegistered(profile, entry.name);
     } catch (error) {
       if (!missing(error)) console.warn("Attachment scratch recovery: %s (%s)", entry.name,
         (error as NodeJS.ErrnoException).code ?? (error as Error).name);

@@ -135,6 +135,12 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     window.pushBoard({ russian: true, restoring: true });
     void 0;
   `);
+  if (process.argv.includes("--task-card-busy")) {
+    const { checkTaskCardBusy } = await import("./check-task-card-busy.mjs");
+    await checkTaskCardBusy({ window, evaluate, check, capture, scratch, artifacts, keepArtifacts, root });
+    console.log(`Hidden task card busy checks passed: ${checks}`);
+    return;
+  }
   if (process.argv.includes("--tag-merge-only")) {
     await evaluate(`
       fixture.board.tags.push({ name: 'Интерфейс', color: '#217D79' });

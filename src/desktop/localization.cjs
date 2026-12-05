@@ -1,6 +1,7 @@
 (function (root) {
   const names = { en: "English", es: "Español", de: "Deutsch", ja: "日本語", fr: "Français", pt: "Português", ru: "Русский", it: "Italiano", nl: "Nederlands", pl: "Polski" };
   const catalogs = typeof module === "object" ? Object.fromEntries(Object.keys(names).map(id => [id, require("./locales/" + id + ".json")])) : {};
+  const formatters = new Map(Object.keys(names).map(id => [id, {}]));
   let locale = "en", preference = "system";
   let errorRules;
   function resolve(preferred = []) {
@@ -25,10 +26,17 @@
   function text(key, parameters = {}, language = locale) {
     let value = catalogs[language]?.[key] || catalogs.en?.[key];
     if (!value) throw new Error("Unknown application message: " + key);
-    if (typeof value === "object") value = value[new Intl.PluralRules(language).select(parameters.count)] || value.other;
+    const formats = formatters.get(language) ?? {};
+    if (typeof value === "object") {
+      const rules = formats.plurals ??= new Intl.PluralRules(language);
+      value = value[rules.select(parameters.count)] || value.other;
+    }
     return value.replace(/\{([a-zA-Z0-9_]+)\}/g, (_, name) => {
       if (!Object.hasOwn(parameters, name)) throw new Error("Missing message parameter: " + key + "." + name);
-      return typeof parameters[name] === "number" ? new Intl.NumberFormat(language).format(parameters[name]) : String(parameters[name]);
+      const parameter = parameters[name];
+      if (typeof parameter !== "number") return String(parameter);
+      const numbers = formats.numbers ??= new Intl.NumberFormat(language);
+      return numbers.format(parameter);
     });
   }
   function buildErrorRules() {

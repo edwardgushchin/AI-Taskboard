@@ -18,7 +18,7 @@ export function legacyDraftTurn(task: Task) {
   }
   const start = Date.parse(task.history[running].at);
   const end = Date.parse(task.history[failed].at);
-  const discussionThread = (task as Task & { discussionThread?: string }).discussionThread;
+  const { discussionThread } = task;
   const matches = new Map<string, { threadId: string; turnId: string; model: string; terminal: boolean }>();
   for (const report of task.tokenUsage?.reports ?? []) {
     if (report.role !== "discussion") continue;
