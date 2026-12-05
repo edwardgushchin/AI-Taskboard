@@ -942,6 +942,8 @@ function openSheet(kind, title) {
   byId("task-side").hidden = true;
   if (typeof title === "function") bindLocalized(byId("sheet-title"), "textContent", title);
   else byId("sheet-title").textContent = title;
+  byId("task-details-loading")?.remove();
+  byId("task-details-load-error")?.remove();
   byId("task-retry-load")?.remove();
   body.replaceChildren();
   byId("sheet-notice").hidden = true;
@@ -4155,7 +4157,7 @@ function draftComposer() {
   let movingQueue = false;
   let draggedJob;
   let dropRow;
-  const canMove = job => !job.goal && !job.steerNext && !job.steerPending &&
+  const canMove = job => !job.goal && !job.dispatching && !job.steerNext && !job.steerPending &&
     !job.retryAt && !job.editing && !job.sending && !job.inFlight && queued.includes(job);
   function clearQueueDrop() {
     dropRow?.removeAttribute("data-queue-drop");
@@ -4222,7 +4224,7 @@ function draftComposer() {
       for (const job of [...queued]) {
         if (job.id && !ids.has(job.id) && !job.sending && !job.editing) removeWork(job);
       }
-      for (const { id, draft, quotedReferences, goal, files, failed = false, inFlight, recovery, historyPending, retryAt,
+      for (const { id, draft, quotedReferences, goal, files, failed = false, inFlight, dispatching, recovery, historyPending, retryAt,
         steerPending, steerNext } of jobs) {
         if (active?.id === id) continue;
         const job = queued.find(job => job.id === id);
@@ -4230,14 +4232,17 @@ function draftComposer() {
           const submitted = files.map(file => file.link
             ? { ...file, size: file.link.size }
             : new File([file.bytes], file.name, { type: file.type }));
-          enqueue(id, draft, goal, submitted, failed, inFlight, quotedReferences, recovery, historyPending, retryAt,
-            steerPending, steerNext);
+          enqueue(id, draft, goal, submitted, quotedReferences, {
+            failed, inFlight, dispatching, recovery, historyPending, retryAt, steerPending, steerNext,
+          });
           continue;
         }
         const changedFlight = job.inFlight !== inFlight || job.steerPending !== steerPending || job.steerNext !== steerNext;
+        const changedDispatch = job.dispatching !== dispatching;
         const changedHistory = Boolean(job.historyPending) !== Boolean(historyPending);
         const changedRetry = job.retryAt !== retryAt;
         job.inFlight = inFlight;
+        job.dispatching = dispatching;
         job.steerPending = steerPending;
         job.steerNext = steerNext;
         job.historyPending = historyPending;
@@ -4248,7 +4253,7 @@ function draftComposer() {
             job.quotedReferences = quotedReferences;
             updateQueuedPreview(job);
           }
-          if (failed !== job.failed || changedFlight || changedHistory || changedRetry) {
+          if (failed !== job.failed || changedFlight || changedDispatch || changedHistory || changedRetry) {
             job.failed = failed;
             renderQueuedActions(job);
           }
@@ -4260,7 +4265,11 @@ function draftComposer() {
       const focused = document.activeElement;
       let row = queue.firstElementChild;
       for (const job of queued) {
-        if (!job.row) continue;
+        if (job.dispatching && !job.editing) {
+          if (row === job.row) row = row.nextElementSibling;
+          job.row.remove();
+          continue;
+        }
         if (row === job.row) row = row.nextElementSibling;
         else queue.insertBefore(job.row, row);
       }
@@ -4492,7 +4501,10 @@ function draftComposer() {
   editor.updateManagerBusy = busy => {
     if (disposed || managerBusy === busy) return;
     managerBusy = busy;
-    if (busy) return;
+    if (busy) {
+      if (queued.some(job => job.dispatching)) editor.refreshQueue();
+      return;
+    }
     if (queueRetryForBusy) {
       clearTimeout(queueRetry);
       queueRetry = undefined;
@@ -4510,7 +4522,8 @@ function draftComposer() {
     for (const job of queued) {
       if (!job.goal && !job.editing) renderQueuedActions(job);
     }
-    if (!waiting) sendNext();
+    if (queued.some(job => job.dispatching)) editor.refreshQueue();
+    else if (!waiting) sendNext();
   };
   editor.updateManagerWork = run => {
     if (disposed) return;
@@ -4599,6 +4612,9 @@ function draftComposer() {
     if (Number.isFinite(retryAt)) recoveryTimer = setTimeout(sendNext, retryAt - now);
     if (disposed || managerQuotaWaiting || queueRetry || managerBusy || active || startingDialogue ||
         sendingQueuedMessage || !next || next.editing || next.sending || next.inFlight) return;
+    startDialogue(next);
+  }
+  function startDialogue(next, pastedFiles) {
     const { request, goal, submitted } = next;
     next.sending = true;
     let turn;
@@ -4625,7 +4641,7 @@ function draftComposer() {
     let recoveryDeferred = false;
     void (async () => {
       void loadHistory()?.catch(() => {});
-      const pasted = await pasteFiles(submitted);
+      const pasted = pastedFiles ?? await pasteFiles(submitted);
       if (disposed) return;
       const result = await api.boardRequest(request, pasted, project, goal, false, next.id);
       if (disposed) return;
@@ -4633,8 +4649,9 @@ function draftComposer() {
         orderChanged = deferred = true;
         return;
       }
-      if (!result.ok && ["BOARD_REQUEST_IN_PROGRESS", "BOARD_CODEX_BUDGET", "PROVIDER_QUOTA"].includes(result.error.code)) {
+      if (!result.ok && ["BOARD_REQUEST_IN_PROGRESS", "BOARD_BUSY", "BOARD_CODEX_BUDGET", "PROVIDER_QUOTA"].includes(result.error.code)) {
         deferred = true;
+        next.waitForBudget = result.error.code === "BOARD_CODEX_BUDGET" || result.error.code === "PROVIDER_QUOTA";
         retryQueue(result.error.code === "BOARD_REQUEST_IN_PROGRESS");
         return;
       }
@@ -4685,7 +4702,7 @@ function draftComposer() {
             log.childElementCount - olderNodes.length - 2 > 120) {
           editor.invalidateHistory();
         }
-        if (recoveryDeferred) editor.refreshQueue();
+        if (recoveryDeferred || !turn) editor.refreshQueue();
         else sendNext();
         return;
       }
@@ -4696,7 +4713,7 @@ function draftComposer() {
         queue.insertBefore(next.row, followingRow?.parentNode === queue ? followingRow : null);
       }
       renderQueuedActions(next);
-      if (orderChanged || !deferred) editor.refreshQueue();
+      if (next.dispatching || orderChanged || !deferred) editor.refreshQueue();
       else sendNext();
     });
   }
@@ -4713,11 +4730,15 @@ function draftComposer() {
     const reviewModeQuestionId = questionId && canBrowseHistory() && managerMessageInView(lastReply, log.getBoundingClientRect())
       ? questionId : undefined;
     let id;
+    let pasted;
+    let direct;
     savingQueuedMessage = true;
     quoteDraft.sync();
     try {
-      await restoreQueue();
-      id = await queueStorage("add", undefined, text, goal, await pasteFiles(submitted), reviewModeQuestionId, quotedReferences);
+      pasted = await pasteFiles(submitted);
+      direct = !goal && !managerQuotaWaiting && !active && !startingDialogue &&
+        !sendingQueuedMessage && !movingQueue && !queued.some(job => !job.goal);
+      id = await queueStorage(direct ? "add-direct" : "add", undefined, text, goal, pasted, reviewModeQuestionId, quotedReferences);
     } catch (error) {
       if (!disposed) message(error.message);
       return;
@@ -4739,12 +4760,20 @@ function draftComposer() {
     dismissedMention = undefined;
     attachments.hidden = !files.length;
     if (goalMode === goal) setGoalMode(false);
-    if (active?.id !== id && !queued.some(job => job.id === id)) {
-      enqueue(id, text, goal, submitted, false, false, quotedReferences);
-    }
     openChat();
     showWork(goal);
-    sendNext();
+    if (active?.id !== id) {
+      const job = queued.find(job => job.id === id) ??
+        enqueue(id, text, goal, submitted, quotedReferences, { dispatching: direct });
+      // The main process checks the saved order and owns the dialogue lock.
+      if (direct && !active && !startingDialogue && !sendingQueuedMessage && !movingQueue &&
+          !job.inFlight && !job.editing && !job.sending) {
+        startDialogue(job, pasted);
+      } else if (direct) {
+        editor.refreshQueue();
+      }
+    }
+    if (!startingDialogue) sendNext();
     syncAction();
   });
   function updateQueuedPreview(job) {
@@ -4755,8 +4784,9 @@ function draftComposer() {
     job.preview.title = job.preview.textContent.slice(0, 180);
     if (job.handle) controlLabelForIcon(job.handle, () => t("ui.reorder_queued_message", { message: job.preview.title }));
   }
-  function enqueue(id, draft, goal, submitted, failed = false, inFlight = false, quotedReferences, recovery, historyPending, retryAt,
-    steerPending, steerNext) {
+  function enqueue(id, draft, goal, submitted, quotedReferences, {
+    failed = false, inFlight = false, recovery, historyPending, retryAt, steerPending, steerNext, dispatching = false,
+  }) {
     const messageFiles = (retryAt ? [] : submitted).map(file => {
       if (!previewSource(file)) return { name: file.name, size: file.size, link: file.link };
       const url = URL.createObjectURL(file);
@@ -4784,9 +4814,9 @@ function draftComposer() {
     if (messageFiles.length) row.title = messageFiles.map(file => file.name).join("\n");
     const status = element("div", undefined, "board-queued-status");
     row.append(status);
-    queue.append(row);
+    if (!dispatching) queue.append(row);
     const job = { id, row, preview, status, handle, draft, quotedReferences, goal, submitted, messageFiles,
-      failed, inFlight, recovery, historyPending, retryAt, steerPending, steerNext };
+      failed, inFlight, recovery, historyPending, retryAt, steerPending, steerNext, dispatching };
     queued.push(job);
     if (handle) {
       handle.addEventListener("dragstart", event => {
@@ -4807,6 +4837,7 @@ function draftComposer() {
     }
     updateQueuedPreview(job);
     renderQueuedActions(job);
+    return job;
   }
   function addFiles(pasted) {
     message("");
@@ -5103,60 +5134,75 @@ async function showBoardTask(board, id) {
   }
 }
 
-async function showTask(id, dialogue = false, source) {
+async function showTask(id, dialogue = false, source, retryStale = true) {
   const request = ++taskSheetRequest;
   const project = frame.project;
+  const isCurrentRequest = () => request === taskSheetRequest && project === frame.project && sheet.open && sheetKind === "task";
+  const activeAtRequest = frame.board?.tasks.find(card => card.id === id);
   const archivedAtRequest = frame.board?.archived?.find(card => card.id === id);
   const refresh = sheet.open && sheetKind === "task" && taskInSheet?.id === id;
-  let loading;
-  if (!refresh && !source) {
-    const preview = frame.board?.tasks.find(task => task.id === id) ??
-      frame.board?.archived?.find(task => task.id === id) ?? { id };
+  if (!refresh) {
+    const card = activeAtRequest ?? archivedAtRequest;
+    const preview = card && (!source?.task.createdAt || source.task.createdAt === card.createdAt) ? card : { id };
     taskInSheet = undefined;
     openTaskSheet(preview);
     taskBriefSections(preview);
-    loading = element("p", () => t("ui.loading_task_details_35f0b01e"), "muted");
-    loading.setAttribute("role", "status");
-    body.append(loading);
     body.scrollTop = 0;
   }
-  const result = await api.command("show", id).catch(error => ({ ok: false, error }));
-  if (request !== taskSheetRequest || project !== frame.project || (!source && !sheet.open)) return;
-  if (source && (!result.ok || (source.task.createdAt && result.data.createdAt !== source.task.createdAt))) {
-    if (sheet.open) sheet.close();
+  const oldRetry = byId("task-retry-load");
+  const close = byId("close-sheet");
+  if (oldRetry && document.activeElement === oldRetry) close.focus({ preventScroll: true });
+  oldRetry?.remove();
+  byId("task-details-load-error")?.remove();
+  byId("task-details-loading")?.remove();
+  const loading = element("span", () => t("ui.loading_task_details_35f0b01e"), "muted");
+  loading.id = "task-details-loading";
+  loading.setAttribute("role", "status");
+  close.before(loading);
+
+  let result;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    result = await api.command("show", id).catch(error => ({
+      ok: false, error: { code: "IO_ERROR", message: error.message ?? String(error) },
+    }));
+    if (!isCurrentRequest()) return;
+    if (result.ok || result.error.code !== "BOARD_BUSY") break;
+  }
+  loading.remove();
+  if (source && ((!result.ok && result.error.code === "TASK_NOT_FOUND") ||
+      (result.ok && source.task.createdAt && result.data.createdAt !== source.task.createdAt))) {
+    sheet.close();
     windowNotice(t("notifications.taskUnavailable", { id }), "AI Taskboard");
     return;
   }
-  if (!result.ok) {
-    notice(boardError(result.error));
-    if (loading) {
-      loading.replaceWith(button(() => t("ui.retry_loading_d44dbc69"), () => showTask(id, dialogue)));
-    } else if (!byId("task-retry-load")) {
-      const retry = button(() => t("ui.retry_loading_d44dbc69"), async () => {
-        if (retry.disabled) return;
-        retry.disabled = true;
-        try {
-          await showTask(id, dialogue);
-        } finally {
-          retry.disabled = false;
-        }
-      }, "quiet");
-      retry.id = "task-retry-load";
-      byId("close-sheet").before(retry);
+  if (result.ok) {
+    const task = result.data;
+    const current = frame.board?.tasks.find(card => card.id === id);
+    const archived = frame.board?.archived?.find(card => card.id === id);
+    const archiveChanged = archived && (
+      archived.updatedAt !== archivedAtRequest?.updatedAt ||
+      JSON.stringify(archived.tags) !== JSON.stringify(archivedAtRequest?.tags)
+    );
+    const activeChanged = current && (
+      current.createdAt !== task.createdAt || current.revision > task.revision ||
+      (current !== activeAtRequest && (current.historyLength ?? current.history?.length) > task.history.length)
+    );
+    if (activeChanged || archiveChanged || (refresh && task.revision < taskInSheet.revision)) {
+      if (retryStale) return showTask(id, dialogue, source, false);
+      result = { ok: false, error: { code: "REVISION_CONFLICT", message: "The task changed. Read it again before retrying." } };
     }
+  }
+  if (!result.ok) {
+    const error = element("div", () => [boardError(result.error), result.error.code].filter(Boolean).join(" · "), "notice");
+    error.id = "task-details-load-error";
+    error.setAttribute("role", "status");
+    byId("sheet-notice").after(error);
+    const retry = button(() => t("ui.retry_loading_d44dbc69"), () => showTask(id, dialogue, source), "quiet");
+    retry.id = "task-retry-load";
+    close.before(retry);
     return;
   }
   const task = result.data;
-  const current = frame.board?.tasks.find(card => card.id === id);
-  const archived = frame.board?.archived?.find(card => card.id === id);
-  const archiveChanged = archived && (
-    archived.updatedAt !== archivedAtRequest?.updatedAt ||
-    JSON.stringify(archived.tags) !== JSON.stringify(archivedAtRequest?.tags)
-  );
-  if ((current && current.createdAt === task.createdAt && current.revision > task.revision) || archiveChanged) {
-    return showTask(id, dialogue, source);
-  }
-  if (refresh && task.revision < taskInSheet.revision) return;
   const scroll = refresh ? body.scrollTop : 0;
   const previousMail = refresh ? byId("expert-team-mail") : undefined;
   const focusedMail = previousMail?.firstElementChild === document.activeElement;
@@ -7497,6 +7543,7 @@ function update(next) {
     const task = frame.board?.tasks.find(entry => entry.id === taskInSheet.id);
     const archived = frame.board?.archived.find(entry => entry.id === taskInSheet.id);
     const cleaned = taskInSheet.cleanupAvailable && frame.board?.cleanedTasks?.includes(taskInSheet.id);
+    if (byId("task-details-loading") || byId("task-details-load-error")) return;
     if (Boolean(byId("task-unconfirmed-launch")) !== showUnconfirmedLaunch(taskInSheet) ||
         Boolean(byId("acceptance-local-wait")) !== (task?.acceptanceWaitUnchanged === true) ||
         (task?.acceptanceWaitUnchanged === true && task.acceptanceWait?.fingerprint !== taskInSheet.acceptanceWait?.fingerprint) ||
@@ -7704,6 +7751,8 @@ sheet.addEventListener("close", () => {
     releaseLocalizedTree(body);
     body.replaceChildren();
   }
+  byId("task-details-loading")?.remove();
+  byId("task-details-load-error")?.remove();
   byId("task-retry-load")?.remove();
   taskSheetRequest++;
   sheetKind = "";

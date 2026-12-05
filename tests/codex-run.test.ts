@@ -112,29 +112,75 @@ test("Windows startup recovers verified executor scratch from the previous TEMP 
   skip: process.platform !== "win32", timeout: 90_000,
 }, async t => {
   const profile = realpathSync(mkdtempSync(join(tmpdir(), "taskboard-executor-root-change-")));
-  t.after(() => rm(profile, { recursive: true, force: true, maxRetries: 5 }));
-  const roots = [join(profile, "first-temp"), join(profile, "second-temp")];
-  for (const root of roots) mkdirSync(root);
+  t.after(async () => {
+    await rm(profile, { recursive: true, force: true, maxRetries: 5 });
+    assert.equal(existsSync(profile), false);
+  });
+  const first = join(profile, "first-temp");
+  const second = join(profile, "second-temp");
+  const third = join(profile, "third-temp");
+  const localTemp = join(profile, "Temp");
+  for (const root of [first, second, third, localTemp]) {
+    mkdirSync(root);
+  }
   const report = join(profile, "inventory.json");
-  const unowned = mkdtempSync(join(roots[0], "ai-taskboard-executor-temp-"));
+  const unowned = mkdtempSync(join(first, "ai-taskboard-executor-temp-"));
   writeFileSync(join(unowned, "sentinel"), "keep");
+  const outside = join(profile, "outside.txt");
+  writeFileSync(outside, "outside");
 
-  for (let cycle = 0; cycle < roots.length; cycle++) {
-    const previous = roots[cycle];
-    const current = roots[1 - cycle];
-    await recoverExecutorTempsOnStartup(report, [previous]);
-    const temp = await createExecutorTemp(previous);
-    const child = await temp.start(join(profile, "missing-codex.exe"), [], profile, process.env);
-    child.stdout.resume();
+  const source = new URL("../src/desktop/executor-temp.ts", import.meta.url).href;
+  function reopen(root: string) {
+    const startup = `
+      import { recoverExecutorTempsOnStartup } from ${JSON.stringify(source)};
+      await recoverExecutorTempsOnStartup(${JSON.stringify(report)});
+    `;
+    execFileSync(process.execPath, ["--input-type=module", "-e", startup], {
+      windowsHide: true,
+      timeout: 25_000,
+      env: { ...process.env, TEMP: root, TMP: root, LOCALAPPDATA: profile },
+    });
+    return JSON.parse(readFileSync(report, "utf8"));
+  }
+
+  assert.deepEqual(reopen(first).roots, [first, localTemp]);
+  const temp = await createExecutorTemp(first);
+  try {
+    const provider = `
+      console.log("ready");
+      setInterval(() => {}, 1000);
+    `;
+    const child = await temp.start(process.execPath, ["-e", provider], profile, process.env);
     child.stderr.resume();
-    assert.equal((await once(child, "close"))[0], 1);
-    assert.match(await temp.startupFailure() ?? "", /CreateProcess, Win32 error 2/);
-
-    await recoverExecutorTempsOnStartup(report, [current]);
-    assert.equal(existsSync(temp.path), false);
-    assert.equal(existsSync(temp.path + ".owner"), false);
-    assert.equal(existsSync(temp.path + ".stop"), false);
+    const closed = once(child, "close");
+    const exited = closed.then(() => {});
+    const ownedPaths = [temp.path, temp.path + ".owner", temp.path + ".stop"];
+    try {
+      const ready = await Promise.race([
+        once(child.stdout, "data", { signal: t.signal }).then(([data]) => String(data)),
+        closed.then(([code]) => {
+          throw new Error("Early fixture exit: " + code);
+        }),
+      ]);
+      assert.match(ready, /ready/);
+      const stillActive = reopen(second);
+      assert.deepEqual(stillActive.roots, [second, localTemp, first]);
+      assert.equal(stillActive.reasons[temp.path], "job-present");
+      assert.ok(ownedPaths.every(path => existsSync(path)));
+    } finally {
+      await temp.stop(child, exited);
+      await exited;
+    }
+    assert.ok(ownedPaths.every(path => existsSync(path)));
+    const recovered = reopen(third);
+    assert.deepEqual(recovered.roots, [third, localTemp, second, first]);
+    assert.deepEqual(recovered.removed, [temp.path]);
+    assert.ok(ownedPaths.every(path => !existsSync(path)));
+    assert.equal(recovered.reasons[unowned], "owner-missing");
     assert.equal(readFileSync(join(unowned, "sentinel"), "utf8"), "keep");
+    assert.equal(readFileSync(outside, "utf8"), "outside");
+  } finally {
+    await temp.cleanup();
   }
 });
 
@@ -1218,6 +1264,14 @@ async function codexLaunchFixture(t: TestContext) {
     '    fs.writeFileSync(capture + ".discovery-pending", "");',
     '  }',
     '  if (outcome === "wait:" + method) return;',
+    '  if (outcome === "wait-with-probe-file" && method === "command/exec") {',
+    '    const { join } = require("node:path");',
+    '    const [, , , name, root] = params.command;',
+    '    const directory = join(root, name);',
+    '    fs.mkdirSync(directory);',
+    '    fs.writeFileSync(join(directory, "probe"), "1");',
+    '    return;',
+    '  }',
     '  let result = {};',
     '  if (method === "command/exec" && params.command.at(-1).includes("TaskboardWindowStation")) {',
     '    result = { exitCode: 0, stdout: params.permissionProfile === ":danger-full-access" ? "0" : "5" };',
@@ -1539,8 +1593,8 @@ async function codexLaunchFixture(t: TestContext) {
     execution: { model: "test-model", effort: "high" },
   };
   const codexHome = join(folder, "codex-home");
-  const client = (outcome: string) => ({
-    path: process.execPath, args: [stub, capture, outcome], version: "test",
+  const client = (outcome: string, capturePath = capture) => ({
+    path: process.execPath, args: [stub, capturePath, outcome], version: "test",
     env: { ...process.env, CODEX_HOME: codexHome },
   });
   return { folder, worktree, git, capture, thread, task, client, skillCommand };
@@ -1555,17 +1609,26 @@ test("the executor startup deadline distinguishes preflight calls from an unconf
     if (ms === 60_000) expire = callback;
     return originalTimer(callback, ms, ...args);
   });
-  for (const [method, expectedCode] of [
+  for (const [method, expectedCode, requireCompletion] of [
     ["initialize", "CODEX_PREFLIGHT_TIMEOUT"],
     ["command/exec", "CODEX_PREFLIGHT_TIMEOUT"],
-    ["thread/start", "CODEX_START_TIMEOUT"],
+    ["config/read", "CODEX_PREFLIGHT_TIMEOUT"],
+    ["thread/start", "CODEX_PREFLIGHT_TIMEOUT"],
+    ["mcpServerStatus/list", "CODEX_PREFLIGHT_TIMEOUT"],
+    ["thread/turns/list", "CODEX_PREFLIGHT_TIMEOUT", false],
+    ["thread/turns/list", "CODEX_START_UNCONFIRMED", true],
     ["turn/start", "CODEX_START_UNCONFIRMED"],
-  ]) {
+  ] as const) {
     rmSync(capture, { force: true });
     expire = missingTimer;
     const controller = new AbortController();
     const launch = startCodexRun(client("wait:" + method), folder, worktree, task, undefined, undefined,
-      controller.signal, async () => ({ clientId: "request-1", recover: false, accepted: () => {} }));
+      controller.signal, async () => ({
+        clientId: "request-1",
+        recover: method === "thread/turns/list",
+        requireCompletion,
+        accepted: () => {},
+      }));
     const failure = launch.then(() => assert.fail("The provider is withholding its reply"), (error: NodeJS.ErrnoException) => error);
     try {
       await waitForFixture(() => {
@@ -1574,10 +1637,10 @@ test("the executor startup deadline distinguishes preflight calls from an unconf
       }, () => method);
       expire();
       const error = await failure;
-      assert.equal(error.code, expectedCode);
+      assert.equal(error.code, expectedCode, method);
       if (expectedCode === "CODEX_PREFLIGHT_TIMEOUT") {
         assert.match(error.message, /60 seconds/);
-        assert.ok(error.message.includes(method));
+        assert.match(error.message, new RegExp(method + " \\(\\d+ ms in this request\\)"));
       }
       const { requests, temp } = JSON.parse(readFileSync(capture, "utf8"));
       assert.equal(requests.filter((r: { method: string }) => r.method === "turn/start").length, method === "turn/start" ? 1 : 0);
@@ -1586,6 +1649,57 @@ test("the executor startup deadline distinguishes preflight calls from an unconf
       controller.abort();
       await failure;
     }
+  }
+});
+
+test("parallel executor startup deadlines report each pending RPC and release its process and probe files", async t => {
+  const { folder, worktree, task, client } = await codexLaunchFixture(t);
+  const originalTimer = setTimeout;
+  const deadlines: Array<() => void> = [];
+  t.mock.method(globalThis, "setTimeout", (callback: () => void, ms: number, ...args: unknown[]) => {
+    if (ms === 60_000) deadlines.push(callback);
+    return originalTimer(callback, ms, ...args);
+  });
+  const controller = new AbortController();
+  const initial = join(folder, "parallel-initialize.json");
+  const probing = join(folder, "parallel-probe.json");
+  const start = (outcome: string, capturePath: string) =>
+    startCodexRun(client(outcome, capturePath), folder, worktree, task, undefined, undefined, controller.signal)
+      .then(() => assert.fail("The provider is withholding its reply"), (error: NodeJS.ErrnoException) => error);
+  const results = [
+    start("wait:initialize", initial),
+    start("wait-with-probe-file", probing),
+  ];
+  try {
+    let probePath = "";
+    await waitForFixture(() => {
+      try {
+        const { requests } = JSON.parse(readFileSync(probing, "utf8"));
+        const request = requests.at(-1);
+        if (request?.method !== "command/exec") return false;
+        const [, , , name, root] = request.params.command;
+        probePath = join(root, name);
+        return existsSync(initial) && existsSync(join(probePath, "probe")) && deadlines.length === 2;
+      } catch {
+        return false;
+      }
+    }, () => "parallel initialize and command/exec");
+    for (const expire of deadlines) expire();
+    const failures = await Promise.all(results);
+    for (const [index, method] of ["initialize", "command/exec"].entries()) {
+      const error = failures[index];
+      assert.equal(error.code, "CODEX_PREFLIGHT_TIMEOUT");
+      assert.ok(error.message.includes(method));
+      assert.match(error.message, /\(\d+ ms in this request\)/);
+      t.diagnostic(error.message);
+      const { requests, temp } = JSON.parse(readFileSync([initial, probing][index], "utf8"));
+      assert.equal(requests.filter(({ method }: { method: string }) => method === "turn/start").length, 0);
+      if (process.platform === "win32") assert.equal(existsSync(temp), false);
+    }
+    assert.equal(existsSync(probePath), false);
+  } finally {
+    controller.abort();
+    await Promise.allSettled(results);
   }
 });
 
