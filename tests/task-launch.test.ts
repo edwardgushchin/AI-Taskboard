@@ -96,6 +96,7 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
     git: { target: "refs/heads/main", base: "a".repeat(40), branch: "refs/heads/ai-taskboard/T-0001", worktree: "worktree" } };
   const calls: { args: string[]; input: any }[] = [];
   const launched: any[] = [];
+  const sentTurns: string[] = [];
   const closeDialogs: { message: string; detail: string }[] = [];
   const automationErrors: string[] = [];
   const access = { full: false };
@@ -340,6 +341,7 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
       const threadId = outcome === "missing" ? nextThread : snapshot.codexThreadId ?? nextThread;
       await beforeTurn?.(threadId);
       if (failure) throw failure;
+      if (outcome !== "recovered") sentTurns.push(threadId);
       if (activity && (!snapshot.fullAccess || activity.type !== "autoApprovalReview")) onActivity(activity);
       return { threadId, recovered: outcome === "recovered",
         completion: completions[launchNumber - 1]!.promise,
@@ -357,7 +359,7 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
     });
   };
   return { runtime, task, registry, calls, launched, previousTurn, recovery, location, completion, retryCompletion, finalCompletion,
-    subscriptions, slots, savedSettings, access, closeDialogs, openBoard, setSlotLimits, faults, startupFailures, automationErrors };
+    subscriptions, slots, savedSettings, access, closeDialogs, openBoard, setSlotLimits, faults, startupFailures, automationErrors, sentTurns };
 }
 
 test("manual boards reject direct launches and stale recurring schedules", async () => {
@@ -1621,11 +1623,13 @@ test("restart advances when an interrupted operation does not acknowledge cancel
 test("a preflight timeout releases the slot and the dispatcher retries exactly once", async () => {
   const project = "project";
   const probe = "Codex write probe timed out after 15 seconds.";
-  for (const [method, afterLink, secondFails] of [
-    ["initialize", false, false],
-    ["command/exec", false, true],
-    ["mcpServerStatus/list", true, false],
-    ["mcpServerStatus/list", true, true],
+  const history = "Codex startup exceeded 60 seconds while waiting for thread/turns/list (3405 ms in this request).";
+  for (const [method, afterLink, secondFailure] of [
+    ["initialize", false, undefined],
+    ["command/exec", false, probe],
+    ["mcpServerStatus/list", true, undefined],
+    ["mcpServerStatus/list", true, probe],
+    ["mcpServerStatus/list", true, history],
   ] as const) {
     const first = "Codex startup exceeded 60 seconds while waiting for " + method + " (18001 ms in this request).";
     const f = fixture("started", undefined, true);
@@ -1633,7 +1637,12 @@ test("a preflight timeout releases the slot and the dispatcher retries exactly o
     f.subscriptions.set(project, { board: { project, tasks: [f.task], settings: { autoMode: false } },
       listeners: [], tabs: [], reviewerRuns: new Map() });
     f.startupFailures.push(Object.assign(new Error(first), { code: preflightTimeoutCode, afterLink }));
-    if (secondFails) f.startupFailures.push(Object.assign(new Error(probe), { code: writeProbeTimeoutCode }));
+    if (secondFailure) {
+      f.startupFailures.push(Object.assign(new Error(secondFailure), {
+        code: secondFailure === history ? preflightTimeoutCode : writeProbeTimeoutCode,
+        afterLink: secondFailure === history,
+      }));
+    }
     if (afterLink) {
       f.task.codexThreadId = undefined;
       assert.ok(f.task.git?.worktree);
@@ -1671,10 +1680,12 @@ test("a preflight timeout releases the slot and the dispatcher retries exactly o
     assert.deepEqual(f.automationErrors, []);
     assert.equal(f.launched.length, 2);
     assert.equal(f.launched[1].codexThreadId, afterLink ? nextThread : previousThread);
-    if (secondFails) {
+    if (secondFailure) {
       assert.equal(f.task.status, "blocked");
-      assert.equal(f.task.blocked?.reason, first + "\n" + probe);
+      assert.equal(f.task.blocked?.reason, first + "\n" + secondFailure);
+      assert.deepEqual(f.sentTurns, []);
     } else {
+      assert.deepEqual(f.sentTurns, [afterLink ? nextThread : previousThread]);
       assert.equal(f.runtime.activeAgents.size, 1);
       assert.equal(f.slots.entries(project).filter(row => row.kind === "slot").length, 1);
       f.task.status = "review";

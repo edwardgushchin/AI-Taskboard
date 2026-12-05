@@ -1552,19 +1552,26 @@ test("the executor startup deadline distinguishes preflight calls from an unconf
     if (ms === 60_000) expire = callback;
     return originalTimer(callback, ms, ...args);
   });
-  for (const [method, expectedCode] of [
+  for (const [method, expectedCode, requireCompletion] of [
     ["initialize", "CODEX_PREFLIGHT_TIMEOUT"],
     ["command/exec", "CODEX_PREFLIGHT_TIMEOUT"],
     ["config/read", "CODEX_PREFLIGHT_TIMEOUT"],
     ["thread/start", "CODEX_PREFLIGHT_TIMEOUT"],
     ["mcpServerStatus/list", "CODEX_PREFLIGHT_TIMEOUT"],
+    ["thread/turns/list", "CODEX_PREFLIGHT_TIMEOUT", false],
+    ["thread/turns/list", "CODEX_START_UNCONFIRMED", true],
     ["turn/start", "CODEX_START_UNCONFIRMED"],
-  ]) {
+  ] as const) {
     rmSync(capture, { force: true });
     expire = missingTimer;
     const controller = new AbortController();
     const launch = startCodexRun(client("wait:" + method), folder, worktree, task, undefined, undefined,
-      controller.signal, async () => ({ clientId: "request-1", recover: false, accepted: () => {} }));
+      controller.signal, async () => ({
+        clientId: "request-1",
+        recover: method === "thread/turns/list",
+        requireCompletion,
+        accepted: () => {},
+      }));
     const failure = launch.then(() => assert.fail("The provider is withholding its reply"), (error: NodeJS.ErrnoException) => error);
     try {
       await waitForFixture(() => {
@@ -1573,10 +1580,10 @@ test("the executor startup deadline distinguishes preflight calls from an unconf
       }, () => method);
       expire();
       const error = await failure;
-      assert.equal(error.code, expectedCode);
+      assert.equal(error.code, expectedCode, method);
       if (expectedCode === "CODEX_PREFLIGHT_TIMEOUT") {
         assert.match(error.message, /60 seconds/);
-        assert.ok(error.message.includes(method));
+        assert.match(error.message, new RegExp(method + " \\(\\d+ ms in this request\\)"));
       }
       const { requests, temp } = JSON.parse(readFileSync(capture, "utf8"));
       assert.equal(requests.filter((r: { method: string }) => r.method === "turn/start").length, method === "turn/start" ? 1 : 0);

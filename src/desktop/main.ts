@@ -8361,7 +8361,6 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       if (pending.threadId !== codexThreadId) {
         throw Object.assign(new Error("The queued start belongs to another Codex thread."), { code: "CODEX_START_UNCONFIRMED" });
       }
-      if (writeProbeRetry && !returnTask) recoveringThreadId = pending.threadId;
       confirmPreviousTurn ||= pending.requireTerminal === true;
       return {
         ...pending,
@@ -8382,7 +8381,12 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       if (!steeredReply || reply.index > steeredReply.index) steeredReply = reply;
       publishReply();
     }, earlyLaunch && !writeProbeRetry, recoveringWriteProbeTurn || recoveringReviewReturn,
-    turnRequest => rememberExecutorTurn(project, id, turnRequest)));
+    turnRequest => {
+      rememberExecutorTurn(project, id, turnRequest);
+      if (writeProbeRetry && !returnTask) {
+        recoveringThreadId = turnRequest.threadId;
+      }
+    }));
     const { threadId: codexThreadId, completion } = run;
     const directories = new Set<string>();
     let stopRequested = false;

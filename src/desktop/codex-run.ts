@@ -825,7 +825,10 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     stages.bind(rpc.request, threadId);
     if (onActivity) stages.listen(item => onActivity(item, false));
     tokens.track(threadId, started.model ?? started.thread.model ?? null, true);
-    const recovered = queued?.recover ? await findQueuedTurn(rpc.request, threadId, queued, recoverTurnWithoutProbe) : undefined;
+    const sentTurn = recoveringThreadId || queued?.turnId || queued?.requireCompletion || queued?.requireTerminal;
+    const recovered = queued?.recover
+      ? await findQueuedTurn(sentTurn ? rpc.request : request, threadId, queued, recoverTurnWithoutProbe)
+      : undefined;
     const missingTurn = (recoverTurnWithoutProbe || queued?.recover && queued.requireCompletion) && !recovered;
     const waitingForTerminal = queued?.requireTerminal && (!recovered || !Number.isFinite(recovered.completedAt) ||
       !["completed", "failed", "interrupted"].includes(recovered.status));
