@@ -8174,7 +8174,9 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       }
       if (pending.reviewReturnFailure) return current;
       confirmPreviousTurn = pending.confirmPreviousTurn === true || pending.turnDispatched === true;
-      if (!returnTask || confirmPreviousTurn) recoveringThreadId = pending.turnRequest?.threadId;
+      if (confirmPreviousTurn || (!returnTask && (!pending.writeProbeRetry || pending.turnDispatched !== false))) {
+        recoveringThreadId = pending.turnRequest?.threadId;
+      }
       restart = pending.restart;
       automaticContinuation = pending.automaticContinuation;
       manualRetry = pending.manualRetry;
@@ -8378,6 +8380,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
           (queued && ["INVALID_TRANSITION", "REVISION_CONFLICT"].includes(saved.error.code)) ? saved.error.code : "CODEX_LINK_FAILED",
       });
       linked = saved.data;
+      if (probeLaunch) probeLaunch.task = linked;
       currentRevisionAfterStart = linked.revision;
       if (created) rememberTaskCodexThread(project, id, codexThreadId);
       rememberExecutor(project, linked, cwd, continuation, undefined, automaticContinuation);
@@ -8387,7 +8390,6 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       if (pending.threadId !== codexThreadId) {
         throw Object.assign(new Error("The queued start belongs to another Codex thread."), { code: "CODEX_START_UNCONFIRMED" });
       }
-      if (writeProbeRetry && !returnTask) recoveringThreadId = pending.threadId;
       confirmPreviousTurn ||= pending.requireTerminal === true;
       return {
         ...pending,
@@ -8408,7 +8410,12 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       if (!steeredReply || reply.index > steeredReply.index) steeredReply = reply;
       publishReply();
     }, earlyLaunch && !writeProbeRetry, recoveringWriteProbeTurn || recoveringReviewReturn,
-    turnRequest => rememberExecutorTurn(project, id, turnRequest)));
+    turnRequest => {
+      rememberExecutorTurn(project, id, turnRequest);
+      if (writeProbeRetry && !returnTask) {
+        recoveringThreadId = turnRequest.threadId;
+      }
+    }));
     const { threadId: codexThreadId, completion } = run;
     const directories = new Set<string>();
     let stopRequested = false;
