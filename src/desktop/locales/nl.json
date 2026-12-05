@@ -684,6 +684,7 @@
   "ui.executor_turn_unconfirmed": "Codex heeft de uitkomst van de laatste beurt niet bevestigd.",
   "ui.executor_writer_busy": "Het opgeslagen Codex-gesprek is bezet.",
   "ui.executor_latest_turn_unconfirmed": "Codex heeft niet bevestigd dat de laatste beurt is afgelopen.",
+  "ui.executor_queued_request_missing": "Het verzoek uit de wachtrij is niet gevonden in de beurtgeschiedenis van Codex.",
   "ui.executor_stop_pending": "Stop aangevraagd. De taak moet nog worden geblokkeerd.",
   "ui.this_codex_chat_is_already_open_in_another_proce_9d6a0201": "Deze Codex-chat is al geopend in een ander proces. Het bestuur kon de agent niet starten.",
   "ui.reopen_the_current_task_before_retrying_d2ee7142": "Open de huidige taak opnieuw voordat u het opnieuw probeert.",

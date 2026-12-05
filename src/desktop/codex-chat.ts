@@ -579,7 +579,7 @@ export function replyToTask(
   reviewCard = false,
   closedCard = false,
   draft = false,
-  beforeStart?: () => void,
+  beforeStart?: (threadId: string) => void,
   discussionThread?: { id?: string; accepted: (threadId: string) => void },
   draftTurn?: DraftDiscussionTurn,
   readOnlyReplay = false,
@@ -945,6 +945,7 @@ type BoardMessage = { at?: string; id: string; sequence: number; actor: "manager
 export type BoardActivity = RunActivity & { taskChanges?: BoardChange[]; messages?: BoardMessage[]; messagesOnly?: boolean;
   completedAt?: string; statusTransition?: { task: string; status: string };
   reviewModeCardQuestion?: true;
+  reviewModeRequest?: string;
   generatedImage?: { file?: string };
   providerTurnId?: string;
   userMessage?: ReturnType<typeof boardMessage> & { at?: string } };
@@ -1364,7 +1365,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
   specialistDelegation?: boolean;
   stageReporter?: ReturnType<typeof phaseStageReporter>;
   observeProvider?: (message: RpcMessage, threadId: string) => void;
-  beforeStart?: () => void;
+  beforeStart?: (threadId: string) => void;
   sharedBoardTurn?: boolean;
   taskDiscussion?: boolean;
   discussionThread?: { id?: string; accepted: (threadId: string) => void };
@@ -1713,7 +1714,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
         if (skillAttempt) options.reviewSkill?.select(skillAttempt, false);
         const draftClientId = options.draftTurn && randomUUID();
         if (draftClientId) await options.draftTurn?.prepare(thread.id, draftClientId);
-        options.beforeStart?.();
+        options.beforeStart?.(thread.id);
         signal?.throwIfAborted();
         const response = await request<{ turn: NonNullable<TurnNotification["turn"]> }>("turn/start", {
           threadId: thread.id, effort,

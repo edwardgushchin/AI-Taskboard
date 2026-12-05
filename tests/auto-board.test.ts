@@ -95,7 +95,7 @@ function fixture(mode = "human") {
       return { ok: true, data: {} };
     },
     callCli: async (_: string, args: string[], input: any) => {
-      calls.push(args);
+      calls.push([...args]);
       const task = board.tasks.find((task: any) => task.id === args[1]);
       if (args[0] === "list") {
         if (listError) { const error = listError; listError = undefined; return fail(error); }
@@ -186,12 +186,38 @@ test("a busy board snapshot defers dispatch without reporting a review failure",
   f.add("T-0001");
   f.failList("BOARD_BUSY");
   await f.tick();
+  assert.deepEqual(f.calls, [["list", "--compact"]]);
   assert.deepEqual(f.errors, []);
-  assert.deepEqual(f.launches, []);
+  assert.deepEqual(f.launchRequests, []);
+
   await f.tick();
+  assert.deepEqual(f.launchRequests, ["T-0001"]);
   assert.deepEqual(f.launches, ["T-0001"]);
+  assert.deepEqual(f.errors, []);
+});
+
+test("a busy board snapshot defers automatic re-review until a fresh pass", async () => {
+  const f = fixture("reviewer");
+  f.add("T-0001", { status: "review", reviewApproved: true, approvalTarget: "old-target" });
+  f.failList("BOARD_BUSY");
+  await f.tick();
+  assert.deepEqual(f.calls, [["list", "--compact"]]);
+  assert.deepEqual(f.reviews, []);
+  assert.deepEqual(f.accepted, []);
+  assert.deepEqual(f.errors, []);
+
+  await f.tick();
+  assert.deepEqual(f.reviews, ["T-0001"]);
+  assert.deepEqual(f.errors, []);
+});
+
+test("a non-busy board snapshot failure is visible and prevents dispatch", async () => {
+  const f = fixture();
+  f.add("T-0001");
   f.failList("BOARD_CORRUPT");
   await f.tick();
+  assert.deepEqual(f.calls, [["list", "--compact"]]);
+  assert.deepEqual(f.launchRequests, []);
   assert.deepEqual(f.errors, ["BOARD_CORRUPT"]);
 });
 
@@ -261,7 +287,7 @@ test("review-return-launch-recovery requires evidence for the same request befor
   };
   const confirm = (turnId?: string) =>
     confirmExecutorTurn(request, { ...reference, turnId }, AbortSignal.timeout(2_000), () => {}, false, true);
-  await assert.rejects(confirm(), /has not confirmed the queued turn in history/);
+  await assert.rejects(confirm(), /The queued request was not found in the Codex turn history/);
   turns = [original];
   assert.equal(await confirm(), "active");
   assert.equal(await confirm(original.id), "active");
@@ -278,6 +304,23 @@ test("review-return-launch-recovery requires evidence for the same request befor
   assert.equal(await confirm(original.id), "without-execution");
   original.items.push({ type: "commandExecution", clientId: "" });
   assert.equal(await confirm(), "terminal");
+});
+
+test("executor recovery distinguishes an absent request from an unfinished newer turn", async () => {
+  const reference = { threadId: "thread", clientId: "queued-request" };
+  const foreign = {
+    id: "foreign-turn", status: "interrupted", completedAt: 42 as number | null,
+    items: [{ type: "userMessage", clientId: "another-request" }],
+  };
+  const request = async <T>(method: string) => {
+    if (method === "thread/read") return { thread: { id: reference.threadId } } as T;
+    assert.equal(method, "thread/turns/list");
+    return { data: [foreign] } as T;
+  };
+  const confirm = () => confirmExecutorTurn(request, reference, AbortSignal.timeout(2_000), () => {}, false);
+  await assert.rejects(confirm(), /The queued request was not found in the Codex turn history/);
+  foreign.completedAt = null;
+  await assert.rejects(confirm(), /has not confirmed the completion of a newer turn/);
 });
 
 test("a free executor slot goes to the eligible urgent card across ready and persisted starts", async () => {

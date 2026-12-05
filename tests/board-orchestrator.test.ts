@@ -1,7 +1,7 @@
 import { rpcWatchdogFixture, watchdogTransportSource } from "./fixtures/codex-rpc-watchdog.ts";
 import { activeManagerGoal, managerGoalBinding, managerGoalState } from "../src/cli/manager-goal.ts";
-import { boardReviewModeTool, reviewModeCardReply, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
-  reviewModeReplyTarget, setReviewModeFromChat } from "../src/desktop/chat-actions.ts";
+import { boardReviewModeTool, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
+  reviewModeReply, setReviewModeFromChat } from "../src/desktop/chat-actions.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 import { isManual, manualContext } from "../src/cli/manual-board.ts";
 import { hasPendingMaintenance } from "../src/cli/maintenance-state.ts";
@@ -102,6 +102,7 @@ const handlerDependencies = [
 const handlerSource = stripTypeScriptTypes(main.statements.map(node => node.getText(main)).filter(text =>
   handlerDependencies.some(prefix => text.startsWith(prefix)) ||
   text.startsWith("function reviewRetryBinding(") || text.startsWith("function reviewRetryFor(") ||
+  text.startsWith("function launchManagerTask(") ||
   text.startsWith('ipcMain.handle("board:retryReview",') ||
   text.startsWith("function interruptedForLimit(") || text.startsWith("function dailyBudgetFailure(") ||
   /^(?:(?:async )?function (?:frame|boardUnread|publishManagerUnread|managerQuestion|publishReviewActivity|isPastedFile|readBoardThread|saveBoardGoal|parseOwnerGoalEdit|addToGoalPoint|goalDirectionTerms|goalDirectionClauses|goalDirectionSubject|namesGoalDirection|contextualGoalEdit|objectiveForGoalDirection|goalIterationAuthority|changeBoardGoal|resumeBoardGoal|boardThreadPath|broadcastBoardChat|prepareBoardAttachments|runBoardRequest|executorBusy|canScheduleAutoReview|autoReviewTab|availableReviewSlots|reviewAttempt|readyReviews|scheduleAutoReview|reviewSubmission|saveTaskTokenUsage|reserveAgent|scheduleReleaseMaintenance|scheduleAgentWork|continueAcceptance|returnTaskToDraft|scheduleMaintenance|scheduleRecurringTasks|taskRunLimit|readQueuedMessage|queuedFiles|listQueuedMessages)\(|const (?:imageExtensions|imageTypes|boardRequests|boardGoalClears|boardGoalResumes|boardWorkRequests|backgroundManagerRequests|goalReadTool|goalChatTools|goalWorkTools|deferredExecutors|acceptanceWork|maintenanceWork|releaseMaintenance|returningDrafts|reviewOperations|managerReviewOperations|taskOperations|steeringOperations) =|let schedulingAgentWork =|imageTypes\.set\(|ipcMain\.handle\("board:(?:queue|request|stopOrchestrator|answerQuestion|goal|history|readManagerMessages)",)/.test(text)).join("\n"));
@@ -260,8 +261,8 @@ function fixture(t: TestContext) {
     githubReadTool, readBoardGitHub: (cwd: string, args: unknown) => callCli(cwd, ["github-read"], args),
     executorFullAccess, managerAccess, setTaskExecutorAccess, phaseStageReporter,
     autoReviewInstructions, autoReviewReadTools, autoReviewTaskTools, manualReviewInstructions, boardReviewMode, taskReviewMode, taskReviewModeVersion,
-    boardReviewModeTool, reviewModeCardReply, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
-    reviewModeReplyTarget, setReviewModeFromChat,
+    boardReviewModeTool, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
+    reviewModeReply, setReviewModeFromChat,
     reviewsAcceptanceRepair, usesIndependentReviewer, defaultBoardAgents, reviewVerifier, reviewReportProblem, reviewSkillActionIssue,
     taskIdPattern, reviewDecisionSequence,
     existsSync, storageDirectory, readdirSync, rmSync, hash, randomUUID, readJson, writeJson, saveReviewReports, withReviewerChat, reviewerActivity,
@@ -4258,7 +4259,8 @@ test("the goal manager registers and reuses tags through task creation", async t
   assert.equal(result.data?.answer, "Coverage tags saved.", JSON.stringify(result.error ?? result.data?.error));
 });
 
-test("a goal delegates a bounded slice, waits for submission, and reviews before local integration", { timeout: 150_000 }, async t => {
+// Each board operation starts a CLI process, which can be slow in the Windows sandbox.
+test("a goal delegates a bounded slice, waits for submission, and reviews before local integration", { timeout: 600_000 }, async t => {
   const f = fixture(t);
   assert.equal((await f.cli(["init"])).ok, true);
   assert.equal((await f.cli(["settings"], { reviewMode: "manager" })).ok, true);

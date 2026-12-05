@@ -180,7 +180,7 @@ export function locateBoard(path: string, initializing = false, initializeGit = 
   return { root, directory: join(root, ".tasks"), repository };
 }
 
-function acquireSqliteLock(lockPath: string, timeoutMs: 0 | 15_000) {
+function acquireSqliteLock(lockPath: string, timeoutMs: number) {
   requireRegular(lockPath);
   const lock = new DatabaseSync(lockPath);
   let closed = false;
@@ -208,7 +208,7 @@ function acquireSqliteLock(lockPath: string, timeoutMs: 0 | 15_000) {
   }
 }
 
-function withSqliteLock<T>(lockPath: string, timeoutMs: 0 | 15_000, callback: (lockWaitMs: number, release: () => void) => T): T {
+function withSqliteLock<T>(lockPath: string, timeoutMs: number, callback: (lockWaitMs: number, release: () => void) => T): T {
   const { waitMs, release } = acquireSqliteLock(lockPath, timeoutMs);
   let releaseAfterCallback = false;
   try {
@@ -224,7 +224,7 @@ function withSqliteLock<T>(lockPath: string, timeoutMs: 0 | 15_000, callback: (l
   }
 }
 
-export function withLock<T>(directoryPath: string, callback: (lockWaitMs: number) => T, timeoutMs: 0 | 15_000 = 15_000): T {
+export function withLock<T>(directoryPath: string, callback: (lockWaitMs: number) => T, timeoutMs = 15_000): T {
   return withSqliteLock(join(directoryPath, ".lock.sqlite"), timeoutMs, callback);
 }
 
@@ -800,7 +800,7 @@ export function readBoardSettings(location: BoardLocation): BoardIndex["settings
   return new BoardStore(location).index.settings;
 }
 
-export function onBoard<T>(location: BoardLocation, callback: (store: BoardStore, lockWaitMs: number) => T, timeoutMs: 0 | 15_000 = 15_000): T {
+export function onBoard<T>(location: BoardLocation, callback: (store: BoardStore, lockWaitMs: number) => T, timeoutMs = 15_000): T {
   requireBoard(location);
   return withLock(location.directory, lockWaitMs => {
     finishTestRecovery(location);

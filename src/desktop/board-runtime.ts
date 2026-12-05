@@ -341,6 +341,17 @@ export function matchesQueuedExecutor(entry: RuntimeEntry, task: QueuedTask) {
     entry.linkedThread.codexThreadId === task.codexThreadId);
 }
 
+export function markQueuedExecutorManual(project: string, task: QueuedTask, requestId: string) {
+  return runtimeTransaction(project, entries => {
+    const queued = entries.find(entry => entry.id === requestId && matchesQueuedExecutor(entry, task));
+    if (!queued) return false;
+    if (isManualExecutorRequest(queued)) return true;
+    if (entries.some(entry => entry.kind !== "queue" && taskWriterId(entry.task) === task.id)) return false;
+    queued.manualStart = true;
+    return true;
+  });
+}
+
 export function queueMissingExecutorContinuations(project: string, tasks: readonly Task[]) {
   return runtimeTransaction(project, entries => {
     const occupied = new Set(entries.map(entry => taskWriterId(entry.task)));
@@ -637,8 +648,8 @@ export function registerRuntime(project: string, value: Omit<RuntimeEntry, "id" 
     const index = entries.findIndex(entry => entry.id === id);
     if (index >= 0) {
       const [entry] = entries.splice(index, 1);
-      if (entry.kind === "slot" && entry.role === "executor") {
-        // Keep one receipt even if acquire and release happen between dispatcher passes.
+      if (entry.kind === "slot" && entry.role === "executor" && entry.turnRequest?.turnId) {
+        // An admission or recovery probe alone is not a completed executor run.
         const previous = entries.findIndex(candidate => candidate.kind === "executor-release");
         if (previous >= 0) entries.splice(previous, 1);
         entries.push({ id: "executor-release:" + entry.id, owner: 0, kind: "executor-release", releasedAt: Date.now() });

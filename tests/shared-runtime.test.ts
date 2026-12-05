@@ -69,7 +69,7 @@ test("comments and priority changes retain saved manual executor requests", t =>
 
   const codexThreadId = "01234567-1234-5678-1234-123456789012";
   const linked = taskCommand(["update", id], { codexThreadId });
-  taskCommand(["start", id], { actor: "user", queueExecutor: true, revision: linked.revision });
+  taskCommand(["start", id], { actor: "manager", queueExecutor: true, revision: linked.revision });
   const pending = queued();
   assert.ok(pending && matchesQueuedExecutor(pending, linked));
   const promoted = taskCommand(["update", id], { revision: linked.revision, priority: "urgent" });
@@ -204,6 +204,7 @@ test("unconfirmed recovery backs off, releases the executor slot and rechecks ne
   const pending = () => runtimeEntries(project).find(entry => entry.kind === "queue" && entry.task === task.id)!;
   let now = 0;
   for (const pause of [15000, 60000, 300000, undefined]) {
+    const previousRelease = runtimeEntries(project).find(entry => entry.kind === "executor-release");
     assert.equal(turnRecoveryDue(pending(), now), true);
     const release = slots.acquire(project, "executor", undefined, task.id, task.revision)!;
     try {
@@ -216,9 +217,12 @@ test("unconfirmed recovery backs off, releases the executor slot and rechecks ne
     } finally {
       release();
     }
+    assert.deepEqual(runtimeEntries(project).find(entry => entry.kind === "executor-release"), previousRelease);
     const other = slots.acquire(project, "executor", undefined, "T-0002");
     assert.ok(other);
+    other.run(() => rememberExecutorTurn(project, "T-0002", { threadId, clientId: "other-request", turnId: "other-turn" }));
     other();
+    assert.equal(runtimeEntries(project).find(entry => entry.kind === "executor-release")?.id, "executor-release:" + other.id);
     now += pause ?? 0;
   }
   assert.equal(turnRecoveryExhausted(pending()), true);
@@ -346,7 +350,7 @@ test("blocked executor retry uses the saved directory and checks authorization a
   const codexThreadId = "01234567-1234-5678-1234-123456789012";
   command(["update", id], { codexThreadId });
   const start = ["start", id, "--compact"];
-  const retry = { actor: "user", queueExecutor: true, retryExecutor: true };
+  const retry = { actor: "manager", queueExecutor: true, retryExecutor: true };
   const block = { reason: "Original executor error", condition: "Fix the cause and retry" };
   const queue = () => runtimeEntries(project).filter(entry => entry.kind === "queue" && entry.task === id);
 
@@ -399,6 +403,36 @@ test("blocked executor retry uses the saved directory and checks authorization a
   assert.deepEqual(resumed.expertStageStatus.work[0].run.outputs, { evidence: "One completed action" });
   forgetExecutor(project, id);
   command(start, { actor: "agent", queuedExecutor: true, revision: edited.revision }, "INVALID_TRANSITION");
+
+  const automatic = {
+    id: "automatic-checkpoint", owner: 0, kind: "queue" as const, task: id, revision: resumed.revision,
+    restart: { cwd: project, threadId: codexThreadId }, automaticContinuation: true as const,
+    continuation: { afterDisconnect: true }, confirmPreviousTurn: true as const,
+    turnRecovery: { attempts: 2, notBefore: Date.now() + 15_000 },
+  };
+  runtimeTransaction(project, entries => {
+    entries.push(automatic);
+  });
+  const manualStart = { actor: "manager", queueExecutor: true, revision: resumed.revision };
+  command(start, { ...manualStart, revision: resumed.revision - 1 }, "REVISION_CONFLICT");
+  setDependencies([dependency.id]);
+  command(start, manualStart, "DEPENDENCIES_INCOMPLETE");
+  assert.deepEqual(queue(), [automatic]);
+  setDependencies([]);
+
+  const slots = createAgentSlots(true);
+  const occupied = slots.acquire(project, "executor", undefined, id, resumed.revision);
+  assert.ok(occupied);
+  try {
+    command(start, manualStart, "CHAT_BUSY");
+    assert.deepEqual(queue(), [automatic]);
+  } finally {
+    occupied();
+  }
+  command(start, manualStart);
+  assert.deepEqual(queue(), [{ ...automatic, manualStart: true }]);
+  command(start, manualStart);
+  assert.deepEqual(queue(), [{ ...automatic, manualStart: true }]);
 });
 
 test("write probe retry persists its delay and respects shared slots and cancellation", t => {

@@ -136,7 +136,7 @@ const actions = {
     properties: { ...taskReference, reason, condition: reason }, required: ["id", "revision", "reason", "condition"] },
   task_unblock: { description: "Remove a resolved blocker, or replace a blocker that only needs another card to be accepted with task dependencies. Restore a draft or return the task to ready without starting work. If supplied, dependencies replaces the full list.",
     properties: { ...taskReference, reason, dependencies: managerTaskFields.dependencies }, required: ["id", "revision", "reason"] },
-  task_start: { description: "Start or resume an executor. For 'no rollout found for thread id', pass only id and revision to recover in the same worktree. For an active writer, read the revision with task_show and pass newThread: true. The board checks the previous turn before switching chats. For a conflicting Git submission in review, pass resolveConflicts: true with its current revision to reopen the same card and worktree for repair and resubmission using a reviewer slot and its provider/model/effort. A persisted user acceptanceRepair stays in review for the existing manager context using shared reviewer capacity. Do not reopen it, launch another context or repeat acceptance. Returns as soon as the run starts.",
+  task_start: { description: "Start or resume an executor. If its slot is occupied, the board saves the request and returns queued: true. The same queue handles blocked tasks with retryExecutor permission. For 'no rollout found for thread id', pass only id and revision to recover in the same worktree. For an active writer, read the revision with task_show and pass newThread: true. The board checks the previous turn before switching chats. For a conflicting Git submission in review, pass resolveConflicts: true with its current revision to reopen the same card and worktree for repair and resubmission using a reviewer slot and its provider/model/effort. A persisted user acceptanceRepair stays in review for the existing manager context using shared reviewer capacity. Do not reopen it, launch another context or repeat acceptance.",
     properties: { ...taskReference, newThread: { type: "boolean" }, resolveConflicts: { type: "boolean" } }, required: ["id", "revision"] },
   task_start_batch: { description: "Start several approved, independent tasks concurrently in separate executor chats. Check dependencies and overlapping work before selecting the batch. Returns each launch outcome.",
     properties: { tasks: { type: "array", minItems: 1, items: { type: "object", properties: taskReference,
@@ -397,7 +397,7 @@ function validReviewReport(value: unknown, criteriaCount: number): value is Revi
   return reviewReportProblem(value, criteriaCount) === undefined;
 }
 type TaskActionResult = TaskLink & Pick<Task, "git" | "acceptanceWait"> & {
-  acceptedTreeMatchesSubmission?: boolean; localChangesWarning?: unknown;
+  acceptedTreeMatchesSubmission?: boolean; localChangesWarning?: unknown; queued?: true;
 };
 type Inbox = ReturnType<typeof managerInbox>;
 type TaskSnapshot = { tasks: Task[]; managerInbox?: Inbox };
@@ -488,7 +488,7 @@ async function waitForTasks(project: string, ids: string[], reviewIds: string[],
 export function boardActions(project: string, attachments: { path: string; name: string; link?: import("../cli/attachment-links.ts").FileLink }[],
   changes: BoardChange[], signal: AbortSignal, startTask: (id: string, revision: number, options?: {
     reason?: string; targetHead?: string | null; reviewMode?: ReviewMode; reviewModeVersion?: number; newThread?: boolean; resolveConflicts?: boolean;
-  }) => Promise<CliReply<TaskLink>>,
+  }) => Promise<CliReply<TaskLink & { queued?: true }>>,
   activeGoal: () => { threadId: string; id?: string; objective: string; signal: AbortSignal } | undefined,
   isTaskRunning: (id: string) => boolean, observe: ObserveTasks, notifyExecutor: (id: string, sequence: number) => Promise<boolean>,
   deliveredMessages: Set<string> | undefined, waitInterrupt: () => AbortSignal,
@@ -631,6 +631,7 @@ export function boardActions(project: string, attachments: { path: string; name:
           if (!result.ok) return { id, ...result };
           const { title, status, revision: current } = result.data;
           const data = { id, title, status, revision: current,
+            ...(result.data.queued ? { queued: true } : {}),
             ...("expertPlanPending" in result.data && result.data.expertPlanPending ? { expertPlanPending: true } : {}) };
           changes.push({ ...data, action: "start" });
           return { ok: true, data };
@@ -1002,6 +1003,7 @@ export function boardActions(project: string, attachments: { path: string; name:
     const { id: taskId, title, status, revision } = result.data;
     if (status !== "review" || reviewSnapshots.get(taskId)?.revision !== revision) reviewSnapshots.delete(taskId);
     const data = { id: taskId, title, status, revision,
+      ...(action === "task_start" && result.data.queued ? { queued: true } : {}),
       ...("expertPlanPending" in result.data && result.data.expertPlanPending ? { expertPlanPending: true } : {}) };
     if (action !== "task_accept" || status !== "review" || !result.data.acceptanceWait) {
       changes.push({ ...data, action: action.slice("task_".length) });
