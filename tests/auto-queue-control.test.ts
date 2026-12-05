@@ -59,9 +59,23 @@ test("queue controls persist, reject stale edits and gate an automatic start und
   assert.deepEqual(cli(["auto-queue"]).data.held, [task.id]);
   assert.deepEqual(pending(), request);
   assert.equal(cli(["show", task.id]).data.history.at(-1).text, reason);
+  const dispatch = {
+    revision: returned.data.revision, actor: "agent", queuedExecutor: true, autoQueueRevision: 5, launchDetails: true,
+  };
+  const startReturn = ["start", task.id, "--compact"];
+  assert.equal(cli(startReturn, dispatch).error.code, "AUTO_QUEUE_PAUSED");
+  const explicit = cli(["start", task.id], {
+    revision: returned.data.revision, actor: "manager", queueExecutor: true,
+  });
+  assert.equal(explicit.ok, true, explicit.error?.message);
+  assert.deepEqual(pending(), { ...request, manualStart: true });
+  const delivered = cli(startReturn, dispatch);
+  assert.equal(delivered.ok, true, delivered.error?.message);
+  assert.equal(delivered.data.task.feedback, reason);
+  assert.deepEqual(cli(["auto-queue"]).data.held, [task.id]);
   assert.equal(cli(["auto-queue"], { revision: 5, release: [task.id] }).ok, true);
   assert.deepEqual(cli(["auto-queue"]).data.held, []);
-  assert.deepEqual(pending(), request);
+  assert.deepEqual(pending(), { ...request, manualStart: true });
 
   const manual = cli(["create"], plannedDraft({ title: "Manual start and resume", criteria: ["Done"] })).data;
   confirmFixtureDraft(project, manual.id);

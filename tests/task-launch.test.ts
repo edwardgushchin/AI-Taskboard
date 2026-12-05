@@ -1018,6 +1018,98 @@ test("manager task_start makes an existing automatic request explicit without re
   }
 });
 
+test("manager task_start preserves review feedback and explicitly resumes a queued review return", async t => {
+  for (const restriction of ["pause", "hold"] as const) {
+    await t.test(restriction, async () => {
+      const project = "project";
+      const first = fixture("started", undefined, true);
+      const { task } = first;
+      const boardDirectory = first.location(project);
+      execFileSync("git", ["init", "-q", boardDirectory], { windowsHide: true });
+      const settings = { autoMode: true, autoQueue: {
+        revision: 1, paused: restriction === "pause", order: [], held: restriction === "hold" ? [task.id] : [],
+      } };
+      first.openBoard(settings);
+      first.setSlotLimits({ executor: 1, reviewer: 1 });
+      const occupied = first.slots.acquire(project, "executor");
+      assert.ok(occupied);
+      const feedback = "Carry the saved review feedback into the next turn.";
+      const pending = () => first.slots.entries(project).filter(entry => matchesQueuedExecutor(entry, task));
+      try {
+        const returned = await first.runtime.launchTask(project, task.id, {
+          input: { revision: task.revision, reason: feedback, actor: "manager" },
+        });
+        assert.equal(returned.ok, true);
+        const reference = { threadId: previousThread, clientId: "saved-return" };
+        if (restriction === "hold") {
+          runtimeTransaction(boardDirectory, entries => {
+            const saved = entries.find(entry => matchesQueuedExecutor(entry, task));
+            assert.ok(saved);
+            saved.turnRequest = reference;
+            saved.turnDispatched = true;
+            saved.confirmPreviousTurn = true;
+            saved.turnRecovery = { attempts: 0, notBefore: 0 };
+          });
+        }
+        const before = pending();
+        assert.equal(before.length, 1);
+        assert.equal(before[0].reviewReturn, true);
+        const signal = new AbortController().signal;
+        const act = boardActions(boardDirectory, [], [], signal,
+          (id, revision, options) => first.runtime.launchManagerTask(project, id, revision, options?.newThread, options?.resolveConflicts),
+          () => undefined, () => false, () => () => {}, async () => false, undefined, () => signal);
+        const start = () => act("task_start", { id: task.id, revision: task.revision });
+        const receipt = await start();
+        assert.deepEqual(receipt, { ok: true, data: {
+          id: task.id, title: task.title, status: "in_progress", revision: task.revision, queued: true,
+        } });
+        const explicit = [{ ...before[0], manualStart: true }];
+        assert.deepEqual(await start(), receipt);
+        assert.deepEqual(pending(), explicit);
+        assert.equal(first.launched.length, 0);
+        first.subscriptions.clear();
+
+        const reopened = fixture("started", undefined, true, first);
+        reopened.openBoard(settings);
+        assert.deepEqual(reopened.slots.entries(project).filter(entry => matchesQueuedExecutor(entry, task)), explicit);
+        if (restriction === "hold") {
+          reopened.recovery.reason = "The previous return has no confirmed outcome.";
+        }
+        occupied();
+        reopened.runtime.scheduleAgentWork();
+        if (restriction === "hold") {
+          await waitFor(() => pending()[0]?.turnRecovery?.reason === reopened.recovery.reason &&
+            reopened.runtime.projectOperations.size === 0, "the return still waits for history");
+          assert.equal(reopened.launched.length, 0);
+          assert.deepEqual(pending()[0].turnRequest, reference);
+          reopened.recovery.reason = "";
+          reopened.recovery.verdict = "without-execution";
+          runtimeTransaction(boardDirectory, entries => {
+            const saved = entries.find(entry => matchesQueuedExecutor(entry, task));
+            assert.ok(saved?.turnRecovery);
+            saved.turnRecovery.notBefore = 0;
+          });
+          reopened.runtime.scheduleAgentWork();
+        }
+        await waitFor(() => reopened.launched.length === 1, "one delivery of the saved review return");
+        const [launch] = reopened.launched;
+        assert.equal(launch.feedback, feedback);
+        assert.equal(launch.codexThreadId, previousThread);
+        assert.equal(launch.git.worktree, "worktree");
+        task.status = "review";
+        reopened.completion.resolve(undefined);
+        await waitFor(() => reopened.runtime.projectOperations.size === 0, "the return released its slot");
+        assert.equal(first.launched.length, 0);
+        assert.equal(reopened.launched.length, 1);
+        assert.equal(pending().length, 0);
+        assert.ok(reopened.slots.entries(project).every(entry => entry.kind !== "slot"));
+      } finally {
+        occupied();
+      }
+    });
+  }
+});
+
 test("an approved snapshot skips the redundant card read while the CLI checks the launch revision", async () => {
   const f = fixture("started");
   f.task.status = "ready";

@@ -1619,7 +1619,7 @@ function startTask(location: BoardLocation, id: string, input: Record<string, un
         ? runtimeEntries(location.root).find(entry => matchesQueuedExecutor(entry, task)) : undefined;
       if (input.queueExecutor === true && queued && (!retry || queued.manualRetry)) {
         if (!retry) requireRevision(task, input.revision);
-        if (!queued.reviewReturn && !isManualExecutorRequest(queued)) {
+        if (!isManualExecutorRequest(queued)) {
           const dependencies = unfinishedDependencies(task, id => dependencyStatus(store, id));
           if (dependencies.length) {
             throw new TaskboardError("DEPENDENCIES_INCOMPLETE", "Complete the task dependencies before starting.", { dependencies });
@@ -1641,7 +1641,7 @@ function startTask(location: BoardLocation, id: string, input: Record<string, un
         }
       }
       checkAutomaticStart(store, task);
-      if (queued?.reviewReturn && input.autoMode !== true && input.autoQueueRevision !== undefined) {
+      if (queued?.reviewReturn && !isManualExecutorRequest(queued) && input.autoMode !== true && input.autoQueueRevision !== undefined) {
         requireAutoQueue(store.index.settings, id, input.autoQueueRevision);
       }
       if ((input.scheduled === true || input.autoMode === true) && task.schedule?.paused) {
