@@ -3372,9 +3372,10 @@ test("dialogue verifies overload on an accepted turn before recovering without a
   const start = Date.now();
   f.setClock(start);
   const { data: id } = await f.queue("add", undefined, text, false, attachments, undefined, quote);
+  const comment = { id: draft.data.id, revision: draft.data.revision, text: "Evidence already recorded." };
   const accepted = await f.run(text, async (act, _prompt, _images, _thread, _context, _waiting, _signal, session) => {
     session!.acceptTurn!(f.dialogueId, "overloaded");
-    const result = await act("task_comment", { id: draft.data.id, text: "Evidence already recorded." });
+    const result = await act("task_comment", comment);
     assert.equal(result.ok, true, JSON.stringify(result));
     throw new CodexResponseTimeout();
   }, [], false, id);
@@ -3394,7 +3395,7 @@ test("dialogue verifies overload on an accepted turn before recovering without a
   f.setClock(due);
   const done = await f.run(text, async (act, _prompt, images) => {
     assert.equal(images.length, 1);
-    const duplicate = await act("task_comment", { id: draft.data.id, text: "Evidence already recorded." });
+    const duplicate = await act("task_comment", comment);
     assert.equal(duplicate.error?.code, "RECOVERY_READ_ONLY");
     return { text: "Evidence was recorded." };
   }, [], false, queued.id);

@@ -6869,8 +6869,13 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
           const canRecover = !saved.turn || !evidence.reviewTeam?.skills?.length ||
             (attempt && typeof saved.threadId === "string" && attempt.agentId === saved.threadId &&
               typeof attempt.sessionId === "string" && attempt.sessionId.length > 0);
-          if (canRecover && (saved.binding === binding || (retry?.reconcile && saved.binding === manualBinding))) {
-            checkpoint = saved;
+          if (saved.binding === binding || (retry?.reconcile && saved.binding === manualBinding)) {
+            if (canRecover) {
+              checkpoint = saved;
+            } else if (retry?.reconcile) {
+              throw Object.assign(new Error("The saved reviewer turn has no matching skill attempt."),
+                { code: "CODEX_START_UNCONFIRMED" });
+            }
           }
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
