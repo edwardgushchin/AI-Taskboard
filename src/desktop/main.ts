@@ -157,6 +157,7 @@ interface WindowState {
 
 interface BoardWatch {
   goalRecovery?: { key: string; controller: AbortController; retryAt: number };
+  dispatchedGoalInterruption?: string;
   unavailable?: boolean;
   maintenanceError?: string;
   managerUsageMtime?: number;
@@ -3844,6 +3845,11 @@ type QueuedBoardMessage = {
 };
 
 const managerRecoveryDelays = [2000, 4000, 8000];
+const managerRecoveryRecheckMs = 60_000;
+
+function managerRecoveryStoppedReason() {
+  return t("ui.reply_stopped_c7fee9e0") + "\n" + t("ui.manager_recovery_stopped_risk");
+}
 
 function readQueuedMessage(path: string) {
   try { return readJson(path) as QueuedBoardMessage; }
@@ -3863,15 +3869,17 @@ function listQueuedMessages(directory: string) {
   return readdirSync(directory).filter(name => name.endsWith(".json")).flatMap(name => {
     const job = readQueuedMessage(join(directory, name));
     return job ? [job] : [];
-  }).sort((left, right) => Number(Boolean(right.steerNext)) - Number(Boolean(left.steerNext)) ||
-    Number(Boolean(right.recoveryWait)) - Number(Boolean(left.recoveryWait)) ||
+  }).sort((left, right) => Number(Boolean(right.recoveryWait)) - Number(Boolean(left.recoveryWait)) ||
+    Number(Boolean(right.steerNext)) - Number(Boolean(left.steerNext)) ||
     (order.get(left.id) ?? order.size) - (order.get(right.id) ?? order.size) ||
     left.created - right.created || left.id.localeCompare(right.id));
 }
 
 function nextQueuedDialogue(jobs: QueuedBoardMessage[], now: number) {
   if (jobs.some(job => job.steerPending)) return;
-  return jobs.find(job => !job.goal && !job.failed && (job.recoveryWait?.retryAt ?? job.providerWait?.retryAt ?? 0) <= now);
+  const next = jobs.find(job => !job.goal && !job.failed);
+  if ((next?.recoveryWait?.retryAt ?? next?.providerWait?.retryAt ?? 0) > now) return;
+  return next;
 }
 
 function reconcileQueuedSteering(project: string, directory: string, jobs: QueuedBoardMessage[]) {
@@ -3984,7 +3992,7 @@ ipcMain.handle("board:queue", async (event, project: string, action: unknown, id
         }
         if (action === "remove") {
           if (job.recoveryWait && job.recovery) {
-            stopManagerRecovery(project, job.recovery, t("ui.reply_stopped_c7fee9e0"));
+            stopManagerRecovery(project, job.recovery, managerRecoveryStoppedReason());
           }
           rmSync(path, { force: true });
           if (job.recoveryWait) broadcastBoardChat(project, "orchestrator-history");
@@ -4353,7 +4361,9 @@ function reconcileGoalTurn(watch: BoardWatch, saved: NonNullable<ReturnType<type
   void (async () => {
     const work = await backgroundGoalWorkTurn(project);
     if (signal.aborted || !work || work.goalId !== (saved.goalId ?? saved.id) || work.threadId !== saved.id ||
-        (saved.resumeRunId && work.runId !== saved.resumeRunId)) return;
+        work.turnId === watch.dispatchedGoalInterruption) return;
+    // The dispatch ID can outlive an attempt that never made it into local history.
+    // Require the provider's latest turn to match the latest recorded goal work.
     const turn = await readLastTaskTurn(app.getPath("userData"), project, saved.id, signal);
     // A separate App Server can reconstruct a live turn as interrupted with no completion time.
     if (signal.aborted || turn?.id !== work.turnId || turn.status !== "interrupted" || !Number.isFinite(turn.completedAt)) return;
@@ -4556,7 +4566,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         if (ownerDialogueUnblocks(pending.draft).length) return "unsupported";
         const jobs = listQueuedMessages(dirname(queuedPath));
         if (writer?.steeringMessageId || entries.some(entry => entry.task === context && entry.queuedMessageId === messageId) ||
-            jobs.some(job => job.steerPending)) return "waiting";
+            jobs.some(job => job.steerPending || job.recoveryWait)) return "waiting";
         if (jobs.some(job => job.steerNext && !job.failed)) return "scheduled";
         if (pending.recovery || pending.acceptedHistory) throw new Error(t("ui.manager_recovery_action"));
         if (!current?.sendNow) {
@@ -4704,7 +4714,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         if (!pending.goal && nextQueuedDialogue(jobs ?? listQueuedMessages(directory), now)?.id !== pending.id) {
           return "changed";
         }
-        if ((pending.recoveryWait?.retryAt ?? pending.providerWait?.retryAt ?? 0) > Date.now()) return "changed";
+        if ((pending.recoveryWait?.retryAt ?? pending.providerWait?.retryAt ?? 0) > now) return "changed";
         const claim = entries.find(entry => entry.task === context && entry.owner === process.pid);
         if (claim) claim.queuedMessageId = pending.id;
         return pending;
@@ -5016,13 +5026,12 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     readManagerTurn(app.getPath("userData"), project, reference, strict, strict ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000)).catch(() => undefined);
   const canRecoverOriginal = () => lane === "chat" && !recovery && queued && providerTurn && historyMessage &&
     !ownerStopped && !items.some(item => item.userMessage);
-  const deferRecovery = (reason: string, waitingForQuota = false, reconcile = false,
+  const deferRecovery = (reason: string, waitingForQuota = false,
     overload?: { retryAfterMs?: number; clientId?: string }) => {
     if (!queued || !queuedPath) return;
     const attempt = Math.min(managerRecoveryDelays.length,
       Math.max(0, queued.recoveryWait ? queued.recoveryWait.attempt + (waitingForQuota ? 0 : 1) : 0));
-    const delay = managerRecoveryDelays[attempt] ?? (reconcile ? 60_000 : undefined);
-    if (delay === undefined) return;
+    const delay = managerRecoveryDelays[attempt] ?? managerRecoveryRecheckMs;
     checkedRecovery = true;
     outcome = { status: "recovering", reason };
     if (!saveHistory()) return;
@@ -5245,7 +5254,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           const reason = priorEdit.kind === "pause" && priorEdit.unresolved
             ? t("ui.manager_recovery_pause_target", { title: priorEdit.unresolved })
             : t("ui.manager_recovery_edit_wait");
-          const waiting = deferRecovery(reason, false, true);
+          const waiting = deferRecovery(reason);
           if (waiting) return waiting;
           historyAccepted = acceptedMessage = true;
           outcome = { status: "interrupted", reason };
@@ -5293,7 +5302,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       }
       if (waitingForStep && !original.ownerStopped && !recoveryUnblock) {
         const reason = t("ui.manager_recovery_unblock_unknown", { id: waitingForStep });
-        const waiting = deferRecovery(reason, false, true);
+        const waiting = deferRecovery(reason);
         if (waiting) return waiting;
         historyAccepted = acceptedMessage = true;
         outcome = { status: "interrupted", reason };
@@ -5317,7 +5326,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       if (recoveredOverload && queued?.recoveryWait && !original.ownerStopped &&
           queued.recoveryWait.overloadClientId !== recoveredOverload.clientId) {
         const { error, clientId } = recoveredOverload;
-        const waiting = deferRecovery(error.message.slice(0, 1500), false, false, { retryAfterMs: error.retryAfterMs, clientId });
+        const waiting = deferRecovery(error.message.slice(0, 1500), false, { retryAfterMs: error.retryAfterMs, clientId });
         if (waiting) return waiting;
         historyAccepted = acceptedMessage = true;
         outcome = { status: "interrupted", reason: error.message.slice(0, 1500) };
@@ -5765,6 +5774,10 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       // Local preparation can still fail without contacting the provider. Consume the
       // interruption only when dispatching, so an ambiguous launch cannot be replayed.
       writeJson(binding, { ...current, interruptedTurnId: undefined, resumeRunId: runId });
+      const watch = subscriptions.get(project);
+      if (watch && current.interruptedTurnId) {
+        watch.dispatchedGoalInterruption = current.interruptedTurnId;
+      }
       resume.started = true;
       if (resume.waiting) {
         resume.waiting = false;
@@ -6367,10 +6380,10 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     await pendingAction;
     signal.throwIfAborted();
     if ("interrupted" in response) {
-      const reason = t("ui.reply_stopped_c7fee9e0");
-      const continuing = Boolean(queued?.recoveryWait && (original?.unblockSteps || original?.savedEdit));
+      const reason = ownerStopped && queued?.recoveryWait ? managerRecoveryStoppedReason() : t("ui.reply_stopped_c7fee9e0");
+      const continuing = Boolean(queued?.recoveryWait && (providerTurn || original?.unblockSteps || original?.savedEdit));
       if ((canRecoverOriginal() || continuing) && !ownerStopped) {
-        const continuation = deferRecovery(outcome?.reason ?? t("ui.manager_recovery_unknown"), false, continuing);
+        const continuation = deferRecovery(outcome?.reason ?? t("ui.manager_recovery_unknown"));
         if (continuation) return continuation;
       }
       if (lane === "chat") outcome = { status: "interrupted", reason };
@@ -6384,7 +6397,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       const reason = outcome?.reason ?? (recoveryUnblock
         ? t("ui.manager_recovery_unblock_unknown", { id: recoveryUnblock.id })
         : t("ui.manager_recovery_edit_wait"));
-      const waiting = deferRecovery(reason, false, true);
+      const waiting = deferRecovery(reason);
       if (waiting) return waiting;
       outcome = { status: "interrupted", reason };
       const saved = saveAcceptedHistory();
@@ -6468,7 +6481,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       }
       if (lane === "chat") {
         if (ownerStopped) {
-          const reason = t("ui.reply_stopped_c7fee9e0");
+          const reason = queued?.recoveryWait ? managerRecoveryStoppedReason() : t("ui.reply_stopped_c7fee9e0");
           outcome = { status: "interrupted", reason };
           const keepQueued = Boolean(queuedPath && (!acceptedMessage || !saveAcceptedHistory()));
           return { ok: true as const, data: { answer: "", items: managerChatItems(items), changes, error: reason, keepQueued } };
@@ -6490,6 +6503,9 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     const overload = !signal.aborted && error instanceof CodexProviderOverload ? error : undefined;
     const temporaryTimeout = !signal.aborted && (error instanceof CodexResponseTimeout ||
       reason === CodexResponseTimeout.reason);
+    const errorCode = (error as NodeJS.ErrnoException | undefined)?.code;
+    const providerDisconnected = temporaryTimeout ||
+      (!signal.aborted && (errorCode === "CODEX_PROCESS_CLOSED" || errorCode === "EPIPE"));
     if (automaticManagerReview && (overload || temporaryTimeout)) {
       keepReviewThread = Boolean(providerTurn);
       return { ok: true as const, data: { answer: "", changes, error: undefined, reviewDeferred: {
@@ -6514,7 +6530,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     const continuing = Boolean(queued?.recoveryWait && (original?.unblockSteps || original?.savedEdit) && !original?.ownerStopped);
     const systemUnblockInterruption = Boolean(((unblockSteps || savedEdit) && canRecoverOriginal() || continuing) &&
       (!signal.aborted || signal.reason instanceof ProjectClosed));
-    if (((temporaryTimeout || overload) && canRecoverOriginal()) || systemUnblockInterruption || original?.checkedRecovery) {
+    if (((providerDisconnected || overload) && canRecoverOriginal()) || systemUnblockInterruption || original?.checkedRecovery) {
       historyAccepted = acceptedMessage = true;
     }
     if (lane === "chat" && historyAccepted) {
@@ -6523,15 +6539,18 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       }
       if (completedManagerAnswer(items)) outcome = { status: "completed" };
       else {
-        if (!ownerStopped && (((temporaryTimeout || overload) && (queued?.recoveryWait || canRecoverOriginal())) ||
+        if (!ownerStopped && (((providerDisconnected || overload) && (queued?.recoveryWait || canRecoverOriginal())) ||
             systemUnblockInterruption)) {
-          const waiting = deferRecovery(outcome?.reason ?? message, false, continuing,
+          const recoveryReason = providerDisconnected ? t("ui.manager_recovery_unknown") : message;
+          const waiting = deferRecovery(outcome?.reason ?? recoveryReason, false,
             overload && { retryAfterMs: overload.retryAfterMs, clientId: providerTurn?.clientId });
           if (waiting) return waiting;
         }
         const restored = !recoveryUnblock && !recoveryEdit && providerTurn && restoreAnswer(savedAnswer(await inspectTurn(providerTurn)));
         if (restored) return restored;
-        outcome = { status: "interrupted", reason: signal.aborted ? t("ui.reply_stopped_c7fee9e0") : message };
+        const stoppedReason = ownerStopped && queued?.recoveryWait
+          ? managerRecoveryStoppedReason() : t("ui.reply_stopped_c7fee9e0");
+        outcome = { status: "interrupted", reason: signal.aborted ? stoppedReason : message };
       }
       if (outcome.status === "completed") {
         const keepQueued = Boolean(queuedPath && !saveAcceptedHistory());
@@ -9117,13 +9136,15 @@ function refreshQuota() {
   }).finally(() => { quotaRefresh = undefined; });
   return quotaRefresh;
 }
-function publishProviderLimits() {
-  for (const window of BrowserWindow.getAllWindows()) window.webContents.send("providers:changed");
+function publishProviderLimits(clearWeeklyWindow = false) {
+  for (const window of BrowserWindow.getAllWindows()) {
+    window.webContents.send("providers:changed", clearWeeklyWindow);
+  }
 }
 
-function resetProviderLimits() {
+function resetProviderLimits(clearWeeklyWindow = true) {
   readProviderLimits.invalidate();
-  publishProviderLimits();
+  publishProviderLimits(clearWeeklyWindow);
 }
 ipcMain.handle("providers:limits", async event => {
   stateOf(event);
@@ -9150,7 +9171,7 @@ ipcMain.handle("providers:resetCodex", async (event, expected: unknown) => {
     if (answer.response !== 1) return "cancelled";
     if (changingCodexAuth) return "accountChanged";
     const outcome = await consumeCodexReset(app.getPath("userData"), expected, randomUUID());
-    resetProviderLimits();
+    resetProviderLimits(false);
     await refreshQuota();
     return outcome;
   } finally {

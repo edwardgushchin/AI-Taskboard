@@ -4395,7 +4395,7 @@ function draftComposer() {
   }
   async function sendQueuedNow(job) {
     if (disposed || managerQuotaWaiting || sendingQueuedMessage || job.sending || job.inFlight || job.steerNext ||
-        job.editing || !queued.includes(job) || queued.some(candidate => candidate.steerPending)) return;
+        job.editing || !queued.includes(job) || queued.some(candidate => candidate.steerPending || candidate.retryAt)) return;
     const turn = active;
     if (!turn) {
       await loadHistory()?.catch(() => {});
@@ -4606,10 +4606,11 @@ function draftComposer() {
     sendWorkNext();
     if (queued.some(job => job.steerPending)) return;
     const now = Date.now();
-    const next = queued.find(job => !job.goal && !job.failed && (job.retryAt ?? 0) <= now);
-    const retryAt = queued.reduce((earliest, job) =>
-      !job.goal && !job.failed && job.retryAt > now ? Math.min(earliest, job.retryAt) : earliest, Infinity);
-    if (Number.isFinite(retryAt)) recoveryTimer = setTimeout(sendNext, retryAt - now);
+    const next = queued.find(job => !job.goal && !job.failed);
+    if (next?.retryAt > now) {
+      recoveryTimer = setTimeout(sendNext, next.retryAt - now);
+      return;
+    }
     if (disposed || managerQuotaWaiting || queueRetry || managerBusy || active || startingDialogue ||
         sendingQueuedMessage || !next || next.editing || next.sending || next.inFlight) return;
     startDialogue(next);
