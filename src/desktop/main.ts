@@ -156,6 +156,7 @@ interface WindowState {
 
 interface BoardWatch {
   goalRecovery?: { key: string; controller: AbortController; retryAt: number };
+  dispatchedGoalInterruption?: string;
   unavailable?: boolean;
   maintenanceError?: string;
   managerUsageMtime?: number;
@@ -4337,7 +4338,9 @@ function reconcileGoalTurn(watch: BoardWatch, saved: NonNullable<ReturnType<type
   void (async () => {
     const work = await backgroundGoalWorkTurn(project);
     if (signal.aborted || !work || work.goalId !== (saved.goalId ?? saved.id) || work.threadId !== saved.id ||
-        (saved.resumeRunId && work.runId !== saved.resumeRunId)) return;
+        work.turnId === watch.dispatchedGoalInterruption) return;
+    // The dispatch ID can outlive an attempt that never made it into local history.
+    // Require the provider's latest turn to match the latest recorded goal work.
     const turn = await readLastTaskTurn(app.getPath("userData"), project, saved.id, signal);
     // A separate App Server can reconstruct a live turn as interrupted with no completion time.
     if (signal.aborted || turn?.id !== work.turnId || turn.status !== "interrupted" || !Number.isFinite(turn.completedAt)) return;
@@ -5700,6 +5703,10 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       // Local preparation can still fail without contacting the provider. Consume the
       // interruption only when dispatching, so an ambiguous launch cannot be replayed.
       writeJson(binding, { ...current, interruptedTurnId: undefined, resumeRunId: runId });
+      const watch = subscriptions.get(project);
+      if (watch && current.interruptedTurnId) {
+        watch.dispatchedGoalInterruption = current.interruptedTurnId;
+      }
       resume.started = true;
       if (resume.waiting) {
         resume.waiting = false;
