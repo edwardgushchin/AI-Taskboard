@@ -78,6 +78,24 @@ test('available windows only; used becomes remaining, multi-bucket supersedes le
  assert.equal(codexLimitWindows({}).length,0);
  assert.equal(codexLimitWindows({rateLimits:{primary:{usedPercent:0}}})[0].remaining,100);
 });
+
+test("weekly snapshot keeps a supplied start and rejects malformed timestamps without changing the balance", () => {
+  const weekly = { usedPercent: 34, windowDurationMins: 10080, resetsAt: 1_700_604_800 };
+  const read = (fields: Record<string, unknown>) => codexLimitSnapshot({
+    rateLimits: { primary: { ...weekly, ...fields } },
+  }, 1_700_100_000_000).windows[0];
+  assert.equal(read({}).startsAt, undefined);
+  assert.equal(read({ startsAt: null }).startsAt, undefined);
+  assert.equal(read({ startsAt: 1_700_000_000 }).startsAt, 1_700_000_000_000);
+  for (const timestamp of ["1700000000", "1700000000s", "17e8", "0x6553f100", NaN, Infinity, -1]) {
+    assert.equal(read({ startsAt: timestamp }).startsAt, null);
+    const badReset = read({ resetsAt: timestamp });
+    assert.equal(badReset.invalidForecastTime, true);
+    assert.equal(badReset.resetsAt, undefined);
+    assert.equal(badReset.remaining, 66);
+  }
+  assert.equal(read({ startsAt: 1_700_000_000, resetsAt: weekly.resetsAt }).invalidForecastTime, undefined);
+});
 test('independent providers: minimum, missing, expired reset and stale values',()=>{
  const ready=(provider:string,remaining:number)=>({provider,state:'ready',observedAt:1000,windows:[{name:'a',remaining}]});
  for(const count of [1,2,3]) {
@@ -137,6 +155,25 @@ test('two account switches discard pending responses on the same source', async 
   ]);
   assert.deepEqual(await get(), [thirdAccount]);
   assert.equal(calls, 4);
+});
+
+test("a weekly window with missing or invalid use retains its timing only for display", () => {
+  const observedAt = 1_700_100_000_000;
+  const weekly = { windowDurationMins: 10080, resetsAt: 1_700_604_800 };
+  for (const usedPercent of [undefined, null, "34", "34%", "3.4e1", "0x22", -1, 101, Infinity, NaN]) {
+    const snapshot = codexLimitSnapshot({ rateLimits: { primary: { ...weekly, usedPercent } } }, observedAt);
+    assert.deepEqual(snapshot.windows, []);
+    assert.equal(confirmedQuota(snapshot, observedAt), undefined);
+    assert.deepEqual(snapshot.weeklyWithoutBalance, [{
+      name: "Codex",
+      durationMins: 10080,
+      resetsAt: weekly.resetsAt * 1000,
+      ...(usedPercent != null ? { invalidForecastBalance: true } : {}),
+    }]);
+  }
+  const corrected = codexLimitSnapshot({ rateLimits: { primary: { ...weekly, usedPercent: 34 } } }, observedAt);
+  assert.equal(corrected.weeklyWithoutBalance, undefined);
+  assert.equal(corrected.windows[0].remaining, 66);
 });
 
 test('a rejected read allows the next call to retry', async () => {

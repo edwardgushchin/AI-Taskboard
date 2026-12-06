@@ -8963,13 +8963,15 @@ function refreshQuota() {
   }).finally(() => { quotaRefresh = undefined; });
   return quotaRefresh;
 }
-function publishProviderLimits() {
-  for (const window of BrowserWindow.getAllWindows()) window.webContents.send("providers:changed");
+function publishProviderLimits(clearWeeklyWindow = false) {
+  for (const window of BrowserWindow.getAllWindows()) {
+    window.webContents.send("providers:changed", clearWeeklyWindow);
+  }
 }
 
-function resetProviderLimits() {
+function resetProviderLimits(clearWeeklyWindow = true) {
   readProviderLimits.invalidate();
-  publishProviderLimits();
+  publishProviderLimits(clearWeeklyWindow);
 }
 ipcMain.handle("providers:limits", async event => {
   stateOf(event);
@@ -8996,7 +8998,7 @@ ipcMain.handle("providers:resetCodex", async (event, expected: unknown) => {
     if (answer.response !== 1) return "cancelled";
     if (changingCodexAuth) return "accountChanged";
     const outcome = await consumeCodexReset(app.getPath("userData"), expected, randomUUID());
-    resetProviderLimits();
+    resetProviderLimits(false);
     await refreshQuota();
     return outcome;
   } finally {
