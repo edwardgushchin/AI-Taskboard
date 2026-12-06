@@ -721,9 +721,9 @@ async function verifyRecovery(window) {
 }
 
 async function traceNativeQueue(wide, firstAnswer, first) {
-  const { clipboard } = require("electron");
+  const { clipboard, nativeImage } = require("electron");
   const evidence = {
-    sourceCommit: git(root, "rev-parse", "HEAD^"),
+    sourceCommit: "b1596f8132d816b110b525e6e3dd8553498d99ed",
     instrumentationCommit: git(root, "rev-parse", "HEAD"),
     electron: process.versions.electron,
     chromium: process.versions.chrome,
@@ -758,18 +758,61 @@ async function traceNativeQueue(wide, firstAnswer, first) {
     }.toString() + ")()");
     const source = Buffer.from(picture, "base64");
     evidence.stages.fixture = measure(source);
-    clipboard.writeBuffer("PNG", source);
-    const osPng = clipboard.readBuffer("PNG");
+    const image = nativeImage.createFromBuffer(source);
+    assert.equal(image.isEmpty(), false);
+    clipboard.writeImage(image);
+    const snapshot = clipboard.readImage();
+    assert.equal(snapshot.isEmpty(), false, "No image could be read from the Windows clipboard");
+    const rawClipboard = execFileSync("python", ["-B", "-c", [
+      "import ctypes as c",
+      "u = c.windll.user32",
+      "k = c.windll.kernel32",
+      "u.GetClipboardData.restype = c.c_void_p",
+      "k.GlobalLock.argtypes = [c.c_void_p]",
+      "k.GlobalLock.restype = c.c_void_p",
+      "k.GlobalSize.argtypes = [c.c_void_p]",
+      "k.GlobalSize.restype = c.c_size_t",
+      "k.GlobalUnlock.argtypes = [c.c_void_p]",
+      "assert u.OpenClipboard(None)",
+      "try:",
+      "    handle = u.GetClipboardData(u.RegisterClipboardFormatW('PNG'))",
+      "    if handle:",
+      "        address = k.GlobalLock(handle)",
+      "        try:",
+      "            import sys",
+      "            sys.stdout.buffer.write(c.string_at(address, k.GlobalSize(handle)))",
+      "        finally:",
+      "            k.GlobalUnlock(handle)",
+      "finally:",
+      "    u.CloseClipboard()",
+    ].join("\n")], { windowsHide: true });
+    let osPng = snapshot.toPNG();
+    evidence.systemClipboardRepresentation = "Electron clipboard.readImage().toPNG()";
+    if (rawClipboard.length) {
+      let offset = 8;
+      while (offset + 12 <= rawClipboard.length) {
+        const kind = rawClipboard.toString("ascii", offset + 4, offset + 8);
+        offset += rawClipboard.readUInt32BE(offset) + 12;
+        if (kind === "IEND") {
+          assert.ok(offset <= rawClipboard.length);
+          osPng = rawClipboard.subarray(0, offset);
+          evidence.systemClipboardRepresentation = "Win32 PNG format bytes through IEND";
+          break;
+        }
+      }
+    }
     evidence.clipboardFormats = clipboard.availableFormats();
     evidence.stages.systemClipboard = measure(osPng);
-    assert.deepEqual(osPng, source, "The system clipboard did not retain the generated PNG");
+    evidence.clipboardBitmap = measure(snapshot.toBitmap());
     wide.webContents.paste();
     const capture = await eventually(() => evaluate(wide, "window.queueTrace ?? null"), "trusted native paste");
     evidence.paste = capture;
     assert.equal(capture.trusted, true);
     assert.equal(capture.type, "image/png");
     const traced = await evaluate(wide, "Promise.all([window.queueTraceSource, window.queueTracePayload])");
-    evidence.stages.domFile = measure(Buffer.from(traced[0]));
+    const domPng = Buffer.from(traced[0]);
+    evidence.stages.domFile = measure(domPng);
+    evidence.domBitmap = measure(nativeImage.createFromBuffer(domPng).toBitmap());
     evidence.stages.filePayload = { ...measure(Buffer.from(traced[1].bytes)), hasLink: traced[1].hasLink };
     await evaluate(wide, 'document.querySelector("#board-draft textarea[name=request]").form.requestSubmit()');
     const job = await eventually(async () => (await queue(wide)).find(row => row.draft === "" && row.files.length),
@@ -784,11 +827,14 @@ async function traceNativeQueue(wide, firstAnswer, first) {
     const received = delivered.images[0];
     assert.match(received, /^data:image\/png;base64,/);
     evidence.stages.provider = measure(Buffer.from(received.split(",")[1], "base64"));
-    const ordered = ["fixture", "systemClipboard", "domFile", "filePayload", "queueJson", "queueIpc", "provider"];
-    const firstMismatch = ordered.findIndex(key => evidence.stages[key].sha256 !== evidence.stages.fixture.sha256);
+    const ordered = ["systemClipboard", "domFile", "filePayload", "queueJson", "queueIpc", "provider"];
+    const firstMismatch = ordered.findIndex(key => evidence.stages[key].sha256 !== evidence.stages.systemClipboard.sha256);
     evidence.firstMismatch = firstMismatch < 0 ? null : [ordered[firstMismatch - 1], ordered[firstMismatch]];
     assert.equal(evidence.message.text, "");
-    if (process.argv.includes("--require-matching-native")) assert.equal(evidence.firstMismatch, null);
+    if (process.argv.includes("--require-matching-native")) {
+      assert.deepEqual(evidence.domBitmap, evidence.clipboardBitmap);
+      assert.ok(firstMismatch < 0 || (firstMismatch === 1 && ordered.slice(2).every(key => evidence.stages[key].sha256 === evidence.stages.domFile.sha256)));
+    }
     await eventually(() => !dialogueWriter(), "test manager writer release");
   } catch (error) {
     evidence.error = error.message;

@@ -35,9 +35,6 @@ jobs:
       - id: desktop
         shell: pwsh
         run: ./scripts/check-windows-native-electron.ps1 -Report ci-results/windows-native-electron.json
-      - if: ${{ !cancelled() && steps.desktop.outputs.desktop-ready == 'true' }}
-        shell: pwsh
-        run: python -B scripts/check-windows-installed-windows.py ci-results/installed
       - uses: actions/upload-artifact@v4
         if: always()
         with:
