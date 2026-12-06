@@ -920,7 +920,6 @@ try {
   const questions = card => card.history.flatMap((event, index) =>
     event.messageKind === "question" && event.expertMessage?.to === "manager" ? [index + 1] : []);
   const verifyCrashedDrafts = async () => {
-    const { locateBoard, onBoard } = await import("../src/cli/storage.ts");
     globalThis.draftFixtureLimits({ quota: false, budget: true });
     const crashTurn = (card, managerReply, { keepInput = true } = {}) => {
       const threadId = randomUUID(), clientId = randomUUID(), turnId = randomUUID();
@@ -938,11 +937,10 @@ try {
         snapshot: { prompt, files: [source], images: [] } });
       cli(["draft-discussion", card.id], { clientId, turnId });
       writeFileSync(source, "Changed after dispatch");
-      if (!keepInput) onBoard(locateBoard(project), store => {
-        const saved = store.card(card.id);
-        delete saved.draftDiscussion.request.inputSnapshot;
-        store.save(saved);
-      });
+      if (!keepInput) {
+        assert.equal(show(card.id).draftDiscussion.request.inputSnapshot, true);
+        unlinkSync(join(project, ".tasks", "draft-discussion-inputs", card.id, "request.json"));
+      }
       crashedDrafts.set(threadId, { path, turnId });
     };
     const replay = cli(["create"], plannedDraft({ title: "Replay after crash", execution: settings }));

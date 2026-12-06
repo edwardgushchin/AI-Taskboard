@@ -507,16 +507,43 @@ function missingTaskFile(id: string) {
   return new TaskboardError("CORRUPT_STORAGE", "The index points to a missing task file.", { id });
 }
 
-export async function readDraftReplayInput(location: BoardLocation, id: string, clientId: string, scratch: () => Promise<string>) {
+export const draftReplayUnavailable = "The original draft review request is unavailable.";
+
+function draftReplaySnapshot(location: BoardLocation, id: string, clientId: string) {
   if (!taskIdPattern.test(id)) throw new TaskboardError("INVALID_INPUT", "Invalid draft discussion card.");
   const root = join(location.directory, "draft-discussion-inputs");
   const path = join(root, id);
-  directory(root);
-  directory(path);
-  const saved = readJson(join(path, "request.json")) as {
-    clientId: string; prompt: string; files: { source: string; file: string }[]; images: string[];
-  };
-  if (saved.clientId !== clientId) throw new TaskboardError("CHAT_CHANGED", "The saved draft input changed.");
+  try {
+    directory(root);
+    directory(path);
+    const saved = readJson(join(path, "request.json")) as {
+      clientId: string; prompt: string; files: { source: string; file: string }[]; images: string[];
+    } | null;
+    if (saved?.clientId !== clientId || typeof saved.prompt !== "string" || !Array.isArray(saved.files) ||
+        !Array.isArray(saved.images) || saved.files.some((file, index) =>
+          file?.file !== "attachment-" + index || typeof file.source !== "string" ||
+          !requireRegular(join(path, file.file)))) return;
+    return { path, saved };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "INVALID_STORAGE_PATH" || code === "CORRUPT_STORAGE") return;
+    throw error;
+  }
+}
+
+export function draftReplayInputUnavailable(location: BoardLocation, id: string, clientId: string): boolean {
+  try {
+    return draftReplaySnapshot(location, id, clientId) === undefined;
+  } catch {
+    // A transient read failure is not evidence that the saved input was lost.
+    return false;
+  }
+}
+
+export async function readDraftReplayInput(location: BoardLocation, id: string, clientId: string, scratch: () => Promise<string>) {
+  const snapshot = draftReplaySnapshot(location, id, clientId);
+  if (!snapshot) throw new TaskboardError("DRAFT_REPLAY_UNAVAILABLE", draftReplayUnavailable);
+  const { path, saved } = snapshot;
   if (!saved.files.length && !saved.images.length) return { prompt: saved.prompt, images: [] as string[] };
   const destination = await scratch();
   const files = new Map<string, string>();
