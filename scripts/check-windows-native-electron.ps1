@@ -191,6 +191,10 @@ app.whenReady().then(async () => {
     throw
 } finally {
     try {
+        foreach ($file in [IO.Directory]::EnumerateFiles($scratch, '*', [IO.SearchOption]::AllDirectories)) {
+            $info = [IO.FileInfo]::new($file)
+            if ($info.IsReadOnly) { $info.IsReadOnly = $false }
+        }
         [IO.Directory]::Delete($scratch, $true)
         $evidence.profileRemoved = -not (Test-Path -LiteralPath $scratch)
     } finally {
