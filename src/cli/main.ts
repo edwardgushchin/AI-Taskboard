@@ -1377,6 +1377,12 @@ function run(
           draftDiscussion: nextReply ? { phase: "queued", managerReply } : undefined,
         }, "draft-discussion-" + (nextReply ? "queued" : "completed"), "agent"));
       }
+      const newManagerReply = managerReply !== undefined && managerReply !== request.managerReply;
+      if (!request.inputSnapshot && !replayInput && !newManagerReply) {
+        draftDiscussion = { phase: "failed", reason: "The original draft review request is unavailable.",
+          managerReply, readOnlyReplay };
+        return store.save(record({ ...task, draftConfirmed: false, draftDiscussion }, "draft-discussion-failed", "agent"));
+      }
       const sameBrief = task.revision === request.revision + 1 && managerReply === request.managerReply;
       draftDiscussion = { phase: "queued", managerReply,
         readOnlyReplay: readOnlyReplay || (sentMail.length > 0 || start < 0 ? true : undefined),
