@@ -50,17 +50,21 @@ const forecastFreshness = 60_000;
 const validLimitTime = time => Number.isSafeInteger(time) && time > 0 && time <= 8.64e15;
 const validRemaining = remaining => Number.isFinite(remaining) && remaining >= 0 && remaining <= 100;
 
+function weeklyWindowStart({ startsAt, resetsAt, durationMins }) {
+  const start = startsAt === undefined ? resetsAt - durationMins * 60_000 : startsAt;
+  return validLimitTime(resetsAt) && validLimitTime(start) && start < resetsAt ? start : undefined;
+}
+
 function weeklyForecast(snapshot, window, now) {
-  const { remaining, resetsAt, durationMins } = window;
+  const { remaining, resetsAt } = window;
   const { observedAt } = snapshot;
   if (validLimitTime(resetsAt) && now >= resetsAt) return { state: "waiting" };
   const used = validRemaining(remaining) ? 100 - remaining : undefined;
-  const startsAt = window.startsAt ?? resetsAt - durationMins * 60_000;
+  const startsAt = weeklyWindowStart(window);
   const age = now - startsAt;
   const left = resetsAt - now;
   const duration = resetsAt - startsAt;
-  const validWindow = validLimitTime(resetsAt) && validLimitTime(startsAt) &&
-    (window.startsAt === undefined || validLimitTime(window.startsAt)) && duration > 0 && age >= 0;
+  const validWindow = startsAt !== undefined && age >= 0;
   const elapsed = validWindow ? age / duration * 100 : undefined;
   const data = { elapsed, used };
   if ((remaining !== undefined && used === undefined) || window.invalidForecastBalance || window.invalidForecastTime ||
@@ -338,10 +342,7 @@ if (typeof document !== "undefined") {
         }
         for (const window of weekly) {
           const previousReset = weeklyResets.get(window.name);
-          const newWindowConfirmed = snapshot.state === "ready" && validLimitTime(snapshot.observedAt) &&
-            snapshot.observedAt >= previousReset && snapshot.observedAt <= now &&
-            now - snapshot.observedAt < forecastFreshness && validLimitTime(window.resetsAt) && window.resetsAt > now;
-          const forecastWindow = previousReset <= now && !newWindowConfirmed
+          const forecastWindow = previousReset <= now
             ? { name: window.name, resetsAt: previousReset }
             : window;
           group.append(renderWeekly(snapshot, forecastWindow, now, previousDetails));
@@ -496,9 +497,11 @@ if (typeof document !== "undefined") {
     if (snapshot?.state === "ready" && validLimitTime(snapshot.observedAt) &&
         now >= snapshot.observedAt && now - snapshot.observedAt < forecastFreshness) {
       for (const window of snapshot.windows) {
-        if (window.durationMins !== weeklyMinutes || !validLimitTime(window.resetsAt)) continue;
+        const startsAt = weeklyWindowStart(window);
+        if (window.durationMins !== weeklyMinutes || startsAt === undefined || snapshot.observedAt < startsAt ||
+            !validRemaining(window.remaining) || window.invalidForecastTime || window.invalidForecastBalance) continue;
         const previous = weeklyResets.get(window.name);
-        if (previous === undefined || now < previous || snapshot.observedAt >= previous) {
+        if (previous === undefined || now < previous || (snapshot.observedAt >= previous && window.resetsAt > now)) {
           weeklyResets.set(window.name, window.resetsAt);
         }
       }

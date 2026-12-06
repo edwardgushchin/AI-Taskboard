@@ -62,7 +62,7 @@ function installFixtureClock() {
   };
 }
 
-function sourceHashes() {
+function sourceHashes(revision, root) {
   const locales = ["de", "en", "es", "fr", "it", "ja", "nl", "pl", "pt", "ru"];
   return [
     "src/desktop/index.html",
@@ -80,7 +80,13 @@ function sourceHashes() {
     "scripts/electron-check.mjs",
   ].map(path => {
     const bytes = readFileSync(new URL("../" + path, import.meta.url));
-    return `${createHash("sha256").update(bytes).digest("hex")}  ${path}`;
+    const rawHash = createHash("sha256").update(bytes).digest("hex");
+    if (!revision) return `${rawHash}  ${path}`;
+    const blob = execFileSync("git", ["cat-file", "blob", revision + ":" + path], { cwd: root, windowsHide: true });
+    const blobHash = createHash("sha256").update(blob).digest("hex");
+    const matches = bytes.equals(blob) || (path.endsWith(".ttf") ? false :
+      bytes.equals(Buffer.from(blob.toString("utf8").replaceAll("\n", "\r\n"))));
+    return `${rawHash}  ${blobHash}  ${matches ? "match" : "checkout differs"}  ${path}`;
   });
 }
 
@@ -325,6 +331,11 @@ async function checkForecast({ win, evaluate, settle, check, key }) {
   const nextWindow = { ...example, remaining: 80, resetsAt: now + 6 * 24 * hour };
   await providerUpdate(nextWindow, now);
   await verifyText("подтвержден", "A replacement deadline observed before the reset is still unconfirmed");
+  await providerUpdate({ ...nextWindow, startsAt: null });
+  await verifyText("подтвержден", "A replacement with an invalid startsAt keeps waiting");
+  await noForecast("An invalid replacement window cannot restore a numeric forecast");
+  await providerUpdate({ ...nextWindow, remaining: undefined });
+  await verifyText("подтвержден", "A replacement without a balance keeps waiting");
   await providerUpdate(nextWindow);
   await verifyText("80%", "First confirmed snapshot of the new window replaces previous quota");
   await check('Boolean(query(".limits-forecast details"))', "The new window restores the forecast");
@@ -358,7 +369,8 @@ async function checkForecast({ win, evaluate, settle, check, key }) {
   win.destroy();
   await destroyed;
   assert.ok(win.isDestroyed() && page.isDestroyed() && BrowserWindow.getAllWindows().length === 0);
-  const base = execFileSync("git", ["rev-parse", "HEAD"], { cwd: fileURLToPath(new URL("../", import.meta.url)), encoding: "utf8" }).trim();
+  const root = fileURLToPath(new URL("../", import.meta.url));
+  const base = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8", windowsHide: true }).trim();
   const report = [
     `Electron ${process.versions.electron}; Chromium ${process.versions.chrome}; ${process.platform} ${process.arch}`,
     "Command: node scripts/check-provider-limits.mjs --forecast --artifacts .tasks/qa/limits-forecast",
@@ -372,8 +384,8 @@ async function checkForecast({ win, evaluate, settle, check, key }) {
     `IPC boundary: ${readsBeforeLocal} requests before disclosure/local tick, ${readsBeforeLocal} after both, ${readsBeforeLocal + 1} at the scheduled poll.`,
     "External HTTP(S) requests: 0. Budget/account write attempts: 0.",
     "Window and WebContents destroyed after the final cycle.",
-    "SHA-256 of tested files (raw checkout bytes):",
-    ...sourceHashes(),
+    "SHA-256: raw tested checkout, Git HEAD blob, equivalence (allowing CRLF checkout), path:",
+    ...sourceHashes(base, root),
     ...results.map(result => "PASS " + result),
   ].join("\n");
   writeFileSync(join(artifacts, "limits-forecast-check.txt"), report + "\n");
