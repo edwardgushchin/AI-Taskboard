@@ -44,7 +44,7 @@ jobs:
           name: report-windows-native-electron
           path: |
             ci-results/windows-native-electron.json
-            ci-results/clipboard/after.json
+            ci-results/clipboard/queued-image-native-trace.json
             ci-results/clipboard/hex-colors-check.txt
             ci-results/installed/update-poll-report.json
             ci-results/installed/windows.json
