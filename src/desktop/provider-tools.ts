@@ -154,7 +154,7 @@ function discoveryFailure(error: unknown) {
     return error.rpcCode === undefined ? "request rejected" : "request rejected (RPC " + error.rpcCode + ")";
   }
   const code = (error as NodeJS.ErrnoException | null)?.code;
-  if (code === "CODEX_START_TIMEOUT") return "executor startup deadline expired";
+  if (code === "CODEX_START_TIMEOUT" || code === "CODEX_PREFLIGHT_TIMEOUT") return "executor startup deadline expired";
   if (code === "CODEX_PROCESS_CLOSED") return "App Server process closed";
   if (code && ["ETIMEDOUT", "EAGAIN", "ECONNRESET", "EPIPE", "ECONNREFUSED", "EACCES", "EPERM"].includes(code)) return code;
   return "request failed without a recognized provider code";

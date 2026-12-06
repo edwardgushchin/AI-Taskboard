@@ -1926,7 +1926,9 @@ test("a preflight timeout releases the slot and the dispatcher retries exactly o
     f.task.status = "in_progress";
     f.subscriptions.set(project, { board: { project, tasks: [f.task], settings: { autoMode: false } },
       listeners: [], tabs: [], reviewerRuns: new Map() });
-    f.startupFailures.push(Object.assign(new Error(first), { code: preflightTimeoutCode, afterLink }));
+    const details = method === "mcpServerStatus/list"
+      ? { method, reason: "executor startup deadline expired", attempt: 1 } : undefined;
+    f.startupFailures.push(Object.assign(new Error(first), { code: preflightTimeoutCode, afterLink, details }));
     if (secondFailure) {
       f.startupFailures.push(Object.assign(new Error(secondFailure), {
         code: secondFailure === history ? preflightTimeoutCode : writeProbeTimeoutCode,
@@ -1951,6 +1953,7 @@ test("a preflight timeout releases the slot and the dispatcher retries exactly o
     const pending = entries.find(entry => entry.kind === "queue");
     assert.ok(pending?.writeProbeRetry);
     assert.equal(pending.writeProbeRetry.firstTimeout, first);
+    assert.deepEqual(pending.writeProbeRetry.providerDiscovery, details);
     if (afterLink) {
       assert.equal(pending.turnRequest?.threadId, nextThread);
       assert.equal(pending.turnDispatched, false);
@@ -1973,6 +1976,7 @@ test("a preflight timeout releases the slot and the dispatcher retries exactly o
     if (secondFailure) {
       assert.equal(f.task.status, "blocked");
       assert.equal(f.task.blocked?.reason, first + "\n" + secondFailure);
+      assert.deepEqual(f.calls.findLast(call => call.args[0] === "block")?.input.providerDiscovery, details);
       assert.deepEqual(f.sentTurns, []);
     } else {
       assert.deepEqual(f.sentTurns, [afterLink ? nextThread : previousThread]);

@@ -905,6 +905,9 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   } catch (error) {
     // Configuration and discovery can replace the RPC error with their own diagnostic.
     let failure = signal?.aborted ? error : preflightTimeout ?? error;
+    if (!signal?.aborted && preflightTimeout && error instanceof TaskboardError && error.code === "PROVIDER_TOOLS_UNAVAILABLE") {
+      Object.assign(preflightTimeout, { details: error.details });
+    }
     try { worklog.finish(); }
     finally {
       failure = await close(failure) ?? failure;

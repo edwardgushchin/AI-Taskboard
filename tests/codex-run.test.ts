@@ -1642,6 +1642,10 @@ test("the executor startup deadline distinguishes preflight calls from an unconf
         assert.match(error.message, /60 seconds/);
         assert.match(error.message, new RegExp(method + " \\(\\d+ ms in this request\\)"));
       }
+      if (method === "mcpServerStatus/list") {
+        assert.deepEqual((error as NodeJS.ErrnoException & { details?: unknown }).details,
+          { method, reason: "executor startup deadline expired", attempt: 1 });
+      }
       const { requests, temp } = JSON.parse(readFileSync(capture, "utf8"));
       assert.equal(requests.filter((r: { method: string }) => r.method === "turn/start").length, method === "turn/start" ? 1 : 0);
       if (process.platform === "win32") assert.equal(existsSync(temp), false);

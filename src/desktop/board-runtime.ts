@@ -51,6 +51,7 @@ export interface RuntimeEntry {
     threadId?: string;
     notBefore: number;
     firstTimeout?: string;
+    providerDiscovery?: unknown;
     failure?: string;
     unconfirmedTurn?: true;
   };
@@ -431,7 +432,7 @@ export function exhaustExecutorRoutingRetry(project: string, slotId: string, tas
 }
 
 export function recordWriteProbeRetryFailure(project: string, slotId: string, task: QueuedTask, failure: string,
-  outcome?: { rejectedClientId: string } | { unconfirmedTurn: true }) {
+  outcome?: { rejectedClientId: string } | { unconfirmedTurn: true }, providerDiscovery?: unknown) {
   return runtimeTransaction(project, entries => {
     const slot = entries.find(entry => entry.id === slotId && entry.task === task.id && entry.kind === "slot");
     const queued = entries.find(entry => matchesQueuedExecutor(entry, task));
@@ -445,6 +446,7 @@ export function recordWriteProbeRetryFailure(project: string, slotId: string, ta
       queued.writeProbeRetry.unconfirmedTurn = true;
     }
     queued.writeProbeRetry.failure = failure;
+    if (providerDiscovery !== undefined) queued.writeProbeRetry.providerDiscovery = providerDiscovery;
     return true;
   });
 }
