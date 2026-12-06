@@ -1788,6 +1788,20 @@ test("executor discovery recovers in the linked thread before dispatching a sing
   }
 });
 
+test("the Codex launch includes bundled task-writing instructions", async t => {
+  const { folder, worktree, capture, task, client } = await codexLaunchFixture(t);
+  const run = await startCodexRun(client("ok"), folder, worktree, task);
+  await run.completion;
+
+  const launched = JSON.parse(readFileSync(capture, "utf8"));
+  assert.deepEqual(launched.flags.slice(0, 5), ["app-server", "--disable", "hooks", "--disable", "plugins"]);
+  assert.ok(!launched.flags.some((flag: string) => flag.includes("codex-worklog-codex-worklog")));
+  const started = launched.requests.find((request: { method: string }) => request.method === "thread/start");
+  assert.ok(started);
+  assert.match(started.params.developerInstructions, /Apply Ponytail before the first save of a new brief/);
+  assert.doesNotMatch(started.params.developerInstructions, /humanizer-ru|Codex Worklog/);
+});
+
 test("the Codex launch probes access, applies settings, and monitors the turn", async t => {
   const { folder, worktree, git, capture, thread, task, client } = await codexLaunchFixture(t);
   const activity: RunActivity[] = [];
