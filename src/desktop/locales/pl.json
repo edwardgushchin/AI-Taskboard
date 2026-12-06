@@ -1412,6 +1412,7 @@
   "ui.manager_recovery_pause_target": "Nie udało się jednoznacznie wskazać karty do wstrzymania dla „{title}”. Żądanie czeka na weryfikację.",
   "ui.manager_recovery_wait": "Oczekiwanie na odzyskanie odpowiedzi",
   "ui.manager_recovery_stop": "Zatrzymaj ponawianie",
+  "ui.manager_recovery_stopped_risk": "Wynik tury nie został potwierdzony. Wznowienie może powtórzyć wykonaną już czynność.",
   "ui.manager_recovery_action": "Odzyskiwanie odpowiedzi",
   "review_mode.card_question": "Które karty ?",
   "review_mode.mode_question": "Jaki tryb przeglądu?",

@@ -1396,6 +1396,7 @@
   "ui.manager_recovery_pause_target": "Impossible d’identifier une seule carte à mettre en pause pour « {title} ». La demande reste en attente de vérification.",
   "ui.manager_recovery_wait": "En attente de récupération de la réponse",
   "ui.manager_recovery_stop": "Arrêter les tentatives",
+  "ui.manager_recovery_stopped_risk": "Le résultat du tour reste à confirmer. Reprendre peut répéter une action déjà effectuée.",
   "ui.manager_recovery_action": "Récupérer la réponse",
   "review_mode.card_question": "Quelle carte ?",
   "review_mode.mode_question": "Quel mode de revue ?",

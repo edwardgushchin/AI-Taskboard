@@ -1396,6 +1396,7 @@
   "ui.manager_recovery_pause_target": "Er kon voor ‘{title}’ geen eenduidige kaart worden gevonden om te pauzeren. Het verzoek wacht op controle.",
   "ui.manager_recovery_wait": "Wacht op herstel van het antwoord",
   "ui.manager_recovery_stop": "Nieuwe pogingen stoppen",
+  "ui.manager_recovery_stopped_risk": "De uitkomst van de beurt is niet bevestigd. Doorgaan kan een eerder uitgevoerde actie herhalen.",
   "ui.manager_recovery_action": "Reactie herstellen",
   "review_mode.card_question": "Welke kaart?",
   "review_mode.mode_question": "Welke beoordelingsmodus?",
