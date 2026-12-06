@@ -50,7 +50,8 @@ import { claimTeamMailNotification, createExpertPlan, expertStagesStatus, planNe
 import { syncTaskStatusNotices } from "../desktop/manager-history.ts";
 import { reconcileSettingsDefaults, syncSettingsNotices } from "../desktop/settings-notices.ts";
 import { cachedTaskLimits, createAgentSlots, readProfileTaskLimits, savedDefaults } from "../desktop/agent-limits.ts";
-import { deferExecutor, forgetExecutor, linkQueuedExecutor, matchesQueuedExecutor, preserveLegacyFirstLaunch, queueEarlyExecutor, registerRuntime, runtimeEntries } from "../desktop/board-runtime.ts";
+import { deferExecutor, forgetExecutor, isManualExecutorRequest, linkQueuedExecutor, markQueuedExecutorManual, matchesQueuedExecutor,
+  preserveLegacyFirstLaunch, queueEarlyExecutor, registerRuntime, runtimeEntries } from "../desktop/board-runtime.ts";
 import { boardWatchHandoffMs } from "../desktop/board-watch-protocol.ts";
 import type { BoardWatchGitReply, BoardWatchGitResult, BoardWatchWorkerUpdate } from "../desktop/board-watch-protocol.ts";
 import type { WatchGitRunner } from "./watch-git.ts";
@@ -1609,13 +1610,24 @@ function startTask(location: BoardLocation, id: string, input: Record<string, un
           "expert-plan-launch-requested", actor));
         return { started: { task: taskLaunchState(waiting) } };
       }
-      if (input.queueExecutor === true && (input.actor !== "user" || input.autoMode || input.scheduled || input.resolveConflicts ||
+      if (input.queueExecutor === true && ((input.actor !== "user" && input.actor !== "manager") ||
+          input.autoMode || input.scheduled || input.resolveConflicts ||
           isMergeRepair(task) || task.acceptanceRepair)) {
         throw new TaskboardError("INVALID_INPUT", "Only manual executor starts can be queued.");
       }
       const queued = (enqueue || input.queuedExecutor === true)
         ? runtimeEntries(location.root).find(entry => matchesQueuedExecutor(entry, task)) : undefined;
       if (input.queueExecutor === true && queued && (!retry || queued.manualRetry)) {
+        if (!retry) requireRevision(task, input.revision);
+        if (!isManualExecutorRequest(queued)) {
+          const dependencies = unfinishedDependencies(task, id => dependencyStatus(store, id));
+          if (dependencies.length) {
+            throw new TaskboardError("DEPENDENCIES_INCOMPLETE", "Complete the task dependencies before starting.", { dependencies });
+          }
+          if (!markQueuedExecutorManual(location.root, task, queued.id)) {
+            throw new TaskboardError("CHAT_BUSY", "The queued start changed or already has an active writer.");
+          }
+        }
         return { started: { task: taskLaunchState(task) } };
       }
       if (input.queuedExecutor === true && !queued) {
@@ -1629,7 +1641,7 @@ function startTask(location: BoardLocation, id: string, input: Record<string, un
         }
       }
       checkAutomaticStart(store, task);
-      if (queued?.reviewReturn && input.autoMode !== true && input.autoQueueRevision !== undefined) {
+      if (queued?.reviewReturn && !isManualExecutorRequest(queued) && input.autoMode !== true && input.autoQueueRevision !== undefined) {
         requireAutoQueue(store.index.settings, id, input.autoQueueRevision);
       }
       if ((input.scheduled === true || input.autoMode === true) && task.schedule?.paused) {
@@ -1645,7 +1657,8 @@ function startTask(location: BoardLocation, id: string, input: Record<string, un
       if (task.status !== "in_progress" && input.resolveConflicts === true) {
         return { started: reply(store, reopenConflictingReview(store, task, input)) };
       }
-      const result = prepareTaskStart(store, task, queued?.manualRetry ? { ...input, actor: "user" } : input,
+      const manualDispatch = input.actor === "agent" && queued?.manualStart;
+      const result = prepareTaskStart(store, task, queued?.manualRetry || manualDispatch ? { ...input, actor: "user" } : input,
         startLockWaitMs + lockWaitMs, enqueue,
         queued?.manualRetry?.cwd ?? queued?.writeProbeRetry?.cwd ?? queued?.restart?.cwd ?? queued?.earlyLaunch?.cwd);
       if ("task" in result && task.status === "in_progress") enqueue?.(result.task);

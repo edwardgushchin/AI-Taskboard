@@ -1260,6 +1260,14 @@ async function codexLaunchFixture(t: TestContext) {
     '  requests.push({ method, params });',
     '  fs.writeFileSync(capture, JSON.stringify({ cwd: process.cwd(), flags, requests, temp: process.env.TEMP, tmp: process.env.TMP, tmpdir: require("node:os").tmpdir(), electronLog: process.env.ELECTRON_LOG_FILE }));',
     '  if (outcome === "wait:" + method) return;',
+    '  if (outcome === "wait-with-probe-file" && method === "command/exec") {',
+    '    const { join } = require("node:path");',
+    '    const [, , , name, root] = params.command;',
+    '    const directory = join(root, name);',
+    '    fs.mkdirSync(directory);',
+    '    fs.writeFileSync(join(directory, "probe"), "1");',
+    '    return;',
+    '  }',
     '  let result = {};',
     '  if (method === "command/exec" && params.command.at(-1).includes("TaskboardWindowStation")) {',
     '    result = { exitCode: 0, stdout: params.permissionProfile === ":danger-full-access" ? "0" : "5" };',
@@ -1574,8 +1582,8 @@ async function codexLaunchFixture(t: TestContext) {
     execution: { model: "test-model", effort: "high" },
   };
   const codexHome = join(folder, "codex-home");
-  const client = (outcome: string) => ({
-    path: process.execPath, args: [stub, capture, outcome], version: "test",
+  const client = (outcome: string, capturePath = capture) => ({
+    path: process.execPath, args: [stub, capturePath, outcome], version: "test",
     env: { ...process.env, CODEX_HOME: codexHome },
   });
   return { folder, worktree, git, capture, thread, task, client, skillCommand };
@@ -1590,17 +1598,26 @@ test("the executor startup deadline distinguishes preflight calls from an unconf
     if (ms === 60_000) expire = callback;
     return originalTimer(callback, ms, ...args);
   });
-  for (const [method, expectedCode] of [
+  for (const [method, expectedCode, requireCompletion] of [
     ["initialize", "CODEX_PREFLIGHT_TIMEOUT"],
     ["command/exec", "CODEX_PREFLIGHT_TIMEOUT"],
-    ["thread/start", "CODEX_START_TIMEOUT"],
+    ["config/read", "CODEX_PREFLIGHT_TIMEOUT"],
+    ["thread/start", "CODEX_PREFLIGHT_TIMEOUT"],
+    ["mcpServerStatus/list", "CODEX_PREFLIGHT_TIMEOUT"],
+    ["thread/turns/list", "CODEX_PREFLIGHT_TIMEOUT", false],
+    ["thread/turns/list", "CODEX_START_UNCONFIRMED", true],
     ["turn/start", "CODEX_START_UNCONFIRMED"],
-  ]) {
+  ] as const) {
     rmSync(capture, { force: true });
     expire = missingTimer;
     const controller = new AbortController();
     const launch = startCodexRun(client("wait:" + method), folder, worktree, task, undefined, undefined,
-      controller.signal, async () => ({ clientId: "request-1", recover: false, accepted: () => {} }));
+      controller.signal, async () => ({
+        clientId: "request-1",
+        recover: method === "thread/turns/list",
+        requireCompletion,
+        accepted: () => {},
+      }));
     const failure = launch.then(() => assert.fail("The provider is withholding its reply"), (error: NodeJS.ErrnoException) => error);
     try {
       await waitForFixture(() => {
@@ -1609,10 +1626,10 @@ test("the executor startup deadline distinguishes preflight calls from an unconf
       }, () => method);
       expire();
       const error = await failure;
-      assert.equal(error.code, expectedCode);
+      assert.equal(error.code, expectedCode, method);
       if (expectedCode === "CODEX_PREFLIGHT_TIMEOUT") {
         assert.match(error.message, /60 seconds/);
-        assert.ok(error.message.includes(method));
+        assert.match(error.message, new RegExp(method + " \\(\\d+ ms in this request\\)"));
       }
       const { requests, temp } = JSON.parse(readFileSync(capture, "utf8"));
       assert.equal(requests.filter((r: { method: string }) => r.method === "turn/start").length, method === "turn/start" ? 1 : 0);
@@ -1621,6 +1638,57 @@ test("the executor startup deadline distinguishes preflight calls from an unconf
       controller.abort();
       await failure;
     }
+  }
+});
+
+test("parallel executor startup deadlines report each pending RPC and release its process and probe files", async t => {
+  const { folder, worktree, task, client } = await codexLaunchFixture(t);
+  const originalTimer = setTimeout;
+  const deadlines: Array<() => void> = [];
+  t.mock.method(globalThis, "setTimeout", (callback: () => void, ms: number, ...args: unknown[]) => {
+    if (ms === 60_000) deadlines.push(callback);
+    return originalTimer(callback, ms, ...args);
+  });
+  const controller = new AbortController();
+  const initial = join(folder, "parallel-initialize.json");
+  const probing = join(folder, "parallel-probe.json");
+  const start = (outcome: string, capturePath: string) =>
+    startCodexRun(client(outcome, capturePath), folder, worktree, task, undefined, undefined, controller.signal)
+      .then(() => assert.fail("The provider is withholding its reply"), (error: NodeJS.ErrnoException) => error);
+  const results = [
+    start("wait:initialize", initial),
+    start("wait-with-probe-file", probing),
+  ];
+  try {
+    let probePath = "";
+    await waitForFixture(() => {
+      try {
+        const { requests } = JSON.parse(readFileSync(probing, "utf8"));
+        const request = requests.at(-1);
+        if (request?.method !== "command/exec") return false;
+        const [, , , name, root] = request.params.command;
+        probePath = join(root, name);
+        return existsSync(initial) && existsSync(join(probePath, "probe")) && deadlines.length === 2;
+      } catch {
+        return false;
+      }
+    }, () => "parallel initialize and command/exec");
+    for (const expire of deadlines) expire();
+    const failures = await Promise.all(results);
+    for (const [index, method] of ["initialize", "command/exec"].entries()) {
+      const error = failures[index];
+      assert.equal(error.code, "CODEX_PREFLIGHT_TIMEOUT");
+      assert.ok(error.message.includes(method));
+      assert.match(error.message, /\(\d+ ms in this request\)/);
+      t.diagnostic(error.message);
+      const { requests, temp } = JSON.parse(readFileSync([initial, probing][index], "utf8"));
+      assert.equal(requests.filter(({ method }: { method: string }) => method === "turn/start").length, 0);
+      if (process.platform === "win32") assert.equal(existsSync(temp), false);
+    }
+    assert.equal(existsSync(probePath), false);
+  } finally {
+    controller.abort();
+    await Promise.allSettled(results);
   }
 });
 
