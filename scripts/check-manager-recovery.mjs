@@ -16,7 +16,7 @@ import { electronCheck } from "./electron-check.mjs";
 const baseline = process.argv.includes("--baseline");
 const unblockOnly = process.argv.includes("--unblock");
 const phases = baseline || unblockOnly ? [["--first"]] : [["--first"], ["--restart"]];
-const { scratch, artifacts } = await electronCheck(import.meta.url, "manager-recovery", unblockOnly ? 840_000 : 110_000, phases);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "manager-recovery", unblockOnly ? 840_000 : 480_000, phases);
 const { app, BrowserWindow, nativeImage } = await import("electron");
 const require = createRequire(import.meta.url);
 const node = process.env.TASKBOARD_CHECK_NODE;
@@ -29,20 +29,27 @@ const fake = join(scratch, "provider.cjs");
 const terminalMarker = join(scratch, "overload-terminal");
 const restartMarker = join(scratch, "restart-provider-ready");
 const lateAnswerMarker = join(scratch, "late-answer-ready");
+const restoreAnswerMarker = join(scratch, "saved-answer-ready");
+const unknownTerminalMarker = join(scratch, "unknown-terminal");
 const lateUnblockMarker = join(scratch, "late-unblock-terminal");
 const repeatedUnblockMarker = join(scratch, "repeated-unblock-terminal");
 const broadTagPlan = join(scratch, "broad-tag-plan.json");
 const docxPath = join(scratch, "план.docx");
 const pngName = "схема.png";
+const pdfName = "проверка.pdf";
+const pdfPath = join(scratch, pdfName);
+const quote = 'Quote 1:\n```\nСверь строку «Связь восстановлена».\n```\nUser comment:\n```\nСохрани эту цитату.\n```';
 const first = process.argv.includes("--first");
 const revision = execFileSync("git", ["rev-parse", "HEAD"], {
   cwd: fileURLToPath(new URL("..", import.meta.url)), encoding: "utf8",
 }).trim();
 const timeout = "Codex did not respond in time.";
 const capacity = "Selected model is at capacity. Please try a different model.";
+const reconnecting = "Reconnecting... 2/5";
 const waiting = "Ожидает восстановления ответа";
 const stopRecovery = "Остановить повтор";
 const stopped = "Ответ остановлен.";
+const stopRisk = "Итог хода не подтверждён. Продолжение может повторить уже выполненное действие.";
 const manualRecovery = "Восстановить ответ";
 const messages = {
   overload: "Создай карточку для проверки очереди",
@@ -56,6 +63,8 @@ const messages = {
   unknown: "Проверь ход с неизвестным исходом",
   goal: "Удерживай цель активной во время проверки диалога",
   next: "Ответь на следующее сообщение",
+  afterLate: "Ответь после сохранённого итога",
+  other: "Ответь в независимой очереди",
   legacy: "Проверь план по T-0001",
   cache: "Проверь оптимизацию кэша",
   unblock: "разблокируй т50",
@@ -130,8 +139,9 @@ function provider() {
   const { createInterface } = require("node:readline");
   const [log, inputs, ...flags] = process.argv.slice(2);
   const {
-    messages, draft, cacheDraft, success, restored, late, reconciled, rejected, capacity, providerFailure,
-    terminalMarker, restartMarker, lateAnswerMarker, lateUnblockMarker, repeatedUnblockMarker, broadTagPlan,
+    messages, draft, cacheDraft, success, restored, late, reconciled, rejected, capacity, reconnecting, providerFailure,
+    terminalMarker, restartMarker, lateAnswerMarker, restoreAnswerMarker, unknownTerminalMarker,
+    lateUnblockMarker, repeatedUnblockMarker, broadTagPlan, pdfName,
     baseline, unblockCases, tagCases, editCases,
   } = JSON.parse(inputs);
   let threadId, turnId, clientId, interruptTimer, toolHeartbeat, mutation, prompt, goal;
@@ -139,7 +149,7 @@ function provider() {
   let broadAttempt;
   const send = event => console.log(JSON.stringify(event));
   const record = (event, details = {}) => appendFileSync(log, JSON.stringify({
-    event, threadId, turnId, clientId, prompt, pid: process.pid, ...details,
+    event, threadId, turnId, clientId, prompt, pid: process.pid, at: Date.now(), ...details,
   }) + "\n");
   const history = () => existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").map(JSON.parse) : [];
   const savedGoal = id => history().findLast(event => event.event === "goal" && event.threadId === id)?.goal ?? null;
@@ -154,11 +164,13 @@ function provider() {
       return history().some(event => event.event === "turn/interrupt" && event.turnId === turn.turnId)
         ? "interrupted" : "inProgress";
     }
-    if (turn.prompt === messages.unknown) return "unknown";
+    if (turn.prompt === messages.unknown && turn.attempt === 1) {
+      return existsSync(unknownTerminalMarker) ? "interrupted" : "unknown";
+    }
     if (turn.prompt === messages.overload && turn.attempt === 1 && !existsSync(terminalMarker)) return "inProgress";
     if (turn.prompt === messages.drop && turn.attempt === 1 && !existsSync(restartMarker)) return "inProgress";
     if (turn.prompt === messages.late) return existsSync(lateAnswerMarker) ? "completed" : "inProgress";
-    if (turn.prompt === messages.restore) return "completed";
+    if (turn.prompt === messages.restore) return existsSync(restoreAnswerMarker) ? "completed" : "inProgress";
     const terminal = history().findLast(event => event.event === "terminal" && event.turnId === turn.turnId);
     if (terminal?.status === "failed") return "failed";
     return "interrupted";
@@ -330,11 +342,11 @@ function provider() {
     } else if (method === "thread/turns/list") {
       threadId = params.threadId;
       const turns = history().filter(event => event.event === "turn/start" && event.threadId === threadId).toReversed();
-      record(method, { status: turns[0] && status(turns[0]) });
+      record(method, { status: turns[0] && status(turns[0]), inspected: turns[0]?.prompt });
       result = {
         data: turns.map(turn => {
           const state = status(turn);
-          const answer = turn.prompt === messages.restore ? restored :
+          const answer = turn.prompt === messages.restore && state === "completed" ? restored :
             turn.prompt === messages.broadTags && turn.attempt === 2 ? "Все теги обновлены." :
             turn.prompt === messages.late && state === "completed" ? late : undefined;
           const items = [{ type: "userMessage", clientId: turn.clientId }];
@@ -348,14 +360,15 @@ function provider() {
         }),
       };
     } else if (method === "turn/start") {
-      prompt = params.input[0].text;
+      const attachmentContext = params.additionalContext?.ai_taskboard_attachments?.value;
+      const { attachments, quotedReferences } = attachmentContext ? JSON.parse(attachmentContext) : {};
+      const requestText = params.input.find(item => item.type === "text")?.text ?? "";
+      prompt = attachments?.some(file => file.name === pdfName) ? messages.late : requestText;
       const attempt = history().filter(event => event.event === method && event.prompt === prompt).length + 1;
       turnId = randomUUID();
       clientId = params.clientUserMessageId;
-      const attachmentContext = params.additionalContext?.ai_taskboard_attachments?.value;
-      const attachments = attachmentContext ? JSON.parse(attachmentContext).attachments : undefined;
       record(method, {
-        attempt, sandbox: params.sandboxPolicy?.type,
+        attempt, requestText, quotedReferences, sandbox: params.sandboxPolicy?.type,
         attachments: attachments?.map(({ name, image, path, error }) => ({
           name, image, path, error,
           localBytes: path ? readFileSync(path).length : undefined,
@@ -418,7 +431,10 @@ function provider() {
         }
       } else if (prompt === messages.restore) {
         activity();
-        setTimeout(() => process.exit(0), 500);
+        const disconnect = setInterval(() => {
+          if (existsSync(restoreAnswerMarker)) process.exit(0);
+        }, 50);
+        disconnect.unref();
       } else if (prompt === messages.denied) {
         activity();
         done("failed", rejected);
@@ -428,7 +444,11 @@ function provider() {
           final(success);
           done("completed");
         }, 1200);
-      } else if ([messages.stop, messages.cancel, messages.unknown, messages.goal, messages.late].includes(prompt)) {
+      } else if (prompt === messages.late) {
+        activity();
+        record("retry-notice", { message: reconnecting });
+        notice("error", { willRetry: true, error: { message: reconnecting } });
+      } else if ([messages.stop, messages.cancel, messages.goal].includes(prompt) || (prompt === messages.unknown && attempt === 1)) {
         activity();
       } else {
         final(reconciled);
@@ -487,6 +507,22 @@ if (first) {
     "_rels/.rels": strToU8(relationships),
     "word/document.xml": strToU8(document),
   }));
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Resources << >> >>",
+  ];
+  let pdf = "%PDF-1.4\n";
+  const offsets = [];
+  for (const [index, object] of objects.entries()) {
+    offsets.push(pdf.length);
+    pdf += `${index + 1} 0 obj\n${object}\nendobj\n`;
+  }
+  const xref = pdf.length;
+  pdf += "xref\n0 4\n0000000000 65535 f \n";
+  for (const offset of offsets) pdf += String(offset).padStart(10, "0") + " 00000 n \n";
+  pdf += `trailer\n<< /Root 1 0 R /Size 4 >>\nstartxref\n${xref}\n%%EOF\n`;
+  writeFileSync(pdfPath, pdf);
   writeFileSync(join(profile, "appearance.json"), JSON.stringify({ language: "ru" }));
   writeFileSync(fake, "(" + provider.toString() + ")();\n");
 }
@@ -498,8 +534,9 @@ app.requestSingleInstanceLock = () => true;
 globalThis.managerRecoveryClient = {
   path: node,
   args: [fake, transcript, JSON.stringify({
-    messages, draft, cacheDraft, success, restored, late, reconciled, rejected, capacity, providerFailure,
-    terminalMarker, restartMarker, lateAnswerMarker, lateUnblockMarker, repeatedUnblockMarker, broadTagPlan,
+    messages, draft, cacheDraft, success, restored, late, reconciled, rejected, capacity, reconnecting, providerFailure,
+    terminalMarker, restartMarker, lateAnswerMarker, restoreAnswerMarker, unknownTerminalMarker,
+    lateUnblockMarker, repeatedUnblockMarker, broadTagPlan, pdfName,
     baseline, unblockCases, tagCases, editCases,
   })],
   windowsSandbox: "mxc",
@@ -532,7 +569,7 @@ const chat = instrument("codex-chat", code => {
     .concat("\nconst configuredCodex = async () => globalThis.managerRecoveryClient;");
 });
 const entry = instrument("main", code => code
-  .replace("(reconcile ? 60_000 : undefined)", "(reconcile ? 25_000 : undefined)")
+  .replace("const managerRecoveryRecheckMs = 60_000;", "const managerRecoveryRecheckMs = 25_000;")
   .replace("codexStatus, configuredCodex,", "codexStatus,")
   .replace("providerLimitSource, readCodexLimits,", "providerLimitSource,")
   .replaceAll('"./codex-chat.ts"', JSON.stringify(pathToFileURL(chat).href))
@@ -542,6 +579,9 @@ const configuredCodex = async () => globalThis.managerRecoveryClient;
 const readCodexLimits = async () => ({ provider: "Codex", state: "unknown", windows: [] });
 globalThis.managerRecoveryCheck = {
   createWindow,
+  hasProjectOperations(project) {
+    return Boolean(projectOperations.get(project)?.size);
+  },
   openFile(path) {
     this.openedFile = path;
     return "";
@@ -554,7 +594,7 @@ require(entry);
 const evaluate = (window, expression) => window.webContents.executeJavaScript(expression);
 const api = (window, method, ...args) => evaluate(window, "window.taskboard." + method + "(..." + JSON.stringify(args) + ")");
 const logSelector = "#board-draft .board-chat-log:not(.board-work)";
-const history = window => api(window, "boardHistory", project, null, "chat");
+const history = (window, board = project) => api(window, "boardHistory", board, null, "chat");
 const snapshot = () => existsSync(transcript) ? readFileSync(transcript, "utf8").trim().split("\n").map(JSON.parse) : [];
 const starts = prompt => snapshot().filter(event => event.event === "turn/start" && event.prompt === prompt);
 const text = window => evaluate(window, `document.querySelector(${JSON.stringify(logSelector)})?.innerText ?? ""`);
@@ -562,7 +602,7 @@ const contains = async (window, ...lines) => {
   const current = await text(window);
   return lines.every(line => current.includes(line));
 };
-async function until(read, description, duration = unblockOnly ? 150_000 : 15_000) {
+async function until(read, description, duration = unblockOnly ? 150_000 : 45_000) {
   const started = Date.now();
   while (Date.now() - started < duration) {
     const value = await read();
@@ -579,7 +619,7 @@ async function pin(window) {
 }
 async function prepare(window) {
   window.webContents.setBackgroundThrottling(false);
-  window.setContentSize(1280, 800);
+  window.setContentSize(1440, 900);
   window.webContents.setZoomFactor(1);
   await until(async () => (await api(window, "bootstrap"))?.board?.project === project, "board loaded");
   await pin(window);
@@ -593,42 +633,49 @@ async function send(window, prompt) {
     form.requestSubmit();
   })()`);
 }
-async function sendWithAttachments(window, prompt) {
-  const png = nativeImage.createFromPath(fileURLToPath(new URL("../docs/images/board.png", import.meta.url)))
-    .resize({ width: 180 }).toPNG().toString("base64");
-  await evaluate(window, `(() => {
-    const file = document.createElement("input");
-    file.type = "file";
-    file.id = "qa-docx-file";
-    file.hidden = true;
-    document.body.append(file);
-  })()`);
-  const debug = window.webContents.debugger;
-  debug.attach("1.3");
-  try {
-    const { root } = await debug.sendCommand("DOM.getDocument");
-    const { nodeId } = await debug.sendCommand("DOM.querySelector", {
-      nodeId: root.nodeId, selector: "#qa-docx-file",
-    });
-    assert.ok(nodeId);
-    await debug.sendCommand("DOM.setFileInputFiles", { nodeId, files: [docxPath] });
-  } finally {
-    debug.detach();
+async function sendWithAttachments(window, prompt, { image = true, localPath, references } = {}) {
+  const png = image ? nativeImage.createFromPath(fileURLToPath(new URL("../docs/images/board.png", import.meta.url)))
+    .resize({ width: 180 }).toPNG().toString("base64") : null;
+  if (localPath) {
+    await evaluate(window, `(() => {
+      const file = document.createElement("input");
+      file.type = "file";
+      file.id = "qa-local-file";
+      file.hidden = true;
+      document.body.append(file);
+    })()`);
+    const debug = window.webContents.debugger;
+    debug.attach("1.3");
+    try {
+      const { root } = await debug.sendCommand("DOM.getDocument");
+      const { nodeId } = await debug.sendCommand("DOM.querySelector", {
+        nodeId: root.nodeId, selector: "#qa-local-file",
+      });
+      assert.ok(nodeId);
+      await debug.sendCommand("DOM.setFileInputFiles", { nodeId, files: [localPath] });
+    } finally {
+      debug.detach();
+    }
   }
   const result = await evaluate(window, `(async () => {
-    const file = document.getElementById("qa-docx-file");
-    const bytes = Uint8Array.from(atob(${JSON.stringify(png)}), character => character.charCodeAt(0));
-    const image = new File([bytes], ${JSON.stringify(pngName)}, { type: "image/png" });
+    const input = document.getElementById("qa-local-file");
+    const attachments = [];
+    const png = ${JSON.stringify(png)};
+    if (png) {
+      const bytes = Uint8Array.from(atob(png), character => character.charCodeAt(0));
+      attachments.push(new File([bytes], ${JSON.stringify(pngName)}, { type: "image/png" }));
+    }
+    if (input) attachments.push(input.files[0]);
     try {
-      const files = await Promise.all([image, file.files[0]].map(item => window.taskboard.filePayload(item)));
+      const files = await Promise.all(attachments.map(item => window.taskboard.filePayload(item)));
       return await window.taskboard.boardQueue(${JSON.stringify(project)}, "add", undefined,
-        ${JSON.stringify(prompt)}, false, files);
+        ${JSON.stringify(prompt)}, false, files, undefined, ${JSON.stringify(references)});
     } finally {
-      file.remove();
+      input?.remove();
     }
   })()`);
   assert.ok(result.ok, JSON.stringify(result));
-  return "data:image/png;base64," + png;
+  return { id: result.data, png: png && "data:image/png;base64," + png };
 }
 async function clickRecovery(window) {
   return evaluate(window, `(() => {
@@ -638,13 +685,14 @@ async function clickRecovery(window) {
     return Boolean(button);
   })()`);
 }
-async function recoveryAt(window, prompt) {
+async function recoveryAt(window, prompt, click = false) {
   return evaluate(window, `(() => {
     const log = document.querySelector(${JSON.stringify(logSelector)});
     const status = [...log?.querySelectorAll(".manager-recovery") ?? []].find(node => {
       const message = node.closest(".chat-run")?.previousElementSibling;
       return message?.innerText?.includes(${JSON.stringify(prompt)});
     });
+    if (${JSON.stringify(click)}) status?.querySelector("button:not(:disabled)")?.click();
     return status?.innerText ?? "";
   })()`);
 }
@@ -686,10 +734,10 @@ async function hasScheduledStop(window, click = false) {
     return Boolean(button);
   })()`);
 }
-async function openAttachments(window) {
+async function openImage(window, prompt) {
   assert.ok(await evaluate(window, `(() => {
     const entry = [...document.querySelectorAll('#board-draft [data-actor="user"]')].find(entry =>
-      entry.innerText.includes(${JSON.stringify(messages.overload)}));
+      entry.innerText.includes(${JSON.stringify(prompt)}));
     const image = entry?.querySelector('button.chat-attachment img');
     image?.closest("button").click();
     return Boolean(image);
@@ -697,15 +745,18 @@ async function openAttachments(window) {
   await until(() => evaluate(window,
     'document.querySelector(".image-preview[open] .image-preview-stage img")?.naturalWidth === 180'), "image opened");
   await evaluate(window, 'document.querySelector(".image-preview[open]").close()');
+}
+async function openDocument(window, path, name) {
+  globalThis.managerRecoveryCheck.openedFile = undefined;
   assert.ok(await evaluate(window, `(() => {
     const attachment = [...document.querySelectorAll('button.chat-attachment')].find(button =>
-      button.innerText.includes("план.docx"));
+      button.innerText.includes(${JSON.stringify(name)}));
     attachment?.click();
     return Boolean(attachment);
   })()`));
-  await until(() => globalThis.managerRecoveryCheck.openedFile === docxPath, "verified DOCX path passed to shell");
+  await until(() => globalThis.managerRecoveryCheck.openedFile === path, "verified attachment path passed to shell");
 }
-async function capture(window, name, height = 800) {
+async function capture(window, name) {
   await evaluate(window, `(async () => {
     const resize = document.querySelector("#board-draft .board-chat-resize");
     for (let i = 0; i < 5; i++) {
@@ -716,10 +767,11 @@ async function capture(window, name, height = 800) {
   })()`);
   await wait(120);
   const image = await window.webContents.capturePage();
-  assert.deepEqual(image.getSize(), { width: 1280, height });
+  assert.deepEqual(image.getSize(), { width: 1440, height: 900 });
   writeFileSync(join(artifacts, name + ".png"), image.toPNG());
 }
-const settled = () => !runtimeEntries(project).some(entry => entry.task === "manager:dialogue");
+const settled = (board = project) => !runtimeEntries(board).some(entry => entry.task === "manager:dialogue");
+const noProjectOperations = () => [project, other].every(board => !globalThis.managerRecoveryCheck.hasProjectOperations(board));
 function providerExited(pid) {
   try {
     process.kill(pid, 0);
@@ -730,7 +782,7 @@ function providerExited(pid) {
   }
 }
 function released() {
-  if (!settled()) return false;
+  if (!settled() || !settled(other)) return false;
   const livePids = [...new Set(snapshot().map(event => event.pid))].filter(pid => !providerExited(pid));
   if (!livePids.length) return true;
   if (process.platform !== "win32") return false;
@@ -745,9 +797,11 @@ function released() {
   }).trim();
   return !liveFixturePids;
 }
-const outcomes = async window => (await history(window)).data.turns;
+const outcomes = async (window, board) => (await history(window, board)).data.turns;
 const replyCount = (turns, prompt) => turns.filter(turn => turn.messages.some(message => message.text === prompt))
   .flatMap(turn => turn.items.filter(item => item.phase === "final_answer" && item.status === "completed"));
+const savedMessage = (turns, id) => turns.flatMap(turn => turn.messages).filter(message => message.clientId === id);
+const historyProbes = prompt => snapshot().filter(event => event.event === "thread/turns/list" && event.inspected === prompt);
 
 async function checkUnblocks(window) {
   const twin = globalThis.managerRecoveryCheck.createWindow([project, other], project).window;
@@ -819,7 +873,9 @@ async function checkUnblocks(window) {
   await until(() => contains(window, "Не удалось подтвердить результат разблокировки #T-0052"), "live turn waiting");
   assert.equal(starts(messages.liveUnblock).length, 1);
   await send(window, messages.tagsWhileUnknown);
-  await confirmTagTurn(messages.tagsWhileUnknown);
+  await until(async () => (await queueSummary(window)).some(job => job.draft === messages.tagsWhileUnknown && !job.inFlight),
+    "tag request waits behind the unknown unblock");
+  assert.equal(starts(messages.tagsWhileUnknown).length, 0);
   assert.equal(starts(messages.liveUnblock).length, 1);
   assert.equal(unblockEvents("T-0052").length, 0);
   assert.ok(await contains(window, "Не удалось подтвердить результат разблокировки #T-0052"));
@@ -827,14 +883,17 @@ async function checkUnblocks(window) {
   assert.ok(liveJob);
   await until(async () => (await api(window, "boardQueue", project, "remove", liveJob.id)).ok,
     "stop long reconciliation");
+  await confirmTagTurn(messages.tagsWhileUnknown);
 
   await send(window, messages.lateUnblock);
   await until(() => contains(window, "Не удалось подтвердить результат разблокировки #T-0061"), "late unblock waiting");
   await send(window, messages.tagsBefore);
-  await confirmTagTurn(messages.tagsBefore);
+  await until(async () => (await queueSummary(window)).some(job => job.draft === messages.tagsBefore && !job.inFlight),
+    "tag request waits behind late unblock");
   await until(async () => (await queueSummary(window)).some(job => job.draft === messages.lateUnblock &&
     job.retryAt > Date.now() + 10_000), "reconciliation persisted past the first three delays");
   assert.equal(unblockEvents("T-0061").length, 0);
+  assert.equal(starts(messages.tagsBefore).length, 0);
   writeFileSync(lateUnblockMarker, "");
   await until(() => snapshot().some(event => event.event === "continuation-disconnected" && event.prompt === messages.lateUnblock),
     "second interruption after the write");
@@ -842,17 +901,19 @@ async function checkUnblocks(window) {
     "repeat interruption preserved reconciliation");
   assert.equal(replyCount(await outcomes(window), messages.lateUnblock).length, 0);
   assert.equal(unblockEvents("T-0061").length, 1);
+  assert.equal(starts(messages.tagsBefore).length, 0);
   writeFileSync(repeatedUnblockMarker, "");
   await until(async () => replyCount(await outcomes(window), messages.lateUnblock).length === 1,
     "late result resumed with no owner action");
   assert.equal(replyCount(await outcomes(window), messages.lateUnblock).length, 1);
   assert.equal(unblockEvents("T-0061").length, 1);
   assert.equal(starts(messages.lateUnblock).length, 2);
+  await confirmTagTurn(messages.tagsBefore);
   const results = snapshot();
   const lateWrite = results.findIndex(event => event.prompt === messages.lateUnblock && event.operation === 954 && event.success);
-  const tagStart = results.findIndex(event => event.prompt === messages.tagsBefore && event.event === "turn/start");
-  assert.ok(tagStart >= 0 && lateWrite > tagStart);
-  console.log("Tag turns rejected stale unblocks before and after reconciliation, and while the old outcome stayed unknown.");
+  const tagDelivery = results.findIndex(event => event.prompt === messages.tagsBefore && event.event === "turn/start");
+  assert.ok(lateWrite >= 0 && tagDelivery > lateWrite);
+  console.log("Queued tag turns waited for reconciliation or explicit stop and rejected stale unblock requests.");
   console.log("A transport disconnect during the continuation left the request queued and the existing write was reconciled once.");
 
   await send(window, messages.compound);
@@ -904,8 +965,7 @@ async function checkUnblocks(window) {
     await until(() => contains(window, waitingReason), "waiting for " + first);
     if (independent) {
       await until(() => unblockEvents(second).length === 1, "authorized independent unblock");
-      window.setContentSize(1280, 900);
-      await capture(window, "waiting-for-reconciliation", 900);
+      await capture(window, "waiting-for-reconciliation");
     } else {
       await until(() => snapshot().some(event => event.event === "thread/turns/list" &&
         event.threadId === starts(prompt)[0]?.threadId), "checked unknown first result");
@@ -984,7 +1044,7 @@ void app.whenReady().then(async () => {
       assert.equal(starts(messages.goal).length, 1);
     }
 
-    const png = await sendWithAttachments(window, messages.overload);
+    const { png } = await sendWithAttachments(window, messages.overload, { localPath: docxPath });
     const providerAttachments = parts => {
       assert.deepEqual(parts.images, [png]);
       assert.deepEqual(parts.attachments, [
@@ -1004,7 +1064,8 @@ void app.whenReady().then(async () => {
       assert.equal(starts(messages.overload).length, 1);
       assert.equal(originalMutation().length, 1);
       await capture(window, "before");
-      await openAttachments(window);
+      await openImage(window, messages.overload);
+      await openDocument(window, docxPath, "план.docx");
       await until(released, "provider and writer released on baseline");
       console.log("Baseline: the same text, image and DOCX produced a visible timeout and manual recovery.");
       app.exit(0);
@@ -1021,7 +1082,6 @@ void app.whenReady().then(async () => {
     await until(() => snapshot().some(event => event.event === "thread/turns/list" &&
       event.threadId === original.threadId && event.status === "inProgress"), "read in-progress provider history");
     await until(() => hasScheduledStop(window), "cancellable wait after first history check");
-    await capture(window, "waiting");
     assert.equal(starts(messages.overload).length, 1);
     assert.equal(originalMutation().length, 1);
     await api(twin, "selectTab", other);
@@ -1074,8 +1134,8 @@ void app.whenReady().then(async () => {
     assert.ok(await goalRunning());
     assert.equal(starts(messages.goal).length, 1);
     assert.ok(!snapshot().some(event => event.event === "turn/interrupt"));
-    await openAttachments(window);
-    await capture(window, "recovered");
+    await openImage(window, messages.overload);
+    await openDocument(window, docxPath, "план.docx");
     const pause = await api(window, "boardGoal", "pause");
     assert.ok(pause.ok, JSON.stringify(pause));
     const endedGoal = await activeGoal;
@@ -1083,18 +1143,93 @@ void app.whenReady().then(async () => {
     await until(released, "providers and writer released after goal and recovery");
     console.log("Recovery: attachments, one guarded retry, both windows, active goal and manual board mode passed.");
 
-    await send(window, messages.restore);
+    const quoted = await sendWithAttachments(window, messages.restore, { references: quote });
+    const quotedText = messages.restore + "\n\n" + quote;
+    const originalWithQuote = await until(async () => {
+      const [message] = savedMessage(await outcomes(window), quoted.id);
+      return message;
+    }, "original message with text and quote before disconnect");
+    assert.equal(originalWithQuote.text, quotedText);
+    assert.deepEqual(originalWithQuote.files, [{ name: pngName, url: quoted.png }]);
+    assert.equal(starts(messages.restore)[0].quotedReferences, quote);
+    assert.deepEqual(starts(messages.restore)[0].images, [quoted.png]);
+    writeFileSync(restoreAnswerMarker, "");
     await until(async () => settled() && await contains(window, restored), "saved answer recovered after transport loss");
     assert.equal(starts(messages.restore).length, 1);
-    assert.equal(replyCount(await outcomes(window), messages.restore).length, 1);
+    assert.equal(replyCount(await outcomes(window), quotedText).length, 1);
+    assert.deepEqual(savedMessage(await outcomes(window), quoted.id), [originalWithQuote]);
+    await openImage(window, messages.restore);
     await until(released, "providers and writer released after provider history lookup");
 
-    await send(window, messages.late);
-    await until(() => recoveryWaiting(window), "late provider answer waiting");
-    writeFileSync(lateAnswerMarker, "");
-    await until(async () => settled() && await contains(window, late), "late answer restored without a new turn");
+    const pdf = await sendWithAttachments(window, "", { image: false, localPath: pdfPath });
+    await until(() => snapshot().some(event => event.event === "retry-notice" && event.message === reconnecting),
+      "provider reports Reconnecting... 2/5 before losing the response");
+    const pdfStart = starts(messages.late)[0];
+    assert.deepEqual(pdfStart.attachments, [
+      { name: pdfName, image: false, path: pdfPath, localBytes: readFileSync(pdfPath).length },
+    ]);
+    assert.deepEqual(pdfStart.images, []);
+    await until(() => recoveryWaiting(window), "PDF waiting for a late answer");
+    await send(window, messages.afterLate);
+    const followUp = await until(async () => (await queueSummary(window)).find(job => job.draft === messages.afterLate && !job.inFlight),
+      "follow-up queued behind the PDF");
+    const direct = await until(async () => {
+      if (!settled()) return;
+      const result = await api(window, "boardRequest", messages.afterLate, [], project, false, false, followUp.id);
+      if (result.error?.code !== "BOARD_REQUEST_IN_PROGRESS") return result;
+    }, "direct send cannot bypass reconciliation");
+    assert.equal(direct.error?.code, "BOARD_QUEUE_CHANGED");
+    await until(() => evaluate(window, `(() => {
+      const row = [...document.querySelectorAll(".board-queued-row")].find(row =>
+        row.textContent.includes(${JSON.stringify(messages.afterLate)}));
+      const button = [...row?.querySelectorAll("button") ?? []].find(button => button.textContent === "Отправить сейчас");
+      if (!button) return false;
+      button.click();
+      return true;
+    })()`), "send now button exercised while reconciliation holds the queue");
+    await api(twin, "selectTab", other);
+    await until(async () => (await api(twin, "bootstrap")).board?.project === other, "opened the other board");
+    await pin(twin);
+    await send(twin, messages.other);
+    await until(async () => settled(other) && replyCount(await outcomes(twin, other), messages.other).length === 1,
+      "the other board completed an independent request");
+    assert.equal(starts(messages.other).length, 1);
+    assert.notEqual(starts(messages.other)[0].threadId, pdfStart.threadId);
+    assert.equal(starts(messages.afterLate).length, 0);
+    await api(twin, "selectTab", project);
+    await until(async () => (await api(twin, "bootstrap")).board?.project === project, "reopened the PDF board");
+    await pin(twin);
+    await until(() => recoveryWaiting(twin), "PDF still waiting after the board reopened");
+    const slow = await until(async () => (await queueSummary(window)).find(job =>
+      job.recovery && job.draft === "" && !job.inFlight && job.retryAt > Date.now() + 10_000), "PDF reached delayed checks", 60_000);
+    const quick = historyProbes(messages.late).filter(event => event.status === "inProgress");
+    assert.ok(quick.length >= 3);
     assert.equal(starts(messages.late).length, 1);
-    assert.equal(replyCount(await outcomes(window), messages.late).length, 1);
+    assert.equal(starts(messages.afterLate).length, 0);
+    assert.ok(!await contains(window, manualRecovery));
+    await capture(window, "manager-reconnect-wait");
+    writeFileSync(lateAnswerMarker, "");
+    await until(() => contains(window, late), "late answer restored without a new turn", 40_000);
+    await until(() => contains(twin, late), "late answer visible in both windows");
+    const complete = historyProbes(messages.late).find(event => event.status === "completed");
+    assert.ok(complete.at >= slow.retryAt - 50, "first long probe ran before its scheduled delay");
+    const [pdfMessage] = savedMessage(await outcomes(window), pdf.id);
+    assert.equal(pdfMessage.text, "");
+    assert.equal(pdfMessage.files.length, 1);
+    assert.equal(pdfMessage.files[0].link.path, pdfPath);
+    for (const view of [window, twin]) {
+      assert.deepEqual(savedMessage(await outcomes(view), pdf.id), [pdfMessage]);
+      assert.equal(replyCount(await outcomes(view), "").filter(item => item.text === late).length, 1);
+    }
+    assert.equal(starts(messages.late).length, 1);
+    await openDocument(window, pdfPath, pdfName);
+    await capture(window, "manager-reconnect-result");
+    await until(async () => settled() && replyCount(await outcomes(window), messages.afterLate).length === 1,
+      "queued follow-up delivered once after reconciliation");
+    assert.equal(starts(messages.afterLate).length, 1);
+    assert.ok(starts(messages.afterLate)[0].at >= complete.at);
+    await until(released, "providers and both dialogue writers released after late answer");
+    console.log("PDF-only reconnect, quoted text with image, per-board queue isolation and delayed history lookup passed.");
 
     await send(window, messages.delayed);
     await until(() => starts(messages.delayed).length === 1, "delayed provider turn");
@@ -1134,13 +1269,30 @@ void app.whenReady().then(async () => {
 
     await send(window, messages.unknown);
     await until(() => recoveryWaiting(window), "unknown outcome queued");
-    await until(async () => (await recoveryAt(window, messages.unknown)).includes(manualRecovery), "bounded recovery exhausted", 30_000);
+    await send(window, messages.next);
+    await until(async () => (await queueSummary(window)).some(job => job.draft === messages.next && !job.inFlight),
+      "later message is held while history remains unknown");
+    await until(() => historyProbes(messages.unknown).some(event => event.status === "unknown"), "unknown history observed");
+    assert.equal(starts(messages.next).length, 0);
     const unknown = starts(messages.unknown);
     assert.equal(unknown.length, 1);
-    const unknownOutcome = (await recoveryAt(window, messages.unknown)).replace(manualRecovery, "").trim();
-    assert.ok(unknownOutcome);
-    assert.ok(snapshot().filter(event => event.event === "thread/turns/list" &&
-      event.threadId === unknown[0].threadId && event.status === "unknown").length >= 2);
+    await until(() => hasScheduledStop(window, true), "owner stops checking the unknown turn");
+    await until(async () => {
+      const status = await recoveryAt(window, messages.unknown);
+      return status.includes(stopRisk) && status.includes(manualRecovery);
+    }, "warning and manual action after stopping an unknown turn");
+    await until(async () => settled() && replyCount(await outcomes(window), messages.next).length === 1,
+      "queued follow-up delivered once after the owner stops reconciliation");
+    assert.equal(starts(messages.next).length, 1);
+    writeFileSync(unknownTerminalMarker, "");
+    await wait(2200);
+    assert.equal(starts(messages.unknown).length, 1);
+    assert.equal(replyCount(await outcomes(window), messages.unknown).length, 0);
+    assert.ok((await recoveryAt(window, messages.unknown, true)).includes(manualRecovery));
+    await until(async () => settled() && replyCount(await outcomes(window), messages.unknown).length === 1,
+      "the owner's explicit recovery action continued the original turn");
+    assert.equal(starts(messages.unknown).length, 2);
+    assert.equal(starts(messages.unknown)[1].sandbox, "readOnly");
 
     await send(window, messages.denied);
     await until(async () => {
@@ -1151,8 +1303,6 @@ void app.whenReady().then(async () => {
     assert.equal(starts(messages.denied).length, 1);
     assert.equal(await recoveryWaiting(window), false);
 
-    await send(window, messages.next);
-    await until(async () => settled() && replyCount(await outcomes(window), messages.next).length === 1, "next ordinary request");
     assert.equal(starts(messages.cancel).length, 1);
     await until(released, "providers and writer released after next request");
 
@@ -1176,7 +1326,10 @@ void app.whenReady().then(async () => {
     assert.equal(starts(messages.drop).length, 1);
     assert.equal(starts(messages.legacy).length, 0);
     assert.equal(starts(messages.cache).length, 0);
-    await until(settled, "dialogue idle before restart with a scheduled recovery");
+    await until(async () => {
+      const job = (await queueSummary(window)).find(job => job.draft === messages.drop);
+      return job?.retryAt > Date.now() + 10_000 && !job.inFlight && noProjectOperations() && released();
+    }, "both projects are idle with the next recovery probe scheduled", 60_000);
     console.log("Recovery: retained answer, provider wait, active stop, queued stop, unknown outcome, denial and next request passed.");
   } else {
     assert.equal(starts(messages.drop).length, 1);
@@ -1199,7 +1352,7 @@ void app.whenReady().then(async () => {
     assert.equal(cli(project, ["list", "--compact"]).tasks.filter(task => task.title === cacheTitle).length, 1);
 
     const turns = await outcomes(window);
-    assert.equal(replyCount(turns, messages.restore).length, 1);
+    assert.equal(replyCount(turns, messages.restore + "\n\n" + quote).length, 1);
     assert.equal(replyCount(turns, messages.overload).length, 1);
     assert.equal(starts(messages.cancel).length, 1);
     const legacy = turns.filter(turn => turn.messages.some(message => [messages.legacy, messages.cache].includes(message.text)));
@@ -1213,14 +1366,15 @@ void app.whenReady().then(async () => {
       const id = turn.recovery;
       const result = await api(window, "boardQueue", project, "recover", undefined, id);
       assert.ok(result.ok, JSON.stringify(result));
-      await until(async () => settled() && !(await outcomes(window)).some(row => row.recovery === id), "legacy recovery " + index);
+      await until(async () => settled() && !(await outcomes(window)).some(row => row.recovery === id),
+        "legacy recovery " + index);
     }
     assert.equal(starts(messages.legacy).length, 2);
     assert.equal(starts(messages.cache).length, 1);
     const recoveredLegacy = await outcomes(window);
     assert.equal(replyCount(recoveredLegacy, messages.legacy).length, 2);
     assert.equal(replyCount(recoveredLegacy, messages.cache).length, 1);
-    await until(released, "all providers and dialogue writer released");
+    await until(() => noProjectOperations() && released(), "all providers and project operations released");
     assert.equal(cli(project, ["list", "--compact"]).tasks.filter(task => task.title === title).length, 1);
     console.log("Recovery: pending and canceled jobs, previous errors and resource release after restart passed.");
     saveReport();
@@ -1236,38 +1390,60 @@ function saveReport() {
     "scripts/check-manager-recovery.mjs", "scripts/electron-check.mjs", "tests/fixtures/planned-draft.ts",
     "docs/images/board.png", "src/desktop/main.ts", "src/desktop/codex-chat.ts", "src/desktop/codex-queued-turn.ts",
     "src/desktop/manager-history.ts", "src/desktop/renderer.js", "src/desktop/chat.js", "src/desktop/styles.css",
-    "src/desktop/locales/en.json", "src/desktop/locales/ru.json",
+    "src/desktop/locales/en.json", "src/desktop/locales/ru.json", "docs/reference/agents.md", "docs/explanation/architecture.md",
   ];
-  const digest = path => createHash("sha256").update(readFileSync(path)).digest("hex");
-  writeFileSync(join(artifacts, "report.md"), [
+  const source = path => readFileSync(new URL("../" + path, import.meta.url));
+  const guide = source("docs/reference/agents.md").toString("utf8");
+  for (const phrase of ["с минутной задержкой", "Следующие реплики этого диалога ждут.",
+    "Диалоги других досок продолжают работу.", "Остановить повтор", "может повторить уже выполненное действие",
+    "Восстановить ответ"]) {
+    assert.ok(guide.includes(phrase), "manager guide: " + phrase);
+  }
+  const probes = historyProbes(messages.late);
+  const completed = probes.findIndex(event => event.status === "completed");
+  const intervalMs = probes.slice(1, completed + 1).map((probe, index) => probe.at - probes[index].at);
+  writeFileSync(join(artifacts, "manager-reconnect-check.txt"), [
     "# Автоматическое восстановление ответа менеджера в Windows",
     "",
     process.platform + " " + process.arch + ", Electron " + process.versions.electron +
       ", Chromium " + process.versions.chrome + ", Node Electron " + process.versions.node + ".",
-    "Проверенная ревизия рабочей копии " + revision + ". Ниже SHA-256 сырых байтов файлов проверенного снимка.",
+    "HEAD проверенного снимка " + revision + ". Ниже SHA-256 сырых байтов файлов рабочего дерева.",
     "",
     "Команда",
     "",
-    "\x60\x60\x60powershell",
-    "node scripts/check-manager-recovery.mjs --artifacts .tasks/qa/T-0371/after",
-    "\x60\x60\x60",
+    "```powershell",
+    "node scripts/check-manager-recovery.mjs --artifacts .tasks/qa/T-0574",
+    "```",
     "",
-    "- В двух окнах 1280×800 после сокращённого локального тайм-аута появилась нейтральная отметка ожидания. Пока тестовый провайдер сообщал об активном ходе, повтор не запускался. После подтверждённого завершения запустился один сеанс восстановления с доступом только для чтения.",
-    "- На продуктовой базе 84f19dd0b4b699c3466559182619a20603352c26 та же реплика с PNG и DOCX показывала ошибку и действие ручного восстановления. Для повтора на этой базе используется новый стенд с аргументом `--baseline`.",
-    "- Одна реплика содержит вложенные PNG и DOCX. Провайдер получил те же байты изображения и доступный путь к DOCX в обоих ходах. После восстановления открылись просмотрщик изображения и путь к проверенному документу через тестовый обработчик системного открытия.",
-    "- Провайдер попытался повторить уже применённое создание карточки. Доска отклонила вызов в сеансе восстановления. В истории осталась одна реплика и один итог, на доске одна карточка. В обоих окнах итог одинаковый.",
-    "- Цель оставалась активна во время восстановления диалога. Автоматизация доски была выключена. Переключение второй вкладки не создало конкурирующего хода. История и текст ответа присутствовали в DOM обоих окон. Видимое содержимое проверено, когда каждое окно было на переднем плане, после отложенной отрисовки Chromium.",
-    "- Проверены сохранённый итог без нового хода, поздний итог после постановки в очередь, внутреннее ожидание провайдера, остановка текущего хода и окончательный отказ. После отмены запланированного повтора очередь очистилась, в обоих окнах показалось «Ответ остановлен.», новый ход не запустился после срока. При неизвестном исходе попытки сверки завершились с причиной и кнопкой восстановления.",
-    "- Новый запланированный повтор восстановился после штатного перезапуска Electron. Отмена пережила перезапуск. Три старые реплики, включая сохранённый тайм-аут, остались доступны для ручного восстановления и сами не отправились.",
-    "- После повторных циклов проверены завершение процессов тестового App Server и освобождение записи manager:dialogue. Данные тестовых досок и профиль создаёт и удаляет штатная обёртка Electron.",
-    "- Тест использует сокращённый тайм-аут 2,8 с, локального тестового провайдера и подмену вызова открытия DOCX после штатной проверки пути. Linux, macOS, установленная сборка и живой провайдер в этом сценарии не запускались.",
+    "- PDF без текста. После `Reconnecting... 2/5` осталась автоматическая сверка, прошли короткие попытки и началась длинная задержка. " +
+      `Интервалы между чтениями до результата (мс) — ${intervalMs.join(", ")}. На обоих окнах и после повторного открытия ` +
+      `одна реплика и один сохранённый итог. Запусков исходного хода — ${starts(messages.late).length}. ` +
+      "Провайдер прочитал локальный PDF, после восстановления проверенный путь PDF дошёл до обработчика открытия.",
+    "- Текст, цитата с комментарием и PNG. До обрыва и после восстановления совпали исходная запись, текст, цитата и байты PNG. " +
+      `Цитата и PNG также проверены на входе провайдера. Запусков — ${starts(messages.restore).length}, реплик — 1, итогов — 1. ` +
+      "Снимок открылся в просмотрщике.",
+    "- Очередь. Следующее сообщение оставалось в очереди до позднего итога PDF, пока другая доска закончила своё сообщение. " +
+      "Кнопка «Отправить сейчас» не обошла ожидание, а прямой запрос к очереди вернул BOARD_QUEUE_CHANGED. " +
+      `На обеих досках эти сообщения доставлены по одному разу (${starts(messages.afterLate).length} и ${starts(messages.other).length} запуска).`,
+    "- Неизвестный исход. До команды остановки следующее сообщение ждало, исходный ход запустился один раз. " +
+      "После остановки появился текст риска и кнопка «Восстановить ответ». Следующее сообщение дошло один раз, " +
+      "автоматического продолжения исходного хода не было. Нажатие кнопки после подтверждения исхода запустило одно продолжение с доступом только для чтения.",
+    "- Подтверждённый ход без ответа дал одно продолжение с доступом только для чтения. Попытка снова создать карточку отклонена. " +
+      `Одна карточка и один итог в двух окнах, запусков — ${starts(messages.overload).length}. ` +
+      "Цель оставалась активной, авторежим доски был выключен.",
+    "- Окончательный отказ сохранился со штатной кнопкой ручного восстановления. Проверены также завершение хода после короткого ожидания " +
+      "провайдера, явная остановка активного хода и отмена запланированной сверки.",
+    "- Electron перезапущен с записанной очередью. Повтор в новом процессе подтвердил завершение и вернул один итог без повторной записи. " +
+      `Запусков — ${starts(messages.drop).length}. Отменённая запись осталась отменённой, три старых прерванных запроса ждали ручного восстановления.`,
+    "- Проверены выход всех процессов тестового App Server, освобождение `manager:dialogue` обеих досок и справка в `docs/reference/agents.md`. " +
+      "Штатная обёртка удаляет профиль и временные файлы.",
+    "- Запуск скрытый, 1440 × 900. Стенд ускоряет локальный тайм-аут до 2,8 с и минутную сверку до 25 с. " +
+      "Использован изолированный провайдер. Открытие документа проверено до передачи пути оболочке. Linux, macOS и установленная сборка не запускались.",
     "",
-    ...paths.map(path => {
-      const file = fileURLToPath(new URL("../" + path, import.meta.url));
-      return "- \x60" + digest(file) + "\x60 \x60" + path + "\x60";
-    }),
+    ...paths.map(path => "- " + createHash("sha256").update(source(path)).digest("hex") + "  " + path),
     "",
-    ...readdirSync(artifacts).filter(name => name.endsWith(".png")).sort().map(name => "- [" + name + "](" + name + ")"),
+    "- manager-reconnect-wait.png — ожидание после коротких сверок.",
+    "- manager-reconnect-result.png — поздний сохранённый итог.",
     "",
   ].join("\n"));
 }

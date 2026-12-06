@@ -1396,6 +1396,7 @@
   "ui.manager_recovery_pause_target": "No se ha podido identificar una única tarjeta para pausar con el título «{title}». La solicitud está pendiente de comprobación.",
   "ui.manager_recovery_wait": "Esperando para recuperar la respuesta",
   "ui.manager_recovery_stop": "Detener reintentos",
+  "ui.manager_recovery_stopped_risk": "El resultado del turno no está confirmado. Continuar puede repetir una acción ya realizada.",
   "ui.manager_recovery_action": "Recuperar respuesta",
   "review_mode.card_question": "¿Qué tarjeta?",
   "review_mode.mode_question": "¿Qué modo de revisión?",

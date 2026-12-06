@@ -1396,6 +1396,7 @@
   "ui.manager_recovery_pause_target": "Não foi possível identificar um único cartão para pausar com o título “{title}”. A solicitação aguarda verificação.",
   "ui.manager_recovery_wait": "Aguardando a recuperação da resposta",
   "ui.manager_recovery_stop": "Parar novas tentativas",
+  "ui.manager_recovery_stopped_risk": "O resultado do turno não foi confirmado. Continuar pode repetir uma ação já executada.",
   "ui.manager_recovery_action": "Recuperar resposta",
   "review_mode.card_question": "Qual o cartão?",
   "review_mode.mode_question": "Qual é o modo de revisão?",

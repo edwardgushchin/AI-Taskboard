@@ -1396,6 +1396,7 @@
   "ui.manager_recovery_pause_target": "「{title}」で一時停止するカードを1枚に特定できませんでした。照合が済むまで依頼を保留します。",
   "ui.manager_recovery_wait": "応答の復元を待機中",
   "ui.manager_recovery_stop": "再試行を停止",
+  "ui.manager_recovery_stopped_risk": "ターンの結果は未確認です。続行すると、実行済みの操作を繰り返す可能性があります。",
   "ui.manager_recovery_action": "返信回復",
   "review_mode.card_question": "どんなカード?",
   "review_mode.mode_question": "どんなレビューモード?",
