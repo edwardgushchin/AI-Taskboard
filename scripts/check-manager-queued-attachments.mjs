@@ -38,6 +38,12 @@ export async function verifyQueuedAttachments({
   };
   const bytes = Buffer.from(picture, "base64");
   const source = "data:image/png;base64," + picture;
+  const { nativeImage } = await import("electron");
+  const replacementBytes = nativeImage.createFromBuffer(bytes).resize({ width: 10 }).toPNG();
+  assert.ok(replacementBytes.length);
+  assert.notEqual(sha256(replacementBytes), sha256(bytes));
+  const replacementPicture = replacementBytes.toString("base64");
+  const replacementSource = "data:image/png;base64," + replacementPicture;
   const queueDir = join(board, ".tasks", "manager-queue");
   const temporaryReceipts = join(scratch, "profile", "attachment-scratch");
   const disk = id => join(queueDir, id + ".json");
@@ -188,13 +194,13 @@ export async function verifyQueuedAttachments({
     logRequests("Запросы примеров со снимком и локальной ссылкой", start);
   });
 
-  for (const { label, draft, rest, replace, local, invalidBase64, expectedImages } of [
-    { label: "замена", draft: "Сохранить текст и исправное вложение", rest: [healthy], replace: true,
-      expectedImages: [source] },
+  for (const { label, draft, rest, replace, local, invalidBytes, expectedImages } of [
+    { label: "замена", draft: "Сохранить текст и исправное вложение", rest: [healthy], replace: true, invalidBytes: "QUJD",
+      expectedImages: [replacementSource, source] },
     { label: "удаление с текстом", draft: "Оставить текст без вложений", rest: [], expectedImages: [] },
     { label: "удаление с исправным PNG без текста", draft: "", rest: [healthy], expectedImages: [source] },
     { label: "удаление повреждённых данных", draft: "Оставить текст после повреждения", rest: [],
-      invalidBase64: true, expectedImages: [] },
+      invalidBytes: "a!b=", expectedImages: [] },
     { label: "удаление пустой записи", draft: "", rest: [], expectedImages: null },
     { label: "удаление недоступной локальной ссылки", draft: "После удаления локальной ссылки",
       rest: [], local: true, expectedImages: [] },
@@ -212,7 +218,7 @@ export async function verifyQueuedAttachments({
       } else {
         brokenId = await seed(draft, [{ ...healthy, name: "image.png" }, ...rest]);
         const saved = read(brokenId);
-        saved.files[0].bytes = invalidBase64 ? "a!b=" : "";
+        saved.files[0].bytes = invalidBytes ?? "";
         const temporary = disk(brokenId) + ".tmp";
         writeFileSync(temporary, JSON.stringify(saved));
         renameSync(temporary, disk(brokenId));
@@ -230,7 +236,7 @@ export async function verifyQueuedAttachments({
         })()
       `), "причина и оба действия для " + label);
       const reason = local ? /linked-image\.png.*Attachment unavailable/ :
-        invalidBase64 ? /image\.png.*Сохранённые данные вложения повреждены/ : /image\.png.*Вложение пустое/;
+        invalidBytes ? /image\.png.*Сохранённые данные вложения повреждены/ : /image\.png.*Вложение пустое/;
       assert.match(failure, reason);
       if (replace) await capture("queued-image-unavailable.png");
 
@@ -260,7 +266,14 @@ export async function verifyQueuedAttachments({
             .addEventListener("click", event => event.preventDefault(), { once: true });
         `);
         assert.equal(await button(wide, errorRow + " button", "Заменить вложение"), true);
-        await chooseFile(wide, errorRow + ' input[type="file"]', localPath);
+        await evaluate(wide, `(() => {
+          const input = document.querySelector(${quote(errorRow + ' input[type="file"]')});
+          const transfer = new DataTransfer();
+          const bytes = Uint8Array.from(atob(${quote(replacementPicture)}), character => character.charCodeAt(0));
+          transfer.items.add(new File([bytes], "replacement.png", { type: "image/png" }));
+          input.files = transfer.files;
+          input.dispatchEvent(new Event("change", { bubbles: true }));
+        })()`);
       } else {
         assert.equal(await button(wide, errorRow + " button", "Удалить вложение"), true);
       }

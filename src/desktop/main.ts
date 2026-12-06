@@ -26,7 +26,7 @@ import { beginTurnRecovery, exhaustExecutorRoutingRetry, forgetExecutor, isManua
   settleCrashedExecutorTurn, taskWriterId, turnRecoveryDue, turnRecoveryExhausted } from "./board-runtime.ts";
 import type { ExecutorFollowUp, ExecutorRequeueReason, RuntimeEntry } from "./board-runtime.ts";
 import { queuedRequestMissing, type RolloutEvidence } from "./codex-queued-turn.ts";
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, Notification, protocol, session, shell, Tray } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, protocol, session, shell, Tray } from "electron";
 import type { IpcMainInvokeEvent, MessageBoxOptions } from "electron";
 import { showServerBoards } from "./server-boards.ts";
 import { hash, randomUUID } from "node:crypto";
@@ -3756,6 +3756,11 @@ function objectiveForGoalDirection(objective: string, direction: string) {
   if ((separator + objective + separator).includes(separator + addition + separator)) return objective;
   return objective + separator + addition;
 }
+function boardImageExtension(file: { name: string; type: string }) {
+  const suffix = extname(file.name.trim()).toLowerCase();
+  return imageExtensions.get(file.type) ?? (imageTypes.has(suffix) ? suffix : undefined);
+}
+
 async function prepareBoardAttachments(files: PastedFile[], scratch: Set<string>) {
   const attachments: { path: string; name: string; image?: string; link?: FileLink; error?: string }[] = [];
   let directory: string | undefined;
@@ -3774,8 +3779,7 @@ async function prepareBoardAttachments(files: PastedFile[], scratch: Set<string>
       directory = await createAttachmentScratch(app.getPath("userData"), "orchestrator");
       scratch.add(directory);
     }
-    const suffix = extname(file.name.trim()).toLowerCase();
-    const extension = imageExtensions.get(file.type) ?? (imageTypes.has(suffix) ? suffix : undefined);
+    const extension = boardImageExtension(file);
     const path = join(directory, String(index) + (extension ?? ""));
     await writeFile(path, bytes);
     const mime = extension && imageTypes.get(extension);
@@ -3857,6 +3861,13 @@ function queuedAttachmentError(file: QueuedBoardFile): string | undefined {
   if (file.bytes === "" || file.bytes === undefined) return t("ui.manager_attachment_empty");
   if (typeof file.bytes !== "string" || file.bytes.length % 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(file.bytes)) {
     return t("ui.manager_attachment_invalid");
+  }
+  if (boardImageExtension(file) === ".png") {
+    const bytes = Buffer.from(file.bytes, "base64");
+    const signature = "89504e470d0a1a0a";
+    if (bytes.subarray(0, 8).toString("hex") !== signature || nativeImage.createFromBuffer(bytes).isEmpty()) {
+      return t("ui.manager_attachment_invalid");
+    }
   }
 }
 
