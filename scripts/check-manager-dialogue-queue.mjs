@@ -721,7 +721,7 @@ async function verifyRecovery(window) {
 }
 
 async function traceNativeQueue(wide, firstAnswer, first) {
-  const { clipboard, nativeImage } = require("electron");
+  const { clipboard, nativeImage, ClipboardItem } = require("electron");
   const evidence = {
     sourceCommit: "b1596f8132d816b110b525e6e3dd8553498d99ed",
     instrumentationCommit: git(root, "rev-parse", "HEAD"),
@@ -758,50 +758,15 @@ async function traceNativeQueue(wide, firstAnswer, first) {
     }.toString() + ")()");
     const source = Buffer.from(picture, "base64");
     evidence.stages.fixture = measure(source);
-    const image = nativeImage.createFromBuffer(source);
-    assert.equal(image.isEmpty(), false);
-    clipboard.writeImage(image);
-    const snapshot = clipboard.readImage();
-    assert.equal(snapshot.isEmpty(), false, "No image could be read from the Windows clipboard");
-    const rawClipboard = execFileSync("python", ["-B", "-c", [
-      "import ctypes as c",
-      "u = c.windll.user32",
-      "k = c.windll.kernel32",
-      "u.GetClipboardData.restype = c.c_void_p",
-      "k.GlobalLock.argtypes = [c.c_void_p]",
-      "k.GlobalLock.restype = c.c_void_p",
-      "k.GlobalSize.argtypes = [c.c_void_p]",
-      "k.GlobalSize.restype = c.c_size_t",
-      "k.GlobalUnlock.argtypes = [c.c_void_p]",
-      "assert u.OpenClipboard(None)",
-      "try:",
-      "    handle = u.GetClipboardData(u.RegisterClipboardFormatW('PNG'))",
-      "    if handle:",
-      "        address = k.GlobalLock(handle)",
-      "        try:",
-      "            import sys",
-      "            sys.stdout.buffer.write(c.string_at(address, k.GlobalSize(handle)))",
-      "        finally:",
-      "            k.GlobalUnlock(handle)",
-      "finally:",
-      "    u.CloseClipboard()",
-    ].join("\n")], { windowsHide: true });
-    let osPng = snapshot.toPNG();
-    evidence.systemClipboardRepresentation = "Electron clipboard.readImage().toPNG()";
-    if (rawClipboard.length) {
-      let offset = 8;
-      while (offset + 12 <= rawClipboard.length) {
-        const kind = rawClipboard.toString("ascii", offset + 4, offset + 8);
-        offset += rawClipboard.readUInt32BE(offset) + 12;
-        if (kind === "IEND") {
-          assert.ok(offset <= rawClipboard.length);
-          osPng = rawClipboard.subarray(0, offset);
-          evidence.systemClipboardRepresentation = "Win32 PNG format bytes through IEND";
-          break;
-        }
-      }
-    }
-    evidence.clipboardFormats = clipboard.availableFormats();
+    await clipboard.write([new ClipboardItem({ "image/png": new Blob([source], { type: "image/png" }) })]);
+    const items = await clipboard.read();
+    evidence.clipboardFormats = items.flatMap(item => item.types);
+    const item = items.find(item => item.types.includes("image/png"));
+    assert.ok(item, "Windows system clipboard did not return an image/png entry");
+    const osPng = Buffer.from(await (await item.getType("image/png")).arrayBuffer());
+    const snapshot = nativeImage.createFromBuffer(osPng);
+    assert.equal(snapshot.isEmpty(), false);
+    evidence.systemClipboardRepresentation = "Electron system clipboard.read(): image/png";
     evidence.stages.systemClipboard = measure(osPng);
     evidence.clipboardBitmap = measure(snapshot.toBitmap());
     wide.webContents.paste();
