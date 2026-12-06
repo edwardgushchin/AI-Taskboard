@@ -146,8 +146,7 @@ app.whenReady().then(async () => {
     $env:TASKBOARD_NATIVE_DESKTOP_READY = '1'
     $clipboardArtifacts = Join-Path ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Report))) 'clipboard'
     $clipboardChecks = @(
-        @{ name = 'digests'; script = 'scripts/check-chat-digests.mjs'; arguments = @(); evidence = 'after.json' }
-        @{ name = 'hex'; script = 'scripts/check-chat.mjs'; arguments = @('--hex-colors-only'); evidence = 'hex-colors-check.txt' }
+        @{ name = 't0474'; script = 'scripts/check-manager-dialogue-queue.mjs'; arguments = @('--require-matching-native'); evidence = 'queued-image-native-trace.json' }
     )
     $evidence.clipboard = @()
     $node = (Get-Command node -CommandType Application | Select-Object -First 1).Source

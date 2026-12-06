@@ -12,10 +12,11 @@ import { CodexResponseTimeout } from "../src/desktop/codex-chat.ts";
 import { CodexRpcRejection, turnControl } from "../src/desktop/codex-rpc.ts";
 import { readManagerHistory, saveManagerHistory } from "../src/desktop/manager-history.ts";
 import { codexLimitSnapshot } from "../src/desktop/provider-limits.ts";
-import { electronCheck } from "./electron-check.mjs";
+import { electronCheck, focusNativeClipboardWindow, nativeClipboardCheck } from "./electron-check.mjs";
 import { verifyQueuedAttachments } from "./check-manager-queued-attachments.mjs";
 
-const { scratch, artifacts } = await electronCheck(import.meta.url, "manager-dialogue-queue", 240_000);
+const nativeClipboard = nativeClipboardCheck();
+const { scratch, artifacts } = await electronCheck(import.meta.url, "manager-dialogue-queue", 240_000, [[]], { nativeClipboard });
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, ipcMain } = require("electron");
 const { transformSync } = require("esbuild");
@@ -719,6 +720,87 @@ async function verifyRecovery(window) {
   pass("Временный тайм-аут сохранил PNG и срок ожидания. После сверки истории видны одна исходная реплика и один ответ.");
 }
 
+async function traceNativeQueue(wide, firstAnswer, first) {
+  const { clipboard } = require("electron");
+  const evidence = {
+    sourceCommit: git(root, "rev-parse", "HEAD^"),
+    instrumentationCommit: git(root, "rev-parse", "HEAD"),
+    electron: process.versions.electron,
+    chromium: process.versions.chrome,
+    node: process.versions.node,
+    platform: process.platform,
+    windows: release(),
+    stages: {},
+  };
+  const measure = bytes => ({ bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") });
+  try {
+    await focusNativeClipboardWindow(wide);
+    await submit(wide, initial);
+    await eventually(() => requests.some(request => request.prompt === initial), "контрольное занятие очереди");
+    await evaluate(wide, "(" + function () {
+      const input = document.querySelector("#board-draft textarea[name=request]");
+      input.focus();
+      input.addEventListener("paste", event => {
+        const file = event.clipboardData.files[0];
+        const measure = bytes => Array.from(new Uint8Array(bytes));
+        window.queueTrace = {
+          trusted: event.isTrusted,
+          name: file?.name,
+          type: file?.type,
+          size: file?.size,
+          transferTypes: Array.from(event.clipboardData.types),
+        };
+        if (!file) return;
+        window.queueTraceSource = file.arrayBuffer().then(measure);
+        window.queueTracePayload = window.taskboard.filePayload(file)
+          .then(payload => ({ bytes: measure(payload.bytes), hasLink: Boolean(payload.link) }));
+      }, { once: true, capture: true });
+    }.toString() + ")()");
+    const source = Buffer.from(picture, "base64");
+    evidence.stages.fixture = measure(source);
+    clipboard.writeBuffer("PNG", source);
+    const osPng = clipboard.readBuffer("PNG");
+    evidence.clipboardFormats = clipboard.availableFormats();
+    evidence.stages.systemClipboard = measure(osPng);
+    assert.deepEqual(osPng, source, "The system clipboard did not retain the generated PNG");
+    wide.webContents.paste();
+    const capture = await eventually(() => evaluate(wide, "window.queueTrace ?? null"), "trusted native paste");
+    evidence.paste = capture;
+    assert.equal(capture.trusted, true);
+    assert.equal(capture.type, "image/png");
+    const traced = await evaluate(wide, "Promise.all([window.queueTraceSource, window.queueTracePayload])");
+    evidence.stages.domFile = measure(Buffer.from(traced[0]));
+    evidence.stages.filePayload = { ...measure(Buffer.from(traced[1].bytes)), hasLink: traced[1].hasLink };
+    await evaluate(wide, 'document.querySelector("#board-draft textarea[name=request]").form.requestSubmit()');
+    const job = await eventually(async () => (await queue(wide)).find(row => row.draft === "" && row.files.length),
+      "saved native screenshot without text");
+    const saved = JSON.parse(readFileSync(join(board, ".tasks", "manager-queue", job.id + ".json"), "utf8"));
+    evidence.message = { id: job.id, text: saved.draft, file: saved.files[0].name };
+    evidence.stages.queueJson = measure(Buffer.from(saved.files[0].bytes, "base64"));
+    evidence.stages.queueIpc = measure(Buffer.from(job.files[0].bytes));
+    firstAnswer.resolve();
+    first.resolve();
+    const delivered = await eventually(() => requests.find(request => request.id === job.id), "test provider request");
+    const received = delivered.images[0];
+    assert.match(received, /^data:image\/png;base64,/);
+    evidence.stages.provider = measure(Buffer.from(received.split(",")[1], "base64"));
+    const ordered = ["fixture", "systemClipboard", "domFile", "filePayload", "queueJson", "queueIpc", "provider"];
+    const firstMismatch = ordered.findIndex(key => evidence.stages[key].sha256 !== evidence.stages.fixture.sha256);
+    evidence.firstMismatch = firstMismatch < 0 ? null : [ordered[firstMismatch - 1], ordered[firstMismatch]];
+    assert.equal(evidence.message.text, "");
+    if (process.argv.includes("--require-matching-native")) assert.equal(evidence.firstMismatch, null);
+    await eventually(() => !dialogueWriter(), "test manager writer release");
+  } catch (error) {
+    evidence.error = error.message;
+    throw error;
+  } finally {
+    firstAnswer.resolve();
+    first.resolve();
+    clipboard.clear();
+    writeFileSync(join(artifacts, "queued-image-native-trace.json"), JSON.stringify(evidence, null, 2));
+  }
+}
+
 async function run() {
   setupBoard(board);
   setupBoard(otherBoard);
@@ -827,6 +909,7 @@ async function run() {
     return;
   }
 
+  if (nativeClipboard) return traceNativeQueue(wide, firstAnswer, first);
   if (sendNowCheck) {
     for (const window of [wide, second]) {
       await evaluate(window, 'document.querySelector("#board-draft textarea[name=request]").click()');
