@@ -2499,6 +2499,21 @@ async function verifyIndependentReviewReconciliation(t: TestContext, closeTransp
     return task.id as string;
   };
   const id = await submit("Review after interruption");
+  if (closeTransport) {
+    const review = await f.cli(["review", id, "--compact"]);
+    assert.equal(review.ok, true, JSON.stringify(review));
+    const stage = {
+      phase: "review", key: "verify", actor: "reviewer",
+      revision: review.data.revision, targetHead: review.data.targetHead,
+    };
+    const running = await f.cli(["expert-stage", id], { ...stage, state: "running" });
+    assert.equal(running.ok, true, JSON.stringify(running));
+    const finished = await f.cli(["expert-stage", id], {
+      ...stage, state: "done", result: "Checked the submitted evidence.",
+      outputs: { evidence: "The required evidence is missing." },
+    });
+    assert.equal(finished.ok, true, JSON.stringify(finished));
+  }
   const { data: board } = await f.cli(["list", "--compact"]);
   const card = board.tasks.find((task: Task) => task.id === id);
   const binding = JSON.stringify([card.reviewSubmissionSequence, card.reviewDecision, "reviewer",
