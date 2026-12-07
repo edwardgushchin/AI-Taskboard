@@ -7,7 +7,7 @@ import type { BoardLocation } from "../cli/storage.ts";
 import type { AgentLimits, RunActivity, Task } from "../cli/model.ts";
 import type { PendingLimitChange } from "../cli/settings-notices.ts";
 import type { BoardActivity } from "./codex-chat.ts";
-import { rolloutStamp } from "./codex-queued-turn.ts";
+import { lastTurnUnconfirmed, rolloutStamp } from "./codex-queued-turn.ts";
 import type { RolloutEvidence, TurnReference } from "./codex-queued-turn.ts";
 
 const context = new AsyncLocalStorage<string>();
@@ -30,7 +30,7 @@ export interface RuntimeEntry {
   turnDispatched?: boolean;
   confirmPreviousTurn?: true;
   automaticContinuation?: true;
-  turnRecovery?: { attempts: number; notBefore: number; reason?: string; rollout?: RolloutEvidence; writerBusy?: true };
+  turnRecovery?: { attempts: number; notBefore: number; reason?: string; rollout?: RolloutEvidence; writerBusy?: true; legacyCrashChecked?: true };
   recoveryPlan?: { refusal?: { revision: number; reason: string } };
   stoppedTurn?: true;
   stoppedTurnConfirmed?: true;
@@ -556,7 +556,14 @@ export function turnRecoveryDue(entry: RuntimeEntry, now: number) {
   if (!entry.turnRecovery) return true;
   if (legacyRecoveryPlanRefusal(entry)) return true;
   if (waitingForWriter(entry)) return entry.turnRecovery.notBefore <= now;
+  if (needsLegacyCrashCheck(entry)) return entry.turnRecovery.notBefore <= now;
   return (!turnRecoveryExhausted(entry) && entry.turnRecovery.notBefore <= now) || rolloutChanged(entry.turnRecovery.rollout);
+}
+
+function needsLegacyCrashCheck(entry: RuntimeEntry) {
+  return entry.automaticContinuation && entry.restart && entry.confirmPreviousTurn && !entry.turnRequest &&
+    !entry.reviewReturn && !entry.writeProbeRetry && entry.routingRetryAt === undefined &&
+    entry.turnRecovery?.reason === lastTurnUnconfirmed && !entry.turnRecovery.legacyCrashChecked;
 }
 
 export function legacyRecoveryPlanRefusal(entry: RuntimeEntry) {
@@ -586,7 +593,8 @@ export function beginTurnRecovery(project: string, slotId: string | undefined, t
     const attempts = legacyPlanRefusal || (!waitingForWriter(entry) && rolloutChanged(previous?.rollout)) ? 1 :
       Math.min((previous?.attempts ?? 0) + 1, recoveryDelays.length + 1);
     const delay = recoveryDelays[Math.min(attempts, recoveryDelays.length) - 1];
-    entry.turnRecovery = { ...previous, attempts, notBefore: now + delay };
+    entry.turnRecovery = { ...previous, attempts, notBefore: now + delay,
+      ...(needsLegacyCrashCheck(entry) ? { legacyCrashChecked: true } : {}) };
     if (legacyPlanRefusal) {
       entry.recoveryPlan ??= {};
       delete entry.turnRecovery.reason;

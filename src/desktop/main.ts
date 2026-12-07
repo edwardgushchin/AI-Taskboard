@@ -8445,7 +8445,8 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         }
         const verdict = await releaseSlot.run(() => readExecutorRecovery(app.getPath("userData"), project, reference ?? { threadId },
           signal, rollout => { checkpoint.rollout = rollout; },
-          Boolean(!resumeAfterPlan && !returnTask && restart?.threadId === threadId && !writeProbeRetry && routingRetryAt === undefined),
+          Boolean((reference || automaticContinuation) && !resumeAfterPlan && !returnTask &&
+            restart?.threadId === threadId && !writeProbeRetry && routingRetryAt === undefined),
           Boolean(returnTask)));
         signal.throwIfAborted();
         observedActiveReturn = Boolean(returnTask && verdict === "active");
