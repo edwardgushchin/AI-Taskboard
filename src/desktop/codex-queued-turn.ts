@@ -27,7 +27,8 @@ export type TurnReference = { threadId: string; clientId: string; turnId?: strin
 export type RolloutEvidence = { path: string; stamp: string | undefined };
 
 export class InterruptedCodexTurn extends Error {}
-export const queuedRequestMissing = "The queued request was not found in the Codex turn history.";
+export const queuedRequestMissing = "Codex has no confirmed link between the queued request and a turn. Delivery is unknown.";
+const unreadableRollout = "The Codex session log could not be read completely. Request delivery is unknown.";
 
 function latestExecutorTurns(request: Request, threadId: string, itemsView: "notLoaded" | "full") {
   return request<TurnPage>("thread/turns/list", {
@@ -66,7 +67,10 @@ export function rolloutStamp(path: string) {
 }
 
 export async function findQueuedTurn(request: Request,
-  threadId: string, queued: { clientId?: string; turnId?: string; requireCompletion?: boolean; requireTerminal?: boolean },
+  threadId: string, queued: {
+    clientId?: string; turnId?: string; requireCompletion?: boolean; requireTerminal?: boolean;
+    onMatch?: (turnId: string) => void;
+  },
   allowMissingThread = false, firstPage?: TurnPage): Promise<SavedTurn | undefined> {
   let cursor: string | undefined;
   const seen = new Set<string>();
@@ -83,6 +87,7 @@ export async function findQueuedTurn(request: Request,
           throw new Error("Codex returned incomplete turn history.");
         }
         if (matchesQueuedRequest(turn, queued)) {
+          queued.onMatch?.(turn.id);
           if (queued.requireCompletion && turn.status !== "inProgress" && !Number.isFinite(turn.completedAt)) {
             if (turn.id === queued.turnId && turn.itemsView === "full" && turn.status === "interrupted" && turn.completedAt === null) {
               throw new InterruptedCodexTurn("Codex has not confirmed the queued turn's completion.");
@@ -108,25 +113,48 @@ export async function findQueuedTurn(request: Request,
   }
 }
 
-async function rolloutStartedTurn(path: string, reference: TurnReference, signal: AbortSignal) {
+async function readTurnRollout(path: string, reference: TurnReference, signal: AbortSignal): Promise<{
+  lastStart?: string; matchedTurn?: string; unreadable?: true; conflicting?: true;
+} | undefined> {
   const input = createReadStream(path, { encoding: "utf8", signal });
   const lines = createInterface({ input, crlfDelay: Infinity });
   let sessionVerified = false;
   let lastStart: string | undefined;
+  let sawOrigin = false;
+  let matchedTurn: string | undefined;
   try {
     for await (const line of lines) {
       const { type, payload } = JSON.parse(line) as {
         type?: string;
-        payload?: { id?: string; type?: string; turn_id?: string };
+        payload?: {
+          id?: string; type?: string; thread_id?: string; turn_id?: string;
+          item?: { type?: string; client_id?: string };
+        };
       };
       if (!sessionVerified) {
-        if (type !== "session_meta" || payload?.id !== reference.threadId) return false;
+        if (type !== "session_meta" || payload?.id !== reference.threadId) return;
         sessionVerified = true;
-      } else if (type === "event_msg" && payload?.type === "task_started") {
-        lastStart = payload.turn_id;
+      } else if (type === "event_msg" && payload?.type === "task_started" && typeof payload.turn_id === "string") {
+        if (payload.turn_id !== lastStart) {
+          lastStart = payload.turn_id;
+          sawOrigin = false;
+        }
+      } else if (!reference.turnId && type === "event_msg" && payload?.type === "item_completed" &&
+          lastStart && payload.turn_id === lastStart && payload.thread_id === reference.threadId &&
+          payload.item?.type === "UserMessage" && !sawOrigin) {
+        sawOrigin = true;
+        if (payload.item.client_id === reference.clientId) {
+          if (matchedTurn && matchedTurn !== lastStart) {
+            return { conflicting: true };
+          }
+          matchedTurn = lastStart;
+        }
       }
     }
-    return sessionVerified && lastStart === reference.turnId;
+    if (sessionVerified) return { lastStart, matchedTurn };
+  } catch {
+    signal.throwIfAborted();
+    return { unreadable: true };
   } finally {
     lines.close();
     input.destroy();
@@ -134,14 +162,17 @@ async function rolloutStartedTurn(path: string, reference: TurnReference, signal
 }
 
 export async function confirmExecutorTurn(request: Request, reference: TurnReference | { threadId: string }, signal: AbortSignal,
-  observeRollout: (evidence: RolloutEvidence) => void, allowCrashRecovery: boolean, allowActive = false) {
+  observeRollout: (evidence: RolloutEvidence) => void, allowCrashRecovery: boolean, allowActive = false,
+  bindTurn?: (turnId: string) => void) {
   const threadId = reference.threadId;
   const metadata = await request<{ thread: { id: string; path?: string | null } }>("thread/read", {
     threadId, includeTurns: false,
   });
   if (metadata.thread.id !== threadId) throw new Error("Codex returned an unexpected thread ID.");
   const path = metadata.thread.path;
-  if (path && isAbsolute(path)) observeRollout({ path, stamp: rolloutStamp(path) });
+  const rolloutPath = path && isAbsolute(path) ? path : undefined;
+  const stamp = rolloutPath ? rolloutStamp(rolloutPath) : undefined;
+  if (rolloutPath) observeRollout({ path: rolloutPath, stamp });
   const terminal = (turn: SavedTurn | undefined) => turn && Number.isFinite(turn.completedAt) &&
     ["completed", "failed", "interrupted"].includes(turn.status);
   if (!("clientId" in reference)) {
@@ -163,12 +194,19 @@ export async function confirmExecutorTurn(request: Request, reference: TurnRefer
     }
     return "terminal";
   }
+  const rollout = !reference.turnId && rolloutPath && stamp
+    ? await readTurnRollout(rolloutPath, reference, signal) : undefined;
+  if (rollout?.conflicting) throw new Error("Codex recorded the queued request as the origin of multiple turns.");
+  const resolved = rollout?.matchedTurn ? { ...reference, turnId: rollout.matchedTurn } : reference;
+  const onMatch = reference.turnId ? undefined : bindTurn;
   const isCrash = (turn: SavedTurn | undefined): turn is SavedTurn => Boolean(turn?.id &&
     turn.itemsView === "full" && Array.isArray(turn.items) && turn.status === "interrupted" &&
-    turn.completedAt === null && matchesQueuedRequest(turn, reference));
-  const firstPage = allowCrashRecovery && path && isAbsolute(path) ? await latestExecutorTurns(request, threadId, "full") : undefined;
+    turn.completedAt === null && matchesQueuedRequest(turn, resolved));
+  const firstPage = allowCrashRecovery && rolloutPath ? await latestExecutorTurns(request, threadId, "full") : undefined;
   const latest = firstPage?.data[0];
-  if (path && isCrash(latest) && await rolloutStartedTurn(path, { ...reference, turnId: latest.id }, signal)) {
+  if (rolloutPath && isCrash(latest) &&
+      (rollout ?? await readTurnRollout(rolloutPath, { ...reference, turnId: latest.id }, signal))?.lastStart === latest.id) {
+    onMatch?.(latest.id);
     // A separate, read-only App Server can report a live writer's turn as
     // interrupted. Resume must acquire Codex's writer lock even without a turn.
     const { thread } = await request<{ thread: { id: string; path?: string | null; status?: { type: string } } }>(
@@ -177,12 +215,12 @@ export async function confirmExecutorTurn(request: Request, reference: TurnRefer
       observeRollout({ path: thread.path, stamp: rolloutStamp(thread.path) });
       const confirmed = await latestExecutorTurn(request, threadId, "full");
       if (isCrash(confirmed) && confirmed.id === latest.id &&
-          await rolloutStartedTurn(thread.path, { ...reference, turnId: confirmed.id }, signal)) return "crashed";
+          (await readTurnRollout(thread.path, { ...resolved, turnId: confirmed.id }, signal))?.lastStart === confirmed.id) return "crashed";
     }
     throw new Error("Codex did not confirm the interrupted turn after acquiring the chat.");
   }
   const find = (page?: TurnPage) => findQueuedTurn(request, threadId, {
-    ...reference, requireCompletion: true, requireTerminal: !allowActive,
+    ...resolved, requireCompletion: true, requireTerminal: !allowActive, onMatch,
   }, false, page);
   const turn = await find(firstPage).catch(async error => {
     if (!allowActive || !unloadedCodexThread(error.cause, threadId)) throw error;
@@ -191,16 +229,19 @@ export async function confirmExecutorTurn(request: Request, reference: TurnRefer
     if (thread.id !== threadId) throw new Error("Codex returned an unexpected thread ID.");
     return find();
   });
-  if (!turn) throw new Error(queuedRequestMissing);
+  if (!turn) throw new Error(rollout?.unreadable ? unreadableRollout : queuedRequestMissing);
   if (allowActive && turn.status === "inProgress") return "active" as const;
   if (!terminal(turn)) {
     throw new Error("Codex has not confirmed the queued turn's completion.");
   }
   if (allowActive && turn.items.every(item => item.type === "userMessage")) {
-    if (turn.items[0]?.clientId !== reference.clientId) {
-      throw new Error("Codex did not return the original user message for the queued turn.");
-    }
-    return "without-execution" as const;
+    if (turn.items[0]?.clientId === reference.clientId) return "without-execution" as const;
+    // A prior recovery can have saved the turn ID while the history still
+    // omits the origin's client ID. Recheck the durable origin in that case.
+    const evidence = rollout ?? (reference.turnId && rolloutPath && stamp && turn.items.length
+      ? await readTurnRollout(rolloutPath, { threadId, clientId: reference.clientId }, signal) : undefined);
+    if (turn.items.length && evidence?.matchedTurn === turn.id) return "without-execution" as const;
+    throw new Error("Codex did not return the original user message for the queued turn.");
   }
   return "terminal";
 }

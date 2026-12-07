@@ -20,9 +20,9 @@ import localization from "./localization.cjs";
 import { BackupService } from "./backup-service.ts";
 import { backgroundWorklogArchive } from "./worklog-background.ts";
 import { activeRunSummary, observeActiveRuns, enableSharedRuns } from "./active-runs.ts";
-import { beginTurnRecovery, exhaustExecutorRoutingRetry, forgetExecutor, isManualExecutorRequest, isRuntimeRecord, matchesQueuedExecutor, prepareQueuedTurn,
+import { beginTurnRecovery, bindRecoveredExecutorTurn, exhaustExecutorRoutingRetry, forgetExecutor, isManualExecutorRequest, isRuntimeRecord, matchesQueuedExecutor, prepareQueuedTurn,
   queueExecutorRoutingRetry, queueExecutorWriterRetry,
-  queueMissingExecutorContinuations, queueWriteProbeRetry, recordQueuedTurn, recordReviewReturnFailure, recordWriteProbeRetryFailure,
+  queueMissingExecutorContinuations, queueWriteProbeRetry, queuedTurnNotDispatched, recordReviewReturnFailure, recordWriteProbeRetryFailure,
   recordTurnRecoveryFailure, registerRuntime, rememberExecutor, rememberExecutorTurn, runtimeEntries, runtimeLocation, runtimeTransaction,
   legacyRecoveryPlanRefusal, settleCrashedExecutorTurn, taskWriterId, turnRecoveryDue, turnRecoveryExhausted,
   waitForRecoveryPlan } from "./board-runtime.ts";
@@ -8167,6 +8167,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
   let retrySavedChat = false;
   let recoveringThreadId: string | undefined;
   let confirmPreviousTurn = false;
+  let unsentQueuedTurn = false;
   let terminalRestart: { task: LaunchState; reference: TurnReference; resumeAfterPlan: boolean } | undefined;
   let automaticContinuation: true | undefined;
   let restart: import("./board-runtime.ts").RuntimeEntry["restart"];
@@ -8404,8 +8405,9 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         returnTask = task;
       }
       if (pending.reviewReturnFailure) return current;
-      confirmPreviousTurn = pending.confirmPreviousTurn === true || pending.turnDispatched === true;
-      if (confirmPreviousTurn || (!returnTask && (!pending.writeProbeRetry || pending.turnDispatched !== false))) {
+      unsentQueuedTurn = queuedTurnNotDispatched(pending);
+      confirmPreviousTurn = !unsentQueuedTurn && (pending.confirmPreviousTurn === true || pending.turnDispatched === true);
+      if (!unsentQueuedTurn && (confirmPreviousTurn || (!returnTask && (!pending.writeProbeRetry || pending.turnDispatched !== false)))) {
         recoveringThreadId = pending.turnRequest?.threadId;
       }
       restart = pending.restart;
@@ -8431,7 +8433,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         });
       }
       if (confirmPreviousTurn) {
-        const reference = pending.turnRequest;
+        let reference = pending.turnRequest;
         const resumeAfterPlan = Boolean(pending.recoveryPlan || legacyRecoveryPlanRefusal(pending));
         if (!beginTurnRecovery(project, releaseSlot.id, task, reference, Boolean(manual))) {
           return cliFailure("CHAT_BUSY", "The queued turn is no longer due for confirmation.");
@@ -8446,7 +8448,12 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         const verdict = await releaseSlot.run(() => readExecutorRecovery(app.getPath("userData"), project, reference ?? { threadId },
           signal, rollout => { checkpoint.rollout = rollout; },
           Boolean(!resumeAfterPlan && !returnTask && restart?.threadId === threadId && !writeProbeRetry && routingRetryAt === undefined),
-          Boolean(returnTask)));
+          Boolean(returnTask), reference && !reference.turnId ? turnId => {
+            signal.throwIfAborted();
+            const bound = bindRecoveredExecutorTurn(project, releaseSlot.id, task, reference!, turnId);
+            if (!bound) throw new Error("The queued turn changed during confirmation.");
+            checkpoint.reference = reference = bound;
+          } : undefined));
         signal.throwIfAborted();
         observedActiveReturn = Boolean(returnTask && verdict === "active");
         if (verdict === "crashed" || verdict === "without-execution" || !reference) {
@@ -8565,7 +8572,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     const fullAccess = executorFullAccess(desktopProfile, project, started.data.task);
     const waitForReturnedChat = Boolean(returnTask && !confirmPreviousTurn);
     const task = { ...started.data.task, fullAccess: writeProbeRetry?.fullAccess ?? fullAccess,
-      requireIdleSavedChat: terminalRestart?.resumeAfterPlan || continuation.afterMalformedMessage || automaticContinuation ||
+      requireIdleSavedChat: unsentQueuedTurn || terminalRestart?.resumeAfterPlan || continuation.afterMalformedMessage || automaticContinuation ||
         (waitForReturnedChat && writerRetryAt !== undefined) ? "confirmed" as const : retrySavedChat || waitForReturnedChat,
       confirmLatestTurn: terminalRestart?.resumeAfterPlan || writerRetryAt !== undefined && !waitForReturnedChat,
       ...(threadChoice ? { codexThreadId: undefined } : earlyThreadId ? { codexThreadId: earlyThreadId } : {}) };
@@ -8646,7 +8653,6 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         ...pending,
         requireCompletion: routingRetryAt !== undefined || confirmPreviousTurn,
         requireTerminal: confirmPreviousTurn && !recoveringReviewReturn,
-        accepted: (turnId: string) => recordQueuedTurn(project, id, pending.clientId, turnId),
         rejected: writeProbeRetry && !returnTask && slotId ? (reason: string) => {
           // An explicit RPC rejection settles this request even if the server closes next.
           if (recordWriteProbeRetryFailure(project, slotId, linked, reason, { rejectedClientId: pending.clientId })) {

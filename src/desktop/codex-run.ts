@@ -57,7 +57,7 @@ type QueuedTurn = {
   turnId?: string;
   requireCompletion?: boolean;
   requireTerminal?: boolean;
-  accepted: (turnId: string) => void;
+  accepted?: (turnId: string) => void;
   rejected?: (reason: string) => void;
 };
 
@@ -847,7 +847,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
       if (!clientId || acceptedTurnId === turnId) return;
       if (acceptedTurnId) throw new Error("Codex reported different turn IDs for the same executor request.");
       onTurnRequest?.({ threadId, clientId, turnId });
-      queued?.accepted(turnId);
+      queued?.accepted?.(turnId);
       acceptedTurnId = turnId;
     };
     const { turn } = recovered ? { turn: recovered } : await rpc.request<{ turn: Turn }>("turn/start", {
