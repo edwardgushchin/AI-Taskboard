@@ -31,6 +31,7 @@ export interface RuntimeEntry {
   confirmPreviousTurn?: true;
   automaticContinuation?: true;
   turnRecovery?: { attempts: number; notBefore: number; reason?: string; rollout?: RolloutEvidence; writerBusy?: true };
+  recoveryPlan?: { refusal?: { revision: number; reason: string } };
   stoppedTurn?: true;
   stoppedTurnConfirmed?: true;
   restart?: { threadId: string; cwd: string };
@@ -544,8 +545,17 @@ function rolloutChanged(evidence: RolloutEvidence | undefined) {
 
 export function turnRecoveryDue(entry: RuntimeEntry, now: number) {
   if (!entry.turnRecovery) return true;
+  if (legacyRecoveryPlanRefusal(entry)) return true;
   if (waitingForWriter(entry)) return entry.turnRecovery.notBefore <= now;
   return (!turnRecoveryExhausted(entry) && entry.turnRecovery.notBefore <= now) || rolloutChanged(entry.turnRecovery.rollout);
+}
+
+export function legacyRecoveryPlanRefusal(entry: RuntimeEntry) {
+  // Older dispatchers stored the complete CLI refusal as a history error.
+  return Boolean(entry.restart && entry.turnRequest?.clientId && entry.turnRequest.threadId === entry.restart.threadId &&
+    (entry.confirmPreviousTurn || entry.turnDispatched) && entry.turnRecovery?.attempts && !entry.turnRecovery.writerBusy &&
+    (entry.turnRecovery.reason === "EXPERT_PLAN_REQUIRED: Assign a responsible specialization for work before launching " + entry.task + "." ||
+      entry.turnRecovery.reason === "EXPERT_PLAN_REQUIRED: Assign a responsible specialization for review before launching " + entry.task + "."));
 }
 
 function recoveryEntry(entries: RuntimeEntry[], slotId: string | undefined, task: QueuedTask, reference?: TurnReference) {
@@ -563,10 +573,15 @@ export function beginTurnRecovery(project: string, slotId: string | undefined, t
     const entry = recoveryEntry(entries, slotId, task, reference);
     if (!entry || (!manual && !turnRecoveryDue(entry, now))) return false;
     const previous = entry.turnRecovery;
-    const attempts = !waitingForWriter(entry) && rolloutChanged(previous?.rollout) ? 1 :
+    const legacyPlanRefusal = legacyRecoveryPlanRefusal(entry);
+    const attempts = legacyPlanRefusal || (!waitingForWriter(entry) && rolloutChanged(previous?.rollout)) ? 1 :
       Math.min((previous?.attempts ?? 0) + 1, recoveryDelays.length + 1);
     const delay = recoveryDelays[Math.min(attempts, recoveryDelays.length) - 1];
     entry.turnRecovery = { ...previous, attempts, notBefore: now + delay };
+    if (legacyPlanRefusal) {
+      entry.recoveryPlan ??= {};
+      delete entry.turnRecovery.reason;
+    }
     return true;
   });
 }
@@ -581,6 +596,16 @@ export function recordTurnRecoveryFailure(project: string, slotId: string | unde
     entry.turnRecovery.reason = reason;
     entry.turnRecovery.writerBusy = writerBusy ? true : undefined;
     if (rollout) entry.turnRecovery.rollout = rollout;
+    return true;
+  });
+}
+
+export function waitForRecoveryPlan(project: string, slotId: string | undefined, task: QueuedTask, reference: TurnReference, reason: string) {
+  return runtimeTransaction(project, entries => {
+    const entry = recoveryEntry(entries, slotId, task, reference);
+    if (!entry?.restart) return false;
+    entry.recoveryPlan = { refusal: { revision: task.revision, reason } };
+    delete entry.turnRecovery;
     return true;
   });
 }
@@ -601,6 +626,7 @@ export function settleCrashedExecutorTurn(project: string, slotId: string | unde
     delete entry.turnDispatched;
     delete entry.confirmPreviousTurn;
     delete entry.turnRecovery;
+    delete entry.recoveryPlan;
     return true;
   });
 }
