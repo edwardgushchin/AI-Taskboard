@@ -8,7 +8,7 @@ import { checkWebPreferences, checkWindowOptions, hiddenCheckWindows } from "./c
 import { captureFileLink, isFileLink, verifyFileLink } from "../cli/attachment-links.ts";
 import type { FileLink } from "../cli/attachment-links.ts";
 import { CodexProviderOverload, CodexQuotaExceeded, CodexRpcRejection, codexOverload, dailyBudgetInterruption,
-  isCodexQuotaError, ProjectClosed, watchCodexQuotaExceeded } from "./codex-rpc.ts";
+  isCodexQuotaError, isCodexTransportClosed, ProjectClosed, watchCodexQuotaExceeded } from "./codex-rpc.ts";
 import { archiveAcceptedCodexChats, createCodexArchiveScheduler, hasDueCodexArchives, rememberTaskCodexThread } from "./codex-task-archive.ts";
 import { confirmedQuota, consumeCodexReset, providerLimitSource, readCodexLimits, type QuotaWait } from "./provider-limits.ts";
 import { BoardCodexUsage, dailyWindow, type CodexBudgetRole } from "./codex-daily-budget.ts";
@@ -6541,10 +6541,9 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     const overload = !signal.aborted && error instanceof CodexProviderOverload ? error : undefined;
     const temporaryTimeout = !signal.aborted && (error instanceof CodexResponseTimeout ||
       reason === CodexResponseTimeout.reason);
-    const errorCode = (error as NodeJS.ErrnoException | undefined)?.code;
-    const providerDisconnected = temporaryTimeout ||
-      (!signal.aborted && (errorCode === "CODEX_PROCESS_CLOSED" || errorCode === "EPIPE"));
-    if (automaticManagerReview && (overload || temporaryTimeout)) {
+    const transportClosed = !signal.aborted && isCodexTransportClosed(error);
+    const providerDisconnected = temporaryTimeout || transportClosed;
+    if (automaticManagerReview && (overload || temporaryTimeout || (transportClosed && providerTurn))) {
       keepReviewThread = Boolean(providerTurn);
       return { ok: true as const, data: { answer: "", changes, error: undefined, reviewDeferred: {
         reason: message, retryAfterMs: overload?.retryAfterMs,
@@ -7047,7 +7046,10 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
           }
           const failure = error as Error & { code?: string };
           unsettled = failure.code === "CODEX_START_UNCONFIRMED";
-          if (!unsettled && error instanceof CodexResponseTimeout) {
+          if (!reviewSignal.aborted && checkpoint.turn && isCodexTransportClosed(error)) {
+            failure.code = "CODEX_START_UNCONFIRMED";
+            unsettled = true;
+          } else if (!unsettled && error instanceof CodexResponseTimeout) {
             failure.code = checkpoint.turn ? "CODEX_START_UNCONFIRMED" : "CODEX_REVIEW_INTERRUPTED";
             unsettled = Boolean(checkpoint.turn);
           }

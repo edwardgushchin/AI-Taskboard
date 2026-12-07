@@ -64,6 +64,11 @@ export class CodexMalformedMessage extends Error {
 
 export class CodexQuotaExceeded extends CodexRpcRejection {}
 
+export function isCodexTransportClosed(error: unknown) {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === "CODEX_PROCESS_CLOSED" || code === "EPIPE";
+}
+
 export function isCodexQuotaError(value: unknown) {
   const error = value as { codexErrorInfo?: unknown; data?: { codexErrorInfo?: unknown } } | undefined;
   return (error?.codexErrorInfo ?? error?.data?.codexErrorInfo) === "usageLimitExceeded";

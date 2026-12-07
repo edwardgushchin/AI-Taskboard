@@ -65,7 +65,7 @@ import { ApplicationUpdates, applicationUpdateTools } from "../src/desktop/insta
 import { expertActions, expertCommands, leadInstructions, phaseStageReporter } from "../src/desktop/expert-tools.ts";
 import { executorFullAccess, managerAccess, setTaskExecutorAccess } from "../src/desktop/codex.ts";
 import { CodexProviderOverload, CodexQuotaExceeded, CodexRpcRejection, codexOverload, dailyBudgetInterruption,
-  isCodexQuotaError, ProjectClosed } from "../src/desktop/codex-rpc.ts";
+  isCodexQuotaError, isCodexTransportClosed, ProjectClosed } from "../src/desktop/codex-rpc.ts";
 import { CodexRoutingRetry, routingRetryDelayMs } from "../src/desktop/codex-routing-retry.ts";
 import { saveManagerImage } from "../src/desktop/manager-images.ts";
 import { boardIsVisible, OwnerNotifications, windowsOwnerToast } from "../src/desktop/owner-notifications.ts";
@@ -246,7 +246,7 @@ function fixture(t: TestContext) {
     get quotaWait() { return quotaPaused ? {} : undefined; },
     boardBudgetFailure: () => undefined, boardCodexBudget: () => undefined, commonCodexBalance: () => undefined,
     saveDailyUsage: () => {},
-    CodexProviderOverload, CodexQuotaExceeded, CodexRpcRejection, CodexResponseTimeout, codexOverload,
+    CodexProviderOverload, CodexQuotaExceeded, CodexRpcRejection, CodexResponseTimeout, codexOverload, isCodexTransportClosed,
     dailyBudgetInterruption, isCodexQuotaError, ProjectClosed, routingRetryDelayMs,
     usageWriter: (_project: string, write: UsageWriter) => write,
     quotaInterruption, refreshQuota: async () => [],
@@ -508,6 +508,9 @@ function fixture(t: TestContext) {
       for (const controller of operations) controller.abort(quotaInterruption);
     },
     activeOperations: () => operations.size,
+    cancelOperations: () => {
+      for (const controller of operations) controller.abort(new Error("Stopped by owner"));
+    },
     setReviewer: (runner: typeof reviewSubmission) => { reviewSubmission = runner; },
     schedule: (board: any, reply: Reply, notifications?: { type: string; error?: string }[]) => {
       respond = reply;
@@ -1807,8 +1810,40 @@ test("a board snapshot with auto-review on wakes the manager once per submitted 
   assert.deepEqual(readJson(f.binding), goalBinding);
 });
 
+async function closeReviewTransport(project: string, accepted?: (turnId: string) => void): Promise<never> {
+  const transport = rpcWatchdogFixture((request, peer) => {
+    if (request.method === "initialize") {
+      peer.send({ id: request.id, result: {} });
+    } else if (request.method === "turn/start") {
+      peer.send({ id: request.id, result: { id: "closed-review" } });
+    }
+  });
+  try {
+    await transport.withServer("profile", project, async ({ request, receive }: {
+      request: <T>(method: string, params: object) => Promise<T>;
+      receive: () => Promise<unknown>;
+    }) => {
+      if (accepted) {
+        const turn = await request<{ id: string }>("turn/start", {});
+        accepted(turn.id);
+      }
+      transport.closeOutput();
+      await receive();
+    });
+  } catch (error) {
+    assert.equal((error as NodeJS.ErrnoException).code, "CODEX_PROCESS_CLOSED");
+    throw error;
+  } finally {
+    assert.equal(transport.timers.size, 0);
+  }
+  assert.fail("The transport did not report closed stdout");
+}
+
 test("automatic manager review reconciles terminal history against the current submission", { timeout: 180_000 }, async t => {
-  for (const scenario of ["completed without decision", "completed with decision", "failed with overload"] as const) {
+  for (const scenario of [
+    "completed without decision", "completed with decision", "failed with overload",
+    "closed after acceptance", "closed before acceptance", "cancelled after acceptance",
+  ] as const) {
     await t.test(scenario, async t => {
       const f = fixture(t);
       f.agentSlots.entries = runtimeEntries;
@@ -1837,6 +1872,17 @@ test("automatic manager review reconciles terminal history against the current s
       const watch = f.schedule(board, async (act, _prompt, _images, _thread, _context, _waiting, _signal, session) => {
         starts++;
         if (starts === 1) {
+          if (scenario === "closed before acceptance") {
+            return closeReviewTransport(f.project);
+          }
+          if (scenario === "closed after acceptance" || scenario === "cancelled after acceptance") {
+            return closeReviewTransport(f.project, turnId => {
+              session!.acceptTurn!(f.dialogueId, turnId);
+              if (scenario === "cancelled after acceptance") {
+                f.cancelOperations();
+              }
+            });
+          }
           session!.acceptTurn!(f.dialogueId, "first-review");
           if (scenario !== "completed with decision") {
             throw new CodexResponseTimeout();
@@ -1870,6 +1916,16 @@ test("automatic manager review reconciles terminal history against the current s
       };
       await tick(0);
       assert.equal(starts, 1);
+      if (scenario === "closed before acceptance" || scenario === "cancelled after acceptance") {
+        await tick(20_000);
+        assert.equal(starts, 1);
+        assert.equal(f.managerTurnReads.length, 0);
+        assert.equal(runtimeEntries(f.project).some(entry => entry.task === "review-retry:" + task.id), false);
+        const reviewed = (await f.cli(["show", task.id])).data;
+        assert.equal(reviewed.status, "review");
+        assert.equal(reviewed.history.some((event: { action: string }) => event.action === "accept"), false);
+        return;
+      }
       if (scenario === "failed with overload") {
         f.setSavedTurn({
           status: "failed", items: [],
@@ -1880,7 +1936,8 @@ test("automatic manager review reconciles terminal history against the current s
         assert.equal(starts, 1, "Reconciled overload must delay the next turn");
         await tick(2_750);
       } else {
-        f.setSavedTurn({ status: "completed", items: [] }, "first-review");
+        f.setSavedTurn({ status: "completed", items: [] },
+          scenario === "closed after acceptance" ? "closed-review" : "first-review");
         await tick(2_000);
       }
       assert.equal(f.managerTurnReads.length, 1);
@@ -2417,7 +2474,7 @@ test("a saved reviewer note prevents duplicate reviews after restart for both su
   t.diagnostic(JSON.stringify(calls));
 });
 
-test("a manual independent review keeps its saved turn across automatic reconciliation", { timeout: 300_000 }, async t => {
+async function verifyIndependentReviewReconciliation(t: TestContext, closeTransport = false) {
   const f = fixture(t);
   f.agentSlots.entries = runtimeEntries;
   assert.equal((await f.cli(["init"])).ok, true);
@@ -2452,7 +2509,7 @@ test("a manual independent review keeps its saved turn across automatic reconcil
       reviewRetry: { binding, reason: "Initial reviewer exhaustion", notBefore: 0, exhausted: true },
     });
   });
-  const source = { clientId: "manual-client", turnId: "manual-turn" };
+  const source = { clientId: "manual-client", turnId: closeTransport ? "closed-review" : "manual-turn" };
   const observed: string[] = [];
   let late = false;
   let otherId: string;
@@ -2461,11 +2518,20 @@ test("a manual independent review keeps its saved turn across automatic reconcil
     assert.ok(checkpoint);
     if (context.id === otherId) {
       observed.push("second submission");
+      if (closeTransport) {
+        return closeReviewTransport(f.project);
+      }
       throw new Error(permanent);
     }
     if (!observed.length) {
       observed.push("manual start");
       checkpoint.save(f.threadId);
+      if (closeTransport) {
+        return closeReviewTransport(f.project, turnId => {
+          assert.equal(turnId, source.turnId);
+          checkpoint.saveTurn!(source);
+        });
+      }
       checkpoint.saveTurn!(source);
       throw new CodexResponseTimeout();
     }
@@ -2486,7 +2552,7 @@ test("a manual independent review keeps its saved turn across automatic reconcil
   assert.deepEqual(Object.keys(watch.reviewing()), []);
   const waitEntry = () => runtimeEntries(f.project).find(entry => entry.task === "review-retry:" + id)?.reviewRetry;
   assert.equal(waitEntry()?.reconcile, true);
-  assert.match(waitEntry()!.reason, /Codex did not respond in time/);
+  assert.match(waitEntry()!.reason, closeTransport ? /Codex process closed/ : /Codex did not respond in time/);
   const saved = readJson(join(f.project, ".tasks", "reviewer-quota-" + id + ".json")) as { binding: string };
   assert.equal(JSON.parse(saved.binding).at(-1), "manual");
 
@@ -2501,14 +2567,16 @@ test("a manual independent review keeps its saved turn across automatic reconcil
   assert.equal(other.history.some((event: { action: string }) => event.action === "review-note"), false);
   const otherFailure = runtimeEntries(f.project).find(entry => entry.task === "review-retry:" + otherId)?.reviewRetry;
   assert.equal(otherFailure?.exhausted, true);
-  assert.equal(otherFailure.reason, permanent);
+  assert.equal(otherFailure.reason, closeTransport ? "The Codex process closed." : permanent);
+  assert.equal(otherFailure.reconcile, undefined);
 
   const { data: reopenedBoard } = await f.cli(["list", "--compact"]);
   const reopened = f.schedule(reopenedBoard, reply);
   f.setClock(waitEntry()!.notBefore);
   reopened.tick();
   await reopened.done();
-  assert.equal(observed.at(-1), "reconciled manual-turn");
+  const reconciliation = "reconciled " + source.turnId;
+  assert.equal(observed.at(-1), reconciliation);
   late = true;
   f.setClock(waitEntry()!.notBefore);
   reopened.tick();
@@ -2516,12 +2584,18 @@ test("a manual independent review keeps its saved turn across automatic reconcil
   await reopened.refresh();
   reopened.tick();
   await reopened.done();
-  assert.deepEqual(observed, ["manual start", "second submission", "reconciled manual-turn", "reconciled manual-turn"]);
+  assert.deepEqual(observed, ["manual start", "second submission", reconciliation, reconciliation]);
   const { data: reviewed } = await f.cli(["show", id]);
   assert.equal(reviewed.status, "review");
   assert.equal(reviewed.history.filter((event: { action: string }) => event.action === "review-note").length, 1);
   assert.equal(waitEntry(), undefined);
-});
+}
+
+test("a manual independent review keeps its saved turn across automatic reconciliation", { timeout: 300_000 }, t =>
+  verifyIndependentReviewReconciliation(t));
+
+test("independent review reconciles the accepted turn after its transport closes", { timeout: 300_000 }, t =>
+  verifyIndependentReviewReconciliation(t, true));
 
 // This scenario starts a separate CLI process for each persisted board operation.
 test("T-0416: an unfinished review stays paused across two target updates and a restart", { timeout: 600_000 }, async t => {

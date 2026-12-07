@@ -60,5 +60,5 @@ export function rpcWatchdogFixture(answer: (message: RpcMessage, fixture: {
       return handle;
     },
   });
-  return { ...runtime, advance, send, now: () => now, timers };
+  return { ...runtime, advance, send, closeOutput: () => stdout.end(), now: () => now, timers };
 }
