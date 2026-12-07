@@ -631,7 +631,7 @@ async function run() {
     await waitForPause();
     assert.equal((await frame(first)).board.settings.autoMode, true);
     assert.equal(providerCalls.length, 0);
-    for (const id of [ids.returned, ids.returnedDuringPause, ids.newChatAuto, ids.newChatManual]) {
+    for (const id of [ids.prelink, ids.returned, ids.returnedDuringPause, ids.newChatAuto, ids.newChatManual]) {
       assert.equal(runtimeEntries(project).some(entry => entry.kind === "queue" && entry.task === id), true);
     }
     cli(["settings"], { autoMode: false, taskLimits: { executor: 1, reviewer: 2 } });
@@ -658,19 +658,51 @@ async function run() {
     assert.equal(providerCalls.filter(call => call.role === "executor").length, 0);
     for (const window of [first, second]) {
       const view = await frame(window);
+      assert.ok(view.waitingTasks.includes(ids.prelink));
       assert.ok(view.waitingTasks.includes(ids.returned));
       assert.ok(view.waitingTasks.includes(ids.returnedDuringPause));
     }
+    const returns = [ids.returned, ids.returnedDuringPause];
+    const resumable = [ids.prelink, ...returns];
+    const recoveryQueue = runtimeEntries(project).filter(entry => entry.kind === "queue" && resumable.includes(entry.task));
+    const cards = (await frame(first)).board.tasks;
+    const priority = cards.find(card => card.id === ids.prelink).priority;
+    assert.equal(recoveryQueue.length, resumable.length);
+    assert.equal(recoveryQueue[0].task, ids.prelink);
+    assert.deepEqual(recoveryQueue[0].earlyLaunch, { cwd: saved.firstWorktree });
+    for (const entry of recoveryQueue) {
+      assert.equal(entry.quotaPaused, true);
+      assert.equal(cards.find(card => card.id === entry.task).priority, priority);
+      if (entry.task !== ids.prelink) {
+        assert.equal(entry.reviewReturn, true);
+      }
+    }
+
+    // A saved first launch and review returns are eligible with auto-mode off.
+    // The dispatcher preserves queue order at equal urgency, so prelink goes first.
     const executorIds = () => providerCalls.filter(call => call.role === "executor").map(call => call.id);
+    const executorSlots = () => runtimeEntries(project).filter(entry => entry.kind === "slot" && entry.role === "executor");
     releaseExecutor();
-    await until("one review return launches after a slot becomes free", () => executorIds().length === 1);
-    assert.ok([ids.returned, ids.returnedDuringPause].includes(executorIds()[0]));
+    await until("first executor launches after a slot becomes free", () => executorIds().length >= 1);
+    assert.deepEqual(executorIds(), [ids.prelink]);
+    assert.deepEqual(executorSlots().map(entry => entry.task), [ids.prelink]);
+    pass(`First executor after restart: ${executorIds()[0]}. Its manual first launch was first among equal-priority ` +
+      `eligible entries (${recoveryQueue.map(entry => entry.task).join(", ")}), with earlyLaunch and quotaPaused set.`);
+
     cli(["settings"], { taskLimits: { executor: 2, reviewer: 2 } });
-    await until("the second review return launches with another free slot", () => executorIds().length === 2);
-    assert.deepEqual(executorIds().sort(), [ids.returned, ids.returnedDuringPause].sort());
+    await until("first review return launches with a second slot", () => executorIds().length >= 2);
+    const [, firstReturn] = executorIds();
+    assert.ok(returns.includes(firstReturn), `Unexpected first review return: ${firstReturn}`);
+    assert.deepEqual(executorIds(), [ids.prelink, firstReturn]);
+    assert.deepEqual(executorSlots().map(entry => entry.task).sort(), [ids.prelink, firstReturn].sort());
+
+    cli(["settings"], { taskLimits: { executor: 3, reviewer: 2 } });
+    await until("second review return launches with a third slot", () => executorIds().length >= 3);
+    const secondReturn = returns.find(id => id !== firstReturn);
+    assert.deepEqual(executorIds(), [ids.prelink, firstReturn, secondReturn]);
+    assert.deepEqual(executorSlots().map(entry => entry.task).sort(), [...resumable].sort());
     assert.equal(show(ids.ready).status, "ready");
     cli(["settings"], { taskLimits: { executor: 8, reviewer: 2 } });
-    pass("With auto-mode off after restart, both review returns waited for confirmed quota and a free executor slot, then each launched once. The ordinary ready card stayed ready.");
     assert.equal(show(ids.executor).codexThreadId, saved.executor.codexThreadId);
     assert.equal(show(ids.reviewer).result.summary, saved.reviewer.result.summary);
     assert.equal((await launch(second, ids.newChatManual)).ok, true);
@@ -680,11 +712,18 @@ async function run() {
     assert.equal(manualNewChat.cwd, saved.newChatManual.git.worktree);
     assert.equal((await launch(second, ids.manual)).ok, true);
     assert.equal(providerCalls.find(call => call.id === ids.manual).savedThread, saved.manual.codexThreadId);
+    assert.deepEqual(executorIds(), [ids.prelink, firstReturn, secondReturn, ids.newChatManual, ids.manual]);
+    assert.equal(show(ids.ready).status, "ready");
+    pass(`Review returns ${firstReturn} and ${secondReturn} each launched once after confirmed quota in slots 2 and 3. ` +
+      `With auto-mode off, ${ids.ready} stayed ready even with spare slots.`);
     pass("Pause survives Electron restart and a provider failure. With auto-mode off, hybrid review resumes and an executor can be resumed manually in its saved thread.");
 
     cli(["settings"], { autoMode: true });
     await until("enabled auto-mode returns to sync", async () => await autoIcon(first) === "codicon-sync");
-    await until("executor and eligible queue launched", () => executorIds().length === 8);
+    await until("executor and eligible queue launched", () => executorIds().length >= 8);
+    assert.deepEqual(executorIds().sort(), [
+      ...resumable, ids.newChatManual, ids.manual, ids.executor, ids.newChatAuto, ids.ready,
+    ].sort());
     const resumed = providerCalls.find(call => call.id === ids.executor);
     assert.equal(resumed.savedThread, saved.executor.codexThreadId);
     assert.equal(resumed.cwd, saved.work);
@@ -741,7 +780,7 @@ async function run() {
     const report = [
       "Test checkout HEAD: " + testedRevision,
       `Windows Electron ${process.versions.electron}, Node ${process.versions.node}, viewport 1440×900`,
-      "Command: node scripts/check-provider-quota.mjs --artifacts .tasks/qa/T-0380",
+      "Command: node scripts/check-provider-quota.mjs (add --artifacts <directory> to retain this report and captures)",
       "Windows: two Electron windows and a full process restart; PNGs captured by the Chromium compositor.",
       "Linux and macOS: no GUI or packaging run. Paths use node:path and no OS-specific task lifecycle was added.",
       "Real main process, renderer, task CLI and runtime. Controlled provider snapshots and turns.",
