@@ -4765,7 +4765,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   const reviewThreadPath = managerReviewId
     ? join(runtimeLocation(project).directory, "manager-review-quota-" + managerReviewId + ".json")
     : undefined;
-  const submittedReview = board.tasks.find(task => task.id === managerReviewId);
+  const submittedReview = managerReviewId ? board.tasks.find(task => task.id === managerReviewId) : undefined;
   const reviewBinding = managerReviewId
     ? repairTask?.acceptanceRepair?.targetHead ?? submittedReview?.revision
     : undefined;
@@ -5375,9 +5375,13 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
               }
               const decided = current.data.history.slice(submission).some(event =>
                 event.action === "accept" || event.action === "request-changes");
-              if (decided || current.data.status !== "review") {
+              if (decided) {
                 keepReviewThread = false;
                 return { ok: true as const, data: { answer: "", changes, error: undefined } };
+              }
+              if (current.data.status !== "review") {
+                keepReviewThread = false;
+                return cliFailure("REVIEW_MODE_CHANGED", "The manager review is no longer pending.");
               }
             }
             const overload = turn?.status === "failed" ? codexOverload(turn.error) : undefined;
