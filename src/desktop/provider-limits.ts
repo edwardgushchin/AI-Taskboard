@@ -2,11 +2,22 @@ import { createHash } from "node:crypto";
 import { codexSupportsResetCredit, configuredCodex, withAccountServer } from "./codex.ts";
 import { CodexRpcRejection } from "./codex-rpc.ts";
 
-export interface LimitWindow { name: string; remaining: number; durationMins?: number; resetsAt?: number }
+export interface LimitWindow {
+  name: string;
+  remaining: number;
+  durationMins?: number;
+  startsAt?: number | null;
+  resetsAt?: number;
+  invalidForecastTime?: true;
+}
+interface WeeklyWindowWithoutBalance extends Omit<LimitWindow, "remaining"> {
+  invalidForecastBalance?: true;
+}
 export interface ProviderLimits {
   provider: string;
   state: "ready" | "unknown" | "no_windows" | "unsupported" | "auth" | "error" | "stale";
   windows: LimitWindow[];
+  weeklyWithoutBalance?: WeeklyWindowWithoutBalance[];
   observedAt?: number;
   availableResetCount?: number;
   resetAccount?: string;
@@ -39,17 +50,35 @@ function codexLimitBuckets(value: any): any[] {
   return value?.rateLimitsByLimitId ? Object.values(value.rateLimitsByLimitId) : [value?.rateLimits];
 }
 
+function codexWindowTiming(window: any): Omit<LimitWindow, "name" | "remaining"> {
+  const minutes = window.windowDurationMins;
+  const start = window.startsAt;
+  const reset = window.resetsAt;
+  const validStart = typeof start === "number" && start > 0 && start <= 8.64e12;
+  const validReset = typeof reset === "number" && reset > 0 && reset <= 8.64e12;
+  return {
+    ...(typeof minutes === "number" && Number.isFinite(minutes) && minutes > 0 ? { durationMins: minutes } : {}),
+    ...(start != null ? { startsAt: validStart ? start * 1000 : null } : {}),
+    ...(validReset ? { resetsAt: reset * 1000 } : {}),
+    ...(minutes === 10080 && reset != null && !validReset ? { invalidForecastTime: true as const } : {}),
+  };
+}
+
+function validUsedPercent(used: unknown): used is number {
+  return typeof used === "number" && Number.isFinite(used) && used >= 0 && used <= 100;
+}
+
 // Missing or invalid values never become a full or empty quota.
 export function codexLimitWindows(value: any): LimitWindow[] {
   return codexLimitBuckets(value).flatMap(bucket => windowKeys.flatMap(key => {
     const window = bucket?.[key];
     const used = window?.usedPercent;
-    if (typeof used !== "number" || !Number.isFinite(used) || used < 0 || used > 100) return [];
-    const minutes = window.windowDurationMins;
-    return [{ name: bucket.limitName || bucket.limitId || "Codex",
+    if (!validUsedPercent(used)) return [];
+    return [{
+      name: bucket.limitName || bucket.limitId || "Codex",
       remaining: 100 - used,
-      ...(typeof minutes === "number" && Number.isFinite(minutes) && minutes > 0 ? { durationMins: minutes } : {}),
-      ...(typeof window.resetsAt === "number" && window.resetsAt > 0 && window.resetsAt <= 8.64e12 ? { resetsAt: window.resetsAt * 1000 } : {}) }];
+      ...codexWindowTiming(window),
+    }];
   }));
 }
 
@@ -66,6 +95,16 @@ export function codexLimitSnapshot(data: unknown, observedAt = Date.now()): Prov
   const reported = buckets.flatMap(bucket => windowKeys.map(key => bucket?.[key])).filter(window => window != null);
   const incomplete = reported.length !== windows.length ||
     buckets.some(bucket => !bucket || typeof bucket !== "object" || Array.isArray(bucket));
+  const weeklyWithoutBalance: WeeklyWindowWithoutBalance[] = incomplete ?
+    buckets.flatMap(bucket => windowKeys.flatMap(key => {
+      const window = bucket?.[key];
+      if (window?.windowDurationMins !== 10080 || validUsedPercent(window.usedPercent)) return [];
+      return [{
+        name: bucket.limitName || bucket.limitId || "Codex",
+        ...codexWindowTiming(window),
+        ...(window.usedPercent != null ? { invalidForecastBalance: true as const } : {}),
+      }];
+    })) : [];
   const resetCredits = (data as {
     rateLimitResetCredits?: { availableCount?: unknown; credits?: unknown };
   } | null)?.rateLimitResetCredits;
@@ -92,6 +131,7 @@ export function codexLimitSnapshot(data: unknown, observedAt = Date.now()): Prov
   return {
     provider: "Codex", state: codexLimitState(data, windows), windows, observedAt,
     ...(incomplete ? { incomplete: true } : {}),
+    ...(weeklyWithoutBalance.length ? { weeklyWithoutBalance } : {}),
     ...(availableResetCount !== undefined ? { availableResetCount } : {}),
     ...(availableResetCount !== undefined && availableResetIds.size === availableResetCount
       ? { availableResetIds: [...availableResetIds].sort() } : {}),
