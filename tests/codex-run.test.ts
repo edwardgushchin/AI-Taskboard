@@ -1343,6 +1343,12 @@ async function codexLaunchFixture(t: TestContext) {
     '  } else if (method === "config/read") {',
     '    result = { config: { mcp_servers: { ai_taskboard: { url: "http://127.0.0.1/mcp" } } } };',
     '  } else if (method === "mcpServerStatus/list") {',
+    '    if (outcome === "discovery-overload-then-silent") {',
+    '      if (requests.filter(request => request.method === method).length === 1) {',
+    '        send({ id, error: { code: -32001, message: "private provider diagnostic" } });',
+    '      }',
+    '      return;',
+    '    }',
     '    if (outcome === "discovery-timeout") {',
     '      if (timedOutDiscovery === undefined) {',
     '        timedOutDiscovery = id;',
@@ -1609,12 +1615,13 @@ test("the executor startup deadline distinguishes preflight calls from an unconf
     if (ms === 60_000) expire = callback;
     return originalTimer(callback, ms, ...args);
   });
-  for (const [method, expectedCode, requireCompletion] of [
+  for (const [method, expectedCode, requireCompletion, discoveryAttempt] of [
     ["initialize", "CODEX_PREFLIGHT_TIMEOUT"],
     ["command/exec", "CODEX_PREFLIGHT_TIMEOUT"],
     ["config/read", "CODEX_PREFLIGHT_TIMEOUT"],
     ["thread/start", "CODEX_PREFLIGHT_TIMEOUT"],
-    ["mcpServerStatus/list", "CODEX_PREFLIGHT_TIMEOUT"],
+    ["mcpServerStatus/list", "CODEX_PREFLIGHT_TIMEOUT", undefined, 1],
+    ["mcpServerStatus/list", "CODEX_PREFLIGHT_TIMEOUT", undefined, 2],
     ["thread/turns/list", "CODEX_PREFLIGHT_TIMEOUT", false],
     ["thread/turns/list", "CODEX_START_UNCONFIRMED", true],
     ["turn/start", "CODEX_START_UNCONFIRMED"],
@@ -1622,7 +1629,8 @@ test("the executor startup deadline distinguishes preflight calls from an unconf
     rmSync(capture, { force: true });
     expire = missingTimer;
     const controller = new AbortController();
-    const launch = startCodexRun(client("wait:" + method), folder, worktree, task, undefined, undefined,
+    const outcome = discoveryAttempt === 2 ? "discovery-overload-then-silent" : "wait:" + method;
+    const launch = startCodexRun(client(outcome), folder, worktree, task, undefined, undefined,
       controller.signal, async () => ({
         clientId: "request-1",
         recover: method === "thread/turns/list",
@@ -1632,8 +1640,13 @@ test("the executor startup deadline distinguishes preflight calls from an unconf
     const failure = launch.then(() => assert.fail("The provider is withholding its reply"), (error: NodeJS.ErrnoException) => error);
     try {
       await waitForFixture(() => {
-        try { return JSON.parse(readFileSync(capture, "utf8")).requests.at(-1)?.method === method; }
-        catch { return false; }
+        try {
+          const { requests } = JSON.parse(readFileSync(capture, "utf8")) as { requests: { method: string }[] };
+          return requests.at(-1)?.method === method &&
+            (discoveryAttempt === undefined || requests.filter(request => request.method === method).length === discoveryAttempt);
+        } catch {
+          return false;
+        }
       }, () => method);
       expire();
       const error = await failure;
@@ -1642,9 +1655,19 @@ test("the executor startup deadline distinguishes preflight calls from an unconf
         assert.match(error.message, /60 seconds/);
         assert.match(error.message, new RegExp(method + " \\(\\d+ ms in this request\\)"));
       }
-      if (method === "mcpServerStatus/list") {
-        assert.deepEqual((error as NodeJS.ErrnoException & { details?: unknown }).details,
-          { method, reason: "executor startup deadline expired", attempt: 1 });
+      if (discoveryAttempt !== undefined) {
+        const details = (error as NodeJS.ErrnoException & { details?: unknown }).details;
+        const expected = { method, reason: "executor startup deadline expired", attempt: discoveryAttempt };
+        assert.deepEqual(details, expected);
+        const draft = await callCli<Task>(folder, ["create"], plannedDraft({ title: "Discovery deadline " + discoveryAttempt }));
+        assert.ok(draft.ok);
+        const blocked = await callCli<Task>(folder, ["block", draft.data.id], {
+          reason: error.message, condition: "Retry after the provider recovers", allowUnstarted: true, providerDiscovery: details,
+        });
+        assert.ok(blocked.ok, JSON.stringify(blocked));
+        const saved = await callCli<Task>(folder, ["show", draft.data.id]);
+        assert.ok(saved.ok);
+        assert.deepEqual(saved.data.history.at(-1)?.providerDiscovery, expected);
       }
       const { requests, temp } = JSON.parse(readFileSync(capture, "utf8"));
       assert.equal(requests.filter((r: { method: string }) => r.method === "turn/start").length, method === "turn/start" ? 1 : 0);
