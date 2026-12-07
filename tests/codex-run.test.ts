@@ -226,6 +226,10 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
     '    const response = await fetch(url, { method: "POST", headers: { authorization: "Bearer " + process.env.AI_TASKBOARD_MCP_TOKEN },',
     '      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });',
     '    const { tools } = (await response.json()).result;',
+    '    if (outcome === "no-team-tool") {',
+    '      const index = tools.findIndex(tool => tool.name === "team_inbox");',
+    '      if (index !== -1) tools.splice(index, 1);',
+    '    }',
     '    result = { data: [{ name: "ai_taskboard", tools: Object.fromEntries(tools.map(tool => [tool.name, tool])) }] };',
     '  } else if (method === "thread/start" || method === "thread/resume") {',
     '    if (outcome === "busy") { send({ id, error: { message: "thread " + thread + " already has an active writer" } }); return; }',
@@ -396,6 +400,7 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
   assert.deepEqual(launched.requests.map((req: { method: string }) => req.method),
     ["initialize", "command/exec", "config/read", "thread/start", "mcpServerStatus/list", "turn/start"]);
   const [, probe, , started, , turn] = launched.requests;
+  assert.match(turn.params.input[0].text, /await tools\.mcp__ai_taskboard__team_inbox\(\{\}\)/);
   assert.match(started.params.developerInstructions, /Verify the specific observable result stated in each checklist item before marking it complete/);
   assert.equal(probe.params.cwd, worktree);
   assert.equal(probe.params.permissionProfile, started.params.permissions);
@@ -421,7 +426,9 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
   assert.doesNotMatch(suppliedRules, /Executor (OLD|DISABLED) rule/);
   assert.match(readFileSync(join(worktree, "AGENTS.md"), "utf8"), /Executor OLD rule/);
   assert.match(turn.params.input[0].text, /T-0001.*Проверка/s);
-  assert.match(turn.params.input[0].text, /После записи результата в карточку и перед итоговым ответом.*mcp__ai_taskboard__worklog_record/);
+  assert.doesNotMatch(turn.params.input[0].text, /mcp__ai_taskboard__worklog_record/);
+  assert.match(turn.params.additionalContext.ai_taskboard_worklog.value,
+    /before the final reply, call mcp__ai_taskboard__worklog_record.*Submit one document per provider turn/);
   assert.ok(started.params.developerInstructions.includes(russianWriting));
   assert.match(started.params.developerInstructions, /Before preview\/submit, update documentation/);
   assert.match(started.params.developerInstructions, /Current board reviewMode: reviewer/);
@@ -435,11 +442,12 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
   assert.match(started.params.developerInstructions, /CLI launch array.*\[.+--disable-warning|CLI launch array.*ai-taskboard(?:\.exe)?"/);
   assert.doesNotMatch(started.params.developerInstructions, /__AI_TASKBOARD_CLI__/);
   assert.match(started.params.developerInstructions, /Exercise the specified public API, scenario and runtime profile.*SDK and dependencies.*clean environment/);
-  assert.match(turn.params.input[0].text, /сопоставь каждый критерий.*на более ранней ревизии.*повтори затронутую проверку/);
+  assert.match(turn.params.input[0].text, /сопоставь критерии с diff и проверками/);
+  assert.match(turn.params.input[0].text, /Повтори затронутые проверки или объясни применимость результатов ранней ревизии/);
   assert.match(started.params.developerInstructions, /report the submission.*then finish the current turn/);
   assert.match(started.params.developerInstructions, /wait for tests.*separate output directory/);
   assert.match(started.params.developerInstructions, /specific evidence after acceptance.*board-storage path and SHA-256/);
-  assert.match(turn.params.input[0].text, /запроси у менеджера смену режима.*При исчерпании доступных способов заблокируй задачу/);
+  assert.match(started.params.developerInstructions, /On denial, use the alternative or add new evidence in a revised request/);
   assert.match(started.params.developerInstructions, /progress <id> --compact.*as a checkpoint.*block <id> --compact.*Pause only at the user's request/);
   assert.match(turn.params.input[0].text, /Продолжай работу по всем критериям до сдачи через submit/);
   assert.match(turn.params.input[0].text, /mcp__ai_taskboard__task_request_executor_access.*сразу применяет доступ к текущему выполнению/);
@@ -567,11 +575,14 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
   assert.match(resumedCalls[3].params.developerInstructions,
     /mcp__ai_taskboard__worklog_record[\s\S]*Use only the built-in worklog_record tool and canonical project/);
   assert.equal(readFileSync(diaryPath, "utf8").match(/codex-worklog-entry:/g)?.length, 1);
+  assert.match(resumedCalls[5].params.input[0].text, /Прочитай актуальную карточку через show T-0001 --compact/);
   assert.match(resumedCalls[5].params.input[0].text, /Check the CSV header\./);
   assert.match(resumedCalls[5].params.input[0].text, /"summary":"Created the report\.".*"nextStep":"Verify the report\."/);
-  assert.match(resumedCalls[5].params.input[0].text, /После возврата проверь другие затронутые сценарии того же критерия/);
-  assert.match(resumedCalls[5].params.input[0].text, /mcp__ai_taskboard__worklog_record.*подключён к текущему ходу.*из истории относятся к прошлым ходам/);
+  assert.match(resumedCalls[5].params.input[0].text, /Проверь существенно разные условия и их сочетания, в том числе соседние сценарии после возврата/);
+  assert.doesNotMatch(resumedCalls[5].params.input[0].text, /mcp__ai_taskboard__worklog_record/);
   assert.equal(resumedCalls[5].params.additionalContext.ai_taskboard_worklog.kind, "application");
+  assert.match(resumedCalls[5].params.additionalContext.ai_taskboard_worklog.value,
+    /before the final reply, call mcp__ai_taskboard__worklog_record.*Submit one document per provider turn/);
 
   const skippedLog = await startCodexRun(client("legacy-worklog"), folder, worktree, { ...task, codexThreadId: thread });
   assert.equal(await skippedLog.completion, undefined);
@@ -778,7 +789,26 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
     await switching.completion;
   }
   const controller = new AbortController();
-  const waiting = await startCodexRun(client("control"), folder, worktree, task, undefined, undefined, controller.signal);
+  const withoutTeamTool = await launch("no-team-tool");
+  assert.equal(await withoutTeamTool.completion, undefined);
+  const withoutTeamCalls = JSON.parse(readFileSync(capture, "utf8")).requests;
+  const withoutTeamPrompt = withoutTeamCalls.find((call: { method: string }) => call.method === "turn/start").params.input[0].text;
+  assert.doesNotMatch(withoutTeamPrompt, /await tools\.mcp__ai_taskboard__team_inbox/);
+  const waiting = await startCodexRun(client("control"), folder, worktree, task, undefined, undefined, controller.signal,
+    async () => {
+      const progress = await callCli(folder, ["progress", card.data.id], {
+        summary: "The UI check is ready.",
+        nextStep: "Run the UI check.",
+      });
+      assert.ok(progress.ok);
+    });
+  const freshCalls = JSON.parse(readFileSync(capture, "utf8")).requests;
+  const freshPrompt = freshCalls.find((call: { method: string }) => call.method === "turn/start").params.input[0].text;
+  assert.match(freshPrompt, /Доска прочитала актуальную карточку/);
+  assert.match(freshPrompt, /"title":"Verify UI"/);
+  assert.match(freshPrompt, /"summary":"The UI check is ready\.".*"nextStep":"Run the UI check\."/);
+  assert.match(freshPrompt, /"status":"in_progress"/);
+  assert.doesNotMatch(freshPrompt, /"title":"Test task"/);
   controller.abort();
   assert.match((await waiting.completion)?.reason ?? "", /aborted/i);
   assert.equal(JSON.parse(readFileSync(capture, "utf8")).requests.at(-1).method, "turn/interrupt");

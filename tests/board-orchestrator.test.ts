@@ -275,12 +275,12 @@ function fixture(t: TestContext) {
       const cleanupTurn = instructions.includes("private maintenance run");
       if (manualTurn) assert.match(instructions, /Пользователь сам меняет статусы/);
       else {
-        assert.match(instructions, /Before accepting, check whether the project or task needs any evidence after acceptance/);
-        assert.match(instructions, /verify the paths and checksums/);
+        assert.match(instructions, /Before acceptance, confirm that required post-acceptance evidence survives cleanup/);
+        assert.match(instructions, /verified paths and checksums/);
       }
       if (!reviewTurn && !manualTurn && !cleanupTurn) {
         assert.match(instructions, /reviewer approval can unblock dependent work.*before dispatching more independent work/);
-        assert.match(instructions, /Lifecycle cleanup and its diagnostics are internal/);
+        assert.match(instructions, /Cleanup retries and persistent faults stay internal/);
         assert.match(instructions, /only what changes the recipient's work/);
         assert.match(session.mcpTools.find(tool => tool.name === "task_message")!.description, /only what this executor needs to act/);
         const approval = session.mcpTools.find(tool => tool.name === "task_approve")!.description;

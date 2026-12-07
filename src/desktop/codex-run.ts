@@ -181,7 +181,11 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   const skills = specialization?.ok
     ? await leadSkillInstructions(project, task.id, specialization.data[0], plan, "agent",
       [task.title, task.description, ...task.criteria, task.summary, task.nextStep].join("\n")) : [];
-  const developerInstructions = executorInstructions() + (specialization?.ok ? "\nAssigned expert package for this run:\n" + JSON.stringify(specialization.data) : "") +
+  const expertPackages = specialization?.ok ? specialization.data.map(expert => ({
+    ...expert,
+    skills: expert.skills.map(({ content: _content, ...skill }) => skill),
+  })) : undefined;
+  const developerInstructions = executorInstructions() + (expertPackages ? "\nAssigned expert package for this run:\n" + JSON.stringify(expertPackages) : "") +
     (skills.length ? "\n" + skills.join("\n\n") : "") +
     (plan ? "\n" + leadInstructions + "\nAssigned work plan: " + JSON.stringify(plan) : "") +
     (task.expertStage ? "\nAssigned stage: " + JSON.stringify(task.expertStage) + ". Read team_inbox for prerequisite results and peer questions. Produce the declared outputs before submitting." : "") +
@@ -515,12 +519,26 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     signal?.throwIfAborted();
     const localTools = await verifyExecutorTools(request, threadId, task.toolGrants, [
       ...(assigned.size ? executorExpertTools.map(tool => tool.name) : []), ...(task.schedule ? [recurringChildTool.name] : [])]);
+    const teamInboxConfirmed = localTools.includes("team_inbox");
     const githubTools = localTools.filter(name => name.startsWith("github_") || name === milestonesListTool.name);
     const browserTools = (task.toolGrants ?? []).filter(grant => grant.server === computerUseServer);
     signal?.throwIfAborted();
     const queued = linkBeforeTools ? earlyLink : await beforeTurn?.(threadId, !existing);
     signal?.throwIfAborted();
     timeout.refresh();
+    activeThreadId = threadId;
+    stages.bind(request, threadId);
+    if (onActivity) stages.listen(item => onActivity(item, false));
+    tokens.track(threadId, started.model ?? started.thread.model ?? null, true);
+    const recovered = queued?.recover ? await findQueuedTurn(request, threadId, queued, recoverWriteProbeTurn) : undefined;
+    if ((recoverWriteProbeTurn || queued?.recover && queued.requireCompletion) && !recovered) {
+      throw Object.assign(new Error("Codex has not confirmed the queued turn in history."),
+        { code: "CODEX_START_UNCONFIRMED" });
+    }
+    signal?.throwIfAborted();
+    const snapshot = recovered ? undefined : await callCli<Task>(project, ["show", task.id, "--compact"]);
+    signal?.throwIfAborted();
+    const card = snapshot?.ok ? snapshot.data : task;
     const prompt = [
       "Выполни задачу AI Taskboard " + task.id + " в назначенной рабочей папке.",
       "Корень доски: " + project,
@@ -529,7 +547,14 @@ export async function startCodexRun(client: Client, project: string, cwd: string
         "Папка задачи: " + cwd,
         "У задачи нет отдельной ветки или worktree. Используй сценарий сдачи результата вне Git из инструкции.",
       ] : []),
-      "Прочитай актуальную карточку через show " + task.id + " --compact.",
+      snapshot?.ok
+        ? "Доска прочитала актуальную карточку. Используй снимок ниже. Для обновления или дополнительных сведений используй show --compact."
+        : "Прочитай актуальную карточку через show " + task.id + " --compact.",
+      ...(teamInboxConfirmed ? [
+        "Каталог App Server подтвердил mcp__ai_taskboard__team_inbox. Для чтения командной почты вызови его напрямую с {}. " +
+        "В режиме functions.exec используй await tools.mcp__ai_taskboard__team_inbox({}). " +
+        "Поиск в каталоге нужен только если прямой вызов недоступен.",
+      ] : []),
       ...(localTools.includes(accessTool.name) ? [
         "Если обязательный шаг требует полного доступа ОС, вызови mcp__ai_taskboard__task_request_executor_access и укажи, какую операцию нужно повторить. При одобрении доска сразу применяет доступ к текущему выполнению и продолжает в том же чате.",
         "При отказе запуска обязательного GUI-теста приложи команду и код выхода к запросу доступа. На Windows MXC доска сама проверит создание оконной станции. После отказа повтори запрос только с новыми сведениями.",
@@ -549,27 +574,21 @@ export async function startCodexRun(client: Client, project: string, cwd: string
       task.schedule
         ? "Это очередной запуск повторяющейся задачи. Выполни один проход по текущим условиям и запиши результат через progress с summary и nextStep. Карточка вернётся в готовые до следующего запуска. Не используй submit. Если без посторонней помощи выполнить задачу нельзя, используй block."
         : "Продолжай работу по всем критериям до сдачи через submit. Если сохранён прогресс, возобнови работу с указанного следующего шага и проверь актуальное состояние. Запись progress сохраняет промежуточный результат. Заверши ход только после сдачи, при блокировке с конкретным условием продолжения или по команде пользователя.",
-      "После записи результата в карточку и перед итоговым ответом один раз вызови mcp__ai_taskboard__worklog_record с языком и массивом entries. " +
-        "Инструмент подключён к текущему ходу. Команды Worklog из истории относятся к прошлым ходам. Объедини изменения и проверки в одну запись. Успешная запись завершает Worklog этого хода.",
-      "Перед сдачей сопоставь каждый критерий с результатом в diff или проверке. Для изменённого поведения перечисли существенно разные условия, в которых действует один критерий, и проверь сочетания, где результат может различаться. Например, для изменений поставки это чистая и повторная сборка, сборка и публикация, настройки по умолчанию и переопределения. После возврата проверь другие затронутые сценарии того же критерия. Если проверка выполнена на более ранней ревизии, покажи, почему она ещё применима, либо повтори затронутую проверку.",
-      "Для сдачи через Git проверь пробельные ошибки командой git diff --check от базы карточки до сданных изменений. Для заменяемых данных проверь каждое место вывода, включая зависимые подписи, описания и состояния. Убедись, что старые значения исчезли и вернулись после восстановления исходных данных.",
-      "Перед сдачей проверь читаемость написанных вручную исходников и тестов. Разверни разметку, ветви и многооператорные строки в обычные блоки. Для ввода сначала проверяй допустимый формат и символы, затем нормализуй и преобразуй значения. В проверках используй допустимые варианты и строки, которые преобразователь ошибочно сделал бы допустимыми, например цифры с буквами или специальные записи числа в десятичном поле. Проверь исправление ошибочного ввода. После форматирования запусти проверку затронутого поведения.",
-      "Если доступ отклонён, продолжай разрешённым способом и запроси у менеджера смену режима, если она нужна для обязательного шага. При исчерпании доступных способов заблокируй задачу. В причине укажи шаг, нужный ресурс и причину отказа, в условии разблокировки — конкретное действие для продолжения.",
+      "Перед сдачей сопоставь критерии с diff и проверками. Проверь существенно разные условия и их сочетания, в том числе соседние сценарии после возврата. Повтори затронутые проверки или объясни применимость результатов ранней ревизии.",
+      "Для Git выполни git diff --check от базы карточки. При замене данных проверь исчезновение старых значений во всех зависимых подписях, описаниях, действиях и состояниях, затем проверь восстановление исходных значений.",
+      "Проверь читаемость исходников и тестов. Проверяй формат и символы до преобразования ввода, включая строки, которые преобразование могло бы ошибочно принять. Проверь исправление неверного ввода. Повтори затронутые проверки после форматирования.",
       "Рабочая папка: " + cwd,
-      JSON.stringify({ title: task.title, description: task.description, criteria: task.criteria, summary: task.summary, nextStep: task.nextStep }),
+      JSON.stringify({
+        title: card.title,
+        description: card.description,
+        criteria: card.criteria,
+        summary: card.summary,
+        nextStep: card.nextStep,
+        ...(snapshot?.ok ? { revision: snapshot.data.revision, status: snapshot.data.status } : {}),
+      }),
       "Use the current description and criteria as active requirements. Resolve confirmed defects in the feedback within that scope. If a remark conflicts with an explicit requirement, preserve the requirement and ask the owner to decide.",
       ...(task.feedback ? ["Замечание к последней сдаче: " + task.feedback] : []),
     ].join("\n");
-    activeThreadId = threadId;
-    stages.bind(request, threadId);
-    if (onActivity) stages.listen(item => onActivity(item, false));
-    tokens.track(threadId, started.model ?? started.thread.model ?? null, true);
-    const recovered = queued?.recover ? await findQueuedTurn(request, threadId, queued, recoverWriteProbeTurn) : undefined;
-    if ((recoverWriteProbeTurn || queued?.recover && queued.requireCompletion) && !recovered) {
-      throw Object.assign(new Error("Codex has not confirmed the queued turn in history."),
-        { code: "CODEX_START_UNCONFIRMED" });
-    }
-    signal?.throwIfAborted();
     const projectRules = recovered ? "" : boardProjectRulesPrompt(project);
     const { turn } = recovered ? { turn: recovered } : await request<{ turn: Turn }>("turn/start", {
       threadId, effort: task.execution?.effort,
