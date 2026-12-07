@@ -5042,7 +5042,10 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     if (!queued || !queuedPath) return;
     const attempt = Math.min(managerRecoveryDelays.length,
       Math.max(0, queued.recoveryWait ? queued.recoveryWait.attempt + (waitingForQuota ? 0 : 1) : 0));
-    const delay = managerRecoveryDelays[attempt] ?? managerRecoveryRecheckMs;
+    const continuingBoardAction = Boolean(original?.unblockSteps || original?.savedEdit);
+    const delay = managerRecoveryDelays[attempt] ??
+      (continuingBoardAction ? managerRecoveryRecheckMs : undefined);
+    if (delay === undefined) return;
     checkedRecovery = true;
     outcome = { status: "recovering", reason };
     if (!saveHistory()) return;
