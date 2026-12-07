@@ -115,6 +115,26 @@ const referenceRequests = [
     reference: "```markdown\nПравило из сообщения выше.\n```",
     question: "Вставьте точный текст правила внутрь блока Markdown.",
   },
+  {
+    text: "Запиши в правила проекта: то, что ты только что предложил.",
+    reference: "то, что ты только что предложил.",
+    question: "Укажите точную формулировку недавнего предложения.",
+  },
+  {
+    text: "Запиши в правила проекта: то, что ты написал выше.",
+    reference: "то, что ты написал выше.",
+    question: "Пришлите текст правила из реплики выше.",
+  },
+  {
+    text: "Save to project rules: what you just proposed.",
+    reference: "what you just proposed.",
+    question: "What exact wording should I save from that proposal?",
+  },
+  {
+    text: "Запиши в правила проекта: то, что менеджер сказал в предыдущем сообщении.",
+    reference: "то, что менеджер сказал в предыдущем сообщении.",
+    question: "Скопируйте формулировку из сообщения менеджера.",
+  },
 ];
 const otherMessage = "Покажи текущие правила этой доски.";
 const approvalDialog = "dialog.manager-question[open]";

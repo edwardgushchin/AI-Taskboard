@@ -304,11 +304,17 @@ test("a one-line rule needs both explicit wording and a direct request", () => {
     "Запиши в правила проекта:\r\n\r\n**Правило из сообщения\r\nвыше.**",
     "Запиши в правила проекта: правило, которое ты предложил выше.",
     "Запиши в правила проекта: правило, которое ты только что предложил.",
+    "Запиши в правила проекта: то, что ты только что предложил.",
+    "Запиши в правила проекта: то, что ты написал выше.",
+    "Запиши в правила проекта: то, что менеджер сказал в предыдущем сообщении.",
+    "Запиши в правила проекта:\n\n> То, что ты только что предложил.",
+    "То, что ты только что предложил, запиши в правила проекта",
     "Запиши в правила проекта: сформулированное выше правило.",
     "Запиши в правила проекта:\n\n```markdown\nПравило из сообщения выше.\n```",
     "Запиши в правила проекта:\n\n```md\n**Правило** из сообщения выше.\n```",
     "Запиши в правила проекта:\n\n    Правило из сообщения выше.",
     "Save to project rules: the rule you just proposed.",
+    "Save to project rules: what you just proposed.",
     "Формулировка, которую вы указали в последнем сообщении, добавь в правила проекта",
     "Текст из моего ответа ниже, добавь в правила проекта",
     "Сохрани в правила проекта: «формулировка из сообщения № 2».",
@@ -334,6 +340,19 @@ test("a one-line rule needs both explicit wording and a direct request", () => {
   for (const message of messages) {
     assert.equal(projectRuleBlockFromMessage(message), undefined, message);
   }
+});
+
+test("a complete rule can refer to previous review or suggestions", () => {
+  const rules = [
+    "Что изменилось с прошлого ревью, фиксируй в отчёте.",
+    "Если менеджер предложил изменить правила, запроси согласование.",
+    "То, что менеджер сказал в предыдущем сообщении, процитируй в отчёте.",
+  ];
+  for (const rule of rules) {
+    assert.equal(projectRuleBlockFromMessage("Запиши в правила проекта: " + rule), rule);
+  }
+  const rule = "What you just proposed must be approved before implementation.";
+  assert.equal(projectRuleBlockFromMessage("Save to project rules: " + rule), rule);
 });
 
 test("chat append publishes one Markdown block and remembers the request across settings saves", t => {
