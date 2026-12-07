@@ -90,9 +90,10 @@ const ruleReferences = [
     "iu",
   ),
   /^(?:как (?:выше|в (?:предыдущем|прошлом|последнем) сообщении)|то,? что (?:выше|ниже))$/iu,
+  /^(?:(?:выше|ранее|только что) )?(?:предложенное|написанное|привед[её]нное|указанное|сформулированное)(?: (?:выше|ранее|только что))? правило$/iu,
   new RegExp(
     "^(?:(?:это|то) )?(?:правило|текст|формулировка),? (?:которое|которую|что) " +
-      "(?:(?:я|ты|вы|мы|бот|менеджер|агент) )?(?:(?:выше|ранее|раньше) )?" +
+      "(?:(?:я|ты|вы|мы|бот|менеджер|агент) )?(?:(?:выше|ранее|раньше|только что) )?" +
       "(?:предложил|написал|прив[её]л|указал|сформулировал)[аи]?" +
       "(?: (?:выше|ниже|ранее|раньше|в (?:предыдущем|прошлом|последнем) сообщении))?$",
     "iu",
@@ -107,7 +108,7 @@ const ruleReferences = [
   ),
   new RegExp(
     "^(?:(?:this|that|the) )?(?:rule|text|wording) (?:that )?" +
-      "(?:(?:i|you|we|the manager|the agent) )?(?:suggested|wrote|mentioned|proposed)" +
+      "(?:(?:i|you|we|the manager|the agent) )?(?:(?:just|recently) )?(?:suggested|wrote|mentioned|proposed)" +
       "(?: (?:above|below|earlier|before|in the previous message))?$",
     "iu",
   ),
@@ -137,9 +138,13 @@ export function projectRuleBlockFromMessage(message: string) {
   const candidate = projectRuleCandidateFromMessage(message);
   if (candidate === undefined) return undefined;
   // Markdown containers can wrap a reference without supplying the rule.
-  const content = markdown.parse(candidate, {}).filter(token => token.nesting === 0);
-  const [block] = content;
   let text = candidate;
+  let content = markdown.parse(text, {}).filter(token => token.nesting === 0);
+  if (content.length === 1 && (content[0].type === "fence" || content[0].type === "code_block")) {
+    text = content[0].content;
+    content = markdown.parse(text, {}).filter(token => token.nesting === 0);
+  }
+  const [block] = content;
   if (content.length === 1 && block.type === "inline" && block.children) {
     const parts = [];
     for (const token of block.children) {

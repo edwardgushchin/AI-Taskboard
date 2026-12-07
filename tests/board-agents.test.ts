@@ -248,6 +248,8 @@ test("the chat rule includes every block after the introductory paragraph", () =
   assert.equal(projectRuleBlockFromMessage(block), undefined);
   const ruleWithReference = "**Правило** из сообщения выше действует только в черновиках.\n\n- Получите подтверждение перед публикацией.";
   assert.equal(projectRuleBlockFromMessage(intro + "\n\n" + ruleWithReference), ruleWithReference);
+  const fencedRule = "```markdown\nПеред публикацией проверь, что вывод не содержит ключей.\n```";
+  assert.equal(projectRuleBlockFromMessage(intro + "\n\n" + fencedRule), fencedRule);
   for (const marker of ["> ", "- ", "1. "]) {
     const rule = marker + "Перед публикацией проверьте CI.";
     assert.equal(projectRuleBlockFromMessage(intro + "\n\n" + rule), rule);
@@ -271,6 +273,8 @@ test("a one-line request contributes only the owner's rule", () => {
   assert.equal(projectRuleBlockFromMessage("Запиши в правила проекта: " + ruleWithReference), ruleWithReference);
   const ruleWithMessageAbove = "**Правило** из сообщения выше применяется после проверки.";
   assert.equal(projectRuleBlockFromMessage("Запиши в правила проекта: " + ruleWithMessageAbove), ruleWithMessageAbove);
+  const conditionalRule = "Если правило из сообщения выше устарело, обнови описание задачи.";
+  assert.equal(projectRuleBlockFromMessage("Запиши в правила проекта: " + conditionalRule), conditionalRule);
   const englishRuleWithReference = "The rule from the previous message applies only to drafts.";
   assert.equal(
     projectRuleBlockFromMessage("Save to project rules: " + englishRuleWithReference),
@@ -299,6 +303,12 @@ test("a one-line rule needs both explicit wording and a direct request", () => {
     "Запиши в правила проекта:\n\nПравило из сообщения выше.",
     "Запиши в правила проекта:\r\n\r\n**Правило из сообщения\r\nвыше.**",
     "Запиши в правила проекта: правило, которое ты предложил выше.",
+    "Запиши в правила проекта: правило, которое ты только что предложил.",
+    "Запиши в правила проекта: сформулированное выше правило.",
+    "Запиши в правила проекта:\n\n```markdown\nПравило из сообщения выше.\n```",
+    "Запиши в правила проекта:\n\n```md\n**Правило** из сообщения выше.\n```",
+    "Запиши в правила проекта:\n\n    Правило из сообщения выше.",
+    "Save to project rules: the rule you just proposed.",
     "Формулировка, которую вы указали в последнем сообщении, добавь в правила проекта",
     "Текст из моего ответа ниже, добавь в правила проекта",
     "Сохрани в правила проекта: «формулировка из сообщения № 2».",
