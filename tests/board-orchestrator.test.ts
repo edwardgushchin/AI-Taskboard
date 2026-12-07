@@ -3390,7 +3390,7 @@ test("dialogue verifies a pending turn three times before offering manual recove
   assert.equal(turns[0].messages.length, 1);
   assert.equal(turns[0].outcome?.status, "interrupted");
   assert.match(turns[0].outcome?.reason ?? "", /no confirmed result/i);
-  const retry = await f.queue("recover", undefined, turns[0].id);
+  const retry = await f.queue("recover", undefined, turns[0].recovery);
   assert.equal(retry.ok, true, JSON.stringify(retry));
   assert.ok(retry.data);
 });
