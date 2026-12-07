@@ -3732,12 +3732,40 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     throw error;
   }
   if (!writer) return cliFailure("BOARD_REQUEST_IN_PROGRESS", t("ui.the_agent_is_already_handling_a_request_72b4da49"));
+  const project = board.project;
+  const operation = beginOperation(project, cleanupJob
+    ? [t("ui.checking_worktree_cleanup_1f82f9a8"), cleanupJob.task].filter(Boolean).join(" · ")
+    : [t("ui.project_manager_48697fa0"), repairTask?.id ?? reviewIds?.join(", ")].filter(Boolean).join(" · "), true, Boolean(background || goal));
+  const signal = operation.controller.signal;
+  const managerReviewId = repairTask?.id ?? (expectedReviewMode === "manager" ? reviewIds?.[0] : undefined);
+  const managerReviewKey = managerReviewId ? project + "\0" + managerReviewId : undefined;
+  const reviewTask = repairTask?.id ?? (cleanupJob ? (cleanupJob.task ? "review:" + cleanupJob.task : "maintenance:" + cleanupJob.id) : undefined) ??
+    (managerReviewId ? "review:" + managerReviewId : undefined);
+  const operationKind = cleanupJob ? "maintenance" : repairTask ? "acceptanceRepair" : "managerReview";
+  let repairSlot: ReturnType<typeof reserveAgent>;
+  let maintenanceClaimed = false;
+  let admitted = false;
+  async function releaseMaintenance() {
+    if (!cleanupJob || !maintenanceClaimed) return;
+    try {
+      const result = await callCli(project, ["maintenance"], {
+        action: "release", id: cleanupJob.id, owner: process.pid, started: admitted,
+      });
+      if (!result.ok) throw new TaskboardError(result.error.code, result.error.message);
+    } catch (error) {
+      if (signal.reason instanceof DesktopRestartInterruption) {
+        signal.reason.failures.push("Could not release maintenance " + cleanupJob.id + ": " + (error as Error).message);
+      }
+      console.warn("Private maintenance release deferred", error);
+    }
+  }
   // Another window may have delivered, edited or removed the message before this claim.
   let queued: QueuedBoardMessage | undefined;
   let pendingIteration: { before: ReturnType<typeof readIterativeGoal>; questions: string[] } | undefined;
   try {
     if (draftNotice) {
       const inbox = await callCli<ManagerInbox>(board.project, ["manager-inbox"]);
+      signal.throwIfAborted();
       const keys = new Set(notice.draftQuestions.map(managerNoticeKey));
       if (inbox.ok) {
         for (const message of inbox.data) {
@@ -3746,6 +3774,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             const replay = await callCli<{ searchRequired?: boolean }>(
               board.project, ["draft-dependency", message.id], { replyTo: message.sequence },
             );
+            signal.throwIfAborted();
             if (replay.ok && replay.data.searchRequired) draftQuestions.push(message);
           } else {
             draftQuestions.push(message);
@@ -3753,7 +3782,6 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         }
       }
       if (!inbox.ok || !draftQuestions.length) {
-        writer();
         return inbox.ok ? { ok: true as const, data: { answer: "", changes: [] } } : inbox;
       }
     }
@@ -3763,7 +3791,6 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       const settings = readBoardSettings(runtimeLocation(board.project));
       if (iteration.snapshot && (JSON.stringify(state) !== JSON.stringify(iteration.snapshot) ||
           iteration.epoch !== (settings.autoModeEnabledAt ?? 0))) {
-        writer();
         return { ok: true as const, data: { answer: "", changes: [] } };
       }
       const due = intervalDeadline(state, settings.autoModeEnabledAt ?? 0);
@@ -3771,7 +3798,6 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       const queueDue = !state.intervalMs && iteration.waitFor && state.waitFor !== iteration.waitFor;
       const alreadyHandled = !iteration.reasons?.length && !intervalDue && !queueDue && !questions.length;
       if (alreadyHandled || (state.retryAt ?? 0) > Date.now()) {
-        writer();
         return { ok: true as const, data: { answer: "", changes: [] } };
       }
       pendingIteration = { before: state, questions };
@@ -3783,7 +3809,6 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           current.goalId !== resume.saved.goalId || current.goal?.objective !== resume.saved.goal?.objective ||
           resume.saved.budgetDeferred && !current.budgetDeferred ||
           current.goal?.status !== resume.saved.goal?.status) {
-        writer();
         return cliFailure("INVALID_INPUT", t("ui.there_is_no_saved_goal_67c98597"));
       }
       resume.started = true;
@@ -3810,51 +3835,52 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         return pending;
       });
       if (selection === "failed" || selection === "changed") {
-        writer();
         return cliFailure("BOARD_QUEUE_CHANGED", t("ui.not_sent_28bb3764"));
       }
       queued = selection;
       if (queued) broadcastBoardChat(board.project, "orchestrator-queue", {}, sender);
     }
+    if (queuedPath && !queued) return { ok: true as const, data: { answer: "", changes: [] } };
+    repairSlot = reviewTask && !(managerReviewKey && returningDrafts.has(managerReviewKey))
+      ? reserveAgent(project, "reviewer", reviewTask, undefined, undefined, operationKind) : undefined;
+    if (reviewTask && !repairSlot) return taskRunLimit("reviewer");
+    if (cleanupJob) {
+      const claim = await callCli<{ claimed: boolean }>(project, ["maintenance"], { action: "claim", id: cleanupJob.id, owner: process.pid });
+      maintenanceClaimed = claim.ok && claim.data.claimed;
+      signal.throwIfAborted();
+      if (!maintenanceClaimed) return cliFailure("MAINTENANCE_BUSY", "Maintenance is already claimed.");
+    }
+    admitted = true;
   } catch (error) {
-    writer();
+    if (signal.aborted) return cliFailure("PROJECT_CLOSING", t("ui.the_project_is_closing_beb637fb"));
     return cliFailure("BOARD_QUEUE_FAILED", (error as Error).message);
-  }
-  if (queuedPath && !queued) {
-    writer();
-    return { ok: true as const, data: { answer: "", changes: [] } };
-  }
-  const managerReviewId = repairTask?.id ?? (expectedReviewMode === "manager" ? reviewIds?.[0] : undefined);
-  const managerReviewKey = managerReviewId ? board.project + "\0" + managerReviewId : undefined;
-  const reviewTask = repairTask?.id ?? (cleanupJob ? (cleanupJob.task ? "review:" + cleanupJob.task : "maintenance:" + cleanupJob.id) : undefined) ??
-    (managerReviewId ? "review:" + managerReviewId : undefined);
-  const operationKind = cleanupJob ? "maintenance" : repairTask ? "acceptanceRepair" : "managerReview";
-  const repairSlot = reviewTask && !(managerReviewKey && returningDrafts.has(managerReviewKey))
-    ? reserveAgent(board.project, "reviewer", reviewTask, undefined, undefined, operationKind) : undefined;
-  if (reviewTask && !repairSlot) { writer(); return taskRunLimit("reviewer"); }
-  if (cleanupJob) {
-    const claim = await callCli<{ claimed: boolean }>(board.project, ["maintenance"], { action: "claim", id: cleanupJob.id, owner: process.pid });
-    if (!claim.ok || !claim.data.claimed) { repairSlot?.(); writer(); return cliFailure("MAINTENANCE_BUSY", "Maintenance is already claimed."); }
+  } finally {
+    if (!admitted) {
+      try {
+        await releaseMaintenance();
+      } finally {
+        try { repairSlot?.(); }
+        finally {
+          try { writer(); }
+          finally { operation.finish(); }
+        }
+      }
+    }
   }
   const release = Object.assign(() => { repairSlot?.(); writer(); }, {
     run: <T>(callback: () => T) => writer.run(() => repairSlot ? repairSlot.run(callback) : callback()),
   });
-  const project = board.project;
   const reviewThreadPath = managerReviewId
     ? join(runtimeLocation(project).directory, "manager-review-quota-" + managerReviewId + ".json")
     : undefined;
   const reviewBinding = managerReviewId
     ? repairTask?.acceptanceRepair?.targetHead ?? board.tasks?.find(task => task.id === managerReviewId)?.revision
     : undefined;
-  const operation = beginOperation(project, cleanupJob
-    ? [t("ui.checking_worktree_cleanup_1f82f9a8"), cleanupJob.task].filter(Boolean).join(" · ")
-    : [t("ui.project_manager_48697fa0"), repairTask?.id ?? reviewIds?.join(", ")].filter(Boolean).join(" · "), true, Boolean(background || goal));
   const commonWait = commonCodexBalance()?.reason;
   if (commonWait) {
     operation.commonBudgetPaused = commonWait;
     operation.controller.abort(dailyBudgetInterruption);
   }
-  const signal = operation.controller.signal;
   if (managerReviewKey) managerReviewOperations.set(managerReviewKey, operation);
   const startedAt = Date.now();
   const waitForAcceptance = lane === "chat" && queued && !queued.recovery && !queued.acceptedHistory;
@@ -3968,6 +3994,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   let original: ReturnType<typeof readManagerRecovery>;
   let outcome: NonNullable<QueuedBoardMessage["acceptedHistory"]>["run"]["outcome"];
   let providerTurn: NonNullable<NonNullable<typeof original>["provider"]> | undefined;
+  let providerSettled = false;
   const providerClientId = recovery ? randomUUID() : messageId;
   let checkedRecovery = queued?.recoveryWait ? true as const : undefined;
   let deferredRecovery = false;
@@ -5123,6 +5150,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           if (running.managerRun) notify("orchestrator-ready", { model });
         },
       }));
+    providerSettled = true;
     await pendingAction;
     signal.throwIfAborted();
     if ("interrupted" in response) {
@@ -5167,6 +5195,15 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   } catch (error) {
     await pendingAction;
     const restart = signal.reason instanceof DesktopRestartInterruption ? signal.reason : undefined;
+    if (restart && goal && !iteration && providerSettled) {
+      try {
+        const binding = boardThreadPath(project);
+        const saved = readBoardThread(binding);
+        if (saved?.goal?.status === "active") writeJson(binding, { ...saved, budgetDeferred: true });
+      } catch (error) {
+        restart.failures.push("Could not save the active manager goal in " + project + ": " + (error as Error).message);
+      }
+    }
     if (queued?.recoveryWait && signal.aborted && (restart || projectClosing(project))) {
       deferredRecovery = true;
       return { ok: true as const, data: { answer: "", changes, error: undefined, recoveryDeferred: true } };
@@ -5239,10 +5276,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     clearTimeout(liveTimer);
     clearTimeout(activityTimer);
     stopAutomation();
-    if (cleanupJob) {
-      try { await callCli(project, ["maintenance"], { action: "release", id: cleanupJob.id, owner: process.pid }); }
-      catch (error) { console.warn("Private maintenance release deferred", error); }
-    }
+    await releaseMaintenance();
     if (reviewThreadPath && !interruptedForLimit(signal)) {
       try { rmSync(reviewThreadPath, { force: true }); }
       catch (error) { console.warn("Could not remove the completed review thread binding.", error); }
@@ -5264,7 +5298,8 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     for (const receipt of steering.values()) receipt.resolve(false);
     await sendingNow?.catch(() => {});
     for (const directory of scratch) await rm(directory, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
-    if (queuedPath && !acceptedMessage && !deferredRecovery && !interruptedForLimit(signal)) {
+    if (queuedPath && !acceptedMessage && !deferredRecovery && !interruptedForLimit(signal) &&
+        !(signal.reason instanceof DesktopRestartInterruption)) {
       try {
         runtimeTransaction(project, () => {
           const pending = readQueuedMessage(queuedPath);
@@ -7914,13 +7949,18 @@ else {
     await windowsReady;
     if (quitting) return;
     try {
-      closeRestartControl = await serveDesktopRestart(profile, shutDownDesktop, handoff);
+      const control = await serveDesktopRestart(profile, shutDownDesktop, handoff);
+      closeRestartControl = control.close;
+      if (quitting) {
+        control.close();
+        return;
+      }
+      control.completeHandoff();
     } catch (error) {
       if (handoff) throw error;
       console.error("Could not start the desktop restart endpoint.", error);
     }
     if (handoff) {
-      finishRestart(profile, handoff, { pid: process.pid });
       restartQuiescing = false;
       scheduleAgentWork();
     }

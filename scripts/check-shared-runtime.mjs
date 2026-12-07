@@ -17,8 +17,10 @@ const require = createRequire(import.meta.url);
 const root = fileURLToPath(new URL("../", import.meta.url));
 const script = fileURLToPath(import.meta.url);
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
-async function wait(predicate, label) {
-  const until = Date.now() + 25000;
+// The Windows cold-start probe in T-0473 measured over 122 seconds before dom-ready.
+const memoryStartupTimeout = 150_000;
+async function wait(predicate, label, timeoutMs = 25_000) {
+  const until = Date.now() + timeoutMs;
   while (!await predicate()) {
     if (Date.now() > until) throw Error("Timed out: " + label);
     await delay(80);
@@ -75,12 +77,19 @@ if (!process.versions.electron) {
     });
     const ask = command => new Promise((resolve, reject) => {
       const id = ++sequence;
-      const timeout = setTimeout(() => { pending.delete(id); reject(Error("Worker timed out: " + JSON.stringify(command) + "\n" + logs)); }, 35000);
+      const timeoutMs = name === "memory" && command.action === "ready" ? memoryStartupTimeout : 35_000;
+      const timeout = setTimeout(() => {
+        pending.delete(id);
+        reject(Error("Worker timed out: " + JSON.stringify(command) + "\n" + logs));
+      }, timeoutMs);
       pending.set(id, { resolve: value => { clearTimeout(timeout); resolve(value); }, reject: error => { clearTimeout(timeout); reject(error); } });
       child.send({ sequence: id, ...command });
     });
     const worker = { child, ask, get logs() { return logs; } }; workers.push(worker);
-    await ask({ action: "ready" });
+    const readiness = await ask({ action: "ready" });
+    if (name === "memory") {
+      record("Memory fixture startup: " + JSON.stringify(readiness));
+    }
     return worker;
   };
   const exitWorker = async worker => {
@@ -1100,6 +1109,14 @@ if (!process.versions.electron) {
 } else {
   const { app, BrowserWindow, dialog } = require("electron"), { transformSync } = require("esbuild");
   const scratch = process.argv[3], name = process.argv[4], project = join(scratch, "board"), other = join(scratch, "other");
+  const memoryStartup = name === "memory" ? [] : undefined;
+  const startupStarted = performance.now();
+  const startupPhase = (phase, details = {}) => {
+    const entry = { phase, elapsedMs: Math.round(performance.now() - startupStarted), ...details };
+    memoryStartup.push(entry);
+    // The parent includes stderr in the failure report even if readiness never completes.
+    console.error("Memory fixture startup: " + JSON.stringify(entry));
+  };
   app.setPath("userData", join(scratch, name)); app.setPath("appData", join(scratch, "app-data-" + name));
   app.disableHardwareAcceleration(); app.requestSingleInstanceLock = () => true;
   const restartOnly = process.argv.includes("--task-restart-only");
@@ -1204,6 +1221,42 @@ if (!process.versions.electron) {
     .replace('replyToBoard, replyToTask', 'replyToBoard as unusedReplyToBoard, replyToTask')
     .replace('reviewWithCodex, updateBoardGoal', 'reviewWithCodex, updateBoardGoal as unusedUpdateBoardGoal');
   source = 'const configuredCodex = async () => ({}); const startCodexRun = globalThis.runtimeCheckStart; const replyToBoard = globalThis.runtimeCheckReply; const updateBoardGoal = globalThis.runtimeCheckUpdateGoal;\n' + source;
+  if (name === "memory") {
+    startupPhase("import-main");
+    const createWindow = "const window = new BrowserWindow({";
+    assert.ok(source.includes(createWindow), "Missing memory fixture window anchor");
+    source = source.replace(createWindow, createWindow + " show: false, focusable: false,");
+    app.on("browser-window-created", (_event, window) => {
+      const failVisibility = () => {
+        console.error("A memory fixture window was shown or focused.");
+        app.exit(1);
+      };
+      assert.equal(window.isVisible(), false, "The memory fixture window must start hidden");
+      window.show = failVisibility;
+      window.showInactive = failVisibility;
+      window.focus = failVisibility;
+      window.on("show", failVisibility);
+      window.on("focus", failVisibility);
+      const contents = window.webContents;
+      startupPhase("window-created", { visible: window.isVisible(), focused: window.isFocused() });
+      let pidProbe;
+      contents.once("did-start-loading", () => {
+        startupPhase("navigation-started");
+        pidProbe = setInterval(() => {
+          const pid = contents.getOSProcessId();
+          if (pid > 0) {
+            startupPhase("renderer-pid-observed", { pid });
+            clearInterval(pidProbe);
+          }
+        }, 50);
+      });
+      contents.once("dom-ready", () => startupPhase("dom-ready"));
+      contents.once("did-finish-load", () => startupPhase("navigation-finished"));
+      contents.once("did-fail-load", (_event, code, reason) => startupPhase("navigation-failed", { code, reason }));
+      contents.once("destroyed", () => clearInterval(pidProbe));
+      contents.setBackgroundThrottling(false);
+    });
+  }
   if (settingsFixture) source = settingsFixture.instrument(source);
   let reviews = 0, confirmations = 0, pendingConfirmation, quotaExhausted = false;
   if (process.argv.includes("--reviewer-human-only")) {
@@ -1240,7 +1293,10 @@ if (!process.versions.electron) {
     if (!existsSync(layout)) writeFileSync(layout, JSON.stringify([{ projects: [other, project], active: activeProject }]));
   } else process.argv.push("--project", project);
   require(entry);
-  const ready = wait(async () => BrowserWindow.getAllWindows().length && BrowserWindow.getAllWindows()[0].webContents.executeJavaScript("window.taskboard?.bootstrap().then(frame => Boolean(frame.board) && !frame.loading)"), "initial window");
+  const ready = wait(async () => {
+    const window = BrowserWindow.getAllWindows()[0];
+    return window?.webContents.executeJavaScript("window.taskboard?.bootstrap().then(frame => Boolean(frame.board) && !frame.loading)");
+  }, "initial window", memoryStartup ? memoryStartupTimeout : undefined);
   const mainWindow = ready.then(() => BrowserWindow.getAllWindows()[0]);
   process.on("message", async command => {
     if (command.providerSpawned) { providerRequests.get(command.providerSpawned)?.(command.pid); providerRequests.delete(command.providerSpawned); return; }
@@ -1251,7 +1307,12 @@ if (!process.versions.electron) {
         data = await settingsFixture.command(command, qa, BrowserWindow);
       }
       const board = command.other ? other : project, key = command.role + (command.other ? ":other" : "") + (command.task ?? "");
-      if (command.action === "ready") data = true;
+      if (command.action === "ready") {
+        if (memoryStartup) {
+          startupPhase("board-ready");
+        }
+        data = memoryStartup ?? true;
+      }
       if (command.action.startsWith("memory")) {
         data = await memoryWindowAction(command, await mainWindow, { app, BrowserWindow, project, other, wait });
       }

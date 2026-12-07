@@ -85,7 +85,7 @@ const handlerSource = stripTypeScriptTypes(main.statements.map(node => node.getT
   handlerDependencies.some(prefix => text.startsWith(prefix)) ||
   text.startsWith("function reviewRetryBinding(") || text.startsWith("function reviewRetryFor(") ||
   text.startsWith("function interruptedForLimit(") || text.startsWith("function dailyBudgetFailure(") ||
-  /^(?:(?:async )?function (?:frame|boardUnread|publishManagerUnread|managerQuestion|publishReviewActivity|isPastedFile|readBoardThread|saveBoardGoal|parseOwnerGoalEdit|goalIterationAuthority|changeBoardGoal|resumeBoardGoal|boardThreadPath|broadcastBoardChat|prepareBoardAttachments|runBoardRequest|executorBusy|canScheduleAutoReview|autoReviewTab|availableReviewSlots|reviewAttempt|readyReviews|scheduleAutoReview|reviewSubmission|saveTaskTokenUsage|reserveAgent|scheduleAgentWork|continueAcceptance|returnTaskToDraft|scheduleMaintenance|scheduleRecurringTasks|taskRunLimit|readQueuedMessage|queuedFiles|listQueuedMessages)\(|const (?:imageExtensions|imageTypes|boardRequests|boardGoalClears|boardGoalResumes|boardWorkRequests|backgroundManagerRequests|goalReadTool|goalChatTools|goalWorkTools|deferredExecutors|acceptanceWork|maintenanceWork|returningDrafts|reviewOperations|managerReviewOperations|taskOperations|steeringOperations) =|let schedulingAgentWork =|imageTypes\.set\(|ipcMain\.handle\("board:(?:queue|request|stopOrchestrator|answerQuestion|goal|history|readManagerMessages)",)/.test(text)).join("\n"));
+  /^(?:(?:async )?function (?:frame|boardUnread|publishManagerUnread|managerQuestion|publishReviewActivity|isPastedFile|readBoardThread|saveBoardGoal|parseOwnerGoalEdit|goalIterationAuthority|changeBoardGoal|resumeBoardGoal|resumeDeferredBoardGoal|boardThreadPath|broadcastBoardChat|prepareBoardAttachments|runBoardRequest|executorBusy|canScheduleAutoReview|autoReviewTab|availableReviewSlots|reviewAttempt|readyReviews|scheduleAutoReview|reviewSubmission|saveTaskTokenUsage|reserveAgent|scheduleAgentWork|continueAcceptance|returnTaskToDraft|scheduleMaintenance|scheduleRecurringTasks|taskRunLimit|readQueuedMessage|queuedFiles|listQueuedMessages)\(|const (?:imageExtensions|imageTypes|boardRequests|boardGoalClears|boardGoalResumes|boardWorkRequests|backgroundManagerRequests|goalReadTool|goalChatTools|goalWorkTools|deferredExecutors|acceptanceWork|maintenanceWork|returningDrafts|reviewOperations|managerReviewOperations|taskOperations|steeringOperations) =|let schedulingAgentWork =|imageTypes\.set\(|ipcMain\.handle\("board:(?:queue|request|stopOrchestrator|answerQuestion|goal|history|readManagerMessages)",)/.test(text)).join("\n"));
 const entry = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
 const cliFailure = (code: string, message: string) => ({ ok: false, error: { code, message } });
 
@@ -98,6 +98,7 @@ function fixture(t: TestContext) {
   const busyDecisions = new Map<string, number>();
   const milestoneDeletion = { run: undefined as ((input: Record<string, unknown>, signal: AbortSignal) => unknown) | undefined };
   let beforeReviewRead: (() => void) | undefined;
+  const operations = new Set<AbortController>();
   const callCli = async (cwd: string, args: string[], input?: unknown, track = true) => {
     assert.equal(cwd, project);
     if (track) cliCalls.push(args);
@@ -177,7 +178,7 @@ function fixture(t: TestContext) {
     prepare: async () => ({ start: async () => {}, cancel: async () => {} }),
   });
   let quotaPaused = false;
-  const runtime = runInNewContext(handlerSource + "\n({ frame, scheduleAutoReview, boardRequests, boardWorkRequests, backgroundManagerRequests, acceptanceWork, managerQuestion, runBoardRequest, scheduleRecurringTasks })", {
+  const runtime = runInNewContext(handlerSource + "\n({ frame, scheduleAutoReview, boardRequests, boardWorkRequests, backgroundManagerRequests, acceptanceWork, managerQuestion, runBoardRequest, resumeDeferredBoardGoal, scheduleRecurringTasks })", {
     get quotaWait() { return quotaPaused ? {} : undefined; },
     boardBudgetFailure: () => undefined, boardCodexBudget: () => undefined, commonCodexBalance: () => undefined,
     saveDailyUsage: () => {},
@@ -286,7 +287,11 @@ function fixture(t: TestContext) {
       return result.ok ? { ok: true, data: result.data.task } : result;
     },
     tmpdir: () => folder, stateOf: () => ({ project, board: { project, settings: {} } }), app: { getPath: () => folder }, cliFailure, t: (key: string, parameters = {}) => localization.text(key, parameters, "en"), localization,
-    beginOperation: () => ({ controller: new AbortController(), finish() {} }),
+    beginOperation: () => {
+      const controller = new AbortController();
+      operations.add(controller);
+      return { controller, finish: () => operations.delete(controller) };
+    },
     ipcMain: { handle: (name: string, callback: (...args: unknown[]) => Promise<any>) => { handlers.set(name, callback); } },
     replyToBoard: async (_profile: string, cwd: string, prompt: string, images: string[], action: RunAction,
       _tools: unknown, instructions: string, _signal: AbortSignal,
@@ -401,7 +406,14 @@ function fixture(t: TestContext) {
   const reviewing = () => runtime.frame({ project, board: subscriptions.get(project)?.board, window: { webContents: {} } }).reviewingTasks;
   return {
     folder, project, threadId, dialogueId, binding, chatBinding, idleGoalActions, cliCalls, boardListeners, executorNotifications, managerNotifications,
-    reviewing, agentSlots, failGoalClear: (message?: string) => { clearGoalError = message; },
+    reviewing, agentSlots,
+    activeOperations: () => operations.size,
+    interruptForRestart() {
+      const reason = new DesktopRestartInterruption();
+      for (const controller of operations) controller.abort(reason);
+      return reason;
+    },
+    failGoalClear: (message?: string) => { clearGoalError = message; },
     automationError: (error: string) => runtime.boardWorkRequests.get(project)?.automationEvent?.({ error }),
     automaticNotice: (board: unknown) =>
       runtime.runBoardRequest(sender, board, "AI Taskboard queue: test notice", [], false, false, undefined, undefined, undefined, true),
@@ -430,6 +442,7 @@ function fixture(t: TestContext) {
           window: { isDestroyed: () => false, webContents: { isDestroyed: () => false, send() {} } },
         }),
         acceptanceTick: () => runtime.scheduleRecurringTasks(),
+        resumeDeferredGoal: () => runtime.resumeDeferredBoardGoal(watch),
         runChanged: () => { for (const listener of boardListeners) listener(watch.board); },
         reloadReviewReports: () => { watch.reviewReports = readReviewReports(folder, project); return watch.reviewReports; },
         reviewing,
@@ -2537,6 +2550,41 @@ test("an interrupted manager request preserves the durable queue until Codex rec
   assert.equal(f.providerHistoryReads(), 0);
 });
 
+test("restart before provider turn starts leaves the manager message ready for delivery", async t => {
+  const f = fixture(t);
+  await f.cli(["init"]);
+  const attachments = [file("план.txt", "text/plain", "Сохрани русский текст")];
+  const draft = "Отправь после перезапуска";
+  const { data: id } = await f.queue("add", undefined, draft, false, attachments);
+  const queuePath = join(f.project, ".tasks", "manager-queue", id + ".json");
+  const queued = readFileSync(queuePath);
+  const waiting = Promise.withResolvers<void>();
+  const turn = f.run(draft, async (_act, _prompt, _images, _id, _context, _waiting, signal) => {
+    assert.ok(signal);
+    const stopped = new Promise<never>((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+    waiting.resolve();
+    return stopped;
+  }, attachments, false, id);
+
+  await waiting.promise;
+  f.interruptForRestart();
+  await turn;
+  assert.equal(f.activeOperations(), 0);
+  assert.deepEqual(readFileSync(queuePath), queued);
+  const sent = await f.run(draft, async (_act, _prompt, _images, _id, _context, _waiting, _signal, goal) => {
+    goal!.delivered(id);
+    return { text: "Delivered" };
+  }, attachments, false, id);
+  assert.equal(sent.ok, true, sent.error?.message);
+  assert.equal((await f.queue("list")).data.length, 0);
+  const archived = await f.history();
+  assert.equal(archived.data.turns.length, 1);
+  assert.equal(archived.data.turns[0].messages.length, 1);
+  assert.equal(archived.data.turns[0].messages[0].clientId, id);
+});
+
 test("goal history pages retain scoped local events and hide unclassified provider operations", async t => {
   const f = fixture(t);
   await f.cli(["init"]);
@@ -3851,6 +3899,56 @@ test("a connection failure after goal acceptance preserves the request in the ex
   assert.equal((await f.history()).data.goal, null);
   assert.equal(f.providerHistoryReads(), 0);
   assert.deepEqual(readdirSync(f.folder), ["project"]);
+});
+
+test("a settled manager goal resumes from the restart checkpoint in the same thread", { timeout: 45_000 }, async t => {
+  const f = fixture(t);
+  assert.equal((await f.cli(["init"])).ok, true);
+  const objective = "Keep the same goal after restart";
+  const started = Promise.withResolvers<void>();
+  const original = f.run(objective, async (_act, _prompt, _images, _id, _context, _waiting, signal, goal) => {
+    goal!.update({ objective, status: "active" });
+    goal!.accepted();
+    started.resolve();
+    await new Promise<void>(resolve => signal!.addEventListener("abort", () => resolve(), { once: true }));
+    return { interrupted: true };
+  }, [], true);
+  await started.promise;
+  const before = readJson(f.binding) as { id: string; goalId: string };
+  const restart = f.interruptForRestart();
+  await original;
+  assert.deepEqual(restart.failures, []);
+  const checkpoint = readJson(f.binding) as { id: string; goalId: string; goal: BoardGoal; budgetDeferred?: boolean };
+  assert.equal(checkpoint.id, before.id);
+  assert.equal(checkpoint.goalId, before.goalId);
+  assert.deepEqual(checkpoint.goal, { objective, status: "active" });
+  assert.equal(checkpoint.budgetDeferred, true);
+
+  const { data: board } = await f.cli(["list", "--compact"]);
+  const resumed = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  let starts = 0;
+  const watch = f.schedule(board, async (_act, _prompt, _images, id, _context, _waiting, _signal, goal) => {
+    assert.equal(id, before.id);
+    assert.equal(goal?.resume, true);
+    starts++;
+    resumed.resolve();
+    await finish.promise;
+    goal!.endTurn();
+    return { text: "Continued the saved goal", goalStatus: "active" };
+  });
+  watch.resumeDeferredGoal();
+  watch.resumeDeferredGoal();
+  await resumed.promise;
+  assert.equal(starts, 1);
+  finish.resolve();
+  const deadline = Date.now() + 10_000;
+  while (f.activeOperations() || (readJson(f.binding) as { budgetDeferred?: boolean }).budgetDeferred) {
+    assert.ok(Date.now() < deadline, "The confirmed turn must consume the restart checkpoint.");
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  watch.resumeDeferredGoal();
+  assert.equal(starts, 1);
 });
 
 test("a damaged dialogue binding reports an error before opening another chat", async t => {

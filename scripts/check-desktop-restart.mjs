@@ -16,6 +16,7 @@ const require = createRequire(import.meta.url);
 const root = fileURLToPath(new URL("../", import.meta.url));
 const script = fileURLToPath(import.meta.url);
 const baseline = "de933b63238f82a45f45e0babd84d4895648fbcd";
+const manualStartupTimeout = 150_000;
 const execute = promisify(execFile);
 const read = path => JSON.parse(readFileSync(path, "utf8"));
 const write = (path, value) => writeFileSync(path, JSON.stringify(value));
@@ -23,7 +24,7 @@ const history = path => existsSync(path)
   ? readFileSync(path, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line))
   : [];
 
-async function until(label, probe, duration = 20_000) {
+async function until(label, probe, duration = 45_000) {
   const deadline = Date.now() + duration;
   while (Date.now() < deadline) {
     const found = await probe();
@@ -209,6 +210,10 @@ async function worker(scratch, variant) {
   instrument("const window = new BrowserWindow({", "const window = new BrowserWindow({ show: false,");
   instrument("codexStatus, configuredCodex,", "codexStatus, configuredCodex as realConfiguredCodex,");
   instrument("import { callCli, cliChild,", "import { callCli as realCallCli, cliChild as realCliChild,");
+  if (variant === "current") {
+    instrument("await serveDesktopRestart(profile, shutDownDesktop, handoff)",
+      "await globalThis.restartFixture.serve(serveDesktopRestart, profile, shutDownDesktop, handoff)");
+  }
   const entry = join(scratch, "worker-" + process.pid + ".mjs");
   const chatEntry = join(scratch, "worker-chat-" + process.pid + ".mjs");
   const chatUrl = new URL("./codex-chat.ts", sourceUrl);
@@ -231,13 +236,29 @@ const cliChild = globalThis.restartFixture.cliChild(realCliChild);
   const handoff = process.argv.some(arg => arg.startsWith("--taskboard-restart-id="));
   globalThis.restartFixture = {
     state: undefined,
-    config: async () => ({
-      path: process.env.TASKBOARD_RESTART_NODE,
-      args: [join(scratch, "provider.cjs"), scratch],
-      version: "fixture",
-      windowsSandbox: "mxc",
-      env: { ...process.env, CODEX_HOME: join(scratch, "codex-home") },
-    }),
+    async config() {
+      const hold = join(scratch, "hold-manager-preparation");
+      if (existsSync(hold)) {
+        trace("manager-preparing", { pid: process.pid });
+        await until("release manager preparation", () => !existsSync(hold));
+      }
+      return {
+        path: process.env.TASKBOARD_RESTART_NODE,
+        args: [join(scratch, "provider.cjs"), scratch],
+        version: "fixture",
+        windowsSandbox: "mxc",
+        env: { ...process.env, CODEX_HOME: join(scratch, "codex-home") },
+      };
+    },
+    async serve(original, profile, restart, attempt) {
+      const control = await original(profile, restart, attempt);
+      const hold = join(scratch, "hold-ready-publication");
+      if (attempt && existsSync(hold)) {
+        trace("handoff-bound", { pid: process.pid, id: attempt.id });
+        await until("release ready publication", () => !existsSync(hold));
+      }
+      return control;
+    },
     callCli: original => async (project, args, ...remaining) => {
       if (handoff && args[0] === "list" && existsSync(join(scratch, "hold-restore"))) {
         await new Promise(() => {});
@@ -245,7 +266,17 @@ const cliChild = globalThis.restartFixture.cliChild(realCliChild);
       if (handoff && args[0] === "list" && basename(project) === "beta" && existsSync(join(scratch, "fail-restore"))) {
         return { ok: false, error: { code: "PROJECT_UNAVAILABLE", message: "Fixture board beta is unavailable." } };
       }
-      return original(project, args, ...remaining);
+      const reply = await original(project, args, ...remaining);
+      if (args[0] === "maintenance" && remaining[0] === undefined && basename(project) === "alpha" &&
+          existsSync(join(scratch, "hold-maintenance-scheduler"))) {
+        return { ok: true, data: [] };
+      }
+      const hold = join(scratch, "hold-maintenance-claim");
+      if (args[0] === "maintenance" && remaining[0]?.action === "claim" && reply.ok && reply.data.claimed) {
+        trace("maintenance-claimed", { pid: process.pid, id: remaining[0].id });
+        if (existsSync(hold)) await until("release maintenance claim", () => !existsSync(hold));
+      }
+      return reply;
     },
     cliChild: original => (project, args, ...remaining) => {
       const child = original(project, args, ...remaining);
@@ -260,6 +291,7 @@ const cliChild = globalThis.restartFixture.cliChild(realCliChild);
     },
   };
   await import(pathToFileURL(entry).href);
+  trace("worker-imported", { pid: process.pid, variant });
 
   const commandFile = join(scratch, process.pid + "-command.json");
   const responseFile = join(scratch, process.pid + "-response.json");
@@ -296,6 +328,21 @@ const cliChild = globalThis.restartFixture.cliChild(realCliChild);
         .then(result => trace("background", result.ok ? result.data?.error : result.error), console.error);
       return true;
     },
+    managerQueue({ project, id, draft }) {
+      const { window } = [...windowStates.values()].find(owner => owner.tabs.some(tab => tab.board?.project === project));
+      const { board } = subscriptions.get(project);
+      void runBoardRequest(window.webContents, board, draft, [], false, false, id)
+        .then(result => trace("manager-queue-result", result), console.error);
+      return true;
+    },
+    maintenance({ project, job }) {
+      const { window } = [...windowStates.values()].find(owner => owner.tabs.some(tab => tab.board?.project === project));
+      const { board } = subscriptions.get(project);
+      void runBoardRequest(window.webContents, board, "Restart fixture maintenance", [], false, false,
+        undefined, undefined, undefined, false, undefined, job)
+        .then(result => trace("maintenance-result", result), console.error);
+      return true;
+    },
     quit() {
       setTimeout(() => app.quit(), 30);
       return true;
@@ -329,6 +376,7 @@ async function check() {
   const layoutPath = join(profile, "project-tabs.json");
   const endpointPath = join(profile, "desktop-control", "restart.json");
   const providerEvents = join(scratch, "provider.jsonl");
+  const fixtureEvents = () => history(join(scratch, "fixtures.jsonl"));
   const boots = () => history(join(scratch, "boot.jsonl"));
   const waitForPID = (pid, label) => until(label, () => !running(pid));
   const report = [];
@@ -350,11 +398,17 @@ async function check() {
     return reply.data;
   }
 
-  async function restart() {
+  async function restart(traceFile) {
     const command = args(alpha, "restart", "--profile", profile);
+    const env = { ...environment };
+    if (traceFile) {
+      command.unshift("--require", join(scratch, "observe-endpoint.cjs"));
+      env.TASKBOARD_RESTART_TRACE = traceFile;
+      env.TASKBOARD_RESTART_ENDPOINT = endpointPath;
+    }
     try {
       const { stdout } = await execute(process.execPath, command, {
-        env: environment, encoding: "utf8", timeout: 75_000, windowsHide: true,
+        env, encoding: "utf8", timeout: 75_000, windowsHide: true,
       });
       return { status: 0, ...JSON.parse(stdout) };
     } catch (error) {
@@ -363,13 +417,13 @@ async function check() {
     }
   }
 
-  async function ask(pid, action, input = {}) {
+  async function ask(pid, action, input = {}, timeout) {
     const command = join(scratch, pid + "-command.json");
     const reply = join(scratch, pid + "-response.json");
     write(command + ".tmp", { ...input, action });
     renameSync(command + ".tmp", command);
     const response = await until("fixture command " + action + " for " + pid,
-      () => existsSync(reply) && read(reply));
+      () => existsSync(reply) && read(reply), timeout);
     rmSync(reply);
     if (response.error) throw new Error(response.error);
     return response.value;
@@ -421,18 +475,26 @@ async function check() {
     const result = await ask(pid, "launch", { project, id });
     assert.equal(result.ok, true, JSON.stringify(result));
   };
+  const git = (...args) => execFileSync("git", args, { cwd: root, windowsHide: true });
+  const status = () => git("status", "--porcelain").toString("utf8").trim();
+  let verified = false;
 
   try {
     record("Windows build " + release() + ", " + process.arch + ", Node " + process.version);
     record("Проверка: node scripts/check-desktop-restart.mjs --artifacts .tasks/qa");
-    record("База Git: " + baseline + ". SHA-256 файлов в рабочей копии, байты при checkout:");
+    assert.equal(status(), "", "Run from a clean checkout to bind evidence to Git.");
+    const revision = git("rev-parse", "HEAD").toString("utf8").trim();
+    record("База Git: " + baseline + ". Проверенный коммит: " + revision + ".");
+    record("SHA-256 исходных байтов Git blob (без преобразования окончаний строк) и Git blob ID:");
     const documented = [
-      "src/cli/main.ts", "src/desktop/agent-limits.ts", "src/desktop/codex-chat.ts", "src/desktop/codex-rpc.ts",
+      "src/cli/main.ts", "src/cli/maintenance-state.ts", "src/desktop/agent-limits.ts", "src/desktop/codex-chat.ts", "src/desktop/codex-rpc.ts",
       "src/desktop/codex-run.ts", "src/desktop/desktop-restart.ts", "src/desktop/main.ts",
       "docs/reference/board.md", "docs/explanation/architecture.md", "scripts/check-desktop-restart.mjs",
     ];
     for (const path of documented) {
-      record(createHash("sha256").update(readFileSync(join(root, path))).digest("hex") + "  " + path);
+      const blob = git("rev-parse", revision + ":" + path).toString("utf8").trim();
+      const digest = createHash("sha256").update(git("cat-file", "blob", blob)).digest("hex");
+      record(digest + "  " + blob + "  " + path);
     }
     for (const path of [alpha, beta, profile, join(scratch, "app-data"), join(scratch, "legacy")]) {
       mkdirSync(path);
@@ -442,6 +504,24 @@ async function check() {
       symlinkSync(dependencies, join(path, "node_modules"), process.platform === "win32" ? "junction" : "dir");
     }
     writeFileSync(join(scratch, "provider.cjs"), "(" + provider + ")();\n");
+    writeFileSync(join(scratch, "observe-endpoint.cjs"), `
+const fs = require("node:fs");
+const read = fs.readFileSync;
+const endpoint = process.env.TASKBOARD_RESTART_ENDPOINT;
+const output = process.env.TASKBOARD_RESTART_TRACE;
+let observed = false;
+fs.readFileSync = function(path, ...args) {
+  const data = read.call(this, path, ...args);
+  if (!observed && typeof path === "string" && path === endpoint) {
+    const { port, attempt } = JSON.parse(data);
+    observed = true;
+    fs.writeFileSync(output + ".tmp", JSON.stringify({ port, id: attempt?.id }));
+    fs.renameSync(output + ".tmp", output);
+  }
+  return data;
+};
+require("node:module").syncBuiltinESMExports();
+`);
     const legacy = join(scratch, "legacy");
     const archive = join(scratch, "legacy.tar");
     execFileSync("git", ["archive", "--format=tar", "-o", archive, baseline, "package.json", "src"], {
@@ -456,7 +536,7 @@ async function check() {
     write(layoutPath, layout);
 
     const previous = await start("legacy");
-    const earlier = await ask(previous, "snapshot");
+    const earlier = await ask(previous, "snapshot", {}, manualStartupTimeout);
     verifyLayout(earlier);
     failing(await restart(), "DESKTOP_RESTART_UNAVAILABLE");
     assert.equal(running(previous), true);
@@ -466,40 +546,148 @@ async function check() {
     const oldVersion = read(join(legacy, "package.json")).version;
     const currentVersion = read(join(root, "package.json")).version;
     const first = await start("current");
-    await until("first current desktop control", () => existsSync(endpointPath));
-    verifyLayout(await ask(first, "snapshot"));
+    await until("first current desktop control", () => existsSync(endpointPath), manualStartupTimeout);
+    verifyLayout(await ask(first, "snapshot", {}, manualStartupTimeout));
     record("Первый переход: исходники базы v" + oldVersion + " и текущие v" + currentVersion +
       " под Electron " + boots()[0].electron + ". CLI вернул DESKTOP_RESTART_UNAVAILABLE. Штатный app.quit() завершил PID " +
       previous + ". Явный запуск PID " + first + " восстановил тот же профиль и обе доски.");
 
-    const port = read(endpointPath).port;
+    const oldEndpoint = read(endpointPath);
     const beforeEmpty = await ask(first, "snapshot");
-    const empty = await restart();
+    const publicationHold = join(scratch, "hold-ready-publication");
+    writeFileSync(publicationHold, "");
+    const emptyRequest = restart();
+    const handoff = await until("replacement endpoint bound before ready publication", () =>
+      fixtureEvents().find(entry => entry.event === "handoff-bound")?.data);
+    const replacement = read(endpointPath);
+    assert.notEqual(replacement.token, oldEndpoint.token);
+    const resultPath = join(dirname(endpointPath), handoff.id + ".json");
+    assert.equal(existsSync(resultPath), false);
+    const endpointTrace = join(scratch, "parallel-endpoint.json");
+    let parallelResolved = false;
+    const handoffParallel = restart(endpointTrace).then(reply => {
+      parallelResolved = true;
+      return reply;
+    });
+    const observed = await until("parallel CLI read the replacement endpoint", () => existsSync(endpointTrace) && read(endpointTrace));
+    assert.equal(observed.port, replacement.port);
+    assert.equal(observed.id, handoff.id);
+    await delay(400);
+    assert.equal(parallelResolved, false);
+    assert.equal(existsSync(resultPath), false);
+    rmSync(publicationHold);
+    const [empty, parallelEmpty] = await Promise.all([emptyRequest, handoffParallel]);
+    assert.deepEqual(parallelEmpty, empty);
     assert.equal(empty.ok, true, JSON.stringify(empty));
-    const second = empty.data.pid;
+    let second = empty.data.pid;
     assert.notEqual(second, first);
-    const emptyPids = await verifyExit(beforeEmpty, port);
+    assert.equal(second, handoff.pid);
+    assert.equal(boots().length, 3);
+    const emptyPids = await verifyExit(beforeEmpty, oldEndpoint.port);
     verifyLayout(await ask(second, "snapshot"));
     record("Пустые очереди: PID " + first + " → " + second + ", закрыты прежний TCP endpoint и PID " + emptyPids.join(", ") + ".");
+    record("Передача endpoint: второй процесс CLI прочитал новый порт после смены токена и ждал без результата. " +
+      "После публикации обе команды получили PID " + second + ". Запустилась одна замена.");
 
     const queueBeforeSaveRefusal = [alpha, beta].map(board => cli(board, ["auto-queue"]));
-    const savedLayout = layoutPath + ".fixture-copy";
-    renameSync(layoutPath, savedLayout);
-    mkdirSync(layoutPath);
+    const maintenanceFile = join(alpha, ".tasks", "maintenance.json");
+    const maintenanceTask = createTask(alpha, "Maintenance fixture", alpha);
+    const previousMaintenance = existsSync(maintenanceFile) ? readFileSync(maintenanceFile) : undefined;
+    const maintenanceSchedulerHold = join(scratch, "hold-maintenance-scheduler");
+    const maintenanceHold = join(scratch, "hold-maintenance-claim");
+    // Keep automatic dispatch from reclaiming the job before we can inspect its release.
+    writeFileSync(maintenanceSchedulerHold, "");
     try {
-      const saveRefusal = await restart();
-      failing(saveRefusal, "DESKTOP_RESTART_REFUSED");
-      assert.match(saveRefusal.error.message, /save/i);
+      // A non-Git card cannot be cleaned by the background Git worktree sweep.
+      write(maintenanceFile, [{
+        id: maintenanceTask + ":cleanup",
+        task: maintenanceTask,
+        operation: "cleanup",
+        error: { code: "MAINTENANCE_FAILED", message: "Fixture worktree maintenance" },
+        retryAt: 0, attempts: 1,
+      }]);
+      const [job] = cli(alpha, ["maintenance"]);
+      writeFileSync(maintenanceHold, "");
+      await ask(second, "maintenance", { project: alpha, job });
+      await until("maintenance claim is persisted before its response", () =>
+        fixtureEvents().some(entry => entry.event === "maintenance-claimed" && entry.data.pid === second));
+      assert.equal(read(maintenanceFile)[0].owner, second);
+      assert.ok(runtimeEntries(alpha).some(entry => entry.owner === second && entry.task === "manager:background"));
+      assert.ok(runtimeEntries(alpha).some(entry => entry.owner === second && entry.kind === "slot" && entry.role === "reviewer"));
+      const savedLayout = layoutPath + ".fixture-copy";
+      renameSync(layoutPath, savedLayout);
+      mkdirSync(layoutPath);
+      try {
+        const pendingRefusal = restart();
+        await until("restart is pending with a persisted maintenance claim", () => read(endpointPath).attempt);
+        rmSync(maintenanceHold);
+        const saveRefusal = await pendingRefusal;
+        failing(saveRefusal, "DESKTOP_RESTART_REFUSED");
+        assert.match(saveRefusal.error.message, /save/i);
+      } finally {
+        rmSync(layoutPath, { recursive: true });
+        renameSync(savedLayout, layoutPath);
+      }
+      assert.equal(boots().at(-1).pid, second);
+      assert.equal(running(second), true);
+      verifyLayout(await ask(second, "snapshot"));
+      assert.deepEqual([alpha, beta].map(board => cli(board, ["auto-queue"])), queueBeforeSaveRefusal);
+      record("Сбой записи project-tabs.json: DESKTOP_RESTART_REFUSED. PID " + second + " и настройки остались прежними.");
+      const [releasedJob] = cli(alpha, ["maintenance"]);
+      assert.deepEqual(releasedJob, job);
+      assert.ok(!runtimeEntries(alpha).some(entry => entry.owner === second &&
+        (entry.task === "manager:background" || (entry.kind === "slot" && entry.role === "reviewer"))));
+      const beforeMaintenanceRetry = starts().length;
+      await ask(second, "maintenance", { project: alpha, job });
+      await until("same process reacquired maintenance claim", () =>
+        fixtureEvents().filter(entry => entry.event === "maintenance-claimed" && entry.data.pid === second).length === 2);
+      const maintenanceTurn = await until("reacquired maintenance starts a provider turn", () => starts()[beforeMaintenanceRetry]);
+      assert.equal(read(maintenanceFile)[0].owner, second);
+      writeFileSync(join(scratch, maintenanceTurn.turnId + "-finish"), "");
+      await until("maintenance yielded claim after retry", () => !read(maintenanceFile)[0]?.owner);
+      record("Захват обслуживания: отказ перезапуска снял владельца, writer и слот без расходования попытки. " +
+        "Тот же PID повторно захватил работу и запустил ход.");
     } finally {
-      rmSync(layoutPath, { recursive: true });
-      renameSync(savedLayout, layoutPath);
+      rmSync(maintenanceHold, { force: true });
+      if (previousMaintenance) writeFileSync(maintenanceFile, previousMaintenance);
+      else rmSync(maintenanceFile, { force: true });
+      rmSync(maintenanceSchedulerHold, { force: true });
     }
-    assert.equal(boots().at(-1).pid, second);
-    assert.equal(running(second), true);
-    verifyLayout(await ask(second, "snapshot"));
-    assert.deepEqual([alpha, beta].map(board => cli(board, ["auto-queue"])), queueBeforeSaveRefusal);
-    record("Сбой записи project-tabs.json: DESKTOP_RESTART_REFUSED. PID " + second + " и настройки остались прежними.");
 
+    const dialogue = { id: randomUUID(), draft: "Retain a queued manager message", goal: false, created: Date.now(), files: [] };
+    const queueDirectory = join(beta, ".tasks", "manager-queue");
+    mkdirSync(queueDirectory, { recursive: true });
+    const dialogueFile = join(queueDirectory, dialogue.id + ".json");
+    const preparationHold = join(scratch, "hold-manager-preparation");
+    writeFileSync(preparationHold, "");
+    write(dialogueFile, dialogue);
+    const savedDialogue = readFileSync(dialogueFile);
+    await ask(second, "managerQueue", { project: beta, id: dialogue.id, draft: dialogue.draft });
+    await until("queued dialogue waits before the provider starts", () =>
+      fixtureEvents().some(entry => entry.event === "manager-preparing" && entry.data.pid === second));
+    const beforePreparation = await ask(second, "snapshot");
+    const preparationPort = read(endpointPath).port;
+    const preparationRestart = restart();
+    await until("restart accepted while dialogue preparation is held", () => read(endpointPath).attempt);
+    rmSync(preparationHold);
+    const prepared = await preparationRestart;
+    assert.equal(prepared.ok, true, JSON.stringify(prepared));
+    const oldDialoguePID = second;
+    second = prepared.data.pid;
+    assert.notEqual(second, oldDialoguePID);
+    await verifyExit(beforePreparation, preparationPort);
+    assert.deepEqual(readFileSync(dialogueFile), savedDialogue);
+    assert.equal(starts().filter(entry => entry.clientId === dialogue.id).length, 0);
+    await ask(second, "managerQueue", { project: beta, id: dialogue.id, draft: dialogue.draft });
+    const dialogueTurn = await until("restored queued dialogue sent", () => starts().find(entry => entry.clientId === dialogue.id));
+    writeFileSync(join(scratch, dialogueTurn.turnId + "-finish"), "");
+    await until("restored dialogue stored and removed from queue", () => !existsSync(dialogueFile) &&
+      !runtimeEntries(beta).some(entry => entry.owner === second && entry.task === "manager:dialogue"));
+    assert.equal(starts().filter(entry => entry.clientId === dialogue.id).length, 1);
+    record("Очередь менеджера: перезапуск во время подготовки сохранил сообщение побайтово в исходном состоянии, " +
+      "без failed и вызова turn/start. В новом процессе тот же ID отправлен ровно один раз.");
+
+    const startsBeforeLive = starts().length;
     const executorCwd = join(alpha, "executor");
     const spareCwd = join(beta, "spare");
     mkdirSync(executorCwd);
@@ -517,7 +705,7 @@ async function check() {
     await ask(second, "background", { project: beta });
     const activeRoles = ["executor", "alpha", "beta"];
     const activeStarts = await until("all three fixture roles running", () => {
-      const events = starts();
+      const events = starts().slice(startsBeforeLive);
       if (!activeRoles.every(role => events.some(entry => entry.role === role))) return;
       return events.filter(entry => activeRoles.includes(entry.role));
     });
@@ -555,8 +743,10 @@ async function check() {
       "Слоты, IPC, старые подписки watch и PID " + activePids.join(", ") + " освобождены.");
 
     const initialReview = activeStarts.find(entry => entry.role === "alpha");
+    const initialReviewIndex = completed.findIndex(entry => entry.event === "start" && entry.turnId === initialReview.turnId);
+    assert.ok(initialReviewIndex >= 0);
     const resumedReview = await until("reviewer started after reconciling interrupted turn", () => {
-      const entries = history(providerEvents);
+      const entries = history(providerEvents).slice(initialReviewIndex + 1);
       const previous = entries.findIndex(entry => entry.event === "inspect" && entry.threadId === initialReview.threadId);
       const next = entries.findIndex(entry => entry.event === "start" && entry.role === "alpha" && entry.pid !== initialReview.pid);
       return previous >= 0 && next > previous && entries[next];
@@ -613,8 +803,8 @@ async function check() {
     rmSync(join(scratch, "fail-restore"));
     assert.ok(runtimeEntries(alpha).some(entry => entry.task === executor && entry.kind === "queue"));
     const repaired = await start("current");
-    await until("explicit retry control", () => existsSync(endpointPath) && !read(endpointPath).attempt);
-    verifyLayout(await ask(repaired, "snapshot"));
+    await until("explicit retry control", () => existsSync(endpointPath) && !read(endpointPath).attempt, manualStartupTimeout);
+    verifyLayout(await ask(repaired, "snapshot", {}, manualStartupTimeout));
     record("Отказ восстановления: DESKTOP_RESTART_RESTORE_FAILED с именем beta, старый и новый PID завершились. " +
       "Снимок сеанса побайтово совпал, запись возобновления доступна, автоматических повторов нет. Явный запуск восстановил обе доски.");
 
@@ -629,6 +819,7 @@ async function check() {
     assert.equal(existsSync(join(scratch, "dialogs")), false);
     record("Тайм-аут: DESKTOP_RESTART_TIMEOUT при удержании загрузки, старый и зависший новый процесс завершились. " +
       "Снимок сеанса сохранён. Диалогов и показа окон не было.");
+    verified = true;
   } catch (error) {
     record("FAIL: " + error.stack);
     record("Диагностика стенда: " + logs.join("").slice(-12_000));
@@ -685,6 +876,8 @@ async function check() {
     }
     assert.equal(existsSync(scratch), false);
     record("Временные файлы и профиль удалены. Linux и macOS в этом прогоне не проверялись.");
+    assert.equal(status(), "", "The check must leave the checkout clean.");
+    if (verified) record("Чистый клон: git status --porcelain пуст до и после проверки. Код выхода: 0.");
     if (output) {
       mkdirSync(dirname(output), { recursive: true });
       writeFileSync(output, report.join("\n") + "\n");

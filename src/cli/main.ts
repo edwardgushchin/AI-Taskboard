@@ -695,7 +695,11 @@ function run(
     if (input.action === "claim" && typeof input.id === "string" && Number.isSafeInteger(input.owner))
       return { claimed: claimMaintenance(store, input.id, input.owner as number) };
     if (input.action === "release" && typeof input.id === "string" && Number.isSafeInteger(input.owner)) {
-      releaseMaintenance(store, input.id, input.owner as number); return null;
+      if (input.started !== undefined && typeof input.started !== "boolean") {
+        throw new TaskboardError("INVALID_INPUT", "Maintenance release started must be a boolean.");
+      }
+      releaseMaintenance(store, input.id, input.owner as number, input.started);
+      return null;
     }
     return maintenanceQueue(store);
   }

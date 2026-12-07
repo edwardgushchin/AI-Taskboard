@@ -126,6 +126,7 @@ export async function serveDesktopRestart(profile: string, restart: (attempt: At
     endpoint = {
       port: (server.address() as AddressInfo).port,
       token,
+      ...(handoff ? { attempt: handoff } : {}),
       ...(handoff && replacedToken ? { previous: { token: replacedToken, attempt: handoff } } : {}),
     };
     writeJson(endpointFile(profile), endpoint);
@@ -133,10 +134,25 @@ export async function serveDesktopRestart(profile: string, restart: (attempt: At
     server.close();
     throw error;
   }
-  return () => {
-    server.close();
-    server.closeAllConnections();
-    if (!endpoint.attempt) removeFile(endpointFile(profile));
+  return {
+    completeHandoff() {
+      if (!handoff) return;
+      if (Date.now() >= handoff.deadline) {
+        throw new TaskboardError("DESKTOP_RESTART_TIMEOUT", "The new desktop did not restore the session before the deadline.");
+      }
+      finishRestart(profile, handoff, { pid: process.pid });
+      delete endpoint.attempt;
+      try {
+        writeJson(endpointFile(profile), endpoint);
+      } catch (error) {
+        console.warn("Could not clear the completed desktop restart from the endpoint.", error);
+      }
+    },
+    close() {
+      server.close();
+      server.closeAllConnections();
+      if (!endpoint.attempt) removeFile(endpointFile(profile));
+    },
   };
 }
 
@@ -167,7 +183,11 @@ export async function requestDesktopRestart(profile: string): Promise<{ pid: num
   const endpoint = readEndpoint(profile);
   if (!endpoint) throw unavailable();
   let attempt = endpoint.attempt;
-  if (!validAttempt(attempt)) {
+  // A replacement endpoint joins the inherited attempt until its result is durable.
+  // After publication, callers can use this endpoint even before another attempt is recorded.
+  const completedHandoff = validAttempt(attempt) && endpoint.previous?.attempt.id === attempt.id &&
+    optionalJson(resultFile(profile, attempt.id)) !== undefined;
+  if (!validAttempt(attempt) || completedHandoff) {
     let response: Awaited<ReturnType<typeof sendRestartRequest>> | undefined;
     try {
       response = await sendRestartRequest(endpoint);

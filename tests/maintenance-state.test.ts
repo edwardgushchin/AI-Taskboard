@@ -88,6 +88,19 @@ test("a changed diagnostic during repair retains its own opportunity and key ord
   assert.deepEqual(maintenanceQueue(f.store), []);
 });
 
+test("releasing a claim before starting allows another repair immediately", t => {
+  const f = fixture(t);
+  maintenanceFailure(f.store, "cleanup", dirty(), "T-0001");
+  f.due();
+  const pending = f.read()[0];
+  assert.equal(claimMaintenance(f.store, id, process.pid), true);
+  releaseMaintenance(f.store, id, process.pid, false);
+  assert.deepEqual(f.read()[0], pending);
+  assert.equal(claimMaintenance(f.store, id, process.pid), true);
+  releaseMaintenance(f.store, id, process.pid);
+  assert.equal(claimMaintenance(f.store, id, process.pid), false);
+});
+
 test("temporary faults back off, allow three repairs and reset after a reason change", t => {
   const f = fixture(t);
   maintenanceFailure(f.store, "cleanup", new TaskboardError("WORKTREE_ACCESS_DENIED", "Busy"), "T-0001");
