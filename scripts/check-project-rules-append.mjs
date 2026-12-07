@@ -135,6 +135,31 @@ const referenceRequests = [
     reference: "то, что менеджер сказал в предыдущем сообщении.",
     question: "Скопируйте формулировку из сообщения менеджера.",
   },
+  {
+    text: "Запиши в правила проекта: то, что ты только что предложил про Git Push.",
+    reference: "то, что ты только что предложил про Git Push.",
+    question: "Как точно звучит предложенное правило о Git Push?",
+  },
+  {
+    text: "Save to project rules: what you just proposed about Git Push.",
+    reference: "what you just proposed about Git Push.",
+    question: "Please provide the exact Git Push wording to save.",
+  },
+  {
+    text: "Запиши в правила проекта: то, что ты написал выше о повторе.",
+    reference: "то, что ты написал выше о повторе.",
+    question: "Повторите точное правило о повторе, которое нужно сохранить.",
+  },
+  {
+    text: "Save to project rules: What you proposed about branch protection.",
+    reference: "What you proposed about branch protection.",
+    question: "Please state the branch protection rule in full.",
+  },
+  {
+    text: "Save to project rules: What you wrote above regarding release checks.",
+    reference: "What you wrote above regarding release checks.",
+    question: "Which exact release-check wording should I save?",
+  },
 ];
 const otherMessage = "Покажи текущие правила этой доски.";
 const approvalDialog = "dialog.manager-question[open]";

@@ -80,6 +80,11 @@ function normalize(text: string) {
 }
 
 const inlineRuleRequest = /^(?:(?:запиши|сохрани|добавь) в правила проекта|(?:save|add) (?:this )?to (?:the )?project rules)[.!]?$/iu;
+const topicWord = "[\\p{L}\\p{M}\\p{N}_]+(?:[-/][\\p{L}\\p{M}\\p{N}_]+)*";
+const russianTopic = "(?: (?:про|о|об|обо) " + topicWord + "(?: " + topicWord + ")*)?";
+// English can put a predicate right after a topic without a comma.
+// Match short topic labels without consuming the rest of the sentence.
+const englishTopic = "(?: (?:about|regarding|on) " + topicWord + "(?: " + topicWord + ")?)?";
 const ruleReferences = [
   /^(?:это(?: (?:же )?правило)?|то(?: же)? правило|то же самое|(?:предыдущее|вышеуказанное) правило)$/iu,
   /^(?:(?:это|то) )?(?:правило|текст|формулировка) (?:выше|ниже|из (?:цитаты|вложения|истории чата))$/iu,
@@ -95,7 +100,7 @@ const ruleReferences = [
     "^(?:(?:(?:это|то) )?(?:правило|текст|формулировка),? (?:которое|которую|что)|то,? что) " +
       "(?:(?:я|ты|вы|мы|бот|менеджер|агент) )?(?:(?:выше|ранее|раньше|только что) )?" +
       "(?:предложил|написал|прив[её]л|указал|сформулировал|сказал)[аи]?" +
-      "(?: (?:выше|ниже|ранее|раньше|в (?:предыдущем|прошлом|последнем) сообщении))?$",
+      "(?: (?:выше|ниже|ранее|раньше|в (?:предыдущем|прошлом|последнем) сообщении))?" + russianTopic + "$",
     "iu",
   ),
   /^(?:(?:this|that|the same)(?: rule)?|the (?:previous|above) rule)$/iu,
@@ -109,7 +114,7 @@ const ruleReferences = [
   new RegExp(
     "^(?:(?:(?:this|that|the) )?(?:rule|text|wording)(?: that)?|what) " +
       "(?:(?:i|you|we|the manager|the agent) )?(?:(?:just|recently) )?(?:suggested|wrote|mentioned|proposed)" +
-      "(?: (?:above|below|earlier|before|in the previous message))?$",
+      "(?: (?:above|below|earlier|before|in the previous message))?" + englishTopic + "$",
     "iu",
   ),
 ];

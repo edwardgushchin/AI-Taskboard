@@ -305,6 +305,9 @@ test("a one-line rule needs both explicit wording and a direct request", () => {
     "Запиши в правила проекта: правило, которое ты предложил выше.",
     "Запиши в правила проекта: правило, которое ты только что предложил.",
     "Запиши в правила проекта: то, что ты только что предложил.",
+    "Запиши в правила проекта: то, что ты только что предложил про Git Push.",
+    "Запиши в правила проекта: то, что ты написал выше о повторе.",
+    "Запиши в правила проекта:\n\n> То, что ты только что предложил про **Git Push**.",
     "Запиши в правила проекта: то, что ты написал выше.",
     "Запиши в правила проекта: то, что менеджер сказал в предыдущем сообщении.",
     "Запиши в правила проекта:\n\n> То, что ты только что предложил.",
@@ -315,6 +318,10 @@ test("a one-line rule needs both explicit wording and a direct request", () => {
     "Запиши в правила проекта:\n\n    Правило из сообщения выше.",
     "Save to project rules: the rule you just proposed.",
     "Save to project rules: what you just proposed.",
+    "Save to project rules: what you just proposed about Git Push.",
+    "Save to project rules: what you just proposed about retries.",
+    "Save to project rules: What you proposed about branch protection.",
+    "Save to project rules: What you wrote above regarding release checks.",
     "Формулировка, которую вы указали в последнем сообщении, добавь в правила проекта",
     "Текст из моего ответа ниже, добавь в правила проекта",
     "Сохрани в правила проекта: «формулировка из сообщения № 2».",
@@ -347,12 +354,24 @@ test("a complete rule can refer to previous review or suggestions", () => {
     "Что изменилось с прошлого ревью, фиксируй в отчёте.",
     "Если менеджер предложил изменить правила, запроси согласование.",
     "То, что менеджер сказал в предыдущем сообщении, процитируй в отчёте.",
+    "То, что ты предложил про Git Push, проверь в отдельном профиле.",
   ];
   for (const rule of rules) {
     assert.equal(projectRuleBlockFromMessage("Запиши в правила проекта: " + rule), rule);
   }
-  const rule = "What you just proposed must be approved before implementation.";
-  assert.equal(projectRuleBlockFromMessage("Save to project rules: " + rule), rule);
+  const englishRules = [
+    "What you just proposed must be approved before implementation.",
+    "What you proposed about Git Push must pass the review before release.",
+    "What you proposed about Git Push applies only to drafts.",
+    "What you proposed about Git Push takes effect immediately.",
+    "What you proposed about Git Push supersedes the old procedure.",
+    "What you proposed about Git Push governs release branches.",
+    "What you proposed about branch protection takes effect immediately.",
+    "What you wrote above regarding release checks supersedes the old procedure.",
+  ];
+  for (const rule of englishRules) {
+    assert.equal(projectRuleBlockFromMessage("Save to project rules: " + rule), rule);
+  }
 });
 
 test("chat append publishes one Markdown block and remembers the request across settings saves", t => {
