@@ -778,7 +778,7 @@ select:hover:not(:disabled) {
 }
 .task-done { width: 13px; height: 13px; font-size: 13px; color: var(--green); }
 .task-locked { width: 11px; height: 11px; font-size: 11px; color: var(--warn); }
-.task-queue-indicator, .agent-spinner { color: var(--blue); }
+.task-queue-indicator, .task-budget-pause, .agent-spinner { color: var(--blue); }
 .task-queue-indicator {
   font-family: "Segoe UI Symbol", "Apple Symbols", "DejaVu Sans", sans-serif;
   font-variant-emoji: text;

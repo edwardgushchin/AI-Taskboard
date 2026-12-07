@@ -1212,6 +1212,17 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
         ? routingRetry.reason : t("ui.waiting_for_codex_retry");
     } else if (frame.budgetPausedTasks?.includes(task.id)) {
       status = t("ui.waiting_to_resume");
+      if (compactQueue) {
+        const pause = icon("debug-pause");
+        pause.classList.add("task-budget-pause");
+        pause.removeAttribute("aria-hidden");
+        pause.setAttribute("role", "img");
+        pause.setAttribute("aria-label", status);
+        pause.title = status;
+        target.replaceChildren(pause);
+        target.hidden = false;
+        return;
+      }
     } else if (waitsForReview || waitsForExecutor) {
       if (!waitsForReview && (task.mergeRepair || boardTask?.mergeRepair)) {
         status = t(reviewerSlotLabel);

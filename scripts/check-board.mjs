@@ -774,11 +774,19 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     await check(`Boolean(findCard('T-0096').querySelector('.task-queue-indicator'))`,
       'account quota keeps the existing queue status');
     await evaluate(`delete fixture.quotaWait; fixture.budgetPausedTasks = ['T-0096']; push(); void 0`);
-    await check(`!findCard('T-0096').querySelector('.task-queue-indicator') &&
-      findCard('T-0096').querySelector('.task-run-status').textContent === 'Ждёт продолжения'`,
-    'confirmed budget interruption shows a continuation label');
+    await check(`(() => {
+      const card = findCard('T-0096');
+      const footer = card.querySelector('.task-card-footer');
+      const status = footer?.querySelector('.task-run-status');
+      const pause = status?.querySelector('.codicon-debug-pause');
+      return Boolean(pause) && !status.hidden && !status.textContent &&
+        pause.title === 'Ждёт продолжения' && pause.getAttribute('aria-label') === pause.title &&
+        !card.querySelector('.task-queue-indicator') &&
+        Math.abs(footer.getBoundingClientRect().right - status.getBoundingClientRect().right) <= 1 &&
+        Math.abs(footer.getBoundingClientRect().bottom - status.getBoundingClientRect().bottom) <= 1;
+    })()`, 'confirmed budget interruption shows an accessible pause icon at the bottom right');
     await evaluate(`fixture.budgetPausedTasks = []; fixture.waitingTasks = []; push(); void 0`);
-    await check(`!findCard('T-0096').querySelector('.task-queue-indicator') &&
+    await check(`!findCard('T-0096').querySelector('.task-queue-indicator, .task-budget-pause') &&
       findCard('T-0096').querySelector('.task-run-status').textContent === 'Запуск с доски не активен'`,
     'dequeue replaces the indicator with inactive status');
     await evaluate(`fixture.waitingTasks = ['T-0096']; fixture.runningTasks = ['T-0096']; push(); void 0`);
