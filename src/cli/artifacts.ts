@@ -59,7 +59,7 @@ export function allTaskArtifacts(store: BoardStore, id: string) {
   return [...artifactFiles(store, id), ...artifactFiles(store, id, "saved-artifacts")];
 }
 
-export function reviewArtifactFiles(store: BoardStore, task: Task) {
+export function reviewArtifactFiles(store: BoardStore, task: Pick<Task, "id" | "result">) {
   const currentQa = new Map(task.result?.qaArtifacts?.map(({ source, sha256 }) => [source, sha256]));
   return artifactFiles(store, task.id).filter(({ source, sha256 }) =>
     !currentQa.has(source) || currentQa.get(source) === sha256);

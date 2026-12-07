@@ -18,7 +18,7 @@ import type { BoardLocation, BoardStore } from "./storage.ts";
 import { conventionalMessage, noChangesReviewIsStale } from "./submission.ts";
 import { checkProtectedPaths, cleanTaskWorktree, collidingPaths, findWorktree, gitStatus, hasTrackedSubmissionChanges, isolateTaskWorktree, requireNoGitOperation, usableWorktree } from "./worktree.ts";
 import { withoutVerification } from "./tasks.ts";
-import { requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, reviewSkillActionIssue } from "./expert-team.ts";
+import { requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, submissionReviewSkillActionIssue } from "./expert-team.ts";
 import { currentReviewApproval, sendTaskMessage } from "./task-messages.ts";
 
 interface AcceptIntent {
@@ -211,14 +211,16 @@ export function inspectReview(store: BoardStore, task: Task, snapshot: ReturnTyp
   const reviewMode = taskReviewMode(task, store.index.settings);
   const reviewModeVersion = taskReviewModeVersion(task, store.index.settings);
   const approval = currentReviewApproval(task, store.index.settings);
-  const skillActionIssue = reviewSkillActionIssue(task, store.index.settings);
-  const approvalState = (head: string | null, stale: boolean) => ({
-    reviewMode, reviewModeVersion,
-    ...(skillActionIssue ? { reviewSkillActionIssue: skillActionIssue } : {}),
-    ...(task.expertPlanReview ? { expertPlanPending: true as const, expertPlanMissing: task.expertPlanReview.missing } : {}),
-    ...(compact && snapshot.pending ? { pending: true } : {}),
-    awaitingHumanAcceptance: reviewMode === "reviewer-human" && !stale && approval?.reviewApproval?.targetHead === head,
-  });
+  const approvalState = (head: string | null, stale: boolean, hasDiff: boolean) => {
+    const skillActionIssue = submissionReviewSkillActionIssue(store, task, hasDiff);
+    return {
+      reviewMode, reviewModeVersion,
+      ...(skillActionIssue ? { reviewSkillActionIssue: skillActionIssue } : {}),
+      ...(task.expertPlanReview ? { expertPlanPending: true as const, expertPlanMissing: task.expertPlanReview.missing } : {}),
+      ...(compact && snapshot.pending ? { pending: true } : {}),
+      awaitingHumanAcceptance: reviewMode === "reviewer-human" && !stale && approval?.reviewApproval?.targetHead === head,
+    };
+  };
   const details = compact ? { title: task.title, description: task.description, criteria: task.criteria,
     feedback: task.history.findLast(event => event.action === "request-changes")?.text,
     artifacts: snapshot.artifacts,
@@ -228,7 +230,7 @@ export function inspectReview(store: BoardStore, task: Task, snapshot: ReturnTyp
   if (task.result?.noChanges) {
     const stale = noChangesReviewIsStale(store, task, task.result.noChanges.head);
     return {
-      ...approvalState(null, stale), noChanges: true as const, revision: task.revision, targetHead: null, paths: [],
+      ...approvalState(null, stale, false), noChanges: true as const, revision: task.revision, targetHead: null, paths: [],
       stale, result: task.result,
       ...(details ?? { diff: "" }),
     };
@@ -241,7 +243,7 @@ export function inspectReview(store: BoardStore, task: Task, snapshot: ReturnTyp
   const checkout = !details || (canCheckMerge && diverged) ? findWorktree(repo, target) : undefined;
   const checkoutPath = reviewWorktreePath(checkout);
   const merge = canCheckMerge ? reviewMerge(checkoutPath ?? repo.root, base, head, submitted) : undefined;
-  const summary = { ...approvalState(head, stale), revision: task.revision, targetHead: head, submitted, stale, paths, result: task.result, merge };
+  const summary = { ...approvalState(head, stale, paths.length > 0), revision: task.revision, targetHead: head, submitted, stale, paths, result: task.result, merge };
   if (details) {
     const targetChanges = base !== head && paths.length
       ? new Set(splitPaths(git(repo.root, ["diff", "--no-renames", "--name-only", "-z", base, head]))) : undefined;

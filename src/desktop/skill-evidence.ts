@@ -4,6 +4,7 @@ import { requireRevision, requireState, TaskboardError } from "../cli/model.ts";
 import type { ReviewSkillAttempt, SkillCheck, Task, TaskEvent } from "../cli/model.ts";
 import { reviewSkillBinding, reviewSkillTools, requireReviewSkillActions, skillProofScope, stageEpoch } from "../cli/expert-team.ts";
 import { verifyReviewDecision } from "../cli/acceptance.ts";
+import { reviewArtifactFiles } from "../cli/artifacts.ts";
 import { cliFailure } from "./cli.ts";
 import type { RpcMessage } from "./codex-rpc.ts";
 
@@ -31,7 +32,7 @@ export function registerReviewSkillAttempt(project: string, id: string, revision
     requireState(task, ["review"]);
     requireRevision(task, revision, true);
     verifyReviewDecision(store, task, targetHead);
-    requireReviewSkillActions(task, store.index.settings);
+    requireReviewSkillActions(store, task);
     const event: TaskEvent = {
       at: new Date().toISOString(),
       action: "expert-review-attempt",
@@ -204,10 +205,13 @@ export function skillEvidence(project: string, phase: "work" | "review", session
           run.threadId !== lead || run.agentId !== child)) {
         throw new TaskboardError("EXPERT_STAGE_NOT_RUNNING", "Bind the responsible agent to the current stage attempt before verifying its actions.");
       }
-      return { scope, current, revision: task.revision, since: Date.parse((current.stageAttempt ?? current.boundary)?.at ?? task.createdAt) };
+      const artifacts = assignedTask && phase === "review" &&
+        Object.values(scope?.skillChecks ?? {}).some(check => "tool" in check && check.tool === "task_review_artifact")
+        ? reviewArtifactFiles(store, task) : [];
+      return { scope, current, artifacts, revision: task.revision, since: Date.parse((current.stageAttempt ?? current.boundary)?.at ?? task.createdAt) };
     });
     try {
-      const { scope, current, revision, since } = snapshot();
+      const { scope, current, artifacts, revision, since } = snapshot();
       if (!scope) return { ok: true as const, data: { required: false } };
       if (!agentId) return cliFailure("SKILL_USE_REQUIRED", "The responsible Codex thread is unavailable.");
       const currentReview = !assignedTask && phase === "review" && lead ? [...observed.get(lead)?.values() ?? []]
@@ -230,6 +234,10 @@ export function skillEvidence(project: string, phase: "work" | "review", session
             const args = item.arguments;
             if (args?.id !== id || args.revision !== input.revision ||
                 (check.tool === "task_review_diff" && (args.targetHead !== targetHead || args.comparison !== undefined))) {
+              return false;
+            }
+            if (check.tool === "task_review_artifact" &&
+                !artifacts.some(({ source, sha256 }) => args.source === source && args.sha256 === sha256)) {
               return false;
             }
             if (item.type === "mcpToolCall") return actionMatches(item, { ...check, server: "ai_taskboard" });

@@ -81,7 +81,7 @@ import { startWindowsDictation } from "./windows-dictation.ts";
 import { draftManagerQuestion, draftManagerReply, linkedDraftManagerReply, matchesDraftDependency, needsManagerAttention } from "../cli/task-messages.ts";
 import { readReviewReports, saveReviewReports } from "./review-history.ts";
 import { routingRetryDelayMs } from "./codex-routing-retry.ts";
-import { reviewDecisionSequence, reviewSkillActionIssue } from "../cli/expert-team.ts";
+import { reviewDecisionSequence } from "../cli/expert-team.ts";
 import { readReviewerChatPage, reviewerActivity, withReviewerChat } from "./reviewer-chat.ts";
 import { reclaimReviewerChats } from "./reviewer-chat-reclaim.ts";
 import { readStageRunHistory } from "./stage-run-history.ts";
@@ -120,6 +120,7 @@ interface Board {
   tasks: (Task & { activity?: ReturnType<typeof taskActivity>; historyLength?: number; reviewApproved?: boolean; reviewApprovalTargetHead?: string | null; acceptanceWaitUnchanged?: boolean; reviewNoted?: true;
     reviewStagePause?: { targetHead: string | null; missingStages: { key: string; title: string }[] };
     reviewHasCommit?: true; reviewPending?: true; reviewSubmissionSequence?: number; reviewDecision?: number; mergeRepair?: true; unfinishedDependencies?: string[];
+    reviewSkillActionIssue?: string;
     expertWorkPlanned?: boolean; expertReviewPlanned?: boolean; expertPlanPending?: true; expertPlanMissing?: string;
     ownerNoticeHistory?: TaskNotice[]; ownerAcceptanceReady?: true; reviewTargetHead?: string | null; reviewSubmitted?: string })[];
   managerInbox?: ReturnType<typeof import("../cli/task-messages.ts").managerInbox>;
@@ -2549,7 +2550,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
     if (task.status === "review") {
       const approved = task.reviewApproved && task.reviewApprovalTargetHead === task.reviewTargetHead;
       return (settings.autoMode || usesIndependentReviewer(mode)) && mode !== "human" &&
-        (!task.expertReviewPlanned || Boolean(reviewSkillActionIssue(task, settings))) &&
+        (!task.expertReviewPlanned || Boolean(task.reviewSkillActionIssue)) &&
         !task.reviewPending && !approved && !task.acceptanceWaitUnchanged &&
         (!task.acceptanceRepair || reviewsAcceptanceRepair(task, settings));
     }
@@ -2842,7 +2843,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           Boolean(entry && matchesQueuedExecutor(entry, task) && !task.expertPlanPending && !planned(task, board.settings));
       });
       const planningKey = (task: Board["tasks"][number]) => {
-        const issue = task.status === "review" && !task.expertPlanPending && reviewSkillActionIssue(task, board.settings);
+        const issue = task.status === "review" && !task.expertPlanPending && task.reviewSkillActionIssue;
         return issue ? "expert-plan:" + task.id + ":review:" + task.reviewSubmissionSequence + ":" + issue : planNoticeKey(task);
       };
       const planNotices = new Set(planning.map(planningKey));
@@ -2968,7 +2969,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           (needsPlan.length ? "\nRead each assigned card. If expertPlanReview is present, compare the briefs, check both applicable phases, and use expert_reassess. If a responsibility is missing, record outcome missing with the reason in the language of the card. Otherwise use expert_plan for the missing phase or to repair the incompatible review actions listed below. Preserve all required review stages and their dependencies, using replace when changing an existing stage. Keep the existing submission in review. On revision conflict reread the card and reassess the latest requirements. Do not approve, start or accept a card in this planning request. " +
             JSON.stringify(needsPlan.map(task => ({
               id: task.id, status: task.status, revision: task.revision,
-              reviewSkillActionIssue: reviewSkillActionIssue(task, board.settings),
+              reviewSkillActionIssue: task.reviewSkillActionIssue,
             }))) : "");
         void runBoardRequest(tab.window.webContents, board, prompt, [], false, false, undefined, undefined, undefined, true)
           .then(result => {
@@ -6765,7 +6766,7 @@ function readyReviews(watch: BoardWatch) {
       !task.acceptanceWaitUnchanged &&
       (!task.acceptanceRepair || reviewsAcceptanceRepair(task, settings)) && !watch.reviewerRuns.has(task.id) &&
       task.expertReviewPlanned && (!independent ||
-        (!task.reviewApproved && !task.reviewNoted && !reviewSkillActionIssue(task, settings))) &&
+        (!task.reviewApproved && !task.reviewNoted && !task.reviewSkillActionIssue)) &&
       (!task.reviewStagePause || retry?.pauseRevision === task.revision ||
         (pending?.resumeStagePause && pending.revision === task.revision)) &&
       (pending

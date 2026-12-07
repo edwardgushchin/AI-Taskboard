@@ -30,7 +30,7 @@ import { managerInbox, matchesDraftDependency, needsManagerAttention } from "../
 import { reviewDecisionSequence, reviewSkillActionIssue } from "../src/cli/expert-team.ts";
 import { usageKey } from "../src/cli/token-usage.ts";
 import type { RunActivity, Task } from "../src/cli/model.ts";
-import type { ChatSettings } from "../src/cli/model.ts";
+import type { BoardSettings, ChatSettings } from "../src/cli/model.ts";
 import { directory as storageDirectory, locateBoard, onBoard, readBoardSettings, readJson, withProjectRulesLock, writeJson } from "../src/cli/storage.ts";
 import { matchesQueuedExecutor, queueMissingExecutorContinuations, registerRuntime, runtimeEntries, runtimeLocation, runtimeTransaction,
   taskWriterId } from "../src/desktop/board-runtime.ts";
@@ -1367,12 +1367,14 @@ test("the queue requests one repair and waits for a compatible independent revie
   const task = {
     id: "T-0001", revision: 3, status: "review", expertReviewPlanned: true, reviewSubmissionSequence: 3,
     reviewHasCommit: true,
+    reviewSkillActionIssue: undefined as string | undefined,
     expertTeam: { review: {
       lead: "independent-reviewer", reason: "Review the submitted test result.",
       skills: ["workflow"], skillChecks: { workflow: check }, stages: [],
     } },
   };
-  const board = { project, tasks: [task], settings: { autoMode: false, reviewMode: "reviewer-human" } };
+  const board = { project, tasks: [task], settings: { autoMode: false, reviewMode: "reviewer-human" as const } };
+  task.reviewSkillActionIssue = reviewSkillActionIssue(task, board.settings as BoardSettings);
   const watch = {
     board, reviewerRuns: new Map(), reviewAttempts: new Map(), reviewReports: new Map(),
     tabs: new Set([{ window: { isDestroyed: () => false, webContents: {} } }]),
@@ -1420,12 +1422,30 @@ test("the queue requests one repair and waits for a compatible independent revie
   assert.equal(runtime.readyReviews(watch).length, 0);
 
   task.revision++;
+  task.reviewHasCommit = false;
   Object.assign(task.expertTeam.review, {
-    reason: "Use the submitted diff to check the updated criterion.",
-    skillChecks: { workflow: { tool: "task_review_diff" } },
+    skillChecks: { workflow: { tool: "task_review_diff", arguments: { contextLines: 3 } } },
+  });
+  task.reviewSkillActionIssue = reviewSkillActionIssue(task, board.settings as BoardSettings, {
+    hasDiff: () => false,
+    artifacts: () => [{ source: "results.txt", kind: "text" }],
   });
   await tick();
-  assert.equal(prompts.length, 1);
+  assert.equal(runtime.readyReviews(watch).length, 0);
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1], /reviewSkillActionIssue.*no submitted Git diff.*task_review_artifact/);
+  await tick();
+  assert.equal(prompts.length, 2);
+  assert.equal(task.status, "review");
+
+  task.revision++;
+  Object.assign(task.expertTeam.review, {
+    reason: "Read the saved report for the updated criterion.",
+    skillChecks: { workflow: { tool: "task_review_artifact", arguments: { source: "results.txt" } } },
+  });
+  task.reviewSkillActionIssue = undefined;
+  await tick();
+  assert.equal(prompts.length, 2);
   assert.equal(runtime.readyReviews(watch)[0], task);
   assert.equal(task.reviewSubmissionSequence, 3);
 });

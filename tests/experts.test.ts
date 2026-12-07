@@ -1,7 +1,7 @@
 import { confirmFixtureDraft } from "./fixtures/planned-draft.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import childProcess, { spawnSync } from "node:child_process";
@@ -1091,6 +1091,10 @@ test("independent review rejects executor commands on the lead and on specialist
     skillChecks: { [skill]: { tool: "task_review_diff", arguments: { line: 2 } } },
   }));
   assert.deepEqual(accepted.skillChecks, { [skill]: { tool: "task_review_diff", arguments: { line: 2 } } });
+  assert.throws(() => f.run(store => createExpertPlan(store, task.id, {
+    ...plan, revision: accepted.parent.revision, lead: "qa-engineer", stages: [], skills: [skill],
+    skillChecks: { [skill]: { tool: "task_review_diff", arguments: { lineRadius: 3 } } },
+  })), { code: "SKILL_ACTION_UNAVAILABLE" });
 });
 
 test("scoped review reads accept their own card ID in both new and saved plans", t => {
@@ -1205,6 +1209,18 @@ test("a review specialist must read the submitted Git diff at the current target
   git("commit", "--allow-empty", "-m", "Advanced target");
   const targetHead = git("rev-parse", "HEAD");
   const { id, revision } = submitted;
+  const submittedHead = submitted.git?.submission?.sha;
+  assert.ok(submittedHead);
+  git("update-ref", "refs/heads/main", submittedHead, targetHead);
+  try {
+    const empty = await ready<{ paths: string[]; reviewSkillActionIssue: string }>(["review", id, "--compact"]);
+    assert.deepEqual(empty.paths, []);
+    assert.match(empty.reviewSkillActionIssue, /review:verify.*no submitted Git diff/);
+    const board = await ready<{ tasks: { id: string; reviewSkillActionIssue?: string }[] }>(["list", "--compact"]);
+    assert.equal(board.tasks.find(task => task.id === id)?.reviewSkillActionIssue, empty.reviewSkillActionIssue);
+  } finally {
+    git("update-ref", "refs/heads/main", targetHead, submittedHead);
+  }
   const reporter = phaseStageReporter(f.root, "review", id, targetHead);
   t.after(() => reporter.close());
   const child = "review-specialist";
@@ -1224,7 +1240,11 @@ test("a review specialist must read the submitted Git diff at the current target
       const args = { id, revision, targetHead, paths: ["result.txt"], contextLines: 0 };
       const stale = await call("task_review_diff", { ...args, targetHead: base });
       assert.equal(stale.ok, false);
-      const diff = await call("task_review_diff", args);
+      git("commit", "--allow-empty", "-m", "Moved target during review");
+      const advanced = git("rev-parse", "HEAD");
+      const diff = await call("task_review_diff", args).finally(() => {
+        git("update-ref", "refs/heads/main", targetHead, advanced);
+      });
       assert.ok(diff.ok, JSON.stringify(diff));
       assert.match((diff.data as { diff: string }).diff, /\+Result added/);
       const item = { id: "diff", type: "mcpToolCall", server: "ai_taskboard", tool: "task_review_diff", status: "completed" };
@@ -1355,7 +1375,7 @@ for (const mode of ["reviewer", "manager"] as const) {
     assert.ok((await report.verify({ revision })).ok);
     let submitted = await ready<Task>("submit", submission, task.id);
     if (mode === "reviewer") {
-      const legacy = f.run(store => {
+      f.run(store => {
         const current = store.card(task.id);
         const previous = current.expertTeam!.review!;
         return store.save({
@@ -1366,36 +1386,101 @@ for (const mode of ["reviewer", "manager"] as const) {
           },
         });
       });
+      const previousRead = await ready<{ reviewSkillActionIssue: string }>("review", { compact: true }, task.id);
+      assert.match(previousRead.reviewSkillActionIssue, /node --test/);
+      const mismatched = f.run(store => {
+        const current = store.card(task.id);
+        const previous = current.expertTeam!.review!;
+        return store.save({
+          ...current,
+          expertTeam: {
+            ...current.expertTeam,
+            review: {
+              ...previous,
+              skillChecks: { [reviewSkill]: { tool: "task_review_diff", arguments: { contextLines: 3 } } },
+            },
+          },
+        });
+      });
+      type Snapshot = {
+        revision: number;
+        targetHead: null;
+        paths: string[];
+        artifacts: { source: string; sha256: string; file: string }[];
+        reviewSkillActionIssue?: string;
+      };
+      const snapshot = await ready<Snapshot>("review", { compact: true }, task.id);
+      assert.equal(snapshot.revision, mismatched.revision);
+      assert.equal(snapshot.targetHead, null);
+      assert.deepEqual(snapshot.paths, []);
+      await errorCode(callCli(f.root, ["review", task.id], {
+        revision: mismatched.revision, targetHead: null, paths: [], contextLines: 3,
+      }), "INVALID_INPUT");
+      assert.match(snapshot.reviewSkillActionIssue ?? "", /task_review_diff.*has no submitted Git diff.*task_review_artifact/);
+      const board = await callCli<{ tasks: { id: string; reviewSkillActionIssue?: string }[] }>(f.root, ["list", "--compact"]);
+      assert.ok(board.ok, JSON.stringify(board));
+      assert.equal(board.data.tasks.find(entry => entry.id === task.id)?.reviewSkillActionIssue, snapshot.reviewSkillActionIssue);
+      const [{ source, sha256, file }] = snapshot.artifacts;
+      assert.equal(source, "results.txt");
+      renameSync(file, file + ".hidden");
+      try {
+        const unavailable = await ready<Snapshot>("review", { compact: true }, task.id);
+        assert.match(unavailable.reviewSkillActionIssue ?? "", /No review material is available/);
+        await errorCode(callCli(f.root, ["expert-plan", task.id], {
+          ...review, phase: "review", revision: mismatched.revision,
+        }), "SKILL_ACTION_UNAVAILABLE");
+        assert.deepEqual(f.run(store => store.card(task.id).result), mismatched.result);
+      } finally {
+        renameSync(file + ".hidden", file);
+      }
       let reviewCalls = 0;
       const signal = new AbortController().signal;
       const gateway = boardActions(f.root, [], [], signal, async () => assert.fail("Unexpected executor launch"),
         () => undefined, () => false, () => () => {}, async () => false, undefined, () => signal,
-        async () => {
+        async (_settings, context, call) => {
           reviewCalls++;
+          const fresh = JSON.parse(context) as Snapshot;
+          assert.equal(fresh.revision, submitted.revision);
+          assert.equal(fresh.reviewSkillActionIssue, undefined);
+          const args = { id: task.id, revision: fresh.revision, source, sha256, format: "text" };
+          await errorCode(call("task_review_artifact", { ...args, revision: mismatched.revision }), "REVIEW_REQUIRED");
+          await errorCode(call("task_review_artifact", { ...args, sha256: "0".repeat(64) }), "REVIEW_REQUIRED");
+          writeFileSync(file, "Different content");
+          try {
+            await errorCode(call("task_review_artifact", args), "ARTIFACT_CHANGED");
+          } finally {
+            writeFileSync(file, "Verified");
+          }
+          const artifact = await call("task_review_artifact", args);
+          assert.ok(artifact.ok, JSON.stringify(artifact));
+          assert.equal((artifact.data as { text: string }).text, "Verified");
           return { summary: "Checked", evidence: ["Observed"], findings: [], needsHuman: false };
         });
       for (let read = 0; read < 2; read++) {
-        const response = await gateway("task_review", { id: task.id });
+        const response = await gateway("task_review", {
+          id: task.id, ...(read ? { knownRevision: snapshot.revision } : {}),
+        });
         assert.ok(response.ok);
-        assert.match((response.data as { reviewSkillActionIssue: string }).reviewSkillActionIssue, /node --test/);
+        assert.equal((response.data as { reviewSkillActionIssue: string }).reviewSkillActionIssue, snapshot.reviewSkillActionIssue);
+        if (read) assert.equal((response.data as { evidenceUnchanged?: true }).evidenceUnchanged, true);
       }
       assert.equal(reviewCalls, 0);
       await errorCode(callCli(f.root, ["review-approve", task.id], {
-        revision: legacy.revision, targetHead: null, summary: "Verified", evidence: ["Observed"],
+        revision: mismatched.revision, targetHead: null, summary: "Verified", evidence: ["Observed"],
       }), "SKILL_ACTION_UNAVAILABLE");
       const repaired = await ready<{ parent: Task }>("expert-plan", {
-        ...review, phase: "review", revision: legacy.revision,
+        ...review, phase: "review", revision: mismatched.revision,
         skillChecks: {
           [reviewSkill]: { tool: "task_review_artifact", arguments: { id: task.id, source: "results.txt" } },
         },
       }, task.id);
       submitted = repaired.parent;
       assert.equal(submitted.status, "review");
-      assert.equal(submitted.revision, legacy.revision + 1);
-      assert.deepEqual(submitted.result, legacy.result);
-      assert.deepEqual(submitted.history.slice(0, -1), legacy.history);
+      assert.equal(submitted.revision, mismatched.revision + 1);
+      assert.deepEqual(submitted.result, mismatched.result);
+      assert.deepEqual(submitted.history.slice(0, -1), mismatched.history);
       assert.equal(submitted.history.at(-1)?.action, "expert-plan");
-      const response = await gateway("task_review", { id: task.id });
+      const response = await gateway("task_review", { id: task.id, knownRevision: snapshot.revision });
       assert.ok(response.ok, JSON.stringify(response));
       assert.equal(reviewCalls, 1);
       const reviewExpert = f.run(store => readExpert(store, review.lead));
@@ -1435,6 +1520,7 @@ for (const mode of ["reviewer", "manager"] as const) {
       for (const rejected of [
         { ...reviewAction, id: "failed-read", success: false },
         { ...reviewAction, id: "old-read", arguments: { ...reviewAction.arguments, revision: submitted.revision - 1 } },
+        { ...reviewAction, id: "wrong-digest", arguments: { ...reviewAction.arguments, sha256: "0".repeat(64) } },
       ]) {
         begin(reviewing, reviewerId, rejected, reviewerId);
         observe(reviewing, reviewerId, rejected, reviewerId);
