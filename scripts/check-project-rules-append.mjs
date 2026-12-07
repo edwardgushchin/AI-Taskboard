@@ -160,6 +160,26 @@ const referenceRequests = [
     reference: "What you wrote above regarding release checks.",
     question: "Which exact release-check wording should I save?",
   },
+  {
+    text: "Запиши в правила проекта: то, что ты только что предложил по Git Push.",
+    reference: "то, что ты только что предложил по Git Push.",
+    question: "Напишите полное правило по Git Push.",
+  },
+  {
+    text: "Save to project rules: what you just proposed about Git push permissions.",
+    reference: "what you just proposed about Git push permissions.",
+    question: "What are the exact Git push permissions to save?",
+  },
+];
+const completeRuleRequests = [
+  {
+    prefix: "Запиши в правила проекта: ",
+    rule: "То, что ты предложил по Git Push, проверь на тестовой ветке.",
+  },
+  {
+    prefix: "Save to project rules: ",
+    rule: "What you proposed about Git push permissions must pass review first.",
+  },
 ];
 const otherMessage = "Покажи текущие правила этой доски.";
 const approvalDialog = "dialog.manager-question[open]";
@@ -333,6 +353,11 @@ async function fixtureReply(cwd, prompt, action, session) {
     const supplied = await action(tool, { authorization: prompt, markdown: referenceRequest.reference });
     assert.equal(supplied.error?.code, "INVALID_INPUT");
     return { text: referenceRequest.question, model: "Fixture manager" };
+  }
+  const completeRule = completeRuleRequests.find(request => request.prefix + request.rule === prompt);
+  if (completeRule) {
+    const result = await action(tool, { authorization: prompt });
+    return { text: completeRule.rule, model: "Fixture manager", receipt: result };
   }
   if (prompt === inlineRequest || prompt === staleRequest) {
     const rule = prompt === inlineRequest ? inlineRule : staleRule;
@@ -599,6 +624,20 @@ async function verifyInlineRule(window) {
   assert.deepEqual(readBoardProjectRules(project).rules, expected);
   assert.equal(readFileSync(agentsFile(project), "utf8"), published);
   log("Approval of the old message after Send now delivered a new owner message did not save the stale rule.");
+
+  for (const { prefix, rule } of completeRuleRequests) {
+    const result = await send(window, prefix + rule, "allow", async () => {
+      const displayed = await evaluate(window, selector =>
+        document.querySelector(selector + " #manager-question-text").textContent, approvalDialog);
+      assert.equal(displayed, "Сохранить это правило на доске «" + boardName + "»?\n\n" + rule);
+    });
+    assert.deepEqual(result.receipt.data, { added: true });
+    expected.push({ text: rule, enabled: true });
+    assert.deepEqual(readBoardProjectRules(project).rules, expected);
+    const updatedAgents = readFileSync(agentsFile(project), "utf8").replaceAll("\r\n", "\n");
+    assert.equal(updatedAgents.split("\n").filter(line => line === rule).length, 1);
+    log("The separately confirmed rule was saved verbatim in settings and AGENTS.md: " + rule);
+  }
   return expected;
 }
 

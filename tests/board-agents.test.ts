@@ -306,6 +306,8 @@ test("a one-line rule needs both explicit wording and a direct request", () => {
     "Запиши в правила проекта: правило, которое ты только что предложил.",
     "Запиши в правила проекта: то, что ты только что предложил.",
     "Запиши в правила проекта: то, что ты только что предложил про Git Push.",
+    "Запиши в правила проекта: то, что ты только что предложил по Git Push.",
+    "Запиши в правила проекта:\n\nТо, что ты только что предложил по **Git Push**.",
     "Запиши в правила проекта: то, что ты написал выше о повторе.",
     "Запиши в правила проекта:\n\n> То, что ты только что предложил про **Git Push**.",
     "Запиши в правила проекта: то, что ты написал выше.",
@@ -319,6 +321,8 @@ test("a one-line rule needs both explicit wording and a direct request", () => {
     "Save to project rules: the rule you just proposed.",
     "Save to project rules: what you just proposed.",
     "Save to project rules: what you just proposed about Git Push.",
+    "Save to project rules: what you just proposed about Git push permissions.",
+    "Save to project rules: what you wrote above regarding release branch signing procedures.",
     "Save to project rules: what you just proposed about retries.",
     "Save to project rules: What you proposed about branch protection.",
     "Save to project rules: What you wrote above regarding release checks.",
@@ -355,6 +359,7 @@ test("a complete rule can refer to previous review or suggestions", () => {
     "Если менеджер предложил изменить правила, запроси согласование.",
     "То, что менеджер сказал в предыдущем сообщении, процитируй в отчёте.",
     "То, что ты предложил про Git Push, проверь в отдельном профиле.",
+    "То, что ты предложил по Git Push, проверь на тестовой ветке.",
   ];
   for (const rule of rules) {
     assert.equal(projectRuleBlockFromMessage("Запиши в правила проекта: " + rule), rule);
@@ -362,6 +367,8 @@ test("a complete rule can refer to previous review or suggestions", () => {
   const englishRules = [
     "What you just proposed must be approved before implementation.",
     "What you proposed about Git Push must pass the review before release.",
+    "What you proposed about Git push permissions must pass review first.",
+    "What you proposed about Git push permissions governs release branches.",
     "What you proposed about Git Push applies only to drafts.",
     "What you proposed about Git Push takes effect immediately.",
     "What you proposed about Git Push supersedes the old procedure.",

@@ -81,10 +81,17 @@ function normalize(text: string) {
 
 const inlineRuleRequest = /^(?:(?:запиши|сохрани|добавь) в правила проекта|(?:save|add) (?:this )?to (?:the )?project rules)[.!]?$/iu;
 const topicWord = "[\\p{L}\\p{M}\\p{N}_]+(?:[-/][\\p{L}\\p{M}\\p{N}_]+)*";
-const russianTopic = "(?: (?:про|о|об|обо) " + topicWord + "(?: " + topicWord + ")*)?";
-// English can put a predicate right after a topic without a comma.
-// Match short topic labels without consuming the rest of the sentence.
-const englishTopic = "(?: (?:about|regarding|on) " + topicWord + "(?: " + topicWord + ")?)?";
+const topic = topicWord + "(?: " + topicWord + ")*";
+const russianTopic = "(?: (?:про|о|об|обо|по) " + topic + ")?";
+const englishReference =
+  "^(?:(?:(?:this|that|the) )?(?:rule|text|wording)(?: that)?|what) " +
+  "(?:(?:i|you|we|the manager|the agent) )?(?:(?:just|recently) )?(?:suggested|wrote|mentioned|proposed)" +
+  "(?: (?:above|below|earlier|before|in the previous message))?";
+const englishReferenceWithTopic = new RegExp(englishReference + " (?:about|regarding|on) (" + topic + ")$", "iu");
+// In these English references the main clause can follow the topic without a
+// comma. Recognize explicit requirements and common standalone predicates.
+const englishRulePredicate =
+  / (?:(?:must|shall|should|will|needs? to|has to|is to|is required to|is prohibited from) \S|takes effect(?: |$)|(?:applies|governs|supersedes|requires|prohibits|allows) \S)/iu;
 const ruleReferences = [
   /^(?:это(?: (?:же )?правило)?|то(?: же)? правило|то же самое|(?:предыдущее|вышеуказанное) правило)$/iu,
   /^(?:(?:это|то) )?(?:правило|текст|формулировка) (?:выше|ниже|из (?:цитаты|вложения|истории чата))$/iu,
@@ -111,12 +118,7 @@ const ruleReferences = [
       "(?:message|reply|comment|quote|attachment)(?: #[0-9]+)?(?: (?:above|below))?(?: in (?:the|this) chat)?$",
     "iu",
   ),
-  new RegExp(
-    "^(?:(?:(?:this|that|the) )?(?:rule|text|wording)(?: that)?|what) " +
-      "(?:(?:i|you|we|the manager|the agent) )?(?:(?:just|recently) )?(?:suggested|wrote|mentioned|proposed)" +
-      "(?: (?:above|below|earlier|before|in the previous message))?" + englishTopic + "$",
-    "iu",
-  ),
+  new RegExp(englishReference + "$", "iu"),
 ];
 
 function projectRuleCandidateFromMessage(message: string) {
@@ -164,7 +166,14 @@ export function projectRuleBlockFromMessage(message: string) {
   const reference = text
     .replace(/^[\s"'«»“”‘’*_\x60]+|[\s"'«»“”‘’*_\x60.!…]+$/gu, "")
     .replace(/\s+/gu, " ");
-  return ruleReferences.some(pattern => pattern.test(reference)) ? undefined : candidate;
+  if (ruleReferences.some(pattern => pattern.test(reference))) {
+    return undefined;
+  }
+  const englishTopic = englishReferenceWithTopic.exec(reference)?.[1];
+  if (englishTopic && !englishRulePredicate.test(englishTopic)) {
+    return undefined;
+  }
+  return candidate;
 }
 
 function splitRules(text: string): ProjectRule[] {
