@@ -1940,7 +1940,7 @@ test("automatic manager review reconciles terminal history against the current s
           scenario === "closed after acceptance" ? "closed-review" : "first-review");
         await tick(2_000);
       }
-      assert.equal(f.managerTurnReads.length, 1);
+      assert.deepEqual(f.managerTurnReads, [scenario === "closed after acceptance" ? "closed-review" : "first-review"]);
       assert.equal(starts, scenario === "completed with decision" ? 1 : 2);
       const reviewed = (await f.cli(["show", task.id])).data;
       assert.equal(reviewed.status, "done");
@@ -2541,7 +2541,12 @@ async function verifyIndependentReviewReconciliation(t: TestContext, closeTransp
     if (!late) {
       throw Object.assign(new Error("The previous turn is still running"), { code: "CODEX_START_UNCONFIRMED" });
     }
-    return { summary: "Recovered the late review", findings: [], needsHuman: true, evidence: [null] };
+    return {
+      summary: "Recovered the late review",
+      findings: closeTransport ? ["The required evidence is missing."] : [],
+      needsHuman: !closeTransport,
+      evidence: [null],
+    };
   });
   const reply = async () => assert.fail("The independent review needs a human decision.");
   const watch = f.schedule(board, reply);
@@ -2586,8 +2591,11 @@ async function verifyIndependentReviewReconciliation(t: TestContext, closeTransp
   await reopened.done();
   assert.deepEqual(observed, ["manual start", "second submission", reconciliation, reconciliation]);
   const { data: reviewed } = await f.cli(["show", id]);
-  assert.equal(reviewed.status, "review");
-  assert.equal(reviewed.history.filter((event: { action: string }) => event.action === "review-note").length, 1);
+  assert.equal(reviewed.status, closeTransport ? "in_progress" : "review");
+  const decisions = reviewed.history.filter((event: { action: string }) =>
+    ["review-note", "review-approve", "request-changes"].includes(event.action));
+  assert.equal(decisions.length, 1);
+  assert.equal(decisions[0].action, closeTransport ? "request-changes" : "review-note");
   assert.equal(waitEntry(), undefined);
 }
 
