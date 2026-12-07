@@ -1147,6 +1147,11 @@ function tagBadges(names) {
   return Array.from(tags.values(), tag => tagBadge(tag.name, tag.color));
 }
 
+function boardPausedByLimit() {
+  return Boolean(frame.quotaWait || frame.commonBudget?.reason === "exhausted" ||
+    frame.dailyBudget?.reason === "exhausted");
+}
+
 function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
   const boardTask = frame.board?.tasks.find(card => card.id === task.id) ?? task;
   if (boardTask.status === "review" && boardTask.expertPlanPending) {
@@ -1177,6 +1182,9 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
     const hybridReview = task.status === "review" && (task.reviewModeOverride?.mode ?? frame.board?.settings.reviewMode) === "reviewer-human";
     const waitsForReview = frame.waitingReviewTasks?.includes(task.id);
     const waitsForExecutor = frame.waitingTasks?.includes(task.id);
+    const budgetPaused = frame.budgetPausedTasks?.includes(task.id);
+    const queuePaused = compactQueue && (waitsForReview ||
+      (waitsForExecutor && !(task.mergeRepair || boardTask?.mergeRepair))) && boardPausedByLimit();
     const reviewerSlotLabel = "ui.waiting_for_a_reviewer_slot_8918dd95";
     let status = "";
     if (repair && !stagePause && !(hybridReview && repair.phase === "checking" && !task.reviewApproved)) {
@@ -1210,8 +1218,8 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
       }
       status = routingRetry.exhausted || routingRetry.executorRecovery
         ? routingRetry.reason : t("ui.waiting_for_codex_retry");
-    } else if (frame.budgetPausedTasks?.includes(task.id)) {
-      status = t("ui.waiting_to_resume");
+    } else if (budgetPaused || queuePaused) {
+      status = t(budgetPaused ? "ui.waiting_to_resume" : "task_chat.waiting_for_limit");
       if (compactQueue) {
         const pause = icon("debug-pause");
         pause.classList.add("task-budget-pause");
@@ -1313,10 +1321,12 @@ function cardCover(task) {
 
 function cardSignature(task, cover) {
   // Only visible card data belongs in this key: chat/log/revision updates must not rebuild it.
+  const waitsForExecutor = frame.waitingTasks?.includes(task.id) ?? false;
+  const waitsForReview = frame.waitingReviewTasks?.includes(task.id) ?? false;
   return JSON.stringify([frame.localization?.locale, task.title, task.description,
     task.tags?.map(name => boardTags.get(tagKey(name)) ?? { name }), cover?.file,
-    frame.runningTasks?.includes(task.id) ?? false, frame.waitingTasks?.includes(task.id) ?? false,
-    frame.reviewingTasks?.[task.id], frame.waitingReviewTasks?.includes(task.id), frame.routingRetries?.[task.id],
+    frame.runningTasks?.includes(task.id) ?? false, waitsForExecutor,
+    frame.reviewingTasks?.[task.id], waitsForReview, (waitsForExecutor || waitsForReview) && boardPausedByLimit(), frame.routingRetries?.[task.id],
     frame.budgetPausedTasks?.includes(task.id), task.status, task.mergeRepair, task.acceptanceRepair,
     task.acceptanceWaitUnchanged, task.expertPlanPending, task.expertPlanMissing, task.reviewStagePause, Boolean(task.codexThreadId),
     task.reviewModeOverride?.mode ?? frame.board?.settings.reviewMode, task.reviewApproved,
@@ -1986,8 +1996,7 @@ function render({ affectedLanes = [], added = [], moves = [] } = {}) {
   const autoMode = byId("status-auto-mode");
   autoMode.hidden = noBoard || manualBoard();
   const enabled = board?.settings.autoMode === true;
-  const paused = enabled && (frame.quotaWait || frame.commonBudget?.reason === "exhausted" ||
-    frame.dailyBudget?.reason === "exhausted");
+  const paused = enabled && boardPausedByLimit();
   if (paused) {
     autoMode.setAttribute("aria-description", t("task_chat.waiting_for_limit"));
   } else {

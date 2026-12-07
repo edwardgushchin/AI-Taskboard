@@ -779,12 +779,13 @@ select:hover:not(:disabled) {
 .task-done { width: 13px; height: 13px; font-size: 13px; color: var(--green); }
 .task-locked { width: 11px; height: 11px; font-size: 11px; color: var(--warn); }
 .task-queue-indicator, .task-budget-pause, .agent-spinner { color: var(--blue); }
+.task-card-footer :is(.task-queue-indicator, .task-budget-pause, .agent-spinner) {
+  width: 12px; height: 12px; font-size: 12px; line-height: 12px;
+}
 .task-queue-indicator {
+  text-align: center;
   font-family: "Segoe UI Symbol", "Apple Symbols", "DejaVu Sans", sans-serif;
   font-variant-emoji: text;
-  /* The filled text glyph is visually heavier than the Codicons spinner. */
-  font-size: 11px;
-  line-height: 15px;
   opacity: .82;
 }
 .task-id { flex: none; }

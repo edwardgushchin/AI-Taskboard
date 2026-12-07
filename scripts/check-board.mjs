@@ -770,10 +770,40 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
         }
       }
     }
-    await evaluate(`fixture.russian = true; fixture.quotaWait = {}; push(); void 0`);
-    await check(`Boolean(findCard('T-0096').querySelector('.task-queue-indicator'))`,
-      'account quota keeps the existing queue status');
-    await evaluate(`delete fixture.quotaWait; fixture.budgetPausedTasks = ['T-0096']; push(); void 0`);
+    await evaluate(`
+      fixture.russian = true;
+      push();
+      const runIconSize = selector => {
+        const icon = findCard('T-0096').querySelector(selector);
+        return [icon.offsetWidth, icon.offsetHeight, getComputedStyle(icon).fontSize].join('/');
+      };
+      const queueIconSize = runIconSize('.task-queue-indicator');
+    `);
+    for (const [key, limit] of [
+      ['quotaWait', {}], ['commonBudget', { reason: 'exhausted' }], ['dailyBudget', { reason: 'exhausted' }],
+    ]) {
+      await evaluate(`fixture.${key} = ${JSON.stringify(limit)}; push(); void 0`);
+      await check(`(() => {
+        const card = findCard('T-0096');
+        const pause = card.querySelector('.task-card-footer .task-budget-pause');
+        return pause?.title === t('task_chat.waiting_for_limit') &&
+          pause.getAttribute('aria-label') === pause.title && !card.querySelector('.task-queue-indicator') &&
+          runIconSize('.task-budget-pause') === queueIconSize;
+      })()`, key + ' replaces an existing queue icon with a same-size pause');
+      await evaluate(`delete fixture.${key}; push(); void 0`);
+      await check(`Boolean(findCard('T-0096').querySelector('.task-queue-indicator'))`,
+        key + ' clearing restores the queue icon');
+    }
+    await evaluate(`fixture.waitingTasks = []; fixture.waitingReviewTasks = ['T-0096'];
+      fixture.commonBudget = { reason: 'exhausted' }; push(); void 0`);
+    await check(`Boolean(findCard('T-0096').querySelector('.task-budget-pause'))`,
+      'the reviewer queue also pauses at the shared limit');
+    await evaluate(`fixture.reviewingTasks = { 'T-0096': 'reviewer' }; push(); void 0`);
+    await check(`Boolean(findCard('T-0096').querySelector('.agent-spinner'))`,
+      'a still-running review keeps its activity icon during limit exhaustion');
+    await evaluate(`delete fixture.commonBudget; delete fixture.reviewingTasks;
+      delete fixture.waitingReviewTasks; fixture.waitingTasks = ['T-0096']; push(); void 0`);
+    await evaluate(`fixture.budgetPausedTasks = ['T-0096']; push(); void 0`);
     await check(`(() => {
       const card = findCard('T-0096');
       const footer = card.querySelector('.task-card-footer');
@@ -790,6 +820,7 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
       findCard('T-0096').querySelector('.task-run-status').textContent === 'Запуск с доски не активен'`,
     'dequeue replaces the indicator with inactive status');
     await evaluate(`fixture.waitingTasks = ['T-0096']; fixture.runningTasks = ['T-0096']; push(); void 0`);
+    await check(`runIconSize('.agent-spinner') === queueIconSize`, 'the running icon has the same size as queue and pause');
     for (const width of [320, 136]) {
       await evaluate(`findCard('T-0096').style.width = '${width}px'; void 0`);
       await check(`(() => {
