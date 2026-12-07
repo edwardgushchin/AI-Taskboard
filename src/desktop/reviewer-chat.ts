@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { gzipSync, gunzipSync } from "node:zlib";
 import type { RunActivity } from "../cli/model.ts";
 import { directory, exists, readJson } from "../cli/storage.ts";
+import { readLegacyReviewerJson } from "./reviewer-chat-legacy.ts";
 
 export type ReviewerAttempt = {
   id: string;
@@ -113,11 +114,12 @@ function saveAttempt(path: string, { items: _items, ...header }: ReviewerAttempt
   });
 }
 
-function legacyHistory(path: string): ReviewerAttempt[] {
+function legacyHistory(path: string, full = false): ReviewerAttempt[] {
   if (!exists(dirname(path))) return [];
   directory(dirname(path));
   if (!exists(path + ".json")) return [];
-  const saved = readJson(path + ".json");
+  const file = path + ".json";
+  const saved = full ? readJson(file) : readLegacyReviewerJson(file, previewLength, omittedOutput);
   if (!Array.isArray(saved)) throw new Error("Invalid reviewer chat history.");
   return saved as ReviewerAttempt[];
 }
@@ -143,25 +145,36 @@ function readHistory(project: string, id: string, before?: string, limit?: numbe
     const start = limit === undefined ? 0 : Math.max(0, end - limit);
     // Project old inline entries inside SQLite before they cross into JS.
     const selectItems = journal?.prepare(`
-      SELECT CASE WHEN length(CAST(item AS BLOB)) > ${previewLength}
-        AND json_extract(item, '$.type') = 'commandExecution'
-        AND json_extract(item, '$.reviewerOutputPosition') IS NULL
-        AND (length(json_extract(item, '$.text')) > ${previewLength}
-          OR (instr(json_extract(item, '$.text'), char(0)) > 0
-            AND length(CAST(json_extract(item, '$.text') AS BLOB)) > ${previewLength}))
-      THEN json_set(item, '$.text',
-        substr(json_extract(item, '$.text'), 1, ${previewLength - 64}) || ? ||
-        substr(json_extract(item, '$.text'), -64),
-        '$.reviewerOutputPosition', position)
-      ELSE item END AS item FROM entries WHERE attempt_id = ? ORDER BY position
+      SELECT CASE WHEN compact THEN json_set(item, '$.text',
+        substr(json_extract(item, '$.text'), 1, ${previewLength - 64}) || ?,
+        '$.reviewerOutputPosition', position) ELSE item END AS item,
+        CASE WHEN compact THEN substr(CAST(json_extract(item, '$.text') AS BLOB), -256) END AS tail
+      FROM (
+        SELECT item, position, length(CAST(item AS BLOB)) > ${previewLength}
+          AND json_extract(item, '$.type') = 'commandExecution'
+          AND json_extract(item, '$.reviewerOutputPosition') IS NULL
+          AND (length(json_extract(item, '$.text')) > ${previewLength}
+            OR (instr(json_extract(item, '$.text'), char(0)) > 0
+              AND length(CAST(json_extract(item, '$.text') AS BLOB)) > ${previewLength})) AS compact
+        FROM entries WHERE attempt_id = ?
+      ) ORDER BY position
     `);
     return {
       attempts: history.slice(start, end).map((header): ReviewerAttempt => {
         const live = current?.get(header.id);
         if (live) return live;
         const old = legacy.get(header.id);
-        if (old) return { ...old, items: old.items.map(previewItem) };
-        const items = selectItems?.all(omittedOutput, header.id).map(row => JSON.parse(row.item as string) as RunActivity) ?? [];
+        if (old) {
+          const items = old.items.map((item, position) =>
+            item.reviewerOutputPosition === undefined ? previewItem(item, position) : item);
+          return { ...old, items };
+        }
+        const items = selectItems?.all(omittedOutput, header.id).map(row => {
+          const item = JSON.parse(row.item as string) as RunActivity;
+          // A byte slice includes output after NUL, which SQLite text substr treats as the end.
+          if (row.tail instanceof Uint8Array) item.text += Buffer.from(row.tail).toString().slice(-64);
+          return item;
+        }) ?? [];
         // A persisted start without a finish belongs to an interrupted process.
         if (header.durationMs === undefined) return { ...header, items, interrupted: true };
         return { ...header, items };
@@ -181,7 +194,7 @@ export function readReviewerCommandOutput(project: string, id: string, attempt: 
   if (live && item?.reviewerOutputPosition !== undefined) {
     item = liveOutputs.get(live)?.get(position);
   }
-  item ??= legacyHistory(path).find(entry => entry.id === attempt)?.items[position];
+  item ??= legacyHistory(path, true).find(entry => entry.id === attempt)?.items[position];
   if (item?.type === "commandExecution") return item.text;
   if (exists(path + ".sqlite")) {
     const output = withHistory(path, database => {

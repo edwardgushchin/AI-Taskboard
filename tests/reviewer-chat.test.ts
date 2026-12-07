@@ -84,6 +84,41 @@ test("large command output stays out of live and saved pages and is available by
   assert.deepEqual(await readdir(join(project, ".tasks", "reviewer-chat")), [task + ".sqlite"]);
 });
 
+test("old SQLite and JSON histories keep the actual tail after NUL", async t => {
+  const project = await mkdtemp(join(tmpdir(), "taskboard-reviewer-legacy-"));
+  t.after(() => rm(project, { recursive: true, force: true }));
+  const folder = join(project, ".tasks", "reviewer-chat");
+  await mkdir(folder, { recursive: true });
+  const attempt = { id: "old", at: new Date(0).toISOString(), durationMs: 1 };
+  const body = 'prefix\n\0' + '🤖"\\\n\t\0'.repeat(18_000) + "\nExit code: 42";
+  const item = { id: "cmd", text: body, title: "test", type: "commandExecution", status: "failed" };
+  const note = { ...item, id: "note", type: "agentMessage", text: "🙂".repeat(20_000) };
+  await writeFile(join(folder, "T-0042.json"), JSON.stringify([{ ...attempt, items: [item, note] }], null, 2));
+  const db = new DatabaseSync(chatFile(project, "T-0043"));
+  try {
+    db.exec(`
+      CREATE TABLE attempts (id TEXT PRIMARY KEY, header TEXT NOT NULL);
+      CREATE TABLE entries (attempt_id TEXT, position INTEGER, item TEXT);
+    `);
+    db.prepare("INSERT INTO attempts VALUES (?, ?)").run(attempt.id, JSON.stringify(attempt));
+    const insert = db.prepare("INSERT INTO entries VALUES (?, ?, ?)");
+    insert.run(attempt.id, 0, JSON.stringify(item));
+    insert.run(attempt.id, 1, JSON.stringify(note));
+  } finally {
+    db.close();
+  }
+  for (const id of ["T-0042", "T-0043"]) {
+    const [saved] = readReviewerChatPage(project, id).attempts;
+    const [preview, report] = saved.items;
+    assert.equal(preview.reviewerOutputPosition, 0);
+    assert.ok(preview.text.startsWith("prefix\n"));
+    assert.ok(preview.text.endsWith(body.slice(-64)));
+    assert.ok(preview.text.length < 8_100);
+    assert.deepEqual(report, note);
+    assert.equal(readReviewerCommandOutput(project, id, saved.id, 0), body);
+  }
+});
+
 test("shortening streamed output frees SQLite pages without truncating the file during the write", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const project = await mkdtemp(join(tmpdir(), "taskboard-reviewer-chat-"));

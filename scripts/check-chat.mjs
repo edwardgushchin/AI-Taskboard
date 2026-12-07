@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -17,7 +17,8 @@ const root = resolve(dirname(script), "..");
 const noticesCheck = process.argv.includes("--manager-notices");
 const phases = noticesCheck ? [[], ["--reopen-dialogue"]] : process.argv.includes("--artifact-links") ? [["--live-artifacts"], ["--reopen-artifacts"]] : [[]];
 const nativeClipboard = nativeClipboardCheck();
-const offscreen = !nativeClipboard && ["--manager-board-position", "--dialogue-parity", "--hex-colors-only"]
+const reviewerOutputProfile = process.argv.includes("--reviewer-output-profile");
+const offscreen = !nativeClipboard && ["--manager-board-position", "--dialogue-parity", "--hex-colors-only", "--reviewer-output-profile"]
   .some(flag => process.argv.includes(flag));
 if (nativeClipboard && !process.argv.includes("--hex-colors-only")) {
   throw new Error("Native clipboard mode requires --hex-colors-only.");
@@ -39,6 +40,9 @@ const sourcePreload = join(scratch, "source-preload.cjs");
 writeFileSync(sourcePreload, `const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('readSourceFixture', (id, link, source) => ipcRenderer.invoke('check:source', id, link, source));`);
 writeFileSync(sourcePreload, "\ncontextBridge.exposeInMainWorld('readArtifactFixture', path => ipcRenderer.invoke('board:artifactPreview', path));", { flag: "a" });
+if (reviewerOutputProfile) {
+  writeFileSync(sourcePreload, "\ncontextBridge.exposeInMainWorld('readReviewerFixture', mode => ipcRenderer.invoke('board:reviewerChat', mode));", { flag: "a" });
+}
 ipcMain.handle("check:source", (_event, _id, link, source) => {
   // Run the production reader with Node's TypeScript support; Electron's loader differs.
   const result = spawnSync(process.env.TASKBOARD_CHECK_NODE, ["--input-type=module", "-e",
@@ -140,6 +144,89 @@ app.whenReady().then(async () => {
     assert.equal(window.isFocused(), false);
     console.log("Electron " + process.versions.electron + ": no native window show or focus events");
   };
+  if (reviewerOutputProfile) {
+    const base = "eba5ef54ce5e4d03a4ed0500a653383105792408";
+    const path = "src/desktop/reviewer-chat.ts";
+    const git = (...args) => {
+      const result = spawnSync("git", args, { cwd: root, encoding: "utf8", windowsHide: true });
+      assert.equal(result.status, 0, result.stderr);
+      return result.stdout.trim();
+    };
+    const original = join(scratch, "baseline.ts");
+    const storage = pathToFileURL(join(root, "src/cli/storage.ts")).href;
+    writeFileSync(original, git("show", base + ":" + path).replace("../cli/storage.ts", storage));
+    const variants = {
+      baseline: await import(pathToFileURL(original).href),
+      updated: await import(pathToFileURL(join(root, path)).href),
+    };
+    const id = "T-0042";
+    const marker = "fixture-command";
+    const at = "2026-12-02T17:53:41.000Z";
+    const line = "2026-12-02 17:53:41 INFO runner processing build output; step=validate result=ok\n";
+    const output = line.repeat(Math.ceil(58_000_000 / line.length)) + "\nExit code: 3";
+    const report = {};
+    ipcMain.handle("board:reviewerChat", (_event, mode) => ({
+      ok: true,
+      data: variants[mode].readReviewerChatPage(join(scratch, mode), id),
+    }));
+    for (const [mode, journal] of Object.entries(variants)) {
+      const project = join(scratch, mode);
+      mkdirSync(join(project, ".tasks"), { recursive: true });
+      await journal.withReviewerChat(project, id, () => {}, async publish => {
+        publish([{ id: "cmd", type: "commandExecution", title: marker, text: output, status: "failed", at }]);
+      }, undefined, 1, undefined, Date.parse(at));
+      report[mode] = {
+        diskBytes: statSync(join(project, ".tasks", "reviewer-chat", id + ".sqlite")).size,
+        samples: [],
+      };
+    }
+    for (let sample = 0; sample < 9; sample++) {
+      const order = sample % 2 ? ["updated", "baseline"] : ["baseline", "updated"];
+      for (const mode of order) {
+        const before = process.memoryUsage();
+        const openMs = await evaluate(`(async () => {
+          if (sheet.open) sheet.close();
+          const id = ${JSON.stringify(id)};
+          const at = ${JSON.stringify(at)};
+          const task = {
+            id, title: 'Reviewer output fixture', status: 'review', description: '',
+            createdAt: at, updatedAt: at, revision: 1, tags: [], criteria: [], subtasks: [],
+            questions: [], attachments: [],
+            history: [{ action: 'submit', actor: 'agent', at, to: 'review' }],
+          };
+          frame = {
+            project: ${JSON.stringify(mode + "-" + sample)},
+            board: { tasks: [task], archived: [], settings: {} },
+            replyingTasks: [], runningTasks: [],
+          };
+          api.command = async () => ({ ok: true, data: task });
+          api.reviewerChat = async () => window.readReviewerFixture(${JSON.stringify(mode)});
+          const start = performance.now();
+          await showTask(id);
+          byId('task-side').querySelector('[aria-controls="task-chat-work"]').click();
+          const work = byId('task-chat-work');
+          while (work.hidden || !work.textContent.includes(${JSON.stringify(marker)})) {
+            if (performance.now() - start > 10000) throw Error('Reviewer command did not reach the work feed.');
+            await new Promise(requestAnimationFrame);
+          }
+          if (!work.getBoundingClientRect().height) throw Error('Work feed has no layout.');
+          return performance.now() - start;
+        })()`);
+        const after = process.memoryUsage();
+        report[mode].samples.push({ openMs, mainHeapDelta: after.heapUsed - before.heapUsed, mainRssDelta: after.rss - before.rss });
+      }
+    }
+    checkHiddenWindows();
+    const paths = [path, "src/desktop/reviewer-chat-legacy.ts", "src/desktop/chat.js", "src/desktop/renderer.js", "scripts/check-chat.mjs"];
+    writeFileSync(join(artifacts, "reviewer-output-profile.json"), JSON.stringify({
+      base, electron: process.versions.electron, node: process.version, sqlite: process.versions.sqlite,
+      os: process.platform, arch: process.arch, fixtureBytes: Buffer.byteLength(output),
+      fixtureSha256: createHash("sha256").update(output).digest("hex"),
+      hidden: true, gitBlobs: Object.fromEntries(paths.map(file => [file, git("hash-object", "--path=" + file, file)])),
+      ...report,
+    }, null, 2));
+    return;
+  }
   if (process.argv.includes("--manager-board-position")) {
     const settle = () => evaluate("new Promise(resolve => setTimeout(resolve, 120))");
     await evaluate(`
