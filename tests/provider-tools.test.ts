@@ -121,17 +121,29 @@ test("a discovery retry discards partial pages and cancellation stops the retry"
   const grant = { server: "docs", tool: "read" };
   const board = { name: "ai_taskboard", tools: { worklog_record: {} } };
   const docs = { name: "docs", tools: { read: {} } };
-  for (const lost of ["board", "grant", "none"]) {
+  for (const lost of ["board", "required tool", "grant", "none"] as const) {
     const requests: object[] = [];
     const request: ProviderRequest = async <T>(_method: string, params: object) => {
       requests.push(params);
       if (requests.length === 1) return { data: [board, docs], nextCursor: "next" } as T;
       if (requests.length === 2) throw Object.assign(new Error("temporary"), { code: "ETIMEDOUT" });
-      return { data: lost === "board" ? [docs] : lost === "grant" ? [board] : [board, docs] } as T;
+      const data: { name: string; tools: Record<string, object> }[] = [board, docs];
+      if (lost === "board") data.shift();
+      if (lost === "required tool") data[0] = { name: "ai_taskboard", tools: { task_record_result: {} } };
+      if (lost === "grant") data.pop();
+      return { data } as T;
     };
     const check = verifyExecutorTools(request, "thread", [grant], ["worklog_record"]);
-    if (lost === "none") assert.deepEqual(await check, ["worklog_record"]);
-    else await assert.rejects(check, lost === "board" ? /Local board tools/ : /did not confirm docs\/read/);
+    if (lost === "none") {
+      assert.deepEqual(await check, ["worklog_record"]);
+    } else {
+      const errors = {
+        board: /Local board tools/,
+        "required tool": /Required ai_taskboard tools.*worklog_record/,
+        grant: /did not confirm docs\/read/,
+      };
+      await assert.rejects(check, errors[lost]);
+    }
     assert.equal(requests.length, 3);
     assert.deepEqual(requests[0], requests[2]);
   }

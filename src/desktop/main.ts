@@ -8213,7 +8213,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         if (returnTask) throw new Error(writeProbeRetry.failure);
         return await callCli<LaunchState>(project, ["block", id, "--compact"], {
           revision: task.revision, reason: writeProbeRetry.failure, retryExecutor: true,
-          condition: t("ui.write_probe_retry_condition"),
+          condition: t("ui.write_probe_retry_condition"), providerDiscovery: writeProbeRetry.providerDiscovery,
         });
       }
       if (confirmPreviousTurn) {
@@ -8710,7 +8710,8 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
   } catch (error) {
     const launchError = error as { code?: string; turnStartRejected?: true; details?: unknown };
     const { code } = launchError;
-    const providerDiscovery = code === "PROVIDER_TOOLS_UNAVAILABLE" ? launchError.details : undefined;
+    const providerDiscovery = (code === "PROVIDER_TOOLS_UNAVAILABLE" || code === preflightTimeoutCode
+      ? launchError.details : undefined) ?? writeProbeRetry?.providerDiscovery;
     turnStartRejected = launchError.turnStartRejected === true;
     turnStartUnconfirmed = code === "CODEX_START_UNCONFIRMED";
     if (rejectedWriteProbeTurn && (!signal.aborted || interruptedForLimit(signal))) {
@@ -8780,6 +8781,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       if (!writeProbeRetry) {
         const deferred = queueWriteProbeRetry(project, slotId, task, {
           cwd, fullAccess, windowsSandbox, threadId: task.codexThreadId, notBefore: Date.now() + 5_000, firstTimeout: reason,
+          providerDiscovery,
         }, continuation, threadChoice || undefined);
         return deferred ? { ok: true, data: task } : cliFailure("CHAT_BUSY", "The write probe retry was cancelled.");
       }
@@ -8788,7 +8790,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       } else if (code === writeProbeTimeoutCode) {
         reason = t("ui.write_probe_retry_timed_out");
       }
-      if (!recordWriteProbeRetryFailure(project, slotId, task, reason)) {
+      if (!recordWriteProbeRetryFailure(project, slotId, task, reason, undefined, providerDiscovery)) {
         return cliFailure("CHAT_BUSY", "The write probe retry was cancelled.");
       }
       if (returnTask) {

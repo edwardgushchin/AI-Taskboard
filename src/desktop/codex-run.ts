@@ -139,6 +139,7 @@ const writeProbeTimeoutMs = 15_000;
 export const writeProbeTimeoutCode = "CODEX_WRITE_PROBE_TIMEOUT";
 export const preflightTimeoutCode = "CODEX_PREFLIGHT_TIMEOUT";
 const startupTimeoutMs = 60_000;
+const toolDiscoveryPageTimeoutMs = 15_000;
 const writeProbeOperations = ["mkdir", "create", "overwrite", "unlink", "rmdir"];
 const verifyWrite = `
 const fs = require("node:fs");
@@ -540,11 +541,11 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     }
   });
   const { send } = rpc;
-  async function request<R>(method: string, params: object): Promise<R> {
-    if (recoverTurnWithoutProbe) return rpc.request<R>(method, params);
+  async function request<R>(method: string, params: object, timeoutMs?: number): Promise<R> {
+    if (recoverTurnWithoutProbe) return rpc.request<R>(method, params, undefined, timeoutMs);
     preflight = { method, since: performance.now() };
     try {
-      return await rpc.request<R>(method, params);
+      return await rpc.request<R>(method, params, undefined, timeoutMs);
     } finally {
       preflight = undefined;
     }
@@ -769,7 +770,9 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     // Codex returns its ID, before tool discovery can be interrupted by closing.
     const earlyLink = linkBeforeTools ? await beforeTurn?.(threadId, !existing) : undefined;
     signal?.throwIfAborted();
-    const localTools = await verifyExecutorTools(request, threadId, task.toolGrants, [
+    const discoveryRequest = <T>(method: string, params: object) =>
+      request<T>(method, params, toolDiscoveryPageTimeoutMs);
+    const localTools = await verifyExecutorTools(discoveryRequest, threadId, task.toolGrants, [
       ...(assigned.size ? executorExpertTools.map(tool => tool.name) : []), ...(task.schedule ? [recurringChildTool.name] : []),
       ...(hasSkillCommand ? [skillCommandTool.name] : [])], signal);
     const githubTools = localTools.filter(name => name.startsWith("github_") || name === milestonesListTool.name);
@@ -902,6 +905,9 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   } catch (error) {
     // Configuration and discovery can replace the RPC error with their own diagnostic.
     let failure = signal?.aborted ? error : preflightTimeout ?? error;
+    if (!signal?.aborted && preflightTimeout && error instanceof TaskboardError && error.code === "PROVIDER_TOOLS_UNAVAILABLE") {
+      Object.assign(preflightTimeout, { details: error.details });
+    }
     try { worklog.finish(); }
     finally {
       failure = await close(failure) ?? failure;
