@@ -79,7 +79,9 @@ contextBridge.exposeInMainWorld("taskboard", {
   setTheme: theme => ipcRenderer.invoke("appearance:theme", theme),
   setCloseToTray: value => ipcRenderer.invoke("app:closeToTray", value),
   onTheme: listener => { ipcRenderer.on("appearance:changed", (_event, theme) => listener(theme)); },
-  onProviderLimitsChanged: listener => { ipcRenderer.on("providers:changed", () => listener()); },
+  onProviderLimitsChanged: listener => {
+    ipcRenderer.on("providers:changed", (_event, clearWeeklyWindow) => listener(clearWeeklyWindow === true));
+  },
   providerLimits: () => ipcRenderer.invoke("providers:limits"),
   resetCodexLimits: account => ipcRenderer.invoke("providers:resetCodex", account),
   onBoardBudgetChanged: listener => { ipcRenderer.on("providers:budgetChanged", (_event, budget) => listener(budget)); },
