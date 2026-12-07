@@ -1,3 +1,4 @@
+import { rpcWatchdogFixture } from "./fixtures/codex-rpc-watchdog.ts";
 import localization from "../src/desktop/localization.cjs";
 import { trackActiveRun, trackProvider, claimDiscussion } from "../src/desktop/active-runs.ts";
 import { providerActions } from "../src/desktop/provider-tools.ts";
@@ -21,7 +22,7 @@ import { goalTaskWaitSeconds } from "../src/desktop/board-actions.ts";
 import { discardGoalObjective, finishGoalChange, fullGoalObjective, goalChangeCommitted, prepareGoalObjective,
   readGoalChange, stageGoalChange } from "../src/desktop/goal-objective.ts";
 import { responseLanguageInstructions, boardAgentInstructions, boardCodexArgs, managerCodexArgs, boardWorklog, worklogReminder, worklogTool } from "../src/desktop/board-agent-hooks.ts";
-import { CodexRpcRejection, codexRpc, dailyBudgetInterruption, ProjectClosed, stopCodexProcess, turnControl } from "../src/desktop/codex-rpc.ts";
+import { CodexRpcRejection, codexOverload, codexRpc, dailyBudgetInterruption, ProjectClosed, stopCodexProcess, turnControl } from "../src/desktop/codex-rpc.ts";
 import type { AgentControl, RpcMessage } from "../src/desktop/codex-rpc.ts";
 import type { BoardGoal, BoardGoalAction } from "../src/desktop/codex-chat.ts";
 import { CodexTokenUsage } from "../src/desktop/codex-token-usage.ts";
@@ -36,6 +37,99 @@ import { chatTools, reviewModeInstruction } from "../src/desktop/chat-actions.ts
 
 const source = readFileSync(new URL("../src/desktop/codex-chat.ts", import.meta.url), "utf8")
   .replace(/^import[\s\S]*?;\r?\n/gm, "").replace(/^export /gm, "");
+
+test("App Server replies renew the inactivity deadline between successive RPCs", { timeout: 15_000 }, async t => {
+  const fixture = rpcWatchdogFixture(({ id, method }, { advance, send }) => {
+    if (id === undefined) return;
+    advance(method === "initialize" ? 10 : 70_000);
+    send({ id, result: method });
+  });
+  const replies: { method: string; elapsedMs: number }[] = [];
+  try {
+    await fixture.withServer("profile", "project", async ({ request }: { request: (method: string, params: object) => Promise<string> }) => {
+      for (let page = 0; page < 4; page++) {
+        const method = await request("thread/turns/list", {});
+        replies.push({ method, elapsedMs: fixture.now() });
+      }
+    });
+  } finally {
+    t.diagnostic(JSON.stringify(replies));
+  }
+  assert.deepEqual(replies.map(reply => reply.method), Array(4).fill("thread/turns/list"));
+  assert.ok(replies.at(-1)!.elapsedMs > 180_000);
+  assert.equal(fixture.timers.size, 0);
+});
+
+test("App Server identifies initialize, RPC, tool and notification inactivity", async t => {
+  for (const stage of ["initialize", "rpc", "tool", "notification"]) {
+    await t.test(stage, async () => {
+      const fixture = rpcWatchdogFixture(({ id, method }, { send }) => {
+        if (method === "initialize" && stage !== "initialize") send({ id, result: {} });
+      });
+      const callback = async ({ receive, request }: {
+        receive: () => Promise<RpcMessage>; request: (method: string, params: object) => Promise<unknown>;
+      }) => {
+        if (stage === "rpc") return request("turn/start", { text: "private input" });
+        if (stage === "tool") fixture.send({ id: "tool", method: "item/tool/call", params: { text: "private input" } });
+        return receive();
+      };
+      const run = fixture.withServer("profile", "project", callback, () => new Promise(() => {}));
+      await new Promise<void>(resolve => setImmediate(resolve));
+      const rejected = assert.rejects(run, (error: unknown) => {
+        const timeout = error as { message: string; diagnostic: { stage: string; idleMs: number } };
+        assert.equal(timeout.diagnostic.stage, stage);
+        assert.equal(timeout.diagnostic.idleMs, 180_000);
+        assert.doesNotMatch(timeout.message, /private input/);
+        return true;
+      });
+      fixture.advance(180_000);
+      await rejected;
+      assert.equal(fixture.timers.size, 0);
+    });
+  }
+});
+
+test("App Server reconciles a missing completion once and skips reconciliation for a live event", async () => {
+  for (const lost of [true, false]) {
+    let checks = 0;
+    const turn = { id: "known-turn", status: "completed", completedAt: 42, itemsView: "full",
+      items: [{ id: "final", type: "agentMessage", phase: "final_answer", text: "Recovered review." }] };
+    const fixture = rpcWatchdogFixture(({ id, method }, { send }) => {
+      if (method === "initialize") send({ id, result: {} });
+      if (method === "thread/start") send({ id, result: { thread: { id: "thread" } } });
+      if (method === "turn/start") {
+        send({ id, result: { turn: { id: turn.id, status: "inProgress" } } });
+        if (!lost) {
+          send({ method: "item/completed", params: { threadId: "thread", item: turn.items[0] } });
+          send({ method: "turn/completed", params: { threadId: "thread", turn } });
+        }
+      }
+      if (method === "thread/turns/list") {
+        checks++;
+        send({ id, result: { data: [turn] } });
+      }
+    });
+    const run = fixture.reply("profile", "project", "Review", [], async () => assert.fail("Unexpected tool"), {
+      tools: [], instructions: "", sharedBoardTurn: true,
+    });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    if (lost) fixture.advance(180_000);
+    assert.equal((await run).text, "Recovered review.");
+    assert.equal(checks, lost ? 1 : 0);
+    assert.equal(fixture.timers.size, 0);
+  }
+});
+
+test("App Server overload uses a structured signal and a valid retry delay", () => {
+  assert.equal(codexOverload({ message: "Model is at capacity." }), undefined);
+  assert.equal(codexOverload({ data: { codexErrorInfo: "usageLimitExceeded", retryAfterMs: 1500 } }), undefined);
+  const error = { codexErrorInfo: "serverOverloaded", message: "Model is at capacity." };
+  for (const value of ["1500", "15ms", "1e3", -1, 0.5, Infinity, 2_147_483_648]) {
+    assert.equal(codexOverload({ ...error, retryAfterMs: value })?.retryAfterMs, undefined);
+  }
+  assert.equal(codexOverload({ ...error, retryAfterMs: 1500 })?.retryAfterMs, 1500);
+  assert.equal(codexOverload({ data: { ...error, retryAfterMs: 0 } })?.retryAfterMs, 0);
+});
 
 test("manager access defaults to auto and preserves old full-access choices per board", t => {
   const directory = mkdtempSync(join(tmpdir(), "ai-taskboard-manager-access-"));
@@ -333,7 +427,7 @@ test("discussion steering and interruption share the streaming connection, inclu
       assert.deepEqual(args, { view: "run-failed-log", runId: 43816168554 });
       return { ok: true, data: { log: "Dependency resolution failed" } };
     },
-    process, setTimeout, clearTimeout,
+    process, performance, codexOverload, AbortController, setTimeout, clearTimeout,
     configuredCodex: async () => ({ path: process.execPath, args: [script] }),
     chatTools, reviewModeInstruction, cliFailure: () => ({ ok: false }), saveChatImages: async () => [],
   });
@@ -610,12 +704,15 @@ test("board chat keeps a goal streaming across turns and times out only after in
     boardProjectRulesPrompt,
     discardGoalObjective, finishGoalChange, fullGoalObjective, goalChangeCommitted, readGoalChange, stageGoalChange,
     spawn: spawnProvider, dailyBudgetInterruption, ProjectClosed, stopCodexProcess, turnControl, CodexTokenUsage, codexThreadPattern,
-    AbortSignal, Error, process, withBoardMcp, goalTaskWaitSeconds,
+    AbortSignal, AbortController, Error, process, performance: { now: () => elapsed }, codexOverload, withBoardMcp, goalTaskWaitSeconds,
     openComputerUse: async () => undefined,
     managerCliContext, probeManagerCli: async () => providerMode === "cli-ready"
       ? { gitOptions: ["--no-optional-locks", "-c", "core.fsmonitor=false"] } : {},
     manualContext: () => "", readBoardSettings: () => ({}), locateBoard: (path: string) => path, responseLanguageInstructions, boardAgentInstructions, boardCodexArgs, managerCodexArgs, providerActions, boardWorklog, worklogTool, worklogReminder,
-    trackActiveRun, trackProvider, claimDiscussion, CodexRpcRejection, codexRpc: (child: Parameters<typeof codexRpc>[0], notify: Parameters<typeof codexRpc>[1], onRequest: Parameters<typeof codexRpc>[2]) =>
+    trackActiveRun, trackProvider, claimDiscussion, CodexRpcRejection, codexRpc: (
+      child: Parameters<typeof codexRpc>[0], notify: Parameters<typeof codexRpc>[1],
+      onRequest: Parameters<typeof codexRpc>[2], onProgress: Parameters<typeof codexRpc>[3],
+    ) =>
       codexRpc(child, (message: RpcMessage) => {
         elapsed += (message.params as { elapsed?: number })?.elapsed ?? 0;
         if (watchdog && elapsed >= watchdog.expires) watchdog.fail();
@@ -624,7 +721,7 @@ test("board chat keeps a goal streaming across turns and times out only after in
           setImmediate(() => confirmInterrupt?.());
         }
         return result;
-      }, onRequest),
+      }, onRequest, onProgress),
     setTimeout: (callback: () => void, ms: number) => {
       if (ms !== 180_000 && ms !== 600_000) return setTimeout(callback, ms);
       return watchdog = { expires: elapsed + ms, fail: callback, refresh() { this.expires = elapsed + ms; } };

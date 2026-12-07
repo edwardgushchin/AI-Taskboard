@@ -2717,6 +2717,39 @@ try {
     assert.equal(attemptCount(), 2);
     check("A confirmed provider refusal stays failed until one explicit retry succeeds");
 
+    globalThis.draftFixtureLimits({ quota: true, budget: false });
+    const timedOut = cli(["create"], plannedDraft({ title: "Recover a timed-out draft", execution: settings }));
+    const transition = (phase, fields = {}) => cli(["draft-discussion", timedOut.id], {
+      revision: show(timedOut.id).revision, phase, ...fields,
+    });
+    transition("running", { checkpoints: true });
+    const threadId = randomUUID();
+    const clientId = randomUUID();
+    const turnId = randomUUID();
+    cli(["draft-discussion", timedOut.id], {
+      revision: show(timedOut.id).revision,
+      request: { threadId, clientId, model: settings.model, effort: settings.effort },
+      snapshot: { prompt: "Review the saved draft.", files: [], images: [] },
+    });
+    cli(["draft-discussion", timedOut.id], { clientId, turnId });
+    transition("recovering", { reason: "Codex did not respond in time. (tool)" });
+    const timedOutCalls = () => calls.filter(call => call.context.task.id === timedOut.id);
+    await until(() => recoveryCalls.some(call => call.threadId === threadId), "timed-out turn is checked");
+    assert.equal(show(timedOut.id).draftDiscussion.phase, "recovering");
+    assert.equal(timedOutCalls().length, 0);
+    lateAnswers.set(threadId, {
+      id: turnId, status: "interrupted", completedAt: Date.now(), itemsView: "full",
+      items: [{ type: "userMessage", clientId }],
+    });
+    await until(() => show(timedOut.id).draftDiscussion?.timeoutReplay === true, "confirmed timeout retry queued");
+    assert.equal(timedOutCalls().length, 0);
+    globalThis.draftFixtureLimits({ quota: false, budget: false });
+    await waitReady(timedOut.id);
+    assert.equal(timedOutCalls().length, 1);
+    assert.deepEqual(show(timedOut.id).expertTeam, timedOut.expertTeam);
+    assert.deepEqual(timedOutCalls()[0].context.task.expertTeam, timedOut.expertTeam);
+    check("An unknown timed-out draft waits for confirmation and then starts once with its saved plans");
+
     await verifyCrashedDrafts();
 
     if (report.ui) {

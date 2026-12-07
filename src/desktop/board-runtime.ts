@@ -40,8 +40,17 @@ export interface RuntimeEntry {
   writerRetryReason?: "CODEX_THREAD_BUSY" | "CODEX_START_UNCONFIRMED";
   routingRetryAt?: number;
   routingRetryFailure?: string;
-  reviewRetry?: { binding: string; reason: string; notBefore: number; exhausted?: true; manual?: true;
-    reportBinding?: string; pauseRevision?: number };
+  reviewRetry?: {
+    binding: string;
+    reason: string;
+    notBefore: number;
+    exhausted?: true;
+    manual?: true;
+    reportBinding?: string;
+    pauseRevision?: number;
+    providerAttempts?: number;
+    reconcile?: true;
+  };
   earlyLaunch?: { cwd: string };
   manualRetry?: { cwd: string; threadId?: string };
   manualStart?: true;
