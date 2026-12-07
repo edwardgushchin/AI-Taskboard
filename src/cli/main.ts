@@ -149,7 +149,7 @@ function compactTask(task: Task) {
     draftDiscussion, historyLength: task.history.length,
     pendingLimitChat: task.pendingLimitChat,
     activity: taskActivity(task),
-    expertWorkPlanned: Boolean(task.expertTeam?.work?.lead || task.expertStage),
+    expertWorkPlanned: Boolean(task.nextExpertWork?.lead || task.expertTeam?.work?.lead || task.expertStage),
     expertReviewPlanned: Boolean(task.expertTeam?.review?.lead),
     expertPlanPending: task.expertPlanReview ? true : undefined,
     expertPlanMissing: task.expertPlanReview?.missing,
