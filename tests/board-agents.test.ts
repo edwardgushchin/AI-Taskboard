@@ -246,6 +246,13 @@ test("the chat rule includes every block after the introductory paragraph", () =
   assert.equal(projectRuleBlockFromMessage(intro + "\n\n    Keep this code."), "    Keep this code.");
   assert.equal(projectRuleBlockFromMessage(intro + "\n\n"), undefined);
   assert.equal(projectRuleBlockFromMessage(block), undefined);
+  const ruleWithReference = "Правило из сообщения выше действует только в черновиках.\n\n- Получите подтверждение перед публикацией.";
+  assert.equal(projectRuleBlockFromMessage(intro + "\n\n" + ruleWithReference), ruleWithReference);
+  for (const marker of ["> ", "- ", "1. "]) {
+    const rule = marker + "Перед публикацией проверьте CI.";
+    assert.equal(projectRuleBlockFromMessage(intro + "\n\n" + rule), rule);
+    assert.equal(projectRuleBlockFromMessage(intro + "\n\n" + marker + "Правило из сообщения выше."), undefined);
+  }
 });
 
 test("a one-line request contributes only the owner's rule", () => {
@@ -283,6 +290,10 @@ test("a one-line rule needs both explicit wording and a direct request", () => {
     "Сохрани в правила проекта: предыдущее правило.",
     "Запиши в правила проекта: правило из предыдущего сообщения.",
     "Запиши в правила проекта: правило из сообщения выше.",
+    "Запиши в правила проекта:\n\nПравило из сообщения выше.",
+    "Запиши в правила проекта:\r\n\r\n**Правило из сообщения\r\nвыше.**",
+    "Запиши в правила проекта: правило, которое ты предложил выше.",
+    "Формулировка, которую вы указали в последнем сообщении, добавь в правила проекта",
     "Текст из моего ответа ниже, добавь в правила проекта",
     "Сохрани в правила проекта: «формулировка из сообщения № 2».",
     "Текст из моего последнего ответа, добавь в правила проекта",
@@ -292,6 +303,7 @@ test("a one-line rule needs both explicit wording and a direct request", () => {
     "Add to project rules: this rule.",
     "Add to project rules: the rule from the previous message.",
     "Save to project rules: the rule from the message above.",
+    "Save to project rules:\n\nThe rule you suggested above.",
     "The rule from message #2, save to project rules",
     "The wording from your last reply, save to project rules",
     "The same rule, save to project rules",

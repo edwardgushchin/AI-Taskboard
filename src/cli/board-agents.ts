@@ -80,7 +80,7 @@ function normalize(text: string) {
 }
 
 const inlineRuleRequest = /^(?:(?:запиши|сохрани|добавь) в правила проекта|(?:save|add) (?:this )?to (?:the )?project rules)[.!]?$/iu;
-const inlineRuleReferences = [
+const ruleReferences = [
   /^(?:это(?: (?:же )?правило)?|то(?: же)? правило|то же самое|(?:предыдущее|вышеуказанное) правило)$/iu,
   /^(?:(?:это|то) )?(?:правило|текст|формулировка) (?:выше|ниже|из (?:цитаты|вложения|истории чата))$/iu,
   new RegExp(
@@ -90,6 +90,13 @@ const inlineRuleReferences = [
     "iu",
   ),
   /^(?:как (?:выше|в (?:предыдущем|прошлом|последнем) сообщении)|то,? что (?:выше|ниже))$/iu,
+  new RegExp(
+    "^(?:(?:это|то) )?(?:правило|текст|формулировка),? (?:которое|которую|что) " +
+      "(?:(?:я|ты|вы|мы|бот|менеджер|агент) )?(?:(?:выше|ранее|раньше) )?" +
+      "(?:предложил|написал|прив[её]л|указал|сформулировал)[аи]?" +
+      "(?: (?:выше|ниже|ранее|раньше|в (?:предыдущем|прошлом|последнем) сообщении))?$",
+    "iu",
+  ),
   /^(?:(?:this|that|the same)(?: rule)?|the (?:previous|above) rule)$/iu,
   /^(?:(?:this|that|the) )?(?:rule|text|wording) (?:above|below)$/iu,
   new RegExp(
@@ -98,10 +105,15 @@ const inlineRuleReferences = [
       "(?:message|reply|comment|quote|attachment)(?: #[0-9]+)?(?: (?:above|below))?(?: in (?:the|this) chat)?$",
     "iu",
   ),
+  new RegExp(
+    "^(?:(?:this|that|the) )?(?:rule|text|wording) (?:that )?" +
+      "(?:(?:i|you|we|the manager|the agent) )?(?:suggested|wrote|mentioned|proposed)" +
+      "(?: (?:above|below|earlier|before|in the previous message))?$",
+    "iu",
+  ),
 ];
 
-/** Extract the owner's rule without the surrounding request to save it. */
-export function projectRuleBlockFromMessage(message: string) {
+function projectRuleCandidateFromMessage(message: string) {
   const source = normalize(message);
   const [intro] = markdown.parse(source, {});
   if (intro?.type !== "paragraph_open" || !intro.map) return undefined;
@@ -117,10 +129,20 @@ export function projectRuleBlockFromMessage(message: string) {
   if (before === after) return undefined;
   const rule = (before ? line.slice(colon + 1) : line.slice(0, comma)).trim();
   if (/[?？]$/u.test(rule) || !/[\p{L}\p{N}]/u.test(rule)) return undefined;
-  const reference = rule
+  return rule;
+}
+
+/** Extract actual rule text, which must be supplied in the owner's message. */
+export function projectRuleBlockFromMessage(message: string) {
+  const candidate = projectRuleCandidateFromMessage(message);
+  if (candidate === undefined) return undefined;
+  // Markdown containers can wrap a reference without supplying the rule.
+  const content = markdown.parse(candidate, {}).filter(token => token.nesting === 0);
+  const text = content.length === 1 && content[0].type === "inline" ? content[0].content : candidate;
+  const reference = text
     .replace(/^[\s"'«»“”‘’*_\x60]+|[\s"'«»“”‘’*_\x60.!…]+$/gu, "")
     .replace(/\s+/gu, " ");
-  return inlineRuleReferences.some(pattern => pattern.test(reference)) ? undefined : rule;
+  return ruleReferences.some(pattern => pattern.test(reference)) ? undefined : candidate;
 }
 
 function splitRules(text: string): ProjectRule[] {
