@@ -1826,6 +1826,20 @@ test("executor discovery recovers in the linked thread before dispatching a sing
   }
 });
 
+test("the Codex launch includes bundled task-writing instructions", async t => {
+  const { folder, worktree, capture, task, client } = await codexLaunchFixture(t);
+  const run = await startCodexRun(client("ok"), folder, worktree, task);
+  await run.completion;
+
+  const launched = JSON.parse(readFileSync(capture, "utf8"));
+  assert.deepEqual(launched.flags.slice(0, 5), ["app-server", "--disable", "hooks", "--disable", "plugins"]);
+  assert.ok(!launched.flags.some((flag: string) => flag.includes("codex-worklog-codex-worklog")));
+  const started = launched.requests.find((request: { method: string }) => request.method === "thread/start");
+  assert.ok(started);
+  assert.match(started.params.developerInstructions, /Apply Ponytail before the first save of a new brief/);
+  assert.doesNotMatch(started.params.developerInstructions, /humanizer-ru|Codex Worklog/);
+});
+
 test("executor discovery retries a silent request in the saved thread and ignores the late reply", async t => {
   const { folder, worktree, capture, thread, task, client } = await codexLaunchFixture(t);
   const clientId = "queued-discovery";
@@ -1952,7 +1966,8 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
   assert.match(started.params.developerInstructions, /You may mention skills and methods used when relevant to the work/);
   assert.doesNotMatch(started.params.developerInstructions, /Do not announce skill/i);
   assert.match(started.params.developerInstructions, /Internally verify recorded:true and staged:false/);
-  assert.doesNotMatch(started.params.developerInstructions, /Ponytail|humanizer-ru|Codex Worklog/);
+  assert.match(started.params.developerInstructions, /Apply Ponytail before the first save of a new brief/);
+  assert.doesNotMatch(started.params.developerInstructions, /humanizer-ru|Codex Worklog/);
   assert.match(started.params.developerInstructions, /Use built-in web search for relevant public sources/);
   assert.match(started.params.developerInstructions, /github_create_milestone.*github_set_milestone_due.*without a shell `gh auth status` preflight/);
   assert.match(started.params.developerInstructions, /CLI launch array.*\[.+--disable-warning|CLI launch array.*ai-taskboard(?:\.exe)?"/);

@@ -1807,6 +1807,92 @@ test("a board snapshot with auto-review on wakes the manager once per submitted 
   assert.deepEqual(readJson(f.binding), goalBinding);
 });
 
+test("automatic manager review reconciles terminal history against the current submission", { timeout: 180_000 }, async t => {
+  for (const scenario of ["completed without decision", "completed with decision", "failed with overload"] as const) {
+    await t.test(scenario, async t => {
+      const f = fixture(t);
+      f.agentSlots.entries = runtimeEntries;
+      assert.equal((await f.cli(["init"])).ok, true);
+      assert.equal((await f.cli(["settings"], { reviewMode: "manager", autoMode: true })).ok, true);
+      const { data: task } = await f.cli(["create"], plannedDraft({ title: "Review terminal history" }));
+      const plan = await f.cli(["expert-plan", task.id], {
+        phase: "review", revision: task.revision, lead: "independent-reviewer", reason: "Verify the evidence",
+        stages: [{
+          key: "verify", expertId: "independent-reviewer", title: "Verify the evidence",
+          criteria: ["Inspect the evidence"], inputs: [], outputs: ["evidence"], dependsOn: [],
+        }],
+      });
+      assert.equal(plan.ok, true, JSON.stringify(plan));
+      assert.equal((await f.cli(["approve", task.id])).ok, true);
+      assert.equal((await f.cli(["start", task.id])).ok, true);
+      const { data: preview } = await f.cli(["preview", task.id]);
+      const submitted = await f.cli(["submit", task.id], {
+        token: preview.token, noChanges: true, summary: "Saved result", checks: ["Verified the result"],
+      });
+      assert.equal(submitted.ok, true, JSON.stringify(submitted));
+      const { data: board } = await f.cli(["list", "--compact"]);
+      const start = Date.now();
+      const notifications: { type: string; error?: string }[] = [];
+      let starts = 0;
+      const watch = f.schedule(board, async (act, _prompt, _images, _thread, _context, _waiting, _signal, session) => {
+        starts++;
+        if (starts === 1) {
+          session!.acceptTurn!(f.dialogueId, "first-review");
+          if (scenario !== "completed with decision") {
+            throw new CodexResponseTimeout();
+          }
+        }
+        const review = await act("task_review", { id: task.id });
+        assert.equal(review.ok, true, JSON.stringify(review));
+        const stage = {
+          id: task.id, revision: review.data.revision, targetHead: review.data.targetHead, key: "verify",
+        };
+        const running = await act("expert_stage", { ...stage, state: "running" });
+        assert.equal(running.ok, true, JSON.stringify(running));
+        const finished = await act("expert_stage", {
+          ...stage, state: "done", result: "Verified the result.", outputs: { evidence: "Confirmed the result." },
+        });
+        assert.equal(finished.ok, true, JSON.stringify(finished));
+        const decision = await act("task_accept", {
+          id: task.id, revision: review.data.revision, targetHead: review.data.targetHead,
+          evidence: ["Confirmed the result."],
+        });
+        assert.equal(decision.ok, true, JSON.stringify(decision));
+        if (starts === 1) {
+          throw new CodexResponseTimeout();
+        }
+        return { text: "Review approved." };
+      }, notifications);
+      const tick = async (elapsed: number) => {
+        f.setClock(start + elapsed);
+        watch.tick();
+        await watch.done();
+      };
+      await tick(0);
+      assert.equal(starts, 1);
+      if (scenario === "failed with overload") {
+        f.setSavedTurn({
+          status: "failed", items: [],
+          error: { message: "Model is at capacity", codexErrorInfo: "serverOverloaded", retryAfterMs: 750 },
+        }, "first-review");
+        await tick(2_000);
+        await tick(2_749);
+        assert.equal(starts, 1, "Reconciled overload must delay the next turn");
+        await tick(2_750);
+      } else {
+        f.setSavedTurn({ status: "completed", items: [] }, "first-review");
+        await tick(2_000);
+      }
+      assert.equal(f.managerTurnReads.length, 1);
+      assert.equal(starts, scenario === "completed with decision" ? 1 : 2);
+      const reviewed = (await f.cli(["show", task.id])).data;
+      assert.equal(reviewed.status, "done");
+      assert.equal(reviewed.history.filter((event: { action: string }) => event.action === "accept").length, 1);
+      assert.equal(notifications.some(notice => notice.type === "orchestrator-review-error"), false);
+    });
+  }
+});
+
 test("automatic manager review reconciles a timed-out Git submission through RPC", { timeout: 420_000 }, async t => {
   const f = fixture(t);
   f.agentSlots.entries = runtimeEntries;

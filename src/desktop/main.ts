@@ -4765,8 +4765,9 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   const reviewThreadPath = managerReviewId
     ? join(runtimeLocation(project).directory, "manager-review-quota-" + managerReviewId + ".json")
     : undefined;
+  const submittedReview = board.tasks.find(task => task.id === managerReviewId);
   const reviewBinding = managerReviewId
-    ? repairTask?.acceptanceRepair?.targetHead ?? board.tasks?.find(task => task.id === managerReviewId)?.revision
+    ? repairTask?.acceptanceRepair?.targetHead ?? submittedReview?.revision
     : undefined;
   const automaticManagerReview = expectedReviewMode === "manager" && Boolean(reviewThreadPath);
   let keepReviewThread = false;
@@ -5363,10 +5364,24 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             const turn = await inspectTurn(saved.turn, true);
             signal.throwIfAborted();
             if (turn?.status === "completed") {
-              keepReviewThread = false;
-              return { ok: true as const, data: { answer: "", changes, error: undefined } };
+              const current = await callCli<Task>(project, ["show", managerReviewId!]);
+              signal.throwIfAborted();
+              if (!current.ok) return current;
+              const submission = current.data.history.findLastIndex(event => event.action === "submit" && event.to === "review") + 1;
+              if (!submittedReview || submission !== submittedReview.reviewSubmissionSequence ||
+                  current.data.git?.submission?.sha !== submittedReview.reviewSubmitted) {
+                keepReviewThread = false;
+                return cliFailure("REVIEW_MODE_CHANGED", "The manager review submission changed.");
+              }
+              const decided = current.data.history.slice(submission).some(event =>
+                event.action === "accept" || event.action === "request-changes");
+              if (decided || current.data.status !== "review") {
+                keepReviewThread = false;
+                return { ok: true as const, data: { answer: "", changes, error: undefined } };
+              }
             }
-            if (turn?.status !== "interrupted" && !(turn?.status === "failed" && codexOverload(turn.error))) {
+            const overload = turn?.status === "failed" ? codexOverload(turn.error) : undefined;
+            if (turn?.status !== "completed" && turn?.status !== "interrupted" && !overload) {
               if (turn?.status === "failed") {
                 keepReviewThread = false;
                 return cliFailure("CODEX_BOARD_REQUEST_FAILED", turn.error?.message ?? "Codex did not finish the review.");
@@ -5374,8 +5389,13 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
               return cliFailure("MANAGER_REVIEW_UNCONFIRMED", "Codex has not confirmed the manager review turn's completion.");
             }
             providerTurn = undefined;
-            keepReviewThread = false;
             writeJson(reviewThreadPath, { binding: reviewBinding, id: saved.id });
+            if (overload) {
+              return { ok: true as const, data: { answer: "", changes, error: undefined, reviewDeferred: {
+                reason: overload.message, retryAfterMs: overload.retryAfterMs,
+              } } };
+            }
+            keepReviewThread = false;
           }
         }
       } catch (error) {
