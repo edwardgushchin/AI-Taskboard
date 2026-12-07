@@ -138,7 +138,19 @@ export function projectRuleBlockFromMessage(message: string) {
   if (candidate === undefined) return undefined;
   // Markdown containers can wrap a reference without supplying the rule.
   const content = markdown.parse(candidate, {}).filter(token => token.nesting === 0);
-  const text = content.length === 1 && content[0].type === "inline" ? content[0].content : candidate;
+  const [block] = content;
+  let text = candidate;
+  if (content.length === 1 && block.type === "inline" && block.children) {
+    const parts = [];
+    for (const token of block.children) {
+      if (token.type === "softbreak" || token.type === "hardbreak") {
+        parts.push(" ");
+      } else if (token.nesting === 0 && token.type !== "html_inline") {
+        parts.push(token.content);
+      }
+    }
+    text = parts.join("");
+  }
   const reference = text
     .replace(/^[\s"'«»“”‘’*_\x60]+|[\s"'«»“”‘’*_\x60.!…]+$/gu, "")
     .replace(/\s+/gu, " ");
