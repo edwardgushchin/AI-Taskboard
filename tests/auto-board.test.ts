@@ -888,6 +888,37 @@ for (const pause of ["daily budget", "quota pacing"]) {
   });
 }
 
+test("automatic acceptance rechecks the approved target when it returns during a pause", async () => {
+  const f = fixture("reviewer");
+  f.add("T-0001", {
+    status: "review",
+    reviewApproved: true,
+    approvalTarget: "target-a",
+    reviewApprovalTargetHead: "target-a",
+    reviewTargetHead: "target-a",
+  });
+  const [task] = f.board.tasks;
+  f.waitForBudget(true);
+  f.afterReviewRead(() => {
+    task.reviewTargetHead = "target-b";
+    f.afterReviewRead(() => {});
+    // Restore A after review captures B, before the dispatcher reads the board again.
+    queueMicrotask(() => {
+      task.reviewTargetHead = "target-a";
+    });
+  });
+
+  await f.tick();
+  assert.deepEqual(f.accepted, []);
+  await f.tick();
+
+  assert.equal(f.calls.filter(([command]) => command === "review").length, 2);
+  assert.deepEqual(f.accepted, ["T-0001"]);
+  assert.deepEqual(f.reviews, []);
+  assert.deepEqual(f.launches, []);
+  assert.deepEqual(f.notices, []);
+});
+
 test("automatic acceptance retains only attempts for current review snapshots", async () => {
   const f = fixture("reviewer");
   f.add("T-0001", { status: "review", reviewApproved: true });

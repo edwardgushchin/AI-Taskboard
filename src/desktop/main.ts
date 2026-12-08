@@ -2541,8 +2541,8 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
   const queue = autoBoardState(watch);
   if (queue.running) return;
   const turnsPaused = (settings: BoardSettings) => quotaWait || boardBudgetFailure(project, settings);
-  const integrationKey = (task: Board["tasks"][number], settings: BoardSettings) =>
-    JSON.stringify([task.id, task.revision, taskReviewModeVersion(task, settings), task.reviewApprovalTargetHead, task.reviewTargetHead]);
+  const integrationKey = (task: Board["tasks"][number], settings: BoardSettings, targetHead = task.reviewTargetHead) =>
+    JSON.stringify([task.id, task.revision, taskReviewModeVersion(task, settings), task.reviewApprovalTargetHead, targetHead]);
   const canIntegrate = (task: Board["tasks"][number], settings: BoardSettings, paused: boolean) =>
     task.status === "review" && taskReviewMode(task, settings) === "reviewer" &&
     !task.expertPlanPending && !task.acceptanceRepair && !task.acceptanceWaitUnchanged && task.reviewApproved &&
@@ -2753,7 +2753,11 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
             if (review.data.reviewSkillActionIssue) continue;
             if (turnsPaused(board.settings) || quotaPlanPaused()) {
               queue.integrations.delete(attempt);
-              queue.pausedReviews.set(task.id, attempt);
+              queue.pausedReviews.set(task.id, integrationKey(task, board.settings, review.data.targetHead));
+              if (review.data.targetHead !== task.reviewTargetHead) {
+                // The target can move again between CLI reads. Retry on the next pass.
+                deferredIntegrations.add(task.id);
+              }
               continue;
             }
             if (!task.expertReviewPlanned) { queue.integrations.delete(attempt); return; }
