@@ -972,8 +972,20 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     return;
   }
   if (process.argv.includes("--auto-only")) {
-    await evaluate(`window.taskboard.command = async (action, id, input) => {
+    await evaluate(`
+    const queueWrites = [];
+    window.taskboard.command = async (action, id, input) => {
       if (action === 'settings') { Object.assign(fixture.board.settings, input); push(); return {ok:true,data:fixture.board.settings}; }
+      if (action === 'auto-queue-pause') {
+        queueWrites.push(input);
+        const queue = fixture.board.settings.autoQueue;
+        if (input.project !== fixture.project || input.revision !== (queue?.revision ?? 0)) {
+          return {ok:false,error:{code:'REVISION_CONFLICT',message:'Queue changed'}};
+        }
+        fixture.board.settings.autoQueue = {...queue,revision:input.revision + 1,paused:input.paused};
+        push();
+        return {ok:true,data:fixture.board.settings.autoQueue};
+      }
       if (action === 'show') return {ok:true,data:{...fixture.board.tasks.find(task => task.id === id), criteria:[]}};
       if (action === 'update') { Object.assign(fixture.board.tasks.find(task => task.id === id), input); push(); return {ok:true,data:fixture.board.tasks.find(task => task.id === id)}; }
       throw new Error('Unexpected action: ' + action);
@@ -983,6 +995,15 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     await check("byId('auto-mode-panel').matches(':popover-open')", "auto mode panel is open");
     await click('#auto-mode-switch');
     await check(`byId('status-auto-mode').dataset.enabled === 'true' && fixture.board.settings.autoMode === true`, "the toggle persists the enabled setting through the board command");
+    await click('#auto-queue-pause-switch');
+    await check(`byId('auto-queue-pause-switch').checked && byId('status-auto-mode').querySelector('.codicon-debug-pause') &&
+      byId('status-auto-mode').title === t('autoMode.queuePaused') && fixture.board.settings.autoMode &&
+      queueWrites[0].project === fixture.project && queueWrites[0].revision === 0 && queueWrites[0].paused`,
+    "pausing the selected queue shows a pause and keeps automatic mode enabled");
+    await click('#auto-queue-pause-switch');
+    await check(`!byId('auto-queue-pause-switch').checked && byId('status-auto-mode').querySelector('.codicon-sync') &&
+      queueWrites[1].revision === 1 && queueWrites[1].paused === false`,
+    "resuming uses the updated revision and restores the running glyph");
     await capture('auto-mode-on.png');
     await evaluate(`push(); void 0`);
     await check(`byId('status-auto-mode').dataset.enabled === 'true'`, "a restored board snapshot retains the mode");
@@ -991,6 +1012,20 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     }
     await click('#auto-mode-switch');
     await check("byId('status-auto-mode').dataset.enabled === 'false'", "the toggle turns automatic mode off");
+    await evaluate(`
+      const firstProject = fixture.project;
+      const firstSettings = fixture.board.settings;
+      const secondSettings = {...firstSettings, autoQueue:{revision:4,paused:true}};
+      fixture.project = 'another-board'; fixture.board.settings = secondSettings; push(); void 0;
+    `);
+    await check(`byId('auto-queue-pause-switch').checked &&
+      Boolean(byId('status-auto-mode').querySelector('.codicon-debug-pause'))`, "switching boards shows that board's saved pause even with auto mode off");
+    await click('#status-auto-mode');
+    await click('#auto-queue-pause-switch');
+    await check(`queueWrites[2].project === 'another-board' && queueWrites[2].revision === 4 &&
+      fixture.board.settings.autoQueue.paused === false && firstSettings.autoQueue.revision === 2`,
+    "resuming the second board edits only its queue");
+    await evaluate(`fixture.project = firstProject; fixture.board.settings = firstSettings; push(); void 0`);
     await evaluate("byId('auto-mode-panel').hidePopover()");
     await evaluate(`fixture.board.tasks[1].unfinishedDependencies = ['T-0001']; push(); void 0`);
     await check(`lane('ready').contains(findCard('T-0002')) && findCard('T-0002').querySelector('.task-dependency-message').textContent.includes('T-0001')`, "dependency waiting retains the ready column and explanation");
