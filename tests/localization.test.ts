@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { createContext, runInContext } from "node:vm";
 import localization from "../src/desktop/localization.cjs";
 import { responseLanguageInstructions } from "../src/desktop/board-agent-hooks.ts";
 
@@ -64,11 +65,59 @@ test("plural categories and numbers follow the selected locale", () => {
   }
 });
 
+test("numeric messages reuse lazy Intl formatters only for shipped languages", () => {
+  const context = createContext({});
+  runInContext(`
+    globalThis.allocations = [];
+    for (const name of ["PluralRules", "NumberFormat"]) {
+      Intl[name] = class extends Intl[name] {
+        constructor(locale) { super(locale); allocations.push(name + ":" + locale); }
+      };
+    }
+  `, context);
+  runInContext(readFileSync(new URL("../src/desktop/localization.cjs", import.meta.url), "utf8"), context);
+  const api = context.taskboardLocalization;
+  const messages = { label: "{value}", items: { one: "{count} item", other: "{count} items" } };
+  const install = (locale: string) => api.install({ locale, preference: locale, english: messages, messages });
+  install("en");
+  assert.equal(api.text("label", { value: "ready" }), "ready");
+  assert.deepEqual([...context.allocations], []);
+  assert.equal(api.text("label", { value: 3 }), "3");
+  assert.deepEqual([...context.allocations], ["NumberFormat:en"]);
+  for (const locale of ["en", "fr", "en"]) {
+    install(locale);
+    for (const count of [1, 2, 1000]) api.text("items", { count });
+  }
+  assert.deepEqual([...context.allocations], ["NumberFormat:en", "PluralRules:en", "PluralRules:fr", "NumberFormat:fr"]);
+  for (let i = 0; i < 2; i++) assert.equal(api.text("label", { value: 2 }, "en-GB"), "2");
+  assert.deepEqual([...context.allocations].slice(-2), ["NumberFormat:en-GB", "NumberFormat:en-GB"]);
+});
+
 test("application errors preserve substituted user values and external diagnostics", () => {
   localization.select("de");
   assert.notEqual(localization.errorText("Choose an available language."), "Choose an available language.");
   assert.equal(localization.errorText("external log: user title Русский 日本語"), "external log: user title Русский 日本語");
   localization.select("en");
+});
+
+test("error matching reuses the installed catalog and preserves first-match order", () => {
+  const context = createContext({});
+  runInContext("globalThis.compiles = 0; globalThis.RegExp = class extends RegExp {" +
+    "constructor(...args) { super(...args); globalThis.compiles++; }};", context);
+  runInContext(readFileSync(new URL("../src/desktop/localization.cjs", import.meta.url), "utf8"), context);
+  const api = context.taskboardLocalization;
+  const english = { "errors.first": "A.", "errors.pattern": "{p1}.", "errors.last": "B." };
+  const messages = { "errors.first": "First", "errors.pattern": "Value {p1}", "errors.last": "Last" };
+  api.install({ locale: "de", preference: "de", english, messages });
+  assert.equal(api.errorText("A."), "First");
+  assert.equal(api.errorText("B."), "Value B");
+  assert.equal(api.errorText("A\nB."), "Value A\nB");
+  const compiled = context.compiles;
+  for (let i = 0; i < 100; i++) assert.equal(api.errorText("external " + i), "external " + i);
+  assert.equal(context.compiles, compiled);
+  api.install({ locale: "de", preference: "de", english: { "errors.last": "New" }, messages });
+  assert.equal(api.errorText("A."), "A.");
+  assert.equal(api.errorText("New"), "Last");
 });
 
 test("new and continued instruction builds use current language and defer to explicit user requests", () => {

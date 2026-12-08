@@ -201,7 +201,7 @@ async function launch(electron, label, endpoint, key, manager) {
     executablePath: require("electron"),
     cwd: appRoot,
     args: [appRoot, "--user-data-dir=" + profile, "--force-device-scale-factor=1"],
-    env: { ...process.env, APPDATA: appData, CODEX_HOME: codex },
+    env: { ...process.env, APPDATA: appData, CODEX_HOME: codex, TASKBOARD_CHECK_WINDOW_MODE: "hidden" },
     chromiumSandbox: true,
   });
   const client = { app, profile, label, key };

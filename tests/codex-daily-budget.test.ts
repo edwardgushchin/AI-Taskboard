@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { emptyTokenCounts } from "../src/cli/token-usage.ts";
 import { BoardCodexUsage, codexDailyBudget, recordCodexDailyUsage } from "../src/desktop/codex-daily-budget.ts";
@@ -382,6 +384,40 @@ test("restoring a legacy queue upgrades a matching gross charge exactly once", t
   deliver({});
   deliver(breakdown);
   assert.equal(codexDailyBudget(project, 2000, completedAt).remaining, 1470);
+});
+
+test("budget usage is available while its delivered journal awaits removal", async t => {
+  const directory = mkdtempSync(join(tmpdir(), "codex-budget-cleanup-"));
+  const project = join(directory, "board");
+  const profile = join(directory, "profile");
+  const pending = join(profile, "pending-token-usage");
+  mkdirSync(join(project, ".tasks"), { recursive: true });
+  const unlink = fs.unlinkSync;
+  let removals = 0;
+  const mock = t.mock.method(fs, "unlinkSync", (path: string) => {
+    if (path.startsWith(pending) && path.endsWith(".json") && ++removals === 1) {
+      throw Object.assign(new Error("Temporary removal failure"), { code: "EBUSY" });
+    }
+    unlink(path);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  let notifications = 0;
+  const queue = new TokenUsageQueue(profile, [10], () => notifications++);
+  const now = Date.now();
+  queue.enqueueBudget(project, "manager", report("turn", now, 100));
+  assert.equal(queue.hasPendingBudget(project, now - 1, now), false);
+  assert.equal(codexDailyBudget(project, 200, now).spent, 100);
+  assert.equal(notifications, 1);
+  assert.equal(readdirSync(pending).length, 1);
+  await wait(50);
+  assert.equal(removals, 2);
+  assert.equal(notifications, 1);
+  assert.deepEqual(readdirSync(pending), []);
 });
 
 test("restart replays a budget report after a temporary storage failure", t => {

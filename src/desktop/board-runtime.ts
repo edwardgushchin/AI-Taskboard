@@ -7,7 +7,7 @@ import type { BoardLocation } from "../cli/storage.ts";
 import type { AgentLimits, RunActivity, Task } from "../cli/model.ts";
 import type { PendingLimitChange } from "../cli/settings-notices.ts";
 import type { BoardActivity } from "./codex-chat.ts";
-import { rolloutStamp } from "./codex-queued-turn.ts";
+import { lastTurnUnconfirmed, rolloutStamp } from "./codex-queued-turn.ts";
 import type { RolloutEvidence, TurnReference } from "./codex-queued-turn.ts";
 
 const context = new AsyncLocalStorage<string>();
@@ -29,20 +29,39 @@ export interface RuntimeEntry {
   turnRequest?: TurnReference;
   turnDispatched?: boolean;
   confirmPreviousTurn?: true;
-  turnRecovery?: { attempts: number; notBefore: number; reason?: string; rollout?: RolloutEvidence };
+  automaticContinuation?: true;
+  turnRecovery?: { attempts: number; notBefore: number; reason?: string; rollout?: RolloutEvidence; writerBusy?: true; legacyCrashChecked?: true };
+  recoveryPlan?: { refusal?: { revision: number; reason: string } };
   stoppedTurn?: true;
+  stoppedTurnConfirmed?: true;
   restart?: { threadId: string; cwd: string };
+  resumeOnReopen?: true;
+  writerRetryAt?: number;
+  writerRetryReason?: "CODEX_THREAD_BUSY" | "CODEX_START_UNCONFIRMED";
   routingRetryAt?: number;
   routingRetryFailure?: string;
-  reviewRetry?: { binding: string; reason: string; notBefore: number; exhausted?: true; manual?: true; reportBinding?: string };
+  reviewRetry?: {
+    binding: string;
+    reason: string;
+    notBefore: number;
+    exhausted?: true;
+    manual?: true;
+    reportBinding?: string;
+    pauseRevision?: number;
+    providerAttempts?: number;
+    reconcile?: true;
+  };
   earlyLaunch?: { cwd: string };
   manualRetry?: { cwd: string; threadId?: string };
+  manualStart?: true;
   writeProbeRetry?: {
     cwd: string;
     fullAccess: boolean;
     windowsSandbox?: "mxc" | "elevated";
     threadId?: string;
     notBefore: number;
+    firstTimeout?: string;
+    providerDiscovery?: unknown;
     failure?: string;
     unconfirmedTurn?: true;
   };
@@ -51,6 +70,7 @@ export interface RuntimeEntry {
   quotaPaused?: boolean;
   budgetPaused?: true;
   reviewReturn?: true;
+  reviewReturnFailure?: { reason: string; condition: string; retryExecutor?: true; providerDiscovery?: unknown };
   newThread?: "user" | "manager";
   queuedMessageId?: string;
   steeringMessageId?: string;
@@ -67,6 +87,12 @@ export interface RuntimeEntry {
   startedAt?: number;
   releasedAt?: number;
 }
+
+export type ExecutorFollowUp = Pick<RuntimeEntry, "continuation" | "automaticContinuation"> & {
+  binding: { revision: number; restart: NonNullable<RuntimeEntry["restart"]> };
+  unconfirmedReason?: string;
+};
+export type ExecutorRequeueReason = boolean | "quota" | "budget" | "reopen";
 
 function alive(pid: number) {
   try { process.kill(pid, 0); return true; }
@@ -112,21 +138,34 @@ function liveEntries(entries: RuntimeEntry[]) {
   });
   const retained = new Set(live);
   for (const entry of entries) {
-    if (!retained.has(entry)) queueRestart(live, entry);
+    if (!retained.has(entry)) queueRestart(live, entry, "reopen");
   }
   return live;
 }
 
-function queueRestart(entries: RuntimeEntry[], slot: RuntimeEntry, limit?: "quota" | "budget",
-  budgetPaused = false, turnSettled = false) {
-  const { task, revision, restart, continuation, newThread } = slot;
-  if (slot.kind !== "slot" || !task || revision === undefined || (!restart && !limit)) return;
+function queueRestart(entries: RuntimeEntry[], slot: RuntimeEntry, reason?: "quota" | "budget" | "reopen",
+  budgetPaused = false, turnSettled = false, followUp?: ExecutorFollowUp) {
+  const { task, continuation, newThread, automaticContinuation } = slot;
+  const revision = followUp?.binding.revision ?? slot.revision;
+  const restart = followUp?.binding.restart ?? slot.restart;
+  if (slot.kind !== "slot" || !task || revision === undefined || (!restart && !reason)) return;
+  const limit = reason === "reopen" ? undefined : reason;
   let queue = entries.find(entry => entry.kind === "queue" && entry.task === task);
   if (queue?.stoppedTurn) return;
+  if (queue && followUp) {
+    if (reason === "reopen" && slot.role === "executor") queue.resumeOnReopen = true;
+    return;
+  }
   if (!queue) {
-    queue = { id: slot.id, kind: "queue", owner: 0, task, revision, restart, continuation, newThread };
+    if (!restart && !limit) return;
+    queue = {
+      id: slot.id, kind: "queue", owner: 0, task, revision, restart, newThread,
+      continuation: followUp?.continuation ?? continuation,
+      automaticContinuation: followUp?.automaticContinuation ?? automaticContinuation,
+    };
     entries.push(queue);
   }
+  if (reason === "reopen" && slot.role === "executor") queue.resumeOnReopen = true;
   if (limit) {
     queue.quotaPaused = limit === "quota" || undefined;
     if (budgetPaused) queue.budgetPaused = true;
@@ -149,10 +188,15 @@ function queueRestart(entries: RuntimeEntry[], slot: RuntimeEntry, limit?: "quot
     queue.turnDispatched = true;
     queue.confirmPreviousTurn = true;
   }
+  if (followUp?.unconfirmedReason) {
+    queue.confirmPreviousTurn = true;
+    queue.turnRecovery ??= { attempts: 0, notBefore: 0, reason: followUp.unconfirmedReason };
+  }
 }
 
 export function rememberExecutor(project: string, task: QueuedTask, cwd: string,
-  continuation: RuntimeEntry["continuation"], newThread?: RuntimeEntry["newThread"]) {
+  continuation: RuntimeEntry["continuation"], newThread?: RuntimeEntry["newThread"],
+  automaticContinuation?: RuntimeEntry["automaticContinuation"]) {
   runtimeTransaction(project, entries => {
     const slot = entries.find(entry => entry.id === context.getStore() && entry.kind === "slot" && entry.task === task.id);
     if (slot && !slot.launchStopped && task.status === "in_progress") {
@@ -164,6 +208,7 @@ export function rememberExecutor(project: string, task: QueuedTask, cwd: string,
         delete slot.restart;
       }
       slot.continuation = continuation;
+      slot.automaticContinuation = automaticContinuation;
       if (!newThread) {
         const queued = entries.find(entry => entry.kind === "queue" && entry.task === task.id);
         if (queued) {
@@ -174,7 +219,7 @@ export function rememberExecutor(project: string, task: QueuedTask, cwd: string,
   });
 }
 
-export function forgetExecutor(project: string, task: string, preserveTurnRequest = false) {
+export function forgetExecutor(project: string, task: string, preserveTurnRequest = false, stopContinuation = false) {
   return runtimeTransaction(project, entries => {
     if (preserveTurnRequest && entries.some(entry => entry.kind === "slot" && entry.task === task && entry.owner !== process.pid)) {
       throw new TaskboardError("CHAT_BUSY", "Another process owns this task's executor slot.");
@@ -184,7 +229,9 @@ export function forgetExecutor(project: string, task: string, preserveTurnReques
       if (entry.kind !== "slot" || entry.task !== task) continue;
       turnRequest ??= entry.turnRequest;
       entry.launchStopped = true;
-      delete entry.turnRequest;
+      // An active turn can resume its own card after blocking it. Keep the
+      // request identity for reconciliation, without keeping a restart binding.
+      if (preserveTurnRequest) delete entry.turnRequest;
       delete entry.restart;
       delete entry.revision;
       delete entry.newThread;
@@ -197,8 +244,11 @@ export function forgetExecutor(project: string, task: string, preserveTurnReques
       }
     }
     if (index >= 0) entries.splice(index, 1);
-    if (preserveTurnRequest && turnRequest) {
-      entries.push({ id: "queue:" + task, kind: "queue", owner: 0, task, stoppedTurn: true, turnRequest });
+    if (preserveTurnRequest && (turnRequest || stopContinuation)) {
+      entries.push({
+        id: "queue:" + task, kind: "queue", owner: 0, task, stoppedTurn: true, turnRequest,
+        stoppedTurnConfirmed: queued?.stoppedTurnConfirmed,
+      });
       return turnRequest;
     }
   });
@@ -215,7 +265,8 @@ export function rememberExecutorTurn(project: string, task: string, turnRequest:
   });
 }
 
-export function queueEarlyExecutor(project: string, task: QueuedTask, slotId: string, cwd: string) {
+export function queueEarlyExecutor(project: string, task: QueuedTask, slotId: string, cwd: string,
+  origin: Pick<RuntimeEntry, "automaticContinuation" | "manualStart">) {
   runtimeTransaction(project, entries => {
     const slot = entries.find(entry => entry.id === slotId && entry.kind === "slot" &&
       entry.role === "executor" && entry.task === task.id);
@@ -223,7 +274,7 @@ export function queueEarlyExecutor(project: string, task: QueuedTask, slotId: st
       throw new TaskboardError("CHAT_BUSY", "This executor no longer owns the launch.");
     }
     entries.push({ id: "queue:" + task.id, kind: "queue", owner: 0, task: task.id,
-      revision: task.revision, earlyLaunch: { cwd } });
+      revision: task.revision, earlyLaunch: { cwd }, ...origin });
   });
 }
 
@@ -242,11 +293,29 @@ export function runtimeTransaction<T>(project: string, action: (entries: Runtime
 
 export function runtimeEntries(project: string) {
   // Atomic replacement gives readers a complete snapshot without waiting for writers.
-  return liveEntries(readEntries(join(runtimeLocation(project).directory, "runtime.json")));
+  try {
+    const local = join(project, ".tasks");
+    const snapshot = join(local, "runtime.json");
+    if (exists(snapshot)) {
+      // An open board can temporarily lose its index while its runtime is intact.
+      // Read the local snapshot without rediscovering Git from the caller's thread.
+      directory(local);
+      return liveEntries(readEntries(snapshot));
+    }
+    return liveEntries(readEntries(join(runtimeLocation(project).directory, "runtime.json")));
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR" || code === "EACCES" || code === "EPERM") return [];
+    throw error;
+  }
 }
 
 export type DeferredExecutor = Pick<RuntimeEntry,
-  "continuation" | "quotaPaused" | "newThread" | "reviewReturn" | "earlyLaunch" | "restart" | "manualRetry"> & { revision: number };
+  "continuation" | "quotaPaused" | "newThread" | "reviewReturn" | "earlyLaunch" | "restart" | "manualRetry" | "manualStart"> & { revision: number };
+
+export function isManualExecutorRequest(entry: RuntimeEntry) {
+  return Boolean(entry.manualStart || entry.manualRetry);
+}
 
 type QueuedTask = Pick<Task, "id" | "revision" | "status" | "codexThreadId" | "reviewReturn">;
 
@@ -272,6 +341,39 @@ export function matchesQueuedExecutor(entry: RuntimeEntry, task: QueuedTask) {
   }
   return entry.revision === task.revision || (entry.linkedThread?.revision === task.revision &&
     entry.linkedThread.codexThreadId === task.codexThreadId);
+}
+
+export function markQueuedExecutorManual(project: string, task: QueuedTask, requestId: string) {
+  return runtimeTransaction(project, entries => {
+    const queued = entries.find(entry => entry.id === requestId && matchesQueuedExecutor(entry, task));
+    if (!queued) return false;
+    if (isManualExecutorRequest(queued)) return true;
+    if (entries.some(entry => entry.kind !== "queue" && taskWriterId(entry.task) === task.id)) return false;
+    queued.manualStart = true;
+    return true;
+  });
+}
+
+export function queueMissingExecutorContinuations(project: string, tasks: readonly Task[]) {
+  return runtimeTransaction(project, entries => {
+    const occupied = new Set(entries.map(entry => taskWriterId(entry.task)));
+    let changed = false;
+    for (const task of tasks) {
+      const cwd = task.git?.worktree ?? task.workingDirectory;
+      if (occupied.has(task.id) || task.status !== "in_progress" || !task.codexThreadId || !cwd ||
+          task.schedule || task.expertPlanReview || task.expertLaunchRequested ||
+          task.discussionReturn !== undefined || task.acceptanceRepair) continue;
+      // The exact request may have been lost by an older version. Query the saved chat before dispatch.
+      entries.push({
+        id: randomUUID(), owner: 0, kind: "queue", task: task.id, revision: task.revision,
+        restart: { cwd, threadId: task.codexThreadId }, confirmPreviousTurn: true,
+        automaticContinuation: true, continuation: { afterDisconnect: true },
+        turnRecovery: { attempts: 0, notBefore: 0 },
+      });
+      changed = true;
+    }
+    return changed;
+  }, 0);
 }
 
 export function queueWriteProbeRetry(project: string, slotId: string, task: QueuedTask,
@@ -306,6 +408,28 @@ export function queueExecutorRoutingRetry(project: string, slotId: string, task:
   });
 }
 
+export function queueExecutorWriterRetry(project: string, slotId: string, task: QueuedTask,
+  reason: NonNullable<RuntimeEntry["writerRetryReason"]>, now = Date.now()) {
+  return runtimeTransaction(project, entries => {
+    const slot = entries.find(entry => entry.id === slotId && entry.kind === "slot" && entry.owner === process.pid &&
+      entry.task === task.id && entry.revision === task.revision && !entry.launchStopped);
+    if (!slot?.restart || slot.restart.threadId !== task.codexThreadId || slot.turnRequest) return false;
+    let pending = entries.find(entry => entry.kind === "queue" && entry.task === task.id);
+    if (pending && (!matchesQueuedExecutor(pending, task) || pending.newThread || pending.confirmPreviousTurn ||
+        pending.turnRequest && pending.turnDispatched !== false)) return false;
+    if (!pending) {
+      pending = { id: "queue:" + task.id, kind: "queue", owner: 0, task: task.id, revision: task.revision,
+        continuation: slot.continuation };
+      entries.push(pending);
+    }
+    pending.restart ??= slot.restart;
+    pending.automaticContinuation ??= slot.automaticContinuation;
+    pending.writerRetryAt = now + (pending.writerRetryAt === undefined ? 15_000 : 60_000);
+    pending.writerRetryReason = reason;
+    return true;
+  });
+}
+
 export function exhaustExecutorRoutingRetry(project: string, slotId: string, task: string, reason: string) {
   return runtimeTransaction(project, entries => {
     const slot = entries.find(entry => entry.id === slotId && entry.task === task && entry.kind === "slot");
@@ -318,7 +442,7 @@ export function exhaustExecutorRoutingRetry(project: string, slotId: string, tas
 }
 
 export function recordWriteProbeRetryFailure(project: string, slotId: string, task: QueuedTask, failure: string,
-  outcome?: { rejectedClientId: string } | { unconfirmedTurn: true }) {
+  outcome?: { rejectedClientId: string } | { unconfirmedTurn: true }, providerDiscovery?: unknown) {
   return runtimeTransaction(project, entries => {
     const slot = entries.find(entry => entry.id === slotId && entry.task === task.id && entry.kind === "slot");
     const queued = entries.find(entry => matchesQueuedExecutor(entry, task));
@@ -332,6 +456,7 @@ export function recordWriteProbeRetryFailure(project: string, slotId: string, ta
       queued.writeProbeRetry.unconfirmedTurn = true;
     }
     queued.writeProbeRetry.failure = failure;
+    if (providerDiscovery !== undefined) queued.writeProbeRetry.providerDiscovery = providerDiscovery;
     return true;
   });
 }
@@ -387,10 +512,34 @@ export function recordQueuedTurn(project: string, task: string, clientId: string
   });
 }
 
+export function recordReviewReturnFailure(project: string, task: QueuedTask,
+  failure: NonNullable<RuntimeEntry["reviewReturnFailure"]>, rejectedSlot?: string) {
+  return runtimeTransaction(project, entries => {
+    const queue = entries.find(entry => entry.reviewReturn && matchesQueuedExecutor(entry, task));
+    if (!queue) return false;
+    if (queue.turnDispatched) {
+      const slot = entries.find(entry => entry.id === rejectedSlot && entry.task === task.id && !entry.launchStopped);
+      if (!slot?.turnRequest || !queue.turnRequest || slot.turnRequest.clientId !== queue.turnRequest.clientId ||
+          queue.turnRequest.turnId) return false;
+      delete slot.turnRequest;
+      delete queue.turnRequest;
+      delete queue.turnDispatched;
+    }
+    if (queue.confirmPreviousTurn) return false;
+    queue.reviewReturnFailure ??= failure;
+    return true;
+  });
+}
+
 const recoveryDelays = [15_000, 60_000, 300_000];
 
+function waitingForWriter(entry: RuntimeEntry) {
+  return entry.turnRecovery?.writerBusy || Boolean(entry.turnRequest && entry.turnRecovery?.reason ===
+    "thread " + entry.turnRequest.threadId + " already has an active writer");
+}
+
 export function turnRecoveryExhausted(entry: RuntimeEntry) {
-  return (entry.turnRecovery?.attempts ?? 0) > recoveryDelays.length;
+  return (entry.turnRecovery?.attempts ?? 0) > recoveryDelays.length && !waitingForWriter(entry);
 }
 
 function rolloutChanged(evidence: RolloutEvidence | undefined) {
@@ -404,8 +553,25 @@ function rolloutChanged(evidence: RolloutEvidence | undefined) {
 }
 
 export function turnRecoveryDue(entry: RuntimeEntry, now: number) {
-  return !entry.turnRecovery || (!turnRecoveryExhausted(entry) && entry.turnRecovery.notBefore <= now) ||
-    rolloutChanged(entry.turnRecovery.rollout);
+  if (!entry.turnRecovery) return true;
+  if (legacyRecoveryPlanRefusal(entry)) return true;
+  if (waitingForWriter(entry)) return entry.turnRecovery.notBefore <= now;
+  if (needsLegacyCrashCheck(entry)) return entry.turnRecovery.notBefore <= now;
+  return (!turnRecoveryExhausted(entry) && entry.turnRecovery.notBefore <= now) || rolloutChanged(entry.turnRecovery.rollout);
+}
+
+function needsLegacyCrashCheck(entry: RuntimeEntry) {
+  return entry.automaticContinuation && entry.restart && entry.confirmPreviousTurn && !entry.turnRequest &&
+    !entry.reviewReturn && !entry.writeProbeRetry && entry.routingRetryAt === undefined &&
+    entry.turnRecovery?.reason === lastTurnUnconfirmed && !entry.turnRecovery.legacyCrashChecked;
+}
+
+export function legacyRecoveryPlanRefusal(entry: RuntimeEntry) {
+  // Older dispatchers stored the complete CLI refusal as a history error.
+  return Boolean(entry.restart && entry.turnRequest?.clientId && entry.turnRequest.threadId === entry.restart.threadId &&
+    (entry.confirmPreviousTurn || entry.turnDispatched) && entry.turnRecovery?.attempts && !entry.turnRecovery.writerBusy &&
+    (entry.turnRecovery.reason === "EXPERT_PLAN_REQUIRED: Assign a responsible specialization for work before launching " + entry.task + "." ||
+      entry.turnRecovery.reason === "EXPERT_PLAN_REQUIRED: Assign a responsible specialization for review before launching " + entry.task + "."));
 }
 
 function recoveryEntry(entries: RuntimeEntry[], slotId: string | undefined, task: QueuedTask, reference?: TurnReference) {
@@ -423,33 +589,61 @@ export function beginTurnRecovery(project: string, slotId: string | undefined, t
     const entry = recoveryEntry(entries, slotId, task, reference);
     if (!entry || (!manual && !turnRecoveryDue(entry, now))) return false;
     const previous = entry.turnRecovery;
-    const attempts = rolloutChanged(previous?.rollout) ? 1 :
+    const legacyPlanRefusal = legacyRecoveryPlanRefusal(entry);
+    const attempts = legacyPlanRefusal || (!waitingForWriter(entry) && rolloutChanged(previous?.rollout)) ? 1 :
       Math.min((previous?.attempts ?? 0) + 1, recoveryDelays.length + 1);
-    entry.turnRecovery = { ...previous, attempts, notBefore: now + (recoveryDelays[attempts - 1] ?? 0) };
+    const delay = recoveryDelays[Math.min(attempts, recoveryDelays.length) - 1];
+    entry.turnRecovery = { ...previous, attempts, notBefore: now + delay,
+      ...(needsLegacyCrashCheck(entry) ? { legacyCrashChecked: true } : {}) };
+    if (legacyPlanRefusal) {
+      entry.recoveryPlan ??= {};
+      delete entry.turnRecovery.reason;
+    }
     return true;
   });
 }
 
 export function recordTurnRecoveryFailure(project: string, slotId: string | undefined, task: QueuedTask,
-  reference: TurnReference | undefined, reason: string, rollout?: RolloutEvidence) {
+  reference: TurnReference | undefined, reason: string, rollout?: RolloutEvidence, writerBusy = false) {
   return runtimeTransaction(project, entries => {
     const entry = recoveryEntry(entries, slotId, task, reference);
-    if (!entry?.turnRecovery) return false;
+    if (!entry) return false;
+    if (entry.reviewReturn) entry.turnRecovery ??= { attempts: 0, notBefore: 0 };
+    if (!entry.turnRecovery) return false;
     entry.turnRecovery.reason = reason;
+    entry.turnRecovery.writerBusy = writerBusy ? true : undefined;
     if (rollout) entry.turnRecovery.rollout = rollout;
     return true;
   });
 }
 
-export function settleCrashedExecutorTurn(project: string, slotId: string | undefined, task: QueuedTask,
-  reference: TurnReference) {
+export function waitForRecoveryPlan(project: string, slotId: string | undefined, task: QueuedTask, reference: TurnReference, reason: string) {
   return runtimeTransaction(project, entries => {
     const entry = recoveryEntry(entries, slotId, task, reference);
-    if (!entry?.restart || entry.restart.threadId !== reference.threadId || !reference.turnId) return false;
+    if (!entry?.restart) return false;
+    entry.recoveryPlan = { refusal: { revision: task.revision, reason } };
+    delete entry.turnRecovery;
+    return true;
+  });
+}
+
+export function settleCrashedExecutorTurn(project: string, slotId: string | undefined, task: QueuedTask,
+  reference: TurnReference | undefined, withoutExecution = false) {
+  // The caller has verified the turn in Codex, possibly using only the saved client ID.
+  return runtimeTransaction(project, entries => {
+    const entry = recoveryEntry(entries, slotId, task, reference);
+    if (!entry) return false;
+    if (withoutExecution) {
+      if (!entry.reviewReturn || !reference || reference.threadId !== task.codexThreadId) return false;
+      if (entry.writeProbeRetry) delete entry.writeProbeRetry.failure;
+    } else if (!entry.restart || (reference
+      ? entry.restart.threadId !== reference.threadId
+      : !entry.automaticContinuation)) return false;
     delete entry.turnRequest;
     delete entry.turnDispatched;
     delete entry.confirmPreviousTurn;
     delete entry.turnRecovery;
+    delete entry.recoveryPlan;
     return true;
   });
 }
@@ -485,18 +679,19 @@ export function registerRuntime(project: string, value: Omit<RuntimeEntry, "id" 
     return true;
   });
   if (!accepted) return;
-  const release = (restart: boolean | "quota" | "budget" = false, budgetPaused = false, turnSettled = false) => runtimeTransaction(project, entries => {
+  const release = (restart: ExecutorRequeueReason = false, budgetPaused = false, turnSettled = false,
+    followUp?: ExecutorFollowUp) => runtimeTransaction(project, entries => {
     const index = entries.findIndex(entry => entry.id === id);
     if (index >= 0) {
       const [entry] = entries.splice(index, 1);
-      if (entry.kind === "slot" && entry.role === "executor") {
-        // Keep one receipt even if acquire and release happen between dispatcher passes.
+      if (entry.kind === "slot" && entry.role === "executor" && entry.turnRequest?.turnId) {
+        // An admission or recovery probe alone is not a completed executor run.
         const previous = entries.findIndex(candidate => candidate.kind === "executor-release");
         if (previous >= 0) entries.splice(previous, 1);
         entries.push({ id: "executor-release:" + entry.id, owner: 0, kind: "executor-release", releasedAt: Date.now() });
       }
-      const limit = typeof restart === "string" ? restart : undefined;
-      if (restart) queueRestart(entries, entry, limit, budgetPaused, turnSettled);
+      const reason = typeof restart === "string" ? restart : undefined;
+      if (restart || followUp) queueRestart(entries, entry, reason, budgetPaused, turnSettled, followUp);
     }
   });
   return Object.assign(release, { id, run: <T>(callback: () => T) => context.run(id, callback) });

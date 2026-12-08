@@ -25,8 +25,7 @@ export async function checkShowMore({ window, evaluate, check, click, capture, a
     report.push(`${createHash("sha256").update(source).digest("hex")}  ${path}`);
   }
   const saveReport = () => writeFileSync(join(artifacts, "show-more-scroll-check.txt"), report.join("\n") + "\n");
-  window.show();
-  window.focus();
+  window.webContents.focus();
   await evaluate(`
     const doneCards = () => [...lane('done').querySelectorAll('.task-card')];
     const doneMore = () => lane('done').querySelector('.lane-more');

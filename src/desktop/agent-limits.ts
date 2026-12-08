@@ -72,7 +72,7 @@ export function readProfileTaskLimits(profile = defaultProfile()): TaskLimitsPre
   }
 }
 
-export function createAgentSlots(shared = false) {
+export function createAgentSlots(shared = false, snapshot?: (path: string) => RuntimeEntry[] | undefined) {
   const projects = new Map<string, string>();
   const sharedProject = shared ? (identity: string) => projects.get(identity) ?? identity : undefined;
   let limits = { ...defaultAgentLimits };
@@ -90,7 +90,8 @@ export function createAgentSlots(shared = false) {
     pendingUpdates.delete(id);
   };
   const taskId = (key: string | undefined) => key?.replace(/^review:/, "");
-  const inherited = (path: string) => cachedTaskLimits(runtimeEntries(path)) ?? limits;
+  const observedEntries = (path: string) => snapshot ? snapshot(path) ?? [] : runtimeEntries(path);
+  const inherited = (path: string) => cachedTaskLimits(observedEntries(path)) ?? limits;
   const persistDefaults = (path: string, replace = false) => runtimeTransaction(path, entries => {
     const saved = savedDefaults(entries);
     const useProfile = isNewerPreference(saved, preference) || (replace && preference?.savedAt === undefined);
@@ -114,24 +115,33 @@ export function createAgentSlots(shared = false) {
     if (role === "manager") return Infinity;
     if (sharedProject) {
       const path = sharedProject(project);
-      const entries = runtimeEntries(path);
-      const limit = readBoardSettings(runtimeLocation(path)).taskLimits?.[role] ??
-        cachedTaskLimits(entries)?.[role] ?? limits[role];
-      return limit === 0 ? Infinity : Math.max(0, limit - entries.filter(entry => entry.kind === "slot" && entry.role === role).length);
+      try {
+        const entries = snapshot ? snapshot(path) : runtimeEntries(path);
+        if (!entries) return 0;
+        const settings = snapshot ? overrides : readBoardSettings(runtimeLocation(path)).taskLimits;
+        const limit = settings?.[role] ??
+          cachedTaskLimits(entries)?.[role] ?? limits[role];
+        return limit === 0 ? Infinity : Math.max(0, limit - entries.filter(entry => entry.kind === "slot" && entry.role === role).length);
+      } catch {
+        // The board can become unavailable between receiving a snapshot and admitting work.
+        return 0;
+      }
     }
     const limit = overrides?.[role] ?? limits[role];
     return limit === 0 ? Infinity : Math.max(0, limit - (active.get(project)?.[role] ?? 0));
   };
   return {
-    remember(project: string) {
+    remember(project: string, persist = true) {
       if (shared) {
-        const saved = savedDefaults(runtimeEntries(project));
-        if (!saved?.limits || isNewerPreference(saved, preference)) persistDefaults(project);
+        if (persist) {
+          const saved = savedDefaults(runtimeEntries(project));
+          if (!saved?.limits || isNewerPreference(saved, preference)) persistDefaults(project);
+        }
         projects.set(projectIdentity(project), project);
       }
     },
-    claim(project: string, task: string) {
-      if (sharedProject) return registerRuntime(sharedProject(project), { kind: "task", task },
+    claim(project: string, task: string, queuedMessageId?: string) {
+      if (sharedProject) return registerRuntime(sharedProject(project), { kind: "task", task, queuedMessageId },
         entries => !entries.some(entry => entry.kind !== "queue" && entry.task === task));
       return Object.assign(() => {}, { id: undefined, run: <T>(callback: () => T) => callback() });
     },
@@ -176,9 +186,9 @@ export function createAgentSlots(shared = false) {
     defer(project: string, task: string, pending?: DeferredExecutor, expectedRevision?: number) {
       return sharedProject ? deferExecutor(sharedProject(project), task, pending, expectedRevision) : false;
     },
-    entries(project: string) { return sharedProject ? runtimeEntries(sharedProject(project)) : []; },
+    entries(project: string) { return sharedProject ? observedEntries(sharedProject(project)) : []; },
     busy(project: string, task: string) {
-      return sharedProject ? runtimeEntries(sharedProject(project)).some(entry => entry.kind !== "queue" && entry.task === task) : false;
+      return sharedProject ? observedEntries(sharedProject(project)).some(entry => entry.kind !== "queue" && entry.task === task) : false;
     },
     get limits() { return { ...limits }; },
     configure(next: AgentLimits, savedAt?: number) {
@@ -188,13 +198,15 @@ export function createAgentSlots(shared = false) {
     },
     available,
     acquire(project: string, role: AgentRole, overrides?: Partial<AgentLimits>, task?: string, queuedRevision?: number,
-      operation?: RuntimeEntry["operation"]) {
+      operation?: RuntimeEntry["operation"], checkQueued?: (entry: RuntimeEntry) => void) {
       if (sharedProject) {
         const path = sharedProject(project);
         return registerRuntime(path, { kind: "slot", role, task, operation }, entries => {
           const limit = role === "manager" ? 0 : readBoardSettings(runtimeLocation(path)).taskLimits?.[role] ?? cachedTaskLimits(entries)?.[role] ?? limits[role];
           const queued = entries.find(entry => entry.kind === "queue" && entry.task === task);
-          return queued?.revision === queuedRevision && (queued?.writeProbeRetry?.notBefore ?? 0) <= Date.now() &&
+          if (queued?.revision !== queuedRevision) return false;
+          if (queued) checkQueued?.(queued);
+          return (queued?.writeProbeRetry?.notBefore ?? 0) <= Date.now() &&
             (queued?.routingRetryAt ?? 0) <= Date.now() &&
             (!task || !entries.some(entry => entry.kind !== "queue" && (entry.task === task ||
             entry.kind === "slot" && entry.role === role && taskId(entry.task) === taskId(task)))) &&

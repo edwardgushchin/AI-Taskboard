@@ -284,19 +284,23 @@ test("manager history preserves steering order and pages through locally saved r
   }
   const run = randomUUID();
   const steer = randomUUID();
+  const edit = randomUUID();
+  const source = { dialogueId: randomUUID(), goalId: randomUUID(), text: "Уточни цель" };
   const file = { name: "example.png", url: "data:image/png;base64,AA==" };
   const line = (id: string, text: string) => ({ id, text, title: "", type: "agentMessage", status: "completed" });
   const message = { text: "Исходный запрос", files: [file] };
   saveManagerHistory(project, started + 21, run, { message, items: [] });
-  saveManagerHistory(project, started + 21, run, { message, model: "test", items: [
+  saveManagerHistory(project, started + 21, run, { message, model: "test", steeredGoalEdits: { [edit]: source }, items: [
     line("first", "Checking."),
+    { id: edit, text: source.text, title: "", type: "userMessage", status: "completed", userMessage: { text: source.text, files: [] } },
     { id: steer, text: "Уточнение", title: "", type: "userMessage", status: "completed", userMessage: { text: "Уточнение", files: [] } },
     line("last", "Done."),
   ] });
   const recent = readManagerHistory(project)!;
   assert.equal(recent.model, "test");
-  assert.deepEqual(recent.turns.slice(-2), [
+  assert.deepEqual(recent.turns.slice(-3), [
     { messages: [message], items: [line("first", "Checking.")] },
+    { messages: [{ clientId: edit, text: source.text, files: [], goalEditSource: source }], items: [] },
     { messages: [{ clientId: steer, text: "Уточнение", files: [] }], items: [line("last", "Done.")], durationMs: undefined },
   ]);
   assert.ok(recent.nextCursor);

@@ -12,9 +12,16 @@ import { readRecentBoards } from "../src/desktop/recent-boards.ts";
 import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts } = await electronCheck(import.meta.url, "statistics-ipc", 120_000, [
-  [], ["--restart-recent"], ["--restart-evicted"],
-]);
+const usageAttributionOnly = process.argv.includes("--usage-attribution-only");
+const usageRefreshOnly = process.argv.includes("--usage-refresh-only");
+const legacyProfileOnly = process.argv.includes("--legacy-profile-only");
+const restartLegacy = process.argv.includes("--legacy-profile-restart");
+const phases = usageAttributionOnly || usageRefreshOnly
+  ? [[]]
+  : legacyProfileOnly
+    ? [[], ["--legacy-profile-restart"]]
+    : [[], ["--restart-recent"], ["--restart-evicted"], ["--legacy-profile-only"], ["--legacy-profile-restart"]];
+const { scratch, artifacts } = await electronCheck(import.meta.url, "statistics-ipc", 360_000, phases);
 const root = new URL("../", import.meta.url);
 const sourceUrl = new URL("src/desktop/main.ts", root);
 const cliEntry = fileURLToPath(new URL("src/cli/main.ts", root));
@@ -22,8 +29,9 @@ process.env.GIT_CEILING_DIRECTORIES = scratch;
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog, ipcMain } = require("electron");
 const { transformSync } = require("esbuild");
+const profile = legacyProfileOnly || restartLegacy ? join(scratch, "legacy-profile") : scratch;
 for (const path of ["userData", "appData"]) {
-  const directory = join(scratch, path);
+  const directory = join(profile, path);
   mkdirSync(directory, { recursive: true });
   app.setPath(path, directory);
 }
@@ -39,6 +47,7 @@ if (!existsSync(modules)) {
 
 const restartRecent = process.argv.includes("--restart-recent");
 const restartEvicted = process.argv.includes("--restart-evicted");
+const legacyNames = ["legacy-recent", "legacy-evicted", "legacy-missing"];
 const verifySource = process.argv.includes("--verify-source");
 const projectPath = join(scratch, "statistics");
 const secondPath = join(scratch, "second");
@@ -50,11 +59,13 @@ const projectTitle = "Статистика проекта";
 const applicationTitle = "Статистика по всем проектам";
 let holdProjectReply;
 let usageRequests = 0;
+let applicationUsageRequests = 0;
 const handle = ipcMain.handle.bind(ipcMain);
 ipcMain.handle = (channel, listener) => {
   if (channel !== "board:command") return handle(channel, listener);
   return handle(channel, async (event, command, ...args) => {
     if (command === "project-usage" || command === "application-usage") usageRequests++;
+    if (command === "application-usage") applicationUsageRequests++;
     const hold = command === "project-usage" ? holdProjectReply : undefined;
     if (hold) holdProjectReply = undefined;
     const result = await listener(event, command, ...args);
@@ -97,6 +108,39 @@ function savedProjectUsage(project) {
   return saved.find(row => row.path === project)?.usage;
 }
 
+function prepareLegacyProfile() {
+  function legacyProject(name, total) {
+    const path = testBoard(name);
+    const task = cli(path, ["create"], plannedDraft({ title: "Previous-version statistics fixture" }));
+    const record = tokens("legacy-model", total, total - 20);
+    for (const id of ["first", "repeat"]) {
+      cli(path, ["token-usage", task.id], { id, sequence: 1, role: "executor", records: [record] });
+    }
+    const corrected = cli(path, ["project-usage"]);
+    assert.equal(corrected.total, total);
+    const duplicateModel = { ...corrected.byModel[0] };
+    for (const field of ["totalTokens", "inputTokens", "outputTokens", "cachedInputTokens",
+      "cacheWriteInputTokens", "reasoningOutputTokens"]) {
+      duplicateModel[field] *= 2;
+    }
+    const usage = {
+      ...corrected,
+      total: total * 2,
+      byModel: [duplicateModel],
+      byRole: { ...corrected.byRole, executor: [duplicateModel] },
+    };
+    return { path, name, usage, unavailable: false };
+  }
+  const [recentName, evictedName, missingName] = legacyNames;
+  const recent = legacyProject(recentName, 100);
+  const evicted = legacyProject(evictedName, 75);
+  const missing = { ...recent, path: join(scratch, missingName), name: missingName };
+  writeFileSync(usageFile, JSON.stringify([recent, evicted, missing]));
+  mkdirSync(dirname(recentFile), { recursive: true });
+  writeFileSync(recentFile, JSON.stringify([recent.path]));
+  return { recent, evicted, missing };
+}
+
 function nextWindow() {
   return new Promise(resolve => app.once("browser-window-created", (_event, window) => {
     window.webContents.setBackgroundThrottling(false);
@@ -105,7 +149,7 @@ function nextWindow() {
 }
 
 async function waitUntil(check, message) {
-  const deadline = Date.now() + 20_000;
+  const deadline = Date.now() + 45_000;
   while (!await check()) {
     if (Date.now() > deadline) throw new Error("Timed out: " + message);
     await delay(25);
@@ -125,6 +169,7 @@ async function capture(window) {
 }
 
 async function check() {
+  const legacy = legacyProfileOnly && !restartLegacy ? prepareLegacyProfile() : undefined;
   const source = readFileSync(sourceUrl, "utf8")
     .replaceAll("import.meta.url", JSON.stringify(sourceUrl.href))
     .replace(/from "(\.\.?\/[^"\n]+)"/g, (_match, path) => "from " + JSON.stringify(new URL(path, sourceUrl).href));
@@ -136,6 +181,11 @@ async function check() {
   window.setContentSize(1440, 900);
   const evaluate = code => window.webContents.executeJavaScript(code);
   const waitFor = predicate => waitUntil(() => evaluate(predicate), predicate);
+  const selectTab = async project => {
+    await evaluate(`window.taskboard.selectTab(${JSON.stringify(project)})`);
+    const tabName = 'document.querySelector(\'.project-tab-button[aria-selected="true"] .project-tab-name\')';
+    await waitFor(`${tabName}?.textContent === ${JSON.stringify(basename(project))}`);
+  };
   const open = async (project, owner = window) => {
     dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [project] });
     await owner.webContents.executeJavaScript("window.taskboard.open()");
@@ -163,6 +213,50 @@ async function check() {
   const knownTotal = "document.querySelector('#project-statistics > h3 + p')";
   const retry = "document.querySelector('#project-statistics + button')";
   const title = "document.getElementById('sheet-title').textContent";
+
+  if (restartLegacy) {
+    const data = await readApplication();
+    assert.equal(data.total, 250);
+    assert.deepEqual(data.projects.map(row => [row.name, row.total, row.open, row.unavailable]), [
+      [legacyNames[0], 100, false, false],
+      [legacyNames[1], 75, false, false],
+      [legacyNames[2], 75, false, false],
+    ]);
+    assert.equal(cli(join(scratch, legacyNames[0]), ["project-usage"]).total, 150);
+    console.log("The next startup retried the unavailable legacy entry and kept current-version snapshots");
+    return;
+  }
+
+  if (legacy) {
+    const before = legacy.recent.usage.total + legacy.evicted.usage.total + legacy.missing.usage.total;
+    assert.equal(before, 550);
+    const data = await readApplication();
+    assert.equal(data.total, 375);
+    assert.equal(data.byModel[0].totalTokens, 375);
+    assert.equal(data.byRole.executor[0].inputTokens, 295);
+    assert.equal(data.projects.length, 3);
+    for (const [project, total, unavailable] of [
+      [legacy.recent, 100, false],
+      [legacy.evicted, 75, false],
+      [legacy.missing, 200, true],
+    ]) {
+      const row = data.projects.find(entry => entry.path === project.path);
+      assert.equal(row?.total, total, project.name);
+      assert.equal(row.open, false, project.name);
+      assert.equal(row.unavailable, unavailable, project.name);
+      assert.equal(savedProjectUsage(project.path)?.total, total, project.name);
+    }
+    await openStatistics();
+    assert.equal(await evaluate("document.getElementById('statistics-project').disabled"), true);
+    await waitFor(`${title} === ${JSON.stringify(applicationTitle)} && ${knownTotal}?.textContent === "375"
+      && ${status}?.textContent === "Неполный учёт"`);
+    cli(legacy.recent.path, ["manager-usage"], {
+      id: managerId, sequence: 1, records: [tokens("legacy-model", 50, 30)],
+    });
+    renameSync(legacy.evicted.path, legacy.missing.path);
+    console.log("Previous-version profile refreshed closed projects, including the evicted project");
+    return;
+  }
 
   if (restartRecent || restartEvicted) {
     const data = await readApplication();
@@ -203,22 +297,80 @@ async function check() {
   const project = testBoard("statistics");
   const archived = cli(project, ["create"], plannedDraft({ title: "Archived statistics fixture" }));
   const archivedReport = tokens("fixture-large", 120, 100);
-  cli(project, ["token-usage", archived.id], {
-    id: "archived", sequence: 1, role: "executor", records: [archivedReport],
-  });
+  for (const id of ["archived", "archived-replay"]) {
+    cli(project, ["token-usage", archived.id], { id, sequence: 1, role: "executor", records: [archivedReport] });
+  }
   cli(project, ["cancel", archived.id], { reason: "Fixture", actor: "user" });
   assert.deepEqual(cli(project, ["archive", "cancelled"]).archived, [archived.id]);
 
   const active = cli(project, ["create"], plannedDraft({ title: "Active statistics fixture" }));
   confirmFixtureDraft(project, active.id);
+  const activePath = join(project, ".tasks", "tasks", active.id + ".json");
+  const fixture = JSON.parse(readFileSync(activePath, "utf8"));
+  const submittedAt = Date.parse(fixture.updatedAt);
+  const submissionSequence = fixture.history.length + 1;
+  fixture.history.push({ at: fixture.updatedAt, action: "submit", actor: "agent", from: "in_progress", to: "review" });
+  writeFileSync(activePath, JSON.stringify(fixture));
   const reviewerReport = tokens("fixture-small", 60, 40);
+  const partial = { ...reviewerReport, reasoningOutputTokens: null, incomplete: true };
+  const zero = {
+    ...tokens("fixture-small", 0, 0),
+    turnId: "prior",
+    cachedInputTokens: 0,
+    cacheWriteInputTokens: 0,
+    reasoningOutputTokens: 0,
+  };
+  const early = { submissionSequence, startedAtMs: submittedAt + 1000, durationMs: 2000 };
+  const late = { submissionSequence, startedAtMs: submittedAt + 10_000, durationMs: 3000 };
+  const saveReviewer = (id, sequence, reviewTiming, records) => cli(project, ["token-usage", active.id], {
+    id, sequence, role: "reviewer", reviewTiming, records,
+  });
+  const checkpoint = {
+    ...partial,
+    totalTokens: null,
+    inputTokens: null,
+    cachedInputTokens: null,
+    cacheWriteInputTokens: null,
+    outputTokens: null,
+  };
+  saveReviewer("older-package", 1, late, [zero, checkpoint]);
+  saveReviewer("active", 1, early, [partial]);
+  const conflict = { ...partial, inputTokens: 45, totalTokens: 65 };
+  saveReviewer("older-package", 2, late, [zero, { ...conflict, totalTokens: null, inputTokens: null }]);
+  saveReviewer("older-package", 3, late, [zero, conflict]);
+  await open(project);
+  const readAttempts = async () => {
+    const result = await evaluate(`window.taskboard.command('metrics', ${JSON.stringify(active.id)})`);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    return result.data.reviews[0].reviewerAttempts;
+  };
+  const beforeLink = await readAttempts();
+  assert.deepEqual(beforeLink.map(attempt => attempt.tokens), [60, 0]);
+  assert.equal(beforeLink[0].tokensAttributionUncertain, true);
+  saveReviewer("active", 2, early, [conflict]);
+  saveReviewer("older-package", 4, late, [{
+    ...conflict,
+    completedAt: late.startedAtMs + 1000,
+    dailyTerminal: true,
+  }, zero]);
+  const partialUsage = await readUsage();
+  assert.equal(partialUsage.ok, true, JSON.stringify(partialUsage));
+  assert.equal(partialUsage.data.conflict, true);
+  assert.equal(partialUsage.data.byRole.reviewer[0].totalTokens, 60);
+  assert.equal(partialUsage.data.byRole.reviewer[0].inputTokens, 40);
+  const linked = await readAttempts();
+  assert.deepEqual(linked.map(attempt => attempt.durationMs), [2000, 3000]);
+  assert.deepEqual(linked.map(attempt => attempt.tokens), [null, 60]);
+  assert.equal(linked[1].tokensConflict, true);
+  assert.equal(linked[1].tokensAttributionUncertain, undefined);
+  console.log("Statistics attribution IPC passed: the first measurement kept 60 tokens, attributed once to the later attempt.");
+  if (usageAttributionOnly) return;
   cli(project, ["token-usage", active.id], {
-    id: "active", sequence: 1, role: "reviewer", records: [reviewerReport],
+    id: "active", sequence: 3, role: "reviewer", records: [{ ...reviewerReport, dailyTerminal: true }],
   });
   const previousManagerReport = tokens("fixture-large", 40, 25);
   cli(project, ["manager-usage"], { id: managerId, sequence: 1, records: [previousManagerReport] });
 
-  await open(project);
   const result = await readUsage();
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.deepEqual(result.data, cli(project, ["project-usage"]));
@@ -228,12 +380,16 @@ async function check() {
   assert.equal(unexpectedInput.error.code, "INVALID_INPUT");
   await openStatistics();
   await waitFor(`${knownTotal}?.textContent === "220"`);
+  await waitUntil(() => savedProjectUsage(project)?.total === 220, "background collection saved the baseline 220");
 
+  const beforeBackgroundUpdate = applicationUsageRequests;
   const managerReport = tokens("fixture-large", 180, 140);
   cli(project, ["manager-usage"], { id: managerId, sequence: 2, records: [managerReport] });
   await waitFor(`${knownTotal}?.textContent === "360"`);
   await waitUntil(() => savedProjectUsage(project)?.total === 360,
     "background collection saved 360 without a request to the application statistics IPC");
+  assert.equal(applicationUsageRequests, beforeBackgroundUpdate);
+  console.log("Background collection saved 360 after the CLI update without requesting application statistics.");
   const updated = await readUsage();
   assert.equal(updated.ok, true, JSON.stringify(updated));
   assert.deepEqual(updated.data, cli(project, ["project-usage"]));
@@ -258,7 +414,7 @@ async function check() {
   assert.deepEqual(byGroup["Исполнители"], [["fixture-large", "120"]]);
   assert.deepEqual(byGroup["Ревьюеры"], [["fixture-small", "60"]]);
 
-  const png = await capture(window);
+  const png = usageRefreshOnly ? undefined : await capture(window);
   await closeSheet();
 
   const second = testBoard("second");
@@ -282,15 +438,17 @@ async function check() {
   assert.equal(snapshot.byModel.reduce((sum, model) => sum + model.cachedInputTokens, 0), 100);
   assert.equal(snapshot.byModel.reduce((sum, model) => sum + model.reasoningOutputTokens, 0), 50);
 
-  const openedDuplicate = nextWindow();
-  await evaluate("window.taskboard.menuAction('new-window')");
-  const duplicate = await openedDuplicate;
-  await open(project, duplicate);
-  assert.deepEqual(await readApplication(), snapshot);
-  const duplicateClosed = new Promise(resolve => duplicate.once("closed", resolve));
-  duplicate.close();
-  await duplicateClosed;
-  assert.deepEqual(await readApplication(), snapshot);
+  if (!usageRefreshOnly) {
+    const openedDuplicate = nextWindow();
+    await evaluate("window.taskboard.menuAction('new-window')");
+    const duplicate = await openedDuplicate;
+    await open(project, duplicate);
+    assert.deepEqual(await readApplication(), snapshot);
+    const duplicateClosed = new Promise(resolve => duplicate.once("closed", resolve));
+    duplicate.close();
+    await duplicateClosed;
+    assert.deepEqual(await readApplication(), snapshot);
+  }
 
   await openStatistics();
   await scope("application");
@@ -298,7 +456,7 @@ async function check() {
   const projectRows = await evaluate(`Array.from(document.querySelectorAll("#statistics-by-project dt"),
     row => [row.title, row.nextElementSibling.textContent])`);
   assert.deepEqual(Object.fromEntries(projectRows), { [project]: "360", [second]: "125" });
-  const applicationPng = await capture(window);
+  const applicationPng = usageRefreshOnly ? undefined : await capture(window);
 
   const boardIndex = JSON.parse(readFileSync(join(project, ".tasks", "board.json"), "utf8"));
   const archivePath = join(project, ".tasks", "archive", basename(boardIndex.archive[archived.id].path));
@@ -314,7 +472,7 @@ async function check() {
     assert.equal(partial.projects.find(row => row.path === second)?.unavailable, false);
     assert.equal(partial.total, 485);
     await closeSheet();
-    await evaluate(`window.taskboard.selectTab(${JSON.stringify(project)})`);
+    await selectTab(project);
     await openStatistics();
     await waitFor(`!${retry}?.hidden && !${retry}?.disabled
       && ${status}?.textContent.startsWith("Не удалось загрузить статистику.")`);
@@ -331,10 +489,16 @@ async function check() {
   assert.deepEqual(await readApplication(), snapshot);
   await closeSheet();
 
-  await evaluate(`window.taskboard.selectTab(${JSON.stringify(second)})`);
+  await selectTab(second);
   await openStatistics();
   await scope("application");
-  await waitFor(`${knownTotal}?.textContent === "485"`);
+  await waitFor(`${title} === ${JSON.stringify(applicationTitle)}
+    && ${status}?.textContent === "Учтённый расход" && ${knownTotal}?.textContent === "485"`);
+  const restoredRows = await evaluate(`Array.from(document.querySelectorAll("#statistics-by-project dt"),
+    row => [row.title, row.nextElementSibling.textContent])`);
+  assert.deepEqual(Object.fromEntries(restoredRows), { [project]: "360", [second]: "125" });
+  console.log("Reopened application statistics from the second tab after archive recovery: 485 (360 + 125).");
+  if (usageRefreshOnly) return;
   const projectRow = `Array.from(document.querySelectorAll("#statistics-by-project dt"))
     .find(row => row.title === ${JSON.stringify(project)})`;
   renameSync(archivePath, unavailablePath);
@@ -416,7 +580,7 @@ async function check() {
   assert.equal(usageRequests, afterClose, "Closing statistics must stop polling both scopes");
 
   cli(project, ["token-usage", active.id], {
-    id: "active", sequence: 2, role: "reviewer", records: [tokens("fixture-small", 90, 65)],
+    id: "active", sequence: 4, role: "reviewer", records: [{ ...tokens("fixture-small", 90, 65), dailyTerminal: true }],
   });
   await waitUntil(() => savedProjectUsage(project)?.total === 390,
     "background collection saved a revision to an active card while statistics were closed");
@@ -511,6 +675,7 @@ function report(statsError, png, applicationPng) {
     "## Результат",
     "",
     "- Меню шестерёнки открывает статистику активного проекта. В интерфейсе и в CLI итог совпал с суммой исходных отчётов.",
+    "- Обновление старого пакета добавило конфликтующий замер. IPC project-usage сохранил 60 токенов первого замера и показал конфликт. IPC metrics вывел обе длительности и переместил 60 токенов к поздней попытке после получения подтверждённого времени из другого отчёта.",
     "- Архивная карточка, исполнитель, модель fixture-large: 120. Активная карточка, ревьюер, модель fixture-small: 60. Менеджер, модель fixture-large: 180. Итого 360. По моделям: fixture-large — 300, fixture-small — 60.",
     "- После обновления отчёта менеджера с 40 до 180 открытая статистика сама изменила итог с 220 до 360. Итог 360 также появился в профиле без запроса общей сводки. Старый отчёт не прибавился повторно.",
     `- Временно переместили файл архива внутри изолированной доски. Статистика показала «${statsError}». Вернули файл и нажали «Повторить». Итог снова 360, кнопка скрылась.`,

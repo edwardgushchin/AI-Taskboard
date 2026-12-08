@@ -778,13 +778,14 @@ select:hover:not(:disabled) {
 }
 .task-done { width: 13px; height: 13px; font-size: 13px; color: var(--green); }
 .task-locked { width: 11px; height: 11px; font-size: 11px; color: var(--warn); }
-.task-queue-indicator, .agent-spinner { color: var(--blue); }
+.task-queue-indicator, .task-budget-pause, .agent-spinner { color: var(--blue); }
+.task-card-footer :is(.task-queue-indicator, .task-budget-pause, .agent-spinner) {
+  width: 12px; height: 12px; font-size: 12px; line-height: 12px;
+}
 .task-queue-indicator {
+  text-align: center;
   font-family: "Segoe UI Symbol", "Apple Symbols", "DejaVu Sans", sans-serif;
   font-variant-emoji: text;
-  /* The filled text glyph is visually heavier than the Codicons spinner. */
-  font-size: 11px;
-  line-height: 15px;
   opacity: .82;
 }
 .task-id { flex: none; }
@@ -1361,6 +1362,15 @@ pre { max-height: 290px; margin: 0; overflow: auto; background: var(--lane); pad
 .lane-collapse { width: 100%; justify-content: start; margin-top: 6px; }
 .tag-create { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .tag-create > input { flex: 1; min-width: 10em; }
+.tag-merge fieldset, .tag-merge-confirmation:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px;
+}
+.tag-merge fieldset { min-inline-size: 0; }
+.tag-merge label { display: grid; gap: 4px; min-width: 0; max-width: 100%; }
+.tag-merge-confirmation p { flex-basis: 100%; margin: 0; }
 .tag-color-input { display: inline-flex; align-items: center; gap: 4px; }
 .tag-color-input input:not([type="color"]) { width: calc(7ch + 22px); font-family: monospace; }
 
@@ -1568,7 +1578,7 @@ pre { max-height: 290px; margin: 0; overflow: auto; background: var(--lane); pad
 
 #provider-limits {
   position-anchor: --provider-limits;
-  inset: auto auto calc(anchor(top) + 8px) clamp(8px, anchor(left), calc(100vw - 398px));
+  inset: auto auto calc(anchor(top) + 8px) clamp(8px, anchor(left), calc(100vw - 428px));
 }
 :is(#provider-limits, #agent-activity, #auto-mode-panel) {
   position: fixed;
@@ -1580,6 +1590,10 @@ pre { max-height: 290px; margin: 0; overflow: auto; background: var(--lane); pad
     display var(--hover-time) allow-discrete, overlay var(--hover-time) allow-discrete;
 }
 :is(#provider-limits, #agent-activity, #auto-mode-panel):popover-open { opacity: 1; transform: translateY(0); }
+#provider-limits {
+  width: min(420px, calc(100vw - 16px));
+  max-height: min(75vh, 560px);
+}
 #agent-activity {
   overflow: hidden;
   padding-inline: 0;
@@ -1627,6 +1641,28 @@ pre { max-height: 290px; margin: 0; overflow: auto; background: var(--lane); pad
 #provider-limits .limits-row > :last-child { white-space: nowrap; font-variant-numeric: tabular-nums; }
 #provider-limits :is([data-board-budget], [data-common-budget]) > strong { display: block; }
 #provider-limits .limits-reset { display: block; margin-top: 4px; color: var(--muted); font-size: 12px; }
+#provider-limits .limits-weekly > .limits-reset + .limits-reset { margin-top: 0; }
+#provider-limits .limits-forecast-metric { margin-top: 8px; font-size: 12px; }
+#provider-limits .limits-forecast-metric > :first-child { color: var(--muted); font-weight: 400; }
+#provider-limits .limits-forecast {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+}
+#provider-limits .limits-forecast[data-forecast-state="early"] {
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
+}
+#provider-limits .limits-forecast-pace { align-items: baseline; }
+#provider-limits .limits-forecast-pace strong { font-size: 16px; }
+#provider-limits .limits-forecast-status { font-weight: 650; }
+#provider-limits .limits-forecast summary { margin-top: 6px; cursor: pointer; }
+#provider-limits .limits-forecast summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+#provider-limits .limits-forecast details[open] > p { margin-top: 4px; }
+#provider-limits .limits-forecast-note { margin-top: 6px; color: var(--muted); font-size: 12px; }
 #provider-limits .limits-budget-remaining { display: block; color: var(--muted); font-size: 12px; }
 #provider-limits .limits-actions {
   display: flex;

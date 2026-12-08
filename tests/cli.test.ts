@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import childProcess, { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
+import fs from "node:fs";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
@@ -13,7 +14,7 @@ import { test } from "node:test";
 import type { TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { nextScheduledRun, record } from "../src/cli/model.ts";
-import { locateBoard, onBoard } from "../src/cli/storage.ts";
+import { locateBoard, onBoard, writeAtomic } from "../src/cli/storage.ts";
 import { writeBoardProjectRules } from "../src/cli/board-agents.ts";
 import { applyDesktopAcceptance } from "../src/cli/acceptance.ts";
 import { restoreChangesOnStart, saveLocalChanges, inspectLocalChanges } from "../src/cli/saved-changes.ts";
@@ -64,6 +65,26 @@ function fixture(t: TestContext, repository = false): string {
   }
   return root;
 }
+
+test("atomic writes remove only an unpublished temporary file", t => {
+  const root = fixture(t);
+  const target = join(root, "state.json");
+  const unlink = t.mock.method(fs, "unlinkSync");
+  syncBuiltinESMExports();
+  try {
+    writeAtomic(target, "first");
+    writeAtomic(target, "second");
+    assert.equal(unlink.mock.callCount(), 0);
+    const interrupted = new Error("interrupted before replacement");
+    assert.throws(() => writeAtomic(target, "partial", () => { throw interrupted; }), error => error === interrupted);
+    assert.equal(unlink.mock.callCount(), 1);
+    assert.deepEqual(fs.readdirSync(root), ["state.json"]);
+    assert.equal(readFileSync(target, "utf8"), "second");
+  } finally {
+    unlink.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
 
 function approveFixture(root: string, args: string[], input?: unknown) {
   confirmFixtureDraft(root, args[1]);
@@ -795,6 +816,99 @@ test("manual boards move tasks without draft discussion", t => {
   assert.equal(moved.draftDiscussion, undefined);
 });
 
+test("a draft reply survives a brief change and a manager decision preserves the owner question", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const chat = { model: "fixture", effort: "low" };
+  const draft = cli(root, ["create"], { title: "Reactor sizes" });
+  const id = draft.id;
+  const user = cli(root, ["chat", id], { ...chat, text: "Use the documented reactor sizes." });
+  const revised = cli(root, ["update", id], { revision: user.revision, description: "Use the new size matrix." });
+  const question = cli(root, ["expert-message", id], {
+    actor: "agent", to: "manager", kind: "question", text: "Which matrix version applies?",
+  });
+  const decision = cli(root, ["expert-message", id], {
+    actor: "manager", to: id, kind: "decision", replyTo: question.sequence, text: "Use the current matrix.",
+  });
+
+  const originalTime = "2026-12-01T12:41:18.055Z";
+  const reply = {
+    ...chat,
+    actor: "agent",
+    revision: user.revision,
+    replyTo: user.history.length - 1,
+    text: "Updated the sizes. Which limit should apply in overdrive?",
+    at: originalTime,
+    awaitingAnswer: true,
+    awaitingOwnerAnswer: true,
+    dialogueAudience: "owner",
+  };
+  const saved = cli(root, ["chat", id], reply);
+  assert.equal(saved.revision, revised.revision + 1);
+  assert.equal(saved.draftDiscussion.managerReply, decision.sequence);
+  assert.equal(saved.history.at(-1).at, originalTime);
+  assert.equal(saved.history.at(-1).ownerQuestion, true);
+  cli(root, ["chat", id], reply, "CHAT_CHANGED");
+
+  const running = cli(root, ["draft-discussion", id], { phase: "running", revision: saved.revision });
+  const outcome = cli(root, ["chat", id], {
+    ...chat,
+    actor: "agent",
+    draftDiscussion: true,
+    revision: running.revision,
+    managerReply: decision.sequence,
+    text: "The latest size matrix applies.",
+    dialogueAudience: "owner",
+    awaitingAnswer: false,
+    awaitingOwnerAnswer: false,
+  });
+  assert.equal(outcome.history.at(-1).text, "The latest size matrix applies.");
+  assert.equal(outcome.history.at(-1).ownerQuestion, undefined);
+  assert.equal(outcome.awaitingOwnerAnswer, true);
+  assert.equal(outcome.draftConfirmed, false);
+  assert.equal(outcome.draftDiscussion, undefined);
+  cli(root, ["approve", id], { revision: outcome.revision }, "TASK_AWAITING_ANSWER");
+});
+
+test("a manager decision arriving during initial draft review is explained before readiness", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const draft = cli(root, ["create"], { title: "Reactor sizes" });
+  const id = draft.id;
+  const run = cli(root, ["draft-discussion", id], { phase: "running", revision: draft.revision });
+  const question = cli(root, ["expert-message", id], {
+    actor: "agent", to: "manager", kind: "question", text: "Which matrix version applies?",
+  });
+  const decision = cli(root, ["expert-message", id], {
+    actor: "manager", to: id, kind: "decision", replyTo: question.sequence, text: "Use the current matrix.",
+  });
+  const result = {
+    model: "fixture",
+    effort: "low",
+    actor: "agent",
+    draftDiscussion: true,
+    awaitingAnswer: false,
+    awaitingOwnerAnswer: false,
+    dialogueAudience: "owner",
+  };
+  const queued: Task = cli(root, ["chat", id], { ...result, revision: run.revision, text: "Ready for approval." });
+  assert.equal(queued.history.some(event => event.text === "Ready for approval."), false);
+  assert.equal(queued.draftDiscussion?.managerReply, decision.sequence);
+  cli(root, ["approve", id], { revision: queued.revision }, "TASK_AWAITING_ANSWER");
+
+  const handoff = cli(root, ["draft-discussion", id], { phase: "running", revision: queued.revision });
+  const explained = cli(root, ["chat", id], {
+    ...result,
+    revision: handoff.revision,
+    managerReply: decision.sequence,
+    text: "The latest size matrix applies. The draft is ready for approval.",
+  });
+  assert.equal(explained.status, "draft");
+  assert.equal(explained.draftConfirmed, true);
+  assert.equal(explained.draftManagerReplyThrough, decision.sequence);
+  assert.equal(cli(root, ["approve", id], { revision: explained.revision }).status, "ready");
+});
+
 test("legacy draft confirmation survives metadata edits and expires on a brief change", t => {
   const root = fixture(t);
   cli(root, ["init"]);
@@ -887,10 +1001,12 @@ test("a neutral dialogue preserves confirmation only for the unchanged draft", t
     assert.equal(returned.draftConfirmed, true);
     const newRequest = send("Use XLSX instead of CSV.");
     const edited = cli(root, ["update", id], { revision: newRequest.revision, description: "Export as XLSX." });
-    neutral(newRequest, newRequest.revision, "REVISION_CONFLICT");
-    const afterEdit = neutral(newRequest, edited.revision);
+    neutral(newRequest, edited.revision + 1, "REVISION_CONFLICT");
+    const afterEdit = neutral(newRequest);
+    assert.equal(afterEdit.history.at(-1).text, "You're welcome.");
     assert.equal(afterEdit.draftConfirmed, false);
     assert.equal(afterEdit.draftDiscussion?.phase, "queued");
+    neutral(newRequest, edited.revision, "CHAT_CHANGED");
     cli(root, ["approve", id], { revision: afterEdit.revision }, "DRAFT_DISCUSSION_REQUIRED");
   }
 });
@@ -1035,6 +1151,47 @@ test("draft edits recheck open questions without a new chat message", t => {
   assert.equal(complete.draftDiscussion, undefined);
   assert.ok(!complete.history.some(event => event.chat && event.actor === "user"));
   assert.equal(cli(root, ["approve", id], { revision: complete.revision }).status, "ready");
+});
+
+test("a timed-out draft can queue one retry while keeping saved plans", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const draft: Task = cli(root, ["create"], { title: "Draft recovery" });
+  const { id } = draft;
+  const lifecycle = (task: Task, input: object, error?: string): Task =>
+    cli(root, ["draft-discussion", id], { revision: task.revision, ...input }, error);
+  const reason = "Codex did not respond in time. (tool)";
+  const checkpoint = (task: Task, clientId: string): Task => lifecycle(task, {
+    request: { threadId: "00000000-0000-4000-8000-000000000001", clientId, model: "fixture", effort: "low" },
+    snapshot: { prompt: "Review the current draft.", files: [], images: [] },
+  });
+  const firstId = "00000000-0000-4000-8000-000000000002";
+  const running = lifecycle(draft, { phase: "running", checkpoints: true });
+  const sent = checkpoint(running, firstId);
+  const { parent: planned } = cli(root, ["expert-plan", id], {
+    revision: sent.revision, phase: "work", lead: "independent-reviewer", reason: "Saved work plan",
+    stages: [{ key: "verify", expertId: "independent-reviewer", title: "Verify the draft",
+      criteria: ["Inspect the draft"], inputs: [], outputs: ["evidence"], dependsOn: [] }],
+  });
+  const recovering = lifecycle(planned, { phase: "recovering", reason });
+  lifecycle(recovering, { phase: "queued", timeoutRequestId: "unrelated" }, "CHAT_CHANGED");
+  const queued = lifecycle(recovering, { phase: "queued", timeoutRequestId: firstId });
+  assert.equal(queued.draftDiscussion?.timeoutReplay, true);
+  assert.deepEqual(queued.expertTeam?.work, planned.expertTeam.work);
+  assert.deepEqual(queued.history.filter(event => event.action === "expert-plan"),
+    planned.history.filter((event: Task["history"][number]) => event.action === "expert-plan"));
+  const secondId = "00000000-0000-4000-8000-000000000003";
+  const replay = checkpoint(lifecycle(queued, { phase: "running", checkpoints: true }), secondId);
+  const exhausted = lifecycle(replay, { phase: "recovering", reason });
+  lifecycle(exhausted, { phase: "queued", timeoutRequestId: secondId }, "CHAT_CHANGED");
+  const failed = lifecycle(exhausted, { phase: "failed", reason });
+  assert.equal(failed.draftDiscussion?.phase === "failed" && failed.draftDiscussion.reason, reason);
+  const manualId = "00000000-0000-4000-8000-000000000004";
+  const manual = checkpoint(lifecycle(failed, { phase: "running", checkpoints: true }), manualId);
+  assert.equal(manual.draftDiscussion?.timeoutReplay, undefined);
+  const changed = cli(root, ["update", id], { revision: manual.revision, title: "New draft requirements" });
+  const stale = lifecycle(changed, { phase: "recovering", reason });
+  lifecycle(stale, { phase: "queued", timeoutRequestId: manualId }, "CHAT_CHANGED");
 });
 
 test("ordinary replies outside draft leave approval tied to the last confirmed brief", t => {
@@ -3098,6 +3255,100 @@ test("the board tag catalog migrates older tasks and shares names and colors acr
   assert.deepEqual(JSON.parse(readFileSync(indexPath, "utf8")).tags, migrated);
 });
 
+test("manager tags reuse exactly the known Russian names and preserve explicit names", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const tags = ["Performance", "Tests", "Codex", "storage"];
+  const english = cli(root, ["create"], plannedDraft({ title: "English board", actor: "manager", tags }));
+  assert.deepEqual(english.tags, tags);
+  for (const name of ["Производительность", "Автоматические тесты"]) {
+    cli(root, ["tag", "ensure"], { name, color: "#123456" });
+  }
+  const created = cli(root, ["create"], plannedDraft({
+    title: "Russian catalog",
+    actor: "manager",
+    tags: [...tags, "автоматические тесты"],
+  }));
+  assert.deepEqual(created.tags, ["Производительность", "Автоматические тесты", "Codex", "storage"]);
+  const updated = cli(root, ["update", created.id], {
+    actor: "manager",
+    revision: created.revision,
+    tags,
+    exactTags: ["Tests"],
+    note: "Keep the owner's exact name.",
+  });
+  assert.deepEqual(updated.tags, ["Производительность", "Tests", "Codex", "storage"]);
+  const manual = cli(root, ["create"], { title: "Explicit UI assignment", actor: "user", tags });
+  assert.deepEqual(manual.tags, tags);
+
+  const ordinary = fixture(t);
+  cli(ordinary, ["init"], { boardType: "manual" });
+  cli(ordinary, ["tag", "ensure"], { name: "Автоматические тесты", color: "#123456" });
+  // Omit the agent plan injected by the fixture, and let the board choose its default column.
+  const item = cli(ordinary, ["create"], {
+    title: "Manual board",
+    actor: "manager",
+    tags: ["Tests"],
+    initialStatus: undefined,
+  });
+  assert.deepEqual(item.tags, ["Автоматические тесты"]);
+  const edited = cli(ordinary, ["update", item.id], {
+    revision: item.revision,
+    actor: "manager",
+    tags: ["Tests", "Runtime"],
+  });
+  assert.deepEqual(edited.tags, ["Автоматические тесты", "Runtime"]);
+  assert.equal(edited.status, item.status);
+});
+
+test("tag merge preview protects board scope and revisions and updates persisted filters", t => {
+  const root = fixture(t);
+  const other = fixture(t);
+  const pair = { source: "tests", target: "Автотесты" };
+  for (const board of [root, other]) {
+    cli(board, ["init"]);
+    cli(board, ["tag", "ensure"], { name: pair.target, color: "#123456" });
+    cli(board, ["tag", "ensure"], { name: pair.source, color: "#ABCDEF" });
+  }
+  const foreign = cli(other, ["tag", "merge-preview"], pair);
+  assert.equal(foreign.count, 0);
+  cli(root, ["tag", "merge"], { ...pair, token: foreign.token }, "REVISION_CONFLICT");
+  cli(root, ["tag", "merge-preview"], { ...pair, target: " TESTS " }, "INVALID_INPUT");
+  const draft = cli(root, ["create"], { title: "Both tags", tags: [pair.source, pair.target, "Codex"] });
+  const archived = cli(root, ["create"], { title: "Archived", tags: [pair.source] });
+  cli(root, ["cancel", archived.id], { reason: "Archive fixture" });
+  cli(root, ["archive", "cancelled"]);
+  const cancelled = cli(root, ["create"], { title: "Cancelled", tags: [pair.source] });
+  const closed = cli(root, ["cancel", cancelled.id], { reason: "Keep on board" });
+
+  const before = cli(root, ["list"]);
+  const preview = cli(root, ["tag", "merge-preview"], pair);
+  assert.equal(preview.count, 3);
+  assert.deepEqual(cli(root, ["list"]), before);
+  cli(root, ["tag", "merge"], { ...pair, token: foreign.token }, "REVISION_CONFLICT");
+
+  cli(root, ["update", draft.id], { revision: draft.revision, tags: [...draft.tags, "CLI"] });
+  cli(root, ["tag", "merge"], { ...pair, token: preview.token }, "REVISION_CONFLICT");
+  assert.equal(cli(root, ["list", "--tag", pair.source]).tasks.length, 2);
+  const current = cli(root, ["tag", "merge-preview"], pair);
+  assert.deepEqual(cli(root, ["tag", "merge"], { ...pair, token: current.token }), { count: 3 });
+  cli(root, ["tag", "merge"], { ...pair, token: current.token }, "INVALID_INPUT");
+
+  const result = cli(root, ["list", "--tag", pair.target]);
+  assert.deepEqual(result.tags.find((tag: { name: string }) => tag.name === pair.target), {
+    name: pair.target,
+    color: "#123456",
+  });
+  assert.ok(!result.tags.some((tag: { name: string }) => tag.name === pair.source));
+  assert.deepEqual(result.tasks.find((task: Task) => task.id === draft.id).tags, [pair.target, "Codex", "CLI"]);
+  assert.deepEqual(cli(root, ["show", archived.id]).tags, [pair.target]);
+  assert.equal(cli(root, ["show", cancelled.id]).closedAt, closed.closedAt);
+  assert.deepEqual(cli(root, ["list", "--archived", "--tag", pair.target]).archived[0].tags, [pair.target]);
+  assert.deepEqual(cli(root, ["list", "--archived", "--tag", pair.source]).archived, []);
+  assert.deepEqual(cli(root, ["list", "--tag", pair.source]).tasks, []);
+  assert.deepEqual(cli(other, ["tag", "merge-preview"], pair), foreign);
+});
+
 for (const legacyRoot of [".taskboard-worktrees", ".tasks/worktrees"]) test("worktree migration preserves files, isolates siblings and supports cleanup: " + legacyRoot, t => {
   const root = fixture(t, true);
   cli(root, ["init"]);
@@ -3718,45 +3969,85 @@ test("watch streams compact cards and sees new messages without a revision chang
   }
 });
 
+test("watch usage stamp changes only for inputs to project statistics", { timeout: 45_000 }, async t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  const child = spawn(process.execPath, commandArgs(root, ["watch", "--compact"]), {
+    env, stdio: ["ignore", "pipe", "ignore"], windowsHide: true,
+  });
+  const closed = once(child, "close");
+  const reader = createInterface({ input: child.stdout });
+  t.signal.addEventListener("abort", () => child.kill(), { once: true });
+  const lines = reader[Symbol.asyncIterator]();
+  const frame = async () => {
+    const { value } = await lines.next();
+    assert.ok(value, "watch exited before sending a snapshot");
+    return JSON.parse(value).data;
+  };
+  try {
+    const initial = await frame();
+    cli(root, ["settings"], { showCardPreviews: false });
+    assert.equal((await frame()).cardUsageStamp, initial.cardUsageStamp);
+    const task = cli(root, ["create"], { title: "Card without a token report" });
+    const added = await frame();
+    assert.notEqual(added.cardUsageStamp, initial.cardUsageStamp);
+    cli(root, ["update", task.id], { revision: task.revision, title: "Different card title" });
+    assert.equal((await frame()).cardUsageStamp, added.cardUsageStamp);
+    cli(root, ["token-usage", task.id], {
+      id: "usage", sequence: 1, records: [{ threadId: "thread", turnId: "turn", model: null, incomplete: true,
+        totalTokens: 7, inputTokens: 7, outputTokens: 0, cachedInputTokens: null, cacheWriteInputTokens: null, reasoningOutputTokens: null }],
+    });
+    const reported = await frame();
+    assert.notEqual(reported.cardUsageStamp, added.cardUsageStamp);
+    cli(root, ["settings"], { name: "Renamed project" });
+    assert.notEqual((await frame()).cardUsageStamp, reported.cardUsageStamp);
+  } finally {
+    reader.close();
+    child.kill();
+    await closed;
+  }
+});
+
 test("Git publication state and safe push are independent of tracking counts", async t => {
   const root = fixture(t, true);
   cli(root, ["init"]);
   const { boardGitInfo } = await import(new URL("../src/cli/repository.ts?git-info", import.meta.url).href);
   const info = () => boardGitInfo(locateBoard(root));
   const head = git(root, "rev-parse", "HEAD");
-  assert.deepEqual(info().remotes, []);
-  assert.equal(boardGitInfo({ ...locateBoard(root), root: join(root, "missing") }).gitError, true);
+  assert.deepEqual((await info()).remotes, []);
+  assert.equal((await boardGitInfo({ ...locateBoard(root), root: join(root, "missing") })).gitError, true);
   const remote = fixture(t);
   git(remote, "init", "--bare");
   git(root, "remote", "add", "origin", remote);
-  assert.equal(info().githubRepository, undefined);
-  assert.equal(info().tracking, undefined);
-  assert.deepEqual(info().pushTarget, { remote: "origin", remoteRef: "refs/heads/main" });
-  cli(root, ["git", "push"], { branch: "main", head });
+  assert.equal((await info()).githubRepository, undefined);
+  assert.equal((await info()).tracking, undefined);
+  assert.deepEqual((await info()).pushTarget, { remote: "origin", remoteRef: "refs/heads/main" });
+  const pushed = cli(root, ["git", "push"], { branch: "main", head });
+  assert.equal(pushed.gitInfo.head, head);
   assert.equal(git(remote, "rev-parse", "refs/heads/main"), head);
-  assert.equal(info().upstream, "refs/heads/main");
+  assert.equal((await info()).upstream, "refs/heads/main");
   assert.equal(git(root, "config", "branch.main.remote"), "origin");
   git(root, "branch", "--set-upstream-to", "origin/main");
-  assert.deepEqual(info().tracking, { ahead: 0, behind: 0 });
+  assert.deepEqual((await info()).tracking, { ahead: 0, behind: 0 });
   git(root, "commit", "--allow-empty", "-m", "Local advance");
-  assert.deepEqual(info().tracking, { ahead: 1, behind: 0 });
+  assert.deepEqual((await info()).tracking, { ahead: 1, behind: 0 });
   cli(root, ["git", "push"], { branch: "main", head }, "STALE_REPOSITORY");
   git(root, "update-ref", "-d", "refs/remotes/origin/main");
-  assert.equal(info().trackingError, true);
-  assert.ok(info().pushTarget);
+  assert.equal((await info()).trackingError, true);
+  assert.ok((await info()).pushTarget);
   git(root, "config", "--unset", "branch.main.merge");
-  assert.equal(info().pushError, "destination");
+  assert.equal((await info()).pushError, "destination");
   cli(root, ["git", "push"], { branch: "main", head: git(root, "rev-parse", "HEAD") }, "GIT_REMOTE_REQUIRED");
   git(root, "remote", "set-url", "origin", "https://github.com/example/published.git");
-  assert.equal(info().githubRepository, "example/published");
+  assert.equal((await info()).githubRepository, "example/published");
   cli(root, ["git", "publish"], { branch: "main", head: git(root, "rev-parse", "HEAD"), name: "duplicate", visibility: "private" }, "REMOTE_EXISTS");
   git(root, "switch", "--detach");
-  assert.equal(info().branch, undefined);
-  assert.equal(info().pushTarget, undefined);
+  assert.equal((await info()).branch, undefined);
+  assert.equal((await info()).pushTarget, undefined);
   git(root, "switch", "--orphan", "unborn");
-  assert.equal(info().branch, "unborn");
-  assert.equal(info().head, undefined);
-  assert.equal(info().pushTarget, undefined);
+  assert.equal((await info()).branch, "unborn");
+  assert.equal((await info()).head, undefined);
+  assert.equal((await info()).pushTarget, undefined);
 });
 
 test("watch reports Git tracking counts when only the upstream reference moves", { timeout: 20000 }, async t => {
