@@ -651,7 +651,7 @@ app.whenReady().then(async () => {
         planWrites.push(enabled);
         if (!enabled) await new Promise(resolve => { window.finishQuotaPlanDisable = resolve; });
         renderProviderLimits(undefined, undefined, undefined, undefined, enabled ? {
-          enabled, allowance: 4.24, remaining: 0, observedAt: Date.now(), nextAt: Date.now() + 3_600_000, reason: "exhausted",
+          enabled, allowance: 4.24, remaining: 0, observedAt: Date.now(), nextAt: Date.now() + 45 * 60_000, reason: "exhausted",
         } : { enabled });
         return true;
       };
@@ -661,10 +661,17 @@ app.whenReady().then(async () => {
     await key(" ", "Space", 32, " ");
     await check(`planWrites.join(",") === "true" && query("#limits-quota-plan-switch").checked &&
       document.activeElement.id === "limits-quota-plan-switch" &&
-      query(".limits-quota-plan").textContent.includes("0 из 4,24 п. п.") &&
       query(".limits-quota-plan meter")?.value === 0 &&
-      query(".limits-quota-plan [role=status]").textContent === taskboardLocalization.text("limits.pacing.exhausted")`,
-      "Enabled quota plan shows the exhausted daily allowance and keeps focus on its switch");
+      !query(".limits-quota-plan .limits-budget-remaining") &&
+      query(".limits-quota-plan [role=status]").textContent.replace(/\\s+/g, " ") ===
+        "На сегодня квота закончилась. Сброс через 45 мин" &&
+      query(".limits-quota-plan").children.length === 3 &&
+      (() => {
+        const range = document.createRange();
+        range.selectNodeContents(query(".limits-quota-plan [role=status]"));
+        return range.getClientRects().length === 1 && popup.scrollWidth === popup.clientWidth;
+      })()`,
+      "Exhausted daily allowance fits the short message and countdown on one line at 340px");
     await evaluate(`window.observedForScale = Date.now();
       window.renderScale = remaining => renderProviderLimits(undefined, undefined, undefined, undefined,
         { enabled: true, allowance: 3.1, remaining, observedAt: observedForScale });

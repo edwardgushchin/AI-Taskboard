@@ -1496,7 +1496,7 @@
   "limits.default.setting": "Суточный лимит Codex на проект по умолчанию, в токенах (пусто — без лимита)",
   "limits.pacing.label": "Распределять квоту до сброса",
   "limits.pacing.balance": "На сегодня осталось {remaining} из {allowance} п. п.",
-  "limits.pacing.next": "Следующий допуск ожидается {time}",
+  "limits.pacing.today_exhausted": "На сегодня квота закончилась.",
   "limits.pacing.waiting": "Автоматические запуски ждут актуального остатка недельной квоты Codex.",
   "limits.pacing.exhausted": "Суточная доля недельной квоты Codex исчерпана. Автоматические запуски на паузе.",
   "limits.pacing.unsupported": "Распределение доступно для аккаунтов Codex с недельной квотой подписки.",

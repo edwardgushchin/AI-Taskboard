@@ -135,7 +135,7 @@ if (typeof document !== "undefined") {
     button.setAttribute("aria-disabled", String(pending));
     return button;
   }
-  function appendCountdown(section, resetsAt, now, { withMinutes = false, withDate = false } = {}) {
+  function countdownText(resetsAt, now, { withMinutes = false, withDate = false } = {}) {
     if (!validLimitTime(resetsAt)) return;
     let time = globalThis.providerLimitResetDuration(resetsAt, now, localization.locale);
     const minutes = Math.floor((resetsAt - now) / 60_000) % 60;
@@ -152,10 +152,11 @@ if (typeof document !== "undefined") {
       });
       time += " (" + format.format(resetDate) + ")";
     }
-    const reset = document.createElement("p");
-    reset.className = "limits-reset";
-    reset.textContent = t("limits.reset_countdown", { time });
-    section.append(reset);
+    return t("limits.reset_countdown", { time });
+  }
+  function appendCountdown(section, resetsAt, now, options) {
+    const text = countdownText(resetsAt, now, options);
+    if (text) appendText(section, text, "limits-reset");
   }
   function render() {
     if (!localization.state().english) return;
@@ -379,19 +380,23 @@ if (typeof document !== "undefined") {
         const remaining = quotaPlan.allowance > 0 ? 100 * quotaPlan.remaining / quotaPlan.allowance : 0;
         const percent = new Intl.NumberFormat(localization.locale, { style: "percent" }).format(remaining / 100);
         appendRemainingMeter(plan, remaining, balance, percent);
-        const readout = appendText(plan, "", "limits-budget-remaining");
-        const amount = document.createElement("span");
-        amount.textContent = balance;
-        const value = document.createElement("span");
-        value.className = "limits-quota-percent";
-        value.textContent = percent;
-        readout.append(amount, value);
-        if (quotaPlan.reason === "exhausted") {
-          const time = new Intl.DateTimeFormat(localization.locale, { dateStyle: "short", timeStyle: "short" });
-          appendText(plan, t("limits.pacing.next", { time: time.format(quotaPlan.nextAt) }));
+        if (quotaPlan.reason !== "exhausted") {
+          const readout = appendText(plan, "", "limits-budget-remaining");
+          const amount = document.createElement("span");
+          amount.textContent = balance;
+          const value = document.createElement("span");
+          value.className = "limits-quota-percent";
+          value.textContent = percent;
+          readout.append(amount, value);
         }
       }
-      if (quotaPlan.reason) appendText(plan, t("limits.pacing." + quotaPlan.reason)).setAttribute("role", "status");
+      if (quotaPlan.reason === "exhausted") {
+        const countdown = quotaPlan.nextAt > now ? countdownText(quotaPlan.nextAt, now, { withMinutes: true }) : undefined;
+        const message = t("limits.pacing.today_exhausted");
+        appendText(plan, countdown ? message + " " + countdown : message, "limits-reset").setAttribute("role", "status");
+      } else if (quotaPlan.reason) {
+        appendText(plan, t("limits.pacing." + quotaPlan.reason)).setAttribute("role", "status");
+      }
     }
     if (quotaPlanSaveFailed) appendText(plan, t("limits.pacing.save_failed")).setAttribute("role", "alert");
     content.append(plan);
