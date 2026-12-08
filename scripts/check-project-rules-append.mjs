@@ -12,7 +12,7 @@ import { readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-
 import { locateBoard, withProjectRulesLock } from "../src/cli/storage.ts";
 
 const live = process.argv.includes("--live");
-const { scratch, artifacts } = await electronCheck(import.meta.url, "project-rules-append", live ? 420_000 : 90_000);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "project-rules-append", live ? 420_000 : 180_000);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, Notification } = require("electron");
 const { transformSync } = require("esbuild");
@@ -170,6 +170,11 @@ const referenceRequests = [
     reference: "what you just proposed about Git push permissions.",
     question: "What are the exact Git push permissions to save?",
   },
+  {
+    text: "Save to project rules: what you proposed about the policy that requires review.",
+    reference: "what you proposed about the policy that requires review.",
+    question: "What is the exact text of the policy that requires review?",
+  },
 ];
 const completeRuleRequests = [
   {
@@ -179,6 +184,10 @@ const completeRuleRequests = [
   {
     prefix: "Save to project rules: ",
     rule: "What you proposed about Git push permissions must pass review first.",
+  },
+  {
+    prefix: "Save to project rules: ",
+    rule: "what you proposed about Git signing replaces the current policy.",
   },
 ];
 const otherMessage = "Покажи текущие правила этой доски.";
@@ -508,12 +517,14 @@ async function preventWrite(check) {
 async function captureSettings(window) {
   const probe = await evaluate(window, selector => {
     const settings = document.querySelector(selector);
-    settings.scrollIntoView({ block: "start" });
     const save = settings.querySelector(":scope > button.primary");
+    save.scrollIntoView({ block: "center", behavior: "instant" });
     const { left, top, height } = save.getBoundingClientRect();
     const [red, green, blue] = getComputedStyle(save).backgroundColor.match(/\d+/g).map(Number);
     return { x: left + 12, y: top + height / 2, width: innerWidth, height: innerHeight, red, green, blue };
   }, form);
+  assert.ok(probe.x >= 0 && probe.x < probe.width && probe.y >= 0 && probe.y < probe.height,
+    "The save button must be within the settings screenshot");
   return captureColor(window, probe, "composited project rules settings");
 }
 

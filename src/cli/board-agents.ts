@@ -91,7 +91,8 @@ const englishReferenceWithTopic = new RegExp(englishReference + " (?:about|regar
 // In these English references the main clause can follow the topic without a
 // comma. Recognize explicit requirements and common standalone predicates.
 const englishRulePredicate =
-  / (?:(?:must|shall|should|will|needs? to|has to|is to|is required to|is prohibited from) \S|takes effect(?: |$)|(?:applies|governs|supersedes|requires|prohibits|allows) \S)/iu;
+  / (?:(?:must|shall|should|will|needs? to|has to|is to|is required to|is prohibited from) \S|takes effect(?: |$)|(?:applies|governs|supersedes|replaces|requires|prohibits|allows) \S)/iu;
+const englishTopicRelativeClause = / (?:that|which|who|whom|whose|where|when) /iu;
 const ruleReferences = [
   /^(?:это(?: (?:же )?правило)?|то(?: же)? правило|то же самое|(?:предыдущее|вышеуказанное) правило)$/iu,
   /^(?:(?:это|то) )?(?:правило|текст|формулировка) (?:выше|ниже|из (?:цитаты|вложения|истории чата))$/iu,
@@ -170,8 +171,14 @@ export function projectRuleBlockFromMessage(message: string) {
     return undefined;
   }
   const englishTopic = englishReferenceWithTopic.exec(reference)?.[1];
-  if (englishTopic && !englishRulePredicate.test(englishTopic)) {
-    return undefined;
+  if (englishTopic) {
+    // A predicate inside a relative clause describes the topic. Require
+    // evidence of a main clause before that potentially ambiguous boundary.
+    const predicate = englishTopic.search(englishRulePredicate);
+    const relativeClause = englishTopic.search(englishTopicRelativeClause);
+    if (predicate === -1 || (relativeClause !== -1 && relativeClause < predicate)) {
+      return undefined;
+    }
   }
   return candidate;
 }
