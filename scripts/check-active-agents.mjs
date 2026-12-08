@@ -16,7 +16,7 @@ import { registerRuntime, runtimeEntries } from "../src/desktop/board-runtime.ts
 const returnCheck = process.argv.includes("--return-to-draft-only");
 const slotsCheck = process.argv.includes("--board-slots-only");
 const restart = process.argv.includes("--verify-return-restart");
-const { scratch, artifacts } = electronCheck(import.meta.url, "active-agents", 120_000,
+const { scratch, artifacts } = await electronCheck(import.meta.url, "active-agents", 120_000,
   returnCheck ? [[], ["--verify-return-restart"]] : [[]]);
 void (async () => {
 const require = createRequire(import.meta.url);
@@ -399,7 +399,6 @@ try {
   await evaluate('finishDrag()'); extra(); await expect(4);
   await wait(() => evaluate("window.taskboard.bootstrap().then(f => f.tabs[0].path === " + JSON.stringify(boards[0]) + ")"));
   await evaluate("window.taskboard.selectTab(" + JSON.stringify(boards[1]) + ")");
-  window.focus();
   window.webContents.focus();
   await evaluate("document.querySelector('#status-agents').focus()");
   window.webContents.sendInputEvent({ type: "keyDown", keyCode: "Enter" });
@@ -428,13 +427,12 @@ try {
     cli(boards[1], ["settings"], { name: "Маяк", taskLimits: { executor: 3, reviewer: 1 } });
     window.setContentSize(1280, 800);
     second.setContentSize(820, 680);
-    window.focus();
     window.webContents.focus();
     await evaluate("document.querySelector('#status-agents').focus()");
     window.webContents.sendInputEvent({ type: "keyDown", keyCode: "Space" });
     window.webContents.sendInputEvent({ type: "keyUp", keyCode: "Space" });
     await wait(async () => (await read(window)).visible);
-    second.focus();
+    second.webContents.focus();
     const point = await second.webContents.executeJavaScript(`(() => {
       const rect = document.querySelector('#status-agents').getBoundingClientRect();
       return { x: Math.round(rect.x + rect.width / 2), y: Math.round(rect.y + rect.height / 2) };

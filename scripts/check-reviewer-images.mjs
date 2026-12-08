@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts, keepArtifacts } = electronCheck(import.meta.url, "reviewer-images", 60_000);
+const { scratch, artifacts, keepArtifacts } = await electronCheck(import.meta.url, "reviewer-images", 60_000);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, nativeImage } = require("electron");
 const project = join(scratch, "board");
@@ -126,7 +126,7 @@ async function run() {
       const rect = ${tile("first")}.getBoundingClientRect();
       return { x: Math.round(rect.x + rect.width / 2), y: Math.round(rect.y + rect.height / 2) };
     })()`);
-    window.focus();
+    window.webContents.focus();
     contents.sendInputEvent({ type: "mouseDown", ...point, button: "left", clickCount: 1 });
     contents.sendInputEvent({ type: "mouseUp", ...point, button: "left", clickCount: 1 });
     await waitUI(`${stage}?.src === ${JSON.stringify(expected[0])}`);

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,10 +15,21 @@ import { BackupService } from "../src/desktop/backup-service.ts";
 import { backupHour, backupLifetime, createBackup, restoreBackup, verifyBackup } from "../src/desktop/board-backups.ts";
 import { archiveAcceptedCodexChats } from "../src/desktop/codex-task-archive.ts";
 import { managerUnread, readManagerHistory, saveManagerHistory } from "../src/desktop/manager-history.ts";
+import { readReviewerChat, withReviewerChat } from "../src/desktop/reviewer-chat.ts";
+import { reclaimReviewerChats, reclaimScratchDirectory } from "../src/desktop/reviewer-chat-reclaim.ts";
+import { compactStageRunHistory } from "../src/desktop/stage-run-compaction.ts";
+import { readStageRunHistory, stageRunJournal } from "../src/desktop/stage-run-history.ts";
 
 function fixture(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), "taskboard-backups-"));
   t.after(() => rmSync(root, { recursive: true }));
+  // Git should not search the host profile for a parent repository of this fixture.
+  const previousCeiling = process.env.GIT_CEILING_DIRECTORIES;
+  process.env.GIT_CEILING_DIRECTORIES = realpathSync(root);
+  t.after(() => {
+    if (previousCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
+    else process.env.GIT_CEILING_DIRECTORIES = previousCeiling;
+  });
   const project = join(root, "demo board");
   const profile = join(root, "profile");
   const parent = join(root, "restore here");
@@ -27,6 +38,115 @@ function fixture(t: TestContext) {
   const store = initializeBoard(location, store => store);
   return { project, profile, parent, store };
 }
+
+test("a backup restores active JSON and compressed stage history in the same snapshot", async t => {
+  const { project, profile, parent } = fixture(t);
+  const id = "T-0001";
+  const threadId = randomUUID();
+  const closed = randomUUID();
+  const open = randomUUID();
+  const archived = stageRunJournal(project, id, "review", closed);
+  const active = stageRunJournal(project, id, "work", open);
+  t.after(() => active.close());
+  const item = {
+    id: "one",
+    threadId,
+    type: "agentMessage",
+    title: "Run",
+    status: "completed",
+    text: "  отчёт 🙂\r\n",
+  };
+  archived.record(item);
+  archived.close();
+  active.record(item);
+  active.flush();
+  await compactStageRunHistory(project);
+  const expected = readStageRunHistory(project, id);
+
+  const root = join(profile, "board-backups");
+  const now = Date.now();
+  const saved = createBackup(root, project, now);
+  active.close();
+  const restored = restoreBackup(root, saved.id, parent, now);
+  const history = join(restored, ".tasks", "stage-run-history", id);
+  assert.ok(existsSync(join(history, "work", open + ".json")));
+  assert.ok(existsSync(join(history, "review", closed + ".json.gz")));
+  assert.equal(existsSync(join(history, "work", open + ".json.writer")), false);
+  assert.deepEqual(readStageRunHistory(restored, id), expected);
+  await compactStageRunHistory(restored);
+  assert.ok(existsSync(join(history, "work", open + ".json.gz")));
+  assert.deepEqual(readStageRunHistory(restored, id), expected);
+});
+
+test("a backup restores the complete pending specialist journal over an earlier snapshot", async t => {
+  const { project, profile, parent } = fixture(t);
+  const id = "T-0001";
+  const session = randomUUID();
+  const folder = join(project, ".tasks", "stage-run-history", id, "review");
+  mkdirSync(folder, { recursive: true });
+  const path = join(folder, session + ".json");
+  const first = { id: "one", stageSessionId: session, type: "agentMessage", title: "", text: "first", status: "completed" };
+  const items = [first, { ...first, id: "two", text: "last" }];
+  writeFileSync(path, JSON.stringify([first]));
+  writeFileSync(path + ".pending", JSON.stringify(items));
+  writeFileSync(path + ".writer", JSON.stringify(process.pid));
+  const backups = join(profile, "board-backups");
+  const saved = createBackup(backups, project, Date.now());
+  const restored = restoreBackup(backups, saved.id, parent, Date.now());
+  assert.deepEqual(readStageRunHistory(restored, id).review, items);
+  await compactStageRunHistory(restored);
+  assert.deepEqual(readStageRunHistory(restored, id).review, items);
+  assert.deepEqual(fs.readdirSync(join(restored, ".tasks", "stage-run-history", id, "review")), [session + ".json.gz"]);
+});
+
+test("backups restore an archived review before and after unattended compaction", { timeout: 120_000 }, async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { project, profile, parent, store } = fixture(t);
+  const archived = record(createTask("T-0001", { title: "Archived completed review" }), "accept", "user", "done");
+  store.create(archived);
+  store.index.settings.archiveAfterDays = 0;
+  store.saveIndex();
+  assert.deepEqual(sweepArchives(store, new Date(Date.now() + backupHour)).archived, [archived.id]);
+  const reviewItem = { id: "check", type: "commandExecution", title: "Review check",
+    text: "Output retained after compaction\n".repeat(16 * 1024), status: "completed" };
+  await withReviewerChat(project, archived.id, () => {}, async publish => {
+    publish([{ ...reviewItem, status: "inProgress", text: "x".repeat(8 * 1024 * 1024) }]);
+    t.mock.timers.tick(250);
+    publish([reviewItem]);
+    t.mock.timers.tick(250);
+  });
+  const relative = join(".tasks", "reviewer-chat", archived.id + ".sqlite");
+  const initialBytes = statSync(join(project, relative)).size;
+  const root = join(profile, "board-backups");
+  const scratch = join(".tasks", reclaimScratchDirectory);
+  const now = Date.now();
+  let first: ReturnType<typeof createBackup> | undefined;
+  assert.deepEqual(await reclaimReviewerChats(project, {
+    canContinue: () => {
+      if (existsSync(join(project, scratch, "compact.sqlite"))) {
+        first = createBackup(root, project, now);
+      }
+      return true;
+    },
+  }), { reclaimed: 1, deferred: 0, errors: [] });
+  const compactedBytes = statSync(join(project, relative)).size;
+  assert.ok(compactedBytes < initialBytes);
+  assert.ok(first);
+  const second = createBackup(root, project, now);
+  const copies = [[first, initialBytes], [second, compactedBytes]] as const;
+  for (const [index, [backup, bytes]] of copies.entries()) {
+    const destination = join(parent, String(index));
+    mkdirSync(destination);
+    const restored = restoreBackup(root, backup.id, destination, now);
+    assert.equal(statSync(join(restored, relative)).size, bytes);
+    assert.equal(existsSync(join(restored, scratch)), false);
+    assert.equal(readTask(new BoardStore(locateBoard(restored)), archived.id).status, "done");
+    const history = readReviewerChat(restored, archived.id);
+    assert.deepEqual(history.map(attempt => attempt.items), [[reviewItem]]);
+    assert.deepEqual(history, readReviewerChat(project, archived.id));
+  }
+  t.diagnostic(JSON.stringify({ archivedBackup: { initialBytes, compactedBytes, restored: 2 } }));
+});
 
 test("manual and hourly generations, expiry, interrupted staging and a failed write", async t => {
   const { project, profile } = fixture(t);
@@ -277,5 +397,5 @@ test("restoring clears pending Codex archival for completed cards and archive en
     assert.deepEqual(readTask(new BoardStore(source), task.id).codexArchivePending, task.codexArchivePending);
     await archiveAcceptedCodexChats(profile, source.root, task.id, archive, () => now + backupHour);
   }
-  assert.deepEqual(calls, [archivedThread, completedThread]);
+  assert.deepEqual(calls, [archivedThread, archived.codexThreadId, completedThread, completed.codexThreadId]);
 });

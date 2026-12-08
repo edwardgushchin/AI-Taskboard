@@ -8,7 +8,7 @@ import { electronCheck } from "./electron-check.mjs";
 import { createAgentSlots } from "../src/desktop/agent-limits.ts";
 import { locateBoard, onBoard } from "../src/cli/storage.ts";
 
-const { scratch, artifacts, keepArtifacts } = electronCheck(import.meta.url, "task-limits", 60_000,
+const { scratch, artifacts, keepArtifacts } = await electronCheck(import.meta.url, "task-limits", 60_000,
   [["clean"], ["save-before-open"], ["open-after-save"], ["second-profile"], ["legacy-profile"], ["legacy-after-clean"],
     ["save"], ["restart"], ["stale-legacy-profile"]]);
 

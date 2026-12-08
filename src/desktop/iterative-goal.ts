@@ -39,6 +39,8 @@ export type IterativeGoalState = {
   freeExecutorSlots?: number;
   executorReleaseId?: string;
   reserveEpoch?: number;
+  // Applies to waitFor. A started attempt also covers an unconfirmed provider response.
+  reserveAttempt?: "started" | "retry-pending" | "retry-used";
   lastRun?: GoalReason[];
 };
 

@@ -8,13 +8,15 @@ import {
   writeWorklogBlocks, readWorklogBlocks, sameWorklogMigrationText, scheduleWorklogArchive,
   worklogEmptySessionId, worklogHash, WorklogConflict, WorklogVerificationError,
 } from "./worklog-sqlite.ts";
-import type { WorklogBlock } from "./worklog-sqlite.ts";
+import type { LegacyWorklogShift, WorklogBlock } from "./worklog-sqlite.ts";
 
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const dailyName = /^(\d{4}-\d{2}-\d{2})(?:\.part-([2-9]|[1-9]\d+))?\.md$/;
 const sessionName = /^(\d{4}-\d{2}-\d{2})--((?:[01]\d|2[0-3])[0-5]\d[0-5]\d)--([0-9a-f]{12})\.md$/;
 const dailyMarker = /^<!-- codex-worklog-entry:([0-9a-f]{24}) -->\r?$/gm;
 const dailySessionMarker = /^<!-- codex-worklog-session:[^\s<>]+ turn:[^\s<>]+ -->\r?$/gm;
+const recoverySession = /^<!-- codex-worklog-session:([^\s<>]+) turn:([^\s<>]+) -->\r?$/gm;
+const boardEntryHeader = /^## [^\r\n]+\r?\n\r?\n<!-- codex-worklog-session:[^\r\n]+ -->\r?\n<!-- ai-taskboard-role:(?:manager|executor|reviewer)(?: T-\d+)? -->\r?\n/;
 const turnMarker = /^<!-- codex-worklog-turn:([0-9a-f]{16}) -->\r?$/gm;
 const snapshotName = "2026-11-17.before-cleanup.md.gz";
 const backupName = /^([0-9a-f]{64})\.md(?:\.gz)?$/;
@@ -60,11 +62,17 @@ const turnTime = new RegExp(
 );
 
 type Diary = { path: string; day?: string; part?: number; session?: RegExpExecArray; backup?: { checksum?: string } };
-type Source = Diary & { blocks: WorklogBlock[]; sha256: string; failed?: true };
+type ParsedDiary = {
+  blocks: WorklogBlock[];
+  incomplete?: "boundary" | "timestamp";
+  legacyShifts?: LegacyWorklogShift[];
+  shiftedBoundary?: string;
+};
+type Source = Diary & ParsedDiary & { sha256: string; failed?: true };
 export type WorklogMigrationIssue = {
   source: string;
   message: string;
-  reason: "filename" | "format" | "timestamp" | "checksum" | "conflict" | "verification" |
+  reason: "filename" | "format" | "boundary" | "timestamp" | "checksum" | "conflict" | "verification" |
     "orphaned_backup" | "database_invalid" | "database_failed" | "failed";
   id?: string;
   code?: string;
@@ -145,25 +153,101 @@ function validDay(day: string) {
   return Number.isFinite(Date.parse(day)) && new Date(day).toISOString().slice(0, 10) === day;
 }
 
-function parseDiary(bytes: Buffer, diary: Diary): WorklogBlock[] {
+function dailyBlockDate(block: string, heading: RegExpMatchArray, date: string) {
+  const [, separator, title] = heading;
+  const allowedSeparator = /^[ \t]+$/.test(separator!);
+  const stamp = dailyTime.exec(title!);
+  if (allowedSeparator && stamp?.[1] === date) return date;
+  if (stamp || dailyDateCandidate.test(title!) || damagedDailyDateCandidate.test(title!) ||
+      dailyClockCandidate.test(title!)) {
+    throw new InvalidDailyTimestamp("Invalid Worklog entry timestamp");
+  }
+  if (!allowedSeparator || !title || [...block.matchAll(dailySessionMarker)].length !== 1) {
+    throw new Error("Unrecognized Worklog entry without a timestamp");
+  }
+  return date;
+}
+
+function recoverDailyWithLeadingMarker(body: string, markers: RegExpExecArray[], day: string): ParsedDiary {
+  const candidates: { marker: number; block: WorklogBlock; legacy?: WorklogBlock }[] = [];
+  const claims = new Map<number, number>();
+  let incomplete: ParsedDiary["incomplete"];
+  const claim = (index: number) => claims.set(index, (claims.get(index) ?? 0) + 1);
+  for (let index = 0; index < markers.length; index++) {
+    const left = markers[index]!;
+    const right = markers[index + 1];
+    const interval = body.slice(left.index + left[0].length, right?.index);
+    if (!interval.trim()) continue;
+    const [heading, extraHeading] = [...interval.matchAll(dailyHeading)];
+    const [session, extraSession] = [...interval.matchAll(recoverySession)];
+    if (!heading || extraHeading || interval.slice(0, heading.index).trim() || !session || extraSession) {
+      incomplete ??= "boundary";
+      continue;
+    }
+    // The historical writers derived IDs from session, turn and the 0-based
+    // index in a submission of at most eight entries.
+    const ids = Array.from({ length: 8 }, (_, entry) =>
+      worklogHash([session[1], session[2], entry].join("\0")).slice(0, 24));
+    const before = ids.indexOf(left[1]!);
+    const after = right ? ids.indexOf(right[1]!) : -1;
+    const content = interval.slice(heading.index);
+    // A board-writer entry follows the previous entry's closing marker even
+    // when both IDs belong to this turn. Its role line identifies the writer.
+    const boardSuffix = before >= 0 && after === before + 1 &&
+      candidates.at(-1)?.marker === index && dailyTime.test(heading[2]!) && boardEntryHeader.test(content);
+    if (!boardSuffix && before >= 0) claim(index);
+    if (after >= 0) claim(index + 1);
+    if ((before >= 0) === (after >= 0) && !boardSuffix) {
+      incomplete ??= "boundary";
+      continue;
+    }
+    try {
+      dailyBlockDate(content, heading, day);
+    } catch (error) {
+      incomplete = error instanceof InvalidDailyTimestamp ? "timestamp" : incomplete ?? "boundary";
+      continue;
+    }
+    const leading = after < 0;
+    const marker = leading ? left : right!;
+    const markerText = marker[0] + (body[marker.index + marker[0].length] === "\n" ? "\n" : "");
+    const text = leading
+      ? left[0] + interval.slice(0, heading.index) + stripBlockSeparator(content)
+      : content + markerText;
+    const legacy = leading && right ? {
+      id: right[1]!, day,
+      text: content + right[0] + (body[right.index + right[0].length] === "\n" ? "\n" : ""),
+    } : undefined;
+    candidates.push({ marker: leading ? index : index + 1, block: { id: marker[1]!, day, text }, legacy });
+  }
+  const confirmed = candidates.filter(({ marker }) => claims.get(marker) === 1);
+  const confirmedMarkers = new Set(confirmed.map(({ marker }) => marker));
+  // An old importer treated the separator between the two writer formats as
+  // the closing marker of the last leading entry. Require both adjacent
+  // entries and confirmation of the old row before accepting that separator.
+  const separator = !incomplete && confirmed.length + 1 === markers.length
+    ? confirmed.find(({ marker, legacy }) => legacy && !claims.has(marker + 1) && confirmedMarkers.has(marker + 2))
+    : undefined;
+  const legacyShifts = confirmed.flatMap(({ marker, block, legacy }) =>
+    legacy && (confirmedMarkers.has(marker + 1) || legacy === separator?.legacy) ? [{ id: block.id, legacy }] : []);
+  if (confirmed.length !== markers.length) incomplete ??= "boundary";
+  return { blocks: confirmed.map(({ block }) => block), incomplete, legacyShifts, shiftedBoundary: separator?.legacy?.id };
+}
+
+function parseDiary(bytes: Buffer, diary: Diary): ParsedDiary {
   const text = decoder.decode(bytes);
   const header = /^# Codex Worklog — (\d{4}-\d{2}-\d{2})\r?\n/.exec(text);
   const date = header?.[1];
   if (!diary.session && date && validDay(date) && (!diary.day || date === diary.day)) {
-    return parseBlocks(text, header![0].length, dailyHeading, dailyMarker, (block, heading) => {
-      const [, separator, title] = heading;
-      const allowedSeparator = /^[ \t]+$/.test(separator!);
-      const stamp = dailyTime.exec(title!);
-      if (allowedSeparator && stamp?.[1] === date) return date;
-      if (stamp || dailyDateCandidate.test(title!) || damagedDailyDateCandidate.test(title!) ||
-          dailyClockCandidate.test(title!)) {
-        throw new InvalidDailyTimestamp("Invalid Worklog entry timestamp");
+    const headerEnd = header![0].length;
+    const body = text.slice(headerEnd);
+    if (body.trimStart().startsWith("<!-- codex-worklog-entry:")) {
+      const markers = [...body.matchAll(dailyMarker)];
+      if (markers.length && !body.slice(0, markers[0]!.index).trim()) {
+        return recoverDailyWithLeadingMarker(body, markers, date);
       }
-      if (!allowedSeparator || !title || [...block.matchAll(dailySessionMarker)].length !== 1) {
-        throw new Error("Unrecognized Worklog entry without a timestamp");
-      }
-      return date;
-    }, diary.path);
+    }
+    return { blocks: parseBlocks(text, headerEnd, dailyHeading, dailyMarker,
+      (block, heading) => dailyBlockDate(block, heading, date), diary.path) };
   }
   if (diary.day && !diary.session) {
     throw new Error("Invalid Worklog diary header");
@@ -188,13 +272,18 @@ function parseDiary(bytes: Buffer, diary: Diary): WorklogBlock[] {
     // A session could be initialized and closed before writing any turns.
     blocks.push({ id: worklogEmptySessionId(text), day, text });
   }
-  return blocks;
+  return { blocks };
+}
+
+function stripBlockSeparator(text: string) {
+  return text.replace(/(?<=\n)(?:[ \t]*\r?\n)+$/, "");
 }
 
 function parseBlocks(text: string, headerEnd: number, heading: RegExp, marker: RegExp,
   dateOf: (block: string, heading: RegExpMatchArray) => string, path: string): WorklogBlock[] {
-  heading.lastIndex = headerEnd;
-  const headings = text.matchAll(heading);
+  const matcher = new RegExp(heading);
+  matcher.lastIndex = headerEnd;
+  const headings = text.matchAll(matcher);
   let current = headings.next().value;
   if (text.slice(headerEnd, current?.index ?? text.length).trim()) {
     throw new Error("Unrecognized Worklog diary content");
@@ -205,7 +294,7 @@ function parseBlocks(text: string, headerEnd: number, heading: RegExp, marker: R
     const start = matchedHeading.index;
     current = headings.next().value;
     // Trailing blank lines are diary separators. Preserve all other block text.
-    const block = text.slice(start, current?.index ?? text.length).replace(/(?<=\n)(?:[ \t]*\r?\n)+$/, "");
+    const block = stripBlockSeparator(text.slice(start, current?.index ?? text.length));
     const identities = [...block.matchAll(marker)];
     const day = dateOf(block, matchedHeading);
     if (identities.length !== 1 || !validDay(day)) {
@@ -363,13 +452,13 @@ function migrateLocked(project: string, root: string, selected?: string[]) {
       }
       // A checksum copy of an original is cleaned up with that original.
       if (checksum && sourcesByHash.has(sha256)) return;
-      const blocks = attempt(diary.path, () =>
+      const parsed = attempt(diary.path, () =>
         parseDiary(diary.path.endsWith(".gz") ? gunzipSync(bytes) : bytes, diary), "format");
-      if (!blocks) return;
-      const source: Source = { ...diary, blocks, sha256 };
+      if (!parsed) return;
+      const source: Source = { ...diary, ...parsed, sha256 };
       sources.push(source);
       if (!diary.backup) sourcesByHash.add(sha256);
-      for (const block of blocks) {
+      for (const block of source.blocks) {
         const prior = seen.get(block.id);
         if (!prior) {
           seen.set(block.id, { block, owners: new Set([source]), conflict: false });
@@ -423,10 +512,15 @@ function migrateLocked(project: string, root: string, selected?: string[]) {
         for (const [month, rows] of groups) {
           writingMonth = month;
           const blocks = [...new Map(rows.map(block => [block.id, block])).values()];
-          const { path: destination, added } = writeWorklogBlocks(root, blocks, {
+          const boundary = source.shiftedBoundary && !seen.has(source.shiftedBoundary) ? source.shiftedBoundary : undefined;
+          const { path: destination, added, recoveredBoundary } = writeWorklogBlocks(root, blocks, {
             verifyIntegrity: true,
             allowCheckoutLineEndings: true,
+            legacyShifts: source.legacyShifts?.filter(({ legacy }) => legacy.day.startsWith(month) &&
+              (legacy.id !== source.shiftedBoundary || legacy.id === boundary)),
+            legacyBoundary: boundary ? { id: boundary, backup: source.sha256 } : undefined,
           });
+          if (recoveredBoundary) source.incomplete = undefined;
           const result = monthly.get(month) ?? { destination, added: 0, blocks: new Map() };
           result.destination = destination;
           result.added += added;
@@ -455,6 +549,10 @@ function migrateLocked(project: string, root: string, selected?: string[]) {
           return;
         }
         throw error;
+      }
+      if (source.incomplete) {
+        report.push({ source: relative(project, source.path), sha256: source.sha256, verified: source.blocks.length, removed: false });
+        return;
       }
       const original = readBinary(source.path);
       if (worklogHash(original) !== source.sha256) throw new Error("Worklog diary changed before cleanup");
@@ -489,6 +587,16 @@ function migrateLocked(project: string, root: string, selected?: string[]) {
     });
   }
 
+  for (const source of sources) {
+    if (!source.incomplete) continue;
+    issues.push({
+      source: relative(project, source.path),
+      reason: source.incomplete,
+      message: source.incomplete === "timestamp"
+        ? "Invalid Worklog entry timestamp"
+        : "Ambiguous Worklog entry boundary: a block or marker has no uniquely verified identity",
+    });
+  }
   for (const paths of temporaryBackups.values()) {
     for (const path of paths) {
       issues.push({

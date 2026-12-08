@@ -1,4 +1,4 @@
-import { taskReviewMode, invalidateDraftDiscussion, member, object, strings, text, number, record, requireRevision, requireState, reviewsAcceptanceRepair, TaskboardError, usesIndependentReviewer } from "./model.ts";
+import { taskReviewMode, taskReviewModeVersion, invalidateDraftDiscussion, member, object, strings, text, number, record, requireRevision, requireState, reviewsAcceptanceRepair, TaskboardError, usesIndependentReviewer } from "./model.ts";
 import type { BoardSettings, ExpertPhase, ReviewSkillAttempt, SkillCheck, StageOutputSchema, Task, TaskEvent } from "./model.ts";
 import type { BoardStore } from "./storage.ts";
 import { exists } from "./storage.ts";
@@ -7,10 +7,11 @@ import { isManual } from "./manual-board.ts";
 import { readExpert } from "./experts.ts";
 import { readTask } from "./archive.ts";
 import { artifactSource } from "./artifacts.ts";
-import { activeManagerQuestion, currentReviewApproval, draftDependencyDecision, draftDependencySubject, draftManagerQuestion, draftManagerReply, pendingDraftDependency, taskQuestionAudience } from "./task-messages.ts";
+import { acceptedOwnerAnswer, activeManagerQuestion, currentReviewApproval, draftDependencyDecision, draftDependencySubject, draftManagerQuestion, draftManagerReply, matchesOwnerAnswer, ownerRelayQuestion, pendingDraftDependency, taskQuestionAudience } from "./task-messages.ts";
 import { runtimeEntries } from "../desktop/board-runtime.ts";
 import { changeTask } from "./tasks.ts";
 import { isDeepStrictEqual } from "node:util";
+import { createHash } from "node:crypto";
 
 type Phase = NonNullable<TaskEvent["expertPhase"]>;
 type StageRun = NonNullable<TaskEvent["expertStageRun"]>;
@@ -62,6 +63,7 @@ export function approvalRequirements(task: Task, settings: BoardSettings) {
 export function requireApprovalPlan(task: Task, settings: BoardSettings, action: "creation" | "approval" = "approval") {
   const missing = approvalRequirements(task, settings);
   if (missing.length) throw new TaskboardError("EXPERT_PLAN_REQUIRED", "Missing required card fields for " + action + ": " + missing.join(", ") + ".");
+  requireReviewSkillActions(task, settings);
   const phases: Phase[] = task.schedule || taskReviewMode(task, settings) === "human" ? ["work"] : ["work", "review"];
   for (const phase of phases) {
     const plan = task.expertTeam?.[phase];
@@ -115,6 +117,52 @@ function checkSkillAssignments(scope: Pick<ExpertPhase, "skills" | "skillChecks"
     "Define a successful command or tool action for each assigned skill in " + name + ": " + missing.join(", ") + ".");
 }
 
+export const reviewSkillTools = ["task_review_diff", "task_review_artifact"] as const;
+
+function isReviewRead(check: SkillCheck, taskId: string) {
+  if (!("tool" in check) || check.server !== undefined) return false;
+  const { id, ...filters } = check.arguments ?? {};
+  if (id !== undefined && id !== taskId) return false;
+  const selectors = Object.entries(filters);
+  if (check.tool === "task_review_artifact") {
+    return selectors.every(([key, value]) =>
+      (key === "source" && typeof value === "string" && Boolean(value.trim())) ||
+      (key === "format" && (value === "text" || value === "png")));
+  }
+  if (check.tool === "task_review_diff") {
+    return selectors.every(([key, value]) => typeof value === "number" && Number.isSafeInteger(value) &&
+      ((key === "line" && value >= 1) || (["contextLines", "lineRadius"].includes(key) && value >= 0 && value <= 100)));
+  }
+  return false;
+}
+
+function unavailableReviewAction(plan: ExpertPhase | undefined, taskId: string) {
+  if (!plan) return;
+  for (const [name, scope] of [
+    ["review lead", plan],
+    ...plan.stages.map(stage => ["review:" + stage.key, stage] as const),
+  ] as const) {
+    for (const [skill, check] of Object.entries(scope.skillChecks ?? {})) {
+      if (isReviewRead(check, taskId)) continue;
+      return name + " (" + skill + "): " + ("command" in check ? check.command : check.tool) +
+        " is unavailable as skill evidence in independent review. Use task_review_diff or task_review_artifact " +
+        "without a server. Omit arguments.id or use " + taskId + ", and take snapshot arguments from the current review. If neither fits the skill, " +
+        "record why and use skills: []. Project tests belong in the work phase.";
+    }
+  }
+}
+
+export function reviewSkillActionIssue(task: Pick<Task, "id" | "expertTeam" | "reviewModeOverride" | "schedule">, settings: BoardSettings) {
+  if (!task.schedule && usesIndependentReviewer(taskReviewMode(task, settings))) {
+    return unavailableReviewAction(task.expertTeam?.review, task.id);
+  }
+}
+
+export function requireReviewSkillActions(task: Parameters<typeof reviewSkillActionIssue>[0], settings: BoardSettings) {
+  const issue = reviewSkillActionIssue(task, settings);
+  if (issue) throw new TaskboardError("SKILL_ACTION_UNAVAILABLE", issue);
+}
+
 function checkSkillSelection(expert: ReturnType<typeof readExpert> | undefined, skills: string[] | undefined,
   scope: string, skillReads: unknown) {
   if (skillReads === undefined || !expert) return;
@@ -132,7 +180,7 @@ function checkSkillSelection(expert: ReturnType<typeof readExpert> | undefined, 
   }
 }
 
-function parseExpertPlan(store: BoardStore, task: Pick<Task, "schedule">, phase: Phase, input: Record<string, unknown>,
+function parseExpertPlan(store: BoardStore, task: Pick<Task, "id" | "schedule" | "reviewModeOverride">, phase: Phase, input: Record<string, unknown>,
   previous?: ExpertPhase, skillReads?: unknown): ExpertPhase {
   const lead = input.lead === undefined ? previous?.lead : input.lead === null ? null : text(input.lead, "lead specialization", true);
   const expert = lead ? readExpert(store, lead) : undefined;
@@ -207,8 +255,10 @@ function parseExpertPlan(store: BoardStore, task: Pick<Task, "schedule">, phase:
     done.add(key);
   };
   all.forEach(stage => visit(stage.key));
-  return { lead, reason, ...(skills !== undefined ? { skills } : {}),
+  const plan: ExpertPhase = { lead, reason, ...(skills !== undefined ? { skills } : {}),
     ...(skillChecks ? { skillChecks, skillExpertRevision: expert?.revision } : {}), stages: all };
+  if (phase === "review") requireReviewSkillActions({ ...task, expertTeam: { review: plan } }, store.index.settings);
+  return plan;
 }
 
 export function createExpertPlan(store: BoardStore, parentId: string, input: Record<string, unknown>) {
@@ -223,9 +273,19 @@ export function createExpertPlan(store: BoardStore, parentId: string, input: Rec
     throw new TaskboardError("EXPERT_PHASE_RUNNING", "The responsible agent is already running this phase.");
   const settings = store.index.settings;
   const fillsMissingReviewPlan = phase === "review" && !previous?.lead && Boolean(plan.lead);
-  const fillsMissingRepairPlan = fillsMissingReviewPlan && reviewsAcceptanceRepair(parent, settings);
+  const fixesReviewSkills = phase === "review" && Boolean(reviewSkillActionIssue(parent, settings));
+  if (parent.status === "review" && fixesReviewSkills) {
+    const responsibilities = (stage: ExpertPhase["stages"][number]) => ({
+      key: stage.key, criteria: stage.criteria, inputs: stage.inputs, outputs: stage.outputs, dependsOn: stage.dependsOn,
+    });
+    if (!plan.lead || previous?.stages.some(stage => !plan.stages.some(candidate =>
+      isDeepStrictEqual(responsibilities(stage), responsibilities(candidate))))) {
+      throw new TaskboardError("EXPERT_PLAN_REQUIRED", "Keep all required review stage criteria, inputs, outputs and dependencies when repairing skill actions.");
+    }
+  }
+  const fillsMissingRepairPlan = (fillsMissingReviewPlan || fixesReviewSkills) && reviewsAcceptanceRepair(parent, settings);
   const approval = currentReviewApproval(parent, settings)?.reviewApproval;
-  const currentTarget = fillsMissingReviewPlan && approval?.targetHead && parent.git && store.location.repository &&
+  const currentTarget = (fillsMissingReviewPlan || fixesReviewSkills) && approval?.targetHead && parent.git && store.location.repository &&
     usesIndependentReviewer(taskReviewMode(parent, settings)) && resolveCommit(store.location.repository.root, parent.git.target);
   const hasCurrentApproval = approval && (!currentTarget || currentTarget === approval.targetHead);
   if (parent.status === "review" && (exists(store.pendingPath(parent.id)) ||
@@ -273,6 +333,7 @@ export function reassessExpertPlan(store: BoardStore, id: string, input: Record<
     changed.add(phase);
   }
   const settings = store.index.settings;
+  requireReviewSkillActions({ ...task, expertTeam: candidate }, settings);
   const phases: Phase[] = task.schedule || taskReviewMode(task, settings) === "human" ? ["work"] : ["work", "review"];
   for (const phase of phases) {
     requireExpertPlan({ ...task, expertTeam: candidate }, phase);
@@ -300,10 +361,12 @@ export function reassessExpertPlan(store: BoardStore, id: string, input: Record<
     const legacyPlanWait = task.awaitingAnswer === true && task.awaitingOwnerAnswer === false && !audience;
     if (audience !== "owner" && (planQuestion !== undefined || task.expertPlanReview.awaitingDraftDiscussion || legacyPlanWait ||
         (task.awaitingAnswer !== true && !audience))) {
-      // An active writer still owns its slot, but can no longer save an answer for the old plan.
+      // An answer for the old plan becomes stale, but an unresolved provider turn stays linked.
+      const discussion = task.draftDiscussion;
       updated = invalidateDraftDiscussion({
         ...updated,
-        draftDiscussion: { phase: "queued", managerReply: task.draftDiscussion?.managerReply },
+        draftDiscussion: discussion?.phase === "recovering" || (discussion?.phase === "running" && discussion.request)
+          ? discussion : { phase: "queued", managerReply: discussion?.managerReply },
       });
     }
   }
@@ -363,14 +426,26 @@ export function requireExpertResults(task: Task, phase: Phase, targetHead?: stri
   requireSkillProof(task, phase, undefined, targetHead, attempt?.agentId, attempt?.sessionId);
   const pending = expertStagesStatus(task, phase, targetHead).filter(stage => stage.state !== "done");
   if (pending.length) throw new TaskboardError("EXPERT_STAGES_INCOMPLETE",
-    "Record the required results for " + pending.map(stage => stage.address).join(", ") + " before finishing this phase.");
+    "Record the required results for " + pending.map(stage => stage.address).join(", ") + " before finishing this phase.",
+    { missingStages: pending.map(({ key, title }) => ({ key, title })) });
 }
 
-export function requireIndependentReviewResults(task: Task, targetHead: string | null, input: unknown) {
+export function reviewSkillBinding(task: Task, settings: BoardSettings) {
+  return createHash("sha256").update(JSON.stringify([
+    task.title, task.description, task.criteria, task.git?.target, task.git?.submission?.sha,
+    task.result, task.artifacts, task.expertTeam?.review, stageEpoch(task, "review"),
+    taskReviewMode(task, settings), taskReviewModeVersion(task, settings), settings.reviewer,
+  ])).digest("hex");
+}
+
+export function requireIndependentReviewResults(task: Task, targetHead: string | null, input: unknown, settings: BoardSettings) {
   if (!task.expertTeam?.review?.skills?.length) return requireExpertResults(task, "review", targetHead);
   const attempt = task.history.slice(stageEpoch(task, "review") + 1).findLast(event => event.expertReviewAttempt)?.expertReviewAttempt;
   const supplied = input as Partial<ReviewSkillAttempt> | null | undefined;
-  if (!attempt || attempt.revision !== task.revision || attempt.targetHead !== targetHead ||
+  const matchesBinding = attempt?.binding === undefined
+    ? attempt?.revision === task.revision
+    : attempt.binding === reviewSkillBinding(task, settings);
+  if (!attempt || !matchesBinding || attempt.targetHead !== targetHead ||
       supplied?.agentId !== attempt.agentId || supplied?.sessionId !== attempt.sessionId) {
     throw new TaskboardError("SKILL_USE_REQUIRED", "Use the current independent review attempt to verify the assigned skill actions.");
   }
@@ -397,6 +472,7 @@ export function requireSkillProof(task: Task, phase: Phase, key?: string, target
 }
 
 export function skillProofScope(store: BoardStore, task: Task, phase: Phase, key?: string) {
+  if (phase === "review") requireReviewSkillActions(task, store.index.settings);
   const plan = task.expertTeam?.[phase];
   const stage = key ? plan?.stages.find(stage => stage.key === key) : undefined;
   if (key && !stage) throw new TaskboardError("INVALID_INPUT", "Unknown specialist stage.");
@@ -415,6 +491,7 @@ export function updateExpertStage(store: BoardStore, id: string, phase: Phase, i
   requireState(task, phase === "work" ? ["in_progress"] : ["review"]);
   requireRevision(task, input.revision, true);
   const settings = store.index.settings;
+  if (phase === "review") requireReviewSkillActions(task, settings);
   const approval = phase === "review" ? currentReviewApproval(task, settings)?.reviewApproval : undefined;
   if (approval && (taskReviewMode(task, settings) !== "reviewer-human" || approval.targetHead === targetHead)) {
     throw new TaskboardError("EXPERT_PHASE_CLOSED", "This submission already has a review decision.");
@@ -534,19 +611,21 @@ function teamMessages(parent: Task, recipient: string, after: number) {
     ? [{ sequence: index + 1, at: event.at, text: event.text, kind: event.messageKind, ...event.expertMessage }] : []);
 }
 
-export function claimTeamMailNotification(store: BoardStore, taskId: string, role: "agent" | "reviewer", after: number) {
+export function claimTeamMailNotification(store: BoardStore, taskId: string, role: "agent" | "reviewer", after: number,
+  includeMailbox = false) {
   const task = store.card(taskId);
   const parent = task.expertStage ? readTask(store, task.expertStage.parentId) : task;
   const previous = Math.max(after, task.teamMailNotifiedThrough?.[role] ?? 0);
   const recipient = role === "reviewer" ? "reviewer" : taskId;
   const message = teamMessages(parent, recipient, previous).findLast(mail =>
     mail.from !== recipient && (role !== "reviewer" || !mail.from.startsWith("review:")));
-  if (!message) return { sequence: null };
+  const mailbox = includeMailbox ? { parentId: parent.id, historyLength: parent.history.length } : undefined;
+  if (!message) return { sequence: null, ...mailbox };
 
   // Save the claim before steering so an interrupted RPC cannot repeat the signal.
   // The reply remains readable in team_inbox even if the turn ended before the signal.
   store.save({ ...task, teamMailNotifiedThrough: { ...task.teamMailNotifiedThrough, [role]: message.sequence } });
-  return { sequence: message.sequence };
+  return { sequence: message.sequence, ...mailbox };
 }
 export function sendTeamMessage(store: BoardStore, taskId: string, sender: string, input: Record<string, unknown>,
   dependency?: { parent: Task; id?: string; requiresChoice?: true }) {
@@ -612,17 +691,41 @@ export function sendTeamMessage(store: BoardStore, taskId: string, sender: strin
       throw new TaskboardError("PENDING_OPERATION", "Finish the saved dependency action before answering this question.");
     }
   }
+  const sequence = parent.history.length + 1;
+  const relayQuestion = sender === "manager" && kind !== "question"
+    ? ownerRelayQuestion(parent.history, replyTo, to) : undefined;
+  let ownerAnswerSequence: number | undefined;
+  if (input.ownerAnswerSequence !== undefined) {
+    ownerAnswerSequence = number(input.ownerAnswerSequence, "ownerAnswerSequence");
+    if (relayQuestion === undefined || !matchesOwnerAnswer(parent.history, relayQuestion, ownerAnswerSequence, sequence)) {
+      throw new TaskboardError("INVALID_INPUT", "An owner answer relay requires a saved owner chat reply quoting this question unambiguously and delivery to its sender.");
+    }
+  } else if (relayQuestion !== undefined && kind === "decision") {
+    ownerAnswerSequence = acceptedOwnerAnswer(parent.history, relayQuestion, sequence);
+  }
+  if (ownerAnswerSequence !== undefined) {
+    const existing = parent.history.findIndex(event => event.action === "coordination" && event.actor === "manager" &&
+      event.messageKind === kind && event.text === message && event.expertMessage?.from === "manager" &&
+      event.expertMessage.to === to && event.expertMessage.replyTo === replyTo &&
+      event.expertMessage.ownerAnswerSequence === ownerAnswerSequence);
+    if (existing !== -1) {
+      return { parentId: parent.id, sequence: existing + 1, at: parent.history[existing].at };
+    }
+  }
   const event: Task["history"][number] = { at: new Date().toISOString(), action: "coordination",
     actor: sender === "owner" ? "user" : sender === "manager" || sender === "reviewer" ? sender : "agent", text: message,
-    messageKind: kind as "update", expertMessage: { from: sender, to, replyTo },
+    messageKind: kind as "update", expertMessage: { from: sender, to, replyTo,
+      ...(ownerAnswerSequence === undefined ? {} : { ownerAnswerSequence }) },
     ...(dependency?.id ? { draftDependencyId: dependency.id } : {}),
     ...(dependency?.requiresChoice ? { draftDependencyRequiresChoice: true } : {}) };
-  const sequence = parent.history.length + 1;
   store.save({
     ...parent,
     ...(planReview ? { expertPlanReview: { ...planReview, question: sequence } } : {}),
     ...(answersDraft && replyTo !== parent.expertPlanReview?.question ? { draftDiscussion: {
-      phase: parent.draftDiscussion?.phase === "running" ? "running" : "queued",
+      ...(parent.draftDiscussion?.phase === "running" || parent.draftDiscussion?.phase === "recovering"
+        ? parent.draftDiscussion : { phase: "queued" as const }),
+      ...(parent.draftDiscussion?.phase === "running" && !parent.draftDiscussion.request && parent.draftDiscussion.replayInput
+        ? { replayInput: undefined } : {}),
       managerReply: sequence,
     } } : {}),
     history: [...parent.history, event],

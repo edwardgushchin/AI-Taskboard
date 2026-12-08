@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "project-rules", 90_000, [["settings"], ["restart"]]);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "project-rules", 90_000, [["settings"], ["restart"]]);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog } = require("electron");
 const { transformSync } = require("esbuild");
@@ -155,7 +155,6 @@ async function preventRulesWrite(check) {
 }
 
 async function drag(window, from, to) {
-  window.focus();
   window.webContents.focus();
   const [source, target] = await evaluate(window, `(() => {
     const rows = document.querySelectorAll(${JSON.stringify(rows)});

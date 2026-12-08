@@ -14,7 +14,7 @@ import { checkTaskChatSend } from "./check-task-chat-send.mjs";
 
 const sendCheck = process.argv.includes("--send-check");
 const restoredImageCheck = process.argv.includes("--restored-image");
-const { scratch, artifacts } = electronCheck(import.meta.url, "task-bubbles", 120000,
+const { scratch, artifacts } = await electronCheck(import.meta.url, "task-bubbles", 120000,
   sendCheck || restoredImageCheck ? [[]] : [["--first"], ["--restart"]]);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog, nativeImage, nativeTheme } = require("electron");
@@ -106,6 +106,13 @@ globalThis.taskBubbleProvider = async (options, mode) => {
   provider = { publish: options.onActivity, finish, mode, at: new Date().toISOString() };
   return finish.promise;
 };
+globalThis.taskBubbleReadDetails = async (read, project, id) => {
+  const pending = control.delayShow;
+  if (sendCheck && pending?.background && pending.id === id) {
+    await pending.gate.promise;
+  }
+  return read(project, id);
+};
 globalThis.taskBubbleExecutor = async (_client, _project, _cwd, task, onActivity, _onUsage, signal, beforeTurn,
   _profile, _recoveringThread, _strict, onUserMessage) => {
   const threadId = task.codexThreadId ?? "00000000-0000-4000-8000-000000000252";
@@ -166,11 +173,13 @@ void (async () => {
       .replace(chatUrl.href, pathToFileURL(chatEntry).href)
       .replace("missingCodexThread, startCodexRun", "missingCodexThread")
       .replace("codexStatus, configuredCodex,", "codexStatus,")
-      .replace("{ callCli, cliChild", "{ callCli as realCallCli, cliChild");
+      .replace(/import \{ callCli(?=,)/, "import { callCli as realCallCli")
+      .replace("import { backgroundTaskDetails }", "import { backgroundTaskDetails as realBackgroundTaskDetails }");
     writeFileSync(entry, compile(`
       const configuredCodex = async () => ({});
       const startCodexRun = globalThis.taskBubbleExecutor;
       const callCli = (...args) => globalThis.taskBubbleCli(realCallCli, ...args);
+      const backgroundTaskDetails = (project, id) => globalThis.taskBubbleReadDetails(realBackgroundTaskDetails, project, id);
       ${mainSource}
     `));
     app.on("web-contents-created", (_event, contents) => contents.setBackgroundThrottling(false));
@@ -401,25 +410,14 @@ void (async () => {
         project: frame.project, id: ${JSON.stringify(card.id)}, type: 'run',
         items: [{ id: 'foreign', type: 'mcpToolCall', title: 'Foreign executor event', text: '', status: 'completed' }]
       })`);
-      const encoded = JSON.stringify({ text: reply, awaitingAnswer: false, confirmsDraft: false });
-      const publish = text => {
-        provider.publish([...activity, {
-          id: "reply", type: "agentMessage", phase: "final_answer", text, at: provider.at, status: "inProgress",
-        }]);
-      };
-      for (const length of [35, 60, encoded.length]) {
-        publish(encoded.slice(0, length));
-        await until(async () => (await snapshot()).length === 3, "stream bubble");
-        const rows = await snapshot();
-        assert.equal(rows[2].actor, "agent");
-        assert.equal(rows[2].radius, "14px 14px 14px 5px");
-        assert.equal(rows[2].at, provider.at);
-        assert.ok(reply.startsWith(rows[2].text.trim()), JSON.stringify(rows[2]));
-        assert.ok(rows[2].text.length > 0);
-        assert.doesNotMatch(rows[2].text, /awaitingAnswer|\{"text"/);
-      }
+      const encoded = JSON.stringify({ text: reply, awaitingAnswer: false, confirmsDraft: false, dialogueAudience: "owner" });
+      provider.publish([...activity, {
+        id: "reply", type: "agentMessage", phase: "final_answer", text: encoded, at: provider.at, status: "inProgress",
+      }]);
+      await until(() => evaluate("Boolean(document.querySelector('.chat-turn [data-item=\"item:reply-check\"]'))"), "updated tools");
+      assert.equal((await snapshot()).length, 2);
       assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('.chat-turn [data-item^="item:"], .chat-turn .chat-entry'),
-        node => node.dataset.item)`), ["item:reply-update", "item:reply-check", "message:reply"]);
+        node => node.dataset.item)`), ["item:reply-update", "item:reply-check"]);
       assert.equal(await evaluate(`document.querySelector(${JSON.stringify(action)}).open`), true);
       check("Live tool calls retain their order and expansion. The executor event stays out of the reply");
 
@@ -442,16 +440,16 @@ void (async () => {
         assert.equal(await evaluate("Boolean(document.querySelector('.task-work [data-item=\"item:reviewer-foreign\"]'))"), false);
         await evaluate("byId('task-side').firstElementChild.openDialogue()");
         assert.equal(await evaluate("Boolean(document.querySelector('.chat-turn [data-item=\"item:reviewer-foreign\"]'))"), false);
-        assert.equal((await snapshot()).length, 3);
+        assert.equal((await snapshot()).length, 2);
         check("The reviewer tool stays out of both tabs of the task dialogue");
       } finally {
         reviewDone.resolve();
         await review;
       }
       await reopen();
-      await until(async () => (await snapshot()).length === 3, "stream after reopening");
-      assert.equal((await snapshot())[2].at, provider.at);
-      check("Incremental provider JSON renders text inside one agent bubble and survives reopening during the stream");
+      await until(() => evaluate("Boolean(document.querySelector('.chat-turn [data-item=\"item:reply-check\"]'))"), "tools after reopening");
+      assert.equal((await snapshot()).length, 2);
+      check("A card discussion keeps the unclassified reply out of the dialogue after reopening");
       provider.finish.resolve({ text: encoded, run: activity });
       await until(() => messages().length === 3, "saved reply");
       await until(() => evaluate(`window.taskboard.bootstrap().then(f => !f.replyingTasks?.includes(${JSON.stringify(card.id)}))`), "writer released");
@@ -566,14 +564,15 @@ void (async () => {
       await until(() => provider, "interruptible provider");
       provider.publish([{ id: "interrupted", type: "agentMessage", phase: "final_answer", text: '{"text":"Незавершённый ответ',
         at: provider.at, status: "inProgress" }]);
-      await until(() => evaluate("document.querySelector('.chat-turn .chat-text')?.textContent.includes('Незавершённый ответ')"), "partial reply");
+      await until(() => evaluate("Boolean(document.querySelector('.chat-turn .chat-thinking'))"), "reply pending");
+      assert.equal(await evaluate("document.querySelector('.task-dialogue').textContent.includes('Незавершённый ответ')"), false);
       assert.equal((await evaluate(`window.taskboard.chatStop(${JSON.stringify(interrupted.id)})`)).ok, true);
       await until(() => evaluate(`window.taskboard.bootstrap().then(f => !f.replyingTasks?.includes(${JSON.stringify(interrupted.id)}))`), "stopped writer");
       await evaluate(`showTask(${JSON.stringify(interrupted.id)})`);
       assert.equal(await evaluate("document.querySelector('.task-dialogue').textContent.includes('Незавершённый ответ')"), false);
       assert.equal(await evaluate("document.querySelector('.chat-turn').childElementCount"), 0);
       assert.equal(cli(["show", interrupted.id]).history.filter(event => event.chat && event.actor === "agent").length, 1);
-      check("Stopping a partial reply removes its live bubble without saving an unfinished agent message");
+      check("Stopping a pending reply clears the activity without saving an unfinished agent message");
 
       provider = undefined;
       await until(() => evaluate("document.querySelector('.chat-retry-reply')?.disabled === false"), "retry enabled after stop");

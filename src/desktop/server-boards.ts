@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { writeAtomic } from "../cli/storage.ts";
 import { replyToSharedBoard } from "./codex-chat.ts";
 import localization from "./localization.cjs";
+import { checkWebPreferences, checkWindowOptions, hiddenCheckWindows } from "./check-window-mode.ts";
 
 interface Connection {
   address: string;
@@ -414,7 +415,8 @@ ipcMain.handle("serverBoards:action", async (event, id: unknown, action: unknown
 
 export async function showServerBoards(): Promise<void> {
   if (currentWindow) {
-    currentWindow.focus();
+    if (hiddenCheckWindows) currentWindow.webContents.focus();
+    else currentWindow.focus();
     return;
   }
   const window = new BrowserWindow({
@@ -424,10 +426,12 @@ export async function showServerBoards(): Promise<void> {
     minHeight: 540,
     title: localization.text("server.title"),
     autoHideMenuBar: true,
+    ...checkWindowOptions,
     webPreferences: {
       preload: fileURLToPath(new URL("./server-boards-preload.cjs", import.meta.url)),
       contextIsolation: true,
       sandbox: true,
+      ...checkWebPreferences,
       nodeIntegration: false,
     },
   });

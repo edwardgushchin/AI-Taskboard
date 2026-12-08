@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { locateBoard, onBoard } from "../cli/storage.ts";
 import { requireRevision, requireState, TaskboardError } from "../cli/model.ts";
 import type { ReviewSkillAttempt, SkillCheck, Task, TaskEvent } from "../cli/model.ts";
-import { skillProofScope, stageEpoch } from "../cli/expert-team.ts";
+import { reviewSkillBinding, reviewSkillTools, requireReviewSkillActions, skillProofScope, stageEpoch } from "../cli/expert-team.ts";
 import { verifyReviewDecision } from "../cli/acceptance.ts";
 import { cliFailure } from "./cli.ts";
 import type { RpcMessage } from "./codex-rpc.ts";
@@ -14,29 +14,44 @@ type EvidenceItem = { id: string; type: string; status?: string; command?: strin
 type Completion = { item: EvidenceItem; at: number };
 type Observed = { startedAt?: number; completion?: Completion };
 
-export function registerReviewSkillAttempt(project: string, id: string, targetHead: string | null, attempt: ReviewSkillAttempt) {
+export const skillCommandTool = {
+  name: "expert_run_skill_command",
+  description: "Run an exact assigned work skill command in the current executor profile and directory. Supply the current card revision and, for a stage, its key after binding the responsible agent. Retry just this command and verification before submitting.",
+  inputSchema: {
+    type: "object",
+    properties: { revision: { type: "integer" }, key: { type: "string" }, command: { type: "string" } },
+    required: ["revision", "command"],
+    additionalProperties: false,
+  },
+};
+
+export function registerReviewSkillAttempt(project: string, id: string, revision: number, targetHead: string | null, attempt: ReviewSkillAttempt) {
   onBoard(locateBoard(project), store => {
     const task = store.card(id);
     requireState(task, ["review"]);
+    requireRevision(task, revision, true);
     verifyReviewDecision(store, task, targetHead);
+    requireReviewSkillActions(task, store.index.settings);
     const event: TaskEvent = {
       at: new Date().toISOString(),
       action: "expert-review-attempt",
       actor: "reviewer",
-      expertReviewAttempt: { ...attempt, revision: task.revision, targetHead },
+      expertReviewAttempt: { ...attempt, revision, targetHead, binding: reviewSkillBinding(task, store.index.settings) },
     };
     store.save({ ...task, history: [...task.history, event] });
   });
 }
 
+function commandMatches(item: EvidenceItem, command: string) {
+  if (item.type !== "commandExecution" || typeof item.command !== "string") return false;
+  const cmd = item.command.trim();
+  const payload = /^(?:"?[^"\s]*[/\\]|"[^"]*[/\\])?(?:pwsh|powershell)(?:\.exe)?"?\s+(?:-\w+\s+)*?-Command\s+(.+)$/is.exec(cmd)?.[1] ??
+    /^(?:"?[^"\s]*\/)?(?:bash|sh|zsh)"?\s+-[lc]+\s+(.+)$/s.exec(cmd)?.[1];
+  return cmd === command || payload === command || payload === '"' + command + '"' || payload === "'" + command + "'";
+}
+
 function actionMatches(item: EvidenceItem, check: SkillCheck) {
-  if ("command" in check) {
-    if (item.type !== "commandExecution" || item.status !== "completed" || item.exitCode !== 0 || typeof item.command !== "string") return false;
-    const cmd = item.command.trim();
-    const payload = /^(?:"?[^"\s]*[/\\]|"[^"]*[/\\])?(?:pwsh|powershell)(?:\.exe)?"?\s+(?:-\w+\s+)*?-Command\s+(.+)$/is.exec(cmd)?.[1] ??
-      /^(?:"?[^"\s]*\/)?(?:bash|sh|zsh)"?\s+-[lc]+\s+(.+)$/s.exec(cmd)?.[1];
-    return cmd === check.command || payload === check.command || payload === '"' + check.command + '"' || payload === "'" + check.command + "'";
-  }
+  if ("command" in check) return commandMatches(item, check.command) && item.status === "completed" && item.exitCode === 0;
   const successful = item.type === "dynamicToolCall" ? item.success === true :
     item.type === "mcpToolCall" && item.status === "completed" && !!item.result && !item.error && item.result.isError !== true;
   return successful && item.tool === check.tool && item.server === check.server &&
@@ -45,12 +60,50 @@ function actionMatches(item: EvidenceItem, check: SkillCheck) {
 
 export function skillEvidence(project: string, phase: "work" | "review", sessionId: string, assignedTask?: string, head?: string | null) {
   const observed = new Map<string, Map<string, Observed>>();
+  const latestAnswers = new Map<string, string>();
   let provider: Request | undefined;
   let lead: string | undefined;
   const bind = (request: Request, threadId: string) => { provider = request; lead = threadId; };
+  const runCommand = async (input: Record<string, unknown>, execute: (command: string) => Promise<{
+    exitCode: number; stdout: string; stderr: string;
+  }>) => {
+    const { key, command, revision } = input ?? {};
+    if (!assignedTask || phase !== "work" || !lead || typeof command !== "string" ||
+        !Number.isSafeInteger(revision) || (key !== undefined && (typeof key !== "string" || !key))) {
+      return cliFailure("INVALID_INPUT", "Supply the current revision and exact command in the assigned executor run.");
+    }
+    try {
+      onBoard(locateBoard(project), store => {
+        const task = store.card(assignedTask);
+        requireState(task, ["in_progress"]);
+        requireRevision(task, revision, true);
+        const scope = skillProofScope(store, task, phase, key);
+        if (!Object.values(scope?.skillChecks ?? {}).some(check => "command" in check && check.command === command)) {
+          throw new TaskboardError("SKILL_COMMAND_NOT_ASSIGNED", "Copy the exact command from the current skillChecks.");
+        }
+        if (key) {
+          const run = task.history.slice(stageEpoch(task, phase) + 1).findLast(({ expertStageRun }) =>
+            expertStageRun?.key === key && expertStageRun.phase === phase)?.expertStageRun;
+          if (run?.state !== "running" || run.sessionId !== sessionId || run.threadId !== lead) {
+            throw new TaskboardError("EXPERT_STAGE_NOT_RUNNING", "Bind the responsible agent to the current stage before running the command.");
+          }
+        }
+      });
+      const result = await execute(command);
+      if (result.exitCode !== 0) {
+        return cliFailure("SKILL_COMMAND_FAILED", "The assigned command exited with code " + result.exitCode +
+          ". Correct the command's execution conditions and retry only the check.\n" + result.stderr.slice(-4000));
+      }
+      return { ok: true as const, data: result };
+    } catch (error) {
+      return cliFailure(error instanceof TaskboardError ? error.code : "SKILL_COMMAND_UNAVAILABLE", (error as Error).message);
+    }
+  };
   const observe = (event: RpcMessage, leadId: string) => {
     const data = event.params as { threadId?: string; item?: EvidenceItem } | undefined;
     if (!data?.threadId || !data.item?.id || !["item/started", "item/completed"].includes(event.method ?? "")) return;
+    if (data.item.type === "agentMessage" && (event.method !== "item/completed" ||
+        data.threadId === leadId || data.item.phase === "commentary")) return;
     const { id, type, status, command, exitCode, tool, server, arguments: args, success, result, error, text, phase } = data.item;
     if (!["commandExecution", "mcpToolCall", "dynamicToolCall", "agentMessage"].includes(type)) return;
     if (!lead) lead = leadId;
@@ -58,12 +111,25 @@ export function skillEvidence(project: string, phase: "work" | "review", session
     const previous = items.get(id);
     if (event.method === "item/started") {
       // Repeated or late start notifications cannot move the recorded start forward.
-      if (!previous && type !== "agentMessage") items.set(id, { startedAt: Date.now() });
+      if (!previous) items.set(id, { startedAt: Date.now() });
     } else {
+      const at = previous?.completion?.at ?? Date.now();
+      if (type === "agentMessage" && !previous?.completion) {
+        const lastId = latestAnswers.get(data.threadId);
+        const last = lastId === undefined ? undefined : items.get(lastId)?.completion;
+        if (!last || at >= last.at) {
+          if (lastId !== undefined && last) {
+            // Replace the entry so an in-flight verification keeps its snapshot.
+            items.set(lastId, { completion: { ...last, item: { ...last.item, text: undefined } } });
+          }
+          latestAnswers.set(data.threadId, id);
+        }
+      }
       const completion = {
         item: { id, type, status, command, exitCode, tool, server, arguments: args, success,
-          result: result ? { isError: result.isError } : result, error: !!error, text, phase },
-        at: previous?.completion?.at ?? Date.now(),
+          result: result ? { isError: result.isError } : result, error: !!error,
+          text: type === "agentMessage" && latestAnswers.get(data.threadId) === id ? text : undefined, phase },
+        at,
       };
       if (!previous?.completion) items.delete(id);
       items.set(id, { startedAt: previous?.startedAt, completion });
@@ -87,6 +153,7 @@ export function skillEvidence(project: string, phase: "work" | "review", session
           continue;
         }
         older &&= eventTime < since;
+        if (entry.item.type === "agentMessage" && entry.item.phase === "commentary") continue;
         const previous = items.get(entry.item.id);
         const startedAt = providerStart == null ? previous?.startedAt : Math.min(providerStart, previous?.startedAt ?? Infinity);
         const live = liveItems?.get(entry.item.id);
@@ -102,12 +169,13 @@ export function skillEvidence(project: string, phase: "work" | "review", session
       if (older || !page.nextCursor) break;
       cursor = page.nextCursor;
     }
-    return [...items.values()].flatMap(({ startedAt, completion }) => {
+    const available = [...items.values()].flatMap(({ startedAt, completion }) => {
       if (!completion || completion.at < since) return [];
       if (completion.item.type !== "agentMessage" &&
           (startedAt === undefined || startedAt < since || startedAt > completion.at)) return [];
       return [completion];
     }).sort((a, b) => a.at - b.at).map(entry => entry.item);
+    return { available, items };
   }
   const verify = async (input: Record<string, unknown>, key?: string, child?: string) => {
     const id = assignedTask ?? input.id;
@@ -136,10 +204,10 @@ export function skillEvidence(project: string, phase: "work" | "review", session
           run.threadId !== lead || run.agentId !== child)) {
         throw new TaskboardError("EXPERT_STAGE_NOT_RUNNING", "Bind the responsible agent to the current stage attempt before verifying its actions.");
       }
-      return { scope, current, since: Date.parse((current.stageAttempt ?? current.boundary)?.at ?? task.createdAt) };
+      return { scope, current, revision: task.revision, since: Date.parse((current.stageAttempt ?? current.boundary)?.at ?? task.createdAt) };
     });
     try {
-      const { scope, current, since } = snapshot();
+      const { scope, current, revision, since } = snapshot();
       if (!scope) return { ok: true as const, data: { required: false } };
       if (!agentId) return cliFailure("SKILL_USE_REQUIRED", "The responsible Codex thread is unavailable.");
       const currentReview = !assignedTask && phase === "review" && lead ? [...observed.get(lead)?.values() ?? []]
@@ -148,13 +216,60 @@ export function skillEvidence(project: string, phase: "work" | "review", session
       if (!assignedTask && phase === "review" && currentReview?.item.arguments?.id !== id) {
         return cliFailure("REVIEW_REQUIRED", "Open this card with task_review before verifying skill actions.");
       }
-      const available = await itemsFor(agentId, Math.max(since, currentReview?.at ?? 0), !!child);
+      const { available, items: observedForAgent } = await itemsFor(agentId, Math.max(since, currentReview?.at ?? 0), !!child);
+      const failures: string[] = [];
       const items = Object.fromEntries(Object.entries(scope.skillChecks).flatMap(([skill, check]) => {
-        const match = available.find(item => actionMatches(item, check));
+        const routed = "command" in check && assignedTask && phase === "work" ? {
+          server: "ai_taskboard", tool: skillCommandTool.name,
+          arguments: { command: check.command, revision },
+        } : undefined;
+        const scopedRead = assignedTask && phase === "review" && "tool" in check &&
+          reviewSkillTools.some(tool => tool === check.tool);
+        const match = available.find(item => {
+          if (scopedRead) {
+            const args = item.arguments;
+            if (args?.id !== id || args.revision !== input.revision ||
+                (check.tool === "task_review_diff" && (args.targetHead !== targetHead || args.comparison !== undefined))) {
+              return false;
+            }
+            if (item.type === "mcpToolCall") return actionMatches(item, { ...check, server: "ai_taskboard" });
+          }
+          return actionMatches(item, check) || (item.type === "mcpToolCall" && !!routed &&
+            item.arguments?.key === key && actionMatches(item, routed));
+        });
+        if (!match && "command" in check) {
+          const candidate = (item: EvidenceItem) => commandMatches(item, check.command) ||
+            (item.type === "mcpToolCall" && item.server === "ai_taskboard" && item.tool === skillCommandTool.name &&
+              item.arguments?.command === check.command && item.arguments?.key === key);
+          const current = available.findLast(candidate);
+          const own = [...observedForAgent.values()].findLast(entry => entry.completion && candidate(entry.completion.item));
+          let reason = "no matching command execution event";
+          if (current?.type === "mcpToolCall" && current.arguments?.revision !== revision) {
+            reason = "command belongs to a different card revision";
+          } else if (current?.type === "commandExecution" && typeof current.exitCode === "number" && current.exitCode !== 0) {
+            reason = "command exited with code " + current.exitCode;
+          } else if (current?.status === "failed" || current?.error || current?.result?.isError === true) {
+            reason = "provider reported that the command failed";
+          } else if (current) {
+            reason = "provider did not confirm successful command completion";
+          } else if (own && own.startedAt === undefined) {
+            reason = "provider did not confirm the command start";
+          } else if (own) {
+            reason = "command is outside this attempt";
+          } else if ([...observed].some(([thread, entries]) => thread !== agentId &&
+              [...entries.values()].some(entry => entry.completion && candidate(entry.completion.item)))) {
+            reason = "command belongs to another agent";
+          }
+          failures.push(skill + ": " + reason + ". " + (routed
+            ? "Call " + skillCommandTool.name + " with " + JSON.stringify({ ...routed.arguments, key }) +
+              " as the assigned agent, then retry verification."
+            : "Repeat the exact command with the provider's direct command tool, then retry verification."));
+        }
         return match ? [[skill, match.id]] : [];
       }));
       const missing = Object.keys(scope.skillChecks).filter(id => !Object.hasOwn(items, id));
-      if (missing.length) return cliFailure("SKILL_USE_REQUIRED", "No successful assigned action by this agent for: " + missing.join(", ") + ".");
+      if (missing.length) return cliFailure("SKILL_USE_REQUIRED", "No successful assigned action by this agent for: " +
+        missing.join(", ") + ". " + failures.join(" "));
       let outputs: Record<string, string> | undefined;
       if (child && scope.outputs) {
         const answer = available.findLast(item => item.type === "agentMessage" && item.phase !== "commentary")?.text;
@@ -191,5 +306,5 @@ export function skillEvidence(project: string, phase: "work" | "review", session
       return cliFailure(error instanceof TaskboardError ? error.code : "SKILL_EVIDENCE_UNAVAILABLE", (error as Error).message);
     }
   };
-  return { bind, observe, verify };
+  return { bind, observe, verify, runCommand };
 }

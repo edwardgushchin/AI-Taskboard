@@ -200,7 +200,7 @@ try {
   }
   delete report.checkingPackage;
 
-  const env = { ...process.env };
+  const env = { ...process.env, TASKBOARD_CHECK_WINDOW_MODE: "hidden" };
   delete env.ELECTRON_RUN_AS_NODE;
   if (windows) env.APPDATA = env.LOCALAPPDATA = profile;
   if (!windows && !mac) env.XDG_CONFIG_HOME = env.XDG_CACHE_HOME = profile;
@@ -208,7 +208,7 @@ try {
   child = spawn(desktop, [
     `--user-data-dir=${profile}`, "--remote-debugging-address=127.0.0.1",
     "--remote-debugging-port=0", "--enable-logging=stderr",
-  ], { cwd: tmpdir(), env, detached: !windows, stdio: ["ignore", "inherit", "inherit"] });
+  ], { cwd: tmpdir(), env, detached: !windows, windowsHide: true, stdio: ["ignore", "inherit", "inherit"] });
   child.on("error", error => { launchError = error; });
   exited = new Promise(done => child.once("close", done));
 

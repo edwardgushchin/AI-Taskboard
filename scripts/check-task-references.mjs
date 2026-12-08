@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { electronCheck } from './electron-check.mjs';
 
-const { scratch, artifacts } = electronCheck(import.meta.url, 'task-references', 60_000);
+const { scratch, artifacts } = await electronCheck(import.meta.url, 'task-references', 60_000);
 const { app, BrowserWindow } = await import('electron');
 const read = name => readFileSync(new URL('../src/desktop/' + name, import.meta.url), 'utf8');
 const require = createRequire(import.meta.url);
@@ -14,7 +14,12 @@ app.setPath('userData', join(scratch, 'profile'));
 app.disableHardwareAcceleration();
 app.whenReady().then(async () => {
 try {
-  const win = new BrowserWindow({ show: true, width: 800, height: 650, webPreferences: { sandbox: true, contextIsolation: true, backgroundThrottling: false } });
+  const win = new BrowserWindow({
+    show: false,
+    width: 800,
+    height: 650,
+    webPreferences: { sandbox: true, contextIsolation: true, backgroundThrottling: false, offscreen: true },
+  });
   await win.loadURL('data:text/html,<main id="samples"></main>');
   const font = readFileSync(new URL('../src/desktop/vendor/codicons/codicon.ttf', import.meta.url)).toString('base64');
   await win.webContents.insertCSS(read('themes.css') + read('vendor/codicons/codicon.css').replace('./codicon.ttf', 'data:font/ttf;base64,' + font) + read('styles.css') +
@@ -78,9 +83,12 @@ try {
     }
   }
   win.webContents.setZoomFactor(1);
-  win.show();
-  win.focus();
-  await ev(`document.querySelector('.chat-task-reference').focus()`);
+  win.webContents.focus();
+  await win.webContents.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true });
+  await ev(`document.body.tabIndex = -1; document.body.focus()`);
+  win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Tab' });
+  win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Tab' });
+  assert.equal(await ev(`document.activeElement.matches('.chat-task-reference:focus-visible')`), true);
   win.webContents.sendInputEvent({type:'keyDown',keyCode:'Enter'});
   win.webContents.sendInputEvent({type:'keyUp',keyCode:'Enter'});
   await ev('new Promise(r=>setTimeout(r,50))');

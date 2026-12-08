@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { electronCheck, localizationFixture } from "./electron-check.mjs";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "stage-work", 90_000, [["--record"], ["--replay"]]);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "stage-work", 90_000, [["--record"], ["--replay"]]);
 const replay = process.argv.includes("--replay");
 const resultFormat = process.argv.includes("--result-format");
 const { app, BrowserWindow } = await import("electron");

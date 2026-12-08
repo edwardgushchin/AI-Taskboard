@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { CodexTokenUsage } from "../src/desktop/codex-token-usage.ts";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts, keepArtifacts } = electronCheck(
+const { scratch, artifacts, keepArtifacts } = await electronCheck(
   import.meta.url, "codex-usage-recovery", 90_000, [["--seed"], ["--recover"]],
 );
 const { app, BrowserWindow } = await import("electron");

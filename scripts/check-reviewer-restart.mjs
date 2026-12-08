@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import { setTimeout as delay } from "node:timers/promises";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts, keepArtifacts } = electronCheck(import.meta.url, "reviewer-restart", 60_000,
+const { scratch, artifacts, keepArtifacts } = await electronCheck(import.meta.url, "reviewer-restart", 60_000,
   [["--write-review"], ["--read-review"]]);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow } = require("electron");

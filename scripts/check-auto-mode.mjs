@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "auto-mode", 120_000);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "auto-mode", 120_000);
 void (async () => {
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog } = require("electron");
@@ -89,7 +89,6 @@ try {
   assert.equal(await enabled(), "false");
   assert.equal(cli(boards[1], ["list"]).settings.autoMode === true, false);
   await wait(() => evaluate("!document.querySelector('#status-auto-mode').disabled"));
-  window.focus();
   window.webContents.focus();
   await evaluate("document.querySelector('#status-auto-mode').focus()");
   for (const type of ["keyDown", "char", "keyUp"]) window.webContents.sendInputEvent({ type, keyCode: " " });
