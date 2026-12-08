@@ -274,6 +274,7 @@ ${variant === "legacy" ? "const cliChild = globalThis.restartFixture.cliChild(re
         await new Promise(() => {});
       }
       if (handoff && args[0] === "list" && basename(project) === "beta" && existsSync(join(scratch, "fail-restore"))) {
+        await until("release restore failure", () => !existsSync(join(scratch, "hold-restore-failure")));
         return { ok: false, error: { code: "PROJECT_UNAVAILABLE", message: "Fixture board beta is unavailable." } };
       }
       const reply = await original(project, args, ...remaining);
@@ -664,22 +665,34 @@ require("node:module").syncBuiltinESMExports();
       const savedLayout = layoutPath + ".fixture-copy";
       renameSync(layoutPath, savedLayout);
       mkdirSync(layoutPath);
+      let blockedResult;
+      let refusedEndpoint;
       try {
         const pendingRefusal = restart();
-        await until("restart is pending with a persisted maintenance claim", () => read(endpointPath).attempt);
+        refusedEndpoint = await until("restart is pending with a persisted maintenance claim", () => {
+          const endpoint = read(endpointPath);
+          return endpoint.attempt ? endpoint : undefined;
+        });
+        blockedResult = join(dirname(endpointPath), refusedEndpoint.attempt.id + ".json");
+        mkdirSync(blockedResult);
         rmSync(maintenanceHold);
         const saveRefusal = await pendingRefusal;
         failing(saveRefusal, "DESKTOP_RESTART_REFUSED");
-        assert.match(saveRefusal.error.message, /save/i);
+        assert.match(saveRefusal.error.message, /save the open desktop session/i);
+        assert.match(saveRefusal.error.message, /could not save the restart result/i);
       } finally {
+        if (blockedResult) rmSync(blockedResult, { recursive: true });
         rmSync(layoutPath, { recursive: true });
         renameSync(savedLayout, layoutPath);
       }
+      // Reproduce the persisted state when clearing restart.json also failed.
+      write(endpointPath, refusedEndpoint);
       assert.equal(boots().at(-1).pid, second);
       assert.equal(running(second), true);
       verifyLayout(await ask(second, "snapshot"));
       assert.deepEqual([alpha, beta].map(board => cli(board, ["auto-queue"])), queueBeforeSaveRefusal);
-      record("Сбой записи project-tabs.json: DESKTOP_RESTART_REFUSED. PID " + second + " и настройки остались прежними.");
+      record("Сбой записи сеанса и результата: CLI получил диагностику обеих ошибок. PID " + second +
+        " и настройки остались прежними.");
       const [releasedJob] = cli(alpha, ["maintenance"]);
       assert.deepEqual(releasedJob, job);
       assert.ok(!runtimeEntries(alpha).some(entry => entry.owner === second &&
@@ -719,6 +732,7 @@ require("node:module").syncBuiltinESMExports();
     rmSync(preparationHold);
     const prepared = await preparationRestart;
     assert.equal(prepared.ok, true, JSON.stringify(prepared));
+    assert.equal(boots().at(-1).pid, prepared.data.pid);
     const oldDialoguePID = second;
     second = prepared.data.pid;
     assert.notEqual(second, oldDialoguePID);
@@ -836,23 +850,39 @@ require("node:module").syncBuiltinESMExports();
 
     const session = readFileSync(layoutPath);
     const failCount = boots().length;
-    writeFileSync(join(scratch, "fail-restore"), "");
-    const failed = await restart();
-    failing(failed, "DESKTOP_RESTART_RESTORE_FAILED");
-    assert.match(failed.error.message, /beta/i);
+    const failRestore = join(scratch, "fail-restore");
+    const holdFailure = join(scratch, "hold-restore-failure");
+    writeFileSync(holdFailure, "");
+    writeFileSync(failRestore, "");
+    let failedResult;
+    try {
+      const restoring = restart();
+      const attempt = await until("restart attempt recorded before failed restore", () => read(endpointPath).attempt);
+      failedResult = join(dirname(endpointPath), attempt.id + ".json");
+      mkdirSync(failedResult);
+      rmSync(holdFailure);
+      const failed = await restoring;
+      failing(failed, "DESKTOP_RESTART_RESTORE_FAILED");
+      assert.match(failed.error.message, /beta/i);
+      assert.match(failed.error.message, /could not save the restart result/i);
+    } finally {
+      rmSync(holdFailure, { force: true });
+      if (failedResult) rmSync(failedResult, { recursive: true });
+    }
     await waitForPID(third, "old main exit before restore failure");
     assert.equal(boots().length, failCount + 1);
     const failedPid = boots().at(-1).pid;
-    await waitForPID(failedPid, "failed restoration main exit");
+    await until("failed restoration main exit", () => !running(failedPid), 65_000);
     assert.deepEqual(readFileSync(layoutPath), session);
     await delay(800);
     assert.equal(boots().length, failCount + 1);
-    rmSync(join(scratch, "fail-restore"));
+    rmSync(failRestore);
     assert.ok(runtimeEntries(alpha).some(entry => entry.task === executor && entry.kind === "queue"));
     const repaired = await start("current");
     await until("explicit retry control", () => existsSync(endpointPath) && !read(endpointPath).attempt, manualStartupTimeout);
     verifyLayout(await ask(repaired, "snapshot", {}, manualStartupTimeout));
-    record("Отказ восстановления: DESKTOP_RESTART_RESTORE_FAILED с именем beta, старый и новый PID завершились. " +
+    record("Отказ восстановления при недоступном файле результата: CLI получил DESKTOP_RESTART_RESTORE_FAILED с именем beta " +
+      "и причиной отказа записи, старый и новый PID завершились. " +
       "Снимок сеанса побайтово совпал, запись возобновления доступна, автоматических повторов нет. Явный запуск восстановил обе доски.");
 
     writeFileSync(join(scratch, "hold-restore"), "");

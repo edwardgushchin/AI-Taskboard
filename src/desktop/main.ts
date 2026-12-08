@@ -9,7 +9,7 @@ import { captureFileLink, isFileLink, verifyFileLink } from "../cli/attachment-l
 import type { FileLink } from "../cli/attachment-links.ts";
 import { CodexProviderOverload, CodexQuotaExceeded, CodexRpcRejection, codexOverload, dailyBudgetInterruption, DesktopRestartInterruption,
   isCodexQuotaError, isCodexTransportClosed, ProjectClosed, watchCodexQuotaExceeded } from "./codex-rpc.ts";
-import { finishRestart, restartArguments, restartHandoff, serveDesktopRestart } from "./desktop-restart.ts";
+import { publishRestoreFailure, restartArguments, restartHandoff, serveDesktopRestart } from "./desktop-restart.ts";
 import type { Attempt } from "./desktop-restart.ts";
 import { archiveAcceptedCodexChats, createCodexArchiveScheduler, hasDueCodexArchives, rememberTaskCodexThread } from "./codex-task-archive.ts";
 import { confirmedQuota, consumeCodexReset, providerLimitSource, readCodexLimits, type QuotaWait } from "./provider-limits.ts";
@@ -9522,7 +9522,7 @@ const shutdownForRestart = process.argv.includes("--shutdown-for-restart");
 if (!app.requestSingleInstanceLock({ shutdownForRestart }) || shutdownForRestart) app.quit();
 else {
   const profile = app.getPath("userData");
-  let handoff: Attempt | undefined;
+  let handoff: ReturnType<typeof restartHandoff>;
   try {
     handoff = restartHandoff(profile, process.argv);
   } catch (error) {
@@ -9778,7 +9778,7 @@ else {
     restoreTimer = setTimeout(() => reject(new TaskboardError("DESKTOP_RESTART_TIMEOUT",
       "The new desktop did not restore the session before the deadline.")), Math.max(0, handoff.deadline - Date.now()));
   })]) : startup;
-  void ready.catch(error => {
+  void ready.catch(async error => {
     console.error("Could not restore the desktop session.", error);
     if (!handoff) {
       restoringSession = false;
@@ -9787,7 +9787,7 @@ else {
     try {
       const code = error instanceof TaskboardError && error.code === "DESKTOP_RESTART_TIMEOUT" ?
         error.code : "DESKTOP_RESTART_RESTORE_FAILED";
-      finishRestart(profile, handoff, { code, message: (error as Error).message });
+      await publishRestoreFailure(profile, handoff, { code, message: (error as Error).message });
     } catch (failure) {
       console.error("Could not publish the desktop restore failure.", failure);
     } finally {
