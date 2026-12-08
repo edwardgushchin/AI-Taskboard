@@ -290,7 +290,7 @@ test("review-return-launch-recovery requires evidence for the same request befor
   };
   const confirm = (turnId?: string) =>
     confirmExecutorTurn(request, { ...reference, turnId }, AbortSignal.timeout(2_000), () => {}, false, true);
-  await assert.rejects(confirm(), /The queued request was not found in the Codex turn history/);
+  await assert.rejects(confirm(), /Delivery is unknown/);
   turns = [original];
   assert.equal(await confirm(), "active");
   assert.equal(await confirm(original.id), "active");
@@ -321,7 +321,7 @@ test("executor recovery distinguishes an absent request from an unfinished newer
     return { data: [foreign] } as T;
   };
   const confirm = () => confirmExecutorTurn(request, reference, AbortSignal.timeout(2_000), () => {}, false);
-  await assert.rejects(confirm(), /The queued request was not found in the Codex turn history/);
+  await assert.rejects(confirm(), /Delivery is unknown/);
   foreign.completedAt = null;
   await assert.rejects(confirm(), /has not confirmed the completion of a newer turn/);
 });
