@@ -3207,7 +3207,9 @@ test("reviewers agree to submissions or return defects, and the manager controls
       assert.deepEqual(previousReview.addedArtifacts, [{
         source: "review.log", sha256: createHash("sha256").update("Rechecked the fix\n").digest("hex"),
       }]);
-      assert.deepEqual(previousReview.removedArtifacts, []);
+      assert.deepEqual(previousReview.removedArtifacts, [{
+        source: "review.log", sha256: createHash("sha256").update("Original check\n").digest("hex"),
+      }]);
       const delta = await call("task_review_diff", { id, revision, targetHead, paths: ["fail.txt"],
         comparison: "previous-submission", contextLines: 0 });
       assert.equal(delta.ok, true, JSON.stringify(delta));
