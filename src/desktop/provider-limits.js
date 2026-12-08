@@ -45,60 +45,13 @@ globalThis.providerLimitResetDuration = (resetsAt, now, locale) => {
 };
 
 const weeklyMinutes = 7 * 24 * 60;
-const dayMillis = 24 * 60 * 60_000;
-const forecastFreshness = 60_000;
+const refreshInterval = 60_000;
 const validLimitTime = time => Number.isSafeInteger(time) && time > 0 && time <= 8.64e15;
 const validRemaining = remaining => Number.isFinite(remaining) && remaining >= 0 && remaining <= 100;
 
 function weeklyWindowStart({ startsAt, resetsAt, durationMins }) {
   const start = startsAt === undefined ? resetsAt - durationMins * 60_000 : startsAt;
   return validLimitTime(resetsAt) && validLimitTime(start) && start < resetsAt ? start : undefined;
-}
-
-function weeklyForecast(snapshot, window, now) {
-  const { remaining, resetsAt } = window;
-  const { observedAt } = snapshot;
-  if (validLimitTime(resetsAt) && now >= resetsAt) return { state: "waiting" };
-  const used = validRemaining(remaining) ? 100 - remaining : undefined;
-  const startsAt = weeklyWindowStart(window);
-  const age = now - startsAt;
-  const left = resetsAt - now;
-  const duration = resetsAt - startsAt;
-  const validWindow = startsAt !== undefined && age >= 0;
-  const elapsed = validWindow ? age / duration * 100 : undefined;
-  const data = { elapsed, used };
-  if ((remaining !== undefined && used === undefined) || window.invalidForecastBalance || window.invalidForecastTime ||
-      (observedAt !== undefined && (!validLimitTime(observedAt) || observedAt > now || observedAt < startsAt)) ||
-      (resetsAt !== undefined && !validWindow) ||
-      (window.startsAt !== undefined && !validLimitTime(window.startsAt))) {
-    return { ...data, state: "invalid" };
-  }
-  if (snapshot.state === "stale" || now - observedAt >= forecastFreshness) return { ...data, state: "stale" };
-  if (snapshot.state !== "ready" || observedAt === undefined || resetsAt === undefined || remaining === undefined) {
-    return { ...data, state: "insufficient" };
-  }
-  if (remaining === 0) return { ...data, state: "exhausted" };
-  if (used === 0) return { ...data, state: "zero" };
-  // Codex reports whole percent steps. Avoid extrapolating before the clock
-  // has covered one such step, or classifying a one-point gap as meaningful.
-  if (elapsed < 1) return { ...data, state: "insufficient" };
-  const gap = used - elapsed;
-  const tolerance = 1 + 1e-12;
-  const state = Math.abs(gap) <= tolerance ? "schedule" : gap > 0 ? "early" : "reserve";
-  const currentRate = used / age;
-  const allowedRate = remaining / left;
-  const untilExhaustion = remaining / currentRate;
-  return {
-    ...data,
-    state,
-    pace: used / elapsed,
-    untilExhaustion,
-    beforeReset: left - untilExhaustion,
-    reserve: Math.max(0, remaining - currentRate * left),
-    currentPerDay: currentRate * dayMillis,
-    allowedPerDay: allowedRate * dayMillis,
-    correction: currentRate / allowedRate,
-  };
 }
 
 if (typeof document !== "undefined") {
@@ -119,7 +72,7 @@ if (typeof document !== "undefined") {
   let displayedLocale;
   let resettingCodex = false;
   let codexResetOutcome = "";
-  let forecastTimer;
+  let weeklyTimer;
   let refreshVersion = 0;
   const weeklyResets = new Map();
 
@@ -131,46 +84,29 @@ if (typeof document !== "undefined") {
     return paragraph;
   }
 
-  function renderWeekly(snapshot, window, now, previousDetails) {
+  function renderWeekly(snapshot, window, now) {
     const quota = document.createElement("div");
     quota.className = "limits-window limits-weekly";
-    const identity = JSON.stringify([window.name, window.resetsAt]);
-    quota.dataset.weeklyWindow = identity;
-    const forecast = weeklyForecast(snapshot, window, now);
+    const { remaining, resetsAt } = window;
+    const expired = validLimitTime(resetsAt) && now >= resetsAt;
     const locale = localization.locale;
     const percent = new Intl.NumberFormat(locale, { style: "percent" });
-    const decimal = new Intl.NumberFormat(locale, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
     const row = appendText(quota, "", "limits-row");
     const title = document.createElement("span");
     const bucket = window.name && window.name.toLowerCase() !== snapshot.provider.toLowerCase() ? " · " + window.name : "";
     title.textContent = t("limits.weekly") + bucket;
     row.append(title);
-    if (forecast.state !== "waiting" && validRemaining(window.remaining)) {
-      const remaining = document.createElement("span");
-      remaining.textContent = t("limits.remaining_label", { percent: percent.format(window.remaining / 100) });
-      row.append(remaining);
+    if (expired) {
+      appendText(quota, t("limits.weekly.waiting"), "limits-reset");
+      return quota;
+    }
+    if (validRemaining(remaining)) {
+      const value = document.createElement("span");
+      value.textContent = t("limits.remaining_label", { percent: percent.format(remaining / 100) });
+      row.append(value);
     }
 
-    for (const [key, value] of [["elapsed", forecast.elapsed], ["used", forecast.used]]) {
-      if (value === undefined) continue;
-      const label = t("limits.forecast." + key);
-      const metric = appendText(quota, "", "limits-row limits-forecast-metric");
-      const name = document.createElement("span");
-      name.textContent = label;
-      const number = document.createElement("span");
-      number.textContent = percent.format(value / 100);
-      metric.append(name, number);
-      const meter = document.createElement("meter");
-      meter.min = 0;
-      meter.max = 100;
-      meter.value = value;
-      meter.dataset.metric = key;
-      meter.setAttribute("aria-label", label);
-      meter.setAttribute("aria-valuetext", number.textContent);
-      quota.append(meter);
-    }
-
-    if (forecast.state !== "waiting" && validLimitTime(window.resetsAt)) {
+    if (validLimitTime(resetsAt)) {
       appendCountdown(quota, window.resetsAt, now, true);
       const date = new Intl.DateTimeFormat(locale, {
         month: "long",
@@ -179,41 +115,13 @@ if (typeof document !== "undefined") {
         minute: "2-digit",
         timeZoneName: "short",
       });
-      appendText(quota, t("limits.forecast.reset_date", { time: date.format(window.resetsAt) }), "limits-reset");
+      appendText(quota, t("limits.weekly.reset_date", { time: date.format(window.resetsAt) }), "limits-reset");
     }
 
-    const box = document.createElement("div");
-    box.className = "limits-forecast";
-    box.dataset.forecastState = forecast.state;
-    quota.append(box);
-    if (forecast.pace !== undefined) {
-      const pace = appendText(box, "", "limits-row limits-forecast-pace");
-      const label = document.createElement("span");
-      label.textContent = t("limits.forecast.pace");
-      const number = document.createElement("strong");
-      number.textContent = decimal.format(forecast.pace) + "×";
-      pace.append(label, number);
-    }
-    appendText(box, t("limits.forecast." + forecast.state), "limits-forecast-status");
-    if (forecast.state === "early") {
-      const duration = millis => globalThis.providerLimitResetDuration(now + millis, now, locale);
-      appendText(box, t("limits.forecast.exhaustion_time", { time: duration(forecast.untilExhaustion) }));
-      appendText(box, t("limits.forecast.before_reset", { time: duration(forecast.beforeReset) }));
-    } else if (forecast.state === "reserve") {
-      appendText(box, t("limits.forecast.reserve_amount", { percent: percent.format(forecast.reserve / 100) }));
-    }
-    if (forecast.pace !== undefined) {
-      const details = document.createElement("details");
-      details.open = previousDetails.get(identity) ?? false;
-      const summary = document.createElement("summary");
-      summary.textContent = t("limits.forecast.details");
-      details.append(summary);
-      appendText(details, t("limits.forecast.current_rate", { rate: decimal.format(forecast.currentPerDay) }));
-      appendText(details, t("limits.forecast.allowed_rate", { rate: decimal.format(forecast.allowedPerDay) }));
-      const factor = forecast.state === "early" ? forecast.correction : 1 / forecast.correction;
-      appendText(details, t("limits.forecast.adjust_" + forecast.state, { factor: decimal.format(factor) }));
-      box.append(details);
-      appendText(quota, t("limits.forecast.note"), "limits-forecast-note");
+    if (snapshot.state === "ready" && now - snapshot.observedAt >= refreshInterval) {
+      appendText(quota, t("limits.stale"), "limits-reset");
+    } else if (remaining === 0) {
+      appendText(quota, t("limits.exhausted"));
     }
     return quota;
   }
@@ -245,11 +153,9 @@ if (typeof document !== "undefined") {
     const label = t("limits.label");
     panel.setAttribute("aria-label", label);
     const now = Date.now();
-    clearTimeout(forecastTimer);
-    forecastTimer = undefined;
-    let nextForecastBoundary = Infinity;
-    const previousDetails = new Map(Array.from(panel.querySelectorAll(".limits-weekly details"), details =>
-      [details.closest(".limits-weekly").dataset.weeklyWindow, details.open]));
+    clearTimeout(weeklyTimer);
+    weeklyTimer = undefined;
+    let nextWeeklyBoundary = Infinity;
     const snapshots = (quotaWait || weeklyResets.size) && !providers.some(provider => provider.provider === "Codex")
       ? [...providers, { provider: "Codex", state: "unknown", windows: [] }]
       : providers;
@@ -338,25 +244,21 @@ if (typeof document !== "undefined") {
         ];
         for (const [name, resetsAt] of weeklyResets) {
           if (now < resetsAt) {
-            nextForecastBoundary = Math.min(nextForecastBoundary, resetsAt);
+            nextWeeklyBoundary = Math.min(nextWeeklyBoundary, resetsAt);
           } else if (!weekly.some(window => window.name === name)) {
             weekly.push({ name, resetsAt });
           }
         }
         for (const window of weekly) {
           const previousReset = weeklyResets.get(window.name);
-          const forecastWindow = previousReset <= now
+          const displayWindow = previousReset <= now
             ? { name: window.name, resetsAt: previousReset }
             : window;
-          group.append(renderWeekly(snapshot, forecastWindow, now, previousDetails));
-          const expiresAt = snapshot.observedAt + forecastFreshness;
+          group.append(renderWeekly(provider, displayWindow, now));
+          const expiresAt = snapshot.observedAt + refreshInterval;
           if (snapshot.state === "ready" && expiresAt > now) {
-            nextForecastBoundary = Math.min(nextForecastBoundary, expiresAt);
+            nextWeeklyBoundary = Math.min(nextWeeklyBoundary, expiresAt);
           }
-        }
-        if (!weekly.length && (snapshot.state === "unknown" || snapshot.incomplete ||
-            snapshot.windows.some(window => window.durationMins === undefined))) {
-          appendText(group, t("limits.forecast.insufficient"), "limits-forecast-status");
         }
       }
       const count = globalThis.providerLimitResetCount(snapshot, now);
@@ -512,9 +414,6 @@ if (typeof document !== "undefined") {
     }
     const focused = document.activeElement;
     const restoreResetFocus = focused?.matches("#provider-limits .limits-action");
-    const focusedDetails = focused?.matches("#provider-limits .limits-forecast summary")
-      ? focused.closest(".limits-weekly").dataset.weeklyWindow
-      : undefined;
     const planFocused = document.activeElement?.id === planSwitch.id;
     panel.replaceChildren(content);
     if (planFocused) planSwitch.focus({ preventScroll: true });
@@ -524,12 +423,8 @@ if (typeof document !== "undefined") {
         : ".limits-account-reset";
       panel.querySelector(selector)?.focus({ preventScroll: true });
     }
-    if (focusedDetails !== undefined) {
-      const target = panel.querySelector(`[data-weekly-window="${CSS.escape(focusedDetails)}"] summary`);
-      (target ?? panel).focus({ preventScroll: true });
-    }
-    if (panel.matches(":popover-open") && Number.isFinite(nextForecastBoundary)) {
-      forecastTimer = setTimeout(render, Math.min(nextForecastBoundary - now, 2_147_483_647));
+    if (panel.matches(":popover-open") && Number.isFinite(nextWeeklyBoundary)) {
+      weeklyTimer = setTimeout(render, Math.min(nextWeeklyBoundary - now, 2_147_483_647));
     }
   }
   async function refresh() {
@@ -545,7 +440,7 @@ if (typeof document !== "undefined") {
     const snapshot = providers.find(provider => provider.provider === "Codex");
     const now = Date.now();
     if (snapshot?.state === "ready" && validLimitTime(snapshot.observedAt) &&
-        now >= snapshot.observedAt && now - snapshot.observedAt < forecastFreshness) {
+        now >= snapshot.observedAt && now - snapshot.observedAt < refreshInterval) {
       for (const window of snapshot.windows) {
         const startsAt = weeklyWindowStart(window);
         if (window.durationMins !== weeklyMinutes || startsAt === undefined || snapshot.observedAt < startsAt ||
@@ -570,8 +465,8 @@ if (typeof document !== "undefined") {
         void refresh();
       }
     } else {
-      clearTimeout(forecastTimer);
-      forecastTimer = undefined;
+      clearTimeout(weeklyTimer);
+      weeklyTimer = undefined;
       if (panel.contains(document.activeElement)) control.focus();
     }
   });
@@ -629,7 +524,7 @@ if (typeof document !== "undefined") {
     }
   };
   void refresh();
-  setInterval(refresh, forecastFreshness);
+  setInterval(refresh, refreshInterval);
   setInterval(() => {
     if (providers.some(provider => provider.state === "error")) {
       void refresh();
