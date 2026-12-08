@@ -1346,7 +1346,6 @@
   "limits.exhausted": "Limits ausgeschöpft",
   "limits.reset_countdown": "Bis zur Zurücksetzung: {time}",
   "limits.remaining_label": "Noch {percent}",
-  "limits.weekly.reset_date": "Zurücksetzung am {time}",
   "limits.weekly.waiting": "Warten auf Bestätigung des neuen Wochenzeitraums",
   "ui.schedule_paused": "Zeitplan pausiert",
   "ui.pause_schedule": "Zeitplan pausieren",

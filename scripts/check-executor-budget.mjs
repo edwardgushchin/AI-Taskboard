@@ -451,7 +451,7 @@ async function run() {
   const exhausted = await budgetPanel();
   assert.equal(exhausted.remaining, 0);
   assert.match(exhausted.text, /Дневной бюджет Codex исчерпан/);
-  assert.match(exhausted.countdown, /^До сброса: /);
+  assert.match(exhausted.countdown, /^Сброс через /);
   const owner = appState.windowStates.get(window.webContents.id);
   await appState.openProject(owner.active, anotherProject);
   await until("other board shows normal enabled auto-mode", async () =>

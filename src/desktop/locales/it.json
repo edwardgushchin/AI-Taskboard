@@ -1346,7 +1346,6 @@
   "limits.exhausted": "Limiti esauriti",
   "limits.reset_countdown": "Tempo al ripristino: {time}",
   "limits.remaining_label": "Rimane il {percent}",
-  "limits.weekly.reset_date": "Ripristino il {time}",
   "limits.weekly.waiting": "In attesa della conferma del nuovo periodo settimanale",
   "ui.schedule_paused": "Pianificazione sospesa",
   "ui.pause_schedule": "Sospendi pianificazione",

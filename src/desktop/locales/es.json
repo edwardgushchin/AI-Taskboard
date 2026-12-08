@@ -1346,7 +1346,6 @@
   "limits.exhausted": "Límites agotados",
   "limits.reset_countdown": "Tiempo hasta el restablecimiento: {time}",
   "limits.remaining_label": "Queda {percent}",
-  "limits.weekly.reset_date": "Se restablece el {time}",
   "limits.weekly.waiting": "A la espera de confirmar el nuevo periodo semanal",
   "ui.schedule_paused": "Programación pausada",
   "ui.pause_schedule": "Pausar programación",

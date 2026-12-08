@@ -1346,7 +1346,6 @@
   "limits.exhausted": "Limieten bereikt",
   "limits.reset_countdown": "Tot de reset: {time}",
   "limits.remaining_label": "Nog {percent}",
-  "limits.weekly.reset_date": "Reset op {time}",
   "limits.weekly.waiting": "Wachten op bevestiging van de nieuwe weekperiode",
   "ui.schedule_paused": "Planning gepauzeerd",
   "ui.pause_schedule": "Planning pauzeren",

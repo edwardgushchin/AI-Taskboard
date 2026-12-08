@@ -1346,7 +1346,6 @@
   "limits.exhausted": "Limites esgotados",
   "limits.reset_countdown": "Até à reposição: {time}",
   "limits.remaining_label": "Restam {percent}",
-  "limits.weekly.reset_date": "Reposição em {time}",
   "limits.weekly.waiting": "A aguardar confirmação do novo período semanal",
   "ui.schedule_paused": "Agendamento pausado",
   "ui.pause_schedule": "Pausar agendamento",

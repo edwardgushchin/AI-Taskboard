@@ -129,11 +129,11 @@ async function checkWeekly({ win, evaluate, settle, check, key }) {
   const verifyResetDate = async (resetsAt, message) => {
     await check(`(() => {
       const date = new Intl.DateTimeFormat("ru", {
-        month: "long", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short",
+        month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
       });
-      return [...popup.querySelectorAll(".limits-weekly .limits-reset")].some(row =>
-        row.textContent === "Обновление " + date.format(${resetsAt})
-      );
+      const rows = popup.querySelectorAll(".limits-weekly .limits-reset");
+      return rows.length === 1 && rows[0].textContent.startsWith("Сброс через ") &&
+        rows[0].textContent.endsWith("(" + date.format(${resetsAt}) + ")");
     })()`, message);
   };
   const capture = async (theme, filename) => {
@@ -167,7 +167,9 @@ async function checkWeekly({ win, evaluate, settle, check, key }) {
   await check(`popup.matches(":popover-open") && document.activeElement === popup &&
     button.getAttribute("aria-expanded") === "true"`, "Enter opens the popover and moves focus inside");
   await verifyText("66%", "Weekly remainder is 66%");
-  await check('!query(".limits-weekly meter, .limits-weekly details, .limits-forecast")', "Weekly quota shows no forecast or progress meters");
+  await check(`query(".limits-weekly meter").value === 66 && query(".limits-weekly meter").max === 100 &&
+    popup.querySelectorAll(".limits-weekly meter").length === 1 && !query(".limits-weekly details, .limits-forecast")`,
+    "Weekly quota shows one remaining-balance bar");
   await check('Boolean(query(".limits-quota-plan input[role=switch]"))', "The quota distribution switch remains visible");
   await verifyResetDate(example.resetsAt, "Reset date represents the snapshot deadline");
   await check(`(() => {
@@ -184,10 +186,11 @@ async function checkWeekly({ win, evaluate, settle, check, key }) {
   const readsBeforeLocal = await evaluate("reads");
   await evaluate('window.ipcMode = "pending"; void 0;');
   await advance(59_999);
-  await check(`!query(".limits-weekly").textContent.includes(taskboardLocalization.text("limits.stale")) &&
+  await check(`!query(".limits-weekly meter").title &&
     reads === ${readsBeforeLocal}`, "A local tick keeps the current weekly data and issues no requests");
   await advance(1);
-  await verifyText("устарел", "The panel marks the weekly snapshot stale while a refresh is pending");
+  await check('query(".limits-weekly meter").title === taskboardLocalization.text("limits.stale")',
+    "The weekly meter marks a stale snapshot in its tooltip while a refresh is pending");
   await check(`reads === ${readsBeforeLocal + 1} && typeof completeRead === "function"`, "Only the periodic read is in flight");
   await evaluate(`window.ipcMode = ""; completeRead(${JSON.stringify(errorSnapshot)}); void 0;`);
   await check('popup.textContent.includes("Ошибка чтения лимитов")', "A provider read failure is visible");
@@ -491,10 +494,10 @@ app.whenReady().then(async () => {
       await check(`(() => {
         const weekly = popup.querySelectorAll(".limits-window")[1];
         const [label, value] = weekly.querySelector(".limits-row").children;
-        return label.textContent === "Неделя" && value.textContent.replace(/\\s/g, "") === "Осталось19%" &&
+        return label.textContent === "Неделя" && value.textContent.replace(/\\s/g, "") === "19%" &&
           label.getBoundingClientRect().right < value.getBoundingClientRect().left &&
-          !weekly.querySelector("meter, details") &&
-          /^До сброса: 1 день 0 ч (9|10) мин$/.test(weekly.querySelector(".limits-reset").textContent) &&
+          weekly.querySelector("meter")?.value === 19 && !weekly.querySelector("details") &&
+          /^Сброс через 1 день 0 ч (9|10) мин /.test(weekly.querySelector(".limits-reset").textContent) &&
           !popup.querySelector(".limits-window").querySelector(".limits-reset");
       })()`, `${theme}: 19% remaining, split row, reset only when reported`);
       await check(`(() => {
@@ -542,8 +545,8 @@ app.whenReady().then(async () => {
         ) : [];
         return innerWidth === 1280 && innerHeight === 900 && popup.matches(":popover-open") &&
           counters.length === 1 && counters[0].textContent === "Доступно сбросов: ${count}" &&
-          dates.length === 2 && dates[0].textContent === "До сброса: 6 ч" &&
-          /^До сброса: 1 день 0 ч (9|10) мин$/.test(dates[1].textContent) &&
+          dates.length === 2 && dates[0].textContent.startsWith("Сброс через 6 ч (") &&
+          /^Сброс через 1 день 0 ч (9|10) мин /.test(dates[1].textContent) &&
           [...popup.querySelectorAll(".limits-window")].every(window =>
             window.getBoundingClientRect().bottom <= counters[0].getBoundingClientRect().top
           ) &&
@@ -599,7 +602,7 @@ app.whenReady().then(async () => {
 
     await set([{ ...codex, observedAt: Date.now() - 181_000, availableResetCount: 4, resetCreditExpirations }]);
     await check(`popup.textContent.includes(taskboardLocalization.text("limits.stale")) &&
-      query(".limits-weekly") && !query(".limits-weekly meter, .limits-weekly details") &&
+      query(".limits-weekly meter")?.title === taskboardLocalization.text("limits.stale") && !query(".limits-weekly details") &&
       !query(".limits-reset-count, .limits-reset-credits") && button.textContent.includes("?")`,
     "Old observations are marked stale and hide reset credits");
     await set([{ ...codex, windows: [{ ...weekly, resetsAt: Date.now() - 1 }] }]);
@@ -642,8 +645,18 @@ app.whenReady().then(async () => {
     await check(`planWrites.join(",") === "true" && query("#limits-quota-plan-switch").checked &&
       document.activeElement.id === "limits-quota-plan-switch" &&
       query(".limits-quota-plan").textContent.includes("0 из 4,24 п. п.") &&
+      query(".limits-quota-plan meter")?.value === 0 &&
       query(".limits-quota-plan [role=status]").textContent === taskboardLocalization.text("limits.pacing.exhausted")`,
       "Enabled quota plan shows the exhausted daily allowance and keeps focus on its switch");
+    await evaluate(`window.observedForScale = Date.now();
+      window.renderScale = remaining => renderProviderLimits(undefined, undefined, undefined, undefined,
+        { enabled: true, allowance: 3.1, remaining, observedAt: observedForScale });
+      renderScale(3.1);`);
+    await check('query(".limits-quota-plan meter").max === 100 && query(".limits-quota-plan meter").value === 100',
+      "A full 3.1 percentage-point daily allowance fills the bar to 100%");
+    await evaluate("renderScale(1.55)");
+    await check('query(".limits-quota-plan meter").value === 50 && query(".limits-quota-plan .limits-row").textContent.includes("50")',
+      "Half the daily allowance fills half the bar even with the same observation time");
     await key(" ", "Space", 32, " ");
     await check(`planWrites.join(",") === "true,false" && !query("#limits-quota-plan-switch").checked &&
       !query(".limits-quota-plan [role=status]")`, "Switching the quota plan off clears the pause message");

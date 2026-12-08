@@ -1643,7 +1643,6 @@ pre { max-height: 290px; margin: 0; overflow: auto; background: var(--lane); pad
 #provider-limits .limits-row > :last-child { white-space: nowrap; font-variant-numeric: tabular-nums; }
 #provider-limits :is([data-board-budget], [data-common-budget]) > strong { display: block; }
 #provider-limits .limits-reset { display: block; margin-top: 4px; color: var(--muted); font-size: 12px; }
-#provider-limits .limits-weekly > .limits-reset + .limits-reset { margin-top: 0; }
 #provider-limits .limits-budget-remaining { display: block; color: var(--muted); font-size: 12px; }
 #provider-limits .limits-actions {
   display: flex;

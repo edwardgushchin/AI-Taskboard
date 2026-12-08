@@ -102,28 +102,29 @@ if (typeof document !== "undefined") {
     }
     if (validRemaining(remaining)) {
       const value = document.createElement("span");
-      value.textContent = t("limits.remaining_label", { percent: percent.format(remaining / 100) });
+      value.textContent = percent.format(remaining / 100);
       row.append(value);
+      const stale = snapshot.state === "stale" || now - snapshot.observedAt >= refreshInterval;
+      const meter = appendRemainingMeter(quota, remaining, title.textContent, value.textContent);
+      if (stale) {
+        meter.title = t("limits.stale");
+        meter.setAttribute("aria-description", meter.title);
+      }
     }
 
-    if (validLimitTime(resetsAt)) {
-      appendCountdown(quota, window.resetsAt, now, true);
-      const date = new Intl.DateTimeFormat(locale, {
-        month: "long",
-        day: "numeric",
-        hour: "numeric",
-        minute: "2-digit",
-        timeZoneName: "short",
-      });
-      appendText(quota, t("limits.weekly.reset_date", { time: date.format(window.resetsAt) }), "limits-reset");
-    }
+    appendCountdown(quota, resetsAt, now, { withMinutes: true, withDate: true });
 
-    if (snapshot.state === "ready" && now - snapshot.observedAt >= refreshInterval) {
-      appendText(quota, t("limits.stale"), "limits-reset");
-    } else if (remaining === 0) {
-      appendText(quota, t("limits.exhausted"));
-    }
+    if (remaining === 0) appendText(quota, t("limits.exhausted"));
     return quota;
+  }
+  function appendRemainingMeter(section, remaining, label, percent) {
+    const meter = document.createElement("meter");
+    meter.max = 100;
+    meter.value = remaining;
+    meter.setAttribute("aria-label", label);
+    meter.setAttribute("aria-valuetext", t("limits.remaining_label", { percent }));
+    section.append(meter);
+    return meter;
   }
   function createResetButton(actionClass, labelKey, pending) {
     const button = document.createElement("button");
@@ -134,13 +135,22 @@ if (typeof document !== "undefined") {
     button.setAttribute("aria-disabled", String(pending));
     return button;
   }
-  function appendCountdown(section, resetsAt, now, withMinutes = false) {
+  function appendCountdown(section, resetsAt, now, { withMinutes = false, withDate = false } = {}) {
+    if (!validLimitTime(resetsAt)) return;
     let time = globalThis.providerLimitResetDuration(resetsAt, now, localization.locale);
-    if (time === undefined) return;
     const minutes = Math.floor((resetsAt - now) / 60_000) % 60;
     if (withMinutes && resetsAt - now >= 3_600_000 && minutes > 0) {
       const format = new Intl.NumberFormat(localization.locale, { style: "unit", unit: "minute", unitDisplay: "narrow" });
       time += " " + format.format(minutes);
+    }
+    if (withDate) {
+      const resetDate = new Date(resetsAt);
+      const sameDay = resetDate.toDateString() === new Date(now).toDateString();
+      const format = new Intl.DateTimeFormat(localization.locale, {
+        ...(!sameDay && { month: "short", day: "numeric" }),
+        hour: "numeric", minute: "2-digit",
+      });
+      time += " (" + format.format(resetDate) + ")";
     }
     const reset = document.createElement("p");
     reset.className = "limits-reset";
@@ -208,7 +218,7 @@ if (typeof document !== "undefined") {
         const reason = document.createElement("p");
         reason.textContent = t("limits.exhausted");
         group.append(reason);
-        appendCountdown(group, quotaWait.resetsAt, now);
+        appendCountdown(group, quotaWait.resetsAt, now, { withDate: true });
       }
       for (const window of windows) {
         if (codex && window.durationMins === weeklyMinutes) continue;
@@ -224,12 +234,9 @@ if (typeof document !== "undefined") {
         const value = document.createElement("span");
         value.textContent = new Intl.NumberFormat(localization.locale, { style: "percent" }).format(percent / 100);
         row.append(name, value);
-        const meter = document.createElement("meter");
-        meter.min = 0; meter.max = 100; meter.value = window.remaining;
-        meter.setAttribute("aria-label", name.textContent);
-        meter.setAttribute("aria-valuetext", t("limits.remaining", { percent }));
-        quota.append(row, meter);
-        appendCountdown(quota, window.resetsAt, now);
+        quota.append(row);
+        appendRemainingMeter(quota, window.remaining, name.textContent, value.textContent);
+        appendCountdown(quota, window.resetsAt, now, { withDate: true });
         if (window.remaining <= 10) {
           const warning = document.createElement("p");
           warning.textContent = t(window.remaining === 0 ? "limits.exhausted" : "limits.low");
@@ -363,9 +370,18 @@ if (typeof document !== "undefined") {
       if (quotaPlan.allowance !== undefined) {
         const points = new Intl.NumberFormat(localization.locale, { maximumFractionDigits: 2 });
         const time = new Intl.DateTimeFormat(localization.locale, { dateStyle: "short", timeStyle: "short" });
-        appendText(plan, t("limits.pacing.balance", {
+        const balance = t("limits.pacing.balance", {
           remaining: points.format(quotaPlan.remaining), allowance: points.format(quotaPlan.allowance),
-        }));
+        });
+        const remaining = quotaPlan.allowance > 0 ? 100 * quotaPlan.remaining / quotaPlan.allowance : 0;
+        const percent = new Intl.NumberFormat(localization.locale, { style: "percent" }).format(remaining / 100);
+        const row = appendText(plan, "", "limits-row");
+        const label = document.createElement("span");
+        const value = document.createElement("span");
+        label.textContent = balance;
+        value.textContent = percent;
+        row.append(label, value);
+        appendRemainingMeter(plan, remaining, balance, percent);
         appendText(plan, t("limits.pacing.observed", { time: time.format(quotaPlan.observedAt) }));
         if (quotaPlan.reason === "exhausted") {
           appendText(plan, t("limits.pacing.next", { time: time.format(quotaPlan.nextAt) }));
@@ -509,7 +525,8 @@ if (typeof document !== "undefined") {
     const sameView = project === openedProject && displayedLocale === localization.locale &&
       Boolean(quotaWait) === Boolean(nextQuotaWait) && quotaWait?.resetsAt === nextQuotaWait?.resetsAt &&
       quotaPlan?.enabled === nextQuotaPlan?.enabled && quotaPlan?.reason === nextQuotaPlan?.reason &&
-      quotaPlan?.observedAt === nextQuotaPlan?.observedAt;
+      quotaPlan?.observedAt === nextQuotaPlan?.observedAt && quotaPlan?.remaining === nextQuotaPlan?.remaining &&
+      quotaPlan?.allowance === nextQuotaPlan?.allowance && quotaPlan?.nextAt === nextQuotaPlan?.nextAt;
     if (project !== openedProject) boardReset = { pending: false, failed: false };
     project = openedProject;
     boardBudget = budget;

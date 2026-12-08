@@ -1346,7 +1346,6 @@
   "limits.exhausted": "上限に達しました",
   "limits.reset_countdown": "リセットまで：{time}",
   "limits.remaining_label": "残り {percent}",
-  "limits.weekly.reset_date": "リセット日時：{time}",
   "limits.weekly.waiting": "新しい週次期間の確認を待っています",
   "ui.schedule_paused": "スケジュール一時停止中",
   "ui.pause_schedule": "スケジュールを一時停止",

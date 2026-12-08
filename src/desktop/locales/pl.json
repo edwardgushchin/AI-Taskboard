@@ -1362,7 +1362,6 @@
   "limits.exhausted": "Limity wyczerpane",
   "limits.reset_countdown": "Do odnowienia: {time}",
   "limits.remaining_label": "Pozostało {percent}",
-  "limits.weekly.reset_date": "Odnowienie {time}",
   "limits.weekly.waiting": "Oczekiwanie na potwierdzenie nowego okresu tygodniowego",
   "ui.schedule_paused": "Harmonogram wstrzymany",
   "ui.pause_schedule": "Wstrzymaj harmonogram",
