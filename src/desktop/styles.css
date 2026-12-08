@@ -1625,6 +1625,8 @@ pre { max-height: 290px; margin: 0; overflow: auto; background: var(--lane); pad
 #provider-limits .limits-quota-plan + .limits-window,
 #provider-limits section + [role="status"] { margin-top: var(--surface-section-gap); }
 #provider-limits .limits-quota-plan { margin-top: var(--surface-section-gap); }
+#provider-limits .limits-quota-plan label { align-items: center; }
+#provider-limits .limits-quota-percent { text-align: end; font-weight: 600; }
 #provider-limits .limits-reset-count {
   display: flex;
   align-items: center;

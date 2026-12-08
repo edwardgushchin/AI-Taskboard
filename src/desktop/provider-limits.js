@@ -340,13 +340,16 @@ if (typeof document !== "undefined") {
     const plan = document.createElement("div");
     plan.className = "limits-quota-plan";
     const planLabel = document.createElement("label");
+    planLabel.className = "limits-row";
+    const planCaption = document.createElement("span");
+    planCaption.textContent = t("limits.pacing.label");
     const planSwitch = document.createElement("input");
     planSwitch.id = "limits-quota-plan-switch";
     planSwitch.type = "checkbox";
     planSwitch.setAttribute("role", "switch");
     planSwitch.checked = Boolean(quotaPlan?.enabled);
     planSwitch.setAttribute("aria-disabled", String(savingQuotaPlan));
-    planLabel.append(planSwitch, t("limits.pacing.label"));
+    planLabel.append(planCaption, planSwitch);
     plan.append(planLabel);
     planSwitch.addEventListener("change", async () => {
       if (savingQuotaPlan) {
@@ -369,21 +372,16 @@ if (typeof document !== "undefined") {
     if (quotaPlan?.enabled) {
       if (quotaPlan.allowance !== undefined) {
         const points = new Intl.NumberFormat(localization.locale, { maximumFractionDigits: 2 });
-        const time = new Intl.DateTimeFormat(localization.locale, { dateStyle: "short", timeStyle: "short" });
         const balance = t("limits.pacing.balance", {
           remaining: points.format(quotaPlan.remaining), allowance: points.format(quotaPlan.allowance),
         });
         const remaining = quotaPlan.allowance > 0 ? 100 * quotaPlan.remaining / quotaPlan.allowance : 0;
         const percent = new Intl.NumberFormat(localization.locale, { style: "percent" }).format(remaining / 100);
-        const row = appendText(plan, "", "limits-row");
-        const label = document.createElement("span");
-        const value = document.createElement("span");
-        label.textContent = balance;
-        value.textContent = percent;
-        row.append(label, value);
+        appendText(plan, percent, "limits-quota-percent");
         appendRemainingMeter(plan, remaining, balance, percent);
-        appendText(plan, t("limits.pacing.observed", { time: time.format(quotaPlan.observedAt) }));
+        appendText(plan, balance, "limits-budget-remaining");
         if (quotaPlan.reason === "exhausted") {
+          const time = new Intl.DateTimeFormat(localization.locale, { dateStyle: "short", timeStyle: "short" });
           appendText(plan, t("limits.pacing.next", { time: time.format(quotaPlan.nextAt) }));
         }
       }

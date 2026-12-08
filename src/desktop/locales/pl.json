@@ -1337,7 +1337,6 @@
   "limits.default.setting": "Domyślny dzienny budżet Codex na projekt w tokenach (puste pole oznacza brak domyślnego limitu)",
   "limits.pacing.label": "Rozłóż limit do czasu odnowienia",
   "limits.pacing.balance": "Na dziś pozostało {remaining} z {allowance} pkt proc.",
-  "limits.pacing.observed": "Ostatnia aktualizacja {time}",
   "limits.pacing.next": "Następny przydział przewidziany na {time}",
   "limits.pacing.waiting": "Automatyczne uruchomienia czekają na aktualny stan tygodniowego limitu Codex.",
   "limits.pacing.exhausted": "Dzisiejsza część tygodniowego limitu Codex została wykorzystana. Automatyczne uruchomienia są wstrzymane.",

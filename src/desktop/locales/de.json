@@ -1321,7 +1321,6 @@
   "limits.default.setting": "Tägliches Codex-Standardbudget pro Projekt in Token (leer für kein Standardlimit)",
   "limits.pacing.label": "Kontingent bis zur Rücksetzung verteilen",
   "limits.pacing.balance": "Heute noch {remaining} von {allowance} Prozentpunkten",
-  "limits.pacing.observed": "Zuletzt aktualisiert um {time}",
   "limits.pacing.next": "Nächster Tagesanteil voraussichtlich um {time}",
   "limits.pacing.waiting": "Automatische Starts warten auf den aktuellen Stand des wöchentlichen Codex-Kontingents.",
   "limits.pacing.exhausted": "Der heutige Anteil am wöchentlichen Codex-Kontingent ist aufgebraucht. Automatische Starts pausieren.",

@@ -1480,7 +1480,6 @@
   "limits.default.setting": "Default daily Codex budget per project in tokens (blank for no default)",
   "limits.pacing.label": "Spread quota until reset",
   "limits.pacing.balance": "{remaining} of {allowance} pp left today",
-  "limits.pacing.observed": "Last updated {time}",
   "limits.pacing.next": "Next allowance expected at {time}",
   "limits.pacing.waiting": "Automatic launches are waiting for an updated weekly Codex balance.",
   "limits.pacing.exhausted": "Today's share of the weekly Codex quota is exhausted. Automatic launches are paused.",

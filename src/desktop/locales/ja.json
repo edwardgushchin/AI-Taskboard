@@ -1321,7 +1321,6 @@
   "limits.default.setting": "プロジェクトごとの既定の日次 Codex トークン予算（空欄で既定値なし）",
   "limits.pacing.label": "リセットまでクォータを配分",
   "limits.pacing.balance": "本日の残りは {allowance} ポイント中 {remaining} ポイント",
-  "limits.pacing.observed": "最終更新 {time}",
   "limits.pacing.next": "次の配分予定 {time}",
   "limits.pacing.waiting": "自動起動は Codex の週間クォータの残量更新を待っています。",
   "limits.pacing.exhausted": "Codex の週間クォータの本日分を使い切りました。自動起動は一時停止中です。",

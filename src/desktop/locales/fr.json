@@ -1321,7 +1321,6 @@
   "limits.default.setting": "Budget quotidien Codex par défaut par projet, en jetons (laisser vide pour désactiver)",
   "limits.pacing.label": "Répartir le quota jusqu’à la réinitialisation",
   "limits.pacing.balance": "Il reste {remaining} points sur {allowance} aujourd’hui",
-  "limits.pacing.observed": "Dernière mise à jour {time}",
   "limits.pacing.next": "Prochaine allocation prévue à {time}",
   "limits.pacing.waiting": "Les lancements automatiques attendent le solde actualisé du quota Codex hebdomadaire.",
   "limits.pacing.exhausted": "La part du jour du quota Codex hebdomadaire est épuisée. Les lancements automatiques sont en pause.",

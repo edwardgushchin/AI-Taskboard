@@ -1321,7 +1321,6 @@
   "limits.default.setting": "Presupuesto diario predeterminado de Codex por proyecto en tokens (en blanco para no fijar uno)",
   "limits.pacing.label": "Repartir la cuota hasta el restablecimiento",
   "limits.pacing.balance": "Hoy quedan {remaining} de {allowance} puntos porcentuales",
-  "limits.pacing.observed": "Última actualización {time}",
   "limits.pacing.next": "Próxima asignación prevista para {time}",
   "limits.pacing.waiting": "Los inicios automáticos esperan el saldo actualizado de la cuota semanal de Codex.",
   "limits.pacing.exhausted": "Se agotó la parte de hoy de la cuota semanal de Codex. Los inicios automáticos están en pausa.",

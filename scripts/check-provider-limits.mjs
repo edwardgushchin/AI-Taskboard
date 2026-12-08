@@ -630,6 +630,21 @@ app.whenReady().then(async () => {
       "Escape closes the panel and returns focus");
     await key(" ", "Space", 32, " ");
     await check('popup.matches(":popover-open")', "Space reopens the panel from the status button");
+    await set([codex]);
+    win.setContentSize(340, 600);
+    await settle();
+    await check(`(() => {
+      const caption = query(".limits-quota-plan label span");
+      const reference = query(".limits-weekly .limits-row span");
+      const toggle = query("#limits-quota-plan-switch");
+      const textBox = caption.getBoundingClientRect();
+      const switchBox = toggle.getBoundingClientRect();
+      return getComputedStyle(caption).fontSize === getComputedStyle(reference).fontSize &&
+        getComputedStyle(caption).fontWeight === getComputedStyle(reference).fontWeight &&
+        textBox.right < switchBox.left &&
+        Math.abs((textBox.top + textBox.bottom) - (switchBox.top + switchBox.bottom)) < 2 &&
+        popup.scrollWidth === popup.clientWidth;
+    })()`, "Quota distribution matches the weekly caption and aligns its switch to the right at 340px");
     await evaluate(`window.planWrites = [];
       taskboard.setQuotaPlan = async enabled => {
         planWrites.push(enabled);
@@ -655,8 +670,18 @@ app.whenReady().then(async () => {
     await check('query(".limits-quota-plan meter").max === 100 && query(".limits-quota-plan meter").value === 100',
       "A full 3.1 percentage-point daily allowance fills the bar to 100%");
     await evaluate("renderScale(1.55)");
-    await check('query(".limits-quota-plan meter").value === 50 && query(".limits-quota-plan .limits-row").textContent.includes("50")',
-      "Half the daily allowance fills half the bar even with the same observation time");
+    await check(`(() => {
+      const plan = query(".limits-quota-plan");
+      const meter = plan.querySelector("meter");
+      const percent = plan.querySelector(".limits-quota-percent");
+      const balance = plan.querySelector(".limits-budget-remaining");
+      const barBox = meter.getBoundingClientRect();
+      return meter.value === 50 && percent.textContent.includes("50") &&
+        percent.getBoundingClientRect().bottom <= barBox.top &&
+        balance.getBoundingClientRect().top >= barBox.bottom &&
+        balance.textContent.includes("1,55 из 3,1 п. п.") &&
+        !plan.textContent.includes("Последнее обновление");
+    })()`, "The percentage sits above the meter, the balance below it, and the update time is hidden");
     await key(" ", "Space", 32, " ");
     await check(`planWrites.join(",") === "true,false" && !query("#limits-quota-plan-switch").checked &&
       !query(".limits-quota-plan [role=status]")`, "Switching the quota plan off clears the pause message");

@@ -1321,7 +1321,6 @@
   "limits.default.setting": "Budget giornaliero Codex predefinito per progetto in token (vuoto per nessun limite predefinito)",
   "limits.pacing.label": "Distribuisci la quota fino al ripristino",
   "limits.pacing.balance": "Oggi restano {remaining} di {allowance} punti percentuali",
-  "limits.pacing.observed": "Ultimo aggiornamento {time}",
   "limits.pacing.next": "Prossima assegnazione prevista alle {time}",
   "limits.pacing.waiting": "Gli avvii automatici attendono il saldo aggiornato della quota settimanale Codex.",
   "limits.pacing.exhausted": "La parte di oggi della quota settimanale Codex è esaurita. Gli avvii automatici sono in pausa.",
