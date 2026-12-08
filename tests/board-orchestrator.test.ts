@@ -128,7 +128,7 @@ function fixtureCli() {
 after(() => {
   if (cliDirectory) rmSync(cliDirectory, { recursive: true, force: true, maxRetries: 5 });
 });
-const cliFailure = (code: string, message: string) => ({ ok: false, error: { code, message } });
+const cliFailure = (code: string, message: string) => ({ ok: false as const, error: { code, message } });
 
 function fixture(t: TestContext) {
   const folder = realpathSync(mkdtempSync(join(tmpdir(), "taskboard-orchestrator-test-")));
@@ -3343,6 +3343,8 @@ for (const mode of ["reviewer", "manager"] as const) {
       return { summary: "Verified", needsHuman: false, findings: [], evidence: ["Read the submission"] };
     });
     let permanent = false;
+    const now = Date.now();
+    f.setClock(now);
     const watch = f.schedule(board, async act => {
       assert.equal(mode, "manager");
       if (permanent) throw new Error("Permanent provider failure");
@@ -3364,7 +3366,7 @@ for (const mode of ["reviewer", "manager"] as const) {
     await watch.done();
     assert.equal(attempts, 1, "the queue must respect the retry delay");
     busy = false;
-    await wait(1_000);
+    f.setClock(now + 1_000);
     watch.tick();
     await watch.done();
     assert.equal(turns, 1, "the same submission should resume after the lock releases");
@@ -3411,11 +3413,17 @@ for (const targetChanges of [false, true]) {
         reads++;
         if (!remainingBusyReads) return read();
         remainingBusyReads--;
-        const reply = onBoard(locateBoard(f.project), read, 0);
+        // One real CLI timeout proves the lock source. Replay the same response for the remaining queue checks.
+        const actualLock = !targetChanges && refusedAt.length === 0;
+        const reply = actualLock
+          ? onBoard(locateBoard(f.project), read, 0)
+          : cliFailure("BOARD_BUSY", "Another command is working on this board. Retry shortly.");
         assert.equal(reply.ok, false, JSON.stringify(reply));
         assert.equal(reply.error.code, "BOARD_BUSY");
         refusedAt.push(now);
-        t.diagnostic("CLI review " + task.id + " (compact) returned BOARD_BUSY under the SQLite lock.");
+        t.diagnostic(actualLock
+          ? "CLI review " + task.id + " (compact) returned BOARD_BUSY under the SQLite lock."
+          : "Injected the same BOARD_BUSY response for CLI review " + task.id + " (compact).");
         return reply;
       });
       const calls: string[] = [];
@@ -3481,8 +3489,13 @@ for (const targetChanges of [false, true]) {
 test("BOARD_BUSY writing a decision resumes from review history after restart", { timeout: 300_000 }, async t => {
   const f = fixture(t);
   const task = await submitForAutoReview(f, "reviewer", false);
+  const ownerDecision = await f.cli(["expert-message", task.id], {
+    actor: "user", to: "reviewer", kind: "decision", text: "Verify the submitted file.",
+  });
+  assert.equal(ownerDecision.ok, true, JSON.stringify(ownerDecision));
   const { data: board } = await f.cli(["list", "--compact"]);
-  const { data: original } = await f.cli(["review", task.id, "--compact"]);
+  const { data: original } = await f.cli(["review", task.id, "--compact"], { includeReviewerSettings: true });
+  assert.ok(original.reviewDecision > 0);
   let providerCalls = 0;
   f.setReviewer(async () => {
     providerCalls++;
@@ -3496,12 +3509,13 @@ test("BOARD_BUSY writing a decision resumes from review history after restart", 
   await watch.done();
   assert.equal(providerCalls, 1);
   const saved = readReviewReports(f.folder, f.project).get(task.id);
-  assert.equal(saved?.submitted, original.submitted);
-  assert.equal(saved?.pendingDecision?.revision, original.revision);
-  assert.equal(saved?.pendingDecision?.targetHead, original.targetHead);
-  assert.equal(saved?.pendingDecision?.reviewMode, original.reviewMode);
-  assert.equal(saved?.pendingDecision?.reviewModeVersion, original.reviewModeVersion);
-  assert.equal(saved?.pendingDecision?.reviewDecision, original.reviewDecision ?? 0);
+  assert.ok(saved?.pendingDecision);
+  assert.equal(saved.submitted, original.submitted);
+  assert.equal(saved.pendingDecision.revision, original.revision);
+  assert.equal(saved.pendingDecision.targetHead, original.targetHead);
+  assert.equal(saved.pendingDecision.reviewMode, original.reviewMode);
+  assert.equal(saved.pendingDecision.reviewModeVersion, original.reviewModeVersion);
+  assert.equal(saved.pendingDecision.reviewDecision, original.reviewDecision);
   let duplicateProviderCalls = 0;
   f.setReviewer(async () => {
     duplicateProviderCalls++;
@@ -3510,7 +3524,7 @@ test("BOARD_BUSY writing a decision resumes from review history after restart", 
   const { data: latest } = await f.cli(["list", "--compact"]);
   f.restartReviewRuntime();
   const restarted = f.schedule(latest, noManager);
-  await wait(1_000);
+  f.setClock(saved.pendingDecision.retryAfter);
   restarted.tick();
   await restarted.done();
   restarted.tick();
