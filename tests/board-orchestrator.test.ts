@@ -64,7 +64,7 @@ import { githubReadTool } from "../src/desktop/github-read.ts";
 import { ApplicationUpdates, applicationUpdateTools } from "../src/desktop/installation-updates.ts";
 import { expertActions, expertCommands, leadInstructions, phaseStageReporter } from "../src/desktop/expert-tools.ts";
 import { executorFullAccess, managerAccess, setTaskExecutorAccess } from "../src/desktop/codex.ts";
-import { CodexProviderOverload, CodexQuotaExceeded, CodexRpcRejection, codexOverload, dailyBudgetInterruption,
+import { CodexProviderOverload, CodexQuotaExceeded, CodexRpcRejection, codexOverload, dailyBudgetInterruption, DesktopRestartInterruption,
   isCodexQuotaError, isCodexTransportClosed, ProjectClosed } from "../src/desktop/codex-rpc.ts";
 import { CodexRoutingRetry, routingRetryDelayMs } from "../src/desktop/codex-routing-retry.ts";
 import { saveManagerImage } from "../src/desktop/manager-images.ts";
@@ -88,6 +88,7 @@ const dispatcherSource = stripTypeScriptTypes(main.statements.map(node => node.g
   text.startsWith("const queuedRecoveryDelay =") || text.startsWith("function nextDeferredExecutor(") ||
   text.startsWith("function restoreMissingExecutorContinuations(") ||
   text.startsWith("async function launchDeferredExecutor(") ||
+  text.startsWith("const projectClosing =") || text.startsWith("let restartQuiescing =") ||
   text.startsWith("function scheduleAutoBoard(")).join("\n"));
 const dispatcherRecovery = { onBoard, runtimeLocation, queueMissingExecutorContinuations, taskWriterId, TaskboardError,
   notifyRunChange: () => {}, t: (key: string, parameters = {}) => localization.text(key, parameters, "en") };
@@ -95,7 +96,7 @@ const handlerDependencies = [
   "const managerNoticeKey =", "const managerRecoveryDelays =", "function nextQueuedDialogue(",
   "function reconcileQueuedSteering(", "function managerSteeringTurnEnded(",
   "let ownerNotifications:", "let closeToTray =",
-  "let quitPending =", "function ownerNotificationStore(", "function publishOwnerNotifications(",
+  "let quitPending =", "let restartQuiescing =", "const projectClosing =", "function ownerNotificationStore(", "function publishOwnerNotifications(",
   "function showOwnerNotification(", "async function openOwnerNotice(", "function showWindow(",
   "function quotaFailure(", "function queuedQuotaFailure(", "function writeReviewRetry(",
   "function resumeWaitingBoardGoal(", "const goalRecoveryRetryMs =", "function reconcileGoalTurn(",
@@ -247,7 +248,7 @@ function fixture(t: TestContext) {
     boardBudgetFailure: () => undefined, boardCodexBudget: () => undefined, commonCodexBalance: () => undefined,
     saveDailyUsage: () => {},
     CodexProviderOverload, CodexQuotaExceeded, CodexRpcRejection, CodexResponseTimeout, codexOverload, isCodexTransportClosed,
-    dailyBudgetInterruption, isCodexQuotaError, ProjectClosed, routingRetryDelayMs,
+    dailyBudgetInterruption, DesktopRestartInterruption, isCodexQuotaError, ProjectClosed, routingRetryDelayMs,
     usageWriter: (_project: string, write: UsageWriter) => write,
     quotaInterruption, refreshQuota: async () => [], quotaPlanSettings: () => ({ enabled: false }),
     currentActiveGoal: activeManagerGoal, currentManagerGoal: managerGoalState, managerGoalBinding,
@@ -486,7 +487,14 @@ function fixture(t: TestContext) {
   const reviewing = () => runtime.frame({ project, board: subscriptions.get(project)?.board, window: { webContents: {} } }).reviewingTasks;
   return {
     folder, project, threadId, dialogueId, binding, chatBinding, idleGoalActions, cliCalls, boardListeners, executorNotifications, managerNotifications,
-    reviewing, agentSlots, failGoalClear: (message?: string) => { clearGoalError = message; },
+    reviewing, agentSlots,
+    activeOperations: () => operations.size,
+    interruptForRestart() {
+      const reason = new DesktopRestartInterruption();
+      for (const controller of operations) controller.abort(reason);
+      return reason;
+    },
+    failGoalClear: (message?: string) => { clearGoalError = message; },
     automationError: (error: string) => runtime.boardWorkRequests.get(project)?.automationEvent?.({ error }),
     automaticNotice: (board: unknown) =>
       runtime.runBoardRequest(sender, board, "AI Taskboard queue: test notice", [], false, false, undefined, undefined, undefined, true),
@@ -507,7 +515,6 @@ function fixture(t: TestContext) {
       quotaPaused = true;
       for (const controller of operations) controller.abort(quotaInterruption);
     },
-    activeOperations: () => operations.size,
     cancelOperations: () => {
       for (const controller of operations) controller.abort(new Error("Stopped by owner"));
     },
@@ -533,6 +540,7 @@ function fixture(t: TestContext) {
           window: { isDestroyed: () => false, webContents: { isDestroyed: () => false, send() {} } },
         }),
         acceptanceTick: () => runtime.scheduleRecurringTasks(),
+        resumeDeferredGoal: () => runtime.resumeWaitingBoardGoal(watch, false),
         runChanged: () => { for (const listener of boardListeners) listener(watch.board); },
         reloadReviewReports: () => { watch.reviewReports = readReviewReports(folder, project); return watch.reviewReports; },
         reviewing,
@@ -3789,6 +3797,41 @@ test("an interrupted manager request preserves the durable queue until Codex rec
   assert.equal(f.providerHistoryReads(), 0);
 });
 
+test("restart before provider turn starts leaves the manager message ready for delivery", async t => {
+  const f = fixture(t);
+  await f.cli(["init"]);
+  const attachments = [file("план.txt", "text/plain", "Сохрани русский текст")];
+  const draft = "Отправь после перезапуска";
+  const { data: id } = await f.queue("add", undefined, draft, false, attachments);
+  const queuePath = join(f.project, ".tasks", "manager-queue", id + ".json");
+  const queued = readFileSync(queuePath);
+  const waiting = Promise.withResolvers<void>();
+  const turn = f.run(draft, async (_act, _prompt, _images, _id, _context, _waiting, signal) => {
+    assert.ok(signal);
+    const stopped = new Promise<never>((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+    waiting.resolve();
+    return stopped;
+  }, attachments, false, id);
+
+  await waiting.promise;
+  f.interruptForRestart();
+  await turn;
+  assert.equal(f.activeOperations(), 0);
+  assert.deepEqual(readFileSync(queuePath), queued);
+  const sent = await f.run(draft, async (_act, _prompt, _images, _id, _context, _waiting, _signal, goal) => {
+    goal!.delivered(id);
+    return { text: "Delivered" };
+  }, attachments, false, id);
+  assert.equal(sent.ok, true, sent.error?.message);
+  assert.equal((await f.queue("list")).data.length, 0);
+  const archived = await f.history();
+  assert.equal(archived.data.turns.length, 1);
+  assert.equal(archived.data.turns[0].messages.length, 1);
+  assert.equal(archived.data.turns[0].messages[0].clientId, id);
+});
+
 test("goal history pages retain scoped local events and hide unclassified provider operations", async t => {
   const f = fixture(t);
   await f.cli(["init"]);
@@ -5275,6 +5318,56 @@ test("a connection failure after goal acceptance preserves the request in the ex
   assert.equal((await f.history()).data.goal, null);
   assert.equal(f.providerHistoryReads(), 0);
   assert.deepEqual(readdirSync(f.folder), ["project"]);
+});
+
+test("a settled manager goal resumes from the restart checkpoint in the same thread", { timeout: 45_000 }, async t => {
+  const f = fixture(t);
+  assert.equal((await f.cli(["init"])).ok, true);
+  const objective = "Keep the same goal after restart";
+  const started = Promise.withResolvers<void>();
+  const original = f.run(objective, async (_act, _prompt, _images, _id, _context, _waiting, signal, goal) => {
+    goal!.update({ objective, status: "active" });
+    goal!.accepted();
+    started.resolve();
+    await new Promise<void>(resolve => signal!.addEventListener("abort", () => resolve(), { once: true }));
+    return { interrupted: true };
+  }, [], true);
+  await started.promise;
+  const before = readJson(f.binding) as { id: string; goalId: string };
+  const restart = f.interruptForRestart();
+  await original;
+  assert.deepEqual(restart.failures, []);
+  const checkpoint = readJson(f.binding) as { id: string; goalId: string; goal: BoardGoal; budgetDeferred?: boolean };
+  assert.equal(checkpoint.id, before.id);
+  assert.equal(checkpoint.goalId, before.goalId);
+  assert.deepEqual(checkpoint.goal, { objective, status: "active" });
+  assert.equal(checkpoint.budgetDeferred, true);
+
+  const { data: board } = await f.cli(["list", "--compact"]);
+  const resumed = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  let starts = 0;
+  const watch = f.schedule(board, async (_act, _prompt, _images, id, _context, _waiting, _signal, goal) => {
+    assert.equal(id, before.id);
+    assert.equal(goal?.resume, true);
+    starts++;
+    resumed.resolve();
+    await finish.promise;
+    goal!.endTurn();
+    return { text: "Continued the saved goal", goalStatus: "active" };
+  });
+  watch.resumeDeferredGoal();
+  watch.resumeDeferredGoal();
+  await resumed.promise;
+  assert.equal(starts, 1);
+  finish.resolve();
+  const deadline = Date.now() + 10_000;
+  while (f.activeOperations() || (readJson(f.binding) as { budgetDeferred?: boolean }).budgetDeferred) {
+    assert.ok(Date.now() < deadline, "The confirmed turn must consume the restart checkpoint.");
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  watch.resumeDeferredGoal();
+  assert.equal(starts, 1);
 });
 
 test("a damaged dialogue binding reports an error before opening another chat", async t => {

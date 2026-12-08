@@ -1455,6 +1455,17 @@ async function codexLaunchFixture(t: TestContext) {
     '    result = { data: outcome === "orphan-missing" ? [] : [turn] };',
     '  } else if (method === "turn/start") {',
     '    if (outcome === "disconnect-before-ack") process.exit(0);',
+    '    if (outcome === "disconnect-after-rollout") {',
+    '      const turn_id = "persisted-turn";',
+    '      const item = { type: "UserMessage", client_id: params.clientUserMessageId };',
+    '      const records = [',
+    '        { type: "session_meta", payload: { id: thread } },',
+    '        { type: "event_msg", payload: { type: "task_started", turn_id } },',
+    '        { type: "event_msg", payload: { type: "item_completed", thread_id: thread, turn_id, item } },',
+    '      ];',
+    '      fs.writeFileSync(capture + ".rollout.jsonl", records.map(record => JSON.stringify(record)).join("\\n") + "\\n");',
+    '      process.exit(0);',
+    '    }',
     '    if (outcome === "disconnect-after-user-message") {',
     '      for (const [turnId, clientId, threadId] of [',
     '        ["foreign-turn", "foreign-request", thread],',
@@ -1808,6 +1819,39 @@ test("an executor binds the original user message to its turn when the start rep
     undefined, async () => ({ clientId: "request-1", recover: false, accepted: turnId => { accepted.push(turnId); } })),
   { code: "CODEX_START_UNCONFIRMED" });
   assert.deepEqual(accepted, ["confirmed-turn"]);
+});
+
+test("a restart recovers a turn recorded before both its start reply and notification were lost", async t => {
+  const { folder, worktree, task, client, capture, thread } = await codexLaunchFixture(t);
+  const requests: { threadId: string; clientId: string; turnId?: string }[] = [];
+  const clientId = "request-with-lost-reply";
+  await assert.rejects(startCodexRun(client("disconnect-after-rollout"), folder, worktree, task, undefined, undefined,
+    undefined, async () => ({ clientId, recover: false }), undefined, undefined, undefined, undefined, false, false,
+    reference => requests.push(reference)), { code: "CODEX_START_UNCONFIRMED" });
+  const reference = { threadId: thread, clientId };
+  assert.deepEqual(requests, [reference]);
+
+  const path = capture + ".rollout.jsonl";
+  const original = readFileSync(path, "utf8");
+  const historyItem: { type: string; clientId?: string } = { type: "userMessage" };
+  const request = async <T>(method: string) => {
+    if (method === "thread/read") return { thread: { id: thread, path } } as T;
+    assert.equal(method, "thread/turns/list");
+    return { data: [{ id: "persisted-turn", status: "completed", completedAt: 42, items: [historyItem] }] } as T;
+  };
+  const bound: string[] = [];
+  const recover = () => confirmExecutorTurn(request, reference, AbortSignal.timeout(2_000), () => {},
+    false, false, turnId => bound.push(turnId));
+  assert.equal(await recover(), "terminal");
+  assert.deepEqual(bound, ["persisted-turn"]);
+  assert.equal(await confirmExecutorTurn(request, { ...reference, turnId: "persisted-turn" },
+    AbortSignal.timeout(2_000), () => {}, false, true), "without-execution");
+
+  writeFileSync(path, original + '{"unfinished":');
+  await assert.rejects(recover(), /session log could not be read completely/);
+  historyItem.clientId = clientId;
+  assert.equal(await recover(), "terminal");
+  assert.deepEqual(bound, ["persisted-turn", "persisted-turn"]);
 });
 
 test("a review return reports an active saved chat as busy and starts once when it is idle", async t => {

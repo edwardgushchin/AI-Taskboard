@@ -10,7 +10,7 @@ import { confirmExecutorTurn, findQueuedTurn, InterruptedCodexTurn, missingCodex
 import type { RolloutEvidence, TurnReference } from "./codex-queued-turn.ts";
 import { CodexRoutingRetry, isRoutingDiscoveryFailure } from "./codex-routing-retry.ts";
 import { setTimeout as delay } from "node:timers/promises";
-import { CodexQuotaExceeded, CodexRpcRejection, codexOverload, codexRpc, dailyBudgetInterruption, isCodexQuotaError, ProjectClosed, stopCodexProcess, turnControl } from "./codex-rpc.ts";
+import { CodexQuotaExceeded, CodexRpcRejection, codexOverload, codexRpc, dailyBudgetInterruption, DesktopRestartInterruption, isCodexQuotaError, ProjectClosed, stopCodexProcess, turnControl } from "./codex-rpc.ts";
 import type { AgentControl, RpcMessage } from "./codex-rpc.ts";
 import { configuredCodex, executorFullAccess, setTaskExecutorAccess } from "./codex.ts";
 import type { ManagerAccess } from "./codex.ts";
@@ -200,7 +200,7 @@ async function withServer<T>(
     void stop();
   };
   const abort = () => {
-    if (budgetInterrupt && (signal?.reason === dailyBudgetInterruption ||
+    if (budgetInterrupt && (signal?.reason === dailyBudgetInterruption || signal?.reason instanceof DesktopRestartInterruption ||
         (confirmGoalInterruption && signal?.reason instanceof ProjectClosed))) {
       interruptTimeout = setTimeout(forceAbort, 5_000);
       void budgetInterrupt().catch(forceAbort);
@@ -289,6 +289,7 @@ type ReviewThread = {
   id?: string;
   save: (id: string) => void;
   turn?: ReviewTurn;
+  retryInterrupted?: boolean;
   saveTurn?: (turn?: ReviewTurn) => void;
 };
 
@@ -1194,10 +1195,11 @@ function draftDiscussionOutcome(turn: NonNullable<Awaited<ReturnType<typeof find
 }
 
 export function readExecutorRecovery(profile: string, project: string, reference: TurnReference | { threadId: string },
-  signal: AbortSignal, observeRollout: (evidence: RolloutEvidence) => void, allowCrashRecovery: boolean, allowActive = false) {
+  signal: AbortSignal, observeRollout: (evidence: RolloutEvidence) => void, allowCrashRecovery: boolean, allowActive = false,
+  bindTurn?: (turnId: string) => void) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
   return withServer(profile, project,
-    ({ request }) => confirmExecutorTurn(request, reference, deadline, observeRollout, allowCrashRecovery, allowActive),
+    ({ request }) => confirmExecutorTurn(request, reference, deadline, observeRollout, allowCrashRecovery, allowActive, bindTurn),
     undefined, deadline, { providerTools: false, experimentalApi: true });
 }
 
@@ -1516,6 +1518,8 @@ function reply(profile: string, project: string, prompt: string, images: string[
       session?.onGoal?.(goal && displayGoal(project, thread.id, goal));
     };
     let stopping = false;
+    let startingTurn = false;
+    let turn: TurnNotification["turn"];
     let activeBudgetTurn: string | undefined;
     let closeInterrupt: string | undefined;
     let notifiedTurn: string | undefined;
@@ -1663,7 +1667,6 @@ function reply(profile: string, project: string, prompt: string, images: string[
         if (session?.iterativeGoal && saved) displayGoal(project, thread.id, saved, true);
         if (saved !== undefined) updateGoal(saved);
       }
-      let turn: TurnNotification["turn"];
       if (!session?.resumeGoal) {
         signal?.throwIfAborted();
         const reviewThread = options.reviewThread;
@@ -1676,26 +1679,29 @@ function reply(profile: string, project: string, prompt: string, images: string[
           const recovered = tokens.recover(thread.id, saved);
           tokens.save(await tokens.recoverRollout(thread.path, thread.id, saved) ?? recovered, onTokenUsage);
           if (isRoutingDiscoveryFailure(saved)) throw new CodexRoutingRetry(saved.error!.message!);
-          if (saved.status !== "completed") {
-            const overload = codexOverload(saved.error);
-            if (overload || saved.status === "interrupted") {
-              reviewThread.saveTurn?.();
-              throw overload ?? Object.assign(new Error(saved.error?.message ?? "Codex interrupted the review."), {
-                code: "CODEX_REVIEW_INTERRUPTED",
-              });
+          if (saved.status === "interrupted" && reviewThread.retryInterrupted) {
+            reviewThread.saveTurn?.(undefined);
+          } else {
+            if (saved.status !== "completed") {
+              const overload = codexOverload(saved.error);
+              if (overload || saved.status === "interrupted") {
+                reviewThread.saveTurn?.();
+                throw overload ?? Object.assign(new Error(saved.error?.message ?? "Codex interrupted the review."), {
+                  code: "CODEX_REVIEW_INTERRUPTED",
+                });
+              }
+              throw new Error(saved.error?.message ?? "Codex did not complete the review.");
             }
-            throw new Error(saved.error?.message ?? "Codex did not complete the review.");
-          }
-          if (options.reviewSkill) {
-            const attempt = reviewThread.turn.skillAttempt;
-            if (attempt?.agentId !== thread.id || !attempt.sessionId) {
-              throw new Error("The saved reviewer turn has no matching skill attempt.");
+            if (options.reviewSkill) {
+              const attempt = reviewThread.turn.skillAttempt;
+              if (attempt?.agentId !== thread.id || !attempt.sessionId) {
+                throw new Error("The saved reviewer turn has no matching skill attempt.");
+              }
+              options.reviewSkill.select(attempt, true);
             }
-            options.reviewSkill.select(attempt, true);
-          }
-          turn = saved;
-          for (const item of saved.items) {
-            if (item.type === "agentMessage" && item.phase !== "commentary" && item.text) {
+            turn = saved;
+            for (const item of saved.items) {
+              if (item.type !== "agentMessage" || item.phase === "commentary" || !item.text) continue;
               answers.push(item.text);
               const recoveredAnswer = runActivity(activity, "item/completed", { item, threadId: thread.id },
                 new Date().toISOString(), reviewer);
@@ -1707,6 +1713,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
       if (!session?.resumeGoal && !turn) {
         const reviewThread = options.reviewThread;
         const projectRules = options.role === "reviewer" || session ? boardProjectRulesPrompt(project) : "";
+        signal?.throwIfAborted();
         session?.onTurnStarting?.();
         const reviewClientId = reviewThread?.saveTurn ? randomUUID() : undefined;
         const skillAttempt = options.reviewSkill && { agentId: thread.id, sessionId: options.reviewSkill.sessionId };
@@ -1716,6 +1723,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
         if (draftClientId) await options.draftTurn?.prepare(thread.id, draftClientId);
         options.beforeStart?.(thread.id);
         signal?.throwIfAborted();
+        startingTurn = true;
         const response = await request<{ turn: NonNullable<TurnNotification["turn"]> }>("turn/start", {
           threadId: thread.id, effort,
           ...(!research ? { sandboxPolicy: { type: "readOnly", networkAccess: false } } : {}),
@@ -1736,12 +1744,14 @@ function reply(profile: string, project: string, prompt: string, images: string[
           if (session?.onTurnRejected && error instanceof CodexRpcRejection) {
             session.onTurnRejected();
           }
+          if (error instanceof CodexRpcRejection) startingTurn = false;
           if (reviewClientId && !(error instanceof CodexRpcRejection) && !signal?.aborted) {
             throw Object.assign(error as Error, { code: "CODEX_START_UNCONFIRMED" });
           }
           if (reviewClientId && error instanceof CodexRpcRejection) reviewThread?.saveTurn?.();
           throw error;
         });
+        startingTurn = false;
         turn = response.turn;
         if (draftClientId) await options.draftTurn?.accepted(draftClientId, turn.id);
         options.discussionThread?.accepted(thread.id);
@@ -1932,6 +1942,10 @@ function reply(profile: string, project: string, prompt: string, images: string[
       return { text, usage, commentary, attachmentSources, model: started.model ?? thread.model, goalStatus,
         ...(run.length ? { run } : {}) } as const;
     } catch (error) {
+      if (signal?.reason instanceof DesktopRestartInterruption &&
+          (startingTurn || turn?.status === "inProgress" || activeBudgetTurn)) {
+        signal.reason.failures.push("Codex did not confirm that turn in " + thread.id + " had stopped.");
+      }
       if (launchChange) await recoverGoalChange(request, project, thread.id, notify, launchChange).catch(() => {});
       throw error;
     } finally {

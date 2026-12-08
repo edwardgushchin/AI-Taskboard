@@ -1321,7 +1321,7 @@
   "limits.default.setting": "Standaard dagelijks Codex-budget per project in tokens (leeg voor geen standaardlimiet)",
   "limits.pacing.label": "Verdeel het quotum tot de reset",
   "limits.pacing.balance": "Vandaag nog {remaining} van {allowance} procentpunt",
-  "limits.pacing.next": "Volgend dagquotum verwacht om {time}",
+  "limits.pacing.today_exhausted": "Het quotum voor vandaag is op.",
   "limits.pacing.waiting": "Automatische starts wachten op het actuele saldo van het wekelijkse Codex-quotum.",
   "limits.pacing.exhausted": "Het dagdeel van het wekelijkse Codex-quotum is op. Automatische starts zijn gepauzeerd.",
   "limits.pacing.unsupported": "Verdeling is beschikbaar voor Codex-accounts met een wekelijks abonnementsquotum.",

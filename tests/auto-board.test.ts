@@ -20,7 +20,7 @@ const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), 
 const parsed = ts.createSourceFile("main.ts", source, ts.ScriptTarget.Latest, true);
 const dispatcherFunctions = ["autoBoardState", "scheduleAutoBoard", "scheduleAgentWork", "deferredExecutorGate", "nextDeferredExecutor",
   "launchDeferredExecutor", "resumeWaitingBoardGoal"];
-const dispatcherState = ["autoBoards", "managerNoticeKey", "planNoticeKey", "expertReassessmentRetryDelay"];
+const dispatcherState = ["autoBoards", "managerNoticeKey", "planNoticeKey", "expertReassessmentRetryDelay", "projectClosing", "restartQuiescing"];
 const code = parsed.statements.filter(node => ts.isFunctionDeclaration(node) &&
   dispatcherFunctions.includes(node.name?.text ?? "") ||
   ts.isVariableStatement(node) && node.declarationList.declarations.some(d => ts.isIdentifier(d.name) &&
@@ -48,7 +48,8 @@ function fixture(mode = "human") {
   let quotaPlanWaiting = false;
   const fail = (code: string) => ({ ok: false, error: { code, message: code } });
   const runtime = runInNewContext(stripTypeScriptTypes(code) +
-    "\n({scheduleAutoBoard, scheduleAgentWork, autoBoards, pauseQuota: () => { quotaWait = true; }})", {
+    "\n({scheduleAutoBoard, scheduleAgentWork, autoBoards, pauseQuota: () => { quotaWait = true; }, " +
+    "beginRestart: () => { restartQuiescing = true; }})", {
     quotaWait: undefined,
     quotaPlanSettings: () => ({ enabled: quotaPlanWaiting }),
     quotaPlanPaused: () => quotaPlanWaiting,
@@ -185,7 +186,8 @@ function fixture(mode = "human") {
     task.status = "review"; task.revision++; task.reviewApproved = mode === "reviewer";
   };
   return { board, watch, slots, queued, launches, accepted, reviews, notices, calls, errors, tick, add, finish, managers, dialogues,
-    launchRequests, blockReasons, failBlock: (code: string) => { blockError = code; },
+    launchRequests, blockReasons, beginRestart: () => runtime.beginRestart(),
+    failBlock: (code: string) => { blockError = code; },
     failNotice: (code: string) => { noticeError = code; },
     failList: (code: string) => { listError = code; },
     setMilestonesError: (code?: string) => { milestonesError = code; },
@@ -314,7 +316,7 @@ test("review-return-launch-recovery requires evidence for the same request befor
   };
   const confirm = (turnId?: string) =>
     confirmExecutorTurn(request, { ...reference, turnId }, AbortSignal.timeout(2_000), () => {}, false, true);
-  await assert.rejects(confirm(), /The queued request was not found in the Codex turn history/);
+  await assert.rejects(confirm(), /Delivery is unknown/);
   turns = [original];
   assert.equal(await confirm(), "active");
   assert.equal(await confirm(original.id), "active");
@@ -345,7 +347,7 @@ test("executor recovery distinguishes an absent request from an unfinished newer
     return { data: [foreign] } as T;
   };
   const confirm = () => confirmExecutorTurn(request, reference, AbortSignal.timeout(2_000), () => {}, false);
-  await assert.rejects(confirm(), /The queued request was not found in the Codex turn history/);
+  await assert.rejects(confirm(), /Delivery is unknown/);
   foreign.completedAt = null;
   await assert.rejects(confirm(), /has not confirmed the completion of a newer turn/);
 });
@@ -885,6 +887,30 @@ for (const pause of ["daily budget", "quota pacing"]) {
     await f.tick();
     assert.deepEqual(f.reviews, ["T-0001"]);
     assert.deepEqual(f.accepted, ["T-0001"]);
+  });
+}
+
+for (const stop of ["restart", "unavailable board"]) {
+  test("paused local acceptance stops between cards on " + stop, async () => {
+    const f = fixture("reviewer");
+    f.add("T-0001", { status: "review", reviewApproved: true });
+    f.add("T-0002", { status: "review", reviewApproved: true });
+    f.waitForBudget(true);
+    f.beforeAccept(() => {
+      if (stop === "restart") {
+        f.beginRestart();
+      } else {
+        f.watch.unavailable = true;
+      }
+    });
+
+    await f.tick();
+
+    assert.deepEqual(f.accepted, ["T-0001"]);
+    assert.deepEqual(f.calls.map(([command]) => command), ["list", "review", "accept"]);
+    assert.deepEqual(f.launches, []);
+    assert.deepEqual(f.reviews, []);
+    assert.deepEqual(f.notices, []);
   });
 }
 

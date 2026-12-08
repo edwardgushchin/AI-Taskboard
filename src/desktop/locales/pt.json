@@ -1321,7 +1321,7 @@
   "limits.default.setting": "Orçamento diário padrão do Codex por projeto em tokens (em branco para nenhum limite padrão)",
   "limits.pacing.label": "Distribuir a cota até a redefinição",
   "limits.pacing.balance": "Restam hoje {remaining} de {allowance} pontos percentuais",
-  "limits.pacing.next": "Próxima alocação prevista para {time}",
+  "limits.pacing.today_exhausted": "A cota de hoje acabou.",
   "limits.pacing.waiting": "As execuções automáticas aguardam o saldo atualizado da cota semanal do Codex.",
   "limits.pacing.exhausted": "A parte de hoje da cota semanal do Codex foi esgotada. As execuções automáticas estão pausadas.",
   "limits.pacing.unsupported": "A distribuição está disponível para contas do Codex com cota semanal de assinatura.",

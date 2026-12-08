@@ -56,6 +56,7 @@ function fixture(projects = ["slow", "active", "broken"], selected = "active", h
     URL,
     console: { error: (error: Error) => navigationErrors.push(error) },
     BrowserWindow: Window, windowStates, customTitleBar: false, html: "app", fileURLToPath: (v: any) => v,
+    checkWindowOptions: {}, checkWebPreferences: {},
     projectPath: (v: string) => v, projectIdentity: (v: string) => v, existsSync: () => true,
     callCli: (project: string) => {
       calls.push(project);
@@ -75,6 +76,7 @@ function fixture(projects = ["slow", "active", "broken"], selected = "active", h
     },
     saveSession() {},
     quitPending: false,
+    restartQuiescing: false,
     collectClosingProjectUsage: async () => assert.equal(closingGuard, true),
     send: (tab: any) => {
       if (tab.window.isDestroyed() || tab.window.loadingMainFrame) return;

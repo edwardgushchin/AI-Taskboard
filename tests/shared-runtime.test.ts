@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -10,13 +10,15 @@ import type { Task } from "../src/cli/model.ts";
 import { initializeBoard, locateBoard, onBoard, withLock } from "../src/cli/storage.ts";
 import { cachedTaskLimits, createAgentSlots, readProfileTaskLimits } from "../src/desktop/agent-limits.ts";
 import { projectIdentity } from "../src/desktop/project-tabs.ts";
-import { beginTurnRecovery, forgetExecutor, matchesQueuedExecutor, prepareQueuedTurn, queueWriteProbeRetry,
-  recordQueuedTurn, recordTurnRecoveryFailure, recordWriteProbeRetryFailure, rememberExecutorTurn,
+import { beginTurnRecovery, bindRecoveredExecutorTurn, forgetExecutor, matchesQueuedExecutor, prepareQueuedTurn, queueWriteProbeRetry,
+  recordTurnRecoveryFailure, recordWriteProbeRetryFailure, rememberExecutorTurn,
   registerRuntime, runtimeEntries, runtimeTransaction, settleCrashedExecutorTurn, turnRecoveryDue,
   turnRecoveryExhausted } from "../src/desktop/board-runtime.ts";
 import { rolloutStamp } from "../src/desktop/codex-queued-turn.ts";
 import type { BoardWatchWorkerUpdate } from "../src/desktop/board-watch-protocol.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
+
+process.env.GIT_CEILING_DIRECTORIES = realpathSync(tmpdir());
 
 function initializeInheritingBoard(project: string) {
   initializeBoard(locateBoard(project, true), store => {
@@ -239,11 +241,12 @@ test("unconfirmed recovery backs off, releases the executor slot and rechecks ne
     const next = prepareQueuedTurn(project, task, threadId)!;
     assert.notEqual(next.clientId, previous.clientId);
     assert.equal(next.recover, false);
-    recordQueuedTurn(project, task.id, previous.clientId, "late-old-ack");
+    assert.equal(bindRecoveredExecutorTurn(project, release.id, task, previous, "late-old-ack"), undefined);
     assert.equal(pending().turnRequest?.turnId, undefined);
-    recordQueuedTurn(project, task.id, next.clientId, "new-turn");
-    recordQueuedTurn(project, task.id, next.clientId, "late-conflicting-ack");
+    const accepted = { threadId, clientId: next.clientId, turnId: "new-turn" };
+    release.run(() => rememberExecutorTurn(project, task.id, accepted));
     assert.equal(pending().turnRequest?.turnId, "new-turn");
+    assert.deepEqual(runtimeEntries(project).find(entry => entry.id === release.id)?.turnRequest, accepted);
     assert.equal(settleCrashedExecutorTurn(project, release.id, task, previous), false);
   } finally {
     release();
@@ -479,7 +482,7 @@ test("write probe retry persists its delay and respects shared slots and cancell
   attempt("quota");
   const recovery = first.acquire(project, "executor", undefined, task.id, task.revision);
   assert.ok(recovery?.id);
-  assert.deepEqual(prepareQueuedTurn(project, task, threadId), { ...turn, recover: true });
+  assert.deepEqual(prepareQueuedTurn(project, task, threadId), turn);
   assert.equal(recordWriteProbeRetryFailure(project, recovery.id, task, "wrong chat", { unconfirmedTurn: true }), false);
   assert.equal(recordWriteProbeRetryFailure(project, recovery.id, task, "old reply", { rejectedClientId: "another-request" }), false);
   assert.ok(recordWriteProbeRetryFailure(project, recovery.id, task, "server rejected start", { rejectedClientId: turn.clientId }));
