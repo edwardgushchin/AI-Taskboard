@@ -835,7 +835,7 @@ export function boardActions(project: string, attachments: { path: string; name:
         const review = await callCli<TaskReview & { expertPlanPending?: true; reviewSkillActionIssue?: string;
           settings: { reviewMode: ReviewMode; reviewModeVersion?: number; reviewer?: BoardSettings["reviewer"] } }>(
           project, ["review", id], { compact: true, includeReviewerSettings: true,
-            previousTargetHead: prior?.targetHead ?? undefined, previousSubmitted: prior?.submitted });
+            previousTargetHead: prior?.targetHead ?? undefined, previousSubmitted: prior?.submitted }, { retryBusy: !reviewRunner });
         if (!review.ok) return review;
         const { settings, targetChangesSinceReview, submissionChangesSinceReview, artifacts: savedFiles, ...summary } = review.data;
         const artifacts = savedFiles.map(({ source, sha256 }) => ({ source, sha256 }));

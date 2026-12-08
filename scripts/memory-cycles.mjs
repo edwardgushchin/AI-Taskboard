@@ -25,6 +25,8 @@ export async function checkMemoryCycles({ worker, id, providerPids, electronPids
     const result = await worker.ask({ action: "memorySample" });
     for (const { pid } of result.processes) electronPids.add(pid);
     assert.equal(result.windows, 1);
+    assert.equal(result.windowVisible, false);
+    assert.equal(result.windowFocused, false);
     assert.equal(result.sheetOpen, false);
     const row = { cycle, providerPid, ...result };
     samples.push(row);
@@ -73,7 +75,6 @@ export async function memoryWindowAction(command, window, { app, BrowserWindow, 
   const contents = window.webContents;
   const evaluate = source => contents.executeJavaScript(source);
   if (command.action === "memoryCycle") {
-    contents.setBackgroundThrottling(false);
     await wait(() => evaluate("Boolean(document.querySelector('.task-card'))"), "fixture card");
     await evaluate("document.querySelector('.task-card').click()");
     await wait(() => evaluate("Boolean(document.querySelector('#sheet[open] .task-chat'))"), "loaded task sheet");
@@ -113,6 +114,8 @@ export async function memoryWindowAction(command, window, { app, BrowserWindow, 
       ...view,
       rendererPid: contents.getOSProcessId(),
       windows: BrowserWindow.getAllWindows().length,
+      windowVisible: window.isVisible(),
+      windowFocused: window.isFocused(),
       heap,
       mainHeapBytes: process.memoryUsage().heapUsed,
       processes: app.getAppMetrics().map(({ pid, type, memory }) => ({

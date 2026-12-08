@@ -18,6 +18,7 @@ const require = createRequire(import.meta.url);
 const { transformSync } = require("esbuild");
 const profile = join(scratch, "profile");
 const config = join(profile, "codex-common-budget.json");
+const historyImportOnly = process.argv.includes("--history-import-only");
 const cliEntry = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
 const previous = new Date(2026, 10, 29, 8).getTime();
 const { resetsAt } = dailyWindow(previous);
@@ -111,7 +112,7 @@ function loadDesktop(unrelatedThread) {
   globalThis.budgetDiscoveryFixture = async discover => discover({
     request: async (method, { archived }) => {
       assert.equal(method, "thread/list");
-      return { data: archived ? [] : [unrelatedThread, ...boards.map(board => ({
+      return { data: archived ? [] : [unrelatedThread, ...(historyImportOnly ? [] : boards).map(board => ({
         id: board.thread, cwd: board.project, updatedAt: previous / 1000,
       }))] };
     },
@@ -189,8 +190,24 @@ async function run() {
   mkdirSync(profile);
   process.env.GIT_CEILING_DIRECTORIES = scratch;
   for (const board of boards) prepareBoard(board);
-  writeFileSync(config, JSON.stringify({ limit: 100, disabled: [], projects: [] }));
-  writeFileSync(join(profile, "project-tabs.json"), JSON.stringify([
+  const limit = historyImportOnly ? 125 : 100;
+  writeFileSync(config, JSON.stringify({ limit, disabled: [], projects: [] }));
+  const historyFile = join(scratch, "AI Taskboard", "recent-boards.json");
+  const savedHistory = historyImportOnly ? [
+    boards[0].project,
+    ...Array.from({ length: 9 }, (_, index) => {
+      const path = join(scratch, "Recent " + index);
+      mkdirSync(path);
+      return path;
+    }),
+    boards[1].project,
+  ] : undefined;
+  if (savedHistory) {
+    mkdirSync(dirname(historyFile));
+    writeFileSync(historyFile, JSON.stringify(savedHistory));
+  }
+  writeFileSync(join(profile, "project-tabs.json"), JSON.stringify(historyImportOnly
+    ? [{ projects: [boards[0].project] }] : [
     { projects: [boards[0].project] },
     { projects: [boards[0].project] },
     { projects: [boards[1].project] },
@@ -215,6 +232,28 @@ async function run() {
   loadDesktop({ id, path, cwd: scratch, updatedAt: previous / 1000 });
   const { commonCodexBalance: balance, boardCodexBudget, boardBudgetFailure, beginOperation,
     subscriptions, windowStates, updateQuota } = globalThis.budgetApp;
+  if (savedHistory) {
+    const window = await until("the restored board and completed history import", async () => {
+      const [state] = windowStates.values();
+      if (state?.active.project !== boards[0].project ||
+          !state.active.board || state.window.webContents.isLoading() || !read(config).legacyImported) return;
+      return await inWindow(state.window, "typeof frame !== 'undefined' && Boolean(frame.board)") && state.window;
+    });
+    const [visible, historyOnly] = boards;
+    const expectedSpent = visible.tokens + historyOnly.tokens;
+    const actual = balance();
+    assert.equal(actual?.spent, expectedSpent);
+    assert.equal(actual.remaining, limit - expectedSpent);
+    assert.equal(subscriptions.has(historyOnly.project), false);
+    const recent = await inWindow(window, "frame.recentBoards.map(board => board.path)");
+    assert.deepEqual(recent, savedHistory.slice(0, 10));
+    assert.deepEqual(read(historyFile), savedHistory);
+    assert.equal(window.isVisible(), false);
+    assert.equal(window.webContents.getLastWebPreferences().sandbox, true);
+    console.log("PASS completed import from full recent history: limit %d, visible board %d, history-only board %d, " +
+      "expected remaining %d, actual %d", limit, visible.tokens, historyOnly.tokens, limit - expectedSpent, actual.remaining);
+    return;
+  }
   const windows = await until("three ready board windows", async () => {
     const states = [...windowStates.values()];
     if (states.length !== 3 || states.some(state => !state.active.board || state.window.webContents.isLoading())) return;

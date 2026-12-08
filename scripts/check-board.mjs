@@ -770,18 +770,57 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
         }
       }
     }
-    await evaluate(`fixture.russian = true; fixture.quotaWait = {}; push(); void 0`);
-    await check(`Boolean(findCard('T-0096').querySelector('.task-queue-indicator'))`,
-      'account quota keeps the existing queue status');
-    await evaluate(`delete fixture.quotaWait; fixture.budgetPausedTasks = ['T-0096']; push(); void 0`);
-    await check(`!findCard('T-0096').querySelector('.task-queue-indicator') &&
-      findCard('T-0096').querySelector('.task-run-status').textContent === 'Ждёт продолжения'`,
-    'confirmed budget interruption shows a continuation label');
+    await evaluate(`
+      fixture.russian = true;
+      push();
+      const runIconSize = selector => {
+        const icon = findCard('T-0096').querySelector(selector);
+        return [icon.offsetWidth, icon.offsetHeight, getComputedStyle(icon).fontSize].join('/');
+      };
+      const queueIconSize = runIconSize('.task-queue-indicator');
+    `);
+    for (const [key, limit] of [
+      ['quotaWait', {}], ['commonBudget', { reason: 'exhausted' }], ['dailyBudget', { reason: 'exhausted' }],
+    ]) {
+      await evaluate(`fixture.${key} = ${JSON.stringify(limit)}; push(); void 0`);
+      await check(`(() => {
+        const card = findCard('T-0096');
+        const pause = card.querySelector('.task-card-footer .task-budget-pause');
+        return pause?.title === t('task_chat.waiting_for_limit') &&
+          pause.getAttribute('aria-label') === pause.title && !card.querySelector('.task-queue-indicator') &&
+          runIconSize('.task-budget-pause') === queueIconSize;
+      })()`, key + ' replaces an existing queue icon with a same-size pause');
+      await evaluate(`delete fixture.${key}; push(); void 0`);
+      await check(`Boolean(findCard('T-0096').querySelector('.task-queue-indicator'))`,
+        key + ' clearing restores the queue icon');
+    }
+    await evaluate(`fixture.waitingTasks = []; fixture.waitingReviewTasks = ['T-0096'];
+      fixture.commonBudget = { reason: 'exhausted' }; push(); void 0`);
+    await check(`Boolean(findCard('T-0096').querySelector('.task-budget-pause'))`,
+      'the reviewer queue also pauses at the shared limit');
+    await evaluate(`fixture.reviewingTasks = { 'T-0096': 'reviewer' }; push(); void 0`);
+    await check(`Boolean(findCard('T-0096').querySelector('.agent-spinner'))`,
+      'a still-running review keeps its activity icon during limit exhaustion');
+    await evaluate(`delete fixture.commonBudget; delete fixture.reviewingTasks;
+      delete fixture.waitingReviewTasks; fixture.waitingTasks = ['T-0096']; push(); void 0`);
+    await evaluate(`fixture.budgetPausedTasks = ['T-0096']; push(); void 0`);
+    await check(`(() => {
+      const card = findCard('T-0096');
+      const footer = card.querySelector('.task-card-footer');
+      const status = footer?.querySelector('.task-run-status');
+      const pause = status?.querySelector('.codicon-debug-pause');
+      return Boolean(pause) && !status.hidden && !status.textContent &&
+        pause.title === 'Ждёт продолжения' && pause.getAttribute('aria-label') === pause.title &&
+        !card.querySelector('.task-queue-indicator') &&
+        Math.abs(footer.getBoundingClientRect().right - status.getBoundingClientRect().right) <= 1 &&
+        Math.abs(footer.getBoundingClientRect().bottom - status.getBoundingClientRect().bottom) <= 1;
+    })()`, 'confirmed budget interruption shows an accessible pause icon at the bottom right');
     await evaluate(`fixture.budgetPausedTasks = []; fixture.waitingTasks = []; push(); void 0`);
-    await check(`!findCard('T-0096').querySelector('.task-queue-indicator') &&
+    await check(`!findCard('T-0096').querySelector('.task-queue-indicator, .task-budget-pause') &&
       findCard('T-0096').querySelector('.task-run-status').textContent === 'Запуск с доски не активен'`,
     'dequeue replaces the indicator with inactive status');
     await evaluate(`fixture.waitingTasks = ['T-0096']; fixture.runningTasks = ['T-0096']; push(); void 0`);
+    await check(`runIconSize('.agent-spinner') === queueIconSize`, 'the running icon has the same size as queue and pause');
     for (const width of [320, 136]) {
       await evaluate(`findCard('T-0096').style.width = '${width}px'; void 0`);
       await check(`(() => {
@@ -933,8 +972,20 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     return;
   }
   if (process.argv.includes("--auto-only")) {
-    await evaluate(`window.taskboard.command = async (action, id, input) => {
+    await evaluate(`
+    const queueWrites = [];
+    window.taskboard.command = async (action, id, input) => {
       if (action === 'settings') { Object.assign(fixture.board.settings, input); push(); return {ok:true,data:fixture.board.settings}; }
+      if (action === 'auto-queue-pause') {
+        queueWrites.push(input);
+        const queue = fixture.board.settings.autoQueue;
+        if (input.project !== fixture.project || input.revision !== (queue?.revision ?? 0)) {
+          return {ok:false,error:{code:'REVISION_CONFLICT',message:'Queue changed'}};
+        }
+        fixture.board.settings.autoQueue = {...queue,revision:input.revision + 1,paused:input.paused};
+        push();
+        return {ok:true,data:fixture.board.settings.autoQueue};
+      }
       if (action === 'show') return {ok:true,data:{...fixture.board.tasks.find(task => task.id === id), criteria:[]}};
       if (action === 'update') { Object.assign(fixture.board.tasks.find(task => task.id === id), input); push(); return {ok:true,data:fixture.board.tasks.find(task => task.id === id)}; }
       throw new Error('Unexpected action: ' + action);
@@ -944,6 +995,15 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     await check("byId('auto-mode-panel').matches(':popover-open')", "auto mode panel is open");
     await click('#auto-mode-switch');
     await check(`byId('status-auto-mode').dataset.enabled === 'true' && fixture.board.settings.autoMode === true`, "the toggle persists the enabled setting through the board command");
+    await click('#auto-queue-pause-switch');
+    await check(`byId('auto-queue-pause-switch').checked && byId('status-auto-mode').querySelector('.codicon-debug-pause') &&
+      byId('status-auto-mode').title === t('autoMode.queuePaused') && fixture.board.settings.autoMode &&
+      queueWrites[0].project === fixture.project && queueWrites[0].revision === 0 && queueWrites[0].paused`,
+    "pausing the selected queue shows a pause and keeps automatic mode enabled");
+    await click('#auto-queue-pause-switch');
+    await check(`!byId('auto-queue-pause-switch').checked && byId('status-auto-mode').querySelector('.codicon-sync') &&
+      queueWrites[1].revision === 1 && queueWrites[1].paused === false`,
+    "resuming uses the updated revision and restores the running glyph");
     await capture('auto-mode-on.png');
     await evaluate(`push(); void 0`);
     await check(`byId('status-auto-mode').dataset.enabled === 'true'`, "a restored board snapshot retains the mode");
@@ -952,6 +1012,20 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     }
     await click('#auto-mode-switch');
     await check("byId('status-auto-mode').dataset.enabled === 'false'", "the toggle turns automatic mode off");
+    await evaluate(`
+      const firstProject = fixture.project;
+      const firstSettings = fixture.board.settings;
+      const secondSettings = {...firstSettings, autoQueue:{revision:4,paused:true}};
+      fixture.project = 'another-board'; fixture.board.settings = secondSettings; push(); void 0;
+    `);
+    await check(`byId('auto-queue-pause-switch').checked &&
+      Boolean(byId('status-auto-mode').querySelector('.codicon-debug-pause'))`, "switching boards shows that board's saved pause even with auto mode off");
+    await click('#status-auto-mode');
+    await click('#auto-queue-pause-switch');
+    await check(`queueWrites[2].project === 'another-board' && queueWrites[2].revision === 4 &&
+      fixture.board.settings.autoQueue.paused === false && firstSettings.autoQueue.revision === 2`,
+    "resuming the second board edits only its queue");
+    await evaluate(`fixture.project = firstProject; fixture.board.settings = firstSettings; push(); void 0`);
     await evaluate("byId('auto-mode-panel').hidePopover()");
     await evaluate(`fixture.board.tasks[1].unfinishedDependencies = ['T-0001']; push(); void 0`);
     await check(`lane('ready').contains(findCard('T-0002')) && findCard('T-0002').querySelector('.task-dependency-message').textContent.includes('T-0001')`, "dependency waiting retains the ready column and explanation");

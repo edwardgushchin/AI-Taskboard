@@ -1147,6 +1147,16 @@ function tagBadges(names) {
   return Array.from(tags.values(), tag => tagBadge(tag.name, tag.color));
 }
 
+function boardPausedByLimit() {
+  return Boolean(frame.quotaWait || frame.commonBudget?.reason === "exhausted" ||
+    frame.dailyBudget?.reason === "exhausted" || quotaPlanPauseLabel());
+}
+
+function quotaPlanPauseLabel() {
+  const reason = frame.quotaPlan?.reason;
+  return reason && reason !== "unsupported" ? t("limits.pacing." + reason) : "";
+}
+
 function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
   const boardTask = frame.board?.tasks.find(card => card.id === task.id) ?? task;
   if (boardTask.status === "review" && boardTask.expertPlanPending) {
@@ -1177,6 +1187,9 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
     const hybridReview = task.status === "review" && (task.reviewModeOverride?.mode ?? frame.board?.settings.reviewMode) === "reviewer-human";
     const waitsForReview = frame.waitingReviewTasks?.includes(task.id);
     const waitsForExecutor = frame.waitingTasks?.includes(task.id);
+    const budgetPaused = frame.budgetPausedTasks?.includes(task.id);
+    const queuePaused = compactQueue && (waitsForReview ||
+      (waitsForExecutor && !(task.mergeRepair || boardTask?.mergeRepair))) && boardPausedByLimit();
     const reviewerSlotLabel = "ui.waiting_for_a_reviewer_slot_8918dd95";
     let status = "";
     if (repair && !stagePause && !(hybridReview && repair.phase === "checking" && !task.reviewApproved)) {
@@ -1210,8 +1223,19 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
       }
       status = routingRetry.exhausted || routingRetry.executorRecovery
         ? routingRetry.reason : t("ui.waiting_for_codex_retry");
-    } else if (frame.budgetPausedTasks?.includes(task.id)) {
-      status = t("ui.waiting_to_resume");
+    } else if (budgetPaused || queuePaused) {
+      status = t(budgetPaused ? "ui.waiting_to_resume" : "task_chat.waiting_for_limit");
+      if (compactQueue) {
+        const pause = icon("debug-pause");
+        pause.classList.add("task-budget-pause");
+        pause.removeAttribute("aria-hidden");
+        pause.setAttribute("role", "img");
+        pause.setAttribute("aria-label", status);
+        pause.title = status;
+        target.replaceChildren(pause);
+        target.hidden = false;
+        return;
+      }
     } else if (waitsForReview || waitsForExecutor) {
       if (!waitsForReview && (task.mergeRepair || boardTask?.mergeRepair)) {
         status = t(reviewerSlotLabel);
@@ -1302,10 +1326,12 @@ function cardCover(task) {
 
 function cardSignature(task, cover) {
   // Only visible card data belongs in this key: chat/log/revision updates must not rebuild it.
+  const waitsForExecutor = frame.waitingTasks?.includes(task.id) ?? false;
+  const waitsForReview = frame.waitingReviewTasks?.includes(task.id) ?? false;
   return JSON.stringify([frame.localization?.locale, task.title, task.description,
     task.tags?.map(name => boardTags.get(tagKey(name)) ?? { name }), cover?.file,
-    frame.runningTasks?.includes(task.id) ?? false, frame.waitingTasks?.includes(task.id) ?? false,
-    frame.reviewingTasks?.[task.id], frame.waitingReviewTasks?.includes(task.id), frame.routingRetries?.[task.id],
+    frame.runningTasks?.includes(task.id) ?? false, waitsForExecutor,
+    frame.reviewingTasks?.[task.id], waitsForReview, (waitsForExecutor || waitsForReview) && boardPausedByLimit(), frame.routingRetries?.[task.id],
     frame.budgetPausedTasks?.includes(task.id), task.status, task.mergeRepair, task.acceptanceRepair,
     task.acceptanceWaitUnchanged, task.expertPlanPending, task.expertPlanMissing, task.reviewStagePause, Boolean(task.codexThreadId),
     task.reviewModeOverride?.mode ?? frame.board?.settings.reviewMode, task.reviewApproved,
@@ -1975,16 +2001,19 @@ function render({ affectedLanes = [], added = [], moves = [] } = {}) {
   const autoMode = byId("status-auto-mode");
   autoMode.hidden = noBoard || manualBoard();
   const enabled = board?.settings.autoMode === true;
-  const paused = enabled && (frame.quotaWait || frame.commonBudget?.reason === "exhausted" ||
-    frame.dailyBudget?.reason === "exhausted");
-  if (paused) {
-    autoMode.setAttribute("aria-description", t("task_chat.waiting_for_limit"));
+  const queuePaused = board?.settings.autoQueue?.paused === true;
+  const limitPaused = enabled && boardPausedByLimit();
+  const pauseLabel = queuePaused ? t("autoMode.queuePaused") :
+    limitPaused ? (frame.quotaWait ? t("autoMode.quota") : quotaPlanPauseLabel() || t("task_chat.waiting_for_limit")) : "";
+  autoMode.title = pauseLabel;
+  if (pauseLabel) {
+    autoMode.setAttribute("aria-description", pauseLabel);
   } else {
     autoMode.removeAttribute("aria-description");
   }
   autoMode.dataset.enabled = String(enabled);
   renderAutoMode();
-  const glyph = paused ? "debug-pause" : enabled ? "sync" : "play";
+  const glyph = pauseLabel ? "debug-pause" : enabled ? "sync" : "play";
   autoMode.querySelector("i").className = `icon codicon codicon-${glyph}`;
   const loading = Boolean(frame.loading || frame.restoring);
   byId("welcome").hidden = !noBoard || loading;
@@ -6374,9 +6403,18 @@ function settings() {
     }
     save.disabled = false;
   }).catch(error => { if (editor.isConnected) notice(error.message); });
+  codexBudgetSettings(body, "common-codex-budget", "limits.common.setting", api.codexBudget);
+  codexBudgetSettings(body, "default-board-codex-budget", "limits.default.setting", api.defaultBoardBudget);
+  appearanceSettings();
+  body.append(button(() => t("backup.title"), backupSettings));
+  codexSettings();
+  if (frame.board) body.append(button(() => t("experts.title"), () => expertSettings()));
+}
+
+function codexBudgetSettings(body, id, label, saveLimit) {
   const budget = element("form", undefined, "form");
-  budget.id = "common-codex-budget";
-  const budgetLabel = element("label", () => t("limits.common.setting"));
+  budget.id = id;
+  const budgetLabel = element("label", () => t(label));
   const budgetInput = element("input");
   budgetInput.name = "codexDailyTokens";
   budgetInput.inputMode = "numeric";
@@ -6390,7 +6428,7 @@ function settings() {
     if (budgetSave.disabled) return;
     budgetSave.disabled = true;
     try {
-      const result = await api.codexBudget(budgetInput.value);
+      const result = await saveLimit(budgetInput.value);
       if (!result.ok) return notice(boardError(result.error));
       if (budget.isConnected) sheet.close();
     } finally {
@@ -6401,16 +6439,12 @@ function settings() {
     event.preventDefault();
     saveBudget();
   });
-  void api.codexBudget().then(result => {
+  void saveLimit().then(result => {
     if (!budget.isConnected) return;
     if (!result.ok) return notice(boardError(result.error));
     budgetInput.value = result.data ?? "";
     budgetInput.disabled = budgetSave.disabled = false;
   }).catch(error => { if (budget.isConnected) notice(error.message); });
-  appearanceSettings();
-  body.append(button(() => t("backup.title"), backupSettings));
-  codexSettings();
-  if (frame.board) body.append(button(() => t("experts.title"), () => expertSettings()));
 }
 
 function reorderHandle() {
@@ -7429,7 +7463,7 @@ function update(next) {
   if (referenceNamesChanged) rememberBoardReferenceNames(next.boardReferenceNames ?? []);
   const quotaChanged = frame.managerQuotaWaiting !== next.managerQuotaWaiting;
   frame = next;
-  window.renderProviderLimits?.(frame.dailyBudget, frame.project, frame.commonBudget, frame.quotaWait);
+  window.renderProviderLimits?.(frame.dailyBudget, frame.project, frame.commonBudget, frame.quotaWait, frame.quotaPlan);
   const languageSelect = byId("language-select");
   if (languageSelect) languageSelect.value = next.localization?.preference ?? "system";
   const trayCheckbox = byId("close-to-tray");
@@ -7572,6 +7606,8 @@ byId("status-publish").addEventListener("click", protect(publishToGitHub));
 byId("status-tracking").addEventListener("click", protect(pushTrackedBranch));
 let savingAutoMode = false;
 const autoModeSwitch = byId("auto-mode-switch");
+const autoQueuePauseSwitch = byId("auto-queue-pause-switch");
+const savingQueuePauses = new Set();
 const goalHint = byId("iterative-goal-hint");
 const goalRule = byId("iterative-goal-rule");
 const goalEvents = byId("iterative-goal-events");
@@ -7582,6 +7618,8 @@ function renderAutoMode() {
   const goal = frame.goalIteration;
   autoModeSwitch.checked = settings?.autoMode === true;
   autoModeSwitch.disabled = savingAutoMode;
+  autoQueuePauseSwitch.checked = settings?.autoQueue?.paused === true;
+  autoQueuePauseSwitch.disabled = !frame.project || savingQueuePauses.has(frame.project);
   let rule = "";
   let hint;
   const events = [];
@@ -7640,6 +7678,8 @@ function renderAutoMode() {
       hint = t("limits.common." + frame.commonBudget.reason);
     } else if (frame.dailyBudget?.reason) {
       hint = t("limits.board." + frame.dailyBudget.reason);
+    } else if (quotaPlanPauseLabel()) {
+      hint = quotaPlanPauseLabel();
     } else if (goal.status !== "active") {
       hint = t("autoMode.manual");
     } else if (goal.running) {
@@ -7682,6 +7722,20 @@ async function saveAutoMode(input) {
 }
 
 autoModeSwitch.addEventListener("change", protect(() => saveAutoMode({ autoMode: autoModeSwitch.checked })));
+autoQueuePauseSwitch.addEventListener("change", protect(async () => {
+  const project = frame.project;
+  if (!project || savingQueuePauses.has(project)) return;
+  const paused = autoQueuePauseSwitch.checked;
+  const revision = frame.board?.settings.autoQueue?.revision ?? 0;
+  savingQueuePauses.add(project);
+  renderAutoMode();
+  try {
+    await command("auto-queue-pause", undefined, { project, revision, paused });
+  } finally {
+    savingQueuePauses.delete(project);
+    renderAutoMode();
+  }
+}));
 byId("app-settings").setAttribute("aria-haspopup", "menu");
 byId("app-settings").setAttribute("aria-controls", "settings-menu");
 byId("app-settings").setAttribute("aria-expanded", "false");

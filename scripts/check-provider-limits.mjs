@@ -17,7 +17,7 @@ app.setPath("userData", profile);
 app.disableHardwareAcceleration();
 const read = name => readFileSync(new URL("../src/desktop/" + name, import.meta.url), "utf8");
 const results = [];
-const forecastOnly = process.argv.includes("--forecast");
+const weeklyOnly = process.argv.includes("--weekly") || process.argv.includes("--forecast");
 
 function installFixtureClock() {
   let now = Date.UTC(2026, 11, 4, 18, 30);
@@ -90,10 +90,9 @@ function sourceHashes(revision, root) {
   });
 }
 
-async function checkForecast({ win, evaluate, settle, check, key }) {
+async function checkWeekly({ win, evaluate, settle, check, key }) {
   const page = win.webContents;
   const hour = 3_600_000;
-  const week = 7 * 24 * hour;
   const start = await evaluate("Date.now()");
   const example = { name: "Codex", durationMins: 10080, remaining: 66, resetsAt: start + 139.5 * hour };
   const budget = { remaining: 1_290_000, limit: 19_000_000, resetsAt: start + 18 * hour };
@@ -127,18 +126,14 @@ async function checkForecast({ win, evaluate, settle, check, key }) {
     await check(`query(${JSON.stringify(selector)})?.textContent?.replace(/\\s+/g, " ").replace(/(\\d) +%/g, "$1%").toLowerCase().includes(${
       JSON.stringify(text.toLowerCase())}) === true`, description);
   };
-  const noForecast = async description => {
-    await check(`!query(".limits-forecast details, .limits-forecast-pace") &&
-      !popup.textContent.includes("NaN") && !popup.textContent.includes("Infinity")`, description);
-  };
   const verifyResetDate = async (resetsAt, message) => {
     await check(`(() => {
       const date = new Intl.DateTimeFormat("ru", {
-        month: "long", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short",
+        month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
       });
-      return [...popup.querySelectorAll(".limits-weekly .limits-reset")].some(row =>
-        row.textContent === "Обновление " + date.format(${resetsAt})
-      );
+      const rows = popup.querySelectorAll(".limits-weekly .limits-reset");
+      return rows.length === 1 && rows[0].textContent.startsWith("Сброс через ") &&
+        rows[0].textContent.endsWith("(" + date.format(${resetsAt}) + ")");
     })()`, message);
   };
   const capture = async (theme, filename) => {
@@ -172,24 +167,10 @@ async function checkForecast({ win, evaluate, settle, check, key }) {
   await check(`popup.matches(":popover-open") && document.activeElement === popup &&
     button.getAttribute("aria-expanded") === "true"`, "Enter opens the popover and moves focus inside");
   await verifyText("66%", "Weekly remainder is 66%");
-  await check(`(() => {
-    const weekly = query(".limits-weekly");
-    const elapsed = weekly.querySelector('meter[data-metric="elapsed"]');
-    const spent = weekly.querySelector('meter[data-metric="used"]');
-    if (!elapsed || !spent || !weekly.textContent.includes("Прошло времени") ||
-        !weekly.textContent.includes("Израсходовано лимита")) return false;
-    const elapsedRect = elapsed.getBoundingClientRect();
-    const spentRect = spent.getBoundingClientRect();
-    return [elapsed, spent].every(meter => meter.min === 0 && meter.max === 100 && meter.hasAttribute("aria-label")) &&
-      elapsedRect.bottom < spentRect.top && elapsedRect.left === spentRect.left && elapsedRect.width === spentRect.width &&
-      Math.abs(elapsed.value - 16.9642857142857) < 0.0001 && spent.value === 34 &&
-      /17\\s*%/.test(weekly.textContent) && /34\\s*%/.test(weekly.textContent);
-  })()`, "Elapsed 17% and spent 34%, stacked meters have the same endpoints and full precision");
-  await verifyText("2,0×", "The format rounds 2.004…× to 2,0×");
-  await verifyText("Лимит закончится до сброса", "Overuse has a textual status");
-  await verifyText("Примерно через 2 дня 7 ч", "Exhaustion in approximately 2 days 7 hours");
-  await verifyText("На 3 дня 12 ч раньше сброса", "Exhaustion 3 days 12 hours before scheduled reset");
-  await verifyText("При сохранении среднего расхода с начала недели", "Forecast assumption is visible");
+  await check(`query(".limits-weekly meter").value === 66 && query(".limits-weekly meter").max === 100 &&
+    popup.querySelectorAll(".limits-weekly meter").length === 1 && !query(".limits-weekly details, .limits-forecast")`,
+    "Weekly quota shows one remaining-balance bar");
+  await check('Boolean(query(".limits-quota-plan input[role=switch]"))', "The quota distribution switch remains visible");
   await verifyResetDate(example.resetsAt, "Reset date represents the snapshot deadline");
   await check(`(() => {
     const daily = query("[data-common-budget]");
@@ -197,134 +178,49 @@ async function checkForecast({ win, evaluate, settle, check, key }) {
     return daily && !query(".limits-weekly").contains(daily) && meter?.value === 1290000 && meter?.max === 19000000 &&
       daily.textContent.includes("токенов") && daily.textContent.includes("18 ч");
   })()`, "Application daily token budget retains its own meter, remainder and countdown");
-  await check('query(".limits-forecast details")?.open === false', "Details start collapsed");
-  await capture("dark", "limits-forecast-dark.png");
-
-  const readsBeforeLocal = await evaluate("reads");
-  await key("Tab", "Tab", 9);
-  await check('document.activeElement === query(".limits-forecast details > summary")',
-    "Tab moves focus onto the details control");
-  await key(" ", "Space", 32, " ");
-  await check('query(".limits-forecast details")?.open === true', "Space expands the details");
-  await verifyText("28,6", "Mean usage is 28.6 percentage points of the full quota per day");
-  await verifyText("11,4", "Allowed usage is 11.4 percentage points of the full quota per day");
-  await verifyText("2,5", "The mean-to-allowed ratio advises decreasing pace by 2.5×");
-  const initialElapsed = await evaluate('query(".limits-weekly meter[data-metric=elapsed]").value');
-  await advance(15_000);
-  await check(`query(".limits-weekly meter[data-metric=elapsed]").value > ${initialElapsed} && reads === ${readsBeforeLocal} &&
-    query(".limits-forecast details")?.open === true &&
-    document.activeElement === query(".limits-forecast details > summary")`,
-    "Local recalculation advances the meter, preserves expanded state and keyboard focus, sends zero requests");
+  await capture("dark", "limits-weekly-dark.png");
   nativeTheme.themeSource = "light";
   await settle();
-  await capture("light", "limits-forecast-light-details.png");
+  await capture("light", "limits-weekly-light.png");
 
+  const readsBeforeLocal = await evaluate("reads");
   await evaluate('window.ipcMode = "pending"; void 0;');
-  await advance(44_999);
-  await verifyText("2,0×", "Forecast is still shown at observation age 59,999 ms");
+  await advance(59_999);
+  await check(`!query(".limits-weekly meter").title &&
+    reads === ${readsBeforeLocal}`, "A local tick keeps the current weekly data and issues no requests");
   await advance(1);
-  await noForecast("Forecast is hidden at age 60,000 ms while the periodic read is pending");
-  await check(`reads === ${readsBeforeLocal + 1} && typeof completeRead === "function"`,
-    "Only the existing periodic IPC request is in flight at expiry");
-  await verifyText("устарел", "Stale observation is explicitly identified");
-
+  await check('query(".limits-weekly meter").title === taskboardLocalization.text("limits.stale")',
+    "The weekly meter marks a stale snapshot in its tooltip while a refresh is pending");
+  await check(`reads === ${readsBeforeLocal + 1} && typeof completeRead === "function"`, "Only the periodic read is in flight");
   await evaluate(`window.ipcMode = ""; completeRead(${JSON.stringify(errorSnapshot)}); void 0;`);
-  await check('popup.textContent.includes("Ошибка чтения лимитов") && !query(".limits-forecast details")',
-    "An error response to the periodic read keeps numbers hidden");
-  await response(snapshot(example, await evaluate("Date.now()") + 15_000));
-  await advance(15_000);
-  await verifyText("2,0×", "The existing retry restores a fresh forecast in the current window");
-
-  await response(errorSnapshot);
-  await advance(45_000);
-  await check('popup.textContent.includes("Ошибка чтения лимитов") && !query(".limits-forecast details")',
-    "An error response hides numbers while the last successful observation is only 45 seconds old");
-  await response(snapshot(example, await evaluate("Date.now()") + 15_000));
-  await advance(15_000);
-  await verifyText("2,0×", "Successful read after a provider error restores the forecast");
-
-  await evaluate('window.ipcMode = "throw"; void 0;');
-  await advance(45_000);
-  await check('popup.textContent.includes("Ошибка чтения лимитов") && !query(".limits-forecast details")',
-    "IPC rejection immediately hides forecast before the last successful observation expires");
-  await evaluate('window.ipcMode = ""; void 0;');
-  await response(snapshot(example, await evaluate("Date.now()") + 15_000));
-  await advance(15_000);
-  await verifyText("2,0×", "Successful read after IPC rejection restores the forecast");
-
-  for (const [remaining, status, remainder] of [
-    [50, "Расход по графику"],
-    [49.01, "Расход по графику"],
-    [49, "Расход по графику"],
-    [48.99, "Лимит закончится до сброса"],
-    [50.99, "Расход по графику"],
-    [51, "Расход по графику"],
-    [51.01, "К сбросу останется запас", "2%"],
-    [70, "К сбросу останется запас", "40%"],
-  ]) {
-    const now = await evaluate("Date.now()");
-    await providerUpdate({ ...example, remaining, resetsAt: now + week / 2 });
-    await verifyText(status, `At half a window and ${remaining}% remaining: ${status}`, ".limits-forecast-status");
-    if (remainder) {
-      await verifyText(`К сбросу останется ≈ ${remainder}`, `Positive projected reserve is shown as ${remainder}`);
-    }
-  }
+  await check('popup.textContent.includes("Ошибка чтения лимитов")', "A provider read failure is visible");
+  await providerUpdate(example);
+  await verifyText("66%", "A fresh read restores the weekly quota");
 
   const now = await evaluate("Date.now()");
-  await providerUpdate({ ...example, startsAt: now - week / 2, resetsAt: now + week / 4, remaining: 50 });
-  await check('Math.abs(query(".limits-weekly meter[data-metric=elapsed]").value - 200 / 3) < 0.0001',
-    "An explicitly reported start takes precedence over nominal duration");
-  await providerUpdate({ ...example, resetsAt: undefined });
-  await verifyText("66%", "Known remainder is preserved when reset is missing");
-  await verifyText("Недостаточно данных для прогноза", "A missing reset leaves the forecast unavailable");
-  await noForecast("Incomplete window has no pace or recommendations");
-  for (const invalidForecastBalance of [undefined, true]) {
-    const { name, durationMins, resetsAt } = example;
-    await response([{
-      provider: "Codex",
-      state: "unknown",
-      observedAt: now,
-      incomplete: true,
-      windows: [],
-      weeklyWithoutBalance: [{ name, durationMins, resetsAt, invalidForecastBalance }],
-    }]);
-    await evaluate("clock.poll(); void 0;");
-    await check(`Boolean(query(".limits-weekly meter[data-metric=elapsed]")) &&
-      !query(".limits-weekly meter[data-metric=used]")`, "Partial weekly data shows only the elapsed meter");
-    await verifyResetDate(resetsAt, "Partial weekly data retains the reset date");
-    const status = invalidForecastBalance ? "Некорректные данные" : "Недостаточно данных для прогноза";
-    await verifyText(status, "The panel distinguishes invalid usage from missing usage", ".limits-forecast-status");
-    await noForecast("A missing or invalid balance does not produce a numeric forecast");
-  }
-  for (const remaining of ["34x", "6.6e1", -1, 101, null]) {
-    await providerUpdate({ ...example, remaining });
-    await verifyText("некоррект", `Malformed percentage is identified: ${JSON.stringify(remaining)}`);
-    await noForecast("Malformed input produces neither a forecast nor NaN/Infinity");
-  }
-  await providerUpdate(example, now + 1);
-  await verifyText("некоррект", "A future observedAt is explicitly identified");
-  await noForecast("Future observation has no numeric forecast");
-  await providerUpdate({ ...example, startsAt: now - 1_000, resetsAt: now + week - 1_000 });
-  await verifyText("Недостаточно данных для прогноза", "An observation 1 s after window start is too early");
-  await noForecast("The first seconds of the window hide the pace");
-  await providerUpdate({ ...example, remaining: 100 });
-  await verifyText("Расход пока не зафиксирован", "Zero usage has an explicit status");
-  await noForecast("Zero usage does not produce an infinity or fabricated prediction");
+  const { name, durationMins, resetsAt } = example;
+  await response([{
+    provider: "Codex", state: "unknown", observedAt: now, incomplete: true, windows: [],
+    weeklyWithoutBalance: [{ name, durationMins, resetsAt }],
+  }]);
+  await evaluate("clock.poll(); void 0;");
+  await verifyResetDate(resetsAt, "Partial weekly data retains the reset date");
+  await check('!query(".limits-weekly meter") && query(".limits-weekly .limits-row").children.length === 1',
+    "Missing usage is not converted to a number or a progress meter");
   await providerUpdate({ ...example, remaining: 0 });
-  await verifyText("Лимит исчерпан", "Exhausted quota has an explicit status");
-  await check('Boolean(query(".limits-weekly .limits-reset")?.textContent)', "Exhaustion retains the time to reset");
-  await noForecast("Exhausted quota has no synthetic pace details");
+  await check('query(".limits-weekly").textContent.includes(taskboardLocalization.text("limits.exhausted"))',
+    "Weekly exhaustion remains visible");
 
   const expiredWindow = { ...example, remaining: 2, resetsAt: now + 1_000 };
   await providerUpdate(expiredWindow);
-  await check('Boolean(query(".limits-forecast details"))', "Old window is valid immediately before its reset");
+  await verifyText("2%", "Old window is valid immediately before its reset");
   const beforeReset = await evaluate("reads");
   await advance(1_000);
-  await noForecast("At exact reset the old window has no numeric forecast");
+  await check('query(".limits-weekly .limits-row").children.length === 1', "At reset the expired weekly balance disappears");
   await verifyText("подтвержден", "At reset the panel waits for a confirmed new window");
   await check(`reads === ${beforeReset}`, "The local reset boundary does not initiate an IPC read");
   await providerUpdate(expiredWindow, now);
-  await verifyText("подтвержден", "A late response for the old window cannot restore its forecast");
+  await verifyText("подтвержден", "A late response cannot restore the expired balance");
   await response(errorSnapshot);
   await evaluate("refreshFixture(false); void 0;");
   await verifyText("подтвержден", "A quota notification followed by an error preserves waiting for the reset");
@@ -333,12 +229,10 @@ async function checkForecast({ win, evaluate, settle, check, key }) {
   await verifyText("подтвержден", "A replacement deadline observed before the reset is still unconfirmed");
   await providerUpdate({ ...nextWindow, startsAt: null });
   await verifyText("подтвержден", "A replacement with an invalid startsAt keeps waiting");
-  await noForecast("An invalid replacement window cannot restore a numeric forecast");
   await providerUpdate({ ...nextWindow, remaining: undefined });
   await verifyText("подтвержден", "A replacement without a balance keeps waiting");
   await providerUpdate(nextWindow);
   await verifyText("80%", "First confirmed snapshot of the new window replaces previous quota");
-  await check('Boolean(query(".limits-forecast details"))', "The new window restores the forecast");
   await verifyResetDate(nextWindow.resetsAt, "The new window renders its own reset date");
 
   const readsBeforeCycles = await evaluate("reads");
@@ -354,7 +248,7 @@ async function checkForecast({ win, evaluate, settle, check, key }) {
   }
   await key("Escape", "Escape", 27);
   await check(`clock.timeouts === 0 && reads === ${readsBeforeCycles} && writes === 0`,
-    "Three open/close cycles and disclosure issue no reads or writes and leave no deadline timer");
+    "Three open/close cycles issue no reads or writes and leave no deadline timer");
   await page.debugger.sendCommand("HeapProfiler.collectGarbage");
   await check('detachedWindows.every(reference => reference.deref() === undefined)',
     "Forced GC collects the three detached weekly blocks");
@@ -373,22 +267,21 @@ async function checkForecast({ win, evaluate, settle, check, key }) {
   const base = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8", windowsHide: true }).trim();
   const report = [
     `Electron ${process.versions.electron}; Chromium ${process.versions.chrome}; ${process.platform} ${process.arch}`,
-    "Command: node scripts/check-provider-limits.mjs --forecast --artifacts .tasks/qa/limits-forecast",
+    "Command: node scripts/check-provider-limits.mjs --weekly",
     `Tested source representation: raw checkout bytes over Git HEAD ${base}. SHA-256 below.`,
     "Hidden offscreen sandboxed windows. Production markup, styles, localization and limits renderer.",
     "The renderer clock and IPC responses are fixtures. No provider account or budget is mutated.",
     "Windows: runtime and cropped UI verified. Linux and macOS: the changed renderer shares the Electron entry point; runtime unverified.",
-    "Reference image.png: 422 × 571 px; SHA-256 ad91166480ba12b880881076faaae9027fc9131564fa9853eeb136b7cda53fc8.",
-    "Compared stacked equal-scale meters, estimate group, disclosure, and separate budget against the reference.",
+    "Checked the compact weekly view and the separate token and quota-distribution sections.",
     ...[...geometryByTheme].map(([theme, geometry]) => `${theme}: ${geometry}`),
-    `IPC boundary: ${readsBeforeLocal} requests before disclosure/local tick, ${readsBeforeLocal} after both, ${readsBeforeLocal + 1} at the scheduled poll.`,
+    `IPC boundary: ${readsBeforeLocal} requests before the local tick, ${readsBeforeLocal} after it, ${readsBeforeLocal + 1} at the scheduled poll.`,
     "External HTTP(S) requests: 0. Budget/account write attempts: 0.",
     "Window and WebContents destroyed after the final cycle.",
     "SHA-256: raw tested checkout, Git HEAD blob, equivalence (allowing CRLF checkout), path:",
     ...sourceHashes(base, root),
     ...results.map(result => "PASS " + result),
   ].join("\n");
-  writeFileSync(join(artifacts, "limits-forecast-check.txt"), report + "\n");
+  writeFileSync(join(artifacts, "limits-weekly-check.txt"), report + "\n");
 }
 
 app.whenReady().then(async () => {
@@ -421,7 +314,7 @@ app.whenReady().then(async () => {
     await page.insertCSS(read("themes.css") + "\n" + iconStyles + "\n" + read("styles.css") +
       "\n.status-bar { position: fixed; inset: auto 0 0; }");
     await evaluate(`
-      ${forecastOnly ? `window.clock = (${installFixtureClock})();` : ""}
+      ${weeklyOnly ? `window.clock = (${installFixtureClock})();` : ""}
       window.fixture = [];
       window.reads = 0;
       window.writes = 0;
@@ -469,8 +362,8 @@ app.whenReady().then(async () => {
       void 0;
     `);
 
-    if (forecastOnly) {
-      await checkForecast({ win, evaluate, settle, check, key });
+    if (weeklyOnly) {
+      await checkWeekly({ win, evaluate, settle, check, key });
       app.exit(0);
       return;
     }
@@ -601,12 +494,10 @@ app.whenReady().then(async () => {
       await check(`(() => {
         const weekly = popup.querySelectorAll(".limits-window")[1];
         const [label, value] = weekly.querySelector(".limits-row").children;
-        const meter = weekly.querySelector("meter[data-metric=used]");
-        return label.textContent === "Неделя" && value.textContent.replace(/\\s/g, "") === "Осталось19%" &&
+        return label.textContent === "Неделя" && value.textContent.replace(/\\s/g, "") === "19%" &&
           label.getBoundingClientRect().right < value.getBoundingClientRect().left &&
-          meter.value / meter.max === 0.81 && meter.getAttribute("aria-valuetext") ===
-            new Intl.NumberFormat("ru", { style: "percent" }).format(0.81) &&
-          /^До сброса: 1 день 0 ч (9|10) мин$/.test(weekly.querySelector(".limits-reset").textContent) &&
+          weekly.querySelector("meter")?.value === 19 && !weekly.querySelector("details") &&
+          /^Сброс через 1 день 0 ч (9|10) мин /.test(weekly.querySelector(".limits-reset").textContent) &&
           !popup.querySelector(".limits-window").querySelector(".limits-reset");
       })()`, `${theme}: 19% remaining, split row, reset only when reported`);
       await check(`(() => {
@@ -654,8 +545,8 @@ app.whenReady().then(async () => {
         ) : [];
         return innerWidth === 1280 && innerHeight === 900 && popup.matches(":popover-open") &&
           counters.length === 1 && counters[0].textContent === "Доступно сбросов: ${count}" &&
-          dates.length === 2 && dates[0].textContent === "До сброса: 6 ч" &&
-          /^До сброса: 1 день 0 ч (9|10) мин$/.test(dates[1].textContent) &&
+          dates.length === 2 && dates[0].textContent.startsWith("Сброс через 6 ч (") &&
+          /^Сброс через 1 день 0 ч (9|10) мин /.test(dates[1].textContent) &&
           [...popup.querySelectorAll(".limits-window")].every(window =>
             window.getBoundingClientRect().bottom <= counters[0].getBoundingClientRect().top
           ) &&
@@ -663,7 +554,7 @@ app.whenReady().then(async () => {
             item.textContent === expectedItems[index] &&
             item.getBoundingClientRect().top >= counters[0].getBoundingClientRect().bottom
           ) &&
-          !query("button, a, input");
+          !query("button, a, input:not(#limits-quota-plan-switch)");
       })()`, `1280×900: one reset count (${count}) below both quota windows, countdowns, and credit expirations`);
       const area = await evaluate(`(() => {
         const rect = popup.getBoundingClientRect();
@@ -711,11 +602,11 @@ app.whenReady().then(async () => {
 
     await set([{ ...codex, observedAt: Date.now() - 181_000, availableResetCount: 4, resetCreditExpirations }]);
     await check(`popup.textContent.includes(taskboardLocalization.text("limits.stale")) &&
-      query(".limits-weekly [data-forecast-state=stale]") && !query(".limits-forecast details") &&
+      query(".limits-weekly meter")?.title === taskboardLocalization.text("limits.stale") && !query(".limits-weekly details") &&
       !query(".limits-reset-count, .limits-reset-credits") && button.textContent.includes("?")`,
-    "Old observations show a stale forecast and hide reset credits");
+    "Old observations are marked stale and hide reset credits");
     await set([{ ...codex, windows: [{ ...weekly, resetsAt: Date.now() - 1 }] }]);
-    await check('Boolean(query(".limits-weekly [data-forecast-state=waiting]")) && !query("meter")',
+    await check('query(".limits-weekly").textContent.includes(taskboardLocalization.text("limits.weekly.waiting")) && !query("meter")',
       "An elapsed reset shows waiting for a confirmed window");
     for (const state of ["unknown", "auth", "error"]) {
       await set([{ provider: "Codex", state, windows: [] }]);
@@ -739,6 +630,85 @@ app.whenReady().then(async () => {
       "Escape closes the panel and returns focus");
     await key(" ", "Space", 32, " ");
     await check('popup.matches(":popover-open")', "Space reopens the panel from the status button");
+    await set([codex]);
+    win.setContentSize(340, 600);
+    await settle();
+    await check(`(() => {
+      const caption = query(".limits-quota-plan label span");
+      const reference = query(".limits-weekly .limits-row span");
+      const toggle = query("#limits-quota-plan-switch");
+      const textBox = caption.getBoundingClientRect();
+      const switchBox = toggle.getBoundingClientRect();
+      return getComputedStyle(caption).fontSize === getComputedStyle(reference).fontSize &&
+        getComputedStyle(caption).fontWeight === getComputedStyle(reference).fontWeight &&
+        textBox.right < switchBox.left &&
+        Math.abs((textBox.top + textBox.bottom) - (switchBox.top + switchBox.bottom)) < 2 &&
+        textBox.top - query("section").getBoundingClientRect().bottom >= 24 &&
+        popup.scrollWidth === popup.clientWidth;
+    })()`, "The daily section is separated by at least 24px and its switch stays on the right at 340px");
+    await evaluate(`window.planWrites = [];
+      taskboard.setQuotaPlan = async enabled => {
+        planWrites.push(enabled);
+        if (!enabled) await new Promise(resolve => { window.finishQuotaPlanDisable = resolve; });
+        renderProviderLimits(undefined, undefined, undefined, undefined, enabled ? {
+          enabled, allowance: 4.24, remaining: 0, observedAt: Date.now(), nextAt: Date.now() + 45 * 60_000, reason: "exhausted",
+        } : { enabled });
+        return true;
+      };
+      query("#limits-quota-plan-switch").focus();`);
+    await check(`query("#limits-quota-plan-switch").getAttribute("role") === "switch" &&
+      !query("#limits-quota-plan-switch").checked`, "Quota distribution starts disabled and can be toggled by keyboard");
+    await key(" ", "Space", 32, " ");
+    await check(`planWrites.join(",") === "true" && query("#limits-quota-plan-switch").checked &&
+      document.activeElement.id === "limits-quota-plan-switch" &&
+      query(".limits-quota-plan meter")?.value === 0 &&
+      !query(".limits-quota-plan .limits-budget-remaining") &&
+      query(".limits-quota-plan [role=status]").textContent.replace(/\\s+/g, " ") ===
+        "На сегодня квота закончилась. Сброс через 45 мин" &&
+      query(".limits-quota-plan").children.length === 3 &&
+      (() => {
+        const range = document.createRange();
+        range.selectNodeContents(query(".limits-quota-plan [role=status]"));
+        return range.getClientRects().length === 1 && popup.scrollWidth === popup.clientWidth;
+      })()`,
+      "Exhausted daily allowance fits the short message and countdown on one line at 340px");
+    await evaluate(`window.observedForScale = Date.now();
+      window.renderScale = remaining => renderProviderLimits(undefined, undefined, undefined, undefined,
+        { enabled: true, allowance: 3.1, remaining, observedAt: observedForScale });
+      renderScale(3.1);`);
+    await check('query(".limits-quota-plan meter").max === 100 && query(".limits-quota-plan meter").value === 100',
+      "A full 3.1 percentage-point daily allowance fills the bar to 100%");
+    await evaluate("renderScale(1.55)");
+    await check(`(() => {
+      const plan = query(".limits-quota-plan");
+      const meter = plan.querySelector("meter");
+      const percent = plan.querySelector(".limits-quota-percent");
+      const balance = plan.querySelector(".limits-budget-remaining > :first-child");
+      const barBox = meter.getBoundingClientRect();
+      const percentBox = percent.getBoundingClientRect();
+      const balanceBox = balance.getBoundingClientRect();
+      return meter.value === 50 && percent.textContent.includes("50") &&
+        percentBox.top >= barBox.bottom && balanceBox.top === percentBox.top &&
+        Math.abs(percentBox.right - barBox.right) < 1 && balanceBox.right < percentBox.left &&
+        ["fontFamily", "fontSize", "fontWeight", "color"].every(property =>
+          getComputedStyle(percent)[property] === getComputedStyle(balance)[property]) &&
+        balance.textContent.includes("1,55 из 3,1 п. п.") &&
+        !plan.textContent.includes("Последнее обновление");
+    })()`, "The percentage and balance share the same style and row below the meter");
+    await key(" ", "Space", 32, " ");
+    await check(`planWrites.join(",") === "true,false" && !query("#limits-quota-plan-switch").checked &&
+      query("#limits-quota-plan-switch").getAttribute("aria-disabled") === "true" &&
+      query(".limits-quota-plan").children.length === 1 && Boolean(query(".limits-weekly meter"))`,
+      "Switching off hides the daily bar and its information while confirmation is pending");
+    await evaluate("finishQuotaPlanDisable()");
+    await check(`query("#limits-quota-plan-switch").getAttribute("aria-disabled") === "false" &&
+      !query("#limits-quota-plan-switch").checked && query(".limits-quota-plan").children.length === 1`,
+      "After confirmation the disabled daily section shows only its switch");
+    await evaluate("renderScale(1.55); taskboard.setQuotaPlan = async () => false; void 0;");
+    await key(" ", "Space", 32, " ");
+    await check(`query("#limits-quota-plan-switch").checked && query(".limits-quota-plan meter")?.value === 50 &&
+      query(".limits-quota-plan [role=alert]")?.textContent === taskboardLocalization.text("limits.pacing.save_failed")`,
+      "A failed save restores the confirmed daily allowance and displays the error");
     await evaluate("button.click()");
     await settle();
     await check('!popup.matches(":popover-open")', "The status button closes the open panel");

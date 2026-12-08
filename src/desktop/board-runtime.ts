@@ -7,7 +7,7 @@ import type { BoardLocation } from "../cli/storage.ts";
 import type { AgentLimits, RunActivity, Task } from "../cli/model.ts";
 import type { PendingLimitChange } from "../cli/settings-notices.ts";
 import type { BoardActivity } from "./codex-chat.ts";
-import { rolloutStamp } from "./codex-queued-turn.ts";
+import { lastTurnUnconfirmed, rolloutStamp } from "./codex-queued-turn.ts";
 import type { RolloutEvidence, TurnReference } from "./codex-queued-turn.ts";
 
 const context = new AsyncLocalStorage<string>();
@@ -30,7 +30,10 @@ export interface RuntimeEntry {
   turnDispatched?: boolean;
   confirmPreviousTurn?: true;
   automaticContinuation?: true;
-  turnRecovery?: { attempts: number; notBefore: number; reason?: string; rollout?: RolloutEvidence; writerBusy?: true };
+  turnRecovery?: {
+    attempts: number; notBefore: number; reason?: string; rollout?: RolloutEvidence;
+    writerBusy?: true; checkedRequestRollout?: true; legacyCrashChecked?: true;
+  };
   recoveryPlan?: { refusal?: { revision: number; reason: string } };
   stoppedTurn?: true;
   stoppedTurnConfirmed?: true;
@@ -260,8 +263,15 @@ export function rememberExecutorTurn(project: string, task: string, turnRequest:
     if (slot?.launchStopped) throw new TaskboardError("INVALID_TRANSITION", "The executor launch was stopped.");
     if (slot) slot.turnRequest = turnRequest;
     const queued = entries.find(entry => entry.kind === "queue" && entry.task === task &&
-      entry.turnRequest?.clientId === turnRequest.clientId);
-    if (queued) queued.turnDispatched = true;
+      entry.turnRequest?.clientId === turnRequest.clientId && entry.turnRequest.threadId === turnRequest.threadId);
+    const pending = queued?.turnRequest;
+    if (queued && pending) {
+      queued.turnDispatched = true;
+      if (turnRequest.turnId && !pending.turnId) {
+        queued.turnRequest = turnRequest;
+        delete queued.turnRecovery;
+      }
+    }
   });
 }
 
@@ -415,8 +425,13 @@ export function queueExecutorWriterRetry(project: string, slotId: string, task: 
       entry.task === task.id && entry.revision === task.revision && !entry.launchStopped);
     if (!slot?.restart || slot.restart.threadId !== task.codexThreadId || slot.turnRequest) return false;
     let pending = entries.find(entry => entry.kind === "queue" && entry.task === task.id);
-    if (pending && (!matchesQueuedExecutor(pending, task) || pending.newThread || pending.confirmPreviousTurn ||
-        pending.turnRequest && pending.turnDispatched !== false)) return false;
+    if (pending) {
+      if (!matchesQueuedExecutor(pending, task) || pending.newThread) return false;
+      if (pending.confirmPreviousTurn || pending.turnRequest) {
+        if (!queuedTurnNotDispatched(pending) || pending.turnRequest?.threadId !== slot.restart.threadId) return false;
+        clearQueuedTurnRecovery(pending);
+      }
+    }
     if (!pending) {
       pending = { id: "queue:" + task.id, kind: "queue", owner: 0, task: task.id, revision: task.revision,
         continuation: slot.continuation };
@@ -495,20 +510,12 @@ export function prepareQueuedTurn(project: string, task: QueuedTask, threadId: s
     const entry = entries.find(entry => matchesQueuedExecutor(entry, task));
     if (!entry) return;
     const previous = entry.turnRequest;
-    const requireTerminal = previous && (entry.confirmPreviousTurn || entry.turnDispatched === true);
+    const unsent = queuedTurnNotDispatched(entry);
+    const requireTerminal = previous && !unsent && (entry.confirmPreviousTurn || entry.turnDispatched === true);
+    if (unsent) clearQueuedTurnRecovery(entry);
     entry.turnRequest ??= { threadId, clientId: randomUUID() };
     if (!previous) entry.turnDispatched = false;
-    return { ...entry.turnRequest, recover: Boolean(previous), ...(requireTerminal ? { requireTerminal: true } : {}) };
-  });
-}
-
-export function recordQueuedTurn(project: string, task: string, clientId: string, turnId: string) {
-  runtimeTransaction(project, entries => {
-    const entry = entries.find(entry => entry.kind === "queue" && entry.task === task);
-    if (entry?.turnRequest?.clientId === clientId && !entry.turnRequest.turnId) {
-      entry.turnRequest.turnId = turnId;
-      delete entry.turnRecovery;
-    }
+    return { ...entry.turnRequest, recover: Boolean(previous && !unsent), ...(requireTerminal ? { requireTerminal: true } : {}) };
   });
 }
 
@@ -554,9 +561,31 @@ function rolloutChanged(evidence: RolloutEvidence | undefined) {
 
 export function turnRecoveryDue(entry: RuntimeEntry, now: number) {
   if (!entry.turnRecovery) return true;
-  if (legacyRecoveryPlanRefusal(entry)) return true;
+  if (queuedTurnNotDispatched(entry) || legacyMissingRequest(entry) || legacyRecoveryPlanRefusal(entry)) return true;
   if (waitingForWriter(entry)) return entry.turnRecovery.notBefore <= now;
+  if (needsLegacyCrashCheck(entry)) return entry.turnRecovery.notBefore <= now;
   return (!turnRecoveryExhausted(entry) && entry.turnRecovery.notBefore <= now) || rolloutChanged(entry.turnRecovery.rollout);
+}
+
+export function queuedTurnNotDispatched(entry: RuntimeEntry) {
+  return Boolean(entry.turnRequest && !entry.turnRequest.turnId && entry.turnDispatched === false);
+}
+
+function clearQueuedTurnRecovery(entry: RuntimeEntry) {
+  delete entry.confirmPreviousTurn;
+  delete entry.turnRecovery;
+  delete entry.recoveryPlan;
+}
+
+function legacyMissingRequest(entry: RuntimeEntry) {
+  return entry.turnRequest && !entry.turnRequest.turnId && !entry.turnRecovery?.checkedRequestRollout &&
+    entry.turnRecovery?.reason === "The queued request was not found in the Codex turn history.";
+}
+
+function needsLegacyCrashCheck(entry: RuntimeEntry) {
+  return entry.automaticContinuation && entry.restart && entry.confirmPreviousTurn && !entry.turnRequest &&
+    !entry.reviewReturn && !entry.writeProbeRetry && entry.routingRetryAt === undefined &&
+    entry.turnRecovery?.reason === lastTurnUnconfirmed && !entry.turnRecovery.legacyCrashChecked;
 }
 
 export function legacyRecoveryPlanRefusal(entry: RuntimeEntry) {
@@ -583,15 +612,28 @@ export function beginTurnRecovery(project: string, slotId: string | undefined, t
     if (!entry || (!manual && !turnRecoveryDue(entry, now))) return false;
     const previous = entry.turnRecovery;
     const legacyPlanRefusal = legacyRecoveryPlanRefusal(entry);
-    const attempts = legacyPlanRefusal || (!waitingForWriter(entry) && rolloutChanged(previous?.rollout)) ? 1 :
+    const recheckRollout = legacyMissingRequest(entry);
+    const attempts = legacyPlanRefusal || recheckRollout || (!waitingForWriter(entry) && rolloutChanged(previous?.rollout)) ? 1 :
       Math.min((previous?.attempts ?? 0) + 1, recoveryDelays.length + 1);
     const delay = recoveryDelays[Math.min(attempts, recoveryDelays.length) - 1];
-    entry.turnRecovery = { ...previous, attempts, notBefore: now + delay };
+    entry.turnRecovery = { ...previous, attempts, notBefore: now + delay,
+      ...(needsLegacyCrashCheck(entry) ? { legacyCrashChecked: true } : {}) };
+    if (recheckRollout) entry.turnRecovery.checkedRequestRollout = true;
     if (legacyPlanRefusal) {
       entry.recoveryPlan ??= {};
       delete entry.turnRecovery.reason;
     }
     return true;
+  });
+}
+
+export function bindRecoveredExecutorTurn(project: string, slotId: string | undefined, task: QueuedTask,
+  reference: TurnReference, turnId: string) {
+  return runtimeTransaction(project, entries => {
+    const entry = recoveryEntry(entries, slotId, task, reference);
+    if (!entry || reference.turnId || !turnId) return;
+    entry.turnRequest = { ...reference, turnId };
+    return entry.turnRequest;
   });
 }
 

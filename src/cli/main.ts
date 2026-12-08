@@ -11,7 +11,7 @@ import { maintenanceQueue, claimMaintenance, releaseMaintenance, maintenanceFail
 import { guardManual, manualAction, isManual } from "./manual-board.ts";
 import { existsSync, readFileSync, watch } from "node:fs";
 import type { FSWatcher, Stats } from "node:fs";
-import { join, relative, sep } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 import { isMainThread, MessageChannel, parentPort, receiveMessageOnPort, workerData } from "node:worker_threads";
 import { acceptanceWaitUnchanged, applyAcceptance, cleanAcceptedTask, inspectReview, inspectReviewDiff, inspectReviewQueue, reopenConflictingReview, reviewDetails, reviewSubmissionIsCurrent, verifyReviewDecision } from "./acceptance.ts";
@@ -49,7 +49,8 @@ import { expertContext, expertSkill, listExperts, migrateExperts, readExpert, sa
 import { claimTeamMailNotification, createExpertPlan, expertStagesStatus, planNewTask, reassessExpertPlan, requireApprovalPlan, requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, requireIndependentReviewResults, requireReviewSkillActions, reviewDecisionSequence, sendTeamMessage, submissionReviewSkillActionIssue, taskExpertPhase, teamInbox, updateExpertStage } from "./expert-team.ts";
 import { syncTaskStatusNotices } from "../desktop/manager-history.ts";
 import { reconcileSettingsDefaults, syncSettingsNotices } from "../desktop/settings-notices.ts";
-import { cachedTaskLimits, createAgentSlots, readProfileTaskLimits, savedDefaults } from "../desktop/agent-limits.ts";
+import { cachedTaskLimits, createAgentSlots, defaultDesktopProfile, readProfileTaskLimits, savedDefaults } from "../desktop/agent-limits.ts";
+import { requestDesktopRestart } from "../desktop/desktop-restart.ts";
 import { deferExecutor, forgetExecutor, isManualExecutorRequest, linkQueuedExecutor, markQueuedExecutorManual, matchesQueuedExecutor,
   preserveLegacyFirstLaunch, queueEarlyExecutor, registerRuntime, runtimeEntries } from "../desktop/board-runtime.ts";
 import { boardWatchHandoffMs } from "../desktop/board-watch-protocol.ts";
@@ -64,6 +65,10 @@ const help = [
   "Commands: init, list, show, create, update, comment, approve, return-to-draft, start, progress,",
   "          pause, block, resume, unblock, preview, submit, review, accept, restore-changes, request-changes, cancel, cleanup, cleanup-status, settings, watch, doctor",
   "          auto-queue (read controls), auto-queue --stdin (revision, paused, order, hold, release, replaceHold)",
+  "          restart [--profile ABSOLUTE_PATH] (restart all open boards in the running desktop profile)",
+  "            Success returns the ready desktop PID. Errors: DESKTOP_RESTART_UNAVAILABLE,",
+  "            DESKTOP_RESTART_REFUSED, DESKTOP_RESTART_RESTORE_FAILED, DESKTOP_RESTART_TIMEOUT.",
+  "            First upgrade: quit an older desktop normally, then install and start the new version.",
   "          list --archived, archive sweep, archive cancelled, chat TASK-ID, attachment add TASK-ID, attachment read TASK-ID",
   "          review-artifact TASK-ID --stdin (revision, source, sha256 and optional offset)",
   "          review-queue (Git status and submission time for tasks in review)",
@@ -821,7 +826,11 @@ function run(
     if (input.action === "claim" && typeof input.id === "string" && Number.isSafeInteger(input.owner))
       return { claimed: claimMaintenance(store, input.id, input.owner as number) };
     if (input.action === "release" && typeof input.id === "string" && Number.isSafeInteger(input.owner)) {
-      releaseMaintenance(store, input.id, input.owner as number); return null;
+      if (input.started !== undefined && typeof input.started !== "boolean") {
+        throw new TaskboardError("INVALID_INPUT", "Maintenance release started must be a boolean.");
+      }
+      releaseMaintenance(store, input.id, input.owner as number, input.started);
+      return null;
     }
     return maintenanceQueue(store);
   }
@@ -1723,6 +1732,7 @@ async function main() {
     allowPositionals: true,
     options: {
       project: { type: "string" },
+      profile: { type: "string" },
       json: { type: "boolean" },
       stdin: { type: "boolean" },
       "input-file": { type: "string" },
@@ -1748,6 +1758,16 @@ async function main() {
     }
     if (values.archived && command !== "list") throw new TaskboardError("INVALID_INPUT", "Use --archived with list.");
     if (values.tag !== undefined && command !== "list") throw new TaskboardError("INVALID_INPUT", "Use --tag with list.");
+    if (values.profile !== undefined && command !== "restart") throw new TaskboardError("INVALID_INPUT", "Use --profile with restart.");
+    if (command === "restart") {
+      const profile = values.profile ?? defaultDesktopProfile();
+      if (id !== undefined || values.stdin || values["input-file"] !== undefined ||
+          !isAbsolute(profile) || profile.includes("\0")) {
+        throw new TaskboardError("INVALID_INPUT", "Restart takes only an optional absolute --profile path.");
+      }
+      send({ ok: true, data: await requestDesktopRestart(profile) });
+      return;
+    }
     const input = readInput(values.stdin, values["input-file"]);
     if (["server", "server-import", "server-import-chat", "server-run", "server-drain"].includes(command)) {
       if (!id || (command === "server-import" && Object.keys(input).length)) {
