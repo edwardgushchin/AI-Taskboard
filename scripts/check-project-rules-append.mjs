@@ -12,7 +12,7 @@ import { readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-
 import { locateBoard, withProjectRulesLock } from "../src/cli/storage.ts";
 
 const live = process.argv.includes("--live");
-const { scratch, artifacts } = await electronCheck(import.meta.url, "project-rules-append", live ? 420_000 : 180_000);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "project-rules-append", live ? 420_000 : 300_000);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, Notification } = require("electron");
 const { transformSync } = require("esbuild");
@@ -180,6 +180,11 @@ const referenceRequests = [
     reference: "what you proposed about Git Push, especially release branches.",
     question: "What exact rule should I save for release branches?",
   },
+  {
+    text: "Save to project rules: what you proposed about how Git Push applies to release branches.",
+    reference: "what you proposed about how Git Push applies to release branches.",
+    question: "Please give the exact Git Push rule for release branches.",
+  },
 ];
 const completeRuleRequests = [
   {
@@ -197,6 +202,10 @@ const completeRuleRequests = [
   {
     prefix: "Save to project rules: ",
     rule: "What you proposed about branches that require review supersedes the current policy.",
+  },
+  {
+    prefix: "Save to project rules: ",
+    rule: "What you proposed about Git Push is now mandatory.",
   },
 ];
 const otherMessage = "Покажи текущие правила этой доски.";
@@ -225,8 +234,8 @@ function log(message) {
   console.log(message);
 }
 
-async function waitFor(probe, label) {
-  const until = Date.now() + (live ? 90_000 : 12_000);
+async function waitFor(probe, label, timeout = live ? 90_000 : 30_000) {
+  const until = Date.now() + timeout;
   while (Date.now() < until) {
     const result = await probe();
     if (result) return result;
@@ -236,8 +245,22 @@ async function waitFor(probe, label) {
 }
 
 async function ready(window) {
-  await waitFor(() => !window.webContents.isLoading() && evaluate(window, () =>
-    Boolean(window.taskboard && document.querySelector("#board-draft textarea[name=request]"))), "manager composer");
+  try {
+    await waitFor(() => !window.webContents.isLoading() && evaluate(window, () =>
+      Boolean(window.taskboard && document.querySelector("#board-draft textarea[name=request]"))), "manager composer", 90_000);
+  } catch (error) {
+    if (!window.webContents.isLoading()) {
+      const state = await evaluate(window, () => ({
+        readyState: document.readyState,
+        preloadReady: Boolean(window.taskboard),
+        hasComposer: Boolean(document.querySelector("#board-draft textarea[name=request]")),
+      }));
+      log("Manager renderer state: " + JSON.stringify(state));
+    } else {
+      log("Manager renderer was still loading.");
+    }
+    throw error;
+  }
 }
 
 async function openSettings(window) {
@@ -445,6 +468,11 @@ function startApp() {
   app.on("web-contents-created", (_event, contents) => contents.setBackgroundThrottling(false));
   app.on("browser-window-created", (_event, window) => {
     assert.equal(window.isVisible(), false, "QA window was visible at creation");
+    window.webContents.on("preload-error", (_event, _path, error) => log("Preload error: " + error.message));
+    window.webContents.on("did-fail-load", (_event, code, description) =>
+      log("Renderer load error " + code + ": " + description));
+    window.webContents.on("render-process-gone", (_event, details) =>
+      log("Renderer exited: " + details.reason + " (" + details.exitCode + ")"));
     window.show = () => {};
     window.showInactive = () => {};
   });

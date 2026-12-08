@@ -93,10 +93,12 @@ const englishReferenceWithTopic = new RegExp(
   "iu",
 );
 const englishClauseMarker = new RegExp(
-  "(?<= )(?:(?<relative>that|which|who|whom|whose|where|when)(?= )|" +
-    "(?<coordinated>(?:and|or) )?" +
+  "(?<embedded>(?<= )(?:that|which|who|whom|whose)|(?:^|(?<= ))(?:how|whether|if|what|why|where|when))(?= )|" +
+    "(?<= )(?<coordinated>(?:and|or) )?" +
     "(?:(?:must|shall|should|will|needs? to|has to|is to|is required to|is prohibited from|" +
-    "appl(?:y|ies)|governs?|supersedes?|replaces?|requires?|prohibits?|allows?)(?= \\S)|takes? effect(?= |$)))",
+    "appl(?:y|ies)|governs?|supersedes?|replaces?|requires?|prohibits?|allows?)(?= \\S)|" +
+    "(?:(?:is|are) (?:(?:now|still|already|no longer) )?(?:mandatory|required|optional|prohibited|forbidden)|" +
+    "takes? effect)(?= |$))",
   "giu",
 );
 const ruleReferences = [
@@ -129,15 +131,15 @@ const ruleReferences = [
 ];
 
 function hasEnglishRulePredicate(topicText: string): boolean {
-  let pendingRelativeClauses = 0;
-  let inRelativeClause = false;
+  let pendingEmbeddedClauses = 0;
+  let inEmbeddedClause = false;
   for (const marker of topicText.matchAll(englishClauseMarker)) {
-    if (marker.groups?.relative) {
-      pendingRelativeClauses++;
-    } else if (pendingRelativeClauses > 0) {
-      pendingRelativeClauses--;
-      inRelativeClause = true;
-    } else if (!inRelativeClause || !marker.groups?.coordinated) {
+    if (marker.groups?.embedded) {
+      pendingEmbeddedClauses++;
+    } else if (pendingEmbeddedClauses > 0) {
+      pendingEmbeddedClauses--;
+      inEmbeddedClause = true;
+    } else if (!inEmbeddedClause || !marker.groups?.coordinated) {
       return true;
     }
   }
