@@ -13,6 +13,7 @@ import type { BoardStore } from "./storage.ts";
 import { gitStatus } from "./worktree.ts";
 import {
   currentWindowsBootId, jobExitedSuffix, jobGuardSuffix, jobReadySuffix, submissionJobRegistration, watchSubmissionJob,
+  windowsWritersExited,
 } from "./submission-index-job.ts";
 
 const indexName = /^\.index-([1-9][0-9]{0,9})-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -178,14 +179,21 @@ function submissionJobExited(index: string, name: string): boolean {
   return submissionJobRegistration(readSmallFile(index + jobExitedSuffix, 256), name) !== undefined;
 }
 
-function jobFromPreviousBoot(index: string, name: string, currentBootId: () => string | undefined): boolean {
+function jobWritersExited(index: string, name: string, currentBootId: () => string | undefined): boolean {
   const ready = submissionJobRegistration(readSmallFile(index + jobReadySuffix, 256), name);
   const guard = submissionJobRegistration(readSmallFile(index + jobGuardSuffix, 256), name);
   if (!ready?.bootId || ready.bootId !== guard?.bootId) {
     return false;
   }
   const current = currentBootId();
-  return current !== undefined && current !== ready.bootId;
+  if (!current) {
+    return false;
+  }
+  if (current !== ready.bootId) {
+    return true;
+  }
+  return ready.pid !== undefined && guard.pid !== undefined && pidExited(ready.pid) && pidExited(guard.pid) &&
+    ready.sequence !== undefined && ready.sequence === guard.sequence && windowsWritersExited(ready.sequence);
 }
 
 function removeUnusedIndex(
@@ -197,9 +205,9 @@ function removeUnusedIndex(
   const finished = readSmallFile(receipt, Buffer.byteLength(expected)) === expected;
   const owner = indexOwner(index, name);
   const jobExited = owner?.job && submissionJobExited(index, name);
-  const previousBoot = owner?.job && currentBootId && (!jobExited || !cliExited) &&
-    jobFromPreviousBoot(index, name, currentBootId);
-  if (!previousBoot) {
+  const confirmedExit = owner?.job && currentBootId && (!jobExited || !cliExited) &&
+    jobWritersExited(index, name, currentBootId);
+  if (!confirmedExit) {
     if (!cliExited || (owner?.job && !jobExited)) {
       return;
     }
@@ -212,7 +220,7 @@ function removeUnusedIndex(
       }
     }
   }
-  if (owner && (previousBoot || !finished)) {
+  if (owner && (confirmedExit || !finished)) {
     const latest = indexOwner(index, name);
     if (latest?.worker !== owner.worker || latest.flight !== owner.flight || latest.job !== owner.job) {
       return;

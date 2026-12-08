@@ -3917,12 +3917,13 @@ test("maintenance preserves a legacy index when given an unrelated exited PID", 
   }
 });
 
-for (const { name, interruptGit, interruptedObserver, earlierBoot } of [
+for (const { name, interruptGit, interruptedObserver, earlierBoot, sameBoot } of [
   { name: "maintenance protects the submission index while Git outlives the CLI", interruptGit: false },
   { name: "maintenance waits for a filter after Git dies with the submission index locked", interruptGit: true },
   { name: "maintenance recovers a submission index after the job watcher dies", interruptGit: true, interruptedObserver: ".job-ready" },
   { name: "maintenance recovers a submission index after the job guard dies", interruptGit: true, interruptedObserver: ".job-guard" },
   { name: "maintenance recovers a submission index from an earlier Windows boot", interruptGit: true, earlierBoot: true },
+  { name: "maintenance recovers a submission index after both observers die in the same boot", interruptGit: true, sameBoot: true },
 ]) test(
   name,
   { timeout: 300_000, skip: interruptGit && process.platform !== "win32" }, async t => {
@@ -4004,7 +4005,7 @@ for (const { name, interruptGit, interruptedObserver, earlierBoot } of [
     await closed;
     if (interruptGit) {
       assert.equal(owner.job, true, "The Windows job must be registered before Git starts");
-      const stoppedObservers = earlierBoot ? [".job-ready", ".job-guard"] :
+      const stoppedObservers = earlierBoot || sameBoot ? [".job-ready", ".job-guard"] :
         interruptedObserver ? [interruptedObserver] : [];
       for (const suffix of stoppedObservers) {
         const registration = readFileSync(active + suffix, "utf8");
@@ -4045,7 +4046,7 @@ for (const { name, interruptGit, interruptedObserver, earlierBoot } of [
     cli(root, ["maintain"]);
     assert.deepEqual(readFileSync(active), activeBytes);
     assert.deepEqual(readFileSync(lock), lockBytes);
-    if (interruptedObserver || earlierBoot) {
+    if (interruptedObserver || earlierBoot || sameBoot) {
       process.kill(writer.filter, 0);
       assert.equal(existsSync(active + ".job-exited"), false);
     }
@@ -4074,6 +4075,9 @@ for (const { name, interruptGit, interruptedObserver, earlierBoot } of [
       assert.deepEqual(readFileSync(active), activeBytes);
       assert.deepEqual(readFileSync(lock), lockBytes);
       writeFileSync(guard, guardRecord.replace(bootLine, prior));
+    } else if (sameBoot) {
+      await waitFor(() => exited(writer.filter), "The Git filter did not exit");
+      assert.equal(existsSync(active + ".job-exited"), false);
     } else {
       const evidence = interruptGit ? active + ".job-exited" : receipt;
       await waitFor(() => existsSync(evidence) && readFileSync(evidence, "utf8").endsWith("\n"), "No exit record for the writer");
@@ -4102,7 +4106,7 @@ for (const { name, interruptGit, interruptedObserver, earlierBoot } of [
     child.kill();
     await closed;
     const pid = filterPid;
-    if (earlierBoot && pid !== undefined) {
+    if ((earlierBoot || sameBoot) && pid !== undefined) {
       await waitFor(() => exited(pid), "The Git filter did not release its process");
     } else if (active) {
       const lock = active + ".lock";
