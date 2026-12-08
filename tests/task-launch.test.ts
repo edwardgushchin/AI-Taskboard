@@ -92,7 +92,7 @@ async function waitFor(predicate: () => boolean, label: string) {
   assert.ok(predicate(), label);
 }
 
-function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered" | "disconnect" | "closing" | "closing-on-retry" | "board-busy",
+function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "started" | "recovered" | "disconnect" | "closing" | "closing-on-retry" | "board-busy",
   activity?: RunActivity, shared = false, restored?: { task: Task; registry: string }) {
   const task: Task & { mergeRepair?: true } = restored?.task ?? { ...createTask("T-0001", { title: "Reviewed task" }), status: "review",
     codexThreadId: outcome === "board-busy" ? undefined : previousThread,
@@ -100,7 +100,7 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
   const calls: { args: string[]; input: any }[] = [];
   const launched: any[] = [];
   const sentTurns: string[] = [];
-  const preparedTurns: { turnId?: string; recover: boolean }[] = [];
+  const preparedTurns: { clientId: string; turnId?: string; recover: boolean }[] = [];
   const closeDialogs: { message: string; detail: string }[] = [];
   const automationErrors: string[] = [];
   const planningRequests: string[] = [];
@@ -360,7 +360,8 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
     },
     startCodexRun: async (_client: unknown, _project: string, _cwd: string, snapshot: { codexThreadId?: string; fullAccess?: boolean },
       onActivity: (item: RunActivity) => void, _usage: unknown, signal: AbortSignal,
-      beforeTurn?: (threadId: string) => Promise<void | (typeof preparedTurns)[number]>) => {
+      beforeTurn?: (threadId: string) => Promise<void | (typeof preparedTurns)[number]>,
+      _desktopProfile?: string, _recoveringThreadId?: string, requireSavedThread?: boolean) => {
       launched.push(snapshot);
       const launchNumber = launched.length;
       const failure = startupFailures.shift();
@@ -370,7 +371,10 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
       if (outcome === "closing" || (outcome === "closing-on-retry" && launched.length === 2)) await new Promise((_, reject) => {
         signal.addEventListener("abort", () => reject(signal.reason), { once: true });
       });
-      const threadId = outcome === "missing" ? nextThread : snapshot.codexThreadId ?? nextThread;
+      if (outcome === "missing-rollout" && requireSavedThread) {
+        throw new CodexRpcRejection("no rollout found for thread id " + snapshot.codexThreadId);
+      }
+      const threadId = outcome === "missing" || outcome === "missing-rollout" ? nextThread : snapshot.codexThreadId ?? nextThread;
       const pending = await beforeTurn?.(threadId);
       if (pending) preparedTurns.push(pending);
       if (failure) throw failure;
@@ -1886,6 +1890,77 @@ test("two reopened windows reconcile a four-attempt checkpoint before sending an
       task.status = "review";
       windows.forEach(window => window.completion.resolve(undefined));
       await waitFor(() => first.slots.entries(project).every(entry => entry.kind !== "slot"), "executor slot released");
+    });
+  }
+});
+
+test("a saved unsent request stays bound to its original chat", async t => {
+  for (const scenario of ["busy restart", "busy ordinary queue", "busy manual retry", "missing ordinary queue"]) {
+    await t.test(scenario, async () => {
+      const project = "project";
+      const missing = scenario === "missing ordinary queue";
+      const f = fixture(missing ? "missing-rollout" : "started", undefined, true);
+      const task = f.task;
+      task.status = "in_progress";
+      const revision = task.revision;
+      const cwd = task.git!.worktree;
+      assert.ok(cwd);
+      const turnRequest = { threadId: previousThread, clientId: "unsent-client" };
+      f.openBoard({ autoMode: true });
+      f.slots.defer(project, task.id, {
+        revision,
+        manualStart: true,
+        ...(scenario === "busy restart" ? { restart: { threadId: previousThread, cwd } } : {}),
+        ...(scenario === "busy manual retry" ? { manualRetry: { threadId: previousThread, cwd } } : {}),
+      });
+      const updateQueue = (update: (entry: import("../src/desktop/board-runtime.ts").RuntimeEntry) => void) => {
+        runtimeTransaction(f.location(project), entries => update(entries.find(entry => entry.kind === "queue")!));
+      };
+      updateQueue(entry => {
+        entry.turnRequest = turnRequest;
+        entry.turnDispatched = false;
+        entry.confirmPreviousTurn = true;
+        entry.turnRecovery = { attempts: 4, notBefore: Date.now() + 300_000, reason: "Old recovery diagnosis" };
+      });
+      if (!missing) {
+        f.startupFailures.push(Object.assign(new Error("The previous Codex turn is still active."), { code: "CODEX_THREAD_BUSY" }));
+      }
+      const pending = () => f.slots.entries(project).find(entry => entry.kind === "queue");
+      f.runtime.scheduleAgentWork();
+      if (missing) {
+        await waitFor(() => task.status === "blocked", "unavailable saved chat is reported");
+        assert.match(task.blocked!.reason, /no rollout found for thread id/);
+        assert.equal(task.codexThreadId, previousThread);
+        assert.equal(task.git!.worktree, cwd);
+        assert.equal(f.calls.some(call => call.args[0] === "update"), false);
+        assert.deepEqual(f.sentTurns, []);
+        return;
+      }
+
+      await waitFor(() => pending()?.writerRetryAt !== undefined, "busy saved chat stays queued");
+      assert.equal(task.status, "in_progress");
+      assert.equal(task.revision, revision);
+      assert.deepEqual(pending()?.turnRequest, turnRequest);
+      assert.equal(pending()?.turnDispatched, false);
+      const frame = { board: f.subscriptions.get(project).board };
+      const routingRetries = f.runtime.routingRetries(frame, f.slots.entries(project), russian);
+      assert.equal(visibleRunStatus({ ...frame, routingRetries }, task, false), "Сохранённый чат Codex занят.");
+      assert.deepEqual(f.sentTurns, []);
+      updateQueue(entry => { entry.writerRetryAt = 0; });
+      f.runtime.scheduleAgentWork();
+      await waitFor(() => f.sentTurns.length === 1, "idle saved chat receives the queued request");
+      assert.equal(f.launched.length, 2);
+      assert.equal(f.launched[1].requireIdleSavedChat, "confirmed");
+      assert.equal(f.launched[1].confirmLatestTurn, false);
+      assert.equal(f.launched[1].git.worktree, cwd);
+      assert.equal(f.preparedTurns[0].clientId, turnRequest.clientId);
+      assert.equal(f.preparedTurns[0].recover, false);
+      assert.deepEqual(f.sentTurns, [previousThread]);
+      assert.equal(task.revision, revision);
+      task.status = "review";
+      f.retryCompletion.resolve(undefined);
+      await waitFor(() => f.slots.entries(project).every(entry => entry.kind !== "slot"), "executor slot released");
+      assert.deepEqual(f.sentTurns, [previousThread]);
     });
   }
 });

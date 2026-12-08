@@ -425,8 +425,13 @@ export function queueExecutorWriterRetry(project: string, slotId: string, task: 
       entry.task === task.id && entry.revision === task.revision && !entry.launchStopped);
     if (!slot?.restart || slot.restart.threadId !== task.codexThreadId || slot.turnRequest) return false;
     let pending = entries.find(entry => entry.kind === "queue" && entry.task === task.id);
-    if (pending && (!matchesQueuedExecutor(pending, task) || pending.newThread || pending.confirmPreviousTurn ||
-        pending.turnRequest && pending.turnDispatched !== false)) return false;
+    if (pending) {
+      if (!matchesQueuedExecutor(pending, task) || pending.newThread) return false;
+      if (pending.confirmPreviousTurn || pending.turnRequest) {
+        if (!queuedTurnNotDispatched(pending) || pending.turnRequest?.threadId !== slot.restart.threadId) return false;
+        clearQueuedTurnRecovery(pending);
+      }
+    }
     if (!pending) {
       pending = { id: "queue:" + task.id, kind: "queue", owner: 0, task: task.id, revision: task.revision,
         continuation: slot.continuation };
@@ -507,11 +512,7 @@ export function prepareQueuedTurn(project: string, task: QueuedTask, threadId: s
     const previous = entry.turnRequest;
     const unsent = queuedTurnNotDispatched(entry);
     const requireTerminal = previous && !unsent && (entry.confirmPreviousTurn || entry.turnDispatched === true);
-    if (unsent) {
-      delete entry.confirmPreviousTurn;
-      delete entry.turnRecovery;
-      delete entry.recoveryPlan;
-    }
+    if (unsent) clearQueuedTurnRecovery(entry);
     entry.turnRequest ??= { threadId, clientId: randomUUID() };
     if (!previous) entry.turnDispatched = false;
     return { ...entry.turnRequest, recover: Boolean(previous && !unsent), ...(requireTerminal ? { requireTerminal: true } : {}) };
@@ -567,6 +568,12 @@ export function turnRecoveryDue(entry: RuntimeEntry, now: number) {
 
 export function queuedTurnNotDispatched(entry: RuntimeEntry) {
   return Boolean(entry.turnRequest && !entry.turnRequest.turnId && entry.turnDispatched === false);
+}
+
+function clearQueuedTurnRecovery(entry: RuntimeEntry) {
+  delete entry.confirmPreviousTurn;
+  delete entry.turnRecovery;
+  delete entry.recoveryPlan;
 }
 
 function legacyMissingRequest(entry: RuntimeEntry) {
