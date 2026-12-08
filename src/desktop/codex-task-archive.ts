@@ -124,7 +124,7 @@ function saveThreadBindings(store: BoardStore, task: Task) {
 }
 
 // Called only when Codex returns a thread for a dedicated card session.
-export function rememberTaskCodexThread(project: string, id: string, threadId: string) {
+export function rememberTaskCodexThread(project: string, id: string, threadId: string, lockTimeout: 0 | 15_000 = 15_000) {
   if (!codexThreadPattern.test(threadId)) throw new Error("Codex returned an invalid task thread ID.");
   const location = runtimeLocation(project);
   if (location.root !== project) throw new Error("The task board root changed.");
@@ -132,7 +132,7 @@ export function rememberTaskCodexThread(project: string, id: string, threadId: s
     const task = readTask(store, id);
     const updated = addTaskCodexThreads(task, [threadId]);
     if (updated !== task) saveThreadBindings(store, updated);
-  });
+  }, lockTimeout);
 }
 
 export async function archiveAcceptedCodexChats(profile: string, project: string, id: string, archive = archiveCodexThread,

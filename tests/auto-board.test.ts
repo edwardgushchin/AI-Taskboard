@@ -20,7 +20,8 @@ const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), 
 const parsed = ts.createSourceFile("main.ts", source, ts.ScriptTarget.Latest, true);
 const dispatcherFunctions = ["autoBoardState", "scheduleAutoBoard", "scheduleAgentWork", "deferredExecutorGate", "nextDeferredExecutor",
   "launchDeferredExecutor", "resumeWaitingBoardGoal"];
-const dispatcherState = ["autoBoards", "managerNoticeKey", "planNoticeKey", "expertReassessmentRetryDelay", "projectClosing", "restartQuiescing"];
+const dispatcherState = ["autoBoards", "managerNoticeKey", "planNoticeKey", "expertReassessmentRetryDelay",
+  "boardBusyReviewDelay", "projectClosing", "restartQuiescing"];
 const code = parsed.statements.filter(node => ts.isFunctionDeclaration(node) &&
   dispatcherFunctions.includes(node.name?.text ?? "") ||
   ts.isVariableStatement(node) && node.declarationList.declarations.some(d => ts.isIdentifier(d.name) &&
@@ -969,16 +970,20 @@ test("automatic acceptance retains only attempts for current review snapshots", 
   assert.equal(f.integrationAttempts(), 0);
 });
 
-test("automatic acceptance retries a busy review read on the next dispatch pass", async () => {
+test("automatic acceptance retries a busy review read after its deadline", async () => {
   const f = fixture("reviewer");
   f.add("T-0001", { status: "review", reviewApproved: true });
   f.afterReviewRead(() => "BOARD_BUSY");
-  await f.tick();
+  const started = Date.now();
+  await f.tick(started);
   assert.deepEqual(f.accepted, []);
   assert.equal(f.calls.filter(([command]) => command === "review").length, 1);
+  assert.deepEqual(f.errors, []);
 
   f.afterReviewRead(() => {});
-  await f.tick();
+  await f.tick(started + 999);
+  assert.equal(f.calls.filter(([command]) => command === "review").length, 1);
+  await f.tick(Date.now() + 1_000);
   assert.deepEqual(f.accepted, ["T-0001"]);
   assert.equal(f.calls.filter(([command]) => command === "review").length, 2);
   assert.deepEqual(f.errors, []);
