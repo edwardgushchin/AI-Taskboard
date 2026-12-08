@@ -467,9 +467,37 @@ async function check() {
     }
     assert.deepEqual(snapshot.subscriptions.toSorted(), [1, 2]);
   }
-  async function verifyExit(snapshot, oldPort, providers = []) {
+  async function captureProcesses(snapshot, providers = []) {
     const all = [...new Set([...snapshot.watchers, ...snapshot.electronPids, ...providers])];
-    await until("old Electron, board watchers and provider processes ended", () => all.every(pid => !running(pid)));
+    const observed = await processStarts(all);
+    assert.ok(all.every(pid => observed.has(pid) || !running(pid)), "Identify every sampled process still running.");
+    return observed;
+  }
+  async function processStarts(pids) {
+    if (!pids.length) return new Map();
+    assert.ok(pids.every(pid => Number.isSafeInteger(pid) && pid > 0));
+    const { stdout } = await execute("powershell.exe", [
+      "-NoProfile", "-NonInteractive", "-Command",
+      `$ErrorActionPreference = 'Stop'; Get-Process -Id ${pids.join(",")} -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Id) $($_.StartTime.ToUniversalTime().Ticks)" }; exit 0`,
+    ], { encoding: "utf8", windowsHide: true });
+    return new Map(stdout.trim().split(/\r?\n/).filter(Boolean).map(line => {
+      const [pid, start] = line.trim().split(/\s+/);
+      return [Number(pid), start];
+    }));
+  }
+  async function verifyExit(original, oldPort) {
+    const all = [...original.keys()];
+    let remaining = [];
+    try {
+      await until("old Electron, board watchers and provider processes ended", async () => {
+        const current = await processStarts(all.filter(running));
+        remaining = [...current].filter(([pid, start]) => start === original.get(pid));
+        return remaining.length === 0;
+      });
+    } catch (error) {
+      record("Не завершились прежние процессы: " + JSON.stringify(remaining) + ".");
+      throw error;
+    }
     if (oldPort) assert.equal(await portClosed(oldPort), true);
     return all;
   }
@@ -556,11 +584,12 @@ require("node:module").syncBuiltinESMExports();
     const previous = await start("legacy");
     const earlier = await ask(previous, "snapshot", {}, manualStartupTimeout);
     verifyLayout(earlier);
+    const legacyProcesses = await captureProcesses(earlier);
     failing(await restart(), "DESKTOP_RESTART_UNAVAILABLE");
     assert.equal(running(previous), true);
     await ask(previous, "quit");
     await waitForPID(previous, "normal legacy quit");
-    await verifyExit(earlier);
+    await verifyExit(legacyProcesses);
     const oldVersion = read(join(legacy, "package.json")).version;
     const currentVersion = read(join(root, "package.json")).version;
     const first = await start("current");
@@ -571,7 +600,7 @@ require("node:module").syncBuiltinESMExports();
       previous + ". Явный запуск PID " + first + " восстановил тот же профиль и обе доски.");
 
     const oldEndpoint = read(endpointPath);
-    const beforeEmpty = await ask(first, "snapshot");
+    const beforeEmpty = await captureProcesses(await ask(first, "snapshot"));
     const publicationHold = join(scratch, "hold-ready-publication");
     writeFileSync(publicationHold, "");
     const emptyRequest = restart();
@@ -683,7 +712,7 @@ require("node:module").syncBuiltinESMExports();
     await ask(second, "managerQueue", { project: beta, id: dialogue.id, draft: dialogue.draft });
     await until("queued dialogue waits before the provider starts", () =>
       fixtureEvents().some(entry => entry.event === "manager-preparing" && entry.data.pid === second));
-    const beforePreparation = await ask(second, "snapshot");
+    const beforePreparation = await captureProcesses(await ask(second, "snapshot"));
     const preparationPort = read(endpointPath).port;
     const preparationRestart = restart();
     await until("restart accepted while dialogue preparation is held", () => read(endpointPath).attempt);
@@ -727,7 +756,7 @@ require("node:module").syncBuiltinESMExports();
       if (!activeRoles.every(role => events.some(entry => entry.role === role))) return;
       return events.filter(entry => activeRoles.includes(entry.role));
     });
-    const beforeActive = await ask(second, "snapshot");
+    const beforeActive = await captureProcesses(await ask(second, "snapshot"), activeStarts.map(entry => entry.pid));
     const activePort = read(endpointPath).port;
     const bootCount = boots().length;
     const originalRequest = restart();
@@ -742,7 +771,7 @@ require("node:module").syncBuiltinESMExports();
     const third = left.data.pid;
     assert.notEqual(third, second);
     assert.equal(boots().length, bootCount + 1);
-    const activePids = await verifyExit(beforeActive, activePort, activeStarts.map(entry => entry.pid));
+    const activePids = await verifyExit(beforeActive, activePort);
     verifyLayout(await ask(third, "snapshot"));
     const completed = history(providerEvents);
     for (const { pid, turnId } of activeStarts) {

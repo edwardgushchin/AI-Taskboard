@@ -1218,7 +1218,10 @@ if (!process.versions.electron) {
     runs.set(task.id, control); return control;
   };
   const sourceUrl = new URL("../src/desktop/main.ts", import.meta.url);
-  let source = readFileSync(sourceUrl, "utf8").replace('missingCodexThread, startCodexRun', 'missingCodexThread')
+  let source = readFileSync(sourceUrl, "utf8");
+  const startImport = "startCodexRun, writeProbeTimeoutCode";
+  assert.ok(source.includes(startImport), "Missing executor launch fixture anchor");
+  source = source.replace(startImport, "startCodexRun as unusedStartCodexRun, writeProbeTimeoutCode")
     .replace('codexStatus, configuredCodex,', 'codexStatus, configuredCodex as unusedConfiguredCodex,')
     .replace('replyToBoard, replyToTask', 'replyToBoard as unusedReplyToBoard, replyToTask')
     .replace('reviewWithCodex, updateBoardGoal', 'reviewWithCodex, updateBoardGoal as unusedUpdateBoardGoal');
