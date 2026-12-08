@@ -45,9 +45,11 @@ function fixture(mode = "human") {
   const blockReasons: string[] = [];
   let milestonesError: string | undefined, listError: string | undefined;
   let budgetWaiting = false;
+  let quotaPlanWaiting = false;
   const fail = (code: string) => ({ ok: false, error: { code, message: code } });
   const runtime = runInNewContext(stripTypeScriptTypes(code) + "\n({scheduleAutoBoard, autoBoards})", {
     quotaWait: undefined,
+    quotaPlanPaused: () => quotaPlanWaiting,
     boardBudgetFailure: () => budgetWaiting ? fail("BOARD_CODEX_BUDGET") : undefined,
     applicationUpdates: { installing: false },
     restoreMissingExecutorContinuations: () => {},
@@ -174,6 +176,7 @@ function fixture(mode = "human") {
     integrationAttempts: () => runtime.autoBoards.get(watch)?.integrations.size ?? 0,
     launchAttempts: () => runtime.autoBoards.get(watch)?.launches.size ?? 0,
     waitForBudget: (value: boolean) => { budgetWaiting = value; },
+    waitForQuotaPlan: (value: boolean) => { quotaPlanWaiting = value; },
     afterLaunch: (callback: () => void) => { afterLaunch = callback; },
     beforeAccept: (callback: (id: string) => string | void) => { beforeAccept = callback; },
     afterReviewRead: (callback: () => string | void) => { afterReviewRead = callback; },
@@ -287,7 +290,7 @@ test("review-return-launch-recovery requires evidence for the same request befor
   };
   const confirm = (turnId?: string) =>
     confirmExecutorTurn(request, { ...reference, turnId }, AbortSignal.timeout(2_000), () => {}, false, true);
-  await assert.rejects(confirm(), /The queued request was not found in the Codex turn history/);
+  await assert.rejects(confirm(), /Delivery is unknown/);
   turns = [original];
   assert.equal(await confirm(), "active");
   assert.equal(await confirm(original.id), "active");
@@ -318,7 +321,7 @@ test("executor recovery distinguishes an absent request from an unfinished newer
     return { data: [foreign] } as T;
   };
   const confirm = () => confirmExecutorTurn(request, reference, AbortSignal.timeout(2_000), () => {}, false);
-  await assert.rejects(confirm(), /The queued request was not found in the Codex turn history/);
+  await assert.rejects(confirm(), /Delivery is unknown/);
   foreign.completedAt = null;
   await assert.rejects(confirm(), /has not confirmed the completion of a newer turn/);
 });
@@ -401,6 +404,26 @@ test("the daily budget defers dispatch until the next eligible scheduler pass", 
   assert.deepEqual(first.launches, ["T-0001"]);
 });
 
+test("quota pacing pauses new work across boards but allows approved local acceptance", async () => {
+  const first = fixture("reviewer");
+  const second = fixture();
+  first.add("T-0001", { status: "review", reviewApproved: true });
+  first.add("T-0002");
+  second.add("T-0003");
+  first.waitForQuotaPlan(true);
+  second.waitForQuotaPlan(true);
+  await Promise.all([first.tick(), second.tick()]);
+  assert.deepEqual(first.accepted, ["T-0001"]);
+  assert.deepEqual(first.launches, []);
+  assert.deepEqual(second.launches, []);
+  assert.deepEqual(second.calls, []);
+  first.waitForQuotaPlan(false);
+  second.waitForQuotaPlan(false);
+  await Promise.all([first.tick(), second.tick()]);
+  assert.deepEqual(first.launches, ["T-0002"]);
+  assert.deepEqual(second.launches, ["T-0003"]);
+});
+
 test("a budget-deferred native goal wakes with auto mode off and respects an owner pause", () => {
   const settings = { autoMode: false, autoQueue: { paused: true } };
   const watch = {
@@ -417,6 +440,7 @@ test("a budget-deferred native goal wakes with auto mode off and respects an own
     quitPending: false,
     windowStates: new Map(),
     quotaWait: undefined,
+    quotaPlanPaused: () => false,
     closingProjects: new Set(),
     isManual: () => false,
     projectIdentity: (project: string) => project,

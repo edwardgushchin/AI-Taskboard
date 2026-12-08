@@ -1195,10 +1195,11 @@ function draftDiscussionOutcome(turn: NonNullable<Awaited<ReturnType<typeof find
 }
 
 export function readExecutorRecovery(profile: string, project: string, reference: TurnReference | { threadId: string },
-  signal: AbortSignal, observeRollout: (evidence: RolloutEvidence) => void, allowCrashRecovery: boolean, allowActive = false) {
+  signal: AbortSignal, observeRollout: (evidence: RolloutEvidence) => void, allowCrashRecovery: boolean, allowActive = false,
+  bindTurn?: (turnId: string) => void) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
   return withServer(profile, project,
-    ({ request }) => confirmExecutorTurn(request, reference, deadline, observeRollout, allowCrashRecovery, allowActive),
+    ({ request }) => confirmExecutorTurn(request, reference, deadline, observeRollout, allowCrashRecovery, allowActive, bindTurn),
     undefined, deadline, { providerTools: false, experimentalApi: true });
 }
 

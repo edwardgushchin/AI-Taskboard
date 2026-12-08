@@ -1,0 +1,80 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { planCodexQuota } from "../src/desktop/codex-quota-plan.ts";
+import type { ProviderLimits } from "../src/desktop/provider-limits.ts";
+
+const hour = 3_600_000;
+const minute = 60_000;
+const enabledAt = new Date(2026, 11, 8, 11, 30).getTime();
+const midnight = new Date(enabledAt).setHours(24, 0, 0, 0);
+const reset = enabledAt + 94.5 * hour;
+
+function sample(remaining: number, observedAt = enabledAt, resetsAt = reset): ProviderLimits {
+  return {
+    provider: "Codex", state: "ready", observedAt, resetObservationAccount: "account",
+    windows: [{ name: "short", durationMins: 300, remaining: 2 },
+      { name: "weekly", durationMins: 10080, remaining, resetsAt }],
+  };
+}
+
+test("first partial day uses the weekly balance and the time left to midnight", () => {
+  const plan = planCodexQuota(sample(32), undefined, enabledAt)!;
+  const expected = 32 * (midnight - enabledAt) / (reset - enabledAt);
+  assert.equal(plan.view.allowance, expected);
+  assert.equal(plan.view.remaining, expected);
+  assert.equal(plan.view.nextAt, midnight);
+  assert.equal(plan.view.reason, undefined);
+});
+
+test("new usage lowers the same shared allowance and a restart cannot renew it", () => {
+  const initial = planCodexQuota(sample(32), undefined, enabledAt)!;
+  const later = enabledAt + 3 * hour;
+  const stored = JSON.parse(JSON.stringify(initial.day));
+  const continued = planCodexQuota(sample(29, later), stored, later)!;
+  assert.equal(continued.view.reason, undefined);
+  assert.equal(continued.view.remaining, initial.day.allowance - 3);
+  const spent = planCodexQuota(sample(27, later + minute), continued.day, later + minute)!;
+  assert.equal(spent.view.reason, "exhausted");
+  assert.equal(spent.view.remaining, 0);
+  assert.equal(planCodexQuota(sample(28, later + 2 * minute), spent.day, later + 2 * minute)!.view.remaining, 0);
+});
+
+test("midnight uses a fresh balance and a provider reset starts a new period", () => {
+  const previous = planCodexQuota(sample(32), undefined, enabledAt)!;
+  assert.equal(planCodexQuota(sample(23, midnight - 1), previous.day, midnight), undefined);
+  const current = planCodexQuota(sample(23, midnight), previous.day, midnight)!;
+  const nextMidnight = new Date(midnight).setHours(24, 0, 0, 0);
+  assert.equal(current.day.allowance, 23 * (nextMidnight - midnight) / (reset - midnight));
+  const final = planCodexQuota(sample(4, reset - hour), current.day, reset - hour)!;
+  assert.equal(final.view.nextAt, reset);
+  assert.equal(final.view.allowance, 4);
+  assert.equal(planCodexQuota(sample(0, reset - 1), final.day, reset), undefined);
+  assert.ok(planCodexQuota(sample(100, reset, reset + 7 * 24 * hour), final.day, reset)!.view.remaining! > 0);
+});
+
+test("second-level reset corrections preserve the daily allowance and recorded spend", () => {
+  const initial = planCodexQuota(sample(32), undefined, enabledAt)!;
+  const later = enabledAt + minute;
+  const earlierReset = planCodexQuota(sample(31, later, reset - 1_000), initial.day, later);
+  assert.equal(earlierReset?.view.allowance, initial.day.allowance);
+  assert.equal(earlierReset?.view.remaining, initial.day.allowance - 1);
+  const laterReset = planCodexQuota(sample(30, later + minute, reset + 1_000), earlierReset?.day, later + minute);
+  assert.equal(laterReset?.view.remaining, initial.day.allowance - 2);
+  assert.equal(planCodexQuota(sample(30, later, reset - hour), initial.day, later), undefined);
+});
+
+test("admission requires a fresh, identified, measurable weekly window", () => {
+  assert.equal(planCodexQuota(sample(32), undefined, enabledAt + minute), undefined);
+  assert.equal(planCodexQuota({ ...sample(32), resetObservationAccount: undefined }, undefined, enabledAt), undefined);
+  assert.equal(planCodexQuota({ ...sample(32), windows: sample(32).windows.slice(0, 1) }, undefined, enabledAt), undefined);
+  assert.equal(planCodexQuota(sample(NaN), undefined, enabledAt), undefined);
+});
+
+test("a separate model's weekly limit does not replace the account quota", () => {
+  const snapshot = sample(32);
+  snapshot.windows[1].name = "Codex";
+  snapshot.windows.push({ ...snapshot.windows[1], name: "Other model", remaining: 0 });
+  const plan = planCodexQuota(snapshot, undefined, enabledAt);
+  assert.equal(plan?.day.openingBalance, 32);
+  assert.equal(plan?.view.reason, undefined);
+});
