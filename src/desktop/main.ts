@@ -2529,6 +2529,7 @@ type ExpertReassessmentRetry = { notBefore: number; manual?: boolean };
 const autoBoards = new WeakMap<BoardWatch, {
   running: boolean; milestonesAt: number; dates: Map<number, string | null>; milestonesError?: string;
   launches: Map<string, string | undefined>; integrations: Map<string, number>; notices: Set<string>;
+  pausedReviews: Map<string, string>;
   approvalRetries: Map<string, number>;
   draftQuestionRetries: Map<string, number>;
   expertReassessmentRetries: Map<string, ExpertReassessmentRetry>;
@@ -2539,32 +2540,27 @@ function autoBoardState(watch: BoardWatch) {
   let state = autoBoards.get(watch);
   if (!state) {
     state = { running: false, milestonesAt: 0, dates: new Map(), launches: new Map(), integrations: new Map(),
-      notices: new Set(), approvalRetries: new Map(), draftQuestionRetries: new Map(), expertReassessmentRetries: new Map() };
+      notices: new Set(), pausedReviews: new Map(), approvalRetries: new Map(), draftQuestionRetries: new Map(), expertReassessmentRetries: new Map() };
     autoBoards.set(watch, state);
   }
   return state;
 }
 
 function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
-  if (applicationUpdates.installing) {
+  if (watch.unavailable || applicationUpdates.installing) {
     return;
   }
-  if (quotaWait) return;
   const { project } = watch.board;
-  if (boardBudgetFailure(project, watch.board.settings)) return;
   const queue = autoBoardState(watch);
   if (queue.running) return;
-  const integrationKey = (task: Board["tasks"][number], settings: BoardSettings) =>
-    JSON.stringify([task.id, task.revision, taskReviewModeVersion(task, settings), task.reviewApprovalTargetHead, task.reviewTargetHead]);
-  const canIntegrate = (task: Board["tasks"][number], settings: BoardSettings) =>
+  const turnsPaused = (settings: BoardSettings) => quotaWait || boardBudgetFailure(project, settings);
+  const integrationKey = (task: Board["tasks"][number], settings: BoardSettings, targetHead = task.reviewTargetHead) =>
+    JSON.stringify([task.id, task.revision, taskReviewModeVersion(task, settings), task.reviewApprovalTargetHead, targetHead]);
+  const canIntegrate = (task: Board["tasks"][number], settings: BoardSettings, paused: boolean) =>
     task.status === "review" && taskReviewMode(task, settings) === "reviewer" &&
     !task.expertPlanPending && !task.acceptanceRepair && !task.acceptanceWaitUnchanged && task.reviewApproved &&
-    (queue.integrations.get(integrationKey(task, settings)) ?? 0) <= now &&
-    !watch.reviewerRuns.has(task.id) && !executorBusy(project, task.id);
-  if (quotaPlanPaused() &&
-      !(watch.board.settings.autoMode && watch.board.tasks.some(task => canIntegrate(task, watch.board.settings))) &&
-      !agentSlots.entries(project).some(entry => entry.kind === "queue" &&
-        (entry.reviewReturnFailure || isManualExecutorRequest(entry)))) return;
+    !executorBusy(project, task.id) && !watch.reviewerRuns.has(task.id) && (queue.integrations.get(integrationKey(task, settings)) ?? 0) <= now &&
+    (!paused || queue.pausedReviews.get(task.id) !== integrationKey(task, settings));
   const reassessmentDue = (task: Board["tasks"][number], board: Board, at: number) => {
     if (!task.expertPlanPending || (task.status === "review" && task.reviewPending)) return false;
     const retry = queue.expertReassessmentRetries.get(planNoticeKey(task));
@@ -2598,6 +2594,13 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         !agentSlots.entries(project).some(entry => entry.kind === "queue") &&
         !pendingReviewApprovals(watch.board).length &&
         !watch.board.managerInbox?.some(message => message.draftQuestion))) return;
+  const hardPauseAtStart = Boolean(turnsPaused(watch.board.settings));
+  const pausedAtStart = hardPauseAtStart || quotaPlanPaused(now);
+  if (!pausedAtStart) queue.pausedReviews.clear();
+  if (pausedAtStart &&
+      !(watch.board.settings.autoMode && watch.board.tasks.some(task => canIntegrate(task, watch.board.settings, true))) &&
+      (hardPauseAtStart || !agentSlots.entries(project).some(entry => entry.kind === "queue" &&
+        (entry.reviewReturnFailure || isManualExecutorRequest(entry))))) return;
   queue.running = true;
   const failed = (error: string) => {
     broadcastBoardChat(project, "orchestrator-review-error", { error });
@@ -2609,14 +2612,23 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
     const deferredIntegrations = new Set<string>();
     // Read again before every decision; watch snapshots can lag a CLI write.
     for (;;) {
-      if (quotaWait || projectClosing(project) || subscriptions.get(project) !== watch) return;
+      if (watch.unavailable || projectClosing(project) || subscriptions.get(project) !== watch) return;
       const current = await callCli<Board>(project, ["list", "--compact"]);
       if (!current.ok) {
         if (current.error.code !== "BOARD_BUSY") failed(current.error.message);
         return;
       }
       const board = current.data;
-      if (quotaWait || isManual(board.settings) || boardBudgetFailure(project, board.settings)) return;
+      if (isManual(board.settings)) return;
+      const hardPause = Boolean(turnsPaused(board.settings));
+      const paused = hardPause || quotaPlanPaused();
+      if (!paused) queue.pausedReviews.clear();
+      else if (queue.pausedReviews.size) {
+        const reviewing = new Set(board.tasks.filter(task => task.status === "review").map(task => task.id));
+        for (const id of queue.pausedReviews.keys()) {
+          if (!reviewing.has(id)) queue.pausedReviews.delete(id);
+        }
+      }
       const launchKey = (task: Board["tasks"][number]) => task.id + ":" + task.revision;
       if (queue.launches.size || queue.integrations.size) {
         const currentLaunches = new Set<string>();
@@ -2633,7 +2645,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         }
       }
       const controls = board.settings.autoMode ? board.settings.autoQueue : undefined;
-      if (board.settings.autoMode) restoreMissingExecutorContinuations(board);
+      if (!hardPause && board.settings.autoMode) restoreMissingExecutorContinuations(board);
       const queued = board.settings.autoMode ? board.tasks : board.tasks.filter(task => task.launchRequested || task.schedule);
       const eligibleTasks = queued.filter(task => planned(task, board.settings));
       const key = projectIdentity(project);
@@ -2716,13 +2728,14 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         return true;
       };
       // Persisted continuations used to be dispatched ahead of the board work below.
-      const deferred = nextDeferredExecutor(board, watch, available, attemptedDeferred);
+      const deferred = hardPause ? undefined : nextDeferredExecutor(board, watch, available, attemptedDeferred);
       if (deferred) {
         if (await dispatch(deferred)) continue;
+        if (turnsPaused(board.settings)) continue;
         return;
       }
       if (board.settings.autoMode) {
-        const task = board.tasks.find(task => !deferredIntegrations.has(task.id) && canIntegrate(task, board.settings));
+        const task = board.tasks.find(task => !deferredIntegrations.has(task.id) && canIntegrate(task, board.settings, paused));
         if (task) {
           const attempt = integrationKey(task, board.settings);
           const repeated = queue.integrations.has(attempt);
@@ -2750,8 +2763,16 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           if (review.data.reviewMode !== "reviewer" || review.data.revision !== task.revision) continue;
           if (review.data.stale) { retryStaleSubmission(task.id + ": submission changed"); continue; }
           if (review.data.reviewerApproval?.targetHead !== review.data.targetHead) {
-            if (quotaPlanPaused()) { queue.integrations.delete(attempt); return; }
             if (review.data.reviewSkillActionIssue) continue;
+            if (turnsPaused(board.settings) || quotaPlanPaused()) {
+              queue.integrations.delete(attempt);
+              queue.pausedReviews.set(task.id, integrationKey(task, board.settings, review.data.targetHead));
+              if (review.data.targetHead !== task.reviewTargetHead) {
+                // The target can move again between CLI reads. Retry on the next pass.
+                deferredIntegrations.add(task.id);
+              }
+              continue;
+            }
             if (!task.expertReviewPlanned) { queue.integrations.delete(attempt); return; }
             const release = reserveAgent(project, "reviewer", "review:" + task.id, undefined, { id: task.id, mode: "reviewer" });
             if (!release) { queue.integrations.delete(attempt); return; }
@@ -2798,7 +2819,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           continue;
         }
       }
-      if (quotaPlanPaused()) return;
+      if (paused || quotaPlanPaused()) return;
       // Address exceptions only. Routine dispatch and successful integration never need a manager turn.
       const inbox = board.managerInbox ?? [];
       const notices = inbox.filter(message => !message.draftQuestion && ["question", "decision", "block"].includes(message.kind) &&
@@ -3014,7 +3035,8 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
             }
           });
       }
-      if (!await dispatch(nextDeferredExecutor(board, watch, available, attemptedDeferred))) return;
+      if (!await dispatch(nextDeferredExecutor(board, watch, available, attemptedDeferred)) &&
+          !turnsPaused(board.settings)) return;
     }
   })().catch(error => failed((error as Error).message)).finally(() => { queue.running = false; });
 }
@@ -3146,14 +3168,15 @@ function scheduleAgentWork() {
         [...subscriptions.values()].some(watch => !isManual(watch.board.settings))) void refreshQuota();
     try {
       scheduleDraftDiscussionChecks();
-      if (quotaWait) return;
       for (const watch of subscriptions.values()) {
         if (watch.unavailable) continue;
-        if (!quotaPlanPaused()) scheduleLimitChat(watch);
-        scheduleAutoReview(watch);
+        if (!quotaWait && !quotaPlanPaused()) {
+          scheduleLimitChat(watch);
+          scheduleAutoReview(watch);
+        }
         scheduleAutoBoard(watch);
       }
-      if (!quotaPlanPaused()) scheduleDraftDiscussions();
+      if (!quotaWait && !quotaPlanPaused()) scheduleDraftDiscussions();
     } catch (error) { console.error(error); }
   });
 }
