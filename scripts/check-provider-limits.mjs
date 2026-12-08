@@ -643,11 +643,13 @@ app.whenReady().then(async () => {
         getComputedStyle(caption).fontWeight === getComputedStyle(reference).fontWeight &&
         textBox.right < switchBox.left &&
         Math.abs((textBox.top + textBox.bottom) - (switchBox.top + switchBox.bottom)) < 2 &&
+        textBox.top - query("section").getBoundingClientRect().bottom >= 24 &&
         popup.scrollWidth === popup.clientWidth;
-    })()`, "Quota distribution matches the weekly caption and aligns its switch to the right at 340px");
+    })()`, "The daily section is separated by at least 24px and its switch stays on the right at 340px");
     await evaluate(`window.planWrites = [];
       taskboard.setQuotaPlan = async enabled => {
         planWrites.push(enabled);
+        if (!enabled) await new Promise(resolve => { window.finishQuotaPlanDisable = resolve; });
         renderProviderLimits(undefined, undefined, undefined, undefined, enabled ? {
           enabled, allowance: 4.24, remaining: 0, observedAt: Date.now(), nextAt: Date.now() + 3_600_000, reason: "exhausted",
         } : { enabled });
@@ -674,17 +676,32 @@ app.whenReady().then(async () => {
       const plan = query(".limits-quota-plan");
       const meter = plan.querySelector("meter");
       const percent = plan.querySelector(".limits-quota-percent");
-      const balance = plan.querySelector(".limits-budget-remaining");
+      const balance = plan.querySelector(".limits-budget-remaining > :first-child");
       const barBox = meter.getBoundingClientRect();
+      const percentBox = percent.getBoundingClientRect();
+      const balanceBox = balance.getBoundingClientRect();
       return meter.value === 50 && percent.textContent.includes("50") &&
-        percent.getBoundingClientRect().bottom <= barBox.top &&
-        balance.getBoundingClientRect().top >= barBox.bottom &&
+        percentBox.top >= barBox.bottom && balanceBox.top === percentBox.top &&
+        Math.abs(percentBox.right - barBox.right) < 1 && balanceBox.right < percentBox.left &&
+        ["fontFamily", "fontSize", "fontWeight", "color"].every(property =>
+          getComputedStyle(percent)[property] === getComputedStyle(balance)[property]) &&
         balance.textContent.includes("1,55 из 3,1 п. п.") &&
         !plan.textContent.includes("Последнее обновление");
-    })()`, "The percentage sits above the meter, the balance below it, and the update time is hidden");
+    })()`, "The percentage and balance share the same style and row below the meter");
     await key(" ", "Space", 32, " ");
     await check(`planWrites.join(",") === "true,false" && !query("#limits-quota-plan-switch").checked &&
-      !query(".limits-quota-plan [role=status]")`, "Switching the quota plan off clears the pause message");
+      query("#limits-quota-plan-switch").getAttribute("aria-disabled") === "true" &&
+      query(".limits-quota-plan").children.length === 1 && Boolean(query(".limits-weekly meter"))`,
+      "Switching off hides the daily bar and its information while confirmation is pending");
+    await evaluate("finishQuotaPlanDisable()");
+    await check(`query("#limits-quota-plan-switch").getAttribute("aria-disabled") === "false" &&
+      !query("#limits-quota-plan-switch").checked && query(".limits-quota-plan").children.length === 1`,
+      "After confirmation the disabled daily section shows only its switch");
+    await evaluate("renderScale(1.55); taskboard.setQuotaPlan = async () => false; void 0;");
+    await key(" ", "Space", 32, " ");
+    await check(`query("#limits-quota-plan-switch").checked && query(".limits-quota-plan meter")?.value === 50 &&
+      query(".limits-quota-plan [role=alert]")?.textContent === taskboardLocalization.text("limits.pacing.save_failed")`,
+      "A failed save restores the confirmed daily allowance and displays the error");
     await evaluate("button.click()");
     await settle();
     await check('!popup.matches(":popover-open")', "The status button closes the open panel");

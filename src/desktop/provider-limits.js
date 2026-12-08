@@ -65,7 +65,7 @@ if (typeof document !== "undefined") {
   let commonBudget;
   let quotaWait;
   let quotaPlan;
-  let savingQuotaPlan = false;
+  let requestedQuotaPlan;
   let quotaPlanSaveFailed = false;
   let project;
   let boardReset = { pending: false, failed: false };
@@ -344,20 +344,21 @@ if (typeof document !== "undefined") {
     const planCaption = document.createElement("span");
     planCaption.textContent = t("limits.pacing.label");
     const planSwitch = document.createElement("input");
+    const planEnabled = requestedQuotaPlan ?? Boolean(quotaPlan?.enabled);
     planSwitch.id = "limits-quota-plan-switch";
     planSwitch.type = "checkbox";
     planSwitch.setAttribute("role", "switch");
-    planSwitch.checked = Boolean(quotaPlan?.enabled);
-    planSwitch.setAttribute("aria-disabled", String(savingQuotaPlan));
+    planSwitch.checked = planEnabled;
+    planSwitch.setAttribute("aria-disabled", String(requestedQuotaPlan !== undefined));
     planLabel.append(planCaption, planSwitch);
     plan.append(planLabel);
     planSwitch.addEventListener("change", async () => {
-      if (savingQuotaPlan) {
-        planSwitch.checked = Boolean(quotaPlan?.enabled);
+      if (requestedQuotaPlan !== undefined) {
+        planSwitch.checked = requestedQuotaPlan;
         return;
       }
       const enabled = planSwitch.checked;
-      savingQuotaPlan = true;
+      requestedQuotaPlan = enabled;
       quotaPlanSaveFailed = false;
       render();
       try {
@@ -365,11 +366,11 @@ if (typeof document !== "undefined") {
       } catch {
         quotaPlanSaveFailed = true;
       } finally {
-        savingQuotaPlan = false;
+        requestedQuotaPlan = undefined;
         render();
       }
     });
-    if (quotaPlan?.enabled) {
+    if (planEnabled && quotaPlan?.enabled) {
       if (quotaPlan.allowance !== undefined) {
         const points = new Intl.NumberFormat(localization.locale, { maximumFractionDigits: 2 });
         const balance = t("limits.pacing.balance", {
@@ -377,9 +378,14 @@ if (typeof document !== "undefined") {
         });
         const remaining = quotaPlan.allowance > 0 ? 100 * quotaPlan.remaining / quotaPlan.allowance : 0;
         const percent = new Intl.NumberFormat(localization.locale, { style: "percent" }).format(remaining / 100);
-        appendText(plan, percent, "limits-quota-percent");
         appendRemainingMeter(plan, remaining, balance, percent);
-        appendText(plan, balance, "limits-budget-remaining");
+        const readout = appendText(plan, "", "limits-budget-remaining");
+        const amount = document.createElement("span");
+        amount.textContent = balance;
+        const value = document.createElement("span");
+        value.className = "limits-quota-percent";
+        value.textContent = percent;
+        readout.append(amount, value);
         if (quotaPlan.reason === "exhausted") {
           const time = new Intl.DateTimeFormat(localization.locale, { dateStyle: "short", timeStyle: "short" });
           appendText(plan, t("limits.pacing.next", { time: time.format(quotaPlan.nextAt) }));
