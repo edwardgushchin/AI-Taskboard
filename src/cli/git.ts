@@ -4,10 +4,19 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { TaskboardError } from "./model.ts";
 
-interface GitResult {
+export interface GitResult {
   code: number;
   stdout: string;
   stderr: string;
+}
+
+type GitInvoker = (cwd: string, args: string[], overrides?: NodeJS.ProcessEnv) => GitResult;
+let watchGitInvoker: GitInvoker | undefined;
+
+// Each desktop watch worker handles one board. Its parent owns the processes
+// so it can stop Git even while the worker is blocked in a synchronous call.
+export function useWatchGitInvoker(invoke: GitInvoker) {
+  watchGitInvoker = invoke;
 }
 
 export interface Worktree {
@@ -52,14 +61,18 @@ export function scheduleGitMaintenance(root: string): void {
 }
 
 export function invokeGit(cwd: string, args: string[], overrides?: NodeJS.ProcessEnv): GitResult {
-  const result = spawnSync("git", args, {
-    cwd, env: { ...gitEnvironment(), ...overrides }, encoding: "utf8", windowsHide: true, maxBuffer: 64 * 1024 * 1024,
-  });
-  if (result.error) {
-    if ((result.error as NodeJS.ErrnoException).code === "ENOENT" && existsSync(cwd)) {
+  try {
+    if (watchGitInvoker) return watchGitInvoker(cwd, args, overrides);
+    const result = spawnSync("git", args, {
+      cwd, env: { ...gitEnvironment(), ...overrides }, encoding: "utf8", windowsHide: true, maxBuffer: 64 * 1024 * 1024,
+    });
+    if (result.error) throw result.error;
+    return { code: result.status ?? -1, stdout: result.stdout, stderr: result.stderr };
+  } catch (cause) {
+    const error = cause as NodeJS.ErrnoException;
+    if (error.code === "ENOENT" && existsSync(cwd)) {
       throw new TaskboardError("GIT_UNAVAILABLE", "Install Git 2.38 or newer, then reopen the project.");
     }
-    const error = result.error as NodeJS.ErrnoException;
     throw new TaskboardError("GIT_FAILED", error.message, {
       operation: args[0] === "-c" ? args[2] : args[0],
       code: error.code,
@@ -67,7 +80,6 @@ export function invokeGit(cwd: string, args: string[], overrides?: NodeJS.Proces
       syscall: error.syscall,
     });
   }
-  return { code: result.status ?? -1, stdout: result.stdout, stderr: result.stderr };
 }
 
 export function git(cwd: string, args: string[], overrides?: NodeJS.ProcessEnv): string {

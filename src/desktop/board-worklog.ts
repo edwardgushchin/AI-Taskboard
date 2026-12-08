@@ -327,9 +327,15 @@ export function boardWorklog(project: string, role: Role, taskId?: string,
   let turn: (Binding & { reminded?: boolean; skipped?: boolean; editedFiles?: boolean; submission?: Staged; saved?: boolean; facts?: boolean }) | undefined;
   let finishedTurnId: string | undefined;
   let lastWrite: Promise<unknown> | undefined;
+  const turnWrites = new Set<Promise<unknown>>();
   const writeLater = (staged?: Staged) => {
     const write = backgroundWorklog({ project, staged });
-    lastWrite = write.catch(error => console.warn("Could not write AI Taskboard Worklog:", (error as Error).message));
+    const observed = write.catch(error => console.warn("Could not write AI Taskboard Worklog:", (error as Error).message));
+    lastWrite = observed;
+    if (staged) {
+      turnWrites.add(observed);
+      void observed.then(() => turnWrites.delete(observed));
+    }
     return write;
   };
   const queue = (staged?: Staged) => {
@@ -338,6 +344,7 @@ export function boardWorklog(project: string, role: Role, taskId?: string,
     else storage.retry();
   };
   function finish(outcome = "interrupted or disconnected; final outcome unknown") {
+    if (!turn && finishedTurnId !== undefined) return;
     if (turn?.facts) fact("turn-finished", "turn: " + outcome);
     const current = turn;
     if (current) finishedTurnId = current.turnId;
@@ -351,7 +358,8 @@ export function boardWorklog(project: string, role: Role, taskId?: string,
   }
   const start = (threadId: string, turnId: string) => {
     if (!identityPattern.test(threadId) || !identityPattern.test(turnId) || turn?.turnId === turnId || finishedTurnId === turnId) return;
-    finish();
+    if (turn) finish();
+    else queue();
     turn = { threadId, turnId };
   };
   async function submit(args: unknown): Promise<CliReply> {
@@ -427,7 +435,8 @@ export function boardWorklog(project: string, role: Role, taskId?: string,
     turn.reminded = true;
     return { ...reply, worklog: worklogReminder };
   }
-  return { start, observe, finish, submit, remind, fact, drain: () => lastWrite };
+  return { start, observe, finish, submit, remind, fact, drain: () => lastWrite,
+    drainTurn: () => Promise.all(turnWrites) };
 }
 
 // Service operations use the same writer and recovery queue, without reading a card.

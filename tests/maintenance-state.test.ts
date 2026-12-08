@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,7 +8,7 @@ import { test } from "node:test";
 import type { TestContext } from "node:test";
 import { TaskboardError } from "../src/cli/model.ts";
 import type { BoardStore } from "../src/cli/storage.ts";
-import { claimMaintenance, maintenanceFailure, maintenanceQueue, maintenanceSuccess, releaseMaintenance } from "../src/cli/maintenance-state.ts";
+import { claimMaintenance, hasPendingMaintenance, maintenanceFailure, maintenanceQueue, maintenanceSuccess, releaseMaintenance } from "../src/cli/maintenance-state.ts";
 import type { MaintenanceJob } from "../src/cli/maintenance-state.ts";
 
 function fixture(t: TestContext) {
@@ -28,6 +30,37 @@ function fixture(t: TestContext) {
 const dirty = (changes = ["? unknown.txt"]) => new TaskboardError("DIRTY_WORKTREE", "Local changes remain.",
   { path: "managed/T-0001", changes });
 const id = "T-0001:cleanup";
+
+test("the scheduler reads external queue changes and leaves migration and diagnostics to the CLI", async t => {
+  const f = fixture(t);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const pending = () => hasPendingMaintenance(f.store.location.directory);
+  assert.equal(await pending(), false);
+  writeFileSync(f.path, "[]");
+  assert.equal(await pending(), false);
+  maintenanceFailure(f.store, "cleanup", dirty(), "T-0001");
+  assert.equal(await pending(), false);
+  t.mock.timers.tick(15_000);
+  assert.equal(await pending(), true);
+  const owner = spawn(process.execPath, ["-e", "process.stdin.resume()"], { windowsHide: true, stdio: ["pipe", "ignore", "ignore"] });
+  const exit = once(owner, "exit");
+  t.after(async () => { owner.stdin.end(); await exit; });
+  assert.ok(claimMaintenance(f.store, id, owner.pid!));
+  assert.equal(await pending(), false);
+  owner.stdin.end();
+  await exit;
+  assert.equal(await pending(), true);
+  const [job] = f.read();
+  writeFileSync(f.path, JSON.stringify([{ ...job, owner: undefined, repairFingerprint: undefined, attempts: 2 }]));
+  assert.equal(await pending(), true);
+  assert.deepEqual(maintenanceQueue(f.store), []);
+  assert.equal(await pending(), false);
+  for (const invalid of ["[", "[{}]"]) {
+    writeFileSync(f.path, invalid);
+    assert.equal(await pending(), true);
+    assert.throws(() => maintenanceQueue(f.store), { code: "CORRUPT_STORAGE" });
+  }
+});
 
 test("old repeated dirty faults stay excluded after reopen, expiry and stale claims", t => {
   const f = fixture(t);

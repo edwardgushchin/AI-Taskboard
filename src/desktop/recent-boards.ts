@@ -1,4 +1,4 @@
-import { mkdirSync } from "node:fs";
+import { mkdirSync, statSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { readJson, writeJson } from "../cli/storage.ts";
@@ -25,9 +25,22 @@ function readHistory(file: string): string[] | undefined {
   }
 }
 
+export function availableRecentBoards(history: string[]): string[] {
+  const available: string[] = [];
+  for (const path of history) {
+    try {
+      if (statSync(path, { throwIfNoEntry: false })?.isDirectory()) available.push(path);
+    } catch {
+      // An inaccessible project can return when its volume is available again.
+    }
+    if (available.length === 10) break;
+  }
+  return available;
+}
+
 export function readRecentBoards(appData: string, userData: string): string[] | undefined {
   const history = readHistory(join(appData, "AI Taskboard", filename)) ?? readHistory(join(userData, filename));
-  return history?.slice(0, 10);
+  return history && availableRecentBoards(history);
 }
 
 export function readKnownRecentBoards(appData: string, userData: string): string[] {
@@ -41,12 +54,13 @@ export function rememberRecentBoard(appData: string, userData: string, path: str
   const directory = join(appData, "AI Taskboard");
   mkdirSync(directory, { recursive: true });
   const lock = new DatabaseSync(join(directory, ".recent-boards.sqlite"));
+  let history: string[];
   try {
     lock.exec("PRAGMA busy_timeout=1000; BEGIN IMMEDIATE");
-    const history = normalizeRecentBoards([path, ...readKnownRecentBoards(appData, userData)], Infinity);
+    history = normalizeRecentBoards([path, ...readKnownRecentBoards(appData, userData)], Infinity);
     writeJson(join(directory, filename), history);
-    return history.slice(0, 10);
   } finally {
     lock.close();
   }
+  return availableRecentBoards(history);
 }

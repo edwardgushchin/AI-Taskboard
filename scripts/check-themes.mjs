@@ -102,8 +102,7 @@ try {
   };
   window.setContentSize(1280, 800);
   window.center();
-  window.show();
-  window.focus();
+  window.webContents.focus();
   const initialWindow = window.id;
   const preferences = window.webContents.getLastWebPreferences();
   assert.equal(preferences.sandbox, true);

@@ -10,14 +10,20 @@ import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { electronCheck, localizationFixture } from "./electron-check.mjs";
+import { electronCheck, focusNativeClipboardWindow, localizationFixture, nativeClipboardCheck } from "./electron-check.mjs";
 
 const script = fileURLToPath(import.meta.url);
 const root = resolve(dirname(script), "..");
 const noticesCheck = process.argv.includes("--manager-notices");
 const phases = noticesCheck ? [[], ["--reopen-dialogue"]] : process.argv.includes("--artifact-links") ? [["--live-artifacts"], ["--reopen-artifacts"]] : [[]];
-const { scratch, artifacts, keepArtifacts } = await electronCheck(import.meta.url, "chat", 150_000, phases);
-const { app, BrowserWindow, nativeTheme, ipcMain } = await import("electron");
+const nativeClipboard = nativeClipboardCheck();
+const offscreen = !nativeClipboard && ["--manager-board-position", "--dialogue-parity", "--hex-colors-only"]
+  .some(flag => process.argv.includes(flag));
+if (nativeClipboard && !process.argv.includes("--hex-colors-only")) {
+  throw new Error("Native clipboard mode requires --hex-colors-only.");
+}
+const { scratch, artifacts, keepArtifacts } = await electronCheck(import.meta.url, "chat", 150_000, phases, { nativeClipboard });
+const { app, BrowserWindow, clipboard, nativeTheme, ipcMain } = await import("electron");
 const option = name => { const index = process.argv.indexOf(name); return index < 0 ? undefined : process.argv[index + 1]; };
 const profile = join(scratch, "profile");
 mkdirSync(profile, { recursive: true });
@@ -45,8 +51,6 @@ catch { console.log(JSON.stringify({ok:false,error:{code:'MARKDOWN_UNAVAILABLE',
 });
 let window;
 app.whenReady().then(async () => {
-  const hiddenRun = !["--manager-board-position", "--dialogue-parity", "--hex-colors-only"]
-    .some(flag => process.argv.includes(flag));
   const windowEvents = [];
   const observeWindow = win => {
     win.on("show", () => windowEvents.push("show"));
@@ -54,10 +58,16 @@ app.whenReady().then(async () => {
     assert.equal(win.isVisible(), false);
     assert.equal(win.isFocused(), false);
   };
-  if (hiddenRun) app.on("browser-window-created", (_event, win) => observeWindow(win));
+  if (!nativeClipboard) app.on("browser-window-created", (_event, win) => observeWindow(win));
   window = new BrowserWindow({
     width: 850, height: 960, show: false,
-    webPreferences: { preload: sourcePreload, sandbox: true, contextIsolation: true, backgroundThrottling: false },
+    webPreferences: {
+      preload: sourcePreload,
+      sandbox: true,
+      contextIsolation: true,
+      backgroundThrottling: false,
+      offscreen,
+    },
   });
   const smoke = new BrowserWindow({ show: false, webPreferences: { sandbox: true } });
   try {
@@ -115,7 +125,14 @@ app.whenReady().then(async () => {
   })`);
   const capture = async name => {
     await evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
-    writeFileSync(join(artifacts, name), (await window.webContents.capturePage()).toPNG());
+    let image;
+    try {
+      image = await window.webContents.capturePage();
+    } catch (cause) {
+      throw new Error("Cannot capture " + name, { cause });
+    }
+    assert.ok(!image.isEmpty(), "Screenshot must contain pixels: " + name);
+    writeFileSync(join(artifacts, name), image.toPNG());
   };
   const checkHiddenWindows = () => {
     assert.deepEqual(windowEvents, [], "hidden Electron checks never show or focus a native window");
@@ -124,7 +141,6 @@ app.whenReady().then(async () => {
     console.log("Electron " + process.versions.electron + ": no native window show or focus events");
   };
   if (process.argv.includes("--manager-board-position")) {
-    window.show();
     const settle = () => evaluate("new Promise(resolve => setTimeout(resolve, 120))");
     await evaluate(`
       const boardNames = ['Atlas', 'Orion'];
@@ -341,11 +357,11 @@ app.whenReady().then(async () => {
 
   if (process.argv.includes("--dialogue-parity")) {
     window.webContents.debugger.attach();
+    await window.webContents.debugger.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: true });
     await window.webContents.debugger.sendCommand("Emulation.setEmulatedMedia", {
       features: [{ name: "prefers-reduced-motion", value: "reduce" }],
     }).catch(() => {});
-    window.show();
-    window.focus();
+    window.webContents.focus();
     window.setContentSize(1600, 900);
     await evaluate(`
       const sampleAt = '2026-11-19T17:20:00.000Z';
@@ -474,11 +490,17 @@ app.whenReady().then(async () => {
         const { left, right, top, bottom } = button.getBoundingClientRect();
         return document.activeElement === button && left >= 0 && top >= 0 && right <= innerWidth && bottom <= innerHeight;
       })()`, target + " is reachable in 1000 × 700");
-      window.webContents.sendInputEvent({ type: "keyDown", keyCode: key });
-      if (key === "Enter") {
-        window.webContents.sendInputEvent({ type: "char", keyCode: key });
-      }
-      window.webContents.sendInputEvent({ type: "keyUp", keyCode: key });
+      const input = {
+        key: key === "Space" ? " " : "Enter",
+        code: key,
+        windowsVirtualKeyCode: key === "Space" ? 32 : 13,
+      };
+      await window.webContents.debugger.sendCommand("Input.dispatchKeyEvent", {
+        ...input,
+        type: "keyDown",
+        text: key === "Space" ? " " : "\r",
+      });
+      await window.webContents.debugger.sendCommand("Input.dispatchKeyEvent", { ...input, type: "keyUp" });
       await evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
     };
     await evaluate(`
@@ -513,11 +535,17 @@ app.whenReady().then(async () => {
     `);
     await check(`control(taskSide, 'send').disabled`, "empty card draft keeps send disabled");
     await press(selector("mic"), "Space");
-    await check(`document.activeElement === byId('task-chat-input') &&
-      !taskSide.querySelector('.chat-composer [role=status]').hidden &&
-      taskSide.querySelector('.chat-composer [role=status]').textContent === (api.isWindows
+    const dictation = await evaluate(`(() => {
+      const hint = taskSide.querySelector('.chat-composer > p.chat-status[role=status]');
+      return { active: document.activeElement.id, visible: !hint.hidden, text: hint.textContent };
+    })()`);
+    assert.deepEqual(dictation, {
+      active: "task-chat-input",
+      visible: true,
+      text: await evaluate(`api.isWindows
         ? t('ui.press_win_h_to_start_windows_voice_typing_39244c53')
-        : t('ui.start_system_dictation_while_this_field_is_focus_f77f00e3'))`, "microphone focuses the input and shows the platform dictation hint");
+        : t('ui.start_system_dictation_while_this_field_is_focus_f77f00e3')`),
+    }, "microphone focuses the input and shows the platform dictation hint");
     await press(selector("add"), "Enter");
     await check(`window.pickerClicks === 1 && taskSide.querySelector('.draft-attachments').textContent.includes('sample.txt') &&
       !control(taskSide, 'send').disabled`, "attachment alone enables sending");
@@ -577,9 +605,13 @@ app.whenReady().then(async () => {
     return;
   }
   if (process.argv.includes("--hex-colors-only")) {
-    const { clipboard } = await import("electron");
-    window.show();
-    window.focus();
+    window.webContents.focus();
+    if (nativeClipboard) {
+      await focusNativeClipboardWindow(window);
+    } else {
+      window.webContents.debugger.attach();
+      await window.webContents.debugger.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: true });
+    }
     const colors = ["#FFFFFF", "#0E0E11", "#131316", "#D0D273", "#9161D2", "#5dB08d"];
     const tick = "\x60";
     const sample = "Подойдёт " + colors[0] + "? Palette " + colors.slice(1).map(color => tick + color + tick).join(", ") +
@@ -612,8 +644,8 @@ app.whenReady().then(async () => {
         manager?.dispose();
         manager = draftComposer();
         body.replaceChildren(manager);
+        manager.querySelector('.draft-input textarea').click();
         if (!manager.hasAttribute('data-pinned')) manager.querySelector('.board-chat-pin').click();
-        manager.querySelector('.draft-input textarea').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
       };
       openManager();
       sheet.showModal();
@@ -706,21 +738,40 @@ app.whenReady().then(async () => {
         assert.equal(w, h);
       }
       for (const index of [0, 5]) {
-        const selected = await evaluate("getSelection().selectAllChildren(document.querySelectorAll('.task-work .chat-hex-color')[" + index + "]); getSelection().toString()");
-        await clipboard.clear();
-        window.webContents.copy();
-        assert.equal(selected, colors[index]);
-        for (let attempt = 0; attempt < 20 && !await clipboard.readText(); attempt++) {
-          await new Promise(resolve => setTimeout(resolve, 25));
+        await evaluate(`
+          getSelection().selectAllChildren(document.querySelectorAll('.task-work .chat-hex-color')[${index}]);
+          void 0;
+        `);
+        if (nativeClipboard) {
+          await clipboard.writeText("clipboard sentinel");
+          window.webContents.copy();
+          let copied = await clipboard.readText();
+          for (let attempt = 0; attempt < 20 && copied === "clipboard sentinel"; attempt++) {
+            await new Promise(resolve => setTimeout(resolve, 25));
+            copied = await clipboard.readText();
+          }
+          assert.equal(copied, colors[index]);
+          continue;
         }
-        assert.equal(await clipboard.readText(), colors[index]);
+        await evaluate(`
+          window.copySelection = new Promise(resolve => {
+            document.addEventListener('copy', event => {
+              event.preventDefault();
+              resolve(getSelection().toString());
+            }, { once: true });
+          });
+          void 0;
+        `);
+        window.webContents.copy();
+        const copied = await evaluate("Promise.race([copySelection, new Promise(resolve => setTimeout(resolve, 500))])");
+        assert.equal(copied, colors[index]);
       }
       await evaluate("getSelection().removeAllRanges()");
       if (width === (theme === "dark" ? 1000 : 400)) await capture("hex-colors-" + theme + ".png");
       report.push(theme + " " + width + "px: wrapping, six RGB fills and borders, intact links/code/hash, exact clipboard text.");
     }
     writeFileSync(join(artifacts, "hex-colors-check.txt"), report.join("\n") + "\n");
-    console.log("Chat HEX Chromium checks passed");
+    console.log(nativeClipboard ? "Chat HEX system clipboard checks passed" : "Chat HEX Chromium checks passed");
     return;
   }
   const dialogueFixture = noticesCheck ? join(scratch, "manager-notices") : option("--dialogue-history");
@@ -1948,16 +1999,27 @@ app.whenReady().then(async () => {
   `);
   await check(`restoredImages.querySelectorAll('.chat-run-images').length === viewedImages.length &&
     liveImages.querySelectorAll('.chat-run-images').length === viewedImages.length`, "reopening and live updates both retain every viewed image");
-  await evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
+  // Finish the initial lazy reads before counting reads caused by refreshing the live run.
+  await evaluate(`
+    const initialImageTiles = [...restoredImages.querySelectorAll('.chat-run-images .chat-attachment'),
+      ...liveImages.querySelectorAll('.chat-run-images .chat-attachment')];
+  `);
+  for (let index = 0; index < 2 * (images.length + 2); index++) {
+    await evaluate(`initialImageTiles[${index}].scrollIntoView({ block: 'nearest' })`);
+    await waitFor(`initialImageTiles[${index}].classList.contains('has-preview') ||
+      initialImageTiles[${index}].querySelector('span').textContent.startsWith(t('ui.image_unavailable_024abc1d'))`,
+      "initial rendered image " + index + " finishes loading");
+  }
   await evaluate(`
     const retainedImageTile = liveImages.querySelector('.chat-attachment');
     retainedImageTile.focus();
-    const readsBeforeUpdate = imageReads.length;
+    const readsBeforeUpdate = imageReads.slice();
     body.querySelector('.task-chat').updateRun(liveImageItems.map(item => ({ ...item })));
   `);
   await check(`liveImages.querySelector('.chat-attachment') === retainedImageTile`, "stream updates retain image tiles");
   await check(`document.activeElement === retainedImageTile`, "stream updates retain image keyboard focus");
-  await check(`imageReads.length === readsBeforeUpdate`, "stream updates do not repeat image reads");
+  await assert.deepEqual(await evaluate('imageReads'), await evaluate('readsBeforeUpdate'),
+    "stream updates do not repeat image reads");
 
   await evaluate(`
     window.markdownReads = [];
@@ -2922,26 +2984,29 @@ app.whenReady().then(async () => {
         var scrollManager = draftComposer(); body.replaceChildren(scrollManager);
         if (!scrollManager.hasAttribute('data-pinned')) scrollManager.querySelector('.board-chat-pin').click();
         scrollManager.revealPinned();
-        scrollManager.querySelector('.draft-input').click();
-        scrollManager.invalidateHistory();
-        new Promise((resolve, reject) => { let tries = 0; const poll = () => {
-          if (scrollManager.querySelectorAll('[data-chat-anchor]').length >= 30) resolve(true);
-          else if (++tries > 100) reject(new Error('History not ready: ' + JSON.stringify(scrollCalls) + ' / ' + scrollManager.textContent.slice(-500)));
-          else setTimeout(poll, 20);
-        }; poll(); });
-      `);
-      await evaluate(`
         var scrollLog = scrollManager.querySelector('.board-chat-log:not(.board-work)');
-        scrollLog.scrollTop = 40;
+      `);
+      await waitFor(`scrollLog.querySelectorAll('time').length === 30 &&
+        !scrollLog.querySelector('.board-chat-older').disabled`, "the recent dialogue page is ready");
+      await evaluate(`document.fonts.ready.then(() =>
+        new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))`);
+      await evaluate(`
+        scrollLog.scrollTop = 200;
+      `);
+      await evaluate(`new Promise(resolve => requestAnimationFrame(resolve))`);
+      await evaluate(`
         var anchor = [...scrollLog.querySelectorAll('[data-chat-anchor]')].find(row => row.getBoundingClientRect().top >= scrollLog.getBoundingClientRect().top);
         if (!anchor) throw new Error('No visible scroll anchor: ' + JSON.stringify({ rows: scrollLog.querySelectorAll('[data-chat-anchor]').length, height: scrollLog.clientHeight, text: scrollManager.textContent.slice(-1000) }));
         var anchorBefore = anchor.getBoundingClientRect().top - scrollLog.getBoundingClientRect().top;
         var heightBefore = scrollLog.scrollHeight;
         scrollLog.querySelector('.board-chat-older').click();
+      `);
+      await waitFor("scrollCalls.includes('scroll-older')", "the earlier dialogue page was requested");
+      await evaluate(`
         olderScroll.resolve({ ok: true, data: { turns: scrollRows('older-', 30), nextCursor: null } });
         void 0;
       `);
-      await waitFor("scrollCalls.includes('scroll-older') && scrollLog.querySelectorAll('time').length === 60",
+      await waitFor("scrollLog.querySelectorAll('time').length === 60",
         "prepending the earlier dialogue page renders all timestamped rows");
       const result = await evaluate(`({ before: anchorBefore, after: anchor.getBoundingClientRect().top - scrollLog.getBoundingClientRect().top,
         heightBefore, heightAfter: scrollLog.scrollHeight, clientHeight: scrollLog.clientHeight,

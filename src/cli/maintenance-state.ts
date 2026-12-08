@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import { createHash } from "node:crypto";
+import { lstat, readFile } from "node:fs/promises";
 import { directory, exists, readJson, withRuntimeLock, writeJson } from "./storage.ts";
 import type { BoardStore } from "./storage.ts";
 import { TaskboardError } from "./model.ts";
@@ -34,24 +35,46 @@ function repairAvailable(job: MaintenanceJob): boolean {
   return (job.repairAttempts ?? 0) < limit;
 }
 
+function validateJobs(jobs: unknown): asserts jobs is MaintenanceJob[] {
+  if (!Array.isArray(jobs) || jobs.some(job => !job ||
+      job.id !== (job.task ?? "project") + ":" + job.operation ||
+      !/^(?:T-[0-9]{4,}|project):(cleanup|migration|attachments)$/.test(job.id) ||
+      !["cleanup", "migration", "attachments"].includes(job.operation) ||
+      !Number.isSafeInteger(job.attempts) || job.attempts < 1 ||
+      !Number.isFinite(job.retryAt) || job.retryAt < 0 || !job.error ||
+      typeof job.error.code !== "string" || typeof job.error.message !== "string" ||
+      (job.repairAttempts !== undefined && (!Number.isSafeInteger(job.repairAttempts) || job.repairAttempts < 0)) ||
+      [job.repairFingerprint, job.claimedFingerprint].some(value => value !== undefined &&
+        (typeof value !== "string" || !/^[a-f0-9]{64}$/.test(value))))) {
+    throw new TaskboardError("CORRUPT_STORAGE", "Invalid maintenance queue.");
+  }
+}
+
+function runnable(job: MaintenanceJob): boolean {
+  return repairAvailable(job) && job.retryAt <= Date.now() && !alive(job.owner);
+}
+
+export async function hasPendingMaintenance(root: string): Promise<boolean> {
+  const path = join(root, "maintenance.json");
+  try {
+    if (!(await lstat(root)).isDirectory() || !(await lstat(path)).isFile()) return true;
+    const jobs: unknown = JSON.parse(await readFile(path, "utf8"));
+    validateJobs(jobs);
+    // The CLI migrates legacy entries and rechecks due jobs under the runtime lock.
+    return jobs.some(job => job.repairFingerprint === undefined || runnable(job));
+  } catch (error) {
+    // Let the CLI supply the storage diagnostic for an unreadable or invalid queue.
+    return (error as NodeJS.ErrnoException).code !== "ENOENT";
+  }
+}
+
 function transaction<T>(store: BoardStore, update: (jobs: MaintenanceJob[]) => T): T {
   const root = store.location.directory;
   directory(root);
   return withRuntimeLock(root, () => {
     const path = join(root, "maintenance.json");
     const jobs = exists(path) ? readJson(path) : [];
-    if (!Array.isArray(jobs) || jobs.some(job => !job ||
-        job.id !== (job.task ?? "project") + ":" + job.operation ||
-        !/^(?:T-[0-9]{4,}|project):(cleanup|migration|attachments)$/.test(job.id) ||
-        !["cleanup", "migration", "attachments"].includes(job.operation) ||
-        !Number.isSafeInteger(job.attempts) || job.attempts < 1 ||
-        !Number.isFinite(job.retryAt) || job.retryAt < 0 || !job.error ||
-        typeof job.error.code !== "string" || typeof job.error.message !== "string" ||
-        (job.repairAttempts !== undefined && (!Number.isSafeInteger(job.repairAttempts) || job.repairAttempts < 0)) ||
-        [job.repairFingerprint, job.claimedFingerprint].some(value => value !== undefined &&
-          (typeof value !== "string" || !/^[a-f0-9]{64}$/.test(value))))) {
-      throw new TaskboardError("CORRUPT_STORAGE", "Invalid maintenance queue.");
-    }
+    validateJobs(jobs);
     const before = JSON.stringify(jobs);
     for (const job of jobs) {
       if (job.repairFingerprint !== undefined) {
@@ -121,7 +144,7 @@ export function maintenanceSuccess(store: BoardStore, operation: MaintenanceJob[
 }
 
 export function maintenanceQueue(store: BoardStore) {
-  return transaction(store, jobs => jobs.filter(job => repairAvailable(job) && !alive(job.owner) && job.retryAt <= Date.now()));
+  return transaction(store, jobs => jobs.filter(runnable));
 }
 
 export function claimMaintenance(store: BoardStore, id: string, owner: number) {

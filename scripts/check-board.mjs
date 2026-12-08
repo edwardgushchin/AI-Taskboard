@@ -11,19 +11,33 @@ const script = fileURLToPath(import.meta.url);
 const root = resolve(dirname(script), "..");
 const require = createRequire(import.meta.url);
 const cardSpacingOnly = process.argv.includes("--card-spacing");
+const multiBoardCheck = process.argv.includes("--multi-board-responsiveness");
 const { scratch, artifacts, keepArtifacts } = await electronCheck(import.meta.url, "board",
-  process.argv.includes("--settings-only") ? 300_000 : 180_000);
+  multiBoardCheck || process.argv.includes("--settings-only") ? 300_000 : 180_000);
+if (multiBoardCheck) {
+  const { checkMultiBoardResponsiveness } = await import("./check-multi-board-responsiveness.mjs");
+  void checkMultiBoardResponsiveness({ scratch, artifacts }).then(() => process.exit(0), error => {
+    console.error(error);
+    process.exit(1);
+  });
+}
 const { app, BrowserWindow, nativeTheme } = await import("electron");
-const profile = join(scratch, "profile");
-mkdirSync(profile);
-app.setPath("userData", profile);
-app.disableHardwareAcceleration();
+if (!multiBoardCheck) {
+  const profile = join(scratch, "profile");
+  mkdirSync(profile);
+  app.setPath("userData", profile);
+  if (process.platform === "win32") {
+    // Chromium's background process priority can delay the hidden fixture's first navigation on Windows.
+    app.commandLine.appendSwitch("disable-renderer-backgrounding");
+  }
+  app.disableHardwareAcceleration();
+}
 const read = name => readFileSync(join(root, "src", "desktop", name), "utf8");
 let window;
 let checks = 0;
-app.whenReady().then(async () => {
+if (!multiBoardCheck) app.whenReady().then(async () => {
   window = new BrowserWindow({ width: 1380, height: 900, show: false,
-    webPreferences: { sandbox: true, contextIsolation: true, backgroundThrottling: false } });
+    webPreferences: { sandbox: true, contextIsolation: true, backgroundThrottling: false, offscreen: true } });
   window.webContents.on("console-message", event => { if (event.level === "error") console.error(event.message); });
   const html = read("index.html").replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, "")
     .replace(/<link\b[^>]*>/g, "").replace(/<meta http-equiv="Content-Security-Policy"[^>]*>/, "");
@@ -121,6 +135,87 @@ app.whenReady().then(async () => {
     window.pushBoard({ russian: true, restoring: true });
     void 0;
   `);
+  if (process.argv.includes("--task-card-busy")) {
+    const { checkTaskCardBusy } = await import("./check-task-card-busy.mjs");
+    await checkTaskCardBusy({ window, evaluate, check, capture, scratch, artifacts, keepArtifacts, root });
+    console.log(`Hidden task card busy checks passed: ${checks}`);
+    return;
+  }
+  if (process.argv.includes("--tag-merge-only")) {
+    await evaluate(`
+      fixture.board.tags.push({ name: 'Интерфейс', color: '#217D79' });
+      fixture.board.tasks[1].tags.push('Интерфейс');
+      fixture.board.archived.push(task('T-0101', 'Архивная карточка', { tags: ['UI'], status: 'cancelled' }));
+      let mergeWrites = 0;
+      let lastPreview;
+      api.chatModels = async () => ({
+        ok: true,
+        data: [{ id: 'fixture-model', name: 'Fixture model', effort: 'low', efforts: ['low'] }],
+      });
+      api.command = async (action, _id, input) => {
+        if (action === 'tag-merge-preview') {
+          lastPreview = input;
+          return { ok: true, data: { count: 2, token: 'fixture-merge-token' } };
+        }
+        if (action !== 'tag-merge' || input.token !== 'fixture-merge-token') {
+          throw Error('Unexpected merge command ' + action);
+        }
+        mergeWrites++;
+        for (const card of [...fixture.board.tasks, ...fixture.board.archived]) {
+          card.tags = [...new Set(card.tags.map(tag => tag === input.source ? input.target : tag))];
+        }
+        fixture.board.tags = fixture.board.tags.filter(tag => tag.name !== input.source);
+        push();
+        return { ok: true, data: { count: 2 } };
+      };
+      const mergeForm = () => body.querySelector('.tag-merge');
+      const confirmation = () => mergeForm()?.querySelector('.tag-merge-confirmation');
+      const selectPair = (source, target) => {
+        const [from, to] = mergeForm().querySelectorAll('select');
+        from.value = source;
+        to.value = target;
+        to.dispatchEvent(new Event('change'));
+      };
+      push();
+      boardSettings();
+      void 0;
+    `);
+    await check(`mergeForm().querySelector('button[type=submit]').disabled`, "Choose both tags before previewing");
+    await evaluate(`selectPair('UI', 'UI'); void 0`);
+    await check(`mergeForm().querySelector('button[type=submit]').disabled`, "The same tag cannot be merged into itself");
+    await evaluate(`selectPair('UI', 'Интерфейс'); void 0`);
+    for (const [width, height] of [[1380, 900], [720, 540]]) {
+      window.setContentSize(width, height);
+      await evaluate(`mergeForm().requestSubmit(); waitFor(() => !confirmation().hidden)`);
+      await evaluate(`confirmation().scrollIntoView({ block: 'center' }); settle()`);
+      await check(`(() => {
+        const rect = mergeForm().getBoundingClientRect();
+        return innerWidth === ${width} && innerHeight === ${height} && rect.left >= 0 &&
+          rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight &&
+          confirmation().querySelector('[role=status]').textContent === 'Будет изменено карточек: 2' &&
+          lastPreview.source === 'UI' && lastPreview.target === 'Интерфейс' && mergeWrites === 0;
+      })()`, "Both choices and the pre-confirmation count fit at " + width + " × " + height);
+      if (keepArtifacts) await capture("tag-merge-" + width + ".png");
+      await evaluate(`confirmation().querySelector('button').click(); settle()`);
+      await check(`confirmation().hidden && mergeWrites === 0 && fixture.board.tags.length === 2 &&
+        fixture.board.tasks[1].tags.join('|') === 'UI|Интерфейс' &&
+        fixture.board.archived[0].tags[0] === 'UI'`, "Cancelling preserves the catalog and assignments");
+    }
+    await evaluate(`
+      mergeForm().requestSubmit();
+      waitFor(() => !confirmation().hidden).then(() => {
+        confirmation().querySelectorAll('button')[1].click();
+        return waitFor(() => !mergeForm());
+      });
+    `);
+    await check(`mergeWrites === 1 && fixture.board.tags[0].color === '#217D79' &&
+      findCard('T-0002').querySelectorAll('.tag').length === 1 &&
+      findCard('T-0002').querySelector('.tag').textContent === 'Интерфейс'`,
+      "Confirmation leaves the target badge and color on the refreshed board");
+    assert.equal(window.isVisible(), false);
+    console.log("Hidden tag merge Chromium checks passed: " + checks);
+    return;
+  }
   if (process.argv.includes("--review-loading-only")) {
     assert.equal(window.isVisible(), false);
     await evaluate(`
@@ -152,6 +247,58 @@ app.whenReady().then(async () => {
     await check(`!!body.querySelector('form button[type=submit]')`, "Retry produces the normal acceptance form");
     assert.equal(window.isVisible(), false);
     console.log("Hidden review loading Chromium checks passed: " + checks);
+    return;
+  }
+  if (process.argv.includes("--review-stage-pause")) {
+    window.setContentSize(1380, 900);
+    await evaluate(`
+      const pausedId = 'T-0416';
+      const stageTitle = 'Проверить фильтр диалога';
+      const retryCalls = [];
+      const reviewCard = task(pausedId, 'Скрыть вопросы менеджеру в «Диалоге»', {
+        status: 'review',
+        revision: 29,
+        reviewTargetHead: 'a'.repeat(40),
+        reviewStagePause: {
+          targetHead: 'a'.repeat(40),
+          missingStages: [{ key: 'review-dialog-filter', title: stageTitle }],
+        },
+      });
+      fixture.board.settings.reviewMode = 'reviewer';
+      fixture.board.tasks = [reviewCard];
+      api.command = async (action, id) => {
+        if (action === 'show' && id === pausedId) return { ok: true, data: structuredClone(reviewCard) };
+        throw Error('Unexpected command ' + action);
+      };
+      api.retryReview = async id => {
+        retryCalls.push(id);
+        fixture.reviewingTasks = { [id]: 'reviewer' };
+        push();
+      };
+      const pauseStatus = () => findCard(pausedId)?.querySelector('.task-run-status');
+      const retryButton = () => byId('task-agent-run')?.querySelector('button');
+      const showsPause = () => lane('review').contains(findCard(pausedId)) &&
+        pauseStatus().textContent.includes(t('ui.review_waiting_for_stages', { stages: stageTitle })) &&
+        !pauseStatus().hidden;
+      push();
+      settle();
+    `);
+    assert.equal(window.isVisible(), false);
+    await check(`innerWidth === 1380 && innerHeight === 900 && showsPause()`, "The review lane shows the missing-stage title");
+    if (keepArtifacts) await capture("review-stage-pause.png");
+    for (const head of ["b", "c"]) {
+      await evaluate(`reviewCard.reviewTargetHead = ${JSON.stringify(head.repeat(40))}; push(); settle()`);
+      await check(`showsPause() && retryCalls.length === 0`, "A target-only refresh leaves the card paused");
+    }
+    if (keepArtifacts) await capture("review-stage-pause-after-head.png");
+    await evaluate(`findCard(pausedId).click(); waitFor(() => sheet.open && taskInSheet?.id === pausedId)`);
+    await check(`retryButton()?.textContent === t('ui.retry_review')`, "The open card offers an explicit retry");
+    await evaluate(`retryButton().click(); settle()`);
+    await check(`retryCalls.length === 1 && retryCalls[0] === pausedId && sheet.open &&
+      pauseStatus().querySelector('.agent-spinner')?.getAttribute('aria-label') === t('ui.reviewer_is_reviewing_d6afb5da')`,
+    "Explicit retry calls the board once and displays the active reviewer");
+    assert.equal(window.isVisible(), false);
+    console.log("Hidden review stage pause Chromium checks passed: " + checks);
     return;
   }
   if (process.argv.includes("--card-movement-only")) {
@@ -292,8 +439,6 @@ app.whenReady().then(async () => {
         }
       }
     }
-    window.show();
-    window.focus();
     window.webContents.focus();
     window.webContents.sendInputEvent({ type: "keyDown", keyCode: "Tab" });
     window.webContents.sendInputEvent({ type: "keyUp", keyCode: "Tab" });
@@ -625,18 +770,57 @@ app.whenReady().then(async () => {
         }
       }
     }
-    await evaluate(`fixture.russian = true; fixture.quotaWait = {}; push(); void 0`);
-    await check(`Boolean(findCard('T-0096').querySelector('.task-queue-indicator'))`,
-      'account quota keeps the existing queue status');
-    await evaluate(`delete fixture.quotaWait; fixture.budgetPausedTasks = ['T-0096']; push(); void 0`);
-    await check(`!findCard('T-0096').querySelector('.task-queue-indicator') &&
-      findCard('T-0096').querySelector('.task-run-status').textContent === 'Ждёт продолжения'`,
-    'confirmed budget interruption shows a continuation label');
+    await evaluate(`
+      fixture.russian = true;
+      push();
+      const runIconSize = selector => {
+        const icon = findCard('T-0096').querySelector(selector);
+        return [icon.offsetWidth, icon.offsetHeight, getComputedStyle(icon).fontSize].join('/');
+      };
+      const queueIconSize = runIconSize('.task-queue-indicator');
+    `);
+    for (const [key, limit] of [
+      ['quotaWait', {}], ['commonBudget', { reason: 'exhausted' }], ['dailyBudget', { reason: 'exhausted' }],
+    ]) {
+      await evaluate(`fixture.${key} = ${JSON.stringify(limit)}; push(); void 0`);
+      await check(`(() => {
+        const card = findCard('T-0096');
+        const pause = card.querySelector('.task-card-footer .task-budget-pause');
+        return pause?.title === t('task_chat.waiting_for_limit') &&
+          pause.getAttribute('aria-label') === pause.title && !card.querySelector('.task-queue-indicator') &&
+          runIconSize('.task-budget-pause') === queueIconSize;
+      })()`, key + ' replaces an existing queue icon with a same-size pause');
+      await evaluate(`delete fixture.${key}; push(); void 0`);
+      await check(`Boolean(findCard('T-0096').querySelector('.task-queue-indicator'))`,
+        key + ' clearing restores the queue icon');
+    }
+    await evaluate(`fixture.waitingTasks = []; fixture.waitingReviewTasks = ['T-0096'];
+      fixture.commonBudget = { reason: 'exhausted' }; push(); void 0`);
+    await check(`Boolean(findCard('T-0096').querySelector('.task-budget-pause'))`,
+      'the reviewer queue also pauses at the shared limit');
+    await evaluate(`fixture.reviewingTasks = { 'T-0096': 'reviewer' }; push(); void 0`);
+    await check(`Boolean(findCard('T-0096').querySelector('.agent-spinner'))`,
+      'a still-running review keeps its activity icon during limit exhaustion');
+    await evaluate(`delete fixture.commonBudget; delete fixture.reviewingTasks;
+      delete fixture.waitingReviewTasks; fixture.waitingTasks = ['T-0096']; push(); void 0`);
+    await evaluate(`fixture.budgetPausedTasks = ['T-0096']; push(); void 0`);
+    await check(`(() => {
+      const card = findCard('T-0096');
+      const footer = card.querySelector('.task-card-footer');
+      const status = footer?.querySelector('.task-run-status');
+      const pause = status?.querySelector('.codicon-debug-pause');
+      return Boolean(pause) && !status.hidden && !status.textContent &&
+        pause.title === 'Ждёт продолжения' && pause.getAttribute('aria-label') === pause.title &&
+        !card.querySelector('.task-queue-indicator') &&
+        Math.abs(footer.getBoundingClientRect().right - status.getBoundingClientRect().right) <= 1 &&
+        Math.abs(footer.getBoundingClientRect().bottom - status.getBoundingClientRect().bottom) <= 1;
+    })()`, 'confirmed budget interruption shows an accessible pause icon at the bottom right');
     await evaluate(`fixture.budgetPausedTasks = []; fixture.waitingTasks = []; push(); void 0`);
-    await check(`!findCard('T-0096').querySelector('.task-queue-indicator') &&
+    await check(`!findCard('T-0096').querySelector('.task-queue-indicator, .task-budget-pause') &&
       findCard('T-0096').querySelector('.task-run-status').textContent === 'Запуск с доски не активен'`,
     'dequeue replaces the indicator with inactive status');
     await evaluate(`fixture.waitingTasks = ['T-0096']; fixture.runningTasks = ['T-0096']; push(); void 0`);
+    await check(`runIconSize('.agent-spinner') === queueIconSize`, 'the running icon has the same size as queue and pause');
     for (const width of [320, 136]) {
       await evaluate(`findCard('T-0096').style.width = '${width}px'; void 0`);
       await check(`(() => {

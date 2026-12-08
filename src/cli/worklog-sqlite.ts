@@ -1,18 +1,17 @@
-import { createHash, randomUUID } from "node:crypto";
-import { closeSync, fsyncSync, lstatSync, mkdtempSync, openSync, readdirSync, renameSync, rmSync } from "node:fs";
-import { open, readFile } from "node:fs/promises";
+import { createHash, randomUUID, type Hash } from "node:crypto";
+import { closeSync, createReadStream, createWriteStream, fsyncSync, lstatSync, mkdtempSync, openSync, readdirSync, renameSync, rmSync } from "node:fs";
+import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { promisify } from "node:util";
-import { gzip, gunzip, gunzipSync } from "node:zlib";
+import { Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { createGzip, createGunzip, gunzipSync } from "node:zlib";
 import { TaskboardError } from "./model.ts";
 import { directory, exists, readBinary, removeFile, withLock, writeAtomic } from "./storage.ts";
 
 export type WorklogBlock = { id: string; day: string; text: string };
 const monthPattern = /^\d{4}-(?:0[1-9]|1[0-2])$/;
-const zip = promisify(gzip);
-const unzip = promisify(gunzip);
 export const worklogHash = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 export const worklogMonth = (date = new Date()) => new Intl.DateTimeFormat("sv-SE", {
   year: "numeric", month: "2-digit",
@@ -83,11 +82,31 @@ function verifyIntegrity(db: DatabaseSync, schema: "main" | "journal" = "main") 
   }
 }
 
-function verifyImage(bytes: Buffer) {
-  withImage(bytes, db => {
+function hashStream(hash: Hash) {
+  return new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      hash.update(chunk);
+      callback(null, chunk);
+    },
+  });
+}
+
+async function verifyArchive(archive: string, restored: string, expected: string) {
+  const hash = createHash("sha256");
+  try {
+    await pipeline(
+      createReadStream(archive),
+      createGunzip(),
+      hashStream(hash),
+      createWriteStream(restored, { flags: "wx" }),
+    );
+    if (hash.digest("hex") !== expected) throw new Error("Worklog archive verification failed.");
+    using db = new DatabaseSync(restored, { readOnly: true });
     verifyIntegrity(db);
     db.prepare("SELECT id, day, text FROM blocks LIMIT 0").all();
-  });
+  } finally {
+    removeFile(restored);
+  }
 }
 
 function catalog(root: string) {
@@ -149,11 +168,14 @@ class RestoreWorklogMonth extends Error {
 }
 
 type PreparedMonth = { month: string; path: string; version: string };
+export type LegacyWorklogShift = { id: string; legacy: WorklogBlock };
 type WorklogInsertOptions = {
   replay?: boolean;
   supersedes?: readonly string[];
   verifyIntegrity?: boolean;
   allowCheckoutLineEndings?: boolean;
+  legacyShifts?: readonly LegacyWorklogShift[];
+  legacyBoundary?: { id: string; backup: string };
 };
 
 function normalizeWorklogLineEndings(text: string) {
@@ -186,6 +208,10 @@ function insertWorklogBlocks(root: string, incoming: WorklogBlock[], options: Wo
   const { live, archive } = paths(root, month);
   using db = catalog(root);
   const find = db.prepare("SELECT month, digest, exact_digest FROM identities WHERE id = ?");
+  const boundary = options.legacyBoundary;
+  const recoveredBoundary = Boolean(boundary && !find.get(boundary.id) &&
+    db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'recovered_boundaries'").get() &&
+    db.prepare("SELECT 1 FROM recovered_boundaries WHERE backup = ? AND id = ?").get(boundary.backup, boundary.id));
   const blocks = incoming.map(block => {
     if (!options.allowCheckoutLineEndings || !block.id.startsWith("session-") ||
         block.id !== worklogEmptySessionId(block.text) || find.get(block.id)) return block;
@@ -198,11 +224,20 @@ function insertWorklogBlocks(root: string, incoming: WorklogBlock[], options: Wo
     return block;
   });
   const missing: WorklogBlock[] = [];
+  const shifts = new Map<string, LegacyWorklogShift>();
+  for (const shift of options.legacyShifts ?? []) {
+    const { legacy } = shift;
+    const saved = find.get(legacy.id);
+    if (!saved || saved.month !== month) continue;
+    const lf = normalizeWorklogLineEndings(legacy.text);
+    if ([legacy.text, lf, lf.replaceAll("\n", "\r\n")].some(text =>
+      saved.exact_digest === worklogHash(legacy.day + "\0" + text))) shifts.set(legacy.id, shift);
+  }
   const alternateDigests = new Map<string, unknown>();
   let previousMonth = month;
   for (const block of blocks) {
     const previous = find.get(block.id);
-    if (!previous) {
+    if (!previous || shifts.has(block.id)) {
       missing.push(block);
       continue;
     }
@@ -235,7 +270,7 @@ function insertWorklogBlocks(root: string, incoming: WorklogBlock[], options: Wo
     throw new WorklogConflict(blocks.find(block => find.get(block.id))!.id);
   }
   const destination = paths(root, previousMonth);
-  if (!missing.length) {
+  if (!missing.length && !shifts.size) {
     const path = version(destination.live) ? destination.live : destination.archive;
     if (!options.replay) {
       const verify = (image: DatabaseSync) => {
@@ -258,7 +293,7 @@ function insertWorklogBlocks(root: string, incoming: WorklogBlock[], options: Wo
         verify(image);
       }
     }
-    return { path, added: 0 };
+    return { path, added: 0, recoveredBoundary };
   }
   for (const id of options.supersedes ?? []) {
     if (blocks.some(block => block.id === id) || !find.get(id)) {
@@ -284,12 +319,36 @@ function insertWorklogBlocks(root: string, incoming: WorklogBlock[], options: Wo
     CREATE INDEX IF NOT EXISTS journal.blocks_day ON blocks (day, sequence);
     BEGIN IMMEDIATE;
   `);
-  const insert = db.prepare("INSERT INTO journal.blocks (id, day, text) VALUES (?, ?, ?)");
+  const insert = db.prepare("INSERT INTO journal.blocks (sequence, id, day, text) VALUES (?, ?, ?, ?)");
   const register = db.prepare("INSERT INTO identities (id, month, digest, exact_digest) VALUES (?, ?, ?, ?)");
-  const stored = db.prepare("SELECT day, text FROM journal.blocks WHERE id = ?");
+  const stored = db.prepare("SELECT sequence, day, text FROM journal.blocks WHERE id = ?");
+  const sequences = new Map<string, number | bigint>();
+  if (shifts.size) {
+    const remove = db.prepare("DELETE FROM journal.blocks WHERE id = ?");
+    const unregister = db.prepare("DELETE FROM identities WHERE id = ?");
+    stored.setReadBigInts(true);
+    for (const { id, legacy } of shifts.values()) {
+      const old = stored.get(legacy.id);
+      if (!old || old.day !== legacy.day || typeof old.text !== "string" || typeof old.sequence !== "bigint" ||
+          !sameWorklogMigrationText(old.text, legacy.text) ||
+          find.get(legacy.id)?.exact_digest !== worklogHash(legacy.day + "\0" + old.text)) {
+        throw new WorklogVerificationError(legacy.id);
+      }
+      sequences.set(id, old.sequence);
+      remove.run(legacy.id);
+      unregister.run(legacy.id);
+    }
+    // Insert into the original positions before allocating any new sequences.
+    missing.sort((left, right) => Number(sequences.has(right.id)) - Number(sequences.has(left.id)));
+  }
   for (const block of missing) {
-    insert.run(block.id, block.day, block.text);
+    insert.run(sequences.get(block.id) ?? null, block.id, block.day, block.text);
     register.run(block.id, month, identityDigest(block.text), worklogHash(block.day + "\0" + block.text));
+  }
+  const confirmedBoundary = boundary && shifts.has(boundary.id);
+  if (confirmedBoundary) {
+    db.exec("CREATE TABLE IF NOT EXISTS recovered_boundaries (backup TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (backup, id)) STRICT");
+    db.prepare("INSERT OR IGNORE INTO recovered_boundaries (backup, id) VALUES (?, ?)").run(boundary.backup, boundary.id);
   }
   if (!options.replay) {
     for (const block of blocks) {
@@ -298,7 +357,7 @@ function insertWorklogBlocks(root: string, incoming: WorklogBlock[], options: Wo
   }
   if (options.verifyIntegrity) verifyIntegrity(db, "journal");
   db.exec("COMMIT");
-  return { path: live, added: missing.length };
+  return { path: live, added: missing.length, recoveredBoundary: recoveredBoundary || Boolean(confirmedBoundary) };
 }
 
 export function writeWorklogBlocks(root: string, blocks: WorklogBlock[], options: WorklogInsertOptions = {}) {
@@ -395,7 +454,7 @@ export async function archiveWorklog(root: string, currentMonth = worklogMonth()
 
 async function archiveClosedMonths(root: string, currentMonth: string) {
   for (const name of readdirSync(root)) {
-    if (/^\.\d{4}-\d{2}\.sqlite\.gz\.[0-9a-f-]{36}\.tmp$/.test(name)) {
+    if (/^\.\d{4}-\d{2}\.sqlite\.gz\.[0-9a-f-]{36}\.tmp(?:\.sqlite)?$/.test(name)) {
       const abandoned = join(root, name);
       if (version(abandoned)) removeFile(abandoned);
     }
@@ -414,23 +473,25 @@ async function archiveClosedMonths(root: string, currentMonth: string) {
       removeFile(live);
     });
     if (!prior) continue;
-    let bytes: Buffer;
-    try {
-      bytes = await readFile(live);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-      throw error;
-    }
-    if (prior !== version(live)) continue;
-    const packed = await zip(bytes);
-    const restored = await unzip(packed);
-    if (!bytes.equals(restored)) throw new Error("Worklog archive verification failed.");
-    verifyImage(restored);
     const temporary = join(root, "." + month + ".sqlite.gz." + randomUUID() + ".tmp");
-    const file = await open(temporary, "wx");
+    const restored = temporary + ".sqlite";
     try {
+      const hash = createHash("sha256");
       try {
-        await file.writeFile(packed);
+        await pipeline(
+          createReadStream(live),
+          hashStream(hash),
+          createGzip(),
+          createWriteStream(temporary, { flags: "wx" }),
+        );
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT" && !version(live)) continue;
+        throw error;
+      }
+      if (prior !== version(live)) continue;
+      await verifyArchive(temporary, restored, hash.digest("hex"));
+      const file = await open(temporary, "r+");
+      try {
         await file.sync();
       } finally {
         await file.close();
