@@ -28,6 +28,7 @@ export type RolloutEvidence = { path: string; stamp: string | undefined };
 
 export class InterruptedCodexTurn extends Error {}
 export const queuedRequestMissing = "The queued request was not found in the Codex turn history.";
+export const lastTurnUnconfirmed = "Codex has not confirmed the last turn's completion.";
 
 function latestExecutorTurns(request: Request, threadId: string, itemsView: "notLoaded" | "full") {
   return request<TurnPage>("thread/turns/list", {
@@ -108,7 +109,7 @@ export async function findQueuedTurn(request: Request,
   }
 }
 
-async function rolloutStartedTurn(path: string, reference: TurnReference, signal: AbortSignal) {
+async function rolloutStartedTurn(path: string, reference: { threadId: string; turnId: string }, signal: AbortSignal) {
   const input = createReadStream(path, { encoding: "utf8", signal });
   const lines = createInterface({ input, crlfDelay: Infinity });
   let sessionVerified = false;
@@ -144,28 +145,40 @@ export async function confirmExecutorTurn(request: Request, reference: TurnRefer
   if (path && isAbsolute(path)) observeRollout({ path, stamp: rolloutStamp(path) });
   const terminal = (turn: SavedTurn | undefined) => turn && Number.isFinite(turn.completedAt) &&
     ["completed", "failed", "interrupted"].includes(turn.status);
+  const interruptedWithoutCompletion = (turn: SavedTurn | undefined) =>
+    turn?.status === "interrupted" && turn.completedAt === null;
   if (!("clientId" in reference)) {
     const previous = await latestExecutorTurn(request, threadId, "notLoaded").catch(error => {
       if (unloadedCodexThread(error, threadId)) return "unloaded" as const;
       throw error;
     });
-    if (previous !== "unloaded" && !terminal(previous)) {
-      throw new Error("Codex has not confirmed the last turn's completion.");
+    const canRecoverCrash = allowCrashRecovery && (previous === "unloaded" || interruptedWithoutCompletion(previous));
+    if (previous !== "unloaded" && !terminal(previous) && !canRecoverCrash) {
+      throw new Error(lastTurnUnconfirmed);
     }
-    const { thread } = await request<{ thread: { id: string; status?: { type: string } } }>(
+    const { thread } = await request<{ thread: { id: string; path?: string | null; status?: { type: string } } }>(
       "thread/resume", { threadId, excludeTurns: true, permissions: ":read-only" });
     if (thread.id !== threadId || thread.status?.type !== "idle") {
       throw new Error("Codex did not confirm that the saved chat is idle.");
     }
     const current = await latestExecutorTurn(request, threadId, "notLoaded");
-    if (!terminal(current) || (previous !== "unloaded" && current?.id !== previous?.id)) {
-      throw new Error("Codex has not confirmed the last turn's completion.");
+    if (previous === "unloaded" || current?.id === previous?.id) {
+      if (terminal(current)) return "terminal";
+      // Older queue entries have only the thread. Match its newest turn to the
+      // local rollout while holding Codex's writer lock.
+      if (canRecoverCrash && current?.id && interruptedWithoutCompletion(current) && thread.path && isAbsolute(thread.path)) {
+        observeRollout({ path: thread.path, stamp: rolloutStamp(thread.path) });
+        const confirmed = await latestExecutorTurn(request, threadId, "full");
+        if (confirmed?.id === current.id && confirmed.itemsView === "full" && Array.isArray(confirmed.items) &&
+            interruptedWithoutCompletion(confirmed) &&
+            await rolloutStartedTurn(thread.path, { threadId, turnId: current.id }, signal)) return "crashed";
+      }
     }
-    return "terminal";
+    throw new Error(lastTurnUnconfirmed);
   }
   const isCrash = (turn: SavedTurn | undefined): turn is SavedTurn => Boolean(turn?.id &&
-    turn.itemsView === "full" && Array.isArray(turn.items) && turn.status === "interrupted" &&
-    turn.completedAt === null && matchesQueuedRequest(turn, reference));
+    turn.itemsView === "full" && Array.isArray(turn.items) && interruptedWithoutCompletion(turn) &&
+    matchesQueuedRequest(turn, reference));
   const firstPage = allowCrashRecovery && path && isAbsolute(path) ? await latestExecutorTurns(request, threadId, "full") : undefined;
   const latest = firstPage?.data[0];
   if (path && isCrash(latest) && await rolloutStartedTurn(path, { ...reference, turnId: latest.id }, signal)) {

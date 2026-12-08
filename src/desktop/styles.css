@@ -778,13 +778,14 @@ select:hover:not(:disabled) {
 }
 .task-done { width: 13px; height: 13px; font-size: 13px; color: var(--green); }
 .task-locked { width: 11px; height: 11px; font-size: 11px; color: var(--warn); }
-.task-queue-indicator, .agent-spinner { color: var(--blue); }
+.task-queue-indicator, .task-budget-pause, .agent-spinner { color: var(--blue); }
+.task-card-footer :is(.task-queue-indicator, .task-budget-pause, .agent-spinner) {
+  width: 12px; height: 12px; font-size: 12px; line-height: 12px;
+}
 .task-queue-indicator {
+  text-align: center;
   font-family: "Segoe UI Symbol", "Apple Symbols", "DejaVu Sans", sans-serif;
   font-variant-emoji: text;
-  /* The filled text glyph is visually heavier than the Codicons spinner. */
-  font-size: 11px;
-  line-height: 15px;
   opacity: .82;
 }
 .task-id { flex: none; }
@@ -1507,10 +1508,10 @@ pre { max-height: 290px; margin: 0; overflow: auto; background: var(--lane); pad
   gap: 8px;
   padding-block: 4px;
 }
-#auto-mode-panel label:has(input[role="switch"]) {
+:is(#auto-mode-panel, #provider-limits) label:has(input[role="switch"]) {
   cursor: pointer;
 }
-#auto-mode-panel input[role="switch"] {
+:is(#auto-mode-panel, #provider-limits) input[role="switch"] {
   appearance: none;
   display: grid;
   place-items: center start;
@@ -1524,7 +1525,7 @@ pre { max-height: 290px; margin: 0; overflow: auto; background: var(--lane); pad
   background-color: color-mix(in srgb, var(--muted) 55%, var(--panel));
   cursor: inherit;
 }
-#auto-mode-panel input[role="switch"]::before {
+:is(#auto-mode-panel, #provider-limits) input[role="switch"]::before {
   content: "";
   width: 14px;
   height: 14px;
@@ -1532,18 +1533,18 @@ pre { max-height: 290px; margin: 0; overflow: auto; background: var(--lane); pad
   background-color: var(--accent-text);
   transition: transform 160ms ease;
 }
-#auto-mode-panel input[role="switch"]:checked {
+:is(#auto-mode-panel, #provider-limits) input[role="switch"]:checked {
   border-color: var(--green);
   background-color: color-mix(in srgb, var(--green) 72%, var(--bg));
 }
-#auto-mode-panel input[role="switch"]:checked::before {
+:is(#auto-mode-panel, #provider-limits) input[role="switch"]:checked::before {
   transform: translateX(14px);
 }
-#auto-mode-panel label:has(input[role="switch"]:is(:disabled, [aria-disabled="true"])) {
+:is(#auto-mode-panel, #provider-limits) label:has(input[role="switch"]:is(:disabled, [aria-disabled="true"])) {
   color: var(--muted);
   cursor: not-allowed;
 }
-#auto-mode-panel input[role="switch"]:is(:disabled, [aria-disabled="true"]) {
+:is(#auto-mode-panel, #provider-limits) input[role="switch"]:is(:disabled, [aria-disabled="true"]) {
   opacity: .55;
 }
 #auto-mode-panel > section {
@@ -1561,23 +1562,23 @@ pre { max-height: 290px; margin: 0; overflow: auto; background: var(--lane); pad
   padding-inline-start: 18px;
 }
 @media (prefers-reduced-motion: reduce) {
-  #auto-mode-panel input[role="switch"]::before {
+  :is(#auto-mode-panel, #provider-limits) input[role="switch"]::before {
     transition: none;
   }
 }
 @media (forced-colors: active) {
-  #auto-mode-panel input[role="switch"]::before {
+  :is(#auto-mode-panel, #provider-limits) input[role="switch"]::before {
     forced-color-adjust: none;
     background-color: ButtonText;
   }
-  #auto-mode-panel input[role="switch"]:is(:disabled, [aria-disabled="true"])::before {
+  :is(#auto-mode-panel, #provider-limits) input[role="switch"]:is(:disabled, [aria-disabled="true"])::before {
     background-color: GrayText;
   }
 }
 
 #provider-limits {
   position-anchor: --provider-limits;
-  inset: auto auto calc(anchor(top) + 8px) clamp(8px, anchor(left), calc(100vw - 398px));
+  inset: auto auto calc(anchor(top) + 8px) clamp(8px, anchor(left), calc(100vw - 428px));
 }
 :is(#provider-limits, #agent-activity, #auto-mode-panel) {
   position: fixed;
@@ -1589,6 +1590,10 @@ pre { max-height: 290px; margin: 0; overflow: auto; background: var(--lane); pad
     display var(--hover-time) allow-discrete, overlay var(--hover-time) allow-discrete;
 }
 :is(#provider-limits, #agent-activity, #auto-mode-panel):popover-open { opacity: 1; transform: translateY(0); }
+#provider-limits {
+  width: min(420px, calc(100vw - 16px));
+  max-height: min(75vh, 620px);
+}
 #agent-activity {
   overflow: hidden;
   padding-inline: 0;
@@ -1617,7 +1622,10 @@ pre { max-height: 290px; margin: 0; overflow: auto; background: var(--lane); pad
 #provider-limits p { overflow-wrap: anywhere; }
 #provider-limits .limits-overview { margin-bottom: var(--surface-section-gap); color: var(--muted); }
 #provider-limits .limits-window + :is(.limits-window, .limits-reset-count),
+#provider-limits .limits-quota-plan + .limits-window,
 #provider-limits section + [role="status"] { margin-top: var(--surface-section-gap); }
+#provider-limits .limits-quota-plan { margin-top: calc(2 * var(--surface-section-gap)); }
+#provider-limits .limits-quota-plan label { align-items: center; }
 #provider-limits .limits-reset-count {
   display: flex;
   align-items: center;
@@ -1637,6 +1645,8 @@ pre { max-height: 290px; margin: 0; overflow: auto; background: var(--lane); pad
 #provider-limits :is([data-board-budget], [data-common-budget]) > strong { display: block; }
 #provider-limits .limits-reset { display: block; margin-top: 4px; color: var(--muted); font-size: 12px; }
 #provider-limits .limits-budget-remaining { display: block; color: var(--muted); font-size: 12px; }
+#provider-limits .limits-quota-plan .limits-budget-remaining { display: flex; justify-content: space-between; gap: 8px; }
+#provider-limits .limits-quota-percent { white-space: nowrap; font-variant-numeric: tabular-nums; }
 #provider-limits .limits-actions {
   display: flex;
   flex-wrap: wrap;

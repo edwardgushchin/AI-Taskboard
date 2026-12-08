@@ -271,7 +271,7 @@ export type DraftDiscussion = (
   { phase: "running"; checkpoints?: true; request?: DraftDiscussionRequest } |
   { phase: "recovering"; reason: string; request?: DraftDiscussionRequest; legacyTurn?: true } |
   { phase: "failed"; reason: string }
-) & { managerReply?: number; readOnlyReplay?: true; replayInput?: Pick<DraftDiscussionRequest, "clientId" | "model" | "effort"> };
+) & { managerReply?: number; readOnlyReplay?: true; timeoutReplay?: true; replayInput?: Pick<DraftDiscussionRequest, "clientId" | "model" | "effort"> };
 
 export interface Task {
   awaitingAnswer?: boolean;
@@ -509,13 +509,25 @@ export function invalidateDraftDiscussion(task: Task): Task {
   }
   const prior = task.draftDiscussion;
   const keepRequest = prior?.phase === "recovering" || prior?.phase === "running";
+  if (prior?.phase === "queued" && prior.timeoutReplay) {
+    return {
+      ...task,
+      draftConfirmed: false,
+      awaitingAnswer: task.awaitingAnswer === true ? true : undefined,
+      draftDiscussion: {
+        ...prior,
+        phase: "failed",
+        reason: "The draft changed before its automatic retry after a Codex timeout.",
+      },
+    };
+  }
   return {
     ...task,
     draftConfirmed: false,
     awaitingAnswer: task.awaitingAnswer === true ? true : undefined,
     draftDiscussion: keepRequest
       ? prior.replayInput && !prior.request ? { ...prior, replayInput: undefined } : prior
-      : { phase: "queued", managerReply: prior?.managerReply, readOnlyReplay: prior?.readOnlyReplay },
+      : { phase: "queued", managerReply: prior?.managerReply, readOnlyReplay: prior?.readOnlyReplay, timeoutReplay: prior?.timeoutReplay },
   };
 }
 

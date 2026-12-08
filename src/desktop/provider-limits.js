@@ -10,7 +10,7 @@ globalThis.providerLimitSummary = (providers, now = Date.now()) => {
     return provider;
   });
   const known = fresh.filter(provider => provider.state === "ready").flatMap(provider =>
-    provider.windows.map(window => ({ ...window, provider: provider.provider })));
+    provider.windows.filter(window => validRemaining(window.remaining)).map(window => ({ ...window, provider: provider.provider })));
   return { providers: fresh, lowest: known.sort((a, b) => a.remaining - b.remaining)[0],
     unavailable: fresh.filter(provider => provider.state !== "ready").length };
 };
@@ -44,6 +44,16 @@ globalThis.providerLimitResetDuration = (resetsAt, now, locale) => {
   return format(Math.ceil(remaining / 60_000), "minute");
 };
 
+const weeklyMinutes = 7 * 24 * 60;
+const refreshInterval = 60_000;
+const validLimitTime = time => Number.isSafeInteger(time) && time > 0 && time <= 8.64e15;
+const validRemaining = remaining => Number.isFinite(remaining) && remaining >= 0 && remaining <= 100;
+
+function weeklyWindowStart({ startsAt, resetsAt, durationMins }) {
+  const start = startsAt === undefined ? resetsAt - durationMins * 60_000 : startsAt;
+  return validLimitTime(resetsAt) && validLimitTime(start) && start < resetsAt ? start : undefined;
+}
+
 if (typeof document !== "undefined") {
   const control = document.getElementById("status-limits");
   const panel = document.getElementById("provider-limits");
@@ -54,11 +64,68 @@ if (typeof document !== "undefined") {
   let boardBudget;
   let commonBudget;
   let quotaWait;
+  let quotaPlan;
+  let requestedQuotaPlan;
+  let quotaPlanSaveFailed = false;
   let project;
   let boardReset = { pending: false, failed: false };
   let displayedLocale;
   let resettingCodex = false;
   let codexResetOutcome = "";
+  let weeklyTimer;
+  let refreshVersion = 0;
+  const weeklyResets = new Map();
+
+  function appendText(parent, text, className) {
+    const paragraph = document.createElement("p");
+    paragraph.textContent = text;
+    if (className) paragraph.className = className;
+    parent.append(paragraph);
+    return paragraph;
+  }
+
+  function renderWeekly(snapshot, window, now) {
+    const quota = document.createElement("div");
+    quota.className = "limits-window limits-weekly";
+    const { remaining, resetsAt } = window;
+    const expired = validLimitTime(resetsAt) && now >= resetsAt;
+    const locale = localization.locale;
+    const percent = new Intl.NumberFormat(locale, { style: "percent" });
+    const row = appendText(quota, "", "limits-row");
+    const title = document.createElement("span");
+    const bucket = window.name && window.name.toLowerCase() !== snapshot.provider.toLowerCase() ? " · " + window.name : "";
+    title.textContent = t("limits.weekly") + bucket;
+    row.append(title);
+    if (expired) {
+      appendText(quota, t("limits.weekly.waiting"), "limits-reset");
+      return quota;
+    }
+    if (validRemaining(remaining)) {
+      const value = document.createElement("span");
+      value.textContent = percent.format(remaining / 100);
+      row.append(value);
+      const stale = snapshot.state === "stale" || now - snapshot.observedAt >= refreshInterval;
+      const meter = appendRemainingMeter(quota, remaining, title.textContent, value.textContent);
+      if (stale) {
+        meter.title = t("limits.stale");
+        meter.setAttribute("aria-description", meter.title);
+      }
+    }
+
+    appendCountdown(quota, resetsAt, now, { withMinutes: true, withDate: true });
+
+    if (remaining === 0) appendText(quota, t("limits.exhausted"));
+    return quota;
+  }
+  function appendRemainingMeter(section, remaining, label, percent) {
+    const meter = document.createElement("meter");
+    meter.max = 100;
+    meter.value = remaining;
+    meter.setAttribute("aria-label", label);
+    meter.setAttribute("aria-valuetext", t("limits.remaining_label", { percent }));
+    section.append(meter);
+    return meter;
+  }
   function createResetButton(actionClass, labelKey, pending) {
     const button = document.createElement("button");
     button.type = "button";
@@ -68,9 +135,23 @@ if (typeof document !== "undefined") {
     button.setAttribute("aria-disabled", String(pending));
     return button;
   }
-  function appendCountdown(section, resetsAt, now) {
-    const time = globalThis.providerLimitResetDuration(resetsAt, now, localization.locale);
-    if (time === undefined) return;
+  function appendCountdown(section, resetsAt, now, { withMinutes = false, withDate = false } = {}) {
+    if (!validLimitTime(resetsAt)) return;
+    let time = globalThis.providerLimitResetDuration(resetsAt, now, localization.locale);
+    const minutes = Math.floor((resetsAt - now) / 60_000) % 60;
+    if (withMinutes && resetsAt - now >= 3_600_000 && minutes > 0) {
+      const format = new Intl.NumberFormat(localization.locale, { style: "unit", unit: "minute", unitDisplay: "narrow" });
+      time += " " + format.format(minutes);
+    }
+    if (withDate) {
+      const resetDate = new Date(resetsAt);
+      const sameDay = resetDate.toDateString() === new Date(now).toDateString();
+      const format = new Intl.DateTimeFormat(localization.locale, {
+        ...(!sameDay && { month: "short", day: "numeric" }),
+        hour: "numeric", minute: "2-digit",
+      });
+      time += " (" + format.format(resetDate) + ")";
+    }
     const reset = document.createElement("p");
     reset.className = "limits-reset";
     reset.textContent = t("limits.reset_countdown", { time });
@@ -82,7 +163,10 @@ if (typeof document !== "undefined") {
     const label = t("limits.label");
     panel.setAttribute("aria-label", label);
     const now = Date.now();
-    const snapshots = quotaWait && !providers.some(provider => provider.provider === "Codex")
+    clearTimeout(weeklyTimer);
+    weeklyTimer = undefined;
+    let nextWeeklyBoundary = Infinity;
+    const snapshots = (quotaWait || weeklyResets.size) && !providers.some(provider => provider.provider === "Codex")
       ? [...providers, { provider: "Codex", state: "unknown", windows: [] }]
       : providers;
     const summary = globalThis.providerLimitSummary(snapshots, now);
@@ -122,6 +206,8 @@ if (typeof document !== "undefined") {
       }
       group.append(header);
       content.append(group);
+      const snapshot = snapshots[index];
+      const codex = provider.provider === "Codex";
       if (!["ready", "unsupported", "no_windows"].includes(provider.state)) {
         const status = document.createElement("p");
         status.textContent = t("limits." + provider.state);
@@ -132,9 +218,10 @@ if (typeof document !== "undefined") {
         const reason = document.createElement("p");
         reason.textContent = t("limits.exhausted");
         group.append(reason);
-        appendCountdown(group, quotaWait.resetsAt, now);
+        appendCountdown(group, quotaWait.resetsAt, now, { withDate: true });
       }
       for (const window of windows) {
+        if (codex && window.durationMins === weeklyMinutes) continue;
         const quota = document.createElement("div");
         quota.className = "limits-window";
         const row = document.createElement("p");
@@ -147,12 +234,9 @@ if (typeof document !== "undefined") {
         const value = document.createElement("span");
         value.textContent = new Intl.NumberFormat(localization.locale, { style: "percent" }).format(percent / 100);
         row.append(name, value);
-        const meter = document.createElement("meter");
-        meter.min = 0; meter.max = 100; meter.value = window.remaining;
-        meter.setAttribute("aria-label", name.textContent);
-        meter.setAttribute("aria-valuetext", t("limits.remaining", { percent }));
-        quota.append(row, meter);
-        appendCountdown(quota, window.resetsAt, now);
+        quota.append(row);
+        appendRemainingMeter(quota, window.remaining, name.textContent, value.textContent);
+        appendCountdown(quota, window.resetsAt, now, { withDate: true });
         if (window.remaining <= 10) {
           const warning = document.createElement("p");
           warning.textContent = t(window.remaining === 0 ? "limits.exhausted" : "limits.low");
@@ -160,7 +244,30 @@ if (typeof document !== "undefined") {
         }
         group.append(quota);
       }
-      const snapshot = snapshots[index];
+      if (codex) {
+        const weekly = [
+          ...snapshot.windows.filter(window => window.durationMins === weeklyMinutes),
+          ...(snapshot.weeklyWithoutBalance ?? []),
+        ];
+        for (const [name, resetsAt] of weeklyResets) {
+          if (now < resetsAt) {
+            nextWeeklyBoundary = Math.min(nextWeeklyBoundary, resetsAt);
+          } else if (!weekly.some(window => window.name === name)) {
+            weekly.push({ name, resetsAt });
+          }
+        }
+        for (const window of weekly) {
+          const previousReset = weeklyResets.get(window.name);
+          const displayWindow = previousReset <= now
+            ? { name: window.name, resetsAt: previousReset }
+            : window;
+          group.append(renderWeekly(provider, displayWindow, now));
+          const expiresAt = snapshot.observedAt + refreshInterval;
+          if (snapshot.state === "ready" && expiresAt > now) {
+            nextWeeklyBoundary = Math.min(nextWeeklyBoundary, expiresAt);
+          }
+        }
+      }
       const count = globalThis.providerLimitResetCount(snapshot, now);
       if (count === undefined) continue;
       const resets = document.createElement("p");
@@ -230,6 +337,64 @@ if (typeof document !== "undefined") {
       }
       content.append(quota);
     }
+    const plan = document.createElement("div");
+    plan.className = "limits-quota-plan";
+    const planLabel = document.createElement("label");
+    planLabel.className = "limits-row";
+    const planCaption = document.createElement("span");
+    planCaption.textContent = t("limits.pacing.label");
+    const planSwitch = document.createElement("input");
+    const planEnabled = requestedQuotaPlan ?? Boolean(quotaPlan?.enabled);
+    planSwitch.id = "limits-quota-plan-switch";
+    planSwitch.type = "checkbox";
+    planSwitch.setAttribute("role", "switch");
+    planSwitch.checked = planEnabled;
+    planSwitch.setAttribute("aria-disabled", String(requestedQuotaPlan !== undefined));
+    planLabel.append(planCaption, planSwitch);
+    plan.append(planLabel);
+    planSwitch.addEventListener("change", async () => {
+      if (requestedQuotaPlan !== undefined) {
+        planSwitch.checked = requestedQuotaPlan;
+        return;
+      }
+      const enabled = planSwitch.checked;
+      requestedQuotaPlan = enabled;
+      quotaPlanSaveFailed = false;
+      render();
+      try {
+        quotaPlanSaveFailed = !await window.taskboard.setQuotaPlan(enabled);
+      } catch {
+        quotaPlanSaveFailed = true;
+      } finally {
+        requestedQuotaPlan = undefined;
+        render();
+      }
+    });
+    if (planEnabled && quotaPlan?.enabled) {
+      if (quotaPlan.allowance !== undefined) {
+        const points = new Intl.NumberFormat(localization.locale, { maximumFractionDigits: 2 });
+        const balance = t("limits.pacing.balance", {
+          remaining: points.format(quotaPlan.remaining), allowance: points.format(quotaPlan.allowance),
+        });
+        const remaining = quotaPlan.allowance > 0 ? 100 * quotaPlan.remaining / quotaPlan.allowance : 0;
+        const percent = new Intl.NumberFormat(localization.locale, { style: "percent" }).format(remaining / 100);
+        appendRemainingMeter(plan, remaining, balance, percent);
+        const readout = appendText(plan, "", "limits-budget-remaining");
+        const amount = document.createElement("span");
+        amount.textContent = balance;
+        const value = document.createElement("span");
+        value.className = "limits-quota-percent";
+        value.textContent = percent;
+        readout.append(amount, value);
+        if (quotaPlan.reason === "exhausted") {
+          const time = new Intl.DateTimeFormat(localization.locale, { dateStyle: "short", timeStyle: "short" });
+          appendText(plan, t("limits.pacing.next", { time: time.format(quotaPlan.nextAt) }));
+        }
+      }
+      if (quotaPlan.reason) appendText(plan, t("limits.pacing." + quotaPlan.reason)).setAttribute("role", "status");
+    }
+    if (quotaPlanSaveFailed) appendText(plan, t("limits.pacing.save_failed")).setAttribute("role", "alert");
+    content.append(plan);
     appendBudget(commonBudget, "common");
     appendBudget(boardBudget, "board");
     if (project && boardBudget?.limit) {
@@ -269,17 +434,45 @@ if (typeof document !== "undefined") {
     }
     const focused = document.activeElement;
     const restoreResetFocus = focused?.matches("#provider-limits .limits-action");
+    const planFocused = document.activeElement?.id === planSwitch.id;
     panel.replaceChildren(content);
+    if (planFocused) planSwitch.focus({ preventScroll: true });
     if (restoreResetFocus) {
       const selector = focused.classList.contains("limits-board-reset")
         ? ".limits-board-reset"
         : ".limits-account-reset";
       panel.querySelector(selector)?.focus({ preventScroll: true });
     }
+    if (panel.matches(":popover-open") && Number.isFinite(nextWeeklyBoundary)) {
+      weeklyTimer = setTimeout(render, Math.min(nextWeeklyBoundary - now, 2_147_483_647));
+    }
   }
   async function refresh() {
-    try { providers = await window.taskboard.providerLimits(); }
-    catch { providers = [{ provider: "Codex", state: "error", windows: [] }]; }
+    const version = ++refreshVersion;
+    let result;
+    try {
+      result = await window.taskboard.providerLimits();
+    } catch {
+      result = [{ provider: "Codex", state: "error", windows: [] }];
+    }
+    if (version !== refreshVersion) return;
+    providers = result;
+    const snapshot = providers.find(provider => provider.provider === "Codex");
+    const now = Date.now();
+    if (snapshot?.state === "ready" && validLimitTime(snapshot.observedAt) &&
+        now >= snapshot.observedAt && now - snapshot.observedAt < refreshInterval) {
+      for (const window of snapshot.windows) {
+        const startsAt = weeklyWindowStart(window);
+        if (window.durationMins !== weeklyMinutes || startsAt === undefined || snapshot.observedAt < startsAt ||
+            !validRemaining(window.remaining) || window.invalidForecastTime || window.invalidForecastBalance) continue;
+        const previous = weeklyResets.get(window.name);
+        if (previous === undefined || now < previous || (snapshot.observedAt >= previous && window.resetsAt > now)) {
+          weeklyResets.set(window.name, window.resetsAt);
+        }
+      }
+    } else if (snapshot?.state === "auth" || snapshot?.state === "unsupported") {
+      weeklyResets.clear();
+    }
     render();
   }
   panel.addEventListener("toggle", event => {
@@ -291,13 +484,20 @@ if (typeof document !== "undefined") {
       if (providers.some(provider => provider.state === "error")) {
         void refresh();
       }
-    } else if (panel.contains(document.activeElement)) {
-      control.focus();
+    } else {
+      clearTimeout(weeklyTimer);
+      weeklyTimer = undefined;
+      if (panel.contains(document.activeElement)) control.focus();
     }
   });
   control.setAttribute("aria-controls", panel.id);
   control.setAttribute("aria-expanded", "false");
-  window.taskboard.onProviderLimitsChanged(() => { providers = []; render(); void refresh(); });
+  window.taskboard.onProviderLimitsChanged(clearWeeklyWindow => {
+    providers = [];
+    if (clearWeeklyWindow) weeklyResets.clear();
+    render();
+    void refresh();
+  });
   function budgetRemaining(budget) {
     const format = new Intl.NumberFormat(localization.locale);
     return t("limits.budget_remaining", { remaining: format.format(budget.remaining), limit: format.format(budget.limit) });
@@ -323,16 +523,20 @@ if (typeof document !== "undefined") {
     commonBudget = budget;
     updateBudget(budget, previous, "common");
   });
-  window.renderProviderLimits = (budget, openedProject, common, nextQuotaWait) => {
+  window.renderProviderLimits = (budget, openedProject, common, nextQuotaWait, nextQuotaPlan) => {
     const previousBoard = boardBudget;
     const previousCommon = commonBudget;
     const sameView = project === openedProject && displayedLocale === localization.locale &&
-      Boolean(quotaWait) === Boolean(nextQuotaWait) && quotaWait?.resetsAt === nextQuotaWait?.resetsAt;
+      Boolean(quotaWait) === Boolean(nextQuotaWait) && quotaWait?.resetsAt === nextQuotaWait?.resetsAt &&
+      quotaPlan?.enabled === nextQuotaPlan?.enabled && quotaPlan?.reason === nextQuotaPlan?.reason &&
+      quotaPlan?.observedAt === nextQuotaPlan?.observedAt && quotaPlan?.remaining === nextQuotaPlan?.remaining &&
+      quotaPlan?.allowance === nextQuotaPlan?.allowance && quotaPlan?.nextAt === nextQuotaPlan?.nextAt;
     if (project !== openedProject) boardReset = { pending: false, failed: false };
     project = openedProject;
     boardBudget = budget;
     commonBudget = common;
     quotaWait = nextQuotaWait;
+    quotaPlan = nextQuotaPlan;
     if (sameView) {
       updateBudget(budget, previousBoard, "board");
       updateBudget(common, previousCommon, "common");
@@ -341,7 +545,7 @@ if (typeof document !== "undefined") {
     }
   };
   void refresh();
-  setInterval(refresh, 60_000);
+  setInterval(refresh, refreshInterval);
   setInterval(() => {
     if (providers.some(provider => provider.state === "error")) {
       void refresh();

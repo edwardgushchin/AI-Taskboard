@@ -45,10 +45,13 @@ function fixture(mode = "human") {
   const blockReasons: string[] = [];
   let milestonesError: string | undefined, listError: string | undefined;
   let budgetFailure: string | undefined;
+  let quotaPlanWaiting = false;
   const fail = (code: string) => ({ ok: false, error: { code, message: code } });
   const runtime = runInNewContext(stripTypeScriptTypes(code) +
     "\n({scheduleAutoBoard, scheduleAgentWork, autoBoards, pauseQuota: () => { quotaWait = true; }})", {
     quotaWait: undefined,
+    quotaPlanSettings: () => ({ enabled: quotaPlanWaiting }),
+    quotaPlanPaused: () => quotaPlanWaiting,
     boardBudgetFailure: () => budgetFailure ? fail("BOARD_CODEX_BUDGET") : undefined,
     applicationUpdates: { installing: false },
     schedulingAgentWork: false,
@@ -189,7 +192,8 @@ function fixture(mode = "human") {
     expireMilestones: () => { runtime.autoBoards.get(watch).milestonesAt = 0; },
     integrationAttempts: () => runtime.autoBoards.get(watch)?.integrations.size ?? 0,
     launchAttempts: () => runtime.autoBoards.get(watch)?.launches.size ?? 0,
-        waitForBudget: (value: boolean) => { budgetFailure = value ? "exhausted" : undefined; },
+    waitForBudget: (value: boolean) => { budgetFailure = value ? "exhausted" : undefined; },
+    waitForQuotaPlan: (value: boolean) => { quotaPlanWaiting = value; },
     setLimit: (limit: "exhausted" | "accounting" | "quota") => {
       if (limit === "quota") {
         runtime.pauseQuota();
@@ -424,6 +428,26 @@ test("the daily budget defers dispatch until the next eligible scheduler pass", 
   assert.deepEqual(first.launches, ["T-0001"]);
 });
 
+test("quota pacing pauses new work across boards but allows approved local acceptance", async () => {
+  const first = fixture("reviewer");
+  const second = fixture();
+  first.add("T-0001", { status: "review", reviewApproved: true });
+  first.add("T-0002");
+  second.add("T-0003");
+  first.waitForQuotaPlan(true);
+  second.waitForQuotaPlan(true);
+  await Promise.all([first.tick(), second.tick()]);
+  assert.deepEqual(first.accepted, ["T-0001"]);
+  assert.deepEqual(first.launches, []);
+  assert.deepEqual(second.launches, []);
+  assert.deepEqual(second.calls, []);
+  first.waitForQuotaPlan(false);
+  second.waitForQuotaPlan(false);
+  await Promise.all([first.tick(), second.tick()]);
+  assert.deepEqual(first.launches, ["T-0002"]);
+  assert.deepEqual(second.launches, ["T-0003"]);
+});
+
 test("a budget-deferred native goal wakes with auto mode off and respects an owner pause", () => {
   const settings = { autoMode: false, autoQueue: { paused: true } };
   const watch = {
@@ -440,6 +464,7 @@ test("a budget-deferred native goal wakes with auto mode off and respects an own
     quitPending: false,
     windowStates: new Map(),
     quotaWait: undefined,
+    quotaPlanPaused: () => false,
     closingProjects: new Set(),
     isManual: () => false,
     projectIdentity: (project: string) => project,
@@ -828,35 +853,40 @@ for (const limit of ["exhausted", "accounting", "quota", "during-review"] as con
   });
 }
 
-test("a stale approval is checked once per paused target and reconsidered after resuming", async () => {
-  const f = fixture("reviewer");
-  f.add("T-0001", { status: "review", reviewApproved: true, approvalTarget: "old-target", reviewTargetHead: "target" });
-  f.waitForBudget(true);
-  const reviewReads = () => f.calls.filter(([command]) => command === "review").length;
-  await f.tick();
-  await f.tick();
-  assert.equal(reviewReads(), 1);
-  assert.deepEqual(f.reviews, []);
-  assert.deepEqual(f.accepted, []);
+for (const pause of ["daily budget", "quota pacing"]) {
+  test("a stale approval is checked once per paused target and reconsidered after resuming: " + pause, async () => {
+    const f = fixture("reviewer");
+    f.add("T-0001", { status: "review", reviewApproved: true, approvalTarget: "old-target", reviewTargetHead: "target" });
+    const setPaused = pause === "daily budget" ? f.waitForBudget : f.waitForQuotaPlan;
+    setPaused(true);
+    const reviewReads = () => f.calls.filter(([command]) => command === "review").length;
+    await f.tick();
+    const firstPassCalls = f.calls.length;
+    await f.tick();
+    assert.equal(f.calls.length, firstPassCalls);
+    assert.equal(reviewReads(), 1);
+    assert.deepEqual(f.reviews, []);
+    assert.deepEqual(f.accepted, []);
 
-  f.board.tasks[0].reviewTargetHead = "new-target";
-  await f.tick();
-  await f.tick();
-  assert.equal(reviewReads(), 2);
-  assert.deepEqual(f.reviews, []);
-  assert.deepEqual(f.accepted, []);
+    f.board.tasks[0].reviewTargetHead = "new-target";
+    await f.tick();
+    await f.tick();
+    assert.equal(reviewReads(), 2);
+    assert.deepEqual(f.reviews, []);
+    assert.deepEqual(f.accepted, []);
 
-  f.board.tasks[0].revision++;
-  await f.tick();
-  await f.tick();
-  assert.equal(reviewReads(), 3);
-  assert.deepEqual(f.reviews, []);
+    f.board.tasks[0].revision++;
+    await f.tick();
+    await f.tick();
+    assert.equal(reviewReads(), 3);
+    assert.deepEqual(f.reviews, []);
 
-  f.waitForBudget(false);
-  await f.tick();
-  assert.deepEqual(f.reviews, ["T-0001"]);
-  assert.deepEqual(f.accepted, ["T-0001"]);
-});
+    setPaused(false);
+    await f.tick();
+    assert.deepEqual(f.reviews, ["T-0001"]);
+    assert.deepEqual(f.accepted, ["T-0001"]);
+  });
+}
 
 test("automatic acceptance retains only attempts for current review snapshots", async () => {
   const f = fixture("reviewer");

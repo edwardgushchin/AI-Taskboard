@@ -329,10 +329,21 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
     const managerAnsweredDuringInitialReview = managerReply === undefined && pendingManagerReply !== undefined &&
       input.awaitingAnswer === false;
     if (draftRevision < task.revision || managerAnsweredDuringInitialReview) {
+      if (state?.timeoutReplay) {
+        return store.save(record({
+          ...task,
+          draftConfirmed: false,
+          draftDiscussion: {
+            phase: "failed", managerReply: pendingManagerReply, readOnlyReplay: state.readOnlyReplay,
+            timeoutReplay: true, reason: "The draft changed during the automatic retry after a Codex timeout.",
+          },
+        }, "draft-discussion-failed", "agent"));
+      }
       // Let the queued turn explain the new decision before publishing readiness.
       return store.save(record({
         ...task, draftConfirmed: false, draftDiscussion: {
-          phase: "queued", managerReply: pendingManagerReply, readOnlyReplay: state?.readOnlyReplay,
+          phase: "queued", managerReply: pendingManagerReply,
+          readOnlyReplay: state?.readOnlyReplay, timeoutReplay: state?.timeoutReplay,
         },
       }, "draft-discussion-queued", "agent"));
     }

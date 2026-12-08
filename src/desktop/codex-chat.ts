@@ -10,7 +10,7 @@ import { confirmExecutorTurn, findQueuedTurn, InterruptedCodexTurn, missingCodex
 import type { RolloutEvidence, TurnReference } from "./codex-queued-turn.ts";
 import { CodexRoutingRetry, isRoutingDiscoveryFailure } from "./codex-routing-retry.ts";
 import { setTimeout as delay } from "node:timers/promises";
-import { CodexQuotaExceeded, CodexRpcRejection, codexRpc, dailyBudgetInterruption, isCodexQuotaError, ProjectClosed, stopCodexProcess, turnControl } from "./codex-rpc.ts";
+import { CodexQuotaExceeded, CodexRpcRejection, codexOverload, codexRpc, dailyBudgetInterruption, isCodexQuotaError, ProjectClosed, stopCodexProcess, turnControl } from "./codex-rpc.ts";
 import type { AgentControl, RpcMessage } from "./codex-rpc.ts";
 import { configuredCodex, executorFullAccess, setTaskExecutorAccess } from "./codex.ts";
 import type { ManagerAccess } from "./codex.ts";
@@ -52,17 +52,37 @@ interface ModelEntry {
 }
 
 type Notification = (message: RpcMessage) => void | Promise<void>;
-type ServerRequest = (message: RpcMessage) => Promise<object | undefined>;
+type ServerRequest = (message: RpcMessage, signal: AbortSignal) => Promise<object | undefined>;
 type RunAction = (name: string, args: unknown, toolSignal?: AbortSignal) => Promise<CliReply>;
 type BoardMcpConnection = { config: string; env: Record<string, string>; browserConfig?: string };
 type CodexClient = NonNullable<Awaited<ReturnType<typeof configuredCodex>>>;
 type RpcRequest = <R>(method: string, params: object) => Promise<R>;
 const idleTimeoutMs = 180_000;
+type TimeoutProgress = "spawn" | "rpc/reply" | "tool/request" | "tool/reply" |
+  "item/started" | "item/completed" | "item/update" | "turn/started" | "turn/completed" | "thread/update" |
+  "provider/retry";
+
+type TimeoutDiagnostic = {
+  stage: "initialize" | "rpc" | "tool" | "notification";
+  method?: string;
+  idleMs: number;
+  process: "starting" | "running" | "exited";
+  lastEvent: TimeoutProgress;
+};
+
 export class CodexResponseTimeout extends Error {
   static readonly reason = "Codex did not respond in time.";
+  readonly diagnostic?: TimeoutDiagnostic;
 
-  constructor() {
-    super(CodexResponseTimeout.reason);
+  constructor(diagnostic?: TimeoutDiagnostic) {
+    const details = diagnostic && [
+      diagnostic.stage + (diagnostic.method ? " " + diagnostic.method : ""),
+      "idle " + diagnostic.idleMs + " ms",
+      "process " + diagnostic.process,
+      "last event " + diagnostic.lastEvent,
+    ].join(", ");
+    super(details ? CodexResponseTimeout.reason + " (" + details + ")" : CodexResponseTimeout.reason);
+    this.diagnostic = diagnostic;
   }
 }
 const goalIdleTimeoutMs = 600_000;
@@ -73,8 +93,9 @@ async function withServer<T>(
   profile: string, cwd: string, callback: (server: {
     client: CodexClient;
     request: <R>(method: string, params: object, notify?: Notification) => Promise<R>;
-    receive: (notify?: Notification) => Promise<RpcMessage>;
+    receive: (notify?: Notification, reconcile?: () => Promise<RpcMessage | undefined>) => Promise<RpcMessage>;
     refreshTimeout: (ms?: number) => void;
+    reportProgress: (event: TimeoutProgress, tool?: { id: string; started: boolean }) => void;
     setBudgetInterrupt: (interrupt: () => Promise<void>) => void;
   }) => Promise<T>, onRequest?: ServerRequest, signal?: AbortSignal,
   { mcp, research, fullAccess, webSearch = research, providerTools = true, experimentalApi = Boolean(onRequest), confirmGoalInterruption, maintenance }: {
@@ -116,7 +137,62 @@ async function withServer<T>(
   catch (error) { await stop(); child.stdout.destroy(); await exited; throw error; }
   child.once("close", releaseProvider);
   let notify: Notification | undefined;
-  const rpc = codexRpc(child, message => notify?.(message), onRequest);
+  let timeoutMs = idleTimeoutMs;
+  let closing = false;
+  let lastActivity = performance.now();
+  let lastEvent: TimeoutProgress = "spawn";
+  const runningTools = new Set<string>();
+  const requestLifetime = new AbortController();
+  const rpc = codexRpc(child, message => notify?.(message),
+    onRequest && (message => onRequest(message, requestLifetime.signal)), event => reportProgress(event));
+  let reconcileTurn: (() => Promise<RpcMessage | undefined>) | undefined;
+  let reconciliationDeadline: NodeJS.Timeout | undefined;
+  const timeoutError = () => {
+    const method = rpc.pendingMethod;
+    const stage = method === "initialize" ? "initialize" : method ? "rpc" :
+      rpc.waitingForServerRequest || runningTools.size ? "tool" : "notification";
+    const process = child.exitCode !== null || child.signalCode !== null ? "exited" : child.pid ? "running" : "starting";
+    const error = new CodexResponseTimeout({ stage, method, idleMs: Math.round(performance.now() - lastActivity),
+      process, lastEvent });
+    const reconcile = reconcileTurn;
+    if (stage !== "notification" || !reconcile) {
+      rpc.fail(error);
+      return;
+    }
+    timeout.refresh();
+    const deadline = setTimeout(() => rpc.fail(error), 15_000);
+    reconciliationDeadline = deadline;
+    void reconcile().then(result => {
+      if (reconcileTurn !== reconcile) return;
+      if (result) rpc.publish(result);
+      else rpc.fail(error);
+    }, () => {
+      if (reconcileTurn === reconcile) rpc.fail(error);
+    }).finally(() => {
+      clearTimeout(deadline);
+      if (reconciliationDeadline === deadline) reconciliationDeadline = undefined;
+    });
+  };
+  let timeout = setTimeout(timeoutError, timeoutMs);
+  function refreshTimeout(ms = idleTimeoutMs) {
+    if (closing) return;
+    lastActivity = performance.now();
+    if (ms === timeoutMs) timeout.refresh();
+    else {
+      clearTimeout(timeout);
+      timeoutMs = ms;
+      timeout = setTimeout(timeoutError, ms);
+    }
+  }
+  function reportProgress(event: TimeoutProgress, tool?: { id: string; started: boolean }) {
+    lastEvent = event;
+    if (event === "turn/completed") runningTools.clear();
+    if (tool) {
+      if (tool.started) runningTools.add(tool.id);
+      else runningTools.delete(tool.id);
+    }
+    refreshTimeout(timeoutMs);
+  }
   let budgetInterrupt: (() => Promise<void>) | undefined;
   let interruptTimeout: NodeJS.Timeout | undefined;
   const forceAbort = () => {
@@ -134,25 +210,20 @@ async function withServer<T>(
   };
   signal?.addEventListener("abort", abort, { once: true });
   if (signal?.aborted) abort();
-  let timeoutMs = idleTimeoutMs;
-  const timeoutError = () => rpc.fail(new CodexResponseTimeout());
-  let timeout = setTimeout(timeoutError, idleTimeoutMs);
-  const refreshTimeout = (ms = idleTimeoutMs) => {
-    if (ms === timeoutMs) timeout.refresh();
-    else {
-      clearTimeout(timeout);
-      timeoutMs = ms;
-      timeout = setTimeout(timeoutError, ms);
-    }
-  };
   const { send } = rpc;
   async function request<R>(method: string, params: object, listener?: Notification): Promise<R> {
     if (listener) notify = listener;
     return rpc.request<R>(method, params);
   }
-  async function receive(listener?: Notification) {
+  async function receive(listener?: Notification, reconcile?: () => Promise<RpcMessage | undefined>) {
     if (listener) notify = listener;
-    return rpc.receive();
+    reconcileTurn = reconcile;
+    try {
+      return await rpc.receive();
+    } finally {
+      reconcileTurn = undefined;
+      clearTimeout(reconciliationDeadline);
+    }
   }
   try {
     await request("initialize", {
@@ -161,7 +232,7 @@ async function withServer<T>(
     });
     send({ method: "initialized" });
     return await releaseProvider.run(() => callback({
-      client, request, receive, refreshTimeout,
+      client, request, receive, refreshTimeout, reportProgress,
       setBudgetInterrupt: interrupt => { budgetInterrupt = interrupt; },
     }));
   } catch (error) {
@@ -171,9 +242,12 @@ async function withServer<T>(
     }
     throw error;
   } finally {
+    closing = true;
     clearTimeout(timeout);
+    clearTimeout(reconciliationDeadline);
     clearTimeout(interruptTimeout);
     signal?.removeEventListener("abort", abort);
+    requestLifetime.abort();
     await rpc.drain();
     const force = rpc.failed;
     rpc.close();
@@ -1105,7 +1179,8 @@ function draftDiscussionOutcome(turn: NonNullable<Awaited<ReturnType<typeof find
   mode: "initial" | "handoff", sentManagerQuestion: boolean) {
   if (turn.status === "inProgress") return { status: "pending" as const };
   if (turn.status === "failed" || turn.status === "interrupted") {
-    return { status: "failed" as const, reason: turn.error?.message ?? "Codex did not complete the reply." };
+    return { status: "failed" as const, reason: turn.error?.message ?? "Codex did not complete the reply.",
+      interrupted: turn.status === "interrupted" };
   }
   if (turn.status !== "completed") return { status: "pending" as const };
   try {
@@ -1310,7 +1385,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
   const tokens = new CodexTokenUsage(onTokenUsage?.observe, onTokenUsage?.recover);
   let completed = false;
   let finishRun: (() => void) | undefined;
-  return withServer(profile, project, async ({ client, request, receive, refreshTimeout, setBudgetInterrupt }) => {
+  return withServer(profile, project, async ({ client, request, receive, refreshTimeout, reportProgress, setBudgetInterrupt }) => {
     const [models, defaults] = await Promise.all([
       settings !== undefined ? listModels(request) : [],
       settings === null ? request<{ config: { model?: string | null; model_reasoning_effort?: string | null } }>(
@@ -1460,8 +1535,17 @@ function reply(profile: string, project: string, prompt: string, images: string[
       options.observeProvider?.(message, thread.id);
       const data = message.params as TurnNotification | undefined;
       if (data?.threadId === thread.id && /^(?:item\/|turn\/|thread\/(?:goal\/|tokenUsage\/))/.test(message.method ?? "")) {
-        // Codex may compact an active goal's history without sending intermediate App Server notifications.
-        refreshTimeout(currentGoal?.status === "active" ? goalIdleTimeoutMs : idleTimeoutMs);
+        const method = message.method!;
+        if (method === "turn/started" || method === "turn/completed") {
+          reportProgress(method);
+        } else if (method === "item/started" || method === "item/completed") {
+          const item = data.item;
+          const tool = item?.id && ["mcpToolCall", "dynamicToolCall", "commandExecution", "webSearch"].includes(item.type)
+            ? { id: item.id, started: method === "item/started" } : undefined;
+          reportProgress(method, tool);
+        } else {
+          reportProgress(method.startsWith("item/") ? "item/update" : "thread/update");
+        }
       }
       if (data?.threadId === thread.id && data.turn) {
         if (message.method === "turn/started") {
@@ -1482,9 +1566,12 @@ function reply(profile: string, project: string, prompt: string, images: string[
         const failure = message.params as { willRetry?: boolean; error?: unknown };
         if (!failure.willRetry && isCodexQuotaError(failure.error)) quotaFailedTurn = data.turnId;
       }
-      if (message.method === "error" && session?.onProviderRetry) {
+      if (message.method === "error") {
         const retry = message.params as { willRetry?: boolean; error?: { message?: string } };
-        if (retry.willRetry && retry.error?.message) session.onProviderRetry(retry.error.message);
+        if (retry.willRetry) {
+          if (codexOverload(retry.error)) reportProgress("provider/retry");
+          if (retry.error?.message) session?.onProviderRetry?.(retry.error.message);
+        }
       }
       const itemMethod = message.method;
       let activityItem: BoardActivity | undefined;
@@ -1589,7 +1676,16 @@ function reply(profile: string, project: string, prompt: string, images: string[
           const recovered = tokens.recover(thread.id, saved);
           tokens.save(await tokens.recoverRollout(thread.path, thread.id, saved) ?? recovered, onTokenUsage);
           if (isRoutingDiscoveryFailure(saved)) throw new CodexRoutingRetry(saved.error!.message!);
-          if (saved.status !== "completed") throw new Error(saved.error?.message ?? "Codex did not complete the review.");
+          if (saved.status !== "completed") {
+            const overload = codexOverload(saved.error);
+            if (overload || saved.status === "interrupted") {
+              reviewThread.saveTurn?.();
+              throw overload ?? Object.assign(new Error(saved.error?.message ?? "Codex interrupted the review."), {
+                code: "CODEX_REVIEW_INTERRUPTED",
+              });
+            }
+            throw new Error(saved.error?.message ?? "Codex did not complete the review.");
+          }
           if (options.reviewSkill) {
             const attempt = reviewThread.turn.skillAttempt;
             if (attempt?.agentId !== thread.id || !attempt.sessionId) {
@@ -1643,6 +1739,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
           if (reviewClientId && !(error instanceof CodexRpcRejection) && !signal?.aborted) {
             throw Object.assign(error as Error, { code: "CODEX_START_UNCONFIRMED" });
           }
+          if (reviewClientId && error instanceof CodexRpcRejection) reviewThread?.saveTurn?.();
           throw error;
         });
         turn = response.turn;
@@ -1746,13 +1843,30 @@ function reply(profile: string, project: string, prompt: string, images: string[
       while (!turn || turn.status === "inProgress" ||
         (followingGoal && !session?.iterativeGoal && !session?.finishGoalTurn?.() &&
           turn.status === "completed" && currentGoal?.status === "active" && !stopping)) {
-        const { method, params } = await receive(notify).catch(error => {
+        const turnId = turn?.id;
+        const reconcile = turnId && !followingGoal && !stopping ? async () => {
+          type SavedTurn = NonNullable<TurnNotification["turn"]> & {
+            completedAt?: number | null;
+            itemsView?: string;
+            items: NonNullable<TurnNotification["item"]>[];
+          };
+          const { data } = await request<{ data: SavedTurn[] }>("thread/turns/list", {
+            threadId: thread.id, sortDirection: "desc", limit: 1, itemsView: "full",
+          });
+          const saved = data[0];
+          if (saved?.id !== turnId || !Number.isFinite(saved.completedAt) ||
+              !["completed", "interrupted", "failed"].includes(saved.status) ||
+              (options.draftTurn && saved.status !== "completed") ||
+              !Array.isArray(saved.items) || saved.itemsView === "summary" || saved.itemsView === "notLoaded") return;
+          return { method: "turn/completed", params: { threadId: thread.id, turn: saved, recoveredItems: saved.items } };
+        } : undefined;
+        const { method, params } = await receive(notify, reconcile).catch(error => {
           if (options.reviewThread?.saveTurn && !signal?.aborted) {
             throw Object.assign(error as Error, { code: "CODEX_START_UNCONFIRMED" });
           }
           throw error;
         });
-        const data = params as TurnNotification | undefined;
+        const data = params as (TurnNotification & { recoveredItems?: NonNullable<TurnNotification["item"]>[] }) | undefined;
         if (data?.threadId !== thread.id) continue;
         if (method === "turn/started" && data.turn) {
           if (!turn) {
@@ -1765,6 +1879,14 @@ function reply(profile: string, project: string, prompt: string, images: string[
         }
         if (method === "turn/completed" && data.turn && data.turn.id === turn?.id) {
           turn = data.turn;
+          if (data.recoveredItems) {
+            activeBudgetTurn = undefined;
+            reportProgress("turn/completed");
+            answers.length = 0;
+            for (const item of data.recoveredItems) {
+              if (item.type === "agentMessage" && item.phase !== "commentary" && item.text?.trim()) answers.push(item.text);
+            }
+          }
           if (followingGoal) await tokens.save(undefined, onTokenUsage);
           if (activityTimer) {
             clearTimeout(activityTimer);
@@ -1786,9 +1908,17 @@ function reply(profile: string, project: string, prompt: string, images: string[
         await Promise.all(calls.values());
         throw new CodexQuotaExceeded(turn.error?.message ?? "Codex interrupted the reply because its quota was exhausted.");
       }
+      if (turn.status === "interrupted" && !stopping && !signal?.aborted && options.reviewThread?.saveTurn) {
+        options.reviewThread.saveTurn();
+        throw Object.assign(new Error(turn.error?.message ?? "Codex interrupted the review."), {
+          code: "CODEX_REVIEW_INTERRUPTED",
+        });
+      }
       if (stopping || (turn.status === "interrupted" && !goalStopped)) return { interrupted: true as const };
       if (options.role === "reviewer" && isRoutingDiscoveryFailure(turn)) throw new CodexRoutingRetry(turn.error!.message!);
-      if (turn.status !== "completed" && !goalStopped) throw new Error(turn.error?.message ?? "Codex did not complete the reply.");
+      if (turn.status !== "completed" && !goalStopped) {
+        throw codexOverload(turn.error) ?? new Error(turn.error?.message ?? "Codex did not complete the reply.");
+      }
       completed = !goalStopped;
       const text = answers.join("\n\n").trim();
       const hasManagerImages = [...activity.values()].some(item => item.generatedImage);
@@ -1814,7 +1944,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
         await request("thread/unsubscribe", { threadId: thread.id }).catch(() => {});
       }
     }
-  }, async message => {
+  }, async (message, toolSignal) => {
     const params = message.params as {
       threadId?: string; callId?: string; namespace?: string | null; tool?: string; arguments?: unknown;
       itemId?: string; command?: string; cwd?: string; reason?: string; grantRoot?: string;
@@ -1845,7 +1975,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
         typeof params.callId !== "string" || typeof params.tool !== "string") return undefined;
     let pending = calls.get(params.callId);
     if (!pending) {
-      pending = runAction(params.tool, params.arguments)
+      pending = runAction(params.tool, params.arguments, toolSignal)
         .catch(error => cliFailure("ACTION_FAILED", String(error)));
       calls.set(params.callId, pending);
     }

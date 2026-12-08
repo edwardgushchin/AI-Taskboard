@@ -24,7 +24,7 @@ import { boardAgentRoles, boardReviewMode, taskReviewMode, taskReviewModeVersion
 import { activeManagerGoal } from "./manager-goal.ts";
 import type { GitHubMilestone, Task } from "./model.ts";
 import { codexThreadPattern } from "./model.ts";
-import { exists, initializeBoard, locateBoard, onBoard, readBoardSettings, sha256, withMilestoneLinksLock, withTaskStartLock } from "./storage.ts";
+import { draftReplayInputUnavailable, draftReplayUnavailable, exists, initializeBoard, locateBoard, onBoard, readBoardSettings, sha256, withMilestoneLinksLock, withTaskStartLock } from "./storage.ts";
 import { inheritedLimits, recordPendingLimits, recordSettings } from "./settings-notices.ts";
 import { requireAutoQueue, requireReleaseTurn, updateAutoQueue } from "./auto-queue.ts";
 import type { BoardLocation, BoardStore } from "./storage.ts";
@@ -149,7 +149,7 @@ function compactTask(task: Task) {
     draftDiscussion, historyLength: task.history.length,
     pendingLimitChat: task.pendingLimitChat,
     activity: taskActivity(task),
-    expertWorkPlanned: Boolean(task.expertTeam?.work?.lead || task.expertStage),
+    expertWorkPlanned: Boolean(task.nextExpertWork?.lead || task.expertTeam?.work?.lead || task.expertStage),
     expertReviewPlanned: Boolean(task.expertTeam?.review?.lead),
     expertPlanPending: task.expertPlanReview ? true : undefined,
     expertPlanMissing: task.expertPlanReview?.missing,
@@ -1362,6 +1362,7 @@ function run(
     }
     let draftDiscussion: Task["draftDiscussion"];
     const readOnlyReplay = discussion?.readOnlyReplay;
+    const timeoutReplay = discussion?.timeoutReplay;
     const replayInput = discussion?.replayInput;
     if (input.crashedTurnId !== undefined) {
       const request = discussion?.phase === "recovering" ? discussion.request : undefined;
@@ -1378,12 +1379,20 @@ function run(
           draftDiscussion: nextReply ? { phase: "queued", managerReply } : undefined,
         }, "draft-discussion-" + (nextReply ? "queued" : "completed"), "agent"));
       }
+      const newManagerReply = managerReply !== undefined && managerReply !== request.managerReply;
+      const checkpoint = replayInput ?? (request.inputSnapshot ? {
+        clientId: request.clientId, model: request.model, effort: request.effort,
+      } : undefined);
+      const usable = checkpoint && !draftReplayInputUnavailable(store.location, task.id, checkpoint.clientId);
+      if (!usable && !newManagerReply) {
+        draftDiscussion = { phase: "failed", reason: draftReplayUnavailable,
+          managerReply, readOnlyReplay };
+        return store.save(record({ ...task, draftConfirmed: false, draftDiscussion }, "draft-discussion-failed", "agent"));
+      }
       const sameBrief = task.revision === request.revision + 1 && managerReply === request.managerReply;
       draftDiscussion = { phase: "queued", managerReply,
         readOnlyReplay: readOnlyReplay || (sentMail.length > 0 || start < 0 ? true : undefined),
-        replayInput: sameBrief && request.inputSnapshot ? replayInput ?? {
-          clientId: request.clientId, model: request.model, effort: request.effort,
-        } : undefined,
+        replayInput: sameBrief && usable ? checkpoint : undefined,
       };
       return store.save(record({ ...task, draftConfirmed: false, draftDiscussion }, "draft-discussion-queued", "agent"));
     }
@@ -1391,15 +1400,34 @@ function run(
       const reason = text(input.reason, "reason", true).slice(0, 1500);
       const legacy = input.phase === "recovering" && phase === "failed" && reason === "unlinked" &&
         !readOnlyReplay && legacyDraftTurn(task);
+      const lostInput = input.phase === "failed" && replayInput &&
+        draftReplayInputUnavailable(store.location, task.id, replayInput.clientId);
       draftDiscussion = input.phase === "recovering" ? {
-        phase: "recovering", reason: legacy ? "unconfirmed" : reason, managerReply, readOnlyReplay, replayInput,
+        phase: "recovering", reason: legacy ? "unconfirmed" : reason, managerReply, readOnlyReplay, replayInput, timeoutReplay,
         request: discussion?.phase === "running" ? discussion.request : undefined,
         ...(legacy ? { legacyTurn: true } : {}),
-      } : { phase: "failed", reason, managerReply, readOnlyReplay, replayInput };
+      } : { phase: "failed", reason: lostInput ? draftReplayUnavailable : reason, managerReply, readOnlyReplay,
+        replayInput: lostInput ? undefined : replayInput, timeoutReplay };
     } else if (input.phase === "running") {
-      draftDiscussion = { phase: "running", managerReply, readOnlyReplay, replayInput,
+      const lostInput = phase === "failed" && replayInput &&
+        draftReplayInputUnavailable(store.location, task.id, replayInput.clientId);
+      draftDiscussion = { phase: "running", managerReply, readOnlyReplay, replayInput: lostInput ? undefined : replayInput,
+        timeoutReplay: phase === "failed" ? undefined : timeoutReplay,
         ...(input.checkpoints === true ? { checkpoints: true } : {}) };
     } else if (input.phase === "queued") {
+      if (input.timeoutRequestId !== undefined) {
+        const request = discussion?.phase === "recovering" && discussion.request;
+        const revisionDelta = request ? task.revision - request.revision : 0;
+        const changes = revisionDelta > 0 ? task.history.slice(-revisionDelta) : [];
+        // The recovery transition and preserved plans may advance the revision.
+        // Any other edit requires a new review of the draft before replay.
+        if (!request || request.clientId !== input.timeoutRequestId || timeoutReplay ||
+            request.managerReply !== managerReply || changes.length !== revisionDelta ||
+            changes.pop()?.action !== "draft-discussion-recovering" ||
+            changes.some(event => event.action !== "expert-plan")) {
+          throw new TaskboardError("CHAT_CHANGED", "The draft changed or already used its automatic retry.");
+        }
+      }
       if (input.legacyTurnId !== undefined) {
         const legacy = recoveringLegacyDraftTurn(task);
         if (!legacy || legacy.turnId !== input.legacyTurnId ||
@@ -1410,7 +1438,8 @@ function run(
         }
         return store.save(resumeLegacyDraft(task, legacy.first));
       }
-      draftDiscussion = { phase: "queued", managerReply, replayInput, readOnlyReplay };
+      draftDiscussion = { phase: "queued", managerReply, replayInput, readOnlyReplay,
+        timeoutReplay: input.timeoutRequestId !== undefined ? true : timeoutReplay };
     }
     return store.save(record({ ...task, draftDiscussion, draftConfirmed: false }, "draft-discussion-" + input.phase, "agent"));
   }

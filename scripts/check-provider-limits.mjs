@@ -1,9 +1,12 @@
 // Run with Node.js. Use --artifacts <directory> to retain screenshots and a report.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { electronCheck, localizationFixture } from "./electron-check.mjs";
 
 const { scratch, artifacts } = await electronCheck(import.meta.url, "provider-limits", 60_000);
@@ -14,6 +17,272 @@ app.setPath("userData", profile);
 app.disableHardwareAcceleration();
 const read = name => readFileSync(new URL("../src/desktop/" + name, import.meta.url), "utf8");
 const results = [];
+const weeklyOnly = process.argv.includes("--weekly") || process.argv.includes("--forecast");
+
+function installFixtureClock() {
+  let now = Date.UTC(2026, 11, 4, 18, 30);
+  let nextId = 0;
+  const timers = new Map();
+  function schedule(callback, delay, interval = false) {
+    const id = ++nextId;
+    timers.set(id, { at: now + delay, callback, interval: interval ? delay : 0 });
+    return id;
+  }
+  Date.now = () => now;
+  window.setTimeout = (callback, delay) => schedule(callback, delay);
+  window.setInterval = (callback, delay) => schedule(callback, delay, true);
+  window.clearTimeout = window.clearInterval = id => timers.delete(id);
+  return {
+    poll() {
+      const refresh = [...timers.values()].find(timer => timer.interval === 60_000);
+      refresh.callback();
+    },
+    advance(milliseconds) {
+      const end = now + milliseconds;
+      for (;;) {
+        const next = [...timers].sort(([, left], [, right]) => left.at - right.at)[0];
+        if (!next || next[1].at > end) break;
+        const [id, timer] = next;
+        now = timer.at;
+        if (timer.interval) {
+          timer.at += timer.interval;
+        } else {
+          timers.delete(id);
+        }
+        timer.callback();
+      }
+      now = end;
+    },
+    get timeouts() {
+      return [...timers.values()].filter(timer => !timer.interval).length;
+    },
+    get intervals() {
+      return [...timers.values()].filter(timer => timer.interval).length;
+    },
+  };
+}
+
+function sourceHashes(revision, root) {
+  const locales = ["de", "en", "es", "fr", "it", "ja", "nl", "pl", "pt", "ru"];
+  return [
+    "src/desktop/index.html",
+    "src/desktop/themes.css",
+    "src/desktop/styles.css",
+    "src/desktop/provider-limits.js",
+    "src/desktop/provider-limits.ts",
+    "src/desktop/main.ts",
+    "src/desktop/preload.cjs",
+    "src/desktop/localization.cjs",
+    ...locales.map(locale => `src/desktop/locales/${locale}.json`),
+    "src/desktop/vendor/codicons/codicon.css",
+    "src/desktop/vendor/codicons/codicon.ttf",
+    "scripts/check-provider-limits.mjs",
+    "scripts/electron-check.mjs",
+  ].map(path => {
+    const bytes = readFileSync(new URL("../" + path, import.meta.url));
+    const rawHash = createHash("sha256").update(bytes).digest("hex");
+    if (!revision) return `${rawHash}  ${path}`;
+    const blob = execFileSync("git", ["cat-file", "blob", revision + ":" + path], { cwd: root, windowsHide: true });
+    const blobHash = createHash("sha256").update(blob).digest("hex");
+    const matches = bytes.equals(blob) || (path.endsWith(".ttf") ? false :
+      bytes.equals(Buffer.from(blob.toString("utf8").replaceAll("\n", "\r\n"))));
+    return `${rawHash}  ${blobHash}  ${matches ? "match" : "checkout differs"}  ${path}`;
+  });
+}
+
+async function checkWeekly({ win, evaluate, settle, check, key }) {
+  const page = win.webContents;
+  const hour = 3_600_000;
+  const start = await evaluate("Date.now()");
+  const example = { name: "Codex", durationMins: 10080, remaining: 66, resetsAt: start + 139.5 * hour };
+  const budget = { remaining: 1_290_000, limit: 19_000_000, resetsAt: start + 18 * hour };
+  const errorSnapshot = [{ provider: "Codex", state: "error", windows: [] }];
+  const geometryByTheme = new Map();
+  let externalRequests = 0;
+  page.session.webRequest.onBeforeRequest({ urls: ["https://*/*", "http://*/*"] }, (_details, reply) => {
+    externalRequests++;
+    reply({ cancel: true });
+  });
+  page.debugger.attach();
+  await page.debugger.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: true });
+  win.setContentSize(420, 900);
+  nativeTheme.themeSource = "dark";
+
+  const snapshot = (window, observedAt) => [{
+    provider: "Codex",
+    plan: "pro",
+    state: "ready",
+    observedAt,
+    availableResetCount: 0,
+    windows: [window],
+  }];
+  const response = async data => evaluate(`window.fixture = ${JSON.stringify(data)}; void 0;`);
+  const providerUpdate = async (window, observedAt = undefined) => {
+    await response(snapshot(window, observedAt ?? await evaluate("Date.now()")));
+    await evaluate("clock.poll(); void 0;");
+  };
+  const advance = async milliseconds => evaluate(`clock.advance(${milliseconds}); void 0;`);
+  const verifyText = async (text, description, selector = ".limits-weekly") => {
+    await check(`query(${JSON.stringify(selector)})?.textContent?.replace(/\\s+/g, " ").replace(/(\\d) +%/g, "$1%").toLowerCase().includes(${
+      JSON.stringify(text.toLowerCase())}) === true`, description);
+  };
+  const verifyResetDate = async (resetsAt, message) => {
+    await check(`(() => {
+      const date = new Intl.DateTimeFormat("ru", {
+        month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
+      });
+      const rows = popup.querySelectorAll(".limits-weekly .limits-reset");
+      return rows.length === 1 && rows[0].textContent.startsWith("Сброс через ") &&
+        rows[0].textContent.endsWith("(" + date.format(${resetsAt}) + ")");
+    })()`, message);
+  };
+  const capture = async (theme, filename) => {
+    await evaluate("document.fonts.ready.then(() => true)");
+    const geometry = await evaluate(`(() => {
+      const rect = popup.getBoundingClientRect();
+      return {
+        left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom,
+        width: rect.width, height: rect.height, viewport: innerWidth,
+        scrollWidth: popup.scrollWidth, clientWidth: popup.clientWidth,
+        scrollHeight: popup.scrollHeight, clientHeight: popup.clientHeight,
+      };
+    })()`);
+    assert.ok(geometry.width >= 390 && geometry.width <= 420, `${theme}: ${JSON.stringify(geometry)}`);
+    assert.equal(geometry.viewport, 420);
+    assert.equal(geometry.scrollWidth, geometry.clientWidth);
+    assert.equal(geometry.scrollHeight, geometry.clientHeight);
+    assert.ok(geometry.left >= 0 && geometry.top >= 0 && geometry.right <= 420 && geometry.bottom <= 900);
+    await check(`matchMedia("(prefers-color-scheme: ${theme})").matches`, `${theme}: native palette`);
+    const y = Math.max(0, Math.floor(geometry.top) - 8);
+    const height = Math.min(900 - y, Math.ceil(geometry.bottom) - y + 8);
+    const screenshot = await page.capturePage({ x: 0, y, width: 420, height });
+    assert.ok(!screenshot.isEmpty());
+    writeFileSync(join(artifacts, filename), screenshot.toPNG());
+    geometryByTheme.set(theme, `${geometry.width} × ${geometry.height} CSS px, complete crop 420 × ${height} px.`);
+  };
+
+  await providerUpdate(example);
+  await evaluate(`renderProviderLimits(undefined, undefined, ${JSON.stringify(budget)}); button.focus();`);
+  await key("Enter", "Enter", 13, "\r");
+  await check(`popup.matches(":popover-open") && document.activeElement === popup &&
+    button.getAttribute("aria-expanded") === "true"`, "Enter opens the popover and moves focus inside");
+  await verifyText("66%", "Weekly remainder is 66%");
+  await check(`query(".limits-weekly meter").value === 66 && query(".limits-weekly meter").max === 100 &&
+    popup.querySelectorAll(".limits-weekly meter").length === 1 && !query(".limits-weekly details, .limits-forecast")`,
+    "Weekly quota shows one remaining-balance bar");
+  await check('Boolean(query(".limits-quota-plan input[role=switch]"))', "The quota distribution switch remains visible");
+  await verifyResetDate(example.resetsAt, "Reset date represents the snapshot deadline");
+  await check(`(() => {
+    const daily = query("[data-common-budget]");
+    const meter = daily?.querySelector("meter");
+    return daily && !query(".limits-weekly").contains(daily) && meter?.value === 1290000 && meter?.max === 19000000 &&
+      daily.textContent.includes("токенов") && daily.textContent.includes("18 ч");
+  })()`, "Application daily token budget retains its own meter, remainder and countdown");
+  await capture("dark", "limits-weekly-dark.png");
+  nativeTheme.themeSource = "light";
+  await settle();
+  await capture("light", "limits-weekly-light.png");
+
+  const readsBeforeLocal = await evaluate("reads");
+  await evaluate('window.ipcMode = "pending"; void 0;');
+  await advance(59_999);
+  await check(`!query(".limits-weekly meter").title &&
+    reads === ${readsBeforeLocal}`, "A local tick keeps the current weekly data and issues no requests");
+  await advance(1);
+  await check('query(".limits-weekly meter").title === taskboardLocalization.text("limits.stale")',
+    "The weekly meter marks a stale snapshot in its tooltip while a refresh is pending");
+  await check(`reads === ${readsBeforeLocal + 1} && typeof completeRead === "function"`, "Only the periodic read is in flight");
+  await evaluate(`window.ipcMode = ""; completeRead(${JSON.stringify(errorSnapshot)}); void 0;`);
+  await check('popup.textContent.includes("Ошибка чтения лимитов")', "A provider read failure is visible");
+  await providerUpdate(example);
+  await verifyText("66%", "A fresh read restores the weekly quota");
+
+  const now = await evaluate("Date.now()");
+  const { name, durationMins, resetsAt } = example;
+  await response([{
+    provider: "Codex", state: "unknown", observedAt: now, incomplete: true, windows: [],
+    weeklyWithoutBalance: [{ name, durationMins, resetsAt }],
+  }]);
+  await evaluate("clock.poll(); void 0;");
+  await verifyResetDate(resetsAt, "Partial weekly data retains the reset date");
+  await check('!query(".limits-weekly meter") && query(".limits-weekly .limits-row").children.length === 1',
+    "Missing usage is not converted to a number or a progress meter");
+  await providerUpdate({ ...example, remaining: 0 });
+  await check('query(".limits-weekly").textContent.includes(taskboardLocalization.text("limits.exhausted"))',
+    "Weekly exhaustion remains visible");
+
+  const expiredWindow = { ...example, remaining: 2, resetsAt: now + 1_000 };
+  await providerUpdate(expiredWindow);
+  await verifyText("2%", "Old window is valid immediately before its reset");
+  const beforeReset = await evaluate("reads");
+  await advance(1_000);
+  await check('query(".limits-weekly .limits-row").children.length === 1', "At reset the expired weekly balance disappears");
+  await verifyText("подтвержден", "At reset the panel waits for a confirmed new window");
+  await check(`reads === ${beforeReset}`, "The local reset boundary does not initiate an IPC read");
+  await providerUpdate(expiredWindow, now);
+  await verifyText("подтвержден", "A late response cannot restore the expired balance");
+  await response(errorSnapshot);
+  await evaluate("refreshFixture(false); void 0;");
+  await verifyText("подтвержден", "A quota notification followed by an error preserves waiting for the reset");
+  const nextWindow = { ...example, remaining: 80, resetsAt: now + 6 * 24 * hour };
+  await providerUpdate(nextWindow, now);
+  await verifyText("подтвержден", "A replacement deadline observed before the reset is still unconfirmed");
+  await providerUpdate({ ...nextWindow, startsAt: null });
+  await verifyText("подтвержден", "A replacement with an invalid startsAt keeps waiting");
+  await providerUpdate({ ...nextWindow, remaining: undefined });
+  await verifyText("подтвержден", "A replacement without a balance keeps waiting");
+  await providerUpdate(nextWindow);
+  await verifyText("80%", "First confirmed snapshot of the new window replaces previous quota");
+  await verifyResetDate(nextWindow.resetsAt, "The new window renders its own reset date");
+
+  const readsBeforeCycles = await evaluate("reads");
+  await evaluate("window.detachedWindows = [];");
+  for (let cycle = 1; cycle <= 3; cycle++) {
+    await evaluate('detachedWindows.push(new WeakRef(query(".limits-weekly")));');
+    await key("Escape", "Escape", 27);
+    await check('!popup.matches(":popover-open") && document.activeElement === button && clock.timeouts === 0',
+      `Cycle ${cycle}: close releases the deadline timer and returns focus`);
+    await key(" ", "Space", 32, " ");
+    await check('popup.matches(":popover-open") && clock.timeouts === 1 && clock.intervals === 2 && subscriptions === 1',
+      `Cycle ${cycle}: reopen arms one deadline timer, two existing intervals and one provider subscription`);
+  }
+  await key("Escape", "Escape", 27);
+  await check(`clock.timeouts === 0 && reads === ${readsBeforeCycles} && writes === 0`,
+    "Three open/close cycles issue no reads or writes and leave no deadline timer");
+  await page.debugger.sendCommand("HeapProfiler.collectGarbage");
+  await check('detachedWindows.every(reference => reference.deref() === undefined)',
+    "Forced GC collects the three detached weekly blocks");
+  await response([]);
+  await evaluate("refreshFixture(true); void 0;");
+  await check('!query(".limits-weekly")', "An account change discards the previous weekly window");
+  assert.equal(externalRequests, 0, "No external requests, including to the visual reference");
+
+  const destroySignal = AbortSignal.timeout(5_000);
+  const destroyed = Promise.all([once(win, "closed", { signal: destroySignal }),
+    once(page, "destroyed", { signal: destroySignal })]);
+  win.destroy();
+  await destroyed;
+  assert.ok(win.isDestroyed() && page.isDestroyed() && BrowserWindow.getAllWindows().length === 0);
+  const root = fileURLToPath(new URL("../", import.meta.url));
+  const base = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8", windowsHide: true }).trim();
+  const report = [
+    `Electron ${process.versions.electron}; Chromium ${process.versions.chrome}; ${process.platform} ${process.arch}`,
+    "Command: node scripts/check-provider-limits.mjs --weekly",
+    `Tested source representation: raw checkout bytes over Git HEAD ${base}. SHA-256 below.`,
+    "Hidden offscreen sandboxed windows. Production markup, styles, localization and limits renderer.",
+    "The renderer clock and IPC responses are fixtures. No provider account or budget is mutated.",
+    "Windows: runtime and cropped UI verified. Linux and macOS: the changed renderer shares the Electron entry point; runtime unverified.",
+    "Checked the compact weekly view and the separate token and quota-distribution sections.",
+    ...[...geometryByTheme].map(([theme, geometry]) => `${theme}: ${geometry}`),
+    `IPC boundary: ${readsBeforeLocal} requests before the local tick, ${readsBeforeLocal} after it, ${readsBeforeLocal + 1} at the scheduled poll.`,
+    "External HTTP(S) requests: 0. Budget/account write attempts: 0.",
+    "Window and WebContents destroyed after the final cycle.",
+    "SHA-256: raw tested checkout, Git HEAD blob, equivalence (allowing CRLF checkout), path:",
+    ...sourceHashes(base, root),
+    ...results.map(result => "PASS " + result),
+  ].join("\n");
+  writeFileSync(join(artifacts, "limits-weekly-check.txt"), report + "\n");
+}
 
 app.whenReady().then(async () => {
   const win = new BrowserWindow({
@@ -45,11 +314,25 @@ app.whenReady().then(async () => {
     await page.insertCSS(read("themes.css") + "\n" + iconStyles + "\n" + read("styles.css") +
       "\n.status-bar { position: fixed; inset: auto 0 0; }");
     await evaluate(`
+      ${weeklyOnly ? `window.clock = (${installFixtureClock})();` : ""}
       window.fixture = [];
+      window.reads = 0;
+      window.writes = 0;
+      window.subscriptions = 0;
+      window.writeAttempt = () => { window.writes++; throw new Error("Unexpected write from limits panel"); };
       window.taskboard = {
-        providerLimits: async () => window.fixture,
-        onProviderLimitsChanged: callback => { window.refreshFixture = callback; },
+        providerLimits: async () => {
+          window.reads++;
+          if (window.ipcMode === "throw") throw new Error("Fixture IPC failure");
+          if (window.ipcMode === "pending") {
+            return new Promise(resolve => { window.completeRead = resolve; });
+          }
+          return window.fixture;
+        },
+        onProviderLimitsChanged: callback => { window.subscriptions++; window.refreshFixture = callback; },
         onBoardBudgetChanged: () => {},
+        resetBoardBudget: writeAttempt,
+        resetCodexLimits: writeAttempt,
       };
       ${localizationFixture()}
       ${read("provider-limits.js")}
@@ -79,6 +362,12 @@ app.whenReady().then(async () => {
       void 0;
     `);
 
+    if (weeklyOnly) {
+      await checkWeekly({ win, evaluate, settle, check, key });
+      app.exit(0);
+      return;
+    }
+
     const weekly = { name: "codex", remaining: 19, durationMins: 10080, resetsAt: Date.now() + 87_000_000 };
     const codex = {
       provider: "Codex", plan: "plus", state: "ready", observedAt: Date.now(),
@@ -89,7 +378,7 @@ app.whenReady().then(async () => {
       windows: [{ ...weekly, name: "LongModelName".repeat(4), remaining: 9 }],
     };
     const set = async providers => {
-      await evaluate(`window.fixture = ${JSON.stringify(providers)}; refreshFixture(); void 0;`);
+      await evaluate(`window.fixture = ${JSON.stringify(providers)}; refreshFixture(true); void 0;`);
       await settle();
     };
     await set([codex]);
@@ -104,7 +393,12 @@ app.whenReady().then(async () => {
       page.debugger.sendCommand("Input.dispatchMouseEvent", { type, ...point, ...extra });
     const checkContrast = async (theme, hovered) => {
       assert.equal(await evaluate('button.matches(":hover")'), hovered);
-      const ratio = await evaluate("limitsContrast()");
+      const ratio = await evaluate(`(async () => {
+        getComputedStyle(button).color;
+        const animations = [button, button.parentElement].flatMap(element => element.getAnimations());
+        await Promise.allSettled(animations.map(animation => animation.finished));
+        return limitsContrast();
+      })()`);
       const description = `${theme}: ${hovered ? "hover" : "rest"} contrast ${ratio.toFixed(2)}:1`;
       assert.ok(ratio >= 4.5, description + ", expected at least 4.5:1");
       results.push(description);
@@ -200,11 +494,10 @@ app.whenReady().then(async () => {
       await check(`(() => {
         const weekly = popup.querySelectorAll(".limits-window")[1];
         const [label, value] = weekly.querySelector(".limits-row").children;
-        const meter = weekly.querySelector("meter");
         return label.textContent === "Неделя" && value.textContent.replace(/\\s/g, "") === "19%" &&
           label.getBoundingClientRect().right < value.getBoundingClientRect().left &&
-          meter.value / meter.max === 0.19 && meter.getAttribute("aria-valuetext").includes("19%") &&
-          weekly.querySelector(".limits-reset").textContent === "До сброса: 1 день 0 ч" &&
+          weekly.querySelector("meter")?.value === 19 && !weekly.querySelector("details") &&
+          /^Сброс через 1 день 0 ч (9|10) мин /.test(weekly.querySelector(".limits-reset").textContent) &&
           !popup.querySelector(".limits-window").querySelector(".limits-reset");
       })()`, `${theme}: 19% remaining, split row, reset only when reported`);
       await check(`(() => {
@@ -244,16 +537,16 @@ app.whenReady().then(async () => {
       await set([{ ...resetFixture, availableResetCount: count, resetCreditExpirations }]);
       await check(`(() => {
         const counters = popup.querySelectorAll("section > .limits-reset-count");
-        const dates = [...popup.querySelectorAll(".limits-window > .limits-reset")];
+        const dates = [...popup.querySelectorAll(".limits-window")].map(window => window.querySelector(".limits-reset"));
         const items = [...popup.querySelectorAll(".limits-reset-credits > li")];
         const expectedItems = ${count} ? ${JSON.stringify(resetCreditExpirations)}.map(time =>
           time === null ? "Срок действия не указан" :
             "Действует до " + new Date(time).toLocaleString(taskboardLocalization.locale)
         ) : [];
-        const expectedTimes = ["До сброса: 6 ч", "До сброса: 1 день 0 ч"];
         return innerWidth === 1280 && innerHeight === 900 && popup.matches(":popover-open") &&
           counters.length === 1 && counters[0].textContent === "Доступно сбросов: ${count}" &&
-          dates.length === 2 && dates.every((row, index) => row.textContent === expectedTimes[index]) &&
+          dates.length === 2 && dates[0].textContent.startsWith("Сброс через 6 ч (") &&
+          /^Сброс через 1 день 0 ч (9|10) мин /.test(dates[1].textContent) &&
           [...popup.querySelectorAll(".limits-window")].every(window =>
             window.getBoundingClientRect().bottom <= counters[0].getBoundingClientRect().top
           ) &&
@@ -261,7 +554,7 @@ app.whenReady().then(async () => {
             item.textContent === expectedItems[index] &&
             item.getBoundingClientRect().top >= counters[0].getBoundingClientRect().bottom
           ) &&
-          !query("button, a, input");
+          !query("button, a, input:not(#limits-quota-plan-switch)");
       })()`, `1280×900: one reset count (${count}) below both quota windows, countdowns, and credit expirations`);
       const area = await evaluate(`(() => {
         const rect = popup.getBoundingClientRect();
@@ -273,7 +566,8 @@ app.whenReady().then(async () => {
       writeFileSync(join(artifacts, `codex-resets-${filename}.png`), (await page.capturePage(area)).toPNG());
     }
     await set([{ ...resetFixture, resetCreditExpirations }]);
-    await check('!query(".limits-reset-count, .limits-reset-credits") && popup.querySelectorAll(".limits-reset").length === 2',
+    await check(`!query(".limits-reset-count, .limits-reset-credits") &&
+      [...popup.querySelectorAll(".limits-window")].filter(window => window.querySelector(".limits-reset")).length === 2`,
       "An absent count hides credit details and keeps both countdowns");
     for (const count of ["5e1", "3x", null, -1, 1.5]) {
       await set([{ ...resetFixture, availableResetCount: count, resetCreditExpirations }]);
@@ -307,11 +601,13 @@ app.whenReady().then(async () => {
     "Restoring Russian restores the count, caption and date format");
 
     await set([{ ...codex, observedAt: Date.now() - 181_000, availableResetCount: 4, resetCreditExpirations }]);
-    await check(`popup.textContent.includes(taskboardLocalization.text("limits.stale")) && !query("meter") &&
-      !query(".limits-reset-count, .limits-reset-credits") && button.textContent.includes("?")`, "Old observations show only the stale state");
+    await check(`popup.textContent.includes(taskboardLocalization.text("limits.stale")) &&
+      query(".limits-weekly meter")?.title === taskboardLocalization.text("limits.stale") && !query(".limits-weekly details") &&
+      !query(".limits-reset-count, .limits-reset-credits") && button.textContent.includes("?")`,
+    "Old observations are marked stale and hide reset credits");
     await set([{ ...codex, windows: [{ ...weekly, resetsAt: Date.now() - 1 }] }]);
-    await check('popup.textContent.includes(taskboardLocalization.text("limits.stale")) && !query("meter")',
-      "An elapsed reset also shows the stale state");
+    await check('query(".limits-weekly").textContent.includes(taskboardLocalization.text("limits.weekly.waiting")) && !query("meter")',
+      "An elapsed reset shows waiting for a confirmed window");
     for (const state of ["unknown", "auth", "error"]) {
       await set([{ provider: "Codex", state, windows: [] }]);
       await check(`popup.textContent.includes(taskboardLocalization.text("limits.${state}")) &&
@@ -334,6 +630,78 @@ app.whenReady().then(async () => {
       "Escape closes the panel and returns focus");
     await key(" ", "Space", 32, " ");
     await check('popup.matches(":popover-open")', "Space reopens the panel from the status button");
+    await set([codex]);
+    win.setContentSize(340, 600);
+    await settle();
+    await check(`(() => {
+      const caption = query(".limits-quota-plan label span");
+      const reference = query(".limits-weekly .limits-row span");
+      const toggle = query("#limits-quota-plan-switch");
+      const textBox = caption.getBoundingClientRect();
+      const switchBox = toggle.getBoundingClientRect();
+      return getComputedStyle(caption).fontSize === getComputedStyle(reference).fontSize &&
+        getComputedStyle(caption).fontWeight === getComputedStyle(reference).fontWeight &&
+        textBox.right < switchBox.left &&
+        Math.abs((textBox.top + textBox.bottom) - (switchBox.top + switchBox.bottom)) < 2 &&
+        textBox.top - query("section").getBoundingClientRect().bottom >= 24 &&
+        popup.scrollWidth === popup.clientWidth;
+    })()`, "The daily section is separated by at least 24px and its switch stays on the right at 340px");
+    await evaluate(`window.planWrites = [];
+      taskboard.setQuotaPlan = async enabled => {
+        planWrites.push(enabled);
+        if (!enabled) await new Promise(resolve => { window.finishQuotaPlanDisable = resolve; });
+        renderProviderLimits(undefined, undefined, undefined, undefined, enabled ? {
+          enabled, allowance: 4.24, remaining: 0, observedAt: Date.now(), nextAt: Date.now() + 3_600_000, reason: "exhausted",
+        } : { enabled });
+        return true;
+      };
+      query("#limits-quota-plan-switch").focus();`);
+    await check(`query("#limits-quota-plan-switch").getAttribute("role") === "switch" &&
+      !query("#limits-quota-plan-switch").checked`, "Quota distribution starts disabled and can be toggled by keyboard");
+    await key(" ", "Space", 32, " ");
+    await check(`planWrites.join(",") === "true" && query("#limits-quota-plan-switch").checked &&
+      document.activeElement.id === "limits-quota-plan-switch" &&
+      query(".limits-quota-plan").textContent.includes("0 из 4,24 п. п.") &&
+      query(".limits-quota-plan meter")?.value === 0 &&
+      query(".limits-quota-plan [role=status]").textContent === taskboardLocalization.text("limits.pacing.exhausted")`,
+      "Enabled quota plan shows the exhausted daily allowance and keeps focus on its switch");
+    await evaluate(`window.observedForScale = Date.now();
+      window.renderScale = remaining => renderProviderLimits(undefined, undefined, undefined, undefined,
+        { enabled: true, allowance: 3.1, remaining, observedAt: observedForScale });
+      renderScale(3.1);`);
+    await check('query(".limits-quota-plan meter").max === 100 && query(".limits-quota-plan meter").value === 100',
+      "A full 3.1 percentage-point daily allowance fills the bar to 100%");
+    await evaluate("renderScale(1.55)");
+    await check(`(() => {
+      const plan = query(".limits-quota-plan");
+      const meter = plan.querySelector("meter");
+      const percent = plan.querySelector(".limits-quota-percent");
+      const balance = plan.querySelector(".limits-budget-remaining > :first-child");
+      const barBox = meter.getBoundingClientRect();
+      const percentBox = percent.getBoundingClientRect();
+      const balanceBox = balance.getBoundingClientRect();
+      return meter.value === 50 && percent.textContent.includes("50") &&
+        percentBox.top >= barBox.bottom && balanceBox.top === percentBox.top &&
+        Math.abs(percentBox.right - barBox.right) < 1 && balanceBox.right < percentBox.left &&
+        ["fontFamily", "fontSize", "fontWeight", "color"].every(property =>
+          getComputedStyle(percent)[property] === getComputedStyle(balance)[property]) &&
+        balance.textContent.includes("1,55 из 3,1 п. п.") &&
+        !plan.textContent.includes("Последнее обновление");
+    })()`, "The percentage and balance share the same style and row below the meter");
+    await key(" ", "Space", 32, " ");
+    await check(`planWrites.join(",") === "true,false" && !query("#limits-quota-plan-switch").checked &&
+      query("#limits-quota-plan-switch").getAttribute("aria-disabled") === "true" &&
+      query(".limits-quota-plan").children.length === 1 && Boolean(query(".limits-weekly meter"))`,
+      "Switching off hides the daily bar and its information while confirmation is pending");
+    await evaluate("finishQuotaPlanDisable()");
+    await check(`query("#limits-quota-plan-switch").getAttribute("aria-disabled") === "false" &&
+      !query("#limits-quota-plan-switch").checked && query(".limits-quota-plan").children.length === 1`,
+      "After confirmation the disabled daily section shows only its switch");
+    await evaluate("renderScale(1.55); taskboard.setQuotaPlan = async () => false; void 0;");
+    await key(" ", "Space", 32, " ");
+    await check(`query("#limits-quota-plan-switch").checked && query(".limits-quota-plan meter")?.value === 50 &&
+      query(".limits-quota-plan [role=alert]")?.textContent === taskboardLocalization.text("limits.pacing.save_failed")`,
+      "A failed save restores the confirmed daily allowance and displays the error");
     await evaluate("button.click()");
     await settle();
     await check('!popup.matches(":popover-open")', "The status button closes the open panel");
@@ -345,16 +713,7 @@ app.whenReady().then(async () => {
       "The renderer check covers the counter transition and recovery. Account identity, shared main-process reads and RPC methods are verified separately.",
       "Accent screenshots show the lower-left crop of the 1280×800 Electron viewport with keyboard focus.",
       "SHA-256 of the tested files as read from the checkout (raw bytes):",
-      ...["index.html", "themes.css", "styles.css", "provider-limits.js", "localization.cjs",
-        "locales/en.json", "locales/ru.json",
-        "vendor/codicons/codicon.css", "vendor/codicons/codicon.ttf"].map(name => {
-        const bytes = readFileSync(new URL("../src/desktop/" + name, import.meta.url));
-        return `${createHash("sha256").update(bytes).digest("hex")}  src/desktop/${name}`;
-      }),
-      ...["check-provider-limits.mjs", "electron-check.mjs"].map(name => {
-        const bytes = readFileSync(new URL(name, import.meta.url));
-        return `${createHash("sha256").update(bytes).digest("hex")}  scripts/${name}`;
-      }),
+      ...sourceHashes(),
       ...results.map(result => "PASS " + result),
     ].join("\n");
     writeFileSync(join(artifacts, "codex-resets-check.txt"), report + "\n");

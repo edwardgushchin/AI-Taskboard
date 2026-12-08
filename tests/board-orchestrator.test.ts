@@ -1,3 +1,4 @@
+import { rpcWatchdogFixture, watchdogTransportSource } from "./fixtures/codex-rpc-watchdog.ts";
 import { activeManagerGoal, managerGoalBinding, managerGoalState } from "../src/cli/manager-goal.ts";
 import { boardReviewModeTool, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
   reviewModeReply, setReviewModeFromChat } from "../src/desktop/chat-actions.ts";
@@ -33,7 +34,8 @@ import type { ChatSettings } from "../src/cli/model.ts";
 import { directory as storageDirectory, locateBoard, onBoard, readBoardSettings, readJson, withProjectRulesLock, writeJson } from "../src/cli/storage.ts";
 import { matchesQueuedExecutor, queueMissingExecutorContinuations, registerRuntime, runtimeEntries, runtimeLocation, runtimeTransaction,
   taskWriterId } from "../src/desktop/board-runtime.ts";
-import { CodexResponseTimeout, type BoardGoal, type BoardGoalAction, type readBoardHistory } from "../src/desktop/codex-chat.ts";
+import { CodexResponseTimeout, type BoardGoal, type BoardGoalAction, type readBoardHistory,
+  type reviewWithCodex } from "../src/desktop/codex-chat.ts";
 import { commitFileHashes, inspectProjectPath, projectSha256 } from "../src/desktop/project-files.ts";
 import { readReviewReports, saveReviewReports } from "../src/desktop/review-history.ts";
 import { reviewerActivity, withReviewerChat } from "../src/desktop/reviewer-chat.ts";
@@ -62,8 +64,9 @@ import { githubReadTool } from "../src/desktop/github-read.ts";
 import { ApplicationUpdates, applicationUpdateTools } from "../src/desktop/installation-updates.ts";
 import { expertActions, expertCommands, leadInstructions, phaseStageReporter } from "../src/desktop/expert-tools.ts";
 import { executorFullAccess, managerAccess, setTaskExecutorAccess } from "../src/desktop/codex.ts";
-import { CodexQuotaExceeded, CodexRpcRejection, dailyBudgetInterruption, isCodexQuotaError, ProjectClosed } from "../src/desktop/codex-rpc.ts";
-import { routingRetryDelayMs } from "../src/desktop/codex-routing-retry.ts";
+import { CodexProviderOverload, CodexQuotaExceeded, CodexRpcRejection, codexOverload, dailyBudgetInterruption,
+  isCodexQuotaError, isCodexTransportClosed, ProjectClosed } from "../src/desktop/codex-rpc.ts";
+import { CodexRoutingRetry, routingRetryDelayMs } from "../src/desktop/codex-routing-retry.ts";
 import { saveManagerImage } from "../src/desktop/manager-images.ts";
 import { boardIsVisible, OwnerNotifications, windowsOwnerToast } from "../src/desktop/owner-notifications.ts";
 import type { UsageWriter } from "../src/desktop/codex-token-usage.ts";
@@ -89,11 +92,12 @@ const dispatcherSource = stripTypeScriptTypes(main.statements.map(node => node.g
 const dispatcherRecovery = { onBoard, runtimeLocation, queueMissingExecutorContinuations, taskWriterId, TaskboardError,
   notifyRunChange: () => {}, t: (key: string, parameters = {}) => localization.text(key, parameters, "en") };
 const handlerDependencies = [
-  "const managerNoticeKey =", "const managerRecoveryDelays =", "function reconcileQueuedSteering(", "function managerSteeringTurnEnded(",
+  "const managerNoticeKey =", "const managerRecoveryDelays =", "function nextQueuedDialogue(",
+  "function reconcileQueuedSteering(", "function managerSteeringTurnEnded(",
   "let ownerNotifications:", "let closeToTray =",
   "let quitPending =", "function ownerNotificationStore(", "function publishOwnerNotifications(",
   "function showOwnerNotification(", "async function openOwnerNotice(", "function showWindow(",
-  "function quotaFailure(", "function queuedQuotaFailure(",
+  "function quotaFailure(", "function queuedQuotaFailure(", "function writeReviewRetry(",
   "function resumeWaitingBoardGoal(", "const goalRecoveryRetryMs =", "function reconcileGoalTurn(",
 ];
 const handlerSource = stripTypeScriptTypes(main.statements.map(node => node.getText(main)).filter(text =>
@@ -166,7 +170,7 @@ function fixture(t: TestContext) {
   const { autoReviewInstructions, autoReviewReadTools, autoReviewTaskTools, boardActions, boardInstructions, boardMcpTools, boardTools,
     manualReviewInstructions, reviewerTools, reviewReportProblem } = runInNewContext(
     boardSource + "\n({ autoReviewInstructions, autoReviewReadTools, autoReviewTaskTools, boardActions, boardInstructions, boardMcpTools, boardTools, manualReviewInstructions, reviewerTools, reviewReportProblem })",
-    { AbortSignal, expertActions, expertCommands, leadInstructions, autoQueueSettings, earliestOpenRelease, releaseWait, isManual, manualContext, locateBoard, readBoardSettings, boardReviewMode, usesIndependentReviewer, callCli, cliFailure, commitFileHashes, defaultBoardAgents, hexTagColor, inspectProjectPath, managerInbox, needsManagerAttention, projectSha256, reviewVerifier, russianWriting, TaskboardError, taskIdPattern,
+    { AbortSignal, CodexRoutingRetry, expertActions, expertCommands, leadInstructions, autoQueueSettings, earliestOpenRelease, releaseWait, isManual, manualContext, locateBoard, readBoardSettings, boardReviewMode, usesIndependentReviewer, callCli, cliFailure, commitFileHashes, defaultBoardAgents, hexTagColor, inspectProjectPath, managerInbox, needsManagerAttention, projectSha256, reviewVerifier, russianWriting, TaskboardError, taskIdPattern,
       DOMException, deleteGitHubMilestone: (_location: unknown, input: Record<string, unknown>, signal: AbortSignal) => milestoneDeletion.run!(input, signal),
       taskFields: { title: {}, description: {}, criteria: {}, tags: {} },
     },
@@ -193,7 +197,7 @@ function fixture(t: TestContext) {
   const chatBinding = join(project, ".tasks", "manager-conversation.json");
   const idleGoalActions: BoardGoalAction[] = [];
   let providerHistoryReads = 0;
-  let savedTurn: { status?: string; error?: { message: string; codexErrorInfo?: string };
+  let savedTurn: { status?: string; error?: { message: string; codexErrorInfo?: string; retryAfterMs?: number };
     items: { type: string; phase: string; text: string }[] } | undefined;
   let savedTurnId: string | undefined;
   const managerTurnReads: string[] = [];
@@ -216,7 +220,8 @@ function fixture(t: TestContext) {
   const questionNotifications: { title: string; body: string; click?: () => void | Promise<void>; closed?: boolean }[] = [];
   const windowStates = new Map();
   const stateOf = () => ({ project, board: subscriptions.get(project)?.board ?? { project, settings: {} } });
-  let reviewSubmission = async (context: any, _call: RunAction, _settings?: ChatSettings | null): Promise<unknown> => ({
+  let reviewSubmission = async (context: any, _call: RunAction, _settings?: ChatSettings | null,
+    _checkpoint?: Parameters<typeof reviewWithCodex>[13]): Promise<unknown> => ({
     summary: "Reviewed submission.", findings: [], needsHuman: false,
     evidence: context.criteria.map(() => "Independently verified by the reviewer fixture."),
   });
@@ -238,12 +243,13 @@ function fixture(t: TestContext) {
     backgroundGoalWorkTurn: async () => undefined,
     dependsOn, hasUntrackedTurnEffects, ownerDialogueUnblocks, ownerUnblockSteps, readOnlyUnblockTool,
     allowsSavedEdit, ownerManagerEdit, remainingBoardTagEdits, savedEditTool,
-    get quotaWait() { return quotaPaused ? {} : undefined; },
+    get quotaWait() { return quotaPaused ? {} : undefined; }, quotaPlanView: undefined, quotaPlanPaused: () => false,
     boardBudgetFailure: () => undefined, boardCodexBudget: () => undefined, commonCodexBalance: () => undefined,
     saveDailyUsage: () => {},
-    CodexQuotaExceeded, CodexRpcRejection, CodexResponseTimeout, dailyBudgetInterruption, isCodexQuotaError, ProjectClosed, routingRetryDelayMs,
+    CodexProviderOverload, CodexQuotaExceeded, CodexRpcRejection, CodexResponseTimeout, codexOverload, isCodexTransportClosed,
+    dailyBudgetInterruption, isCodexQuotaError, ProjectClosed, routingRetryDelayMs,
     usageWriter: (_project: string, write: UsageWriter) => write,
-    quotaInterruption, refreshQuota: async () => [],
+    quotaInterruption, refreshQuota: async () => [], quotaPlanSettings: () => ({ enabled: false }),
     currentActiveGoal: activeManagerGoal, currentManagerGoal: managerGoalState, managerGoalBinding,
     acknowledgeInterval, intervalDeadline, iterativeEnabled, ownerIterationDirective, iterationDirectiveAfterEdit,
     normalizeGoalRules, readIterativeGoal, saveIterativeGoal,
@@ -304,11 +310,13 @@ function fixture(t: TestContext) {
     readSettingsNotices, settingsDelivery, syncSettingsNotices, automationDelivery,
     reviewWithCodex: async (_profile: string, cwd: string, settings: ChatSettings | null, context: string,
       tools: { name: string }[], call: RunAction, _signal: AbortSignal,
-      onUsage: (report: import("../src/cli/token-usage.ts").TokenUsageReport) => Promise<void>) => {
+      onUsage: (report: import("../src/cli/token-usage.ts").TokenUsageReport) => Promise<void>,
+      _taskId: unknown, _activity: unknown, _plan: unknown, _target: unknown, _sequence: unknown,
+      checkpoint: Parameters<typeof reviewWithCodex>[13]) => {
       assert.equal(cwd, project);
       assert.deepEqual(Array.from(tools, tool => tool.name), ["task_review_diff", "task_review_artifact", "project_git", "project_path", "project_sha256"]);
       const task = JSON.parse(context);
-      const report = await reviewSubmission(task, call, settings);
+      const report = await reviewSubmission(task, call, settings, checkpoint);
       const confirmation = task.candidateReview || (report as { verifyRisk?: boolean })?.verifyRisk;
       if (task.title === "pass" || task.title === "fail" || confirmation) {
         const id = randomUUID();
@@ -500,10 +508,20 @@ function fixture(t: TestContext) {
       for (const controller of operations) controller.abort(quotaInterruption);
     },
     activeOperations: () => operations.size,
+    cancelOperations: () => {
+      for (const controller of operations) controller.abort(new Error("Stopped by owner"));
+    },
     setReviewer: (runner: typeof reviewSubmission) => { reviewSubmission = runner; },
-    schedule: (board: any, reply: Reply) => {
+    schedule: (board: any, reply: Reply, notifications?: { type: string; error?: string }[]) => {
       respond = reply;
-      const watch = { board, reviewerRuns: new Map<string, Promise<void>>(), reviewAttempts: new Map(),
+      if (notifications) {
+        const tab = { project };
+        const window = { isDestroyed: () => false, webContents: {
+          send: (_channel: string, notice: { type: string; error?: string }) => notifications.push(notice),
+        } };
+        windowStates.set(1, { window, tabs: [tab], active: tab });
+      }
+      const watch = { board, managerAutoReviewRunning: false, reviewerRuns: new Map<string, Promise<void>>(), reviewAttempts: new Map(),
         integrationAttempts: new Map(), reviewReports: new Map(), tabs: new Set([{
         window: { isDestroyed: () => false, webContents: { isDestroyed: () => false, send() {} } },
       }]) };
@@ -522,7 +540,7 @@ function fixture(t: TestContext) {
         refresh: async () => { watch.board = (await callCli(project, ["list", "--compact"])).data; },
         done: async () => {
           await Promise.all(watch.reviewerRuns.values());
-          while (runtime.backgroundManagerRequests.has(project) || runtime.acceptanceWork.size || runtime.maintenanceWork.size) {
+          while (watch.managerAutoReviewRunning || runtime.backgroundManagerRequests.has(project) || runtime.acceptanceWork.size || runtime.maintenanceWork.size) {
             await new Promise<void>(resolve => setTimeout(resolve, 10));
           }
         },
@@ -973,7 +991,7 @@ describe("acceptance of a converted queue hold dispatches once when a slot opens
         const watch = { board, runtime: [], tabs: new Set(windows.map(window => ({ window }))), reviewerRuns: new Map() };
         const runtime = runInNewContext(dispatcherSource + "\n({ scheduleAutoBoard, autoBoards })", {
           ...dispatcherRecovery,
-          quotaWait: undefined, boardBudgetFailure: () => undefined, applicationUpdates: { installing: false }, closingProjects: new Set(),
+          quotaWait: undefined, quotaPlanPaused: () => false, boardBudgetFailure: () => undefined, applicationUpdates: { installing: false }, closingProjects: new Set(),
           subscriptions: new Map([[f.project, watch]]), isManual, taskReviewMode, usesIndependentReviewer, reviewSkillActionIssue,
           launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals, matchesQueuedExecutor,
           agentSlots: slots, projectIdentity: (project: string) => project,
@@ -1074,7 +1092,7 @@ test("release dispatch rechecks the queue and milestone under the start lock", {
   const watch = { board: await cli(["list", "--compact"]), tabs: new Set(windows), reviewerRuns: new Map() };
   const runtime = runInNewContext(dispatcherSource + "\n({ scheduleAutoBoard, autoBoards })", {
     ...dispatcherRecovery,
-    quotaWait: undefined, boardBudgetFailure: () => undefined, applicationUpdates: { installing: false }, closingProjects: new Set(),
+    quotaWait: undefined, quotaPlanPaused: () => false, boardBudgetFailure: () => undefined, applicationUpdates: { installing: false }, closingProjects: new Set(),
     subscriptions: new Map([[f.project, watch]]), isManual, taskReviewMode, usesIndependentReviewer, reviewSkillActionIssue,
     launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals, matchesQueuedExecutor,
     agentSlots: slots, projectIdentity: (project: string) => project,
@@ -1214,7 +1232,7 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
   const goalWork = new Map();
   const runtime = runInNewContext(dispatcherSource + "\n({ scheduleAutoBoard, autoBoards })", {
     ...dispatcherRecovery,
-    applicationUpdates: { installing: false }, quotaWait: undefined, boardBudgetFailure: () => undefined, closingProjects: new Set(),
+    applicationUpdates: { installing: false }, quotaWait: undefined, quotaPlanPaused: () => false, boardBudgetFailure: () => undefined, closingProjects: new Set(),
     subscriptions: new Map([[project, watch]]), isManual, taskReviewMode, usesIndependentReviewer, reviewSkillActionIssue,
     launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals, matchesQueuedExecutor,
     projectIdentity: (key: string) => key,
@@ -1366,7 +1384,7 @@ test("the queue requests one repair and waits for a compatible independent revie
   const errors: string[] = [];
   const runtime = runInNewContext(dispatcherSource + "\n" + reviewerSource + "\n({ scheduleAutoBoard, readyReviews, autoBoards })", {
     ...dispatcherRecovery,
-    quotaWait: undefined, applicationUpdates: { installing: false }, boardBudgetFailure: () => undefined,
+    quotaWait: undefined, quotaPlanPaused: () => false, applicationUpdates: { installing: false }, boardBudgetFailure: () => undefined,
     closingProjects: new Set(), subscriptions: new Map([[project, watch]]),
     isManual, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer, reviewSkillActionIssue, reviewsAcceptanceRepair,
     launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
@@ -1775,6 +1793,7 @@ test("a board snapshot with auto-review on wakes the manager once per submitted 
   await watch.done();
   assert.equal((await f.automaticNotice(board)).error.code, "AUTO_MODE_DISABLED");
   watch.tick();
+  await watch.done();
   assert.equal(calls, 0);
   await f.cli(["settings"], { autoMode: true });
   watch.tick();
@@ -1789,6 +1808,347 @@ test("a board snapshot with auto-review on wakes the manager once per submitted 
   await watch.done();
   assert.equal(calls, 2);
   assert.deepEqual(readJson(f.binding), goalBinding);
+});
+
+async function closeReviewTransport(project: string, accepted?: (turnId: string) => void): Promise<never> {
+  const transport = rpcWatchdogFixture((request, peer) => {
+    if (request.method === "initialize") {
+      peer.send({ id: request.id, result: {} });
+    } else if (request.method === "turn/start") {
+      peer.send({ id: request.id, result: { id: "closed-review" } });
+    }
+  });
+  try {
+    await transport.withServer("profile", project, async ({ request, receive }: {
+      request: <T>(method: string, params: object) => Promise<T>;
+      receive: () => Promise<unknown>;
+    }) => {
+      if (accepted) {
+        const turn = await request<{ id: string }>("turn/start", {});
+        accepted(turn.id);
+      }
+      transport.closeOutput();
+      await receive();
+    });
+  } catch (error) {
+    assert.equal((error as NodeJS.ErrnoException).code, "CODEX_PROCESS_CLOSED");
+    throw error;
+  } finally {
+    assert.equal(transport.timers.size, 0);
+  }
+  assert.fail("The transport did not report closed stdout");
+}
+
+test("automatic manager review reconciles terminal history against the current submission", { timeout: 180_000 }, async t => {
+  for (const scenario of [
+    "completed without decision", "completed with decision", "failed with overload",
+    "closed after acceptance", "closed before acceptance", "cancelled after acceptance",
+  ] as const) {
+    await t.test(scenario, async t => {
+      const f = fixture(t);
+      f.agentSlots.entries = runtimeEntries;
+      assert.equal((await f.cli(["init"])).ok, true);
+      assert.equal((await f.cli(["settings"], { reviewMode: "manager", autoMode: true })).ok, true);
+      const { data: task } = await f.cli(["create"], plannedDraft({ title: "Review terminal history" }));
+      const plan = await f.cli(["expert-plan", task.id], {
+        phase: "review", revision: task.revision, lead: "independent-reviewer", reason: "Verify the evidence",
+        stages: [{
+          key: "verify", expertId: "independent-reviewer", title: "Verify the evidence",
+          criteria: ["Inspect the evidence"], inputs: [], outputs: ["evidence"], dependsOn: [],
+        }],
+      });
+      assert.equal(plan.ok, true, JSON.stringify(plan));
+      assert.equal((await f.cli(["approve", task.id])).ok, true);
+      assert.equal((await f.cli(["start", task.id])).ok, true);
+      const { data: preview } = await f.cli(["preview", task.id]);
+      const submitted = await f.cli(["submit", task.id], {
+        token: preview.token, noChanges: true, summary: "Saved result", checks: ["Verified the result"],
+      });
+      assert.equal(submitted.ok, true, JSON.stringify(submitted));
+      const { data: board } = await f.cli(["list", "--compact"]);
+      const start = Date.now();
+      const notifications: { type: string; error?: string }[] = [];
+      let starts = 0;
+      const watch = f.schedule(board, async (act, _prompt, _images, _thread, _context, _waiting, _signal, session) => {
+        starts++;
+        if (starts === 1) {
+          if (scenario === "closed before acceptance") {
+            return closeReviewTransport(f.project);
+          }
+          if (scenario === "closed after acceptance" || scenario === "cancelled after acceptance") {
+            return closeReviewTransport(f.project, turnId => {
+              session!.acceptTurn!(f.dialogueId, turnId);
+              if (scenario === "cancelled after acceptance") {
+                f.cancelOperations();
+              }
+            });
+          }
+          session!.acceptTurn!(f.dialogueId, "first-review");
+          if (scenario !== "completed with decision") {
+            throw new CodexResponseTimeout();
+          }
+        }
+        const review = await act("task_review", { id: task.id });
+        assert.equal(review.ok, true, JSON.stringify(review));
+        const stage = {
+          id: task.id, revision: review.data.revision, targetHead: review.data.targetHead, key: "verify",
+        };
+        const running = await act("expert_stage", { ...stage, state: "running" });
+        assert.equal(running.ok, true, JSON.stringify(running));
+        const finished = await act("expert_stage", {
+          ...stage, state: "done", result: "Verified the result.", outputs: { evidence: "Confirmed the result." },
+        });
+        assert.equal(finished.ok, true, JSON.stringify(finished));
+        const decision = await act("task_accept", {
+          id: task.id, revision: review.data.revision, targetHead: review.data.targetHead,
+          evidence: ["Confirmed the result."],
+        });
+        assert.equal(decision.ok, true, JSON.stringify(decision));
+        if (starts === 1) {
+          throw new CodexResponseTimeout();
+        }
+        return { text: "Review approved." };
+      }, notifications);
+      const tick = async (elapsed: number) => {
+        f.setClock(start + elapsed);
+        watch.tick();
+        await watch.done();
+      };
+      await tick(0);
+      assert.equal(starts, 1);
+      if (scenario === "closed before acceptance" || scenario === "cancelled after acceptance") {
+        await tick(20_000);
+        assert.equal(starts, 1);
+        assert.equal(f.managerTurnReads.length, 0);
+        assert.equal(runtimeEntries(f.project).some(entry => entry.task === "review-retry:" + task.id), false);
+        const reviewed = (await f.cli(["show", task.id])).data;
+        assert.equal(reviewed.status, "review");
+        assert.equal(reviewed.history.some((event: { action: string }) => event.action === "accept"), false);
+        return;
+      }
+      if (scenario === "failed with overload") {
+        f.setSavedTurn({
+          status: "failed", items: [],
+          error: { message: "Model is at capacity", codexErrorInfo: "serverOverloaded", retryAfterMs: 750 },
+        }, "first-review");
+        await tick(2_000);
+        await tick(2_749);
+        assert.equal(starts, 1, "Reconciled overload must delay the next turn");
+        await tick(2_750);
+      } else {
+        f.setSavedTurn({ status: "completed", items: [] },
+          scenario === "closed after acceptance" ? "closed-review" : "first-review");
+        await tick(2_000);
+      }
+      assert.deepEqual(f.managerTurnReads, [scenario === "closed after acceptance" ? "closed-review" : "first-review"]);
+      assert.equal(starts, scenario === "completed with decision" ? 1 : 2);
+      const reviewed = (await f.cli(["show", task.id])).data;
+      assert.equal(reviewed.status, "done");
+      assert.equal(reviewed.history.filter((event: { action: string }) => event.action === "accept").length, 1);
+      assert.equal(notifications.some(notice => notice.type === "orchestrator-review-error"), false);
+    });
+  }
+});
+
+test("automatic manager review reconciles a timed-out Git submission through RPC", { timeout: 420_000 }, async t => {
+  const f = fixture(t);
+  f.agentSlots.entries = runtimeEntries;
+  function git(cwd: string, ...args: string[]) {
+    const result = spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8", windowsHide: true });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  }
+  git(f.project, "init", "-b", "main");
+  git(f.project, "config", "user.name", "Taskboard");
+  git(f.project, "config", "user.email", "taskboard@example.invalid");
+  git(f.project, "commit", "--allow-empty", "-m", "Initial commit");
+  assert.equal((await f.cli(["init"])).ok, true);
+  assert.equal((await f.cli(["settings"], { reviewMode: "manager", autoMode: true })).ok, true);
+  const { data: task } = await f.cli(["create"], plannedDraft({ title: "Recover automatic review" }));
+  const plan = await f.cli(["expert-plan", task.id], {
+    phase: "review", revision: task.revision, lead: "independent-reviewer", reason: "Verify the evidence",
+    stages: [{
+      key: "verify", expertId: "independent-reviewer", title: "Verify the evidence",
+      criteria: ["Inspect the evidence"], inputs: [], outputs: ["evidence"], dependsOn: [],
+    }],
+  });
+  assert.equal(plan.ok, true, JSON.stringify(plan));
+  assert.equal((await f.cli(["approve", task.id])).ok, true);
+  const entered = await f.cli(["start", task.id]);
+  assert.equal(entered.ok, true, JSON.stringify(entered));
+  const worktree = entered.data.worktree as string;
+  const submit = async (contents: string, id = task.id, directory = worktree) => {
+    await writeFile(join(directory, "evidence.txt"), contents);
+    const preview = await f.cli(["preview", id]);
+    assert.equal(preview.ok, true, JSON.stringify(preview));
+    const result = await f.cli(["submit", id], {
+      token: preview.data.token, message: preview.data.commitMessage ?? "test: save Git evidence",
+      summary: contents, checks: ["Inspected the result"],
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    return result.data;
+  };
+  const submitted = await submit("Original evidence");
+  const { data: board } = await f.cli(["list", "--compact"]);
+  const start = Date.now();
+  const events: { type: string; elapsedMs: number }[] = [];
+  let now = start;
+  const log = (type: string) => events.push({ type, elapsedMs: now - start });
+  let starts = 0;
+  let pageReplies = 0;
+  let reviewResult: unknown;
+  let decisionResult: unknown;
+  const notifications: { type: string; error?: string }[] = [];
+  const permanent = "The provider rejected the authorization.";
+  const reviewErrors = () => notifications.filter(notice => notice.type === "orchestrator-review-error" && notice.error);
+  const watch = f.schedule(board, async (act, _prompt, _images, _thread, _context, _waiting, _signal, session) => {
+    starts++;
+    log("provider attempt");
+    if (starts <= 3) {
+      const previous = process.env.TASKBOARD_TEST_WATCHDOG_SOURCE;
+      const source = previous ? watchdogTransportSource(readFileSync(previous, "utf8")) : undefined;
+      const transport = rpcWatchdogFixture((request, peer) => {
+        if (request.method === "initialize") {
+          peer.advance(10);
+          peer.send({ id: request.id, result: {} });
+        } else if (request.method === "turn/start" && starts === 1) {
+          peer.send({ id: request.id, error: {
+            code: -32000, message: "Model is at capacity",
+            data: { codexErrorInfo: "serverOverloaded", retryAfterMs: 750 },
+          } });
+        } else if (request.method === "turn/start" && starts === 3) {
+          peer.send({ id: request.id, error: { code: -32000, message: permanent } });
+        } else if (request.method === "turn/start") {
+          peer.send({ id: request.id, result: { id: "review-timeout" } });
+        } else if (request.method === "thread/turns/list") {
+          if (pageReplies < 4) {
+            peer.advance(70_000);
+            peer.send({ id: request.id, result: { data: [] } });
+          } else {
+            peer.advance(180_000);
+          }
+        }
+      }, source);
+      try {
+        await transport.withServer("profile", f.project, async ({ request }: {
+          request: <T>(method: string, params: object) => Promise<T>;
+        }) => {
+          const turn = await request<{ id: string }>("turn/start", {});
+          session!.acceptTurn!(f.dialogueId, turn.id);
+          log("turn accepted");
+          for (let page = 0; page < 5; page++) {
+            await request("thread/turns/list", {});
+            pageReplies++;
+            t.diagnostic("thread/turns/list replied at " + transport.now() + " ms");
+          }
+        });
+      } catch (error) {
+        t.diagnostic("Transport outcome at " + transport.now() + " ms: " + (error as Error).message);
+        throw error;
+      } finally {
+        assert.equal(transport.timers.size, 0);
+      }
+      assert.fail("The last request did not have a response");
+    }
+    assert.equal(starts, 4);
+    const review = await act("task_review", { id: task.id });
+    reviewResult = review;
+    assert.notEqual(review.data.submitted, submitted.git.submission.sha);
+    assert.equal(review.ok, true, JSON.stringify(review));
+    const stage = {
+      id: task.id, revision: review.data.revision, targetHead: review.data.targetHead, key: "verify",
+    };
+    const running = await act("expert_stage", { ...stage, state: "running" });
+    assert.equal(running.ok, true, JSON.stringify(running));
+    const finished = await act("expert_stage", {
+      ...stage, state: "done", result: "Verified the submitted evidence.",
+      outputs: { evidence: "The submitted result matches the task criteria." },
+    });
+    decisionResult = finished;
+    assert.equal(finished.ok, true, JSON.stringify(finished));
+    const decision = await act("task_accept", {
+      id: task.id, revision: review.data.revision, targetHead: review.data.targetHead,
+      evidence: ["Confirmed the submitted evidence."],
+    });
+    decisionResult = decision;
+    assert.equal(decision.ok, true, JSON.stringify(decision));
+    log("decision written");
+    return { text: "Review approved." };
+  }, notifications);
+  const tick = async (elapsedMs: number) => {
+    now = start + elapsedMs;
+    f.setClock(now);
+    watch.tick();
+    watch.tick();
+    await watch.done();
+  };
+  await tick(0);
+  await tick(749);
+  assert.equal(starts, 1);
+  await tick(750);
+  assert.equal(starts, 2);
+  assert.equal(pageReplies, 4, "The watchdog must treat intervening RPC replies as progress");
+  assert.deepEqual(reviewErrors(), []);
+  const waitEntry = () => runtimeEntries(f.project).find(entry => entry.task === "review-retry:" + task.id)?.reviewRetry;
+  f.setSavedTurn({ status: "inProgress", items: [] }, "review-timeout");
+  for (let attempt = 0; attempt < 3 && !waitEntry()?.exhausted; attempt++) {
+    const retry = waitEntry();
+    assert.ok(retry);
+    await tick(retry.notBefore - start);
+    assert.equal(starts, 2);
+    assert.equal(f.activeOperations(), 0);
+  }
+  assert.equal(waitEntry()?.exhausted, true);
+  assert.match(waitEntry()!.reason, /thread\/turns\/list/);
+  assert.equal(reviewErrors().length, 1);
+  const stillSubmitted = (await f.cli(["show", task.id])).data;
+  assert.equal(stillSubmitted.status, "review");
+  assert.equal(stillSubmitted.git.submission.sha, submitted.git.submission.sha);
+  assert.equal(git(worktree, "rev-parse", "HEAD"), submitted.git.submission.sha);
+  assert.equal(readFileSync(join(worktree, "evidence.txt"), "utf8"), "Original evidence");
+
+  const { data: denied } = await f.cli(["create"], plannedDraft({ title: "Separate Git submission" }));
+  assert.equal((await f.cli(["expert-plan", denied.id], { ...plan.data, phase: "review", revision: denied.revision,
+    lead: "independent-reviewer", reason: "Verify the evidence", stages: [{
+      key: "verify", expertId: "independent-reviewer", title: "Verify the evidence",
+      criteria: ["Inspect the evidence"], inputs: [], outputs: ["evidence"], dependsOn: [],
+    }],
+  })).ok, true);
+  assert.equal((await f.cli(["approve", denied.id])).ok, true);
+  const deniedStart = await f.cli(["start", denied.id]);
+  assert.equal(deniedStart.ok, true, JSON.stringify(deniedStart));
+  const deniedSubmission = await submit("Other evidence", denied.id, deniedStart.data.worktree);
+  await watch.refresh();
+  await tick(now - start + 1);
+  assert.equal(starts, 3);
+  assert.match(reviewErrors().at(-1)?.error ?? "", /provider rejected the authorization/);
+  assert.equal(git(deniedStart.data.worktree, "rev-parse", "HEAD"), deniedSubmission.git.submission.sha);
+
+  const currentReview = (await f.cli(["review", task.id])).data;
+  const returned = await f.cli(["request-changes", task.id], {
+    revision: currentReview.revision, targetHead: currentReview.targetHead, actor: "user", reason: "Replace the evidence",
+  });
+  assert.equal(returned.ok, true, JSON.stringify(returned));
+  const restarted = await f.cli(["start", task.id]);
+  assert.equal(restarted.ok, true, JSON.stringify(restarted));
+  assert.equal(restarted.data.worktree, worktree);
+  const replacement = await submit("Current evidence");
+  assert.notEqual(replacement.git.submission.sha, submitted.git.submission.sha);
+  f.setSavedTurn({ status: "completed", items: [] }, "review-timeout");
+  const reads = f.managerTurnReads.length;
+  await watch.refresh();
+  await tick(now - start + 1);
+  await watch.refresh();
+  await tick(now - start + 1);
+  assert.equal(starts, 4);
+  assert.equal(f.managerTurnReads.length, reads, "The old turn must not be used for a different submission");
+  const reviewed = (await f.cli(["show", task.id])).data;
+  assert.equal(reviewed.status, "done", JSON.stringify({ events, reviewResult, decisionResult,
+    commands: f.cliCalls.map(([command]) => command) }));
+  assert.equal(reviewed.history.filter((event: { action: string }) => event.action === "accept").length, 1);
+  assert.equal(readFileSync(join(f.project, "evidence.txt"), "utf8"), "Current evidence");
+  assert.equal(Object.keys(watch.reviewing()).length, 0);
+  t.diagnostic(JSON.stringify(events));
 });
 
 test("approved reviewer integration stays disabled with auto mode off while a goal runs and after release", async t => {
@@ -2113,6 +2473,152 @@ test("a saved reviewer note prevents duplicate reviews after restart for both su
   assert.equal(calls.length, 5);
   t.diagnostic(JSON.stringify(calls));
 });
+
+async function verifyIndependentReviewReconciliation(t: TestContext, closeTransport = false) {
+  const f = fixture(t);
+  f.agentSlots.entries = runtimeEntries;
+  assert.equal((await f.cli(["init"])).ok, true);
+  assert.equal((await f.cli(["settings"], {
+    reviewMode: "reviewer", autoMode: true, taskLimits: { reviewer: 1 }, reviewer: { model: "fixture", effort: "low" },
+  })).ok, true);
+  const submit = async (title: string) => {
+    const { data: task } = await f.cli(["create"], plannedDraft({ title }));
+    const plan = await f.cli(["expert-plan", task.id], {
+      phase: "review", revision: task.revision, lead: "independent-reviewer", reason: "Verify the evidence",
+      stages: [{ key: "verify", expertId: "independent-reviewer", title: "Verify the evidence",
+        criteria: ["Inspect the evidence"], inputs: [], outputs: ["evidence"], dependsOn: [] }],
+    });
+    assert.equal(plan.ok, true, JSON.stringify(plan));
+    assert.equal((await f.cli(["approve", task.id])).ok, true);
+    assert.equal((await f.cli(["start", task.id])).ok, true);
+    const { data: preview } = await f.cli(["preview", task.id]);
+    const submission = await f.cli(["submit", task.id], {
+      token: preview.token, noChanges: true, summary: "Evidence and report", checks: ["Inspected the evidence"],
+    });
+    assert.equal(submission.ok, true, JSON.stringify(submission));
+    return task.id as string;
+  };
+  const id = await submit("Review after interruption");
+  if (closeTransport) {
+    const review = await f.cli(["review", id, "--compact"]);
+    assert.equal(review.ok, true, JSON.stringify(review));
+    const stage = {
+      phase: "review", key: "verify", actor: "reviewer",
+      revision: review.data.revision, targetHead: review.data.targetHead,
+    };
+    const running = await f.cli(["expert-stage", id], { ...stage, state: "running" });
+    assert.equal(running.ok, true, JSON.stringify(running));
+    const finished = await f.cli(["expert-stage", id], {
+      ...stage, state: "done", result: "Checked the submitted evidence.",
+      outputs: { evidence: "The required evidence is missing." },
+    });
+    assert.equal(finished.ok, true, JSON.stringify(finished));
+  }
+  const { data: board } = await f.cli(["list", "--compact"]);
+  const card = board.tasks.find((task: Task) => task.id === id);
+  const binding = JSON.stringify([card.reviewSubmissionSequence, card.reviewDecision, "reviewer",
+    taskReviewModeVersion(card, board.settings)]);
+  runtimeTransaction(f.project, entries => {
+    entries.push({
+      id: "review-retry:" + id, task: "review-retry:" + id, kind: "review-retry", owner: 0,
+      reviewRetry: { binding, reason: "Initial reviewer exhaustion", notBefore: 0, exhausted: true },
+    });
+  });
+  const source = { clientId: "manual-client", turnId: closeTransport ? "closed-review" : "manual-turn" };
+  const observed: string[] = [];
+  let late = false;
+  let otherId: string;
+  const permanent = "Provider permanently refused the second submission.";
+  f.setReviewer(async (context, _call, _settings, checkpoint) => {
+    assert.ok(checkpoint);
+    if (context.id === otherId) {
+      observed.push("second submission");
+      if (closeTransport) {
+        return closeReviewTransport(f.project);
+      }
+      throw new Error(permanent);
+    }
+    if (!observed.length) {
+      observed.push("manual start");
+      checkpoint.save(f.threadId);
+      if (closeTransport) {
+        return closeReviewTransport(f.project, turnId => {
+          assert.equal(turnId, source.turnId);
+          checkpoint.saveTurn!(source);
+        });
+      }
+      checkpoint.saveTurn!(source);
+      throw new CodexResponseTimeout();
+    }
+    assert.deepEqual(checkpoint.turn, source);
+    assert.equal(checkpoint.id, f.threadId);
+    observed.push("reconciled " + checkpoint.turn!.turnId);
+    if (!late) {
+      throw Object.assign(new Error("The previous turn is still running"), { code: "CODEX_START_UNCONFIRMED" });
+    }
+    return {
+      summary: "Recovered the late review",
+      findings: closeTransport ? ["The required evidence is missing."] : [],
+      needsHuman: !closeTransport,
+      evidence: [null],
+    };
+  });
+  const reply = async () => assert.fail("The independent review needs a human decision.");
+  const watch = f.schedule(board, reply);
+  await watch.retryReview(id);
+  watch.tick();
+  await watch.done();
+  assert.deepEqual(observed, ["manual start"]);
+  assert.deepEqual(Object.keys(watch.reviewing()), []);
+  const waitEntry = () => runtimeEntries(f.project).find(entry => entry.task === "review-retry:" + id)?.reviewRetry;
+  assert.equal(waitEntry()?.reconcile, true);
+  assert.match(waitEntry()!.reason, closeTransport ? /Codex process closed/ : /Codex did not respond in time/);
+  const saved = readJson(join(f.project, ".tasks", "reviewer-quota-" + id + ".json")) as { binding: string };
+  assert.equal(JSON.parse(saved.binding).at(-1), "manual");
+
+  otherId = await submit("Another review after slot release");
+  await watch.refresh();
+  f.setClock(waitEntry()!.notBefore - 1);
+  watch.tick();
+  await watch.done();
+  assert.deepEqual(observed, ["manual start", "second submission"]);
+  const other = (await f.cli(["show", otherId])).data;
+  assert.equal(other.status, "review");
+  assert.equal(other.history.some((event: { action: string }) => event.action === "review-note"), false);
+  const otherFailure = runtimeEntries(f.project).find(entry => entry.task === "review-retry:" + otherId)?.reviewRetry;
+  assert.equal(otherFailure?.exhausted, true);
+  assert.equal(otherFailure.reason, closeTransport ? "The Codex process closed." : permanent);
+  assert.equal(otherFailure.reconcile, undefined);
+
+  const { data: reopenedBoard } = await f.cli(["list", "--compact"]);
+  const reopened = f.schedule(reopenedBoard, reply);
+  f.setClock(waitEntry()!.notBefore);
+  reopened.tick();
+  await reopened.done();
+  const reconciliation = "reconciled " + source.turnId;
+  assert.equal(observed.at(-1), reconciliation);
+  late = true;
+  f.setClock(waitEntry()!.notBefore);
+  reopened.tick();
+  await reopened.done();
+  await reopened.refresh();
+  reopened.tick();
+  await reopened.done();
+  assert.deepEqual(observed, ["manual start", "second submission", reconciliation, reconciliation]);
+  const { data: reviewed } = await f.cli(["show", id]);
+  assert.equal(reviewed.status, closeTransport ? "in_progress" : "review");
+  const decisions = reviewed.history.filter((event: { action: string }) =>
+    ["review-note", "review-approve", "request-changes"].includes(event.action));
+  assert.equal(decisions.length, 1);
+  assert.equal(decisions[0].action, closeTransport ? "request-changes" : "review-note");
+  assert.equal(waitEntry(), undefined);
+}
+
+test("a manual independent review keeps its saved turn across automatic reconciliation", { timeout: 300_000 }, t =>
+  verifyIndependentReviewReconciliation(t));
+
+test("independent review reconciles the accepted turn after its transport closes", { timeout: 300_000 }, t =>
+  verifyIndependentReviewReconciliation(t, true));
 
 // This scenario starts a separate CLI process for each persisted board operation.
 test("T-0416: an unfinished review stays paused across two target updates and a restart", { timeout: 600_000 }, async t => {
@@ -2956,6 +3462,169 @@ test("manager recovers a provider final after losing the connection", async t =>
   assert.equal(turns[0].items.length, 1);
   assert.equal(turns[0].outcome?.status, "completed");
   assert.equal(turns[0].recovery, undefined);
+});
+
+test("a confirmed pre-start overload keeps the queued dialogue and bounds its attempts", async t => {
+  const f = fixture(t);
+  await f.cli(["init"]);
+  const text = "Give me the board summary";
+  const quotedReferences = "Quote 1: previous board result";
+  const attachments = [file("source.png", "image/png", "saved attachment")];
+  writeJson(f.binding, { provider: "codex", id: f.threadId, goal: { objective: "Saved goal", status: "active" } });
+  const { data: id } = await f.queue("add", undefined, text, false, attachments, undefined, quotedReferences);
+  let now = Date.now();
+  f.setClock(now);
+  let calls = 0;
+  const reply = async () => {
+    calls++;
+    throw new CodexProviderOverload("Model is at capacity.", 750);
+  };
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const result = await f.run(text, reply, [], false, id);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.data.recoveryDeferred, true);
+    const [queued] = (await f.queue("list")).data;
+    assert.equal(queued.id, id);
+    assert.equal(queued.draft, text);
+    assert.equal(queued.quotedReferences, quotedReferences);
+    assert.equal(new TextDecoder().decode(queued.files[0].bytes), "saved attachment");
+    assert.equal(queued.failed, undefined);
+    assert.equal(queued.retryAt, now + 750);
+    now = queued.retryAt;
+    f.setClock(now);
+  }
+  const result = await f.run(text, reply, [], false, id);
+  assert.equal(result.ok, false);
+  assert.match(result.error.message, /Model is at capacity/);
+  assert.equal(calls, 4);
+  const [queued] = (await f.queue("list")).data;
+  assert.equal(queued.failed, true);
+});
+
+test("dialogue verifies a timed-out accepted turn before trying a new one", { timeout: 120_000 }, async t => {
+  const f = fixture(t);
+  await f.cli(["init"]);
+  const text = "Give me the board summary";
+  const quotedReferences = "Quote 1: previous board result";
+  const attachments = [file("source.png", "image/png", "saved attachment")];
+  writeJson(f.binding, { provider: "codex", id: f.threadId, goal: { objective: "Saved goal", status: "active" } });
+  const { data: id } = await f.queue("add", undefined, text, false, attachments, undefined, quotedReferences);
+  const timedOut = await f.run(text, async (_act, _prompt, _images, _thread, _context, _waiting, _signal, session) => {
+    session!.acceptTurn!(f.dialogueId, "original-turn");
+    throw new CodexResponseTimeout();
+  }, [], false, id);
+  assert.equal(timedOut.ok, true, JSON.stringify(timedOut));
+  assert.equal(timedOut.data.recoveryDeferred, true);
+  const [queued] = (await f.queue("list")).data;
+  assert.equal(queued.draft, text);
+  assert.equal(queued.quotedReferences, quotedReferences);
+  assert.equal(queued.files[0].name, "source.png");
+  assert.equal(new TextDecoder().decode(queued.files[0].bytes), "saved attachment");
+  const path = join(f.project, ".tasks", "manager-queue", queued.id + ".json");
+  const due = () => {
+    const stored = readJson(path) as { recoveryWait: { retryAt: number } };
+    stored.recoveryWait.retryAt = 0;
+    writeJson(path, stored);
+  };
+  due();
+  const waiting = await f.run(text, async () => assert.fail("The outcome is still unknown"), [], false, queued.id);
+  assert.equal(waiting.ok, true, JSON.stringify(waiting));
+  assert.equal(waiting.data.recoveryDeferred, true);
+  due();
+  f.setSavedTurn({
+    status: "completed",
+    items: [{ type: "agentMessage", phase: "final_answer", text: "The summary is ready." }],
+  });
+  const resumed = await f.run(text, async () => assert.fail("The original turn already completed"), [], false, queued.id);
+  assert.equal(resumed.ok, true, JSON.stringify(resumed));
+  assert.equal(resumed.data.answer, "The summary is ready.");
+  const { turns } = readManagerHistory(f.project, null, "chat")!;
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0].messages.length, 1);
+  assert.equal(turns[0].outcome?.status, "completed");
+});
+
+test("dialogue verifies a pending turn three times before offering manual recovery", { timeout: 120_000 }, async t => {
+  const f = fixture(t);
+  assert.equal((await f.cli(["init"])).ok, true);
+  const text = "Give me the current summary";
+  const { data: id } = await f.queue("add", undefined, text, false, []);
+  const initial = await f.run(text, async (_act, _prompt, _images, _thread, _context, _waiting, _signal, session) => {
+    session!.acceptTurn!(f.dialogueId, "pending-turn");
+    throw new CodexResponseTimeout();
+  }, [], false, id);
+  assert.equal(initial.data?.recoveryDeferred, true);
+
+  const [queued] = (await f.queue("list")).data;
+  const path = join(f.project, ".tasks", "manager-queue", queued.id + ".json");
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const stored = readJson(path) as { recoveryWait: { attempt: number; retryAt: number } };
+    assert.equal(stored.recoveryWait.attempt, attempt);
+    stored.recoveryWait.retryAt = 0;
+    writeJson(path, stored);
+    const result = await f.run(text, async () => assert.fail("The original turn still has no confirmed outcome"), [], false, queued.id);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(Boolean(result.data?.recoveryDeferred), attempt < 2);
+  }
+
+  assert.equal((await f.queue("list")).data.length, 0);
+  const { turns } = readManagerHistory(f.project, null, "chat")!;
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0].messages.length, 1);
+  assert.equal(turns[0].outcome?.status, "interrupted");
+  assert.match(turns[0].outcome?.reason ?? "", /no confirmed result/i);
+  const retry = await f.queue("recover", undefined, turns[0].recovery);
+  assert.equal(retry.ok, true, JSON.stringify(retry));
+  assert.ok(retry.data);
+});
+
+test("dialogue verifies overload on an accepted turn before recovering without a second write", { timeout: 120_000 }, async t => {
+  const f = fixture(t);
+  assert.equal((await f.cli(["init"])).ok, true);
+  const draft = await f.cli(["create"], plannedDraft({ title: "Track applied action" }));
+  assert.equal(draft.ok, true);
+  const text = "Record the evidence on the card and summarize it";
+  const quote = "Quote 1: previous result";
+  const attachments = [file("source.png", "image/png", "original attachment")];
+  const goal = { provider: "codex", id: f.threadId, goal: { objective: "Saved goal", status: "active" } };
+  writeJson(f.binding, goal);
+  const start = Date.now();
+  f.setClock(start);
+  const { data: id } = await f.queue("add", undefined, text, false, attachments, undefined, quote);
+  const comment = { id: draft.data.id, revision: draft.data.revision, text: "Evidence already recorded." };
+  const accepted = await f.run(text, async (act, _prompt, _images, _thread, _context, _waiting, _signal, session) => {
+    session!.acceptTurn!(f.dialogueId, "overloaded");
+    const result = await act("task_comment", comment);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    throw new CodexResponseTimeout();
+  }, [], false, id);
+  assert.equal(accepted.data?.recoveryDeferred, true, JSON.stringify(accepted));
+  let [queued] = (await f.queue("list")).data;
+  f.setSavedTurn({
+    status: "failed", error: { message: "Model is at capacity", codexErrorInfo: "serverOverloaded", retryAfterMs: 750 }, items: [],
+  }, "overloaded");
+  f.setClock(queued.retryAt);
+  const verified = await f.run(text, async () => assert.fail("The provider's delay has not elapsed"), [], false, queued.id);
+  assert.equal(verified.data?.recoveryDeferred, true, JSON.stringify(verified));
+  const due = queued.retryAt + 750;
+  [queued] = (await f.queue("list")).data;
+  assert.equal(queued.retryAt, due);
+  assert.equal(queued.quotedReferences, quote);
+  assert.equal(new TextDecoder().decode(queued.files[0].bytes), "original attachment");
+  f.setClock(due);
+  const done = await f.run(text, async (act, _prompt, images) => {
+    assert.equal(images.length, 1);
+    const duplicate = await act("task_comment", comment);
+    assert.equal(duplicate.error?.code, "RECOVERY_READ_ONLY");
+    return { text: "Evidence was recorded." };
+  }, [], false, queued.id);
+  assert.equal(done.data?.answer, "Evidence was recorded.", JSON.stringify(done));
+  const card = (await f.cli(["show", draft.data.id])).data;
+  assert.equal(card.history.filter((event: { action: string }) => event.action === "comment").length, 1);
+  const { turns } = readManagerHistory(f.project, null, "chat")!;
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0].messages.length, 1);
+  assert.deepEqual(readJson(f.binding), goal);
 });
 
 test("an accepted manager message remains durable when writing history fails", async t => {

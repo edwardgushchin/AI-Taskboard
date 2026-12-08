@@ -261,8 +261,9 @@ globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images,
   assert.equal(cwd, project);
   assert.equal(context.task.id, id);
   if (preflightLimit) {
+    const threadId = randomUUID();
     const clientId = randomUUID();
-    await draftTurn.prepare(randomUUID(), clientId);
+    await draftTurn.prepare(threadId, clientId);
     if (++preflightAttempts === 1) {
       cli(["draft-discussion", id], { revision: show(id).revision, phase: "queued", unsentClientId: randomUUID() }, project, "CHAT_CHANGED");
       globalThis.handoffApp.quota({});
@@ -272,7 +273,7 @@ globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images,
       preflightClose = globalThis.handoffApp.closeProject(project);
       _signal.throwIfAborted();
     }
-    beforeStart();
+    beforeStart(threadId);
     dispatchedDrafts++;
     if (context.task.title === "Interrupted after turn/start") {
       await draftTurn.accepted(clientId, randomUUID());
@@ -295,13 +296,15 @@ globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images,
     // Change the originals after CLI staging, at the provider boundary.
     for (const path of mutableSources) writeFileSync(path, "Changed after staging");
   }
-  calls.push({ context, configured, mode, images: images.map(path => readFileSync(path).toString("base64")),
-    documents: context.attachments.filter(file => file.path && file.name.endsWith(".txt")).map(file => readFileSync(file.path, "utf8")) });
+  const documents = context.attachments.filter(file => file.path && file.name.endsWith(".txt"))
+    .map(file => readFileSync(file.path, "utf8"));
+  calls.push({ context, configured, mode, images: images.map(path => readFileSync(path).toString("base64")), documents });
   const request = context.latestUserMessage?.text;
   if (context.task.title === "Replay after crash" || context.task.title === "Mail before crash") {
+    const threadId = randomUUID();
     const clientId = randomUUID();
-    await draftTurn.prepare(randomUUID(), clientId);
-    beforeStart();
+    await draftTurn.prepare(threadId, clientId);
+    beforeStart(threadId);
     await draftTurn.accepted(clientId, randomUUID());
     draftTurn.settled();
     if (mode === "handoff") {
@@ -309,7 +312,7 @@ globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images,
       return { text: JSON.stringify({ text: readyText, awaitingAnswer: false }) };
     }
     assert.equal(context.marker, "immutable prompt");
-    assert.deepEqual(calls.at(-1).documents, ["Original snapshot"]);
+    assert.deepEqual(documents, ["Original snapshot"]);
     return { text: JSON.stringify({ questions: "" }) };
   }
   const legacy = report.legacyTurns?.find(turn => turn.id === id);
@@ -321,9 +324,10 @@ globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images,
     assert.equal(mode, "initial");
     assert.equal(request, undefined);
     assert.deepEqual(boardTools.toSorted(), ["github_read", "team_inbox"]);
+    const threadId = randomUUID();
     const clientId = randomUUID();
-    await draftTurn.prepare(randomUUID(), clientId);
-    beforeStart();
+    await draftTurn.prepare(threadId, clientId);
+    beforeStart(threadId);
     await draftTurn.accepted(clientId, randomUUID());
     draftTurn.settled();
     return { text: JSON.stringify({ questions: "", awaitingOwnerAnswer: false }) };
@@ -342,7 +346,7 @@ globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images,
       const snapshot = join(project, ".tasks", "draft-discussion-inputs", id, file);
       assert.deepEqual(readFileSync(snapshot), readFileSync(source));
     }
-    beforeStart();
+    beforeStart(threadId);
     await draftTurn.accepted(clientId, randomUUID());
     if (context.task.title === restartFirstTitle) {
       await askPlanManager(mcp, { to: "manager", kind: "question", text: restartManagerQuestion });
@@ -718,6 +722,17 @@ try {
   }
   const watchCard = id => evaluate(`window.taskboard.bootstrap().then(frame =>
     frame.board?.tasks.find(card => card.id === ${JSON.stringify(id)}))`);
+  const capture = async name => {
+    assertHidden(window);
+    await evaluate("document.fonts.ready.then(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))))");
+    const image = await window.webContents.capturePage(undefined, { stayHidden: true });
+    assertHidden(window);
+    assert.deepEqual(window.getContentSize(), viewport);
+    if (wideViewport || dialogueOrder) {
+      assert.deepEqual(image.getSize(), { width: viewport[0], height: viewport[1] });
+    }
+    writeFileSync(join(artifacts, name), image.toPNG());
+  };
   if (missingHistoryOnly) {
     globalThis.draftFixtureLimits({ quota: true, budget: false });
     recoveryClock = 100_000;
@@ -757,6 +772,14 @@ try {
     await pulse(110_000, 2);
     await pulse(120_000, 0);
     assert.equal(recoveryCalls.filter(call => call.method === "thread/resume").length, 4);
+    for (const { id } of rows) {
+      assert.equal(show(id).draftDiscussion?.phase, "recovering");
+      assert.equal(calls.some(call => call.context.task.id === id), false);
+    }
+    await evaluate(`showTask(${JSON.stringify(first.id)})`);
+    await until(() => evaluate("Boolean(document.querySelector('.task-chat .chat-status button:disabled'))"),
+      "visible recovery without retry for missing history");
+    await capture("draft-missing-history.png");
     // A new revision is immediately eligible, and a rejection about another thread keeps ordinary cadence.
     const revised = cli(["update", second.id], { revision: show(second.id).revision, title: "Revised missing journal" });
     missingHistories.set(second.threadId, first.threadId);
@@ -884,17 +907,6 @@ try {
     assert.equal(await evaluate("document.querySelector('.task-dialogue:not([hidden])')?.querySelectorAll('.chat-entry').length"), 1);
     assert.ok(await evaluate("document.querySelector('.task-dialogue .chat-entry time')?.textContent"));
   };
-  const capture = async name => {
-    assertHidden(window);
-    await evaluate("document.fonts.ready.then(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))))");
-    const image = await window.webContents.capturePage(undefined, { stayHidden: true });
-    assertHidden(window);
-    assert.deepEqual(window.getContentSize(), viewport);
-    if (wideViewport || dialogueOrder) {
-      assert.deepEqual(image.getSize(), { width: viewport[0], height: viewport[1] });
-    }
-    writeFileSync(join(artifacts, name), image.toPNG());
-  };
   if (dialogueOrder) {
     const { verifyDraftDialogueOrder } = await import("./draft-dialogue-order-check.mjs");
     await verifyDraftDialogueOrder({
@@ -909,7 +921,7 @@ try {
     event.messageKind === "question" && event.expertMessage?.to === "manager" ? [index + 1] : []);
   const verifyCrashedDrafts = async () => {
     globalThis.draftFixtureLimits({ quota: false, budget: true });
-    const crashTurn = (card, managerReply) => {
+    const crashTurn = (card, managerReply, { keepInput = true } = {}) => {
       const threadId = randomUUID(), clientId = randomUUID(), turnId = randomUUID();
       const path = join(scratch, threadId + ".jsonl");
       writeFileSync(path, [
@@ -925,17 +937,35 @@ try {
         snapshot: { prompt, files: [source], images: [] } });
       cli(["draft-discussion", card.id], { clientId, turnId });
       writeFileSync(source, "Changed after dispatch");
+      if (!keepInput) {
+        assert.equal(show(card.id).draftDiscussion.request.inputSnapshot, true);
+        unlinkSync(join(project, ".tasks", "draft-discussion-inputs", card.id, "request.json"));
+      }
       crashedDrafts.set(threadId, { path, turnId });
     };
     const replay = cli(["create"], plannedDraft({ title: "Replay after crash", execution: settings }));
     const mail = cli(["create"], plannedDraft({ title: "Mail before crash", execution: settings }));
+    const currentBrief = "Current brief for explicit retry";
+    const missingInput = cli(["create"], plannedDraft({ title: "Crash without saved request", description: currentBrief,
+      execution: settings }));
     const questionToManager = text => cli(["expert-message", mail.id], { actor: "agent", to: "manager", kind: "question", text });
     const answerQuestion = (question, text) => cli(["expert-message", mail.id], { actor: "manager", to: mail.id, replyTo: question.sequence, text });
     crashTurn(replay);
     crashTurn(mail);
+    crashTurn(missingInput, undefined, { keepInput: false });
     const firstQuestion = questionToManager("First saved question");
     await until(async () => (await watchCard(replay.id))?.draftDiscussion?.phase === "queued", "confirmed crash queued under budget");
     await until(async () => (await watchCard(mail.id))?.awaitingAnswer === true, "persisted question waits for manager");
+    await until(async () => ["failed", "queued"].includes((await watchCard(missingInput.id))?.draftDiscussion?.phase),
+      "confirmed crash with no saved request leaves recovery");
+    const failure = show(missingInput.id);
+    assert.equal(failure.draftDiscussion?.phase, "failed");
+    assert.equal(failure.draftDiscussion.reason, "The original draft review request is unavailable.");
+    assert.equal(calls.some(call => call.context.task.id === missingInput.id), false);
+    await display(missingInput.id);
+    await until(() => evaluate("Boolean(document.querySelector('.task-chat .chat-status button:enabled'))"),
+      "visible manual retry after losing the original request");
+    await capture("draft-crash-without-request.png");
     assert.equal(show(mail.id).draftDiscussion, undefined);
     assert.equal(messages(show(mail.id)).length, 0);
     const firstAnswer = answerQuestion(firstQuestion, "First answer");
@@ -952,6 +982,19 @@ try {
     assert.equal(calls.filter(call => call.context.task.id === replay.id).length, 1);
     assert.deepEqual(questions(show(mail.id)), [firstQuestion.sequence, secondQuestion.sequence]);
     assert.equal(existsSync(join(project, ".tasks", "draft-discussion-inputs", replay.id)), false);
+    await display(missingInput.id);
+    await retry(missingInput.id);
+    const retryRevision = show(missingInput.id).revision;
+    await until(async () => (await watchCard(missingInput.id))?.revision >= retryRevision, "renderer received the retry");
+    await waitReady(missingInput.id);
+    assert.deepEqual(calls.filter(call => call.context.task.id === missingInput.id)
+      .map(call => call.context.task.description), [currentBrief]);
+    await until(() => {
+      const state = globalThis.draftFixtureState(project);
+      return state.checkingDrafts === 0 &&
+        !state.writers.some(([, id]) => [replay.id, mail.id, missingInput.id].includes(id));
+    }, "crash recovery releases the draft writers");
+    check("A confirmed crash without the saved request fails with a reason and retries the current brief only on demand");
     check("An exact crash replays its saved prompt and attachment once; two interrupted questions preserve the unanswered and answered handoffs");
   };
   const prepareRestart = async runtimeEntries => {
@@ -2673,6 +2716,39 @@ try {
     await waitReady(failure.id);
     assert.equal(attemptCount(), 2);
     check("A confirmed provider refusal stays failed until one explicit retry succeeds");
+
+    globalThis.draftFixtureLimits({ quota: true, budget: false });
+    const timedOut = cli(["create"], plannedDraft({ title: "Recover a timed-out draft", execution: settings }));
+    const transition = (phase, fields = {}) => cli(["draft-discussion", timedOut.id], {
+      revision: show(timedOut.id).revision, phase, ...fields,
+    });
+    transition("running", { checkpoints: true });
+    const threadId = randomUUID();
+    const clientId = randomUUID();
+    const turnId = randomUUID();
+    cli(["draft-discussion", timedOut.id], {
+      revision: show(timedOut.id).revision,
+      request: { threadId, clientId, model: settings.model, effort: settings.effort },
+      snapshot: { prompt: "Review the saved draft.", files: [], images: [] },
+    });
+    cli(["draft-discussion", timedOut.id], { clientId, turnId });
+    transition("recovering", { reason: "Codex did not respond in time. (tool)" });
+    const timedOutCalls = () => calls.filter(call => call.context.task.id === timedOut.id);
+    await until(() => recoveryCalls.some(call => call.threadId === threadId), "timed-out turn is checked");
+    assert.equal(show(timedOut.id).draftDiscussion.phase, "recovering");
+    assert.equal(timedOutCalls().length, 0);
+    lateAnswers.set(threadId, {
+      id: turnId, status: "interrupted", completedAt: Date.now(), itemsView: "full",
+      items: [{ type: "userMessage", clientId }],
+    });
+    await until(() => show(timedOut.id).draftDiscussion?.timeoutReplay === true, "confirmed timeout retry queued");
+    assert.equal(timedOutCalls().length, 0);
+    globalThis.draftFixtureLimits({ quota: false, budget: false });
+    await waitReady(timedOut.id);
+    assert.equal(timedOutCalls().length, 1);
+    assert.deepEqual(show(timedOut.id).expertTeam, timedOut.expertTeam);
+    assert.deepEqual(timedOutCalls()[0].context.task.expertTeam, timedOut.expertTeam);
+    check("An unknown timed-out draft waits for confirmation and then starts once with its saved plans");
 
     await verifyCrashedDrafts();
 
