@@ -250,13 +250,11 @@ async function run() {
   const source = readFileSync(sourceUrl, "utf8").replaceAll("import.meta.url", JSON.stringify(sourceUrl.href))
     .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, sourceUrl).href))
     .replace("readCodexLimits(app.getPath(\"userData\"))", "globalThis.quotaFixture.limits()")
-    .replace("import { callCli, cliChild, cliFailure", "import { callCli as realCallCli, cliChild, cliFailure")
-    .replace("missingCodexThread, startCodexRun", "missingCodexThread, startCodexRun as unusedStartCodexRun")
+    .replace("import { callCli, cliFailure", "import { callCli as realCallCli, cliFailure")
+    .replace("preflightTimeoutCode, startCodexRun", "preflightTimeoutCode, startCodexRun as unusedStartCodexRun")
     .replace("codexStatus, configuredCodex,", "codexStatus, configuredCodex as unusedConfiguredCodex,")
     .replace("replyToBoard, replyToTask", "replyToBoard as unusedReplyToBoard, replyToTask")
-    .replace(", reviewWithCodex,", ", reviewWithCodex as unusedReviewWithCodex,")
-    .replace("    width: 1380, height: 900", "    show: false, width: 1380, height: 900")
-    .replace("      contextIsolation: true, sandbox: true", "      offscreen: true, contextIsolation: true, sandbox: true");
+    .replace(", reviewWithCodex,", ", reviewWithCodex as unusedReviewWithCodex,");
   const entry = join(scratch, "quota-main.mjs");
   const substitutions = `
     const { execute: startCodexRun, review: reviewWithCodex } = globalThis.quotaFixture;
@@ -759,7 +757,9 @@ async function run() {
     assert.equal(firstStarts[0].cwd, saved.firstWorktree);
     assert.equal(show(ids.prelink).codexThreadId, threadFor(ids.prelink));
     assert.equal(providerCalls.some(call => call.id === ids.stopped), false);
-    assert.equal(show(ids.stopped).status, "in_progress");
+    const stopped = show(ids.stopped);
+    assert.equal(stopped.status, "blocked");
+    assert.equal(stopped.blocked?.executorStopped, true);
     pass("Auto-mode resumes the original executor in the saved worktree and thread, starts the eligible card once, and leaves explicit stops and unrelated blocks alone.");
     pass("A malformed mixed snapshot never caused a new pause and did not clear an established pause. The corrected snapshot restored the 60% button label and enabled the previously unbound executor to start once in its saved worktree.");
     pass("After restart, returned work resumed once with its original chat, worktree and reviewer feedback. Manual and automatic new-chat continuations opened new IDs in their original worktrees.");
