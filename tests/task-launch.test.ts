@@ -16,7 +16,7 @@ import { changeTask, createTask } from "../src/cli/tasks.ts";
 import { reviewsAcceptanceRepair, TaskboardError, taskIdPattern, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer } from "../src/cli/model.ts";
 import type { RunActivity, Task } from "../src/cli/model.ts";
 import { missingCodexThread, preflightTimeoutCode, writeProbeTimeoutCode } from "../src/desktop/codex-run.ts";
-import { CodexRpcRejection, dailyBudgetInterruption, ProjectClosed } from "../src/desktop/codex-rpc.ts";
+import { CodexRpcRejection, dailyBudgetInterruption, DesktopRestartInterruption, ProjectClosed } from "../src/desktop/codex-rpc.ts";
 import { createAgentSlots, parseAgentLimits } from "../src/desktop/agent-limits.ts";
 import type { DeferredExecutor } from "../src/desktop/board-runtime.ts";
 import { beginTurnRecovery, bindRecoveredExecutorTurn, deferExecutor, forgetExecutor, isManualExecutorRequest, legacyRecoveryPlanRefusal, linkQueuedExecutor, markQueuedExecutorManual,
@@ -34,7 +34,7 @@ import { boardActions } from "../src/desktop/board-actions.ts";
 const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), "utf8");
 const parsed = ts.createSourceFile("main.ts", source, ts.ScriptTarget.Latest, true);
 const names = new Set(["launchTask", "launchManagerTask", "recordRunFailure", "publishRunActivity", "notifyRunChange", "saveTaskTokenUsage",
-  "beginOperation", "confirmProjectClose", "projectOperations", "closingProjects", "launchingTasks", "runningTasks", "runActivityByTask",
+  "beginOperation", "stopProjectOperations", "confirmProjectClose", "projectOperations", "closingProjects", "projectClosing", "restartQuiescing", "launchingTasks", "runningTasks", "runActivityByTask",
   "activeAgents", "chatRuns", "windowStates", "executorBusy", "reserveAgent", "scheduleAgentWork", "scheduleRecurringTasks",
   "releaseMaintenance", "scheduleReleaseMaintenance",
   "queuedRecoveryDelay", "schedulingAgentWork", "taskRunLimit", "acceptanceWork", "continueAcceptance",
@@ -162,7 +162,7 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
       waitingTasks: ${frameValue("waitingTasks")}, routingRetries: ${frameValue("routingRetries")}})`, {
     applicationUpdates: { installing: false },
     quotaWait: undefined, quotaPlanPaused: () => false, quotaInterruption: new Error("Fixture quota pause"), refreshQuota: async () => [], quotaPlanSettings: () => ({ enabled: false }),
-    CodexRpcRejection, TaskboardError, ProjectClosed, dailyBudgetInterruption, routingRetryDelayMs, preflightTimeoutCode, writeProbeTimeoutCode,
+    CodexRpcRejection, TaskboardError, ProjectClosed, dailyBudgetInterruption, DesktopRestartInterruption, routingRetryDelayMs, preflightTimeoutCode, writeProbeTimeoutCode,
     queuedRequestMissing,
     boardBudgetFailure: () => undefined, commonCodexBalance: () => undefined, saveDailyUsage: () => {},
     usageWriter: (_project: string, write: unknown) => write,

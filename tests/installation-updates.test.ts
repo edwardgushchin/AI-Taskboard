@@ -457,7 +457,10 @@ test("quit can retry a locked package and handles vetoes of a confirmed installa
   const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), "utf8");
   const start = source.indexOf('  app.on("before-quit"');
   const end = source.indexOf('  app.on("window-all-closed"', start);
-  assert.ok(start >= 0 && end > start);
+  const shutdown = source.indexOf("async function shutDownDesktop(");
+  const shutdownEnd = source.indexOf("\nif (hiddenCheckWindows", shutdown);
+  assert.ok(start >= 0 && end > start && shutdown >= 0 && shutdownEnd > shutdown);
+  const lifecycle = stripTypeScriptTypes(source.slice(shutdown, shutdownEnd) + source.slice(start, end));
 
   context.mock.method(globalThis, "fetch", async () => Response.json([{ tag_name: candidate.tag }]));
   const scenarios = [
@@ -498,7 +501,7 @@ test("quit can retry a locked package and handles vetoes of a confirmed installa
       assert.equal((await applicationUpdates.install(version, signal())).ok, true);
     }
     let beforeQuit: (() => void) | undefined;
-    runInNewContext(stripTypeScriptTypes(source.slice(start, end)), {
+    runInNewContext(lifecycle, {
       app: {
         on(name: string, handler: (event: { preventDefault(): void }) => void) {
           assert.equal(name, "before-quit");
@@ -515,6 +518,7 @@ test("quit can retry a locked package and handles vetoes of a confirmed installa
       ]),
       quitting: false,
       quitPending: false,
+      restartQuiescing: false,
       quitForRestart: scenario === "restart request",
       boardUsage: new Map([["first", { flush: () => { usageFlushes++; } }]]),
       collectClosingProjectUsage: async () => {
