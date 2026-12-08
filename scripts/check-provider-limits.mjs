@@ -663,7 +663,7 @@ app.whenReady().then(async () => {
             item.textContent === expectedItems[index] &&
             item.getBoundingClientRect().top >= counters[0].getBoundingClientRect().bottom
           ) &&
-          !query("button, a, input");
+          !query("button, a, input:not(#limits-quota-plan-switch)");
       })()`, `1280×900: one reset count (${count}) below both quota windows, countdowns, and credit expirations`);
       const area = await evaluate(`(() => {
         const rect = popup.getBoundingClientRect();
@@ -739,6 +739,26 @@ app.whenReady().then(async () => {
       "Escape closes the panel and returns focus");
     await key(" ", "Space", 32, " ");
     await check('popup.matches(":popover-open")', "Space reopens the panel from the status button");
+    await evaluate(`window.planWrites = [];
+      taskboard.setQuotaPlan = async enabled => {
+        planWrites.push(enabled);
+        renderProviderLimits(undefined, undefined, undefined, undefined, enabled ? {
+          enabled, allowance: 4.24, remaining: 0, observedAt: Date.now(), nextAt: Date.now() + 3_600_000, reason: "exhausted",
+        } : { enabled });
+        return true;
+      };
+      query("#limits-quota-plan-switch").focus();`);
+    await check(`query("#limits-quota-plan-switch").getAttribute("role") === "switch" &&
+      !query("#limits-quota-plan-switch").checked`, "Quota distribution starts disabled and can be toggled by keyboard");
+    await key(" ", "Space", 32, " ");
+    await check(`planWrites.join(",") === "true" && query("#limits-quota-plan-switch").checked &&
+      document.activeElement.id === "limits-quota-plan-switch" &&
+      query(".limits-quota-plan").textContent.includes("0 из 4,24 п. п.") &&
+      query(".limits-quota-plan [role=status]").textContent === taskboardLocalization.text("limits.pacing.exhausted")`,
+      "Enabled quota plan shows the exhausted daily allowance and keeps focus on its switch");
+    await key(" ", "Space", 32, " ");
+    await check(`planWrites.join(",") === "true,false" && !query("#limits-quota-plan-switch").checked &&
+      !query(".limits-quota-plan [role=status]")`, "Switching the quota plan off clears the pause message");
     await evaluate("button.click()");
     await settle();
     await check('!popup.matches(":popover-open")', "The status button closes the open panel");

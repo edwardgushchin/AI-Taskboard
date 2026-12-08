@@ -227,6 +227,7 @@ async function run() {
   const heldRunLogs = new Map();
   globalThis.budgetFixture = {
     stats,
+    quota: { remaining: 60, resetsAt: Date.now() + 4 * 86_400_000 },
     async callCli(realCallCli, board, args, input, ...rest) {
       const heldItem = board === project && args[0] === "run-log" && args[1] === id
         ? input?.entries?.find(item => heldRunLogs.has(item.id)) : undefined;
@@ -255,8 +256,8 @@ async function run() {
   replace('import { callCli, cliFailure } from "./cli.ts";',
     'import { callCli as realCallCli, cliFailure } from "./cli.ts";');
   replace('readCodexLimits(app.getPath("userData"))', `Promise.resolve({
-    provider: "Codex", state: "ready", observedAt: Date.now(),
-    windows: [{ name: "Codex", durationMins: 10080, remaining: 60, resetsAt: Date.now() + 86400000 }],
+    provider: "Codex", state: "ready", observedAt: Date.now(), resetObservationAccount: "fixture-account",
+    windows: [{ name: "Codex", durationMins: 10080, ...globalThis.budgetFixture.quota }],
   })`);
   replace("      contextIsolation: true, sandbox: true", "      offscreen: true, contextIsolation: true, sandbox: true");
   replace("    await tokenUsageQueue().enqueue(project, id, { ...report, role });",
@@ -554,12 +555,47 @@ async function run() {
   assert.equal(queue().some(row => row.task === id), false);
   assert.equal(events().filter(entry => entry.type === "interrupt").length, 4);
 
+  assert.deepEqual(await render('taskboard.defaultBoardBudget("250")'), { ok: true, data: 250 });
+  assert.equal((await frame()).dailyBudget.limit, 100);
+  await render(`taskboard.selectTab(${JSON.stringify(anotherProject)})`);
+  await until("second project inherits the persisted default", async () =>
+    (await frame()).project === anotherProject && (await frame()).dailyBudget?.limit === 250);
+  assert.deepEqual(await render('taskboard.defaultBoardBudget()'), { ok: true, data: 250 });
+  assert.deepEqual(await render('taskboard.defaultBoardBudget("")'), { ok: true, data: null });
+  await until("clearing the default removes the inherited budget", async () => !(await frame()).dailyBudget);
+  console.log("PASS application token default applies only to projects without an explicit value");
+
+  assert.equal(await render("taskboard.setQuotaPlan(true)"), true);
+  await until("shared percentage-point allowance", async () => (await frame()).quotaPlan?.remaining > 0);
+  const allowance = (await frame()).quotaPlan.allowance;
+  await render(`taskboard.selectTab(${JSON.stringify(project)})`);
+  await until("first tab shares the account allowance", async () =>
+    (await frame()).project === project && (await frame()).quotaPlan?.allowance === allowance);
+  assert.equal(await render("taskboard.setQuotaPlan(false)"), true);
+  globalThis.budgetFixture.quota.remaining = 30;
+  assert.equal(await render("taskboard.setQuotaPlan(true)"), true);
+  await until("external spend exhausts the same daily allowance", async () =>
+    (await frame()).quotaPlan?.reason === "exhausted" && (await mode()).glyph === "codicon-debug-pause");
+  assert.equal((await frame()).quotaPlan.allowance, allowance);
+  assert.equal((await frame()).quotaWait, undefined);
+  const savedPlan = JSON.parse(readFileSync(join(profile, "codex-quota-plan.json"), "utf8"));
+  assert.equal(savedPlan.accounts["fixture-account"].openingBalance, 60);
+  assert.equal(savedPlan.accounts["fixture-account"].lowestBalance, 30);
+  await render(`taskboard.selectTab(${JSON.stringify(anotherProject)})`);
+  await until("second tab shows the same pause", async () =>
+    (await frame()).project === anotherProject && (await mode()).glyph === "codicon-debug-pause");
+  assert.equal(await render("taskboard.setQuotaPlan(false)"), true);
+  await until("disabling pacing resumes admission", async () => (await mode()).animation === "agent-spin");
+  assert.equal(starts().length, 4);
+  console.log("PASS shared quota pacing keeps its saved allowance, accounts for external spending and pauses both boards");
+
   const files = [
     "scripts/check-executor-budget.mjs", "scripts/electron-check.mjs", "src/desktop/main.ts",
     "src/desktop/codex-run.ts", "src/desktop/codex-rpc.ts", "src/desktop/codex-token-usage.ts",
     "src/desktop/codex-daily-budget.ts", "src/desktop/board-runtime.ts", "src/desktop/renderer.js",
     "src/desktop/board-actions.ts", "src/desktop/preload.cjs", "src/desktop/chat.js", "src/desktop/index.html",
-    "src/desktop/provider-limits.js", "src/desktop/styles.css", "src/desktop/locales/en.json", "src/desktop/locales/ru.json",
+    "src/desktop/provider-limits.js", "src/desktop/codex-quota-plan.ts", "src/desktop/styles.css",
+    "src/desktop/locales/en.json", "src/desktop/locales/ru.json",
     "src/cli/main.ts", "src/cli/tasks.ts",
   ];
   const hashes = files.map(file =>

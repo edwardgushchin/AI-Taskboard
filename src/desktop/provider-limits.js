@@ -111,6 +111,9 @@ if (typeof document !== "undefined") {
   let boardBudget;
   let commonBudget;
   let quotaWait;
+  let quotaPlan;
+  let savingQuotaPlan = false;
+  let quotaPlanSaveFailed = false;
   let project;
   let boardReset = { pending: false, failed: false };
   let displayedLocale;
@@ -425,6 +428,51 @@ if (typeof document !== "undefined") {
       }
       content.append(quota);
     }
+    const plan = document.createElement("div");
+    plan.className = "limits-quota-plan";
+    const planLabel = document.createElement("label");
+    const planSwitch = document.createElement("input");
+    planSwitch.id = "limits-quota-plan-switch";
+    planSwitch.type = "checkbox";
+    planSwitch.setAttribute("role", "switch");
+    planSwitch.checked = Boolean(quotaPlan?.enabled);
+    planSwitch.setAttribute("aria-disabled", String(savingQuotaPlan));
+    planLabel.append(planSwitch, t("limits.pacing.label"));
+    plan.append(planLabel);
+    planSwitch.addEventListener("change", async () => {
+      if (savingQuotaPlan) {
+        planSwitch.checked = Boolean(quotaPlan?.enabled);
+        return;
+      }
+      const enabled = planSwitch.checked;
+      savingQuotaPlan = true;
+      quotaPlanSaveFailed = false;
+      render();
+      try {
+        quotaPlanSaveFailed = !await window.taskboard.setQuotaPlan(enabled);
+      } catch {
+        quotaPlanSaveFailed = true;
+      } finally {
+        savingQuotaPlan = false;
+        render();
+      }
+    });
+    if (quotaPlan?.enabled) {
+      if (quotaPlan.allowance !== undefined) {
+        const points = new Intl.NumberFormat(localization.locale, { maximumFractionDigits: 2 });
+        const time = new Intl.DateTimeFormat(localization.locale, { dateStyle: "short", timeStyle: "short" });
+        appendText(plan, t("limits.pacing.balance", {
+          remaining: points.format(quotaPlan.remaining), allowance: points.format(quotaPlan.allowance),
+        }));
+        appendText(plan, t("limits.pacing.observed", { time: time.format(quotaPlan.observedAt) }));
+        if (quotaPlan.reason === "exhausted") {
+          appendText(plan, t("limits.pacing.next", { time: time.format(quotaPlan.nextAt) }));
+        }
+      }
+      if (quotaPlan.reason) appendText(plan, t("limits.pacing." + quotaPlan.reason)).setAttribute("role", "status");
+    }
+    if (quotaPlanSaveFailed) appendText(plan, t("limits.pacing.save_failed")).setAttribute("role", "alert");
+    content.append(plan);
     appendBudget(commonBudget, "common");
     appendBudget(boardBudget, "board");
     if (project && boardBudget?.limit) {
@@ -467,7 +515,9 @@ if (typeof document !== "undefined") {
     const focusedDetails = focused?.matches("#provider-limits .limits-forecast summary")
       ? focused.closest(".limits-weekly").dataset.weeklyWindow
       : undefined;
+    const planFocused = document.activeElement?.id === planSwitch.id;
     panel.replaceChildren(content);
+    if (planFocused) planSwitch.focus({ preventScroll: true });
     if (restoreResetFocus) {
       const selector = focused.classList.contains("limits-board-reset")
         ? ".limits-board-reset"
@@ -558,16 +608,19 @@ if (typeof document !== "undefined") {
     commonBudget = budget;
     updateBudget(budget, previous, "common");
   });
-  window.renderProviderLimits = (budget, openedProject, common, nextQuotaWait) => {
+  window.renderProviderLimits = (budget, openedProject, common, nextQuotaWait, nextQuotaPlan) => {
     const previousBoard = boardBudget;
     const previousCommon = commonBudget;
     const sameView = project === openedProject && displayedLocale === localization.locale &&
-      Boolean(quotaWait) === Boolean(nextQuotaWait) && quotaWait?.resetsAt === nextQuotaWait?.resetsAt;
+      Boolean(quotaWait) === Boolean(nextQuotaWait) && quotaWait?.resetsAt === nextQuotaWait?.resetsAt &&
+      quotaPlan?.enabled === nextQuotaPlan?.enabled && quotaPlan?.reason === nextQuotaPlan?.reason &&
+      quotaPlan?.observedAt === nextQuotaPlan?.observedAt;
     if (project !== openedProject) boardReset = { pending: false, failed: false };
     project = openedProject;
     boardBudget = budget;
     commonBudget = common;
     quotaWait = nextQuotaWait;
+    quotaPlan = nextQuotaPlan;
     if (sameView) {
       updateBudget(budget, previousBoard, "board");
       updateBudget(common, previousCommon, "common");

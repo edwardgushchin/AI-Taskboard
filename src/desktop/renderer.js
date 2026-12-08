@@ -1149,7 +1149,12 @@ function tagBadges(names) {
 
 function boardPausedByLimit() {
   return Boolean(frame.quotaWait || frame.commonBudget?.reason === "exhausted" ||
-    frame.dailyBudget?.reason === "exhausted");
+    frame.dailyBudget?.reason === "exhausted" || quotaPlanPauseLabel());
+}
+
+function quotaPlanPauseLabel() {
+  const reason = frame.quotaPlan?.reason;
+  return reason && reason !== "unsupported" ? t("limits.pacing." + reason) : "";
 }
 
 function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
@@ -1996,15 +2001,19 @@ function render({ affectedLanes = [], added = [], moves = [] } = {}) {
   const autoMode = byId("status-auto-mode");
   autoMode.hidden = noBoard || manualBoard();
   const enabled = board?.settings.autoMode === true;
-  const paused = enabled && boardPausedByLimit();
-  if (paused) {
-    autoMode.setAttribute("aria-description", t("task_chat.waiting_for_limit"));
+  const queuePaused = board?.settings.autoQueue?.paused === true;
+  const limitPaused = enabled && boardPausedByLimit();
+  const pauseLabel = queuePaused ? t("autoMode.queuePaused") :
+    limitPaused ? (frame.quotaWait ? t("autoMode.quota") : quotaPlanPauseLabel() || t("task_chat.waiting_for_limit")) : "";
+  autoMode.title = pauseLabel;
+  if (pauseLabel) {
+    autoMode.setAttribute("aria-description", pauseLabel);
   } else {
     autoMode.removeAttribute("aria-description");
   }
   autoMode.dataset.enabled = String(enabled);
   renderAutoMode();
-  const glyph = paused ? "debug-pause" : enabled ? "sync" : "play";
+  const glyph = pauseLabel ? "debug-pause" : enabled ? "sync" : "play";
   autoMode.querySelector("i").className = `icon codicon codicon-${glyph}`;
   const loading = Boolean(frame.loading || frame.restoring);
   byId("welcome").hidden = !noBoard || loading;
@@ -6394,9 +6403,18 @@ function settings() {
     }
     save.disabled = false;
   }).catch(error => { if (editor.isConnected) notice(error.message); });
+  codexBudgetSettings(body, "common-codex-budget", "limits.common.setting", api.codexBudget);
+  codexBudgetSettings(body, "default-board-codex-budget", "limits.default.setting", api.defaultBoardBudget);
+  appearanceSettings();
+  body.append(button(() => t("backup.title"), backupSettings));
+  codexSettings();
+  if (frame.board) body.append(button(() => t("experts.title"), () => expertSettings()));
+}
+
+function codexBudgetSettings(body, id, label, saveLimit) {
   const budget = element("form", undefined, "form");
-  budget.id = "common-codex-budget";
-  const budgetLabel = element("label", () => t("limits.common.setting"));
+  budget.id = id;
+  const budgetLabel = element("label", () => t(label));
   const budgetInput = element("input");
   budgetInput.name = "codexDailyTokens";
   budgetInput.inputMode = "numeric";
@@ -6410,7 +6428,7 @@ function settings() {
     if (budgetSave.disabled) return;
     budgetSave.disabled = true;
     try {
-      const result = await api.codexBudget(budgetInput.value);
+      const result = await saveLimit(budgetInput.value);
       if (!result.ok) return notice(boardError(result.error));
       if (budget.isConnected) sheet.close();
     } finally {
@@ -6421,16 +6439,12 @@ function settings() {
     event.preventDefault();
     saveBudget();
   });
-  void api.codexBudget().then(result => {
+  void saveLimit().then(result => {
     if (!budget.isConnected) return;
     if (!result.ok) return notice(boardError(result.error));
     budgetInput.value = result.data ?? "";
     budgetInput.disabled = budgetSave.disabled = false;
   }).catch(error => { if (budget.isConnected) notice(error.message); });
-  appearanceSettings();
-  body.append(button(() => t("backup.title"), backupSettings));
-  codexSettings();
-  if (frame.board) body.append(button(() => t("experts.title"), () => expertSettings()));
 }
 
 function reorderHandle() {
@@ -7449,7 +7463,7 @@ function update(next) {
   if (referenceNamesChanged) rememberBoardReferenceNames(next.boardReferenceNames ?? []);
   const quotaChanged = frame.managerQuotaWaiting !== next.managerQuotaWaiting;
   frame = next;
-  window.renderProviderLimits?.(frame.dailyBudget, frame.project, frame.commonBudget, frame.quotaWait);
+  window.renderProviderLimits?.(frame.dailyBudget, frame.project, frame.commonBudget, frame.quotaWait, frame.quotaPlan);
   const languageSelect = byId("language-select");
   if (languageSelect) languageSelect.value = next.localization?.preference ?? "system";
   const trayCheckbox = byId("close-to-tray");
@@ -7592,6 +7606,8 @@ byId("status-publish").addEventListener("click", protect(publishToGitHub));
 byId("status-tracking").addEventListener("click", protect(pushTrackedBranch));
 let savingAutoMode = false;
 const autoModeSwitch = byId("auto-mode-switch");
+const autoQueuePauseSwitch = byId("auto-queue-pause-switch");
+const savingQueuePauses = new Set();
 const goalHint = byId("iterative-goal-hint");
 const goalRule = byId("iterative-goal-rule");
 const goalEvents = byId("iterative-goal-events");
@@ -7602,6 +7618,8 @@ function renderAutoMode() {
   const goal = frame.goalIteration;
   autoModeSwitch.checked = settings?.autoMode === true;
   autoModeSwitch.disabled = savingAutoMode;
+  autoQueuePauseSwitch.checked = settings?.autoQueue?.paused === true;
+  autoQueuePauseSwitch.disabled = !frame.project || savingQueuePauses.has(frame.project);
   let rule = "";
   let hint;
   const events = [];
@@ -7660,6 +7678,8 @@ function renderAutoMode() {
       hint = t("limits.common." + frame.commonBudget.reason);
     } else if (frame.dailyBudget?.reason) {
       hint = t("limits.board." + frame.dailyBudget.reason);
+    } else if (quotaPlanPauseLabel()) {
+      hint = quotaPlanPauseLabel();
     } else if (goal.status !== "active") {
       hint = t("autoMode.manual");
     } else if (goal.running) {
@@ -7702,6 +7722,20 @@ async function saveAutoMode(input) {
 }
 
 autoModeSwitch.addEventListener("change", protect(() => saveAutoMode({ autoMode: autoModeSwitch.checked })));
+autoQueuePauseSwitch.addEventListener("change", protect(async () => {
+  const project = frame.project;
+  if (!project || savingQueuePauses.has(project)) return;
+  const paused = autoQueuePauseSwitch.checked;
+  const revision = frame.board?.settings.autoQueue?.revision ?? 0;
+  savingQueuePauses.add(project);
+  renderAutoMode();
+  try {
+    await command("auto-queue-pause", undefined, { project, revision, paused });
+  } finally {
+    savingQueuePauses.delete(project);
+    renderAutoMode();
+  }
+}));
 byId("app-settings").setAttribute("aria-haspopup", "menu");
 byId("app-settings").setAttribute("aria-controls", "settings-menu");
 byId("app-settings").setAttribute("aria-expanded", "false");
