@@ -3,6 +3,7 @@ import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-dra
 // Node stand-ins so this check never contacts a model or opens a user's board.
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -1177,7 +1178,10 @@ if (!process.versions.electron) {
     return { text: "Isolated manager fixture" };
   };
   const heldStarts = new Map();
-  globalThis.runtimeCheckStart = async (_client, board, _cwd, task, _activity, _usage, signal, beforeTurn, _profile, _recoveringThread, strict) => {
+  globalThis.runtimeCheckStart = async (
+    _client, board, _cwd, task, _activity, _usage, signal, beforeTurn, _profile, _recoveringThread, strict,
+    _onUserMessage, _linkBeforeTools, _recoverWithoutProbe, onTurnRequest,
+  ) => {
     if (heldStarts.has(task.id)) {
       heldStarts.set(task.id, true);
       while (!signal.aborted) await delay(30);
@@ -1200,7 +1204,13 @@ if (!process.versions.electron) {
     const provider = active.trackProvider(board, pid), finish = provider.run(() => active.trackActiveRun(board));
     const threadId = task.codexThreadId ?? ("10000000-0000-0000-0000-" + String(pid).padStart(12, "0"));
     const queued = await beforeTurn(threadId);
-    queued?.accepted("turn-" + pid);
+    const clientId = queued?.clientId ?? (onTurnRequest ? randomUUID() : undefined);
+    const turnId = "turn-" + pid;
+    if (clientId) {
+      onTurnRequest?.({ threadId, clientId });
+      onTurnRequest?.({ threadId, clientId, turnId });
+      queued?.accepted?.(turnId);
+    }
     reviewBindings.set(task.id, { cwd: _cwd, thread: task.codexThreadId, description: task.description,
       criteria: task.criteria, feedback: task.feedback, count: (reviewBindings.get(task.id)?.count ?? 0) + 1 });
     const interrupt = () => { try { process.kill(pid); } catch {} };

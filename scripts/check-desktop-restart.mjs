@@ -726,9 +726,12 @@ require("node:module").syncBuiltinESMExports();
     await until("queued dialogue waits before the provider starts", () =>
       fixtureEvents().some(entry => entry.event === "manager-preparing" && entry.data.pid === second));
     const beforePreparation = await captureProcesses(await ask(second, "snapshot"));
-    const preparationPort = read(endpointPath).port;
+    const preparationEndpoint = read(endpointPath);
     const preparationRestart = restart();
-    await until("restart accepted while dialogue preparation is held", () => read(endpointPath).attempt);
+    await until("new restart accepted while dialogue preparation is held", () => {
+      const attempt = read(endpointPath).attempt;
+      return attempt && attempt.id !== preparationEndpoint.attempt?.id;
+    });
     rmSync(preparationHold);
     const prepared = await preparationRestart;
     assert.equal(prepared.ok, true, JSON.stringify(prepared));
@@ -736,7 +739,7 @@ require("node:module").syncBuiltinESMExports();
     const oldDialoguePID = second;
     second = prepared.data.pid;
     assert.notEqual(second, oldDialoguePID);
-    await verifyExit(beforePreparation, preparationPort);
+    await verifyExit(beforePreparation, preparationEndpoint.port);
     assert.deepEqual(readFileSync(dialogueFile), savedDialogue);
     assert.equal(starts().filter(entry => entry.clientId === dialogue.id).length, 0);
     await ask(second, "managerQueue", { project: beta, id: dialogue.id, draft: dialogue.draft });
@@ -920,6 +923,7 @@ require("node:module").syncBuiltinESMExports();
           }
         }
       }
+      exit 0
     `], { env: { ...process.env, TASKBOARD_RESTART_FIXTURE: scratch }, encoding: "utf8", windowsHide: true }).trim();
     if (remaining) record("Аварийная уборка оставшихся процессов стенда: " + remaining.split(/\s+/).join(", ") + ".");
     for (const path of [scratch, join(scratch, "legacy")]) {

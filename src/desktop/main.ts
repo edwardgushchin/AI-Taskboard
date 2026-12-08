@@ -9715,6 +9715,7 @@ else {
     else if (windowStates.size) restoreTrayWindows();
     else if (app.isReady()) createWindow();
   });
+  let restoreFailed = false;
   const startup = app.whenReady().then(async () => {
     void recoverAttachmentScratch(app.getPath("userData")).catch(error =>
       console.warn("Could not recover temporary attachments (%s).", (error as NodeJS.ErrnoException).code ?? "UNKNOWN"));
@@ -9918,11 +9919,11 @@ else {
       setInterval(pollUpdates, 60 * 60_000).unref();
     }, 5_000).unref();
     await windowsReady;
-    if (quitting) return;
+    if (quitting || restoreFailed) return;
     try {
       const control = await serveDesktopRestart(profile, shutDownDesktop, handoff);
       closeRestartControl = control.close;
-      if (quitting) {
+      if (quitting || restoreFailed) {
         control.close();
         return;
       }
@@ -9947,6 +9948,7 @@ else {
       restoringSession = false;
       return;
     }
+    restoreFailed = true;
     try {
       const code = error instanceof TaskboardError && error.code === "DESKTOP_RESTART_TIMEOUT" ?
         error.code : "DESKTOP_RESTART_RESTORE_FAILED";
