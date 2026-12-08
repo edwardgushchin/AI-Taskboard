@@ -52,6 +52,17 @@ test("midnight uses a fresh balance and a provider reset starts a new period", (
   assert.ok(planCodexQuota(sample(100, reset, reset + 7 * 24 * hour), final.day, reset)!.view.remaining! > 0);
 });
 
+test("second-level reset corrections preserve the daily allowance and recorded spend", () => {
+  const initial = planCodexQuota(sample(32), undefined, enabledAt)!;
+  const later = enabledAt + minute;
+  const earlierReset = planCodexQuota(sample(31, later, reset - 1_000), initial.day, later);
+  assert.equal(earlierReset?.view.allowance, initial.day.allowance);
+  assert.equal(earlierReset?.view.remaining, initial.day.allowance - 1);
+  const laterReset = planCodexQuota(sample(30, later + minute, reset + 1_000), earlierReset?.day, later + minute);
+  assert.equal(laterReset?.view.remaining, initial.day.allowance - 2);
+  assert.equal(planCodexQuota(sample(30, later, reset - hour), initial.day, later), undefined);
+});
+
 test("admission requires a fresh, identified, measurable weekly window", () => {
   assert.equal(planCodexQuota(sample(32), undefined, enabledAt + minute), undefined);
   assert.equal(planCodexQuota({ ...sample(32), resetObservationAccount: undefined }, undefined, enabledAt), undefined);

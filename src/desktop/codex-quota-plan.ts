@@ -19,6 +19,7 @@ export interface QuotaPlanView {
 }
 
 const dayMinutes = 24 * 60;
+const resetTimeToleranceMs = 5_000;
 
 export function planCodexQuota(snapshot: ProviderLimits | undefined, previous: QuotaDay | undefined, now: number) {
   const observedAt = snapshot?.observedAt;
@@ -35,11 +36,14 @@ export function planCodexQuota(snapshot: ProviderLimits | undefined, previous: Q
 
   const midnight = new Date(now).setHours(0, 0, 0, 0);
   if (observedAt < midnight) return;
-  if (previous && now < previous.endsAt && (observedAt < previous.startedAt || resetsAt < previous.resetsAt)) return;
+  // Small corrections to Codex's reset timestamp still describe the same weekly window.
+  const sameWeek = previous && Math.abs(resetsAt - previous.resetsAt) <= resetTimeToleranceMs;
+  if (previous && now < previous.endsAt &&
+      (observedAt < previous.startedAt || (!sameWeek && resetsAt < previous.resetsAt))) return;
   const endsAt = Math.min(new Date(now).setHours(24, 0, 0, 0), resetsAt);
-  const day: QuotaDay = previous && previous.resetsAt === resetsAt && previous.endsAt === endsAt &&
+  const day: QuotaDay = previous && sameWeek &&
       previous.startedAt >= midnight && previous.startedAt <= observedAt
-    ? { ...previous, lowestBalance: Math.min(previous.lowestBalance, remaining) }
+    ? { ...previous, endsAt, lowestBalance: Math.min(previous.lowestBalance, remaining) }
     : { startedAt: observedAt, endsAt, resetsAt, openingBalance: remaining, lowestBalance: remaining,
         allowance: remaining * (endsAt - observedAt) / (resetsAt - observedAt) };
 
