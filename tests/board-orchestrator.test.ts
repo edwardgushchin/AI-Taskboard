@@ -1431,6 +1431,8 @@ test("BOARD_BUSY reading or writing auto-acceptance defers only the affected car
   assert.deepEqual(accepted, ["T-0002"]);
   assert.deepEqual(reads, ["T-0001", "T-0004", "T-0002", "T-0003"]);
   assert.deepEqual(writes, ["T-0004", "T-0002"]);
+  tasks[0].reviewTargetHead = "new target";
+  tasks[1].reviewTargetHead = "new target";
   await tick(999);
   assert.equal(reads.length, 4);
   assert.equal(writes.length, 2);
@@ -1442,6 +1444,100 @@ test("BOARD_BUSY reading or writing auto-acceptance defers only the affected car
   assert.deepEqual(accepted, ["T-0002", "T-0001", "T-0004"]);
   assert.deepEqual(errors, ["review T-0003: Cannot read submitted evidence"]);
 });
+
+for (const modeChange of [false, true]) {
+  const scenario = modeChange ? "AUTO_REVIEW_DISABLED during auto-acceptance stays silent" :
+    "BOARD_BUSY during automatic re-review keeps the delay across another target change";
+  test(scenario, async () => {
+    const project = "automatic-review-dispatch";
+    const task = {
+      id: "T-0001", status: "review", revision: 3, expertReviewPlanned: true, reviewApproved: true,
+      reviewApprovalTargetHead: "approved", reviewTargetHead: modeChange ? "approved" : "advanced",
+    };
+    const board = { project, tasks: [task], settings: { reviewMode: "reviewer", autoMode: true } };
+    const watch = { board, runtime: [], tabs: new Set(), reviewerRuns: new Map<string, Promise<void>>() };
+    const errors: string[] = [];
+    const providerHeads: string[] = [];
+    const reads: string[] = [];
+    let decisionWrites = 0;
+    let acceptCalls = 0;
+    let releases = 0;
+    let busy = true;
+    let now = Date.now();
+    const runtime = runInNewContext(dispatcherSource + "\n({ scheduleAutoBoard, autoBoards })", {
+      ...dispatcherRecovery,
+      Date: class extends Date { static now() { return now; } },
+      applicationUpdates: { installing: false }, quotaWait: undefined, boardBudgetFailure: () => undefined,
+      closingProjects: new Set(), subscriptions: new Map([[project, watch]]),
+      isManual, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer, reviewSkillActionIssue,
+      launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
+      agentSlots: createAgentSlots(), projectIdentity: (key: string) => key,
+      currentActiveGoal: () => undefined, executorBusy: () => false,
+      boardRequests: new Map(), boardWorkRequests: new Map(), publishReviewActivity: () => {},
+      broadcastBoardChat: (_project: string, _event: string, { error }: { error: string }) => errors.push(error),
+      reserveAgent: () => Object.assign(() => { releases++; }, { run: (run: () => unknown) => run() }),
+      callCli: async (_project: string, [command, id]: string[]) => {
+        if (command === "list") return { ok: true, data: board };
+        assert.equal(id, task.id);
+        if (command === "review") {
+          reads.push(task.reviewTargetHead);
+          return { ok: true, data: { revision: task.revision, reviewMode: "reviewer", targetHead: task.reviewTargetHead,
+            reviewerApproval: { targetHead: task.reviewApprovalTargetHead } } };
+        }
+        assert.equal(command, "accept");
+        acceptCalls++;
+        if (acceptCalls === 1 && modeChange) {
+          board.settings.reviewMode = "human";
+          return cliFailure("AUTO_REVIEW_DISABLED", "This board uses manual acceptance.");
+        }
+        task.status = "done";
+        return { ok: true, data: { status: "done" } };
+      },
+      reviewSubmission: async (_watch: unknown, id: string, _limit: number, _mode: string, onBoardBusy: (until: number) => void) => {
+        assert.equal(id, task.id);
+        if (busy) {
+          onBoardBusy(now + 1_000);
+          return;
+        }
+        providerHeads.push(task.reviewTargetHead);
+        decisionWrites++;
+        task.reviewApprovalTargetHead = task.reviewTargetHead;
+      },
+    });
+    const tick = async (elapsed = 0) => {
+      now += elapsed;
+      runtime.scheduleAutoBoard(watch, now);
+      while (runtime.autoBoards.get(watch)?.running) await wait(1);
+      await Promise.all(watch.reviewerRuns.values());
+    };
+    await tick();
+    if (modeChange) {
+      assert.deepEqual(errors, []);
+      assert.equal(task.status, "review");
+      await tick();
+      assert.equal(acceptCalls, 1);
+      board.settings.reviewMode = "reviewer";
+      await tick();
+      assert.equal(acceptCalls, 2);
+      assert.equal(task.status, "done");
+    } else {
+      assert.deepEqual(reads, ["advanced"]);
+      assert.equal(releases, 1);
+      assert.equal(watch.reviewerRuns.size, 0);
+      task.reviewTargetHead = "latest";
+      busy = false;
+      await tick(999);
+      assert.deepEqual(reads, ["advanced"]);
+      assert.deepEqual(providerHeads, []);
+      await tick(1);
+      assert.equal(reads[1], "latest");
+      assert.deepEqual(providerHeads, ["latest"]);
+      assert.equal(decisionWrites, 1);
+      assert.equal(releases, 2);
+      assert.deepEqual(errors, []);
+    }
+  });
+}
 
 test("the queue requests one repair and waits for a compatible independent review plan", async () => {
   const project = "legacy-review-plan";

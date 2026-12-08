@@ -2594,12 +2594,18 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
       const launchKey = (task: Board["tasks"][number]) => task.id + ":" + task.revision;
       const integrationKey = (task: Board["tasks"][number]) =>
         JSON.stringify([task.id, task.revision, taskReviewModeVersion(task, board.settings), task.reviewApprovalTargetHead, task.reviewTargetHead]);
+      const integrationBusyKey = (task: Board["tasks"][number]) =>
+        "busy:" + JSON.stringify([task.id, task.revision, taskReviewModeVersion(task, board.settings),
+          task.reviewSubmissionSequence, task.reviewSubmitted, task.reviewDecision]);
       if (queue.launches.size || queue.integrations.size) {
         const currentLaunches = new Set<string>();
         const currentReviews = new Set<string>();
         for (const task of board.tasks) {
           if (queue.launches.size && task.status === "ready") currentLaunches.add(launchKey(task));
-          if (queue.integrations.size && task.status === "review") currentReviews.add(integrationKey(task));
+          if (queue.integrations.size && task.status === "review") {
+            currentReviews.add(integrationKey(task));
+            currentReviews.add(integrationBusyKey(task));
+          }
         }
         for (const attempt of queue.launches.keys()) {
           if (!currentLaunches.has(attempt)) queue.launches.delete(attempt);
@@ -2700,11 +2706,20 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
       if (board.settings.autoMode) {
         const task = board.tasks.find(task => task.status === "review" && taskReviewMode(task, board.settings) === "reviewer" &&
           !task.expertPlanPending && !task.acceptanceRepair && !task.acceptanceWaitUnchanged && task.reviewApproved && !executorBusy(project, task.id) &&
-          !watch.reviewerRuns.has(task.id) && !deferredIntegrations.has(task.id) && (queue.integrations.get(integrationKey(task)) ?? 0) <= now);
+          !watch.reviewerRuns.has(task.id) && !deferredIntegrations.has(task.id) &&
+          (queue.integrations.get(integrationKey(task)) ?? 0) <= now &&
+          (queue.integrations.get(integrationBusyKey(task)) ?? 0) <= now);
         if (task) {
           const attempt = integrationKey(task);
+          const busyAttempt = integrationBusyKey(task);
           const repeated = queue.integrations.has(attempt);
+          queue.integrations.delete(busyAttempt);
           queue.integrations.set(attempt, Infinity);
+          const postponeBusy = (retryAfter: number) => {
+            // A target update invalidates the review snapshot, but not the delay for this submission.
+            queue.integrations.delete(attempt);
+            queue.integrations.set(busyAttempt, retryAfter);
+          };
           const retryStaleSubmission = (message: string) => {
             // Git can restore the submitted worktree without changing the card revision.
             queue.integrations.set(attempt, Math.max(now, Date.now()) + 30_000);
@@ -2715,7 +2730,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
             project, ["review", task.id, "--compact"], undefined, { retryBusy: false });
           if (!review.ok) {
             if (review.error.code === "BOARD_BUSY") {
-              queue.integrations.set(attempt, Math.max(now, Date.now()) + boardBusyReviewDelay);
+              postponeBusy(Math.max(now, Date.now()) + boardBusyReviewDelay);
               continue;
             }
             // The card may have left review after the queue snapshot.
@@ -2733,9 +2748,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
             if (!task.expertReviewPlanned) { queue.integrations.delete(attempt); return; }
             const release = reserveAgent(project, "reviewer", "review:" + task.id, undefined, { id: task.id, mode: "reviewer" });
             if (!release) { queue.integrations.delete(attempt); return; }
-            watch.reviewerRuns.set(task.id, release.run(() => reviewSubmission(watch, task.id, 4, "reviewer", retryAfter => {
-              queue.integrations.set(attempt, retryAfter);
-            })).finally(() => {
+            watch.reviewerRuns.set(task.id, release.run(() => reviewSubmission(watch, task.id, 4, "reviewer", postponeBusy)).finally(() => {
               watch.reviewerRuns.delete(task.id);
               release();
               publishReviewActivity(project);
@@ -2762,6 +2775,10 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
               queue.integrations.delete(attempt);
               continue;
             }
+            if (accepted.error.code === "AUTO_REVIEW_DISABLED") {
+              queue.integrations.delete(attempt);
+              return;
+            }
             if (["REVISION_CONFLICT", "REVIEW_MODE_CHANGED", "HUMAN_ACCEPTANCE_REQUIRED", "EXPERT_PLAN_STALE"].includes(accepted.error.code)) continue;
             if (accepted.error.code === "REVIEW_REQUIRED") {
               // Accept checks approval before the revision and status. A
@@ -2770,7 +2787,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
               if (latest.ok && (latest.data.status !== "review" || latest.data.revision !== review.data.revision)) continue;
             }
             if (accepted.error.code === "BOARD_BUSY") {
-              queue.integrations.set(attempt, Math.max(now, Date.now()) + boardBusyReviewDelay);
+              postponeBusy(Math.max(now, Date.now()) + boardBusyReviewDelay);
               continue;
             }
             failed("accept " + task.id + ": " + accepted.error.message);
