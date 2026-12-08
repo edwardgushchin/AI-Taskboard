@@ -243,13 +243,13 @@ function fixture(t: TestContext) {
     backgroundGoalWorkTurn: async () => undefined,
     dependsOn, hasUntrackedTurnEffects, ownerDialogueUnblocks, ownerUnblockSteps, readOnlyUnblockTool,
     allowsSavedEdit, ownerManagerEdit, remainingBoardTagEdits, savedEditTool,
-    get quotaWait() { return quotaPaused ? {} : undefined; },
+    get quotaWait() { return quotaPaused ? {} : undefined; }, quotaPlanView: undefined, quotaPlanPaused: () => false,
     boardBudgetFailure: () => undefined, boardCodexBudget: () => undefined, commonCodexBalance: () => undefined,
     saveDailyUsage: () => {},
     CodexProviderOverload, CodexQuotaExceeded, CodexRpcRejection, CodexResponseTimeout, codexOverload, isCodexTransportClosed,
     dailyBudgetInterruption, isCodexQuotaError, ProjectClosed, routingRetryDelayMs,
     usageWriter: (_project: string, write: UsageWriter) => write,
-    quotaInterruption, refreshQuota: async () => [],
+    quotaInterruption, refreshQuota: async () => [], quotaPlanSettings: () => ({ enabled: false }),
     currentActiveGoal: activeManagerGoal, currentManagerGoal: managerGoalState, managerGoalBinding,
     acknowledgeInterval, intervalDeadline, iterativeEnabled, ownerIterationDirective, iterationDirectiveAfterEdit,
     normalizeGoalRules, readIterativeGoal, saveIterativeGoal,
@@ -991,7 +991,7 @@ describe("acceptance of a converted queue hold dispatches once when a slot opens
         const watch = { board, runtime: [], tabs: new Set(windows.map(window => ({ window }))), reviewerRuns: new Map() };
         const runtime = runInNewContext(dispatcherSource + "\n({ scheduleAutoBoard, autoBoards })", {
           ...dispatcherRecovery,
-          quotaWait: undefined, boardBudgetFailure: () => undefined, applicationUpdates: { installing: false }, closingProjects: new Set(),
+          quotaWait: undefined, quotaPlanPaused: () => false, boardBudgetFailure: () => undefined, applicationUpdates: { installing: false }, closingProjects: new Set(),
           subscriptions: new Map([[f.project, watch]]), isManual, taskReviewMode, usesIndependentReviewer, reviewSkillActionIssue,
           launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals, matchesQueuedExecutor,
           agentSlots: slots, projectIdentity: (project: string) => project,
@@ -1092,7 +1092,7 @@ test("release dispatch rechecks the queue and milestone under the start lock", {
   const watch = { board: await cli(["list", "--compact"]), tabs: new Set(windows), reviewerRuns: new Map() };
   const runtime = runInNewContext(dispatcherSource + "\n({ scheduleAutoBoard, autoBoards })", {
     ...dispatcherRecovery,
-    quotaWait: undefined, boardBudgetFailure: () => undefined, applicationUpdates: { installing: false }, closingProjects: new Set(),
+    quotaWait: undefined, quotaPlanPaused: () => false, boardBudgetFailure: () => undefined, applicationUpdates: { installing: false }, closingProjects: new Set(),
     subscriptions: new Map([[f.project, watch]]), isManual, taskReviewMode, usesIndependentReviewer, reviewSkillActionIssue,
     launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals, matchesQueuedExecutor,
     agentSlots: slots, projectIdentity: (project: string) => project,
@@ -1232,7 +1232,7 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
   const goalWork = new Map();
   const runtime = runInNewContext(dispatcherSource + "\n({ scheduleAutoBoard, autoBoards })", {
     ...dispatcherRecovery,
-    applicationUpdates: { installing: false }, quotaWait: undefined, boardBudgetFailure: () => undefined, closingProjects: new Set(),
+    applicationUpdates: { installing: false }, quotaWait: undefined, quotaPlanPaused: () => false, boardBudgetFailure: () => undefined, closingProjects: new Set(),
     subscriptions: new Map([[project, watch]]), isManual, taskReviewMode, usesIndependentReviewer, reviewSkillActionIssue,
     launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals, matchesQueuedExecutor,
     projectIdentity: (key: string) => key,
@@ -1384,7 +1384,7 @@ test("the queue requests one repair and waits for a compatible independent revie
   const errors: string[] = [];
   const runtime = runInNewContext(dispatcherSource + "\n" + reviewerSource + "\n({ scheduleAutoBoard, readyReviews, autoBoards })", {
     ...dispatcherRecovery,
-    quotaWait: undefined, applicationUpdates: { installing: false }, boardBudgetFailure: () => undefined,
+    quotaWait: undefined, quotaPlanPaused: () => false, applicationUpdates: { installing: false }, boardBudgetFailure: () => undefined,
     closingProjects: new Set(), subscriptions: new Map([[project, watch]]),
     isManual, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer, reviewSkillActionIssue, reviewsAcceptanceRepair,
     launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,

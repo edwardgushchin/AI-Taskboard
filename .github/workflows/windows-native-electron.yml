@@ -10,6 +10,7 @@ on:
       - scripts/check-windows-native-electron.ps1
       - scripts/check-windows-installed-windows.py
       - scripts/check-update-install.mjs
+      - scripts/update-qa-registration.ps1
       - scripts/check-chat*.mjs
       - scripts/electron-check.mjs
       - src/desktop/**

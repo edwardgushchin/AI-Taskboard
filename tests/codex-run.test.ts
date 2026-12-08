@@ -19,10 +19,10 @@ import { test } from "node:test";
 import type { TestContext } from "node:test";
 import { startCodexRun, writeProbeTimeoutCode } from "../src/desktop/codex-run.ts";
 import { checkExecutorSpace, createExecutorTemp, executorSpaceError, executorTempRoots, recoverExecutorTemps, recoverExecutorTempsOnStartup } from "../src/desktop/executor-temp.ts";
-import { confirmExecutorTurn, confirmLatestExecutorTurn } from "../src/desktop/codex-queued-turn.ts";
+import { confirmExecutorTurn, confirmLatestExecutorTurn, lastTurnUnconfirmed } from "../src/desktop/codex-queued-turn.ts";
 import { readDraftDiscussion, readExecutorRecovery, readLegacyDraftDiscussion } from "../src/desktop/codex-chat.ts";
 import { executorFullAccess, setCodexExecutable } from "../src/desktop/codex.ts";
-import { beginTurnRecovery, prepareQueuedTurn, registerRuntime, runtimeEntries, runtimeTransaction, settleCrashedExecutorTurn } from "../src/desktop/board-runtime.ts";
+import { beginTurnRecovery, prepareQueuedTurn, registerRuntime, runtimeEntries, runtimeTransaction, settleCrashedExecutorTurn, turnRecoveryDue } from "../src/desktop/board-runtime.ts";
 import { initializeBoard } from "../src/cli/storage.ts";
 import { CodexMalformedMessage, CodexRpcRejection, codexRpc, dailyBudgetInterruption,
   stopCodexProcess, watchCodexQuotaExceeded } from "../src/desktop/codex-rpc.ts";
@@ -953,6 +953,75 @@ test("recovery without a request ID verifies the same terminal turn with an idle
   }
 });
 
+test("legacy executor queue recovers an interrupted turn only with an idle chat and matching history", async t => {
+  const project = mkdtempSync(join(tmpdir(), "taskboard-legacy-recovery-"));
+  t.after(() => rmSync(project, { recursive: true, maxRetries: 5 }));
+  const path = join(project, "rollout.jsonl");
+  const threadId = "saved-thread";
+  const turnId = "saved-turn";
+  const task = { id: "T-0001", revision: 4, status: "in_progress" as const, codexThreadId: threadId };
+  for (const scenario of ["crash", "unloaded", "writer", "active", "changed turn", "incomplete history", "different rollout"]) {
+    await t.test(scenario, async () => {
+      writeFileSync(path, [
+        { type: "session_meta", payload: { id: threadId } },
+        { type: "event_msg", payload: { type: "task_started", turn_id: scenario === "different rollout" ? "other-turn" : turnId } },
+      ].map(record => JSON.stringify(record)).join("\n") + "\n");
+      let claimed = false;
+      const request = async <R>(method: string, params: object): Promise<R> => {
+        switch (method) {
+          case "thread/read":
+            return { thread: { id: threadId, path } } as R;
+          case "thread/resume":
+            assert.deepEqual(params, { threadId, excludeTurns: true, permissions: ":read-only" });
+            if (scenario === "writer") throw new Error("already has an active writer");
+            claimed = true;
+            return { thread: { id: threadId, path, status: { type: scenario === "active" ? "active" : "idle" } } } as R;
+          case "thread/turns/list": {
+            if (!claimed && scenario === "unloaded") throw new CodexRpcRejection("thread not loaded");
+            const { itemsView } = params as { itemsView: string };
+            if (itemsView === "full") assert.equal(claimed, true);
+            return { data: [{
+              id: claimed && scenario === "changed turn" ? "other-turn" : turnId,
+              status: "interrupted", completedAt: null,
+              itemsView: scenario === "incomplete history" ? "summary" : itemsView,
+              items: [],
+            }] } as R;
+          }
+          default:
+            assert.fail("Unexpected RPC: " + method);
+        }
+      };
+      const recovery = confirmExecutorTurn(request, { threadId }, AbortSignal.timeout(2000), () => {}, true);
+      if (scenario === "crash" || scenario === "unloaded") {
+        assert.equal(await recovery, "crashed");
+      } else {
+        await assert.rejects(recovery, Error);
+      }
+    });
+  }
+  initializeBoard({ root: project, directory: join(project, ".tasks"), repository: null }, () => {});
+  runtimeTransaction(project, entries => {
+    entries.push({ id: "queue:" + task.id, kind: "queue", owner: 0, task: task.id, revision: task.revision,
+      restart: { threadId, cwd: project }, automaticContinuation: true, confirmPreviousTurn: true,
+      turnRecovery: { attempts: 4, notBefore: 0, reason: lastTurnUnconfirmed } });
+  });
+  const slot = registerRuntime(project, { kind: "slot", role: "executor", task: task.id });
+  assert.ok(slot);
+  try {
+    assert.equal(beginTurnRecovery(project, slot.id, task, undefined, false), true);
+    const pending = runtimeEntries(project).find(entry => entry.kind === "queue" && entry.task === task.id);
+    assert.ok(pending);
+    assert.equal(turnRecoveryDue(pending, Number.MAX_SAFE_INTEGER), false);
+    assert.equal(settleCrashedExecutorTurn(project, slot.id, task, undefined), true);
+    const queued = runtimeEntries(project).find(entry => entry.kind === "queue" && entry.task === task.id);
+    assert.deepEqual(queued?.restart, { threadId, cwd: project });
+    assert.equal(queued?.confirmPreviousTurn, undefined);
+    assert.equal(prepareQueuedTurn(project, task, threadId)?.recover, false);
+  } finally {
+    slot();
+  }
+});
+
 const nativeCodex = process.env.TASKBOARD_TEST_CODEX;
 test("native app-server preserves history through two owner crashes", { skip: !nativeCodex, timeout: 45_000 }, async t => {
   const project = mkdtempSync(join(tmpdir(), "taskboard-native-crash-"));
@@ -1021,6 +1090,7 @@ test("native app-server preserves history through two owner crashes", { skip: !n
       assert.ok(runtimeEntries(project).some(entry => entry.id === "old-slot"));
       await assert.rejects(readDraftDiscussion(profile, project, reference, "initial", AbortSignal.timeout(8000), false), /active writer/);
       await assert.rejects(readExecutorRecovery(profile, project, reference, AbortSignal.timeout(8000), () => {}, true), /active writer/);
+      await assert.rejects(readExecutorRecovery(profile, project, { threadId }, AbortSignal.timeout(8000), () => {}, true), /active writer/);
     } finally {
       rpc.close();
       await releaseProcess(owner, ownerClosed);
@@ -1036,6 +1106,7 @@ test("native app-server preserves history through two owner crashes", { skip: !n
       assert.deepEqual(await readDraftDiscussion(profile, project, reference, "initial", AbortSignal.timeout(8000), false),
         { status: "crashed" });
       assert.equal(await readExecutorRecovery(profile, project, reference, AbortSignal.timeout(8000), () => {}, true), "crashed");
+      assert.equal(await readExecutorRecovery(profile, project, { threadId }, AbortSignal.timeout(8000), () => {}, true), "crashed");
       assert.equal(settleCrashedExecutorTurn(project, release.id, task, reference), true);
       assert.equal(settleCrashedExecutorTurn(project, release.id, task, reference), false);
     } finally {

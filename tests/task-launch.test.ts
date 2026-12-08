@@ -59,7 +59,7 @@ function frameValue(name: string) {
   return stripTypeScriptTypes(`(state, sharedRuns, t) => ${property.initializer.getText(parsed)}`);
 }
 const renderer = readFileSync(new URL("../src/desktop/renderer.js", import.meta.url), "utf8");
-const renderStatusSource = renderer.slice(renderer.indexOf("function renderAgentRunStatus("), renderer.indexOf("\nfunction taskIndicator("));
+const renderStatusSource = renderer.slice(renderer.indexOf("function boardPausedByLimit("), renderer.indexOf("\nfunction taskIndicator("));
 const russian = (key: string) => localization.text(key, {}, "ru");
 
 function visibleRunStatus(frame: object, task: Task, compactQueue: boolean) {
@@ -161,7 +161,7 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
       closingProjects, projectOperations, runningTasks, activeAgents, stopChat, nextDeferredExecutor, launchDeferredExecutor,
       waitingTasks: ${frameValue("waitingTasks")}, routingRetries: ${frameValue("routingRetries")}})`, {
     applicationUpdates: { installing: false },
-    quotaWait: undefined, quotaInterruption: new Error("Fixture quota pause"), refreshQuota: async () => [],
+    quotaWait: undefined, quotaPlanPaused: () => false, quotaInterruption: new Error("Fixture quota pause"), refreshQuota: async () => [], quotaPlanSettings: () => ({ enabled: false }),
     CodexRpcRejection, TaskboardError, ProjectClosed, dailyBudgetInterruption, routingRetryDelayMs, preflightTimeoutCode, writeProbeTimeoutCode,
     queuedRequestMissing,
     boardBudgetFailure: () => undefined, commonCodexBalance: () => undefined, saveDailyUsage: () => {},
