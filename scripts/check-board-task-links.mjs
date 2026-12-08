@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "board-task-links", 180_000);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "board-task-links", 180_000);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog, ipcMain } = require("electron");
 const { saveManagerHistory } = require("../src/desktop/manager-history.ts");
@@ -110,7 +110,7 @@ async function openChat(window) {
 }
 
 async function activate(window, selector, keyboard = false) {
-  window.focus();
+  window.webContents.focus();
   if (keyboard) {
     const focused = await evaluateWith(window, value => {
       document.querySelector(value).focus();

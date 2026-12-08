@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { electronCheck } from "./electron-check.mjs";
 import { registerRuntime } from "../src/desktop/board-runtime.ts";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "manager-queue", 90_000, [["reorder"], ["deliver"]]);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "manager-queue", 90_000, [["reorder"], ["deliver"]]);
 const phase = process.argv.at(-1);
 const { app } = await import("electron");
 const require = createRequire(import.meta.url);
@@ -51,7 +51,6 @@ async function openChat(window, width, height) {
 
 async function drag(window, from, to, after, screenshot) {
   const contents = window.webContents;
-  window.focus();
   contents.focus();
   await delay(250);
   const points = await evaluate(window, "(() => {" + [
@@ -171,11 +170,11 @@ async function run() {
     await evaluate(wide, "document.querySelector('#board-draft').refreshQueue()");
     await expectRows(wide, ["Second", "Third", "First with image"]);
     await expectRows(narrow, ["Second", "Third", "First with image"]);
-    wide.focus();
+    wide.webContents.focus();
     await drag(wide, 2, 0, false, "manager-queue-reorder-wide.png");
     await expectRows(wide, ["First with image", "Second", "Third"]);
     await expectRows(narrow, ["First with image", "Second", "Third"]);
-    narrow.focus();
+    narrow.webContents.focus();
     await drag(narrow, 0, 2, true);
     await expectRows(wide, ["Second", "Third", "First with image"]);
     await expectRows(narrow, ["Second", "Third", "First with image"]);

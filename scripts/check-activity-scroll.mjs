@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { electronCheck, localizationFixture } from "./electron-check.mjs";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "activity-scroll", 60_000);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "activity-scroll", 60_000);
 const { app, BrowserWindow, nativeTheme } = await import("electron");
 app.setPath("userData", join(scratch, "profile"));
 app.setPath("appData", join(scratch, "app-data"));
@@ -37,8 +37,9 @@ void app.whenReady().then(async () => {
     width: 1280,
     height: 800,
     useContentSize: true,
+    show: false,
     autoHideMenuBar: true,
-    webPreferences: { sandbox: true, contextIsolation: true, backgroundThrottling: false },
+    webPreferences: { sandbox: true, contextIsolation: true, backgroundThrottling: false, offscreen: true },
   });
   const page = window.webContents;
   const evaluate = code => page.executeJavaScript(code);
@@ -151,7 +152,6 @@ void app.whenReady().then(async () => {
       };
     }
   `);
-  window.focus();
   page.focus();
   page.setZoomFactor(1);
   page.debugger.attach("1.3");

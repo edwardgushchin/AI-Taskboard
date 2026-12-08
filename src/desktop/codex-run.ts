@@ -2,13 +2,12 @@ import { trackActiveRun, trackProvider } from "./active-runs.ts";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
-import { createReadStream, existsSync, mkdtempSync, readFileSync, realpathSync } from "node:fs";
-import { rm, rmdir, stat, unlink } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join } from "node:path";
+import { createReadStream, existsSync, readFileSync, realpathSync } from "node:fs";
+import { rmdir, stat, unlink } from "node:fs/promises";
+import { dirname, isAbsolute, join, parse } from "node:path";
 import { createInterface } from "node:readline";
 import { git, gitSafeDirectoryEnvironment, isolatedWorktreesDirectory } from "../cli/git.ts";
-import { boardReviewMode, codexThreadPattern } from "../cli/model.ts";
+import { boardReviewMode, codexThreadPattern, TaskboardError } from "../cli/model.ts";
 import type { BoardSettings, RunActivity, Task } from "../cli/model.ts";
 import { directory } from "../cli/storage.ts";
 import { boardProjectRulesPrompt } from "../cli/board-agents.ts";
@@ -35,9 +34,11 @@ import { CodexTokenUsage, type UsageWriter } from "./codex-token-usage.ts";
 import type { TokenUsageReport } from "../cli/token-usage.ts";
 import type { Expert } from "../cli/experts.ts";
 import { expertCommands, executorExpertTools, leadInstructions, leadSkillInstructions, phaseStageReporter, subagentInstructions, watchTeamMail } from "./expert-tools.ts";
+import { skillCommandTool } from "./skill-evidence.ts";
 import { insideProject } from "./project-files.ts";
-import { findQueuedTurn, missingCodexThread } from "./codex-queued-turn.ts";
+import { confirmLatestExecutorTurn, findQueuedTurn, missingCodexThread } from "./codex-queued-turn.ts";
 import { isRoutingDiscoveryFailure } from "./codex-routing-retry.ts";
+import { checkExecutorSpace, createExecutorTemp } from "./executor-temp.ts";
 
 type Client = NonNullable<Awaited<ReturnType<typeof configuredCodex>>>;
 type Turn = { id: string; status: string; completedAt?: number | null; error?: { message?: string } | null };
@@ -63,15 +64,63 @@ type QueuedTurn = {
 const taskProfile = "ai-taskboard";
 const instructions = new URL("./agent-instructions/", import.meta.url);
 
-function executorInstructions() {
+export function executorInstructions(cliLaunch = taskboardCliLaunch(bundled, entry)) {
   const readInstructions = (name: string) => readFileSync(new URL(name + ".md", instructions), "utf8").trim();
   return boardAgentInstructions("executor", [
     "AI Taskboard has already started this card and assigned its working directory. Read the current card, then work in that directory. Pass --project with the board root in every CLI invocation. After a restart use the current TEMP for disposable files; the previous run's temporary directory has been retired.",
     "If a provider MCP tool is missing, use task_tool_request with server, tool and a reason. The manager discovers tools with provider_tools and saves an assignment with task_tool_grant. Assignments apply on the next task run. Keep working on independent steps. If the missing tool prevents further work on a required step, record that blocker and the condition for resuming.",
     checkWaitInstructions,
-    readInstructions("executor").replace("__AI_TASKBOARD_CLI__", () => JSON.stringify(taskboardCliLaunch(bundled, entry))),
+    "Before starting a check with a known space requirement, call check_executor_space with the absolute output path and the estimated bytes. Without an estimate, run the check as usual.",
+    readInstructions("executor").replace("__AI_TASKBOARD_CLI__", () => JSON.stringify(cliLaunch)),
     readInstructions("task-writing"),
   ].join("\n\n"));
+}
+
+const requestTool = {
+  name: "task_tool_request", description: "Request a missing provider MCP tool for this task. The manager receives a question. Assignment requires a restarted task run; provider permissions still apply.",
+  inputSchema: {
+    type: "object",
+    properties: { server: { type: "string" }, tool: { type: "string" }, reason: { type: "string" } },
+    required: ["server", "tool", "reason"],
+    additionalProperties: false,
+  },
+};
+const spaceTool = {
+  name: "check_executor_space",
+  description: "Before a check with a known output size, report available space and any warning for the output volume. Use the absolute output path. Checks without an estimate can run without this call.",
+  inputSchema: {
+    type: "object", required: ["path", "bytes"], additionalProperties: false,
+    properties: { path: { type: "string" }, bytes: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER } },
+  },
+};
+const accessTool = {
+  name: "task_request_executor_access",
+  description: "Request full host access for the current execution. Describe the required operation and the sandbox error. " +
+    "For a network operation, include the source without credentials and why the operation needs host access. " +
+    "Set windowsGui to true only when an assigned Windows browser or desktop GUI check failed to open. " +
+    "On approval the board applies access and continues the same work automatically.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      reason: { type: "string", minLength: 1, maxLength: 3000 },
+      windowsGui: { type: "boolean", description: "The blocked operation is a Windows GUI check." },
+    },
+    required: ["reason"],
+    additionalProperties: false,
+  },
+};
+export function executorContextTools({ recurring = false, requestAccess = false } = {}) {
+  const tools = [
+    worklogTool, checkWaitTool, spaceTool, requestTool, executorResultTool, githubReadTool,
+    milestonesListTool, githubCreateMilestoneTool, githubSetMilestoneDueTool, ...executorExpertTools,
+  ];
+  if (recurring) tools.push(recurringChildTool);
+  if (requestAccess) tools.push(accessTool);
+  return tools;
+}
+
+export function executorReviewModeInstructions(mode: ReturnType<typeof boardReviewMode>) {
+  return "\nCurrent board reviewMode: " + mode + ". Read settings again if it changes.";
 }
 
 function gitAccessPaths(cwd: string, branch: string): string[] {
@@ -88,6 +137,9 @@ function gitAccessPaths(cwd: string, branch: string): string[] {
 
 const writeProbeTimeoutMs = 15_000;
 export const writeProbeTimeoutCode = "CODEX_WRITE_PROBE_TIMEOUT";
+export const preflightTimeoutCode = "CODEX_PREFLIGHT_TIMEOUT";
+const startupTimeoutMs = 60_000;
+const toolDiscoveryPageTimeoutMs = 15_000;
 const writeProbeOperations = ["mkdir", "create", "overwrite", "unlink", "rmdir"];
 const verifyWrite = `
 const fs = require("node:fs");
@@ -134,7 +186,7 @@ for (const [index, root] of roots.entries()) {
 if (!process.exitCode) console.log("taskboard-write-probe ok");
 `;
 
-function writeProbeFileFailure(stdout: string, paths: string[]): string | undefined {
+function writeProbeFileFailure(stdout: string, paths: string[]) {
   const record = stdout.trim().split(/\r?\n/).at(-1);
   const prefix = "taskboard-write-probe ";
   if (!record?.startsWith(prefix)) return;
@@ -146,7 +198,11 @@ function writeProbeFileFailure(stdout: string, paths: string[]): string | undefi
       if (!writeProbeOperations.includes(operation)) throw new Error("Unknown write probe operation.");
       return operation + " (" + (typeof code === "string" && /^[A-Z][A-Z0-9_]{1,39}$/.test(code) ? code : "unknown error") + ")";
     });
-    return "Codex write probe failed in " + JSON.stringify(paths[index]) + ": " + operations.join(", ") + ".";
+    const volume = failures.some(({ code }) => code === "ENOSPC") ? " on volume " + parse(paths[index]).root : "";
+    return {
+      message: "Codex write probe failed in " + JSON.stringify(paths[index]) + volume + ": " + operations.join(", ") + ".",
+      cleanupRoot: failures.some(({ operation }) => operation === "unlink" || operation === "rmdir") ? paths[index] : undefined,
+    };
   } catch {
     return undefined;
   }
@@ -158,7 +214,7 @@ function writeProbeDetail(output: string): string {
 }
 
 export type ExecutorTask = Pick<Task, "expertId" | "expertTeam" | "expertStage" | "expertStages" | "acceptanceRepair" | "id" | "title" | "description" | "criteria" | "dueDate" | "summary" | "nextStep" | "execution" | "git" | "codexThreadId" | "codexServiceThreads" | "workingDirectory" | "schedule" | "toolGrants"> &
-  { feedback?: string; fullAccess?: boolean; requireIdleSavedChat?: boolean | "confirmed" };
+  { feedback?: string; fullAccess?: boolean; requireIdleSavedChat?: boolean | "confirmed"; confirmLatestTurn?: boolean };
 
 export { missingCodexThread } from "./codex-queued-turn.ts";
 
@@ -193,7 +249,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   onActivity?: (item: RunActivity, currentTurn: boolean) => void, onTokenUsage?: UsageWriter, signal?: AbortSignal,
   beforeTurn?: (threadId: string, created: boolean) => Promise<void | QueuedTurn>, desktopProfile?: string,
   recoveringThreadId?: string, requireSavedThread = false, onUserMessage?: (clientId: string) => void,
-  linkBeforeTools = false, recoverWriteProbeTurn = false,
+  linkBeforeTools = false, recoverTurnWithoutProbe = false,
   onTurnRequest?: (request: { threadId: string; clientId: string; turnId?: string }) => void): Promise<Run> {
   signal?.throwIfAborted();
   const fullAccess = task.fullAccess === true;
@@ -207,21 +263,26 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   }
   const boardData = realpathSync(join(project, ".tasks"));
   const paths = [...new Set([runDirectory, boardData, ...(task.git ? gitAccessPaths(cwd, task.git.branch) : [])])];
-  const settings = await callCli<BoardSettings>(project, ["settings"]);
-  if (!settings.ok) throw new Error(settings.error.message);
+  const settings = await callCli<BoardSettings>(project, ["settings"], undefined, { retryBusy: false });
+  if (!settings.ok) throw new TaskboardError(settings.error.code, settings.error.message, settings.error.details);
   const plan = task.expertTeam?.work;
+  const hasSkillCommand = !!plan && [plan, ...plan.stages].some(scope =>
+    Object.values(scope.skillChecks ?? {}).some(check => "command" in check));
   const stages = phaseStageReporter(project, "work", task.id);
   const lead = plan?.lead === undefined ? task.expertId : plan.lead;
   const assigned = new Set([lead, ...(plan?.stages.map(stage => stage.expertId) ?? [])].filter(Boolean));
-  const specialization = lead ? await callCli<Expert[]>(project, ["expert-context"], { ids: [lead] }) : undefined;
-  if (specialization && !specialization.ok) throw new Error(specialization.error.message);
+  const specialization = lead ? await callCli<Expert[]>(project, ["expert-context"], { ids: [lead] }, { retryBusy: false }) : undefined;
+  if (specialization && !specialization.ok) {
+    throw new TaskboardError(specialization.error.code, specialization.error.message, specialization.error.details);
+  }
   const skills = specialization?.ok
     ? await leadSkillInstructions(project, task.id, specialization.data[0], plan, "agent") : [];
   const developerInstructions = executorInstructions() + (specialization?.ok ? "\nAssigned expert package for this run:\n" + JSON.stringify(specialization.data) : "") +
     (skills.length ? "\n" + skills.join("\n\n") : "") +
     (plan ? "\n" + leadInstructions + "\nAssigned work plan: " + JSON.stringify(plan) : "") +
+    (hasSkillCommand ? "\nFor a command in skillChecks, call expert_run_skill_command with its exact text and the current revision. For a stage, bind the specialist first and have that agent call the tool with the stage key. This route produces a verifiable board tool event even when a provider shell wrapper does not expose a command execution event. If verification rejects the proof, retry only the assigned check and verify again before submitting." : "") +
     (task.expertStage ? "\nAssigned stage: " + JSON.stringify(task.expertStage) + ". Read team_inbox for prerequisite results and peer questions. Produce the declared outputs before submitting." : "") +
-    (task.schedule ? "\n" + recurringChildTool.description : "") + "\nCurrent board reviewMode: " + boardReviewMode(settings.data) + ". Read settings again if it changes.";
+    (task.schedule ? "\n" + recurringChildTool.description : "") + executorReviewModeInstructions(boardReviewMode(settings.data));
   const worklog = boardWorklog(project, "executor", task.id);
   const readOnlyWorktrees = [join(boardData, "expert-work"), join(boardData, "worktrees"), join(dirname(boardData), ".taskboard-worktrees"), join(dirname(boardData), isolatedWorktreesDirectory)].filter(existsSync);
   const isolatedRoot = join(dirname(boardData), isolatedWorktreesDirectory);
@@ -229,29 +290,24 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     if (runDirectory === isolatedRoot) throw new Error("Choose an individual worktree, not the shared worktree directory.");
     directory(isolatedRoot, true);
   }
-  const requestTool = { name: "task_tool_request", description: "Request a missing provider MCP tool for this task. The manager receives a question. Assignment requires a restarted task run; provider permissions still apply.",
-    inputSchema: { type: "object", properties: { server: { type: "string" }, tool: { type: "string" }, reason: { type: "string" } }, required: ["server", "tool", "reason"], additionalProperties: false } };
-  const accessTool = {
-    name: "task_request_executor_access",
-    description: "Request full host access for the current execution. Describe the required operation and the sandbox error. " +
-      "For a network operation, include the source without credentials and why the operation needs host access. " +
-      "On approval the board applies access and continues the same work automatically.",
-    inputSchema: {
-      type: "object",
-      properties: { reason: { type: "string", minLength: 1, maxLength: 3000 } },
-      required: ["reason"],
-      additionalProperties: false,
-    },
-  };
-  const tools = [worklogTool, checkWaitTool, requestTool, executorResultTool, githubReadTool, milestonesListTool, githubCreateMilestoneTool, githubSetMilestoneDueTool, ...executorExpertTools];
-  if (task.schedule) tools.push(recurringChildTool);
-  if (desktopProfile && !fullAccess) tools.push(accessTool);
-  let accessDecision: { reason: string; result: Promise<CliReply>; reconsidered: boolean } | undefined;
+  const tools = executorContextTools({ recurring: Boolean(task.schedule), requestAccess: Boolean(desktopProfile && !fullAccess) });
+  if (hasSkillCommand) tools.push(skillCommandTool);
+  let accessDecision: { reason: string; windowsGui: boolean; result: Promise<CliReply>; reconsidered: boolean } | undefined;
   let accessChange: "approved" | "ready" | "switching" | undefined;
   let guiEvidence: ReturnType<typeof windowsGuiEvidence> | undefined;
   const mcp = await openBoardMcp(tools, async (name, args, requestSignal) => {
     if (name === "expert_stage") return worklog.remind(await stages.report(args));
     if (name === "expert_verify_skills") return worklog.remind(await stages.verify(args));
+    if (name === skillCommandTool.name && hasSkillCommand) {
+      return worklog.remind(await stages.runCommand(args as Record<string, unknown>, command =>
+        request<{ exitCode: number; stdout: string; stderr: string }>("command/exec", {
+          cwd: runDirectory, permissionProfile: profile, timeoutMs: 120_000,
+          command: process.platform === "win32"
+            ? [join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+              "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command]
+            : ["/bin/bash", "-c", command],
+        })));
+    }
     if (Object.hasOwn(expertCommands, name)) {
       const input = args as Record<string, unknown>;
       if (assigned.size && ((name === "expert_context" && (!Array.isArray(input.ids) || input.ids.some(id => !assigned.has(id)))) ||
@@ -263,20 +319,29 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     if (name === recurringChildTool.name && task.schedule) return worklog.remind(await callCli(project, ["spawn-child", task.id, "--compact"], args));
     if (name === executorResultTool.name) return worklog.remind(await recordExecutorResult(project, task.id, args));
     if (name === accessTool.name && desktopProfile) {
-      const requestAccess = async (checkGui = false) => requestExecutorAccess(desktopProfile, project, task.id, args, settings.data.manager,
+      const input = args as { reason?: unknown; windowsGui?: unknown } | null;
+      const reason = typeof input?.reason === "string" ? input.reason.trim() : "";
+      if (!input || !reason || reason.length > 3000 || Object.keys(input).some(key => key !== "reason" && key !== "windowsGui") ||
+        (input.windowsGui !== undefined && typeof input.windowsGui !== "boolean")) {
+        return worklog.remind({ ok: false, error: { code: "INVALID_INPUT", message: "Describe the required operation and its access error in at most 3000 characters." } });
+      }
+      const windowsGui = input.windowsGui === true;
+      const requestAccess = async () => requestExecutorAccess(desktopProfile, project, task.id, { reason }, settings.data.manager,
         signal ? AbortSignal.any([signal, requestSignal]) : requestSignal,
-        checkGui && process.platform === "win32" && (client.windowsSandbox ?? "mxc") === "mxc"
+        windowsGui && process.platform === "win32" && (client.windowsSandbox ?? "mxc") === "mxc"
           ? await (guiEvidence ??= windowsGuiEvidence(request, profile)) : undefined);
-      const input = args as { reason?: unknown } | null;
-      const reason = typeof input?.reason === "string" && Object.keys(input).length === 1 ? input.reason.trim() : "";
-      if (!reason || reason.length > 3000) return worklog.remind(await requestAccess());
-      let pending = accessDecision ??= { reason, result: requestAccess(true), reconsidered: false };
+      let pending = accessDecision ??= { reason, windowsGui, result: requestAccess(), reconsidered: false };
       let result = await pending.result;
-      if (result.ok && (result.data as { approved?: boolean })?.approved === false && reason !== pending.reason && !pending.reconsidered) {
-        if (pending === accessDecision) accessDecision = { reason, result: requestAccess(true), reconsidered: true };
+      if (result.ok && (result.data as { approved?: boolean })?.approved === false && !pending.reconsidered &&
+        (reason !== pending.reason || windowsGui !== pending.windowsGui)) {
+        if (pending === accessDecision) accessDecision = { reason, windowsGui, result: requestAccess(), reconsidered: true };
         if (accessDecision) { pending = accessDecision; result = await pending.result; }
       }
       if (!result.ok && accessDecision === pending) accessDecision = undefined;
+      if (result.ok && pending.windowsGui && !windowsGui) {
+        const { sandboxEvidence: _evidence, ...data } = result.data as { sandboxEvidence?: unknown };
+        result = { ...result, data };
+      }
       if (result.ok && (result.data as { approved?: boolean })?.approved === true) {
         accessChange ??= "approved";
         return result;
@@ -286,6 +351,10 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     if (name === requestTool.name) return worklog.remind(await callCli(project, ["tool-request", task.id, "--compact"], args));
     if (name === checkWaitTool.name) {
       return worklog.remind(await waitForCheck(runDirectory, args, signal ? AbortSignal.any([signal, requestSignal]) : requestSignal));
+    }
+    if (name === spaceTool.name) {
+      const { path, bytes } = args as { path: string; bytes: number };
+      return worklog.remind({ ok: true, data: await checkExecutorSpace(path, bytes) });
     }
     if (name === githubReadTool.name) return worklog.remind(await readBoardGitHub(project, args));
     if (name === milestonesListTool.name) return worklog.remind(await callCli(project, ["milestones"]));
@@ -303,20 +372,18 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     }
   };
   let child: ChildProcessWithoutNullStreams;
-  let runTemp: string | undefined;
+  let runTemp: Awaited<ReturnType<typeof createExecutorTemp>> | undefined;
   const removeRunTemp = async () => {
-    if (runTemp) await rm(runTemp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
-      .catch(error => console.warn("Could not remove the executor's temporary directory.", runTemp, error.message));
+    await runTemp?.cleanup().catch(error => console.warn("Could not remove the executor's temporary directory.", runTemp?.path, error.message));
   };
   try {
     browser = await openComputerUse(true, task.toolGrants ?? [], signal);
     signal?.throwIfAborted();
     const env: NodeJS.ProcessEnv = { ...(client.env ?? process.env), ...mcp.env, ...browser?.env };
     if (process.platform === "win32") {
-      runTemp = mkdtempSync(join(realpathSync(tmpdir()), "ai-taskboard-executor-temp-"));
-      paths.push(runTemp);
-      Object.assign(env, { TEMP: runTemp, TMP: runTemp, TMPDIR: runTemp });
-      env.ELECTRON_LOG_FILE ??= join(runTemp, "electron_debug.log");
+      runTemp = await createExecutorTemp();
+      paths.push(runTemp.path);
+      env.ELECTRON_LOG_FILE ??= join(runTemp.path, "electron_debug.log");
     }
     const filesystem = [
       '":root" = "read"',
@@ -326,7 +393,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     const runEnv = !fullAccess && process.platform === "win32" && client.windowsSandbox === "elevated"
       ? gitSafeDirectoryEnvironment(env, dirname(boardData), ...(task.git ? [runDirectory] : []))
       : env;
-    child = spawn(client.path, [
+    const args = [
       ...client.args, ...boardCodexArgs, "-c", mcp.config,
       ...(browser ? ["-c", browser.config] : []),
       "-c", 'web_search="live"',
@@ -335,13 +402,18 @@ export async function startCodexRun(client: Client, project: string, cwd: string
         ["-c", "permissions." + profile + "={filesystem={" + filesystem + "},network={enabled=true}}"]),
       "-c", "default_permissions=" + JSON.stringify(profile),
       ...(!fullAccess && process.platform === "win32" ? ["--disable", "prefer_mxc", "-c", "windows.sandbox=" + JSON.stringify(client.windowsSandbox ?? "mxc")] : []),
-    ], { cwd: project, env: runEnv, windowsHide: true, stdio: "pipe" });
+    ];
+    signal?.throwIfAborted();
+    child = runTemp ? await runTemp.start(client.path, args, project, runEnv) :
+      spawn(client.path, args, { cwd: project, env: runEnv, windowsHide: true, stdio: "pipe" });
   } catch (error) {
     try { await closeTools(); } finally { await removeRunTemp(); }
     throw error;
   }
   const exited = new Promise<void>(resolve => child.once("close", resolve));
-  const stop = stopCodexProcess(child);
+  const runTempProcess = runTemp;
+  let stopping: Promise<void> | undefined;
+  const stop = runTempProcess ? () => stopping ??= runTempProcess.stop(child, exited) : stopCodexProcess(child);
   let releaseProvider: ReturnType<typeof trackProvider>;
   try { releaseProvider = trackProvider(project, child.pid); }
   catch (error) {
@@ -358,6 +430,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   const tokens = new CodexTokenUsage(onTokenUsage?.observe, onTokenUsage?.recover);
   let activeThreadId: string | undefined;
   let activeTurnId: string | undefined;
+  let startingTurn: { clientId: string; accept(turnId: string): void } | undefined;
   let rolloutPath: string | null | undefined;
   let control: AgentControl | undefined;
   let stopMail: (() => void) | undefined;
@@ -366,12 +439,21 @@ export async function startCodexRun(client: Client, project: string, cwd: string
   let rolloutCheck: NodeJS.Timeout | undefined;
   const rolloutRead = new AbortController();
   const probeDirectory = ".taskboard-access-" + randomUUID();
-  let probePending = false;
+  let probeCleanupRoots: string[] = [];
+  let preflight: { method: string; since: number } | undefined;
+  let preflightTimeout: NodeJS.ErrnoException | undefined;
   const timeout = setTimeout(() => {
-    rpc.fail(new Error("Codex did not start the task in time."));
+    if (preflight) {
+      const elapsed = Math.round(performance.now() - preflight.since);
+      preflightTimeout = Object.assign(new Error("Codex startup exceeded " + startupTimeoutMs / 1000 + " seconds while waiting for " +
+        preflight.method + " (" + elapsed + " ms in this request)."), { code: preflightTimeoutCode });
+      rpc.fail(preflightTimeout);
+    } else {
+      rpc.fail(Object.assign(new Error("Codex did not start the task in time."), { code: "CODEX_START_TIMEOUT" }));
+    }
     void stop();
     rpc.close();
-  }, 60_000);
+  }, startupTimeoutMs);
   const close = async (startupError?: unknown) => {
     if (!signal?.aborted && !rpc.failed) await stages.finish();
     stages.close();
@@ -385,10 +467,11 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     await stop();
     child.stdin.end();
     await exited;
+    const earlyFailure = startupError && await runTemp?.startupFailure();
     try {
-      if (probePending) {
+      if (probeCleanupRoots.length) {
         const cleanupErrors: Error[] = [];
-        for (const root of paths) {
+        for (const root of probeCleanupRoots) {
           const directory = join(root, probeDirectory);
           try {
             await unlink(join(directory, "probe")).catch(error => {
@@ -414,6 +497,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     } finally {
       try { await closeTools(); } finally { await removeRunTemp(); }
     }
+    if (typeof earlyFailure === "string") return new Error(writeProbeDetail(earlyFailure).trim(), { cause: startupError });
   };
   child.stderr.resume();
   const rpc = codexRpc(child, message => {
@@ -428,6 +512,15 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     if (activeThreadId && params?.threadId === activeThreadId) {
       worklog.observe(message, activeThreadId);
       const item = params.item;
+      const pending = startingTurn;
+      if (pending && message.method === "item/completed" && typeof params.turnId === "string" && params.turnId &&
+          item?.type === "userMessage" && item.clientId === pending.clientId) {
+        try {
+          pending.accept(params.turnId);
+        } catch {
+          // Let the start reply retry the write if the runtime store is busy.
+        }
+      }
       if (message.method === "item/completed" && params.turnId === activeTurnId && activeTurnId &&
           item?.type === "userMessage" && item.clientId) {
         onUserMessage?.(item.clientId);
@@ -447,7 +540,16 @@ export async function startCodexRun(client: Client, project: string, cwd: string
       if (message.method === "turn/completed") turns.set(params.turn.id, params.turn);
     }
   });
-  const { request, send } = rpc;
+  const { send } = rpc;
+  async function request<R>(method: string, params: object, timeoutMs?: number): Promise<R> {
+    if (recoverTurnWithoutProbe) return rpc.request<R>(method, params, undefined, timeoutMs);
+    preflight = { method, since: performance.now() };
+    try {
+      return await rpc.request<R>(method, params, undefined, timeoutMs);
+    } finally {
+      preflight = undefined;
+    }
+  }
   function interrupt() {
     if (interruptTimeout) return;
     const reason = signal?.reason instanceof Error ? signal.reason : new Error("The task run was interrupted.");
@@ -491,6 +593,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     }, 5_000);
   }
   signal?.addEventListener("abort", interrupt, { once: true });
+  if (signal?.aborted) interrupt();
   async function monitor(turnId: string) {
     const finishRun = turns.has(turnId) ? () => {} : trackActiveRun(project);
     let failure: RunFailure | undefined;
@@ -565,14 +668,16 @@ export async function startCodexRun(client: Client, project: string, cwd: string
       capabilities: { experimentalApi: true },
     });
     send({ method: "initialized" });
-    if (!recoverWriteProbeTurn) {
-      probePending = true;
+    if (!recoverTurnWithoutProbe) {
+      probeCleanupRoots = paths;
       const probe = await request<{ exitCode: number; stderr: string; stdout: string }>("command/exec", {
         cwd, permissionProfile: profile, timeoutMs: writeProbeTimeoutMs, env: { ELECTRON_RUN_AS_NODE: "1" },
         command: [process.execPath, "-e", verifyWrite, probeDirectory, ...paths],
-      }).catch((error: Error) => {
+      }).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === preflightTimeoutCode) throw error;
         throw new Error("Codex could not run the write probe." + writeProbeDetail(error.message));
       });
+      preflight = undefined;
       signal?.throwIfAborted();
       // Windows MXC can hit the command deadline after the helper has finished and cleaned up.
       const lateMxcResult = probe.exitCode === 124 && !probe.stderr?.trim() &&
@@ -581,8 +686,10 @@ export async function startCodexRun(client: Client, project: string, cwd: string
       if (probe.exitCode === 1 || lateMxcResult) {
         const failure = writeProbeFileFailure(probe.stdout ?? "", paths);
         if (failure) {
-          probePending = lateMxcResult;
-          throw new Error(failure);
+          // A completed helper stops on its first failing root. A timed-out helper may need wider cleanup.
+          if (!failure.cleanupRoot) probeCleanupRoots = [];
+          else if (!lateMxcResult) probeCleanupRoots = [failure.cleanupRoot];
+          throw new Error(failure.message);
         }
       }
       const completedDespiteTimeout = lateMxcResult && confirmed;
@@ -590,7 +697,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
         throw Object.assign(new Error("Codex write probe timed out after " + writeProbeTimeoutMs / 1000 + " seconds."),
           { code: writeProbeTimeoutCode });
       }
-      probePending = false;
+      probeCleanupRoots = [];
       if (probe.exitCode !== 0 && !completedDespiteTimeout) {
         const detail = writeProbeDetail(probe.stderr?.trim() || probe.stdout || "");
         if (probe.stderr?.startsWith("MXC launcher: CreateProcessW failed with error code ")) {
@@ -642,10 +749,11 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     started ??= await request<ThreadReply>("thread/start", threadOptions);
     const savedChatStatus = started.thread.status?.type;
     if (task.requireIdleSavedChat === "confirmed" && savedChatStatus !== "idle" && savedChatStatus !== "active") {
-      throw new Error("Codex did not confirm that the saved chat is idle.");
+      throw Object.assign(new Error("Codex did not confirm that the saved chat is idle."),
+        { code: "CODEX_CHAT_IDLE_UNCONFIRMED" });
     }
     if (task.requireIdleSavedChat && savedChatStatus === "active") {
-      throw new Error("The previous Codex turn is still active.");
+      throw Object.assign(new Error("The previous Codex turn is still active."), { code: "CODEX_THREAD_BUSY" });
     }
     if (started.activePermissionProfile?.id !== profile) {
       throw new Error(fullAccess ? "Codex did not apply full access for this task." : "Codex did not apply the write permissions for this task.");
@@ -658,12 +766,19 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     const path = started.thread.path;
     rolloutPath = path && isAbsolute(path) ? path : undefined;
     if (!codexThreadPattern.test(threadId) || (existing && threadId !== existing)) throw new Error("Codex returned an unexpected thread ID.");
+    if (task.confirmLatestTurn) {
+      signal?.throwIfAborted();
+      await confirmLatestExecutorTurn(request, threadId, savedChatStatus);
+    }
     // The early start already owns a durable request. Link the chat as soon as
     // Codex returns its ID, before tool discovery can be interrupted by closing.
     const earlyLink = linkBeforeTools ? await beforeTurn?.(threadId, !existing) : undefined;
     signal?.throwIfAborted();
-    const localTools = await verifyExecutorTools(request, threadId, task.toolGrants, [
-      ...(assigned.size ? executorExpertTools.map(tool => tool.name) : []), ...(task.schedule ? [recurringChildTool.name] : [])]);
+    const discoveryRequest = <T>(method: string, params: object) =>
+      request<T>(method, params, toolDiscoveryPageTimeoutMs);
+    const localTools = await verifyExecutorTools(discoveryRequest, threadId, task.toolGrants, [
+      ...(assigned.size ? executorExpertTools.map(tool => tool.name) : []), ...(task.schedule ? [recurringChildTool.name] : []),
+      ...(hasSkillCommand ? [skillCommandTool.name] : [])], signal);
     const githubTools = localTools.filter(name => name.startsWith("github_") || name === milestonesListTool.name);
     const browserTools = (task.toolGrants ?? []).filter(grant => grant.server === computerUseServer);
     signal?.throwIfAborted();
@@ -714,11 +829,14 @@ export async function startCodexRun(client: Client, project: string, cwd: string
       ...(task.feedback ? ["Замечание к последней сдаче: " + task.feedback] : []),
     ].join("\n");
     activeThreadId = threadId;
-    stages.bind(request, threadId);
+    stages.bind(rpc.request, threadId);
     if (onActivity) stages.listen(item => onActivity(item, false));
     tokens.track(threadId, started.model ?? started.thread.model ?? null, true);
-    const recovered = queued?.recover ? await findQueuedTurn(request, threadId, queued, recoverWriteProbeTurn) : undefined;
-    const missingTurn = (recoverWriteProbeTurn || queued?.recover && queued.requireCompletion) && !recovered;
+    const sentTurn = recoveringThreadId || queued?.turnId || queued?.requireCompletion || queued?.requireTerminal;
+    const recovered = queued?.recover
+      ? await findQueuedTurn(sentTurn ? rpc.request : request, threadId, queued, recoverTurnWithoutProbe)
+      : undefined;
+    const missingTurn = (recoverTurnWithoutProbe || queued?.recover && queued.requireCompletion) && !recovered;
     const waitingForTerminal = queued?.requireTerminal && (!recovered || !Number.isFinite(recovered.completedAt) ||
       !["completed", "failed", "interrupted"].includes(recovered.status));
     if (missingTurn || waitingForTerminal) {
@@ -728,8 +846,15 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     signal?.throwIfAborted();
     const projectRules = recovered ? "" : boardProjectRulesPrompt(project);
     const clientId = queued?.clientId ?? (onTurnRequest ? randomUUID() : undefined);
-    if (!recovered && clientId) onTurnRequest?.({ threadId, clientId });
-    const { turn } = recovered ? { turn: recovered } : await request<{ turn: Turn }>("turn/start", {
+    let acceptedTurnId: string | undefined;
+    const accept = (turnId: string) => {
+      if (!clientId || acceptedTurnId === turnId) return;
+      if (acceptedTurnId) throw new Error("Codex reported different turn IDs for the same executor request.");
+      onTurnRequest?.({ threadId, clientId, turnId });
+      queued?.accepted(turnId);
+      acceptedTurnId = turnId;
+    };
+    const { turn } = recovered ? { turn: recovered } : await rpc.request<{ turn: Turn }>("turn/start", {
       threadId, effort: task.execution?.effort,
       input: [{ type: "text", text: prompt, text_elements: [] }],
       ...(clientId ? { clientUserMessageId: clientId } : {}),
@@ -737,27 +862,31 @@ export async function startCodexRun(client: Client, project: string, cwd: string
         ai_taskboard_worklog: { value: worklogReminder, kind: "application" },
         ...(projectRules ? { ai_taskboard_project_rules: { value: projectRules, kind: "application" } } : {}),
       },
+    }, () => {
+      if (clientId) {
+        onTurnRequest?.({ threadId, clientId });
+        startingTurn = { clientId, accept };
+      }
     }).catch(error => {
       if (error instanceof CodexRpcRejection) {
         queued?.rejected?.(error.message.trim() || "Codex rejected the turn start.");
         throw Object.assign(error, { turnStartRejected: true });
       }
-      if (clientId && rpc.failed) {
+      if (startingTurn && rpc.failed) {
         throw Object.assign(error as Error, { code: "CODEX_START_UNCONFIRMED" });
       }
       throw error;
+    }).finally(() => {
+      startingTurn = undefined;
     });
-    if (clientId) {
-      try {
-        onTurnRequest?.({ threadId, clientId, turnId: turn.id });
-        queued?.accepted(turn.id);
-      } catch (error) {
-        throw Object.assign(error as Error, { code: "CODEX_START_UNCONFIRMED" });
-      }
+    try {
+      accept(turn.id);
+    } catch (error) {
+      throw Object.assign(error as Error, { code: "CODEX_START_UNCONFIRMED" });
     }
     worklog.start(threadId, turn.id);
     activeTurnId = turn.id;
-    control = turnControl(request, threadId, turn.id);
+    control = turnControl(rpc.request, threadId, turn.id);
     stopMail = watchTeamMail(project, task.id, control, "agent");
     const startedUsage = recovered ? tokens.recover(threadId, recovered) : tokens.begin(threadId, turn.id);
     const terminal = turns.get(turn.id) ?? (turn.status !== "inProgress" ? turn : undefined);
@@ -778,15 +907,20 @@ export async function startCodexRun(client: Client, project: string, cwd: string
       ...(recovered ? { recovered: true as const } : {}),
     };
   } catch (error) {
+    // Configuration and discovery can replace the RPC error with their own diagnostic.
+    let failure = signal?.aborted ? error : preflightTimeout ?? error;
+    if (!signal?.aborted && preflightTimeout && error instanceof TaskboardError && error.code === "PROVIDER_TOOLS_UNAVAILABLE") {
+      Object.assign(preflightTimeout, { details: error.details });
+    }
     try { worklog.finish(); }
     finally {
-      await close(error);
+      failure = await close(failure) ?? failure;
       await worklog.drain();
       await tokens.save(tokens.finish(true), onTokenUsage);
     }
-    if (error instanceof Error && /already has an active writer/i.test(error.message)) {
-      throw Object.assign(error, { code: "CODEX_THREAD_BUSY" });
+    if (failure instanceof Error && /already has an active writer/i.test(failure.message)) {
+      throw Object.assign(failure, { code: "CODEX_THREAD_BUSY" });
     }
-    throw error;
+    throw failure;
   }
 }

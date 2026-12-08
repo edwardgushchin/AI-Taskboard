@@ -6,6 +6,7 @@ import { closeSync, lstatSync, openSync, readlinkSync, readSync } from "node:fs"
 import { beginBoardOperation } from "../desktop/board-worklog.ts";
 import { dirname, join, relative } from "node:path";
 import { reviewArtifactFiles } from "./artifacts.ts";
+import { taskCodexThreads } from "./codex-service-threads.ts";
 import { reconcileTaskArtifacts } from "./artifact-lifecycle.ts";
 import { isolatedWorktreesDirectory, excludeBoard, git, inspectMergeTree, isAncestor, localBranch, mergeTree, requireRepository, resolveCommit, scheduleGitMaintenance, skipAutoMaintenance, worktrees } from "./git.ts";
 import type { Repository, Worktree } from "./git.ts";
@@ -17,7 +18,7 @@ import type { BoardLocation, BoardStore } from "./storage.ts";
 import { conventionalMessage, noChangesReviewIsStale } from "./submission.ts";
 import { checkProtectedPaths, cleanTaskWorktree, collidingPaths, findWorktree, gitStatus, hasTrackedSubmissionChanges, isolateTaskWorktree, requireNoGitOperation, usableWorktree } from "./worktree.ts";
 import { withoutVerification } from "./tasks.ts";
-import { requireCurrentExpertPlan, requireExpertPlan, requireExpertResults } from "./expert-team.ts";
+import { requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, reviewSkillActionIssue } from "./expert-team.ts";
 import { currentReviewApproval, sendTaskMessage } from "./task-messages.ts";
 
 interface AcceptIntent {
@@ -210,8 +211,10 @@ export function inspectReview(store: BoardStore, task: Task, snapshot: ReturnTyp
   const reviewMode = taskReviewMode(task, store.index.settings);
   const reviewModeVersion = taskReviewModeVersion(task, store.index.settings);
   const approval = currentReviewApproval(task, store.index.settings);
+  const skillActionIssue = reviewSkillActionIssue(task, store.index.settings);
   const approvalState = (head: string | null, stale: boolean) => ({
     reviewMode, reviewModeVersion,
+    ...(skillActionIssue ? { reviewSkillActionIssue: skillActionIssue } : {}),
     ...(task.expertPlanReview ? { expertPlanPending: true as const, expertPlanMissing: task.expertPlanReview.missing } : {}),
     ...(compact && snapshot.pending ? { pending: true } : {}),
     awaitingHumanAcceptance: reviewMode === "reviewer-human" && !stale && approval?.reviewApproval?.targetHead === head,
@@ -512,8 +515,11 @@ function parseIntent(value: unknown, task: Task, target: string, submitted: stri
 }
 
 function recordAcceptance(task: Task, actor: "user" | "manager" | "reviewer", sha?: string) {
-  const codexArchivePending = task.codexServiceThreads?.length ? [...task.codexServiceThreads] : undefined;
-  return withoutVerification(record({ ...task, codexArchivePending }, "accept", actor, "done", sha));
+  const threads = taskCodexThreads(task);
+  const codexServiceThreads = threads.length ? threads : undefined;
+  return withoutVerification(record({
+    ...task, codexServiceThreads, codexArchivePending: codexServiceThreads, codexArchiveReconciled: true,
+  }, "accept", actor, "done", sha));
 }
 
 function finish(store: BoardStore, task: Task, sha: string, restoreLocalChanges = false, actor: "user" | "manager" | "reviewer" = "user") {

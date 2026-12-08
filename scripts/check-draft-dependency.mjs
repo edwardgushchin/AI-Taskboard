@@ -14,7 +14,7 @@ import { electronCheck } from "./electron-check.mjs";
 const dialogueOnly = process.argv.includes("--dialogue-only");
 const dialogueRecovery = process.argv.includes("--dialogue-recovery");
 assert.ok(!dialogueOnly || !dialogueRecovery, "Choose only one dialogue check mode.");
-const { scratch, artifacts } = electronCheck(import.meta.url, "draft-dependency", 600_000,
+const { scratch, artifacts } = await electronCheck(import.meta.url, "draft-dependency", 600_000,
   dialogueOnly ? [[]] : [[], ["--restart"]]);
 const restart = process.argv.includes("--restart");
 const require = createRequire(import.meta.url);

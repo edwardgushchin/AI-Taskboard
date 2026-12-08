@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "task-chat-limits", 180_000,
+const { scratch, artifacts } = await electronCheck(import.meta.url, "task-chat-limits", 180_000,
   [["--before-restart"], ["--after-restart"]]);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow } = require("electron");
@@ -139,7 +139,6 @@ async function open(window, id) {
 }
 
 async function send(window, message, enter, withFile = true) {
-  window.focus();
   window.webContents.focus();
   const file = withFile ? "const data = new DataTransfer();\n" +
     "data.items.add(new File(['fixture attachment'], " + JSON.stringify(filename) + ", { type: 'text/plain' }));\n" +

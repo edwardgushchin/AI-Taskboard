@@ -12,7 +12,7 @@ import { configuredCodex } from "../src/desktop/codex.ts";
 import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "owner-requirements-live", 600_000);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "owner-requirements-live", 600_000);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow } = require("electron");
 const { transformSync } = require("esbuild");

@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { readReviewerChatPage, withReviewerChat } from "../src/desktop/reviewer-chat.ts";
 import { electronCheck, localizationFixture } from "./electron-check.mjs";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "task-work", 90_000, [[], ["--restart"]]);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "task-work", 90_000, [[], ["--restart"]]);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, nativeTheme } = require("electron");
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -133,8 +133,8 @@ app.disableHardwareAcceleration();
 nativeTheme.themeSource = "light";
 function createWindow() {
   return new BrowserWindow({
-    width: 1280, height: 900, useContentSize: true, frame: false, show: true,
-    webPreferences: { sandbox: true, contextIsolation: true, backgroundThrottling: false },
+    width: 1280, height: 900, useContentSize: true, frame: false, show: false,
+    webPreferences: { sandbox: true, contextIsolation: true, backgroundThrottling: false, offscreen: true },
   });
 }
 app.whenReady().then(async () => {
@@ -194,7 +194,7 @@ app.whenReady().then(async () => {
     assert.equal(await evaluate('chatDrafts.get(frame.project + "\\0" + card.id).view'), "work");
     const press = async (view, key) => {
       const selector = `#task-side button[aria-controls="task-chat-${view}"]`;
-      window.focus();
+      window.webContents.focus();
       assert.equal(await evaluate(`document.querySelector('${selector}').focus(); document.activeElement.matches('${selector}')`), true);
       window.webContents.sendInputEvent({ type: "keyDown", keyCode: key });
       if (key === "Enter") window.webContents.sendInputEvent({ type: "char", keyCode: key });

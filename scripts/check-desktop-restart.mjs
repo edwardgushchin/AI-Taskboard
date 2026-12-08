@@ -11,6 +11,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import { runtimeEntries } from "../src/desktop/board-runtime.ts";
+import { keepCheckWindowsHidden } from "./electron-check.mjs";
 
 const require = createRequire(import.meta.url);
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -207,9 +208,16 @@ async function worker(scratch, variant) {
     assert.ok(source.includes(anchor), "Missing QA anchor: " + anchor);
     source = source.replace(anchor, replacement);
   }
-  instrument("const window = new BrowserWindow({", "const window = new BrowserWindow({ show: false,");
+  if (variant === "legacy") {
+    instrument("const window = new BrowserWindow({", "const window = new BrowserWindow({ show: false, focusable: false,");
+  }
+  keepCheckWindowsHidden();
   instrument("codexStatus, configuredCodex,", "codexStatus, configuredCodex as realConfiguredCodex,");
-  instrument("import { callCli, cliChild,", "import { callCli as realCallCli, cliChild as realCliChild,");
+  if (variant === "legacy") {
+    instrument("import { callCli, cliChild,", "import { callCli as realCallCli, cliChild as realCliChild,");
+  } else {
+    instrument("import { callCli, cliFailure }", "import { callCli as realCallCli, cliFailure }");
+  }
   if (variant === "current") {
     instrument("await serveDesktopRestart(profile, shutDownDesktop, handoff)",
       "await globalThis.restartFixture.serve(serveDesktopRestart, profile, shutDownDesktop, handoff)");
@@ -224,12 +232,14 @@ async function worker(scratch, variant) {
   writeFileSync(chatEntry, transformSync(imports(chat.replace("configuredCodex, executorFullAccess", "executorFullAccess"), chatUrl) +
     "\nconst configuredCodex = globalThis.restartFixture.config;\n", { loader: "ts", format: "esm" }).code);
   instrument('from "./codex-chat.ts";', "from " + JSON.stringify(pathToFileURL(chatEntry).href) + ";");
-  const exportFixture = "\nglobalThis.restartFixture.state = { windowStates, launchTask, runBoardRequest, activeAgents, subscriptions };";
+  const watchBroker = variant === "legacy" ? "" : ", boardWatchProcess";
+  const exportFixture = "\nglobalThis.restartFixture.state = { windowStates, launchTask, runBoardRequest, activeAgents, subscriptions" +
+    watchBroker + " };";
   source = imports(source, sourceUrl);
   const hooks = `
 const configuredCodex = globalThis.restartFixture.config;
 const callCli = globalThis.restartFixture.callCli(realCallCli);
-const cliChild = globalThis.restartFixture.cliChild(realCliChild);
+${variant === "legacy" ? "const cliChild = globalThis.restartFixture.cliChild(realCliChild);" : ""}
 `;
   writeFileSync(entry, transformSync(hooks + source + exportFixture, { loader: "ts", format: "esm" }).code);
   const watchers = new Map();
@@ -295,7 +305,7 @@ const cliChild = globalThis.restartFixture.cliChild(realCliChild);
 
   const commandFile = join(scratch, process.pid + "-command.json");
   const responseFile = join(scratch, process.pid + "-response.json");
-  const { windowStates, launchTask, runBoardRequest, activeAgents, subscriptions } = globalThis.restartFixture.state;
+  const { windowStates, launchTask, runBoardRequest, activeAgents, subscriptions, boardWatchProcess } = globalThis.restartFixture.state;
   const actions = {
     async snapshot() {
       await until("windows created", () => windowStates.size === 2);
@@ -311,7 +321,10 @@ const cliChild = globalThis.restartFixture.cliChild(realCliChild);
       }
       return {
         windows,
-        watchers: [...watchers.values()],
+        watchers: boardWatchProcess
+          ? [boardWatchProcess.child?.pid, boardWatchProcess.successor?.child.pid].filter(Boolean)
+          : [...watchers.values()],
+        brokerSubscriptions: boardWatchProcess?.subscriptions.size,
         subscriptions: [...subscriptions.values()].map(watch => watch.tabs.size),
         active: activeAgents.size,
         electronPids: app.getAppMetrics().map(metric => metric.pid),
@@ -446,7 +459,12 @@ async function check() {
   const layout = [{ projects: [alpha, beta], active: beta }, { projects: [alpha], active: alpha }];
   function verifyLayout(snapshot) {
     assert.deepEqual(snapshot.windows, layout);
-    assert.equal(snapshot.watchers.length, 2);
+    if (snapshot.brokerSubscriptions === undefined) {
+      assert.equal(snapshot.watchers.length, 2);
+    } else {
+      assert.equal(snapshot.brokerSubscriptions, 2);
+      assert.ok(snapshot.watchers.length >= 1);
+    }
     assert.deepEqual(snapshot.subscriptions.toSorted(), [1, 2]);
   }
   async function verifyExit(snapshot, oldPort, providers = []) {

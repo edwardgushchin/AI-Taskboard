@@ -9,6 +9,7 @@ import { grantTaskTool, requestTaskTool } from "../src/cli/task-tools.ts";
 import { managerInbox } from "../src/cli/task-messages.ts";
 import { executorToolConfig, providerActions, providerTools, verifyExecutorTools } from "../src/desktop/provider-tools.ts";
 import type { ProviderRequest } from "../src/desktop/provider-tools.ts";
+import { CodexRpcRejection } from "../src/desktop/codex-rpc.ts";
 import { computerUseServer } from "../src/desktop/computer-use.ts";
 import { callCli } from "../src/desktop/cli.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
@@ -84,9 +85,77 @@ test("executor configuration limits external tools, preserves board and policy, 
 
 test("recurring launch verifies the scoped child tool", async () => {
   const request: ProviderRequest = async <T>() => ({ data: [{ name: "ai_taskboard", tools: { worklog_record: {} } }] }) as T;
-  await assert.rejects(verifyExecutorTools(request, "thread", [], ["task_spawn_child"]), /recurring executor tools/);
+  await assert.rejects(verifyExecutorTools(request, "thread", [], ["task_spawn_child"]), /Required ai_taskboard tools did not initialize \(task_spawn_child\)/);
   const available: ProviderRequest = async <T>() => ({ data: [{ name: "ai_taskboard", tools: { task_spawn_child: {} } }] }) as T;
   assert.deepEqual(await verifyExecutorTools(available, "thread", [], ["task_spawn_child"]), ["task_spawn_child"]);
+});
+
+test("executor discovery distinguishes permanent failures and never publishes provider diagnostics", async () => {
+  const secret = "private-provider-data";
+  for (const [reply, reason] of [
+    [new CodexRpcRejection(secret, -32601), "method not supported (RPC -32601)"],
+    [new CodexRpcRejection(secret, -32602), "request rejected (RPC -32602)"],
+    [Object.assign(new Error(secret), { code: "CODEX_START_TIMEOUT" }), "executor startup deadline expired"],
+    [Object.assign(new Error(secret), { code: "ECONNRESET" }), "ECONNRESET"],
+    [{ data: [], nextCursor: { secret } }, "invalid response page"],
+    [{ data: [null] }, "invalid server tools in response"],
+    [{ data: [], nextCursor: secret }, "repeated pagination cursor"],
+  ] as const) {
+    let calls = 0;
+    const request: ProviderRequest = async <T>() => {
+      calls++;
+      if (reply instanceof Error) throw reply;
+      return reply as T;
+    };
+    await assert.rejects(verifyExecutorTools(request, "thread", []), error => {
+      assert.ok(error instanceof Error);
+      assert.ok(error.message.includes(reason));
+      assert.doesNotMatch(error.message + JSON.stringify(error), /private-provider-data/);
+      return true;
+    });
+    assert.equal(calls, reason === "repeated pagination cursor" ? 2 : 1);
+  }
+});
+
+test("a discovery retry discards partial pages and cancellation stops the retry", async () => {
+  const grant = { server: "docs", tool: "read" };
+  const board = { name: "ai_taskboard", tools: { worklog_record: {} } };
+  const docs = { name: "docs", tools: { read: {} } };
+  for (const lost of ["board", "required tool", "grant", "none"] as const) {
+    const requests: object[] = [];
+    const request: ProviderRequest = async <T>(_method: string, params: object) => {
+      requests.push(params);
+      if (requests.length === 1) return { data: [board, docs], nextCursor: "next" } as T;
+      if (requests.length === 2) throw Object.assign(new Error("temporary"), { code: "ETIMEDOUT" });
+      const data: { name: string; tools: Record<string, object> }[] = [board, docs];
+      if (lost === "board") data.shift();
+      if (lost === "required tool") data[0] = { name: "ai_taskboard", tools: { task_record_result: {} } };
+      if (lost === "grant") data.pop();
+      return { data } as T;
+    };
+    const check = verifyExecutorTools(request, "thread", [grant], ["worklog_record"]);
+    if (lost === "none") {
+      assert.deepEqual(await check, ["worklog_record"]);
+    } else {
+      const errors = {
+        board: /Local board tools/,
+        "required tool": /Required ai_taskboard tools.*worklog_record/,
+        grant: /did not confirm docs\/read/,
+      };
+      await assert.rejects(check, errors[lost]);
+    }
+    assert.equal(requests.length, 3);
+    assert.deepEqual(requests[0], requests[2]);
+  }
+  const controller = new AbortController();
+  let calls = 0;
+  const rejected = verifyExecutorTools(async () => {
+    calls++;
+    throw new CodexRpcRejection("private", -32001);
+  }, "thread", [], [], controller.signal);
+  setImmediate(() => controller.abort());
+  await assert.rejects(rejected, { name: "AbortError" });
+  assert.equal(calls, 1);
 });
 
 test("the Taskboard browser only accepts grants for an app-owned connection", async () => {

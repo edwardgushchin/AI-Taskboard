@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { TaskboardError, record, requireRevision, object, text, hexTagColor, registerTags } from "./model.ts";
+import { TaskboardError, record, requireRevision, object, text, hexTagColor, registerTaskTags } from "./model.ts";
 import type { BoardSettings, ManualColumn, Task } from "./model.ts";
 import type { BoardStore } from "./storage.ts";
 import { changeTask } from "./tasks.ts";
@@ -83,7 +83,7 @@ export function manualAction(store: BoardStore, command: string, id: string | un
     if (updated.revision === card.revision) return card;
     updated.status = card.status;
     if (input.tags !== undefined) {
-      updated.tags = registerTags(store.index.tags ??= [], updated.tags);
+      updated.tags = registerTaskTags(store.index.tags ??= [], updated.tags, input);
       store.saveIndex();
     }
     updated.history = [...card.history, { at: updated.updatedAt, action: "update", actor: input.actor === "manager" ? "manager" : "user", text: typeof input.note === "string" ? input.note : undefined }];

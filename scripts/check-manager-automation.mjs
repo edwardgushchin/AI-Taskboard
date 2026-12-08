@@ -11,7 +11,7 @@ import { electronCheck } from "./electron-check.mjs";
 import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import { registerRuntime } from "../src/desktop/board-runtime.ts";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "manager-automation", 120_000);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "manager-automation", 120_000);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow } = require("electron");
 const { transformSync } = require("esbuild");
@@ -188,8 +188,6 @@ void (async () => {
     window = await reopen(window);
     await waitFor(() => evaluate(window, "document.querySelector('.board-chat-log')?.innerText.includes(" + JSON.stringify(firstAnswer) + ")"), "restored answer");
     await silent(window, 1, baseline);
-    window.show();
-    window.focus();
     window.webContents.focus();
     await delay(100);
     await evaluate(window, "document.querySelector('.board-chat-resize').focus({preventScroll:true})");

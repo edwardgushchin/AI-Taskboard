@@ -15,8 +15,9 @@ import { runtimeEntries } from "../src/desktop/board-runtime.ts";
 import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
 import { electronCheck } from "./electron-check.mjs";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "worklog-migration", 1_500_000);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "worklog-migration", 1_500_000);
 const legacyBackups = process.argv.includes("--legacy-backup");
+const checksumRestore = process.argv.includes("--checksum-restore");
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog, nativeImage } = require("electron");
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -27,6 +28,7 @@ const appData = join(scratch, "app-data");
 const runtimeTemp = join(scratch, "runtime-temp");
 const first = join(scratch, "mixed-board");
 const second = join(scratch, "archive-board");
+const conflictBoard = join(scratch, "conflict-board");
 const date = "2025-02-22";
 const month = date.slice(0, 7);
 const archive = project => join(project, ".tasks", "worklog", month + ".sqlite.gz");
@@ -42,8 +44,9 @@ const testedPaths = [
   "src/cli/worklog-sqlite.ts", "src/cli/worktree.ts",
   "src/desktop/board-actions.ts", "src/desktop/board-runtime.ts", "src/desktop/board-worklog.ts",
   "src/desktop/codex-chat.ts", "src/desktop/codex-run.ts", "src/desktop/main.ts",
-  "src/desktop/renderer.js", "src/desktop/locales/ru.json", "scripts/check-worklog-migration.mjs",
-  "src/desktop/localization.cjs", "scripts/electron-check.mjs",
+  "src/desktop/renderer.js", "src/desktop/locales/ru.json", "src/desktop/locales/en.json",
+  "scripts/check-worklog-migration.mjs", "src/desktop/localization.cjs",
+  "scripts/electron-check.mjs", "scripts/electron-check-windows.ps1",
 ];
 
 function sourceHashes() {
@@ -63,7 +66,7 @@ function git(project, ...args) {
 }
 
 function testedGitSnapshot() {
-  assert.equal(git(root, "status", "--porcelain"), "", "Use a clean checkout for the legacy backup check.");
+  assert.equal(git(root, "status", "--porcelain"), "", "Use a clean checkout for the backup check.");
   const head = git(root, "rev-parse", "HEAD");
   const tree = git(root, "rev-parse", "HEAD^{tree}");
   const parents = git(root, "show", "-s", "--format=%P", head);
@@ -310,7 +313,14 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", as
   const chatEntry = compile("codex-chat-under-test.mjs",
     source(chat).replace("import { configuredCodex, ", "import { ") +
     "\nconst configuredCodex = async () => globalThis.worklogFixtureCodex;\n");
-  const main = compile("main-under-test.mjs", source(desktop)
+  let mainSource = source(desktop);
+  if (checksumRestore) {
+    const constructor = "const window = new BrowserWindow({";
+    const show = "state.window.show();\n  state.window.focus();";
+    assert.ok(mainSource.includes(constructor) && mainSource.includes(show));
+    mainSource = mainSource.replace(constructor, constructor + "\n    show: false,").replace(show, "");
+  }
+  const main = compile("main-under-test.mjs", mainSource
     .replace("codexStatus, configuredCodex,", "codexStatus,")
     .replace("providerLimitSource, readCodexLimits,", "providerLimitSource,")
     .replace(chat.href, pathToFileURL(chatEntry).href)
@@ -354,8 +364,8 @@ function diary(block) {
   return "# Codex Worklog — " + date + "\n\n" + block;
 }
 
-function seedBoards() {
-  for (const [project, name] of [[first, "Смешанная доска"], [second, "Архивная доска"]]) {
+function seedBoards(boards = [[first, "Смешанная доска"], [second, "Архивная доска"]]) {
+  for (const [project, name] of boards) {
     mkdirSync(project, { recursive: true });
     git(project, "init", "--initial-branch=main");
     git(project, "config", "user.name", "Fixture");
@@ -601,6 +611,146 @@ function seedLegacyBackups() {
   const diagnostics = seedDiagnosticBackups();
   return { firstCard, secondCard, mixed, conflict, savedConflict, unknown, single, hashed, badHash, impediment,
     hashedRecord: { id: "7".repeat(24), day: date, text: hashedText }, diagnostics };
+}
+
+function checksumBackup(project, contents) {
+  const sha256 = createHash("sha256").update(contents).digest("hex");
+  const path = join(project, ".tasks", "worklog", "markdown-backup", sha256 + ".md");
+  put(path, contents);
+  return { path, contents };
+}
+
+function prefixRecord(session, turn, title) {
+  const id = createHash("sha256").update([session, turn, 0].join("\0")).digest("hex").slice(0, 24);
+  const text = [
+    "<!-- codex-worklog-entry:" + id + " -->",
+    "## " + title,
+    "",
+    "<!-- codex-worklog-session:" + session + " turn:" + turn + " -->",
+    "",
+    "Обезличенный текст журнала.",
+    "",
+  ].join("\n");
+  return { id, day: date, text };
+}
+
+function seedChecksumRestore() {
+  seedBoards([
+    [first, "Подтверждённый перенос"],
+    [second, "Неоднозначная граница"],
+    [conflictBoard, "Конфликт идентификатора"],
+  ]);
+  ready(first, "Карточка на доске после переноса");
+  ready(second, "Карточка на доске с диагностикой");
+  ready(conflictBoard, "Карточка на доске с конфликтом");
+  const restored = [
+    prefixRecord("fixture-session", "first-turn", "Первая подтверждённая запись"),
+    prefixRecord("fixture-session", "second-turn", "Вторая подтверждённая запись"),
+  ];
+  const clean = checksumBackup(first, diary(restored.map(record => record.text).join("\n")));
+  writeWorklogBlocks(join(first, ".tasks", "worklog"), [restored[0]]);
+
+  const confirmed = prefixRecord("fixture-session", "confirmed-turn", "Подтверждённая часть копии");
+  const unbound = prefixRecord("fixture-session", "unbound-turn", "Неоднозначная запись");
+  const left = "a".repeat(24);
+  const right = "b".repeat(24);
+  const ambiguous = checksumBackup(second, diary(confirmed.text + "\n" +
+    unbound.text.replace(unbound.id, left) + "\n<!-- codex-worklog-entry:" + right + " -->\n"));
+
+  const existingId = "c".repeat(24);
+  const pendingId = "d".repeat(24);
+  const independentId = "e".repeat(24);
+  const existing = { id: existingId, day: date, text: daily(existingId, "Исходная запись в SQLite") };
+  const independent = { id: independentId, day: date, text: daily(independentId, "Независимый источник") };
+  const conflict = checksumBackup(conflictBoard,
+    diary(daily(pendingId, "Новая запись того же месяца") + "\n" + daily(existingId, "Конфликтующий текст")));
+  const otherSource = checksumBackup(conflictBoard, diary(independent.text));
+  writeWorklogBlocks(join(conflictBoard, ".tasks", "worklog"), [existing]);
+  return { restored, clean, confirmed, ambiguous, existing, pendingId, independent, conflict, otherSource };
+}
+
+async function verifyChecksumRestore(fixture, { window, evaluate, frame, notice, open, close, errors }) {
+  async function expectIssue(project, source, reason) {
+    return until(async () => {
+      const { board } = await frame();
+      const issue = board.worklogMigrationIssue;
+      if (issue?.reason !== reason || basename(issue.source) !== basename(source.path)) return;
+      if ((await notice()).includes(basename(source.path))) return issue;
+    }, "migration notice for " + project);
+  }
+  async function expectRows(project, expected) {
+    const records = cli(project, ["worklog-read"], { month });
+    assert.deepEqual(records, expected);
+    const live = join(project, ".tasks", "worklog", month + ".sqlite");
+    await until(() => existsSync(archive(project)) && !existsSync(live), "verified archive " + project);
+    assert.deepEqual(readArchive(project), expected);
+  }
+
+  check(window.webContents.getLastWebPreferences().sandbox, "Изоляция процесса Chromium включена.");
+  assert.equal(window.isVisible(), false);
+  await open(first);
+  await until(() => !existsSync(fixture.clean.path) && migrationStatus(first).complete, "verified cleanup");
+  const source = migrationStatus(first).sources.find(row => basename(row.source) === basename(fixture.clean.path));
+  assert.equal(source?.verified, 2);
+  assert.equal(source.removed, true);
+  assert.equal(await notice(), "");
+  await expectRows(first, fixture.restored);
+  await saveEvidence(window, "worklog-checksum-restored.png");
+  check(true, "Полная сверка двух записей по ID, дате и тексту удалила копию. Ранее импортированный ID остался в одном экземпляре.");
+
+  await open(second);
+  const ambiguity = await expectIssue(second, fixture.ambiguous, "boundary");
+  assert.match(ambiguity.message, /ambiguous/i);
+  assert.match(await notice(), /Не удалось однозначно связать все маркеры/);
+  assert.equal(readFileSync(fixture.ambiguous.path, "utf8"), fixture.ambiguous.contents);
+  const { id } = fixture.confirmed;
+  assert.match(fixture.confirmed.text, /^<!-- codex-worklog-entry:/);
+  await expectRows(second, [fixture.confirmed]);
+  check(true, "Маркер перед заголовком подтверждён SHA-256 от session, turn и номера 0. В SQLite присутствует только ID " +
+    id + ". Неоднозначная граница и крайний маркер сохраняются в исходной копии.");
+  await saveEvidence(window, "worklog-checksum-ambiguous.png");
+
+  const draft = plannedDraft({ title: "Новая карточка при диагностике Worklog" });
+  const added = await evaluate("window.taskboard.command('create', undefined, " + JSON.stringify(draft) + ")");
+  assert.equal(added.ok, true, JSON.stringify(added));
+  await until(async () => (await frame()).board.tasks.some(card => card.title === draft.title),
+    "create card while migration is incomplete");
+  check(true, "Обычная команда доски создаёт карточку при неполном переносе Worklog.");
+
+  await open(conflictBoard);
+  const conflict = await expectIssue(conflictBoard, fixture.conflict, "conflict");
+  assert.equal(conflict.id, fixture.existing.id);
+  assert.ok((await notice()).includes(conflict.id));
+  await until(() => !existsSync(fixture.otherSource.path), "cleanup independent source");
+  await expectRows(conflictBoard, [fixture.existing, fixture.independent]);
+  assert.equal(readFileSync(fixture.conflict.path, "utf8"), fixture.conflict.contents);
+  check(true, "Конфликт " + conflict.id + " сохранил текущую запись SQLite и копию. ID " + fixture.pendingId +
+    " из того же месяца отсутствует, независимый источник импортирован и очищен.");
+
+  await close(first);
+  await open(first);
+  assert.equal(await notice(), "");
+  assert.equal(existsSync(fixture.clean.path), false);
+  await expectRows(first, fixture.restored);
+  check(true, "Повторное открытие очищенной доски сохранило точные записи и отсутствие предупреждения.");
+
+  await close(second);
+  await open(second);
+  await expectIssue(second, fixture.ambiguous, "boundary");
+  assert.equal(readFileSync(fixture.ambiguous.path, "utf8"), fixture.ambiguous.contents);
+  await expectRows(second, [fixture.confirmed]);
+  check(true, "Повтор неоднозначного переноса оставил один подтверждённый блок и сохранил исходную копию.");
+
+  await close(conflictBoard);
+  await open(conflictBoard);
+  const repeated = await expectIssue(conflictBoard, fixture.conflict, "conflict");
+  assert.equal(repeated.id, fixture.existing.id);
+  assert.equal(readFileSync(fixture.conflict.path, "utf8"), fixture.conflict.contents);
+  assert.equal(existsSync(fixture.otherSource.path), false);
+  await expectRows(conflictBoard, [fixture.existing, fixture.independent]);
+  assert.deepEqual(errors, []);
+  assert.equal(window.isVisible(), false);
+  check(true, "Повтор конфликта сохранил проверенную историю без дублей и не записал соседний блок.");
 }
 
 async function verifyDiagnosticBackups(fixture, { window, frame, notice, expectNotice, read }) {
@@ -925,7 +1075,7 @@ async function run() {
   app.commandLine.appendSwitch("force-device-scale-factor", "1");
   writeFileSync(join(profile, "appearance.json"), JSON.stringify({ language: "ru", theme: "light" }));
   console.log("Preparing anonymized Git boards.");
-  const fixture = legacyBackups ? seedLegacyBackups() : seed();
+  const fixture = checksumRestore ? seedChecksumRestore() : legacyBackups ? seedLegacyBackups() : seed();
   const chosen = [];
   let confirmAcceptance;
   dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [chosen.shift()] });
@@ -973,6 +1123,15 @@ async function run() {
   await until(() => evaluate("Boolean(window.taskboard && document.querySelector('#app-menu button'))"), "board renderer");
   const viewport = await evaluate("[innerWidth, innerHeight]");
   assert.deepEqual(viewport, [1440, 900]);
+  if (checksumRestore) {
+    const close = async project => {
+      await until(() => globalThis.worklogFixtureOperations(project) === 0, "finish board operations " + project);
+      await evaluate("window.taskboard.closeTab(" + JSON.stringify(project) + ")");
+      await until(() => !globalThis.worklogFixtureWatch().includes(project), "release board subscription " + project);
+    };
+    await verifyChecksumRestore(fixture, { window, evaluate, frame, notice, open, close, errors });
+    return;
+  }
   if (legacyBackups) {
     await verifyLegacyBackups(fixture, { window, evaluate, frame, notice, open, errors });
     return;
@@ -1262,14 +1421,18 @@ function verifyWriteFailure() {
 }
 
 const testedHashes = sourceHashes();
-const testedGit = legacyBackups ? testedGitSnapshot() : undefined;
+const testedGit = legacyBackups || checksumRestore ? testedGitSnapshot() : undefined;
 void run().then(() => {
   assert.deepEqual(sourceHashes(), testedHashes, "The tested files changed while Electron was running.");
   if (testedGit) {
     assert.deepEqual(testedGitSnapshot(), testedGit, "The tested Git snapshot changed while Electron was running.");
   }
-  const task = legacyBackups ? "T-0407" : "T-0405";
-  const mode = legacyBackups ? " --legacy-backup" : "";
+  const task = checksumRestore ? "T-0456" : legacyBackups ? "T-0407" : "T-0405";
+  const mode = checksumRestore ? " --checksum-restore" : legacyBackups ? " --legacy-backup" : "";
+  const report = checksumRestore ? "worklog-checksum-restore.txt" :
+    legacyBackups ? "worklog-legacy-backup.txt" : "worklog-electron.txt";
+  const taskBase = checksumRestore ? "a9b5c04c0102979905c6372fcab220596175b949" :
+    legacyBackups ? "9448d5d36d27f231088497c91103f5e4ef542eed" : "3c709aed8553a5442b0cac8e22d9ea357122caf4";
   const gitEvidence = testedGit ? [
     "Test checkout HEAD: " + testedGit.head,
     "Test Git tree: " + testedGit.tree,
@@ -1278,12 +1441,12 @@ void run().then(() => {
     "Raw Git blob OIDs (" + testedGit.objectFormat + "), verified against the checkout after Git filters:",
     ...testedGit.blobs,
   ] : ["Test checkout HEAD: " + git(root, "rev-parse", "HEAD")];
-  writeFileSync(join(artifacts, legacyBackups ? "worklog-legacy-backup.txt" : "worklog-electron.txt"), [
+  writeFileSync(join(artifacts, report), [
     task + " / Windows Electron",
     "Command: node scripts/check-worklog-migration.mjs" + mode + " --artifacts .tasks/qa/" + task,
     "Windows " + release() + " / Node host " + command(node, ["--version"], scratch).stdout.trim() +
       " / Electron Node " + process.version + " / Electron " + process.versions.electron + " / Chromium " + process.versions.chrome,
-    "Task base: " + (legacyBackups ? "9448d5d36d27f231088497c91103f5e4ef542eed" : "3c709aed8553a5442b0cac8e22d9ea357122caf4"),
+    "Task base: " + taskBase,
     ...gitEvidence,
     "SHA-256 of checked-out source bytes at start and completion:",
     ...testedHashes,

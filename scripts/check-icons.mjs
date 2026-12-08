@@ -7,7 +7,7 @@ import { electronCheck, localizationFixture } from "./electron-check.mjs";
 
 const root = new URL("../", import.meta.url);
 const read = file => readFileSync(new URL(file, root), "utf8");
-const { scratch, artifacts, keepArtifacts } = electronCheck(import.meta.url, "icons", 120_000);
+const { scratch, artifacts, keepArtifacts } = await electronCheck(import.meta.url, "icons", 120_000);
 const { app, BrowserWindow } = await import("electron");
 app.setPath("userData", join(scratch, "profile"));
 app.disableHardwareAcceleration();

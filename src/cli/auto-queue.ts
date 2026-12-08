@@ -5,6 +5,7 @@ import type { BoardStore } from "./storage.ts";
 import { isManual } from "./manual-board.ts";
 import { validateDependencies } from "./dependencies.ts";
 import { changeTask } from "./tasks.ts";
+import { isManualExecutorRequest, matchesQueuedExecutor, runtimeEntries } from "../desktop/board-runtime.ts";
 
 type ReleaseTask = Pick<Task, "id" | "status" | "milestone" | "schedule" | "launchRequested"> & { mergeRepair?: boolean };
 
@@ -36,6 +37,10 @@ export function releaseWait(task: ReleaseTask, earliest: ReturnType<typeof earli
 
 export function autoQueueSettings(settings: BoardSettings): NonNullable<BoardSettings["autoQueue"]> {
   return settings.autoQueue ?? { revision: 0, paused: false, order: [], held: [] };
+}
+
+export function autoQueuePaused(settings: BoardSettings, id: string) {
+  return Boolean(settings.autoQueue?.paused || settings.autoQueue?.held.includes(id));
 }
 
 export function updateAutoQueue(store: BoardStore, input: Record<string, unknown>) {
@@ -72,14 +77,21 @@ export function updateAutoQueue(store: BoardStore, input: Record<string, unknown
     return next;
   }
   if (input.paused !== undefined && typeof input.paused !== "boolean") throw new TaskboardError("INVALID_INPUT", "paused must be a boolean.");
+  let pendingExecutors: ReturnType<typeof runtimeEntries> | undefined;
   const ids = (name: string) => {
     const value = input[name] === undefined ? [] : input[name];
     if (!Array.isArray(value) || !value.every(id => typeof id === "string" && taskIdPattern.test(id)) ||
         new Set(value).size !== value.length) throw new TaskboardError("INVALID_INPUT", "Use distinct task IDs for " + name + ".");
+    const savedOrder = name === "order" ? new Set(previous.order) : undefined;
     for (const id of value) {
+      if (savedOrder?.has(id)) continue;
       if (name === "release" && previous.held.includes(id)) continue;
       const task = store.card(id);
       if (!["draft", "ready", "blocked"].includes(task.status)) {
+        if (name === "hold" && task.status === "in_progress") {
+          pendingExecutors ??= runtimeEntries(store.location.root);
+          if (pendingExecutors.some(entry => !isManualExecutorRequest(entry) && matchesQueuedExecutor(entry, task))) continue;
+        }
         throw new TaskboardError("INVALID_TRANSITION", "Only waiting tasks can be reordered or held. Read " + id + " again.");
       }
     }
@@ -99,9 +111,8 @@ export function updateAutoQueue(store: BoardStore, input: Record<string, unknown
 
 export function requireAutoQueue(settings: BoardSettings, id: string, revision?: unknown) {
   if (!settings.autoMode) throw new TaskboardError("AUTO_MODE_DISABLED", "Automatic starts are disabled.");
-  const queue = autoQueueSettings(settings);
-  if (queue.paused || queue.held.includes(id)) throw new TaskboardError("AUTO_QUEUE_PAUSED", "The automatic queue or task is paused by its manager.");
-  if (revision !== undefined && revision !== queue.revision) throw new TaskboardError("AUTO_QUEUE_CHANGED", "The automatic queue changed before this launch.");
+  if (autoQueuePaused(settings, id)) throw new TaskboardError("AUTO_QUEUE_PAUSED", "The automatic queue or task is paused by its manager.");
+  if (revision !== undefined && revision !== (settings.autoQueue?.revision ?? 0)) throw new TaskboardError("AUTO_QUEUE_CHANGED", "The automatic queue changed before this launch.");
 }
 
 export function requireReleaseTurn(store: BoardStore, task: ReleaseTask) {

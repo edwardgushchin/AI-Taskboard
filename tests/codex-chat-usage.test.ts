@@ -11,6 +11,7 @@ import { CodexQuotaExceeded, CodexRpcRejection, codexRpc, dailyBudgetInterruptio
   stopCodexProcess, turnControl } from "../src/desktop/codex-rpc.ts";
 import { isRoutingDiscoveryFailure } from "../src/desktop/codex-routing-retry.ts";
 import { findQueuedTurn } from "../src/desktop/codex-queued-turn.ts";
+import { saveChatImages } from "../src/desktop/chat-images.ts";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { boardProjectRulesPrompt, readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
@@ -225,6 +226,10 @@ test("task discussion streams task usage before success, provider failure, or a 
         if (outcome !== "unknown") send({ method: "thread/tokenUsage/updated", params: { threadId: "child", turnId: "child-turn", tokenUsage: { total: counts, last: counts } } });
         send({ method: "turn/completed", params: { threadId: "child", turn: { id: "child-turn", status: "completed" } } });
         let text = JSON.stringify({ text: "Reply", awaitingAnswer: false });
+        if (outcome === "ok") {
+          send({ method: "item/completed", params: { threadId: thread, item: { id: "image-1", type: "imageGeneration",
+            status: "completed", result: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jM14AAAAASUVORK5CYII=" } } });
+        }
         if (outcome === "review-malformed") {
           text = '{"evidence": [';
         } else if (outcome.startsWith("review")) {
@@ -260,7 +265,7 @@ test("task discussion streams task usage before success, provider failure, or a 
   for (const outcome of [
     "ok", "unknown", "failed", "closed", "storage-failed", "review", "review-resume", "review-storage-failed", "review-malformed",
     "review-recovered", "quota-failed", "quota-interrupted", "quota-resume",
-    "stop-active", "stop-finished", "stop-race", "stop-no-ack",
+    "stop-active", "stop-finished", "stop-race", "stop-no-ack", "draft-checkpoint",
   ]) {
     const reports: TokenUsageReport[] = [];
     const runtime = runInNewContext(stripTypeScriptTypes(source) + "\n({ replyToTask, reviewWithCodex })", {
@@ -275,7 +280,7 @@ test("task discussion streams task usage before success, provider failure, or a 
         return { ok: true, data: [{ prompt: "QA lead" }] };
       },
       configuredCodex: async () => ({ path: process.execPath, args: [stub, outcome] }),
-      chatTools: [], saveChatImages: async () => [],
+      chatTools: [], saveChatImages,
       cliFailure: (code: string, message: string) => ({ ok: false, error: { code, message } }),
     });
     if (outcome.startsWith("review")) {
@@ -335,13 +340,28 @@ test("task discussion streams task usage before success, provider failure, or a 
       assert.ok(counts.includes(1));
       continue;
     }
+    if (outcome === "draft-checkpoint") {
+      const events: string[] = [];
+      const stopBeforeSend = new Error("Draft paused before dispatch");
+      await assert.rejects(runtime.replyToTask("profile", folder, { model: "selected", effort: "low" }, "Prompt", [],
+        () => {}, async () => ({ ok: true }), folder, 1024, undefined, undefined, undefined, undefined, undefined,
+        "initial", false, false, true, () => { events.push("beforeStart"); throw stopBeforeSend; }, undefined, {
+          async prepare() { events.push("prepared"); },
+          async accepted() { assert.fail("The paused draft must not start"); },
+          settled() {},
+        }), error => error === stopBeforeSend);
+      assert.deepEqual(events, ["prepared", "beforeStart"]);
+      assert.equal(activeRunSummary().total, 0);
+      continue;
+    }
     const discussionThread = outcome.startsWith("quota") ? {
       id: outcome === "quota-resume" ? discussionThreadId : undefined,
       accepted: (threadId: string) => { discussionThreadId = threadId; },
     } : undefined;
     const control = Promise.withResolvers<AgentControl>();
+    let imageDirectoryReads = 0;
     const reply = runtime.replyToTask("profile", folder, { model: "selected", effort: "low" }, "Prompt", [],
-      () => {}, async () => ({ ok: true }), folder, 1024, async (report: TokenUsageReport) => {
+      () => {}, async () => ({ ok: true }), async () => { imageDirectoryReads++; return folder; }, 1024, async (report: TokenUsageReport) => {
         if (outcome === "storage-failed") throw new Error("Usage storage denied");
         reports.push(report);
       }, control.resolve, undefined, undefined, undefined, undefined, false, false, false, undefined, discussionThread);
@@ -364,7 +384,10 @@ test("task discussion streams task usage before success, provider failure, or a 
       const answer = await reply;
       assert.equal(answer.text, "Reply");
       assert.equal(answer.usage?.used, outcome === "unknown" ? undefined : 120);
+      assert.deepEqual(Array.from(answer.attachmentSources, (source: { name: string }) => source.name),
+        outcome === "ok" ? ["generated-1.png"] : []);
     }
+    assert.equal(imageDirectoryReads, outcome === "ok" ? 1 : 0);
     assert.equal(activeRunSummary().total, 0);
     assert.ok(counts.includes(1));
     if (outcome === "storage-failed") continue;

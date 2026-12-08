@@ -1,11 +1,11 @@
-import { execFile } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { debuglog } from "node:util";
+import { stopChildProcess } from "./stop-child-process.ts";
 
 let onQuotaExceeded: (() => void) | undefined;
 export const dailyBudgetInterruption = new Error("Board Codex budget exhausted");
+export class ProjectClosed extends Error {}
 
 export class DesktopRestartInterruption extends Error {
   readonly failures: string[] = [];
@@ -26,17 +26,43 @@ interface PendingReply {
   reject: (error: Error) => void;
   method: string;
   startedAt: number;
+  timeout?: NodeJS.Timeout;
 }
 
 export interface RpcMessage {
   id?: number | string;
   method?: string;
   result?: unknown;
-  error?: { message?: string };
+  error?: { message?: string; code?: number; data?: unknown };
   params?: unknown;
 }
 
-export class CodexRpcRejection extends Error {}
+export class CodexRpcRejection extends Error {
+  readonly rpcCode?: number;
+  constructor(message: string, rpcCode?: number) {
+    super(message);
+    if (Number.isSafeInteger(rpcCode)) this.rpcCode = rpcCode;
+  }
+}
+
+export class CodexProviderOverload extends CodexRpcRejection {
+  readonly retryAfterMs?: number;
+
+  constructor(message: string, retryAfterMs?: number) {
+    super(message);
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+export function codexOverload(value: unknown) {
+  type Details = { codexErrorInfo?: unknown; retryAfterMs?: unknown };
+  const error = value as (Details & { message?: unknown; data?: Details }) | undefined;
+  if ((error?.codexErrorInfo ?? error?.data?.codexErrorInfo) !== "serverOverloaded") return;
+  const delay = error?.retryAfterMs ?? error?.data?.retryAfterMs;
+  const retryAfterMs = typeof delay === "number" && Number.isSafeInteger(delay) && delay >= 0 && delay <= 2_147_483_647
+    ? delay : undefined;
+  return new CodexProviderOverload(typeof error?.message === "string" ? error.message : "Codex reported model overload.", retryAfterMs);
+}
 
 export class CodexMalformedMessage extends Error {
   constructor(bytes: number) {
@@ -45,6 +71,11 @@ export class CodexMalformedMessage extends Error {
 }
 
 export class CodexQuotaExceeded extends CodexRpcRejection {}
+
+export function isCodexTransportClosed(error: unknown) {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === "CODEX_PROCESS_CLOSED" || code === "EPIPE";
+}
 
 export function isCodexQuotaError(value: unknown) {
   const error = value as { codexErrorInfo?: unknown; data?: { codexErrorInfo?: unknown } } | undefined;
@@ -56,33 +87,27 @@ export interface AgentControl {
   interrupt(): Promise<void>;
 }
 
-export function stopCodexProcess(child: ChildProcess) {
-  let stopping: Promise<void> | undefined;
-  const running = () => child.pid && child.exitCode === null && child.signalCode === null;
-  return () => stopping ??= new Promise<void>(resolve => {
-    if (!running()) { resolve(); return; }
-    const finish = () => {
-      if (running()) child.kill();
-      resolve();
-    };
-    if (process.platform !== "win32") { finish(); return; }
-    // Resolve the descendants before ending the App Server and losing its tree.
-    const taskkill = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe");
-    execFile(taskkill, ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, timeout: 10_000 }, finish);
-  });
-}
+export const stopCodexProcess = stopChildProcess;
 
 // One reader routes responses by id, so steering never competes with the turn monitor.
 export function codexRpc(child: ChildProcess,
   onNotification: (message: RpcMessage) => void | Promise<void>,
-  onRequest?: (message: RpcMessage) => Promise<object | undefined>) {
+  onRequest?: (message: RpcMessage) => Promise<object | undefined>,
+  onProgress?: (event: "rpc/reply" | "tool/request" | "tool/reply") => void) {
   const reader = createInterface({ input: child.stdout! });
   const pending = new Map<number, PendingReply>();
+  let serverRequests = 0;
   const notifications: RpcMessage[] = [];
   let waiting: (() => void) | undefined;
   let failure: Error | undefined;
   let nextId = 0;
   const send = (message: object) => child.stdin!.write(JSON.stringify(message) + "\n");
+  function publish(message: RpcMessage) {
+    if (failure) return;
+    notifications.push(message);
+    waiting?.();
+    waiting = undefined;
+  }
   function logReply(id: number, reply: PendingReply, outcome: string, receivedAt = performance.now()) {
     if (!traceRpc.enabled) return;
     traceRpc("%j", { at: new Date().toISOString(), serverPid: child.pid, id, method: reply.method, outcome,
@@ -91,6 +116,7 @@ export function codexRpc(child: ChildProcess,
   function fail(error: Error) {
     failure ??= error;
     for (const [id, reply] of pending) {
+      if (reply.timeout) clearTimeout(reply.timeout);
       logReply(id, reply, "connection-failed");
       reply.reject(failure);
     }
@@ -117,31 +143,38 @@ export function codexRpc(child: ChildProcess,
         message.method === "turn/completed" ? notification?.turn?.error : undefined));
       if (!message.method && typeof message.id === "number") {
         const reply = pending.get(message.id);
+        if (!reply) return;
         pending.delete(message.id);
-        if (reply) logReply(message.id, reply, message.error ? "error" : "ok", receivedAt);
+        if (reply.timeout) clearTimeout(reply.timeout);
+        logReply(message.id, reply, message.error ? "error" : "ok", receivedAt);
+        onProgress?.("rpc/reply");
         if (message.error) {
           const Rejection = quotaExceeded ? CodexQuotaExceeded : CodexRpcRejection;
-          reply?.reject(new Rejection(message.error.message ?? "Codex rejected the request."));
+          const overload = quotaExceeded ? undefined : codexOverload(message.error);
+          const rejection = overload ?? new Rejection(message.error.message ?? "Codex rejected the request.", message.error.code);
+          reply.reject(rejection);
         }
-        else reply?.resolve(message.result);
+        else reply.resolve(message.result);
         // The quota listener may synchronously abort the connection. Keep this reply authoritative.
         if (quotaExceeded) onQuotaExceeded?.();
         return;
       }
       if (quotaExceeded) onQuotaExceeded?.();
       if (message.method && message.id !== undefined) {
+        serverRequests++;
+        onProgress?.("tool/request");
         void Promise.resolve().then(() => onRequest?.(message)).then(result => {
           if (!failure) send(result ? { id: message.id, result } :
             { id: message.id, error: { code: -32601, message: "Unsupported request in this task session." } });
         }).catch(error => {
           if (!failure) send({ id: message.id, error: { code: -32603, message: String(error) } });
+        }).finally(() => {
+          serverRequests--;
+          if (!failure) onProgress?.("tool/reply");
         });
       } else if (message.method) {
         await onNotification(message);
-        if (failure) return;
-        notifications.push(message);
-        waiting?.();
-        waiting = undefined;
+        publish(message);
       }
     } catch (error) { fail(error as Error); }
   }
@@ -149,14 +182,17 @@ export function codexRpc(child: ChildProcess,
     const receivedAt = traceRpc.enabled ? performance.now() : 0;
     processing = processing.then(() => route(line, receivedAt));
   });
-  reader.once("close", () => { void processing.then(() => fail(new Error("The Codex process closed."))); });
+  reader.once("close", () => { void processing.then(() => fail(Object.assign(new Error("The Codex process closed."), { code: "CODEX_PROCESS_CLOSED" }))); });
   child.once("error", fail);
   child.stdin!.on("error", fail);
   return {
     send,
+    publish,
     fail,
     drain: () => processing,
     get failed() { return Boolean(failure); },
+    get pendingMethod() { return pending.values().next().value?.method; },
+    get waitingForServerRequest() { return serverRequests > 0; },
     close: () => {
       fail(new Error("The Codex session ended."));
       reader.close();
@@ -164,11 +200,21 @@ export function codexRpc(child: ChildProcess,
       child.stdout?.destroy();
       child.stderr?.destroy();
     },
-    request<R>(method: string, params: object): Promise<R> {
+    request<R>(method: string, params: object, beforeSend?: () => void, timeoutMs?: number): Promise<R> {
       if (failure) return Promise.reject(failure);
       const id = nextId++;
       return new Promise<R>((resolve, reject) => {
-        pending.set(id, { resolve: value => resolve(value as R), reject, method, startedAt: traceRpc.enabled ? performance.now() : 0 });
+        beforeSend?.();
+        const reply: PendingReply = { resolve: value => resolve(value as R), reject, method,
+          startedAt: traceRpc.enabled ? performance.now() : 0 };
+        if (timeoutMs !== undefined) {
+          reply.timeout = setTimeout(() => {
+            pending.delete(id);
+            logReply(id, reply, "timeout");
+            reject(Object.assign(new Error("Codex did not answer the request in time."), { code: "ETIMEDOUT" }));
+          }, timeoutMs);
+        }
+        pending.set(id, reply);
         try { send({ id, method, params }); } catch (error) { fail(error as Error); }
       });
     },

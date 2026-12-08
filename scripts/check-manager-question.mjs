@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { electronCheck, localizationFixture } from "./electron-check.mjs";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "manager-question", 90_000);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "manager-question", 90_000);
 console.log('Starting manager question Chromium check');
 const { app, BrowserWindow, clipboard, nativeTheme } = await import("electron");
 app.setPath("userData", join(scratch, "profile"));
@@ -37,7 +37,7 @@ app.whenReady().then(async () => {
 try {
   console.log('Chromium ready');
   window = new BrowserWindow({ width: 850, height: 800, show: false,
-    webPreferences: { sandbox: true, contextIsolation: true, backgroundThrottling: false } });
+    webPreferences: { sandbox: true, contextIsolation: true, backgroundThrottling: false, offscreen: true } });
   window.webContents.on('console-message', details => {
     if (details.level === 'error') console.error(details.message);
   });
@@ -106,8 +106,6 @@ try {
   await evaluate(`const writeClipboard = navigator.clipboard.writeText.bind(navigator.clipboard);
     navigator.clipboard.writeText = async text => { window.copiedSource = text; return writeClipboard(text); }; void 0;`);
   try {
-    window.show();
-    window.focus();
     window.webContents.focus();
     for (let i = 0; i < commands.length; i++) {
       await evaluate(`dialog().querySelectorAll('.chat-code-copy')[${i}].click(); void 0;`, true);

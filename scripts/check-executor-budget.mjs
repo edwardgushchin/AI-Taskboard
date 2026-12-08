@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { electronCheck } from "./electron-check.mjs";
 import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
 
-const { scratch, artifacts } = electronCheck(import.meta.url, "executor-budget", 210_000);
+const { scratch, artifacts } = await electronCheck(import.meta.url, "executor-budget", 210_000);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog } = require("electron");
 const { transformSync } = require("esbuild");
@@ -252,7 +252,8 @@ async function run() {
     source = source.replace(pattern, value);
   };
   replace("codexStatus, configuredCodex,", "codexStatus, configuredCodex as unusedConfiguredCodex,");
-  replace("import { callCli, cliChild, cliFailure", "import { callCli as realCallCli, cliChild, cliFailure");
+  replace('import { callCli, cliFailure } from "./cli.ts";',
+    'import { callCli as realCallCli, cliFailure } from "./cli.ts";');
   replace('readCodexLimits(app.getPath("userData"))', `Promise.resolve({
     provider: "Codex", state: "ready", observedAt: Date.now(),
     windows: [{ name: "Codex", durationMins: 10080, remaining: 60, resetsAt: Date.now() + 86400000 }],
@@ -307,7 +308,11 @@ async function run() {
   })()`);
   const card = () => render(`(() => {
     const node = [...document.querySelectorAll(".task-card")].find(card => card.innerText.includes(${JSON.stringify(title)}));
-    return node && { spinner: node.querySelector(".agent-spinner")?.getAttribute("aria-label"), text: node.innerText };
+    return node && {
+      spinner: node.querySelector(".agent-spinner")?.getAttribute("aria-label"),
+      budgetPause: Boolean(node.querySelector(".task-card-footer .codicon-debug-pause")),
+      text: node.innerText,
+    };
   })()`);
   const show = () => cli(["show", id]);
   const activityId = turn => "run-note-" + turn.turnId;
@@ -358,7 +363,7 @@ async function run() {
     const turn = await until("automatic resume " + expected, () => starts()[expected - 1]);
     await until("resumed card activity", async () => (await card())?.spinner);
     await live();
-    assert.doesNotMatch((await card()).text, /Ждёт продолжения/);
+    assert.equal((await card()).budgetPause, false);
     assert.equal(turn.cwd, worktree);
     assert.equal(turn.threadId, threadId);
     await delay(1700);
@@ -372,7 +377,7 @@ async function run() {
   };
   const waiting = async (turn, expected) => {
     await until("card continuation after budget stop", async () =>
-      (await frame()).budgetPausedTasks?.includes(id) && (await card())?.text.includes("Ждёт продолжения"));
+      (await frame()).budgetPausedTasks?.includes(id) && (await card())?.budgetPause);
     assert.equal((await card()).spinner, undefined);
     assert.equal((await frame()).runningTasks.includes(id), false);
     assert.equal(await queueRunning(), false);
@@ -568,7 +573,7 @@ async function run() {
       + ". Проверены исходники рабочей копии с SHA-256 ниже.",
     "",
     "1. При подтверждённых 40 из 100 токенов ход активен, значок виден и занят один слот.",
-    "2. При 110 токенах приложение запрашивает остановку. Двойное turn/completed завершает ход один раз: running=false, слот свободен, карточка показывает «Ждёт продолжения», пока запись журнала удерживается. После запуска в том же чате отметка исчезает. В четвёртом цикле те же признаки проверены при удержанной записи статистики.",
+    "2. При 110 токенах приложение запрашивает остановку. Двойное turn/completed завершает ход один раз: running=false, слот свободен, карточка показывает значок паузы, пока запись журнала удерживается. После запуска в том же чате отметка исчезает. В четвёртом цикле те же признаки проверены при удержанной записи статистики.",
     "3. При потерянном уведомлении запись чужого хода сохраняет активность. Запись turn_aborted для точного хода завершает его, снимает активность и возвращает карточку в ожидающую очередь за " + recoveredIn + " мс от запроса прерывания, до тайм-аута 5 с.",
     "4. Оба сброса после остановки и сброс ещё активного хода возобновляют работу ровно по одному разу. Сохраняются история, чат, рабочая копия и её содержимое.",
     "5. Четыре цикла завершили PID, очистили временную папку провайдера и освободили управление и слот. Всего четыре запуска и четыре запроса прерывания.",

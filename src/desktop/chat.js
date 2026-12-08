@@ -91,11 +91,11 @@ function showChatPreview(tile, src) {
   preview.src = src;
 }
 
-function renderChatTurn(list, draft, items, taskId) {
+function renderChatTurn(list, draft, items, taskId, draftDiscussion) {
   const turn = list.querySelector(".chat-turn");
   turn.hidden = items === undefined;
-  const visible = (items ?? []).filter(item => !collaborationItem(item) && item.type !== "reasoning" &&
-    (item.type !== "agentMessage" || item.text.trim()));
+  const visible = (items ?? []).filter(item => taskDialogueItem(item) && !item.messagesOnly && item.type !== "reasoning" &&
+    (item.type !== "agentMessage" || ((!draftDiscussion || item.phase === "final_answer") && item.text.trim())));
   if (visible.length) {
     renderRunActivity(turn, visible, false, undefined, taskId, { taskId, taskDiscussion: true });
   } else if (turn.hidden) {
@@ -667,7 +667,7 @@ function renderRunActivity(container, items, completed = false, durationMs, task
       nodes.push(entry);
       continue;
     }
-    if (item.messages?.length) {
+    if (!context?.taskDiscussion && item.messages?.length) {
       for (const message of item.messages) {
         const key = message.id + "/" + message.sequence;
         if (seen.has(key)) continue;
@@ -794,7 +794,7 @@ function renderRunActivity(container, items, completed = false, durationMs, task
     if (context?.dialogue) {
       final.classList.add("board-manager-message");
       final.dataset.messageId = item.id;
-      if (item.reviewModeCardQuestion) final.dataset.reviewModeCardQuestion = item.id;
+      if (item.reviewModeRequest || item.reviewModeCardQuestion) final.dataset.reviewModeQuestion = item.id;
     }
     final.append(chatText(item.text, messageContext));
     appendAnswerImages(final, item);
@@ -839,7 +839,7 @@ function renderRunActivity(container, items, completed = false, durationMs, task
   }
 }
 
-function updateChat({ project, id, type, text, items, requestId, savedRevision, savedRun, runThreadId, goal, goalId, goalRunning, goalResuming, goalResumeWaiting, error, errorCode, question, managerRun, managerBusy, managerWork, at }) {
+function updateChat({ project, id, type, text, items, requestId, savedRevision, savedRun, runThreadId, goal, goalId, goalRunning, goalResuming, goalResumeWaiting, goalRecoveryWaiting, error, errorCode, question, managerRun, managerBusy, managerWork, at }) {
   if (type === "orchestrator-question") {
     if (frame.project === project) {
       frame.managerQuestion = question;
@@ -874,6 +874,7 @@ function updateChat({ project, id, type, text, items, requestId, savedRevision, 
       composer?.updateGoal?.(goal, goalRunning, goalResuming, {
         goalId,
         goalResumeWaiting,
+        goalRecoveryWaiting,
         goalResumeError: error,
         goalResumeEvent: goalResuming !== undefined,
       });
@@ -969,6 +970,68 @@ function chatEventAttachments(event, files) {
 
 function collaborationItem(item) {
   return item.type === "collabAgentToolCall" || item.type === "subAgentActivity";
+}
+
+function repeatsLegacyManagerQuestion(text, managerQuestions) {
+  if (!text) return false;
+  const message = text.trim();
+  // Old replies have no audience. A quotation in a recap does not address the manager.
+  const unquoted = message.replace(/«[^»\r\n]*»|„[^“\r\n]*“|“[^”\r\n]*”|"[^"\r\n]*"|`[^`\r\n]*`/gu, " ");
+  const asksManager = /(?:^|[^\p{L}\p{N}_])(?:уточни(?:те)?|спроси(?:те)?)\s+у\s+менеджера(?![\p{L}\p{N}_])/iu;
+  const asksManagerInEnglish = /^(?:ask|check with) (?:the )?manager\b/iu;
+  const managerRequest = /^менеджер[,:]\s*(?:пожалуйста[,\s]+)?(?:подтверди(?:те)?|уточни(?:те)?|скажи(?:те)?|сообщи(?:те)?|проверь(?:те)?|согласуй(?:те)?)(?![\p{L}\p{N}_])/iu;
+  const managerRequestInEnglish = /^(?:dear )?manager[,:]\s*(?:please[,\s]+)?(?:confirm|clarify|tell|check|approve)\b/iu;
+  const managerAddress = /^(?:менеджер|(?:dear )?manager)([,:])/iu;
+  const ownerAddress = /^(?:владелец|(?:dear )?owner)[,:]/iu;
+  const waitingForManager = /^(?:жду ответа менеджера|waiting for (?:the )?manager\b)/iu;
+  const listMarker = /^(?:[-+*]|\d{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?/u;
+  let explicitlyAddressesOwner = false;
+  let addressee;
+  for (const rawLine of unquoted.split(/\r?\n/u)) {
+    const content = rawLine.trimStart();
+    const marker = listMarker.exec(content);
+    if (!content || marker) {
+      addressee = undefined;
+    }
+    const line = marker ? content.slice(marker[0].length) : content;
+    const waiting = managerQuestions.length > 0 && waitingForManager.test(line);
+    for (const part of line.split(/(?<=[.!?。！？])\s+/u)) {
+      const sentence = part.trim();
+      if (ownerAddress.test(sentence)) {
+        explicitlyAddressesOwner = true;
+        addressee = "owner";
+      }
+      const manager = managerAddress.exec(sentence);
+      // A comma starts an address. A colon can introduce a report about the manager.
+      if (manager?.[1] === ",") {
+        addressee = "manager";
+      }
+      const question = /[?？]$/u.test(sentence);
+      if (managerRequest.test(sentence) || managerRequestInEnglish.test(sentence) ||
+          (question && (manager || addressee === "manager"))) {
+        return true;
+      }
+      if (addressee !== "owner" && managerQuestions.length && ((question && waiting) ||
+          asksManager.test(sentence) || asksManagerInEnglish.test(sentence))) {
+        return true;
+      }
+    }
+  }
+  return !explicitlyAddressesOwner && managerQuestions.includes(message);
+}
+
+function taskDialogueTurnStart(event) {
+  return event.action === "draft-discussion-running" || (event.action === "chat" && event.actor === "user");
+}
+
+function taskDialogueItem(item) {
+  if (item.stageChild || collaborationItem(item)) return false;
+  if (item.type === "error" && ["project-closed", "save-error", "discussion-launch-error", "schedule-error", "block-error"].includes(item.id)) {
+    return false;
+  }
+  if (item.type !== "mcpToolCall" && item.type !== "dynamicToolCall") return true;
+  const tool = item.title?.split(" / ").at(-1) ?? "";
+  return !/^(team_(message|inbox|findings)|expert_(plan|stage|verify_skills))$/.test(tool);
 }
 
 function previousTaskChatThread(event, task) {
@@ -1477,11 +1540,24 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
   };
   const savedItems = new Set();
   const runThreads = new Map();
+  const managerQuestionsByTurn = new Map();
+  let turnQuestions = [];
   let historyThread = task.codexThreadId;
   for (let index = task.history.length - 1; index >= 0; index--) {
     const event = task.history[index];
     if (event.action === "run-log") runThreads.set(index, event.runThreadId ?? historyThread);
     historyThread = previousTaskChatThread(event, task) ?? historyThread;
+    if (event.action === "coordination" && event.messageKind === "question" && event.actor === "agent" &&
+        event.expertMessage?.to === "manager" && event.expertMessage.from === task.id && event.text?.trim()) {
+      turnQuestions.push(event.text.trim());
+    }
+    // Legacy chat prose and its corresponding mail can be saved in either order.
+    if (taskDialogueTurnStart(event) || index === 0) {
+      if (turnQuestions.length) {
+        managerQuestionsByTurn.set(index, turnQuestions);
+      }
+      turnQuestions = [];
+    }
   }
   const reviewDecisions = [];
   const submissions = [];
@@ -1497,15 +1573,26 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
   let day;
   let lastMessage;
   let lastMessageIndex = -1;
+  const savedReplyTimes = new Set();
   let latestOwnerQuestion;
   let notificationQuestion;
   const openOwnerQuestions = new Set(task.openOwnerQuestionSequences);
+  let managerQuestions = [];
   for (const { event, index } of events) {
     const returned = event.actor === "reviewer" && event.action === "request-changes";
-    const selectedQuestion = index + 1 === questionSequence && Boolean(event.text?.trim()) &&
-      (event.ownerQuestion || (event.action === "coordination" && event.messageKind === "question" &&
-        event.expertMessage?.to === "owner" && event.expertMessage.from !== "owner"));
-    const ownerQuestion = openOwnerQuestions.has(index + 1) || selectedQuestion;
+    const questionMail = event.action === "coordination" && event.messageKind === "question"
+      ? event.expertMessage : undefined;
+    const ownerQuestion = event.ownerQuestion || (questionMail?.to === "owner" && questionMail.from !== "owner");
+    const selectedQuestion = ownerQuestion && index + 1 === questionSequence && Boolean(event.text?.trim());
+    if (taskDialogueTurnStart(event) || index === 0) {
+      managerQuestions = managerQuestionsByTurn.get(index) ?? [];
+    }
+    let managerReply = false;
+    if (event.action === "chat" && event.actor === "agent") {
+      const audience = event.chat?.dialogueAudience;
+      managerReply = !ownerQuestion && (audience === "manager" ||
+        (audience === undefined && repeatsLegacyManagerQuestion(event.text, managerQuestions)));
+    }
     const conversation = ["chat", "comment", "questions"].includes(event.action) || returned || ownerQuestion;
     if (event.expertMessage && !ownerQuestion) continue;
 
@@ -1552,10 +1639,24 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
       }
     }
     if (!conversation) continue;
+    if (event.action === "chat" && event.actor === "agent" && event.run?.length) {
+      const log = element("li", undefined, "chat-run");
+      savedWork.push(() => {
+        registerWorkLog(log, "discussion:" + eventKey, event.run, rank(event.at, index + 1), (row, items) => {
+          renderRunActivity(row, items, false, event.durationMs, task.id, {
+            taskId: task.id,
+            taskWork: true,
+            workAuthor: () => t("ui.agent_262834de"),
+          });
+        });
+      });
+    }
     if (event.chat) {
       lastMessage = event;
       lastMessageIndex = index;
     }
+    if (managerReply) continue;
+    if (event.chat && event.actor === "agent" && event.at) savedReplyTimes.add(event.at);
     const timestamp = new Date(event.at);
     const eventDay = !event.at || Number.isNaN(+timestamp) ? "" : dayFormat.format(timestamp);
     if (conversation && eventDay && eventDay !== day) {
@@ -1610,7 +1711,7 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
     }
     appendChatTime(entry, event.at);
     list.append(entry);
-    if (ownerQuestion) latestOwnerQuestion = entry;
+    if (openOwnerQuestions.has(index + 1) || selectedQuestion) latestOwnerQuestion = entry;
     if (selectedQuestion) {
       entry.classList.add("chat-notification-source");
       entry.tabIndex = -1;
@@ -1921,9 +2022,9 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
   };
   if (discussionHandoff?.revision > task.revision) area.discussionHandoff = discussionHandoff;
   area.updateDiscussion = () => {
-    const items = frame.discussionActivity?.[task.id] ?? area.discussionHandoff?.items;
-    const savedReply = lastMessage?.actor === "agent" && items?.some(item =>
-      item.type === "agentMessage" && item.phase === "final_answer" && item.at === lastMessage.at);
+    const items = area.discussionHandoff?.items ?? frame.discussionActivity?.[task.id];
+    const savedReply = items?.some(item =>
+      item.type === "agentMessage" && item.phase === "final_answer" && savedReplyTimes.has(item.at));
     for (const [message, row] of outgoingRows) {
       // Activity already visible before an unconfirmed send belongs to the previous turn.
       const afterTurn = !message.saved && Boolean(items) && !savedReply;
@@ -1933,7 +2034,7 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
       if (afterTurn) list.append(row);
       else turn.before(row);
     }
-    renderChatTurn(list, draft, savedReply ? undefined : items, task.id);
+    renderChatTurn(list, draft, savedReply ? undefined : items, task.id, task.status === "draft");
   };
   stages?.restoreSaved(previousWork?.stageHistory);
   area.updateRun(frame.runActivity?.[task.id]);
@@ -1985,30 +2086,47 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
   }, "quiet chat-mic");
   microphone.append(icon("mic"));
   controlLabelForIcon(microphone, () => t("ui.voice_input_a05b7480"));
-  controls.append(attach, microphone, retryReply, send);
+  controls.append(attach, microphone, retryReply);
+  const discussionPhase = task.draftDiscussion?.phase;
+  const agentDraft = !manualBoard() && task.status === "draft";
+  const canStartReview = !discussionPhase && task.awaitingAnswer !== true && !hasDraftConfirmation(task);
+  function draftReviewButton(retry) {
+    const control = button(() => t(retry ? "draft_discussion.retry" : "draft_discussion.start"), async () => {
+      control.disabled = true;
+      draft.error = "";
+      try {
+        const result = await api.retryDraftDiscussion(task.id, !retry);
+        if (!result.ok) draft.error = boardError(result.error);
+      } catch (error) {
+        draft.error = error.message;
+      } finally {
+        control.disabled = false;
+        if (frame.project === project && sheet.open && sheetKind === "task" && taskInSheet?.id === task.id) {
+          await showTask(task.id);
+        }
+      }
+    }, "quiet");
+    return control;
+  }
+  if (agentDraft && canStartReview && !frame.replyingTasks?.includes(task.id)) {
+    controls.append(draftReviewButton(false));
+  }
+  controls.append(send);
   composer.append(quoteDraft.root, pendingFiles, input, fileInput, controls, feedback);
-  const discussionPhase = task.draftDiscussion?.phase ??
-    (task.awaitingAnswer !== true && !hasDraftConfirmation(task) ? "unreviewed" : undefined);
-  if (!manualBoard() && task.status === "draft" && discussionPhase && discussionPhase !== "running") {
+  if (agentDraft && (discussionPhase === "failed" || discussionPhase === "recovering")) {
     const phase = discussionPhase;
     const reason = task.draftDiscussion?.reason;
     const discussion = element("div", undefined, "chat-status");
     discussion.setAttribute("role", "status");
-    discussion.append(element("span", () => t("draft_discussion." + phase, { reason })));
-    if ((phase === "failed" || phase === "unreviewed") && !frame.replyingTasks?.includes(task.id)) {
-      const retry = button(() => t(phase === "failed" ? "draft_discussion.retry" : "draft_discussion.start"), async () => {
-        retry.disabled = true;
-        draft.error = "";
-        try {
-          const result = await api.retryDraftDiscussion(task.id, phase === "unreviewed");
-          if (!result.ok) draft.error = boardError(result.error);
-        } catch (error) { draft.error = error.message; }
-        finally {
-          retry.disabled = false;
-          if (frame.project === project && sheet.open && sheetKind === "task" && taskInSheet?.id === task.id) await showTask(task.id);
-        }
-      }, "quiet");
+    discussion.append(element("span", () => phase === "recovering"
+      ? t(reason === "unlinked" ? "draft_discussion.recovering_unlinked" : "draft_discussion.recovering_unconfirmed")
+      : t("draft_discussion." + phase, { reason })));
+    if (phase === "recovering") {
+      const retry = button(() => t("draft_discussion.retry"), () => {}, "quiet");
+      retry.disabled = true;
       discussion.append(" ", retry);
+    } else if (!frame.replyingTasks?.includes(task.id)) {
+      discussion.append(" ", draftReviewButton(true));
     }
     composer.prepend(discussion);
   }

@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { electronCheck } from './electron-check.mjs';
 
-const { scratch } = electronCheck(import.meta.url, 'docs-package', 60_000);
+const { scratch } = await electronCheck(import.meta.url, 'docs-package', 60_000);
 const { app } = await import('electron');
 app.setPath('userData', join(scratch, 'profile'));
 try {
