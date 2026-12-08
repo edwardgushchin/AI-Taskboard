@@ -175,6 +175,11 @@ const referenceRequests = [
     reference: "what you proposed about the policy that requires review.",
     question: "What is the exact text of the policy that requires review?",
   },
+  {
+    text: "Save to project rules: what you proposed about Git Push, especially release branches.",
+    reference: "what you proposed about Git Push, especially release branches.",
+    question: "What exact rule should I save for release branches?",
+  },
 ];
 const completeRuleRequests = [
   {
@@ -188,6 +193,10 @@ const completeRuleRequests = [
   {
     prefix: "Save to project rules: ",
     rule: "what you proposed about Git signing replaces the current policy.",
+  },
+  {
+    prefix: "Save to project rules: ",
+    rule: "What you proposed about branches that require review supersedes the current policy.",
   },
 ];
 const otherMessage = "Покажи текущие правила этой доски.";

@@ -87,12 +87,18 @@ const englishReference =
   "^(?:(?:(?:this|that|the) )?(?:rule|text|wording)(?: that)?|what) " +
   "(?:(?:i|you|we|the manager|the agent) )?(?:(?:just|recently) )?(?:suggested|wrote|mentioned|proposed)" +
   "(?: (?:above|below|earlier|before|in the previous message))?";
-const englishReferenceWithTopic = new RegExp(englishReference + " (?:about|regarding|on) (" + topic + ")$", "iu");
-// In these English references the main clause can follow the topic without a
-// comma. Recognize explicit requirements and common standalone predicates.
-const englishRulePredicate =
-  / (?:(?:must|shall|should|will|needs? to|has to|is to|is required to|is prohibited from) \S|takes effect(?: |$)|(?:applies|governs|supersedes|replaces|requires|prohibits|allows) \S)/iu;
-const englishTopicRelativeClause = / (?:that|which|who|whom|whose|where|when) /iu;
+const englishTopicQualifier = ", (?:especially|particularly|specifically|including|such as) " + topic;
+const englishReferenceWithTopic = new RegExp(
+  englishReference + " (?:about|regarding|on) (" + topic + "(?:" + englishTopicQualifier + ")*)$",
+  "iu",
+);
+const englishClauseMarker = new RegExp(
+  "(?<= )(?:(?<relative>that|which|who|whom|whose|where|when)(?= )|" +
+    "(?<coordinated>(?:and|or) )?" +
+    "(?:(?:must|shall|should|will|needs? to|has to|is to|is required to|is prohibited from|" +
+    "appl(?:y|ies)|governs?|supersedes?|replaces?|requires?|prohibits?|allows?)(?= \\S)|takes? effect(?= |$)))",
+  "giu",
+);
 const ruleReferences = [
   /^(?:это(?: (?:же )?правило)?|то(?: же)? правило|то же самое|(?:предыдущее|вышеуказанное) правило)$/iu,
   /^(?:(?:это|то) )?(?:правило|текст|формулировка) (?:выше|ниже|из (?:цитаты|вложения|истории чата))$/iu,
@@ -121,6 +127,22 @@ const ruleReferences = [
   ),
   new RegExp(englishReference + "$", "iu"),
 ];
+
+function hasEnglishRulePredicate(topicText: string): boolean {
+  let pendingRelativeClauses = 0;
+  let inRelativeClause = false;
+  for (const marker of topicText.matchAll(englishClauseMarker)) {
+    if (marker.groups?.relative) {
+      pendingRelativeClauses++;
+    } else if (pendingRelativeClauses > 0) {
+      pendingRelativeClauses--;
+      inRelativeClause = true;
+    } else if (!inRelativeClause || !marker.groups?.coordinated) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function projectRuleCandidateFromMessage(message: string) {
   const source = normalize(message);
@@ -171,14 +193,8 @@ export function projectRuleBlockFromMessage(message: string) {
     return undefined;
   }
   const englishTopic = englishReferenceWithTopic.exec(reference)?.[1];
-  if (englishTopic) {
-    // A predicate inside a relative clause describes the topic. Require
-    // evidence of a main clause before that potentially ambiguous boundary.
-    const predicate = englishTopic.search(englishRulePredicate);
-    const relativeClause = englishTopic.search(englishTopicRelativeClause);
-    if (predicate === -1 || (relativeClause !== -1 && relativeClause < predicate)) {
-      return undefined;
-    }
+  if (englishTopic && !hasEnglishRulePredicate(englishTopic)) {
+    return undefined;
   }
   return candidate;
 }
