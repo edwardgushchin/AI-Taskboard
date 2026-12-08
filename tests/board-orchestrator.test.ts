@@ -26,6 +26,7 @@ import { reviewSkillActionIssue } from "../src/cli/expert-team.ts";
 import { usageKey } from "../src/cli/token-usage.ts";
 import type { RunActivity, Task } from "../src/cli/model.ts";
 import type { ChatSettings } from "../src/cli/model.ts";
+import type { CliReply } from "../src/desktop/cli.ts";
 import { directory as storageDirectory, locateBoard, onBoard, readBoardSettings, readJson, withProjectRulesLock, writeJson } from "../src/cli/storage.ts";
 import { matchesQueuedExecutor, registerRuntime, runtimeEntries, runtimeLocation, runtimeTransaction } from "../src/desktop/board-runtime.ts";
 import { CodexResponseTimeout, type BoardGoal, type BoardGoalAction, type readBoardHistory } from "../src/desktop/codex-chat.ts";
@@ -39,7 +40,8 @@ import {
 } from "../src/desktop/manager-history.ts";
 import { backgroundDialogueHistory, backgroundGoalHistory } from "../src/desktop/goal-history-background.ts";
 import { backgroundManagerUnread } from "../src/desktop/manager-unread-background.ts";
-import { goalActionTools, runGoalAction } from "../src/desktop/goal-actions.ts";
+import { runGoalAction } from "../src/desktop/goal-actions.ts";
+import { appendRuleTool, goalChatTools, goalWorkTools, managerRequestContext, managerRequestInstructions, migrateRulesTool } from "../src/desktop/manager-request-context.ts";
 import { russianWriting } from "../src/desktop/russian-writing.ts";
 import { autoQueueSettings, earliestOpenRelease, releaseWait, updateAutoQueue } from "../src/cli/auto-queue.ts";
 import { launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
@@ -72,11 +74,13 @@ const main = ts.createSourceFile("main.ts", source("main.ts"), ts.ScriptTarget.L
 const dispatcherSource = stripTypeScriptTypes(main.statements.map(node => node.getText(main)).filter(text =>
   text.startsWith("const autoBoards =") || text.startsWith("const managerNoticeKey =") ||
   text.startsWith("const planNoticeKey =") || text.startsWith("const expertReassessmentRetryDelay =") ||
+  text.startsWith("const boardBusyReviewDelay =") ||
   text.startsWith("function autoBoardState(") ||
   text.startsWith("const queuedRecoveryDelay =") || text.startsWith("function nextDeferredExecutor(") ||
   text.startsWith("async function launchDeferredExecutor(") ||
   text.startsWith("function scheduleAutoBoard(")).join("\n"));
 const handlerDependencies = [
+  "const boardBusyReviewDelay =",
   "const managerNoticeKey =", "const managerRecoveryDelays =", "let ownerNotifications:", "let closeToTray =",
   "let quitPending =", "function ownerNotificationStore(", "function publishOwnerNotifications(",
   "function showOwnerNotification(", "async function openOwnerNotice(", "function showWindow(",
@@ -97,8 +101,12 @@ function fixture(t: TestContext) {
   const env = { ...process.env, GIT_CEILING_DIRECTORIES: folder };
   const cliCalls: string[][] = [];
   const busyDecisions = new Map<string, number>();
+  const reviewNotices: { id?: string; error?: string }[] = [];
+  let saveReviewThread: ((save: () => void) => void) | undefined;
   const milestoneDeletion = { run: undefined as ((input: Record<string, unknown>, signal: AbortSignal) => unknown) | undefined };
   let beforeReviewRead: (() => void) | undefined;
+  let withReviewRead: ((read: () => CliReply, input: unknown) => CliReply) | undefined;
+  let reviewNow: number | undefined;
   const callCli = async (cwd: string, args: string[], input?: unknown, track = true) => {
     assert.equal(cwd, project);
     if (track) cliCalls.push(args);
@@ -113,12 +121,16 @@ function fixture(t: TestContext) {
       beforeReviewRead = undefined;
       change();
     }
-    const result = spawnSync(process.execPath, [entry, "--project", cwd, "--json", ...args,
-      ...(input === undefined ? [] : ["--stdin"])], { env, encoding: "utf8", input: JSON.stringify(input), windowsHide: true });
-    assert.ok(result.stdout, result.stderr);
-    const reply = JSON.parse(result.stdout);
-    if (args[0] === "init" && reply.ok) assert.equal(reply.data.project, project);
-    return reply;
+    const execute = () => {
+      const result = spawnSync(process.execPath, [entry, "--project", cwd, "--json", ...args,
+        ...(input === undefined ? [] : ["--stdin"])], { env, encoding: "utf8", input: JSON.stringify(input), windowsHide: true });
+      assert.ok(result.stdout, result.stderr);
+      const reply = JSON.parse(result.stdout);
+      if (args[0] === "init" && reply.ok) assert.equal(reply.data.project, project);
+      return reply;
+    };
+    if (args[0] === "review" && args.length === 2 && withReviewRead) return withReviewRead(execute, input);
+    return execute();
   };
   const { autoReviewInstructions, autoReviewReadTools, autoReviewTaskTools, boardActions, boardInstructions, boardMcpTools, boardTools,
     manualReviewInstructions, reviewerTools, reviewReportProblem } = runInNewContext(
@@ -178,7 +190,8 @@ function fixture(t: TestContext) {
     prepare: async () => ({ start: async () => {}, cancel: async () => {} }),
   });
   let quotaPaused = false;
-  const runtime = runInNewContext(handlerSource + "\n({ frame, scheduleAutoReview, boardRequests, boardWorkRequests, backgroundManagerRequests, acceptanceWork, managerQuestion, runBoardRequest, scheduleRecurringTasks })", {
+  const createRuntime = () => runInNewContext(handlerSource + "\n({ frame, scheduleAutoReview, boardRequests, boardWorkRequests, backgroundManagerRequests, acceptanceWork, managerQuestion, runBoardRequest, scheduleRecurringTasks })", {
+    Date: class extends Date { static now() { return reviewNow ?? Date.now(); } },
     get quotaWait() { return quotaPaused ? {} : undefined; },
     boardBudgetFailure: () => undefined, boardCodexBudget: () => undefined, commonCodexBalance: () => undefined,
     saveDailyUsage: () => {},
@@ -202,7 +215,7 @@ function fixture(t: TestContext) {
     existsSync, storageDirectory, readdirSync, rmSync, hash, randomUUID, readJson, writeJson, saveReviewReports, withReviewerChat, reviewerActivity,
     backgroundDialogueHistory, backgroundGoalHistory, completedManagerAnswer, goalActivityItems, goalMessages, hasGoalHistory, hasManagerMessage, managerChatItems, managerHistoryFile, managerUnread, managerUnreadSnapshot,
     managerWorkItems, readDialogueReference, readManagerHistory, readManagerProviderHistory, readManagerRecovery, readManagerView,
-    saveManagerHistory, sendGoalMessage, goalActionTools, runGoalAction,
+    saveManagerHistory, sendGoalMessage, runGoalAction, appendRuleTool, goalChatTools, goalWorkTools, managerRequestContext, managerRequestInstructions, migrateRulesTool,
     readManagerTurn: async (_profile: string, _project: string, reference: { turnId?: string }) => {
       managerTurnReads.push(reference.turnId ?? "");
       return !savedTurnId || savedTurnId === reference.turnId ? savedTurn : undefined;
@@ -241,10 +254,13 @@ function fixture(t: TestContext) {
     readSettingsNotices, settingsDelivery, syncSettingsNotices, automationDelivery,
     reviewWithCodex: async (_profile: string, cwd: string, settings: ChatSettings | null, context: string,
       tools: { name: string }[], call: RunAction, _signal: AbortSignal,
-      onUsage: (report: import("../src/cli/token-usage.ts").TokenUsageReport) => Promise<void>) => {
+      onUsage: (report: import("../src/cli/token-usage.ts").TokenUsageReport) => Promise<void>,
+      _id: string, _activity: unknown, _team: unknown, _target: unknown, _submission: unknown,
+      thread: { id?: string; save: (id: string) => void }) => {
       assert.equal(cwd, project);
       assert.deepEqual(Array.from(tools, tool => tool.name), ["task_review_diff", "task_review_artifact", "project_git", "project_path", "project_sha256"]);
       const task = JSON.parse(context);
+      if (!thread.id) saveReviewThread?.(() => thread.save(dialogueId));
       const report = await reviewSubmission(task, call, settings);
       const confirmation = task.candidateReview || (report as { verifyRisk?: boolean })?.verifyRisk;
       if (task.title === "pass" || task.title === "fail" || confirmation) {
@@ -370,7 +386,10 @@ function fixture(t: TestContext) {
       }
       const newThread = reviewTurn ? dialogueId :
         session.goal || session.resumeGoal ? threadId : dialogueId;
-      if (!session.id) session.save(newThread);
+      if (!session.id) {
+        if (reviewTurn && saveReviewThread) saveReviewThread(() => session.save(newThread));
+        else session.save(newThread);
+      }
       return respond(action, prompt, images, session.id, session.attachmentContext && JSON.parse(session.attachmentContext),
         session.onWaiting, _signal, { objective: session.goal, resume: session.resumeGoal, accepted: session.onGoalSet, delivered: session.onMessage,
           controls: control => session.onGoalControl(async action => {
@@ -394,6 +413,7 @@ function fixture(t: TestContext) {
           }) });
     },
   });
+  let runtime = createRuntime();
   t.after(async () => {
     const watches = [...subscriptions.values()];
     subscriptions.clear();
@@ -416,15 +436,26 @@ function fixture(t: TestContext) {
       return runtime.runBoardRequest(sender, { project, tasks: [] }, "Repair private lifecycle cleanup", [], false, false, undefined, undefined, undefined, false, undefined, job);
     },
     busyDecisions,
+    reviewNotices,
+    restartReviewRuntime: () => { runtime = createRuntime(); },
+    interceptReviewThreadSave: (intercept: typeof saveReviewThread) => { saveReviewThread = intercept; },
+    interceptReviewRead: (intercept: typeof withReviewRead) => { withReviewRead = intercept; },
+    setReviewNow: (now: number) => { reviewNow = now; },
     beforeReviewRead: (change: () => void) => { beforeReviewRead = change; },
     setQuotaPaused: (paused: boolean) => { quotaPaused = paused; },
     setReviewer: (runner: typeof reviewSubmission) => { reviewSubmission = runner; },
     schedule: (board: any, reply: Reply) => {
       respond = reply;
+      const window = { isDestroyed: () => false, webContents: {
+        isDestroyed: () => false,
+        send: (_channel: string, { type, id, error }: { type: string; id?: string; error?: string }) => {
+          if (type === "orchestrator-review-error") reviewNotices.push({ id, error });
+        },
+      } };
+      windowStates.set("scheduled-review", { window, tabs: [{ project }], active: { project } });
       const watch = { board, reviewerRuns: new Map<string, Promise<void>>(), reviewAttempts: new Map(),
-        integrationAttempts: new Map(), reviewReports: new Map(), tabs: new Set([{
-        window: { isDestroyed: () => false, webContents: { isDestroyed: () => false, send() {} } },
-      }]) };
+        integrationAttempts: new Map(), reviewReports: readReviewReports(folder, project),
+        tabs: new Set([{ window }]) };
       subscriptions.set(project, watch);
       return {
         tick: () => runtime.scheduleAutoReview(watch),
@@ -1236,6 +1267,60 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
   state = JSON.parse(JSON.stringify(state));
   await tick();
   assert.equal(turns.length, 6, "reading the saved receipt suppresses repeat delivery");
+});
+
+test("BOARD_BUSY reading a review before auto-acceptance defers only that card", async () => {
+  const project = "acceptance-busy";
+  const tasks = ["T-0001", "T-0002", "T-0003"].map(id => ({
+    id, status: "review", revision: 3, expertReviewPlanned: true, reviewApproved: true,
+    reviewApprovalTargetHead: "target", reviewTargetHead: "target",
+  }));
+  const board = { project, tasks, settings: { reviewMode: "reviewer", autoMode: true } };
+  const watch = { board, tabs: new Set(), reviewerRuns: new Map() };
+  const reads: string[] = [];
+  const accepted: string[] = [];
+  const errors: string[] = [];
+  let lockHeld = true;
+  const runtime = runInNewContext(dispatcherSource + "\n({ scheduleAutoBoard, autoBoards })", {
+    applicationUpdates: { installing: false }, quotaWait: undefined, boardBudgetFailure: () => undefined,
+    closingProjects: new Set(), subscriptions: new Map([[project, watch]]),
+    isManual, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer, reviewSkillActionIssue,
+    launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
+    agentSlots: createAgentSlots(), projectIdentity: (key: string) => key,
+    currentActiveGoal: () => undefined, executorBusy: () => false,
+    boardRequests: new Map(), boardWorkRequests: new Map(),
+    broadcastBoardChat: (_project: string, _event: string, { error }: { error: string }) => errors.push(error),
+    callCli: async (_project: string, [command, id]: string[]) => {
+      if (command === "list") return { ok: true, data: board };
+      if (command === "review") {
+        reads.push(id);
+        if (id === "T-0001" && lockHeld) return cliFailure("BOARD_BUSY", "SQLite lock held before review --compact");
+        if (id === "T-0003") return cliFailure("IO_ERROR", "Cannot read submitted evidence");
+        return { ok: true, data: { revision: 3, reviewMode: "reviewer", targetHead: "target",
+          reviewerApproval: { targetHead: "target" } } };
+      }
+      assert.equal(command, "accept");
+      accepted.push(id);
+      tasks.find(task => task.id === id)!.status = "done";
+      return { ok: true, data: { status: "done" } };
+    },
+  });
+  const tick = async (now = Date.now()) => {
+    runtime.scheduleAutoBoard(watch, now);
+    while (runtime.autoBoards.get(watch)?.running) await wait(1);
+  };
+  const started = Date.now();
+  await tick(started);
+  assert.deepEqual(accepted, ["T-0002"]);
+  assert.deepEqual(reads, ["T-0001", "T-0002", "T-0003"]);
+  await tick(started + 999);
+  assert.deepEqual(reads, ["T-0001", "T-0002", "T-0003"]);
+  await tick(Date.now() + 1_000);
+  assert.deepEqual(reads, ["T-0001", "T-0002", "T-0003", "T-0001"]);
+  lockHeld = false;
+  await tick(Date.now() + 1_000);
+  assert.deepEqual(accepted, ["T-0002", "T-0001"]);
+  assert.deepEqual(errors, ["review T-0003: Cannot read submitted evidence"]);
 });
 
 test("the queue requests one repair and waits for a compatible independent review plan", async () => {
@@ -2377,6 +2462,243 @@ test("reviewers agree to submissions or return defects, and the manager controls
   assert.equal(git("rev-list", "--parents", "-n", "1", "HEAD").split(" ").length, 2);
   assert.equal((await f.cli(["show", repaired.id])).data.status, "review");
   assert.equal((await f.cli(["metrics", approved.id])).data.reviews[0].decisionActor, "manager");
+});
+
+async function submitForAutoReview(f: ReturnType<typeof fixture>, mode: "reviewer" | "manager", autoMode: boolean) {
+  const git = (...args: string[]) => {
+    const result = spawnSync("git", ["-C", f.project, ...args], { encoding: "utf8", windowsHide: true });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  git("init", "-b", "main");
+  git("config", "user.name", "Taskboard");
+  git("config", "user.email", "taskboard@example.invalid");
+  git("commit", "--allow-empty", "-m", "Initial commit");
+  assert.equal((await f.cli(["init"])).ok, true);
+  assert.equal((await f.cli(["settings"], { reviewMode: mode, autoMode })).ok, true);
+  const { data: task } = await f.cli(["create"], plannedDraft({ title: "Verify automatic review", criteria: ["Checked"] }));
+  assert.equal((await f.cli(["approve", task.id])).ok, true);
+  const { data: started } = await f.cli(["start", task.id]);
+  await writeFile(join(started.worktree, "submission.txt"), "Reviewed\n");
+  const { data: preview } = await f.cli(["preview", task.id]);
+  const submission = await f.cli(["submit", task.id], {
+    token: preview.token, message: "test: supply review evidence", summary: "Ready", checks: ["Verified"],
+  });
+  assert.equal(submission.ok, true, JSON.stringify(submission));
+  return submission.data;
+}
+
+for (const mode of ["reviewer", "manager"] as const) {
+  test(`BOARD_BUSY from rememberTaskCodexThread retries ${mode} review before a report`, { timeout: 300_000 }, async t => {
+    const f = fixture(t);
+    const task = await submitForAutoReview(f, mode, mode === "manager");
+    const { data: board } = await f.cli(["list", "--compact"]);
+    const { data: expected } = await f.cli(["review", task.id, "--compact"]);
+    let attempts = 0;
+    let turns = 0;
+    let busy = true;
+    const failures: string[] = [];
+    f.interceptReviewThreadSave(save => {
+      attempts++;
+      if (!busy) {
+        save();
+        return;
+      }
+      onBoard(locateBoard(f.project), () => {
+        try {
+          save();
+          assert.fail("rememberTaskCodexThread should fail under the SQLite lock");
+        } catch (error) {
+          assert.ok(error instanceof TaskboardError);
+          assert.equal(error.code, "BOARD_BUSY");
+          assert.match(error.stack ?? "", /rememberTaskCodexThread/);
+          failures.push(error.code);
+          throw error;
+        }
+      }, 0);
+    });
+    f.setReviewer(async context => {
+      assert.equal(mode, "reviewer");
+      assert.equal(context.revision, expected.revision);
+      assert.equal(context.submitted, expected.submitted);
+      turns++;
+      return { summary: "Verified", needsHuman: false, findings: [], evidence: ["Read the submission"] };
+    });
+    let permanent = false;
+    const watch = f.schedule(board, async act => {
+      assert.equal(mode, "manager");
+      if (permanent) throw new Error("Permanent provider failure");
+      const review = await act("task_review", { id: task.id });
+      assert.equal(review.ok, true, JSON.stringify(review));
+      assert.equal(review.data.revision, expected.revision);
+      assert.equal(review.data.submitted, expected.submitted);
+      turns++;
+      return { text: "Verified the current submission." };
+    });
+    watch.tick();
+    await watch.done();
+    assert.deepEqual(failures, ["BOARD_BUSY"], JSON.stringify(f.reviewNotices));
+    assert.equal(turns, 0);
+    assert.equal(readReviewReports(f.folder, f.project).get(task.id), undefined);
+    for (let i = 0; i < 5; i++) watch.tick();
+    await watch.done();
+    assert.equal(attempts, 1, "the queue must respect the retry delay");
+    busy = false;
+    await wait(1_000);
+    watch.tick();
+    await watch.done();
+    assert.equal(turns, 1, "the same submission should resume after the lock releases");
+    assert.equal(attempts, 2);
+    assert.deepEqual(f.reviewNotices.filter(notice => notice.error), []);
+    watch.tick();
+    await watch.done();
+    assert.equal(turns, 1);
+    if (mode === "manager") {
+      permanent = true;
+      const updated = await f.cli(["update", task.id], { revision: expected.revision, tags: ["next"] });
+      assert.equal(updated.ok, true, JSON.stringify(updated));
+      await watch.refresh();
+      watch.tick();
+      await watch.done();
+      assert.match(f.reviewNotices.at(-1)?.error ?? "", /Permanent provider failure/);
+      const noticeCount = f.reviewNotices.length;
+      watch.tick();
+      await watch.done();
+      assert.equal(f.reviewNotices.length, noticeCount);
+    }
+  });
+}
+
+for (const targetChanges of [false, true]) {
+  const scenario = targetChanges ? "after the target HEAD advances" : "before the first Codex turn";
+  test(`BOARD_BUSY from review of a Git submission ${scenario} releases the reviewer slot`,
+    { timeout: 180_000 }, async t => {
+      const f = fixture(t);
+      const task = await submitForAutoReview(f, "reviewer", false);
+      const { data: board } = await f.cli(["list", "--compact"]);
+      const submitted = board.tasks[0];
+      const firstHead = submitted.reviewTargetHead;
+      let currentHead = firstHead;
+      let now = Date.now();
+      f.setReviewNow(now);
+      let remainingBusyReads = targetChanges ? 0 : 2;
+      const refusedAt: number[] = [];
+      let reads = 0;
+      f.interceptReviewRead((read, input) => {
+        const { compact, includeReviewerSettings } = input as Record<string, unknown>;
+        assert.equal(compact, true);
+        assert.equal(includeReviewerSettings, true);
+        reads++;
+        if (!remainingBusyReads) return read();
+        remainingBusyReads--;
+        const reply = onBoard(locateBoard(f.project), read, 0);
+        assert.equal(reply.ok, false, JSON.stringify(reply));
+        assert.equal(reply.error.code, "BOARD_BUSY");
+        refusedAt.push(now);
+        t.diagnostic("CLI review " + task.id + " (compact) returned BOARD_BUSY under the SQLite lock.");
+        return reply;
+      });
+      const calls: string[] = [];
+      f.setReviewer(async context => {
+        assert.equal(context.revision, submitted.revision);
+        assert.equal(context.submitted, submitted.reviewSubmitted);
+        calls.push(context.targetHead);
+        if (targetChanges && calls.length === 1) {
+          const git = (...args: string[]) => {
+            const result = spawnSync("git", ["-C", f.project, ...args], { encoding: "utf8", windowsHide: true });
+            assert.equal(result.status, 0, result.stderr);
+            return result.stdout.trim();
+          };
+          git("commit", "--allow-empty", "-m", "Advance target during the first review");
+          currentHead = git("rev-parse", "HEAD");
+          assert.notEqual(currentHead, firstHead);
+          remainingBusyReads = 2;
+        }
+        return { summary: "Verified", needsHuman: false, findings: [], evidence: ["Read the submission"] };
+      });
+      const watch = f.schedule(board, async () => assert.fail("Unexpected manager run"));
+      const tick = async (elapsed = 0) => {
+        now += elapsed;
+        f.setReviewNow(now);
+        watch.tick();
+        await watch.done();
+      };
+      const assertReleased = () => {
+        assert.equal(watch.reviewDone(task.id), undefined);
+        assert.equal(runtimeEntries(f.project).some(entry => entry.kind === "slot" && entry.role === "reviewer"), false);
+        assert.equal(f.boardListeners.size, 0);
+      };
+      if (!targetChanges) {
+        attemptWhileBoardLocked(f.project, watch.tick);
+        await watch.done();
+        assert.equal(reads, 0, "a busy reservation must not reach the CLI review read");
+        assertReleased();
+      }
+      await tick();
+      assert.equal(refusedAt.length, 1);
+      assert.deepEqual(calls, targetChanges ? [firstHead] : []);
+      assertReleased();
+      if (targetChanges) await watch.refresh();
+      const readsAfterFirstFailure = reads;
+      await tick(999);
+      assert.equal(reads, readsAfterFirstFailure);
+      await tick(1);
+      assert.equal(refusedAt[1] - refusedAt[0], 1_000, "the same submission should be retried after one second");
+      assert.deepEqual(calls, targetChanges ? [firstHead] : []);
+      assertReleased();
+      await tick(999);
+      assert.equal(reads, readsAfterFirstFailure + 1);
+      await tick(1);
+      assert.deepEqual(calls, targetChanges ? [firstHead, currentHead] : [firstHead]);
+      assertReleased();
+      const { data: review } = await f.cli(["review", task.id, "--compact"]);
+      assert.equal(review.reviewerApproval?.revision, submitted.revision);
+      assert.equal(review.reviewerApproval?.targetHead, currentHead);
+      assert.deepEqual(f.reviewNotices.filter(notice => notice.error), []);
+    });
+}
+
+test("BOARD_BUSY writing a decision resumes from review history after restart", { timeout: 300_000 }, async t => {
+  const f = fixture(t);
+  const task = await submitForAutoReview(f, "reviewer", false);
+  const { data: board } = await f.cli(["list", "--compact"]);
+  const { data: original } = await f.cli(["review", task.id, "--compact"]);
+  let providerCalls = 0;
+  f.setReviewer(async () => {
+    providerCalls++;
+    return { summary: "Verified", needsHuman: false, findings: [], evidence: ["Read the submission"] };
+  });
+  const noManager = async () => assert.fail("Unexpected manager run");
+  const watch = f.schedule(board, noManager);
+  const decision = "review-approve " + task.id;
+  f.busyDecisions.set(decision, 1);
+  watch.tick();
+  await watch.done();
+  assert.equal(providerCalls, 1);
+  const saved = readReviewReports(f.folder, f.project).get(task.id);
+  assert.equal(saved?.submitted, original.submitted);
+  assert.equal(saved?.pendingDecision?.revision, original.revision);
+  assert.equal(saved?.pendingDecision?.targetHead, original.targetHead);
+  assert.equal(saved?.pendingDecision?.reviewMode, original.reviewMode);
+  assert.equal(saved?.pendingDecision?.reviewModeVersion, original.reviewModeVersion);
+  assert.equal(saved?.pendingDecision?.reviewDecision, original.reviewDecision ?? 0);
+  let duplicateProviderCalls = 0;
+  f.setReviewer(async () => {
+    duplicateProviderCalls++;
+    throw new Error("The saved decision must not restart the provider");
+  });
+  const { data: latest } = await f.cli(["list", "--compact"]);
+  f.restartReviewRuntime();
+  const restarted = f.schedule(latest, noManager);
+  await wait(1_000);
+  restarted.tick();
+  await restarted.done();
+  restarted.tick();
+  await restarted.done();
+  assert.equal(duplicateProviderCalls, 0);
+  assert.equal(f.cliCalls.filter(args => args.slice(0, 2).join(" ") === decision).length, 2);
+  assert.equal(readReviewReports(f.folder, f.project).get(task.id)?.pendingDecision, undefined);
+  assert.equal((await f.cli(["review", task.id, "--compact"])).data.reviewerApproval?.revision, original.revision);
+  assert.deepEqual(f.reviewNotices.filter(notice => notice.error), []);
 });
 
 test("a busy reviewer decision survives a tag update", { timeout: 150_000 }, async t => {

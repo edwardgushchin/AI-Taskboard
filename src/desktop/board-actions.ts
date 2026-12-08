@@ -816,7 +816,7 @@ export function boardActions(project: string, attachments: { path: string; name:
         const review = await callCli<TaskReview & { expertPlanPending?: true; reviewSkillActionIssue?: string;
           settings: { reviewMode: ReviewMode; reviewModeVersion?: number; reviewer?: BoardSettings["reviewer"] } }>(
           project, ["review", id], { compact: true, includeReviewerSettings: true,
-            previousTargetHead: prior?.targetHead ?? undefined, previousSubmitted: prior?.submitted });
+            previousTargetHead: prior?.targetHead ?? undefined, previousSubmitted: prior?.submitted }, { retryBusy: !runReview });
         if (!review.ok) return review;
         const { settings, targetChangesSinceReview, submissionChangesSinceReview, artifacts: savedFiles, ...summary } = review.data;
         const artifacts = savedFiles.map(({ source, sha256 }) => ({ source, sha256 }));
@@ -901,7 +901,7 @@ export function boardActions(project: string, attachments: { path: string; name:
           return { ok: true, data: { ...data, reviewer, executorRunning: isTaskRunning(id), reviewerRunning } };
         } catch (error) {
           if (error instanceof TaskboardError &&
-              ["REVIEW_MODE_CHANGED", "REVISION_CONFLICT", "INVALID_TRANSITION", "REVIEW_REPORT_INVALID"].includes(error.code)) {
+              ["BOARD_BUSY", "REVIEW_MODE_CHANGED", "REVISION_CONFLICT", "INVALID_TRANSITION", "REVIEW_REPORT_INVALID"].includes(error.code)) {
             return cliFailure(error.code, error.message);
           }
           if (error instanceof CodexRoutingRetry) return cliFailure("CODEX_ROUTING_RETRY", error.message);
