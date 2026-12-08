@@ -2,7 +2,9 @@ import { taskReviewMode, taskReviewModeVersion, invalidateDraftDiscussion, membe
 import type { ArtifactKind, BoardSettings, ExpertPhase, ReviewSkillAttempt, SkillCheck, StageOutputSchema, Task, TaskEvent } from "./model.ts";
 import type { BoardStore } from "./storage.ts";
 import { exists } from "./storage.ts";
-import { invokeGit, resolveCommit } from "./git.ts";
+import { git, invokeGit, resolveCommit } from "./git.ts";
+import { readReviewPatch } from "./review-diff.ts";
+import type { ReviewDiffFilter, ReviewDiffSnapshot } from "./review-diff.ts";
 import { isManual } from "./manual-board.ts";
 import { readExpert } from "./experts.ts";
 import { readTask } from "./archive.ts";
@@ -140,7 +142,7 @@ function isReviewRead(check: SkillCheck, taskId: string) {
 }
 
 type ReviewSkillMaterials = {
-  hasDiff: () => boolean;
+  hasDiff: (filter?: ReviewDiffFilter) => boolean;
   readableArtifact: (source?: string, format?: ArtifactKind) => { source: string; format: ArtifactKind } | undefined;
 };
 
@@ -165,8 +167,14 @@ function unavailableReviewAction(plan: ExpertPhase | undefined, taskId: string, 
         reason = "the assigned action or arguments are invalid for independent review.";
       } else if (check.tool === "task_review_diff") {
         hasDiff ??= materials.hasDiff();
-        if (hasDiff) continue;
-        reason = "the current submission has no submitted Git diff.";
+        const filter = check.arguments as ReviewDiffFilter | undefined;
+        if (!hasDiff) {
+          reason = "the current submission has no submitted Git diff.";
+        } else if (filter?.line !== undefined && !materials.hasDiff(filter)) {
+          reason = "no changed path has a diff hunk at line " + filter.line + " with the assigned filters.";
+        } else {
+          continue;
+        }
       } else {
         const { source, format } = check.arguments ?? {};
         if (materials.readableArtifact(typeof source === "string" ? source : undefined,
@@ -177,7 +185,7 @@ function unavailableReviewAction(plan: ExpertPhase | undefined, taskId: string, 
       const artifact = materials.readableArtifact();
       hasDiff ??= materials.hasDiff();
       const alternatives = [
-        ...(hasDiff ? ["task_review_diff on its changed paths"] : []),
+        ...(hasDiff ? ["task_review_diff with an applicable line filter or without a line filter"] : []),
         ...(artifact ? ["task_review_artifact with source " + JSON.stringify(artifact.source) + " and format " + artifact.format] : []),
       ];
       return prefix + " is unavailable: " + reason + (alternatives.length
@@ -196,17 +204,30 @@ export function reviewSkillActionIssue(task: Pick<Task, "id" | "expertTeam" | "r
 
 type ReviewSkillTask = ReviewArtifactTask & Pick<Task, "expertTeam" | "reviewModeOverride" | "schedule" | "status" | "git">;
 
-export function submissionReviewSkillActionIssue(store: BoardStore, task: ReviewSkillTask, hasDiff?: boolean) {
+export function submissionReviewSkillActionIssue(store: BoardStore, task: ReviewSkillTask, snapshot?: ReviewDiffSnapshot | null) {
   let artifacts: ReturnType<typeof reviewArtifactFiles> | undefined;
   const readable = new Map<string, boolean>();
+  let head: string | undefined;
   return reviewSkillActionIssue(task, store.index.settings, task.status === "review" ? {
-    hasDiff: () => {
-      if (hasDiff !== undefined) return hasDiff;
+    hasDiff: filter => {
+      if (snapshot === null) return false;
       const repo = store.location.repository;
-      const { git, result } = task;
-      if (result?.noChanges || !git?.submission || !repo) return false;
-      const head = resolveCommit(repo.root, git.target);
-      return !!head && invokeGit(repo.root, ["diff", "--quiet", "--no-renames", "--merge-base", head, git.submission.sha]).code === 1;
+      const context = task.git;
+      if (task.result?.noChanges || !context?.submission || !repo) return false;
+      const submitted = context.submission.sha;
+      if (!snapshot) {
+        head ??= resolveCommit(repo.root, context.target);
+        if (!head) return false;
+        if (filter?.line === undefined) {
+          return invokeGit(repo.root, ["diff", "--quiet", "--no-renames", "--merge-base", head, submitted]).code === 1;
+        }
+        const base = git(repo.root, ["merge-base", head, submitted]).trim();
+        const paths = git(repo.root, ["diff", "--no-renames", "--name-only", "-z", base, submitted]).split("\0").filter(Boolean);
+        snapshot = { base, paths };
+      }
+      const { base, paths } = snapshot;
+      if (filter?.line === undefined) return paths.length > 0;
+      return paths.some(path => readReviewPatch(repo.root, base, submitted, [path], filter).length > 0);
     },
     readableArtifact: (source, format) => {
       artifacts ??= reviewArtifactFiles(store, task);

@@ -9,9 +9,11 @@ import { cliFailure } from "./cli.ts";
 import type { RpcMessage } from "./codex-rpc.ts";
 
 type Request = <T>(method: string, params: object) => Promise<T>;
+type ToolContent = { type: string; text?: string };
 type EvidenceItem = { id: string; type: string; status?: string; command?: string; exitCode?: number;
   tool?: string; server?: string; arguments?: Record<string, unknown>; success?: boolean;
-  result?: { isError?: boolean } | null; error?: unknown; text?: string; phase?: string };
+  result?: { isError?: boolean; content?: ToolContent[] } | null; contentItems?: ToolContent[];
+  hasNonEmptyDiff?: boolean; error?: unknown; text?: string; phase?: string };
 type Completion = { item: EvidenceItem; at: number };
 type Observed = { startedAt?: number; completion?: Completion };
 
@@ -51,11 +53,27 @@ function commandMatches(item: EvidenceItem, command: string) {
   return cmd === command || payload === command || payload === '"' + command + '"' || payload === "'" + command + "'";
 }
 
+function hasReviewDiff(item: EvidenceItem) {
+  if (item.hasNonEmptyDiff !== undefined) return item.hasNonEmptyDiff;
+  const mcp = item.type === "mcpToolCall";
+  const parts = mcp ? item.result?.content : item.contentItems;
+  if (!Array.isArray(parts)) return false;
+  const text = parts.find(part => part?.type === (mcp ? "text" : "inputText"))?.text;
+  if (typeof text !== "string") return false;
+  try {
+    const reply = JSON.parse(text);
+    return reply?.ok === true && typeof reply.data?.diff === "string" && reply.data.diff.trim().length > 0;
+  } catch {
+    return false;
+  }
+}
+
 function actionMatches(item: EvidenceItem, check: SkillCheck) {
   if ("command" in check) return commandMatches(item, check.command) && item.status === "completed" && item.exitCode === 0;
   const successful = item.type === "dynamicToolCall" ? item.success === true :
     item.type === "mcpToolCall" && item.status === "completed" && !!item.result && !item.error && item.result.isError !== true;
   return successful && item.tool === check.tool && item.server === check.server &&
+    (check.tool !== "task_review_diff" || hasReviewDiff(item)) &&
     Object.entries(check.arguments ?? {}).every(([name, value]) => isDeepStrictEqual(item.arguments?.[name], value));
 }
 
@@ -129,6 +147,7 @@ export function skillEvidence(project: string, phase: "work" | "review", session
       const completion = {
         item: { id, type, status, command, exitCode, tool, server, arguments: args, success,
           result: result ? { isError: result.isError } : result, error: !!error,
+          hasNonEmptyDiff: tool === "task_review_diff" ? hasReviewDiff(data.item) : undefined,
           text: type === "agentMessage" && latestAnswers.get(data.threadId) === id ? text : undefined, phase },
         at,
       };

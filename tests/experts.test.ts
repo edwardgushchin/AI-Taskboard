@@ -1145,7 +1145,7 @@ test("scoped review reads accept their own card ID in both new and saved plans",
   });
 });
 
-test("a review specialist must read the submitted Git diff at the current target", { timeout: 120_000 }, async t => {
+test("a review specialist must read the submitted Git diff at the current target", { timeout: 240_000 }, async t => {
   const f = fixture(t);
   const git = (...args: string[]) => {
     const result = spawnSync("git", args, { cwd: f.root, encoding: "utf8", windowsHide: true });
@@ -1179,6 +1179,7 @@ test("a review specialist must read the submitted Git diff at the current target
   const approved = await ready<Task>(["approve", draft.id], { revision: draft.revision });
   const started = await ready<{ worktree: string }>(["start", draft.id], { revision: approved.revision });
   writeFileSync(join(started.worktree, "result.txt"), "Result added\n");
+  writeFileSync(join(started.worktree, "binary.dat"), Buffer.from([0, 1, 2, 3]));
   const preview = await ready<{ token: string }>(["preview", draft.id]);
   const initial = await ready<Task>(["submit", draft.id], {
     token: preview.token, message: "feat: add review result", summary: "Result added", checks: ["Checked result"],
@@ -1197,12 +1198,37 @@ test("a review specialist must read the submitted Git diff at the current target
   });
   assert.ok(!dropsOutput.ok);
   assert.equal(dropsOutput.error.code, "EXPERT_PLAN_REQUIRED");
-  const scopedStage = {
+  const fixedLineStage = (line: number, lineRadius = 0) => ({
     ...stage,
-    skillChecks: { [skill]: { tool: "task_review_diff", arguments: { id: draft.id, contextLines: 0 } } },
-  };
+    skillChecks: { [skill]: { tool: "task_review_diff", arguments: { id: draft.id, contextLines: 0, line, lineRadius } } },
+  });
+  const missingLine = fixedLineStage(999999, 8);
+  const unavailable = await callCli(f.root, ["expert-plan", draft.id], { ...replacement, stages: [missingLine] });
+  assert.ok(!unavailable.ok);
+  assert.equal(unavailable.error.code, "SKILL_ACTION_UNAVAILABLE");
+  assert.match(unavailable.error.message, /review:verify.*no changed path has a diff hunk at line 999999/);
+  f.run(store => {
+    const card = store.card(draft.id);
+    const plan = card.expertTeam!.review!;
+    const stages = [{ ...plan.stages[0], skillChecks: missingLine.skillChecks }];
+    store.save({ ...card, expertTeam: { ...card.expertTeam, review: { ...plan, stages } } });
+  });
+  let launches = 0;
+  const blockedSignal = new AbortController().signal;
+  const blockedReview = boardActions(f.root, [], [], blockedSignal, async () => assert.fail("Unexpected executor launch"),
+    () => undefined, () => false, () => () => {}, async () => false, undefined, () => blockedSignal, async () => {
+      launches++;
+      assert.fail("The reviewer must wait for a compatible line filter");
+    });
+  const blocked = await blockedReview("task_review", { id: draft.id });
+  assert.ok(blocked.ok);
+  const { reviewSkillActionIssue } = blocked.data as { reviewSkillActionIssue: string };
+  assert.match(reviewSkillActionIssue, /line 999999/);
+  assert.equal(launches, 0);
+  const blockedBoard = await ready<{ tasks: { id: string; reviewSkillActionIssue?: string }[] }>(["list", "--compact"]);
+  assert.equal(blockedBoard.tasks.find(task => task.id === draft.id)?.reviewSkillActionIssue, reviewSkillActionIssue);
   const { parent: submitted } = await ready<{ parent: Task }>(["expert-plan", draft.id], {
-    ...replacement, stages: [scopedStage],
+    ...replacement, stages: [fixedLineStage(1)],
   });
   assert.equal(submitted.git?.submission?.sha, initial.git?.submission?.sha);
   assert.deepEqual(submitted.history.slice(0, -1), initial.history);
@@ -1237,7 +1263,7 @@ test("a review specialist must read the submitted Git diff at the current target
   const review = boardActions(f.root, [], [], signal, async () => assert.fail("Unexpected executor launch"),
     () => undefined, () => false, () => () => {}, async () => false, undefined, () => signal,
     async (_settings, _context, call) => {
-      const args = { id, revision, targetHead, paths: ["result.txt"], contextLines: 0 };
+      const args = { id, revision, targetHead, paths: ["result.txt"], contextLines: 0, line: 1, lineRadius: 0 };
       const stale = await call("task_review_diff", { ...args, targetHead: base });
       assert.equal(stale.ok, false);
       git("commit", "--allow-empty", "-m", "Moved target during review");
@@ -1255,13 +1281,34 @@ test("a review specialist must read the submitted Git diff at the current target
       emit("completed", child, oldAnswer);
       emit("completed", lead, { type: "collabAgentToolCall", tool: "wait", agentsStates: { [child]: { status: "completed" } } });
       const done = { ...stageInput, state: "done", result: "Checked Git diff", outputs };
-      const old = { ...item, id: "stale", arguments: { ...args, targetHead: base }, result: { isError: false } };
+      const content = [{ type: "text", text: JSON.stringify(diff) }];
+      const old = { ...item, id: "stale", arguments: { ...args, targetHead: base }, result: { isError: false, content } };
       emit("started", child, old);
       emit("completed", child, old);
       const rejected = await reporter.report(done);
       assert.ok(!rejected.ok);
       assert.equal(rejected.error.code, "SKILL_USE_REQUIRED");
-      const current = { ...item, arguments: args, result: { isError: false } };
+      const emptyArgs = { ...args, paths: ["binary.dat"] };
+      const emptyRead = await call("task_review_diff", emptyArgs);
+      assert.ok(emptyRead.ok);
+      assert.equal((emptyRead.data as { diff: string }).diff, "");
+      for (const empty of [
+        {
+          ...item, id: "empty-mcp", arguments: emptyArgs,
+          result: { isError: false, content: [{ type: "text", text: JSON.stringify(emptyRead) }] },
+        },
+        {
+          id: "empty-dynamic", type: "dynamicToolCall", tool: item.tool, arguments: emptyArgs, success: true,
+          contentItems: [{ type: "inputText", text: JSON.stringify(emptyRead) }],
+        },
+      ]) {
+        emit("started", child, empty);
+        emit("completed", child, empty);
+      }
+      const emptyProof = await reporter.report(done);
+      assert.ok(!emptyProof.ok);
+      assert.equal(emptyProof.error.code, "SKILL_USE_REQUIRED");
+      const current = { ...item, arguments: args, result: { isError: false, content } };
       emit("started", child, current);
       emit("completed", child, current);
       assert.ok((await reporter.report(done)).ok);
@@ -1444,7 +1491,7 @@ test("artifact review admits readable formats and binds evidence to the latest s
 });
 
 for (const mode of ["reviewer", "manager"] as const) {
-  test(`assigned library skills are loaded and verified in ${mode} review mode`, { timeout: 120_000 }, async t => {
+  test(`assigned library skills are loaded and verified in ${mode} review mode`, { timeout: 240_000 }, async t => {
     const f = fixture(t);
     const action = (tool: string, args: object, id: string, isError = false) => ({
       id, type: "mcpToolCall", tool, server: "fixture", status: "completed", arguments: args, result: { isError },
