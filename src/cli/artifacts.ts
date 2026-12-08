@@ -59,10 +59,30 @@ export function allTaskArtifacts(store: BoardStore, id: string) {
   return [...artifactFiles(store, id), ...artifactFiles(store, id, "saved-artifacts")];
 }
 
-export function reviewArtifactFiles(store: BoardStore, task: Pick<Task, "id" | "result">) {
-  const currentQa = new Map(task.result?.qaArtifacts?.map(({ source, sha256 }) => [source, sha256]));
-  return artifactFiles(store, task.id).filter(({ source, sha256 }) =>
-    !currentQa.has(source) || currentQa.get(source) === sha256);
+export type ReviewArtifactTask = Pick<Task, "id" | "result"> & Partial<Pick<Task, "history">> & {
+  legacyMultipleSubmissions?: boolean;
+};
+
+export function hasMultipleReviewSubmissions(task: Pick<Task, "history">) {
+  const submitted = (event: Task["history"][number]) => event.action === "submit" && event.to === "review";
+  return task.history.findIndex(submitted) !== task.history.findLastIndex(submitted);
+}
+
+export function reviewArtifactFiles(store: BoardStore, task: ReviewArtifactTask) {
+  const files = artifactFiles(store, task.id);
+  const result = task.result;
+  const current = new Map((result?.reviewArtifacts ?? [
+    ...(result?.artifactEvidence ?? []),
+    ...(result?.qaArtifacts ?? []),
+  ]).map(({ source, sha256 }) => [source, sha256]));
+  if (result?.reviewArtifacts || (task.legacyMultipleSubmissions ??
+      (task.history && hasMultipleReviewSubmissions({ history: task.history })))) {
+    return files.filter(({ source, sha256 }) => current.get(source) === sha256);
+  }
+  // For a single legacy submission, a unique manifest entry can still be read.
+  const counts = new Map<string, number>();
+  for (const { source } of files) counts.set(source, (counts.get(source) ?? 0) + 1);
+  return files.filter(({ source, sha256 }) => current.has(source) ? current.get(source) === sha256 : counts.get(source) === 1);
 }
 
 export function taskArtifactFolders(store: BoardStore): string[] {
@@ -196,13 +216,33 @@ function pngDimensions(bytes: Buffer) {
   throw new TaskboardError("ARTIFACT_NOT_PNG", "Choose a PNG screenshot up to 16 megapixels.");
 }
 
-export function readReviewArtifact({ fd, offset, source, sha256, format }: ReturnType<typeof openReviewArtifact>) {
+function validateReviewArtifact({ fd, source, sha256, format }: ReturnType<typeof openSavedArtifact>) {
   const bytes = readArtifactBytes(fd, format);
   if (createHash("sha256").update(bytes).digest("hex") !== sha256) {
     throw new TaskboardError("ARTIFACT_CHANGED", "The saved material does not match the reviewed SHA-256.");
   }
-  if (format === "png") return { source, sha256, ...pngDimensions(bytes), pngBase64: bytes.toString("base64") };
-  const content = artifactText(bytes);
+  if (format === "png") return { format, bytes, ...pngDimensions(bytes) } as const;
+  return { format, content: artifactText(bytes) } as const;
+}
+
+export function canReadReviewArtifact(artifact: ReturnType<typeof reviewArtifactFiles>[number], format: ArtifactKind) {
+  try {
+    validateReviewArtifact(openSavedArtifact(artifact, format, 0));
+    return true;
+  } catch (error) {
+    if (error instanceof TaskboardError || error instanceof Error && "code" in error) return false;
+    throw error;
+  }
+}
+
+export function readReviewArtifact(opened: ReturnType<typeof openReviewArtifact>) {
+  const { offset, source, sha256 } = opened;
+  const artifact = validateReviewArtifact(opened);
+  if (artifact.format === "png") {
+    const { width, height, bytes } = artifact;
+    return { source, sha256, width, height, pngBase64: bytes.toString("base64") };
+  }
+  const content = artifact.content;
   if (offset > content.length || /[\uDC00-\uDFFF]/.test(content.charAt(offset))) {
     throw new TaskboardError("INVALID_INPUT", "Use the nextOffset returned for this artifact.");
   }

@@ -1428,7 +1428,7 @@ test("the queue requests one repair and waits for a compatible independent revie
   });
   task.reviewSkillActionIssue = reviewSkillActionIssue(task, board.settings as BoardSettings, {
     hasDiff: () => false,
-    artifacts: () => [{ source: "results.txt", kind: "text" }],
+    readableArtifact: () => ({ source: "results.txt", format: "text" }),
   });
   await tick();
   assert.equal(runtime.readyReviews(watch).length, 0);

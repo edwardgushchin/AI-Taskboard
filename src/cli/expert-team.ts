@@ -1,18 +1,18 @@
 import { taskReviewMode, taskReviewModeVersion, invalidateDraftDiscussion, member, object, strings, text, number, record, requireRevision, requireState, reviewsAcceptanceRepair, TaskboardError, usesIndependentReviewer } from "./model.ts";
-import type { BoardSettings, ExpertPhase, ReviewSkillAttempt, SkillCheck, StageOutputSchema, Task, TaskEvent } from "./model.ts";
+import type { ArtifactKind, BoardSettings, ExpertPhase, ReviewSkillAttempt, SkillCheck, StageOutputSchema, Task, TaskEvent } from "./model.ts";
 import type { BoardStore } from "./storage.ts";
 import { exists } from "./storage.ts";
 import { invokeGit, resolveCommit } from "./git.ts";
 import { isManual } from "./manual-board.ts";
 import { readExpert } from "./experts.ts";
 import { readTask } from "./archive.ts";
-import { artifactSource, reviewArtifactFiles } from "./artifacts.ts";
+import { artifactSource, canReadReviewArtifact, reviewArtifactFiles } from "./artifacts.ts";
+import type { ReviewArtifactTask } from "./artifacts.ts";
 import { acceptedOwnerAnswer, activeManagerQuestion, currentReviewApproval, draftDependencyDecision, draftDependencySubject, draftManagerQuestion, draftManagerReply, matchesOwnerAnswer, ownerRelayQuestion, pendingDraftDependency, taskQuestionAudience } from "./task-messages.ts";
 import { runtimeEntries } from "../desktop/board-runtime.ts";
 import { changeTask } from "./tasks.ts";
 import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
-import { lstatSync } from "node:fs";
 
 type Phase = NonNullable<TaskEvent["expertPhase"]>;
 type StageRun = NonNullable<TaskEvent["expertStageRun"]>;
@@ -141,13 +141,12 @@ function isReviewRead(check: SkillCheck, taskId: string) {
 
 type ReviewSkillMaterials = {
   hasDiff: () => boolean;
-  artifacts: () => { source: string; kind?: "text" | "png" }[];
+  readableArtifact: (source?: string, format?: ArtifactKind) => { source: string; format: ArtifactKind } | undefined;
 };
 
 function unavailableReviewAction(plan: ExpertPhase | undefined, taskId: string, materials?: ReviewSkillMaterials) {
   if (!plan) return;
   let hasDiff: boolean | undefined;
-  let artifacts: ReturnType<ReviewSkillMaterials["artifacts"]> | undefined;
   for (const [name, scope] of [
     ["review lead", plan],
     ...plan.stages.map(stage => ["review:" + stage.key, stage] as const),
@@ -170,17 +169,16 @@ function unavailableReviewAction(plan: ExpertPhase | undefined, taskId: string, 
         reason = "the current submission has no submitted Git diff.";
       } else {
         const { source, format } = check.arguments ?? {};
-        artifacts ??= materials.artifacts();
-        if (artifacts.some(artifact => (source === undefined || source === artifact.source) &&
-            (format === undefined || artifact.kind === undefined || format === artifact.kind))) continue;
-        reason = "the current submission has no saved review artifact matching the assigned source and format" +
-          (source === undefined ? "." : " (" + source + ").");
+        if (materials.readableArtifact(typeof source === "string" ? source : undefined,
+          format === "text" || format === "png" ? format : undefined)) continue;
+        reason = "the current submission has no readable saved review artifact matching the assigned source and format" +
+          (source === undefined ? "." : " (" + JSON.stringify(source) + ").");
       }
-      artifacts ??= materials.artifacts();
+      const artifact = materials.readableArtifact();
       hasDiff ??= materials.hasDiff();
       const alternatives = [
         ...(hasDiff ? ["task_review_diff on its changed paths"] : []),
-        ...(artifacts.length ? ["task_review_artifact on an available saved artifact"] : []),
+        ...(artifact ? ["task_review_artifact with source " + JSON.stringify(artifact.source) + " and format " + artifact.format] : []),
       ];
       return prefix + " is unavailable: " + reason + (alternatives.length
         ? " Use " + alternatives.join(" or ") + " with snapshot arguments from the current review if it fits the skill. Otherwise record why and use skills: []."
@@ -196,9 +194,11 @@ export function reviewSkillActionIssue(task: Pick<Task, "id" | "expertTeam" | "r
   }
 }
 
-type ReviewSkillTask = Pick<Task, "id" | "expertTeam" | "reviewModeOverride" | "schedule" | "status" | "git" | "result">;
+type ReviewSkillTask = ReviewArtifactTask & Pick<Task, "expertTeam" | "reviewModeOverride" | "schedule" | "status" | "git">;
 
 export function submissionReviewSkillActionIssue(store: BoardStore, task: ReviewSkillTask, hasDiff?: boolean) {
+  let artifacts: ReturnType<typeof reviewArtifactFiles> | undefined;
+  const readable = new Map<string, boolean>();
   return reviewSkillActionIssue(task, store.index.settings, task.status === "review" ? {
     hasDiff: () => {
       if (hasDiff !== undefined) return hasDiff;
@@ -208,10 +208,21 @@ export function submissionReviewSkillActionIssue(store: BoardStore, task: Review
       const head = resolveCommit(repo.root, git.target);
       return !!head && invokeGit(repo.root, ["diff", "--quiet", "--no-renames", "--merge-base", head, git.submission.sha]).code === 1;
     },
-    artifacts: () => {
-      const kinds = new Map(task.result?.artifactEvidence?.map(artifact => [artifact.sha256, artifact.kind]));
-      return reviewArtifactFiles(store, task).filter(({ file }) => lstatSync(file, { throwIfNoEntry: false })?.isFile())
-        .map(({ source, sha256 }) => ({ source, kind: kinds.get(sha256) }));
+    readableArtifact: (source, format) => {
+      artifacts ??= reviewArtifactFiles(store, task);
+      const formats = format ? [format] : ["text", "png"] as const;
+      for (const artifact of artifacts) {
+        if (source !== undefined && source !== artifact.source) continue;
+        for (const candidate of formats) {
+          const key = candidate + "\0" + artifact.file;
+          let matches = readable.get(key);
+          if (matches === undefined) {
+            matches = canReadReviewArtifact(artifact, candidate);
+            readable.set(key, matches);
+          }
+          if (matches) return { source: artifact.source, format: candidate };
+        }
+      }
     },
   } : undefined);
 }

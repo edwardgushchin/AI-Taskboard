@@ -38,7 +38,7 @@ import { projectUsage } from "./project-usage.ts";
 import { managerUsage } from "./manager-usage.ts";
 import { dependencyStatus, unfinishedDependencies, validateDependencies } from "./dependencies.ts";
 import { checkoutTaskWorktree, cleanTaskWorktree, finishTaskStart, hasPending, inspectCleanup, prepareTaskStart, taskWithCurrentWorktree } from "./worktree.ts";
-import { openReviewArtifact, readReviewArtifact, reviewArtifactFiles } from "./artifacts.ts";
+import { hasMultipleReviewSubmissions, openReviewArtifact, readReviewArtifact, reviewArtifactFiles } from "./artifacts.ts";
 import { readTaskDetails } from "./task-details.ts";
 import { acknowledgeTaskMessages, currentReviewApproval, draftDependencyDecision, draftDependencyRequest, draftManagerQuestion, draftManagerReply, managerInbox, matchesDraftDependency, pendingDraftDependency, sendTaskMessage, taskMessages, taskNoticeHistory, taskQuestionAudience } from "./task-messages.ts";
 import { taskActivity } from "./task-activity.ts";
@@ -218,7 +218,7 @@ type CachedCard = {
   file: Pick<Stats, "mtimeMs" | "ctimeMs" | "ino" | "size">;
   task: CompactTask;
   usageVersion?: string;
-  review?: Parameters<typeof reviewSubmissionIsCurrent>[1];
+  review?: Parameters<typeof reviewSubmissionIsCurrent>[1] & { legacyMultipleSubmissions: boolean };
   approval?: NonNullable<Task["history"][number]["reviewApproval"]>;
   note?: ReturnType<typeof currentReviewNote>;
   target?: string;
@@ -246,7 +246,10 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
       const reports = task.tokenUsage?.reports;
       const usageVersion = reports?.length ? JSON.stringify(reports.map(({ id, sequence }) => [id, sequence])) : undefined;
       const { git, id: taskId, workingDirectory, result } = task;
-      const review = task.status === "review" ? { id: taskId, git, workingDirectory, result } : undefined;
+      const review = task.status === "review" ? {
+        id: taskId, git, workingDirectory, result,
+        legacyMultipleSubmissions: !result?.reviewArtifacts && hasMultipleReviewSubmissions(task),
+      } : undefined;
       const card: CachedCard = {
         file: { mtimeMs, ctimeMs, ino, size },
         task: compactTask(task),

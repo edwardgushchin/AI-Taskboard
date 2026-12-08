@@ -1272,6 +1272,177 @@ test("a review specialist must read the submitted Git diff at the current target
   await ready(["review-approve", id], { revision, targetHead, summary: "Verified", evidence: ["Result added"] });
 });
 
+test("artifact review admits readable formats and binds evidence to the latest submission", { timeout: 120_000 }, async t => {
+  const f = fixture(t);
+  const ready = async <T>(args: string[], input?: object) => {
+    const response = await callCli<T>(f.root, args, input);
+    assert.ok(response.ok, JSON.stringify(response));
+    return response.data;
+  };
+  const expectError = async (result: Promise<CliReply>, code: string) => {
+    const response = await result;
+    assert.ok(!response.ok, JSON.stringify(response));
+    assert.equal(response.error.code, code);
+  };
+  const skill = "anthropics--skills--skills--webapp-testing";
+  const assignment = (source: string, format: "text" | "png") => ({
+    [skill]: { tool: "task_review_artifact", arguments: { source, format } },
+  });
+  const plan = {
+    lead: "qa-engineer",
+    reason: "Verify the current report.",
+    stages: [],
+    skills: [skill],
+    skillChecks: assignment("report.txt", "text"),
+  };
+  await ready(["settings"], { autoMode: false, reviewMode: "reviewer" });
+  const draft = await ready<Task>(["create"], {
+    title: "Review the saved result",
+    description: "Verify the latest saved report.",
+    criteria: ["The current report is readable."],
+    workingDirectory: f.root,
+    expertTeam: { work: { lead: "qa-engineer", reason: "Prepare the report.", stages: [] }, review: plan },
+  });
+  const { id } = draft;
+  confirmFixtureDraft(f.root, id);
+  const approved = await ready<Task>(["approve", id], { revision: draft.revision });
+  await ready(["start", id], { revision: approved.revision });
+  const submit = async (artifacts: string[]) => {
+    const { token } = await ready<{ token: string }>(["preview", id]);
+    return ready<Task>(["submit", id], {
+      token, noChanges: true, summary: "Saved the result", checks: ["Read output"], artifacts,
+    });
+  };
+  type Review = {
+    revision: number;
+    reviewSkillActionIssue?: string;
+    artifacts: { source: string; sha256: string; file: string }[];
+  };
+  const inspect = () => ready<Review>(["review", id, "--compact"]);
+  writeFileSync(join(f.root, "report.txt"), "Prior submission");
+  writeFileSync(join(f.root, "old-only.txt"), "Prior material");
+  const first = await submit(["report.txt", "old-only.txt"]);
+  const original = await inspect();
+  const oldReport = original.artifacts.find(artifact => artifact.source === "report.txt");
+  assert.ok(oldReport);
+  assert.equal(original.reviewSkillActionIssue, undefined);
+  const returned = await ready<Task>(["request-changes", id], {
+    revision: first.revision, targetHead: null, reason: "Replace the report.",
+  });
+  await ready(["start", id], { revision: returned.revision });
+
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
+  const tooManyPixels = Buffer.from(png);
+  tooManyPixels.writeUInt32BE(16_000_001, 16);
+  writeFileSync(join(f.root, "report.txt"), "Current submission");
+  writeFileSync(join(f.root, "oversized.txt"), Buffer.alloc(2 * 1024 * 1024, 0x41));
+  writeFileSync(join(f.root, "invalid.txt"), Buffer.from([0xff, 0x00]));
+  writeFileSync(join(f.root, "invalid.png"), tooManyPixels);
+  writeFileSync(join(f.root, "image.local"), png);
+  const second = await submit(["oversized.txt", "invalid.txt", "invalid.png", "report.txt", "image.local"]);
+  const current = await inspect();
+  const report = current.artifacts.find(artifact => artifact.source === "report.txt");
+  assert.ok(report);
+  assert.notEqual(report.sha256, oldReport.sha256);
+  assert.ok(existsSync(oldReport.file));
+  assert.deepEqual(second.result?.reviewArtifacts, current.artifacts.map(({ source, sha256 }) => ({ source, sha256 })));
+  assert.equal(current.reviewSkillActionIssue, undefined);
+  assert.ok(!current.artifacts.some(artifact => artifact.source === "old-only.txt"));
+
+  const modern = f.run(store => {
+    const card = store.card(id);
+    const { reviewArtifacts, ...legacyResult } = card.result!;
+    assert.ok(reviewArtifacts);
+    store.save({ ...card, result: legacyResult });
+    return card;
+  });
+  try {
+    const legacy = await inspect();
+    assert.deepEqual(legacy.artifacts, []);
+    assert.match(legacy.reviewSkillActionIssue ?? "", /No review material is available/);
+  } finally {
+    f.run(store => store.save(modern));
+  }
+
+  const read = (source: string, sha256: string, format: "text" | "png") => callCli(f.root, ["review-artifact", id], {
+    revision: second.revision, source, sha256, format,
+  });
+  await expectError(read(oldReport.source, oldReport.sha256, "text"), "ARTIFACT_NOT_FOUND");
+  const oldOnly = original.artifacts.find(artifact => artifact.source === "old-only.txt")!;
+  await expectError(read(oldOnly.source, oldOnly.sha256, "text"), "ARTIFACT_NOT_FOUND");
+  const image = current.artifacts.find(artifact => artifact.source === "image.local");
+  assert.ok(image);
+  const imageRead = await read(image.source, image.sha256, "png");
+  assert.ok(imageRead.ok);
+  assert.equal((imageRead.data as { pngBase64: string }).pngBase64, png.toString("base64"));
+  for (const [source, format, code] of [
+    ["oversized.txt", "text", "ARTIFACT_LIMIT"],
+    ["invalid.txt", "text", "ARTIFACT_NOT_TEXT"],
+    ["invalid.png", "png", "ARTIFACT_NOT_PNG"],
+    ["image.local", "text", "ARTIFACT_NOT_TEXT"],
+  ] as const) {
+    const artifact = current.artifacts.find(entry => entry.source === source);
+    assert.ok(artifact);
+    await expectError(read(source, artifact.sha256, format), code);
+    const incompatible = await callCli(f.root, ["expert-plan", id], {
+      ...plan, phase: "review", revision: second.revision, skillChecks: assignment(source, format),
+    });
+    assert.ok(!incompatible.ok);
+    assert.equal(incompatible.error.code, "SKILL_ACTION_UNAVAILABLE");
+    assert.match(incompatible.error.message, /task_review_artifact with source "report.txt" and format text/);
+  }
+
+  const scope = { revision: second.revision, targetHead: null };
+  const signal = new AbortController().signal;
+  let launches = 0;
+  const gateway = boardActions(f.root, [], [], signal, async () => assert.fail("Unexpected executor launch"),
+    () => undefined, () => false, () => () => {}, async () => false, undefined, () => signal,
+    async (_settings, _context, call) => {
+      launches++;
+      const args = { id, revision: second.revision, source: report.source, format: "text" };
+      await expectError(call("task_review_artifact", { ...args, sha256: oldReport.sha256 }), "REVIEW_REQUIRED");
+      const actual = await call("task_review_artifact", { ...args, sha256: report.sha256 });
+      assert.ok(actual.ok);
+      assert.equal((actual.data as { text: string }).text, "Current submission");
+      return { summary: "Checked", evidence: ["Read the current report"], findings: [], needsHuman: false };
+    });
+  writeFileSync(report.file, "Changed submission");
+  try {
+    const corrupt = await gateway("task_review", { id });
+    assert.ok(corrupt.ok);
+    assert.match((corrupt.data as Review).reviewSkillActionIssue ?? "", /with source "image.local" and format png/);
+    assert.equal(launches, 0);
+    await expectError(read(report.source, report.sha256, "text"), "ARTIFACT_CHANGED");
+  } finally {
+    writeFileSync(report.file, "Current submission");
+  }
+  const fresh = await gateway("task_review", { id, knownRevision: second.revision });
+  assert.ok(fresh.ok, JSON.stringify(fresh));
+  assert.equal(launches, 1);
+
+  const reporter = phaseStageReporter(f.root, "review", id, null);
+  t.after(() => reporter.close());
+  const agentId = "current-reviewer";
+  const attempt = { agentId, sessionId: reporter.sessionId };
+  registerReviewSkillAttempt(f.root, id, second.revision, null, attempt);
+  const completedRead = (sha256: string) => {
+    const item = {
+      id: sha256, type: "dynamicToolCall", tool: "task_review_artifact", success: true,
+      arguments: { id, revision: second.revision, source: report.source, sha256, format: "text" },
+    };
+    for (const state of ["started", "completed"]) {
+      reporter.observe({ method: "item/" + state, params: { threadId: agentId, item } }, agentId);
+    }
+  };
+  completedRead(oldReport.sha256);
+  await expectError(reporter.verify(scope), "SKILL_USE_REQUIRED");
+  completedRead(report.sha256);
+  assert.ok((await reporter.verify(scope)).ok);
+  await ready(["review-approve", id], {
+    ...scope, reviewAttempt: attempt, summary: "Checked", evidence: ["Read the current report"],
+  });
+});
+
 for (const mode of ["reviewer", "manager"] as const) {
   test(`assigned library skills are loaded and verified in ${mode} review mode`, { timeout: 120_000 }, async t => {
     const f = fixture(t);

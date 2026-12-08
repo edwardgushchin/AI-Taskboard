@@ -170,11 +170,14 @@ function withArtifactEvidence(store: BoardStore, task: Task, path: string, input
   const additional = strings(input.artifacts ?? [], "artifacts").map(artifactSource);
   const files = [...new Set([...pinned.keys(), ...previous, ...additional])].filter(source => !reuse.has(source));
   const saved = saveArtifacts(store, task.id, path, files, false, pinned);
+  const reused = Array.from(reuse, ([source, sha256]) => ({ source, sha256 }));
+  const reviewArtifacts = [...saved, ...reused];
   const qaArtifacts = task.git ? [
     ...saved.filter(artifact => isQaArtifact(artifact.source)),
-    ...Array.from(reuse, ([source, sha256]) => ({ source, sha256, reused: true as const })),
+    ...reused.map(artifact => ({ ...artifact, reused: true as const })),
   ] : [];
-  return { ...result, ...(evidence ? { artifactEvidence: evidence } : {}), ...(qaArtifacts.length ? { qaArtifacts } : {}) };
+  return { ...result, reviewArtifacts, ...(evidence ? { artifactEvidence: evidence } : {}),
+    ...(qaArtifacts.length ? { qaArtifacts } : {}) };
 }
 
 export function previewTask(store: BoardStore, id: string, revision?: number): Task {
