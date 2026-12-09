@@ -6,7 +6,7 @@ import type { ProviderLimits } from "../src/desktop/provider-limits.ts";
 const hour = 3_600_000;
 const minute = 60_000;
 const enabledAt = new Date(2026, 11, 8, 11, 30).getTime();
-const midnight = new Date(enabledAt).setHours(24, 0, 0, 0);
+const nextMorning = new Date(enabledAt).setHours(33, 0, 0, 0);
 const reset = enabledAt + 94.5 * hour;
 
 function sample(remaining: number, observedAt = enabledAt, resetsAt = reset): ProviderLimits {
@@ -17,12 +17,12 @@ function sample(remaining: number, observedAt = enabledAt, resetsAt = reset): Pr
   };
 }
 
-test("first partial day uses the weekly balance and the time left to midnight", () => {
+test("first partial day uses the weekly balance and the time left to the default 09:00 reset", () => {
   const plan = planCodexQuota(sample(32), undefined, enabledAt)!;
-  const expected = 32 * (midnight - enabledAt) / (reset - enabledAt);
+  const expected = 32 * (nextMorning - enabledAt) / (reset - enabledAt);
   assert.equal(plan.view.allowance, expected);
   assert.equal(plan.view.remaining, expected);
-  assert.equal(plan.view.nextAt, midnight);
+  assert.equal(plan.view.nextAt, nextMorning);
   assert.equal(plan.view.reason, undefined);
 });
 
@@ -33,18 +33,31 @@ test("new usage lowers the same shared allowance and a restart cannot renew it",
   const continued = planCodexQuota(sample(29, later), stored, later)!;
   assert.equal(continued.view.reason, undefined);
   assert.equal(continued.view.remaining, initial.day.allowance - 3);
-  const spent = planCodexQuota(sample(27, later + minute), continued.day, later + minute)!;
+  const spent = planCodexQuota(sample(24, later + minute), continued.day, later + minute)!;
   assert.equal(spent.view.reason, "exhausted");
   assert.equal(spent.view.remaining, 0);
   assert.equal(planCodexQuota(sample(28, later + 2 * minute), spent.day, later + 2 * minute)!.view.remaining, 0);
 });
 
-test("midnight uses a fresh balance and a provider reset starts a new period", () => {
+test("a configured afternoon reset requires a new snapshot while the default schedule keeps its allowance", () => {
+  const boundary = new Date(enabledAt).setHours(14, 30, 0, 0);
+  const custom = planCodexQuota(sample(32), undefined, enabledAt, "14:30")!;
+  const standard = planCodexQuota(sample(32), undefined, enabledAt)!;
+  assert.equal(custom.view.nextAt, boundary);
+  assert.equal(custom.view.allowance, 32 * (boundary - enabledAt) / (reset - enabledAt));
+  assert.equal(planCodexQuota(sample(23, boundary - 1), custom.day, boundary, "14:30"), undefined);
+  const current = planCodexQuota(sample(23, boundary), custom.day, boundary, "14:30")!;
+  assert.equal(current.view.nextAt, new Date(boundary).setHours(38, 30, 0, 0));
+  assert.equal(current.day.openingBalance, 23);
+  assert.equal(planCodexQuota(sample(23, boundary), standard.day, boundary)!.view.reason, "exhausted");
+});
+
+test("the daily reset uses a fresh balance and a provider reset starts a new period", () => {
   const previous = planCodexQuota(sample(32), undefined, enabledAt)!;
-  assert.equal(planCodexQuota(sample(23, midnight - 1), previous.day, midnight), undefined);
-  const current = planCodexQuota(sample(23, midnight), previous.day, midnight)!;
-  const nextMidnight = new Date(midnight).setHours(24, 0, 0, 0);
-  assert.equal(current.day.allowance, 23 * (nextMidnight - midnight) / (reset - midnight));
+  assert.equal(planCodexQuota(sample(23, nextMorning - 1), previous.day, nextMorning), undefined);
+  const current = planCodexQuota(sample(23, nextMorning), previous.day, nextMorning)!;
+  const followingMorning = new Date(nextMorning).setHours(33, 0, 0, 0);
+  assert.equal(current.day.allowance, 23 * (followingMorning - nextMorning) / (reset - nextMorning));
   const final = planCodexQuota(sample(4, reset - hour), current.day, reset - hour)!;
   assert.equal(final.view.nextAt, reset);
   assert.equal(final.view.allowance, 4);

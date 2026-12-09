@@ -1,3 +1,4 @@
+import { dailyWindow } from "./codex-daily-budget.ts";
 import type { ProviderLimits } from "./provider-limits.ts";
 
 export interface QuotaDay {
@@ -21,7 +22,8 @@ export interface QuotaPlanView {
 const dayMinutes = 24 * 60;
 const resetTimeToleranceMs = 5_000;
 
-export function planCodexQuota(snapshot: ProviderLimits | undefined, previous: QuotaDay | undefined, now: number) {
+export function planCodexQuota(snapshot: ProviderLimits | undefined, previous: QuotaDay | undefined, now: number,
+  resetTime?: string) {
   const observedAt = snapshot?.observedAt;
   if (snapshot?.state !== "ready" || !snapshot.resetObservationAccount || observedAt === undefined ||
       !Number.isFinite(observedAt) || observedAt > now || now - observedAt >= 60_000) return;
@@ -34,15 +36,15 @@ export function planCodexQuota(snapshot: ProviderLimits | undefined, previous: Q
       !Number.isFinite(remaining) || remaining < 0 || remaining > 100 ||
       (startsAt != null && startsAt > observedAt)) return;
 
-  const midnight = new Date(now).setHours(0, 0, 0, 0);
-  if (observedAt < midnight) return;
+  const dayWindow = dailyWindow(now, resetTime);
+  if (observedAt < dayWindow.startsAt) return;
   // Small corrections to Codex's reset timestamp still describe the same weekly window.
   const sameWeek = previous && Math.abs(resetsAt - previous.resetsAt) <= resetTimeToleranceMs;
   if (previous && now < previous.endsAt &&
       (observedAt < previous.startedAt || (!sameWeek && resetsAt < previous.resetsAt))) return;
-  const endsAt = Math.min(new Date(now).setHours(24, 0, 0, 0), resetsAt);
+  const endsAt = Math.min(dayWindow.resetsAt, resetsAt);
   const day: QuotaDay = previous && sameWeek &&
-      previous.startedAt >= midnight && previous.startedAt <= observedAt
+      previous.startedAt >= dayWindow.startsAt && previous.startedAt <= observedAt
     ? { ...previous, endsAt, lowestBalance: Math.min(previous.lowestBalance, remaining) }
     : { startedAt: observedAt, endsAt, resetsAt, openingBalance: remaining, lowestBalance: remaining,
         allowance: remaining * (endsAt - observedAt) / (resetsAt - observedAt) };

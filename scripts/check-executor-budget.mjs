@@ -15,6 +15,7 @@ const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog } = require("electron");
 const { transformSync } = require("esbuild");
 const { runtimeEntries } = require("../src/desktop/board-runtime.ts");
+const { dailyWindow } = require("../src/desktop/codex-daily-budget.ts");
 const { executorExpertTools } = require("../src/desktop/expert-tools.ts");
 const root = fileURLToPath(new URL("../", import.meta.url));
 const node = process.env.TASKBOARD_CHECK_NODE;
@@ -579,15 +580,28 @@ async function run() {
   assert.equal((await frame()).quotaPlan.allowance, allowance);
   assert.equal((await frame()).quotaWait, undefined);
   const savedPlan = JSON.parse(readFileSync(join(profile, "codex-quota-plan.json"), "utf8"));
-  assert.equal(savedPlan.accounts["fixture-account"].openingBalance, 60);
-  assert.equal(savedPlan.accounts["fixture-account"].lowestBalance, 30);
+  assert.equal(savedPlan.accounts["fixture-account/09:00"].openingBalance, 60);
+  assert.equal(savedPlan.accounts["fixture-account/09:00"].lowestBalance, 30);
   await render(`taskboard.selectTab(${JSON.stringify(anotherProject)})`);
   await until("second tab shows the same pause", async () =>
     (await frame()).project === anotherProject && (await mode()).glyph === "codicon-debug-pause");
+  cli(["settings"], { codexDailyResetTime: "23:45" }, anotherProject);
+  await until("the second board's countdown and admission use its configured reset", async () => {
+    const { quotaPlan } = await frame();
+    return quotaPlan?.remaining > 0 &&
+      quotaPlan.nextAt === dailyWindow(quotaPlan.observedAt, "23:45").resetsAt &&
+      (await mode()).animation === "agent-spin";
+  });
+  await render(`taskboard.selectTab(${JSON.stringify(project)})`);
+  await until("the first board retains its default reset and pause", async () => {
+    const current = await frame();
+    return current.project === project && current.quotaPlan?.reason === "exhausted" &&
+      current.quotaPlan.nextAt === dailyWindow(current.quotaPlan.observedAt).resetsAt;
+  });
   assert.equal(await render("taskboard.setQuotaPlan(false)"), true);
   await until("disabling pacing resumes admission", async () => (await mode()).animation === "agent-spin");
   assert.equal(starts().length, 4);
-  console.log("PASS shared quota pacing keeps its saved allowance, accounts for external spending and pauses both boards");
+  console.log("PASS quota pacing shares the account allowance for equal reset times and follows each board's reset");
 
   const files = [
     "scripts/check-executor-budget.mjs", "scripts/electron-check.mjs", "src/desktop/main.ts",

@@ -64,7 +64,7 @@ import { usageKey } from "../cli/token-usage.ts";
 import type { CliReply } from "./cli.ts";
 import { executionModels } from "./codex-models.ts";
 import type { ArchiveLink, BoardSettings, BoardTag, ReviewMode, ReviewSkillAttempt, RunActivity, Task } from "../cli/model.ts";
-import { boardReviewMode, taskReviewMode, taskReviewModeVersion, codexThreadPattern, defaultBoardAgents, maxAttachmentBytes, reviewsAcceptanceRepair, reviewVerifier, taskIdPattern, TaskboardError, usesIndependentReviewer } from "../cli/model.ts";
+import { boardReviewMode, taskReviewMode, taskReviewModeVersion, codexThreadPattern, defaultBoardAgents, defaultCodexDailyResetTime, maxAttachmentBytes, reviewsAcceptanceRepair, reviewVerifier, taskIdPattern, TaskboardError, usesIndependentReviewer } from "../cli/model.ts";
 import { managerGoalBinding, managerGoalState } from "../cli/manager-goal.ts";
 import { directory as storageDirectory, locateBoard, onBoard, readBoardSettings, readDraftReplayInput, readJson, withProjectRulesLock, writeJson } from "../cli/storage.ts";
 import { appendBoardProjectRule, boardProjectRuleRequestApplied, migrateBoardProjectRules, projectRuleBlockFromMessage,
@@ -496,7 +496,7 @@ function frame(state: ProjectTab) {
     return [];
   }) ?? []);
   const waitingReviewTasks = watch && canScheduleAutoReview(watch) && autoReviewTab(watch) &&
-      (quotaPlanPaused() || availableReviewSlots(watch) === 0)
+      (quotaPlanPaused(watch.board.settings) || availableReviewSlots(watch) === 0)
     ? readyReviews(watch).filter(task => !Object.hasOwn(reviewingTasks, task.id)).map(task => task.id)
     : [];
   return {
@@ -532,7 +532,7 @@ function frame(state: ProjectTab) {
     managerWork: work?.managerRun ?? (sharedGoal ? { ...sharedGoal, live: undefined } : undefined) ??
       (background ? { ...background, live: undefined } : null),
     quotaWait,
-    quotaPlan: quotaPlanView,
+    quotaPlan: quotaPlanFor(state.board?.settings),
     dailyBudget,
     commonBudget,
     budgetPausedTasks: state.board?.tasks.filter(task =>
@@ -2603,7 +2603,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         !pendingReviewApprovals(watch.board).length &&
         !watch.board.managerInbox?.some(message => message.draftQuestion))) return;
   const hardPauseAtStart = Boolean(turnsPaused(watch.board.settings));
-  const pausedAtStart = hardPauseAtStart || quotaPlanPaused(now);
+  const pausedAtStart = hardPauseAtStart || quotaPlanPaused(watch.board.settings, now);
   if (!pausedAtStart) queue.pausedReviews.clear();
   if (pausedAtStart &&
       !(watch.board.settings.autoMode && watch.board.tasks.some(task => canIntegrate(task, watch.board.settings, true))) &&
@@ -2629,7 +2629,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
       const board = current.data;
       if (isManual(board.settings)) return;
       const hardPause = Boolean(turnsPaused(board.settings));
-      const paused = hardPause || quotaPlanPaused();
+      const paused = hardPause || quotaPlanPaused(board.settings);
       if (!paused) queue.pausedReviews.clear();
       else if (queue.pausedReviews.size) {
         const reviewing = new Set(board.tasks.filter(task => task.status === "review").map(task => task.id));
@@ -2683,7 +2683,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
       };
       const dispatch = async (deferred: DeferredCandidate | undefined) => {
         const decisionTime = Date.now();
-        const launchable = quotaPlanPaused(decisionTime) ? [] : launchableTasks(eligibleTasks, decisionTime, controls, board.tasks);
+        const launchable = quotaPlanPaused(board.settings, decisionTime) ? [] : launchableTasks(eligibleTasks, decisionTime, controls, board.tasks);
         if (queue.launches.size) {
           for (const task of launchable) {
             const reason = queue.launches.get(launchKey(task));
@@ -2783,7 +2783,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           if (review.data.stale) { retryStaleSubmission(task.id + ": submission changed"); continue; }
           if (review.data.reviewerApproval?.targetHead !== review.data.targetHead) {
             if (review.data.reviewSkillActionIssue) continue;
-            if (turnsPaused(board.settings) || quotaPlanPaused()) {
+            if (turnsPaused(board.settings) || quotaPlanPaused(board.settings)) {
               queue.integrations.delete(attempt);
               queue.pausedReviews.set(task.id, integrationKey(task, board.settings, review.data.targetHead));
               if (review.data.targetHead !== task.reviewTargetHead) {
@@ -2842,7 +2842,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           continue;
         }
       }
-      if (paused || quotaPlanPaused()) return;
+      if (paused || quotaPlanPaused(board.settings)) return;
       // Address exceptions only. Routine dispatch and successful integration never need a manager turn.
       const inbox = board.managerInbox ?? [];
       const notices = inbox.filter(message => !message.draftQuestion && ["question", "decision", "block"].includes(message.kind) &&
@@ -3101,7 +3101,7 @@ function nextDeferredExecutor(board: Board, watch: BoardWatch, available: { exec
   const { project, tasks, settings } = board;
   const candidates: DeferredCandidate[] = [];
   const now = Date.now();
-  const paced = quotaPlanPaused(now);
+  const paced = quotaPlanPaused(settings, now);
   const queued = agentSlots.entries(project).filter((entry): entry is RuntimeEntry & { task: string; revision: number } =>
     entry.kind === "queue" && !!entry.task && entry.revision !== undefined && !attempted.has(entry.task));
   // Small queues avoid allocating an index. Larger queues index only the requested cards.
@@ -3193,13 +3193,13 @@ function scheduleAgentWork() {
       scheduleDraftDiscussionChecks();
       for (const watch of subscriptions.values()) {
         if (watch.unavailable) continue;
-        if (!quotaWait && !quotaPlanPaused()) {
+        if (!quotaWait && !quotaPlanPaused(watch.board.settings)) {
           scheduleLimitChat(watch);
           scheduleAutoReview(watch);
         }
         scheduleAutoBoard(watch);
       }
-      if (!quotaWait && !quotaPlanPaused()) scheduleDraftDiscussions();
+      if (!quotaWait) scheduleDraftDiscussions();
     } catch (error) { console.error(error); }
   });
 }
@@ -3244,7 +3244,8 @@ function scheduleDraftDiscussions() {
     const before = restoredDraftDiscussions;
     for (const watch of ordered) {
       const { project, settings, tasks } = watch.board;
-      if (watch.unavailable || isManual(settings) || projectClosing(project) || boardBudgetFailure(project, settings)) continue;
+      if (watch.unavailable || isManual(settings) || projectClosing(project) ||
+          quotaPlanPaused(settings) || boardBudgetFailure(project, settings)) continue;
       const writers = new Set(agentSlots.entries(project).filter(entry => entry.kind !== "queue").map(entry => entry.task));
       for (let offset = 0; offset < tasks.length; offset++) {
         const index = ((watch.draftDiscussionCursor ?? 0) + offset) % tasks.length;
@@ -3510,7 +3511,7 @@ function scheduleRecurringTasks(now = Date.now()) {
   for (const [project, watch] of subscriptions) {
     if (!watch.tabs.size || projectClosing(project)) continue;
     if (isManual(watch.board.settings)) continue;
-    if (!quotaPlanPaused(now)) {
+    if (!quotaPlanPaused(watch.board.settings, now)) {
       void scheduleMaintenance(project, watch).catch(error => console.error("Private maintenance deferred", error));
     }
     for (const task of watch.board.tasks) {
@@ -4478,7 +4479,7 @@ function resumeWaitingBoardGoal(watch: BoardWatch, contextBusy: boolean) {
   const { project, settings } = board;
   const key = projectIdentity(project);
   const available = !quitPending && !applicationUpdates.installing && !quotaWait && !projectClosing(project) &&
-    !quotaPlanPaused() &&
+    !quotaPlanPaused(settings) &&
     !isManual(settings) && !(settings.autoMode && settings.autoQueue?.paused) &&
     !boardWorkRequests.has(key) && !boardGoalResumes.has(key) && !boardGoalClears.has(key);
   const saved = available ? readBoardThread(boardThreadPath(project)) : undefined;
@@ -4631,7 +4632,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   const projectKey = projectIdentity(board.project);
   const background = Boolean(reviewIds || autoNotice || draftNotice || repairTask || cleanupJob || approvalNotices);
   if ((background || iteration || (goal === "resume" && boardGoalResumes.get(projectKey)?.automatic)) &&
-      quotaPlanPaused()) return quotaPlanFailure();
+      quotaPlanPaused(board.settings)) return quotaPlanFailure(board.settings);
   const common = commonCodexBalance()?.reason;
   const blocked = background || goal ? boardBudgetFailure(board.project) : common && dailyBudgetFailure(common);
   if (blocked) return blocked;
@@ -6185,7 +6186,8 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         finishGoalTurn: goal && !iteration
           ? () => {
             if (finishConfiguredTurn || Boolean(goalId && readIterativeGoal(project, goalId).enabled)) return true;
-            if (!quotaPlanPaused() && !boardBudgetFailure(project)) return false;
+            if (!quotaPlanPaused(subscriptions.get(project)?.board.settings ?? board.settings) &&
+                !boardBudgetFailure(project)) return false;
             const saved = readBoardThread(binding);
             if (saved?.goal?.status === "active") writeJson(binding, { ...saved, budgetDeferred: true });
             return true;
@@ -6907,7 +6909,7 @@ function readyReviews(watch: BoardWatch) {
 }
 
 function scheduleAutoReview(watch: BoardWatch) {
-  if (quotaPlanPaused() || !canScheduleAutoReview(watch)) return;
+  if (quotaPlanPaused(watch.board.settings) || !canScheduleAutoReview(watch)) return;
   const { project, tasks, settings } = watch.board;
   const modeOf = (task: Task) => taskReviewMode(task, settings);
   if (tasks.every(task => modeOf(task) === "human")) {
@@ -8329,12 +8331,13 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
   }
   const waitingForQuota = Boolean(quotaWait);
   if (waitingForQuota && !revisionRequest) return quotaFailure();
+  const boardSettings = readBoardSettings(runtimeLocation(project));
   if (!manual && (autoMode || scheduled || queuedRevision !== undefined || discussionReturn !== undefined) &&
-      quotaPlanPaused() && !agentSlots.entries(project).some(entry => queuedRevision !== undefined &&
+      quotaPlanPaused(boardSettings) && !agentSlots.entries(project).some(entry => queuedRevision !== undefined &&
         entry.kind === "queue" && entry.task === id && entry.revision === queuedRevision && isManualExecutorRequest(entry))) {
-    return quotaPlanFailure();
+    return quotaPlanFailure(boardSettings);
   }
-  const dailyWait = boardBudgetFailure(project);
+  const dailyWait = boardBudgetFailure(project, boardSettings);
   const canQueueForCommonBudget = manual && manual !== "manager" && !newThread && !resumeWithFullAccess && commonCodexBalance()?.reason;
   if (dailyWait && !revisionRequest && !canQueueForCommonBudget) return dailyWait;
   if (manual && queuedRevision === undefined) {
@@ -8342,7 +8345,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
   }
   let queued = queuedRevision !== undefined;
   let threadChoice = newThread;
-  if (isManual(readBoardSettings(runtimeLocation(project)))) return cliFailure("MANUAL_BOARD", "На обычной доске исполнители недоступны.");
+  if (isManual(boardSettings)) return cliFailure("MANUAL_BOARD", "На обычной доске исполнители недоступны.");
   const key = project + "\0" + id;
   const manualRecovery = typeof manual === "object" ? manual.recovery : undefined;
   const actor = manual === "manager" ? "manager" : manual ? "user" : "agent";
@@ -9372,7 +9375,8 @@ ipcMain.handle("board:launchTask", async (event, id: unknown, options: unknown =
 const readProviderLimits = providerLimitSource(() => readCodexLimits(app.getPath("userData")));
 const quotaFile = () => join(app.getPath("userData"), "codex-quota-wait.json");
 const quotaPlanFile = () => join(app.getPath("userData"), "codex-quota-plan.json");
-let quotaPlanView: QuotaPlanView | undefined;
+let quotaPlanViews = new Map<string, QuotaPlanView>();
+let quotaPlanStatus: QuotaPlanView | undefined;
 type QuotaPlanSettings = { enabled: boolean; accounts: Record<string, QuotaDay> };
 let savedQuotaPlan: QuotaPlanSettings | undefined;
 
@@ -9389,22 +9393,33 @@ function quotaPlanSettings() {
   return savedQuotaPlan = { enabled: false, accounts: {} };
 }
 
-function quotaPlanPaused(now = Date.now()) {
-  if (!quotaPlanSettings().enabled || quotaPlanView?.reason === "unsupported") return false;
-  return !quotaPlanView?.observedAt || Boolean(quotaPlanView.reason) ||
-    (quotaPlanView.nextAt ?? 0) <= now || now - quotaPlanView.observedAt >= 65_000;
+function quotaPlanFor(settings?: BoardSettings) {
+  return quotaPlanViews.get(settings?.codexDailyResetTime ?? defaultCodexDailyResetTime) ?? quotaPlanStatus;
 }
 
-function quotaPlanFailure() {
-  return cliFailure("BOARD_CODEX_BUDGET", t("limits.pacing." + (quotaPlanView?.reason ?? "waiting")));
+function quotaPlanPaused(settings: BoardSettings | undefined, now = Date.now()) {
+  return quotaPlanSettings().enabled && quotaViewPaused(quotaPlanFor(settings), now);
 }
 
-function publishQuotaPlan(view: QuotaPlanView) {
-  const previous = quotaPlanView;
-  if (isDeepStrictEqual(previous, view)) return;
-  quotaPlanView = view;
+function quotaViewPaused(view: QuotaPlanView | undefined, now: number) {
+  if (view?.reason === "unsupported") return false;
+  return !view?.observedAt || Boolean(view.reason) || (view.nextAt ?? 0) <= now || now - view.observedAt >= 65_000;
+}
+
+function quotaPlanFailure(settings: BoardSettings | undefined) {
+  return cliFailure("BOARD_CODEX_BUDGET", t("limits.pacing." + (quotaPlanFor(settings)?.reason ?? "waiting")));
+}
+
+function publishQuotaPlan(status: QuotaPlanView, views = new Map<string, QuotaPlanView>()) {
+  if (isDeepStrictEqual(quotaPlanStatus, status) && isDeepStrictEqual(quotaPlanViews, views)) return;
+  const previous = quotaPlanViews;
+  const previousStatus = quotaPlanStatus;
+  quotaPlanStatus = status;
+  quotaPlanViews = views;
   for (const { active } of windowStates.values()) send(active);
-  if (!quotaPlanPaused() && (!previous || previous.reason || !view.enabled)) scheduleAgentWork();
+  const now = Date.now();
+  if (!status.enabled || status.reason === "unsupported" || [...views].some(([time, view]) =>
+    !quotaViewPaused(view, now) && quotaViewPaused(previous.get(time) ?? previousStatus, now))) scheduleAgentWork();
 }
 
 function updateQuotaPlan(snapshot: Awaited<ReturnType<typeof readCodexLimits>>, unsupported: boolean) {
@@ -9412,14 +9427,31 @@ function updateQuotaPlan(snapshot: Awaited<ReturnType<typeof readCodexLimits>>, 
   if (!settings.enabled) return;
   const account = snapshot?.resetObservationAccount;
   const now = Date.now();
-  const previous = account && Object.hasOwn(settings.accounts, account) ? settings.accounts[account] : undefined;
-  const plan = account && planCodexQuota(snapshot, previous, now);
-  if (!account || !plan) {
-    publishQuotaPlan({ enabled: true, reason: unsupported ? "unsupported" : "waiting" });
+  const status: QuotaPlanView = { enabled: true, reason: unsupported ? "unsupported" : "waiting" };
+  if (!account || unsupported) {
+    publishQuotaPlan(status);
     return;
   }
-  if (!isDeepStrictEqual(previous, plan.day)) {
-    const next = { ...settings, accounts: { ...settings.accounts, [account]: plan.day } };
+  const resetTimes = new Set([defaultCodexDailyResetTime]);
+  for (const { board } of subscriptions.values()) {
+    resetTimes.add(board.settings.codexDailyResetTime ?? defaultCodexDailyResetTime);
+  }
+  const views = new Map<string, QuotaPlanView>();
+  const accounts = { ...settings.accounts };
+  const legacyDay = Object.hasOwn(accounts, account) ? accounts[account] : undefined;
+  for (const time of resetTimes) {
+    // The old account-only key always used midnight.
+    const key = time === "00:00" ? account : `${account}/${time}`;
+    // Keep the saved spending when the old window overlaps the new one.
+    const previous = Object.hasOwn(accounts, key) ? accounts[key] :
+      legacyDay && now < legacyDay.endsAt ? legacyDay : undefined;
+    const plan = planCodexQuota(snapshot, previous, now, time);
+    if (!plan) continue;
+    accounts[key] = plan.day;
+    views.set(time, plan.view);
+  }
+  if (!isDeepStrictEqual(settings.accounts, accounts)) {
+    const next = { ...settings, accounts };
     try {
       writeJson(quotaPlanFile(), next);
       savedQuotaPlan = next;
@@ -9429,7 +9461,7 @@ function updateQuotaPlan(snapshot: Awaited<ReturnType<typeof readCodexLimits>>, 
       return;
     }
   }
-  publishQuotaPlan(plan.view);
+  publishQuotaPlan(status, views);
 }
 const quotaInterruption = new Error("Codex quota exhausted");
 
@@ -9930,7 +9962,7 @@ else {
     catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") console.warn("Could not read the Codex quota state.", error);
     }
-    if (quotaPlanSettings().enabled) quotaPlanView = { enabled: true, reason: "waiting" };
+    if (quotaPlanSettings().enabled) quotaPlanStatus = { enabled: true, reason: "waiting" };
     const option = process.argv.indexOf("--project");
     let windowsReady: Promise<unknown> | undefined;
     if (!handoff && option !== -1 && process.argv[option + 1]) {
