@@ -64,7 +64,7 @@ import { usageKey } from "../cli/token-usage.ts";
 import type { CliReply } from "./cli.ts";
 import { executionModels } from "./codex-models.ts";
 import type { ArchiveLink, BoardSettings, BoardTag, ReviewMode, ReviewSkillAttempt, RunActivity, Task } from "../cli/model.ts";
-import { boardReviewMode, taskReviewMode, taskReviewModeVersion, codexThreadPattern, defaultBoardAgents, defaultCodexDailyResetTime, maxAttachmentBytes, reviewsAcceptanceRepair, reviewVerifier, taskIdPattern, TaskboardError, usesIndependentReviewer } from "../cli/model.ts";
+import { boardReviewMode, taskReviewMode, taskReviewModeVersion, codexThreadPattern, defaultBoardAgents, defaultCodexDailyResetTime, kimiSessionPattern, maxAttachmentBytes, reviewsAcceptanceRepair, reviewVerifier, taskIdPattern, TaskboardError, usesIndependentReviewer } from "../cli/model.ts";
 import { managerGoalBinding, managerGoalState } from "../cli/manager-goal.ts";
 import { directory as storageDirectory, locateBoard, onBoard, readBoardSettings, readDraftReplayInput, readJson, withProjectRulesLock, writeJson } from "../cli/storage.ts";
 import { appendBoardProjectRule, boardProjectRuleRequestApplied, migrateBoardProjectRules, projectRuleBlockFromMessage,
@@ -73,6 +73,9 @@ import { applyDesktopAcceptance } from "../cli/acceptance.ts";
 import { missingCodexThread, preflightTimeoutCode, startCodexRun, writeProbeTimeoutCode } from "./codex-run.ts";
 import { recoverExecutorTempsOnStartup } from "./executor-temp.ts";
 import type { ExecutorTask } from "./codex-run.ts";
+import { configuredKimi, kimiStatus, setKimiExecutable } from "./kimi.ts";
+import type { KimiClient } from "./kimi.ts";
+import { startKimiRun } from "./kimi-run.ts";
 import { runLog } from "./run-activity.ts";
 import { hasRunImage, imageViewPath, runImagePaths, readReviewerImage, readRunImage, readViewedImage } from "./run-images.ts";
 import { projectIdentity, projectLabels, projectPath, savedWindows } from "./project-tabs.ts";
@@ -8560,6 +8563,13 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       return cliFailure("INVALID_TRANSITION", "Only a ready or in-progress task can be started.");
     }
     const role = current.data.mergeRepair || (resolveConflicts && current.data.status === "review") ? "reviewer" : "executor";
+    const roleProvider = (role === "reviewer" ? boardSettings.reviewer?.provider : boardSettings.executor?.provider) ?? "codex";
+    // Kimi is currently supported for the executor role only; reviewer and
+    // manager chats keep running on Codex.
+    const kimiLaunch = roleProvider === "kimi";
+    if (role === "reviewer" && kimiLaunch) {
+      return cliFailure("PROVIDER_UNSUPPORTED", "Kimi is available for the executor role only. Change the reviewer provider in the board settings.");
+    }
     if (manual === "manager" && current.data.status === "blocked" && !current.data.blocked?.retryExecutor) {
       return cliFailure("INVALID_TRANSITION", current.data.blocked?.condition ?? "This task does not allow an executor retry.");
     }
@@ -8638,7 +8648,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
           condition: t("ui.write_probe_retry_condition"), providerDiscovery: writeProbeRetry.providerDiscovery,
         });
       }
-      if (confirmPreviousTurn) {
+      if (confirmPreviousTurn && !(kimiLaunch || kimiSessionPattern.test(pending.turnRequest?.threadId ?? ""))) {
         let reference = pending.turnRequest;
         const resumeAfterPlan = Boolean(pending.recoveryPlan || legacyRecoveryPlanRefusal(pending));
         if (!beginTurnRecovery(project, releaseSlot.id, task, reference, Boolean(manual))) {
@@ -8690,26 +8700,43 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         publishRunActivity(project, id, [{ id: "discussion-launch-error", type: "error", title: "", text: message + "\n" + failure, status: "failed" }]);
       }
     };
-    let client = await configuredCodex(app.getPath("userData"));
-    if (!client) {
-      const reason = t("ui.choose_the_codex_executable_in_settings_06a08a7e");
-      if (prepared || recoveringThreadId || restart || earlyLaunch || manualRetry || returnTask) throw new Error(reason);
-      await failDiscussionStart("CODEX_UNAVAILABLE", reason);
-      return cliFailure("CODEX_UNAVAILABLE", reason);
+    let client: Awaited<ReturnType<typeof configuredCodex>> | undefined;
+    let kimiClient: KimiClient | undefined;
+    if (kimiLaunch) {
+      kimiClient = await configuredKimi(app.getPath("userData"));
+      if (!kimiClient) {
+        const reason = "Choose the Kimi executable in AI Taskboard settings.";
+        if (prepared || recoveringThreadId || restart || earlyLaunch || manualRetry || returnTask) throw new Error(reason);
+        await failDiscussionStart("KIMI_UNAVAILABLE", reason);
+        return cliFailure("KIMI_UNAVAILABLE", reason);
+      }
+    } else {
+      client = await configuredCodex(app.getPath("userData"));
+      if (!client) {
+        const reason = t("ui.choose_the_codex_executable_in_settings_06a08a7e");
+        if (prepared || recoveringThreadId || restart || earlyLaunch || manualRetry || returnTask) throw new Error(reason);
+        await failDiscussionStart("CODEX_UNAVAILABLE", reason);
+        return cliFailure("CODEX_UNAVAILABLE", reason);
+      }
     }
-    if (writeProbeRetry) client = { ...client, windowsSandbox: writeProbeRetry.windowsSandbox };
+    if (writeProbeRetry && client) client = { ...client, windowsSandbox: writeProbeRetry.windowsSandbox };
     if (newThread === "manager" && previousThread) {
       let safeToReplace = false;
-      try {
-        const turn = await readLastTaskTurn(app.getPath("userData"), project, previousThread, signal);
-        // A fresh App Server can label an unfinished turn from another process as interrupted.
-        safeToReplace = Boolean(turn && Number.isFinite(turn.completedAt) &&
-          ["completed", "interrupted", "failed"].includes(turn.status));
-      } catch (error) {
-        if (!missingCodexThread((error as Error).message, previousThread)) {
-          return cliFailure("CODEX_THREAD_STATUS_UNAVAILABLE", (error as Error).message);
-        }
+      if (kimiSessionPattern.test(previousThread)) {
+        // A saved Kimi session cannot be inspected through the Codex history read.
         safeToReplace = true;
+      } else {
+        try {
+          const turn = await readLastTaskTurn(app.getPath("userData"), project, previousThread, signal);
+          // A fresh App Server can label an unfinished turn from another process as interrupted.
+          safeToReplace = Boolean(turn && Number.isFinite(turn.completedAt) &&
+            ["completed", "interrupted", "failed"].includes(turn.status));
+        } catch (error) {
+          if (!missingCodexThread((error as Error).message, previousThread)) {
+            return cliFailure("CODEX_THREAD_STATUS_UNAVAILABLE", (error as Error).message);
+          }
+          safeToReplace = true;
+        }
       }
       if (!safeToReplace) {
         return cliFailure("CODEX_TURN_UNFINISHED", t("ui.the_last_turn_in_the_previous_chat_has_no_record_76facfac"));
@@ -8755,7 +8782,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         ...(autoMode ? { autoMode: true, autoQueueRevision } :
           returnTask && autoQueueRevision !== undefined ? { autoQueueRevision } : {}),
         ...(resolveConflicts ? { resolveConflicts } : {}),
-        ...(process.platform === "win32" && client.windowsSandbox === "elevated" ? { isolatedWorktree: true } : {}) });
+        ...(process.platform === "win32" && client?.windowsSandbox === "elevated" ? { isolatedWorktree: true } : {}) });
     if (!started.ok) {
       if (queued && ["BOARD_BUSY", "REVISION_CONFLICT", "INVALID_TRANSITION", "CHAT_BUSY", "LAUNCH_IN_PROGRESS",
         "PROJECT_CLOSING", "AUTO_MODE_DISABLED", "AUTO_QUEUE_PAUSED", "AUTO_QUEUE_CHANGED"].includes(started.error.code)) return started;
@@ -8798,7 +8825,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     const slotId = releaseSlot.id;
     const recoveringWriteProbeTurn = Boolean(writeProbeRetry && recoveringThreadId);
     const recoveringReviewReturn = Boolean(returnTask && recovery && recoveringThreadId);
-    if (role === "executor" && slotId) {
+    if (role === "executor" && slotId && client) {
       probeLaunch = { task: linked, slotId, cwd, fullAccess: task.fullAccess, windowsSandbox: client.windowsSandbox };
     }
     if (writeProbeRetry) {
@@ -8811,24 +8838,25 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         throw Object.assign(new Error(t("ui.write_probe_retry_access_changed")), { code: "CODEX_WRITE_PROBE_ACCESS_REVOKED" });
       }
     }
-    const run = await releaseSlot.run(() => startCodexRun(client, project, cwd, task, (item, currentTurn = true) => {
+    const trackRunActivity = (item: RunActivity, currentTurn = true) => {
       // An action already present at the steering boundary belongs to the earlier work.
       if (currentTurn && steeredReply && (!activity.has(item.id) || steeredReply.activity.has(item.id))) {
         steeredReply.activity.set(item.id, item);
       }
       activity.set(item.id, item);
       updateTimer ??= setTimeout(publish, 80);
-    }, usageWriter(project, report => saveTaskTokenUsage(project, id, role, report)), signal, async (codexThreadId, created) => {
-      runThreadId = codexThreadId;
-      if (!queued && linked.codexThreadId === codexThreadId) {
+    };
+    const linkRunThread = async (startedThreadId: string, created: boolean) => {
+      runThreadId = startedThreadId;
+      if (!queued && linked.codexThreadId === startedThreadId) {
         rememberExecutor(project, linked, cwd, continuation, undefined, automaticContinuation);
         return;
       }
       const previousCodexThreadId = linked.codexThreadId;
-      const replacing = Boolean(previousCodexThreadId && previousCodexThreadId !== codexThreadId);
-      // Preserve edits made while Codex was starting and link the chat before it can run.
+      const replacing = Boolean(previousCodexThreadId && previousCodexThreadId !== startedThreadId);
+      // Preserve edits made while the provider was starting and link the chat before it can run.
       const saved = await callCli<LaunchState>(project, ["update", id, "--compact"], {
-        codexThreadId, actor: replacing ? "user" : "agent", launchDetails: true,
+        codexThreadId: startedThreadId, actor: replacing ? "user" : "agent", launchDetails: true,
         ...(queued ? { queuedExecutor: true, revision: linked.revision, preserveStatus: true } : {}),
         ...(replacing ? { previousCodexThreadId,
           note: (threadChoice ? t("ui.continued_in_a_new_chat_previous_chat_6e40fb2d") :
@@ -8842,9 +8870,17 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       linked = saved.data;
       if (probeLaunch) probeLaunch.task = linked;
       currentRevisionAfterStart = linked.revision;
-      if (created) rememberTaskCodexThread(project, id, codexThreadId);
+      // Codex service threads are archived through the Codex App Server; Kimi
+      // sessions have no archival queue.
+      if (created && client) rememberTaskCodexThread(project, id, startedThreadId);
       rememberExecutor(project, linked, cwd, continuation, undefined, automaticContinuation);
       if (!queued) return;
+      if (kimiClient) {
+        // Kimi cannot confirm a queued turn through the Codex history: bind the
+        // thread to the queue entry and let this launch start a fresh turn.
+        prepareQueuedTurn(project, linked, startedThreadId);
+        return;
+      }
       if (terminalRestart?.resumeAfterPlan) {
         // The writer has now checked the latest turn again. Only this slot can replace the checkpoint.
         if (!settleCrashedExecutorTurn(project, releaseSlot.id, terminalRestart.task, terminalRestart.reference)) {
@@ -8853,9 +8889,9 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         confirmPreviousTurn = false;
         recovery = undefined;
       }
-      const pending = prepareQueuedTurn(project, linked, codexThreadId);
+      const pending = prepareQueuedTurn(project, linked, startedThreadId);
       if (!pending) throw Object.assign(new Error("The queued start is no longer pending."), { code: "INVALID_TRANSITION" });
-      if (pending.threadId !== codexThreadId) {
+      if (pending.threadId !== startedThreadId) {
         throw Object.assign(new Error("The queued start belongs to another Codex thread."), { code: "CODEX_START_UNCONFIRMED" });
       }
       confirmPreviousTurn ||= pending.requireTerminal === true;
@@ -8870,7 +8906,11 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
           }
         } : undefined,
       };
-    }, desktopProfile, recoveringThreadId,
+    };
+    const run = kimiClient
+      ? await releaseSlot.run(() => startKimiRun(kimiClient!, project, cwd, task, trackRunActivity, signal, linkRunThread))
+      : await releaseSlot.run(() => startCodexRun(client!, project, cwd, task, trackRunActivity,
+        usageWriter(project, report => saveTaskTokenUsage(project, id, role, report)), signal, linkRunThread, desktopProfile, recoveringThreadId,
     Boolean(unsentThreadId || returnTask || restart || earlyThreadId || continuation.afterMalformedMessage || retrySavedChat), clientId => {
       const reply = pendingReplies.get(clientId);
       if (!reply) return;
@@ -9665,6 +9705,25 @@ ipcMain.handle("codex:windowsSandbox", (event, mode: unknown) => {
   const profile = app.getPath("userData");
   setCodexWindowsSandbox(profile, mode);
   return codexStatus(profile);
+});
+ipcMain.handle("kimi:status", event => {
+  stateOf(event);
+  return kimiStatus(app.getPath("userData"));
+});
+ipcMain.handle("kimi:choose", async event => {
+  const state = stateOf(event);
+  const choice = await dialog.showOpenDialog(state.window, {
+    title: t("ui.choose_the_kimi_executable_6d9b2a14"),
+    properties: ["openFile"],
+    ...(process.platform === "win32" ? { filters: [{ name: "Kimi", extensions: ["exe", "cmd", "bat"] }] } : {}),
+  });
+  if (!choice.canceled && choice.filePaths[0]) setKimiExecutable(app.getPath("userData"), choice.filePaths[0]);
+  return kimiStatus(app.getPath("userData"));
+});
+ipcMain.handle("kimi:auto", event => {
+  stateOf(event);
+  setKimiExecutable(app.getPath("userData"));
+  return kimiStatus(app.getPath("userData"));
 });
 app.setName(desktopAppName);
 

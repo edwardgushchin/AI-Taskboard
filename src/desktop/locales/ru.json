@@ -1669,5 +1669,15 @@
   "work.review-note": "Заметка ревьюера",
   "work.request-changes": "Возврат на доработку",
   "work.load_older_reviews": "Загрузить предыдущие попытки ревью",
-  "work.owner": "Владелец"
+  "work.owner": "Владелец",
+  "ui.kimi_model_provider_87a1c9d2": "Провайдер модели Kimi",
+  "ui.checking_kimi_5b2f7a11": "Проверяем Kimi…",
+  "ui.kimi_cli_was_not_found_9c3d5e19": "Kimi CLI не найден. Установите Kimi Code CLI или выберите его исполняемый файл.",
+  "ui.kimi_executable_found_3e8a1b07": "Исполняемый файл Kimi найден",
+  "ui.could_not_check_kimi_71c4e9f2": "Не удалось проверить Kimi",
+  "ui.choose_the_kimi_executable_6d9b2a14": "Выберите исполняемый файл Kimi",
+  "ui.kimi_model_alias_4f2c8d25": "Алиас модели, например kimi-for-coding",
+  "ui.enter_a_kimi_model_alias_4f2c8d25": "Укажите алиас модели Kimi",
+  "ui.sign_in_to_kimi_code_with_kimi_login_in_a__2a7e5c13": "Войдите в Kimi Code командой `kimi login` в терминале; AI Taskboard использует этот вход.",
+  "ui.kimi_runs_without_a_provider_sandbox_9e5b1c77": "Kimi выполняет задачи без песочницы провайдера; включайте полный доступ только доверенным карточкам."
 }

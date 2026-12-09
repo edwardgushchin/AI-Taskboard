@@ -104,6 +104,13 @@ async function withServer<T>(
     maintenance?: boolean;
   } = {},
 ): Promise<T> {
+  // Kimi is currently wired for the executor role only; manager, reviewer and
+  // maintenance chats still run on the Codex App Server.
+  const boardProvider = readBoardSettings(locateBoard(cwd)).manager?.provider ?? "codex";
+  if (boardProvider === "kimi") {
+    throw new TaskboardError("PROVIDER_UNSUPPORTED",
+      "Kimi supports the executor role only in this version. Switch the manager provider to Codex in the board settings.");
+  }
   const client = await configuredCodex(profile);
   if (!client) throw new Error("Choose the Codex executable in AI Taskboard settings.");
   signal?.throwIfAborted();

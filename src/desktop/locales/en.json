@@ -1653,5 +1653,15 @@
   "work.review-note": "Review note",
   "work.request-changes": "Changes requested",
   "work.load_older_reviews": "Load older reviews",
-  "work.owner": "Owner"
+  "work.owner": "Owner",
+  "ui.kimi_model_provider_87a1c9d2": "Kimi model provider",
+  "ui.checking_kimi_5b2f7a11": "Checking Kimi…",
+  "ui.kimi_cli_was_not_found_9c3d5e19": "Kimi CLI was not found. Install Kimi Code CLI or choose its executable.",
+  "ui.kimi_executable_found_3e8a1b07": "Kimi executable found",
+  "ui.could_not_check_kimi_71c4e9f2": "Could not check Kimi",
+  "ui.choose_the_kimi_executable_6d9b2a14": "Choose the Kimi executable",
+  "ui.kimi_model_alias_4f2c8d25": "Model alias, for example kimi-for-coding",
+  "ui.enter_a_kimi_model_alias_4f2c8d25": "Enter a Kimi model alias",
+  "ui.sign_in_to_kimi_code_with_kimi_login_in_a__2a7e5c13": "Sign in to Kimi Code with `kimi login` in a terminal; AI Taskboard uses that login.",
+  "ui.kimi_runs_without_a_provider_sandbox_9e5b1c77": "Kimi runs tasks without a provider sandbox; grant full access only to trusted cards."
 }

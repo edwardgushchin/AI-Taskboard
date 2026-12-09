@@ -11,6 +11,22 @@ const tagColors = Object.values(legacyTagColors);
 export const hexTagColor = /^#[0-9a-fA-F]{6}$/;
 export const maxAttachmentBytes = 64 * 1024 * 1024;
 export const codexThreadPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+// Kimi Code sessions use ULIDs (Crockford base32, 26 chars).
+export const kimiSessionPattern = /^[0-9][0-9A-HJ-NP-TV-Z]{25}$/;
+// A card thread reference accepts either provider's identifier.
+export const agentThreadPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$|^[0-9][0-9A-HJ-NP-TV-Z]{25}$/i;
+
+export const agentProviders = ["codex", "kimi"] as const;
+export type AgentProvider = typeof agentProviders[number];
+
+export function isAgentProvider(value: unknown): value is AgentProvider {
+  return value === "codex" || value === "kimi";
+}
+
+export function threadAgentProvider(threadId: string | undefined): AgentProvider | undefined {
+  if (threadId === undefined) return undefined;
+  return kimiSessionPattern.test(threadId) ? "kimi" : codexThreadPattern.test(threadId) ? "codex" : undefined;
+}
 export const imageAttachmentPattern = /\.(png|jpe?g|webp|gif)$/i;
 
 export type TaskState = typeof taskStates[number] | `manual:${string}`;
@@ -101,7 +117,7 @@ export function validAgentLimitOverrides(value: unknown): value is Partial<Agent
       typeof limit === "number" && Number.isSafeInteger(limit) && limit >= 0);
 }
 
-export type BoardAgentSettings = ChatSettings & { provider?: "codex" };
+export type BoardAgentSettings = ChatSettings & { provider?: AgentProvider };
 export const reviewModes = ["human", "manager", "reviewer", "reviewer-human"] as const;
 export type ReviewMode = typeof reviewModes[number];
 
@@ -333,7 +349,7 @@ export interface Task {
   nextStep: string;
   dependencies?: string[];
   milestone?: GitHubMilestone;
-  execution?: { model: string; effort?: string };
+  execution?: { model: string; effort?: string; provider?: AgentProvider };
   toolGrants?: { server: string; tool: string }[];
   workingDirectory?: string;
   schedule?: TaskSchedule;

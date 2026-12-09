@@ -10,7 +10,7 @@ import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path
 import { DatabaseSync } from "node:sqlite";
 import { discoverRepository, excludeBoard, git } from "./git.ts";
 import type { Repository } from "./git.ts";
-import { boardAgentRoles, codexThreadPattern, defaultBoardAgents, defaultCodexDailyResetTime, githubRepositoryPattern, hexTagColor, legacyTagColors, reasoningEffortPattern, registerTags, reviewModes, scheduleTimePattern, tagKey, TaskboardError, taskIdPattern, taskStates, validAgentLimitOverrides, validDueDate, validScheduleDate } from "./model.ts";
+import { boardAgentRoles, codexThreadPattern, defaultBoardAgents, defaultCodexDailyResetTime, githubRepositoryPattern, hexTagColor, isAgentProvider, legacyTagColors, reasoningEffortPattern, registerTags, reviewModes, scheduleTimePattern, tagKey, TaskboardError, taskIdPattern, taskStates, validAgentLimitOverrides, validDueDate, validScheduleDate } from "./model.ts";
 import type { BoardIndex, Task } from "./model.ts";
 import { parseMeasurementOrder, parseUsageReport, taskUsageByModel, tokenFields, totalTokenUsage } from "./token-usage.ts";
 import type { ModelTokenUsage } from "./token-usage.ts";
@@ -287,7 +287,7 @@ function isTagList(value: unknown): value is string[] {
 }
 
 function validRoleSettings(value: unknown): boolean {
-  return value == null || (isRecord(value) && (value.provider === undefined || value.provider === "codex") &&
+  return value == null || (isRecord(value) && (value.provider === undefined || isAgentProvider(value.provider)) &&
     typeof value.model === "string" && Boolean(value.model.trim()) &&
     typeof value.effort === "string" && reasoningEffortPattern.test(value.effort));
 }
@@ -414,7 +414,8 @@ export function validateCard(value: unknown, id: string): Task {
       (value.execution !== undefined && (!isRecord(value.execution) ||
         typeof value.execution.model !== "string" || !value.execution.model.trim() ||
         (value.execution.effort !== undefined &&
-          (typeof value.execution.effort !== "string" || !reasoningEffortPattern.test(value.execution.effort))))) ||
+          (typeof value.execution.effort !== "string" || !reasoningEffortPattern.test(value.execution.effort))) ||
+        (value.execution.provider !== undefined && !isAgentProvider(value.execution.provider)))) ||
       (value.awaitingAnswer !== undefined && typeof value.awaitingAnswer !== "boolean") ||
       (value.awaitingOwnerAnswer !== undefined && typeof value.awaitingOwnerAnswer !== "boolean") ||
       (value.teamMailNotifiedThrough !== undefined && (!isRecord(value.teamMailNotifiedThrough) ||

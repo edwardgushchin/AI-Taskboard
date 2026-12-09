@@ -4,7 +4,7 @@ import {
   member, nextScheduledRun, number, object, priorities, reasoningEffortPattern, record, requireRevision, requireState, scheduleTimePattern, strings, taskIdPattern,
   TaskboardError, text, validScheduleDate, validDueDate,
 } from "./model.ts";
-import { codexThreadPattern } from "./model.ts";
+import { agentProviders, agentThreadPattern, codexThreadPattern } from "./model.ts";
 import type { Actor, Task, TaskScheduleRule, TaskState } from "./model.ts";
 import { taskWorkingDirectory } from "./storage.ts";
 import { taskQuestionAudience } from "./task-messages.ts";
@@ -95,7 +95,9 @@ function fields(task: Task, input: Record<string, unknown>): Task {
       if (effort && !reasoningEffortPattern.test(effort)) {
         throw new TaskboardError("INVALID_INPUT", "Invalid reasoning effort.");
       }
-      updated.execution = { model, effort };
+      const provider = execution.provider === undefined ? undefined :
+        member(execution.provider, agentProviders, "execution provider");
+      updated.execution = provider ? { model, effort, provider } : { model, effort };
     }
   }
   if (input.workingDirectory !== undefined) {
@@ -171,7 +173,7 @@ export function parseRunEntries(value: unknown) {
     }
     for (const key of ["threadId", "stageSessionId"]) {
       const id = item[key];
-      if (id !== undefined && (typeof id !== "string" || !codexThreadPattern.test(id))) {
+      if (id !== undefined && (typeof id !== "string" || !agentThreadPattern.test(id))) {
         throw new TaskboardError("INVALID_INPUT", "Expected a valid run item " + key + ".");
       }
     }
@@ -222,8 +224,8 @@ export function recordRunLog(task: Task, input: Record<string, unknown>): Task {
   const event = updated.history.at(-1)!;
   event.run = parseRunEntries(input.entries);
   if (runThreadId !== undefined) {
-    if (typeof runThreadId !== "string" || !codexThreadPattern.test(runThreadId)) {
-      throw new TaskboardError("INVALID_INPUT", "Expected a valid Codex thread ID for the run log.");
+    if (typeof runThreadId !== "string" || !agentThreadPattern.test(runThreadId)) {
+      throw new TaskboardError("INVALID_INPUT", "Expected a valid agent thread ID for the run log.");
     }
     event.runThreadId = runThreadId;
   }
@@ -370,8 +372,8 @@ export function changeTask(task: Task, action: string, input: Record<string, unk
       if (input.codexThreadId !== undefined) {
         const id = text(input.codexThreadId, "codexThreadId", true);
         const replacing = input.actor === "user" && input.previousCodexThreadId === task.codexThreadId;
-        if (!codexThreadPattern.test(id) || (task.codexThreadId && task.codexThreadId !== id && !replacing)) {
-          throw new TaskboardError("INVALID_INPUT", "Expected a valid Codex thread ID for this task.");
+        if (!agentThreadPattern.test(id) || (task.codexThreadId && task.codexThreadId !== id && !replacing)) {
+          throw new TaskboardError("INVALID_INPUT", "Expected a valid agent thread ID for this task.");
         }
         updated.codexThreadId = id;
       }

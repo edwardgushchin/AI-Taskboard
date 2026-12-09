@@ -5876,6 +5876,46 @@ function codexSettings() {
   void update(api.codexStatus);
 }
 
+function kimiSettings() {
+  const section = element("section", undefined, "provider-panel");
+  section.append(element("h3", () => t("ui.kimi_model_provider_87a1c9d2")));
+  const status = element("p", () => t("ui.checking_kimi_5b2f7a11"), "muted");
+  status.setAttribute("role", "status");
+  const details = element("p", undefined, "muted");
+  const actions = element("div", undefined, "sheet-actions");
+  const choose = button(() => t("ui.choose_executable_f8497481"), () => update(api.chooseKimi));
+  const auto = button(() => t("ui.detect_automatically_5e0e5b8a"), () => update(api.autoDetectKimi));
+  const refresh = button(() => t("ui.refresh_status_33d6f5e4"), () => update(api.kimiStatus));
+  actions.append(choose, auto, refresh);
+  const signIn = element("p", () => t("ui.sign_in_to_kimi_code_with_kimi_login_in_a__2a7e5c13"), "muted");
+  section.append(status, details, actions, signIn);
+  body.append(section);
+
+  async function update(load) {
+    for (const item of actions.children) item.disabled = true;
+    bindLocalized(status, "textContent", () => t("ui.checking_kimi_5b2f7a11"));
+    try {
+      const result = await load();
+      const messages = {
+        unavailable: t("ui.kimi_cli_was_not_found_9c3d5e19"),
+        ready: t("ui.kimi_executable_found_3e8a1b07"),
+        error: t("ui.could_not_check_kimi_71c4e9f2"),
+      };
+      status.textContent = messages[result.state] || messages.error;
+      details.textContent = [result.clientPath ?? result.selectedPath, result.clientVersion ? "Kimi " + result.clientVersion : "",
+        result.error].filter(Boolean).join(" · ");
+      auto.hidden = !result.selectedPath;
+    } catch (error) {
+      bindLocalized(status, "textContent", () => t("ui.could_not_check_kimi_71c4e9f2"));
+      details.textContent = error.message;
+    } finally {
+      for (const item of actions.children) item.disabled = false;
+    }
+  }
+
+  void update(api.kimiStatus);
+}
+
 function tagColorInput(value, label) {
   const control = element("span", undefined, "tag-color-input");
   const picker = element("input");
@@ -6408,6 +6448,7 @@ function settings() {
   appearanceSettings();
   body.append(button(() => t("backup.title"), backupSettings));
   codexSettings();
+  kimiSettings();
   if (frame.board) body.append(button(() => t("experts.title"), () => expertSettings()));
 }
 
@@ -6639,13 +6680,16 @@ function boardSettings() {
     const effort = current[role]?.effort ?? "";
     return [
       { name: role + "Provider", label: () => (t("ui.provider_b1139466")), value: current[role]?.provider ?? "codex",
-        options: [["codex", "Codex"]] },
+        options: role === "executor" ? [["codex", "Codex"], ["kimi", "Kimi"]] : [["codex", "Codex"]] },
       { name: role + "Model", label: () => (t("ui.model_a909c227")), value: model,
         options: model ? [[model, model]] : [["", defaultModel]] },
       { name: role + "Effort", label: () => (t("ui.reasoning_effort_f0ee1b26")), value: effort,
         options: [[effort, effort ? reasoningName(effort) : defaultModel]] },
     ];
   });
+  // Kimi runs take a model alias instead of a Codex catalog entry; the input
+  // swaps in for the catalog select while the executor provider is Kimi.
+  const kimiModelInputs = {};
   let models = [];
   const editor = form("board-settings", () => (t("ui.board_settings_780b5083") + " · " + projectName()), [
     { name: "name", label: () => (t("ui.board_name_blank_uses_folder_name_1c570f41")), value: current.name },
@@ -6689,10 +6733,15 @@ function boardSettings() {
     const taskLimits = {};
     for (const [role, title] of roles) {
       if (role !== "manager" && values[role + "Limit"] !== "") taskLimits[role] = Number(values[role + "Limit"]);
-      const { [role + "Provider"]: provider, [role + "Model"]: model, [role + "Effort"]: effort } = values;
+      const { [role + "Provider"]: provider, [role + "Model"]: modelValue, [role + "Effort"]: effort } = values;
+      const model = provider === "kimi" && kimiModelInputs[role] ? kimiModelInputs[role].value.trim() : modelValue;
       if (provider === (current[role]?.provider ?? "codex") && model === (current[role]?.model ?? "") &&
           effort === (current[role]?.effort ?? "")) continue;
-      if (model && !models.some(entry => entry.id === model && (entry.effort === effort || entry.efforts.includes(effort)))) {
+      if (provider === "kimi" && !model) {
+        notice(title + " · " + t("ui.enter_a_kimi_model_alias_4f2c8d25"));
+        return;
+      }
+      if (provider !== "kimi" && model && !models.some(entry => entry.id === model && (entry.effort === effort || entry.efforts.includes(effort)))) {
         notice(title + " · " + t("ui.choose_an_available_model_and_reasoning_effort_a7381192"));
         return;
       }
@@ -6759,6 +6808,38 @@ function boardSettings() {
     };
     model.disabled = effort.disabled = true;
     model.addEventListener("change", () => showEfforts(model.value === savedModel ? savedEffort : ""));
+    if (role === "executor") {
+      const hint = element("small", undefined, "muted");
+      const syncProvider = () => {
+        if (provider.value === "kimi") {
+          if (!kimiModelInputs[role]) {
+            const input = element("input");
+            input.name = role + "Model";
+            input.placeholder = t("ui.kimi_model_alias_4f2c8d25");
+            input.value = savedModel;
+            input.spellcheck = false;
+            model.after(input);
+            kimiModelInputs[role] = input;
+          }
+          model.hidden = true;
+          model.disabled = true;
+          effort.disabled = true;
+          bindLocalized(hint, "textContent", () => t("ui.kimi_runs_without_a_provider_sandbox_9e5b1c77"));
+          model.parentElement.append(hint);
+        } else {
+          model.hidden = false;
+          model.disabled = !models.length && !savedModel;
+          effort.disabled = model.disabled;
+          hint.remove();
+          if (kimiModelInputs[role]) {
+            kimiModelInputs[role].remove();
+            delete kimiModelInputs[role];
+          }
+        }
+      };
+      provider.addEventListener("change", syncProvider);
+      syncProvider();
+    }
     return () => {
       model.replaceChildren(localizedOption(defaultModel, ""), ...models.map(entry => localizedOption(entry.name, entry.id)));
       if (savedModel && !models.some(entry => entry.id === savedModel)) {

@@ -98,4 +98,7 @@ contextBridge.exposeInMainWorld("taskboard", {
   chooseCodex: () => ipcRenderer.invoke("codex:choose"),
   autoDetectCodex: () => ipcRenderer.invoke("codex:auto"),
   setCodexWindowsSandbox: mode => ipcRenderer.invoke("codex:windowsSandbox", mode),
+  kimiStatus: () => ipcRenderer.invoke("kimi:status"),
+  chooseKimi: () => ipcRenderer.invoke("kimi:choose"),
+  autoDetectKimi: () => ipcRenderer.invoke("kimi:auto"),
 });
