@@ -304,9 +304,19 @@ export function changeTask(task: Task, action: string, input: Record<string, unk
       requireState(task, ["review"]);
       return record(task, action, input.actor === "reviewer" ? "reviewer" : boardActor(input, "user"),
         "in_progress", text(input.reason, "reason", true));
-    case "pause":
+    case "pause": {
       requireState(task, ["in_progress"]);
-      return record(task, action, "agent", "ready");
+      if (input.dependencies === undefined) return record(task, action, "agent", "ready");
+      requireRevision(task, input.revision, true);
+      const dependencies = strings(input.dependencies, "dependencies");
+      if (!dependencies.length) {
+        throw new TaskboardError("INVALID_INPUT", "Supply at least one prerequisite task ID.");
+      }
+      const ready = fields({ ...task, status: "ready" }, {
+        dependencies: [...(task.dependencies ?? []), ...dependencies],
+      });
+      return record({ ...ready, status: task.status }, action, "agent", "ready", text(input.reason, "reason", true));
+    }
     case "cancel":
       return record(task, action, boardActor(input, "user"), "cancelled", text(input.reason, "reason", true));
     case "comment":

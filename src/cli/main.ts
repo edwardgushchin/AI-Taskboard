@@ -1532,7 +1532,7 @@ function run(
     forgetExecutor(store.location.root, id);
     return cancelled;
   }
-  if ((command === "update" || command === "unblock") && input.dependencies !== undefined) validateDependencies(store, updated);
+  if (["update", "unblock", "pause"].includes(command) && input.dependencies !== undefined) validateDependencies(store, updated);
   if (command === "update" && input.queuedExecutor !== true && updated.priority !== task.priority && task.status === "in_progress") {
     const project = store.location.root;
     if (task.codexThreadId) {

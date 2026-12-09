@@ -2066,6 +2066,18 @@ test("dependencies prevent worktree creation until every dependency is completed
   assert.equal(started.task.status, "in_progress");
   assert.deepEqual(started.task.execution, { model: "test-model", effort: "high" });
   assert.ok(existsSync(started.worktree));
+
+  const third = cli(root, ["create"], { ...fields, title: "Discovered prerequisite" });
+  const pause = { revision: started.task.revision, reason: "Wait for the new prerequisite" };
+  cli(root, ["pause", task.id], { ...pause, dependencies: [task.id] }, "DEPENDENCY_CYCLE");
+  assert.equal(cli(root, ["show", task.id]).status, "in_progress");
+  const paused = cli(root, ["pause", task.id], { ...pause, dependencies: [first.id, third.id] });
+  assert.equal(paused.status, "ready");
+  assert.equal(paused.blocked, undefined);
+  assert.deepEqual(paused.dependencies, [first.id, second.id, third.id]);
+  assert.deepEqual(blocked(), [third.id]);
+  complete(third.id, "third.txt");
+  assert.equal(cli(root, ["start", task.id]).worktree, started.worktree);
 });
 
 test("cancelled dependencies keep an existing-directory task ready and unavailable, including after archival", t => {
