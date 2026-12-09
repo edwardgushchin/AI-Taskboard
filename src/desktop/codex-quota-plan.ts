@@ -45,14 +45,16 @@ export function planCodexQuota(snapshot: ProviderLimits | undefined, previous: Q
   const endsAt = Math.min(dayWindow.resetsAt, resetsAt);
   const day: QuotaDay = previous && sameWeek &&
       previous.startedAt >= dayWindow.startsAt && previous.startedAt <= observedAt
-    ? { ...previous, endsAt, lowestBalance: Math.min(previous.lowestBalance, remaining) }
+    ? { ...previous, endsAt, allowance: Math.ceil(previous.allowance),
+        lowestBalance: Math.min(previous.lowestBalance, remaining) }
     : { startedAt: observedAt, endsAt, resetsAt, openingBalance: remaining, lowestBalance: remaining,
-        allowance: remaining * (endsAt - observedAt) / (resetsAt - observedAt) };
+        allowance: Math.ceil(remaining * (endsAt - observedAt) / (resetsAt - observedAt)) };
 
   // The account delta already includes all boards and any other Codex clients.
-  const left = Math.max(0, day.allowance - (day.openingBalance - day.lowestBalance));
+  const spent = day.openingBalance - day.lowestBalance;
+  const left = Math.ceil(Math.max(0, Math.min(day.lowestBalance, day.allowance - spent)));
   const view: QuotaPlanView = {
-    enabled: true, reason: left <= 1e-9 ? "exhausted" : undefined,
+    enabled: true, reason: left === 0 ? "exhausted" : undefined,
     allowance: day.allowance, remaining: left, observedAt, nextAt: endsAt,
   };
   return { day, view };

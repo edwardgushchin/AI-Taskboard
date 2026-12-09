@@ -373,12 +373,12 @@ if (typeof document !== "undefined") {
     });
     if (planEnabled && quotaPlan?.enabled) {
       if (quotaPlan.allowance !== undefined) {
-        const points = new Intl.NumberFormat(localization.locale, { maximumFractionDigits: 2 });
+        const points = new Intl.NumberFormat(localization.locale, { maximumFractionDigits: 0 });
         const balance = t("limits.pacing.balance", {
           remaining: points.format(quotaPlan.remaining), allowance: points.format(quotaPlan.allowance),
         });
         const remaining = quotaPlan.allowance > 0 ? 100 * quotaPlan.remaining / quotaPlan.allowance : 0;
-        const percent = new Intl.NumberFormat(localization.locale, { style: "percent" }).format(remaining / 100);
+        const percent = new Intl.NumberFormat(localization.locale, { style: "percent" }).format(Math.ceil(remaining) / 100);
         appendRemainingMeter(plan, remaining, balance, percent);
         if (quotaPlan.reason !== "exhausted") {
           const readout = appendText(plan, "", "limits-budget-remaining");
