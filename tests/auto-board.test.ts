@@ -451,7 +451,7 @@ test("quota pacing pauses new work across boards but allows approved local accep
   assert.deepEqual(second.launches, ["T-0003"]);
 });
 
-test("a budget-deferred native goal wakes with auto mode off and respects an owner pause", () => {
+test("a budget-deferred native goal requires auto mode, available budget and a free context", () => {
   const settings = { autoMode: false, autoQueue: { paused: true } };
   const watch = {
     board: { project: "project", settings },
@@ -477,23 +477,31 @@ test("a budget-deferred native goal wakes with auto mode off and respects an own
     boardThreadPath: () => "binding",
     readBoardThread: () => ({ budgetDeferred: deferred, goal }),
     boardBudgetFailure: () => budgetWaiting ? {} : undefined,
+    iterativeEnabled: () => false,
+    readIterativeGoal: () => undefined,
+    reconcileGoalTurn() {},
     resumeBoardGoal: (_sender: unknown, _board: unknown, objective: string, automatic: string) => {
       assert.equal(automatic, "budget");
       launched.push(objective);
       resumes.set("project", true);
     },
   });
-  resume(watch);
+  resume(watch, false);
   budgetWaiting = false;
+  resume(watch, false);
+  settings.autoMode = true;
+  resume(watch, false);
+  settings.autoQueue.paused = false;
   goal.status = "paused";
-  resume(watch);
-  assert.deepEqual(launched, []);
+  resume(watch, false);
   goal.status = "active";
-  resume(watch);
-  resume(watch);
+  resume(watch, true);
+  assert.deepEqual(launched, []);
+  resume(watch, false);
+  resume(watch, false);
   resumes.clear();
   deferred = false;
-  resume(watch);
+  resume(watch, false);
   assert.deepEqual(launched, ["Plan a release"]);
 });
 

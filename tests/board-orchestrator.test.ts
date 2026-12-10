@@ -504,6 +504,9 @@ function fixture(t: TestContext) {
     folder, project, threadId, dialogueId, binding, chatBinding, idleGoalActions, cliCalls, boardListeners, executorNotifications, managerNotifications,
     reviewing, agentSlots,
     activeOperations: () => operations.size,
+    interruptForBudget() {
+      for (const controller of operations) controller.abort(dailyBudgetInterruption);
+    },
     interruptForRestart() {
       const reason = new DesktopRestartInterruption();
       for (const controller of operations) controller.abort(reason);
@@ -5786,6 +5789,7 @@ test("a connection failure after goal acceptance preserves the request in the ex
 test("a settled manager goal resumes from the restart checkpoint in the same thread", { timeout: 45_000 }, async t => {
   const f = fixture(t);
   assert.equal((await f.cli(["init"])).ok, true);
+  assert.equal((await f.cli(["settings"], { autoMode: true })).ok, true);
   const objective = "Keep the same goal after restart";
   const started = Promise.withResolvers<void>();
   const original = f.run(objective, async (_act, _prompt, _images, _id, _context, _waiting, signal, goal) => {
@@ -5904,7 +5908,7 @@ test("goal actions use the running chat connection and resume requires an existi
   assert.equal(f.idleGoalActions[0]?.kind, "clear");
 });
 
-test("automatic goal recovery consumes only a confirmed close interruption", { timeout: 40_000 }, async t => {
+test("automatic goal recovery consumes only a confirmed close or budget interruption", { timeout: 60_000 }, async t => {
   const f = fixture(t);
   assert.equal((await f.cli(["init"])).ok, true);
   assert.equal((await f.cli(["settings"], { autoMode: false })).ok, true);
@@ -5919,7 +5923,14 @@ test("automatic goal recovery consumes only a confirmed close interruption", { t
     runs.add(resumeRunId);
     assert.deepEqual(saved, expected);
   };
-  for (const status of [undefined, "completed", "interrupted"] as const) {
+  const scenarios = [
+    { budget: false, status: undefined },
+    { budget: false, status: "completed" },
+    { budget: true, status: undefined },
+    { budget: true, status: "interrupted" },
+    { budget: false, status: "interrupted" },
+  ] as const;
+  for (const { budget, status } of scenarios) {
     const connected = Promise.withResolvers<void>();
     const turn = { id: randomUUID(), status };
     const running = f.resume(goal.objective, async (_act, _text, _images, _id, _context, _waiting, signal, session) => {
@@ -5933,9 +5944,14 @@ test("automatic goal recovery consumes only a confirmed close interruption", { t
       return { interrupted: true };
     });
     await Promise.race([connected.promise, running.then(result => assert.fail(JSON.stringify(result)))]);
-    f.interruptForClose();
+    if (budget) f.interruptForBudget();
+    else f.interruptForClose();
     await running;
-    checkAttempt({ ...binding, ...(status === "interrupted" ? { interruptedTurnId: turn.id } : {}) });
+    checkAttempt({
+      ...binding,
+      ...(status === "interrupted" && { interruptedTurnId: turn.id }),
+      ...(status === "interrupted" && budget && { budgetDeferred: true }),
+    });
   }
 
   const interrupted = readJson(f.binding);

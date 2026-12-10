@@ -52,7 +52,7 @@ function prepareBoard(board) {
   const { project, name, objective, goalId, thread, tokens, resetTime, history } = board;
   mkdirSync(project);
   cli(project, "init", { git: true });
-  cli(project, "settings", { name, autoMode: false, codexDailyTokens: 1_000, codexDailyResetTime: resetTime });
+  cli(project, "settings", { name, autoMode: true, codexDailyTokens: 1_000, codexDailyResetTime: resetTime });
   writeFileSync(managerGoalBinding(project), JSON.stringify({
     provider: "codex", id: thread, history: "local", goalId,
     goal: { objective, status: "active" }, budgetDeferred: true,

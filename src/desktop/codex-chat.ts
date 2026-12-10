@@ -1534,7 +1534,10 @@ function reply(profile: string, project: string, prompt: string, images: string[
       if (!activeBudgetTurn) return;
       const id = activeBudgetTurn;
       activeBudgetTurn = undefined;
-      if (session?.onCloseInterrupted && signal?.reason instanceof ProjectClosed) closeInterrupt = id;
+      if (session?.onCloseInterrupted &&
+          (signal?.reason instanceof ProjectClosed || signal?.reason === dailyBudgetInterruption)) {
+        closeInterrupt = id;
+      }
       await turnControl(request, thread.id, id).interrupt();
     };
     setBudgetInterrupt(async () => {
@@ -1858,8 +1861,8 @@ function reply(profile: string, project: string, prompt: string, images: string[
       if (turn) publishControl();
       // Codex can finish a turn and schedule the next one while the goal is still active.
       while (!turn || turn.status === "inProgress" ||
-        (followingGoal && !session?.iterativeGoal && !session?.finishGoalTurn?.() &&
-          turn.status === "completed" && currentGoal?.status === "active" && !stopping)) {
+        (followingGoal && turn.status === "completed" && currentGoal?.status === "active" && !stopping &&
+          !session?.iterativeGoal && !session?.finishGoalTurn?.())) {
         const turnId = turn?.id;
         const reconcile = turnId && !followingGoal && !stopping ? async () => {
           type SavedTurn = NonNullable<TurnNotification["turn"]> & {

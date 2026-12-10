@@ -1191,8 +1191,7 @@ async function confirmProjectClose(state: WindowState | undefined, tabs: Project
   };
   try {
     const active = [...projects].flatMap(project => [...(projectOperations.get(project) ?? [])]);
-    for (const operation of active) operation.controller.abort(new ProjectClosed(t("ui.the_project_was_closed_ef8bc05a")));
-    const settled = Promise.all(active.map(operation => operation.done));
+    const settled = stopProjectOperations(active, new ProjectClosed(t("ui.the_project_was_closed_ef8bc05a")));
     if (settleTimeoutMs === undefined || !active.length) await settled;
     else {
       const deadline = new AbortController();
@@ -4416,7 +4415,7 @@ async function resumeBoardGoal(sender: Electron.WebContents, board: Board, objec
           const error = result.data && "error" in result.data && result.data.error;
           return error ? reject("BOARD_GOAL_FAILED", error) : { ok: true, data: null } as const;
         }
-        if (automatic === "interrupted" && result.error.code === "AUTO_MODE_DISABLED") {
+        if (automatic && result.error.code === "AUTO_MODE_DISABLED") {
           return { ok: true, data: null } as const;
         }
         if (pending.started || !["BOARD_REQUEST_IN_PROGRESS", "BOARD_BUSY", "BOARD_CODEX_BUDGET"].includes(result.error.code)) {
@@ -4489,8 +4488,8 @@ function resumeWaitingBoardGoal(watch: BoardWatch, contextBusy: boolean) {
   const saved = available ? readBoardThread(boardThreadPath(project)) : undefined;
   const tab = [...watch.tabs].find(tab =>
     !tab.window.isDestroyed() && !windowStates.get(tab.window.webContents.id)?.closing);
-  const eligible = tab && saved?.goal?.status === "active" && (settings.autoMode || saved.budgetDeferred) &&
-    !boardBudgetFailure(project, settings) && !(settings.autoMode && iterativeEnabled(settings, readIterativeGoal(project, saved.goalId ?? saved.id)));
+  const eligible = tab && saved?.goal?.status === "active" && settings.autoMode &&
+    !boardBudgetFailure(project, settings) && !iterativeEnabled(settings, readIterativeGoal(project, saved.goalId ?? saved.id));
   if (eligible && !contextBusy && !saved.interruptedTurnId && !saved.budgetDeferred) {
     reconcileGoalTurn(watch, saved);
     return;
@@ -4500,9 +4499,8 @@ function resumeWaitingBoardGoal(watch: BoardWatch, contextBusy: boolean) {
     watch.goalRecovery = undefined;
     broadcastBoardChat(project, "orchestrator-goal", { goalRecoveryWaiting: false });
   }
-  if (eligible) {
-    const automatic = saved.interruptedTurnId ? (settings.autoMode ? "interrupted" : undefined)
-      : saved.budgetDeferred ? "budget" : undefined;
+  if (eligible && !contextBusy) {
+    const automatic = saved.interruptedTurnId ? "interrupted" : saved.budgetDeferred ? "budget" : undefined;
     if (automatic) void resumeBoardGoal(tab.window.webContents, board, saved.goal!.objective, automatic);
   }
 }
@@ -5918,16 +5916,18 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           current.goal?.status !== resume.saved.goal?.status) {
         return cliFailure("INVALID_INPUT", t("ui.there_is_no_saved_goal_67c98597"));
       }
-      if (resume.automatic === "interrupted") {
+      if (resume.automatic) {
         const settings = readBoardSettings(runtimeLocation(board.project));
         if (!settings.autoMode || settings.autoQueue?.paused ||
             iterativeEnabled(settings, readIterativeGoal(board.project, current.goalId ?? current.id))) {
           return cliFailure("AUTO_MODE_DISABLED", "Automatic goal recovery is disabled.");
         }
+        const budget = boardBudgetFailure(project, settings);
+        if (budget) return budget;
       }
       // Local preparation can still fail without contacting the provider. Consume the
       // interruption only when dispatching, so an ambiguous launch cannot be replayed.
-      writeJson(binding, { ...current, interruptedTurnId: undefined, resumeRunId: runId });
+      writeJson(binding, { ...current, budgetDeferred: undefined, interruptedTurnId: undefined, resumeRunId: runId });
       const watch = subscriptions.get(project);
       if (watch && current.interruptedTurnId) {
         watch.dispatchedGoalInterruption = current.interruptedTurnId;
@@ -6185,7 +6185,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         stageReporter: stages,
         goal: goal === true ? requestText : undefined,
         resumeGoal: goal === "resume",
-        resumeExpectedObjective: goal === "resume" && resume?.automatic === "interrupted" ? resume.objective : undefined,
+        resumeExpectedObjective: goal === "resume" && resume?.automatic ? resume.objective : undefined,
         iterativeGoal: Boolean(iteration),
         finishGoalTurn: goal && !iteration
           ? () => {
@@ -6324,16 +6324,19 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         onGoalControl: control => { if (goal) running.goal = control; },
         onCloseInterrupted: goal && !iteration ? turnId => {
           const saved = readBoardThread(binding);
-          if (signal.reason instanceof ProjectClosed && saved && saved.id === threadId && saved.goal?.status === "active" &&
+          const budget = signal.reason === dailyBudgetInterruption;
+          if ((budget || signal.reason instanceof ProjectClosed) && saved?.id === threadId && saved?.goal?.status === "active" &&
               saved.goal.objective === activeGoal?.objective && (saved.goalId ?? saved.id) === goalId &&
               !iterativeEnabled(readBoardSettings(runtimeLocation(project)), readIterativeGoal(project, goalId ?? saved.id))) {
-            writeJson(binding, { ...saved, budgetDeferred: undefined, interruptedTurnId: turnId });
+            writeJson(binding, { ...saved, budgetDeferred: budget || undefined, interruptedTurnId: turnId });
           }
         } : undefined,
         onTurnEnded: () => {
           if (goal) {
             const saved = readBoardThread(binding);
-            if (saved?.budgetDeferred) writeJson(binding, { ...saved, budgetDeferred: undefined, interruptedTurnId: undefined });
+            if (saved?.budgetDeferred && signal.reason !== dailyBudgetInterruption) {
+              writeJson(binding, { ...saved, budgetDeferred: undefined, interruptedTurnId: undefined });
+            }
           }
           endReview();
           saveHistory();
@@ -6608,7 +6611,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     // The RPC rejects with this type before the quota listener can abort the
     // connection. An abort alone leaves the outcome of the resume uncertain.
     const resumeRejectedForQuota = goal === "resume" && !goalSet && error instanceof CodexQuotaExceeded;
-    if (resumeRejectedForQuota && resume?.started && resume.saved.interruptedTurnId) {
+    if (resumeRejectedForQuota && resume?.started && (resume.saved.interruptedTurnId || resume.saved.budgetDeferred)) {
       const binding = boardThreadPath(project);
       const saved = readBoardThread(binding);
       if (binding === resume.binding && saved && saved.id === resume.saved.id &&
@@ -6616,7 +6619,8 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           saved.goal?.status === "active" && saved.goal.objective === resume.saved.goal?.objective &&
           saved.resumeRunId === runId && !saved.interruptedTurnId) {
         // The shared writer stays held until finally releases it.
-        writeJson(binding, { ...saved, interruptedTurnId: resume.saved.interruptedTurnId, resumeRunId: resume.saved.resumeRunId });
+        writeJson(binding, { ...saved, budgetDeferred: resume.saved.budgetDeferred,
+          interruptedTurnId: resume.saved.interruptedTurnId, resumeRunId: resume.saved.resumeRunId });
       }
     }
     if (queued?.recoveryWait && signal.aborted && (restart || projectClosing(project))) {
@@ -6630,11 +6634,6 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       restart.failures.push("Could not save the manager message for reconciliation in " + project + ".");
     }
     if (signal.reason === switchMode) return { ok: true as const, data: { answer: "", changes } };
-    if (goal && !iteration && signal.reason === dailyBudgetInterruption) {
-      const binding = boardThreadPath(project);
-      const saved = readBoardThread(binding);
-      if (saved?.goal?.status === "active") writeJson(binding, { ...saved, budgetDeferred: true });
-    }
     if (signal.reason === dailyBudgetInterruption) {
       if (lane === "chat" && providerTurn && queued && historyMessage && !ownerStopped) {
         const reason = dailyBudgetFailure(operation.commonBudgetPaused).error.message;
@@ -9728,19 +9727,20 @@ ipcMain.handle("kimi:auto", event => {
 });
 app.setName(desktopAppName);
 
-async function shutDownDesktop(restart?: Attempt, quitForRestart = false) {
+async function shutDownDesktop(restart?: Attempt, shellExit = false) {
   const refuse = (message: string) => {
     if (restart) throw new TaskboardError("DESKTOP_RESTART_REFUSED", message);
   };
   if (quitPending || quitting) return refuse("The desktop is already closing.");
   quitPending = true;
-  restartQuiescing = Boolean(restart);
+  restartQuiescing = Boolean(restart) || shellExit;
   const releases: (() => void)[] = [];
   try {
     const closing = [...windowStates.values()].some(state => state.closing);
     if (restart && (closing || restoringSession || applicationUpdates.installing || applicationUpdates.prepared)) {
       return refuse("A window is closing, the session is loading, or an update is being installed.");
     }
+    if (shellExit && (restoringSession || applicationUpdates.installing || applicationUpdates.prepared)) return;
     if (closing || (applicationUpdates.prepared && updateBusy())) {
       if (applicationUpdates.prepared) await applicationUpdates.cancel();
       return;
@@ -9765,9 +9765,9 @@ async function shutDownDesktop(restart?: Attempt, quitForRestart = false) {
     } else {
       const windows = [...windowStates.values()];
       const tabs = windows.flatMap(state => state.tabs);
-      const sessions = quitForRestart ? [{ state: undefined, tabs }] : windows.map(state => ({ state, tabs: state.tabs }));
+      const sessions = shellExit ? [{ state: undefined, tabs }] : windows.map(state => ({ state, tabs: state.tabs }));
       for (const session of sessions) {
-        const release = await confirmProjectClose(session.state, session.tabs, quitForRestart ? 8_000 : undefined);
+        const release = await confirmProjectClose(session.state, session.tabs, shellExit ? 8_000 : undefined);
         if (!release) {
           if (applicationUpdates.prepared) {
             await applicationUpdates.cancel();
@@ -9777,11 +9777,11 @@ async function shutDownDesktop(restart?: Attempt, quitForRestart = false) {
         releases.push(release);
       }
       // Restoring the saved tabs refreshes this derived summary after restart.
-      if (!quitForRestart) await collectClosingProjectUsage(tabs);
+      if (!shellExit) await collectClosingProjectUsage(tabs);
     }
     if (!saveSession()) {
       if (restart) return refuse("Could not save the open desktop session.");
-      if (applicationUpdates.prepared || quitForRestart) {
+      if (applicationUpdates.prepared || shellExit) {
         if (applicationUpdates.prepared) await applicationUpdates.cancel();
         return;
       }
@@ -9790,6 +9790,7 @@ async function shutDownDesktop(restart?: Attempt, quitForRestart = false) {
       await applicationUpdates.discardDownload();
     } catch (error) {
       if (restart) return refuse("Could not clean up the pending update: " + (error as Error).message);
+      if (shellExit) throw error;
       await dialog.showMessageBox({ type: "error", title: "AI Taskboard",
         message: t("updates.cleanup_failed", { reason: String(error) }) });
       return;
@@ -9820,7 +9821,7 @@ async function shutDownDesktop(restart?: Attempt, quitForRestart = false) {
   } finally {
     for (const release of releases) release();
     quitPending = false;
-    if (!quitting && restart) {
+    if (!quitting && (restart || shellExit)) {
       restartQuiescing = false;
       scheduleAgentWork();
     }
@@ -9849,14 +9850,10 @@ else {
       console.error("Could not remove the desktop restart endpoint.", error);
     }
   });
-  let quitForRestart = false;
   app.on("second-instance", (_event, _argv, _cwd, data) => {
     if (quitPending || quitting || restartQuiescing) return;
     if (typeof data === "object" && data !== null && "shutdownForRestart" in data && data.shutdownForRestart === true) {
-      if (!restoringSession && !applicationUpdates.installing) {
-        quitForRestart = true;
-        app.quit();
-      }
+      void shutDownDesktop(undefined, true).catch(console.error);
       return;
     }
 
@@ -10114,9 +10111,7 @@ else {
     if (quitting) return;
     event.preventDefault();
     if (!restartQuiescing) {
-      const legacyRestart = quitForRestart;
-      quitForRestart = false;
-      void shutDownDesktop(undefined, legacyRestart).catch(console.error);
+      void shutDownDesktop().catch(console.error);
     }
   });
   app.on("window-all-closed", () => { if (process.platform !== "darwin") app.quit(); });
