@@ -12,6 +12,7 @@ import { managerGoalBinding } from "../src/cli/manager-goal.ts";
 import { emptyTokenCounts } from "../src/cli/token-usage.ts";
 import { runtimeEntries } from "../src/desktop/board-runtime.ts";
 import { recordCodexDailyUsage } from "../src/desktop/codex-daily-budget.ts";
+import { saveManagerHistory } from "../src/desktop/manager-history.ts";
 import { electronCheck } from "./electron-check.mjs";
 
 const script = fileURLToPath(import.meta.url);
@@ -36,9 +37,12 @@ const read = path => JSON.parse(readFileSync(path, "utf8"));
 const calls = new Map();
 const held = new Map();
 const proofs = [];
+const budgetProbes = new Set();
+const otherBudgetTurn = randomUUID();
 let dialogs = 0;
 let providerReads = 0;
 let allowUnknownRecovery = false;
+let budgetEvidence = "in-progress";
 let holdDuringRecovery = false;
 
 function pass(message) {
@@ -73,6 +77,7 @@ function seed() {
   for (const board of boards) {
     mkdirSync(board.project);
     const budget = board.name === "budget";
+    const budgetRun = budget ? randomUUID() : undefined;
     cli(board.project, "init");
     cli(board.project, "settings", {
       name: board.name, autoMode: board.name !== "disabled", ...(budget && { codexDailyTokens: 10 }),
@@ -81,8 +86,18 @@ function seed() {
       provider: "codex", id: board.thread, history: "local", goalId: board.goalId,
       goal: { objective: board.objective, status: board.name === "manual" ? "paused" : "active" },
       budgetDeferred: budget || undefined,
+      resumeRunId: budgetRun,
     }));
     if (budget) {
+      saveManagerHistory(board.project, Date.now(), budgetRun, {
+        lane: "work",
+        goalId: board.goalId,
+        provider: { threadId: board.thread, turnId: board.turn, clientId: randomUUID() },
+        items: [{
+          id: randomUUID(), threadId: board.thread, providerTurnId: board.turn, type: "agentMessage",
+          phase: "commentary", title: "", text: "Last turn before the old budget pause", status: "completed",
+        }],
+      });
       assert.ok(recordCodexDailyUsage(board.project, "manager", {
         id: randomUUID(), sequence: 1, records: [{
           ...emptyTokenCounts(), threadId: board.thread, turnId: board.turn, model: "fixture",
@@ -132,6 +147,21 @@ globalThis.shellProviderLastTurn = async (_profile, project, thread) => {
     providerReads++;
     if (allowUnknownRecovery) return { id: board.turn, status: "interrupted", completedAt: Date.now() / 1000 };
     return { id: board.turn, status: "inProgress" };
+  }
+  if (!primary && board.name === "budget") {
+    budgetProbes.add(budgetEvidence);
+    switch (budgetEvidence) {
+      case "in-progress":
+        return { id: board.turn, status: "inProgress" };
+      case "different-turn":
+        return { id: otherBudgetTurn, status: "interrupted", completedAt: Date.now() / 1000 };
+      case "no-completion-time":
+        return { id: board.turn, status: "interrupted" };
+      case "confirmed":
+        return { id: board.turn, status: "interrupted", completedAt: Date.now() / 1000 };
+      default:
+        throw new Error("Unexpected budget evidence: " + budgetEvidence);
+    }
   }
 };
 globalThis.shellProviderReply = async (_profile, project, _, _images, _action, _tools, _instructions, signal, session) => {
@@ -279,6 +309,9 @@ async function run() {
       assert.equal(saved(active).interruptedTurnId, active.turn);
       assert.equal(saved(unknown).interruptedTurnId, undefined);
       assert.equal(saved(disabled).interruptedTurnId, disabled.turn);
+      assert.equal(saved(budget).budgetDeferred, true);
+      assert.equal(saved(budget).interruptedTurnId, undefined);
+      assert.equal(saved(budget).budgetCompletedTurnId, undefined);
       pass("Shell exit from the tray aborted three waiting goals across five tabs without confirmation, rewrote the session, and released all writers, operations, watchers and windows.");
     });
     await requestExit();
@@ -311,14 +344,28 @@ async function run() {
     await until("scheduler polls the replenished budget in manual mode", () => budgetWatch.shared !== beforePoll);
     assert.equal(calls.has("budget"), false);
     assert.equal(saved(budget).budgetDeferred, true);
+    assert.equal(budgetProbes.size, 0);
     cli(budget.project, "settings", { autoMode: true });
-    await until("budget replenishment resumes original goal", () => calls.get("budget") === 1);
+    for (const evidence of ["in-progress", "different-turn", "no-completion-time"]) {
+      budgetEvidence = evidence;
+      await until("check budget turn with " + evidence + " evidence", () => {
+        assert.equal(calls.has("budget"), false, "Budget refill launched a turn without confirmation.");
+        return budgetProbes.has(evidence);
+      });
+      assert.equal(saved(budget).budgetDeferred, true);
+      assert.equal(saved(budget).interruptedTurnId, undefined);
+      assert.equal(saved(budget).budgetCompletedTurnId, undefined);
+    }
+    budgetEvidence = "confirmed";
+    await until("confirmation resumes the original budget goal", () => calls.get("budget") === 1);
+    assert.ok(budgetProbes.has("confirmed"));
     await until("recovered goals release their operations", () => globalThis.shellState().operations === 0);
     assert.equal(saved(budget).id, budget.thread);
     assert.equal(saved(budget).budgetDeferred, undefined);
     assert.equal(saved(manual).goal.status, "paused");
     assert.equal(calls.size, 3);
-    pass("The unknown goal recovered only after exact terminal evidence. Refilling the board budget with auto mode off launched zero turns. Enabling auto mode then resumed the goal once in its original chat. Manual pause was preserved.");
+    assert.equal(calls.get("budget"), 1);
+    pass("The legacy budget pause survived shell exit and reopening. Refill with auto mode off launched zero turns. With auto mode on, an in-progress turn, a different completed interruption and a matching interruption without a completion time all launched zero turns. Once the original interruption was confirmed, the goal resumed exactly once in its original chat. Manual pause was preserved.");
     holdDuringRecovery = true;
     await startTurn(state, disabled);
     state.window.close();

@@ -250,11 +250,14 @@ function fixture(t: TestContext) {
     prepare: async () => ({ start: async () => {}, cancel: async () => {} }),
   });
   let quotaPaused = false;
+  let goalRecoveryWork: { runId: string; goalId: string; threadId: string; turnId: string } | undefined;
+  let goalRecoveryTurn: { id: string; status: string; completedAt?: number } | undefined;
   const quotaInterruption = new Error("Fixture quota pause");
   const operations = new Set<AbortController>();
   const createRuntime = () => runInNewContext(handlerSource + "\n({ frame, scheduleAutoReview, boardRequests, boardWorkRequests, backgroundManagerRequests, acceptanceWork, maintenanceWork, managerQuestion, runBoardRequest, scheduleRecurringTasks, resumeWaitingBoardGoal })", {
     MarkdownIt,
-    backgroundGoalWorkTurn: async () => undefined,
+    backgroundGoalWorkTurn: async () => goalRecoveryWork,
+    readLastTaskTurn: async () => goalRecoveryTurn,
     dependsOn, hasUntrackedTurnEffects, ownerDialogueUnblocks, ownerUnblockSteps, readOnlyUnblockTool,
     allowsSavedEdit, ownerManagerEdit, remainingBoardTagEdits, savedEditTool,
     get quotaWait() { return quotaPaused ? {} : undefined; }, quotaPlanView: undefined, quotaPlanPaused: () => false,
@@ -511,6 +514,10 @@ function fixture(t: TestContext) {
     folder, project, threadId, dialogueId, binding, chatBinding, idleGoalActions, cliCalls, boardListeners, executorNotifications, managerNotifications,
     reviewing, agentSlots,
     activeOperations: () => operations.size,
+    setGoalRecovery(work: typeof goalRecoveryWork, turn: typeof goalRecoveryTurn) {
+      goalRecoveryWork = work;
+      goalRecoveryTurn = turn;
+    },
     interruptForBudget() {
       for (const controller of operations) controller.abort(dailyBudgetInterruption);
     },
@@ -5815,6 +5822,11 @@ test("a settled manager goal resumes from the restart checkpoint in the same thr
   assert.equal(checkpoint.goalId, before.goalId);
   assert.deepEqual(checkpoint.goal, { objective, status: "active" });
   assert.equal(checkpoint.budgetDeferred, true);
+  const turnId = randomUUID();
+  f.setGoalRecovery(
+    { runId: randomUUID(), goalId: before.goalId, threadId: before.id, turnId },
+    { id: turnId, status: "completed", completedAt: Date.now() },
+  );
 
   const { data: board } = await f.cli(["list", "--compact"]);
   const resumed = Promise.withResolvers<void>();
@@ -5829,6 +5841,13 @@ test("a settled manager goal resumes from the restart checkpoint in the same thr
     goal!.endTurn();
     return { text: "Continued the saved goal", goalStatus: "active" };
   });
+  watch.resumeDeferredGoal();
+  const confirmationDeadline = Date.now() + 10_000;
+  while (!(readJson(f.binding) as { budgetCompletedTurnId?: string }).budgetCompletedTurnId) {
+    assert.ok(Date.now() < confirmationDeadline, "The previous goal turn must be confirmed before recovery.");
+    await wait(20);
+  }
+  assert.equal(starts, 0);
   watch.resumeDeferredGoal();
   watch.resumeDeferredGoal();
   await resumed.promise;

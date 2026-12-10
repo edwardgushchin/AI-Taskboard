@@ -493,7 +493,7 @@ test("Kimi daily plan exhaustion dispatches the Codex fallback", async () => {
   assert.deepEqual(f.launchRequests, ["T-0001"]);
 });
 
-test("a budget-deferred native goal requires auto mode, available budget and a free context", () => {
+test("a budget-deferred native goal requires confirmation, auto mode, budget and a free context", () => {
   const settings = { autoMode: false, autoQueue: { paused: true } };
   const watch = {
     board: { project: "project", settings },
@@ -504,6 +504,8 @@ test("a budget-deferred native goal requires auto mode, available budget and a f
   const launched: string[] = [];
   let budgetWaiting = true;
   let deferred = true;
+  let completedTurnId: string | undefined;
+  let reconciliations = 0;
   const resume = runInNewContext(stripTypeScriptTypes(code) + "\nresumeWaitingBoardGoal", {
     applicationUpdates: { installing: false },
     quitPending: false,
@@ -517,11 +519,11 @@ test("a budget-deferred native goal requires auto mode, available budget and a f
     boardGoalResumes: resumes,
     boardGoalClears: new Map(),
     boardThreadPath: () => "binding",
-    readBoardThread: () => ({ budgetDeferred: deferred, goal }),
+    readBoardThread: () => ({ budgetDeferred: deferred, budgetCompletedTurnId: completedTurnId, goal }),
     boardBudgetFailure: () => budgetWaiting ? {} : undefined,
     iterativeEnabled: () => false,
     readIterativeGoal: () => undefined,
-    reconcileGoalTurn() {},
+    reconcileGoalTurn() { reconciliations++; },
     resumeBoardGoal: (_sender: unknown, _board: unknown, objective: string, automatic: string) => {
       assert.equal(automatic, "budget");
       launched.push(objective);
@@ -539,10 +541,16 @@ test("a budget-deferred native goal requires auto mode, available budget and a f
   goal.status = "active";
   resume(watch, true);
   assert.deepEqual(launched, []);
+  assert.equal(reconciliations, 0);
+  resume(watch, false);
+  assert.equal(reconciliations, 1);
+  assert.deepEqual(launched, []);
+  completedTurnId = "confirmed-turn";
   resume(watch, false);
   resume(watch, false);
   resumes.clear();
   deferred = false;
+  completedTurnId = undefined;
   resume(watch, false);
   assert.deepEqual(launched, ["Plan a release"]);
 });

@@ -173,7 +173,7 @@ type AutoReviewAttempt = { key: string; targetHead?: string | null; retryAfter?:
 
 interface BoardWatch {
   goalRecovery?: { key: string; controller: AbortController; retryAt: number };
-  dispatchedGoalInterruption?: string;
+  dispatchedGoalTurn?: string;
   unavailable?: boolean;
   maintenanceError?: string;
   managerUsageMtime?: number;
@@ -4173,7 +4173,8 @@ function readBoardThread(path: string) {
   if (!existsSync(path)) return;
   const stored = readJson(path) as { provider?: unknown; id?: unknown; history?: "local";
     goal?: BoardGoal | null; goalId?: string; ownerObjective?: string; ownerIteration?: IterationDirective;
-    dialogueEditFingerprint?: string; goalChangeId?: string; budgetDeferred?: boolean; interruptedTurnId?: string; resumeRunId?: string } | null;
+    dialogueEditFingerprint?: string; goalChangeId?: string; budgetDeferred?: boolean; budgetCompletedTurnId?: string;
+    interruptedTurnId?: string; resumeRunId?: string } | null;
   if (!isAgentProvider(stored?.provider) || typeof stored.id !== "string" || threadAgentProvider(stored.id) !== stored.provider) {
     throw new Error(t("ui.invalid_saved_orchestrator_chat_ea530ebe"));
   }
@@ -4181,6 +4182,8 @@ function readBoardThread(path: string) {
     ownerObjective: stored.ownerObjective, ownerIteration: stored.ownerIteration,
     dialogueEditFingerprint: stored.dialogueEditFingerprint, goalChangeId: stored.goalChangeId,
     budgetDeferred: stored.budgetDeferred === true ? true : undefined, resumeRunId: stored.resumeRunId,
+    budgetCompletedTurnId: stored.budgetDeferred === true && typeof stored.budgetCompletedTurnId === "string"
+      ? stored.budgetCompletedTurnId || undefined : undefined,
     interruptedTurnId: typeof stored.interruptedTurnId === "string" && stored.interruptedTurnId
       ? stored.interruptedTurnId : undefined };
 }
@@ -4219,6 +4222,8 @@ function saveBoardGoal(path: string, goal: BoardGoal | null, required = false,
       writeJson(path, { ...thread, goal: snapshot, ownerObjective: source, ownerIteration: authority,
         dialogueEditFingerprint: fingerprint, goalChangeId: edit?.changeId ?? thread.goalChangeId,
         budgetDeferred: snapshot?.status === "active" ? thread.budgetDeferred : undefined,
+        budgetCompletedTurnId: snapshot?.status === "active" && snapshot.objective === thread.goal?.objective && !edit
+          ? thread.budgetCompletedTurnId : undefined,
         interruptedTurnId: snapshot?.status === "active" && snapshot.objective === thread.goal?.objective && !edit
           ? thread.interruptedTurnId : undefined });
     }
@@ -4423,7 +4428,7 @@ async function resumeBoardGoal(sender: Electron.WebContents, board: Board, objec
     const binding = boardThreadPath(project);
     const saved = readBoardThread(binding);
     if (automatic && (saved?.goal?.status !== "active" ||
-        (automatic === "budget" ? !saved.budgetDeferred : !saved.interruptedTurnId))) {
+        (automatic === "budget" ? !saved.budgetCompletedTurnId : !saved.interruptedTurnId))) {
       return { ok: true, data: null } as const;
     }
     const legacyGoal = saved?.goal === undefined && saved?.history !== "local";
@@ -4485,7 +4490,7 @@ const goalRecoveryRetryMs = 60_000;
 
 function reconcileGoalTurn(watch: BoardWatch, saved: NonNullable<ReturnType<typeof readBoardThread>>) {
   const project = watch.board.project;
-  const key = JSON.stringify([saved.id, saved.goalId, saved.goalChangeId, saved.goal?.objective, saved.resumeRunId]);
+  const key = JSON.stringify([saved.id, saved.goalId, saved.goalChangeId, saved.goal?.objective, saved.resumeRunId, saved.budgetDeferred]);
   const previous = watch.goalRecovery;
   if (previous?.key === key && previous.retryAt > Date.now()) return;
   previous?.controller.abort();
@@ -4495,12 +4500,15 @@ function reconcileGoalTurn(watch: BoardWatch, saved: NonNullable<ReturnType<type
   void (async () => {
     const work = await backgroundGoalWorkTurn(project);
     if (signal.aborted || !work || work.goalId !== (saved.goalId ?? saved.id) || work.threadId !== saved.id ||
-        work.turnId === watch.dispatchedGoalInterruption) return;
+        work.turnId === watch.dispatchedGoalTurn ||
+        (saved.budgetDeferred && saved.resumeRunId && work.runId !== saved.resumeRunId)) return;
     // The dispatch ID can outlive an attempt that never made it into local history.
     // Require the provider's latest turn to match the latest recorded goal work.
     const turn = await readLastTaskTurn(app.getPath("userData"), project, saved.id, signal);
     // A separate App Server can reconstruct a live turn as interrupted with no completion time.
-    if (signal.aborted || turn?.id !== work.turnId || turn.status !== "interrupted" || !Number.isFinite(turn.completedAt)) return;
+    if (signal.aborted || turn?.id !== work.turnId || !Number.isFinite(turn.completedAt)) return;
+    const interrupted = turn.status === "interrupted";
+    if (!interrupted && !(saved.budgetDeferred && turn.status === "completed")) return;
     runtimeTransaction(project, entries => {
       if (quitPending || applicationUpdates.installing || projectClosing(project) || !watch.tabs.size ||
           subscriptions.get(project) !== watch || entries.some(entry => entry.task === "manager:context")) return;
@@ -4508,8 +4516,13 @@ function reconcileGoalTurn(watch: BoardWatch, saved: NonNullable<ReturnType<type
       const current = readBoardThread(binding);
       if (current?.goal?.status !== "active" || current.id !== saved.id || current.goalId !== saved.goalId ||
           current.goalChangeId !== saved.goalChangeId || current.goal.objective !== saved.goal?.objective ||
-          current.resumeRunId !== saved.resumeRunId || current.interruptedTurnId || current.budgetDeferred) return;
-      writeJson(binding, { ...current, interruptedTurnId: turn.id });
+          current.resumeRunId !== saved.resumeRunId || current.budgetDeferred !== saved.budgetDeferred ||
+          current.interruptedTurnId || current.budgetCompletedTurnId) return;
+      writeJson(binding, {
+        ...current,
+        interruptedTurnId: interrupted ? turn.id : undefined,
+        budgetCompletedTurnId: interrupted ? undefined : turn.id,
+      });
     }, 0);
   })().catch(() => {
     // A busy board or unavailable provider leaves the goal eligible for the next check.
@@ -4529,7 +4542,7 @@ function resumeWaitingBoardGoal(watch: BoardWatch, contextBusy: boolean) {
     !tab.window.isDestroyed() && !windowStates.get(tab.window.webContents.id)?.closing);
   const eligible = tab && saved?.goal?.status === "active" && settings.autoMode &&
     !boardBudgetFailure(project, settings) && !iterativeEnabled(settings, readIterativeGoal(project, saved.goalId ?? saved.id));
-  if (eligible && !contextBusy && !saved.interruptedTurnId && !saved.budgetDeferred) {
+  if (eligible && !contextBusy && !saved.interruptedTurnId && !saved.budgetCompletedTurnId) {
     reconcileGoalTurn(watch, saved);
     return;
   }
@@ -4539,8 +4552,8 @@ function resumeWaitingBoardGoal(watch: BoardWatch, contextBusy: boolean) {
     broadcastBoardChat(project, "orchestrator-goal", { goalRecoveryWaiting: false });
   }
   if (eligible && !contextBusy) {
-    const automatic = saved.interruptedTurnId ? "interrupted" : saved.budgetDeferred ? "budget" : undefined;
-    if (automatic) void resumeBoardGoal(tab.window.webContents, board, saved.goal!.objective, automatic);
+    const automatic = saved.interruptedTurnId ? "interrupted" : "budget";
+    void resumeBoardGoal(tab.window.webContents, board, saved.goal!.objective, automatic);
   }
 }
 
@@ -5951,7 +5964,8 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           current.goalId !== resume.saved.goalId || current.goalChangeId !== resume.saved.goalChangeId ||
           current.goal?.objective !== resume.saved.goal?.objective ||
           current.interruptedTurnId !== resume.saved.interruptedTurnId || current.resumeRunId !== resume.saved.resumeRunId ||
-          resume.saved.budgetDeferred && !current.budgetDeferred ||
+          current.budgetDeferred !== resume.saved.budgetDeferred ||
+          current.budgetCompletedTurnId !== resume.saved.budgetCompletedTurnId ||
           current.goal?.status !== resume.saved.goal?.status) {
         return cliFailure("INVALID_INPUT", t("ui.there_is_no_saved_goal_67c98597"));
       }
@@ -5966,10 +5980,13 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       }
       // Local preparation can still fail without contacting the provider. Consume the
       // interruption only when dispatching, so an ambiguous launch cannot be replayed.
-      writeJson(binding, { ...current, budgetDeferred: undefined, interruptedTurnId: undefined, resumeRunId: runId });
+      writeJson(binding, {
+        ...current, budgetDeferred: undefined, budgetCompletedTurnId: undefined, interruptedTurnId: undefined, resumeRunId: runId,
+      });
       const watch = subscriptions.get(project);
-      if (watch && current.interruptedTurnId) {
-        watch.dispatchedGoalInterruption = current.interruptedTurnId;
+      const previousTurnId = current.interruptedTurnId ?? current.budgetCompletedTurnId;
+      if (watch && previousTurnId) {
+        watch.dispatchedGoalTurn = previousTurnId;
       }
       resume.started = true;
       if (resume.waiting) {
@@ -6314,7 +6331,8 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           if (!saved || saved.id !== threadId) throw new Error("The goal binding disappeared before saving.");
           const snapshot = { objective: confirmed.objective, status: confirmed.status };
           writeJson(binding, { ...saved, goal: snapshot, goalId, goalChangeId: changeId, ownerObjective: requestText,
-            ownerIteration: undefined, dialogueEditFingerprint: undefined, budgetDeferred: undefined, interruptedTurnId: undefined, resumeRunId: undefined });
+            ownerIteration: undefined, dialogueEditFingerprint: undefined, budgetDeferred: undefined,
+            budgetCompletedTurnId: undefined, interruptedTurnId: undefined, resumeRunId: undefined });
         },
         onGoalSet: () => {
           goalSet = true;
@@ -6384,14 +6402,16 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           if ((budget || signal.reason instanceof ProjectClosed) && saved?.id === threadId && saved?.goal?.status === "active" &&
               saved.goal.objective === activeGoal?.objective && (saved.goalId ?? saved.id) === goalId &&
               !iterativeEnabled(readBoardSettings(runtimeLocation(project)), readIterativeGoal(project, goalId ?? saved.id))) {
-            writeJson(binding, { ...saved, budgetDeferred: budget || undefined, interruptedTurnId: turnId });
+            writeJson(binding, {
+              ...saved, budgetDeferred: budget || undefined, budgetCompletedTurnId: undefined, interruptedTurnId: turnId,
+            });
           }
         } : undefined,
         onTurnEnded: () => {
           if (goal) {
             const saved = readBoardThread(binding);
             if (saved?.budgetDeferred && signal.reason !== dailyBudgetInterruption) {
-              writeJson(binding, { ...saved, budgetDeferred: undefined, interruptedTurnId: undefined });
+              writeJson(binding, { ...saved, budgetDeferred: undefined, budgetCompletedTurnId: undefined, interruptedTurnId: undefined });
             }
           }
           endReview();
@@ -6675,15 +6695,16 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     // The RPC rejects with this type before the quota listener can abort the
     // connection. An abort alone leaves the outcome of the resume uncertain.
     const resumeRejectedForQuota = goal === "resume" && !goalSet && error instanceof CodexQuotaExceeded;
-    if (resumeRejectedForQuota && resume?.started && (resume.saved.interruptedTurnId || resume.saved.budgetDeferred)) {
+    if (resumeRejectedForQuota && resume?.started && (resume.saved.interruptedTurnId || resume.saved.budgetCompletedTurnId)) {
       const binding = boardThreadPath(project);
       const saved = readBoardThread(binding);
       if (binding === resume.binding && saved && saved.id === resume.saved.id &&
           saved.goalId === resume.saved.goalId && saved.goalChangeId === resume.saved.goalChangeId &&
           saved.goal?.status === "active" && saved.goal.objective === resume.saved.goal?.objective &&
-          saved.resumeRunId === runId && !saved.interruptedTurnId) {
+          saved.resumeRunId === runId && !saved.interruptedTurnId && !saved.budgetCompletedTurnId) {
         // The shared writer stays held until finally releases it.
         writeJson(binding, { ...saved, budgetDeferred: resume.saved.budgetDeferred,
+          budgetCompletedTurnId: resume.saved.budgetCompletedTurnId,
           interruptedTurnId: resume.saved.interruptedTurnId, resumeRunId: resume.saved.resumeRunId });
       }
     }
