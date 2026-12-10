@@ -14,7 +14,8 @@ import { CodexQuotaExceeded, CodexRpcRejection, codexOverload, codexRpc, dailyBu
 import type { AgentControl, RpcMessage } from "./codex-rpc.ts";
 import { configuredCodex, executorFullAccess, setTaskExecutorAccess } from "./codex.ts";
 import type { ManagerAccess } from "./codex.ts";
-import { codexThreadPattern, TaskboardError, taskIdPattern } from "../cli/model.ts";
+import { codexThreadPattern, TaskboardError, taskIdPattern, threadAgentProvider } from "../cli/model.ts";
+import { universalSessionHistory, withUniversalHistory } from "./universal-session.ts";
 import { chatTools, reviewModeInstruction } from "./chat-actions.ts";
 import type { BoardChange } from "./board-actions.ts";
 import { boardToolContent, withBoardMcp } from "./board-mcp.ts";
@@ -30,13 +31,14 @@ import { providerActions } from "./provider-tools.ts";
 import { saveChatImages } from "./chat-images.ts";
 import type { ChatImage } from "./chat-images.ts";
 import type { CliReply } from "./cli.ts";
-import type { ChatSettings, ChatUsage, ExpertPhase, Task } from "../cli/model.ts";
+import type { BoardAgentSettings, ChatSettings, ChatUsage, ExpertPhase, Task } from "../cli/model.ts";
 import type { Expert } from "../cli/experts.ts";
 import { CodexTokenUsage, type UsageWriter } from "./codex-token-usage.ts";
 import { runActivity, runLog } from "./run-activity.ts";
 import type { ReviewSkillAttempt, RunActivity } from "../cli/model.ts";
 import type { TokenUsageReport } from "../cli/token-usage.ts";
 import { managerCliContext, probeManagerCli } from "./manager-cli.ts";
+import { replyToBoardWithKimi } from "./kimi-chat.ts";
 import { expertCommands, executorExpertTools, leadInstructions, leadSkillInstructions, phaseStageReporter, subagentInstructions, watchTeamMail } from "./expert-tools.ts";
 import { registerReviewSkillAttempt } from "./skill-evidence.ts";
 import { reviewSkillTools } from "../cli/expert-team.ts";
@@ -53,7 +55,7 @@ interface ModelEntry {
 
 type Notification = (message: RpcMessage) => void | Promise<void>;
 type ServerRequest = (message: RpcMessage, signal: AbortSignal) => Promise<object | undefined>;
-type RunAction = (name: string, args: unknown, toolSignal?: AbortSignal) => Promise<CliReply>;
+export type RunAction = (name: string, args: unknown, toolSignal?: AbortSignal) => Promise<CliReply>;
 type BoardMcpConnection = { config: string; env: Record<string, string>; browserConfig?: string };
 type CodexClient = NonNullable<Awaited<ReturnType<typeof configuredCodex>>>;
 type RpcRequest = <R>(method: string, params: object) => Promise<R>;
@@ -104,13 +106,6 @@ async function withServer<T>(
     maintenance?: boolean;
   } = {},
 ): Promise<T> {
-  // Kimi is currently wired for the executor role only; manager, reviewer and
-  // maintenance chats still run on the Codex App Server.
-  const boardProvider = readBoardSettings(locateBoard(cwd)).manager?.provider ?? "codex";
-  if (boardProvider === "kimi") {
-    throw new TaskboardError("PROVIDER_UNSUPPORTED",
-      "Kimi supports the executor role only in this version. Switch the manager provider to Codex in the board settings.");
-  }
   const client = await configuredCodex(profile);
   if (!client) throw new Error("Choose the Codex executable in AI Taskboard settings.");
   signal?.throwIfAborted();
@@ -349,14 +344,25 @@ export function reviewerContext(assignment = unassignedReviewInstructions, {
   };
 }
 
-export async function reviewWithCodex(profile: string, project: string, settings: ChatSettings | null | undefined,
+export async function reviewWithCodex(profile: string, project: string, settings: BoardAgentSettings | null | undefined,
   context: string, tools: BoardMcpTool[], runAction: RunAction, signal: AbortSignal,
   onTokenUsage: UsageWriter, taskId?: string,
   onActivity?: (items: RunActivity[]) => void, plan?: ExpertPhase, targetHead?: string | null, submissionSequence = 0,
-  reviewThread?: ReviewThread, onAttempt?: (attempt: ReviewSkillAttempt) => void) {
+  reviewThread?: ReviewThread, onAttempt?: (attempt: ReviewSkillAttempt) => void, kimiClient?: import("./kimi.ts").KimiClient) {
   let usage: TokenUsageReport | undefined;
   let stopMail: (() => void) | undefined;
   let attempt: ReviewSkillAttempt | undefined;
+  const providerChanged = reviewThread?.id !== undefined &&
+    threadAgentProvider(reviewThread.id) !== (settings?.provider ?? "codex");
+  let universalHistory: string | undefined;
+  if (providerChanged && reviewThread) {
+    reviewThread = { ...reviewThread, id: undefined, turn: undefined, retryInterrupted: undefined };
+    if (taskId) {
+      const full = await callCli<Task>(project, ["show", taskId]);
+      if (!full.ok) throw new TaskboardError(full.error.code, full.error.message, full.error.details);
+      universalHistory = universalSessionHistory(full.data);
+    }
+  }
   const worklog = boardWorklog(project, "reviewer", taskId);
   const stages = taskId && plan ? phaseStageReporter(project, "review", taskId, targetHead) : undefined;
   const lead = plan?.lead ? await callCli<Expert[]>(project, ["expert-context"], { ids: [plan.lead] }, { retryBusy: false }) : undefined;
@@ -368,7 +374,7 @@ export async function reviewWithCodex(profile: string, project: string, settings
     ...skills,
   ];
   const options = {
-    role: "reviewer" as const, settings, tools, signal, onActivity,
+    role: "reviewer" as const, settings, tools, signal, onActivity, universalHistory,
     specialistDelegation: Boolean(plan?.stages.length),
     onControl: taskId ? (control: AgentControl) => {
       stopMail?.();
@@ -399,15 +405,26 @@ export async function reviewWithCodex(profile: string, project: string, settings
   // Native specialists can use the board MCP tools even when they do not inherit dynamic tools.
   const stageReads = plan?.stages.some(stage => stage.skills?.length)
     ? tools.filter(tool => reviewSkillTools.some(name => name === tool.name)) : [];
-  const result = await withBoardMcp([...mcpTools, ...stageReads], async (name, args) => {
-    if (stageReads.some(tool => tool.name === name)) return worklog.remind(await runAction(name, args));
-    if (name === worklogTool.name) return worklog.submit(args);
-    if (name === "expert_stage" && stages) return worklog.remind(await stages.report(args));
-    if (name === "expert_verify_skills" && stages) return worklog.remind(await stages.verify(args));
-    return worklog.remind(await callCli(project, [expertCommands[name], ...(taskId && (name.startsWith("team_") || name === "expert_skill") ? [taskId] : [])],
-      { ...args as object, actor: "reviewer", ...(name === "expert_skill" ? { source: "tool" } : {}) }));
-  }, (config, env) =>
-    reply(profile, project, context, [], runAction, { ...replyOptions, worklog, mcp: { config, env } })).finally(async () => {
+  const result = await (settings?.provider === "kimi"
+    ? (async () => {
+      if (!kimiClient) throw new TaskboardError("KIMI_UNAVAILABLE", "Choose the Kimi executable in AI Taskboard settings.");
+      const session: BoardSession = {
+        id: reviewThread?.id, role: "reviewer", settings, mcpTools, universalHistory,
+        save: reviewThread?.save ?? (() => {}), title: "Reviewer",
+        onActivity: onActivity ?? (() => {}), onControl: options.onControl ?? (() => {}), onWaiting: () => {},
+        stageReporter: stages, bindProvider: stages?.bind, reviewSkill: options.reviewSkill,
+      };
+      return replyToBoardWithKimi(project, context, [], runAction, tools, replyOptions.instructions, signal, session, kimiClient);
+    })()
+    : withBoardMcp([...mcpTools, ...stageReads], async (name, args) => {
+      if (stageReads.some(tool => tool.name === name)) return worklog.remind(await runAction(name, args));
+      if (name === worklogTool.name) return worklog.submit(args);
+      if (name === "expert_stage" && stages) return worklog.remind(await stages.report(args));
+      if (name === "expert_verify_skills" && stages) return worklog.remind(await stages.verify(args));
+      return worklog.remind(await callCli(project, [expertCommands[name], ...(taskId && (name.startsWith("team_") || name === "expert_skill") ? [taskId] : [])],
+        { ...args as object, actor: "reviewer", ...(name === "expert_skill" ? { source: "tool" } : {}) }));
+    }, (config, env) =>
+      reply(profile, project, context, [], runAction, { ...replyOptions, worklog, mcp: { config, env } }))).finally(async () => {
     stopMail?.();
     if (!usage) return;
     try {
@@ -817,6 +834,15 @@ export async function replyToBoard(
   session: BoardSession,
 ) {
   const worklog = boardWorklog(project, "manager");
+  if (session.settings?.provider === "kimi") {
+    if (!session.kimiClient) throw new TaskboardError("KIMI_UNAVAILABLE", "Choose the Kimi executable in AI Taskboard settings.");
+    const dialogue = !session.goal && !session.resumeGoal && !session.iterativeGoal && !session.separateTurn;
+    const managerInstructions = managerReplyInstructions(instructions, {
+      dialogue, fullAccess: false, access: session.access, separateTurn: session.separateTurn, readOnly: session.readOnly,
+      manual: readBoardSettings(locateBoard(project)).boardType === "manual",
+    });
+    return replyToBoardWithKimi(project, prompt, images, runAction, tools, managerInstructions, signal, session, session.kimiClient);
+  }
   let providerAction: ReturnType<typeof providerActions> | undefined;
   const dispatch: RunAction = (name, args, toolSignal) => !session.recovery && (name === "provider_tools" || name === "task_tool_grant" || name === "task_tool_revoke")
     ? providerAction?.(name, args) ?? Promise.resolve(cliFailure("PROVIDER_TOOLS_UNAVAILABLE", "Wait for the provider session to initialize."))
@@ -905,14 +931,16 @@ export function replyToSharedBoard(
   });
 }
 
-interface BoardSession {
+export interface BoardSession {
   id?: string;
+  universalHistory?: string;
   maintenance?: boolean;
   keepThread?: boolean;
   access?: ManagerAccess;
   role?: "manager" | "reviewer";
   confirmApproval?: (details: string) => Promise<boolean>;
-  settings?: ChatSettings | null;
+  settings?: BoardAgentSettings | null;
+  kimiClient?: import("./kimi.ts").KimiClient;
   save: (id: string) => void;
   title: string;
   onActivity: (items: BoardActivity[]) => void;
@@ -942,6 +970,7 @@ interface BoardSession {
   onTurnAccepted?: (threadId: string, turnId: string) => void;
   onProviderRetry?: (reason: string) => void;
   onTurnRejected?: () => void;
+  reviewSkill?: { sessionId: string; select: (attempt: ReviewSkillAttempt, recovered: boolean) => void };
   onCloseInterrupted?: (turnId: string) => void;
   onTurnEnded?: (turn: NonNullable<TurnNotification["turn"]>) => void;
   onTokenUsage?: UsageWriter;
@@ -1364,6 +1393,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
   onControl?: (control: AgentControl) => void; signal?: AbortSignal; imageDirectory?: string | (() => Promise<string>); imageLimit?: number;
   session?: BoardSession;
   reviewThread?: ReviewThread;
+  universalHistory?: string;
   reviewSkill?: { sessionId: string; select: (attempt: ReviewSkillAttempt, recovered: boolean) => void };
   finalAnswerSchema?: object;
   webSearch?: boolean;
@@ -1412,8 +1442,9 @@ function reply(profile: string, project: string, prompt: string, images: string[
     if (images.length && model?.inputModalities && !model.inputModalities.includes("image")) {
       throw new Error("Choose a model that supports images.");
     }
-    const existing = session?.separateTurn && !session.keepThread ? undefined :
+    const savedThread = session?.separateTurn && !session.keepThread ? undefined :
       session?.id ?? options.reviewThread?.id ?? options.discussionThread?.id;
+    const existing = threadAgentProvider(savedThread) === "kimi" ? undefined : savedThread;
     const method = existing ? "thread/resume" : "thread/start";
     const researchInstructions = research ? await options.prepareResearch?.(request, client) : undefined;
     const params = {
@@ -1734,6 +1765,8 @@ function reply(profile: string, project: string, prompt: string, images: string[
         options.beforeStart?.(thread.id);
         signal?.throwIfAborted();
         startingTurn = true;
+        const turnPrompt = launchChange && launchChange.next !== session?.goal ? launchChange.next : prompt;
+        const inheritedHistory = session?.universalHistory ?? options.universalHistory;
         const response = await request<{ turn: NonNullable<TurnNotification["turn"]> }>("turn/start", {
           threadId: thread.id, effort,
           ...(!research ? { sandboxPolicy: { type: "readOnly", networkAccess: false } } : {}),
@@ -1747,7 +1780,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
               value: session.attachmentContext, kind: "untrusted", name: "ai_taskboard_attachments",
             } } : {}),
           } } : {}),
-          input: [{ type: "text", text: launchChange && launchChange.next !== session?.goal ? launchChange.next : prompt, text_elements: [] },
+          input: [{ type: "text", text: existing || !inheritedHistory ? turnPrompt : withUniversalHistory(turnPrompt, inheritedHistory), text_elements: [] },
             ...images.map(image => session ? { type: "image", url: image } : { type: "localImage", path: image })],
         }, notify).catch(error => {
           if (error instanceof CodexRpcRejection) options.draftTurn?.settled();

@@ -8,17 +8,18 @@ import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { createAgentSlots } from "../src/desktop/agent-limits.ts";
+import { availableRoleModel } from "../src/desktop/agent-settings.ts";
 import { launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
 import { isManualExecutorRequest, matchesQueuedExecutor, type RuntimeEntry } from "../src/desktop/board-runtime.ts";
 import { confirmExecutorTurn } from "../src/desktop/codex-queued-turn.ts";
 import { CodexRpcRejection } from "../src/desktop/codex-rpc.ts";
 import { pendingReviewApprovals } from "../src/desktop/automation-delivery.ts";
-import { reviewsAcceptanceRepair, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer } from "../src/cli/model.ts";
+import { reviewsAcceptanceRepair, taskAgentSettings, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer } from "../src/cli/model.ts";
 import { reviewSkillActionIssue } from "../src/cli/expert-team.ts";
 
 const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), "utf8");
 const parsed = ts.createSourceFile("main.ts", source, ts.ScriptTarget.Latest, true);
-const dispatcherFunctions = ["autoBoardState", "scheduleAutoBoard", "scheduleAgentWork", "deferredExecutorGate", "nextDeferredExecutor",
+const dispatcherFunctions = ["autoBoardState", "scheduleAutoBoard", "scheduleAgentWork", "taskQuotaProvider", "deferredExecutorGate", "nextDeferredExecutor",
   "launchDeferredExecutor", "resumeWaitingBoardGoal"];
 const dispatcherState = ["autoBoards", "managerNoticeKey", "planNoticeKey", "expertReassessmentRetryDelay",
   "boardBusyReviewDelay", "projectClosing", "restartQuiescing"];
@@ -46,14 +47,20 @@ function fixture(mode = "human") {
   const blockReasons: string[] = [];
   let milestonesError: string | undefined, listError: string | undefined;
   let budgetFailure: string | undefined;
-  let quotaPlanWaiting = false;
+  let quotaPlanWaiting: boolean | "Codex" | "Kimi" = false;
+  let fallbackChain: { provider: string; model: string; effort: string }[] = [];
   const fail = (code: string) => ({ ok: false, error: { code, message: code } });
   const runtime = runInNewContext(stripTypeScriptTypes(code) +
     "\n({scheduleAutoBoard, scheduleAgentWork, autoBoards, pauseQuota: () => { quotaWait = true; }, " +
     "beginRestart: () => { restartQuiescing = true; }})", {
     quotaWait: undefined,
-    quotaPlanSettings: () => ({ enabled: quotaPlanWaiting }),
-    quotaPlanPaused: () => quotaPlanWaiting,
+    quotaPlanSettings: (provider = "Codex") => ({ enabled: quotaPlanWaiting === true || quotaPlanWaiting === provider }),
+    quotaPlanPaused: (_settings: unknown, _now: number, provider = "Codex") => quotaPlanWaiting === true || quotaPlanWaiting === provider,
+    quotaPlanFor: () => undefined,
+    app: { getPath: () => "/tmp" },
+    roleModelChain: () => fallbackChain,
+    latestProviderLimits: [],
+    availableRoleModel,
     boardBudgetFailure: () => budgetFailure ? fail("BOARD_CODEX_BUDGET") : undefined,
     applicationUpdates: { installing: false },
     schedulingAgentWork: false,
@@ -68,7 +75,7 @@ function fixture(mode = "human") {
     backgroundManagerRequests: new Map(), boardGoalResumes: new Map(), chatRuns: new Set(),
     isManual, autoQueuePaused, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
     taskReviewMode, taskReviewModeVersion, reviewsAcceptanceRepair, usesIndependentReviewer,
-    reviewSkillActionIssue,
+    taskAgentSettings, reviewSkillActionIssue,
     currentActiveGoal: () => undefined,
     agentSlots: { ...slots, entries: () => queued, defer: (_: string, id: string) => {
       const index = queued.findIndex(entry => entry.task === id);
@@ -196,7 +203,8 @@ function fixture(mode = "human") {
     integrationAttempts: () => runtime.autoBoards.get(watch)?.integrations.size ?? 0,
     launchAttempts: () => runtime.autoBoards.get(watch)?.launches.size ?? 0,
     waitForBudget: (value: boolean) => { budgetFailure = value ? "exhausted" : undefined; },
-    waitForQuotaPlan: (value: boolean) => { quotaPlanWaiting = value; },
+    waitForQuotaPlan: (value: boolean | "Codex" | "Kimi") => { quotaPlanWaiting = value; },
+    setModelChain: (chain: { provider: string; model: string; effort: string }[]) => { fallbackChain = chain; },
     setLimit: (limit: "exhausted" | "accounting" | "quota") => {
       if (limit === "quota") {
         runtime.pauseQuota();
@@ -449,6 +457,40 @@ test("quota pacing pauses new work across boards but allows approved local accep
   await Promise.all([first.tick(), second.tick()]);
   assert.deepEqual(first.launches, ["T-0002"]);
   assert.deepEqual(second.launches, ["T-0003"]);
+});
+
+test("Kimi and Codex pacing pause only their own executor launches", async () => {
+  const f = fixture();
+  f.add("T-0001", { execution: { provider: "kimi" } });
+  f.add("T-0002");
+  f.waitForQuotaPlan("Codex");
+  await f.tick();
+  assert.deepEqual(f.launchRequests, ["T-0001"]);
+  f.finish("T-0001");
+  f.waitForQuotaPlan("Kimi");
+  await f.tick();
+  assert.deepEqual(f.launchRequests, ["T-0001", "T-0002"]);
+});
+
+test("Codex quota exhaustion still allows Kimi executor dispatch", async () => {
+  const f = fixture();
+  f.add("T-0001", { execution: { provider: "kimi" } });
+  f.add("T-0002");
+  f.setLimit("quota");
+  await f.tick();
+  assert.deepEqual(f.launchRequests, ["T-0001"]);
+  f.finish("T-0001");
+  await f.tick();
+  assert.deepEqual(f.launchRequests, ["T-0001"]);
+});
+
+test("Kimi daily plan exhaustion dispatches the Codex fallback", async () => {
+  const f = fixture();
+  f.add("T-0001", { execution: { provider: "kimi" } });
+  f.setModelChain([{ provider: "codex", model: "gpt-6.2-sol", effort: "medium" }]);
+  f.waitForQuotaPlan("Kimi");
+  await f.tick();
+  assert.deepEqual(f.launchRequests, ["T-0001"]);
 });
 
 test("a budget-deferred native goal requires auto mode, available budget and a free context", () => {

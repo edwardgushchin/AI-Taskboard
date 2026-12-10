@@ -15,6 +15,7 @@ import { checkMemoryCycles, memoryWindowAction } from "./memory-cycles.mjs";
 import { checkSettingsDelivery, settingsDeliveryFixture } from "./settings-delivery-check.mjs";
 import { registerRuntime } from "../src/desktop/board-runtime.ts";
 import { keepCheckWindowsHidden } from "./electron-check.mjs";
+import { connectSharedRuntimeWorker } from "./shared-runtime-worker.ts";
 const require = createRequire(import.meta.url);
 const root = fileURLToPath(new URL("../", import.meta.url));
 const script = fileURLToPath(import.meta.url);
@@ -63,41 +64,24 @@ if (!process.versions.electron) {
       ...(hybridOnly ? ["--reviewer-human-only"] : []), ...(restartOnly ? ["--task-restart-only"] : []),
       ...(settingsOnly ? ["--settings-delivery-only"] : [])],
     { cwd: scratch, env: { ...env, ELECTRON_LOG_FILE: join(scratch, name + "-electron.log") }, windowsHide: true, stdio: ["ignore", "pipe", "pipe", "ipc"] });
-    let logs = "", sequence = 0;
-    const pending = new Map();
-    child.stdout.on("data", data => { logs += data; }); child.stderr.on("data", data => { logs += data; });
-    child.on("message", reply => {
+    const worker = connectSharedRuntimeWorker(child, reply => {
       if (reply.spawnProvider) {
         const provider = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { cwd: scratch, windowsHide: true, stdio: "ignore" });
         providerPids.add(provider.pid);
-        child.send({ providerSpawned: reply.spawnProvider, pid: provider.pid });
-        return;
+        return { providerSpawned: reply.spawnProvider, pid: provider.pid };
       }
       for (const pid of reply.pids ?? []) providerPids.add(pid);
-      const waiter = pending.get(reply.sequence);
-      if (waiter) { pending.delete(reply.sequence); reply.error ? waiter.reject(Error(reply.error + "\n" + logs)) : waiter.resolve(reply.data); }
     });
-    const ask = command => new Promise((resolve, reject) => {
-      const id = ++sequence;
-      const timeoutMs = name === "memory" && command.action === "ready" ? memoryStartupTimeout : 35_000;
-      const timeout = setTimeout(() => {
-        pending.delete(id);
-        reject(Error("Worker timed out: " + JSON.stringify(command) + "\n" + logs));
-      }, timeoutMs);
-      pending.set(id, { resolve: value => { clearTimeout(timeout); resolve(value); }, reject: error => { clearTimeout(timeout); reject(error); } });
-      child.send({ sequence: id, ...command });
-    });
-    const worker = { child, ask, get logs() { return logs; } }; workers.push(worker);
-    const readiness = await ask({ action: "ready" });
+    workers.push(worker);
+    const readiness = await worker.ask({ action: "ready" }, name === "memory" ? memoryStartupTimeout : undefined);
     if (name === "memory") {
       record("Memory fixture startup: " + JSON.stringify(readiness));
     }
     return worker;
   };
   const exitWorker = async worker => {
-    const exited = once(worker.child, "exit");
-    await worker.ask({ action: "exit" });
-    assert.deepEqual(await exited, [0, null]);
+    assert.equal(await worker.ask({ action: "exit" }), true);
+    assert.deepEqual(await worker.closed, [0, null]);
   };
   checks: try {
     symlinkSync(dirname(dirname(require.resolve("electron/package.json"))), join(scratch, "node_modules"), process.platform === "win32" ? "junction" : "dir");
@@ -123,6 +107,7 @@ if (!process.versions.electron) {
         resetCard: () => cli(project, ["unblock", id], { reason: "Repeat memory cycle" }),
       });
       await exitWorker(worker);
+      record("PASS: Electron replied to exit and closed with code 0");
       await wait(() => {
         return [...electronPids].every(pid => {
           try { process.kill(pid, 0); return false; } catch (error) { return error.code === "ESRCH"; }
@@ -1076,12 +1061,14 @@ if (!process.versions.electron) {
   } finally {
     await Promise.all(workers.map(async worker => {
       const child = worker.child;
-      if (child.exitCode !== null || child.signalCode !== null) return;
-      const exited = once(child, "exit");
-      if (!child.killed) {
-        try { await worker.ask({ action: "exit" }); } catch { child.kill(); }
+      if (child.pid && child.exitCode === null && child.signalCode === null && !child.killed) {
+        try {
+          await worker.ask({ action: "exit" });
+        } catch {
+          child.kill();
+        }
       }
-      await exited;
+      await worker.closed;
     }));
     for (const pid of providerPids) { try { process.kill(pid); } catch {} }
     await delay(1000);
