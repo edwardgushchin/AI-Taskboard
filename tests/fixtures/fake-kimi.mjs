@@ -2,8 +2,8 @@
 //   node fake-kimi.mjs --version   -> prints a version line
 //   node fake-kimi.mjs acp         -> speaks ACP JSON-RPC over stdio
 // Scenarios through FAKE_KIMI_SCENARIO: "ok" (default), "auth-required", "cancel".
-// With FAKE_KIMI_DUMP set, received prompt/mcpServers and the board MCP tool list
-// are written to that file as JSON.
+// With FAKE_KIMI_DUMP set, received launch metadata, prompt/mcpServers and the
+// board MCP tool list are written to that file as JSON.
 const scenario = process.env.FAKE_KIMI_SCENARIO ?? "ok";
 const dumpPath = process.env.FAKE_KIMI_DUMP;
 
@@ -13,8 +13,8 @@ if (process.argv.includes("--version")) {
 }
 if (!process.argv.includes("acp")) process.exit(2);
 
-const SESSION_ID = "01ABCDEFGHJKMNPQRSTVWXYZ01";
-const received = { prompt: undefined, mcpServers: undefined, toolNames: undefined };
+const SESSION_ID = "session_88100be7-395e-4b68-af24-945251d92c20";
+const received = { prompt: undefined, mcpServers: undefined, toolNames: undefined, api: undefined, sessionLoads: [] };
 let promptReply;
 const pendingPrompts = [];
 let nextId = 1;
@@ -56,6 +56,11 @@ async function finishPrompt(id, params) {
   }
 }
 
+const catalogOptions = () => [
+  { id: "model", currentValue: "kimi-code/k3.1-pro", options: [{ value: "kimi-code/k3.1-pro", name: "K3.1 Pro" }] },
+  { id: "thinking", currentValue: "high", options: [{ value: "low" }, { value: "high" }, { value: "max" }] },
+];
+
 const handlers = {
   initialize: params => ({ protocolVersion: params.protocolVersion, agentInfo: { name: "Kimi Code CLI", version: "1.2.3" },
     authMethods: [{ type: "terminal" }], agentCapabilities: { promptCapabilities: { image: true, audio: false, embeddedContext: false } } }),
@@ -66,17 +71,25 @@ const handlers = {
     return {};
   },
   "session/new": params => {
+    received.api = {
+      model: process.env.KIMI_MODEL_NAME,
+      providerType: process.env.KIMI_MODEL_PROVIDER_TYPE,
+      baseUrl: process.env.KIMI_MODEL_BASE_URL,
+      hasKey: Boolean(process.env.KIMI_MODEL_API_KEY),
+    };
     received.mcpServers = params.mcpServers ?? [];
     void probeBoardTools(received.mcpServers[0]);
-    return { sessionId: SESSION_ID, configOptions: [], modes: [{ modeId: "auto", name: "Auto" }, { modeId: "yolo", name: "YOLO" }] };
+    return { sessionId: SESSION_ID, configOptions: catalogOptions(), modes: [{ modeId: "auto", name: "Auto" }, { modeId: "yolo", name: "YOLO" }] };
   },
   "session/set_mode": () => ({}),
+  "session/set_config_option": () => ({}),
   "session/set_model": params => {
-    if (params.model === "missing-model") return { error: { code: -32602, message: "unknown model alias", data: { code: "unknownModel" } } };
+    if (params.modelId === "missing-model") return { error: { code: -32602, message: "unknown model alias", data: { code: "unknownModel" } } };
+    send({ method: "session/update", params: { sessionId: SESSION_ID, update: { sessionUpdate: "config_option_update", configOptions: catalogOptions() } } });
     return {};
   },
   "session/prompt": (params, id) => {
-    received.prompt = params.contentBlocks?.map(block => block.text).join("\n");
+    received.prompt = params.prompt?.map(block => block.text).join("\n");
     pendingPrompts.push(id);
     void finishPrompt(id, params);
     return undefined;
@@ -86,7 +99,11 @@ const handlers = {
     return {};
   },
   "session/close": () => ({}),
-  "session/load": () => ({}),
+  "session/delete": () => ({}),
+  "session/load": params => {
+    received.sessionLoads.push(params.sessionId);
+    return {};
+  },
   "session/resume": () => ({}),
 };
 

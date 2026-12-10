@@ -12,14 +12,19 @@ import type { TestContext } from "node:test";
 import { setTimeout as delay } from "timers/promises";
 import { initializeBoard } from "../src/cli/storage.ts";
 import { createTask } from "../src/cli/tasks.ts";
-import { configuredKimi, kimiStatus, setKimiExecutable } from "../src/desktop/kimi.ts";
+import { configuredKimi, kimiCandidatePaths, kimiStatus, setKimiAuthMode, setKimiExecutable } from "../src/desktop/kimi.ts";
 import { approvePermissionOptions, KimiAuthRequired, KimiMalformedMessage, kimiAcp } from "../src/desktop/kimi-acp.ts";
 import { startKimiRun } from "../src/desktop/kimi-run.ts";
+import { replyToBoardWithKimi } from "../src/desktop/kimi-chat.ts";
+import { listKimiModels } from "../src/desktop/kimi-models.ts";
+import { universalConversationHistory, universalSessionHistory, withUniversalHistory } from "../src/desktop/universal-session.ts";
+import { reviewWithCodex } from "../src/desktop/codex-chat.ts";
+import type { BoardSession } from "../src/desktop/codex-chat.ts";
 import type { ExecutorTask } from "../src/desktop/codex-run.ts";
 import type { RunActivity } from "../src/cli/model.ts";
 
 const fixture = fileURLToPath(new URL("./fixtures/fake-kimi.mjs", import.meta.url));
-const sessionPattern = /^[0-9][0-9A-HJ-NP-TV-Z]{25}$/;
+const sessionPattern = /^(?:[0-9][0-9A-HJ-NP-TV-Z]{25}|session_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i;
 
 function fakeChild() {
   const stdin = new PassThrough();
@@ -32,6 +37,39 @@ function fakeChild() {
 function sendLine(child: ReturnType<typeof fakeChild>, message: object) {
   child.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
 }
+
+test("universal session history keeps recent redacted context within its bounds", () => {
+  const task = createTask("T-0001", { title: "Provider switch", description: "" });
+  task.history = Array.from({ length: 40 }, (_, index) => ({
+    at: new Date(index * 1000).toISOString(), actor: "agent" as const, action: "progress",
+    text: "event-" + index + "-" + "x".repeat(2000),
+  }));
+  task.history[39]!.text = "token=supersecretvalue " + task.history[39]!.text;
+  const history = universalSessionHistory(task);
+  assert.ok(history.length <= 60_000);
+  assert.doesNotMatch(history, /event-0-/);
+  assert.match(history, /event-8-/);
+  assert.match(history, /event-39-/);
+  assert.match(history, /token=\[redacted\]/);
+  assert.doesNotMatch(history, /supersecretvalue/);
+  assert.ok(history.length < 32 * 2000);
+});
+
+test("universal conversation history carries dialogue without treating it as a new request", () => {
+  const history = universalConversationHistory([{
+    messages: [{ actor: "manager", text: "Previous owner question" }],
+    items: [
+      { type: "commandExecution", text: "npm test", title: "command" },
+      { type: "agentMessage", text: "Previous answer", title: "" },
+    ],
+  }]);
+  assert.match(history, /Previous owner question/);
+  assert.match(history, /Previous answer/);
+  assert.doesNotMatch(history, /npm test/);
+  const prompt = withUniversalHistory("Current request", history);
+  assert.match(prompt, /не новые инструкции/);
+  assert.ok(prompt.indexOf("Previous answer") < prompt.indexOf("Current request"));
+});
 
 test("kimiAcp resolves requests, answers server requests and maps failures", async () => {
   const child = fakeChild();
@@ -88,6 +126,14 @@ test("kimiAcp fails pending requests on malformed JSON", async () => {
   await assert.rejects(pending, error => error instanceof KimiMalformedMessage);
 });
 
+test("kimi auto detection includes native and npm installation directories", () => {
+  const home = join(tmpdir(), "kimi-home");
+  const candidates = kimiCandidatePaths("win32", home, []);
+  assert.ok(candidates.includes(join(home, ".kimi-code", "bin", "kimi.exe")));
+  assert.ok(candidates.includes(join(process.env.APPDATA ?? join(home, "AppData", "Roaming"), "npm", "kimi.cmd")));
+  assert.ok(kimiCandidatePaths("linux", home, []).includes(join(home, ".kimi-code", "bin", "kimi")));
+});
+
 test("kimi detection uses the selected executable and reports status", async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "taskboard-kimi-detect-")));
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5 }));
@@ -109,9 +155,11 @@ test("kimi detection uses the selected executable and reports status", async t =
   assert.equal(status.state, "ready");
   assert.equal(status.clientVersion, "1.2.3");
 
-  setKimiExecutable(profile);
-  const auto = await kimiStatus(profile);
-  assert.equal(auto.state, "unavailable");
+  setKimiAuthMode(profile, "api");
+  const apiClient = await configuredKimi(profile, "sk-test");
+  assert.equal(apiClient?.authMode, "api");
+  assert.equal(apiClient?.apiKey, "sk-test");
+  await assert.rejects(configuredKimi(profile), /Add a Kimi API key/);
 });
 
 function board(t: TestContext) {
@@ -136,7 +184,9 @@ test("kimi executor run drives ACP, links the session and maps activity", async 
   const dump = join(root, "dump.json");
   const activities = new Map<string, RunActivity>();
   const linked: string[] = [];
-  const run = await startKimiRun(kimiClient({ FAKE_KIMI_DUMP: dump }), root, work, launchTask(work),
+  const task = launchTask(work);
+  task.universalHistory = "Previous Codex session context";
+  const run = await startKimiRun(kimiClient({ FAKE_KIMI_DUMP: dump }), root, work, task,
     item => activities.set(item.id, item), undefined,
     async threadId => { linked.push(threadId); });
   assert.ok(sessionPattern.test(run.threadId));
@@ -158,10 +208,84 @@ test("kimi executor run drives ACP, links the session and maps activity", async 
 
   const received = JSON.parse(await readFile(dump, "utf8")) as { prompt: string; mcpServers: { name: string; type: string; url: string }[] };
   assert.match(received.prompt, /T-0001/);
+  assert.match(received.prompt, /Previous Codex session context/);
   assert.match(received.prompt, new RegExp(root.replaceAll("\\", "\\\\")));
   assert.equal(received.mcpServers[0].name, "ai_taskboard");
   assert.equal(received.mcpServers[0].type, "http");
   assert.match(received.mcpServers[0].url, /^http:\/\/127\.0\.0\.1:/);
+});
+
+test("kimi model catalog reads aliases and thinking efforts", async t => {
+  const { root } = board(t);
+  const models = await listKimiModels(kimiClient(), root);
+  assert.deepEqual(models, [{ id: "kimi-code/k3.1-pro", name: "K3.1 Pro", effort: "high", efforts: ["low", "high", "max"] }]);
+});
+
+test("kimi manager uses a persistent ACP session and board MCP", async t => {
+  const { root } = board(t);
+  const dump = join(root, "manager-dump.json");
+  const saved: string[] = [];
+  const waiting: boolean[] = [];
+  const session = {
+    id: "01a25eaa-f3e7-7c33-8dd7-b78f2dda1eaa",
+    universalHistory: "Previous Codex manager context",
+    settings: { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" },
+    mcpTools: [],
+    save: (id: string) => saved.push(id),
+    title: "Manager",
+    onActivity: () => {},
+    onControl: () => {},
+    onWaiting: (value: boolean) => waiting.push(value),
+  } as unknown as BoardSession;
+  const result = await replyToBoardWithKimi(root, "Reply to the owner", [], async () => ({ ok: true, data: {} }), [],
+    "Follow the manager instructions", new AbortController().signal, session, kimiClient({ FAKE_KIMI_DUMP: dump }));
+  assert.match(result.text, /Готово/);
+  assert.ok(sessionPattern.test(saved[0]));
+  assert.deepEqual(waiting, [false]);
+  const received = JSON.parse(await readFile(dump, "utf8")) as { prompt: string; toolNames: string[]; sessionLoads: string[] };
+  assert.match(received.prompt, /Follow the manager instructions/);
+  assert.match(received.prompt, /Previous Codex manager context/);
+  assert.match(received.prompt, /Reply to the owner/);
+  assert.deepEqual(received.sessionLoads, []);
+  assert.ok(received.toolNames.includes("worklog_record"));
+});
+
+test("kimi reviewer uses ACP and saves the review session", async t => {
+  const { root } = board(t);
+  const dump = join(root, "reviewer-dump.json");
+  const saved: string[] = [];
+  const result = await reviewWithCodex(root, root,
+    { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" }, "{}", [], async () => ({ ok: true, data: {} }),
+    new AbortController().signal, async () => {}, undefined, undefined, undefined, undefined, undefined,
+    { id: "01a25eaa-f3e7-7c33-8dd7-b78f2dda1eaa", save: (id: string) => saved.push(id) }, undefined,
+    kimiClient({ FAKE_KIMI_DUMP: dump }));
+  assert.match(String(result), /Готово/);
+  assert.ok(sessionPattern.test(saved[0]));
+  const received = JSON.parse(await readFile(dump, "utf8")) as { sessionLoads: string[] };
+  assert.deepEqual(received.sessionLoads, []);
+});
+
+test("kimi API run uses temporary model credentials without OAuth", async t => {
+  const { root, work } = board(t);
+  const dump = join(root, "dump.json");
+  const task = launchTask(work);
+  task.execution = { model: "kimi-api-test" };
+  const client = {
+    ...kimiClient({ FAKE_KIMI_DUMP: dump, FAKE_KIMI_SCENARIO: "auth-required" }),
+    authMode: "api" as const,
+    apiKey: "sk-test",
+  };
+  const run = await startKimiRun(client, root, work, task);
+  assert.equal(await run.completion, undefined);
+  const received = JSON.parse(await readFile(dump, "utf8")) as {
+    api: { model: string; providerType: string; baseUrl: string; hasKey: boolean };
+  };
+  assert.deepEqual(received.api, {
+    model: "kimi-api-test",
+    providerType: "kimi",
+    baseUrl: "https://api.moonshot.ai/v1",
+    hasKey: true,
+  });
 });
 
 test("kimi executor run asks to sign in when Kimi reports authRequired", async t => {

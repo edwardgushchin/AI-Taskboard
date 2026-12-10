@@ -7,7 +7,7 @@ import type { BoardSettings, RunActivity } from "../cli/model.ts";
 import type { Expert } from "../cli/experts.ts";
 import type { KimiClient } from "./kimi.ts";
 import { kimiSpawn } from "./kimi.ts";
-import { acpAuthenticate, acpCancel, acpCloseSession, acpInitialize, acpNewSession, acpPrompt, acpSetMode, acpSetModel,
+import { acpAuthenticate, acpCancel, acpCloseSession, acpInitialize, acpNewSession, acpPrompt, acpSetConfigOption, acpSetMode, acpSetModel,
   approvePermissionOptions, kimiAcp, KimiAuthRequired } from "./kimi-acp.ts";
 import type { AcpSessionUpdate, AcpToolCall } from "./kimi-acp.ts";
 import { trackActiveRun } from "./active-runs.ts";
@@ -91,6 +91,8 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
   onActivity?: (item: RunActivity, currentTurn: boolean) => void, signal?: AbortSignal,
   beforeTurn?: (threadId: string, created: boolean) => Promise<unknown>): Promise<KimiRun> {
   signal?.throwIfAborted();
+  const apiKey = client.apiKey;
+  if (client.authMode === "api" && !apiKey) throw new Error("Add a Kimi API key in AI Taskboard settings.");
   if (!task.git && !task.workingDirectory) throw new Error("The task has no prepared working directory.");
   const runDirectory = realpathSync(cwd);
   if (task.workingDirectory && runDirectory !== task.workingDirectory) {
@@ -166,6 +168,16 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
   }, executorToolTimeoutSeconds);
 
   const env = { ...(client.env ?? process.env), ...mcp.env };
+  for (const name of Object.keys(env)) {
+    if (name.startsWith("KIMI_MODEL_")) delete env[name];
+  }
+  const model = task.execution?.model;
+  if (client.authMode === "api") {
+    env.KIMI_MODEL_NAME = model ?? "kimi-for-coding";
+    env.KIMI_MODEL_API_KEY = apiKey!;
+    env.KIMI_MODEL_PROVIDER_TYPE = "kimi";
+    env.KIMI_MODEL_BASE_URL = "https://api.moonshot.ai/v1";
+  }
   const launch = kimiSpawn(client);
   const child = spawn(launch.command, launch.args, {
     cwd: runDirectory, env, windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
@@ -177,7 +189,7 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
   const stop = async () => {
     if (stopped) return;
     stopped = true;
-    stopCodexProcess(child);
+    await stopCodexProcess(child)();
     await Promise.race([exited, new Promise<void>(resolve => setTimeout(resolve, 5_000))]);
   };
 
@@ -239,13 +251,15 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
 
   try {
     await acpInitialize(rpc, "ai_taskboard", "0.1.0");
-    try {
-      await acpAuthenticate(rpc);
-    } catch (error) {
-      if (error instanceof KimiAuthRequired) {
-        throw new Error("Sign in to Kimi Code before running tasks. Run `kimi login` in a terminal, then retry.");
+    if (client.authMode !== "api") {
+      try {
+        await acpAuthenticate(rpc);
+      } catch (error) {
+        if (error instanceof KimiAuthRequired) {
+          throw new Error("Sign in to Kimi Code before running tasks. Run `kimi login` in a terminal, then retry.");
+        }
+        throw error;
       }
-      throw error;
     }
     signal?.throwIfAborted();
     const boardToken = Object.values(mcp.env)[0];
@@ -256,8 +270,8 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
     sessionId = session.sessionId;
     if (!kimiSessionPattern.test(sessionId)) throw new Error("Kimi returned an unexpected session ID.");
     await acpSetMode(rpc, sessionId, "auto").catch(() => {});
-    const model = task.execution?.model;
-    if (model) await acpSetModel(rpc, sessionId, model);
+    if (model && client.authMode !== "api") await acpSetModel(rpc, sessionId, model);
+    if (task.execution?.effort) await acpSetConfigOption(rpc, sessionId, "thinking", task.execution.effort);
     signal?.throwIfAborted();
     await beforeTurn?.(sessionId, true);
     signal?.throwIfAborted();
@@ -265,6 +279,7 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
     const prompt = [
       "Выполни задачу AI Taskboard " + task.id + " в назначенной рабочей папке.",
       "Корень доски: " + project,
+      ...(task.universalHistory ? ["Продолжение предыдущей сессии. История карточки и предыдущей работы:\n" + task.universalHistory] : []),
       "Папка задачи: " + runDirectory,
       "Прочитай актуальную карточку через show " + task.id + " --compact. Команды CLI доски запускай с --project, равным корню доски.",
       ...(task.workingDirectory ? [

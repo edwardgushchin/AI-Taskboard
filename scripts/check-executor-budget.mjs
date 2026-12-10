@@ -566,15 +566,15 @@ async function run() {
   await until("clearing the default removes the inherited budget", async () => !(await frame()).dailyBudget);
   console.log("PASS application token default applies only to projects without an explicit value");
 
-  assert.equal(await render("taskboard.setQuotaPlan(true)"), true);
+  assert.equal(await render("taskboard.setQuotaPlan('Codex', true)"), true);
   await until("shared percentage-point allowance", async () => (await frame()).quotaPlan?.remaining > 0);
   const allowance = (await frame()).quotaPlan.allowance;
   await render(`taskboard.selectTab(${JSON.stringify(project)})`);
   await until("first tab shares the account allowance", async () =>
     (await frame()).project === project && (await frame()).quotaPlan?.allowance === allowance);
-  assert.equal(await render("taskboard.setQuotaPlan(false)"), true);
+  assert.equal(await render("taskboard.setQuotaPlan('Codex', false)"), true);
   globalThis.budgetFixture.quota.remaining = 30;
-  assert.equal(await render("taskboard.setQuotaPlan(true)"), true);
+  assert.equal(await render("taskboard.setQuotaPlan('Codex', true)"), true);
   await until("external spend exhausts the same daily allowance", async () =>
     (await frame()).quotaPlan?.reason === "exhausted" && (await mode()).glyph === "codicon-debug-pause");
   assert.equal((await frame()).quotaPlan.allowance, allowance);
@@ -598,7 +598,7 @@ async function run() {
     return current.project === project && current.quotaPlan?.reason === "exhausted" &&
       current.quotaPlan.nextAt === dailyWindow(current.quotaPlan.observedAt).resetsAt;
   });
-  assert.equal(await render("taskboard.setQuotaPlan(false)"), true);
+  assert.equal(await render("taskboard.setQuotaPlan('Codex', false)"), true);
   await until("disabling pacing resumes admission", async () => (await mode()).animation === "agent-spin");
   assert.equal(starts().length, 4);
   console.log("PASS quota pacing shares the account allowance for equal reset times and follows each board's reset");

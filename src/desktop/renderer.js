@@ -1153,8 +1153,10 @@ function boardPausedByLimit() {
 }
 
 function quotaPlanPauseLabel() {
-  const reason = frame.quotaPlan?.reason;
-  return reason && reason !== "unsupported" ? t("limits.pacing." + reason) : "";
+  const kimi = frame.effectiveQuotaProvider === "Kimi";
+  const plan = kimi ? frame.kimiQuotaPlan : frame.quotaPlan;
+  const reason = plan?.reason;
+  return reason && reason !== "unsupported" ? t(kimi ? "limits.pacing.kimi." + reason : "limits.pacing." + reason) : "";
 }
 
 function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
@@ -5068,6 +5070,16 @@ function taskEditor(task) {
   showFields();
 }
 
+function taskAgentAssignment(task, role) {
+  const assigned = task.agents?.[role] ?? (role === "executor" ? task.execution : undefined) ?? frame.board?.settings[role];
+  if (!assigned) return;
+  const provider = assigned.provider === "kimi" ? "Kimi" : "Codex";
+  const model = assigned.model || t("agents.provider_default");
+  const override = task.agents?.[role] ? " · " + t("agents.override") : "";
+  return { role, text: t("agents.role." + role) + ": " + provider + " · " + model +
+    (assigned.effort ? " · " + assigned.effort : "") + override };
+}
+
 function openTaskSheet(task) {
   openSheet("task", task.id + (task.title ? " · " + task.title : ""));
   const runStatus = element("span", undefined, "task-agent-run muted");
@@ -5078,6 +5090,14 @@ function openTaskSheet(task) {
   const status = manualBoard() ? manualColumns().find(c => c.id === task.status)?.name ?? task.status : lane ? t(lane[1]) : task.status;
   const metadata = [status, task.priority && priorityName(task.priority), task.updatedAt && shortDate(task.updatedAt)].filter(Boolean);
   if (metadata.length) body.append(element("p", metadata.join(" · "), "muted"));
+  if (!manualBoard()) {
+    const assignments = element("div", undefined, "task-agent-assignments");
+    for (const role of ["manager", "executor", "reviewer"]) {
+      const assignment = taskAgentAssignment(task, role);
+      if (assignment) assignments.append(element("span", assignment.text, "task-agent-assignment"));
+    }
+    if (assignments.childNodes.length) body.append(assignments);
+  }
 }
 
 function stateLabel(done, text, taskId = taskInSheet?.id) {
@@ -5776,100 +5796,89 @@ async function showReview(task, messageDraft, acceptanceError) {
   }));
 }
 
-function codexSettings() {
-  const section = element("section", undefined, "provider-panel");
-  section.append(element("h3", () => t("ui.codex_model_provider_f3e6e4a2")));
-  const status = element("p", () => t("ui.checking_codex_cd8163c2"), "muted");
-  status.setAttribute("role", "status");
-  const details = element("p", undefined, "muted");
-  const actions = element("div", undefined, "sheet-actions");
-  const choose = button(() => t("ui.choose_executable_f8497481"), () => update(api.chooseCodex));
-  const auto = button(() => t("ui.detect_automatically_5e0e5b8a"), () => update(api.autoDetectCodex));
-  const refresh = button(() => t("ui.refresh_status_33d6f5e4"), () => update(api.codexStatus));
-  const sandboxLabel = element("label", () => t("ui.windows_sandbox_cf9271b6"));
-  const sandbox = element("select");
-  sandbox.append(localizedOption("MXC", "mxc"), localizedOption("Elevated", "elevated"));
-  sandboxLabel.append(sandbox);
-  sandboxLabel.hidden = true;
-  sandbox.addEventListener("change", () => update(() => api.setCodexWindowsSandbox(sandbox.value)));
-  actions.append(choose, auto, refresh);
-  const accountStatus = element("p", undefined, "muted");
-  accountStatus.setAttribute("role", "status");
-  const modeLabel = element("label", () => t("codexAuth.mode"));
+function providerAuthSettings(section, namespace, profileLabel, apiLabel, apply) {
+  const modeLabel = element("label", () => t(namespace + ".mode"));
   const mode = element("select");
-  mode.append(localizedOption(() => t("codexAuth.profile"), "profile"),
-    localizedOption(() => t("codexAuth.api"), "api"));
+  mode.append(localizedOption(profileLabel, "profile"), localizedOption(apiLabel, "api"));
   modeLabel.append(mode);
-  const keyLabel = element("label", () => t("codexAuth.key"));
+  const keyLabel = element("label", () => t(namespace + ".key"));
   const key = element("input");
   key.type = "password";
   key.autocomplete = "off";
   key.spellcheck = false;
   key.maxLength = 512;
   keyLabel.append(key);
-  const authFeedback = element("p", undefined, "muted");
-  authFeedback.setAttribute("role", "status");
-  const apply = button(() => t("codexAuth.apply"), async () => {
-    const credential = mode.value === "api" ? key.value : "";
-    key.value = "";
-    refreshApplyLabel();
-    await update(async () => {
-      const result = await api.setCodexAuth(mode.value, credential);
-      bindLocalized(authFeedback, "textContent", () => t("codexAuth." + result.outcome));
-      return result.status ?? api.codexStatus();
-    }, false);
-  });
-  const billing = element("p", () => t("codexAuth.billing"), "muted");
-  function refreshApplyLabel() {
-    const label = mode.value === "api" && key.value !== "" ? "codexAuth.checkAndApply" : "codexAuth.apply";
-    bindLocalized(apply, "textContent", () => t(label));
-  }
+  const feedback = element("p", undefined, "muted");
+  feedback.setAttribute("role", "status");
+  let applying = false;
   function showKey() {
     keyLabel.hidden = mode.value !== "api";
     if (keyLabel.hidden) key.value = "";
-    refreshApplyLabel();
   }
-  key.addEventListener("input", refreshApplyLabel);
+  async function submit() {
+    if (applying) return;
+    applying = true;
+    const credential = mode.value === "api" ? key.value : "";
+    key.value = "";
+    mode.disabled = key.disabled = true;
+    try {
+      const result = await apply(mode.value, credential);
+      bindLocalized(feedback, "textContent", () => t(namespace + "." + result.outcome));
+    } catch (error) {
+      feedback.textContent = error.message;
+    } finally {
+      applying = false;
+      mode.disabled = key.disabled = false;
+    }
+  }
   mode.addEventListener("change", () => {
-    authFeedback.textContent = "";
+    feedback.textContent = "";
     showKey();
+    void submit();
   });
+  key.addEventListener("change", () => void submit());
   showKey();
-  section.append(status, details, actions, sandboxLabel, accountStatus, modeLabel, keyLabel, billing, apply, authFeedback);
+  section.append(modeLabel, keyLabel, feedback);
+  return {
+    get value() { return mode.value; },
+    set value(value) { mode.value = value; showKey(); },
+    set disabled(value) { mode.disabled = key.disabled = value; },
+  };
+}
+
+function codexSettings() {
+  const section = element("section", undefined, "provider-panel");
+  section.append(element("h3", () => t("ui.codex_model_provider_f3e6e4a2")));
+  const sandboxLabel = element("label", () => t("ui.windows_sandbox_cf9271b6"));
+  const sandbox = element("select");
+  sandbox.append(localizedOption("MXC", "mxc"), localizedOption("Elevated", "elevated"));
+  sandboxLabel.append(sandbox);
+  sandboxLabel.hidden = true;
+  sandbox.addEventListener("change", () => update(() => api.setCodexWindowsSandbox(sandbox.value)));
+  section.append(sandboxLabel);
+  const auth = providerAuthSettings(section, "codexAuth", () => t("codexAuth.profile"), () => t("codexAuth.api"),
+    async (mode, key) => {
+      const result = await api.setCodexAuth(mode, key);
+      await update(() => result.status ?? api.codexStatus(), false);
+      return result;
+    });
   body.append(section);
 
   let savedSandbox;
   async function update(load, syncMode = true) {
-    for (const item of actions.children) item.disabled = true;
     sandbox.disabled = true;
-    for (const control of [mode, key, apply]) control.disabled = true;
-    bindLocalized(status, "textContent", () => t("ui.checking_codex_cd8163c2"));
+    auth.disabled = true;
     try {
       const result = await load();
-      const messages = {
-        unavailable: t("ui.codex_with_app_server_support_was_not_found_26b78d67"),
-        ready: t("ui.codex_executable_found_e0939b8c"),
-        error: t("ui.could_not_check_codex_a3675ed8"),
-      };
-      status.textContent = messages[result.state] || messages.error;
-      details.textContent = [result.clientPath ?? result.selectedPath, result.clientVersion ? "Codex " + result.clientVersion : "",
-        result.error].filter(Boolean).join(" · ");
-      auto.hidden = !result.selectedPath;
       savedSandbox = result.windowsSandbox;
       sandboxLabel.hidden = !savedSandbox;
-      if (syncMode || result.authMode === mode.value) {
-        mode.value = result.authMode ?? "profile";
-        showKey();
-      }
-      bindLocalized(accountStatus, "textContent", () => t("codexAuth.account." + (result.account ?? "unknown")));
+      if (syncMode || result.authMode === auth.value) auth.value = result.authMode ?? "profile";
     } catch (error) {
-      bindLocalized(status, "textContent", () => t("ui.could_not_check_codex_a3675ed8"));
-      details.textContent = error.message;
+      notice(error.message);
     } finally {
-      for (const item of actions.children) item.disabled = false;
       if (savedSandbox) sandbox.value = savedSandbox;
       sandbox.disabled = false;
-      for (const control of [mode, key, apply]) control.disabled = false;
+      auth.disabled = false;
     }
   }
 
@@ -5879,41 +5888,184 @@ function codexSettings() {
 function kimiSettings() {
   const section = element("section", undefined, "provider-panel");
   section.append(element("h3", () => t("ui.kimi_model_provider_87a1c9d2")));
-  const status = element("p", () => t("ui.checking_kimi_5b2f7a11"), "muted");
-  status.setAttribute("role", "status");
-  const details = element("p", undefined, "muted");
-  const actions = element("div", undefined, "sheet-actions");
-  const choose = button(() => t("ui.choose_executable_f8497481"), () => update(api.chooseKimi));
-  const auto = button(() => t("ui.detect_automatically_5e0e5b8a"), () => update(api.autoDetectKimi));
-  const refresh = button(() => t("ui.refresh_status_33d6f5e4"), () => update(api.kimiStatus));
-  actions.append(choose, auto, refresh);
-  const signIn = element("p", () => t("ui.sign_in_to_kimi_code_with_kimi_login_in_a__2a7e5c13"), "muted");
-  section.append(status, details, actions, signIn);
+  const auth = providerAuthSettings(section, "kimiAuth", () => t("kimiAuth.profile"), () => t("kimiAuth.api"),
+    async (mode, key) => {
+      const result = await api.setKimiAuth(mode, key);
+      await update(() => result.status ?? api.kimiStatus(), false);
+      return result;
+    });
   body.append(section);
 
-  async function update(load) {
-    for (const item of actions.children) item.disabled = true;
-    bindLocalized(status, "textContent", () => t("ui.checking_kimi_5b2f7a11"));
+  async function update(load, syncMode = true) {
+    auth.disabled = true;
     try {
       const result = await load();
-      const messages = {
-        unavailable: t("ui.kimi_cli_was_not_found_9c3d5e19"),
-        ready: t("ui.kimi_executable_found_3e8a1b07"),
-        error: t("ui.could_not_check_kimi_71c4e9f2"),
-      };
-      status.textContent = messages[result.state] || messages.error;
-      details.textContent = [result.clientPath ?? result.selectedPath, result.clientVersion ? "Kimi " + result.clientVersion : "",
-        result.error].filter(Boolean).join(" · ");
-      auto.hidden = !result.selectedPath;
+      if (syncMode || result.authMode === auth.value) auth.value = result.authMode ?? "profile";
     } catch (error) {
-      bindLocalized(status, "textContent", () => t("ui.could_not_check_kimi_71c4e9f2"));
-      details.textContent = error.message;
+      notice(error.message);
     } finally {
-      for (const item of actions.children) item.disabled = false;
+      auth.disabled = false;
     }
   }
 
   void update(api.kimiStatus);
+}
+
+function roleModelSettings(role) {
+  const section = element("section", undefined, "manager-model-settings");
+  section.dataset.role = role;
+  section.append(element("h3", () => t("agents.chain." + role)));
+  const list = element("div", undefined, "form");
+  list.setAttribute("role", "list");
+  const fields = element("fieldset", undefined, "form");
+  fields.disabled = true;
+  const add = button(() => t("agents.add_model"), () => {
+    appendEntry({ provider: "codex", model: "gpt-6.2-sol", effort: "medium" });
+    save();
+  });
+  fields.append(list, add);
+  section.append(fields);
+  body.append(section);
+  let dragged;
+  let dropRow;
+  const catalogs = { codex: [], kimi: [] };
+  let saving = false;
+  let dirty = false;
+  const clearDrop = () => {
+    if (dropRow) delete dropRow.dataset.queueDrop;
+    dropRow = undefined;
+  };
+  const entries = () => [...list.querySelectorAll(".manager-model-row")].map(row => ({
+    provider: row.querySelector('[name="provider"]').value,
+    model: row.querySelector('[name="model"]').value.trim(),
+    effort: row.querySelector('[name="effort"]').value,
+  }));
+  async function save() {
+    if (saving) {
+      dirty = true;
+      return;
+    }
+    saving = true;
+    try {
+      await api.setRoleModelChain(role, entries());
+    } catch (error) {
+      notice(t("agents.save_failed") + " " + error.message);
+    } finally {
+      saving = false;
+      if (dirty) {
+        dirty = false;
+        await save();
+      }
+    }
+  }
+  function move(row, target, after) {
+    if (!target || row === target) return;
+    if (after) target.after(row);
+    else target.before(row);
+    row.querySelector(".board-queue-handle").focus();
+    save();
+  }
+  const dropTarget = event => {
+    const row = event.target.closest(".manager-model-row");
+    if (!dragged || row !== dragged && !list.contains(row) || !row) return;
+    const bounds = row.getBoundingClientRect();
+    return { row, after: event.clientY >= bounds.top + bounds.height / 2 };
+  };
+  list.addEventListener("dragover", event => {
+    clearDrop();
+    const target = dropTarget(event);
+    if (!target || target.row === dragged) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+    dropRow = target.row;
+    dropRow.dataset.queueDrop = target.after ? "after" : "before";
+  });
+  list.addEventListener("dragleave", event => {
+    if (!list.contains(event.relatedTarget)) clearDrop();
+  });
+  list.addEventListener("drop", event => {
+    const target = dropTarget(event);
+    clearDrop();
+    if (!target) return;
+    event.preventDefault();
+    move(dragged, target.row, target.after);
+  });
+  function appendEntry(entry) {
+    const row = element("div", undefined, "manager-model-row");
+    row.setAttribute("role", "listitem");
+    const handle = reorderHandle();
+    handle.draggable = true;
+    controlLabelForIcon(handle, () => t("agents.reorder"));
+    handle.addEventListener("dragstart", event => {
+      dragged = row;
+      startReorderDrag(event, row, "manager-model");
+    });
+    handle.addEventListener("dragend", () => {
+      dragged = undefined;
+      clearDrop();
+    });
+    bindReorderKeys(handle, after => move(row, after ? row.nextElementSibling : row.previousElementSibling, after));
+    const provider = element("select");
+    provider.name = "provider";
+    provider.setAttribute("aria-label", t("agents.provider"));
+    provider.append(localizedOption("Codex", "codex"), localizedOption("Kimi", "kimi"));
+    provider.value = entry.provider;
+    const model = element("select");
+    model.name = "model";
+    model.required = true;
+    model.setAttribute("aria-label", t("agents.model"));
+    const effort = element("select");
+    effort.name = "effort";
+    effort.setAttribute("aria-label", t("agents.effort"));
+    function syncEffort(saved = "") {
+      const selected = catalogs[provider.value].find(candidate => candidate.id === model.value);
+      const options = [...new Set([...(selected?.efforts ?? []), selected?.effort].filter(Boolean))];
+      if (saved && !options.includes(saved)) options.push(saved);
+      effort.replaceChildren(...options.map(value => localizedOption(value, value)));
+      effort.value = saved || selected?.effort || options[0] || "";
+      effort.disabled = !selected || !options.length;
+    }
+    function syncModel(saved = "") {
+      const available = catalogs[provider.value];
+      model.replaceChildren(...available.map(candidate => localizedOption(candidate.name, candidate.id)));
+      if (saved && !available.some(candidate => candidate.id === saved)) {
+        model.append(localizedOption(saved + " · " + t("ui.unavailable_31fb3a55"), saved));
+        model.options[model.options.length - 1].disabled = true;
+      }
+      model.value = available.some(candidate => candidate.id === saved) ? saved : available[0]?.id ?? saved;
+      syncEffort(saved === entry.model ? entry.effort : "");
+    }
+    provider.addEventListener("change", () => {
+      syncModel();
+      save();
+    });
+    model.addEventListener("change", () => {
+      syncEffort();
+      save();
+    });
+    effort.addEventListener("change", save);
+    syncModel(entry.model);
+    const remove = button(() => t("agents.remove"), () => {
+      if (list.children.length === 1) return;
+      const next = row.nextElementSibling ?? row.previousElementSibling;
+      row.remove();
+      next?.querySelector(".board-queue-handle")?.focus();
+      save();
+    }, "quiet");
+    row.append(handle, provider, model, effort, remove);
+    list.append(row);
+    return row;
+  }
+  void Promise.all([
+    Promise.resolve().then(() => api.chatModels()).catch(() => ({ ok: false })),
+    Promise.resolve().then(() => api.kimiModels(frame.project)).catch(() => ({ ok: false })),
+    Promise.resolve().then(() => api.roleModelChain(role)),
+  ]).then(([codexResult, kimiResult, chain]) => {
+    catalogs.codex = codexResult.ok ? codexResult.data : [];
+    catalogs.kimi = kimiResult.ok ? kimiResult.data : [];
+    for (const entry of chain) appendEntry(entry);
+    fields.disabled = false;
+  }).catch(error => notice(error.message));
 }
 
 function tagColorInput(value, label) {
@@ -6449,6 +6601,7 @@ function settings() {
   body.append(button(() => t("backup.title"), backupSettings));
   codexSettings();
   kimiSettings();
+  for (const role of ["manager", "executor", "reviewer"]) roleModelSettings(role);
   if (frame.board) body.append(button(() => t("experts.title"), () => expertSettings()));
 }
 
@@ -6680,17 +6833,15 @@ function boardSettings() {
     const effort = current[role]?.effort ?? "";
     return [
       { name: role + "Provider", label: () => (t("ui.provider_b1139466")), value: current[role]?.provider ?? "codex",
-        options: role === "executor" ? [["codex", "Codex"], ["kimi", "Kimi"]] : [["codex", "Codex"]] },
+        options: [["codex", "Codex"], ["kimi", "Kimi"]] },
       { name: role + "Model", label: () => (t("ui.model_a909c227")), value: model,
         options: model ? [[model, model]] : [["", defaultModel]] },
       { name: role + "Effort", label: () => (t("ui.reasoning_effort_f0ee1b26")), value: effort,
         options: [[effort, effort ? reasoningName(effort) : defaultModel]] },
     ];
   });
-  // Kimi runs take a model alias instead of a Codex catalog entry; the input
-  // swaps in for the catalog select while the executor provider is Kimi.
-  const kimiModelInputs = {};
   let models = [];
+  let kimiModels = [];
   const editor = form("board-settings", () => (t("ui.board_settings_780b5083") + " · " + projectName()), [
     { name: "name", label: () => (t("ui.board_name_blank_uses_folder_name_1c570f41")), value: current.name },
     { name: "archive", label: () => (t("ui.archive_after_days_blank_disables_8e341281")),
@@ -6733,15 +6884,15 @@ function boardSettings() {
     const taskLimits = {};
     for (const [role, title] of roles) {
       if (role !== "manager" && values[role + "Limit"] !== "") taskLimits[role] = Number(values[role + "Limit"]);
-      const { [role + "Provider"]: provider, [role + "Model"]: modelValue, [role + "Effort"]: effort } = values;
-      const model = provider === "kimi" && kimiModelInputs[role] ? kimiModelInputs[role].value.trim() : modelValue;
+      const { [role + "Provider"]: provider, [role + "Model"]: model, [role + "Effort"]: effort } = values;
       if (provider === (current[role]?.provider ?? "codex") && model === (current[role]?.model ?? "") &&
           effort === (current[role]?.effort ?? "")) continue;
       if (provider === "kimi" && !model) {
         notice(title + " · " + t("ui.enter_a_kimi_model_alias_4f2c8d25"));
         return;
       }
-      if (provider !== "kimi" && model && !models.some(entry => entry.id === model && (entry.effort === effort || entry.efforts.includes(effort)))) {
+      const catalog = provider === "kimi" ? kimiModels : models;
+      if (model && !catalog.some(entry => entry.id === model && (entry.effort === effort || entry.efforts.includes(effort)))) {
         notice(title + " · " + t("ui.choose_an_available_model_and_reasoning_effort_a7381192"));
         return;
       }
@@ -6797,8 +6948,9 @@ function boardSettings() {
     if (role === "manager") group.append(editor.elements.namedItem("managerAccess").parentElement);
     const savedModel = current[role]?.model ?? "";
     const savedEffort = current[role]?.effort ?? "";
+    const catalog = () => provider.value === "kimi" ? kimiModels : models;
     const showEfforts = (saved = "") => {
-      const selected = models.find(entry => entry.id === model.value);
+      const selected = catalog().find(entry => entry.id === model.value);
       const options = [...new Set([...(selected?.efforts ?? []), selected?.effort].filter(Boolean))];
       if (saved && !options.includes(saved)) options.push(saved);
       effort.replaceChildren(...(options.length ? options.map(value => localizedOption(reasoningName(value), value)) :
@@ -6808,57 +6960,36 @@ function boardSettings() {
     };
     model.disabled = effort.disabled = true;
     model.addEventListener("change", () => showEfforts(model.value === savedModel ? savedEffort : ""));
-    if (role === "executor") {
-      const hint = element("small", undefined, "muted");
-      const syncProvider = () => {
-        if (provider.value === "kimi") {
-          if (!kimiModelInputs[role]) {
-            const input = element("input");
-            input.name = role + "Model";
-            input.placeholder = t("ui.kimi_model_alias_4f2c8d25");
-            input.value = savedModel;
-            input.spellcheck = false;
-            model.after(input);
-            kimiModelInputs[role] = input;
-          }
-          model.hidden = true;
-          model.disabled = true;
-          effort.disabled = true;
-          bindLocalized(hint, "textContent", () => t("ui.kimi_runs_without_a_provider_sandbox_9e5b1c77"));
-          model.parentElement.append(hint);
-        } else {
-          model.hidden = false;
-          model.disabled = !models.length && !savedModel;
-          effort.disabled = model.disabled;
-          hint.remove();
-          if (kimiModelInputs[role]) {
-            kimiModelInputs[role].remove();
-            delete kimiModelInputs[role];
-          }
-        }
-      };
-      provider.addEventListener("change", syncProvider);
-      syncProvider();
-    }
-    return () => {
-      model.replaceChildren(localizedOption(defaultModel, ""), ...models.map(entry => localizedOption(entry.name, entry.id)));
-      if (savedModel && !models.some(entry => entry.id === savedModel)) {
+    const syncProvider = () => {
+      const available = catalog();
+      model.replaceChildren(localizedOption(defaultModel, ""), ...available.map(entry => localizedOption(entry.name, entry.id)));
+      if (savedModel && !available.some(entry => entry.id === savedModel)) {
         model.append(localizedOption(savedModel + " · " + t("ui.unavailable_31fb3a55"), savedModel));
       }
-      model.value = savedModel;
-      model.disabled = !models.length && !savedModel;
-      showEfforts(savedEffort);
+      const canUseSaved = savedModel && (available.some(entry => entry.id === savedModel) ||
+        provider.value === (current[role]?.provider ?? "codex"));
+      model.value = canUseSaved ? savedModel : available[0]?.id ?? savedModel;
+      model.hidden = false;
+      model.disabled = !available.length && !savedModel;
+      showEfforts(model.value === savedModel ? savedEffort : "");
     };
+    provider.addEventListener("change", syncProvider);
+    return syncProvider;
   });
   const modelStatus = element("p", () => t("ui.loading_codex_models_284f7ca2"), "muted");
   modelStatus.setAttribute("role", "status");
   editor.lastElementChild.before(modelStatus);
-  void Promise.resolve().then(() => api.chatModels()).catch(error => ({ ok: false, error: { message: error.message } })).then(result => {
+  void Promise.all([
+    Promise.resolve().then(() => api.chatModels()).catch(error => ({ ok: false, error: { message: error.message } })),
+    Promise.resolve().then(() => api.kimiModels(project)).catch(error => ({ ok: false, error: { message: error.message } })),
+  ]).then(([codexResult, kimiResult]) => {
     if (!editor.isConnected) return;
-    models = result.ok ? result.data : [];
+    models = codexResult.ok ? codexResult.data : [];
+    kimiModels = kimiResult.ok ? kimiResult.data : [];
     roleControls.forEach(refresh => refresh());
-    bindLocalized(modelStatus, "textContent", () => !result.ok ? boardError(result.error) : !models.length ?
-      t("ui.no_codex_models_available_97612bb5") : "");
+    bindLocalized(modelStatus, "textContent", () => !codexResult.ok ? boardError(codexResult.error) :
+      !kimiResult.ok ? boardError(kimiResult.error) : !models.length && !kimiModels.length ?
+        t("ui.no_codex_models_available_97612bb5") : "");
     modelStatus.hidden = !modelStatus.textContent;
   });
   body.append(button(() => t("ui.check_archives_now_511c7ff2"), () => command("archive")));
@@ -7544,7 +7675,7 @@ function update(next) {
   if (referenceNamesChanged) rememberBoardReferenceNames(next.boardReferenceNames ?? []);
   const quotaChanged = frame.managerQuotaWaiting !== next.managerQuotaWaiting;
   frame = next;
-  window.renderProviderLimits?.(frame.dailyBudget, frame.project, frame.commonBudget, frame.quotaWait, frame.quotaPlan);
+  window.renderProviderLimits?.(frame.dailyBudget, frame.project, frame.commonBudget, frame.quotaWait, frame.quotaPlan, frame.kimiQuotaPlan);
   const languageSelect = byId("language-select");
   if (languageSelect) languageSelect.value = next.localization?.preference ?? "system";
   const trayCheckbox = byId("close-to-tray");

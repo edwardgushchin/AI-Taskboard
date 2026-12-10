@@ -4,7 +4,7 @@ import {
   member, nextScheduledRun, number, object, priorities, reasoningEffortPattern, record, requireRevision, requireState, scheduleTimePattern, strings, taskIdPattern,
   TaskboardError, text, validScheduleDate, validDueDate,
 } from "./model.ts";
-import { agentProviders, agentThreadPattern, codexThreadPattern } from "./model.ts";
+import { agentProviders, agentThreadPattern, boardAgentRoles, codexThreadPattern } from "./model.ts";
 import type { Actor, Task, TaskScheduleRule, TaskState } from "./model.ts";
 import { taskWorkingDirectory } from "./storage.ts";
 import { taskQuestionAudience } from "./task-messages.ts";
@@ -83,6 +83,26 @@ function fields(task: Task, input: Record<string, unknown>): Task {
     }
     if (dependencies.length) updated.dependencies = dependencies;
     else delete updated.dependencies;
+  }
+  if (input.agents !== undefined) {
+    requireState(task, activeStates);
+    const inputAgents = object(input.agents);
+    const agents = { ...(updated.agents ?? {}) };
+    for (const role of boardAgentRoles) {
+      const assignment = inputAgents[role];
+      if (assignment === undefined) continue;
+      if (assignment === null) delete agents[role];
+      else {
+        const value = object(assignment);
+        const model = text(value.model, role + " model", true);
+        const effort = text(value.effort, role + " reasoning effort", true);
+        if (!reasoningEffortPattern.test(effort)) throw new TaskboardError("INVALID_INPUT", "Invalid " + role + " reasoning effort.");
+        const provider = value.provider === undefined ? undefined : member(value.provider, agentProviders, role + " provider");
+        agents[role] = provider ? { provider, model, effort } : { model, effort };
+      }
+    }
+    if (Object.keys(agents).length) updated.agents = agents;
+    else delete updated.agents;
   }
   if (input.execution !== undefined) {
     requireState(task, ["draft", "ready"]);

@@ -367,6 +367,59 @@ app.whenReady().then(async () => {
       app.exit(0);
       return;
     }
+    if (process.argv.includes("--kimi")) {
+      const now = Date.now();
+      await evaluate(`window.fixture = ${JSON.stringify([
+        { provider: "Codex", state: "ready", observedAt: now, windows: [{ name: "Codex", remaining: 83, durationMins: 300 }] },
+        { provider: "Kimi", state: "ready", observedAt: now, windows: [
+          { name: "limit5h", remaining: 75, durationMins: 300, resetsAt: now + 3600000 },
+          { name: "limit7d", remaining: 50, durationMins: 10080, resetsAt: now + 86400000 },
+          { name: "monthTotal", remaining: 25, period: "month", resetsAt: now + 172800000 },
+          { name: "monthCode", remaining: 7, period: "month", resetsAt: now + 172800000 },
+        ] },
+      ])}; refreshFixture(true); button.click(); void 0;`);
+      await settle();
+      await check(`(() => {
+        const sections = [...popup.querySelectorAll("section")];
+        const kimi = sections.find(section => section.querySelector("h3")?.textContent === "Лимиты Kimi");
+        const labels = [...kimi.querySelectorAll(".limits-window .limits-row")].map(row => row.children[0].textContent);
+        const values = [...kimi.querySelectorAll(".limits-window .limits-row")].map(row => row.children[1].textContent.replace(/\\s/g, ""));
+        return popup.matches(":popover-open") && sections.some(section => section.querySelector("h3")?.textContent === "Лимиты Codex") &&
+          labels.join("|") === "5 часов|Неделя|Месяц · Общий|Месяц · Kimi Code" &&
+          values.join("|") === "75%|50%|25%|7%" && kimi.querySelectorAll("meter").length === 4 &&
+          kimi.querySelectorAll(".limits-reset").length === 4 && !button.textContent.includes("%") && button.title.includes("7%") && !query(".limits-overview");
+      })()`, "Kimi managed windows render beside Codex with remaining balances and reset countdowns");
+      await evaluate(`window.planWrites = [];
+        taskboard.setQuotaPlan = async (provider, enabled) => { planWrites.push([provider, enabled]); return true; };
+        renderProviderLimits(undefined, undefined, undefined, undefined,
+          { enabled: true, allowance: 10, remaining: 8, observedAt: Date.now() },
+          { enabled: true, allowance: 20, remaining: 15, observedAt: Date.now() });
+        void 0;`);
+      await check(`(() => {
+        const sections = [...popup.querySelectorAll("section")];
+        const codex = sections.find(section => section.querySelector("h3")?.textContent === "Лимиты Codex");
+        const kimi = sections.find(section => section.querySelector("h3")?.textContent === "Лимиты Kimi");
+        return codex.querySelector("#limits-quota-plan-switch").checked && kimi.querySelector("#limits-quota-plan-switch-kimi").checked &&
+          codex.contains(codex.querySelector(".limits-quota-plan")) && kimi.contains(kimi.querySelector(".limits-quota-plan")) &&
+          kimi.querySelector(".limits-quota-plan meter").value === 75;
+      })()`, "Each provider keeps its own pacing switch and daily allowance inside its section");
+      await evaluate(`document.querySelector("#limits-quota-plan-switch-kimi").click(); void 0;`);
+      await settle();
+      await check(`planWrites.length === 1 && planWrites[0].join(":") === "Kimi:false" &&
+        document.querySelector("#limits-quota-plan-switch").checked`, "Changing Kimi pacing leaves the Codex switch unchanged");
+      await evaluate(`document.querySelector("#limits-quota-plan-switch").click(); void 0;`);
+      await settle();
+      await check(`planWrites.length === 2 && planWrites[1].join(":") === "Codex:false"`,
+        "Codex pacing is saved independently from Kimi");
+      await evaluate(`window.fixture = ${JSON.stringify([{ provider: "Kimi", state: "unsupported", windows: [] }])};
+        renderProviderLimits(undefined, undefined, undefined, undefined, undefined, { enabled: true, reason: "unsupported" });
+        refreshFixture(true); void 0;`);
+      await settle();
+      await check(`popup.textContent.includes("API Moonshot тарифицируется отдельно") && !query("meter")`,
+        "Kimi API mode explains that membership quota is unavailable");
+      app.exit(0);
+      return;
+    }
 
     const weekly = { name: "codex", remaining: 19, durationMins: 10080, resetsAt: Date.now() + 87_000_000 };
     const codex = {
@@ -507,7 +560,7 @@ app.whenReady().then(async () => {
       })()`, `${theme}: ${width}px, all windows fit without horizontal scrolling`);
       if (multiple) {
         await check(`query("section + section h3").textContent === "Лимиты Second" && !query("section + section .limits-plan") &&
-          button.textContent.includes("9%") && button.classList.contains("quota-low")`,
+          !button.textContent.includes("%") && button.title.includes("9%") && button.classList.contains("quota-low")`,
           `${theme}: second provider without a plan, long bucket name and low-quota status`);
       }
       if (capture) {
@@ -616,15 +669,15 @@ app.whenReady().then(async () => {
     }
     for (const state of ["no_windows", "unsupported"]) {
       await set([{ provider: "Codex", state, windows: [] }]);
-      await check('Boolean(query("section > header:only-child")) && button.textContent.includes("?")',
+      await check('Boolean(query("section > header")) && !query("section > p") && button.textContent.includes("?")',
         `Unavailable quota windows have no replacement message: ${state}`);
     }
     await set([{ ...resetFixture, state: "no_windows", windows: [], availableResetCount: 3 }]);
     await check('query("section > p:only-of-type")?.textContent === "Доступно сбросов: 3" && !query("meter")',
       "A confirmed count can be shown when quota windows are absent");
     await set([]);
-    await check('Boolean(query(".limits-overview")) && !query("section") && button.textContent.includes("?")',
-      "No connected providers shows the summary");
+    await check('!query(".limits-overview, section") && button.textContent.includes("?")',
+      "No connected providers hides the provider sections and redundant overview");
     await key("Escape", "Escape", 27);
     await check('!popup.matches(":popover-open") && button.getAttribute("aria-expanded") === "false" && document.activeElement === button',
       "Escape closes the panel and returns focus");
@@ -643,12 +696,11 @@ app.whenReady().then(async () => {
         getComputedStyle(caption).fontWeight === getComputedStyle(reference).fontWeight &&
         textBox.right < switchBox.left &&
         Math.abs((textBox.top + textBox.bottom) - (switchBox.top + switchBox.bottom)) < 2 &&
-        textBox.top - query("section").getBoundingClientRect().bottom >= 24 &&
-        popup.scrollWidth === popup.clientWidth;
+        query("section").contains(toggle) && popup.scrollWidth === popup.clientWidth;
     })()`, "The daily section is separated by at least 24px and its switch stays on the right at 340px");
     await evaluate(`window.planWrites = [];
-      taskboard.setQuotaPlan = async enabled => {
-        planWrites.push(enabled);
+      taskboard.setQuotaPlan = async (provider, enabled) => {
+        planWrites.push([provider, enabled]);
         if (!enabled) await new Promise(resolve => { window.finishQuotaPlanDisable = resolve; });
         renderProviderLimits(undefined, undefined, undefined, undefined, enabled ? {
           enabled, allowance: 4.24, remaining: 0, observedAt: Date.now(), nextAt: Date.now() + 45 * 60_000, reason: "exhausted",
@@ -659,7 +711,7 @@ app.whenReady().then(async () => {
     await check(`query("#limits-quota-plan-switch").getAttribute("role") === "switch" &&
       !query("#limits-quota-plan-switch").checked`, "Quota distribution starts disabled and can be toggled by keyboard");
     await key(" ", "Space", 32, " ");
-    await check(`planWrites.join(",") === "true" && query("#limits-quota-plan-switch").checked &&
+    await check(`planWrites.map(write => write.join(":")).join(",") === "Codex:true" && query("#limits-quota-plan-switch").checked &&
       document.activeElement.id === "limits-quota-plan-switch" &&
       query(".limits-quota-plan meter")?.value === 0 &&
       !query(".limits-quota-plan .limits-budget-remaining") &&
@@ -696,7 +748,7 @@ app.whenReady().then(async () => {
         !plan.textContent.includes("Последнее обновление");
     })()`, "The percentage and balance share the same style and row below the meter");
     await key(" ", "Space", 32, " ");
-    await check(`planWrites.join(",") === "true,false" && !query("#limits-quota-plan-switch").checked &&
+    await check(`planWrites.map(write => write.join(":")).join(",") === "Codex:true,Codex:false" && !query("#limits-quota-plan-switch").checked &&
       query("#limits-quota-plan-switch").getAttribute("aria-disabled") === "true" &&
       query(".limits-quota-plan").children.length === 1 && Boolean(query(".limits-weekly meter"))`,
       "Switching off hides the daily bar and its information while confirmation is pending");

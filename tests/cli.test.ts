@@ -13,7 +13,7 @@ import { createInterface } from "node:readline";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { nextScheduledRun, record } from "../src/cli/model.ts";
+import { nextScheduledRun, record, taskAgentSettings } from "../src/cli/model.ts";
 import { locateBoard, onBoard, writeAtomic } from "../src/cli/storage.ts";
 import { writeBoardProjectRules } from "../src/cli/board-agents.ts";
 import { applyDesktopAcceptance } from "../src/cli/acceptance.ts";
@@ -23,6 +23,7 @@ import { maintenanceFailure } from "../src/cli/maintenance-state.ts";
 import { TaskboardError } from "../src/cli/model.ts";
 import type { Task, TaskEvent } from "../src/cli/model.ts";
 import { boardToolContent } from "../src/desktop/board-mcp.ts";
+import { boardActions } from "../src/desktop/board-actions.ts";
 import { setReviewModeFromChat, taskChatActions } from "../src/desktop/chat-actions.ts";
 import { skillEvidence } from "../src/desktop/skill-evidence.ts";
 import { matchesQueuedExecutor, registerRuntime, rememberExecutor, runtimeEntries, runtimeTransaction } from "../src/desktop/board-runtime.ts";
@@ -2017,6 +2018,70 @@ test("GitHub milestone edits and confirmed deletion use current remote and board
   assert.equal(cli(root, ["list"]).archived[0].milestone.number, 1);
 });
 
+test("new boards use provider presets and one slot per role", t => {
+  const root = fixture(t, true);
+  cli(root, ["init"]);
+  const codex = cli(root, ["settings"]);
+  assert.deepEqual(codex.taskLimits, { executor: 1, reviewer: 1 });
+  for (const role of ["manager", "executor", "reviewer"]) {
+    assert.deepEqual(codex[role], { provider: "codex", model: "gpt-6.2-sol", effort: "medium" });
+  }
+  const kimiRoot = fixture(t, true);
+  cli(kimiRoot, ["init"], { provider: "kimi" });
+  const kimi = cli(kimiRoot, ["settings"]);
+  assert.deepEqual(kimi.taskLimits, { executor: 1, reviewer: 1 });
+  for (const role of ["manager", "executor", "reviewer"]) {
+    assert.deepEqual(kimi[role], { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" });
+  }
+});
+
+test("per-card agent assignments override board defaults and survive launch", t => {
+  const root = fixture(t, true);
+  cli(root, ["init"]);
+  const task = cli(root, ["create"], {
+    title: "Documentation",
+    criteria: ["Verified"],
+    agents: {
+      manager: { provider: "codex", model: "manager-model", effort: "medium" },
+      executor: { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" },
+    },
+  });
+  cli(root, ["update", task.id], {
+    revision: task.revision,
+    agents: { manager: null, reviewer: { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "max" } },
+  });
+  const updated = cli(root, ["show", task.id]);
+  assert.equal(updated.agents.manager, undefined);
+  assert.deepEqual(updated.agents.executor, { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" });
+  assert.deepEqual(updated.agents.reviewer, { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "max" });
+  const settings = cli(root, ["settings"]);
+  assert.equal(taskAgentSettings(updated, "manager", settings)?.model, settings.manager.model);
+  assert.equal(taskAgentSettings(updated, "reviewer", settings)?.model, "kimi-code/k3.1-pro");
+  cli(root, ["update", task.id], { revision: updated.revision, agents: { executor: { provider: "other", model: "x", effort: "high" } } }, "INVALID_INPUT");
+  approveFixture(root, ["approve", task.id]);
+  const started = cli(root, ["start", task.id, "--compact"], { launchDetails: true });
+  assert.deepEqual(started.task.execution, updated.agents.executor);
+});
+
+test("manager assigns matching cards by tag without changing the others", async t => {
+  const root = fixture(t, true);
+  cli(root, ["init"]);
+  const documentation = cli(root, ["create"], { title: "Guide", criteria: ["Verified"], tags: ["documentation"] });
+  const other = cli(root, ["create"], { title: "Feature", criteria: ["Verified"], tags: ["feature"] });
+  const signal = new AbortController().signal;
+  const act = boardActions(root, [], [], signal, async () => assert.fail("Unexpected launch"),
+    () => undefined, () => false, () => () => {}, async () => false, undefined, () => signal);
+  const result = await act("task_assign_agents", {
+    tags: ["documentation"],
+    agents: { executor: { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" } },
+  });
+  assert.equal(result.ok, true);
+  assert.deepEqual((result.data as { updated: string[] }).updated, [documentation.id]);
+  assert.deepEqual(cli(root, ["show", documentation.id]).agents.executor,
+    { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" });
+  assert.equal(cli(root, ["show", other.id]).agents, undefined);
+});
+
 test("dependencies prevent worktree creation until every dependency is completed", t => {
   const root = fixture(t, true);
   cli(root, ["init"]);
@@ -2354,7 +2419,7 @@ test("board agent defaults apply to new and unset roles while explicit choices k
     manager: initial,
     executor: initial,
     reviewer: initial,
-    taskLimits: { executor: 2, reviewer: 1 },
+    taskLimits: { executor: 1, reviewer: 1 },
   };
   assert.deepEqual(cli(root, ["init"]).settings, expected);
   assert.deepEqual(cli(root, ["settings"]), expected);
@@ -3899,7 +3964,7 @@ test("watch streams compact cards and sees new messages without a revision chang
     cli(root, ["settings"], { name: "   " });
     assert.deepEqual((await frame()).data.settings, initial.settings);
     assert.equal(initial.settings.showCardPreviews, undefined);
-    assert.deepEqual(initial.settings.taskLimits, { executor: 2, reviewer: 1 });
+    assert.deepEqual(initial.settings.taskLimits, { executor: 1, reviewer: 1 });
     const taskLimits = { executor: 0, reviewer: 2 };
     cli(root, ["settings"], { taskLimits });
     assert.deepEqual((await frame()).data.settings.taskLimits, taskLimits);
