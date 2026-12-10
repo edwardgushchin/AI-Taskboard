@@ -285,6 +285,7 @@ export async function startKimiRun(client: KimiClient, project: string, cwd: str
       "If you are continuing after asking a question through team_message, read team_inbox for the linked reply before proceeding.",
       ...(task.feedback ? ["Замечание к последней сдаче: " + task.feedback] : []),
       developerInstructions,
+      boardProjectRulesPrompt(project),
     ].join("\n");
 
     worklog.start(sessionId, "kimi-turn");
