@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs, { lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, renameSync, rmSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
@@ -9,6 +10,17 @@ import { fileURLToPath } from "node:url";
 import { appendBoardProjectRule, boardProjectRuleRequestApplied, boardProjectRulesPrompt, migrateBoardProjectRules,
   projectRuleBlockFromMessage, readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
 import { initializeBoard, locateBoard, withProjectRulesLock } from "../src/cli/storage.ts";
+
+function legacyWorkflow(version?: string) {
+  return [
+    "<!-- ai-taskboard:workflow:start -->",
+    "## AI Taskboard workflow",
+    ...(version ? ["<!-- ai-taskboard:rules-version:" + version + " -->"] : []),
+    "<!-- ai-taskboard:workflow:end -->",
+    "",
+    "",
+  ].join("\n");
+}
 
 test("initialization preserves CRLF Markdown and groups nested content with its rule", t => {
   const root = mkdtempSync(join(tmpdir(), "taskboard-import-rules-"));
@@ -39,6 +51,7 @@ test("initialization preserves CRLF Markdown and groups nested content with its 
   assert.deepEqual(imported.rules.map(rule => rule.text), [first.replaceAll("\r\n", "\n"), second.replaceAll("\r\n", "\n")]);
   const published = readFileSync(file, "utf8");
   assert.ok(published.includes(original));
+  assert.doesNotMatch(published, /ai-taskboard:workflow|AI Taskboard workflow/);
   assert.equal(published.replaceAll("\r\n", "").includes("\n"), false);
 
   // Simulate a process interrupted after publishing AGENTS.md and before publishing board.json.
@@ -215,7 +228,7 @@ test("saves ordered rules and keeps a disabled rule out of the file and role con
   initializeBoard(location, () => {}, "manual");
   const opened = readBoardProjectRules(root);
   const file = join(root, "AGENTS.md");
-  assert.match(readFileSync(file, "utf8"), /AI Taskboard workflow/);
+  assert.doesNotMatch(readFileSync(file, "utf8"), /ai-taskboard:workflow|AI Taskboard workflow/);
   assert.deepEqual(opened.rules, []);
   const rules = [
     { text: "Second", enabled: true },
@@ -235,6 +248,62 @@ test("saves ordered rules and keeps a disabled rule out of the file and role con
   const enabled = save(saved.revision, rules.map(rule => ({ ...rule, enabled: true })));
   assert.equal(enabled.text, "Second\n\nDisabled\n\nFirst");
   assert.equal(save(enabled.revision, rules.filter(rule => rule.enabled)).text, "Second\n\nFirst");
+});
+
+test("saving a legacy publication preserves manual text, ordered rules and request receipts after a failed replacement", t => {
+  const root = mkdtempSync(join(tmpdir(), "taskboard-legacy-rules-"));
+  t.after(() => rmSync(root, { recursive: true }));
+  const location = locateBoard(root, true, false, true);
+  initializeBoard(location, () => {}, "manual");
+  const file = join(root, "AGENTS.md");
+  const rules = [
+    { text: "First", enabled: true },
+    { text: "Disabled", enabled: false },
+    { text: "Last", enabled: true },
+  ];
+  const authorization = "Save this rule.";
+  const digest = (text: string) => createHash("sha256").update(text).digest("hex");
+  const publication = { rules, requests: [digest(authorization)] };
+  const version = digest(JSON.stringify(publication));
+  writeFileSync(join(location.directory, "project-rules.json"), JSON.stringify({ [version]: publication }));
+  const beforeRules = "\uFEFF# Manual before\n\n";
+  const afterRules = "\n\nManual after.\n";
+  const projection = "<!-- ai-taskboard:project-rules:start -->\n## Project rules\n\nFirst\n\nLast\n" +
+    "<!-- ai-taskboard:project-rules:end -->";
+  const source = (legacyWorkflow(version) + projection + afterRules).replaceAll("\n", "\r\n");
+  writeFileSync(file, beforeRules.replaceAll("\n", "\r\n") + source);
+  const before = readBoardProjectRules(root);
+  assert.deepEqual(before.rules, rules);
+  const nextRules = [rules[0], rules[1], { text: "Updated", enabled: true }];
+  const save = (revision: string, entries: typeof rules) =>
+    withProjectRulesLock(location, () => writeBoardProjectRules(root, { revision, rules: entries }));
+  const rename = renameSync;
+  const intercepted = t.mock.method(fs, "renameSync", (...[from, to]: Parameters<typeof renameSync>) => {
+    if (to === file) {
+      throw Object.assign(new Error("Cannot replace AGENTS.md"), { code: "EIO" });
+    }
+    rename(from, to);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => save(before.revision, nextRules), { code: "EIO" });
+    assert.equal(readFileSync(file, "utf8"), beforeRules.replaceAll("\n", "\r\n") + source);
+    assert.deepEqual(readBoardProjectRules(root), before);
+    assert.ok(boardProjectRuleRequestApplied(root, authorization));
+  } finally {
+    intercepted.mock.restore();
+    syncBuiltinESMExports();
+  }
+
+  const saved = save(before.revision, nextRules);
+  const updated = readFileSync(file, "utf8");
+  assert.doesNotMatch(updated, /ai-taskboard:workflow|AI Taskboard workflow/);
+  assert.ok(updated.startsWith(beforeRules.replaceAll("\n", "\r\n")));
+  assert.ok(updated.endsWith(afterRules.replaceAll("\n", "\r\n")));
+  assert.deepEqual(readBoardProjectRules(root).rules, nextRules);
+  assert.ok(boardProjectRuleRequestApplied(root, authorization));
+  assert.deepEqual(save(saved.revision, nextRules), saved);
+  assert.equal(readFileSync(file, "utf8"), updated);
 });
 
 test("the chat rule includes every block after the introductory paragraph", () => {
@@ -325,7 +394,7 @@ test("opening a board does not migrate it and a failed import can be retried", t
   initializeBoard(location, () => {}, "manual");
   const file = join(root, "AGENTS.md");
   const managed = readFileSync(file, "utf8").replace("## Project rules\n", "## Project rules\n\nManaged text\n");
-  const source = "Manual before\n\n" + managed + "\nManual after\n";
+  const source = legacyWorkflow() + "Manual before\n\n" + managed + "\nManual after\n";
   writeFileSync(file, source);
   initializeBoard(location, () => {}, "manual");
   assert.equal(readFileSync(file, "utf8"), source);
@@ -339,6 +408,7 @@ test("opening a board does not migrate it and a failed import can be retried", t
   const imported = migrate();
   assert.equal(imported.imported, 2);
   assert.equal(imported.text, "Manual before\n\nManaged text\n\nManual after");
+  assert.doesNotMatch(readFileSync(file, "utf8"), /ai-taskboard:workflow|AI Taskboard workflow/);
   assert.equal(migrate().changed, false);
   assert.equal(readBoardProjectRules(root).revision, imported.revision);
 });
@@ -396,7 +466,7 @@ test("explicit migration detaches one board from a shared AGENTS.md", t => {
   const migrate = () => withProjectRulesLock(locateBoard(left), () => migrateBoardProjectRules(left));
   assert.equal(migrate().imported, 2);
   assert.ok(lstatSync(join(left, "AGENTS.md")).isFile());
-  assert.match(readFileSync(join(left, "AGENTS.md"), "utf8"), /AI Taskboard workflow/);
+  assert.doesNotMatch(readFileSync(join(left, "AGENTS.md"), "utf8"), /ai-taskboard:workflow|AI Taskboard workflow/);
   assert.equal(readBoardProjectRules(left).text, source);
   assert.equal(readlinkSync(join(right, "AGENTS.md")), target);
   assert.equal(readFileSync(target, "utf8"), source);
@@ -427,7 +497,7 @@ test("board initialization and saves preserve a linked AGENTS.md and its target'
   initializeBoard(locateBoard(root, true, false, true), () => {}, "manual");
   assert.ok(lstatSync(link).isSymbolicLink());
   assert.equal(readlinkSync(link), targetName);
-  assert.match(readFileSync(target, "utf8"), /AI Taskboard workflow/);
+  assert.doesNotMatch(readFileSync(target, "utf8"), /ai-taskboard:workflow|AI Taskboard workflow/);
 
   const opened = readBoardProjectRules(root);
   const saved = writeBoardProjectRules(root, { text: "### Current linked rules", revision: opened.revision });
@@ -456,4 +526,59 @@ test("board initialization and saves preserve a linked AGENTS.md and its target'
   assert.equal(readFileSync(target, "utf8"), original);
   assert.ok(readFileSync(replacement, "utf8").startsWith(manual));
   assert.equal(readlinkSync(link), replacementName);
+});
+
+test("linked legacy workflow stays in the shared file until a board migrates its own copy", t => {
+  const root = mkdtempSync(join(tmpdir(), "taskboard-shared-legacy-rules-"));
+  t.after(() => rmSync(root, { recursive: true }));
+  const target = join(root, "shared.md");
+  const version = "a".repeat(64);
+  const original = legacyWorkflow(version) + "Manual instructions\n\n" +
+    "<!-- ai-taskboard:project-rules:start -->\n## Project rules\n\nShared rule\n" +
+    "<!-- ai-taskboard:project-rules:end -->\n";
+  writeFileSync(target, original);
+  const left = join(root, "left");
+  const right = join(root, "right");
+  for (const board of [left, right]) {
+    mkdirSync(board);
+    const location = locateBoard(board, true, false, true);
+    initializeBoard(location, () => {}, "manual");
+    const entry = join(board, "AGENTS.md");
+    unlinkSync(entry);
+    try {
+      symlinkSync(target, entry, "file");
+    } catch (error) {
+      if (process.platform === "win32" && (error as NodeJS.ErrnoException).code === "EPERM") {
+        t.skip("Windows account cannot create a native file symlink.");
+        return;
+      }
+      throw error;
+    }
+    initializeBoard(location, () => {}, "manual");
+    assert.equal(readFileSync(entry, "utf8"), original);
+    assert.equal(readlinkSync(entry), target);
+  }
+
+  const location = locateBoard(left);
+  const entry = join(left, "AGENTS.md");
+  const rules = [{ text: "Shared rule", enabled: true }, { text: "Disabled rule", enabled: false }];
+  const save = (entries: typeof rules) => withProjectRulesLock(location, () =>
+    writeBoardProjectRules(left, { revision: readBoardProjectRules(left).revision, rules: entries }));
+  save(rules);
+  assert.deepEqual(readBoardProjectRules(left).rules, rules);
+  assert.equal(readlinkSync(entry), target);
+  save([]);
+  assert.deepEqual(readBoardProjectRules(left).rules, []);
+  assert.equal(readlinkSync(entry), target);
+  save(rules);
+  const shared = readFileSync(target, "utf8");
+  assert.ok(shared.startsWith(legacyWorkflow(version) + "Manual instructions\n\n"));
+  const migrated = withProjectRulesLock(location, () => migrateBoardProjectRules(left));
+  assert.ok(lstatSync(entry).isFile());
+  assert.equal(migrated.text, "Manual instructions\n\nShared rule");
+  assert.deepEqual(migrated.rules.slice(1), rules);
+  assert.doesNotMatch(readFileSync(entry, "utf8"), /ai-taskboard:workflow|AI Taskboard workflow/);
+  assert.equal(readFileSync(target, "utf8"), shared);
+  assert.equal(readlinkSync(join(right, "AGENTS.md")), target);
+  assert.equal(readFileSync(join(right, "AGENTS.md"), "utf8"), shared);
 });

@@ -3242,7 +3242,9 @@ test("creating a board can initialize Git in the selected folder without changin
   const task = cli(selected, ["create"], { title: "Keep this task" });
   assert.equal(cli(selected, ["init"], { git: true }).tasks[0].id, task.id);
   assert.equal(git(selected, "status", "--porcelain"), "?? AGENTS.md");
-  assert.match(readFileSync(join(selected, "AGENTS.md"), "utf8"), /## AI Taskboard workflow/);
+  const instructions = readFileSync(join(selected, "AGENTS.md"), "utf8");
+  assert.match(instructions, /## Project rules/);
+  assert.doesNotMatch(instructions, /ai-taskboard:workflow|AI Taskboard workflow/);
 });
 
 test("doctor restores an unindexed task with its tags and numbering does not reuse it", t => {

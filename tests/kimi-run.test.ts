@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
 import { setTimeout as delay } from "timers/promises";
+import { readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
 import { initializeBoard } from "../src/cli/storage.ts";
 import { createTask } from "../src/cli/tasks.ts";
 import { configuredKimi, kimiCandidatePaths, kimiStatus, setKimiAuthMode, setKimiExecutable } from "../src/desktop/kimi.ts";
@@ -181,6 +182,20 @@ function launchTask(work: string) {
 
 test("kimi executor run drives ACP, links the session and maps activity", async t => {
   const { root, work } = board(t);
+  const old = writeBoardProjectRules(root, {
+    revision: readBoardProjectRules(root).revision,
+    text: "Executor OLD rule",
+  });
+  const worktreeRules = join(work, "AGENTS.md");
+  const oldFile = await readFile(join(root, "AGENTS.md"), "utf8");
+  writeFileSync(worktreeRules, oldFile);
+  writeBoardProjectRules(root, {
+    revision: old.revision,
+    rules: [
+      { text: "Executor CURRENT rule", enabled: true },
+      { text: "Executor DISABLED rule", enabled: false },
+    ],
+  });
   const dump = join(root, "dump.json");
   const activities = new Map<string, RunActivity>();
   const linked: string[] = [];
@@ -208,6 +223,9 @@ test("kimi executor run drives ACP, links the session and maps activity", async 
 
   const received = JSON.parse(await readFile(dump, "utf8")) as { prompt: string; mcpServers: { name: string; type: string; url: string }[] };
   assert.match(received.prompt, /T-0001/);
+  assert.match(received.prompt, /Executor CURRENT rule/);
+  assert.doesNotMatch(received.prompt, /Executor (OLD|DISABLED) rule|ai-taskboard:workflow/);
+  assert.equal(await readFile(worktreeRules, "utf8"), oldFile);
   assert.match(received.prompt, /Previous Codex session context/);
   assert.match(received.prompt, new RegExp(root.replaceAll("\\", "\\\\")));
   assert.equal(received.mcpServers[0].name, "ai_taskboard");
