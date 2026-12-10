@@ -38,7 +38,7 @@ import { projectUsage } from "./project-usage.ts";
 import { managerUsage } from "./manager-usage.ts";
 import { dependencyStatus, unfinishedDependencies, validateDependencies } from "./dependencies.ts";
 import { checkoutTaskWorktree, cleanTaskWorktree, finishTaskStart, hasPending, inspectCleanup, prepareTaskStart, taskWithCurrentWorktree } from "./worktree.ts";
-import { openReviewArtifact, readReviewArtifact, reviewArtifactFiles } from "./artifacts.ts";
+import { hasMultipleReviewSubmissions, openReviewArtifact, readReviewArtifact, reviewArtifactFiles } from "./artifacts.ts";
 import { readTaskDetails } from "./task-details.ts";
 import { acknowledgeTaskMessages, currentReviewApproval, draftDependencyDecision, draftDependencyRequest, draftManagerQuestion, draftManagerReply, managerInbox, matchesDraftDependency, pendingDraftDependency, sendTaskMessage, taskMessages, taskNoticeHistory, taskQuestionAudience } from "./task-messages.ts";
 import { taskActivity } from "./task-activity.ts";
@@ -46,7 +46,7 @@ import packageInfo from "../../package.json" with { type: "json" };
 import { grantTaskTool, requestTaskTool } from "./task-tools.ts";
 import { recoverTestData } from "./test-recovery.ts";
 import { expertContext, expertSkill, listExperts, migrateExperts, readExpert, saveExpert } from "./experts.ts";
-import { claimTeamMailNotification, createExpertPlan, expertStagesStatus, planNewTask, reassessExpertPlan, requireApprovalPlan, requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, requireIndependentReviewResults, requireReviewSkillActions, reviewDecisionSequence, sendTeamMessage, taskExpertPhase, teamInbox, updateExpertStage } from "./expert-team.ts";
+import { claimTeamMailNotification, createExpertPlan, expertStagesStatus, planNewTask, reassessExpertPlan, requireApprovalPlan, requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, requireIndependentReviewResults, requireReviewSkillActions, reviewDecisionSequence, sendTeamMessage, submissionReviewSkillActionIssue, taskExpertPhase, teamInbox, updateExpertStage } from "./expert-team.ts";
 import { syncTaskStatusNotices } from "../desktop/manager-history.ts";
 import { reconcileSettingsDefaults, syncSettingsNotices } from "../desktop/settings-notices.ts";
 import { cachedTaskLimits, createAgentSlots, defaultDesktopProfile, readProfileTaskLimits, savedDefaults } from "../desktop/agent-limits.ts";
@@ -223,7 +223,7 @@ type CachedCard = {
   file: Pick<Stats, "mtimeMs" | "ctimeMs" | "ino" | "size">;
   task: CompactTask;
   usageVersion?: string;
-  review?: Parameters<typeof reviewSubmissionIsCurrent>[1];
+  review?: Parameters<typeof reviewSubmissionIsCurrent>[1] & { legacyMultipleSubmissions: boolean };
   approval?: NonNullable<Task["history"][number]["reviewApproval"]>;
   note?: ReturnType<typeof currentReviewNote>;
   target?: string;
@@ -251,7 +251,10 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
       const reports = task.tokenUsage?.reports;
       const usageVersion = reports?.length ? JSON.stringify(reports.map(({ id, sequence }) => [id, sequence])) : undefined;
       const { git, id: taskId, workingDirectory, result } = task;
-      const review = task.status === "review" ? { id: taskId, git, workingDirectory, result } : undefined;
+      const review = task.status === "review" ? {
+        id: taskId, git, workingDirectory, result,
+        legacyMultipleSubmissions: !result?.reviewArtifacts && hasMultipleReviewSubmissions(task),
+      } : undefined;
       const card: CachedCard = {
         file: { mtimeMs, ctimeMs, ino, size },
         task: compactTask(task),
@@ -302,7 +305,9 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
       const reviewNoted = currentNote && !currentNote.missingStages && currentNote.targetHead === reviewTargetHead;
       const ownerAcceptanceReady = review && !reviewPending && !task.acceptanceRepair &&
         (mode === "human" || mode === "reviewer-human" && task.reviewApproved) && reviewSubmissionIsCurrent(store, review);
+      const skillActionIssue = review && submissionReviewSkillActionIssue(store, { ...task, ...review });
       return { ...task, reviewTargetHead, reviewPending, reviewStagePause, reviewApprovalTargetHead: approval?.targetHead,
+        ...(skillActionIssue ? { reviewSkillActionIssue: skillActionIssue } : {}),
         acceptanceWaitUnchanged: waitUnchanged,
         ...(ownerAcceptanceReady ? { ownerAcceptanceReady: true as const } : {}),
         ...(reviewNoted ? { reviewNoted: true } : {}), ...(task.dependencies?.length
@@ -1191,7 +1196,7 @@ function run(
         return missingStages ? { ...receipt, reviewStagePause: { targetHead, missingStages } } : receipt;
       };
       const independentResult = () => {
-        requireReviewSkillActions(task, store.index.settings);
+        requireReviewSkillActions(store, task);
         try {
           requireIndependentReviewResults(task, targetHead, input.reviewAttempt, store.index.settings);
         } catch (error) {

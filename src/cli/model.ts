@@ -362,6 +362,7 @@ export interface Task {
     turnRequest?: { threadId: string; clientId: string; turnId?: string } };
   result?: { summary: string; checks: string[]; limitations: string[]; noChanges?: { head: string | null };
     artifactEvidence?: { stage: string; output: string; kind: ArtifactKind; source: string; sha256: string }[];
+    reviewArtifacts?: { source: string; sha256: string }[];
     qaArtifacts?: { source: string; sha256: string; reused?: true }[] };
   artifacts?: { source: string; file: string; sha256: string }[];
   git?: TaskGit;
