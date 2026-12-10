@@ -1,5 +1,5 @@
 import { createRequire } from "node:module";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { taskIdPattern, type BoardSettings } from "../cli/model.ts";
 import type { taskActivity } from "../cli/task-activity.ts";
 import { exists, readJson, writeJson } from "../cli/storage.ts";
@@ -21,7 +21,7 @@ export type GoalRule =
 
 export type GoalReason =
   | { kind: "interval" | "instructions" }
-  | { kind: "reserve"; ready: number; target: number; freeExecutorSlots: number }
+  | { kind: "reserve"; ready: number; target: number; freeExecutorSlots: number; confirmedDrafts?: string[] }
   | { kind: "status" | "blocked" | "submitted" | "idle"; scope: string };
 
 export type IterativeGoalState = {
@@ -29,6 +29,7 @@ export type IterativeGoalState = {
   waitFor?: string;
   questions: string[];
   step?: string;
+  requiredDraftId?: string;
   retryAt?: number;
   enabled?: boolean;
   intervalMs?: number;
@@ -39,6 +40,7 @@ export type IterativeGoalState = {
   freeExecutorSlots?: number;
   executorReleaseId?: string;
   reserveEpoch?: number;
+  reserveDrafts?: string[];
   // Applies to waitFor. A started attempt also covers an unconfirmed provider response.
   reserveAttempt?: "started" | "retry-pending" | "retry-used";
   lastRun?: GoalReason[];
@@ -241,11 +243,40 @@ export function saveIterativeGoal(project: string, state: IterativeGoalState) {
   writeJson(join(project, ".tasks", "iterative-goal.json"), state);
 }
 
-export function goalQueueCondition(tasks: QueueTask[], planned: QueueTask[], occupied: ReadonlySet<string>,
-  limit: number, now: number, controls?: BoardSettings["autoQueue"], target = 2 * (limit || 1)) {
+type ReserveTask = QueueTask & {
+  managerCanApproveDraft?: true;
+  managerGoalId?: string;
+  goalThreadId?: string;
+};
+
+export function goalQueueCondition(tasks: ReserveTask[], planned: QueueTask[], occupied: ReadonlySet<string>,
+  limit: number, now: number, controls?: BoardSettings["autoQueue"], target = 2 * (limit || 1),
+  goal?: { state: IterativeGoalState; threadId?: string; project: string }) {
   const ready = launchableTasks(planned.filter(task => !task.schedule), now, controls, tasks)
     .filter(task => !occupied.has(task.id));
   if (controls?.paused || ready.length >= target) return { ready: ready.length, target };
+  const priorDrafts = new Set(goal?.state.reserveDrafts);
+  const reserveDrafts = tasks.filter(task => priorDrafts.has(task.id) &&
+    (task.status === "draft" || task.status === "ready")).map(task => task.id);
+  const confirmedDrafts: string[] = [];
+  if (goal) {
+    const { state, threadId } = goal;
+    const projectName = basename(goal.project).toLowerCase();
+    const named = new Set<string>();
+    for (const [, project, id] of (state.step ?? "").matchAll(/(?:#([\p{L}\p{N}_.-]+)\/)?\b(T-[0-9]{4,})\b/gu)) {
+      if (!project || project.toLowerCase() === projectName) named.add(id);
+    }
+    const candidates = tasks.filter(task => task.managerCanApproveDraft && !occupied.has(task.id) &&
+      (state.requiredDraftId ? task.id === state.requiredDraftId :
+        named.has(task.id) || (task.managerGoalId ? task.managerGoalId === state.goalId : Boolean(threadId && task.goalThreadId === threadId))));
+    for (const task of launchableTasks(candidates.map(task => ({ ...task, status: "ready" as const })), now, controls, tasks)) {
+      if (!priorDrafts.has(task.id)) {
+        confirmedDrafts.push(task.id);
+        reserveDrafts.push(task.id);
+      }
+    }
+    confirmedDrafts.sort();
+  }
   const available = new Set(ready.map(task => task.id));
   const blocked = tasks.filter(task => !task.schedule && task.status === "ready" && !available.has(task.id) && !occupied.has(task.id))
     .map(task => ({
@@ -254,7 +285,11 @@ export function goalQueueCondition(tasks: QueueTask[], planned: QueueTask[], occ
       dependencies: [...task.unfinishedDependencies ?? []].sort(),
     }))
     .sort((left, right) => left.id.localeCompare(right.id));
-  return { ready: ready.length, target, waitFor: JSON.stringify([target, [...available].sort(), blocked]) };
+  // Approval of an acknowledged draft can make it ready before the executor takes it.
+  // Keep that transition from re-triggering the same preparation while still counting it in the reserve.
+  const queue = [...available].filter(id => !priorDrafts.has(id)).sort();
+  return { ready: ready.length, target, waitFor: JSON.stringify([target, queue, blocked]),
+    confirmedDrafts, reserveDrafts: reserveDrafts.sort() };
 }
 
 export function goalReserveTarget(rule: Extract<GoalRule, { kind: "reserve" }>, limit: number) {

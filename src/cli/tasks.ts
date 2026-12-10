@@ -271,6 +271,23 @@ export function managerTagReviewId(input: Record<string, unknown>) {
   }
 }
 
+export function requireTaskApproval(task: Task, actor: Task["history"][number]["actor"]) {
+  requireState(task, ["draft"]);
+  const questionAudience = taskQuestionAudience(task);
+  if (task.awaitingAnswer === true || questionAudience) {
+    throw new TaskboardError("TASK_AWAITING_ANSWER", "Finish the clarification in the task dialogue before approving the draft.", {
+      questionAudience,
+    });
+  }
+  if (actor !== "user" &&
+      task.history.findLast(event => event.action === "approve" || event.action === "return-to-draft")?.action === "return-to-draft") {
+    throw new TaskboardError("USER_APPROVAL_REQUIRED", "The user must approve this returned draft on the board.");
+  }
+  if (!task.criteria.length) {
+    throw new TaskboardError("CRITERIA_REQUIRED", "Add acceptance criteria before approving the task.");
+  }
+}
+
 export function changeTask(task: Task, action: string, input: Record<string, unknown>): Task {
   const unblockRequest = action === "unblock" && input.actor === "manager" &&
     typeof input.managerRequestId === "string" && codexThreadPattern.test(input.managerRequestId)
@@ -304,22 +321,10 @@ export function changeTask(task: Task, action: string, input: Record<string, unk
   requireState(task, activeStates);
   switch (action) {
     case "approve": {
-      requireState(task, ["draft"]);
-      const questionAudience = taskQuestionAudience(task);
-      if (task.awaitingAnswer === true || questionAudience) {
-        throw new TaskboardError("TASK_AWAITING_ANSWER", "Finish the clarification in the task dialogue before approving the draft.", {
-          questionAudience,
-        });
-      }
-      if (boardActor(input, "user") !== "user" &&
-          task.history.findLast(event => event.action === "approve" || event.action === "return-to-draft")?.action === "return-to-draft") {
-        throw new TaskboardError("USER_APPROVAL_REQUIRED", "The user must approve this returned draft on the board.");
-      }
-      if (!task.criteria.length) {
-        throw new TaskboardError("CRITERIA_REQUIRED", "Add acceptance criteria before approving the task.");
-      }
+      const actor = boardActor(input, "user");
+      requireTaskApproval(task, actor);
       const managerGoalId = goalInstance(input);
-      const approved = record(task, action, boardActor(input, "user"), "ready");
+      const approved = record(task, action, actor, "ready");
       return managerGoalId ? { ...approved, managerGoalId } : approved;
     }
     case "request-changes":

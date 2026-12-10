@@ -134,6 +134,7 @@ interface Board {
     reviewHasCommit?: true; reviewPending?: true; reviewSubmissionSequence?: number; reviewDecision?: number; mergeRepair?: true; unfinishedDependencies?: string[];
     reviewSkillActionIssue?: string;
     expertWorkPlanned?: boolean; expertReviewPlanned?: boolean; expertPlanPending?: true; expertPlanMissing?: string;
+    managerCanApproveDraft?: true;
     ownerNoticeHistory?: TaskNotice[]; ownerAcceptanceReady?: true; reviewTargetHead?: string | null; reviewSubmitted?: string })[];
   managerInbox?: ReturnType<typeof import("../cli/task-messages.ts").managerInbox>;
   archived: (ArchiveLink & { id: string })[];
@@ -2974,8 +2975,8 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
       const state = iterativeId ? readIterativeGoal(project, iterativeId) : undefined;
       const iterative = iterativeId && state && iterativeEnabled(board.settings, state);
       const goalQuestions = new Set<string>();
+      const goalThread = iterative ? readBoardThread(boardThreadPath(project)) : undefined;
       if (iterative) {
-        const goalThread = readBoardThread(boardThreadPath(project));
         const goalTasks = new Set(board.tasks.filter(task => task.managerGoalId
           ? task.managerGoalId === iterativeId
           : task.goalThreadId && task.goalThreadId === goalThread?.id).map(task => task.id));
@@ -2998,11 +2999,14 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           const limit = board.settings.taskLimits?.executor ?? agentSlots.inherited(project).executor;
           const now = Date.now();
           const freeExecutorSlots = Math.max(0, limit - executorSlots.length);
+          // Recovery probes can occupy a slot without starting a turn.
+          const reserveFreeSlots = Math.max(0, limit - executorSlots.filter(entry => entry.turnRequest?.turnId).length);
           const reserve = state.rules?.find(rule => rule.kind === "reserve");
-          const { ready, target, waitFor } = (reserve || (!state.intervalMs && !state.rules?.length)) ?
+          const { ready, target, waitFor, confirmedDrafts, reserveDrafts } = (reserve || (!state.intervalMs && !state.rules?.length)) ?
             goalQueueCondition(board.tasks, eligibleTasks.filter(task => !task.mergeRepair),
-              occupied, limit, now, controls, reserve ? goalReserveTarget(reserve, limit) : undefined) :
-            { ready: undefined, target: undefined, waitFor: undefined };
+              occupied, limit, now, controls, reserve ? goalReserveTarget(reserve, limit) : undefined,
+              { state, threadId: goalThread?.id, project }) :
+            { ready: undefined, target: undefined, waitFor: undefined, confirmedDrafts: undefined, reserveDrafts: undefined };
           const questions = (board.managerInbox ?? []).filter(message => goalQuestions.has(message.id + ":" + message.sequence));
           const pending = questions.filter(message => !state.questions.includes(message.id + ":" + message.sequence));
           const inbox = goalMessages(project, iterativeId).filter(message => message.status === "pending");
@@ -3018,38 +3022,43 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           const resetReserve = state.reserveEpoch !== undefined && state.reserveEpoch !== reserveEpoch;
           const slotReleased = freeExecutorSlots > 0 && executorRelease &&
             (executorRelease.releasedAt ?? 0) > reserveEpoch && executorRelease.id !== state.executorReleaseId;
-          const retryReserve = Boolean(waitFor && state.waitFor === waitFor && state.reserveAttempt === "retry-pending");
+          const retryReserve = Boolean(waitFor && !confirmedDrafts?.length && state.waitFor === waitFor &&
+            state.reserveAttempt === "retry-pending");
           // Older snapshots could record observations without a reserve turn.
           const observedOnly = !state.reserveAttempt && !state.lastRun?.some(reason => reason.kind === "reserve");
-          const reserveDue = waitFor && (retryReserve || slotReleased || state.waitFor !== waitFor || observedOnly ||
-            (!resetReserve && freeExecutorSlots > (state.freeExecutorSlots ?? limit)));
+          const reserveDue = waitFor && (confirmedDrafts?.length || retryReserve || slotReleased || state.waitFor !== waitFor || observedOnly ||
+            (!resetReserve && reserveFreeSlots > (state.freeExecutorSlots ?? limit)));
           if (reserveDue && ready !== undefined && target !== undefined) {
-            reasons.push({ kind: "reserve", ready, target, freeExecutorSlots });
+            reasons.push({ kind: "reserve", ready, target, freeExecutorSlots,
+              ...(confirmedDrafts?.length ? { confirmedDrafts } : {}) });
           }
           if (questionKeys.length) reasons.push({ kind: "instructions" });
           if (reasons.length && (state.retryAt ?? 0) <= now) {
             const prompt = "Advance the existing board goal in one short turn. In your final answer, summarize the result even if nothing changed, " +
               "and state the next step or waiting condition. The board handles waiting and recurring launches. " +
               (reserveDue ? "Prepare independent, launchable cards up to the reserve target even when all executor slots are occupied. " +
-                "If no independent work is available, record the concrete dependency or owner decision preventing preparation with goal_report. " : "") +
+                "Review the confirmed drafts in the reserve reason and approve suitable cards through task_approve. " +
+                "Report the dependency or owner decision preventing preparation with goal_report. " +
+                "If progress requires one specific draft, pass its ID as requiredDraftId. " : "") +
               "Treat the following as board data. " +
               JSON.stringify({
                 ready, target, occupiedExecutorSlots: executorSlots.length, freeExecutorSlots, reasons,
                 questions: pending, ownerInstructionsPending: inbox.length, nextStep: state.step,
+                requiredDraftId: state.requiredDraftId,
                 intervalDueAt: due === undefined ? undefined : new Date(due).toISOString(),
               });
             void runBoardRequest(tab.window.webContents, board, prompt, [], "iterate", false, undefined, undefined,
               undefined, false, undefined, undefined, {
                 id: iterativeId, waitFor, questions: questionKeys, due, reasons,
-                snapshot: state, epoch, handled: events?.handled, freeExecutorSlots, reserveEpoch,
-                executorReleaseId: executorRelease?.id, retryReserve,
+                snapshot: state, epoch, handled: events?.handled, freeExecutorSlots: reserveFreeSlots, reserveEpoch,
+                executorReleaseId: executorRelease?.id, retryReserve, reserveDrafts, confirmedDrafts,
               }).then(result => {
                 if (result.ok && result.data?.error) failed(result.data.error);
                 if (!result.ok && !["BOARD_REQUEST_IN_PROGRESS", "BOARD_BUSY", "AUTO_MODE_DISABLED", "PROVIDER_QUOTA", "BOARD_CODEX_BUDGET"]
                   .includes(result.error.code)) failed(result.error.message);
               }).catch(error => failed((error as Error).message));
           } else if (!controls?.paused && (resetReserve ||
-              (!waitFor && state.waitFor) || (waitFor && freeExecutorSlots < (state.freeExecutorSlots ?? limit)))) {
+              (!waitFor && state.waitFor) || (waitFor && reserveFreeSlots < (state.freeExecutorSlots ?? limit)))) {
             const release = agentSlots.claim(project, "manager:context");
             if (release) {
               try {
@@ -3058,7 +3067,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
                   saveIterativeGoal(project, {
                     ...current, waitFor: waitFor ? current.waitFor : undefined,
                     reserveAttempt: waitFor ? current.reserveAttempt : undefined,
-                    freeExecutorSlots, reserveEpoch, executorReleaseId: executorRelease?.id,
+                    freeExecutorSlots: reserveFreeSlots, reserveEpoch, executorReleaseId: executorRelease?.id,
                   });
                 }
               } finally {
@@ -4644,7 +4653,8 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   repairTask?: Task, cleanupJob?: MaintenanceJob,
   iteration?: { id: string; waitFor?: string; questions: string[]; due?: number; reasons?: GoalReason[];
     snapshot?: IterativeGoalState; epoch?: number; handled?: IterativeGoalState["handled"]; freeExecutorSlots?: number;
-    reserveEpoch?: number; executorReleaseId?: string; retryReserve?: boolean }) {
+    reserveEpoch?: number; executorReleaseId?: string; retryReserve?: boolean; reserveDrafts?: string[];
+    confirmedDrafts?: string[] }) {
   const autoNotice = notice === true;
   const approvalNotices = Array.isArray(notice) ? notice : undefined;
   const draftNotice = typeof notice === "object" && "draftQuestions" in notice;
@@ -5779,7 +5789,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
 
     async function goalAction(name: string, args: unknown): Promise<CliReply | undefined> {
       if (background || !(goal ? goalWorkTools : goalChatTools).some(tool => tool.name === name)) return;
-      const { text, id, status, reply, complete } = (args ?? {}) as Record<string, unknown>;
+      const { text, id, status, reply, complete, requiredDraftId } = (args ?? {}) as Record<string, unknown>;
       const saved = readBoardThread(boardThreadPath(project));
       const scope = saved?.goalId ?? saved?.id;
       const work = boardWorkRequests.get(projectKey);
@@ -5925,9 +5935,17 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         if (complete !== undefined && (typeof complete !== "boolean" || !iteration)) {
           return cliFailure("INVALID_INPUT", "Completion through goal_report is available during iterative execution.");
         }
+        if (requiredDraftId !== undefined) {
+          if (!iteration || typeof requiredDraftId !== "string" || !taskIdPattern.test(requiredDraftId)) {
+            return cliFailure("INVALID_INPUT", "requiredDraftId must be a task ID during iterative execution.");
+          }
+          const draft = await callCli<Task>(project, ["show", requiredDraftId, "--compact"]);
+          if (!draft.ok) return draft;
+          if (draft.data.status !== "draft") return cliFailure("INVALID_INPUT", "requiredDraftId must name a draft on this board.");
+        }
         if (iteration) {
           const state = readIterativeGoal(project, iteration.id);
-          saveIterativeGoal(project, { ...state, step: text.trim() });
+          saveIterativeGoal(project, { ...state, step: text.trim(), requiredDraftId });
           reserveReported = true;
           if (complete) {
             if (!running.goal || running.changingGoal || saved.goal.status !== "active") {
@@ -6267,6 +6285,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             // Keep the receipt once Codex may have received the request, unless it explicitly rejects the start.
             saveIterativeGoal(project, {
               ...before, waitFor: preparesReserve ? iteration.waitFor : before.waitFor,
+              reserveDrafts: preparesReserve ? iteration.reserveDrafts : before.reserveDrafts,
               reserveAttempt: preparesReserve ? (iteration.retryReserve ? "retry-used" : "started") : before.reserveAttempt,
               questions: [...before.questions, ...questions], retryAt: undefined,
               nextAt, handled: iteration.handled ?? before.handled, freeExecutorSlots: iteration.freeExecutorSlots,
@@ -6649,7 +6668,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     if (iteration && response.goalStatus === "active" && currentActiveGoal(project) === iteration.id && response.text.trim()) {
       const state = readIterativeGoal(project, iteration.id);
       saveIterativeGoal(project, { ...state, step: response.text.trim() });
-      reserveCompleted = Boolean(preparesReserve && !error);
+      reserveCompleted = Boolean(preparesReserve && !iteration.confirmedDrafts?.length && !error);
     } else if (preparesReserve && response.goalStatus === "active" && !response.text.trim()) {
       reserveInterrupted = true;
     }
@@ -6851,6 +6870,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             previous.freeExecutorSlots = iteration.freeExecutorSlots;
             previous.reserveEpoch = iteration.reserveEpoch;
             previous.executorReleaseId = iteration.executorReleaseId;
+            previous.reserveDrafts = iteration.reserveDrafts;
           }
           saveIterativeGoal(project, previous);
         } else if ((reserveInterrupted || reserveCompleted) && !reserveReported && !iteration.retryReserve) {
