@@ -19,7 +19,7 @@ import { test } from "node:test";
 import type { TestContext } from "node:test";
 import { startCodexRun, writeProbeTimeoutCode } from "../src/desktop/codex-run.ts";
 import { checkExecutorSpace, createExecutorTemp, executorSpaceError, executorTempRoots, recoverExecutorTemps, recoverExecutorTempsOnStartup } from "../src/desktop/executor-temp.ts";
-import { confirmExecutorTurn, confirmLatestExecutorTurn, lastTurnUnconfirmed } from "../src/desktop/codex-queued-turn.ts";
+import { confirmExecutorTurn, confirmLatestExecutorTurn, findQueuedTurn, lastTurnUnconfirmed } from "../src/desktop/codex-queued-turn.ts";
 import { readDraftDiscussion, readExecutorRecovery, readLegacyDraftDiscussion } from "../src/desktop/codex-chat.ts";
 import { executorFullAccess, setCodexExecutable } from "../src/desktop/codex.ts";
 import { beginTurnRecovery, prepareQueuedTurn, registerRuntime, runtimeEntries, runtimeTransaction, settleCrashedExecutorTurn, turnRecoveryDue } from "../src/desktop/board-runtime.ts";
@@ -1852,6 +1852,53 @@ test("a restart recovers a turn recorded before both its start reply and notific
   historyItem.clientId = clientId;
   assert.equal(await recover(), "terminal");
   assert.deepEqual(bound, ["persisted-turn", "persisted-turn"]);
+});
+
+test("executor continuation rechecks newer turns in the resumed chat history", async t => {
+  const reference = { threadId: "thread", clientId: "saved-client", turnId: "turn-1" };
+  const saved = {
+    id: reference.turnId,
+    status: "completed",
+    completedAt: 42,
+    items: [{ type: "userMessage", clientId: reference.clientId }],
+  };
+  for (const status of ["inProgress", "interrupted", "completed"]) {
+    await t.test(status, async () => {
+      const newer = { id: "turn-2", status, completedAt: status === "completed" ? 43 : null, items: [] };
+      let turns: (typeof saved | typeof newer)[] = [saved];
+      let historyReads = 0;
+      const request = async <T>(method: string, params: object): Promise<T> => {
+        if (method === "thread/read") {
+          return { thread: { id: reference.threadId } } as T;
+        }
+        assert.equal(method, "thread/turns/list");
+        assert.deepEqual(params, {
+          threadId: reference.threadId, cursor: undefined, sortDirection: "desc", limit: 10, itemsView: "full",
+        });
+        historyReads++;
+        return { data: turns } as T;
+      };
+      assert.equal(await confirmExecutorTurn(request, reference, AbortSignal.timeout(2_000), () => {}, false), "terminal");
+
+      // A newer turn can appear between the initial confirmation and the read on the resumed connection.
+      turns = [newer, saved];
+      const result = findQueuedTurn(request, reference.threadId, {
+        ...reference,
+        requireCompletion: true,
+        requireTerminal: true,
+      });
+      if (status === "completed") {
+        assert.deepEqual(await result, saved);
+      } else {
+        await assert.rejects(result, {
+          code: "CODEX_START_UNCONFIRMED",
+          message: "Codex has not confirmed the completion of a newer turn in the chat.",
+        });
+      }
+
+      assert.equal(historyReads, 2);
+    });
+  }
 });
 
 test("a review return reports an active saved chat as busy and starts once when it is idle", async t => {

@@ -13,7 +13,10 @@ import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { changeTask, createTask } from "../src/cli/tasks.ts";
-import { reviewsAcceptanceRepair, TaskboardError, taskIdPattern, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer } from "../src/cli/model.ts";
+import {
+  kimiSessionPattern, reviewsAcceptanceRepair, TaskboardError, taskIdPattern, taskReviewMode, taskReviewModeVersion,
+  usesIndependentReviewer,
+} from "../src/cli/model.ts";
 import type { RunActivity, Task } from "../src/cli/model.ts";
 import { missingCodexThread, preflightTimeoutCode, writeProbeTimeoutCode } from "../src/desktop/codex-run.ts";
 import { CodexRpcRejection, dailyBudgetInterruption, DesktopRestartInterruption, ProjectClosed } from "../src/desktop/codex-rpc.ts";
@@ -163,7 +166,7 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
     applicationUpdates: { installing: false },
     quotaWait: undefined, quotaPlanPaused: () => false, quotaInterruption: new Error("Fixture quota pause"), refreshQuota: async () => [], quotaPlanSettings: () => ({ enabled: false }),
     CodexRpcRejection, TaskboardError, ProjectClosed, dailyBudgetInterruption, DesktopRestartInterruption, routingRetryDelayMs, preflightTimeoutCode, writeProbeTimeoutCode,
-    queuedRequestMissing,
+    queuedRequestMissing, kimiSessionPattern,
     boardBudgetFailure: () => undefined, commonCodexBalance: () => undefined, saveDailyUsage: () => {},
     usageWriter: (_project: string, write: unknown) => write,
     AbortController, AbortSignal, wait, performance, setTimeout, clearTimeout, setImmediate, subscriptions, agentSlots: slots,
@@ -1710,7 +1713,9 @@ test("the dispatcher reports a plan refusal after confirming terminal history", 
 });
 
 test("the dispatcher rechecks legacy plan refusals with paged terminal history", async t => {
-  for (const scenario of ["terminal", "unknown", "newer active", "foreign client", "steer only", "unrelated diagnosis"]) {
+  for (const scenario of [
+    "terminal", "unknown", "newer active", "newer interrupted", "foreign client", "steer only", "unrelated diagnosis",
+  ]) {
     await t.test(scenario, async () => {
       const f = fixture("started", undefined, true);
       const project = "project";
@@ -1739,8 +1744,18 @@ test("the dispatcher rechecks legacy plan refusals with paged terminal history",
         if (method === "thread/read") return { thread: { id: previousThread } } as T;
         assert.equal(method, "thread/turns/list");
         if (!params.cursor) {
-          const newer = { id: "newer", status: scenario === "newer active" ? "inProgress" : "completed",
-            completedAt: scenario === "newer active" ? null : 3, items: [] };
+          let status = "completed";
+          if (scenario === "newer active") {
+            status = "inProgress";
+          } else if (scenario === "newer interrupted") {
+            status = "interrupted";
+          }
+          const newer = {
+            id: "newer",
+            status,
+            completedAt: status === "completed" ? 3 : null,
+            items: [],
+          };
           return { data: [newer], nextCursor: "older" } as T;
         }
         assert.equal(params.cursor, "older");
@@ -1751,7 +1766,13 @@ test("the dispatcher rechecks legacy plan refusals with paged terminal history",
       reopened.runtime.scheduleAgentWork();
       await new Promise(resolve => setImmediate(resolve));
 
-      const expectedReads = scenario === "unrelated diagnosis" ? 0 : scenario === "newer active" ? 2 : 3;
+      const newerUnconfirmed = scenario === "newer active" || scenario === "newer interrupted";
+      let expectedReads = 3;
+      if (scenario === "unrelated diagnosis") {
+        expectedReads = 0;
+      } else if (newerUnconfirmed) {
+        expectedReads = 2;
+      }
       assert.equal(requests.length, expectedReads);
       assert.equal(reopened.sentTurns.length, scenario === "terminal" ? 1 : 0);
       assert.equal(reopened.calls.filter(call => call.args[0] === "start").length, scenario === "terminal" ? 1 : 0);
@@ -1767,6 +1788,9 @@ test("the dispatcher rechecks legacy plan refusals with paged terminal history",
         assert.equal(entries[0].kind, "queue");
         assert.equal(entries[0].turnRequest?.clientId, "original-client");
         assert.equal(turnRecoveryDue(entries[0], Date.now()), false);
+        if (newerUnconfirmed) {
+          assert.equal(entries[0].turnRecovery?.reason, "Codex has not confirmed the completion of a newer turn in the chat.");
+        }
       }
     });
   }
