@@ -189,6 +189,7 @@ interface BoardWatch {
   tabs: Set<ProjectTab>;
   listeners: Set<(board: Board, runChanged?: boolean) => void>;
   board: Board;
+  snapshotRevision?: number;
   runtime?: RuntimeEntry[];
   stop: () => void;
   reviewAttempts: Map<string, AutoReviewAttempt>;
@@ -794,6 +795,7 @@ function subscribe(project: string, board: Board): BoardWatch {
       if (first) scheduleAutoBoard(watch);
       return;
     }
+    watch.snapshotRevision = (watch.snapshotRevision ?? 0) + 1;
     let result: CliReply<Board>;
     if (snapshot === undefined) {
       result = cliFailure("WATCH_STOPPED", t("ui.updates_paused_reconnecting_4108c957"));
@@ -2567,6 +2569,7 @@ const boardBusyReviewDelay = 1000;
 type ExpertReassessmentRetry = { notBefore: number; manual?: boolean };
 const autoBoards = new WeakMap<BoardWatch, {
   running: boolean; milestonesAt: number; dates: Map<number, string | null>; milestonesError?: string;
+  idle?: { version: string; snapshotRevision: number | undefined; until: number };
   launches: Map<string, string | undefined>; integrations: Map<string, number>; notices: Set<string>;
   pausedReviews: Map<string, string>;
   approvalRetries: Map<string, number>;
@@ -2583,6 +2586,38 @@ function autoBoardState(watch: BoardWatch) {
     autoBoards.set(watch, state);
   }
   return state;
+}
+
+async function readAutoBoardVersion(project: string): Promise<string | undefined> {
+  const directory = join(project, ".tasks");
+  try {
+    const [index, cards] = await Promise.all([
+      lstat(join(directory, "board.json"), { bigint: true }),
+      lstat(join(directory, "tasks"), { bigint: true }),
+    ]);
+    if (!index.isFile() || !cards.isDirectory()) return;
+    // Card edits atomically replace files in tasks/ without rewriting the index.
+    return [index.dev, index.ino, index.size, index.mtimeNs, index.ctimeNs,
+      cards.ino, cards.mtimeNs, cards.ctimeNs].join(":");
+  } catch {
+    // A missing or unreadable version cannot certify that a board is unchanged.
+    return undefined;
+  }
+}
+
+function autoBoardIdleUntil(board: Board, now: number): number {
+  if (board.managerInbox?.length) return now;
+  let until = Infinity;
+  for (const task of board.tasks) {
+    // Review also depends on Git and pending submissions. Recovery and reassessment
+    // have their own retries, including when the saved card hasn't changed.
+    if (task.status === "review" || task.status === "in_progress" || task.expertPlanPending ||
+        task.expertLaunchRequested || task.discussionReturn !== undefined) return now;
+    if (task.status !== "ready" || task.unfinishedDependencies?.length) continue;
+    if (!task.schedule) return now;
+    if (!task.schedule.paused) until = Math.min(until, Date.parse(task.schedule.nextAt));
+  }
+  return until;
 }
 
 function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
@@ -2653,6 +2688,13 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
     boardRequests.get(projectIdentity(project))?.automationEvent?.({ error });
   };
   void (async () => {
+    const snapshotRevision = watch.snapshotRevision;
+    const version = await readAutoBoardVersion(project);
+    const idle = queue.idle;
+    if (version !== undefined && idle?.version === version && idle.snapshotRevision === watch.snapshotRevision &&
+        now < idle.until && !agentSlots.entries(project).some(entry => entry.kind === "queue") &&
+        !currentActiveGoal(project)) return;
+    queue.idle = undefined;
     const attemptedDeferred = new Set<string>();
     const deferredIntegrations = new Set<string>();
     // Read again before every decision; watch snapshots can lag a CLI write.
@@ -2665,6 +2707,10 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
       }
       const board = current.data;
       if (isManual(board.settings)) return;
+      if (version !== undefined) {
+        const until = autoBoardIdleUntil(board, now);
+        queue.idle = now < until ? { version, snapshotRevision, until } : undefined;
+      }
       const hardPause = Boolean(turnsPaused(board.settings));
       const paused = Boolean(quotaWait) || hardPause || quotaPlanPaused(board.settings);
       if (!paused) queue.pausedReviews.clear();
