@@ -20,7 +20,7 @@ import {
   addAttachment, addChatMessage, archiveCancelled, archiveDiagnostics, createWithAttachments, isArchived, reactivateArchivedTask, readAttachment, readTask, restoreReplyImages, sweepArchives,
   saveArchivedUsage, setAttachmentCover, upgradeTagCatalog,
 } from "./archive.ts";
-import { agentProviders, boardAgentRoles, boardReviewMode, taskReviewMode, taskReviewModeVersion, hexTagColor, hasDraftConfirmation, invalidateDraftDiscussion, member, number, object, reasoningEffortPattern, record, registerTags, registerTaskTags, requireRevision, requireState, reviewModes, scheduleTimePattern, strings, tagKey, taskIdPattern, TaskboardError, text, usesIndependentReviewer, validAgentLimitOverrides } from "./model.ts";
+import { agentProviders, boardAgentRoles, boardReviewMode, taskAgentSettings, taskReviewMode, taskReviewModeVersion, hexTagColor, hasDraftConfirmation, invalidateDraftDiscussion, member, number, object, reasoningEffortPattern, record, registerTags, registerTaskTags, requireRevision, requireState, reviewModes, scheduleTimePattern, strings, tagKey, taskIdPattern, TaskboardError, text, usesIndependentReviewer, validAgentLimitOverrides } from "./model.ts";
 import { activeManagerGoal } from "./manager-goal.ts";
 import type { GitHubMilestone, Task } from "./model.ts";
 import { codexThreadPattern } from "./model.ts";
@@ -1520,7 +1520,7 @@ function run(
     return filters.compact && input.launchDetails === true ? taskLaunchState(task) : task;
   }
   if (command === "update" && task.acceptanceRepair &&
-      ["title", "description", "criteria", "questions", "subtasks", "dependencies", "execution"].some(key => input[key] !== undefined)) {
+      ["title", "description", "criteria", "questions", "subtasks", "dependencies", "execution", "agents"].some(key => input[key] !== undefined)) {
     updated = { ...updated, acceptanceRepair: undefined };
   }
   if (command === "block" && updated.acceptanceRepair?.phase === "failed") {
@@ -1625,9 +1625,10 @@ function startTask(location: BoardLocation, id: string, input: Record<string, un
   const reply = <T extends { task: Task }>(store: BoardStore, started: T) => {
     if (!compact) return started;
     if (input.launchDetails !== true) return { ...started, task: taskReceipt(started.task) };
-    const { description, criteria, dueDate, execution, git, history, workingDirectory, schedule, toolGrants } = started.task;
+    const { description, criteria, dueDate, git, history, workingDirectory, schedule, toolGrants } = started.task;
     return { ...started, task: { ...taskLaunchState(started.task), description, criteria,
-      execution: isMergeRepair(started.task) ? store.index.settings.reviewer : execution ?? store.index.settings.executor ?? undefined, git, dueDate, workingDirectory, schedule, toolGrants,
+      execution: taskAgentSettings(started.task, isMergeRepair(started.task) ? "reviewer" : "executor", store.index.settings) ?? undefined,
+      git, dueDate, workingDirectory, schedule, toolGrants,
       feedback: history.findLast(event => event.action === "request-changes")?.text } };
   };
   const checkAutomaticStart = (store: BoardStore, task: Task) => {
@@ -2014,7 +2015,8 @@ async function main() {
             data = await manageRepositoryBranches(location, action, input);
           } else data = onBoard(location, () => action === "refs" ? repositoryRefs(location) : changeRepository(location, action, input));
         } else {
-          data = command === "init" ? initializeBoard(location, store => snapshotBoard(store, values.compact === true), input.boardType) :
+          data = command === "init" ? initializeBoard(location, store => snapshotBoard(store, values.compact === true), input.boardType,
+            input.provider === undefined ? "codex" : member(input.provider, agentProviders, "provider")) :
             onBoard(location, (store, lockWaitMs) => run(store, command, id, extra, input, values, lockWaitMs),
               command === "token-usage" && values.compact ? 0 : undefined);
         }

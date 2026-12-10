@@ -13,10 +13,8 @@ import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { changeTask, createTask } from "../src/cli/tasks.ts";
-import {
-  kimiSessionPattern, reviewsAcceptanceRepair, TaskboardError, taskIdPattern, taskReviewMode, taskReviewModeVersion,
-  usesIndependentReviewer,
-} from "../src/cli/model.ts";
+import { reviewsAcceptanceRepair, TaskboardError, taskAgentSettings, taskIdPattern, taskReviewMode, taskReviewModeVersion, threadAgentProvider, kimiSessionPattern, usesIndependentReviewer } from "../src/cli/model.ts";
+import { universalSessionHistory } from "../src/desktop/universal-session.ts";
 import type { RunActivity, Task } from "../src/cli/model.ts";
 import { missingCodexThread, preflightTimeoutCode, writeProbeTimeoutCode } from "../src/desktop/codex-run.ts";
 import { CodexRpcRejection, dailyBudgetInterruption, DesktopRestartInterruption, ProjectClosed } from "../src/desktop/codex-rpc.ts";
@@ -42,7 +40,7 @@ const names = new Set(["launchTask", "launchManagerTask", "recordRunFailure", "p
   "releaseMaintenance", "scheduleReleaseMaintenance",
   "queuedRecoveryDelay", "schedulingAgentWork", "taskRunLimit", "acceptanceWork", "continueAcceptance",
   "scheduleAutoBoard", "autoBoards", "autoBoardState", "planNoticeKey", "expertReassessmentRetryDelay",
-  "deferredExecutorGate", "nextDeferredExecutor", "restoreMissingExecutorContinuations", "launchDeferredExecutor", "stopChat",
+  "deferredExecutorGate", "taskQuotaProvider", "nextDeferredExecutor", "restoreMissingExecutorContinuations", "launchDeferredExecutor", "stopChat",
   "discussionActivityByTask", "managerNoticeKey", "publishDiscussionActivity",
   "returnTaskToDraft", "returningDrafts", "reviewOperations", "managerReviewOperations", "taskOperations", "steeringOperations",
   "releaseBoardUsage", "boardUsage", "budgetPublications", "interruptedForLimit", "dailyBudgetFailure"]);
@@ -184,8 +182,12 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
       waitingTasks: ${frameValue("waitingTasks")}, routingRetries: ${frameValue("routingRetries")}})`, {
     applicationUpdates: { installing: false },
     quotaWait: undefined, quotaPlanPaused: () => false, quotaInterruption: new Error("Fixture quota pause"), refreshQuota: async () => [], quotaPlanSettings: () => ({ enabled: false }),
+    quotaPlanFor: () => undefined, roleModelChain: () => [], latestProviderLimits: [], availableRoleModel: (chain: unknown[]) => chain[0],
+    preferredRoleModel: async (_role: string, settings: unknown) => settings,
+    configuredKimiProfile: async () => undefined, isKimiQuotaError: () => false,
+    threadAgentProvider, kimiSessionPattern, universalSessionHistory,
     CodexRpcRejection, TaskboardError, ProjectClosed, dailyBudgetInterruption, DesktopRestartInterruption, routingRetryDelayMs, preflightTimeoutCode, writeProbeTimeoutCode,
-    queuedRequestMissing, kimiSessionPattern,
+    queuedRequestMissing,
     boardBudgetFailure: () => undefined, commonCodexBalance: () => undefined, saveDailyUsage: () => {},
     usageWriter: (_project: string, write: unknown) => write,
     AbortController, AbortSignal, wait, performance, setTimeout, clearTimeout, setImmediate, subscriptions, agentSlots: slots,
@@ -200,7 +202,7 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
     scheduleLimitChat: () => {},
     autoQueuePaused, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
     reviewsAcceptanceRepair, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer,
-    currentActiveGoal: () => undefined, backgroundManagerRequests: new Map(),
+    taskAgentSettings, currentActiveGoal: () => undefined, backgroundManagerRequests: new Map(),
     boardGoalResumes: new Map(), replyingTasks: new Set(), rememberTaskCodexThread: () => {},
     projectIdentity: (project: string) => project, isManualExecutorRequest, matchesQueuedExecutor, taskWriterId,
     onBoard: (project: string, read: (store: object) => unknown, timeout?: 0 | 15_000) => {
@@ -533,7 +535,7 @@ test("the scheduler launches a due approved card once, waits for an executor slo
   assert.equal(f.task.status, "ready");
   assert.equal(f.task.summary, "Готово");
   assert.ok(Date.parse(f.task.schedule.nextAt) > Date.now());
-  assert.equal(f.slots.available("other", "executor"), 3);
+  await waitFor(() => f.slots.available("other", "executor") === 1, "recurring slot released");
   release();
 });
 
@@ -572,30 +574,30 @@ test("pausing while waiting for a slot prevents launch across windows; an active
 
 test("each board has separate pools with per-role inheritance and unlimited overrides", () => {
   const slots = createAgentSlots();
-  assert.deepEqual(slots.limits, { executor: 3, manager: 0, reviewer: 2 });
+  assert.deepEqual(slots.limits, { executor: 1, manager: 0, reviewer: 1 });
   assert.equal(parseAgentLimits({ executor: 1.5, manager: 1, reviewer: 1 }), undefined);
   assert.deepEqual(parseAgentLimits({ executor: 3, manager: -1, reviewer: 1 }), { executor: 3, manager: 0, reviewer: 1 });
   const manager = slots.acquire("one", "manager");
   const reviewer = slots.acquire("one", "reviewer");
   assert.ok(manager && reviewer);
   const secondManager = slots.acquire("one", "manager"); assert.ok(secondManager); secondManager();
-  const secondReviewer = slots.acquire("one", "reviewer");
-  assert.ok(secondReviewer);
   assert.equal(slots.acquire("one", "reviewer"), undefined);
-  secondReviewer();
+  reviewer();
   assert.equal(slots.available("two", "manager"), Infinity);
-  assert.equal(slots.available("two", "reviewer"), 2);
-  assert.equal(slots.available("one", "executor", { manager: 0 }), 3);
+  assert.equal(slots.available("two", "reviewer"), 1);
+  assert.equal(slots.available("one", "executor", { manager: 0 }), 1);
   const extra = slots.acquire("one", "manager", { manager: 0 });
   assert.ok(extra);
   slots.configure({ executor: 2, manager: 1, reviewer: 2 });
+  const configuredReviewer = slots.acquire("one", "reviewer");
+  assert.ok(configuredReviewer);
   assert.equal(slots.available("one", "executor", { manager: 0 }), 2);
   assert.equal(slots.available("one", "reviewer", { reviewer: 1 }), 0);
   manager();
   manager();
   assert.equal(slots.available("one", "manager"), Infinity);
   extra();
-  reviewer();
+  configuredReviewer();
   assert.equal(slots.available("one", "manager"), Infinity);
   assert.equal(slots.available("one", "reviewer"), 2);
 });
@@ -968,7 +970,7 @@ test("manager task_start saves and dispatches one request through an occupied ex
           const [launch] = reopened.launched;
           assert.equal(launch.git.worktree, worktree);
           assert.equal(launch.codexThreadId, oldThread);
-          assert.deepEqual(launch.execution, task.execution);
+          assert.deepEqual(launch.execution, { ...task.execution, provider: "codex" });
           assert.deepEqual(launch.criteria, task.criteria);
           assert.equal(launch.fullAccess, scenario === "retry");
           task.status = "review";
@@ -2090,6 +2092,40 @@ test("the dispatcher rechecks a legacy crash checkpoint before preparing exactly
   assert.equal(f.launched.length, 1);
 });
 
+test("an exhausted manual recovery starts a fresh session when the saved turn stays unconfirmed", async () => {
+  const f = fixture("started", undefined, true);
+  const project = "project";
+  const task = f.task;
+  task.status = "in_progress";
+  task.history.push({ at: new Date().toISOString(), actor: "agent", action: "progress", text: "Checkpoint before manual retry" });
+  f.subscriptions.set(project, { board: { project, tasks: [task], settings: {} }, listeners: [] });
+  f.slots.defer(project, task.id, { revision: task.revision, restart: { threadId: previousThread, cwd: "worktree" } });
+  const previous = { threadId: previousThread, clientId: "saved-client", turnId: "saved-turn" };
+  runtimeTransaction(f.location(project), entries => {
+    const checkpoint = entries.find(entry => entry.kind === "queue")!;
+    checkpoint.turnRequest = previous;
+    checkpoint.confirmPreviousTurn = true;
+    checkpoint.turnRecovery = { attempts: 4, notBefore: 0, reason: "Codex has not confirmed the queued turn's completion." };
+  });
+  f.recovery.reason = "Codex has not confirmed the queued turn's completion.";
+
+  const result = await f.runtime.launchTask(project, task.id, undefined, false, undefined, undefined,
+    false, false, false, false, { recovery: previous.clientId });
+
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(f.recovery.reads, 1);
+  assert.equal(f.launched.length, 1);
+  assert.equal(f.launched[0].codexThreadId, undefined);
+  assert.match(f.launched[0].universalHistory, /Checkpoint before manual retry/);
+  assert.equal(f.calls.filter(({ args }) => args[0] === "start").length, 1);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.sentTurns, [nextThread]);
+  task.status = "review";
+  f.completion.resolve(undefined);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(f.slots.entries(project).every(entry => entry.kind !== "slot" && entry.kind !== "queue"));
+});
+
 test("a delayed history recheck leaves an explicitly stopped executor blocked", async () => {
   const f = fixture("started", undefined, true);
   const task = f.task;
@@ -2510,8 +2546,9 @@ test("explicit continuation uses a new chat and the same worktree, and records t
   assert.equal(result.ok, true);
   assert.equal(f.launched[0].codexThreadId, undefined);
   assert.equal(f.launched[0].git.worktree, "worktree");
-  assert.equal(f.launched[0].execution.model, "executor-model");
-  assert.equal(f.launched[0].execution.effort, "low");
+  assert.equal(f.launched[0].execution.provider, "codex");
+  assert.equal(f.launched[0].execution.model, "gpt-6.2-sol");
+  assert.equal(f.launched[0].execution.effort, "medium");
   assert.equal(f.task.codexThreadId, nextThread);
   assert.ok(f.task.history.at(-1)?.text?.includes(previousThread));
   f.task.status = "review";

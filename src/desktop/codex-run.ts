@@ -7,7 +7,7 @@ import { rmdir, stat, unlink } from "node:fs/promises";
 import { dirname, isAbsolute, join, parse } from "node:path";
 import { createInterface } from "node:readline";
 import { git, gitSafeDirectoryEnvironment, isolatedWorktreesDirectory } from "../cli/git.ts";
-import { boardReviewMode, codexThreadPattern, TaskboardError } from "../cli/model.ts";
+import { boardReviewMode, codexThreadPattern, TaskboardError, threadAgentProvider } from "../cli/model.ts";
 import type { BoardSettings, RunActivity, Task } from "../cli/model.ts";
 import { directory } from "../cli/storage.ts";
 import { boardProjectRulesPrompt } from "../cli/board-agents.ts";
@@ -214,7 +214,7 @@ function writeProbeDetail(output: string): string {
 }
 
 export type ExecutorTask = Pick<Task, "expertId" | "expertTeam" | "expertStage" | "expertStages" | "acceptanceRepair" | "id" | "title" | "description" | "criteria" | "dueDate" | "summary" | "nextStep" | "execution" | "git" | "codexThreadId" | "codexServiceThreads" | "workingDirectory" | "schedule" | "toolGrants"> &
-  { feedback?: string; fullAccess?: boolean; requireIdleSavedChat?: boolean | "confirmed"; confirmLatestTurn?: boolean };
+  { feedback?: string; fullAccess?: boolean; requireIdleSavedChat?: boolean | "confirmed"; confirmLatestTurn?: boolean; universalHistory?: string };
 
 export { missingCodexThread } from "./codex-queued-turn.ts";
 
@@ -712,7 +712,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
           writeProbeDetail(probe.stderr || probe.stdout || ""));
       }
     }
-    let existing = task.codexThreadId;
+    let existing = threadAgentProvider(task.codexThreadId) === "kimi" ? undefined : task.codexThreadId;
     if (recoveringThreadId && existing !== recoveringThreadId) {
       throw Object.assign(new Error("The queued start belongs to another Codex thread."), { code: "CODEX_START_UNCONFIRMED" });
     }
@@ -788,6 +788,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     const prompt = [
       "Выполни задачу AI Taskboard " + task.id + " в назначенной рабочей папке.",
       "Корень доски: " + project,
+      ...(task.universalHistory ? ["Продолжение предыдущей сессии. История карточки и предыдущей работы:\n" + task.universalHistory] : []),
       ...(fullAccess ? ["Для этого сеанса исполнителя включён полный доступ с правами текущего пользователя системы. Выполняй действия в рамках карточки."] : []),
       ...(task.workingDirectory ? [
         "Папка задачи: " + cwd,
