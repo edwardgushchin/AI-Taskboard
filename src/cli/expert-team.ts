@@ -227,7 +227,14 @@ export function submissionReviewSkillActionIssue(store: BoardStore, task: Review
       }
       const { base, paths } = snapshot;
       if (filter?.line === undefined) return paths.length > 0;
-      return paths.some(path => readReviewPatch(repo.root, base, submitted, [path], filter).length > 0);
+      return paths.some(path => {
+        try {
+          return readReviewPatch(repo.root, base, submitted, [path], filter).length > 0;
+        } catch (error) {
+          if (error instanceof TaskboardError) return false;
+          throw error;
+        }
+      });
     },
     readableArtifact: (source, format) => {
       artifacts ??= reviewArtifactFiles(store, task);

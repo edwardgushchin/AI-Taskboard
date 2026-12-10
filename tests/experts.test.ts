@@ -1155,7 +1155,9 @@ test("a review specialist must read the submitted Git diff at the current target
   git("init", "--initial-branch=main");
   git("config", "user.name", "Taskboard");
   git("config", "user.email", "fixture@example.invalid");
-  git("commit", "--allow-empty", "-m", "Initial");
+  writeFileSync(join(f.root, "config"), "Old config\n");
+  git("add", "config");
+  git("commit", "-m", "Initial");
   const base = git("rev-parse", "HEAD");
   const ready = async <T>(args: string[], input?: object) => {
     const response = await callCli<T>(f.root, args, input);
@@ -1178,6 +1180,9 @@ test("a review specialist must read the submitted Git diff at the current target
   confirmFixtureDraft(f.root, draft.id);
   const approved = await ready<Task>(["approve", draft.id], { revision: draft.revision });
   const started = await ready<{ worktree: string }>(["start", draft.id], { revision: approved.revision });
+  rmSync(join(started.worktree, "config"));
+  mkdirSync(join(started.worktree, "config"));
+  writeFileSync(join(started.worktree, "config", "app.json"), "{ \"enabled\": true }\n");
   writeFileSync(join(started.worktree, "result.txt"), "Result added\n");
   writeFileSync(join(started.worktree, "binary.dat"), Buffer.from([0, 1, 2, 3]));
   const preview = await ready<{ token: string }>(["preview", draft.id]);
