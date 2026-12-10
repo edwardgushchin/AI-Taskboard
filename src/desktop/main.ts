@@ -8809,7 +8809,8 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     const task = { ...started.data.task, fullAccess: writeProbeRetry?.fullAccess ?? fullAccess,
       requireIdleSavedChat: unsentThreadId || terminalRestart?.resumeAfterPlan || continuation.afterMalformedMessage || automaticContinuation ||
         (waitForReturnedChat && writerRetryAt !== undefined) ? "confirmed" as const : retrySavedChat || waitForReturnedChat,
-      confirmLatestTurn: !unsentThreadId && (terminalRestart?.resumeAfterPlan || writerRetryAt !== undefined && !waitForReturnedChat),
+      confirmLatestTurn: !unsentThreadId && writerRetryAt !== undefined && !waitForReturnedChat,
+      confirmQueuedTurn: terminalRestart?.resumeAfterPlan ? terminalRestart.reference : undefined,
       ...(threadChoice ? { codexThreadId: undefined } : earlyThreadId ? { codexThreadId: earlyThreadId } : {}) };
     if (unsentThreadId && task.codexThreadId !== unsentThreadId) {
       throw new Error("The queued start belongs to another Codex thread.");
@@ -8883,7 +8884,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         return;
       }
       if (terminalRestart?.resumeAfterPlan) {
-        // The writer has now checked the latest turn again. Only this slot can replace the checkpoint.
+        // The writer has checked the saved turn and all newer turns. Only this slot can replace the checkpoint.
         if (!settleCrashedExecutorTurn(project, releaseSlot.id, terminalRestart.task, terminalRestart.reference)) {
           throw Object.assign(new Error("The queued turn changed during confirmation."), { code: "INVALID_TRANSITION" });
         }

@@ -36,7 +36,7 @@ import type { Expert } from "../cli/experts.ts";
 import { expertCommands, executorExpertTools, leadInstructions, leadSkillInstructions, phaseStageReporter, subagentInstructions, watchTeamMail } from "./expert-tools.ts";
 import { skillCommandTool } from "./skill-evidence.ts";
 import { insideProject } from "./project-files.ts";
-import { confirmLatestExecutorTurn, findQueuedTurn, missingCodexThread } from "./codex-queued-turn.ts";
+import { confirmResumedExecutorTurn, findQueuedTurn, missingCodexThread, type TurnReference } from "./codex-queued-turn.ts";
 import { isRoutingDiscoveryFailure } from "./codex-routing-retry.ts";
 import { checkExecutorSpace, createExecutorTemp } from "./executor-temp.ts";
 
@@ -214,7 +214,13 @@ function writeProbeDetail(output: string): string {
 }
 
 export type ExecutorTask = Pick<Task, "expertId" | "expertTeam" | "expertStage" | "expertStages" | "acceptanceRepair" | "id" | "title" | "description" | "criteria" | "dueDate" | "summary" | "nextStep" | "execution" | "git" | "codexThreadId" | "codexServiceThreads" | "workingDirectory" | "schedule" | "toolGrants"> &
-  { feedback?: string; fullAccess?: boolean; requireIdleSavedChat?: boolean | "confirmed"; confirmLatestTurn?: boolean };
+  {
+    feedback?: string;
+    fullAccess?: boolean;
+    requireIdleSavedChat?: boolean | "confirmed";
+    confirmLatestTurn?: boolean;
+    confirmQueuedTurn?: TurnReference;
+  };
 
 export { missingCodexThread } from "./codex-queued-turn.ts";
 
@@ -766,9 +772,9 @@ export async function startCodexRun(client: Client, project: string, cwd: string
     const path = started.thread.path;
     rolloutPath = path && isAbsolute(path) ? path : undefined;
     if (!codexThreadPattern.test(threadId) || (existing && threadId !== existing)) throw new Error("Codex returned an unexpected thread ID.");
-    if (task.confirmLatestTurn) {
+    if (task.confirmLatestTurn || task.confirmQueuedTurn) {
       signal?.throwIfAborted();
-      await confirmLatestExecutorTurn(request, threadId, savedChatStatus);
+      await confirmResumedExecutorTurn(request, threadId, savedChatStatus, task.confirmQueuedTurn);
     }
     // The early start already owns a durable request. Link the chat as soon as
     // Codex returns its ID, before tool discovery can be interrupted by closing.
