@@ -8409,6 +8409,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
   }
   let queued = queuedRevision !== undefined;
   let threadChoice = newThread;
+  let recoveryNewThread = false;
   if (isManual(boardSettings)) return cliFailure("MANUAL_BOARD", "На обычной доске исполнители недоступны.");
   const key = project + "\0" + id;
   const manualRecovery = typeof manual === "object" ? manual.recovery : undefined;
@@ -8627,12 +8628,15 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     const execution = await preferredRoleModel(role, taskAgentSettings(current.data, role, boardSettings), boardSettings);
     const roleProvider = execution?.provider ?? "codex";
     let providerHistory: string | undefined;
+    const readProviderHistory = async () => {
+      const full = await callCli<Task>(project, ["show", id]);
+      if (!full.ok) throw new TaskboardError(full.error.code, full.error.message, full.error.details);
+      return universalSessionHistory(full.data);
+    };
     const providerChanged = current.data.codexThreadId !== undefined &&
       threadAgentProvider(current.data.codexThreadId) !== roleProvider;
     if (providerChanged) {
-      const full = await callCli<Task>(project, ["show", id]);
-      if (!full.ok) throw new TaskboardError(full.error.code, full.error.message, full.error.details);
-      providerHistory = universalSessionHistory(full.data);
+      providerHistory = await readProviderHistory();
       recoveringThreadId = unsentThreadId = terminalRestart = restart = earlyThreadId = manualRetry = recovery = undefined;
       confirmPreviousTurn = false;
     }
@@ -8747,7 +8751,17 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
             const bound = bindRecoveredExecutorTurn(project, releaseSlot.id, task, reference!, turnId);
             if (!bound) throw new Error("The queued turn changed during confirmation.");
             checkpoint.reference = reference = bound;
-          } : undefined));
+          } : undefined)).catch(async error => {
+          if (!manualRecovery || !turnRecoveryExhausted(pending)) throw error;
+          threadChoice = "user";
+          recoveryNewThread = true;
+          providerHistory ??= await readProviderHistory();
+          recoveringThreadId = unsentThreadId = terminalRestart = restart = earlyThreadId = manualRetry = recovery = undefined;
+          earlyLaunch = false;
+          writeProbeRetry = routingRetryAt = writerRetryAt = undefined;
+          confirmPreviousTurn = false;
+          return undefined;
+        });
         signal.throwIfAborted();
         observedActiveReturn = Boolean(returnTask && verdict === "active");
         if (verdict === "crashed" || verdict === "without-execution" || !reference) {
@@ -8897,6 +8911,11 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     const cwd = "cwd" in started.data ? started.data.cwd : started.data.worktree;
     if ((routingRetryAt !== undefined || writerRetryAt !== undefined) && restart && projectIdentity(restart.cwd) !== projectIdentity(cwd)) {
       throw new Error("The working directory changed while the Codex retry was queued.");
+    }
+    if (recoveryNewThread && threadChoice && queued) {
+      agentSlots.defer(project, id, undefined, queuedRevision);
+      agentSlots.defer(project, id, { revision: returnTask ? queuedRevision! : linked.revision,
+        newThread: threadChoice, manualStart: true, ...(returnTask ? { reviewReturn: true } : {}) });
     }
     // Quota can interrupt this launch before Codex has opened or linked a thread.
     releaseSlot.run(() => rememberExecutor(project, task, cwd, continuation, threadChoice || undefined, automaticContinuation ?? (autoMode || undefined)));

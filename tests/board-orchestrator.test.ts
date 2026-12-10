@@ -3759,7 +3759,7 @@ test("dialogue results filter coordination and do not add it to the goal log", a
       return { text: "Public reply" };
     }, [], false, messageId);
     assert.equal(result.ok, true, JSON.stringify(result));
-    assert.equal(result.data.items.some((item: any) => item.messages?.length || item.messagesOnly || item.text.includes("PRIVATE")), false);
+    assert.equal(result.data.items?.some((item: any) => item.messages?.length || item.messagesOnly || item.text.includes("PRIVATE")), false, JSON.stringify(result));
     if (outcome === "complete") assert.equal(result.data.items.at(-1).text, "Public reply");
   }
   const chat = (await f.history(undefined, "chat")).data.turns;
@@ -3902,7 +3902,7 @@ for (const end of ["owner stops the current reply", "owner cancellation", "termi
     assert.equal(accepted.data?.recoveryDeferred, true);
     const [queued] = (await f.queue("list")).data;
     if (end === "owner cancellation") {
-      assert.equal((await f.queue("remove", queued.id)).ok, true);
+      assert.equal((await f.queue("remove", queued.id)).ok, true, JSON.stringify(queued));
       assert.equal((await f.queue("list")).data.length, 0);
     } else {
       const path = join(f.project, ".tasks", "manager-queue", queued.id + ".json");
@@ -4239,7 +4239,7 @@ test("an interrupted manager request preserves the durable queue until Codex rec
     assert.equal((await f.queue("list")).data.length, 0);
     return { interrupted: true };
   }, attachments, false, id);
-  assert.equal(sent.data.keepQueued, false);
+  assert.equal(sent.data.keepQueued, false, JSON.stringify(sent));
   // Recreate the state after a crash between the history write and queue removal.
   await writeFile(queuePath, queuedBeforeDelivery);
   assert.equal((await f.run(saved.draft, async () => assert.fail("Already delivered"), attachments, false, id)).ok, true);
@@ -5311,15 +5311,13 @@ test("a goal delegates a bounded slice, waits for submission, and reviews before
 });
 
 test("the initial reviewer uses one pass while the legacy reviewer retries a busy verifier without repeating the first pass", { timeout: 120_000 }, async t => {
-  const initial = { provider: "codex", model: "gpt-6.2-sol", effort: "medium" };
+  const initial = { provider: "codex", model: "initial-reviewer", effort: "medium" };
   const legacy = defaultBoardAgents.reviewer;
   for (const reviewer of [initial, legacy]) {
     await t.test(reviewer.model, async phase => {
       const f = fixture(phase);
       assert.equal((await f.cli(["init"], { git: false })).ok, true);
-      if (reviewer === legacy) {
-        assert.equal((await f.cli(["settings"], { reviewer })).ok, true);
-      }
+      assert.equal((await f.cli(["settings"], { reviewer })).ok, true);
       const { data: task } = await f.cli(["create"], plannedDraft({
         title: "Review the result", criteria: ["Check evidence."],
       }));
@@ -5622,13 +5620,14 @@ test("the project manager can revise an approved task and resolve its blocker fr
     const revised = await act("task_update", update);
     assert.equal(revised.ok, true, JSON.stringify(revised.error));
     assert.equal(revised.data.status, "blocked");
-    assert.equal((await act("task_unblock", {
+    const unblocked = await act("task_unblock", {
       id: task.id, revision: revised.data.revision, reason: "The task no longer requires the unavailable integration",
-    })).ok, true);
+    });
+    assert.equal(unblocked.ok, true, JSON.stringify(unblocked));
     return { text: "Уточнил критерии и снял блокировку." };
   });
   assert.equal(result.ok, true, JSON.stringify(result.error));
-  assert.deepEqual(Array.from(result.data.changes, (change: { action: string }) => change.action), ["update", "unblock"]);
+  assert.deepEqual(Array.from(result.data.changes, (change: { action: string }) => change.action), ["update", "unblock"], JSON.stringify(result));
   const board = (await f.cli(["list"])).data;
   assert.equal(board.tasks.length, 1);
   const updated = board.tasks[0];

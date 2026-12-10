@@ -2023,6 +2023,40 @@ test("the dispatcher rechecks a legacy crash checkpoint before preparing exactly
   assert.equal(f.launched.length, 1);
 });
 
+test("an exhausted manual recovery starts a fresh session when the saved turn stays unconfirmed", async () => {
+  const f = fixture("started", undefined, true);
+  const project = "project";
+  const task = f.task;
+  task.status = "in_progress";
+  task.history.push({ at: new Date().toISOString(), actor: "agent", action: "progress", text: "Checkpoint before manual retry" });
+  f.subscriptions.set(project, { board: { project, tasks: [task], settings: {} }, listeners: [] });
+  f.slots.defer(project, task.id, { revision: task.revision, restart: { threadId: previousThread, cwd: "worktree" } });
+  const previous = { threadId: previousThread, clientId: "saved-client", turnId: "saved-turn" };
+  runtimeTransaction(f.location(project), entries => {
+    const checkpoint = entries.find(entry => entry.kind === "queue")!;
+    checkpoint.turnRequest = previous;
+    checkpoint.confirmPreviousTurn = true;
+    checkpoint.turnRecovery = { attempts: 4, notBefore: 0, reason: "Codex has not confirmed the queued turn's completion." };
+  });
+  f.recovery.reason = "Codex has not confirmed the queued turn's completion.";
+
+  const result = await f.runtime.launchTask(project, task.id, undefined, false, undefined, undefined,
+    false, false, false, false, { recovery: previous.clientId });
+
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(f.recovery.reads, 1);
+  assert.equal(f.launched.length, 1);
+  assert.equal(f.launched[0].codexThreadId, undefined);
+  assert.match(f.launched[0].universalHistory, /Checkpoint before manual retry/);
+  assert.equal(f.calls.filter(({ args }) => args[0] === "start").length, 1);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.sentTurns, [nextThread]);
+  task.status = "review";
+  f.completion.resolve(undefined);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(f.slots.entries(project).every(entry => entry.kind !== "slot" && entry.kind !== "queue"));
+});
+
 test("a delayed history recheck leaves an explicitly stopped executor blocked", async () => {
   const f = fixture("started", undefined, true);
   const task = f.task;
