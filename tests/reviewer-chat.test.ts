@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { fork } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, statSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -112,6 +112,65 @@ for (const contention of ["board gate", "review journal"] as const) {
     assert.deepEqual(readReviewerChatPage(project, id).attempts[0]?.items, [item]);
     assert.deepEqual(await readdir(join(board, reclaimScratchDirectory)), [".lock.sqlite"]);
   });
+}
+
+for (const contention of ["board gate", "review journal"] as const) {
+  for (const blockedPhase of ["inspection", "publication"] as const) {
+    test(`reclaim defers a persistently busy ${contention} during ${blockedPhase}`, { timeout: 15_000 }, async t => {
+      const project = await mkdtemp(join(tmpdir(), "taskboard-reviewer-chat-"));
+      t.after(() => rm(project, { recursive: true, force: true }));
+      const board = join(project, ".tasks");
+      await mkdir(board);
+      const id = "T-0042";
+      const item = {
+        id: "output",
+        type: "commandExecution",
+        title: "",
+        text: "Output\n".repeat(64 * 1024),
+        status: "completed",
+      };
+      await withReviewerChat(project, id, () => {}, async publish => publish([item]));
+
+      const file = chatFile(project, id);
+      const original = await readFile(file);
+      const history = readReviewerChat(project, id);
+      const scratch = join(board, reclaimScratchDirectory);
+      const compact = join(scratch, "compact.sqlite");
+      const journal = contention === "review journal";
+      const probes: Promise<number>[] = [];
+      let lock: DatabaseSync | undefined;
+      try {
+        const result = await reclaimReviewerChats(project, {
+          canContinue: () => {
+            const phase = existsSync(compact) ? "publication" : "inspection";
+            if (phase !== blockedPhase) return true;
+            if (!lock) {
+              lock = new DatabaseSync(journal ? file : join(board, ".lock.sqlite"));
+              lock.exec(journal ? "BEGIN; SELECT COUNT(*) FROM entries" : "BEGIN IMMEDIATE");
+            }
+            const start = performance.now();
+            probes.push(new Promise(resolve => {
+              setImmediate(() => resolve(performance.now() - start));
+            }));
+            return true;
+          },
+        });
+        assert.deepEqual(result, { reclaimed: 0, deferred: 1, errors: [] });
+        assert.equal(probes.length, 6);
+        const longestProbe = Math.max(...await Promise.all(probes));
+        assert.ok(longestProbe < 500, `Main process probe delayed the event loop by ${longestProbe} ms`);
+      } finally {
+        lock?.close();
+      }
+
+      assert.ok((await readFile(file)).equals(original));
+      assert.deepEqual(readReviewerChat(project, id), history);
+      assert.deepEqual(await readdir(scratch), [".lock.sqlite"]);
+      assert.deepEqual(await reclaimReviewerChats(project), { reclaimed: 1, deferred: 0, errors: [] });
+      assert.deepEqual(readReviewerChat(project, id), history);
+      assert.deepEqual(await readdir(scratch), [".lock.sqlite"]);
+    });
+  }
 }
 
 test("reclaim scans completed attempts, skips open transactions and preserves paginated mixed history", { timeout: 120_000 }, async t => {
