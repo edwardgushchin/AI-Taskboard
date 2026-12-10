@@ -19,6 +19,11 @@ export interface QuotaPlanView {
   nextAt?: number;
 }
 
+export function quotaViewPaused(view: QuotaPlanView | undefined, now: number) {
+  if (view?.reason === "unsupported") return false;
+  return !view?.observedAt || Boolean(view.reason) || (view.nextAt ?? 0) <= now || now - view.observedAt >= 65_000;
+}
+
 const dayMinutes = 24 * 60;
 const resetTimeToleranceMs = 5_000;
 
@@ -30,27 +35,31 @@ export function planCodexQuota(snapshot: ProviderLimits | undefined, previous: Q
   const week = snapshot.windows.filter(window => window.durationMins === 7 * dayMinutes);
   const canonical = week.filter(window => window.name.toLowerCase() === "codex");
   const weeklyWindow = canonical.length === 1 ? canonical[0] : week.length === 1 ? week[0] : undefined;
-  if (!weeklyWindow) return;
-  const { remaining, resetsAt, startsAt, invalidForecastTime } = weeklyWindow;
+  const monthlyWindow = snapshot.provider === "Kimi"
+    ? snapshot.windows.find(window => window.name === "monthCode") ?? snapshot.windows.find(window => window.name === "monthTotal")
+    : undefined;
+  const quotaWindow = weeklyWindow ?? monthlyWindow;
+  if (!quotaWindow) return;
+  const { remaining, resetsAt, startsAt, invalidForecastTime } = quotaWindow;
   if (invalidForecastTime || resetsAt === undefined || !Number.isFinite(resetsAt) || resetsAt <= now ||
       !Number.isFinite(remaining) || remaining < 0 || remaining > 100 ||
       (startsAt != null && startsAt > observedAt)) return;
 
   const dayWindow = dailyWindow(now, resetTime);
   if (observedAt < dayWindow.startsAt) return;
-  // Small corrections to Codex's reset timestamp still describe the same weekly window.
-  const sameWeek = previous && Math.abs(resetsAt - previous.resetsAt) <= resetTimeToleranceMs;
+  // Small reset-time corrections still describe the same provider quota window.
+  const sameWeek = previous && resetsAt >= previous.resetsAt - resetTimeToleranceMs;
   if (previous && now < previous.endsAt &&
       (observedAt < previous.startedAt || (!sameWeek && resetsAt < previous.resetsAt))) return;
   const endsAt = Math.min(dayWindow.resetsAt, resetsAt);
   const day: QuotaDay = previous && sameWeek &&
       previous.startedAt >= dayWindow.startsAt && previous.startedAt <= observedAt
-    ? { ...previous, endsAt, allowance: Math.ceil(previous.allowance),
+    ? { ...previous, resetsAt, endsAt, allowance: Math.ceil(previous.allowance),
         lowestBalance: Math.min(previous.lowestBalance, remaining) }
     : { startedAt: observedAt, endsAt, resetsAt, openingBalance: remaining, lowestBalance: remaining,
         allowance: Math.ceil(remaining * (endsAt - observedAt) / (resetsAt - observedAt)) };
 
-  // The account delta already includes all boards and any other Codex clients.
+  // The account delta already includes all boards and other provider clients.
   const spent = day.openingBalance - day.lowestBalance;
   const left = Math.ceil(Math.max(0, Math.min(day.lowestBalance, day.allowance - spent)));
   const view: QuotaPlanView = {

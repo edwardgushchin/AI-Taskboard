@@ -227,7 +227,7 @@ export interface AcpMcpServerConfig {
 
 export interface AcpNewSessionResult {
   sessionId: string;
-  configOptions?: { configId: string; value: unknown }[];
+  configOptions?: { id: string; currentValue?: unknown; options?: { value: unknown; name?: unknown }[] }[];
   modes?: { modeId: string; name?: string }[];
 }
 
@@ -243,8 +243,10 @@ export async function acpNewSession(rpc: AcpRpc, cwd: string,
   return result;
 }
 
-export async function acpLoadSession(rpc: AcpRpc, sessionId: string): Promise<void> {
-  await rpc.request("session/load", { sessionId });
+export async function acpLoadSession(rpc: AcpRpc, sessionId: string,
+  mcpServers: Record<string, AcpMcpServerConfig> = {}): Promise<void> {
+  await rpc.request("session/load", { sessionId,
+    mcpServers: Object.entries(mcpServers).map(([name, config]) => ({ name, ...config })) });
 }
 
 export async function acpResumeSession(rpc: AcpRpc, sessionId: string): Promise<void> {
@@ -260,16 +262,18 @@ export async function acpSetMode(rpc: AcpRpc, sessionId: string, modeId: string)
 }
 
 export async function acpSetModel(rpc: AcpRpc, sessionId: string, model: string): Promise<void> {
-  await rpc.request("session/set_model", { sessionId, model });
+  await rpc.request("session/set_model", { sessionId, modelId: model });
+}
+
+export async function acpSetConfigOption(rpc: AcpRpc, sessionId: string, configId: string, value: string): Promise<void> {
+  await rpc.request("session/set_config_option", { sessionId, configId, value });
 }
 
 export type AcpStopReason = "end_turn" | "max_tokens" | "refusal" | "cancelled" | string;
 
-export async function acpPrompt(rpc: AcpRpc, sessionId: string, text: string): Promise<{ stopReason?: AcpStopReason }> {
-  return await rpc.request<{ stopReason?: AcpStopReason }>("session/prompt", {
-    sessionId,
-    contentBlocks: [{ type: "text", text }],
-  }, 0);
+export async function acpPrompt(rpc: AcpRpc, sessionId: string, text: string | AcpContentBlock[]): Promise<{ stopReason?: AcpStopReason }> {
+  const contentBlocks = typeof text === "string" ? [{ type: "text" as const, text }] : text;
+  return await rpc.request<{ stopReason?: AcpStopReason }>("session/prompt", { sessionId, prompt: contentBlocks }, 0);
 }
 
 export async function acpCancel(rpc: AcpRpc, sessionId: string): Promise<void> {

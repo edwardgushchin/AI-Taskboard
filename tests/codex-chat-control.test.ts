@@ -26,7 +26,8 @@ import { CodexRpcRejection, codexOverload, codexRpc, dailyBudgetInterruption, De
 import type { AgentControl, RpcMessage } from "../src/desktop/codex-rpc.ts";
 import type { BoardGoal, BoardGoalAction } from "../src/desktop/codex-chat.ts";
 import { CodexTokenUsage } from "../src/desktop/codex-token-usage.ts";
-import { codexThreadPattern, taskIdPattern } from "../src/cli/model.ts";
+import { codexThreadPattern, taskIdPattern, threadAgentProvider } from "../src/cli/model.ts";
+import { withUniversalHistory } from "../src/desktop/universal-session.ts";
 import { runActivity, runLog } from "../src/desktop/run-activity.ts";
 import { russianWriting } from "../src/desktop/russian-writing.ts";
 import { managerCliContext } from "../src/desktop/manager-cli.ts";
@@ -157,7 +158,8 @@ test("an executor access request gets an independent manager decision scoped to 
   let answer = "";
   let calls = 0;
   const request = runInNewContext(stripTypeScriptTypes(source) + "\nreply = managerReply; requestExecutorAccess", {
-    AbortSignal, responseLanguageInstructions, cliFailure: (code: string, message: string) => ({ ok: false, error: { code, message } }),
+    AbortSignal, responseLanguageInstructions, threadAgentProvider, withUniversalHistory,
+    cliFailure: (code: string, message: string) => ({ ok: false, error: { code, message } }),
     callCli: async (_project: string, argv: string[]) => {
       assert.equal(argv[1], task.id);
       return { ok: true, data: task };
@@ -421,7 +423,7 @@ test("discussion steering and interruption share the streaming connection, inclu
       child.stderr.pipe(process.stderr);
       return child;
     },
-    executorExpertTools, expertCommands, trackActiveRun, trackProvider, claimDiscussion, codexRpc, stopCodexProcess, turnControl, CodexTokenUsage, withBoardMcp, manualContext: () => "", readBoardSettings: () => ({}), locateBoard: (path: string) => path, responseLanguageInstructions, boardAgentInstructions, boardCodexArgs, managerCodexArgs, providerActions, boardWorklog, worklogTool, worklogReminder,
+    executorExpertTools, expertCommands, trackActiveRun, trackProvider, claimDiscussion, codexRpc, stopCodexProcess, turnControl, CodexTokenUsage, withBoardMcp, threadAgentProvider, withUniversalHistory, manualContext: () => "", readBoardSettings: () => ({}), locateBoard: (path: string) => path, responseLanguageInstructions, boardAgentInstructions, boardCodexArgs, managerCodexArgs, providerActions, boardWorklog, worklogTool, worklogReminder,
     githubReadTool, readBoardGitHub: async (project: string, args: unknown) => {
       assert.equal(project, directory);
       assert.deepEqual(args, { view: "run-failed-log", runId: 43816168554 });
@@ -703,7 +705,7 @@ test("board chat keeps a goal streaming across turns and times out only after in
   const { replyToBoard: runtime, updateBoardGoal } = runInNewContext(stripTypeScriptTypes(source) + "\n({ replyToBoard, updateBoardGoal })", {
     boardProjectRulesPrompt,
     discardGoalObjective, finishGoalChange, fullGoalObjective, goalChangeCommitted, readGoalChange, stageGoalChange,
-    spawn: spawnProvider, dailyBudgetInterruption, DesktopRestartInterruption, ProjectClosed, stopCodexProcess, turnControl, CodexTokenUsage, codexThreadPattern,
+    spawn: spawnProvider, dailyBudgetInterruption, DesktopRestartInterruption, ProjectClosed, stopCodexProcess, turnControl, CodexTokenUsage, codexThreadPattern, threadAgentProvider, withUniversalHistory,
     AbortSignal, AbortController, Error, process, performance: { now: () => elapsed }, codexOverload, withBoardMcp, goalTaskWaitSeconds,
     openComputerUse: async () => undefined,
     managerCliContext, probeManagerCli: async () => providerMode === "cli-ready"

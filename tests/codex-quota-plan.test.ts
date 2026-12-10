@@ -26,6 +26,33 @@ test("first partial day uses the weekly balance and the time left to the default
   assert.equal(plan.view.reason, undefined);
 });
 
+test("Kimi pacing uses its coding quota and falls back to the total monthly quota", () => {
+  const monthly = (remaining: number, withCodingQuota = true): ProviderLimits => ({
+    provider: "Kimi", state: "ready", observedAt: enabledAt, resetObservationAccount: "kimi-managed",
+    windows: [
+      { name: "limit5h", durationMins: 300, remaining: 2 },
+      { name: "monthTotal", period: "month", remaining: 80, resetsAt: reset },
+      ...(withCodingQuota ? [{ name: "monthCode", period: "month" as const, remaining, resetsAt: reset }] : []),
+    ],
+  });
+  const coding = planCodexQuota(monthly(40), undefined, enabledAt)!;
+  assert.equal(coding.day.openingBalance, 40);
+  assert.equal(coding.view.allowance, Math.ceil(40 * (nextMorning - enabledAt) / (reset - enabledAt)));
+  const total = planCodexQuota(monthly(80, false), undefined, enabledAt)!;
+  assert.equal(total.day.openingBalance, 80);
+});
+
+test("Kimi legacy weekly quota takes precedence over monthly windows", () => {
+  const snapshot: ProviderLimits = {
+    provider: "Kimi", state: "ready", observedAt: enabledAt, resetObservationAccount: "kimi-managed",
+    windows: [
+      { name: "limit7d", durationMins: 10080, remaining: 30, resetsAt: reset },
+      { name: "monthCode", period: "month", remaining: 0, resetsAt: reset + 7 * 24 * hour },
+    ],
+  };
+  assert.equal(planCodexQuota(snapshot, undefined, enabledAt)?.day.openingBalance, 30);
+});
+
 test("new usage lowers the same shared allowance and a restart cannot renew it", () => {
   const initial = planCodexQuota(sample(32), undefined, enabledAt)!;
   const later = enabledAt + 3 * hour;
@@ -80,6 +107,17 @@ test("the daily reset uses a fresh balance and a provider reset starts a new per
   assert.equal(final.view.allowance, 4);
   assert.equal(planCodexQuota(sample(0, reset - 1), final.day, reset), undefined);
   assert.ok(planCodexQuota(sample(100, reset, reset + 7 * 24 * hour), final.day, reset)!.view.remaining! > 0);
+});
+
+test("a forward reset-time drift cannot restore an exhausted daily allowance", () => {
+  const initial = planCodexQuota(sample(5), undefined, enabledAt)!;
+  const later = enabledAt + minute;
+  const exhausted = planCodexQuota(sample(0, later), initial.day, later)!;
+  assert.equal(exhausted.view.remaining, 0);
+  const recovered = planCodexQuota(sample(100, later, reset + 32_000), exhausted.day, later)!;
+  assert.equal(recovered.day.openingBalance, exhausted.day.openingBalance);
+  assert.equal(recovered.day.resetsAt, reset + 32_000);
+  assert.equal(recovered.view.remaining, 0);
 });
 
 test("second-level reset corrections preserve the daily allowance and recorded spend", () => {
