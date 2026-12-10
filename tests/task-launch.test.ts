@@ -3,7 +3,7 @@ import { isManual } from "../src/cli/manual-board.ts";
 import { autoQueuePaused } from "../src/cli/auto-queue.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,7 +13,10 @@ import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { changeTask, createTask } from "../src/cli/tasks.ts";
-import { reviewsAcceptanceRepair, TaskboardError, taskIdPattern, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer } from "../src/cli/model.ts";
+import {
+  kimiSessionPattern, reviewsAcceptanceRepair, TaskboardError, taskIdPattern, taskReviewMode, taskReviewModeVersion,
+  usesIndependentReviewer,
+} from "../src/cli/model.ts";
 import type { RunActivity, Task } from "../src/cli/model.ts";
 import { missingCodexThread, preflightTimeoutCode, writeProbeTimeoutCode } from "../src/desktop/codex-run.ts";
 import { CodexRpcRejection, dailyBudgetInterruption, DesktopRestartInterruption, ProjectClosed } from "../src/desktop/codex-rpc.ts";
@@ -28,7 +31,7 @@ import { initializeBoard, onBoard, readBoardSettings } from "../src/cli/storage.
 import { launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
 import { pendingReviewApprovals } from "../src/desktop/automation-delivery.ts";
 import { routingRetryDelayMs } from "../src/desktop/codex-routing-retry.ts";
-import { confirmExecutorTurn, queuedRequestMissing } from "../src/desktop/codex-queued-turn.ts";
+import { confirmExecutorTurn, queuedRequestMissing, rolloutStamp } from "../src/desktop/codex-queued-turn.ts";
 import { boardActions } from "../src/desktop/board-actions.ts";
 
 const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), "utf8");
@@ -48,6 +51,22 @@ const lifecycle = parsed.statements.filter(node => {
   return ts.isVariableStatement(node) && node.declarationList.declarations.some(declaration =>
     ts.isIdentifier(declaration.name) && names.has(declaration.name.text));
 }).map(node => node.getText(parsed)).join("\n");
+
+function findRuntimePoll(node: ts.Node): ts.CallExpression | undefined {
+  if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "setInterval") {
+    const callback = node.arguments[0];
+    if (callback && ts.isArrowFunction(callback) && ts.isBlock(callback.body) && callback.body.statements.some(statement =>
+      ts.isExpressionStatement(statement) && ts.isCallExpression(statement.expression) &&
+      ts.isIdentifier(statement.expression.expression) && statement.expression.expression.text === "scheduleAgentWork")) {
+      return node;
+    }
+  }
+  return ts.forEachChild(node, findRuntimePoll);
+}
+
+const runtimePoll = findRuntimePoll(parsed);
+assert.ok(runtimePoll);
+const installRuntimePoll = stripTypeScriptTypes(`() => ${runtimePoll.getText(parsed)}.unref()`);
 const frameDeclaration = parsed.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "frame");
 assert.ok(frameDeclaration && ts.isFunctionDeclaration(frameDeclaration));
 const frameReturn = frameDeclaration.body?.statements.find(ts.isReturnStatement);
@@ -103,6 +122,7 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
   const preparedTurns: { clientId: string; turnId?: string; recover: boolean }[] = [];
   const closeDialogs: { message: string; detail: string }[] = [];
   const automationErrors: string[] = [];
+  const boardChatEvents: string[] = [];
   const planningRequests: string[] = [];
   const access = { full: false };
   const faults = {
@@ -120,6 +140,7 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
     reason: "",
     wait: undefined as Promise<void> | undefined,
     writerBusy: false,
+    rollout: undefined as { path: string; stamp: string } | undefined,
     request: undefined as Parameters<typeof confirmExecutorTurn>[0] | undefined,
   };
   const startupFailures: Array<Error & { afterLink?: boolean }> = [];
@@ -159,14 +180,19 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
   const runtime = runInNewContext(stripTypeScriptTypes(lifecycle) +
     `\n({launchTask, launchManagerTask, returnTaskToDraft, scheduleAgentWork, scheduleRecurringTasks, beginOperation, confirmProjectClose,
       closingProjects, projectOperations, runningTasks, activeAgents, stopChat, nextDeferredExecutor, launchDeferredExecutor,
+      installRuntimePoll: ${installRuntimePoll},
       waitingTasks: ${frameValue("waitingTasks")}, routingRetries: ${frameValue("routingRetries")}})`, {
     applicationUpdates: { installing: false },
     quotaWait: undefined, quotaPlanPaused: () => false, quotaInterruption: new Error("Fixture quota pause"), refreshQuota: async () => [], quotaPlanSettings: () => ({ enabled: false }),
     CodexRpcRejection, TaskboardError, ProjectClosed, dailyBudgetInterruption, DesktopRestartInterruption, routingRetryDelayMs, preflightTimeoutCode, writeProbeTimeoutCode,
-    queuedRequestMissing,
+    queuedRequestMissing, kimiSessionPattern,
     boardBudgetFailure: () => undefined, commonCodexBalance: () => undefined, saveDailyUsage: () => {},
     usageWriter: (_project: string, write: unknown) => write,
     AbortController, AbortSignal, wait, performance, setTimeout, clearTimeout, setImmediate, subscriptions, agentSlots: slots,
+    Date, setInterval, statSync, join,
+    updateCommonBudget: () => {}, retryBudgetImport: () => {}, publishBudget: () => {},
+    resumeWaitingBoardGoal: () => {}, recoverBoardUsage: () => {}, publishManagerUnread: () => {},
+    boardThreadPath: (project: string) => join(location(project), ".tasks", "manager-thread.json"),
     isManual, runtimeLocation: (project: string) => project,
     readBoardSettings: (project: string) => savedSettings.get(project) ?? subscriptions.get(project)?.board.settings ?? {},
     scheduleMaintenance: async () => {}, scheduleAutoReview: () => {}, scheduleDraftDiscussions: () => {},
@@ -216,7 +242,8 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
     forgetExecutor: (project: string, ...args: [string, boolean?, boolean?]) => forgetExecutor(location(project), ...args),
     prepareQueuedTurn: (project: string, ...args: [Task, string]) => prepareQueuedTurn(location(project), ...args),
     broadcastBoardChat: (_project: string, event: string, details: { error?: string }) => {
-      if (event === "orchestrator-review-error" && details.error) automationErrors.push(details.error);
+      boardChatEvents.push(event);
+      if (event === "orchestrator-review-error" && details?.error) automationErrors.push(details.error);
     }, boardRequests: new Map(), boardWorkRequests: new Map(),
     reviewSkillActionIssue: () => undefined,
     runBoardRequest: async (_sender: unknown, _board: unknown, prompt: string) => {
@@ -229,7 +256,7 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
       closeDialogs.push(options);
       return { response: 1 };
     } },
-    executorFullAccess: () => access.full, process: { platform: process.platform },
+    executorFullAccess: () => access.full, process: { platform: process.platform, pid: process.pid },
     configuredCodex: async () => ({}), runLog: (items: Map<string, unknown>) => [...items.values()], rm: async () => {},
     readLastTaskTurn: async (_profile: string, _project: string, threadId: string) => {
       assert.equal(threadId, previousThread);
@@ -246,6 +273,7 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
         throw new Error("The other chat still has no terminal record");
       }
       if (recovery.writerBusy) {
+        if (recovery.rollout) observeRollout(recovery.rollout);
         throw new CodexRpcRejection(`thread ${reference.threadId} already has an active writer`);
       }
       if (recovery.request) {
@@ -397,7 +425,7 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
   };
   return { runtime, task, registry, calls, launched, preparedTurns, previousTurn, recovery, location, completion, retryCompletion, finalCompletion,
     subscriptions, slots, savedSettings, access, closeDialogs, openBoard, setSlotLimits, faults, startupFailures,
-    automationErrors, planningRequests, sentTurns };
+    automationErrors, boardChatEvents, planningRequests, sentTurns };
 }
 
 test("manual boards reject direct launches and stale recurring schedules", async () => {
@@ -1606,12 +1634,26 @@ test("a recovered turn keeps its result without starting another turn", async ()
   }
 });
 
-test("an explicit writer conflict keeps the original executor request eligible for another check", async () => {
+test("an explicit writer conflict keeps the original executor request eligible for a timer check", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.now() });
   const f = fixture("started", undefined, true);
   const project = "project";
   const task = f.task;
   task.status = "in_progress";
-  f.subscriptions.set(project, { board: { project, tasks: [task], settings: {} }, listeners: [] });
+  f.openBoard();
+  const flushDispatch = () => new Promise(resolve => setImmediate(resolve));
+  f.runtime.installRuntimePoll();
+  // Establish the watcher baseline before saving the request.
+  t.mock.timers.tick(1000);
+  await flushDispatch();
+  f.boardChatEvents.length = 0;
+
+  const path = join(f.location(project), "rollout.jsonl");
+  const history = '{"type":"session_meta"}\n';
+  writeFileSync(path, history);
+  const stamp = rolloutStamp(path);
+  assert.ok(stamp);
+  f.recovery.rollout = { path, stamp };
   f.slots.defer(project, task.id, { revision: task.revision, restart: { threadId: previousThread, cwd: "worktree" } });
   const previous = { threadId: previousThread, clientId: "saved-client", turnId: "saved-turn" };
   runtimeTransaction(f.location(project), entries => {
@@ -1620,37 +1662,67 @@ test("an explicit writer conflict keeps the original executor request eligible f
     checkpoint.confirmPreviousTurn = true;
   });
   const pending = () => f.slots.entries(project).find(entry => entry.kind === "queue")!;
-  const makeDue = () => runtimeTransaction(f.location(project), entries => {
-    entries.find(entry => entry.kind === "queue")!.turnRecovery!.notBefore = 0;
-  });
+  const advanceToRetry = async (reads: number) => {
+    const delay = pending().turnRecovery!.notBefore - Date.now();
+    t.mock.timers.tick(delay - 1);
+    await flushDispatch();
+    assert.equal(f.recovery.reads, reads);
+    assert.equal(f.sentTurns.length, 0);
+    t.mock.timers.tick(1);
+    await flushDispatch();
+  };
   f.recovery.writerBusy = true;
-  for (let attempt = 0; attempt < 5; attempt++) {
-    if (attempt) makeDue();
-    f.runtime.scheduleAgentWork();
-    await new Promise(resolve => setImmediate(resolve));
-    assert.equal(f.recovery.reads, attempt + 1);
-    assert.deepEqual(pending().turnRequest, previous);
-    assert.equal(pending().restart?.cwd, "worktree");
-    assert.equal(pending().turnRecovery?.writerBusy, true);
-    assert.ok(pending().turnRecovery!.notBefore > Date.now());
-    assert.equal(turnRecoveryDue(pending(), Date.now()), false);
+  const delays = [15_000, 60_000, 300_000, 300_000, 300_000];
+  for (const [index, delay] of delays.entries()) {
+    if (index === 0) {
+      t.mock.timers.tick(1000);
+      await flushDispatch();
+    } else {
+      await advanceToRetry(index);
+    }
+    const entry = pending();
+    assert.equal(f.recovery.reads, index + 1, f.automationErrors.join("\n"));
+    assert.deepEqual(entry.turnRequest, previous);
+    assert.deepEqual(entry.restart, { threadId: previousThread, cwd: "worktree" });
+    assert.equal(entry.turnRecovery?.attempts, Math.min(index + 1, 4));
+    assert.equal(entry.turnRecovery?.writerBusy, true);
+    assert.equal(entry.turnRecovery?.notBefore, Date.now() + delay);
+    assert.deepEqual(entry.turnRecovery?.rollout, { path, stamp });
+    assert.equal(turnRecoveryDue(entry, Date.now()), false);
     assert.ok(f.slots.entries(project).every(entry => entry.kind !== "slot"));
+    assert.equal(f.launched.length, 0);
   }
-  assert.equal(f.launched.length, 0);
+  assert.equal(rolloutStamp(path), stamp);
+  assert.equal(readFileSync(path, "utf8"), history);
+  assert.deepEqual(f.boardChatEvents, []);
+
   f.recovery.writerBusy = false;
   f.recovery.verdict = "crashed";
-  makeDue();
-  f.runtime.scheduleAgentWork();
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(f.recovery.reads, 6);
-  assert.equal(f.launched.length, 0);
-  f.runtime.scheduleAgentWork();
-  await new Promise(resolve => setImmediate(resolve));
+  const confirmation = Promise.withResolvers<void>();
+  f.recovery.wait = confirmation.promise;
+  try {
+    await advanceToRetry(5);
+    assert.equal(f.recovery.reads, 6);
+    assert.equal(f.launched.length, 0);
+    assert.deepEqual(f.sentTurns, []);
+  } finally {
+    confirmation.resolve();
+  }
+  await flushDispatch();
+  t.mock.timers.tick(1000);
+  await flushDispatch();
   assert.equal(f.launched.length, 1);
   assert.equal(f.launched[0].codexThreadId, previousThread);
+  assert.deepEqual(f.sentTurns, [previousThread]);
+  assert.equal(rolloutStamp(path), stamp);
+  assert.deepEqual(f.boardChatEvents, []);
   task.status = "review";
   f.completion.resolve(undefined);
-  await new Promise(resolve => setImmediate(resolve));
+  await flushDispatch();
+  t.mock.timers.tick(1000);
+  await flushDispatch();
+  assert.equal(f.recovery.reads, 6);
+  assert.deepEqual(f.sentTurns, [previousThread]);
   assert.ok(f.slots.entries(project).every(entry => entry.kind !== "slot" && entry.kind !== "queue"));
 });
 
