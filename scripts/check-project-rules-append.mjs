@@ -190,6 +190,11 @@ const referenceRequests = [
     reference: "what you proposed about how Git Push applies to release/v1.2 branches.",
     question: "Please give the exact Git Push rule for release/v1.2 branches.",
   },
+  {
+    text: "Save to project rules: what you proposed about how Git Push applies to release/* branches.",
+    reference: "what you proposed about how Git Push applies to release/* branches.",
+    question: "Please give the exact Git Push rule for release/* branches.",
+  },
 ];
 const completeRuleRequests = [
   {
@@ -211,6 +216,10 @@ const completeRuleRequests = [
   {
     prefix: "Save to project rules: ",
     rule: "What you proposed about Git Push is now mandatory.",
+  },
+  {
+    prefix: "Save to project rules: ",
+    rule: "What you proposed about Git Push is now our default policy.",
   },
   {
     prefix: "Save to project rules: ",
@@ -470,6 +479,12 @@ async function fixtureReply(cwd, prompt, action, session) {
 function startApp() {
   app.setPath("userData", join(scratch, "profile"));
   app.setPath("appData", join(scratch, "app-data"));
+  if (!live) {
+    // Background limit checks must use the fixture profile without discovering the installed Codex client.
+    mkdirSync(app.getPath("userData"), { recursive: true });
+    writeFileSync(join(app.getPath("userData"), "codex.json"),
+      JSON.stringify({ executable: join(scratch, "disabled-codex.exe") }));
+  }
   app.requestSingleInstanceLock = () => true;
   app.getPreferredSystemLanguages = () => ["ru"];
   Notification.isSupported = () => false;

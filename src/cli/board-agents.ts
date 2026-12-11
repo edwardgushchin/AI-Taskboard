@@ -80,7 +80,7 @@ function normalize(text: string) {
 }
 
 const inlineRuleRequest = /^(?:(?:запиши|сохрани|добавь) в правила проекта|(?:save|add) (?:this )?to (?:the )?project rules)[.!]?$/iu;
-const topicWord = "[\\p{L}\\p{M}\\p{N}_]+(?:[-/.][\\p{L}\\p{M}\\p{N}_]+)*";
+const topicWord = "[\\p{L}\\p{M}\\p{N}_*]+(?:[-/.][\\p{L}\\p{M}\\p{N}_*]+)*";
 const topic = topicWord + "(?: " + topicWord + ")*";
 const russianTopic = "(?: (?:про|о|об|обо|по) " + topic + ")?";
 const englishReference =
@@ -97,7 +97,9 @@ const englishClauseMarker = new RegExp(
     "(?<= )(?<coordinated>(?:and|or) )?" +
     "(?:(?:must|shall|should|will|needs? to|has to|is to|is required to|is prohibited from|" +
     "appl(?:y|ies)|governs?|supersedes?|replaces?|requires?|prohibits?|allows?)(?= \\S)|" +
-    "(?:(?:is|are) (?:(?:now|still|already|no longer) )?(?:mandatory|required|optional|prohibited|forbidden)|" +
+    "(?:(?:is|are) (?:(?:now|still|already|no longer) )?" +
+    "(?:mandatory|required|optional|prohibited|forbidden|" +
+    "(?:a|an|the|our) (?:[\\p{L}\\p{M}]+ )*?(?:policy|rule|procedure|standard))|" +
     "takes? effect)(?= |$))",
   "giu",
 );
