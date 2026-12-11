@@ -96,6 +96,11 @@ const referenceRequests = [
     question: "Приведите формулировку правила в нумерованном списке.",
   },
   {
+    text: "Запиши в правила проекта:\n\n- Правило из сообщения выше.\n- Правило из предыдущего сообщения.",
+    reference: "- Правило из сообщения выше.\n- Правило из предыдущего сообщения.",
+    question: "Пришлите точные формулировки обоих правил.",
+  },
+  {
     text: "Запиши в правила проекта: **Правило** из сообщения выше.",
     reference: "**Правило** из сообщения выше.",
     question: "Как сформулировано правило, выделенное в сообщении выше?",
@@ -181,6 +186,11 @@ const referenceRequests = [
     question: "What exact rule should I save for release branches?",
   },
   {
+    text: "Save to project rules: what you proposed about Git Push (especially for release branches).",
+    reference: "what you proposed about Git Push (especially for release branches).",
+    question: "What is the exact Git Push rule for release branches?",
+  },
+  {
     text: "Save to project rules: what you proposed about how Git Push applies to release branches.",
     reference: "what you proposed about how Git Push applies to release branches.",
     question: "Please give the exact Git Push rule for release branches.",
@@ -220,6 +230,10 @@ const completeRuleRequests = [
   {
     prefix: "Save to project rules: ",
     rule: "What you proposed about Git Push is now our default policy.",
+  },
+  {
+    prefix: "Save to project rules: ",
+    rule: "What you proposed about Git Push becomes mandatory on Monday.",
   },
   {
     prefix: "Save to project rules: ",

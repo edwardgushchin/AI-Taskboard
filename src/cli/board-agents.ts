@@ -97,7 +97,7 @@ const englishClauseMarker = new RegExp(
     "(?<= )(?<coordinated>(?:and|or) )?" +
     "(?:(?:must|shall|should|will|needs? to|has to|is to|is required to|is prohibited from|" +
     "appl(?:y|ies)|governs?|supersedes?|replaces?|requires?|prohibits?|allows?)(?= \\S)|" +
-    "(?:(?:is|are) (?:(?:now|still|already|no longer) )?" +
+    "(?:(?:is|are|becomes?|became) (?:(?:now|still|already|no longer) )?" +
     "(?:mandatory|required|optional|prohibited|forbidden|" +
     "(?:a|an|the|our) (?:[\\p{L}\\p{M}]+ )*?(?:policy|rule|procedure|standard))|" +
     "takes? effect)(?= |$))",
@@ -167,19 +167,50 @@ function projectRuleCandidateFromMessage(message: string) {
   return rule;
 }
 
+function withoutParentheticalAsides(text: string) {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  let end = 0;
+  for (const marker of text.matchAll(/[()]/g)) {
+    if (marker[0] === "(") {
+      if (depth === 0) start = marker.index;
+      depth++;
+    } else if (depth > 0) {
+      depth--;
+      if (depth === 0) {
+        parts.push(text.slice(end, start));
+        end = marker.index + 1;
+      }
+    }
+  }
+  parts.push(text.slice(end));
+  return parts.join(" ");
+}
+
+function isRuleReference(text: string) {
+  const reference = withoutParentheticalAsides(text)
+    .replace(/^[\s"'«»“”‘’*_\x60]+|[\s"'«»“”‘’*_\x60.!…]+$/gu, "")
+    .replace(/\s+/gu, " ")
+    .replace(/ ([,.])/gu, "$1");
+  if (ruleReferences.some(pattern => pattern.test(reference))) {
+    return true;
+  }
+  const englishTopic = englishReferenceWithTopic.exec(reference)?.[1];
+  return englishTopic !== undefined && !hasEnglishRulePredicate(englishTopic);
+}
+
 /** Extract actual rule text, which must be supplied in the owner's message. */
 export function projectRuleBlockFromMessage(message: string) {
   const candidate = projectRuleCandidateFromMessage(message);
   if (candidate === undefined) return undefined;
-  // Markdown containers can wrap a reference without supplying the rule.
-  let text = candidate;
-  let content = markdown.parse(text, {}).filter(token => token.nesting === 0);
+  // Test each Markdown text block in a list or quote without altering the original rule.
+  let content = markdown.parse(candidate, {}).filter(token => token.nesting === 0);
   if (content.length === 1 && (content[0].type === "fence" || content[0].type === "code_block")) {
-    text = content[0].content;
-    content = markdown.parse(text, {}).filter(token => token.nesting === 0);
+    content = markdown.parse(content[0].content, {}).filter(token => token.nesting === 0);
   }
-  const [block] = content;
-  if (content.length === 1 && block.type === "inline" && block.children) {
+  if (content.length > 0 && content.every(block => {
+    if (block.type !== "inline" || !block.children) return false;
     const parts = [];
     for (const token of block.children) {
       if (token.type === "softbreak" || token.type === "hardbreak") {
@@ -188,16 +219,8 @@ export function projectRuleBlockFromMessage(message: string) {
         parts.push(token.content);
       }
     }
-    text = parts.join("");
-  }
-  const reference = text
-    .replace(/^[\s"'«»“”‘’*_\x60]+|[\s"'«»“”‘’*_\x60.!…]+$/gu, "")
-    .replace(/\s+/gu, " ");
-  if (ruleReferences.some(pattern => pattern.test(reference))) {
-    return undefined;
-  }
-  const englishTopic = englishReferenceWithTopic.exec(reference)?.[1];
-  if (englishTopic && !hasEnglishRulePredicate(englishTopic)) {
+    return isRuleReference(parts.join(""));
+  })) {
     return undefined;
   }
   return candidate;
