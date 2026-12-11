@@ -1248,7 +1248,7 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
       activity?: { blocked?: { at: string; sequence: number } };
     })[],
   };
-  let slots: { kind: string; role: string; task: string }[] | undefined;
+  let slots: { kind: string; role: string; task: string; turnRequest?: { turnId: string } }[] | undefined;
   let executorRelease: { kind: string; id: string; releasedAt: number } | undefined;
   const watch = {
     board,
@@ -1334,7 +1334,7 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
   early.status = "blocked";
   // Empty reserve. The in-progress card itself and the live slot have independent lifetimes.
   board.tasks.splice(1, 2, { ...later[0], status: "in_progress" });
-  slots = [{ kind: "slot", role: "executor", task: later[0].id }];
+  slots = [{ kind: "slot", role: "executor", task: later[0].id, turnRequest: { turnId: "running-turn" } }];
   await tick();
   assert.equal(turns.length, 2);
   assert.deepEqual(turns.at(-1), { ready: 0, target: 2, freeExecutorSlots: 0 });
@@ -1361,6 +1361,12 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
   assert.equal(turns.length, 3, "a slot released during a paused period is ignored on resume");
 
   slots = [{ kind: "slot", role: "executor", task: later[0].id }];
+  await tick();
+  slots = [];
+  await tick();
+  assert.equal(turns.length, 3, "observing a recovery probe does not turn its release into a wake-up");
+
+  slots = [{ kind: "slot", role: "executor", task: later[0].id, turnRequest: { turnId: "next-running-turn" } }];
   await tick();
   slots = [];
   await tick();

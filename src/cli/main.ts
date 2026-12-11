@@ -22,7 +22,7 @@ import {
 } from "./archive.ts";
 import { agentProviders, boardAgentRoles, boardReviewMode, taskAgentSettings, taskReviewMode, taskReviewModeVersion, hexTagColor, hasDraftConfirmation, invalidateDraftDiscussion, member, number, object, reasoningEffortPattern, record, registerTags, registerTaskTags, requireRevision, requireState, reviewModes, scheduleTimePattern, strings, tagKey, taskIdPattern, TaskboardError, text, usesIndependentReviewer, validAgentLimitOverrides } from "./model.ts";
 import { activeManagerGoal } from "./manager-goal.ts";
-import type { GitHubMilestone, Task } from "./model.ts";
+import type { BoardSettings, GitHubMilestone, Task } from "./model.ts";
 import { codexThreadPattern } from "./model.ts";
 import { draftReplayInputUnavailable, draftReplayUnavailable, exists, initializeBoard, locateBoard, onBoard, readBoardSettings, sha256, withMilestoneLinksLock, withTaskStartLock } from "./storage.ts";
 import { inheritedLimits, recordPendingLimits, recordSettings } from "./settings-notices.ts";
@@ -31,7 +31,7 @@ import type { BoardLocation, BoardStore } from "./storage.ts";
 import { discoverRepository, invokeGit, resolveCommit, scheduleGitMaintenance, useWatchGitInvoker, type GitResult } from "./git.ts";
 import { boardGitInfo, changeRepository, createGitHubMilestone, deleteGitHubMilestone, githubMilestones, githubRepository, inspectRepository, manageRepositoryBranches, publishRepository, pushRepositoryBranch, readGitHub, repositoryRefs, setGitHubMilestoneDueDate, updateGitHubMilestone } from "./repository.ts";
 import { previewSubmission, previewTask, submitTask } from "./submission.ts";
-import { boardActor, changeTask, createTask, managerTagReviewId, recordRunLog } from "./tasks.ts";
+import { boardActor, changeTask, createTask, managerTagReviewId, recordRunLog, requireTaskApproval } from "./tasks.ts";
 import { recordTokenUsage, recordTokenUsageInput, taskMetrics } from "./token-usage.ts";
 import type { ReviewDecisionTiming } from "./token-usage.ts";
 import { projectUsage } from "./project-usage.ts";
@@ -132,7 +132,26 @@ function isMergeRepair(task: Task) {
     task.history.findLast(event => event.action === "resolve-conflicts" || event.to === "review" || event.to === "draft")?.action === "resolve-conflicts");
 }
 
-function compactTask(task: Task) {
+function requireDraftApprovalPlan(task: Task, settings: BoardSettings) {
+  if (taskMessages(task, "manager").some(message => message.draftDependencyPending)) {
+    throw new TaskboardError("PENDING_OPERATION", "Finish saving the draft dependency before approval.");
+  }
+  requireApprovalPlan(task, settings);
+}
+
+function managerCanApproveDraft(task: Task, settings: BoardSettings) {
+  if (task.status !== "draft" || task.schedule || !hasDraftConfirmation(task)) return;
+  try {
+    requireDraftApprovalPlan(task, settings);
+    requireTaskApproval(task, "manager");
+    return true as const;
+  } catch (error) {
+    if (!(error instanceof TaskboardError)) throw error;
+    return undefined;
+  }
+}
+
+function compactTask(task: Task, settings: BoardSettings) {
   let draftDiscussion = task.status === "draft" ? task.draftDiscussion : undefined;
   if (draftDiscussion?.phase === "recovering" && !draftDiscussion.legacyTurn && recoveringLegacyDraftTurn(task)) {
     draftDiscussion = { ...draftDiscussion, legacyTurn: true, reason: "unconfirmed" };
@@ -149,6 +168,8 @@ function compactTask(task: Task) {
     codexArchiveRetry: task.codexArchiveRetry, codexArchiveReconciled: task.codexArchiveReconciled,
     dependencies, milestone, dueDate: task.dueDate, workingDirectory, schedule, origin, launchRequested, discussionReturn: task.discussionReturn,
     awaitingAnswer: task.awaitingAnswer, draftConfirmed: task.draftConfirmed, reviewReturn: task.reviewReturn,
+    draftBriefRevision: task.draftBriefRevision,
+    managerCanApproveDraft: managerCanApproveDraft(task, settings),
     questionAudience: taskQuestionAudience(task),
     ...(ownerNoticeHistory.length ? { ownerNoticeHistory } : {}),
     draftDiscussion, historyLength: task.history.length,
@@ -222,6 +243,7 @@ function reviewWithSettings(store: BoardStore, task: Task, review: ReturnType<ty
 type CachedCard = {
   file: Pick<Stats, "mtimeMs" | "ctimeMs" | "ino" | "size">;
   task: CompactTask;
+  approvalMode: string;
   usageVersion?: string;
   review?: Parameters<typeof reviewSubmissionIsCurrent>[1] & { legacyMultipleSubmissions: boolean };
   approval?: NonNullable<Task["history"][number]["reviewApproval"]>;
@@ -240,9 +262,11 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
   if (compact) {
     for (const id of cache.keys()) if (!Object.hasOwn(store.index.tasks, id)) cache.delete(id);
     const cards: CachedCard[] = [];
+    const approvalMode = String(isManual(header.settings)) + ":" + boardReviewMode(header.settings);
     for (const [id, { mtimeMs, ctimeMs, ino, size }, readCard] of store.indexedCards()) {
       const saved = cache.get(id);
-      if (saved && saved.file.mtimeMs === mtimeMs && saved.file.ctimeMs === ctimeMs &&
+      if (saved && (saved.task.status !== "draft" || saved.approvalMode === approvalMode) &&
+          saved.file.mtimeMs === mtimeMs && saved.file.ctimeMs === ctimeMs &&
           saved.file.ino === ino && saved.file.size === size) {
         cards.push(saved);
         continue;
@@ -257,7 +281,8 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
       } : undefined;
       const card: CachedCard = {
         file: { mtimeMs, ctimeMs, ino, size },
-        task: compactTask(task),
+        task: compactTask(task, header.settings),
+        approvalMode,
         usageVersion,
         review,
         approval: currentReviewApproval(task)?.reviewApproval,
@@ -1472,10 +1497,7 @@ function run(
     requireExpertResults(task, "work");
   }
   if (command === "approve" && task.status === "draft") {
-    if (taskMessages(task, "manager").some(message => message.draftDependencyPending)) {
-      throw new TaskboardError("PENDING_OPERATION", "Finish saving the draft dependency before approval.");
-    }
-    requireApprovalPlan(task, store.index.settings);
+    requireDraftApprovalPlan(task, store.index.settings);
   }
   let updated = changeTask(task, command, discussionReturn ? { ...input, actor: "agent" } : input);
   if (command === "block" && input.providerDiscovery !== undefined) {
