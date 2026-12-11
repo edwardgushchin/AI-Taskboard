@@ -40,7 +40,7 @@ function fixture(mode = "human") {
   const busy = new Map<string, () => void>();
   const launches: string[] = [], accepted: string[] = [], reviews: string[] = [], notices: any[] = [], calls: string[][] = [], errors: string[] = [];
   let afterLaunch: (() => void) | undefined, beforeAccept: ((id: string) => string | void) | undefined;
-  let afterReviewRead: (() => string | void) | undefined, launchError: string | undefined;
+  let afterReviewRead: ((id: string) => string | void) | undefined, launchError: string | undefined;
   let reviewerReadRetryAt: number | undefined;
   let noticeError: string | undefined, blockError: string | undefined;
   const launchRequests: string[] = [];
@@ -114,7 +114,7 @@ function fixture(mode = "human") {
       }
       return { ok: true, data: {} };
     },
-    callCli: async (_: string, args: string[], input: any) => {
+    callCli: async (_: string, args: string[], input: any, options?: { retryBusy?: boolean }) => {
       calls.push([...args]);
       const task = board.tasks.find((task: any) => task.id === args[1]);
       if (args[0] === "list") {
@@ -128,7 +128,16 @@ function fixture(mode = "human") {
         return { ok: true, data: { repository: "owner/repo", milestones: [{ number: 1, due_on: "2026-11-20T00:00:00Z" }] } };
       }
       if (args[0] === "review") {
-        const error = afterReviewRead?.();
+        const error = afterReviewRead?.(task.id);
+        if (error === "BOARD_BUSY") {
+          assert.equal(options?.retryBusy, false);
+        }
+        if (error === "INVALID_TRANSITION") {
+          return {
+            ok: false,
+            error: { code: error, message: error, details: { id: task.id, status: task.status } },
+          };
+        }
         if (error) return fail(error);
         return { ok: true, data: { revision: task.revision, targetHead: task.reviewTargetHead ?? "target", stale: task.reviewStale === true,
         reviewMode: taskReviewMode(task, board.settings), reviewModeVersion: taskReviewModeVersion(task, board.settings),
@@ -214,7 +223,7 @@ function fixture(mode = "human") {
     },
     afterLaunch: (callback: () => void) => { afterLaunch = callback; },
     beforeAccept: (callback: (id: string) => string | void) => { beforeAccept = callback; },
-    afterReviewRead: (callback: () => string | void) => { afterReviewRead = callback; },
+    afterReviewRead: (callback: (id: string) => string | void) => { afterReviewRead = callback; },
     retryReviewerReadAt: (time?: number) => { reviewerReadRetryAt = time; },
     failLaunch: (code: string) => { launchError = code; } };
 }
@@ -1012,22 +1021,61 @@ test("automatic acceptance retains only attempts for current review snapshots", 
   assert.equal(f.integrationAttempts(), 0);
 });
 
-test("automatic acceptance retries a busy review read after its deadline", async () => {
+test("a busy review read ends the pass and retries only the affected attempt after its deadline", async () => {
   const f = fixture("reviewer");
   f.add("T-0001", { status: "review", reviewApproved: true });
-  f.afterReviewRead(() => "BOARD_BUSY");
+  f.add("T-0002", { status: "review", reviewApproved: true });
+  f.add("T-0003", { status: "review", reviewApproved: true });
+  const [failedTask, busyTask] = f.board.tasks;
+  const revision = busyTask.revision;
+  f.afterReviewRead(id => {
+    if (id === failedTask.id) return "GIT_ERROR";
+    if (id === busyTask.id) return "BOARD_BUSY";
+  });
+  const reviewReads = () => f.calls.filter(([command]) => command === "review").map(([, id]) => id);
+
   const started = Date.now();
   await f.tick(started);
+
   assert.deepEqual(f.accepted, []);
-  assert.equal(f.calls.filter(([command]) => command === "review").length, 1);
-  assert.deepEqual(f.errors, []);
+  assert.equal(busyTask.status, "review");
+  assert.deepEqual(reviewReads(), ["T-0001", "T-0002"]);
+  assert.deepEqual(f.calls.map(([command]) => command), ["list", "review", "list", "review"]);
+  assert.deepEqual(f.errors, ["review T-0001: GIT_ERROR"]);
 
   f.afterReviewRead(() => {});
   await f.tick(started + 999);
-  assert.equal(f.calls.filter(([command]) => command === "review").length, 1);
+
+  assert.deepEqual(f.accepted, ["T-0003"]);
+  assert.deepEqual(reviewReads(), ["T-0001", "T-0002", "T-0003"]);
+
   await f.tick(Date.now() + 1_000);
-  assert.deepEqual(f.accepted, ["T-0001"]);
-  assert.equal(f.calls.filter(([command]) => command === "review").length, 2);
+
+  assert.equal(busyTask.revision, revision);
+  assert.equal(failedTask.status, "review");
+  assert.deepEqual(f.accepted, ["T-0003", "T-0002"]);
+  assert.deepEqual(reviewReads(), ["T-0001", "T-0002", "T-0003", "T-0002"]);
+  assert.deepEqual(f.errors, ["review T-0001: GIT_ERROR"]);
+});
+
+test("a card leaving review during the read does not delay acceptance of another card", async () => {
+  const f = fixture("reviewer");
+  f.add("T-0001", { status: "review", reviewApproved: true });
+  f.add("T-0002", { status: "review", reviewApproved: true });
+  const [changedTask] = f.board.tasks;
+  f.afterReviewRead(id => {
+    if (id === changedTask.id) {
+      changedTask.status = "in_progress";
+      changedTask.revision++;
+      return "INVALID_TRANSITION";
+    }
+  });
+
+  await f.tick();
+
+  assert.equal(changedTask.status, "in_progress");
+  assert.deepEqual(f.calls.filter(([command]) => command === "accept"), [["accept", "T-0002", "--compact"]]);
+  assert.deepEqual(f.accepted, ["T-0002"]);
   assert.deepEqual(f.errors, []);
 });
 
