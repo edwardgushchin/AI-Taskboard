@@ -641,7 +641,9 @@ test("board chat keeps a goal streaming across turns and times out only after in
           send({ method: "turn/completed", params: { threadId: "another-thread", turn: { id: params.turnId, status: "interrupted" } } });
           send({ method: "turn/completed", params: { threadId, turn: { id: "older-turn", status: "interrupted" } } });
         }
-        send({ method: "turn/completed", params: { threadId, turn: { id: "continuation", status: "interrupted" } } });
+        send({ method: "turn/completed", params: { threadId, turn: {
+          id: "continuation", status: args[0] === "budget-completed" ? "completed" : "interrupted",
+        } } });
         if (args[0] === "closing") send({ method: "turn/completed", params: { threadId, turn: { id: params.turnId, status: "interrupted" } } });
       } else {
         send({ id, result: {} });
@@ -883,6 +885,23 @@ test("board chat keeps a goal streaming across turns and times out only after in
   ]);
   assert.ok(!budgetRequests.some(({ method, params }: { method: string; params: { status?: string } }) =>
     method === "thread/goal/set" && params.status === "paused"));
+
+  const budgetCompletedStop = new AbortController();
+  const budgetCompletedReceipts: [string, string][] = [];
+  providerMode = "budget-completed";
+  const budgetCompletedResult = await runtime("profile", directory, "Stop", [], () => ({ ok: true }), [], "", budgetCompletedStop.signal, {
+    ...session,
+    onActivity: (items: { text?: string }[]) => {
+      if (items.some(item => item.text === "Stop here")) budgetCompletedStop.abort(dailyBudgetInterruption);
+    },
+    onCloseInterrupted: (turnId: string, status: "interrupted" | "completed") => {
+      budgetCompletedReceipts.push([turnId, status]);
+    },
+  });
+  assert.equal(budgetCompletedResult.interrupted, true);
+  assert.deepEqual(budgetCompletedReceipts, [["continuation", "completed"]],
+    "A budget stop that loses the interrupt race preserves the terminal outcome for reconciliation");
+  providerMode = "";
 
   const close = new AbortController();
   const writeUsage = Promise.withResolvers<void>();

@@ -971,7 +971,7 @@ export interface BoardSession {
   onProviderRetry?: (reason: string) => void;
   onTurnRejected?: () => void;
   reviewSkill?: { sessionId: string; select: (attempt: ReviewSkillAttempt, recovered: boolean) => void };
-  onCloseInterrupted?: (turnId: string) => void;
+  onCloseInterrupted?: (turnId: string, status: "interrupted" | "completed") => void;
   onTurnEnded?: (turn: NonNullable<TurnNotification["turn"]>) => void;
   onTokenUsage?: UsageWriter;
   mcpTools: BoardMcpTool[];
@@ -1598,10 +1598,11 @@ function reply(profile: string, project: string, prompt: string, images: string[
           if (stopping) void interruptBudgetTurn().catch(() => {});
         } else if (message.method === "turn/completed") {
           if (activeBudgetTurn === data.turn.id) activeBudgetTurn = undefined;
-          if (closeInterrupt && closeInterrupt === data.turn.id && data.turn.status === "interrupted") {
+          if (closeInterrupt && closeInterrupt === data.turn.id &&
+              (data.turn.status === "interrupted" || data.turn.status === "completed")) {
             closeInterrupt = undefined;
             // The turn loop may still be flushing usage for the preceding turn when the board exits.
-            session?.onCloseInterrupted?.(data.turn.id);
+            session?.onCloseInterrupted?.(data.turn.id, data.turn.status);
           }
         }
       }

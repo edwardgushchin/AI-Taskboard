@@ -182,7 +182,7 @@ globalThis.shellProviderReply = async (_profile, project, _, _images, _action, _
     held.set(board.name, signal);
     await stop.promise;
     if (board.name !== "unknown") {
-      session.onCloseInterrupted(board.turn);
+      session.onCloseInterrupted(board.turn, "interrupted");
       session.onTurnEnded({ id: board.turn, status: "interrupted" });
     }
     return { interrupted: true };
@@ -380,16 +380,37 @@ async function run() {
 
   assert.equal(calls.size, 0);
   pass("A third normal launch kept the same five tabs, active selection, tray preference and manual pause.");
-  const paths = ["src/desktop/main.ts", "src/desktop/codex-chat.ts", "scripts/check-shell-exit.mjs",
+  const paths = [
+    "src/desktop/main.ts", "src/desktop/codex-chat.ts",
+    "scripts/check-shell-exit.mjs", "scripts/check-common-budget-reset.mjs", "scripts/check-goal-resume.mjs",
     "scripts/electron-check.mjs", "scripts/electron-check-windows.ps1",
-    "docs/reference/board.md", "docs/explanation/architecture.md"];
-  const hashes = paths.map(path => createHash("sha256").update(readFileSync(join(root, path))).digest("hex") + "  " + path);
+    "docs/reference/board.md", "docs/explanation/architecture.md",
+    "tests/installation-updates.test.ts", "tests/session-restore.test.ts", "tests/goal-actions.test.ts",
+    "tests/board-orchestrator.test.ts", "tests/codex-chat-control.test.ts", "tests/auto-board.test.ts",
+  ];
+  const sources = paths.map(path => ({
+    path,
+    worktree: readFileSync(join(root, path)),
+    blob: execFileSync("git", ["show", "HEAD:" + path], { cwd: root }),
+  }));
+  const hashes = sources.map(({ path, worktree }) => createHash("sha256").update(worktree).digest("hex") + "  " + path);
+  const blobHashes = sources.map(({ path, blob }) => createHash("sha256").update(blob).digest("hex") + "  " + path);
   const revision = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
+  const tree = execFileSync("git", ["rev-parse", "HEAD^{tree}"], { cwd: root, encoding: "utf8" }).trim();
+  const status = execFileSync("git", ["status", "--porcelain"], { cwd: root, encoding: "utf8" }).trim();
+  const autocrlf = execFileSync("git", ["config", "--get", "core.autocrlf"], { cwd: root, encoding: "utf8" }).trim();
+  const attributes = execFileSync("git", ["check-attr", "text", "eol", "--", ...paths], { cwd: root, encoding: "utf8" }).trim();
   writeFileSync(join(artifacts, "T-0545-report.txt"), [
     "Command: node scripts/check-shell-exit.mjs --artifacts .tasks/qa",
-    "Git HEAD at test time: " + revision,
-    "Worktree file bytes before provider substitution (SHA-256):",
+    "Tested Git commit: " + revision,
+    "Tested Git tree: " + tree,
+    "Worktree status at report time: " + (status || "<clean>"),
+    "Worktree file bytes before provider substitution (SHA-256; direct filesystem reads):",
     ...hashes,
+    "Git blob bytes from the same commit (SHA-256; git show HEAD:<path>, without checkout conversion):",
+    ...blobHashes,
+    "Checkout conversion: core.autocrlf=" + autocrlf + "; text/eol attributes follow.",
+    attributes,
     "Runtime: " + [process.platform, process.arch, "Electron " + process.versions.electron,
       "Chromium " + process.versions.chrome, "Node " + process.versions.node].join(", "),
     "Native Electron single-instance IPC and the actual shell switch were used with an isolated profile and hidden sandboxed windows.",

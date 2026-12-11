@@ -6396,14 +6396,15 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           publishGoal({ goal: updatedGoal, goalRunning });
         },
         onGoalControl: control => { if (goal) running.goal = control; },
-        onCloseInterrupted: goal && !iteration ? turnId => {
+        onCloseInterrupted: goal && !iteration ? (turnId, status) => {
           const saved = readBoardThread(binding);
           const budget = signal.reason === dailyBudgetInterruption;
           if ((budget || signal.reason instanceof ProjectClosed) && saved?.id === threadId && saved?.goal?.status === "active" &&
               saved.goal.objective === activeGoal?.objective && (saved.goalId ?? saved.id) === goalId &&
               !iterativeEnabled(readBoardSettings(runtimeLocation(project)), readIterativeGoal(project, goalId ?? saved.id))) {
             writeJson(binding, {
-              ...saved, budgetDeferred: budget || undefined, budgetCompletedTurnId: undefined, interruptedTurnId: turnId,
+              ...saved, budgetDeferred: budget || undefined, budgetCompletedTurnId: undefined,
+              interruptedTurnId: status === "interrupted" ? turnId : undefined,
             });
           }
         } : undefined,
