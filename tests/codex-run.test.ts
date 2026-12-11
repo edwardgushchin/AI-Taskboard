@@ -2045,6 +2045,24 @@ test("the Codex launch includes bundled task-writing instructions", async t => {
   assert.doesNotMatch(started.params.developerInstructions, /humanizer-ru|Codex Worklog/);
 });
 
+test("Codex starts a fresh thread with universal history after a Kimi session", async t => {
+  const { folder, worktree, capture, task, client } = await codexLaunchFixture(t);
+  const run = await startCodexRun(client("ok"), folder, worktree, {
+    ...task,
+    codexThreadId: "session_a9bd5e6e-7e3c-4d36-918e-7d3b474c1995",
+    universalHistory: "Previous Kimi session context",
+  });
+  await run.completion;
+
+  const { requests } = JSON.parse(readFileSync(capture, "utf8")) as {
+    requests: { method: string; params: { input?: { text: string }[] } }[];
+  };
+  assert.equal(requests.filter(request => request.method === "thread/start").length, 1);
+  assert.equal(requests.filter(request => request.method === "thread/resume").length, 0);
+  const prompt = requests.find(request => request.method === "turn/start")?.params.input?.[0]?.text;
+  assert.match(prompt ?? "", /Previous Kimi session context/);
+});
+
 test("executor discovery retries a silent request in the saved thread and ignores the late reply", async t => {
   const { folder, worktree, capture, thread, task, client } = await codexLaunchFixture(t);
   const clientId = "queued-discovery";

@@ -2,7 +2,7 @@ import { isManual } from "../cli/manual-board.ts";
 import { CodexRoutingRetry } from "./codex-routing-retry.ts";
 import { readBoardSettings, locateBoard } from "../cli/storage.ts";
 import { deleteGitHubMilestone } from "../cli/repository.ts";
-import { boardReviewMode, defaultBoardAgents, hexTagColor, reviewVerifier, TaskboardError, taskIdPattern, usesIndependentReviewer } from "../cli/model.ts";
+import { boardReviewMode, defaultBoardAgents, hexTagColor, reviewVerifier, taskAgentSettings, TaskboardError, taskIdPattern, usesIndependentReviewer } from "../cli/model.ts";
 import type { ArchiveLink, BoardAgentSettings, BoardSettings, BoardTag, GitHubMilestone, ReviewMode, Task } from "../cli/model.ts";
 import { needsManagerAttention, type managerInbox } from "../cli/task-messages.ts";
 import { taskFields } from "./chat-actions.ts";
@@ -28,6 +28,15 @@ const expertTeam = {
   }])),
 };
 const reason = { ...string, minLength: 1 };
+const agentAssignment = {
+  type: ["object", "null"],
+  properties: { provider: { ...string, enum: ["codex", "kimi"] }, model: { ...string, minLength: 1 }, effort: { ...string, minLength: 1 } },
+  required: ["model", "effort"], additionalProperties: false,
+};
+const agentAssignments = {
+  type: "object", additionalProperties: false,
+  properties: { manager: agentAssignment, executor: agentAssignment, reviewer: agentAssignment },
+};
 const messageReference = { id: taskReference.id, through: { type: "integer", minimum: 1 } };
 const attachmentIds = { type: "array", items: { type: "integer", minimum: 1 }, uniqueItems: true };
 const managerTaskFields = {
@@ -35,6 +44,7 @@ const managerTaskFields = {
   execution: { type: ["object", "null"], description: "Optional executor override for draft and ready cards. Omit for the board's executor settings. Use gpt-6-luna high for tightly scoped support work, or gpt-6.1-sol xhigh for justified escalation. Null restores the board setting.",
     properties: { model: { ...string, enum: ["gpt-6-luna", "gpt-6.1-sol"] },
       effort: { ...string, enum: ["high", "xhigh"] } }, required: ["model", "effort"], additionalProperties: false },
+  agents: { ...agentAssignments, description: "Per-card provider/model/effort overrides. They take precedence over board defaults. Set a role to null to inherit the board setting again." },
   workingDirectory: { type: ["string", "null"], description: "Absolute path of an existing directory for work without a task branch. Use only for a directory the user has authorized for this work. Omit or set null for the default task worktree. Set before the first start." },
   schedule: { type: ["object", "null"], description: "Set or clear recurring execution on a draft, ready or blocked card. Supply either everyMinutes, or a local HH:MM time with optional weekday, dayOfMonth and month.",
     properties: { everyMinutes: { type: "integer", minimum: 1 }, time: string,
@@ -125,6 +135,12 @@ const actions = {
       exactTags: { type: "array", items: string, description: "Names in tags explicitly requested by the owner." },
       schedulePaused: { type: "boolean", description: "Pause (true) or resume (false) an existing recurring schedule. Keeps the rule, task status and running executor. Resume sets the next future run; manual starts keep the pause." },
       note: reason }, required: ["id", "revision", "note"] },
+  task_assign_agents: { description: "Assign provider, model and reasoning effort to matching open cards. Select IDs or cards containing every supplied tag. The same per-card overrides take precedence over board defaults. Null for a role restores inheritance. Use when project rules or the owner assign particular work to a provider.",
+    properties: {
+      ids: { type: "array", uniqueItems: true, items: taskReference.id },
+      tags: { type: "array", uniqueItems: true, minItems: 1, items: { ...string, minLength: 1 } },
+      agents: agentAssignments,
+    }, required: ["agents"] },
   task_comment: { description: "Add a comment to a task.",
     properties: { ...taskReference, text: reason }, required: ["id", "revision", "text"] },
   task_cancel: { description: "Cancel an unfinished task. Record the reason in history. For consolidation, transfer requirements first, then supply mergedInto and transferred for a contextual notification.",
@@ -281,6 +297,7 @@ export const boardInstructions = [
   "After task_create succeeds on an agent board, the app starts a read-only discussion in the draft chat. Tell the user where to find the discussion. If an occupied draft needs approval, include it in task_wait and use the fresh revision when its writer finishes.",
   "When inspecting a new repository, check the Git tree and project instructions first. An empty initial tree is a valid starting state. Before every task_create, independently check the current board with board_list and identify semantic candidates by the requested outcome, not just titles, shared words or files. Include open tasks and relevant recently completed tasks (omit activeOnly to find closed candidates). Read each plausible candidate's full description and acceptance criteria with task_show before deciding. Reuse current details already read while their revisions remain unchanged; refresh after changes or session continuation. Do this in ordinary dialogue, new and resumed sessions, and every goal turn that creates work, without a user reminder. Do not reread the entire project history on every message.",
   "If feedback refines an existing draft or approved task's result, use task_update on that card and preserve its existing requirements, criteria and sources. For work already in progress, also send the relevant clarification directly to its executor with task_message. Shared files or vocabulary alone do not make tasks duplicates: keep separate cards for independently verifiable outcomes. Create a new draft only when no suitable existing card covers the independent result.",
+  "Apply project rules and owner instructions that assign a provider or model to a kind of work when creating each matching card, not only when asked again later. Use agents in task_create or task_update, and task_assign_agents for a group of IDs or a tag. Card assignments override board defaults; a null role inherits them again. Unless explicitly instructed otherwise, leave every role on its current board default.",
   "When consolidating tasks, read both cards and their dependencies first. Transfer all distinct requirements, acceptance criteria, source links and reproduction examples to the main card before cancelling the source. Check incoming and outgoing dependencies, redirect those still needed with the existing dependency tools, and avoid self-dependencies, cycles or dropping prerequisites. Verify successful updates before cancellation; if a transfer fails, keep the source and report what remains. Cancel with task_cancel using mergedInto, transferred and a reason explicitly linking to the main card. Preserve submitted and accepted requirements: use the normal review/return lifecycle for a submission and a separate follow-up for a new result after completion; never rewrite a submitted or accepted brief to hide a scope change or consolidation.",
   "After consolidation, give a self-contained result for each source card: source ID → main ID, short topic, what was transferred and which card was cancelled, with the main card's state. For multiple consolidations, list every explicit pair. Report only confirmed tool outcomes. Do not rely on adjacent tool calls, say only 'merged' without naming the cards, or repeat service cancellation reasons as separate replies.",
   'Update the matching task, including approved descriptions and acceptance criteria, when feedback clarifies the desired outcome. Preserve the requirements of submitted tasks while reviewing them. Suggest wording corrections in chat and ask the user to apply any change that requires reopening a submission. Reassess blockers when requirements or circumstances change. For example, "Задача 55 не актуальна" is enough to cancel T-0055. In ordinary chat, create a draft for genuinely new work. A failed update is not a reason to create a duplicate task.',
@@ -789,6 +806,25 @@ export function boardActions(project: string, attachments: { path: string; name:
         archived: input.activeOnly ? [] : archived.map(({ id, title, status, tags, milestone }) => ({ id, title, status, tags, milestone })),
       } };
     }
+    if (action === "task_assign_agents") {
+      const ids = Array.isArray(input.ids) ? input.ids as string[] : [];
+      const tags = Array.isArray(input.tags) ? input.tags as string[] : [];
+      if (!ids.length && !tags.length) return cliFailure("INVALID_INPUT", "Select task IDs or at least one tag.");
+      const listed = await callCli<{ tasks: Task[] }>(project, ["list", "--compact"]);
+      if (!listed.ok) return listed;
+      const selected = listed.data.tasks.filter(task => ["draft", "ready", "in_progress", "blocked", "review"].includes(task.status) &&
+        (!ids.length || ids.includes(task.id)) && tags.every(tag => task.tags.includes(tag)));
+      if (!selected.length) return cliFailure("TASK_NOT_FOUND", "No open cards match the requested IDs or tags.");
+      const updated: string[] = [];
+      for (const task of selected) {
+        const saved = await callCli<Task>(project, ["update", task.id], {
+          revision: task.revision, agents: input.agents, actor: "manager", preserveStatus: true,
+        });
+        if (!saved.ok) return saved;
+        updated.push(task.id);
+      }
+      return { ok: true, data: { updated, agents: input.agents } };
+    }
     const { id, attachmentIds: selected, goalThreadId: _goalThreadId, managerGoalId: _managerGoalId, ...fields } = input;
     let result: CliReply<TaskActionResult>;
     const command = action.slice("task_".length).replaceAll("_", "-");
@@ -863,12 +899,13 @@ export function boardActions(project: string, attachments: { path: string; name:
           return { ok: true, data: current };
         }
         try {
-          const verification = settings.reviewer?.model === defaultBoardAgents.reviewer.model ? [reviewVerifier] : [];
+          const reviewerSettings = taskAgentSettings(data as Pick<Task, "agents" | "execution">, "reviewer", settings as BoardSettings);
+          const verification = reviewerSettings?.model === defaultBoardAgents.reviewer.model ? [reviewVerifier] : [];
           // Card revisions authorize reads and writes. The reviewer sees the
           // same evidence after an update that only changes tags.
           const { revision: _revision, ...evidence } = data;
           const snapshot = submitted && data.submissionSequence > 0
-            ? JSON.stringify([evidence, settings.reviewer, ...verification])
+            ? JSON.stringify([evidence, reviewerSettings, ...verification])
             : undefined;
           if (snapshot && prior?.snapshot === snapshot) {
             return { ok: true, data: { ...data, reviewer: prior.report, executorRunning: isTaskRunning(id), reviewerRunning } };
@@ -890,7 +927,7 @@ export function boardActions(project: string, attachments: { path: string; name:
             if (!reply.ok && ["REVISION_CONFLICT", "INVALID_TRANSITION"].includes(reply.error.code)) outdated = true;
             return reply;
           };
-          const reviewer = await runReview(settings.reviewer, JSON.stringify({ ...data, previousReview: previous }), (name, input) => {
+          const reviewer = await runReview(reviewerSettings, JSON.stringify({ ...data, previousReview: previous }), (name, input) => {
             signal.throwIfAborted();
             const args = input as Record<string, unknown> | null;
             if (name === "task_review_diff" && targetHead !== null && args?.id === id && args.revision === revision &&

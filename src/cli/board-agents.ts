@@ -4,15 +4,6 @@ import MarkdownIt from "markdown-it";
 import { TaskboardError } from "./model.ts";
 import { directory, exists, readBinary, readJson, sha256, writeAtomic, writeJson } from "./storage.ts";
 
-const workflow = `## AI Taskboard workflow
-
-Use the board tools supplied for your role. Read the current card, its criteria and messages before acting. When using the CLI supplied by the board, pass \`--project\` with the board root. Use the board tools or CLI for card updates and keep work in the working directory assigned to the card.
-
-- **Manager:** use the board tools to draft, approve and start cards. Apply the current review mode and respect human decisions and required independent review before acceptance.
-- **Executor:** verify the criteria in the assigned copy. Record checkpoints with \`progress\` and concrete blockers with \`block\` (or the equivalent \`task_record_result\` actions). Submit from a reviewed \`preview\` using its token and report checks and limitations. For recurring work, record the scheduled result with \`progress\`.
-- **Reviewer:** inspect the submission and evidence against the card. Report approval or actionable findings through the review result. Acceptance follows the board's current review mode.
-`;
-
 const sections = {
   workflow: { start: "<!-- ai-taskboard:workflow:start -->", end: "<!-- ai-taskboard:workflow:end -->" },
   rules: { start: "<!-- ai-taskboard:project-rules:start -->", end: "<!-- ai-taskboard:project-rules:end -->" },
@@ -20,6 +11,7 @@ const sections = {
 const rulesHeading = "## Project rules";
 const markdown = new MarkdownIt({ html: true });
 const rulesVersion = /^<!-- ai-taskboard:rules-version:([a-f0-9]{64}) -->$/m;
+const rulesVersionHeader = /^\n<!-- ai-taskboard:rules-version:([a-f0-9]{64}) -->(?=\n)/;
 type ProjectRule = { text: string; enabled: boolean; separator?: string };
 type ProjectRulesInput = { text?: unknown; rules?: unknown; revision: unknown };
 type RulesPublication = ProjectRule[] | { rules: ProjectRule[]; requests: string[] };
@@ -66,7 +58,7 @@ function load(root: string) {
 function readRules(source: string) {
   const block = section(source, sections.rules);
   if (!block) return null;
-  const content = block.content.replace(/\r\n?/g, "\n");
+  const content = normalize(block.content).replace(rulesVersionHeader, "");
   if (content === "\n" + rulesHeading + "\n") return "";
   const prefix = "\n" + rulesHeading + "\n\n";
   if (!content.startsWith(prefix)) {
@@ -155,7 +147,9 @@ function enabledText(rules: ProjectRule[], legacy = false) {
 }
 
 function versionOf(source: string) {
-  return section(source, sections.workflow)?.content.match(rulesVersion)?.[1];
+  const rules = section(source, sections.rules);
+  const version = rules && normalize(rules.content).match(rulesVersionHeader)?.[1];
+  return version ?? section(source, sections.workflow)?.content.match(rulesVersion)?.[1];
 }
 
 function rulesStorage(root: string) {
@@ -204,7 +198,7 @@ export function boardProjectRulesPrompt(root: string) {
 export function writeBoardProjectRules(root: string, input?: ProjectRulesInput) {
   const current = load(root);
   if (input === undefined) {
-    return writeRules(root, current, splitRules(readRules(current.source) ?? ""), false, false, false);
+    return writeRules(root, current, rulesState(root, current).rules, false, false, true);
   }
   if (input.revision !== current.revision) throw rulesConflict(root, current);
   let rules: ProjectRule[];
@@ -261,7 +255,7 @@ export function migrateBoardProjectRules(root: string, detachLink = true) {
   const blocks = [section(source, sections.workflow), existingRules]
     .filter(block => block !== undefined).sort((a, b) => a.start - b.start);
   if (link && !detachLink) {
-    const result = blocks.length === 2 ? rulesState(root, current) :
+    const result = existingRules ? { text: managed, revision: current.revision, rules } :
       writeRules(root, current, rules, false, false, false);
     return { ...result, imported: 0, changed: result.revision !== current.revision };
   }
@@ -310,22 +304,31 @@ function writeRules(root: string, current: ReturnType<typeof load>, rules: Proje
   // Publish the receipt with the rules so a failed replacement never consumes the request.
   const requests = request === undefined ? previousRequests : [...previousRequests, request];
   const publication = requests.length ? { rules, requests } : rules;
-  const version = requests.length || (persistList && rules.length)
+  const keepWorkflow = link !== undefined && !detachLink;
+  const legacyVersion = keepWorkflow ? workflowBlock?.content.match(rulesVersion)?.[1] : undefined;
+  // A new publication supersedes the legacy reference even when the list is cleared.
+  const version = requests.length || (persistList && rules.length) || legacyVersion
     ? sha256(Buffer.from(JSON.stringify(publication))) : undefined;
   const newline = source.match(/\r\n|\n/)?.[0] ?? "\n";
   let updated = migrate ? "" : source;
-  for (const [markers, content] of [
-    [sections.workflow, workflow.trimEnd() + (version ? "\n<!-- ai-taskboard:rules-version:" + version + " -->" : "")],
-    [sections.rules, text ? rulesHeading + "\n\n" + text : rulesHeading],
-  ] as const) {
-    const current = section(updated, markers);
-    const block = [markers.start, content, markers.end].join("\n").replaceAll("\n", newline);
-    if (current) {
-      updated = updated.slice(0, current.start) + block + updated.slice(current.end);
-    } else {
-      const separator = updated ? (updated.endsWith(newline) ? newline : newline + newline) : "";
-      updated += separator + block + newline;
-    }
+  if (!migrate && workflowBlock && !keepWorkflow) {
+    const before = source.slice(0, workflowBlock.start);
+    const after = source.slice(workflowBlock.end).replace(/^\r?\n(?:\r?\n)?/, "");
+    updated = before + after;
+  }
+  const lines = [sections.rules.start];
+  if (version && version !== legacyVersion) {
+    lines.push("<!-- ai-taskboard:rules-version:" + version + " -->");
+  }
+  lines.push(text ? rulesHeading + "\n\n" + text : rulesHeading, sections.rules.end);
+  const block = lines.join("\n").replaceAll("\n", newline);
+  const existing = section(updated, sections.rules);
+  if (existing) {
+    updated = updated.slice(0, existing.start) + block + updated.slice(existing.end);
+  } else {
+    const separator = updated && updated !== "\uFEFF"
+      ? (updated.endsWith(newline) ? newline : newline + newline) : "";
+    updated += separator + block + newline;
   }
   if (migrate && source.startsWith("\uFEFF")) updated = "\uFEFF" + updated;
   if (readRules(updated) !== text) {

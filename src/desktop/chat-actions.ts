@@ -14,7 +14,16 @@ const authorization = {
   description: "Quote the exact words in latestUserMessage.text that state the new task requirement, fact, or constraint, or explicitly request this edit. Include the context needed to justify all changed fields.",
 };
 
+const agentAssignment = {
+  type: ["object", "null"],
+  properties: { provider: { ...string, enum: ["codex", "kimi"] }, model: string, effort: string },
+  required: ["model", "effort"], additionalProperties: false,
+};
+
 export const taskFields = {
+  agents: { type: "object", additionalProperties: false,
+    properties: { manager: agentAssignment, executor: agentAssignment, reviewer: agentAssignment },
+    description: "Per-card provider/model/effort overrides. Null for a role restores the board default." },
   expertId: { type: ["string", "null"], description: "Board-owned expert specialization ID from expert_list. Set before starting. Null restores a general executor." },
   title: string, description: string, criteria: strings, questions: strings,
   tags: strings, dependencies: strings, priority: { ...string, enum: priorities },

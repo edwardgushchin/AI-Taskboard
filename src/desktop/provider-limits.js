@@ -65,8 +65,9 @@ if (typeof document !== "undefined") {
   let commonBudget;
   let quotaWait;
   let quotaPlan;
-  let requestedQuotaPlan;
-  let quotaPlanSaveFailed = false;
+  let kimiQuotaPlan;
+  const requestedQuotaPlans = { Codex: undefined, Kimi: undefined };
+  const quotaPlanSaveFailed = { Codex: false, Kimi: false };
   let project;
   let boardReset = { pending: false, failed: false };
   let displayedLocale;
@@ -158,6 +159,75 @@ if (typeof document !== "undefined") {
     const text = countdownText(resetsAt, now, options);
     if (text) appendText(section, text, "limits-reset");
   }
+  function appendQuotaPlan(provider, group) {
+    const now = Date.now();
+    const current = provider === "Kimi" ? kimiQuotaPlan : quotaPlan;
+    const requested = requestedQuotaPlans[provider];
+    const plan = document.createElement("div");
+    plan.className = "limits-quota-plan";
+    const planLabel = document.createElement("label");
+    planLabel.className = "limits-row";
+    const planCaption = document.createElement("span");
+    planCaption.textContent = t("limits.pacing.label");
+    const planSwitch = document.createElement("input");
+    const planEnabled = requested ?? Boolean(current?.enabled);
+    planSwitch.id = provider === "Kimi" ? "limits-quota-plan-switch-kimi" : "limits-quota-plan-switch";
+    planSwitch.type = "checkbox";
+    planSwitch.setAttribute("role", "switch");
+    planSwitch.checked = planEnabled;
+    planSwitch.setAttribute("aria-disabled", String(requested !== undefined));
+    planLabel.append(planCaption, planSwitch);
+    plan.append(planLabel);
+    planSwitch.addEventListener("change", async () => {
+      const requested = requestedQuotaPlans[provider];
+      if (requested !== undefined) {
+        planSwitch.checked = requested;
+        return;
+      }
+      const enabled = planSwitch.checked;
+      requestedQuotaPlans[provider] = enabled;
+      quotaPlanSaveFailed[provider] = false;
+      render();
+      try {
+        quotaPlanSaveFailed[provider] = !await window.taskboard.setQuotaPlan(provider, enabled);
+      } catch {
+        quotaPlanSaveFailed[provider] = true;
+      } finally {
+        requestedQuotaPlans[provider] = undefined;
+        render();
+      }
+    });
+    if (planEnabled && current?.enabled) {
+      if (current.allowance !== undefined) {
+        const points = new Intl.NumberFormat(localization.locale, { maximumFractionDigits: 0 });
+        const balance = t("limits.pacing.balance", {
+          remaining: points.format(current.remaining), allowance: points.format(current.allowance),
+        });
+        const remaining = current.allowance > 0 ? 100 * current.remaining / current.allowance : 0;
+        const percent = new Intl.NumberFormat(localization.locale, { style: "percent" }).format(Math.ceil(remaining) / 100);
+        appendRemainingMeter(plan, remaining, balance, percent);
+        if (current.reason !== "exhausted") {
+          const readout = appendText(plan, "", "limits-budget-remaining");
+          const amount = document.createElement("span");
+          amount.textContent = balance;
+          const value = document.createElement("span");
+          value.className = "limits-quota-percent";
+          value.textContent = percent;
+          readout.append(amount, value);
+        }
+      }
+      if (current.reason === "exhausted") {
+        const countdown = current.nextAt > now ? countdownText(current.nextAt, now, { withMinutes: true }) : undefined;
+        const message = t("limits.pacing.today_exhausted");
+        appendText(plan, countdown ? message + " " + countdown : message, "limits-reset").setAttribute("role", "status");
+      } else if (current.reason) {
+        const key = provider === "Kimi" ? "limits.pacing.kimi." + current.reason : "limits.pacing." + current.reason;
+        appendText(plan, t(key)).setAttribute("role", "status");
+      }
+    }
+    if (quotaPlanSaveFailed[provider]) appendText(plan, t("limits.pacing.save_failed")).setAttribute("role", "alert");
+    group.append(plan);
+  }
   function render() {
     if (!localization.state().english) return;
     displayedLocale = localization.locale;
@@ -175,7 +245,7 @@ if (typeof document !== "undefined") {
     const exhausted = Boolean(quotaWait);
     const warning = exhausted || lowest?.remaining === 0 ? t("limits.exhausted") :
       lowest?.remaining <= 10 ? t("limits.low") : "";
-    const caption = exhausted ? warning : lowest ? `${label} ${Math.floor(lowest.remaining)}%` : label + " ?";
+    const caption = exhausted ? warning : summary.providers.length > 1 ? label : lowest ? `${label} ${Math.floor(lowest.remaining)}%` : label + " ?";
     control.querySelector("span").textContent = caption;
     const overviewText = t("limits.summary", { count: summary.providers.length, unavailable: summary.unavailable });
     const description = `${caption}: ${overviewText}. ` +
@@ -186,12 +256,6 @@ if (typeof document !== "undefined") {
     control.classList.toggle("quota-low", Boolean(warning));
     control.classList.toggle("quota-exhausted", exhausted);
     const content = document.createElement("div");
-    if (summary.providers.length !== 1) {
-      const overview = document.createElement("p");
-      overview.className = "limits-overview";
-      overview.textContent = overviewText;
-      content.append(overview);
-    }
     for (const [index, provider] of summary.providers.entries()) {
       const group = document.createElement("section");
       const header = document.createElement("header");
@@ -209,9 +273,10 @@ if (typeof document !== "undefined") {
       content.append(group);
       const snapshot = snapshots[index];
       const codex = provider.provider === "Codex";
-      if (!["ready", "unsupported", "no_windows"].includes(provider.state)) {
+      if (!["ready", "no_windows"].includes(provider.state) && !(codex && provider.state === "unsupported")) {
         const status = document.createElement("p");
-        status.textContent = t("limits." + provider.state);
+        status.textContent = provider.provider === "Kimi" && provider.state === "unsupported"
+          ? t("limits.kimi.unsupported") : t("limits." + provider.state);
         group.append(status);
       }
       const windows = provider.state === "ready" ? provider.windows : [];
@@ -227,8 +292,12 @@ if (typeof document !== "undefined") {
         quota.className = "limits-window";
         const row = document.createElement("p");
         row.className = "limits-row";
-        const windowLabel = globalThis.providerLimitWindowLabel(window.durationMins, localization.locale);
-        const bucket = window.name && window.name.toLowerCase() !== provider.provider.toLowerCase() ? " · " + window.name : "";
+        const windowLabel = window.period === "month" ? t("limits.monthly") :
+          globalThis.providerLimitWindowLabel(window.durationMins, localization.locale);
+        const bucketName = provider.provider === "Kimi"
+          ? window.name === "monthTotal" ? t("limits.kimi.month_total") : window.name === "monthCode" ? t("limits.kimi.month_code") : ""
+          : window.name;
+        const bucket = bucketName && bucketName.toLowerCase() !== provider.provider.toLowerCase() ? " · " + bucketName : "";
         const name = document.createElement("span");
         name.textContent = windowLabel + bucket;
         const percent = Math.floor(window.remaining);
@@ -269,6 +338,7 @@ if (typeof document !== "undefined") {
           }
         }
       }
+      appendQuotaPlan(provider.provider, group);
       const count = globalThis.providerLimitResetCount(snapshot, now);
       if (count === undefined) continue;
       const resets = document.createElement("p");
@@ -338,68 +408,6 @@ if (typeof document !== "undefined") {
       }
       content.append(quota);
     }
-    const plan = document.createElement("div");
-    plan.className = "limits-quota-plan";
-    const planLabel = document.createElement("label");
-    planLabel.className = "limits-row";
-    const planCaption = document.createElement("span");
-    planCaption.textContent = t("limits.pacing.label");
-    const planSwitch = document.createElement("input");
-    const planEnabled = requestedQuotaPlan ?? Boolean(quotaPlan?.enabled);
-    planSwitch.id = "limits-quota-plan-switch";
-    planSwitch.type = "checkbox";
-    planSwitch.setAttribute("role", "switch");
-    planSwitch.checked = planEnabled;
-    planSwitch.setAttribute("aria-disabled", String(requestedQuotaPlan !== undefined));
-    planLabel.append(planCaption, planSwitch);
-    plan.append(planLabel);
-    planSwitch.addEventListener("change", async () => {
-      if (requestedQuotaPlan !== undefined) {
-        planSwitch.checked = requestedQuotaPlan;
-        return;
-      }
-      const enabled = planSwitch.checked;
-      requestedQuotaPlan = enabled;
-      quotaPlanSaveFailed = false;
-      render();
-      try {
-        quotaPlanSaveFailed = !await window.taskboard.setQuotaPlan(enabled);
-      } catch {
-        quotaPlanSaveFailed = true;
-      } finally {
-        requestedQuotaPlan = undefined;
-        render();
-      }
-    });
-    if (planEnabled && quotaPlan?.enabled) {
-      if (quotaPlan.allowance !== undefined) {
-        const points = new Intl.NumberFormat(localization.locale, { maximumFractionDigits: 0 });
-        const balance = t("limits.pacing.balance", {
-          remaining: points.format(quotaPlan.remaining), allowance: points.format(quotaPlan.allowance),
-        });
-        const remaining = quotaPlan.allowance > 0 ? 100 * quotaPlan.remaining / quotaPlan.allowance : 0;
-        const percent = new Intl.NumberFormat(localization.locale, { style: "percent" }).format(Math.ceil(remaining) / 100);
-        appendRemainingMeter(plan, remaining, balance, percent);
-        if (quotaPlan.reason !== "exhausted") {
-          const readout = appendText(plan, "", "limits-budget-remaining");
-          const amount = document.createElement("span");
-          amount.textContent = balance;
-          const value = document.createElement("span");
-          value.className = "limits-quota-percent";
-          value.textContent = percent;
-          readout.append(amount, value);
-        }
-      }
-      if (quotaPlan.reason === "exhausted") {
-        const countdown = quotaPlan.nextAt > now ? countdownText(quotaPlan.nextAt, now, { withMinutes: true }) : undefined;
-        const message = t("limits.pacing.today_exhausted");
-        appendText(plan, countdown ? message + " " + countdown : message, "limits-reset").setAttribute("role", "status");
-      } else if (quotaPlan.reason) {
-        appendText(plan, t("limits.pacing." + quotaPlan.reason)).setAttribute("role", "status");
-      }
-    }
-    if (quotaPlanSaveFailed) appendText(plan, t("limits.pacing.save_failed")).setAttribute("role", "alert");
-    content.append(plan);
     appendBudget(commonBudget, "common");
     appendBudget(boardBudget, "board");
     if (project && boardBudget?.limit) {
@@ -439,9 +447,9 @@ if (typeof document !== "undefined") {
     }
     const focused = document.activeElement;
     const restoreResetFocus = focused?.matches("#provider-limits .limits-action");
-    const planFocused = document.activeElement?.id === planSwitch.id;
+    const planFocused = document.activeElement?.id?.startsWith("limits-quota-plan-switch") ? document.activeElement.id : "";
     panel.replaceChildren(content);
-    if (planFocused) planSwitch.focus({ preventScroll: true });
+    if (planFocused) panel.querySelector("#" + planFocused)?.focus({ preventScroll: true });
     if (restoreResetFocus) {
       const selector = focused.classList.contains("limits-board-reset")
         ? ".limits-board-reset"
@@ -528,20 +536,24 @@ if (typeof document !== "undefined") {
     commonBudget = budget;
     updateBudget(budget, previous, "common");
   });
-  window.renderProviderLimits = (budget, openedProject, common, nextQuotaWait, nextQuotaPlan) => {
+  window.renderProviderLimits = (budget, openedProject, common, nextQuotaWait, nextQuotaPlan, nextKimiQuotaPlan) => {
     const previousBoard = boardBudget;
     const previousCommon = commonBudget;
     const sameView = project === openedProject && displayedLocale === localization.locale &&
       Boolean(quotaWait) === Boolean(nextQuotaWait) && quotaWait?.resetsAt === nextQuotaWait?.resetsAt &&
       quotaPlan?.enabled === nextQuotaPlan?.enabled && quotaPlan?.reason === nextQuotaPlan?.reason &&
       quotaPlan?.observedAt === nextQuotaPlan?.observedAt && quotaPlan?.remaining === nextQuotaPlan?.remaining &&
-      quotaPlan?.allowance === nextQuotaPlan?.allowance && quotaPlan?.nextAt === nextQuotaPlan?.nextAt;
+      quotaPlan?.allowance === nextQuotaPlan?.allowance && quotaPlan?.nextAt === nextQuotaPlan?.nextAt &&
+      kimiQuotaPlan?.enabled === nextKimiQuotaPlan?.enabled && kimiQuotaPlan?.reason === nextKimiQuotaPlan?.reason &&
+      kimiQuotaPlan?.observedAt === nextKimiQuotaPlan?.observedAt && kimiQuotaPlan?.remaining === nextKimiQuotaPlan?.remaining &&
+      kimiQuotaPlan?.allowance === nextKimiQuotaPlan?.allowance && kimiQuotaPlan?.nextAt === nextKimiQuotaPlan?.nextAt;
     if (project !== openedProject) boardReset = { pending: false, failed: false };
     project = openedProject;
     boardBudget = budget;
     commonBudget = common;
     quotaWait = nextQuotaWait;
     quotaPlan = nextQuotaPlan;
+    kimiQuotaPlan = nextKimiQuotaPlan;
     if (sameView) {
       updateBudget(budget, previousBoard, "board");
       updateBudget(common, previousCommon, "common");

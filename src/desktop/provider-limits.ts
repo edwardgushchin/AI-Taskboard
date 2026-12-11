@@ -6,6 +6,7 @@ export interface LimitWindow {
   name: string;
   remaining: number;
   durationMins?: number;
+  period?: "month";
   startsAt?: number | null;
   resetsAt?: number;
   invalidForecastTime?: true;

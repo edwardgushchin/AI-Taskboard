@@ -10,7 +10,7 @@ import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path
 import { DatabaseSync } from "node:sqlite";
 import { discoverRepository, excludeBoard, git } from "./git.ts";
 import type { Repository } from "./git.ts";
-import { boardAgentRoles, codexThreadPattern, defaultBoardAgents, defaultCodexDailyResetTime, githubRepositoryPattern, hexTagColor, isAgentProvider, legacyTagColors, reasoningEffortPattern, registerTags, reviewModes, scheduleTimePattern, tagKey, TaskboardError, taskIdPattern, taskStates, validAgentLimitOverrides, validDueDate, validScheduleDate } from "./model.ts";
+import { boardAgentRoles, codexThreadPattern, defaultBoardAgents, defaultCodexDailyResetTime, defaultKimiBoardAgents, githubRepositoryPattern, hexTagColor, isAgentProvider, legacyTagColors, reasoningEffortPattern, registerTags, reviewModes, scheduleTimePattern, tagKey, TaskboardError, taskIdPattern, taskStates, validAgentLimitOverrides, validDueDate, validScheduleDate } from "./model.ts";
 import type { BoardIndex, Task } from "./model.ts";
 import { parseMeasurementOrder, parseUsageReport, taskUsageByModel, tokenFields, totalTokenUsage } from "./token-usage.ts";
 import type { ModelTokenUsage } from "./token-usage.ts";
@@ -411,6 +411,8 @@ export function validateCard(value: unknown, id: string): Task {
         value.toolGrants.some(entry => !isRecord(entry) || typeof entry.server !== "string" || !entry.server.trim() ||
           typeof entry.tool !== "string" || !entry.tool.trim() || entry.server === "ai_taskboard" ||
           [entry.server, entry.tool].some(name => name.length > 256 || /[\x00-\x1f\x7f]/.test(name))))) ||
+      (value.agents !== undefined && (!isRecord(value.agents) || Object.entries(value.agents)
+        .some(([role, settings]) => !boardAgentRoles.some(candidate => candidate === role) || !validRoleSettings(settings)))) ||
       (value.execution !== undefined && (!isRecord(value.execution) ||
         typeof value.execution.model !== "string" || !value.execution.model.trim() ||
         (value.execution.effort !== undefined &&
@@ -422,6 +424,8 @@ export function validateCard(value: unknown, id: string): Task {
         Object.entries(value.teamMailNotifiedThrough).some(([role, sequence]) =>
           !["agent", "reviewer"].includes(role) || !Number.isSafeInteger(sequence) || Number(sequence) < 1))) ||
       (value.draftConfirmed !== undefined && typeof value.draftConfirmed !== "boolean") ||
+      (value.draftBriefRevision !== undefined &&
+        (!Number.isSafeInteger(value.draftBriefRevision) || Number(value.draftBriefRevision) < 1)) ||
       !["criteria", "questions", "subtasks"].every(key => Array.isArray(value[key])) || !isTagList(value.tags) ||
       !Array.isArray(value.attachments) || value.attachments.some(entry => !isRecord(entry) ||
         typeof entry.name !== "string" || typeof entry.file !== "string" ||
@@ -780,8 +784,10 @@ export class BoardStore {
   }
 }
 
-export function initializeBoard<T>(location: BoardLocation, snapshot: (store: BoardStore) => T, boardType: unknown = "agent"): T {
+export function initializeBoard<T>(location: BoardLocation, snapshot: (store: BoardStore) => T, boardType: unknown = "agent",
+  provider: unknown = "codex"): T {
   if (boardType !== "agent" && boardType !== "manual") throw new TaskboardError("INVALID_INPUT", "Unknown board type.");
+  if (!isAgentProvider(provider)) throw new TaskboardError("INVALID_INPUT", "Unknown agent provider.");
   directory(location.directory, true);
   return withLock(location.directory, () => {
     const path = join(location.directory, "board.json");
@@ -790,7 +796,7 @@ export function initializeBoard<T>(location: BoardLocation, snapshot: (store: Bo
       for (const name of ["tasks", "attachments", "archive", "pending"]) {
         directory(join(location.directory, name), true);
       }
-      const agent = { provider: "codex", model: "gpt-6.2-sol", effort: "medium" } satisfies BoardIndex["settings"]["executor"];
+      const agent = provider === "kimi" ? defaultKimiBoardAgents.executor : defaultBoardAgents.executor;
       const board: BoardIndex = {
         version: 1, nextId: 1,
         settings: {
@@ -800,7 +806,7 @@ export function initializeBoard<T>(location: BoardLocation, snapshot: (store: Bo
           reviewMode: "reviewer",
           ...(boardType === "manual"
             ? { ...defaultBoardAgents, manualColumns: defaultColumns(), autoMode: false }
-            : { manager: agent, executor: agent, reviewer: agent, taskLimits: { executor: 2, reviewer: 1 } }),
+            : { manager: agent, executor: agent, reviewer: agent, taskLimits: { executor: 1, reviewer: 1 } }),
         },
         tags: [], tasks: {}, archive: {},
       };

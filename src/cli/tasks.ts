@@ -4,7 +4,7 @@ import {
   member, nextScheduledRun, number, object, priorities, reasoningEffortPattern, record, requireRevision, requireState, scheduleTimePattern, strings, taskIdPattern,
   TaskboardError, text, validScheduleDate, validDueDate,
 } from "./model.ts";
-import { agentProviders, agentThreadPattern, codexThreadPattern } from "./model.ts";
+import { agentProviders, agentThreadPattern, boardAgentRoles, codexThreadPattern } from "./model.ts";
 import type { Actor, Task, TaskScheduleRule, TaskState } from "./model.ts";
 import { taskWorkingDirectory } from "./storage.ts";
 import { taskQuestionAudience } from "./task-messages.ts";
@@ -83,6 +83,26 @@ function fields(task: Task, input: Record<string, unknown>): Task {
     }
     if (dependencies.length) updated.dependencies = dependencies;
     else delete updated.dependencies;
+  }
+  if (input.agents !== undefined) {
+    requireState(task, activeStates);
+    const inputAgents = object(input.agents);
+    const agents = { ...(updated.agents ?? {}) };
+    for (const role of boardAgentRoles) {
+      const assignment = inputAgents[role];
+      if (assignment === undefined) continue;
+      if (assignment === null) delete agents[role];
+      else {
+        const value = object(assignment);
+        const model = text(value.model, role + " model", true);
+        const effort = text(value.effort, role + " reasoning effort", true);
+        if (!reasoningEffortPattern.test(effort)) throw new TaskboardError("INVALID_INPUT", "Invalid " + role + " reasoning effort.");
+        const provider = value.provider === undefined ? undefined : member(value.provider, agentProviders, role + " provider");
+        agents[role] = provider ? { provider, model, effort } : { model, effort };
+      }
+    }
+    if (Object.keys(agents).length) updated.agents = agents;
+    else delete updated.agents;
   }
   if (input.execution !== undefined) {
     requireState(task, ["draft", "ready"]);
@@ -251,6 +271,23 @@ export function managerTagReviewId(input: Record<string, unknown>) {
   }
 }
 
+export function requireTaskApproval(task: Task, actor: Task["history"][number]["actor"]) {
+  requireState(task, ["draft"]);
+  const questionAudience = taskQuestionAudience(task);
+  if (task.awaitingAnswer === true || questionAudience) {
+    throw new TaskboardError("TASK_AWAITING_ANSWER", "Finish the clarification in the task dialogue before approving the draft.", {
+      questionAudience,
+    });
+  }
+  if (actor !== "user" &&
+      task.history.findLast(event => event.action === "approve" || event.action === "return-to-draft")?.action === "return-to-draft") {
+    throw new TaskboardError("USER_APPROVAL_REQUIRED", "The user must approve this returned draft on the board.");
+  }
+  if (!task.criteria.length) {
+    throw new TaskboardError("CRITERIA_REQUIRED", "Add acceptance criteria before approving the task.");
+  }
+}
+
 export function changeTask(task: Task, action: string, input: Record<string, unknown>): Task {
   const unblockRequest = action === "unblock" && input.actor === "manager" &&
     typeof input.managerRequestId === "string" && codexThreadPattern.test(input.managerRequestId)
@@ -284,22 +321,10 @@ export function changeTask(task: Task, action: string, input: Record<string, unk
   requireState(task, activeStates);
   switch (action) {
     case "approve": {
-      requireState(task, ["draft"]);
-      const questionAudience = taskQuestionAudience(task);
-      if (task.awaitingAnswer === true || questionAudience) {
-        throw new TaskboardError("TASK_AWAITING_ANSWER", "Finish the clarification in the task dialogue before approving the draft.", {
-          questionAudience,
-        });
-      }
-      if (boardActor(input, "user") !== "user" &&
-          task.history.findLast(event => event.action === "approve" || event.action === "return-to-draft")?.action === "return-to-draft") {
-        throw new TaskboardError("USER_APPROVAL_REQUIRED", "The user must approve this returned draft on the board.");
-      }
-      if (!task.criteria.length) {
-        throw new TaskboardError("CRITERIA_REQUIRED", "Add acceptance criteria before approving the task.");
-      }
+      const actor = boardActor(input, "user");
+      requireTaskApproval(task, actor);
       const managerGoalId = goalInstance(input);
-      const approved = record(task, action, boardActor(input, "user"), "ready");
+      const approved = record(task, action, actor, "ready");
       return managerGoalId ? { ...approved, managerGoalId } : approved;
     }
     case "request-changes":
