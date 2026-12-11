@@ -506,9 +506,10 @@ function frame(state: ProjectTab) {
     if (request?.reviewing?.has(task.id) || work?.reviewing?.has(task.id) || sharedRuns.some(entry => entry.state?.reviewing?.includes(task.id))) return [[task.id, "manager"]];
     return [];
   }) ?? []);
-  const waitingReviewTasks = watch && canScheduleAutoReview(watch) && autoReviewTab(watch) &&
-      (quotaPlanPaused(watch.board.settings) || availableReviewSlots(watch) === 0)
-    ? readyReviews(watch).filter(task => !Object.hasOwn(reviewingTasks, task.id)).map(task => task.id)
+  const reviewCapacity = watch ? availableReviewSlots(watch) : 0;
+  const waitingReviewTasks = watch && canScheduleAutoReview(watch) && autoReviewTab(watch)
+    ? readyReviews(watch).filter(task => !Object.hasOwn(reviewingTasks, task.id) &&
+      (reviewTaskPaused(watch.board.project, task, watch.board.settings) || reviewCapacity === 0)).map(task => task.id)
     : [];
   const effectiveQuotaProvider = state.board ? taskQuotaProvider({}, state.board.settings) : "Codex";
   return {
@@ -3412,8 +3413,11 @@ function reserveAgent(project: string, role: AgentRole, task?: string, queuedRev
   if (restartQuiescing || applicationUpdates.installing) {
     return;
   }
-  if (quotaWait && role !== "executor") return;
-  if (boardBudgetFailure(project)) return;
+  const board = subscriptions.get(project)?.board;
+  const reviewTask = review && board?.tasks.find(task => task.id === review.id);
+  const reviewPaused = reviewTask && board ? reviewTaskPaused(project, reviewTask, board.settings) : undefined;
+  if (reviewPaused || (quotaWait && role !== "executor" && reviewPaused !== false) ||
+      (boardBudgetFailure(project) && reviewPaused !== false)) return;
   agentSlots.remember(project);
   // A tool call can race the watch snapshot after CLI settings were saved.
   const location = runtimeLocation(project);
@@ -6923,8 +6927,15 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
 
 function canScheduleAutoReview(watch: BoardWatch) {
   const { project, settings } = watch.board;
-  return !projectClosing(project) && !watch.unavailable && !applicationUpdates.installing && !quotaWait && !isManual(settings) &&
-    !boardBudgetFailure(project, settings) && subscriptions.get(project) === watch;
+  return !projectClosing(project) && !watch.unavailable && !applicationUpdates.installing && !isManual(settings) &&
+    subscriptions.get(project) === watch;
+}
+
+function reviewTaskPaused(project: string, task: Task, settings: BoardSettings, now = Date.now()) {
+  const role = taskReviewMode(task, settings) === "manager" ? "manager" : "reviewer";
+  const provider = taskQuotaProvider(task, settings, role);
+  return (provider === "Codex" && Boolean(quotaWait || boardBudgetFailure(project, settings))) ||
+    quotaPlanPaused(settings, now, provider);
 }
 
 function autoReviewTab(watch: BoardWatch) {
@@ -6997,7 +7008,7 @@ function readyReviews(watch: BoardWatch) {
 }
 
 function scheduleAutoReview(watch: BoardWatch) {
-  if (quotaPlanPaused(watch.board.settings) || !canScheduleAutoReview(watch)) return;
+  if (!canScheduleAutoReview(watch)) return;
   const { project, tasks, settings } = watch.board;
   const modeOf = (task: Task) => taskReviewMode(task, settings);
   if (tasks.every(task => modeOf(task) === "human")) {
@@ -7025,7 +7036,7 @@ function scheduleAutoReview(watch: BoardWatch) {
   const tab = autoReviewTab(watch);
   if (!tab) return;
   const capacity = availableReviewSlots(watch);
-  const ready = readyReviews(watch);
+  const ready = readyReviews(watch).filter(task => !reviewTaskPaused(project, task, settings));
   const independent = ready.filter(task => usesIndependentReviewer(modeOf(task))).slice(0, capacity);
   for (const task of independent) {
     const { id } = task;
@@ -9571,10 +9582,11 @@ function quotaPlanSettings(provider: QuotaProvider = "Codex") {
   return savedQuotaPlans[provider] = { enabled: false, accounts: {} };
 }
 
-function taskQuotaProvider(task: Pick<Task, "execution" | "agents">, settings: BoardSettings): QuotaProvider {
-  const primary = taskAgentSettings(task, "executor", settings);
+function taskQuotaProvider(task: Pick<Task, "execution" | "agents">, settings: BoardSettings,
+  role: "executor" | "manager" | "reviewer" = "executor"): QuotaProvider {
+  const primary = taskAgentSettings(task, role, settings);
   const chain: (BoardAgentSettings | null | undefined)[] = [primary,
-    ...roleModelChain(app.getPath("userData"), "executor").filter(entry => JSON.stringify(entry) !== JSON.stringify(primary))];
+    ...roleModelChain(app.getPath("userData"), role).filter(entry => JSON.stringify(entry) !== JSON.stringify(primary))];
   const pacing = Object.fromEntries(["codex", "kimi"].map(provider => {
     const name = provider === "codex" ? "Codex" : "Kimi";
     return [provider, { enabled: quotaPlanSettings(name).enabled, view: quotaPlanFor(settings, name) }];
