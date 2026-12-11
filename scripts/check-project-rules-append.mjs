@@ -185,6 +185,11 @@ const referenceRequests = [
     reference: "what you proposed about how Git Push applies to release branches.",
     question: "Please give the exact Git Push rule for release branches.",
   },
+  {
+    text: "Save to project rules: what you proposed about how Git Push applies to release/v1.2 branches.",
+    reference: "what you proposed about how Git Push applies to release/v1.2 branches.",
+    question: "Please give the exact Git Push rule for release/v1.2 branches.",
+  },
 ];
 const completeRuleRequests = [
   {
@@ -206,6 +211,10 @@ const completeRuleRequests = [
   {
     prefix: "Save to project rules: ",
     rule: "What you proposed about Git Push is now mandatory.",
+  },
+  {
+    prefix: "Save to project rules: ",
+    rule: "What you proposed about when to push must pass review first.",
   },
 ];
 const otherMessage = "Покажи текущие правила этой доски.";
