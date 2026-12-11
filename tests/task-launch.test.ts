@@ -94,6 +94,19 @@ function visibleRunStatus(frame: object, task: Task, compactQueue: boolean) {
   assert.equal(target.hidden, false);
   return target.textContent;
 }
+test("quota pause supersedes stale executor and review errors", () => {
+  const task = createTask("T-0001", { title: "Waiting task" });
+  const inProgress = { ...task, status: "in_progress" as const };
+  assert.equal(visibleRunStatus({
+    budgetPausedTasks: [task.id],
+    routingRetries: { [task.id]: { reason: "thread not loaded", exhausted: true } },
+  }, inProgress, false), russian("ui.waiting_to_resume"));
+  assert.equal(visibleRunStatus({
+    quotaWait: {}, waitingReviewTasks: [task.id],
+    routingRetries: { [task.id]: { reason: "Codex did not respond in time.", exhausted: true } },
+  }, { ...task, status: "review" }, false), russian("task_chat.waiting_for_limit"));
+});
+
 const failure = (code: string, message: string) => ({ ok: false, error: { code, message } });
 const previousThread = "01234567-1234-5678-1234-123456789012";
 const nextThread = "01234567-1234-5678-1234-123456789013";

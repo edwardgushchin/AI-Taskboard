@@ -1190,7 +1190,7 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
     const waitsForReview = frame.waitingReviewTasks?.includes(task.id);
     const waitsForExecutor = frame.waitingTasks?.includes(task.id);
     const budgetPaused = frame.budgetPausedTasks?.includes(task.id);
-    const queuePaused = compactQueue && (waitsForReview ||
+    const queuePaused = (waitsForReview ||
       (waitsForExecutor && !(task.mergeRepair || boardTask?.mergeRepair))) && boardPausedByLimit();
     const reviewerSlotLabel = "ui.waiting_for_a_reviewer_slot_8918dd95";
     let status = "";
@@ -1200,6 +1200,19 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
       status = t("ui.acceptance_wait_local_changes");
     } else if (routingRetry?.stoppedExecutor || routingRetry?.waitingForChat) {
       status = routingRetry.reason;
+    } else if (budgetPaused || queuePaused) {
+      status = t(budgetPaused ? "ui.waiting_to_resume" : "task_chat.waiting_for_limit");
+      if (compactQueue) {
+        const pause = icon("debug-pause");
+        pause.classList.add("task-budget-pause");
+        pause.removeAttribute("aria-hidden");
+        pause.setAttribute("role", "img");
+        pause.setAttribute("aria-label", status);
+        pause.title = status;
+        target.replaceChildren(pause);
+        target.hidden = false;
+        return;
+      }
     } else if (routingRetry) {
       if (routingRetry.exhausted && !compactQueue) {
         const previous = target.querySelector("button");
@@ -1225,19 +1238,6 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
       }
       status = routingRetry.exhausted || routingRetry.executorRecovery
         ? routingRetry.reason : t("ui.waiting_for_codex_retry");
-    } else if (budgetPaused || queuePaused) {
-      status = t(budgetPaused ? "ui.waiting_to_resume" : "task_chat.waiting_for_limit");
-      if (compactQueue) {
-        const pause = icon("debug-pause");
-        pause.classList.add("task-budget-pause");
-        pause.removeAttribute("aria-hidden");
-        pause.setAttribute("role", "img");
-        pause.setAttribute("aria-label", status);
-        pause.title = status;
-        target.replaceChildren(pause);
-        target.hidden = false;
-        return;
-      }
     } else if (waitsForReview || waitsForExecutor) {
       if (!waitsForReview && (task.mergeRepair || boardTask?.mergeRepair)) {
         status = t(reviewerSlotLabel);
