@@ -40,7 +40,7 @@ export type IterativeGoalState = {
   freeExecutorSlots?: number;
   executorReleaseId?: string;
   reserveEpoch?: number;
-  reserveDrafts?: string[];
+  reserveDrafts?: (string | ReserveDraftReceipt)[];
   // Applies to waitFor. A started attempt also covers an unconfirmed provider response.
   reserveAttempt?: "started" | "retry-pending" | "retry-used";
   lastRun?: GoalReason[];
@@ -245,19 +245,31 @@ export function saveIterativeGoal(project: string, state: IterativeGoalState) {
 
 type ReserveTask = QueueTask & {
   managerCanApproveDraft?: true;
+  draftBriefRevision?: number;
   managerGoalId?: string;
   goalThreadId?: string;
 };
 
-export function goalQueueCondition(tasks: ReserveTask[], planned: QueueTask[], occupied: ReadonlySet<string>,
+type ReserveDraftReceipt = { id: string; briefRevision: number };
+
+export function goalQueueCondition(tasks: ReserveTask[], planned: ReserveTask[], occupied: ReadonlySet<string>,
   limit: number, now: number, controls?: BoardSettings["autoQueue"], target = 2 * (limit || 1),
   goal?: { state: IterativeGoalState; threadId?: string; project: string }) {
   const ready = launchableTasks(planned.filter(task => !task.schedule), now, controls, tasks)
     .filter(task => !occupied.has(task.id));
   if (controls?.paused || ready.length >= target) return { ready: ready.length, target };
-  const priorDrafts = new Set(goal?.state.reserveDrafts);
-  const reserveDrafts = tasks.filter(task => priorDrafts.has(task.id) &&
-    (task.status === "draft" || task.status === "ready")).map(task => task.id);
+  const priorDrafts = new Map<string, number>();
+  for (const receipt of goal?.state.reserveDrafts ?? []) {
+    if (typeof receipt === "string") {
+      // Older receipts represent the original brief, before any version was recorded.
+      priorDrafts.set(receipt, 0);
+    } else {
+      priorDrafts.set(receipt.id, receipt.briefRevision);
+    }
+  }
+  const acknowledged = (task: ReserveTask) => priorDrafts.get(task.id) === (task.draftBriefRevision ?? 0);
+  const reserveDrafts = tasks.filter(task => (task.status === "draft" || task.status === "ready") && acknowledged(task))
+    .map(task => ({ id: task.id, briefRevision: task.draftBriefRevision ?? 0 }));
   const confirmedDrafts: string[] = [];
   if (goal) {
     const { state, threadId } = goal;
@@ -270,9 +282,9 @@ export function goalQueueCondition(tasks: ReserveTask[], planned: QueueTask[], o
       (state.requiredDraftId ? task.id === state.requiredDraftId :
         named.has(task.id) || (task.managerGoalId ? task.managerGoalId === state.goalId : Boolean(threadId && task.goalThreadId === threadId))));
     for (const task of launchableTasks(candidates.map(task => ({ ...task, status: "ready" as const })), now, controls, tasks)) {
-      if (!priorDrafts.has(task.id)) {
+      if (!acknowledged(task)) {
         confirmedDrafts.push(task.id);
-        reserveDrafts.push(task.id);
+        reserveDrafts.push({ id: task.id, briefRevision: task.draftBriefRevision ?? 0 });
       }
     }
     confirmedDrafts.sort();
@@ -287,9 +299,9 @@ export function goalQueueCondition(tasks: ReserveTask[], planned: QueueTask[], o
     .sort((left, right) => left.id.localeCompare(right.id));
   // Approval of an acknowledged draft can make it ready before the executor takes it.
   // Keep that transition from re-triggering the same preparation while still counting it in the reserve.
-  const queue = [...available].filter(id => !priorDrafts.has(id)).sort();
+  const queue = ready.filter(task => !acknowledged(task)).map(task => task.id).sort();
   return { ready: ready.length, target, waitFor: JSON.stringify([target, queue, blocked]),
-    confirmedDrafts, reserveDrafts: reserveDrafts.sort() };
+    confirmedDrafts, reserveDrafts: reserveDrafts.sort((left, right) => left.id.localeCompare(right.id)) };
 }
 
 export function goalReserveTarget(rule: Extract<GoalRule, { kind: "reserve" }>, limit: number) {

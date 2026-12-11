@@ -23,7 +23,7 @@ if (baseIndex >= 0) assert.match(reserveBase ?? "", /^[0-9a-f]{40}$/i, "Pass a f
 const phases = reserveBase ? [[]] : [[], ["--restart"]];
 if (busyReserve && !reserveBase) phases.push(["--restart", "--retry-checked"]);
 const { scratch: runScratch, artifacts, keepArtifacts } = await electronCheck(
-  import.meta.url, "iterative-goal", busyReserve ? 300_000 : 150_000, phases,
+  import.meta.url, "iterative-goal", dispatcherFixture ? 300_000 : 150_000, phases,
 );
 const scratch = draftReserve ? join(runScratch, "reserve-confirmation") : runScratch;
 const require = createRequire(import.meta.url);
@@ -122,7 +122,7 @@ function confirmReserveDraft(id, repeat = false) {
 }
 
 function initializeDraftReserve() {
-  ids.named = createReserveDraft("Черновик из следующего шага");
+  ids.named = createReserveDraft("Черновик из следующего шага", { managerGoalId: undefined });
   ids.alternative = createReserveDraft("Независимая замена");
   ids.required = createReserveDraft("Обязательная карточка следующего шага");
   ids.rejected = createReserveDraft("Замена для обязательной карточки");
@@ -195,7 +195,7 @@ function refuseOnce(reason) {
 }
 
 async function until(test, description) {
-  const deadline = Date.now() + (busyReserve ? 75_000 : 25_000);
+  const deadline = Date.now() + (dispatcherFixture ? 75_000 : 25_000);
   while (Date.now() < deadline) {
     const value = await test();
     if (value) return value;
@@ -382,6 +382,7 @@ function prepare() {
   const fixture = [
     "const callCli = async (project, args, input, options) => {",
     "  if (input === undefined && ['list', 'settings'].includes(args[0])) return globalThis.fixtureRead(args);",
+    ...(draftReserve ? ['  if (args[0] === "approve") return globalThis.fixtureRead(args, input);'] : []),
     "  return originalCallCli(project, args, input, options);",
     "};",
     "const replyToBoard = (...args) => globalThis.fixtureManager(...args);",
@@ -459,28 +460,33 @@ async function prepareBusyReserve(context, session, action) {
   return { text: firstFinal, model: "QA fixture", goalStatus: "active" };
 }
 
-async function approveReserveDraft(context, session, action) {
+async function advanceDraftReserve(context, session, action) {
   const previous = count();
   appendFileSync(launches, JSON.stringify({ context, at: Date.now() }) + "\n");
-  assert.ok(previous < 2, "Unexpected third reserve turn.");
-  const card = previous === 0 ? ids.named : ids.alternative;
-  assert.equal(context.target, 2);
-  assert.equal(context.ready, 0);
-  assert.equal(context.freeExecutorSlots, previous === 0 ? 1 : 0);
-  assert.match(context.nextStep, new RegExp(ids.named));
+  const expected = [
+    { card: ids.named, reference: ids.named, ready: 0, freeExecutorSlots: 1 },
+    { card: ids.alternative, reference: ids.named, ready: 0, freeExecutorSlots: 0 },
+    { card: ids.required, reference: ids.required, ready: 1, freeExecutorSlots: 0 },
+    { card: ids.required, reference: ids.required, ready: 1, freeExecutorSlots: 0 },
+  ][previous];
+  assert.ok(expected, "Unexpected reserve turn.");
+  const { card, reference, ready, freeExecutorSlots } = expected;
+  assert.match(context.nextStep, new RegExp(reference));
   assert.deepEqual(context.reasons, [{
     kind: "reserve",
-    ready: 0,
+    ready,
     target: 2,
-    freeExecutorSlots: context.freeExecutorSlots,
+    freeExecutorSlots,
     confirmedDrafts: [card],
   }]);
   assert.equal(runtimeEntries(project).filter(entry => entry.task === "manager:context").length, 1);
   session.onTurnStarting();
-  const draft = cli(["show", card, "--compact"]);
-  const approval = await action("task_approve", { id: card, revision: draft.revision });
-  assert.equal(approval.ok, true, JSON.stringify(approval));
-  assert.equal(approval.data.status, "ready");
+  if (previous < 2) {
+    const draft = cli(["show", card, "--compact"]);
+    const approval = await action("task_approve", { id: card, revision: draft.revision });
+    assert.equal(approval.ok, true, JSON.stringify(approval));
+    assert.equal(approval.data.status, "ready");
+  }
   const step = previous === 0
     ? "Следующий шаг по #" + ids.named + " либо по независимой альтернативе."
     : "Для следующего шага обязательно дождаться #" + ids.required + ".";
@@ -491,7 +497,7 @@ async function approveReserveDraft(context, session, action) {
   }
   const report = await action("goal_report", {
     text: step,
-    ...(previous === 1 ? { requiredDraftId: ids.required } : {}),
+    ...(previous >= 1 ? { requiredDraftId: ids.required } : {}),
   });
   assert.equal(report.ok, true, JSON.stringify(report));
   session.onGoal({ objective, status: "active" });
@@ -518,7 +524,7 @@ async function fixtureManager(_profile, cwd, prompt, _images, action, _tools, in
   assert.ok(!prompt.includes(ordinaryQuestion));
   const context = JSON.parse(prompt.slice(prompt.indexOf("{")));
   if (busyReserve) return prepareBusyReserve(context, session, action);
-  if (draftReserve) return approveReserveDraft(context, session, action);
+  if (draftReserve) return advanceDraftReserve(context, session, action);
   const previousTurns = count();
   if (previousTurns === 0) {
     assert.equal(context.target, 4);
@@ -581,7 +587,7 @@ globalThis.fixtureManager = async (...args) => {
     throw error;
   }
 };
-globalThis.fixtureRead = args => cliReply(args);
+globalThis.fixtureRead = (args, input) => cliReply(args, input);
 
 async function assertHistory(expected) {
   const reply = await evaluate(`window.taskboard.boardHistory(${JSON.stringify(project)}, null, "work")`);
@@ -651,8 +657,8 @@ function writeReport() {
 function writeDraftReserveReport() {
   const revision = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
   const paths = new Set([
-    "docs/reference/board.md", "scripts/check-iterative-goal.mjs", "scripts/electron-check.mjs",
-    "src/cli/main.ts", "src/cli/tasks.ts", "src/cli/storage.ts", "src/cli/archive.ts",
+    "docs/explanation/architecture.md", "docs/reference/board.md", "scripts/check-iterative-goal.mjs", "scripts/electron-check.mjs",
+    "src/cli/main.ts", "src/cli/model.ts", "src/cli/tasks.ts", "src/cli/storage.ts", "src/cli/archive.ts",
     "src/desktop/main.ts", "src/desktop/board-runtime.ts", "src/desktop/board-actions.ts",
     "src/desktop/auto-queue.ts", "src/desktop/iterative-goal.ts", "tests/fixtures/planned-draft.ts",
   ]);
@@ -694,25 +700,27 @@ function writeDraftReserveReport() {
 async function runDraftReserve() {
   assert.equal(window.isVisible(), false);
   if (restarted) {
-    await unchanged(2, "restart preserves the reserve dispatch receipt");
+    await unchanged(4, "restart preserves the reserve dispatch receipt");
     assert.equal(records(executorLaunches).length, 1);
     assert.equal(JSON.parse(readFileSync(iterationFile, "utf8")).requiredDraftId, ids.required);
-    log("Перезапуск при незаполненном резерве и занятом слоте дал +0. Всего 2 хода цели, 1 выбор исполнителя.");
+    log("Перезапуск при незаполненном резерве и занятом слоте дал +0. Всего 4 хода цели, 1 выбор исполнителя.");
 
     cli(["settings"], { autoMode: false });
     createReady("Вторая готовая карточка для полного резерва");
     cli(["settings"], { autoMode: true });
     await until(() => globalThis.fixtureAutoMode(project), "dispatcher observes enabled autorun");
-    await unchanged(2, "reserve is full before confirmation");
-    confirmReserveDraft(ids.required);
-    await unchanged(2, "reserve is full after confirmation");
+    await unchanged(4, "reserve is full before confirmation");
+    reviseAndConfirmDraft(ids.required, "Проверить результат на заполненном резерве.");
+    await unchanged(4, "reserve is full after confirmation");
     assert.equal(cli(["show", ids.required, "--compact"]).status, "draft");
     assert.equal(records(executorLaunches).length, 1);
     log("При полном резерве 2 из 2 подтверждение дало +0 ходов, занятый слот не получил второй запуск.");
     const reference = readFileSync(join(root, "docs/reference/board.md"), "utf8");
     assert.match(reference, /подтверждени[ея].{0,100}черновик/iu);
     assert.match(reference, /requiredDraftId/);
-    log("Справка описывает подтверждение черновика и указание обязательной карточки через requiredDraftId.");
+    assert.match(reference, /Повтор подтверждения той же редакции не запускает ещё один ход/);
+    assert.match(reference, /подтверждение изменённого черновика снова даёт повод для запуска/);
+    log("Справка описывает обязательную карточку через requiredDraftId и разницу между повтором прежнего и подтверждением изменённого брифа.");
     if (keepArtifacts) writeDraftReserveReport();
     return;
   }
@@ -758,6 +766,9 @@ async function runDraftReserve() {
   await unchanged(0, "unrelated confirmation");
   log("Служебная проба без хода, открытый вопрос владельцу и подтверждение карточки вне цели дали 0 вызовов.");
 
+  const named = cli(["show", ids.named, "--compact"]);
+  assert.equal(named.managerGoalId, undefined);
+  assert.equal(named.goalThreadId, undefined);
   confirmReserveDraft(ids.named, true);
   if (reserveBase) {
     await unchanged(0, "base misses both confirmation signals");
@@ -768,9 +779,10 @@ async function runDraftReserve() {
     if (globalThis.fixtureQueueIdle(project)) globalThis.fixtureQueuePass(project);
     return records(executorLaunches).length === 1;
   }, "executor dispatcher selects the approved card");
+  await until(() => globalThis.fixtureExecutorSlots(project) === 1, "dispatcher observes the occupied executor slot");
   await unchanged(1, "repeated confirmation and snapshot with two windows");
   assert.equal(cli(["show", ids.named, "--compact"]).status, "in_progress");
-  log("Подтверждение указанного черновика дважды в одном снимке при двух открытых окнах дало +1 ход (reserve, confirmedDrafts). " +
+  log("Ссылка в следующем шаге дала +1 ход (reserve, confirmedDrafts) для черновика без привязки к цели при двух открытых окнах. " +
     "Штатное утверждение и доступный слот дали 1 выбор исполнителя. Повтор снимка дал +0.");
 
   confirmReserveDraft(ids.alternative);
@@ -787,8 +799,29 @@ async function runDraftReserve() {
   assert.equal(cli(["show", ids.rejected, "--compact"]).status, "draft");
   log("Подтверждение альтернативы при обязательной карточке дало +0. Всего 2 хода цели.");
   log("Некорректный requiredDraftId отклонён без записи. Следующий вызов с допустимым ID сохранил условие.");
+
+  confirmReserveDraft(ids.required, true);
+  await settled(3, "required draft confirmation starts one turn");
+  assert.equal(cli(["show", ids.required, "--compact"]).status, "draft");
+  confirmReserveDraft(ids.required, true);
+  await unchanged(3, "a fresh positive reply and a repeated signal for the same brief");
+  log("Первое подтверждение обязательного черновика дало +1 ход. Повтор сигнала и новый положительный ответ по неизменному брифу дали +0.");
+
+  await until(() => globalThis.fixtureQueueIdle(project), "idle dispatcher before changing the brief");
+  reviseAndConfirmDraft(ids.required, "Проверить обновлённые условия карточки.");
+  await settled(4, "updated brief confirmed between snapshots starts one new turn");
+  await unchanged(4, "the updated briefing receipt is not repeated");
+  assert.equal(cli(["show", ids.required, "--compact"]).status, "draft");
+  log("Правка и повторное подтверждение того же неутверждённого черновика между снимками дали +1 ход. Повтор снимка дал +0.");
   secondWindow.destroy();
   await until(() => secondWindow.isDestroyed(), "second window disposed");
+}
+
+function reviseAndConfirmDraft(id, title) {
+  const draft = cli(["show", id, "--compact"]);
+  const changed = cli(["update", id], { revision: draft.revision, subtasks: [{ title }] });
+  assert.equal(changed.draftConfirmed, false);
+  confirmReserveDraft(id);
 }
 
 async function runBusyReserve() {

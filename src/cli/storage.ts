@@ -424,6 +424,8 @@ export function validateCard(value: unknown, id: string): Task {
         Object.entries(value.teamMailNotifiedThrough).some(([role, sequence]) =>
           !["agent", "reviewer"].includes(role) || !Number.isSafeInteger(sequence) || Number(sequence) < 1))) ||
       (value.draftConfirmed !== undefined && typeof value.draftConfirmed !== "boolean") ||
+      (value.draftBriefRevision !== undefined &&
+        (!Number.isSafeInteger(value.draftBriefRevision) || Number(value.draftBriefRevision) < 1)) ||
       !["criteria", "questions", "subtasks"].every(key => Array.isArray(value[key])) || !isTagList(value.tags) ||
       !Array.isArray(value.attachments) || value.attachments.some(entry => !isRecord(entry) ||
         typeof entry.name !== "string" || typeof entry.file !== "string" ||
