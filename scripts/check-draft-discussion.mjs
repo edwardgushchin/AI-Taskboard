@@ -115,6 +115,8 @@ let failProvider = true;
 let preflightAttempts = 0;
 let preflightClose;
 let dispatchedDrafts = 0;
+const preflightFiles = new Map();
+const preflightAttachmentText = "Attachment for the draft dispatch check.";
 const restartFirstTitle = "Restart first discussion";
 const restartManagerQuestion = "Which delivery date should the draft use?";
 const restartManagerAnswer = "Use the date already in the brief.";
@@ -261,6 +263,11 @@ globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images,
   assert.equal(cwd, project);
   assert.equal(context.task.id, id);
   if (preflightLimit) {
+    const { runtimeEntries } = await import("../src/desktop/board-runtime.ts");
+    assert.equal(runtimeEntries(project).filter(entry => entry.kind === "task" && entry.task === id).length, 1);
+    const [attachment] = context.attachments;
+    assert.equal(readFileSync(attachment.path, "utf8"), preflightAttachmentText);
+    preflightFiles.set(id, [...preflightFiles.get(id) ?? [], attachment.path]);
     const threadId = randomUUID();
     const clientId = randomUUID();
     await draftTurn.prepare(threadId, clientId);
@@ -809,10 +816,28 @@ try {
     return;
   }
   if (preflightLimit) {
-    const card = cli(["create"], plannedDraft({ title: "Interrupted before turn/start", execution: settings }));
+    const { runtimeEntries } = await import("../src/desktop/board-runtime.ts");
+    const attachment = join(scratch, "preflight-input.txt");
+    writeFileSync(attachment, preflightAttachmentText);
+    const createDraft = title => cli(["create"], plannedDraft({
+      title, execution: settings, attachmentSources: [{ path: attachment }],
+    }));
+    const assertReleased = async id => {
+      await until(() => !runtimeEntries(project).some(entry => entry.task === id), "draft agent released " + id);
+      const files = preflightFiles.get(id);
+      assert.ok(files?.length, "Expected a staged attachment for " + id);
+      for (const file of files) {
+        assert.notEqual(file, attachment);
+        assert.equal(existsSync(file), false, "Staged attachment survived release: " + file);
+      }
+    };
+    const card = createDraft("Interrupted before turn/start");
     await until(() => preflightAttempts === 1 && globalThis.handoffApp.isIdle(project), "interrupted preflight released");
+    await assertReleased(card.id);
     assert.equal(show(card.id).draftDiscussion?.phase, "queued");
     assert.equal(dispatchedDrafts, 0);
+    assert.equal(messages(show(card.id)).length, 0);
+    check("Quota interruption before turn/start leaves queued with 0 starts and 0 replies.");
     globalThis.handoffApp.quota(undefined);
     await until(async () => {
       const current = await watchCard(card.id);
@@ -821,8 +846,10 @@ try {
     }, "draft confirmed after quota restored");
     assert.equal(preflightAttempts, 2);
     assert.equal(dispatchedDrafts, 1);
-    assert.equal(messages(show(card.id)).length, 1);
-    const sent = cli(["create"], plannedDraft({ title: "Interrupted after turn/start", execution: settings }));
+    assert.deepEqual(messages(show(card.id)).map(event => event.actor), ["agent"]);
+    await assertReleased(card.id);
+    check("After quota returns, the queued draft records 1 start and 1 agent reply.");
+    const sent = createDraft("Interrupted after turn/start");
     await until(async () => (await watchCard(sent.id))?.draftDiscussion?.phase === "recovering", "dispatched turn awaits verification");
     const request = show(sent.id).draftDiscussion.request;
     assert.ok(request?.turnId);
@@ -840,7 +867,9 @@ try {
     globalThis.handoffApp.quota(undefined);
     await until(async () => (await watchCard(sent.id))?.draftDiscussion?.phase === "failed", "confirmed failure permits explicit retry");
     assert.equal(dispatchedDrafts, 2);
-    const closing = cli(["create"], plannedDraft({ title: "Close before turn/start", execution: settings }));
+    await assertReleased(sent.id);
+    check("Quota interruption after turn/start leaves this draft at 1 start after recovery confirms failure.");
+    const closing = createDraft("Close before turn/start");
     await until(() => Boolean(preflightClose), "project close during draft preflight");
     const release = await preflightClose;
     try {
@@ -849,12 +878,12 @@ try {
     } finally { release(); }
     await until(async () => (await watchCard(closing.id))?.draftConfirmed, "closed project resumes its prepared draft");
     assert.equal(dispatchedDrafts, 3);
-    assert.equal(messages(show(closing.id)).length, 1);
+    assert.deepEqual(messages(show(closing.id)).map(event => event.actor), ["agent"]);
+    await assertReleased(closing.id);
     await until(() => !readdirSync(staging).some(name => name.startsWith("ai-taskboard-chat-")), "staging cleanup");
     assertHidden(window);
-    check("Draft interrupted before turn/start remains queued and dispatches exactly once after quota returns.");
-    check("A turn sent before quota interruption is checked without replay; a confirmed failure permits explicit retry.");
-    check("Closing after the checkpoint and before dispatch preserves one queued discussion and one eventual reply.");
+    check("Closing after preparation leaves the draft queued, then it records 1 start and 1 agent reply.");
+    check("Agent entries and staged attachments are released after interruption and completion. The window stays hidden.");
     return;
   }
   const display = id => evaluate(`showTask(${JSON.stringify(id)})`);
