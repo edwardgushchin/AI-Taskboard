@@ -7587,11 +7587,9 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
     }
   }
 }
-ipcMain.handle("board:retryReview", (event, id: unknown) => {
-  const { board } = stateOf(event);
-  if (!board || typeof id !== "string" || !taskIdPattern.test(id)) return;
-  const { project } = board;
-  const visibleTask = board.tasks.find(task => task.id === id);
+function retryBoardReview(project: string, id: string) {
+  const board = subscriptions.get(project)?.board;
+  const visibleTask = board?.tasks.find(task => task.id === id);
   onBoard(runtimeLocation(project), store => {
     const task = store.card(id);
     const settings = store.index.settings;
@@ -7615,6 +7613,12 @@ ipcMain.handle("board:retryReview", (event, id: unknown) => {
   });
   notifyRunChange(project);
   scheduleAgentWork();
+}
+
+ipcMain.handle("board:retryReview", (event, id: unknown) => {
+  const { board } = stateOf(event);
+  if (!board || typeof id !== "string" || !taskIdPattern.test(id)) return;
+  retryBoardReview(board.project, id);
 });
 ipcMain.handle("board:retryExpertReassessment", async (event, id: unknown, revision: unknown) => {
   const state = stateOf(event);
@@ -9729,9 +9733,7 @@ function resetProviderLimits(clearWeeklyWindow = true) {
   }
   publishProviderLimits(clearWeeklyWindow);
 }
-ipcMain.handle("providers:quotaPlan", async (event, provider: unknown, value: unknown) => {
-  stateOf(event);
-  if ((provider !== "Codex" && provider !== "Kimi") || (value !== true && value !== false)) return false;
+function setQuotaPlan(provider: "Codex" | "Kimi", value: boolean) {
   const settings = quotaPlanSettings(provider);
   if (settings.enabled === value) return true;
   const next = { ...settings, enabled: value };
@@ -9748,6 +9750,12 @@ ipcMain.handle("providers:quotaPlan", async (event, provider: unknown, value: un
     void refreshQuota();
   }
   return true;
+}
+
+ipcMain.handle("providers:quotaPlan", async (event, provider: unknown, value: unknown) => {
+  stateOf(event);
+  if ((provider !== "Codex" && provider !== "Kimi") || (value !== true && value !== false)) return false;
+  return setQuotaPlan(provider, value);
 });
 ipcMain.handle("providers:limits", async event => {
   stateOf(event);
@@ -10267,7 +10275,31 @@ else {
     await windowsReady;
     if (quitting || restoreFailed) return;
     try {
-      const control = await serveDesktopRestart(profile, shutDownDesktop, handoff);
+      const control = await serveDesktopRestart(profile, shutDownDesktop, handoff, async action => {
+        if (action.action === "launchTask") {
+          if (typeof action.project !== "string" || !action.project || typeof action.id !== "string" || !taskIdPattern.test(action.id)) {
+            throw new TaskboardError("INVALID_INPUT", "Supply a valid board root and task ID.");
+          }
+          const options = action.options;
+          if (options?.retryRecovery) {
+            return launchTask(action.project, action.id, undefined, false, undefined, undefined, false, false, false, false,
+              { recovery: options.retryRecovery });
+          }
+          return launchTask(action.project, action.id, undefined, false, undefined, undefined, false, false, false, false, true);
+        }
+        if (action.action === "retryReview") {
+          if (typeof action.project !== "string" || !action.project || typeof action.id !== "string" || !taskIdPattern.test(action.id)) {
+            throw new TaskboardError("INVALID_INPUT", "Supply a valid board root and task ID.");
+          }
+          const watch = subscriptions.get(action.project);
+          const task = watch?.board.tasks.find(task => task.id === action.id);
+          if (!watch || !task) throw new TaskboardError("INVALID_INPUT", "The review task is not open on this board.");
+          retryBoardReview(action.project, action.id);
+          return true;
+        }
+        if (action.action === "quotaPlan") return setQuotaPlan(action.provider, action.enabled);
+        throw new TaskboardError("INVALID_INPUT", "Unknown desktop control action.");
+      });
       closeRestartControl = control.close;
       if (quitting || restoreFailed) {
         control.close();
