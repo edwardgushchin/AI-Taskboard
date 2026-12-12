@@ -24,7 +24,7 @@ import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 
 const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), "utf8");
 const parsed = ts.createSourceFile("main.ts", source, ts.ScriptTarget.Latest, true);
-const dispatcherFunctions = ["autoBoardState", "scheduleAutoBoard", "scheduleAgentWork", "taskQuotaProvider", "deferredExecutorGate", "nextDeferredExecutor",
+const dispatcherFunctions = ["managerQuotaPaused", "autoBoardState", "scheduleAutoBoard", "scheduleAgentWork", "taskQuotaProvider", "deferredExecutorGate", "nextDeferredExecutor",
   "launchDeferredExecutor", "resumeWaitingBoardGoal"];
 const dispatcherState = ["autoBoards", "managerNoticeKey", "planNoticeKey", "expertReassessmentRetryDelay",
   "boardBusyReviewDelay", "projectClosing", "restartQuiescing"];
@@ -53,15 +53,35 @@ function fixture(mode = "human") {
   let milestonesError: string | undefined, listError: string | undefined;
   let budgetFailure: string | undefined;
   let quotaPlanWaiting: boolean | "Codex" | "Kimi" = false;
+  let exhausted = false;
+  let recoveredProvider: string | undefined;
   let fallbackChain: { provider: string; model: string; effort: string }[] = [];
   const fail = (code: string) => ({ ok: false, error: { code, message: code } });
+  const goalStarts: string[] = [];
   const runtime = runInNewContext(stripTypeScriptTypes(code) +
-    "\n({scheduleAutoBoard, scheduleAgentWork, autoBoards, pauseQuota: () => { quotaWait = true; }, " +
+    "\n({scheduleAutoBoard, scheduleAgentWork, resumeWaitingBoardGoal, autoBoards, pauseQuota: () => { quotaWait = true; }, " +
     "beginRestart: () => { restartQuiescing = true; }})", {
+    quitPending: false,
+    boardGoalClears: new Map(),
+    windowStates: new Map(),
+    boardThreadPath: () => "binding",
+    readBoardThread: () => ({ budgetDeferred: true, goal: { status: "active", objective: "Continue" } }),
+    iterativeEnabled: () => false,
+    readIterativeGoal: () => ({}),
+    resumeBoardGoal: (_sender: unknown, _board: unknown, objective: string) => {
+      goalStarts.push(objective);
+      managers.set("project", {});
+    },
     quotaWait: undefined,
-    quotaPlanSettings: (provider = "Codex") => ({ enabled: quotaPlanWaiting === true || quotaPlanWaiting === provider }),
+    quotaPlanSettings: (provider = "Codex") => ({
+      enabled: quotaPlanWaiting === true || quotaPlanWaiting === provider || recoveredProvider === provider,
+    }),
     quotaPlanPaused: (_settings: unknown, _now: number, provider = "Codex") => quotaPlanWaiting === true || quotaPlanWaiting === provider,
-    quotaPlanFor: () => undefined,
+    quotaPlanFor: (_settings: unknown, provider: string) => {
+      const fresh = { enabled: true, observedAt: Date.now(), nextAt: Date.now() + 60_000 };
+      if (provider === recoveredProvider) return fresh;
+      if (exhausted) return { ...fresh, reason: "exhausted" };
+    },
     app: { getPath: () => "/tmp" },
     roleModelChain: () => fallbackChain,
     latestProviderLimits: [],
@@ -73,6 +93,7 @@ function fixture(mode = "human") {
     refreshQuota: async () => {},
     scheduleDraftDiscussionChecks: () => {},
     scheduleLimitChat: () => assert.fail("limit chat dispatch while quota is paused"),
+    reviewTaskPaused: () => true,
     scheduleAutoReview: () => assert.fail("automatic review dispatch while quota is paused"),
     scheduleDraftDiscussions: () => assert.fail("draft discussion dispatch while quota is paused"),
     restoreMissingExecutorContinuations: () => {},
@@ -211,6 +232,8 @@ function fixture(mode = "human") {
     task.status = "review"; task.revision++; task.reviewApproved = mode === "reviewer";
   };
   return { board, watch, slots, queued, launches, accepted, reviews, notices, calls, errors, tick, add, finish, managers, dialogues,
+    goalStarts,
+    resumeGoal: () => runtime.resumeWaitingBoardGoal(watch, false),
     launchRequests, blockReasons, beginRestart: () => runtime.beginRestart(),
     failBlock: (code: string) => { blockError = code; },
     failNotice: (code: string) => { noticeError = code; },
@@ -221,6 +244,13 @@ function fixture(mode = "human") {
     launchAttempts: () => runtime.autoBoards.get(watch)?.launches.size ?? 0,
     waitForBudget: (value: boolean) => { budgetFailure = value ? "exhausted" : undefined; },
     waitForQuotaPlan: (value: boolean | "Codex" | "Kimi") => { quotaPlanWaiting = value; },
+    recoverPlan: (provider: string) => {
+      recoveredProvider = provider;
+      quotaPlanWaiting = provider === "Kimi" ? "Codex" : "Kimi";
+    },
+    exhaustPlan: () => {
+      exhausted = true;
+    },
     setModelChain: (chain: { provider: string; model: string; effort: string }[]) => { fallbackChain = chain; },
     setLimit: (limit: "exhausted" | "accounting" | "quota") => {
       if (limit === "quota") {
@@ -501,14 +531,67 @@ test("Codex quota exhaustion still allows Kimi executor dispatch", async () => {
   assert.deepEqual(f.launchRequests, ["T-0001"]);
 });
 
+test("each primary waits for quota data and dispatches once on recovery", async () => {
+  for (const provider of ["Kimi", "Codex"] as const) {
+    const f = fixture();
+    f.add("T-0001", { execution: { provider: provider.toLowerCase() } });
+    f.setModelChain([{ provider: provider === "Kimi" ? "codex" : "kimi", model: "backup", effort: "high" }]);
+    f.waitForQuotaPlan(provider);
+    await f.tick();
+    await f.tick();
+    assert.deepEqual(f.launchRequests, []);
+    f.waitForQuotaPlan(false);
+    await f.tick();
+    await f.tick();
+    assert.deepEqual(f.launchRequests, ["T-0001"]);
+  }
+});
+
 test("Kimi daily plan exhaustion dispatches the Codex fallback", async () => {
   const f = fixture();
   f.add("T-0001", { execution: { provider: "kimi" } });
   f.setModelChain([{ provider: "codex", model: "gpt-6.2-sol", effort: "medium" }]);
   f.waitForQuotaPlan("Kimi");
   await f.tick();
+  await f.tick();
+  assert.deepEqual(f.launchRequests, []);
+  f.exhaustPlan();
+  await f.tick();
+  await f.tick();
   assert.deepEqual(f.launchRequests, ["T-0001"]);
 });
+
+for (const recovered of ["Kimi", "Codex"] as const) {
+  const other = recovered === "Kimi" ? "Codex" : "Kimi";
+  for (const path of ["inbox", "goal"]) {
+    for (const outcome of ["waiting", "exhausted", "fallback"]) {
+      test(`${path} dispatches once after ${recovered} recovers with ${other} ${outcome}`, async () => {
+        const f = fixture();
+        const model = (name: string) => ({ provider: name.toLowerCase(), model: name, effort: "medium" });
+        f.board.settings.manager = model(outcome === "fallback" ? other : recovered);
+        f.setModelChain([model(outcome === "fallback" ? recovered : other)]);
+        f.board.managerInbox.push({ id: "T-0001", sequence: 1, kind: "question" });
+        const tick = path === "inbox" ? f.tick : f.resumeGoal;
+        const starts = path === "inbox" ? f.notices : f.goalStarts;
+        f.waitForQuotaPlan(true);
+        await tick();
+        await tick();
+        assert.equal(starts.length, 0);
+        f.recoverPlan(recovered);
+        if (outcome === "fallback") {
+          await tick();
+          assert.equal(starts.length, 0);
+        }
+        if (outcome !== "waiting") {
+          f.exhaustPlan();
+        }
+        await tick();
+        await tick();
+        assert.equal(starts.length, 1);
+      });
+    }
+  }
+}
 
 test("a budget-deferred native goal wakes with auto mode off and respects an owner pause", () => {
   const settings = { autoMode: false, autoQueue: { paused: true } };
@@ -526,6 +609,7 @@ test("a budget-deferred native goal wakes with auto mode off and respects an own
     quitPending: false,
     windowStates: new Map(),
     quotaWait: undefined,
+    quotaPlanSettings: () => ({ enabled: false }),
     quotaPlanPaused: () => false,
     closingProjects: new Set(),
     isManual: () => false,

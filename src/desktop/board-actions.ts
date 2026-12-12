@@ -960,7 +960,7 @@ export function boardActions(project: string, attachments: { path: string; name:
           return { ok: true, data: { ...data, reviewer, executorRunning: isTaskRunning(id), reviewerRunning } };
         } catch (error) {
           if (error instanceof TaskboardError &&
-              ["BOARD_BUSY", "REVIEW_MODE_CHANGED", "REVISION_CONFLICT", "INVALID_TRANSITION", "REVIEW_REPORT_INVALID"].includes(error.code)) {
+              ["BOARD_BUSY", "BOARD_CODEX_BUDGET", "REVIEW_MODE_CHANGED", "REVISION_CONFLICT", "INVALID_TRANSITION", "REVIEW_REPORT_INVALID"].includes(error.code)) {
             return cliFailure(error.code, error.message);
           }
           if (error instanceof CodexRoutingRetry) return cliFailure("CODEX_ROUTING_RETRY", error.message);

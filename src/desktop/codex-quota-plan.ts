@@ -19,9 +19,15 @@ export interface QuotaPlanView {
   nextAt?: number;
 }
 
+export function quotaViewState(view: QuotaPlanView | undefined, now: number) {
+  if (view?.reason === "unsupported") return "available";
+  if (!view?.observedAt || view.observedAt > now || now - view.observedAt >= 65_000 ||
+      !((view.nextAt ?? 0) > now)) return "waiting";
+  return view.reason ?? "available";
+}
+
 export function quotaViewPaused(view: QuotaPlanView | undefined, now: number) {
-  if (view?.reason === "unsupported") return false;
-  return !view?.observedAt || Boolean(view.reason) || (view.nextAt ?? 0) <= now || now - view.observedAt >= 65_000;
+  return quotaViewState(view, now) !== "available";
 }
 
 const dayMinutes = 24 * 60;
