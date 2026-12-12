@@ -197,7 +197,7 @@ function loadDesktop() {
     .replace("readLastTaskTurn,", "")
     .replace("readTaskRunHistory, replyToBoard,", "readTaskRunHistory,")
     .replace("const goalRecoveryRetryMs = 60_000", "const goalRecoveryRetryMs = 250")
-    .replace('readCodexLimits(app.getPath("userData"))', "globalThis.shellProviderLimits()")
+    .replace('readCodexProviderLimits()', "globalThis.shellProviderLimits()")
     .replaceAll("import.meta.url", JSON.stringify(url.href))
     .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, url).href));
   const entry = join(scratch, "shell-main-" + process.pid + ".mjs");

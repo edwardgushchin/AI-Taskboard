@@ -274,7 +274,7 @@ function prepare() {
   assert.notEqual(instrumentedPreload, preload);
   writeFileSync(preloadPath, instrumentedPreload);
   const mainSource = readFileSync(sourceUrl, "utf8");
-  const providerRead = 'readCodexLimits(app.getPath("userData"))';
+  const providerRead = 'readCodexProviderLimits()';
   assert.ok(mainSource.includes(providerRead), "The quota fixture must replace the provider reader");
   const source = mainSource
     .replace("readLastTaskTurn,", "")

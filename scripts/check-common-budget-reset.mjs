@@ -110,7 +110,7 @@ function loadDesktop(unrelatedThread) {
   for (const [before, after] of [
     ["readTaskRunHistory, replyToBoard, replyToTask", "readTaskRunHistory, replyToTask"],
     ["readLastTaskTurn,", ""],
-    ['readCodexLimits(app.getPath("userData"))', 'Promise.resolve({ provider: "Codex", state: "unknown", windows: [] })'],
+    ['readCodexProviderLimits()', 'Promise.resolve({ provider: "Codex", state: "unknown", windows: [] })'],
     ['applicationUpdates.check(true)', 'Promise.resolve()'],
     ['const client = await configuredCodex(profile);\n  if (!client) return false;\n  return await withAccountServer(client, rpc => discoverBudgetBoards',
       'return await globalThis.budgetDiscoveryFixture(rpc => discoverBudgetBoards'],
