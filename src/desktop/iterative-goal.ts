@@ -42,6 +42,7 @@ export type IterativeGoalState = {
   reserveEpoch?: number;
   reserveDrafts?: (string | ReserveDraftReceipt)[];
   // Applies to waitFor. A started attempt also covers an unconfirmed provider response.
+  reserveTurn?: { file: string; waiting?: boolean; completed?: boolean };
   reserveAttempt?: "started" | "retry-pending" | "retry-used";
   lastRun?: GoalReason[];
 };

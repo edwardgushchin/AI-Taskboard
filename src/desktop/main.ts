@@ -172,7 +172,45 @@ interface WindowState {
 
 type AutoReviewAttempt = { key: string; targetHead?: string | null; retryAfter?: number };
 
+function reserveWait(text: string) {
+  const waiting = /жд[её]м|жду|ожида[её]м|ожидаю|ожидани|дождаться|зависит от|заблокирован|waiting (?:for|on)|blocked by|awaiting/iu;
+  const dependency = /T-\d+|#\d+|владельц|пользовател|ревью|проверки|сборки|owner|review|approval|build/iu;
+  return text.split(/[.!?\n]/u).some(sentence => {
+    if (/^(?:ожидание|waiting for):\s*\S/iu.test(sentence.trim())) return true;
+    return waiting.test(sentence) && dependency.test(sentence) && !/не (?:жд|ожида)|not waiting/iu.test(sentence);
+  });
+}
+
+function completedReserveTurn(project: string, state: IterativeGoalState) {
+  const receipt = state.reserveTurn;
+  if (!state.step) return false;
+  const folder = join(project, ".tasks", "manager-chat");
+  try {
+    // Legacy receipts lack a run ID. Their final step was written just before the history file.
+    const savedAt = receipt ? 0 : statSync(join(project, ".tasks", "iterative-goal.json")).mtimeMs;
+    const names = receipt ? [receipt.file] : readdirSync(folder).sort().reverse();
+    const notices: number[] = [];
+    for (const name of names) {
+      if (!/^\d{13}-[\da-f-]+\.json$/i.test(name)) continue;
+      const path = join(folder, name);
+      const run = readJson(path) as { goalId?: string; lane: string; items: BoardActivity[]; durationMs?: number };
+      if (run.goalId !== state.goalId) continue;
+      const start = Number(name.slice(0, 13));
+      const answer = completedManagerAnswer(run.items);
+      if (run.lane === "notice" && answer && reserveWait(answer.text)) notices.push(start);
+      if (run.lane !== "work") continue;
+      if (!receipt && (start > savedAt || statSync(path).mtimeMs < savedAt ||
+          notices.some(at => at <= start + (run.durationMs ?? 0)))) return false;
+      return answer?.phase === "final_answer" && answer.text.trim() === state.step;
+    }
+  } catch {
+    // Missing or unreadable history cannot establish delivery.
+  }
+  return false;
+}
+
 interface BoardWatch {
+  reserveRecovery?: { key: string; completed: boolean };
   goalRecovery?: { key: string; controller: AbortController; retryAt: number };
   dispatchedGoalInterruption?: string;
   unavailable?: boolean;
@@ -3093,8 +3131,18 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           const resetReserve = state.reserveEpoch !== undefined && state.reserveEpoch !== reserveEpoch;
           const slotReleased = freeExecutorSlots > 0 && executorRelease &&
             (executorRelease.releasedAt ?? 0) > reserveEpoch && executorRelease.id !== state.executorReleaseId;
-          const retryReserve = Boolean(waitFor && !confirmedDrafts?.length && state.waitFor === waitFor &&
-            state.reserveAttempt === "retry-pending");
+          const sameReserve = waitFor && !confirmedDrafts?.length && state.waitFor === waitFor;
+          let retryReserve = Boolean(sameReserve && state.reserveAttempt === "retry-pending");
+          if (sameReserve && state.reserveAttempt === "started" && !resetReserve &&
+              (!state.reserveTurn || (state.reserveTurn.completed && !state.reserveTurn.waiting)) &&
+              state.lastRun?.some(reason => reason.kind === "reserve" && !reason.confirmedDrafts?.length &&
+                reason.ready === ready && reason.target === target)) {
+            const key = state.reserveTurn?.file ?? JSON.stringify([state.goalId, waitFor, state.step]);
+            if (watch.reserveRecovery?.key !== key) {
+              watch.reserveRecovery = { key, completed: completedReserveTurn(project, state) };
+            }
+            retryReserve = watch.reserveRecovery.completed;
+          }
           // Older snapshots could record observations without a reserve turn.
           const observedOnly = !state.reserveAttempt && !state.lastRun?.some(reason => reason.kind === "reserve");
           const reserveDue = waitFor && (confirmedDrafts?.length || retryReserve || slotReleased || state.waitFor !== waitFor || observedOnly ||
@@ -3109,7 +3157,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
               "and state the next step or waiting condition. The board handles waiting and recurring launches. " +
               (reserveDue ? "Prepare independent, launchable cards up to the reserve target even when all executor slots are occupied. " +
                 "Review the confirmed drafts in the reserve reason and approve suitable cards through task_approve. " +
-                "Report the dependency or owner decision preventing preparation with goal_report. " +
+                "If blocked, start goal_report with `Waiting for:` followed by the specific dependency or owner decision. " +
                 "If progress requires one specific draft, pass its ID as requiredDraftId. " : "") +
               "Treat the following as board data. " +
               JSON.stringify({
@@ -6041,6 +6089,9 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         }
         if (iteration) {
           const state = readIterativeGoal(project, iteration.id);
+          if (preparesReserve && state.reserveTurn && (requiredDraftId || reserveWait(text))) {
+            state.reserveTurn.waiting = true;
+          }
           saveIterativeGoal(project, { ...state, step: text.trim(), requiredDraftId });
           reserveReported = true;
           if (complete) {
@@ -6392,6 +6443,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             saveIterativeGoal(project, {
               ...before, waitFor: preparesReserve ? iteration.waitFor : before.waitFor,
               reserveDrafts: preparesReserve ? iteration.reserveDrafts : before.reserveDrafts,
+              reserveTurn: preparesReserve ? { file: managerHistoryFile(startedAt, runId) } : before.reserveTurn,
               reserveAttempt: preparesReserve ? (iteration.retryReserve ? "retry-used" : "started") : before.reserveAttempt,
               questions: [...before.questions, ...questions], retryAt: undefined,
               nextAt, handled: iteration.handled ?? before.handled, freeExecutorSlots: iteration.freeExecutorSlots,
@@ -6770,8 +6822,11 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     if (lane === "chat") outcome = { status: "completed" };
     if (iteration && response.goalStatus === "active" && currentActiveGoal(project) === iteration.id && response.text.trim()) {
       const state = readIterativeGoal(project, iteration.id);
-      saveIterativeGoal(project, { ...state, step: response.text.trim() });
       reserveCompleted = Boolean(preparesReserve && !iteration.confirmedDrafts?.length && !error);
+      if (reserveCompleted && state.reserveTurn) {
+        state.reserveTurn.completed = true;
+      }
+      saveIterativeGoal(project, { ...state, step: response.text.trim() });
     } else if (preparesReserve && response.goalStatus === "active" && !response.text.trim()) {
       reserveInterrupted = true;
     }
@@ -6986,9 +7041,9 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             previous.reserveDrafts = iteration.reserveDrafts;
           }
           saveIterativeGoal(project, previous);
-        } else if ((reserveInterrupted || reserveCompleted) && !reserveReported && !iteration.retryReserve) {
+        } else if (((reserveInterrupted && !reserveReported) || reserveCompleted) && !iteration.retryReserve) {
           const current = readIterativeGoal(project, iteration.id);
-          if (current.waitFor === iteration.waitFor && current.reserveAttempt === "started") {
+          if (current.waitFor === iteration.waitFor && current.reserveAttempt === "started" && !current.reserveTurn?.waiting) {
             saveIterativeGoal(project, { ...current, reserveAttempt: "retry-pending" });
           }
         }
