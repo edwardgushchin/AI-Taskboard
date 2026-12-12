@@ -78,23 +78,90 @@ function checksumBackup(project: string, text: string, validChecksum = true) {
   return path;
 }
 
-test("an original dated diary with leading markers migrates and cleans its verified copy", t => {
-  const project = fixture(t);
-  const journal = join(project, ".tasks", "worklog");
-  const month = join(journal, "2026", "11");
+function originalDiary(project: string, contents: string) {
+  const month = join(project, ".tasks", "worklog", "2026", "11");
   const source = join(month, mixedDay + ".md");
   mkdirSync(month, { recursive: true });
-  const entries = [historicalEntry("early-first", 0, true), historicalEntry("early-last", 0, true)];
-  const contents = mixedHeader + entries.map(row => row.text + "\n").join("");
   writeFileSync(source, contents);
+  return source;
+}
+
+test("original and checksum diaries bind seven leading markers identically across retries", t => {
+  const entries = Array.from({ length: 7 }, (_, i) => historicalEntry("early-" + i, 0, true));
+  const contents = mixedHeader + entries.map(row => row.text + "\n").join("");
+  for (const create of [originalDiary, checksumBackup]) {
+    const project = fixture(t);
+    const source = create(project, contents);
+    const result = migrateWorklog(project);
+    assert.deepEqual(result.issues, []);
+    assert.equal(result.complete, true);
+    assert.equal(result.sources[0]?.verified, entries.length);
+    assert.deepEqual(readProjectWorklog(project), entries);
+    assert.equal(existsSync(source), false);
+    const retry = migrateWorklog(project);
+    assert.equal(retry.complete, true);
+    assert.deepEqual(retry.sources, []);
+    assert.deepEqual(readProjectWorklog(project), entries);
+  }
+});
+
+test("leading marker source and checksum copy survive through the verified SQLite commit", t => {
+  const project = fixture(t);
+  const contents = mixedHeader + historicalEntry("commit", 0, true).text;
+  const source = originalDiary(project, contents);
+  const backup = join(project, ".tasks", "worklog", "markdown-backup", worklogHash(contents) + ".md");
+  const exec = DatabaseSync.prototype.exec;
+  const prepare = DatabaseSync.prototype.prepare;
+  let verified = false;
+  t.mock.method(DatabaseSync.prototype, "prepare", function (this: DatabaseSync, sql: string) {
+    const statement = prepare.call(this, sql);
+    if (sql === "PRAGMA journal.integrity_check") {
+      assert.equal(readFileSync(backup, "utf8"), contents);
+      const all = statement.all.bind(statement);
+      t.mock.method(statement, "all", () => {
+        const rows = all();
+        verified = rows.length === 1 && rows[0]?.integrity_check === "ok";
+        return rows;
+      });
+    }
+    return statement;
+  });
+  let committed = false;
+  t.mock.method(DatabaseSync.prototype, "exec", function (this: DatabaseSync, sql: string) {
+    exec.call(this, sql);
+    if (sql === "COMMIT") {
+      assert.equal(verified, true);
+      assert.equal(readFileSync(source, "utf8"), contents);
+      assert.equal(readFileSync(backup, "utf8"), contents);
+      committed = true;
+    }
+  });
   const result = migrateWorklog(project);
   assert.deepEqual(result.issues, []);
-  assert.equal(result.complete, true);
-  assert.equal(result.sources[0]?.verified, entries.length);
-  assert.deepEqual(readProjectWorklog(project), entries);
+  assert.equal(committed, true);
+  assert.equal(result.sources[0]?.verified, 1);
   assert.equal(existsSync(source), false);
-  assert.equal(existsSync(join(journal, "markdown-backup", worklogHash(contents) + ".md")), false);
-  assert.deepEqual(migrateWorklog(project).sources, []);
+  assert.equal(existsSync(backup), false);
+});
+
+test("leading marker originals survive ambiguous boundaries and conflicting SQLite rows", t => {
+  const confirmed = historicalEntry("confirmed", 0, true);
+  const candidate = historicalEntry("shared-turn", 0, true);
+  const contents = mixedHeader + confirmed.text + "\n" + candidate.text;
+  const ambiguous = contents + identityMarker(historicalEntry("shared-turn", 1, true).id);
+  const project = fixture(t);
+  const source = originalDiary(project, ambiguous);
+  assert.deepEqual(migrateWorklog(project).issues.map(issue => issue.reason), ["boundary"]);
+  assert.deepEqual(readProjectWorklog(project), [confirmed]);
+  assert.equal(readFileSync(source, "utf8"), ambiguous);
+
+  const other = fixture(t);
+  const conflict = originalDiary(other, contents);
+  const stored = { ...candidate, text: candidate.text.replace("Body for", "Different body for") };
+  writeWorklogBlocks(join(other, ".tasks", "worklog"), [stored]);
+  assert.deepEqual(migrateWorklog(other).issues.map(issue => issue.reason), ["conflict"]);
+  assert.deepEqual(readProjectWorklog(other), [stored]);
+  assert.equal(readFileSync(conflict, "utf8"), contents);
 });
 
 test("checksum backups bind each mixed diary heading to its historical ID", t => {
