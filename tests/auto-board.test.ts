@@ -83,7 +83,7 @@ function fixture(mode = "human", readVersion?: () => Promise<string | undefined>
       if (iterativeGoal) {
         return undefined;
       }
-      return { budgetDeferred: true, goal: { status: "active", objective: "Continue" } };
+      return { budgetDeferred: true, budgetCompletedTurnId: "confirmed", goal: { status: "active", objective: "Continue" } };
     },
     iterativeEnabled,
     readIterativeGoal: () => iterativeGoal ?? { enabled: false },
@@ -757,7 +757,7 @@ for (const recovered of ["Kimi", "Codex"] as const) {
   }
 }
 
-test("a budget-deferred native goal wakes with auto mode off and respects an owner pause", () => {
+test("a budget-deferred native goal requires confirmation, auto mode, budget and a free context", () => {
   const settings = { autoMode: false, autoQueue: { paused: true } };
   const watch = {
     board: { project: "project", settings },
@@ -768,6 +768,8 @@ test("a budget-deferred native goal wakes with auto mode off and respects an own
   const launched: string[] = [];
   let budgetWaiting = true;
   let deferred = true;
+  let completedTurnId: string | undefined;
+  let reconciliations = 0;
   const resume = runInNewContext(stripTypeScriptTypes(code) + "\nresumeWaitingBoardGoal", {
     applicationUpdates: { installing: false },
     quitPending: false,
@@ -782,25 +784,40 @@ test("a budget-deferred native goal wakes with auto mode off and respects an own
     boardGoalResumes: resumes,
     boardGoalClears: new Map(),
     boardThreadPath: () => "binding",
-    readBoardThread: () => ({ budgetDeferred: deferred, goal }),
+    managerQuotaPaused: () => false,
+    readBoardThread: () => ({ budgetDeferred: deferred, budgetCompletedTurnId: completedTurnId, goal }),
     boardBudgetFailure: () => budgetWaiting ? {} : undefined,
+    iterativeEnabled: () => false,
+    readIterativeGoal: () => undefined,
+    reconcileGoalTurn() { reconciliations++; },
     resumeBoardGoal: (_sender: unknown, _board: unknown, objective: string, automatic: string) => {
       assert.equal(automatic, "budget");
       launched.push(objective);
       resumes.set("project", true);
     },
   });
-  resume(watch);
+  resume(watch, false);
   budgetWaiting = false;
+  resume(watch, false);
+  settings.autoMode = true;
+  resume(watch, false);
+  settings.autoQueue.paused = false;
   goal.status = "paused";
-  resume(watch);
-  assert.deepEqual(launched, []);
+  resume(watch, false);
   goal.status = "active";
-  resume(watch);
-  resume(watch);
+  resume(watch, true);
+  assert.deepEqual(launched, []);
+  assert.equal(reconciliations, 0);
+  resume(watch, false);
+  assert.equal(reconciliations, 1);
+  assert.deepEqual(launched, []);
+  completedTurnId = "confirmed-turn";
+  resume(watch, false);
+  resume(watch, false);
   resumes.clear();
   deferred = false;
-  resume(watch);
+  completedTurnId = undefined;
+  resume(watch, false);
   assert.deepEqual(launched, ["Plan a release"]);
 });
 

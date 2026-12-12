@@ -465,9 +465,11 @@ test("quit can retry a locked package and handles vetoes of a confirmed installa
   context.mock.method(globalThis, "fetch", async () => Response.json([{ tag_name: candidate.tag }]));
   const scenarios = [
     "locked installer", "window closing", "confirmation declined", "busy", "busy after close confirmation",
-    "session failed", "launch failed", "success", "restart request",
+    "session failed", "launch failed", "success", "shell exit", "shell exit with locked package",
   ];
   for (const scenario of scenarios) {
+    const shellExit = scenario.startsWith("shell exit");
+    const lockedPackage = scenario === "locked installer" || scenario === "shell exit with locked package";
     let cleaned = 0;
     let launched = 0;
     let quits = 0;
@@ -490,22 +492,29 @@ test("quit can retry a locked package and handles vetoes of a confirmed installa
         },
         cancel: async () => {
           cleaned++;
-          if (scenario === "locked installer" && cleaned === 1) throw new Error("EBUSY");
+          if (lockedPackage && cleaned === 1) throw new Error("EBUSY");
         },
       }),
     });
     await applicationUpdates.check();
-    if (scenario === "locked installer") {
+    if (lockedPackage) {
       await applicationUpdates.download(version);
-    } else if (scenario !== "restart request") {
+    } else if (!shellExit) {
       assert.equal((await applicationUpdates.install(version, signal())).ok, true);
     }
     let beforeQuit: (() => void) | undefined;
-    runInNewContext(lifecycle, {
+    let secondInstance: ((event: unknown, argv: string[], cwd: string, data: unknown) => void) | undefined;
+    const startSecond = source.indexOf('  app.on("second-instance"');
+    const endSecond = source.indexOf("  let restoreFailed", startSecond);
+    assert.ok(startSecond >= 0 && endSecond > startSecond);
+    runInNewContext(lifecycle + stripTypeScriptTypes(source.slice(startSecond, endSecond)), {
       app: {
-        on(name: string, handler: (event: { preventDefault(): void }) => void) {
-          assert.equal(name, "before-quit");
-          beforeQuit = () => handler({ preventDefault() {} });
+        on(name: string, handler: (...args: any[]) => void) {
+          if (name === "second-instance") secondInstance = handler;
+          else {
+            assert.equal(name, "before-quit");
+            beforeQuit = () => handler({ preventDefault() {} });
+          }
         },
         quit() {
           quits++;
@@ -519,18 +528,23 @@ test("quit can retry a locked package and handles vetoes of a confirmed installa
       quitting: false,
       quitPending: false,
       restartQuiescing: false,
-      quitForRestart: scenario === "restart request",
+      restoringSession: false,
+      scheduleAgentWork() {},
+      console: { error: (error: unknown) => {
+        assert.equal(scenario, "shell exit with locked package");
+        assert.match(String(error), /EBUSY/);
+      } },
       boardUsage: new Map([["first", { flush: () => { usageFlushes++; } }]]),
       collectClosingProjectUsage: async () => {
         usageCollections++;
-        assert.equal(closeGuards.size, scenario === "restart request" ? 1 : 2);
+        assert.equal(closeGuards.size, 2);
       },
       clearTimeout,
       commonBudgetPublication: undefined,
       updateBusy: () => scenario === "busy" || (scenario === "busy after close confirmation" && confirmCalls > 0),
       confirmProjectClose: async (state: unknown, tabs: { project: string }[], settleTimeoutMs?: number) => {
-        assert.equal(settleTimeoutMs, scenario === "restart request" ? 8_000 : undefined);
-        if (scenario === "restart request") {
+        assert.equal(settleTimeoutMs, shellExit ? 8_000 : undefined);
+        if (shellExit) {
           assert.equal(state, undefined);
           assert.deepEqual(Array.from(tabs, tab => tab.project), ["first", "second"]);
         }
@@ -546,7 +560,9 @@ test("quit can retry a locked package and handles vetoes of a confirmed installa
       },
     });
     assert.ok(beforeQuit);
-    beforeQuit();
+    assert.ok(secondInstance);
+    if (shellExit) secondInstance({}, [], "", { shutdownForRestart: true });
+    else beforeQuit();
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(closeGuards.size, 0, scenario);
 
@@ -564,11 +580,11 @@ test("quit can retry a locked package and handles vetoes of a confirmed installa
       assert.equal(applicationUpdates.state.phase, "available");
       continue;
     }
-    if (scenario === "restart request") {
-      assert.equal(quits, 1);
+    if (shellExit) {
+      assert.equal(quits, lockedPackage ? 0 : 1);
       assert.equal(confirmCalls, 1);
       assert.equal(usageCollections, 0);
-      assert.equal(usageFlushes, 1);
+      assert.equal(usageFlushes, lockedPackage ? 0 : 1);
       assert.equal(launched, 0);
       assert.deepEqual(messages, []);
       continue;

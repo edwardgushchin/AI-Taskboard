@@ -198,7 +198,7 @@ function fixture(t: TestContext) {
     enableNotifications: (steer?: (text: string, images: string[]) => Promise<void>, emitReceipt?: boolean) => void;
     endTurn: (turn?: TerminalGoalTurn) => void;
     resumeExpectedObjective?: string;
-    closeInterrupted?: (turnId: string) => void;
+    closeInterrupted?: (turnId: string, status: "interrupted" | "completed") => void;
     finishTurn?: () => boolean;
     acceptTurn?: (thread: string, turn: string) => void; retrying?: (reason: string) => void;
     role?: string; access?: ManagerAccess; confirmApproval?: (details: string) => Promise<boolean> };
@@ -251,6 +251,8 @@ function fixture(t: TestContext) {
     prepare: async () => ({ start: async () => {}, cancel: async () => {} }),
   });
   let quotaPaused = false;
+  let goalRecoveryWork: { runId: string; goalId: string; threadId: string; turnId: string } | undefined;
+  let goalRecoveryTurn: { id: string; status: string; completedAt?: number } | undefined;
   let planWaiting = false;
   let losePlanBeforeReview = false;
   let quotaProvider: "Codex" | "Kimi" = "Codex";
@@ -258,7 +260,8 @@ function fixture(t: TestContext) {
   const operations = new Set<AbortController>();
   const createRuntime = () => runInNewContext(handlerSource + "\n({ frame, scheduleAutoReview, boardRequests, boardWorkRequests, backgroundManagerRequests, acceptanceWork, maintenanceWork, managerQuestion, runBoardRequest, scheduleRecurringTasks, resumeWaitingBoardGoal })", {
     MarkdownIt,
-    backgroundGoalWorkTurn: async () => undefined,
+    backgroundGoalWorkTurn: async () => goalRecoveryWork,
+    readLastTaskTurn: async () => goalRecoveryTurn,
     dependsOn, hasUntrackedTurnEffects, ownerDialogueUnblocks, ownerUnblockSteps, readOnlyUnblockTool,
     allowsSavedEdit, ownerManagerEdit, remainingBoardTagEdits, savedEditTool,
     get quotaWait() { return quotaPaused ? {} : undefined; }, quotaPlanView: undefined,
@@ -405,7 +408,7 @@ function fixture(t: TestContext) {
         access?: ManagerAccess; confirmApproval?: (details: string) => Promise<boolean>;
         onTurnAccepted?: (thread: string, turn: string) => void; onProviderRetry?: (reason: string) => void;
         onWaiting: (waiting: boolean) => void; onTurnEnded: (turn?: TerminalGoalTurn) => void;
-        onCloseInterrupted?: (turnId: string) => void;
+        onCloseInterrupted?: (turnId: string, status: "interrupted" | "completed") => void;
         goal?: string; resumeGoal?: boolean; resumeExpectedObjective?: string; onGoalSet: () => void;
         finishGoalTurn?: () => boolean;
         onControl: (control: { steer: (text: string, images: string[], id?: string) => Promise<void>; interrupt: () => Promise<void> }) => void;
@@ -524,6 +527,13 @@ function fixture(t: TestContext) {
     reviewing, agentSlots,
     waitingReviews: () => runtime.frame({ project, board: subscriptions.get(project)?.board, window: { webContents: {} } }).waitingReviewTasks,
     activeOperations: () => operations.size,
+    setGoalRecovery(work: typeof goalRecoveryWork, turn: typeof goalRecoveryTurn) {
+      goalRecoveryWork = work;
+      goalRecoveryTurn = turn;
+    },
+    interruptForBudget() {
+      for (const controller of operations) controller.abort(dailyBudgetInterruption);
+    },
     interruptForRestart() {
       const reason = new DesktopRestartInterruption();
       for (const controller of operations) controller.abort(reason);
@@ -5883,6 +5893,7 @@ test("a connection failure after goal acceptance preserves the request in the ex
 test("a settled manager goal resumes from the restart checkpoint in the same thread", { timeout: 45_000 }, async t => {
   const f = fixture(t);
   assert.equal((await f.cli(["init"])).ok, true);
+  assert.equal((await f.cli(["settings"], { autoMode: true })).ok, true);
   const objective = "Keep the same goal after restart";
   const started = Promise.withResolvers<void>();
   const original = f.run(objective, async (_act, _prompt, _images, _id, _context, _waiting, signal, goal) => {
@@ -5902,6 +5913,11 @@ test("a settled manager goal resumes from the restart checkpoint in the same thr
   assert.equal(checkpoint.goalId, before.goalId);
   assert.deepEqual(checkpoint.goal, { objective, status: "active" });
   assert.equal(checkpoint.budgetDeferred, true);
+  const turnId = randomUUID();
+  f.setGoalRecovery(
+    { runId: randomUUID(), goalId: before.goalId, threadId: before.id, turnId },
+    { id: turnId, status: "completed", completedAt: Date.now() },
+  );
 
   const { data: board } = await f.cli(["list", "--compact"]);
   const resumed = Promise.withResolvers<void>();
@@ -5917,6 +5933,13 @@ test("a settled manager goal resumes from the restart checkpoint in the same thr
     return { text: "Continued the saved goal", goalStatus: "active" };
   });
   watch.resumeDeferredGoal();
+  const confirmationDeadline = Date.now() + 10_000;
+  while (!(readJson(f.binding) as { budgetCompletedTurnId?: string }).budgetCompletedTurnId) {
+    assert.ok(Date.now() < confirmationDeadline, "The previous goal turn must be confirmed before recovery.");
+    await wait(20);
+  }
+  assert.equal(starts, 0);
+  watch.resumeDeferredGoal();
   watch.resumeDeferredGoal();
   await resumed.promise;
   assert.equal(starts, 1);
@@ -5926,6 +5949,65 @@ test("a settled manager goal resumes from the restart checkpoint in the same thr
     assert.ok(Date.now() < deadline, "The confirmed turn must consume the restart checkpoint.");
     await new Promise(resolve => setTimeout(resolve, 20));
   }
+  watch.resumeDeferredGoal();
+  assert.equal(starts, 1);
+});
+
+test("a budget cancellation that completes concurrently resumes once after reconciliation", { timeout: 45_000 }, async t => {
+  const f = fixture(t);
+  assert.equal((await f.cli(["init"])).ok, true);
+  assert.equal((await f.cli(["settings"], { autoMode: true })).ok, true);
+  const objective = "Continue after the completed budget stop";
+  const turnId = randomUUID();
+  const started = Promise.withResolvers<void>();
+  const original = f.run(objective, async (_act, _prompt, _images, _id, _context, _waiting, signal, goal) => {
+    goal!.update({ objective, status: "active" });
+    goal!.accepted();
+    started.resolve();
+    await new Promise<void>(resolve => signal!.addEventListener("abort", () => resolve(), { once: true }));
+    goal!.closeInterrupted?.(turnId, "completed");
+    goal!.endTurn({ id: turnId, status: "completed" });
+    return { interrupted: true };
+  }, [], true);
+  await started.promise;
+  f.interruptForBudget();
+  await original;
+  const checkpoint = readJson(f.binding) as {
+    id: string; goalId: string; resumeRunId: string; budgetDeferred?: boolean;
+    interruptedTurnId?: string; budgetCompletedTurnId?: string;
+  };
+  assert.equal(checkpoint.budgetDeferred, true);
+  assert.equal(checkpoint.interruptedTurnId, undefined);
+  assert.equal(checkpoint.budgetCompletedTurnId, undefined);
+  f.setGoalRecovery(
+    { runId: checkpoint.resumeRunId, goalId: checkpoint.goalId, threadId: checkpoint.id, turnId },
+    { id: turnId, status: "completed", completedAt: Date.now() },
+  );
+
+  const { data: board } = await f.cli(["list", "--compact"]);
+  let starts = 0;
+  const watch = f.schedule(board, async (_act, _prompt, _images, id, _context, _waiting, _signal, goal) => {
+    assert.equal(id, checkpoint.id);
+    assert.equal(goal?.resume, true);
+    starts++;
+    goal!.endTurn();
+    return { text: "Continued the completed goal", goalStatus: "active" };
+  });
+  watch.resumeDeferredGoal();
+  const confirmationDeadline = Date.now() + 10_000;
+  while ((readJson(f.binding) as { budgetCompletedTurnId?: string }).budgetCompletedTurnId !== turnId) {
+    assert.ok(Date.now() < confirmationDeadline, "The completed budget turn must be confirmed before recovery.");
+    await wait(20);
+  }
+  assert.equal(starts, 0);
+  watch.resumeDeferredGoal();
+  watch.resumeDeferredGoal();
+  const resumeDeadline = Date.now() + 10_000;
+  while (f.activeOperations() || (readJson(f.binding) as { budgetDeferred?: boolean }).budgetDeferred) {
+    assert.ok(Date.now() < resumeDeadline, "The confirmed completed turn must resume once and consume the pause.");
+    await wait(20);
+  }
+  assert.equal(starts, 1);
   watch.resumeDeferredGoal();
   assert.equal(starts, 1);
 });
@@ -6001,7 +6083,7 @@ test("goal actions use the running chat connection and resume requires an existi
   assert.equal(f.idleGoalActions[0]?.kind, "clear");
 });
 
-test("automatic goal recovery consumes only a confirmed close interruption", { timeout: 40_000 }, async t => {
+test("automatic goal recovery consumes only a confirmed close or budget interruption", { timeout: 60_000 }, async t => {
   const f = fixture(t);
   assert.equal((await f.cli(["init"])).ok, true);
   assert.equal((await f.cli(["settings"], { autoMode: false })).ok, true);
@@ -6016,7 +6098,15 @@ test("automatic goal recovery consumes only a confirmed close interruption", { t
     runs.add(resumeRunId);
     assert.deepEqual(saved, expected);
   };
-  for (const status of [undefined, "completed", "interrupted"] as const) {
+  const scenarios = [
+    { budget: false, status: undefined },
+    { budget: false, status: "completed" },
+    { budget: true, status: undefined },
+    { budget: true, status: "interrupted" },
+    { budget: true, status: "completed" },
+    { budget: false, status: "interrupted" },
+  ] as const;
+  for (const { budget, status } of scenarios) {
     const connected = Promise.withResolvers<void>();
     const turn = { id: randomUUID(), status };
     const running = f.resume(goal.objective, async (_act, _text, _images, _id, _context, _waiting, signal, session) => {
@@ -6025,14 +6115,20 @@ test("automatic goal recovery consumes only a confirmed close interruption", { t
       session!.update(goal);
       connected.resolve();
       await stopped.promise;
-      if (turn.status === "interrupted") session!.closeInterrupted?.(turn.id);
+      if (turn.status === "interrupted" || turn.status === "completed") session!.closeInterrupted?.(turn.id, turn.status);
       if (turn.status) session!.endTurn({ id: turn.id, status: turn.status });
       return { interrupted: true };
     });
     await Promise.race([connected.promise, running.then(result => assert.fail(JSON.stringify(result)))]);
-    f.interruptForClose();
+    if (budget) f.interruptForBudget();
+    else f.interruptForClose();
     await running;
-    checkAttempt({ ...binding, ...(status === "interrupted" ? { interruptedTurnId: turn.id } : {}) });
+    checkAttempt({
+      ...binding,
+      ...(status === "interrupted" && { interruptedTurnId: turn.id }),
+      ...(status === "interrupted" && budget && { budgetDeferred: true }),
+      ...(status === "completed" && budget && { budgetDeferred: true }),
+    });
   }
 
   const interrupted = readJson(f.binding);
