@@ -136,7 +136,7 @@ after(() => {
 });
 const cliFailure = (code: string, message: string) => ({ ok: false as const, error: { code, message } });
 
-function fixture(t: TestContext) {
+function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-chat.ts").replyToBoard) {
   let reviewerProvider: (() => string) | undefined;
   const folder = realpathSync(mkdtempSync(join(tmpdir(), "taskboard-orchestrator-test-")));
   const project = join(folder, "project");
@@ -419,7 +419,7 @@ function fixture(t: TestContext) {
       return { controller, finish: () => operations.delete(controller) };
     },
     ipcMain: { handle: (name: string, callback: (...args: unknown[]) => Promise<any>) => { handlers.set(name, callback); } },
-    replyToBoard: async (_profile: string, cwd: string, prompt: string, images: string[], action: RunAction,
+    replyToBoard: provider ?? (async (_profile: string, cwd: string, prompt: string, images: string[], action: RunAction,
       _tools: unknown, instructions: string, _signal: AbortSignal,
       session: { id?: string; title: string; save: (id: string) => void; maintenance?: boolean; attachmentContext?: string; mcpTools: { name: string; description: string }[];
         role?: "manager" | "reviewer"; separateTurn?: boolean; readOnly?: boolean; recovery?: boolean;
@@ -530,7 +530,7 @@ function fixture(t: TestContext) {
               }
             }, interrupt: async () => {},
           }) });
-    },
+    }),
   });
   let runtime = createRuntime();
   t.after(async () => {
@@ -7483,6 +7483,53 @@ test("manager returns the same card in every review mode and preserves human acc
   }
 });
 
+
+test("queued maintenance isolates concurrent provider trees", {
+  skip: process.platform !== "win32", timeout: 90_000,
+}, async t => {
+  const { maintenanceProvider } = await import("./maintenance-provider.ts");
+  const root = mkdtempSync(join(tmpdir(), "taskboard-queue-"));
+  const host = join(root, "shared");
+  mkdirSync(host);
+  await writeFile(join(host, "sentinel"), "original");
+  const previous = { TEMP: process.env.TEMP, TMP: process.env.TMP, TMPDIR: process.env.TMPDIR };
+  t.after(() => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+  });
+  const { replyToBoard } = await maintenanceProvider(root, true);
+  const boards = [fixture(t, replyToBoard), fixture(t, replyToBoard)];
+  const watches = [];
+  for (const f of boards) {
+    assert.ok((await f.cli(["init"], { git: false })).ok);
+    const { data: board } = await f.cli(["list", "--compact"]);
+    watches.push(f.schedule(board, async () => assert.fail("Unexpected mock")));
+    writeJson(join(f.project, ".tasks", "maintenance.json"), [{
+      id: "project:migration", operation: "migration", attempts: 1, retryAt: 0,
+      repairFingerprint: "a".repeat(64), error: { code: "TEST", message: "Migration pending" },
+    }]);
+  }
+  for (const key of Object.keys(previous)) process.env[key] = host;
+  for (const watch of watches) watch.acceptanceTick();
+  await Promise.all(watches.map(watch => watch.done()));
+  const operations = boards.map(({ project }) => {
+    const record = JSON.parse(readFileSync(join(project, "provider.json"), "utf8"));
+    assert.equal(readFileSync(join(project, "child-temp"), "utf8"), record.temp);
+    assert.equal(record.temp.startsWith(host + "\\"), true);
+    assert.throws(() => process.kill(record.pid, 0), { code: "ESRCH" });
+    return { ...record, end: Number(readFileSync(join(project, "child-end"), "utf8")) };
+  });
+  const roots = operations.map(operation => operation.temp);
+  assert.equal(new Set(roots).size, 2);
+  const overlap = Math.min(...operations.map(op => op.end)) - Math.max(...operations.map(op => op.start));
+  assert.ok(overlap > 0, "Both providers must be live together");
+  assert.deepEqual(readdirSync(host), ["sentinel"]);
+  assert.equal(readFileSync(join(host, "sentinel"), "utf8"), "original");
+  t.diagnostic(JSON.stringify({ roots, overlap }));
+});
 
 test("recurring maintenance skips idle queues and retries a busy external job on the next tick", async t => {
   const f = fixture(t);

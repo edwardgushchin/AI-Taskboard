@@ -1,10 +1,13 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { recoverExecutorTemps, recoverExecutorTempsOnStartup } from "../src/desktop/executor-temp.ts";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { registerHooks } from "node:module";
+import { existsSync, renameSync, statSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { maintenanceProvider } from "./maintenance-provider.ts";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { pathToFileURL } from "node:url";
+import { ApplicationUsage } from "../src/desktop/application-usage.ts";
 import { initializeBoard, locateBoard } from "../src/cli/storage.ts";
 import { enableSharedRuns } from "../src/desktop/active-runs.ts";
 import { runtimeEntries } from "../src/desktop/board-runtime.ts";
@@ -16,8 +19,12 @@ test("maintenance owns the temporary files of its provider and child commands", 
   const host = join(root, "temp");
   mkdirSync(host);
   writeFileSync(join(host, "sentinel"), "original");
-  const previous = { TEMP: process.env.TEMP, TMP: process.env.TMP, TMPDIR: process.env.TMPDIR };
-  for (const key of Object.keys(previous)) process.env[key] = host;
+  const previous = {
+    GIT_CEILING_DIRECTORIES: process.env.GIT_CEILING_DIRECTORIES,
+    TEMP: process.env.TEMP, TMP: process.env.TMP, TMPDIR: process.env.TMPDIR,
+  };
+  for (const key of ["TMP", "TEMP", "TMPDIR"]) process.env[key] = host;
+  process.env.GIT_CEILING_DIRECTORIES = root;
   t.after(() => {
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[key];
@@ -26,46 +33,8 @@ test("maintenance owns the temporary files of its provider and child commands", 
     rmSync(root, { recursive: true, force: true, maxRetries: 3 });
   });
 
-  const chatUrl = new URL("../src/desktop/codex-chat.ts", import.meta.url).href;
-  const codexUrl = new URL("./codex.ts", chatUrl).href;
-  const provider = join(root, "provider.cjs");
-  const shim = join(root, "client.mjs");
-  writeFileSync(shim, `export * from ${JSON.stringify(codexUrl)};
-    export const configuredCodex = async () => ({ path: process.execPath, args: [${JSON.stringify(provider)}] });`);
-  const hooks = registerHooks({ resolve(specifier, context, next) {
-    return next(context.parentURL === chatUrl && specifier === "./codex.ts" ? pathToFileURL(shim).href : specifier, context);
-  } });
-  t.after(() => hooks.deregister());
-  const { replyToBoard, chatModels } = await import("../src/desktop/codex-chat.ts");
+  const { replyToBoard, chatModels, readBoardHistory } = await maintenanceProvider(root);
   enableSharedRuns();
-
-  writeFileSync(provider, `
-    const { writeFileSync } = require('node:fs');
-    const { tmpdir } = require('node:os');
-    const { execFileSync } = require('node:child_process');
-    const thread = { id: require('node:crypto').randomUUID() };
-    const send = value => console.log(JSON.stringify(value));
-    require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
-      const { id, method, params } = JSON.parse(line);
-      if (id === undefined) return;
-      if (method === 'initialize') writeFileSync('provider.json', JSON.stringify({ pid: process.pid, temp: tmpdir() }));
-      if (method === 'model/list') return send({ id, result: { data: [] } });
-      if (method === 'thread/start') return send({ id, result: { thread, activePermissionProfile: { id: params.permissions },
-        approvalPolicy: params.approvalPolicy, approvalsReviewer: params.approvalsReviewer } });
-      if (method !== 'turn/start') return send({ id, result: {} });
-      const mode = params.input[0].text;
-      execFileSync(process.execPath, ['-e', "const fs=require('node:fs'),t=require('node:os').tmpdir(); " +
-        "fs.writeFileSync(require('node:path').join(t,'probe.bin'),Buffer.alloc(4096)); fs.writeFileSync('child-temp',t)"],
-        { windowsHide: true });
-      if (mode === 'error') return send({ id, error: { message: 'fixture failure' } });
-      const turn = { id: 'turn', status: 'inProgress' };
-      send({ id, result: { turn } });
-      if (mode === 'cancel') return;
-      send({ method: 'item/completed', params: { threadId: thread.id, turnId: turn.id,
-        item: { id: 'reply', type: 'agentMessage', phase: 'final_answer', text: 'done' } } });
-      send({ method: 'turn/completed', params: { threadId: thread.id, turn: { ...turn, status: 'completed' } } });
-    });
-  `);
 
   function project(name: string) {
     const path = join(root, name);
@@ -74,15 +43,15 @@ test("maintenance owns the temporary files of its provider and child commands", 
     return path;
   }
   const times: Record<string, number> = {};
-  async function turn(mode: string) {
-    const cwd = project(mode);
+  async function turn(mode: string, name = mode, maintenance = true) {
+    const cwd = project(name);
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, t.signal]);
     const started = performance.now();
     const result = replyToBoard(root, cwd, mode, [], async () => assert.fail("Unexpected tool"), [], "", signal, {
-      maintenance: true, role: "reviewer", title: "Maintenance", mcpTools: [], save() {}, onActivity() {}, onWaiting() {},
+      maintenance, role: "reviewer", title: "Maintenance", mcpTools: [], save() {}, onActivity() {}, onWaiting() {},
       onControl() {
-        times[mode] = Math.round(performance.now() - started);
+        times[name] = Math.round(performance.now() - started);
         if (mode === "cancel") controller.abort(new Error("fixture cancelled"));
       },
     });
@@ -95,7 +64,7 @@ test("maintenance owns the temporary files of its provider and child commands", 
     }
     const record = JSON.parse(readFileSync(join(cwd, "provider.json"), "utf8"));
     assert.equal(readFileSync(join(cwd, "child-temp"), "utf8"), record.temp);
-    assert.equal(dirname(record.temp), host);
+    assert.equal(maintenance ? dirname(record.temp) : record.temp, host);
     assert.throws(() => process.kill(record.pid, 0), { code: "ESRCH" });
     return record.temp as string;
   }
@@ -108,10 +77,87 @@ test("maintenance owns the temporary files of its provider and child commands", 
   for (const name of ["ok", "cancel", "error"]) {
     assert.deepEqual(runtimeEntries(join(root, name)).filter(entry => entry.kind !== "defaults"), [], name);
   }
-  const read = project("models");
-  assert.deepEqual(await chatModels(root, read), []);
-  assert.equal(JSON.parse(readFileSync(join(read, "provider.json"), "utf8")).temp, host);
+  const reads = [];
+  for (let i = 0; i < 3; i++) {
+    for (const isolated of i === 1 ? [true, false] : [false, true]) {
+      const name = (isolated ? "isolated" : "inherited") + i;
+      await turn("ok", name, isolated);
+      const probe = join(host, "probe.bin");
+      if (isolated) {
+        assert.deepEqual(readdirSync(host), ["sentinel"]);
+      } else {
+        assert.equal(statSync(probe).size, 4096);
+        rmSync(probe);
+      }
+      const cwd = project("read-" + name);
+      const usage = new ApplicationUsage(cwd);
+      const start = performance.now();
+      usage.summary([]);
+      const stats = performance.now();
+      const record = join(cwd, "provider.json");
+      assert.ok(!existsSync(record));
+      assert.equal((await chatModels(root, cwd)).length, 1);
+      const models = performance.now();
+      assert.equal(JSON.parse(readFileSync(record, "utf8")).temp, host);
+      rmSync(record);
+      await readBoardHistory(root, cwd, "fixture");
+      const history = performance.now();
+      assert.equal(JSON.parse(readFileSync(record, "utf8")).temp, host);
+      reads.push({ name, ms: [stats - start, models - stats, history - models].map(n => +n.toFixed(2)) });
+    }
+  }
+
+  const cwd = project("crash");
+  const helper = new URL("./maintenance-provider.ts", import.meta.url).href;
+  const script = `
+    import { maintenanceProvider } from ${JSON.stringify(helper)};
+    const { replyToBoard } = await maintenanceProvider(process.cwd());
+    await replyToBoard(process.cwd(), process.cwd(), "cancel", [], async () => {}, [], "",
+      new AbortController().signal, {
+        maintenance: true, role: "reviewer", title: "Maintenance", mcpTools: [],
+        save() {}, onActivity() {}, onWaiting() {}, onControl() { process.send("ready"); }
+      });
+  `;
+  const owner = spawn(process.execPath, ["--input-type=module", "-e", script], {
+    cwd, windowsHide: true, stdio: ["ignore", "ignore", "inherit", "ipc"],
+  });
+  const ended = once(owner, "exit");
+  let path: string;
+  try {
+    await Promise.race([
+      once(owner, "message", { signal: t.signal }),
+      ended.then(() => assert.fail("Owner exited before turn start")),
+    ]);
+    path = readFileSync(join(cwd, "child-temp"), "utf8");
+    assert.equal(dirname(path), host);
+    assert.deepEqual((await recoverExecutorTemps([host])).removed, []);
+    assert.equal(statSync(join(path, "probe.bin")).size, 4096);
+  } finally {
+    owner.kill();
+    await ended;
+  }
+  const { pid } = JSON.parse(readFileSync(join(cwd, "provider.json"), "utf8"));
+  await t.waitFor(() => {
+    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+    assert.ok(readFileSync(path + ".owner")[512]);
+  }, { timeout: 15000 });
+  const original = join(host, "saved");
+  renameSync(path, original);
+  mkdirSync(path);
+  writeFileSync(join(path, "foreign"), "keep");
+  const unknown = join(host, "ai-taskboard-executor-temp-abcdef");
+  mkdirSync(unknown);
+  const report = join(root, "inventory.json");
+  await recoverExecutorTempsOnStartup(report, [host]);
+  assert.equal(readFileSync(join(path, "foreign"), "utf8"), "keep");
+  assert.ok(existsSync(unknown));
+  rmSync(path, { recursive: true });
+  renameSync(original, path);
+  await recoverExecutorTempsOnStartup(report, [host]);
+  assert.deepEqual(JSON.parse(readFileSync(report, "utf8")).removed, [path]);
+  assert.equal(readFileSync(join(cwd, "child-temp"), "utf8"), path);
+  rmSync(unknown, { recursive: true });
   assert.deepEqual(readdirSync(host), ["sentinel"]);
   assert.equal(readFileSync(join(host, "sentinel"), "utf8"), "original");
-  t.diagnostic(JSON.stringify({ turnStartedMs: times, remainingOperationBytes: 0 }));
+  t.diagnostic(JSON.stringify({ turnStartedMs: times, reads, remainingOperationBytes: 0 }));
 });
