@@ -19,7 +19,7 @@ import { test } from "node:test";
 import type { TestContext } from "node:test";
 import { startCodexRun, writeProbeTimeoutCode } from "../src/desktop/codex-run.ts";
 import { checkExecutorSpace, createExecutorTemp, executorSpaceError, executorTempRoots, inspectExecutorTemps, recoverExecutorTemps, recoverExecutorTempsOnStartup } from "../src/desktop/executor-temp.ts";
-import { confirmExecutorTurn, confirmLatestExecutorTurn, lastTurnUnconfirmed } from "../src/desktop/codex-queued-turn.ts";
+import { confirmExecutorTurn, confirmResumedExecutorTurn, lastTurnUnconfirmed } from "../src/desktop/codex-queued-turn.ts";
 import { readDraftDiscussion, readExecutorRecovery, readLegacyDraftDiscussion } from "../src/desktop/codex-chat.ts";
 import { executorFullAccess, setCodexExecutable } from "../src/desktop/codex.ts";
 import { beginTurnRecovery, prepareQueuedTurn, registerRuntime, runtimeEntries, runtimeTransaction, settleCrashedExecutorTurn, turnRecoveryDue } from "../src/desktop/board-runtime.ts";
@@ -877,7 +877,7 @@ test("saved writer retry requires an idle chat and a timestamped terminal turn",
       assert.deepEqual(params, { threadId: "saved-chat", sortDirection: "desc", limit: 1, itemsView: "notLoaded" });
       return { data: turn ? [turn] : [] } as Result;
     };
-    const check = confirmLatestExecutorTurn(request, "saved-chat", status);
+    const check = confirmResumedExecutorTurn(request, "saved-chat", status);
     if (allowed) await check;
     else await assert.rejects(check, { code: "CODEX_START_UNCONFIRMED" });
     assert.equal(reads, status === "idle" ? 1 : 0);
@@ -1527,12 +1527,26 @@ async function codexLaunchFixture(t: TestContext) {
     '      return;',
     '    }',
     '    const path = outcome === "usage-closed" ? capture + ".rollout.jsonl" : undefined;',
-    '    const status = outcome.startsWith("saved-chat-") ? { type: outcome.slice("saved-chat-".length) } : undefined;',
+    '    let status;',
+    '    if (outcome.startsWith("saved-chat-")) {',
+    '      status = { type: outcome.slice("saved-chat-".length) };',
+    '    } else if (outcome === "resume-plan-history") {',
+    '      status = { type: "idle" };',
+    '    }',
     '    result = { model: "resolved-model", thread: { id: params.threadId ?? thread, path, status },',
     '      approvalPolicy: params.approvalPolicy, approvalsReviewer: outcome === "manual-review" ? "user" : params.approvalsReviewer,',
     '      activePermissionProfile: { id: outcome === "readonly" ? ":read-only" : params.permissions } };',
     '  } else if (method === "thread/turns/list" && outcome === "recover-usage") {',
     '    result = { data: [{ id: "turn-1", status: "completed", completedAt: 1730000000, items: [] }] };',
+    '  } else if (method === "thread/turns/list" && outcome === "resume-plan-history") {',
+    '    const latest = { id: "latest", status: "completed", completedAt: 3, items: [] };',
+    '    if (!params.cursor) {',
+    '      result = { data: [latest], nextCursor: "older" };',
+    '    } else {',
+    '      const interrupted = { id: "interrupted", status: "interrupted", completedAt: null, items: [] };',
+    '      const saved = { id: "saved", status: "completed", completedAt: 1, items: [] };',
+    '      result = { data: [interrupted, saved] };',
+    '    }',
     '  } else if (method === "thread/turns/list" && outcome.startsWith("orphan-")) {',
     '    const status = outcome === "orphan-live" ? "inProgress" : "interrupted";',
     '    const turn = { id: "turn-1", status, items: [{ type: "userMessage", clientId: "orphan-request" }] };',
@@ -1936,6 +1950,82 @@ test("a restart recovers a turn recorded before both its start reply and notific
   historyItem.clientId = clientId;
   assert.equal(await recover(), "terminal");
   assert.deepEqual(bound, ["persisted-turn", "persisted-turn"]);
+});
+
+test("executor continuation rechecks newer turns in the resumed chat history", async t => {
+  const reference = { threadId: "thread", clientId: "saved-client", turnId: "turn-1" };
+  const saved = {
+    id: reference.turnId,
+    status: "completed",
+    completedAt: 42,
+    items: [{ type: "userMessage", clientId: reference.clientId }],
+  };
+  for (const status of ["inProgress", "interrupted", "completed"]) {
+    await t.test(status, async () => {
+      const newer = { id: "turn-2", status, completedAt: status === "completed" ? 43 : null, items: [] };
+      let turns: (typeof saved | typeof newer)[] = [saved];
+      let historyReads = 0;
+      const request = async <T>(method: string, params: object): Promise<T> => {
+        if (method === "thread/read") {
+          return { thread: { id: reference.threadId } } as T;
+        }
+        assert.equal(method, "thread/turns/list");
+        assert.deepEqual(params, {
+          threadId: reference.threadId, cursor: undefined, sortDirection: "desc", limit: 10, itemsView: "full",
+        });
+        historyReads++;
+        return { data: turns } as T;
+      };
+      assert.equal(await confirmExecutorTurn(request, reference, AbortSignal.timeout(2_000), () => {}, false), "terminal");
+
+      // A newer turn can appear between the initial confirmation and the read on the resumed connection.
+      turns = [newer, saved];
+      const result = confirmResumedExecutorTurn(request, reference.threadId, "idle", reference);
+      if (status === "completed") {
+        await result;
+      } else {
+        await assert.rejects(result, {
+          code: "CODEX_START_UNCONFIRMED",
+          message: "Codex has not confirmed the completion of a newer turn in the chat.",
+        });
+      }
+
+      assert.equal(historyReads, 2);
+    });
+  }
+});
+
+test("Codex launch checks all newer turns after resuming the chat before replacing a plan recovery request", async t => {
+  const { folder, worktree, capture, thread, task, client } = await codexLaunchFixture(t);
+  const reference = { threadId: thread, clientId: "saved-client", turnId: "saved" };
+  const baseline = activeRunSummary().total;
+  const run = startCodexRun(client("resume-plan-history"), folder, worktree, {
+    ...task,
+    codexThreadId: thread,
+    requireIdleSavedChat: "confirmed",
+    confirmQueuedTurn: reference,
+  }, undefined, undefined, undefined, async () => {
+    assert.fail("Unconfirmed history must prevent replacing the original request.");
+  });
+  await assert.rejects(run, {
+    code: "CODEX_START_UNCONFIRMED",
+    message: "Codex has not confirmed the completion of a newer turn in the chat.",
+  });
+  const { requests, temp } = JSON.parse(readFileSync(capture, "utf8")) as {
+    requests: { method: string; params: { threadId?: string; cursor?: string } }[];
+    temp: string;
+  };
+  const historyRequests = requests.filter(({ method }) =>
+    ["thread/start", "thread/resume", "thread/turns/list", "turn/start"].includes(method));
+  assert.deepEqual(historyRequests.map(({ method, params }) => [method, params.threadId, params.cursor]), [
+    ["thread/resume", thread, undefined],
+    ["thread/turns/list", thread, undefined],
+    ["thread/turns/list", thread, "older"],
+  ]);
+  assert.equal(activeRunSummary().total, baseline);
+  if (process.platform === "win32") {
+    assert.equal(existsSync(temp), false);
+  }
 });
 
 test("a review return reports an active saved chat as busy and starts once when it is idle", async t => {

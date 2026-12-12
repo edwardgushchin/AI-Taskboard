@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
+import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as wait } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
@@ -14,10 +15,15 @@ import { migrateWorklog, readProjectWorklog, removeMigratedWorklog } from "../sr
 import { archiveWorklog, readWorklogBlocks, worklogHash, worklogMonth, writeWorklogBlocks } from "../src/cli/worklog-sqlite.ts";
 import { backgroundWorklog } from "../src/desktop/worklog-background.ts";
 
-function fixture(t: TestContext) {
+function temporaryProject(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), "taskboard-journal-"));
   // A background archive can still hold a file handle when the test returns.
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  return root;
+}
+
+function fixture(t: TestContext) {
+  const root = temporaryProject(t);
   mkdirSync(join(root, ".tasks"));
   writeFileSync(join(root, ".tasks", "board.json"), JSON.stringify({ settings: { boardType: "manual" } }));
   return root;
@@ -611,6 +617,103 @@ const oldSessionHeader = "# Codex Worklog\n\n- Started: 2026-11-12T19:48:00+03:0
 function oldSessionTurn(id: string, title: string, stamp = "19:48") {
   return `### ${stamp} — ${title}\n\nFixture text\n\n<!-- codex-worklog-turn:${id} -->\n`;
 }
+
+test("board snapshots keep cards and verified history while a named session awaits correction", async t => {
+  const project = temporaryProject(t);
+  const args = ["src/cli/main.ts", "--project", project, "--json"];
+  const env = { ...process.env, GIT_CEILING_DIRECTORIES: project };
+  function cli(command: string, input: object) {
+    return JSON.parse(execFileSync(process.execPath, [...args, command, "--stdin"], {
+      env, input: JSON.stringify(input), encoding: "utf8", windowsHide: true,
+    })).data;
+  }
+  cli("init", { boardType: "manual" });
+  const card = cli("create", { title: "Existing card" });
+  const previous = { id: "1".repeat(16), day: "2026-09-01", text: "Verified history" };
+  const journal = join(project, ".tasks", "worklog");
+  mkdirSync(journal, { recursive: true });
+  writeWorklogBlocks(journal, [previous]);
+  const month = join(project, ".dev-diary", "2026", "09");
+  mkdirSync(month, { recursive: true });
+  const name = "2026-09-06--110100--sdl3cs-milestone-2.md";
+  const source = join(month, name);
+  const id = "2".repeat(16);
+  const text = "# Codex Worklog\n\n- Начат: 2026-09-06T11:01:00+03:00\n\n## Хронология\n\n" +
+    oldSessionTurn(id, "Пример", "11:01");
+
+  async function openBoard() {
+    const child = spawn(process.execPath, [...args, "watch", "--compact"], { env, windowsHide: true });
+    const closed = once(child, "close");
+    const lines = createInterface({ input: child.stdout });
+    try {
+      const [line] = await once(lines, "line", { signal: AbortSignal.timeout(30000) });
+      const board = JSON.parse(line).data;
+      assert.equal(board.tasks[0].id, card.id);
+      return board.worklogMigrationIssue;
+    } finally {
+      lines.close();
+      child.kill();
+      await closed;
+    }
+  }
+
+  writeFileSync(source, text.replace("11:01:00", "11:01:01"));
+  const issue = await openBoard();
+  assert.equal(issue.source, join(".dev-diary", "2026", "09", name));
+  assert.equal(issue.reason, "format");
+  assert.deepEqual(readProjectWorklog(project), [previous]);
+  writeFileSync(source, text);
+  assert.equal(await openBoard(), undefined);
+  assert.equal(existsSync(source), false);
+  const expected = [previous, { id, day: "2026-09-06", text }];
+  assert.deepEqual(readProjectWorklog(project), expected);
+
+  // Recreate the files left by a stop after SQLite commit but before cleanup.
+  mkdirSync(month, { recursive: true });
+  writeFileSync(source, text);
+  const backups = join(journal, "markdown-backup");
+  mkdirSync(backups, { recursive: true });
+  writeFileSync(join(backups, worklogHash(text) + ".md"), text);
+  writeFileSync(join(backups, name), text);
+  const retry = migrateWorklog(project);
+  assert.equal(retry.complete, true);
+  assert.equal(retry.months[0]?.month, "2026-09");
+  assert.equal(retry.months[0]?.added, 0);
+  assert.equal(existsSync(source), false);
+  assert.equal(existsSync(backups), false);
+  assert.deepEqual(readProjectWorklog(project), expected);
+
+  mkdirSync(month, { recursive: true });
+  writeFileSync(source, text.replace("Пример", "Конфликт"));
+  assert.equal((await openBoard()).reason, "conflict");
+  assert.equal(readFileSync(source, "utf8"), text.replace("Пример", "Конфликт"));
+  assert.deepEqual(readProjectWorklog(project), expected);
+});
+
+test("named sessions reject invalid filenames and headers before importing any turns", t => {
+  const project = fixture(t);
+  const month = join(project, ".dev-diary", "2026", "11");
+  mkdirSync(month, { recursive: true });
+  for (const [day, time, header, reason] of [
+    ["2026-11-31", "194800", oldSessionHeader, "filename"],
+    ["2026-11-12", "194860", oldSessionHeader, "filename"],
+    ["2026-11-12", "19480a", oldSessionHeader, "filename"],
+    ["2026-11-12", "194800", oldSessionHeader.replace("Codex", "Other"), "format"],
+    ["2026-11-13", "194800", oldSessionHeader, "format"],
+    ["2026-11-12", "194801", oldSessionHeader, "format"],
+  ] as const) {
+    const name = day + "--" + time + "--sample-session.md";
+    const source = join(month, name);
+    const contents = header + oldSessionTurn("a".repeat(16), "Rejected");
+    writeFileSync(source, contents);
+    const result = migrateWorklog(project);
+    assert.equal(result.issues[0]?.source, join(".dev-diary", "2026", "11", name));
+    assert.equal(result.issues[0]?.reason, reason, name);
+    assert.equal(readFileSync(source, "utf8"), contents);
+    assert.deepEqual(readProjectWorklog(project), []);
+    unlinkSync(source);
+  }
+});
 
 test("session-named backups import missing turns and verify existing turns without duplicates", t => {
   const project = fixture(t);

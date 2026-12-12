@@ -13,10 +13,13 @@ import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { changeTask, createTask } from "../src/cli/tasks.ts";
-import { reviewsAcceptanceRepair, TaskboardError, taskAgentSettings, taskIdPattern, taskReviewMode, taskReviewModeVersion, threadAgentProvider, kimiSessionPattern, usesIndependentReviewer } from "../src/cli/model.ts";
+import {
+  kimiSessionPattern, reviewsAcceptanceRepair, TaskboardError, taskAgentSettings, taskIdPattern, taskReviewMode,
+  taskReviewModeVersion, threadAgentProvider, usesIndependentReviewer,
+} from "../src/cli/model.ts";
 import { universalSessionHistory } from "../src/desktop/universal-session.ts";
 import type { RunActivity, Task } from "../src/cli/model.ts";
-import { missingCodexThread, preflightTimeoutCode, writeProbeTimeoutCode } from "../src/desktop/codex-run.ts";
+import { missingCodexThread, preflightTimeoutCode, writeProbeTimeoutCode, type ExecutorTask } from "../src/desktop/codex-run.ts";
 import { CodexRpcRejection, dailyBudgetInterruption, DesktopRestartInterruption, ProjectClosed } from "../src/desktop/codex-rpc.ts";
 import { createAgentSlots, parseAgentLimits } from "../src/desktop/agent-limits.ts";
 import type { DeferredExecutor } from "../src/desktop/board-runtime.ts";
@@ -29,7 +32,7 @@ import { initializeBoard, onBoard, readBoardSettings } from "../src/cli/storage.
 import { launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
 import { pendingReviewApprovals } from "../src/desktop/automation-delivery.ts";
 import { routingRetryDelayMs } from "../src/desktop/codex-routing-retry.ts";
-import { confirmExecutorTurn, queuedRequestMissing, rolloutStamp } from "../src/desktop/codex-queued-turn.ts";
+import { confirmExecutorTurn, confirmResumedExecutorTurn, queuedRequestMissing, rolloutStamp } from "../src/desktop/codex-queued-turn.ts";
 import { boardActions } from "../src/desktop/board-actions.ts";
 
 const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), "utf8");
@@ -153,6 +156,7 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
     writerBusy: false,
     rollout: undefined as { path: string; stamp: string } | undefined,
     request: undefined as Parameters<typeof confirmExecutorTurn>[0] | undefined,
+    resumedRequest: undefined as Parameters<typeof confirmExecutorTurn>[0] | undefined,
   };
   const startupFailures: Array<Error & { afterLink?: boolean }> = [];
   type Completion = { reason: string; disconnected?: boolean; interrupted?: boolean; unconfirmed?: boolean } | undefined;
@@ -401,7 +405,7 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
       if (args[0] === "return-to-draft") Object.assign(task, changeTask(task, "return-to-draft", input));
       return { ok: true, data: structuredClone(task) };
     },
-    startCodexRun: async (_client: unknown, _project: string, _cwd: string, snapshot: { codexThreadId?: string; fullAccess?: boolean },
+    startCodexRun: async (_client: unknown, _project: string, _cwd: string, snapshot: ExecutorTask,
       onActivity: (item: RunActivity) => void, _usage: unknown, signal: AbortSignal,
       beforeTurn?: (threadId: string) => Promise<void | (typeof preparedTurns)[number]>,
       _desktopProfile?: string, _recoveringThreadId?: string, requireSavedThread?: boolean) => {
@@ -418,6 +422,9 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
         throw new CodexRpcRejection("no rollout found for thread id " + snapshot.codexThreadId);
       }
       const threadId = outcome === "missing" || outcome === "missing-rollout" ? nextThread : snapshot.codexThreadId ?? nextThread;
+      if ((snapshot.confirmLatestTurn || snapshot.confirmQueuedTurn) && recovery.resumedRequest) {
+        await confirmResumedExecutorTurn(recovery.resumedRequest, threadId, "idle", snapshot.confirmQueuedTurn);
+      }
       const pending = await beforeTurn?.(threadId);
       if (pending) preparedTurns.push(pending);
       if (failure) throw failure;
@@ -1797,7 +1804,9 @@ test("the dispatcher reports a plan refusal after confirming terminal history", 
 });
 
 test("the dispatcher rechecks legacy plan refusals with paged terminal history", async t => {
-  for (const scenario of ["terminal", "unknown", "newer active", "foreign client", "steer only", "unrelated diagnosis"]) {
+  for (const scenario of [
+    "terminal", "unknown", "newer active", "newer interrupted", "foreign client", "steer only", "unrelated diagnosis",
+  ]) {
     await t.test(scenario, async () => {
       const f = fixture("started", undefined, true);
       const project = "project";
@@ -1826,8 +1835,18 @@ test("the dispatcher rechecks legacy plan refusals with paged terminal history",
         if (method === "thread/read") return { thread: { id: previousThread } } as T;
         assert.equal(method, "thread/turns/list");
         if (!params.cursor) {
-          const newer = { id: "newer", status: scenario === "newer active" ? "inProgress" : "completed",
-            completedAt: scenario === "newer active" ? null : 3, items: [] };
+          let status = "completed";
+          if (scenario === "newer active") {
+            status = "inProgress";
+          } else if (scenario === "newer interrupted") {
+            status = "interrupted";
+          }
+          const newer = {
+            id: "newer",
+            status,
+            completedAt: status === "completed" ? 3 : null,
+            items: [],
+          };
           return { data: [newer], nextCursor: "older" } as T;
         }
         assert.equal(params.cursor, "older");
@@ -1838,7 +1857,13 @@ test("the dispatcher rechecks legacy plan refusals with paged terminal history",
       reopened.runtime.scheduleAgentWork();
       await new Promise(resolve => setImmediate(resolve));
 
-      const expectedReads = scenario === "unrelated diagnosis" ? 0 : scenario === "newer active" ? 2 : 3;
+      const newerUnconfirmed = scenario === "newer active" || scenario === "newer interrupted";
+      let expectedReads = 3;
+      if (scenario === "unrelated diagnosis") {
+        expectedReads = 0;
+      } else if (newerUnconfirmed) {
+        expectedReads = 2;
+      }
       assert.equal(requests.length, expectedReads);
       assert.equal(reopened.sentTurns.length, scenario === "terminal" ? 1 : 0);
       assert.equal(reopened.calls.filter(call => call.args[0] === "start").length, scenario === "terminal" ? 1 : 0);
@@ -1854,7 +1879,74 @@ test("the dispatcher rechecks legacy plan refusals with paged terminal history",
         assert.equal(entries[0].kind, "queue");
         assert.equal(entries[0].turnRequest?.clientId, "original-client");
         assert.equal(turnRecoveryDue(entries[0], Date.now()), false);
+        if (newerUnconfirmed) {
+          assert.equal(entries[0].turnRecovery?.reason, "Codex has not confirmed the completion of a newer turn in the chat.");
+        }
       }
+    });
+  }
+});
+
+test("the dispatcher keeps the original plan recovery request when resumed history is unconfirmed", async t => {
+  for (const status of ["inProgress", "interrupted", "completed"]) {
+    await t.test(status, async () => {
+      const f = fixture("started", undefined, true);
+      const project = "project";
+      const saved = {
+        id: "saved-turn",
+        status: "completed",
+        completedAt: 1,
+        items: [{ type: "userMessage", clientId: "saved-client" }],
+      };
+      const reference = { threadId: previousThread, clientId: "saved-client", turnId: saved.id };
+      const latest = { id: "latest", status: "completed", completedAt: 3, items: [] };
+      const intervening = { id: "intervening", status, completedAt: status === "completed" ? 2 : null, items: [] };
+      f.task.status = "in_progress";
+      f.openBoard();
+      f.slots.defer(project, f.task.id, { revision: f.task.revision, restart: { threadId: previousThread, cwd: "worktree" } });
+      runtimeTransaction(f.location(project), entries => {
+        const checkpoint = entries.find(entry => entry.kind === "queue")!;
+        checkpoint.turnRequest = reference;
+        checkpoint.turnDispatched = true;
+        checkpoint.recoveryPlan = {};
+      });
+      f.recovery.request = async <T>(method: string) => {
+        if (method === "thread/read") {
+          return { thread: { id: previousThread } } as T;
+        }
+        assert.equal(method, "thread/turns/list");
+        return { data: [saved] } as T;
+      };
+      const cursors: (string | undefined)[] = [];
+      f.recovery.resumedRequest = async <T>(method: string, params: { threadId?: string; cursor?: string }) => {
+        assert.equal(method, "thread/turns/list");
+        assert.equal(params.threadId, previousThread);
+        cursors.push(params.cursor);
+        if (!params.cursor) {
+          return { data: [latest], nextCursor: "older" } as T;
+        }
+        assert.equal(params.cursor, "older");
+        return { data: [intervening, saved] } as T;
+      };
+      const pending = () => f.slots.entries(project).find(entry => entry.kind === "queue");
+      f.runtime.scheduleAgentWork();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(f.recovery.reads, 1);
+      if (status === "completed") {
+        assert.deepEqual(f.sentTurns, [previousThread]);
+        assert.equal(f.preparedTurns[0]?.recover, false);
+        assert.notEqual(f.preparedTurns[0]?.clientId, reference.clientId);
+        f.task.status = "review";
+        f.completion.resolve(undefined);
+        await waitFor(() => f.slots.entries(project).every(entry => entry.kind !== "slot"), "launch slot released");
+      } else {
+        assert.deepEqual(f.sentTurns, []);
+        assert.deepEqual(f.preparedTurns, []);
+        assert.deepEqual(pending()?.turnRequest, reference);
+        assert.equal(pending()?.turnDispatched, true);
+        assert.equal(pending()?.turnRecovery?.reason, "Codex has not confirmed the completion of a newer turn in the chat.");
+      }
+      assert.deepEqual(cursors, [undefined, "older"]);
     });
   }
 });
@@ -2612,29 +2704,43 @@ test("the manager can replace a busy chat after its last turn ends", async () =>
 });
 
 test("retrying a missing executor chat records the previous chat ID and keeps the worktree", async () => {
-  const f = fixture("missing");
+  const f = fixture("missing", undefined, true);
   f.task.status = "blocked";
   f.task.blocked = { reason: "no rollout found for thread id " + previousThread, condition: "Resume the task.", retryExecutor: true };
   const revision = f.task.revision;
-  const limits = { executor: 1 };
-  f.savedSettings.set("project", { taskLimits: limits });
-  const occupied = f.slots.acquire("project", "executor", limits)!;
-  const requestNewChat = () => f.runtime.launchTask("project", f.task.id, undefined, "manager", revision);
-  try {
-    const rejected = await requestNewChat();
+  const limits = { executor: 1, reviewer: 1 };
+  f.openBoard({ taskLimits: limits });
+  f.setSlotLimits(limits);
+  const checkRejectedStart = async () => {
+    const entries = structuredClone(f.slots.entries("project"));
+    const stale = await f.runtime.launchManagerTask("project", f.task.id, revision - 1, true);
+    assert.equal(stale.error.code, "REVISION_CONFLICT");
+    const rejected = await f.runtime.launchManagerTask("project", f.task.id, revision, true);
     assert.equal(rejected.error.code, "INVALID_INPUT");
     assert.ok(rejected.error.message.includes(`task_start(${JSON.stringify({ id: f.task.id, revision })})`));
+    assert.deepEqual(f.slots.entries("project"), entries);
+    assert.equal(f.task.revision, revision);
+    assert.equal(f.task.status, "blocked");
+    assert.equal(f.task.git?.worktree, "worktree");
+    assert.equal(f.task.codexThreadId, previousThread);
+    assert.equal(f.launched.length, 0);
+  };
+  const occupied = f.slots.acquire("project", "executor", limits)!;
+  try {
+    await checkRejectedStart();
     assert.equal((await f.runtime.launchTask("project", f.task.id, undefined, false, revision)).error.code, "EXECUTOR_LIMIT");
   } finally {
     occupied();
   }
-  assert.equal((await requestNewChat()).error.code, "INVALID_INPUT");
+  await checkRejectedStart();
   assert.equal((await f.runtime.launchTask("project", f.task.id, undefined, false, revision - 1)).error.code, "REVISION_CONFLICT");
   assert.equal(f.task.status, "blocked");
   assert.equal(f.launched.length, 0);
-  const result = await f.runtime.launchTask("project", f.task.id, undefined, false, revision);
+  const result = await f.runtime.launchManagerTask("project", f.task.id, revision);
   assert.equal(result.ok, true);
   assert.equal(result.data.status, "in_progress");
+  assert.equal(result.data.queued, true);
+  await waitFor(() => f.sentTurns.length > 0, "the manager retry dispatched a turn");
   assert.equal(f.launched[0].codexThreadId, previousThread);
   assert.equal(f.launched[0].git.worktree, "worktree");
   assert.equal(f.task.codexThreadId, nextThread);
@@ -2642,8 +2748,12 @@ test("retrying a missing executor chat records the previous chat ID and keeps th
   assert.doesNotMatch(f.task.history.at(-1)?.text ?? "", /codex:\/\//);
   f.task.status = "review";
   f.completion.resolve(undefined);
+  await waitFor(() => f.runtime.projectOperations.size === 0, "the retry released the slot");
+  f.runtime.scheduleAgentWork();
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(f.runtime.projectOperations.size, 0);
+  assert.equal(f.launched.length, 1);
+  assert.deepEqual(f.sentTurns, [nextThread]);
+  assert.ok(f.slots.entries("project").every(entry => entry.kind !== "queue" && entry.kind !== "slot"));
 });
 
 test("new-chat continuation requires an explicit confirmation and a matching blocked task", async () => {
