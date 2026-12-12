@@ -2612,29 +2612,43 @@ test("the manager can replace a busy chat after its last turn ends", async () =>
 });
 
 test("retrying a missing executor chat records the previous chat ID and keeps the worktree", async () => {
-  const f = fixture("missing");
+  const f = fixture("missing", undefined, true);
   f.task.status = "blocked";
   f.task.blocked = { reason: "no rollout found for thread id " + previousThread, condition: "Resume the task.", retryExecutor: true };
   const revision = f.task.revision;
-  const limits = { executor: 1 };
-  f.savedSettings.set("project", { taskLimits: limits });
-  const occupied = f.slots.acquire("project", "executor", limits)!;
-  const requestNewChat = () => f.runtime.launchTask("project", f.task.id, undefined, "manager", revision);
-  try {
-    const rejected = await requestNewChat();
+  const limits = { executor: 1, reviewer: 1 };
+  f.openBoard({ taskLimits: limits });
+  f.setSlotLimits(limits);
+  const checkRejectedStart = async () => {
+    const entries = structuredClone(f.slots.entries("project"));
+    const stale = await f.runtime.launchManagerTask("project", f.task.id, revision - 1, true);
+    assert.equal(stale.error.code, "REVISION_CONFLICT");
+    const rejected = await f.runtime.launchManagerTask("project", f.task.id, revision, true);
     assert.equal(rejected.error.code, "INVALID_INPUT");
     assert.ok(rejected.error.message.includes(`task_start(${JSON.stringify({ id: f.task.id, revision })})`));
+    assert.deepEqual(f.slots.entries("project"), entries);
+    assert.equal(f.task.revision, revision);
+    assert.equal(f.task.status, "blocked");
+    assert.equal(f.task.git?.worktree, "worktree");
+    assert.equal(f.task.codexThreadId, previousThread);
+    assert.equal(f.launched.length, 0);
+  };
+  const occupied = f.slots.acquire("project", "executor", limits)!;
+  try {
+    await checkRejectedStart();
     assert.equal((await f.runtime.launchTask("project", f.task.id, undefined, false, revision)).error.code, "EXECUTOR_LIMIT");
   } finally {
     occupied();
   }
-  assert.equal((await requestNewChat()).error.code, "INVALID_INPUT");
+  await checkRejectedStart();
   assert.equal((await f.runtime.launchTask("project", f.task.id, undefined, false, revision - 1)).error.code, "REVISION_CONFLICT");
   assert.equal(f.task.status, "blocked");
   assert.equal(f.launched.length, 0);
-  const result = await f.runtime.launchTask("project", f.task.id, undefined, false, revision);
+  const result = await f.runtime.launchManagerTask("project", f.task.id, revision);
   assert.equal(result.ok, true);
   assert.equal(result.data.status, "in_progress");
+  assert.equal(result.data.queued, true);
+  await waitFor(() => f.sentTurns.length > 0, "the manager retry dispatched a turn");
   assert.equal(f.launched[0].codexThreadId, previousThread);
   assert.equal(f.launched[0].git.worktree, "worktree");
   assert.equal(f.task.codexThreadId, nextThread);
@@ -2642,8 +2656,12 @@ test("retrying a missing executor chat records the previous chat ID and keeps th
   assert.doesNotMatch(f.task.history.at(-1)?.text ?? "", /codex:\/\//);
   f.task.status = "review";
   f.completion.resolve(undefined);
+  await waitFor(() => f.runtime.projectOperations.size === 0, "the retry released the slot");
+  f.runtime.scheduleAgentWork();
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(f.runtime.projectOperations.size, 0);
+  assert.equal(f.launched.length, 1);
+  assert.deepEqual(f.sentTurns, [nextThread]);
+  assert.ok(f.slots.entries("project").every(entry => entry.kind !== "queue" && entry.kind !== "slot"));
 });
 
 test("new-chat continuation requires an explicit confirmation and a matching blocked task", async () => {
