@@ -511,6 +511,16 @@ function frame(state: ProjectTab) {
     ? readyReviews(watch).filter(task => !Object.hasOwn(reviewingTasks, task.id) &&
       (reviewTaskPaused(watch.board.project, task, watch.board.settings) || reviewCapacity === 0)).map(task => task.id)
     : [];
+  let goalLimitLabel: string | undefined;
+  if (quotaWait) {
+    goalLimitLabel = "ui.waiting_for_provider_quota";
+  } else if (commonBudget?.reason) {
+    goalLimitLabel = "limits.common." + commonBudget.reason;
+  } else if (dailyBudget?.reason === "exhausted") {
+    goalLimitLabel = "limits.board.exhausted";
+  } else if (state.board && quotaPlanPaused(state.board.settings)) {
+    goalLimitLabel = "limits.pacing." + (quotaPlanFor(state.board.settings)?.reason ?? "waiting");
+  }
   const effectiveQuotaProvider = state.board ? taskQuotaProvider({}, state.board.settings) : "Codex";
   return {
     restoring: windowStates.get(state.window.webContents.id)?.restoring ?? false,
@@ -545,6 +555,7 @@ function frame(state: ProjectTab) {
     managerWork: work?.managerRun ?? (sharedGoal ? { ...sharedGoal, live: undefined } : undefined) ??
       (background ? { ...background, live: undefined } : null),
     quotaWait,
+    goalLimitLabel,
     effectiveQuotaProvider,
     quotaPlan: state.board ? quotaPlanFor(state.board.settings, effectiveQuotaProvider) : undefined,
     kimiQuotaPlan: quotaPlanFor(state.board?.settings, "Kimi"),
@@ -4299,6 +4310,8 @@ ipcMain.handle("board:history", async (event, project?: string, cursor: unknown 
     return { ok: true, data: { turns: [], nextCursor: null, ...data,
       goal: saved?.goal !== undefined ? saved.goal : (data && "goal" in data ? data.goal : undefined),
       model: data?.model ?? board.settings.manager?.model, goalId: saved?.goalId ?? saved?.id,
+      goalDeferred: saved?.goal?.status === "active" && Boolean(saved.budgetDeferred ||
+        (saved.interruptedTurnId && board.settings.autoMode)),
       goalLogAvailable, goalRunning, goalResuming: Boolean(resume),
       goalResumeWaiting: resume?.waiting ?? false, goalRecoveryWaiting: Boolean(subscriptions.get(project)?.goalRecovery) } };
   } catch (error) {
@@ -4474,7 +4487,7 @@ async function resumeBoardGoal(sender: Electron.WebContents, board: Board, objec
           const error = result.data && "error" in result.data && result.data.error;
           return error ? reject("BOARD_GOAL_FAILED", error) : { ok: true, data: null } as const;
         }
-        if (automatic === "interrupted" && result.error.code === "AUTO_MODE_DISABLED") {
+        if (automatic && result.error.code === "AUTO_MODE_DISABLED") {
           return { ok: true, data: null } as const;
         }
         if (pending.started || !["BOARD_REQUEST_IN_PROGRESS", "BOARD_BUSY", "BOARD_CODEX_BUDGET"].includes(result.error.code)) {
@@ -5994,16 +6007,18 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           current.goal?.status !== resume.saved.goal?.status) {
         return cliFailure("INVALID_INPUT", t("ui.there_is_no_saved_goal_67c98597"));
       }
-      if (resume.automatic === "interrupted") {
+      if (resume.automatic) {
         const settings = readBoardSettings(runtimeLocation(board.project));
-        if (!settings.autoMode || settings.autoQueue?.paused ||
-            iterativeEnabled(settings, readIterativeGoal(board.project, current.goalId ?? current.id))) {
+        if ((resume.automatic === "interrupted" && !settings.autoMode) || isManual(settings) ||
+            quotaWait || quotaPlanPaused(settings) || boardBudgetFailure(project, settings) ||
+            (settings.autoMode && (settings.autoQueue?.paused ||
+              iterativeEnabled(settings, readIterativeGoal(board.project, current.goalId ?? current.id))))) {
           return cliFailure("AUTO_MODE_DISABLED", "Automatic goal recovery is disabled.");
         }
       }
       // Local preparation can still fail without contacting the provider. Consume the
       // interruption only when dispatching, so an ambiguous launch cannot be replayed.
-      writeJson(binding, { ...current, interruptedTurnId: undefined, resumeRunId: runId });
+      writeJson(binding, { ...current, budgetDeferred: undefined, interruptedTurnId: undefined, resumeRunId: runId });
       const watch = subscriptions.get(project);
       if (watch && current.interruptedTurnId) {
         watch.dispatchedGoalInterruption = current.interruptedTurnId;
@@ -6283,7 +6298,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         finishGoalTurn: goal && !iteration
           ? () => {
             if (finishConfiguredTurn || Boolean(goalId && readIterativeGoal(project, goalId).enabled)) return true;
-            if (!quotaPlanPaused(subscriptions.get(project)?.board.settings ?? board.settings) &&
+            if (!quotaWait && !quotaPlanPaused(subscriptions.get(project)?.board.settings ?? board.settings) &&
                 !boardBudgetFailure(project)) return false;
             const saved = readBoardThread(binding);
             if (saved?.goal?.status === "active") writeJson(binding, { ...saved, budgetDeferred: true });
@@ -6425,10 +6440,6 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           }
         } : undefined,
         onTurnEnded: () => {
-          if (goal) {
-            const saved = readBoardThread(binding);
-            if (saved?.budgetDeferred) writeJson(binding, { ...saved, budgetDeferred: undefined, interruptedTurnId: undefined });
-          }
           endReview();
           saveHistory();
         },
@@ -6711,7 +6722,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     // The RPC rejects with this type before the quota listener can abort the
     // connection. An abort alone leaves the outcome of the resume uncertain.
     const resumeRejectedForQuota = goal === "resume" && !goalSet && error instanceof CodexQuotaExceeded;
-    if (resumeRejectedForQuota && resume?.started && resume.saved.interruptedTurnId) {
+    if (resumeRejectedForQuota && resume?.started && (quotaWait || signal.reason === quotaInterruption || resume.saved.interruptedTurnId)) {
       const binding = boardThreadPath(project);
       const saved = readBoardThread(binding);
       if (binding === resume.binding && saved && saved.id === resume.saved.id &&
@@ -6719,7 +6730,12 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           saved.goal?.status === "active" && saved.goal.objective === resume.saved.goal?.objective &&
           saved.resumeRunId === runId && !saved.interruptedTurnId) {
         // The shared writer stays held until finally releases it.
-        writeJson(binding, { ...saved, interruptedTurnId: resume.saved.interruptedTurnId, resumeRunId: resume.saved.resumeRunId });
+        writeJson(binding, {
+          ...saved,
+          budgetDeferred: resume.saved.interruptedTurnId ? undefined : true,
+          interruptedTurnId: resume.saved.interruptedTurnId,
+          resumeRunId: resume.saved.resumeRunId,
+        });
       }
     }
     if (queued?.recoveryWait && signal.aborted && (restart || projectClosing(project))) {
@@ -6733,10 +6749,12 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       restart.failures.push("Could not save the manager message for reconciliation in " + project + ".");
     }
     if (signal.reason === switchMode) return { ok: true as const, data: { answer: "", changes } };
-    if (goal && !iteration && signal.reason === dailyBudgetInterruption) {
+    if (goal && !iteration && goalSet && interruptedForLimit(signal)) {
       const binding = boardThreadPath(project);
       const saved = readBoardThread(binding);
-      if (saved?.goal?.status === "active") writeJson(binding, { ...saved, budgetDeferred: true });
+      if (saved?.goal?.status === "active" && saved.id === threadId && (saved.goalId ?? saved.id) === goalId) {
+        writeJson(binding, { ...saved, budgetDeferred: true });
+      }
     }
     if (signal.reason === dailyBudgetInterruption) {
       if (lane === "chat" && providerTurn && queued && historyMessage && !ownerStopped) {
@@ -9714,14 +9732,18 @@ function updateQuota(wait: QuotaWait | undefined) {
   if (!wait) scheduleAgentWork();
 }
 
+let quotaRejectionRevision = 0;
 watchCodexQuotaExceeded(() => {
-  if (quotaWait || codexAuthMode(app.getPath("userData")) === "api") return;
+  if (codexAuthMode(app.getPath("userData")) === "api") return;
+  quotaRejectionRevision++;
   readProviderLimits.invalidate();
-  updateQuota({});
+  if (!quotaWait) updateQuota({});
 });
 
 function refreshQuota() {
+  const revision = quotaRejectionRevision;
   quotaRefresh ??= readProviderLimits().then(limits => {
+    if (revision !== quotaRejectionRevision) return limits;
     latestProviderLimits = limits;
     const api = codexAuthMode(app.getPath("userData")) === "api";
     const codex = limits.find(limit => limit.provider === "Codex");

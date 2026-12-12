@@ -2551,6 +2551,7 @@ function draftComposer() {
   let goalResuming = false;
   let goalResumeWaiting = false;
   let goalRecoveryWaiting = false;
+  let goalDeferred = false;
   let resumeRequest;
   let clearingGoal = false;
   let goalRevision = 0;
@@ -2609,9 +2610,12 @@ function draftComposer() {
     const settings = frame.board?.settings;
     const automatic = settings?.autoMode && frame.goalIteration?.enabled && frame.iterativeGoalId === goalScope;
     const waitingForWork = automatic && currentGoal.status === "active" && !goalRunning;
-    const waitingToResume = currentGoal.status === "active" && !goalRunning && !waitingForWork;
+    const deferred = currentGoal.status === "active" && !goalRunning && (goalDeferred || waitingForWork);
+    const limitLabel = deferred && frame.goalLimitLabel;
+    const waitingToResume = currentGoal.status === "active" && !goalRunning && !deferred;
     const checkingInterruption = waitingToResume && settings?.autoMode && goalRecoveryWaiting && !goalResuming;
-    bindLocalized(goalStatus, "textContent", () => waitingForWork ? t("autoMode.waitingForWork") :
+    bindLocalized(goalStatus, "textContent", () => limitLabel ? t(limitLabel) :
+      deferred ? t("autoMode.waitingForWork") :
       checkingInterruption ? t("ui.waiting_for_goal_interruption") : waitingToResume ? t("ui.goal_awaiting_continuation_27d0b1c3") :
       t(...(goalLabels[currentGoal.status] ?? ["ui.goal_1730d64f"])));
     goalPanel.dataset.status = waitingToResume ? "idle" : currentGoal.status;
@@ -2645,6 +2649,8 @@ function draftComposer() {
       resumeRequest = undefined;
     }
     if (metadata.goalResumeWaiting !== undefined) goalResumeWaiting = metadata.goalResumeWaiting;
+    if (metadata.goalDeferred !== undefined) goalDeferred = metadata.goalDeferred;
+    else if (running || (goal !== undefined && goal?.status !== "active")) goalDeferred = false;
     if (metadata.goalRecoveryWaiting !== undefined) goalRecoveryWaiting = metadata.goalRecoveryWaiting;
     if (resuming === true) goalError.textContent = "";
     if (metadata.goalResumeError) goalError.textContent = metadata.goalResumeError;
