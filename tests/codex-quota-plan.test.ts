@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { planCodexQuota } from "../src/desktop/codex-quota-plan.ts";
+import { legacyQuotaResetTime, planAccountQuota, planCodexQuota } from "../src/desktop/codex-quota-plan.ts";
 import type { ProviderLimits } from "../src/desktop/provider-limits.ts";
 
 const hour = 3_600_000;
@@ -145,4 +145,57 @@ test("a separate model's weekly limit does not replace the account quota", () =>
   const plan = planCodexQuota(snapshot, undefined, enabledAt);
   assert.equal(plan?.day.openingBalance, 32);
   assert.equal(plan?.view.reason, undefined);
+});
+
+test("moving the reset past the opening observation keeps spend until the new boundary", () => {
+  const opened = planCodexQuota(sample(60), undefined, enabledAt)!;
+  const now = enabledAt + 5 * hour;
+  const moved = planCodexQuota(sample(50, now), opened.day, now, "13:00")!;
+  assert.equal(moved.day.openingBalance, 60);
+  assert.equal(moved.view.remaining, opened.day.allowance - 10);
+  const restart = planCodexQuota(sample(51, now), moved.day, now, "13:00")!;
+  assert.deepEqual(restart, moved);
+  const end = new Date(now).setHours(37, 0, 0, 0);
+  assert.equal(restart.view.nextAt, end);
+  assert.equal(planCodexQuota(sample(49, end), moved.day, end, "13:00")!.day.openingBalance, 49);
+});
+
+test("legacy schedules merge once per account without resetting or adding duplicate spend", () => {
+  const now = enabledAt + 5 * hour;
+  const initial = { ...planCodexQuota(sample(100), undefined, enabledAt)!.day, allowance: 14, lowestBalance: 90 };
+  const later = planCodexQuota(sample(90, now), undefined, now, "10:00")!.day;
+  const accounts = { "account/10:00": later, "account/09:00": initial, "account2/10:00": later };
+  const time = legacyQuotaResetTime([accounts], now);
+  assert.equal(time, "10:00");
+  const schedule = { time, changedAt: now };
+  const migrated = planAccountQuota(sample(90, now), accounts, now, schedule)!;
+  assert.equal(migrated.view.remaining, 4);
+  assert.equal(migrated.view.allowance, 14);
+  assert.deepEqual(Object.keys(migrated.accounts).sort(), ["account", "account2/10:00"]);
+  assert.equal(migrated.accounts["account2/10:00"], later);
+  const reload = JSON.parse(JSON.stringify(migrated.accounts));
+  assert.deepEqual(planAccountQuota(sample(90, now), reload, now, schedule), migrated);
+  assert.equal(planAccountQuota(sample(90, now - minute), accounts, now, schedule), undefined);
+  const depleted = planAccountQuota(sample(86, now), reload, now, { time: "08:00", changedAt: now })!;
+  assert.equal(depleted.view.reason, "exhausted");
+  assert.equal(planAccountQuota(sample(90, now), depleted.accounts, now, schedule)?.view.remaining, 0);
+});
+
+test("a delayed refresh respects the edited boundary, including midnight and Kimi", () => {
+  const quota = (at: number, remaining: number): ProviderLimits => ({
+    provider: "Kimi", state: "ready", observedAt: at, resetObservationAccount: "kimi-managed",
+    windows: [{ name: "monthCode", durationMins: 43200, remaining, resetsAt: reset }],
+  });
+  const first = planCodexQuota(quota(enabledAt, 54), undefined, enabledAt)!;
+  const accounts = { "kimi-managed/09:00": first.day };
+  const schedule = { time: "00:00", changedAt: enabledAt + hour };
+  const midnight = new Date(enabledAt).setHours(24, 0, 0, 0);
+  const before = planAccountQuota(quota(midnight - 1, 52.76), accounts, midnight - 1, schedule)!;
+  assert.equal(before.accounts["kimi-managed"].openingBalance, 54);
+  assert.equal(before.view.nextAt, midnight);
+  assert.equal(planAccountQuota(quota(midnight - 1, 52), accounts, midnight, schedule), undefined);
+  const after = planAccountQuota(quota(midnight, 52), accounts, midnight, schedule)!;
+  assert.equal(after.accounts["kimi-managed"].openingBalance, 52);
+  const later = { time: "10:00", changedAt: enabledAt + hour };
+  assert.equal(planAccountQuota(quota(nextMorning, 51), accounts, nextMorning, later)?.accounts["kimi-managed"].openingBalance, 54);
 });

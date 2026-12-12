@@ -33,8 +33,10 @@ const boards = [
   history: "Saved work for " + board.name,
   thread: randomUUID(),
   goalId: randomUUID(),
+  turn: randomUUID(),
 }));
 const resumes = new Map();
+const confirmedBudgetTurns = new Set();
 let startupError;
 process.on("unhandledRejection", error => { startupError = error; });
 
@@ -49,22 +51,28 @@ function cli(project, ...args) {
 }
 
 function prepareBoard(board) {
-  const { project, name, objective, goalId, thread, tokens, resetTime, history } = board;
+  const { project, name, objective, goalId, thread, turn, tokens, resetTime, history } = board;
+  const runId = randomUUID();
   mkdirSync(project);
   cli(project, "init", { git: true });
-  cli(project, "settings", { name, autoMode: false, codexDailyTokens: 1_000, codexDailyResetTime: resetTime });
+  cli(project, "settings", { name, autoMode: true, codexDailyTokens: 1_000, codexDailyResetTime: resetTime });
   writeFileSync(managerGoalBinding(project), JSON.stringify({
     provider: "codex", id: thread, history: "local", goalId,
-    goal: { objective, status: "active" }, budgetDeferred: true,
+    goal: { objective, status: "active" }, budgetDeferred: true, resumeRunId: runId,
+    budgetCompletedTurnId: board === boards[0] ? turn : undefined,
   }));
-  saveManagerHistory(project, previous, randomUUID(), {
+  saveManagerHistory(project, previous, runId, {
     lane: "work", goalId,
-    items: [{ id: randomUUID(), type: "agentMessage", title: "", text: history, status: "completed", phase: "final_answer" }],
+    provider: { threadId: thread, turnId: turn, clientId: randomUUID() },
+    items: [{
+      id: randomUUID(), threadId: thread, providerTurnId: turn, type: "agentMessage",
+      title: "", text: history, status: "completed", phase: "final_answer",
+    }],
   });
   assert.ok(recordCodexDailyUsage(project, "manager", {
     id: randomUUID(), sequence: 1,
     records: [{
-      ...emptyTokenCounts(), threadId: thread, turnId: randomUUID(), model: "fixture",
+      ...emptyTokenCounts(), threadId: thread, turnId: turn, model: "fixture",
       incomplete: false, completedAt: previous, dailyTokens: tokens, dailyTokensExcludeCache: true,
     }],
   }));
@@ -101,7 +109,8 @@ function loadDesktop(unrelatedThread) {
   // Use the real renderer and scheduler, with no calls to the provider.
   for (const [before, after] of [
     ["readTaskRunHistory, replyToBoard, replyToTask", "readTaskRunHistory, replyToTask"],
-    ['readCodexLimits(app.getPath("userData"))', 'Promise.resolve({ provider: "Codex", state: "unknown", windows: [] })'],
+    ["readLastTaskTurn,", ""],
+    ['readCodexProviderLimits()', 'Promise.resolve({ provider: "Codex", state: "unknown", windows: [] })'],
     ['applicationUpdates.check(true)', 'Promise.resolve()'],
     ['const client = await configuredCodex(profile);\n  if (!client) return false;\n  return await withAccountServer(client, rpc => discoverBudgetBoards',
       'return await globalThis.budgetDiscoveryFixture(rpc => discoverBudgetBoards'],
@@ -127,7 +136,14 @@ function loadDesktop(unrelatedThread) {
     session.onTurnEnded();
     return { text: "Resumed " + board.name, model: "fixture" };
   };
-  source = "const replyToBoard = (...args) => globalThis.resumeFixture(...args);\n" + source
+  globalThis.budgetTurnFixture = async (_profile, project, thread) => {
+    const board = boards.find(item => item.project === project);
+    if (board?.thread !== thread) return;
+    confirmedBudgetTurns.add(project);
+    return { id: board.turn, status: "completed", completedAt: previous / 1000 };
+  };
+  source = "const replyToBoard = (...args) => globalThis.resumeFixture(...args);\n" +
+    "const readLastTaskTurn = (...args) => globalThis.budgetTurnFixture(...args);\n" + source
     .replaceAll("import.meta.url", JSON.stringify(sourceUrl.href))
     .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => {
       const dependency = path === "./cli.ts" ? pathToFileURL(cliProcess) : new URL(path, sourceUrl);
@@ -383,6 +399,7 @@ async function run() {
     assert.equal(saved.goalId, board.goalId);
     assert.deepEqual(saved.goal, { objective: board.objective, status: "active" });
     assert.equal(saved.budgetDeferred, undefined);
+    assert.equal(saved.budgetCompletedTurnId, undefined);
     const { turns } = readManagerHistory(board.project, null, "work");
     assert.equal(turns.flatMap(turn => turn.items).filter(item => item.text === board.history).length, 1);
     const journalAfter = readFileSync(board.journal);
@@ -395,6 +412,8 @@ async function run() {
   }
   await delay(1_250);
   assert.deepEqual(boards.map(board => resumes.get(board.project)), [1, 1]);
+  assert.deepEqual([...confirmedBudgetTurns], [second.project]);
+  console.log("PASS both completed goal turns resumed once: one from a saved receipt and one after exact provider confirmation");
   for (const hidden of windows) assert.equal(hidden.isVisible(), false);
   console.log("PASS once per board, including after manual pause; hidden throughout; Electron " + process.versions.electron);
 }

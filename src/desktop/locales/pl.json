@@ -1578,7 +1578,7 @@
   "limits.board.usage": "Dzisiejsze zużycie Codex dla tej tablicy",
   "limits.reset_button": "Wyzeruj",
   "limits.board.reset_label": "Wyzeruj dzisiejsze zużycie Codex dla tej tablicy",
-  "limits.board.reset_time": "Godzina zerowania dziennego budżetu (HH:MM, czas lokalny)",
+  "limits.quota.reset_time": "Codzienne odnawianie limitów Codex i Kimi dla wszystkich tablic (czas lokalny)",
   "limits.board.reset_time_invalid": "Wpisz czas lokalny od 00:00 do 23:59 w formacie HH:MM.",
   "task_chat.waiting_for_limit": "Oczekiwanie na odnowienie limitu",
   "limits.reset_codex": "Zresetuj limity Codex",

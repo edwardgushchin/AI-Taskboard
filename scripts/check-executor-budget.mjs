@@ -256,10 +256,11 @@ async function run() {
   replace("codexStatus, configuredCodex,", "codexStatus, configuredCodex as unusedConfiguredCodex,");
   replace('import { callCli, cliFailure } from "./cli.ts";',
     'import { callCli as realCallCli, cliFailure } from "./cli.ts";');
-  replace('readCodexLimits(app.getPath("userData"))', `Promise.resolve({
+  replace('cachedProviderLimits("Kimi", readKimiLimits)', 'cachedProviderLimits("Kimi", async () => undefined)');
+  replace('cachedProviderLimits("Codex", readCodexLimits)', `cachedProviderLimits("Codex", async () => ({
     provider: "Codex", state: "ready", observedAt: Date.now(), resetObservationAccount: "fixture-account",
     windows: [{ name: "Codex", durationMins: 10080, ...globalThis.budgetFixture.quota }],
-  })`);
+  }))`);
   replace("      contextIsolation: true, sandbox: true", "      offscreen: true, contextIsolation: true, sandbox: true");
   replace("    await tokenUsageQueue().enqueue(project, id, { ...report, role });",
     "    await globalThis.budgetFixture.stats.wait(report);\n    await tokenUsageQueue().enqueue(project, id, { ...report, role });");
@@ -580,28 +581,28 @@ async function run() {
   assert.equal((await frame()).quotaPlan.allowance, allowance);
   assert.equal((await frame()).quotaWait, undefined);
   const savedPlan = JSON.parse(readFileSync(join(profile, "codex-quota-plan.json"), "utf8"));
-  assert.equal(savedPlan.accounts["fixture-account/09:00"].openingBalance, 60);
-  assert.equal(savedPlan.accounts["fixture-account/09:00"].lowestBalance, 30);
+  assert.equal(savedPlan.accounts["fixture-account"].openingBalance, 60);
+  assert.equal(savedPlan.accounts["fixture-account"].lowestBalance, 30);
   await render(`taskboard.selectTab(${JSON.stringify(anotherProject)})`);
   await until("second tab shows the same pause", async () =>
     (await frame()).project === anotherProject && (await mode()).glyph === "codicon-debug-pause");
   cli(["settings"], { codexDailyResetTime: "23:45" }, anotherProject);
-  await until("the second board's countdown and admission use its configured reset", async () => {
+  assert.equal(await render("taskboard.quotaResetTime()"), "09:00");
+  assert.equal(await render("taskboard.quotaResetTime('24:00')"), false);
+  assert.equal(await render("taskboard.quotaResetTime('23:45')"), true);
+  const samePlan = async () => {
     const { quotaPlan } = await frame();
-    return quotaPlan?.remaining > 0 &&
-      quotaPlan.nextAt === dailyWindow(quotaPlan.observedAt, "23:45").resetsAt &&
-      (await mode()).animation === "agent-spin";
-  });
+    return quotaPlan?.reason === "exhausted" && quotaPlan.allowance === allowance &&
+      quotaPlan.nextAt === dailyWindow(quotaPlan.observedAt, "23:45").resetsAt;
+  };
+  await until("changing the application reset preserves the pause", samePlan);
   await render(`taskboard.selectTab(${JSON.stringify(project)})`);
-  await until("the first board retains its default reset and pause", async () => {
-    const current = await frame();
-    return current.project === project && current.quotaPlan?.reason === "exhausted" &&
-      current.quotaPlan.nextAt === dailyWindow(current.quotaPlan.observedAt).resetsAt;
-  });
+  await until("both boards share the new reset and pause", async () =>
+    (await frame()).project === project && await samePlan());
   assert.equal(await render("taskboard.setQuotaPlan('Codex', false)"), true);
   await until("disabling pacing resumes admission", async () => (await mode()).animation === "agent-spin");
   assert.equal(starts().length, 4);
-  console.log("PASS quota pacing shares the account allowance for equal reset times and follows each board's reset");
+  console.log("PASS quota pacing shares the account allowance across boards and reset time edits");
 
   const files = [
     "scripts/check-executor-budget.mjs", "scripts/electron-check.mjs", "src/desktop/main.ts",

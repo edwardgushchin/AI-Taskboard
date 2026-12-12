@@ -971,7 +971,7 @@ export interface BoardSession {
   onProviderRetry?: (reason: string) => void;
   onTurnRejected?: () => void;
   reviewSkill?: { sessionId: string; select: (attempt: ReviewSkillAttempt, recovered: boolean) => void };
-  onCloseInterrupted?: (turnId: string) => void;
+  onCloseInterrupted?: (turnId: string, status: "interrupted" | "completed") => void;
   onTurnEnded?: (turn: NonNullable<TurnNotification["turn"]>) => void;
   onTokenUsage?: UsageWriter;
   mcpTools: BoardMcpTool[];
@@ -1565,7 +1565,10 @@ function reply(profile: string, project: string, prompt: string, images: string[
       if (!activeBudgetTurn) return;
       const id = activeBudgetTurn;
       activeBudgetTurn = undefined;
-      if (session?.onCloseInterrupted && signal?.reason instanceof ProjectClosed) closeInterrupt = id;
+      if (session?.onCloseInterrupted &&
+          (signal?.reason instanceof ProjectClosed || signal?.reason === dailyBudgetInterruption)) {
+        closeInterrupt = id;
+      }
       await turnControl(request, thread.id, id).interrupt();
     };
     setBudgetInterrupt(async () => {
@@ -1595,10 +1598,11 @@ function reply(profile: string, project: string, prompt: string, images: string[
           if (stopping) void interruptBudgetTurn().catch(() => {});
         } else if (message.method === "turn/completed") {
           if (activeBudgetTurn === data.turn.id) activeBudgetTurn = undefined;
-          if (closeInterrupt && closeInterrupt === data.turn.id && data.turn.status === "interrupted") {
+          if (closeInterrupt && closeInterrupt === data.turn.id &&
+              (data.turn.status === "interrupted" || data.turn.status === "completed")) {
             closeInterrupt = undefined;
             // The turn loop may still be flushing usage for the preceding turn when the board exits.
-            session?.onCloseInterrupted?.(data.turn.id);
+            session?.onCloseInterrupted?.(data.turn.id, data.turn.status);
           }
         }
       }
@@ -1891,8 +1895,8 @@ function reply(profile: string, project: string, prompt: string, images: string[
       if (turn) publishControl();
       // Codex can finish a turn and schedule the next one while the goal is still active.
       while (!turn || turn.status === "inProgress" ||
-        (followingGoal && !session?.iterativeGoal && !session?.finishGoalTurn?.() &&
-          turn.status === "completed" && currentGoal?.status === "active" && !stopping)) {
+        (followingGoal && turn.status === "completed" && currentGoal?.status === "active" && !stopping &&
+          !session?.iterativeGoal && !session?.finishGoalTurn?.())) {
         const turnId = turn?.id;
         const reconcile = turnId && !followingGoal && !stopping ? async () => {
           type SavedTurn = NonNullable<TurnNotification["turn"]> & {

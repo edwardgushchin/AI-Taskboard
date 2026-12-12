@@ -1562,7 +1562,7 @@
   "limits.board.usage": "Utilização do Codex hoje neste quadro",
   "limits.reset_button": "Repor",
   "limits.board.reset_label": "Repor a utilização do Codex de hoje neste quadro",
-  "limits.board.reset_time": "Hora de reposição do orçamento diário (HH:MM, hora local)",
+  "limits.quota.reset_time": "Redefinição diária das cotas do Codex e Kimi para todos os quadros (hora local)",
   "limits.board.reset_time_invalid": "Introduza uma hora local de 00:00 a 23:59 no formato HH:MM.",
   "task_chat.waiting_for_limit": "A aguardar a reposição do limite",
   "limits.reset_codex": "Repor os limites do Codex",

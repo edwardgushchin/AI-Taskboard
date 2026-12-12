@@ -1542,7 +1542,7 @@
   "limits.board.usage": "Суточный расход Codex этой доски",
   "limits.reset_button": "Сбросить",
   "limits.board.reset_label": "Сбросить суточный расход Codex этой доски",
-  "limits.board.reset_time": "Время суточного сброса бюджета доски (ЧЧ:ММ, местное)",
+  "limits.quota.reset_time": "Время обновления дневной квоты Codex и Kimi для всех досок (местное)",
   "limits.board.reset_time_invalid": "Укажите местное время в формате ЧЧ:ММ, от 00:00 до 23:59.",
   "task_chat.waiting_for_limit": "Ожидает сброса лимита",
   "limits.reset_codex": "Сбросить лимиты Codex",
