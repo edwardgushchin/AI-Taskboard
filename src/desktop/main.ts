@@ -2790,18 +2790,25 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         if (task) {
           const attempt = integrationKey(task, board.settings);
           const busyAttempt = integrationBusyKey(task, board.settings);
-          const repeated = queue.integrations.has(attempt);
+          const previousRetry = queue.integrations.get(attempt);
           queue.integrations.delete(busyAttempt);
           queue.integrations.set(attempt, Infinity);
           const postponeBusy = (retryAfter: number) => {
             // A target update invalidates the review snapshot, but not the delay for this submission.
-            queue.integrations.delete(attempt);
+            if (previousRetry === undefined) {
+              queue.integrations.delete(attempt);
+            } else {
+              // Keep the stale notification tied to the current review snapshot.
+              queue.integrations.set(attempt, previousRetry);
+            }
             queue.integrations.set(busyAttempt, retryAfter);
           };
           const retryStaleSubmission = (message: string) => {
             // Git can restore the submitted worktree without changing the card revision.
             queue.integrations.set(attempt, Math.max(now, Date.now()) + 30_000);
-            if (!repeated) failed(message);
+            if (previousRetry === undefined) {
+              failed(message);
+            }
           };
           const review = await callCli<{ revision: number; targetHead: string | null; message?: string; stale: boolean; reviewMode: ReviewMode; reviewModeVersion?: number;
             reviewerApproval?: { targetHead: string | null }; reviewSkillActionIssue?: string }>(
