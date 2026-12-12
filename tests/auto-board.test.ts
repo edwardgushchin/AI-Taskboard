@@ -79,9 +79,14 @@ function fixture(mode = "human", readVersion?: () => Promise<string | undefined>
     boardGoalClears: new Map(),
     windowStates: new Map(),
     boardThreadPath: () => "binding",
-    readBoardThread: () => ({ budgetDeferred: true, goal: { status: "active", objective: "Continue" } }),
-    iterativeEnabled: () => false,
-    readIterativeGoal: () => ({}),
+    readBoardThread: () => {
+      if (iterativeGoal) {
+        return undefined;
+      }
+      return { budgetDeferred: true, goal: { status: "active", objective: "Continue" } };
+    },
+    iterativeEnabled,
+    readIterativeGoal: () => iterativeGoal ?? { enabled: false },
     resumeBoardGoal: (_sender: unknown, _board: unknown, objective: string) => {
       goalStarts.push(objective);
       managers.set("project", {});
@@ -123,12 +128,8 @@ function fixture(mode = "human", readVersion?: () => Promise<string | undefined>
     taskReviewMode, taskReviewModeVersion, reviewsAcceptanceRepair, usesIndependentReviewer,
     taskAgentSettings, reviewSkillActionIssue,
     currentActiveGoal: () => iterativeGoal?.goalId,
-    readIterativeGoal: () => iterativeGoal,
-    readBoardThread: () => undefined,
-    boardThreadPath: () => "fixture-goal",
     goalMessages: () => [],
-    intervalDeadline, iterativeEnabled,
-    boardGoalClears: new Map(),
+    intervalDeadline,
     agentSlots: { ...slots, entries: () => queued, defer: (_: string, id: string) => {
       const index = queued.findIndex(entry => entry.task === id);
       if (index >= 0) queued.splice(index, 1);
