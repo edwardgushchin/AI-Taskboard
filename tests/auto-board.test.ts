@@ -48,6 +48,7 @@ function fixture(mode = "human") {
   let milestonesError: string | undefined, listError: string | undefined;
   let budgetFailure: string | undefined;
   let quotaPlanWaiting: boolean | "Codex" | "Kimi" = false;
+  let exhausted = false;
   let fallbackChain: { provider: string; model: string; effort: string }[] = [];
   const fail = (code: string) => ({ ok: false, error: { code, message: code } });
   const runtime = runInNewContext(stripTypeScriptTypes(code) +
@@ -56,7 +57,9 @@ function fixture(mode = "human") {
     quotaWait: undefined,
     quotaPlanSettings: (provider = "Codex") => ({ enabled: quotaPlanWaiting === true || quotaPlanWaiting === provider }),
     quotaPlanPaused: (_settings: unknown, _now: number, provider = "Codex") => quotaPlanWaiting === true || quotaPlanWaiting === provider,
-    quotaPlanFor: () => undefined,
+    quotaPlanFor: () => exhausted
+      ? { enabled: true, reason: "exhausted", observedAt: Date.now(), nextAt: Date.now() + 60_000 }
+      : undefined,
     app: { getPath: () => "/tmp" },
     roleModelChain: () => fallbackChain,
     latestProviderLimits: [],
@@ -68,6 +71,7 @@ function fixture(mode = "human") {
     refreshQuota: async () => {},
     scheduleDraftDiscussionChecks: () => {},
     scheduleLimitChat: () => assert.fail("limit chat dispatch while quota is paused"),
+    reviewTaskPaused: () => true,
     scheduleAutoReview: () => assert.fail("automatic review dispatch while quota is paused"),
     scheduleDraftDiscussions: () => assert.fail("draft discussion dispatch while quota is paused"),
     restoreMissingExecutorContinuations: () => {},
@@ -213,6 +217,9 @@ function fixture(mode = "human") {
     launchAttempts: () => runtime.autoBoards.get(watch)?.launches.size ?? 0,
     waitForBudget: (value: boolean) => { budgetFailure = value ? "exhausted" : undefined; },
     waitForQuotaPlan: (value: boolean | "Codex" | "Kimi") => { quotaPlanWaiting = value; },
+    exhaustPlan: () => {
+      exhausted = true;
+    },
     setModelChain: (chain: { provider: string; model: string; effort: string }[]) => { fallbackChain = chain; },
     setLimit: (limit: "exhausted" | "accounting" | "quota") => {
       if (limit === "quota") {
@@ -493,11 +500,32 @@ test("Codex quota exhaustion still allows Kimi executor dispatch", async () => {
   assert.deepEqual(f.launchRequests, ["T-0001"]);
 });
 
+test("each primary waits for quota data and dispatches once on recovery", async () => {
+  for (const provider of ["Kimi", "Codex"] as const) {
+    const f = fixture();
+    f.add("T-0001", { execution: { provider: provider.toLowerCase() } });
+    f.setModelChain([{ provider: provider === "Kimi" ? "codex" : "kimi", model: "backup", effort: "high" }]);
+    f.waitForQuotaPlan(provider);
+    await f.tick();
+    await f.tick();
+    assert.deepEqual(f.launchRequests, []);
+    f.waitForQuotaPlan(false);
+    await f.tick();
+    await f.tick();
+    assert.deepEqual(f.launchRequests, ["T-0001"]);
+  }
+});
+
 test("Kimi daily plan exhaustion dispatches the Codex fallback", async () => {
   const f = fixture();
   f.add("T-0001", { execution: { provider: "kimi" } });
   f.setModelChain([{ provider: "codex", model: "gpt-6.2-sol", effort: "medium" }]);
   f.waitForQuotaPlan("Kimi");
+  await f.tick();
+  await f.tick();
+  assert.deepEqual(f.launchRequests, []);
+  f.exhaustPlan();
+  await f.tick();
   await f.tick();
   assert.deepEqual(f.launchRequests, ["T-0001"]);
 });
