@@ -186,8 +186,10 @@ export function windowsWritersExited(root: bigint): boolean {
     }
     processes.set(match[1], { parent: match[2], sequence: BigInt(match[3]) });
   }
-  const caller = processes.get(String(process.pid));
-  if (!caller || caller.sequence <= root) {
+  // The maintenance caller may be a watch process that predates the worker.
+  // Check the new probe's identity instead to validate the process snapshot.
+  const probe = processes.get(String(result.pid));
+  if (!probe || probe.parent !== String(process.pid) || probe.sequence <= root) {
     return false;
   }
   // A younger process can only be ruled out by tracing it to a process
