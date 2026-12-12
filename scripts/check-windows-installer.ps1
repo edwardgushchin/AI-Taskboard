@@ -32,6 +32,7 @@ $app = Join-Path $installDir 'AI Taskboard.exe'
 $uninstaller = Join-Path $installDir 'Uninstall AI Taskboard.exe'
 $appArchive = Join-Path $installDir 'resources/app.asar'
 $profile = Join-Path $scratch 'app data'
+$candidateVersion = (Get-Content -LiteralPath ./package.json -Raw | ConvertFrom-Json).version
 $publishedVersion = '0.1.3-alpha'
 $publishedHashes = @{
     x64 = 'bfcaab95f9ec0e64192fa0861fe25739294cc6daed0981295d3d8d83cc75d7b2'
@@ -53,9 +54,31 @@ function Get-Digest([string] $Path) {
     (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 
-function Get-InstallerCacheHash {
+function Get-InstallerCache {
     $path = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'ai-taskboard-updater/installer.exe'
-    if (Test-Path -LiteralPath $path) { Get-Digest $path }
+    if (Test-Path -LiteralPath $path) {
+        return "$((Get-Item -LiteralPath $path).Length) bytes SHA-256 $(Get-Digest $path)"
+    }
+    return 'absent (0 bytes)'
+}
+
+function Install-Candidate([string] $Scenario, [string] $Flags = '/S /currentuser') {
+    $before = Get-InstallerCache
+    Write-Result "$Scenario cache before: $before"
+    if ($Scenario -eq 'Clean') {
+        Assert-Check ($before -eq 'absent (0 bytes)') 'Expected an empty installer cache.'
+    }
+    Assert-Check ((Invoke-Installer $Installer $Flags) -eq 0) "$Scenario failed."
+    $after = Get-InstallerCache
+    Write-Result "$Scenario cache after: $after"
+    Assert-Check ($after -ceq $before) "$Scenario modified the installer cache."
+    Assert-Installed $candidateVersion
+}
+
+function Assert-Profile([string] $Scenario) {
+    $actual = Get-Digest $marker
+    Write-Result "$Scenario profile SHA-256 $actual"
+    Assert-Check ($actual -eq $markerHash) "$Scenario modified the profile fixture."
 }
 
 function Get-PublishedInstaller([string] $Arch) {
@@ -155,9 +178,13 @@ function Assert-ArchitectureRejection([string] $Scenario) {
     }
 }
 
-function Assert-Installed {
+function Assert-Installed([string] $ExpectedVersion) {
     Assert-Check ((Test-Path -LiteralPath $app) -and (Test-Path -LiteralPath $uninstaller)) 'Application or uninstaller missing.'
-    Assert-Check (@(Get-UninstallState).Count -eq 1) 'Expected exactly one uninstall registration.'
+    $entries = @(Get-UninstallState)
+    Assert-Check ($entries.Count -eq 1) 'Expected exactly one uninstall registration.'
+    $version = $entries[0].values.DisplayVersion.value
+    Write-Result "Installed version: $version (expected $ExpectedVersion)"
+    Assert-Check ($version -ceq $ExpectedVersion) 'Unexpected installed version.'
     Assert-Check (@(Get-Shortcuts).Count -eq 2) 'Expected a desktop and a Start menu shortcut.'
 }
 
@@ -205,6 +232,7 @@ function Assert-AppLaunch([string] $Scenario) {
 
 function Remove-TestInstall {
     if (Test-Path -LiteralPath $uninstaller) {
+        Write-Result "Command: $uninstaller /S /currentuser"
         $process = Start-Process -FilePath $uninstaller -ArgumentList '/S /currentuser' -WindowStyle Hidden -PassThru -Wait
         try {
             Assert-Check ($process.ExitCode -eq 0) "Uninstaller returned $($process.ExitCode)."
@@ -230,10 +258,21 @@ New-Item -ItemType Directory -Path $scratch | Out-Null
 try {
     Write-Result "Source commit: $(git rev-parse HEAD); Windows $([Environment]::OSVersion.Version); $Architecture; PowerShell $($PSVersionTable.PSVersion)"
     Write-Result "Built installer: $([IO.Path]::GetFileName($Installer)) SHA-256 $(Get-Digest $Installer)"
+    $free = (Get-Item -LiteralPath $scratch).PSDrive.Free
+    Write-Result "Free space on runner temp drive: $free bytes"
+    Assert-Check ($free -ge 6GB) 'Insufficient space for installed files, downloads and extraction.'
     if ($Architecture -eq 'x64') {
         Write-Result "Built incompatible installer: $([IO.Path]::GetFileName($IncompatibleInstaller)) SHA-256 $(Get-Digest $IncompatibleInstaller)"
         Assert-ArchitectureRejection 'Clean x64 runner rejected rebuilt ARM64'
+    }
 
+    Install-Candidate 'Clean'
+    $builtArchiveHash = Get-Digest $appArchive
+    Assert-AppLaunch 'Clean compatible installation'
+    Remove-TestInstall
+    Remove-TemporaryDirectory $installDir $scratch
+
+    if ($Architecture -eq 'x64') {
         $publishedArm = Get-PublishedInstaller 'arm64'
         $publishedResult = Invoke-Installer $publishedArm
         $installedFiles = @(Get-ChildItem -LiteralPath $installDir -File -Recurse)
@@ -243,35 +282,35 @@ try {
         Remove-TemporaryDirectory $installDir $scratch
     }
 
-    $cacheBefore = Get-InstallerCacheHash
-    Assert-Check ((Invoke-Installer $Installer) -eq 0) 'Compatible installer failed on a clean runner.'
-    Assert-Check ((Get-InstallerCacheHash) -ceq $cacheBefore) 'Clean installation wrote to the installer cache.'
-    Assert-Installed
-    $builtArchiveHash = Get-Digest $appArchive
-    Assert-AppLaunch 'Clean compatible installation'
-    Remove-TestInstall
-
     $published = Get-PublishedInstaller $Architecture
     Assert-Check ((Invoke-Installer $published) -eq 0) 'Published compatible installer failed.'
-    Assert-Installed
+    Assert-Installed $publishedVersion
     Assert-AppLaunch 'Published compatible installation'
     New-Item -ItemType Directory -Path $profile -Force | Out-Null
     $marker = Join-Path $profile 'fixture.txt'
     Set-Content -LiteralPath $marker -Value 'installer profile fixture'
     $markerHash = Get-Digest $marker
+    Write-Result "Original profile SHA-256 $markerHash"
     Assert-Check ((Get-Digest $appArchive) -ne $builtArchiveHash) 'Expected distinct published and rebuilt application contents.'
     if ($Architecture -eq 'x64') {
         Assert-ArchitectureRejection 'Existing x64 installation rejected rebuilt ARM64'
     }
 
-    $cacheBefore = Get-InstallerCacheHash
-    Assert-Check ((Invoke-Installer $Installer '/S /currentuser --updated') -eq 0) 'Compatible update failed.'
-    Assert-Check ((Get-InstallerCacheHash) -ceq $cacheBefore) 'Upgrade modified the legacy installer cache.'
-    Assert-Installed
+    Install-Candidate 'Upgrade' '/S /currentuser --updated'
     Assert-Check ((Get-Digest $appArchive) -eq $builtArchiveHash) 'The update did not install the rebuilt application.'
-    Assert-Check ((Get-Digest $marker) -eq $markerHash) 'The update modified the profile fixture.'
+    Assert-Profile 'Upgrade'
     Assert-AppLaunch 'Compatible update'
     Write-Result 'PASS: compatible update installed the rebuilt app.asar, preserved the profile fixture and retained the uninstaller.'
+    Remove-TestInstall
+    foreach ($path in $app, $appArchive, $uninstaller) {
+        Assert-Check (-not (Test-Path -LiteralPath $path)) "Uninstall left $path"
+    }
+    Write-Result 'PASS: uninstall removed client, archive, uninstaller, registration and shortcuts.'
+    Assert-Profile 'Uninstall'
+    Install-Candidate 'Reinstall'
+    Assert-Check ((Get-Digest $appArchive) -eq $builtArchiveHash) 'Reinstalled archive differs.'
+    Assert-AppLaunch 'Reinstall'
+    Assert-Profile 'Reinstall'
 } catch {
     Write-Result "FAIL: $_"
     throw
