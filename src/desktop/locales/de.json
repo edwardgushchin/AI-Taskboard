@@ -1562,7 +1562,7 @@
   "limits.board.usage": "Heutiger Codex-Verbrauch für dieses Board",
   "limits.reset_button": "Zurücksetzen",
   "limits.board.reset_label": "Heutigen Codex-Verbrauch für dieses Board zurücksetzen",
-  "limits.board.reset_time": "Uhrzeit für das Zurücksetzen des Tagesbudgets (HH:MM, Ortszeit)",
+  "limits.quota.reset_time": "Tägliche Rücksetzung der Codex- und Kimi-Kontingente für alle Boards (Ortszeit)",
   "limits.board.reset_time_invalid": "Geben Sie eine Ortszeit von 00:00 bis 23:59 im Format HH:MM ein.",
   "task_chat.waiting_for_limit": "Wartet auf die Rücksetzung des Limits",
   "limits.reset_codex": "Codex-Limits zurücksetzen",

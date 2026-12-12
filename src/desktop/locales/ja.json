@@ -1562,7 +1562,7 @@
   "limits.board.usage": "このボードの本日の Codex 使用量",
   "limits.reset_button": "リセット",
   "limits.board.reset_label": "このボードの本日の Codex 使用量をリセット",
-  "limits.board.reset_time": "1日の予算をリセットする時刻（HH:MM、現地時刻）",
+  "limits.quota.reset_time": "全ボードの Codex と Kimi の日次クォータのリセット時刻（現地時間）",
   "limits.board.reset_time_invalid": "00:00 から 23:59 までの現地時刻を HH:MM 形式で入力してください。",
   "task_chat.waiting_for_limit": "上限のリセットを待機中",
   "limits.reset_codex": "Codex の利用上限をリセット",

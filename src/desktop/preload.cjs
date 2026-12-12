@@ -83,6 +83,7 @@ contextBridge.exposeInMainWorld("taskboard", {
     ipcRenderer.on("providers:changed", (_event, clearWeeklyWindow) => listener(clearWeeklyWindow === true));
   },
   providerLimits: () => ipcRenderer.invoke("providers:limits"),
+  quotaResetTime: value => ipcRenderer.invoke("providers:quotaResetTime", value),
   setQuotaPlan: (provider, enabled) => ipcRenderer.invoke("providers:quotaPlan", provider, enabled),
   resetCodexLimits: account => ipcRenderer.invoke("providers:resetCodex", account),
   onBoardBudgetChanged: listener => { ipcRenderer.on("providers:budgetChanged", (_event, budget) => listener(budget)); },

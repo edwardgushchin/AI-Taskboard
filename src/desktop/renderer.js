@@ -6603,8 +6603,9 @@ function settings() {
     }
     save.disabled = false;
   }).catch(error => { if (editor.isConnected) notice(error.message); });
-  codexBudgetSettings(body, "common-codex-budget", "limits.common.setting", api.codexBudget);
-  codexBudgetSettings(body, "default-board-codex-budget", "limits.default.setting", api.defaultBoardBudget);
+  budgetSetting(body, "quota-reset-time", "limits.quota.reset_time", api.quotaResetTime, "time");
+  budgetSetting(body, "common-codex-budget", "limits.common.setting", api.codexBudget);
+  budgetSetting(body, "default-board-codex-budget", "limits.default.setting", api.defaultBoardBudget);
   appearanceSettings();
   body.append(button(() => t("backup.title"), backupSettings));
   codexSettings();
@@ -6613,14 +6614,17 @@ function settings() {
   if (frame.board) body.append(button(() => t("experts.title"), () => expertSettings()));
 }
 
-function codexBudgetSettings(body, id, label, saveLimit) {
+function budgetSetting(body, id, label, saveLimit, type = "text") {
   const budget = element("form", undefined, "form");
   budget.id = id;
   const budgetLabel = element("label", () => t(label));
   const budgetInput = element("input");
-  budgetInput.name = "codexDailyTokens";
-  budgetInput.inputMode = "numeric";
-  const budgetSave = element("button", () => t("limits.common.save"), "button primary");
+  const schedule = type === "time";
+  budgetInput.type = type;
+  budgetInput.name = schedule ? "quotaResetTime" : "codexDailyTokens";
+  if (schedule) budgetInput.required = true;
+  else budgetInput.inputMode = "numeric";
+  const budgetSave = element("button", () => schedule ? t("ui.save_settings_2173b7d7") : t("limits.common.save"), "button primary");
   budgetSave.type = "submit";
   budgetInput.disabled = budgetSave.disabled = true;
   budgetLabel.append(budgetInput);
@@ -6631,7 +6635,8 @@ function codexBudgetSettings(body, id, label, saveLimit) {
     budgetSave.disabled = true;
     try {
       const result = await saveLimit(budgetInput.value);
-      if (!result.ok) return notice(boardError(result.error));
+      if (schedule && result === false) return notice(t("limits.board.reset_time_invalid"));
+      if (!schedule && !result.ok) return notice(boardError(result.error));
       if (budget.isConnected) sheet.close();
     } finally {
       budgetSave.disabled = false;
@@ -6643,8 +6648,8 @@ function codexBudgetSettings(body, id, label, saveLimit) {
   });
   void saveLimit().then(result => {
     if (!budget.isConnected) return;
-    if (!result.ok) return notice(boardError(result.error));
-    budgetInput.value = result.data ?? "";
+    if (!schedule && !result.ok) return notice(boardError(result.error));
+    budgetInput.value = schedule ? result : result.data ?? "";
     budgetInput.disabled = budgetSave.disabled = false;
   }).catch(error => { if (budget.isConnected) notice(error.message); });
 }
@@ -6869,7 +6874,6 @@ function boardSettings() {
     { name: "executorLimit", type: "number", label: () => t("limits.work"), value: current.taskLimits?.executor },
     { name: "reviewerLimit", type: "number", label: () => t("limits.review"), value: current.taskLimits?.reviewer },
     { name: "codexDailyTokens", label: () => t("limits.board.setting"), value: current.codexDailyTokens },
-    { name: "codexDailyResetTime", label: () => t("limits.board.reset_time"), value: current.codexDailyResetTime ?? "09:00" },
     { name: "managerAccess", label: () => (t("ui.access_mode_on_this_computer_d6a20a28")),
       value: managerAccess, options: [
         ["ask", t("ui.ask_for_approval_cc8bdc3b")],
@@ -6883,11 +6887,6 @@ function boardSettings() {
       return;
     }
     const codexDailyTokens = daily === "" ? null : Number(daily);
-    const codexDailyResetTime = values.codexDailyResetTime;
-    if (!/^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/.test(codexDailyResetTime)) {
-      notice(t("limits.board.reset_time_invalid"));
-      return;
-    }
     const agents = {};
     const taskLimits = {};
     for (const [role, title] of roles) {
@@ -6913,7 +6912,6 @@ function boardSettings() {
       ...(values.reviewMode !== reviewMode ? { reviewMode: values.reviewMode } : {}),
       ...(roles.some(([role]) => taskLimits[role] !== current.taskLimits?.[role]) ? { taskLimits } : {}),
       ...(codexDailyTokens !== (current.codexDailyTokens ?? null) ? { codexDailyTokens } : {}),
-      ...(codexDailyResetTime !== (current.codexDailyResetTime ?? "09:00") ? { codexDailyResetTime } : {}),
       ...agents,
     })) {
       if (values.managerAccess !== managerAccess) {

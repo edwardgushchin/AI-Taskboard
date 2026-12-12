@@ -1562,7 +1562,7 @@
   "limits.board.usage": "Consommation de Codex du jour pour ce tableau",
   "limits.reset_button": "Réinitialiser",
   "limits.board.reset_label": "Réinitialiser la consommation de Codex du jour pour ce tableau",
-  "limits.board.reset_time": "Heure de réinitialisation du budget quotidien (HH:MM, heure locale)",
+  "limits.quota.reset_time": "Réinitialisation quotidienne des quotas Codex et Kimi pour tous les tableaux (heure locale)",
   "limits.board.reset_time_invalid": "Saisissez une heure locale de 00:00 à 23:59 au format HH:MM.",
   "task_chat.waiting_for_limit": "En attente de la réinitialisation de la limite",
   "limits.reset_codex": "Réinitialiser les limites de Codex",

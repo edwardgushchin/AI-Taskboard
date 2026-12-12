@@ -1562,7 +1562,7 @@
   "limits.board.usage": "Consumo di Codex di oggi per questa bacheca",
   "limits.reset_button": "Azzera",
   "limits.board.reset_label": "Azzera il consumo di Codex di oggi per questa bacheca",
-  "limits.board.reset_time": "Orario di azzeramento del budget giornaliero (HH:MM, ora locale)",
+  "limits.quota.reset_time": "Ripristino giornaliero delle quote Codex e Kimi per tutte le bacheche (ora locale)",
   "limits.board.reset_time_invalid": "Inserisci un orario locale da 00:00 a 23:59 nel formato HH:MM.",
   "task_chat.waiting_for_limit": "In attesa del ripristino del limite",
   "limits.reset_codex": "Reimposta i limiti di Codex",

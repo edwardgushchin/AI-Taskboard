@@ -1526,7 +1526,7 @@
   "limits.board.usage": "Daily Codex usage for this board",
   "limits.reset_button": "Reset",
   "limits.board.reset_label": "Reset daily Codex usage for this board",
-  "limits.board.reset_time": "Daily board budget reset time (HH:MM, local)",
+  "limits.quota.reset_time": "Daily Codex and Kimi quota reset for all boards (local time)",
   "limits.board.reset_time_invalid": "Enter a local time in HH:MM format, from 00:00 to 23:59.",
   "task_chat.waiting_for_limit": "Waiting for the limit to reset",
   "limits.reset_codex": "Reset Codex limits",

@@ -95,12 +95,12 @@ function fixture(mode = "human", readVersion?: () => Promise<string | undefined>
     quotaPlanSettings: (provider = "Codex") => ({
       enabled: quotaPlanWaiting === true || quotaPlanWaiting === provider || recoveredProvider === provider,
     }),
-    quotaPlanPaused: (_settings: unknown, _now: number, provider = "Codex") => quotaPlanWaiting === true || quotaPlanWaiting === provider,
-    quotaPlanFor: (_settings: unknown, provider: string) => {
+    quotaPlanPaused: (_now: number, provider = "Codex") => quotaPlanWaiting === true || quotaPlanWaiting === provider,
+    quotaPlanStatus: new Proxy({}, { get(_target, provider) {
       const fresh = { enabled: true, observedAt: Date.now(), nextAt: Date.now() + 60_000 };
       if (provider === recoveredProvider) return fresh;
       if (exhausted) return { ...fresh, reason: "exhausted" };
-    },
+    } }),
     app: { getPath: () => "/tmp" },
     roleModelChain: () => fallbackChain,
     latestProviderLimits: [],

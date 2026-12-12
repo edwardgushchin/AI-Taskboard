@@ -1562,7 +1562,7 @@
   "limits.board.usage": "Uso de Codex de hoy en este tablero",
   "limits.reset_button": "Restablecer",
   "limits.board.reset_label": "Restablecer el uso de Codex de hoy en este tablero",
-  "limits.board.reset_time": "Hora de restablecimiento del presupuesto diario (HH:MM, hora local)",
+  "limits.quota.reset_time": "Reinicio diario de las cuotas de Codex y Kimi para todos los tableros (hora local)",
   "limits.board.reset_time_invalid": "Introduzca una hora local de 00:00 a 23:59 en formato HH:MM.",
   "task_chat.waiting_for_limit": "En espera de que se restablezca el límite",
   "limits.reset_codex": "Restablecer los límites de Codex",

@@ -264,7 +264,7 @@ function fixture(t: TestContext) {
     get quotaWait() { return quotaPaused ? {} : undefined; }, quotaPlanView: undefined,
     quotaPlanPaused: () => planWaiting,
     quotaPlanFailure: () => cliFailure("BOARD_CODEX_BUDGET", "Waiting"),
-    taskQuotaProvider: () => quotaProvider, quotaPlanFor: () => undefined,
+    taskQuotaProvider: () => quotaProvider, quotaPlanStatus: {},
     boardBudgetFailure: () => undefined, boardCodexBudget: () => undefined, commonCodexBalance: () => undefined,
     saveDailyUsage: () => {},
     CodexProviderOverload, CodexQuotaExceeded, CodexRpcRejection, CodexResponseTimeout, codexOverload, isCodexTransportClosed,
