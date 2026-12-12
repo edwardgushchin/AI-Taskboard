@@ -95,6 +95,7 @@ const dispatcherSource = stripTypeScriptTypes(main.statements.map(node => node.g
   text.startsWith("const projectClosing =") || text.startsWith("let restartQuiescing =") ||
   text.startsWith("function scheduleAutoBoard(")).join("\n"));
 const dispatcherRecovery = { onBoard, runtimeLocation, queueMissingExecutorContinuations, taskWriterId, TaskboardError,
+  readAutoBoardVersion: async () => undefined,
   availableRoleModel, roleModelChain, taskAgentSettings, taskQuotaProvider: () => "Codex",
   notifyRunChange: () => {}, t: (key: string, parameters = {}) => localization.text(key, parameters, "en") };
 const handlerDependencies = [
@@ -105,7 +106,7 @@ const handlerDependencies = [
   "let quitPending =", "let restartQuiescing =", "const projectClosing =", "function ownerNotificationStore(", "function publishOwnerNotifications(",
   "function showOwnerNotification(", "async function openOwnerNotice(", "function showWindow(",
   "function quotaFailure(", "function queuedQuotaFailure(", "function writeReviewRetry(",
-  "function resumeWaitingBoardGoal(", "const goalRecoveryRetryMs =", "function reconcileGoalTurn(",
+  "function managerQuotaPaused(", "function resumeWaitingBoardGoal(", "const goalRecoveryRetryMs =", "function reconcileGoalTurn(",
 ];
 const handlerSource = stripTypeScriptTypes(main.statements.map(node => node.getText(main)).filter(text =>
   handlerDependencies.some(prefix => text.startsWith(prefix)) ||
@@ -252,6 +253,8 @@ function fixture(t: TestContext) {
   let quotaPaused = false;
   let goalRecoveryWork: { runId: string; goalId: string; threadId: string; turnId: string } | undefined;
   let goalRecoveryTurn: { id: string; status: string; completedAt?: number } | undefined;
+  let planWaiting = false;
+  let losePlanBeforeReview = false;
   let quotaProvider: "Codex" | "Kimi" = "Codex";
   const quotaInterruption = new Error("Fixture quota pause");
   const operations = new Set<AbortController>();
@@ -261,14 +264,16 @@ function fixture(t: TestContext) {
     readLastTaskTurn: async () => goalRecoveryTurn,
     dependsOn, hasUntrackedTurnEffects, ownerDialogueUnblocks, ownerUnblockSteps, readOnlyUnblockTool,
     allowsSavedEdit, ownerManagerEdit, remainingBoardTagEdits, savedEditTool,
-    get quotaWait() { return quotaPaused ? {} : undefined; }, quotaPlanView: undefined, quotaPlanPaused: () => false,
+    get quotaWait() { return quotaPaused ? {} : undefined; }, quotaPlanView: undefined,
+    quotaPlanPaused: () => planWaiting,
+    quotaPlanFailure: () => cliFailure("BOARD_CODEX_BUDGET", "Waiting"),
     taskQuotaProvider: () => quotaProvider, quotaPlanFor: () => undefined,
     boardBudgetFailure: () => undefined, boardCodexBudget: () => undefined, commonCodexBalance: () => undefined,
     saveDailyUsage: () => {},
     CodexProviderOverload, CodexQuotaExceeded, CodexRpcRejection, CodexResponseTimeout, codexOverload, isCodexTransportClosed,
     dailyBudgetInterruption, DesktopRestartInterruption, isCodexQuotaError, ProjectClosed, routingRetryDelayMs,
     usageWriter: (_project: string, write: UsageWriter) => write,
-    quotaInterruption, refreshQuota: async () => [], quotaPlanSettings: () => ({ enabled: false }),
+    quotaInterruption, refreshQuota: async () => [], quotaPlanSettings: () => ({ enabled: planWaiting }),
     currentActiveGoal: activeManagerGoal, currentManagerGoal: managerGoalState, managerGoalBinding,
     acknowledgeInterval, intervalDeadline, iterativeEnabled, ownerIterationDirective, iterationDirectiveAfterEdit,
     normalizeGoalRules, readIterativeGoal, saveIterativeGoal,
@@ -326,7 +331,13 @@ function fixture(t: TestContext) {
     process, closingProjects: new Set(), setImmediate, setTimeout, clearTimeout, performance, console, agentSlots, wait,
     hasPendingMaintenance, Date: class extends Date { static now() { return clock ?? Date.now(); } },
     russianWriting, isManual, manualContext, runtimeEntries, runtimeLocation, runtimeTransaction, onBoard, readBoardSettings, TaskboardError,
-    availableRoleModel, managerModelChain, roleModelChain, preferredRoleModel: async (_role: string, settings: unknown) => settings,
+    availableRoleModel, managerModelChain, roleModelChain, preferredRoleModel: async (role: string, settings: unknown) => {
+      if (role === "reviewer" && losePlanBeforeReview) {
+        planWaiting = true;
+        losePlanBeforeReview = false;
+      }
+      return settings;
+    },
     defaultBoardProvider: async () => "codex", configuredKimiProfile: async () => undefined,
     isAgentProvider, kimiSessionPattern, taskAgentSettings, threadAgentProvider, universalConversationHistory, universalSessionHistory,
     readSettingsNotices, settingsDelivery, syncSettingsNotices, automationDelivery,
@@ -548,6 +559,12 @@ function fixture(t: TestContext) {
     setClock: (time: number) => { clock = time; },
     beforeReviewRead: (change: () => void) => { beforeReviewRead = change; },
     beforeReviewDecision: (change: typeof beforeReviewDecision) => { beforeReviewDecision = change; },
+    waitForPlan: (waiting: boolean) => {
+      planWaiting = waiting;
+    },
+    loseReviewPlan: () => {
+      losePlanBeforeReview = true;
+    },
     setQuotaPaused: (paused: boolean) => { quotaPaused = paused; },
     setQuotaProvider: (provider: "Codex" | "Kimi") => { quotaProvider = provider; },
     interruptForQuota: () => {
@@ -2545,6 +2562,13 @@ test("Codex quota does not pause an assigned Kimi reviewer", { timeout: 120_000 
   });
   f.setQuotaProvider("Kimi");
   f.setQuotaPaused(true);
+  f.loseReviewPlan();
+  queue.tick();
+  await queue.done();
+  queue.tick();
+  await queue.done();
+  assert.equal(calls, 0);
+  f.waitForPlan(false);
   queue.tick();
   await queue.done();
   assert.equal(calls, 1, JSON.stringify(f.reviewNotices));
@@ -3867,6 +3891,26 @@ test("manager recovery uses the selected saved reply and protects applied change
   assert.equal(restored.outcome?.status, "completed");
   assert.equal(restored.recovery, undefined);
   assert.equal((await f.cli(["list", "--compact"])).data.tasks.length, 1);
+});
+
+test("manager keeps a queued message through quota plan failures and sends once", async t => {
+  const f = fixture(t);
+  await f.cli(["init"]);
+  const message = "Check the queue";
+  const { data: id } = await f.queue("add", undefined, message, false, []);
+  let calls = 0;
+  const send = () => f.run(message, async () => {
+    calls++;
+    return { text: "Checked" };
+  }, [], false, id);
+  f.waitForPlan(true);
+  assert.equal((await send()).error?.code, "BOARD_QUEUE_QUOTA");
+  assert.equal((await send()).error?.code, "BOARD_QUEUE_QUOTA");
+  assert.equal(calls, 0);
+  assert.equal((await f.queue("list")).data[0].id, id);
+  f.waitForPlan(false);
+  assert.equal((await send()).ok, true);
+  assert.equal(calls, 1);
 });
 
 test("manager-quota-continuation reconciles a failed turn before continuing with its attachment", async t => {

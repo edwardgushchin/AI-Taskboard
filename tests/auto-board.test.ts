@@ -3,7 +3,8 @@ import { autoQueuePaused } from "../src/cli/auto-queue.ts";
 import localization from "../src/desktop/localization.cjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { lstat } from "node:fs/promises";
 import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,17 +16,19 @@ import { createAgentSlots } from "../src/desktop/agent-limits.ts";
 import { availableRoleModel } from "../src/desktop/agent-settings.ts";
 import { launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
 import { isManualExecutorRequest, matchesQueuedExecutor, type RuntimeEntry } from "../src/desktop/board-runtime.ts";
+import { intervalDeadline, iterativeEnabled, type IterativeGoalState } from "../src/desktop/iterative-goal.ts";
 import { confirmExecutorTurn } from "../src/desktop/codex-queued-turn.ts";
 import { CodexRpcRejection } from "../src/desktop/codex-rpc.ts";
 import { pendingReviewApprovals } from "../src/desktop/automation-delivery.ts";
 import { reviewsAcceptanceRepair, taskAgentSettings, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer } from "../src/cli/model.ts";
 import { reviewSkillActionIssue } from "../src/cli/expert-team.ts";
+import { writeJson } from "../src/cli/storage.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 
 const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), "utf8");
 const parsed = ts.createSourceFile("main.ts", source, ts.ScriptTarget.Latest, true);
-const dispatcherFunctions = ["autoBoardState", "scheduleAutoBoard", "scheduleAgentWork", "taskQuotaProvider", "deferredExecutorGate", "nextDeferredExecutor",
-  "launchDeferredExecutor", "resumeWaitingBoardGoal"];
+const dispatcherFunctions = ["managerQuotaPaused", "autoBoardState", "scheduleAutoBoard", "scheduleAgentWork", "taskQuotaProvider", "deferredExecutorGate", "nextDeferredExecutor",
+  "launchDeferredExecutor", "resumeWaitingBoardGoal", "scheduleRecurringTasks", "autoBoardIdleUntil"];
 const dispatcherState = ["autoBoards", "managerNoticeKey", "planNoticeKey", "expertReassessmentRetryDelay",
   "boardBusyReviewDelay", "projectClosing", "restartQuiescing"];
 const code = parsed.statements.filter(node => ts.isFunctionDeclaration(node) &&
@@ -34,11 +37,21 @@ const code = parsed.statements.filter(node => ts.isFunctionDeclaration(node) &&
     dispatcherState.includes(d.name.text)))
   .map(node => node.getText(parsed)).join("\n");
 
-function fixture(mode = "human") {
+function fixture(mode = "human", readVersion?: () => Promise<string | undefined>) {
   const board: any = { project: "project", settings: { autoMode: true, reviewMode: mode, taskLimits: { executor: 1, reviewer: 1 } },
     tasks: [], managerInbox: [] };
   const watch: any = { board, tabs: new Set([{ window: { isDestroyed: () => false, webContents: {} } },
     { window: { isDestroyed: () => false, webContents: {} } }]), reviewerRuns: new Map() };
+  const subscriptions = new Map([[board.project, watch]]);
+  const boards = new Map([[board.project, board]]);
+  const versions = new Map<string, string>();
+  const versionChecks: string[] = [];
+  const reads: string[] = [];
+  let reconciliationTime: number | undefined;
+  let iterativeGoal: IterativeGoalState | undefined;
+  class FixtureDate extends Date {
+    static now() { return reconciliationTime ?? Date.now(); }
+  }
   const slots = createAgentSlots();
   const queued: RuntimeEntry[] = [];
   const managers = new Map<string, any>(), dialogues = new Map<string, any>();
@@ -53,15 +66,41 @@ function fixture(mode = "human") {
   let milestonesError: string | undefined, listError: string | undefined;
   let budgetFailure: string | undefined;
   let quotaPlanWaiting: boolean | "Codex" | "Kimi" = false;
+  let exhausted = false;
+  let recoveredProvider: string | undefined;
   let fallbackChain: { provider: string; model: string; effort: string }[] = [];
   const fail = (code: string) => ({ ok: false, error: { code, message: code } });
+  const goalStarts: string[] = [];
   const runtime = runInNewContext(stripTypeScriptTypes(code) +
-    "\n({scheduleAutoBoard, scheduleAgentWork, autoBoards, pauseQuota: () => { quotaWait = true; }, " +
+    "\n({scheduleAutoBoard, scheduleAgentWork, scheduleRecurringTasks, resumeWaitingBoardGoal, autoBoards, pauseQuota: () => { quotaWait = true; }, " +
     "beginRestart: () => { restartQuiescing = true; }})", {
+    Date: FixtureDate,
+    quitPending: false,
+    boardGoalClears: new Map(),
+    windowStates: new Map(),
+    boardThreadPath: () => "binding",
+    readBoardThread: () => {
+      if (iterativeGoal) {
+        return undefined;
+      }
+      return { budgetDeferred: true, budgetCompletedTurnId: "confirmed", goal: { status: "active", objective: "Continue" } };
+    },
+    iterativeEnabled,
+    readIterativeGoal: () => iterativeGoal ?? { enabled: false },
+    resumeBoardGoal: (_sender: unknown, _board: unknown, objective: string) => {
+      goalStarts.push(objective);
+      managers.set("project", {});
+    },
     quotaWait: undefined,
-    quotaPlanSettings: (provider = "Codex") => ({ enabled: quotaPlanWaiting === true || quotaPlanWaiting === provider }),
+    quotaPlanSettings: (provider = "Codex") => ({
+      enabled: quotaPlanWaiting === true || quotaPlanWaiting === provider || recoveredProvider === provider,
+    }),
     quotaPlanPaused: (_settings: unknown, _now: number, provider = "Codex") => quotaPlanWaiting === true || quotaPlanWaiting === provider,
-    quotaPlanFor: () => undefined,
+    quotaPlanFor: (_settings: unknown, provider: string) => {
+      const fresh = { enabled: true, observedAt: Date.now(), nextAt: Date.now() + 60_000 };
+      if (provider === recoveredProvider) return fresh;
+      if (exhausted) return { ...fresh, reason: "exhausted" };
+    },
     app: { getPath: () => "/tmp" },
     roleModelChain: () => fallbackChain,
     latestProviderLimits: [],
@@ -73,15 +112,24 @@ function fixture(mode = "human") {
     refreshQuota: async () => {},
     scheduleDraftDiscussionChecks: () => {},
     scheduleLimitChat: () => assert.fail("limit chat dispatch while quota is paused"),
+    reviewTaskPaused: () => true,
     scheduleAutoReview: () => assert.fail("automatic review dispatch while quota is paused"),
     scheduleDraftDiscussions: () => assert.fail("draft discussion dispatch while quota is paused"),
     restoreMissingExecutorContinuations: () => {},
-    subscriptions: new Map([["project", watch]]), closingProjects: new Set(), boardWorkRequests: managers, boardRequests: dialogues,
+    subscriptions, closingProjects: new Set(), boardWorkRequests: managers, boardRequests: dialogues,
+    scheduleMaintenance: async () => {},
+    readAutoBoardVersion: async (project: string) => {
+      versionChecks.push(project);
+      if (readVersion) return readVersion();
+      return versions.get(project);
+    },
     backgroundManagerRequests: new Map(), boardGoalResumes: new Map(), chatRuns: new Set(),
     isManual, autoQueuePaused, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
     taskReviewMode, taskReviewModeVersion, reviewsAcceptanceRepair, usesIndependentReviewer,
     taskAgentSettings, reviewSkillActionIssue,
-    currentActiveGoal: () => undefined,
+    currentActiveGoal: () => iterativeGoal?.goalId,
+    goalMessages: () => [],
+    intervalDeadline,
     agentSlots: { ...slots, entries: () => queued, defer: (_: string, id: string) => {
       const index = queued.findIndex(entry => entry.task === id);
       if (index >= 0) queued.splice(index, 1);
@@ -119,13 +167,15 @@ function fixture(mode = "human") {
       }
       return { ok: true, data: {} };
     },
-    callCli: async (_: string, args: string[], input: any, options?: { retryBusy?: boolean }) => {
+    callCli: async (project: string, args: string[], input: any, options?: { retryBusy?: boolean }) => {
       calls.push([...args]);
+      const board = boards.get(project)!;
       if (watch.runCli) {
         return watch.runCli(args, input);
       }
       const task = board.tasks.find((task: any) => task.id === args[1]);
       if (args[0] === "list") {
+        reads.push(project);
         if (listError) { const error = listError; listError = undefined; return fail(error); }
         for (const task of board.tasks) task.unfinishedDependencies = (task.dependencies ?? []).filter((id: string) =>
           board.tasks.find((task: any) => task.id === id)?.status !== "done");
@@ -189,6 +239,14 @@ function fixture(mode = "human") {
       return { ok: true, data: {} };
     },
   });
+  const settle = async () => {
+    for (let i = 0; i < 100; i++) {
+      if (readVersion) await new Promise(resolve => setTimeout(resolve, 5));
+      else await new Promise(resolve => setImmediate(resolve));
+      if ([...subscriptions.values()].every(watch => !runtime.autoBoards.get(watch)?.running)) return;
+    }
+    throw new Error("Dispatcher did not settle");
+  };
   const tick = async (now = Date.now(), throughScheduler = false) => {
     if (throughScheduler) {
       runtime.scheduleAgentWork();
@@ -196,11 +254,7 @@ function fixture(mode = "human") {
       runtime.scheduleAutoBoard(watch, now);
       runtime.scheduleAutoBoard(watch, now);
     }
-    for (let i = 0; i < 100; i++) {
-      await new Promise(resolve => setImmediate(resolve));
-      if (!runtime.autoBoards.get(watch)?.running) return;
-    }
-    throw new Error("Dispatcher did not settle");
+    await settle();
   };
   const add = (id: string, fields: any = {}) => board.tasks.push({
     id, status: "ready", priority: "normal", revision: 1, expertWorkPlanned: true, expertReviewPlanned: true, ...fields,
@@ -211,6 +265,29 @@ function fixture(mode = "human") {
     task.status = "review"; task.revision++; task.reviewApproved = mode === "reviewer";
   };
   return { board, watch, slots, queued, launches, accepted, reviews, notices, calls, errors, tick, add, finish, managers, dialogues,
+    reads, versionChecks, versions,
+    setIterativeGoal: (state: IterativeGoalState) => {
+      iterativeGoal = state;
+      watch.runtime = [];
+    },
+    addBoard: (project: string, autoMode: boolean) => {
+      const other = { ...structuredClone(board), project };
+      other.settings.autoMode = autoMode;
+      boards.set(project, other);
+      subscriptions.set(project, { ...watch, board: other, reviewerRuns: new Map() });
+    },
+    reconcile: async (now: number) => {
+      reconciliationTime = now;
+      try {
+        runtime.scheduleRecurringTasks(now);
+        for (const watch of subscriptions.values()) runtime.scheduleAutoBoard(watch, now);
+        await settle();
+      } finally {
+        reconciliationTime = undefined;
+      }
+    },
+    goalStarts,
+    resumeGoal: () => runtime.resumeWaitingBoardGoal(watch, false),
     launchRequests, blockReasons, beginRestart: () => runtime.beginRestart(),
     failBlock: (code: string) => { blockError = code; },
     failNotice: (code: string) => { noticeError = code; },
@@ -221,6 +298,13 @@ function fixture(mode = "human") {
     launchAttempts: () => runtime.autoBoards.get(watch)?.launches.size ?? 0,
     waitForBudget: (value: boolean) => { budgetFailure = value ? "exhausted" : undefined; },
     waitForQuotaPlan: (value: boolean | "Codex" | "Kimi") => { quotaPlanWaiting = value; },
+    recoverPlan: (provider: string) => {
+      recoveredProvider = provider;
+      quotaPlanWaiting = provider === "Kimi" ? "Codex" : "Kimi";
+    },
+    exhaustPlan: () => {
+      exhausted = true;
+    },
     setModelChain: (chain: { provider: string; model: string; effort: string }[]) => { fallbackChain = chain; },
     setLimit: (limit: "exhausted" | "accounting" | "quota") => {
       if (limit === "quota") {
@@ -236,9 +320,119 @@ function fixture(mode = "human") {
     failLaunch: (code: string) => { launchError = code; } };
 }
 
+test("three synchronized idle boards only check their versions on six recurring ticks", async () => {
+  const f = fixture();
+  f.addBoard("second", true);
+  f.addBoard("third", true);
+  f.addBoard("disabled", false);
+  const active = ["project", "second", "third"];
+  for (const project of active) f.versions.set(project, "initial");
+
+  const start = Date.now();
+  await f.reconcile(start);
+  assert.deepEqual(f.reads, active);
+  f.reads.length = 0;
+  f.versionChecks.length = 0;
+
+  for (let tick = 1; tick <= 6; tick++) {
+    await f.reconcile(start + tick * 10_000);
+  }
+  assert.deepEqual(f.reads, []);
+  assert.equal(f.versionChecks.length, 18);
+  for (const project of active) {
+    assert.equal(f.versionChecks.filter(checked => checked === project).length, 6);
+  }
+  assert.deepEqual(f.errors, []);
+});
+
+test("the next recurring tick detects an atomic card edit missed by the subscription", async () => {
+  const project = mkdtempSync(join(tmpdir(), "taskboard-auto-board-"));
+  try {
+    const versionSource = parsed.statements.find(node => ts.isFunctionDeclaration(node) &&
+      node.name?.text === "readAutoBoardVersion");
+    assert.ok(versionSource);
+    const readVersion = runInNewContext(stripTypeScriptTypes(versionSource.getText(parsed)) +
+      "\nreadAutoBoardVersion", { lstat, join });
+    const folder = join(project, ".tasks");
+    const card = join(folder, "tasks", "T-0001.json");
+    mkdirSync(join(folder, "tasks"), { recursive: true });
+    writeJson(join(folder, "board.json"), { tasks: { "T-0001": "tasks/T-0001.json" } });
+    writeJson(card, { status: "draft" });
+    const f = fixture("human", () => readVersion(project));
+    f.add("T-0001", { status: "draft" });
+    f.watch.board = structuredClone(f.board);
+    const start = Date.now();
+    await f.reconcile(start);
+    assert.deepEqual(f.reads, ["project"]);
+
+    writeJson(card, { status: "ready" });
+    f.board.tasks[0].status = "ready";
+    f.board.tasks[0].revision++;
+    assert.equal(f.watch.board.tasks[0].status, "draft");
+    await f.reconcile(start + 10_000);
+    assert.deepEqual(f.launches, ["T-0001"]);
+    assert.equal(f.calls[1][0], "list");
+    await f.reconcile(start + 20_000);
+    assert.deepEqual(f.launchRequests, ["T-0001"]);
+  } finally {
+    rmSync(project, { recursive: true, force: true });
+  }
+});
+
+test("an unchanged board resynchronizes when its subscription reconnects", async () => {
+  const f = fixture();
+  f.versions.set("project", "same");
+  const start = Date.now();
+  await f.reconcile(start);
+  await f.reconcile(start + 10_000);
+  assert.deepEqual(f.reads, ["project"]);
+
+  f.watch.unavailable = true;
+  await f.reconcile(start + 20_000);
+  assert.deepEqual(f.reads, ["project"]);
+  f.watch.unavailable = false;
+  f.watch.snapshotRevision = 1;
+  await f.tick(start + 20_000);
+  await f.reconcile(start + 30_000);
+  assert.deepEqual(f.reads, ["project", "project"]);
+});
+
+test("a known future schedule wakes the idle board at its deadline", async () => {
+  const f = fixture();
+  f.versions.set("project", "same");
+  const start = Date.now();
+  const due = start + 20_000;
+  f.add("T-0001", { schedule: { nextAt: new Date(due).toISOString() } });
+  await f.reconcile(start);
+  await f.reconcile(start + 10_000);
+  assert.deepEqual(f.reads, ["project"]);
+  await f.reconcile(due);
+  assert.equal(f.reads[1], "project");
+  assert.deepEqual(f.launchRequests, ["T-0001"]);
+});
+
+test("the iterative goal wakes an idle board without a card write or duplicate turn", async () => {
+  const f = fixture();
+  f.versions.set("project", "same");
+  const start = Date.now();
+  await f.reconcile(start);
+  await f.reconcile(start + 10_000);
+  assert.deepEqual(f.reads, ["project"]);
+
+  f.setIterativeGoal({ goalId: "goal", enabled: true, questions: [], intervalMs: 20_000, nextAt: start + 20_000 });
+  await f.reconcile(start + 20_000);
+  assert.deepEqual(f.reads, ["project", "project"]);
+  assert.equal(f.notices.length, 1);
+  assert.equal(f.notices[0][4], "iterate");
+});
+
 test("a busy board snapshot defers dispatch without reporting a review failure", async () => {
   const f = fixture();
+  f.versions.set("project", "idle");
+  await f.tick();
+  f.calls.length = 0;
   f.add("T-0001");
+  f.versions.set("project", "changed");
   f.failList("BOARD_BUSY");
   await f.tick();
   assert.deepEqual(f.calls, [["list", "--compact"]]);
@@ -501,14 +695,67 @@ test("Codex quota exhaustion still allows Kimi executor dispatch", async () => {
   assert.deepEqual(f.launchRequests, ["T-0001"]);
 });
 
+test("each primary waits for quota data and dispatches once on recovery", async () => {
+  for (const provider of ["Kimi", "Codex"] as const) {
+    const f = fixture();
+    f.add("T-0001", { execution: { provider: provider.toLowerCase() } });
+    f.setModelChain([{ provider: provider === "Kimi" ? "codex" : "kimi", model: "backup", effort: "high" }]);
+    f.waitForQuotaPlan(provider);
+    await f.tick();
+    await f.tick();
+    assert.deepEqual(f.launchRequests, []);
+    f.waitForQuotaPlan(false);
+    await f.tick();
+    await f.tick();
+    assert.deepEqual(f.launchRequests, ["T-0001"]);
+  }
+});
+
 test("Kimi daily plan exhaustion dispatches the Codex fallback", async () => {
   const f = fixture();
   f.add("T-0001", { execution: { provider: "kimi" } });
   f.setModelChain([{ provider: "codex", model: "gpt-6.2-sol", effort: "medium" }]);
   f.waitForQuotaPlan("Kimi");
   await f.tick();
+  await f.tick();
+  assert.deepEqual(f.launchRequests, []);
+  f.exhaustPlan();
+  await f.tick();
+  await f.tick();
   assert.deepEqual(f.launchRequests, ["T-0001"]);
 });
+
+for (const recovered of ["Kimi", "Codex"] as const) {
+  const other = recovered === "Kimi" ? "Codex" : "Kimi";
+  for (const path of ["inbox", "goal"]) {
+    for (const outcome of ["waiting", "exhausted", "fallback"]) {
+      test(`${path} dispatches once after ${recovered} recovers with ${other} ${outcome}`, async () => {
+        const f = fixture();
+        const model = (name: string) => ({ provider: name.toLowerCase(), model: name, effort: "medium" });
+        f.board.settings.manager = model(outcome === "fallback" ? other : recovered);
+        f.setModelChain([model(outcome === "fallback" ? recovered : other)]);
+        f.board.managerInbox.push({ id: "T-0001", sequence: 1, kind: "question" });
+        const tick = path === "inbox" ? f.tick : f.resumeGoal;
+        const starts = path === "inbox" ? f.notices : f.goalStarts;
+        f.waitForQuotaPlan(true);
+        await tick();
+        await tick();
+        assert.equal(starts.length, 0);
+        f.recoverPlan(recovered);
+        if (outcome === "fallback") {
+          await tick();
+          assert.equal(starts.length, 0);
+        }
+        if (outcome !== "waiting") {
+          f.exhaustPlan();
+        }
+        await tick();
+        await tick();
+        assert.equal(starts.length, 1);
+      });
+    }
+  }
+}
 
 test("a budget-deferred native goal requires confirmation, auto mode, budget and a free context", () => {
   const settings = { autoMode: false, autoQueue: { paused: true } };
@@ -528,6 +775,7 @@ test("a budget-deferred native goal requires confirmation, auto mode, budget and
     quitPending: false,
     windowStates: new Map(),
     quotaWait: undefined,
+    quotaPlanSettings: () => ({ enabled: false }),
     quotaPlanPaused: () => false,
     closingProjects: new Set(),
     isManual: () => false,
@@ -536,6 +784,7 @@ test("a budget-deferred native goal requires confirmation, auto mode, budget and
     boardGoalResumes: resumes,
     boardGoalClears: new Map(),
     boardThreadPath: () => "binding",
+    managerQuotaPaused: () => false,
     readBoardThread: () => ({ budgetDeferred: deferred, budgetCompletedTurnId: completedTurnId, goal }),
     boardBudgetFailure: () => budgetWaiting ? {} : undefined,
     iterativeEnabled: () => false,

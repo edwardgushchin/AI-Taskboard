@@ -540,7 +540,7 @@ export function recordReviewReturnFailure(project: string, task: QueuedTask,
 
 const recoveryDelays = [15_000, 60_000, 300_000];
 
-function waitingForWriter(entry: RuntimeEntry) {
+export function waitingForWriter(entry: RuntimeEntry) {
   return entry.turnRecovery?.writerBusy || Boolean(entry.turnRequest && entry.turnRecovery?.reason ===
     "thread " + entry.turnRequest.threadId + " already has an active writer");
 }
@@ -644,8 +644,9 @@ export function recordTurnRecoveryFailure(project: string, slotId: string | unde
     if (!entry) return false;
     if (entry.reviewReturn) entry.turnRecovery ??= { attempts: 0, notBefore: 0 };
     if (!entry.turnRecovery) return false;
+    // A writer conflict rules out inferring a crash from a later interrupted snapshot.
+    if (writerBusy || waitingForWriter(entry)) entry.turnRecovery.writerBusy = true;
     entry.turnRecovery.reason = reason;
-    entry.turnRecovery.writerBusy = writerBusy ? true : undefined;
     if (rollout) entry.turnRecovery.rollout = rollout;
     return true;
   });

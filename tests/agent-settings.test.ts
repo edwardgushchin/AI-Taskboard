@@ -45,5 +45,32 @@ test("role fallback chooses the first provider with confirmed remaining quota", 
     kimi: { enabled: true, view: { enabled: true, reason: "exhausted", observedAt: now, nextAt: now + 60_000 } },
     codex: { enabled: true, view: { enabled: true, observedAt: now, nextAt: now + 60_000 } },
   }), codex);
-  assert.deepEqual(availableRoleModel([codex, kimi], [], { codex: { enabled: true, view: undefined } }), kimi);
+  assert.deepEqual(availableRoleModel([codex, kimi], [], { codex: { enabled: true, view: undefined } }), codex);
+});
+
+test("planned roles wait through repeated failures before choosing either provider", async t => {
+  const profile = mkdtempSync(join(tmpdir(), "taskboard-role-quota-"));
+  t.after(() => rm(profile, { recursive: true, force: true, maxRetries: 5 }));
+  const codex = { provider: "codex", model: "astra", effort: "medium" } as const;
+  const kimi = { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" } as const;
+  const now = Date.now();
+  const fresh = { enabled: true, observedAt: now, nextAt: now + 60_000 };
+  const exhausted = { ...fresh, reason: "exhausted" } as const;
+  for (const role of ["manager", "executor", "reviewer"] as const) {
+    for (const [primary, backup] of [[codex, kimi], [kimi, codex]] as const) {
+      setRoleModelChain(profile, role, [primary, backup]);
+      const chain = roleModelChain(profile, role);
+      const select = (view?: import("../src/desktop/codex-quota-plan.ts").QuotaPlanView) =>
+        availableRoleModel(chain, [], { [primary.provider]: { enabled: true, view, now } }, role);
+      assert.deepEqual(select(), primary);
+      assert.deepEqual(select({ ...exhausted, observedAt: now - 65_000 }), primary);
+      assert.deepEqual(select({ ...exhausted, nextAt: now }), primary);
+      for (let i = 0; i < 5; i++) {
+        assert.deepEqual(select({ enabled: true, reason: "waiting" }), primary);
+      }
+      assert.deepEqual(select(fresh), primary);
+      assert.deepEqual(select(exhausted), backup);
+      assert.deepEqual(select({ enabled: true, reason: "unsupported" }), primary);
+    }
+  }
 });
