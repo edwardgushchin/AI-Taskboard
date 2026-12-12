@@ -166,6 +166,15 @@ async function setClock(windows, now) {
   Date.now = () => now;
 }
 
+async function expectGoalStatus(window, key) {
+  await until("goal status " + key, () => inWindow(window, `(() => {
+    const label = document.querySelector(".board-goal-status");
+    const resume = document.querySelector(".board-goal-actions > button:nth-child(3)");
+    return label?.textContent === globalThis.taskboardLocalization.text("${key}") &&
+      resume?.hidden === ${key !== "ui.goal_awaiting_continuation_27d0b1c3"};
+  })()`));
+}
+
 async function expectBudget(windows, scope, limit, remaining, resetsAt) {
   await until(scope + " panel " + JSON.stringify({ limit, remaining, resetsAt }), async () => {
     for (const window of windows) {
@@ -301,6 +310,7 @@ async function run() {
   assert.equal(resumes.size, 0);
   console.log("PASS imported 100 tokens from both boards, despite clipped rollout, before reaching the reset");
   await expectBudget(windows, "common", 100, 0, resetsAt);
+  await expectGoalStatus(window, "limits.common.exhausted");
   const firstReset = dailyWindow(previous, first.resetTime).resetsAt;
   const secondReset = dailyWindow(previous, second.resetTime).resetsAt;
   await expectBudget(localWindows, "board", 1_000, 960, firstReset);
@@ -362,6 +372,7 @@ async function run() {
   await expectBudget(otherWindows, "board", 1_000, 940, secondReset);
   await until("unpaused board resumed at the common reset", () => resumes.get(second.project));
   assert.equal(resumes.get(first.project), undefined, "local limit still gates work after the common reset");
+  await expectGoalStatus(window, "limits.board.exhausted");
   console.log("PASS common budget available after 09:00: spent=0, remaining=100, next reset at local 09:00");
   cli(first.project, "auto-queue", { revision: 0, paused: true });
   cli(first.project, "settings", { autoMode: true });
@@ -382,6 +393,7 @@ async function run() {
       const history = readManagerHistory(board.project, null, "work");
       return history.turns.some(turn => turn.items.some(item => item.text === "Resumed " + board.name));
     });
+    await expectGoalStatus(board === first ? window : otherWindows[0], "ui.goal_awaiting_continuation_27d0b1c3");
     const saved = read(managerGoalBinding(board.project));
     assert.equal(saved.id, board.thread);
     assert.equal(saved.goalId, board.goalId);

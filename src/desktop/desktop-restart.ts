@@ -130,7 +130,13 @@ export async function publishRestoreFailure(profile: string, attempt: Handoff, r
   }
 }
 
-export async function serveDesktopRestart(profile: string, restart: (attempt: Attempt) => Promise<void>, handoff?: Handoff) {
+export type DesktopControlAction =
+  | { action: "launchTask"; project: string; id: string; options?: { retryRecovery?: string } }
+  | { action: "retryReview"; project: string; id: string }
+  | { action: "quotaPlan"; provider: "Codex" | "Kimi"; enabled: boolean };
+
+export async function serveDesktopRestart(profile: string, restart: (attempt: Attempt) => Promise<void>, handoff?: Handoff,
+  execute?: (action: DesktopControlAction) => Promise<unknown>) {
   mkdirSync(controlDirectory(profile), { recursive: true, mode: 0o700 });
   for (const entry of readdirSync(controlDirectory(profile), { withFileTypes: true })) {
     if (!entry.isFile() || !entry.name.endsWith(".json") || !attemptPattern.test(entry.name.slice(0, -5))) continue;
@@ -153,6 +159,32 @@ export async function serveDesktopRestart(profile: string, restart: (attempt: At
       } else {
         response.writeHead(404, { Connection: "close" }).end();
       }
+      return;
+    }
+    if (request.method === "POST" && request.url === "/control") {
+      if (!execute) {
+        response.writeHead(404, { Connection: "close" }).end();
+        return;
+      }
+      void (async () => {
+        let body = "";
+        request.setEncoding("utf8");
+        for await (const chunk of request) {
+          body += chunk;
+          if (body.length > 16_384) {
+            reply(response, 413, { code: "INVALID_INPUT", message: "The desktop control request is too large." });
+            return;
+          }
+        }
+        try {
+          const action = JSON.parse(body) as DesktopControlAction;
+          const result = await execute(action);
+          reply(response, 200, result);
+        } catch (error) {
+          reply(response, 500, { code: error instanceof TaskboardError ? error.code : "DESKTOP_CONTROL_FAILED",
+            message: (error as Error).message });
+        }
+      })();
       return;
     }
     if (request.method !== "POST" || request.url !== "/restart") {
@@ -296,4 +328,32 @@ export async function requestDesktopRestart(profile: string): Promise<{ pid: num
     await delay(100);
   }
   throw new TaskboardError("DESKTOP_RESTART_TIMEOUT", "The desktop did not confirm restart before the deadline.");
+}
+
+export async function requestDesktopControl(profile: string, action: DesktopControlAction): Promise<unknown> {
+  const endpoint = readEndpoint(profile);
+  if (!endpoint) {
+    throw new TaskboardError("DESKTOP_CONTROL_UNAVAILABLE", "No running desktop with control support was found for this profile.");
+  }
+  const response = await new Promise<import("node:http").IncomingMessage>((resolve, reject) => {
+    const connection = request({
+      host: "127.0.0.1", port: endpoint.port, path: "/control", method: "POST", agent: false,
+      headers: { Authorization: "Bearer " + endpoint.token, "Content-Type": "application/json" },
+      signal: AbortSignal.timeout(30 * 60_000),
+    }, resolve);
+    connection.on("error", reject);
+    connection.end(JSON.stringify(action));
+  });
+  let body = "";
+  response.setEncoding("utf8");
+  for await (const chunk of response) {
+    body += chunk;
+    if (body.length > 1024 * 1024) throw new Error("Invalid desktop control response.");
+  }
+  const result = body ? JSON.parse(body) : undefined;
+  if (response.statusCode !== 200) {
+    const failure = result as { code?: string; message?: string };
+    throw new TaskboardError(failure.code ?? "DESKTOP_CONTROL_FAILED", failure.message ?? "The desktop control request failed.");
+  }
+  return result;
 }

@@ -1,6 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
-import { copyFileSync } from "node:fs";
-import { join } from "node:path";
+import { createHash } from "node:crypto";
 import { git, isAncestor, mergeTree, requireRepository, resolveCommit, skipAutoMaintenance } from "./git.ts";
 import { number, object, record, requireRevision, requireState, strings, TaskboardError, text } from "./model.ts";
 import type { Task, TaskGit } from "./model.ts";
@@ -9,6 +7,7 @@ import type { BoardStore } from "./storage.ts";
 import { findTaskWorktree, gitStatus, hasTrackedSubmissionChanges, requireNoGitOperation, usableWorktree } from "./worktree.ts";
 import { artifactSource, artifactSourceExists, inspectRequiredArtifact, isQaArtifact, saveArtifacts, verifySavedArtifact } from "./artifacts.ts";
 import { expertStagesStatus, requireCurrentExpertPlan, requireExpertResults } from "./expert-team.ts";
+import { submissionIndexSnapshot } from "./submission-index.ts";
 
 interface Snapshot {
   head: string;
@@ -42,42 +41,13 @@ function taskCheckout(store: BoardStore, task: Pick<Task, "id" | "git">): { path
 function capture(store: BoardStore, task: Task, path: string, includeDiff: boolean, storedResult?: SubmitIntent["result"],
   reuse?: ReadonlyMap<string, string>) {
   const artifactEvidence = storedResult ? storedResult.artifactEvidence : captureArtifactEvidence(task, path, reuse);
-  const head = resolveCommit(path, "HEAD");
-  if (!head) throw new TaskboardError("GIT_FAILED", "The task branch has no commit.");
-  const index = git(path, ["rev-parse", "--path-format=absolute", "--git-path", "index"]).trimEnd();
-  const temporary = join(store.subdirectory("pending"), ".index-" + randomUUID());
-  const env = { GIT_INDEX_FILE: temporary };
-  try {
-    if (exists(index)) copyFileSync(index, temporary);
-    else git(path, ["read-tree", head], env);
-    git(path, ["add", "-A", "--", "."], env);
-    const tree = git(path, ["write-tree"], env).trim();
-    const changedPaths = (range: string[]) => git(path, ["diff", "--no-renames", "--name-only", "-z", ...range], env)
-      .split("\0").filter(Boolean);
-    let range = ["--cached", head];
-    let paths = changedPaths(range);
-    let base: string | undefined;
-    let commitMessage: string | undefined;
-    if (!paths.length && task.git && !gitStatus(path).length) {
-      base = git(path, ["merge-base", task.git.target, head]).trim();
-      range = [base, head];
-      paths = changedPaths(range);
-      if (paths.length) commitMessage = git(path, ["show", "-s", "--format=%B", head]).trimEnd();
-    }
-    if (paths.some(name => /^\.tasks(?:\/|$)/i.test(name))) {
-      throw new TaskboardError("TRACKED_BOARD", "The submission would commit paths under .tasks.");
-    }
-    const identity = [task.id, task.revision, head, tree];
-    if (base) identity.push(base);
-    if (artifactEvidence?.length) identity.push(JSON.stringify(artifactEvidence));
-    const token = createHash("sha256").update(JSON.stringify(identity)).digest("hex");
-    const diff = includeDiff
-      ? git(path, ["diff", "--no-ext-diff", "--no-textconv", "--binary", ...range], env) : undefined;
-    return { head, tree, token, paths, diff, commitMessage, base, artifactEvidence };
-  } finally {
-    removeFile(temporary);
-    removeFile(temporary + ".lock");
-  }
+  const snapshot = submissionIndexSnapshot(store, path, task.git?.target, includeDiff);
+  const { head, tree, base } = snapshot;
+  const identity = [task.id, task.revision, head, tree];
+  if (base) identity.push(base);
+  if (artifactEvidence?.length) identity.push(JSON.stringify(artifactEvidence));
+  const token = createHash("sha256").update(JSON.stringify(identity)).digest("hex");
+  return { ...snapshot, token, artifactEvidence };
 }
 
 function indexTree(path: string): string {

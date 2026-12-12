@@ -2,9 +2,13 @@ import { isManual } from "../src/cli/manual-board.ts";
 import { autoQueuePaused } from "../src/cli/auto-queue.ts";
 import localization from "../src/desktop/localization.cjs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { createAgentSlots } from "../src/desktop/agent-limits.ts";
@@ -16,6 +20,7 @@ import { CodexRpcRejection } from "../src/desktop/codex-rpc.ts";
 import { pendingReviewApprovals } from "../src/desktop/automation-delivery.ts";
 import { reviewsAcceptanceRepair, taskAgentSettings, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer } from "../src/cli/model.ts";
 import { reviewSkillActionIssue } from "../src/cli/expert-team.ts";
+import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 
 const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), "utf8");
 const parsed = ts.createSourceFile("main.ts", source, ts.ScriptTarget.Latest, true);
@@ -40,7 +45,7 @@ function fixture(mode = "human") {
   const busy = new Map<string, () => void>();
   const launches: string[] = [], accepted: string[] = [], reviews: string[] = [], notices: any[] = [], calls: string[][] = [], errors: string[] = [];
   let afterLaunch: (() => void) | undefined, beforeAccept: ((id: string) => string | void) | undefined;
-  let afterReviewRead: (() => string | void) | undefined, launchError: string | undefined;
+  let afterReviewRead: ((id: string) => string | void) | undefined, launchError: string | undefined;
   let reviewerReadRetryAt: number | undefined;
   let noticeError: string | undefined, blockError: string | undefined;
   const launchRequests: string[] = [];
@@ -114,8 +119,11 @@ function fixture(mode = "human") {
       }
       return { ok: true, data: {} };
     },
-    callCli: async (_: string, args: string[], input: any) => {
+    callCli: async (_: string, args: string[], input: any, options?: { retryBusy?: boolean }) => {
       calls.push([...args]);
+      if (watch.runCli) {
+        return watch.runCli(args, input);
+      }
       const task = board.tasks.find((task: any) => task.id === args[1]);
       if (args[0] === "list") {
         if (listError) { const error = listError; listError = undefined; return fail(error); }
@@ -128,7 +136,16 @@ function fixture(mode = "human") {
         return { ok: true, data: { repository: "owner/repo", milestones: [{ number: 1, due_on: "2026-11-20T00:00:00Z" }] } };
       }
       if (args[0] === "review") {
-        const error = afterReviewRead?.();
+        const error = afterReviewRead?.(task.id);
+        if (error === "BOARD_BUSY") {
+          assert.equal(options?.retryBusy, false);
+        }
+        if (error === "INVALID_TRANSITION") {
+          return {
+            ok: false,
+            error: { code: error, message: error, details: { id: task.id, status: task.status } },
+          };
+        }
         if (error) return fail(error);
         return { ok: true, data: { revision: task.revision, targetHead: task.reviewTargetHead ?? "target", stale: task.reviewStale === true,
         reviewMode: taskReviewMode(task, board.settings), reviewModeVersion: taskReviewModeVersion(task, board.settings),
@@ -214,7 +231,7 @@ function fixture(mode = "human") {
     },
     afterLaunch: (callback: () => void) => { afterLaunch = callback; },
     beforeAccept: (callback: (id: string) => string | void) => { beforeAccept = callback; },
-    afterReviewRead: (callback: () => string | void) => { afterReviewRead = callback; },
+    afterReviewRead: (callback: (id: string) => string | void) => { afterReviewRead = callback; },
     retryReviewerReadAt: (time?: number) => { reviewerReadRetryAt = time; },
     failLaunch: (code: string) => { launchError = code; } };
 }
@@ -1028,22 +1045,61 @@ test("automatic acceptance retains only attempts for current review snapshots", 
   assert.equal(f.integrationAttempts(), 0);
 });
 
-test("automatic acceptance retries a busy review read after its deadline", async () => {
+test("a busy review read ends the pass and retries only the affected attempt after its deadline", async () => {
   const f = fixture("reviewer");
   f.add("T-0001", { status: "review", reviewApproved: true });
-  f.afterReviewRead(() => "BOARD_BUSY");
+  f.add("T-0002", { status: "review", reviewApproved: true });
+  f.add("T-0003", { status: "review", reviewApproved: true });
+  const [failedTask, busyTask] = f.board.tasks;
+  const revision = busyTask.revision;
+  f.afterReviewRead(id => {
+    if (id === failedTask.id) return "GIT_ERROR";
+    if (id === busyTask.id) return "BOARD_BUSY";
+  });
+  const reviewReads = () => f.calls.filter(([command]) => command === "review").map(([, id]) => id);
+
   const started = Date.now();
   await f.tick(started);
+
   assert.deepEqual(f.accepted, []);
-  assert.equal(f.calls.filter(([command]) => command === "review").length, 1);
-  assert.deepEqual(f.errors, []);
+  assert.equal(busyTask.status, "review");
+  assert.deepEqual(reviewReads(), ["T-0001", "T-0002"]);
+  assert.deepEqual(f.calls.map(([command]) => command), ["list", "review", "list", "review"]);
+  assert.deepEqual(f.errors, ["review T-0001: GIT_ERROR"]);
 
   f.afterReviewRead(() => {});
   await f.tick(started + 999);
-  assert.equal(f.calls.filter(([command]) => command === "review").length, 1);
+
+  assert.deepEqual(f.accepted, ["T-0003"]);
+  assert.deepEqual(reviewReads(), ["T-0001", "T-0002", "T-0003"]);
+
   await f.tick(Date.now() + 1_000);
-  assert.deepEqual(f.accepted, ["T-0001"]);
-  assert.equal(f.calls.filter(([command]) => command === "review").length, 2);
+
+  assert.equal(busyTask.revision, revision);
+  assert.equal(failedTask.status, "review");
+  assert.deepEqual(f.accepted, ["T-0003", "T-0002"]);
+  assert.deepEqual(reviewReads(), ["T-0001", "T-0002", "T-0003", "T-0002"]);
+  assert.deepEqual(f.errors, ["review T-0001: GIT_ERROR"]);
+});
+
+test("a card leaving review during the read does not delay acceptance of another card", async () => {
+  const f = fixture("reviewer");
+  f.add("T-0001", { status: "review", reviewApproved: true });
+  f.add("T-0002", { status: "review", reviewApproved: true });
+  const [changedTask] = f.board.tasks;
+  f.afterReviewRead(id => {
+    if (id === changedTask.id) {
+      changedTask.status = "in_progress";
+      changedTask.revision++;
+      return "INVALID_TRANSITION";
+    }
+  });
+
+  await f.tick();
+
+  assert.equal(changedTask.status, "in_progress");
+  assert.deepEqual(f.calls.filter(([command]) => command === "accept"), [["accept", "T-0002", "--compact"]]);
+  assert.deepEqual(f.accepted, ["T-0002"]);
   assert.deepEqual(f.errors, []);
 });
 
@@ -1073,6 +1129,130 @@ test("automatic acceptance rechecks a restored submission without changing its r
     assert.equal(f.integrationAttempts(), 0);
   }
 });
+
+test("a busy review read preserves the stale submission notice", async () => {
+  const f = fixture("reviewer");
+  f.add("T-0001", { status: "review", reviewApproved: true, reviewStale: true });
+  const now = Date.now();
+  await f.tick(now);
+  assert.equal(f.errors.length, 1);
+
+  f.afterReviewRead(() => "BOARD_BUSY");
+  await f.tick(now + 60_000);
+  f.afterReviewRead(() => {});
+  await f.tick(now + 61_000);
+
+  assert.equal(f.calls.filter(([command]) => command === "review").length, 3);
+  assert.equal(f.errors.length, 1);
+});
+
+for (const staleAt of ["review", "accept"] as const) {
+  test("automatic acceptance rechecks a restored Git worktree after stale " + staleAt, async t => {
+    const root = mkdtempSync(join(tmpdir(), "ai-taskboard-auto-accept-"));
+    t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+    const entry = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
+    const env = {
+      ...process.env,
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
+    };
+    const git = (...args: string[]) => {
+      const result = spawnSync("git", args, { cwd: root, env, encoding: "utf8", windowsHide: true });
+      assert.equal(result.status, 0, result.stderr);
+      return result.stdout.trim();
+    };
+    const call = (args: string[], input?: unknown) => {
+      const command = ["--disable-warning=ExperimentalWarning", entry, "--project", root, "--json", ...args];
+      if (input !== undefined) {
+        command.push("--stdin");
+      }
+      const result = spawnSync(process.execPath, command, {
+        env, encoding: "utf8", input: input === undefined ? undefined : JSON.stringify(input), windowsHide: true,
+      });
+      assert.ok(result.stdout, result.stderr);
+      const payload = JSON.parse(result.stdout);
+      assert.equal(result.status, payload.ok ? 0 : 1, result.stdout);
+      return payload;
+    };
+    const cli = (args: string[], input?: unknown) => {
+      const result = call(args, input);
+      assert.equal(result.ok, true, JSON.stringify(result));
+      return result.data;
+    };
+
+    git("init", "-b", "main");
+    git("config", "user.name", "Taskboard Tests");
+    git("config", "user.email", "test@example.invalid");
+    writeFileSync(join(root, "source.txt"), "baseline\n");
+    git("add", "source.txt");
+    git("commit", "-m", "chore: initialize test repository");
+    const targetHead = git("rev-parse", "HEAD");
+    cli(["init"]);
+    cli(["settings"], { autoMode: true, reviewMode: "reviewer" });
+    const { id } = cli(["create"], plannedDraft({ title: "Deliver a Git change" }));
+    confirmFixtureDraft(root, id);
+    cli(["approve", id]);
+    const { worktree } = cli(["start", id]);
+    const submittedFile = join(worktree, "source.txt");
+    writeFileSync(submittedFile, "submitted\n");
+    const { token } = cli(["preview", id]);
+    const { revision } = cli(["submit", id], {
+      token, message: "fix: deliver change", summary: "Delivered", checks: ["Read the result"],
+    });
+    cli(["review-approve", id], { revision, targetHead, summary: "Reviewed", evidence: ["Read the change"] });
+
+    let injectEdit = true;
+    const reviewResults: boolean[] = [];
+    const acceptResults: string[] = [];
+    const f = fixture("reviewer");
+    f.watch.runCli = (args: string[], input: unknown) => {
+      const [command] = args;
+      if (injectEdit && command === staleAt) {
+        writeFileSync(submittedFile, "unsubmitted edit\n");
+        injectEdit = false;
+      }
+      const result = call(args, input);
+      if (command === "review") {
+        reviewResults.push(result.data.stale);
+      }
+      if (command === "accept") {
+        acceptResults.push(result.ok ? "accepted" : result.error.code);
+      }
+      return result;
+    };
+    const snapshot = cli(["list", "--compact"]);
+    Object.assign(f.board, { settings: snapshot.settings, tasks: snapshot.tasks });
+
+    const now = Date.now();
+    await f.tick(now);
+    assert.deepEqual(reviewResults, [staleAt === "review"]);
+    assert.deepEqual(acceptResults, staleAt === "accept" ? ["STALE_SUBMISSION"] : []);
+    const waiting = cli(["show", id, "--compact"]);
+    assert.equal(waiting.status, "review");
+    assert.equal(waiting.revision, revision);
+    assert.equal(git("rev-parse", "HEAD"), targetHead);
+    assert.equal(readFileSync(submittedFile, "utf8"), "unsubmitted edit\n");
+
+    await f.tick(now + 29_999);
+    assert.equal(reviewResults.length, 1);
+    const retry = Date.now() + 30_000;
+    await f.tick(retry);
+    assert.deepEqual(reviewResults, [staleAt === "review", true]);
+    assert.equal(f.errors.length, 1);
+
+    git("-C", worktree, "restore", "--", "source.txt");
+    await f.tick(retry + 29_999);
+    assert.equal(reviewResults.length, 2);
+    await f.tick(retry + 30_000);
+    assert.deepEqual(reviewResults, [staleAt === "review", true, false]);
+    assert.deepEqual(acceptResults, staleAt === "accept" ? ["STALE_SUBMISSION", "accepted"] : ["accepted"]);
+    assert.deepEqual(f.reviews, []);
+    assert.equal(f.errors.length, 1);
+    assert.equal(cli(["show", id, "--compact"]).status, "done");
+    assert.equal(readFileSync(join(root, "source.txt"), "utf8"), "submitted\n");
+    assert.equal(f.integrationAttempts(), 0);
+  });
+}
 
 test("a moving target defers the affected acceptance without delaying other cards", async () => {
   const f = fixture("reviewer");

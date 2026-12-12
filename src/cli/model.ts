@@ -294,6 +294,7 @@ export interface Task {
   awaitingAnswer?: boolean;
   awaitingOwnerAnswer?: boolean;
   draftConfirmed?: boolean;
+  draftBriefRevision?: number;
   reviewModeOverride?: { mode: ReviewMode; version: number };
   draftDiscussion?: DraftDiscussion;
   pendingLimitChat?: number[];
@@ -535,6 +536,7 @@ export function hasDraftConfirmation(task: Task): boolean {
 }
 
 export function invalidateDraftDiscussion(task: Task): Task {
+  task = { ...task, draftBriefRevision: task.revision + 1 };
   if (task.status !== "draft") {
     return {
       ...task,

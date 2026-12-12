@@ -1190,7 +1190,7 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
     const waitsForReview = frame.waitingReviewTasks?.includes(task.id);
     const waitsForExecutor = frame.waitingTasks?.includes(task.id);
     const budgetPaused = frame.budgetPausedTasks?.includes(task.id);
-    const queuePaused = compactQueue && (waitsForReview ||
+    const queuePaused = (waitsForReview ||
       (waitsForExecutor && !(task.mergeRepair || boardTask?.mergeRepair))) && boardPausedByLimit();
     const reviewerSlotLabel = "ui.waiting_for_a_reviewer_slot_8918dd95";
     let status = "";
@@ -1200,6 +1200,19 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
       status = t("ui.acceptance_wait_local_changes");
     } else if (routingRetry?.stoppedExecutor || routingRetry?.waitingForChat) {
       status = routingRetry.reason;
+    } else if (budgetPaused || queuePaused) {
+      status = t(budgetPaused ? "ui.waiting_to_resume" : "task_chat.waiting_for_limit");
+      if (compactQueue) {
+        const pause = icon("debug-pause");
+        pause.classList.add("task-budget-pause");
+        pause.removeAttribute("aria-hidden");
+        pause.setAttribute("role", "img");
+        pause.setAttribute("aria-label", status);
+        pause.title = status;
+        target.replaceChildren(pause);
+        target.hidden = false;
+        return;
+      }
     } else if (routingRetry) {
       if (routingRetry.exhausted && !compactQueue) {
         const previous = target.querySelector("button");
@@ -1225,19 +1238,6 @@ function renderAgentRunStatus(target, task, { compactQueue = false } = {}) {
       }
       status = routingRetry.exhausted || routingRetry.executorRecovery
         ? routingRetry.reason : t("ui.waiting_for_codex_retry");
-    } else if (budgetPaused || queuePaused) {
-      status = t(budgetPaused ? "ui.waiting_to_resume" : "task_chat.waiting_for_limit");
-      if (compactQueue) {
-        const pause = icon("debug-pause");
-        pause.classList.add("task-budget-pause");
-        pause.removeAttribute("aria-hidden");
-        pause.setAttribute("role", "img");
-        pause.setAttribute("aria-label", status);
-        pause.title = status;
-        target.replaceChildren(pause);
-        target.hidden = false;
-        return;
-      }
     } else if (waitsForReview || waitsForExecutor) {
       if (!waitsForReview && (task.mergeRepair || boardTask?.mergeRepair)) {
         status = t(reviewerSlotLabel);
@@ -2200,7 +2200,9 @@ function managerQuestionDialog(question, trigger) {
   const header = element("header", undefined, "sheet-header");
   header.append(title, close);
   const form = element("form", undefined, "sheet-body form");
-  const prompt = chatText(question.text, {});
+  const prompt = question.detail === undefined
+    ? chatText(question.text, {})
+    : element("div", question.text + "\n\n" + question.detail, "manager-question-literal");
   prompt.classList.add("manager-question-text");
   prompt.id = "manager-question-text";
   dialog.setAttribute("aria-describedby", prompt.id);
@@ -2549,6 +2551,7 @@ function draftComposer() {
   let goalResuming = false;
   let goalResumeWaiting = false;
   let goalRecoveryWaiting = false;
+  let goalDeferred = false;
   let resumeRequest;
   let clearingGoal = false;
   let goalRevision = 0;
@@ -2607,9 +2610,12 @@ function draftComposer() {
     const settings = frame.board?.settings;
     const automatic = settings?.autoMode && frame.goalIteration?.enabled && frame.iterativeGoalId === goalScope;
     const waitingForWork = automatic && currentGoal.status === "active" && !goalRunning;
-    const waitingToResume = currentGoal.status === "active" && !goalRunning && !waitingForWork;
+    const deferred = currentGoal.status === "active" && !goalRunning && (goalDeferred || waitingForWork);
+    const limitLabel = deferred && frame.goalLimitLabel;
+    const waitingToResume = currentGoal.status === "active" && !goalRunning && !deferred;
     const checkingInterruption = waitingToResume && settings?.autoMode && goalRecoveryWaiting && !goalResuming;
-    bindLocalized(goalStatus, "textContent", () => waitingForWork ? t("autoMode.waitingForWork") :
+    bindLocalized(goalStatus, "textContent", () => limitLabel ? t(limitLabel) :
+      deferred ? t("autoMode.waitingForWork") :
       checkingInterruption ? t("ui.waiting_for_goal_interruption") : waitingToResume ? t("ui.goal_awaiting_continuation_27d0b1c3") :
       t(...(goalLabels[currentGoal.status] ?? ["ui.goal_1730d64f"])));
     goalPanel.dataset.status = waitingToResume ? "idle" : currentGoal.status;
@@ -2643,6 +2649,8 @@ function draftComposer() {
       resumeRequest = undefined;
     }
     if (metadata.goalResumeWaiting !== undefined) goalResumeWaiting = metadata.goalResumeWaiting;
+    if (metadata.goalDeferred !== undefined) goalDeferred = metadata.goalDeferred;
+    else if (running || (goal !== undefined && goal?.status !== "active")) goalDeferred = false;
     if (metadata.goalRecoveryWaiting !== undefined) goalRecoveryWaiting = metadata.goalRecoveryWaiting;
     if (resuming === true) goalError.textContent = "";
     if (metadata.goalResumeError) goalError.textContent = metadata.goalResumeError;
