@@ -11,6 +11,22 @@ const tagColors = Object.values(legacyTagColors);
 export const hexTagColor = /^#[0-9a-fA-F]{6}$/;
 export const maxAttachmentBytes = 64 * 1024 * 1024;
 export const codexThreadPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+// Kimi Code uses session UUIDs; older releases used Crockford-base32 ULIDs.
+export const kimiSessionPattern = /^(?:[0-9][0-9A-HJ-NP-TV-Z]{25}|session_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i;
+// A card thread reference accepts either provider's identifier.
+export const agentThreadPattern = /^(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9][0-9A-HJ-NP-TV-Z]{25}|session_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i;
+
+export const agentProviders = ["codex", "kimi"] as const;
+export type AgentProvider = typeof agentProviders[number];
+
+export function isAgentProvider(value: unknown): value is AgentProvider {
+  return value === "codex" || value === "kimi";
+}
+
+export function threadAgentProvider(threadId: string | undefined): AgentProvider | undefined {
+  if (threadId === undefined) return undefined;
+  return kimiSessionPattern.test(threadId) ? "kimi" : codexThreadPattern.test(threadId) ? "codex" : undefined;
+}
 export const imageAttachmentPattern = /\.(png|jpe?g|webp|gif)$/i;
 
 export type TaskState = typeof taskStates[number] | `manual:${string}`;
@@ -101,7 +117,8 @@ export function validAgentLimitOverrides(value: unknown): value is Partial<Agent
       typeof limit === "number" && Number.isSafeInteger(limit) && limit >= 0);
 }
 
-export type BoardAgentSettings = ChatSettings & { provider?: "codex" };
+export type BoardAgentSettings = ChatSettings & { provider?: AgentProvider };
+export type TaskAgentAssignments = Partial<Record<typeof boardAgentRoles[number], BoardAgentSettings>>;
 export const reviewModes = ["human", "manager", "reviewer", "reviewer-human"] as const;
 export type ReviewMode = typeof reviewModes[number];
 
@@ -277,6 +294,7 @@ export interface Task {
   awaitingAnswer?: boolean;
   awaitingOwnerAnswer?: boolean;
   draftConfirmed?: boolean;
+  draftBriefRevision?: number;
   reviewModeOverride?: { mode: ReviewMode; version: number };
   draftDiscussion?: DraftDiscussion;
   pendingLimitChat?: number[];
@@ -333,7 +351,8 @@ export interface Task {
   nextStep: string;
   dependencies?: string[];
   milestone?: GitHubMilestone;
-  execution?: { model: string; effort?: string };
+  execution?: { model: string; effort?: string; provider?: AgentProvider };
+  agents?: TaskAgentAssignments;
   toolGrants?: { server: string; tool: string }[];
   workingDirectory?: string;
   schedule?: TaskSchedule;
@@ -346,6 +365,7 @@ export interface Task {
     turnRequest?: { threadId: string; clientId: string; turnId?: string } };
   result?: { summary: string; checks: string[]; limitations: string[]; noChanges?: { head: string | null };
     artifactEvidence?: { stage: string; output: string; kind: ArtifactKind; source: string; sha256: string }[];
+    reviewArtifacts?: { source: string; sha256: string }[];
     qaArtifacts?: { source: string; sha256: string; reused?: true }[] };
   artifacts?: { source: string; file: string; sha256: string }[];
   git?: TaskGit;
@@ -376,9 +396,25 @@ export interface BoardSettings {
 
 export const defaultBoardAgents = {
   manager: { provider: "codex", model: "gpt-6.2-sol", effort: "medium" },
-  executor: { provider: "codex", model: "gpt-6.1-sol", effort: "high" },
-  reviewer: { provider: "codex", model: "gpt-6.1-terra", effort: "high" },
+  executor: { provider: "codex", model: "gpt-6.2-sol", effort: "medium" },
+  reviewer: { provider: "codex", model: "gpt-6.2-sol", effort: "medium" },
 } satisfies Record<typeof boardAgentRoles[number], BoardAgentSettings>;
+
+export const defaultKimiBoardAgents = {
+  manager: { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" },
+  executor: { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" },
+  reviewer: { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" },
+} satisfies Record<typeof boardAgentRoles[number], BoardAgentSettings>;
+
+export function taskAgentSettings(task: Pick<Task, "agents" | "execution">, role: typeof boardAgentRoles[number],
+  settings: BoardSettings): BoardAgentSettings | null {
+  const assigned = task.agents?.[role];
+  if (assigned) return assigned;
+  if (role === "executor" && task.execution) {
+    return { provider: task.execution.provider ?? "codex", model: task.execution.model, effort: task.execution.effort ?? "" };
+  }
+  return settings[role] === undefined ? defaultBoardAgents[role] : settings[role];
+}
 
 export const reviewVerifier = { model: "gpt-6.1-sol", effort: "xhigh" } satisfies ChatSettings;
 
@@ -500,6 +536,7 @@ export function hasDraftConfirmation(task: Task): boolean {
 }
 
 export function invalidateDraftDiscussion(task: Task): Task {
+  task = { ...task, draftBriefRevision: task.revision + 1 };
   if (task.status !== "draft") {
     return {
       ...task,

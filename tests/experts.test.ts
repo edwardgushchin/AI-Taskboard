@@ -1,7 +1,7 @@
 import { confirmFixtureDraft } from "./fixtures/planned-draft.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import childProcess, { spawnSync } from "node:child_process";
@@ -1091,6 +1091,10 @@ test("independent review rejects executor commands on the lead and on specialist
     skillChecks: { [skill]: { tool: "task_review_diff", arguments: { line: 2 } } },
   }));
   assert.deepEqual(accepted.skillChecks, { [skill]: { tool: "task_review_diff", arguments: { line: 2 } } });
+  assert.throws(() => f.run(store => createExpertPlan(store, task.id, {
+    ...plan, revision: accepted.parent.revision, lead: "qa-engineer", stages: [], skills: [skill],
+    skillChecks: { [skill]: { tool: "task_review_diff", arguments: { lineRadius: 3 } } },
+  })), { code: "SKILL_ACTION_UNAVAILABLE" });
 });
 
 test("scoped review reads accept their own card ID in both new and saved plans", t => {
@@ -1141,7 +1145,7 @@ test("scoped review reads accept their own card ID in both new and saved plans",
   });
 });
 
-test("a review specialist must read the submitted Git diff at the current target", { timeout: 120_000 }, async t => {
+test("a review specialist must read the submitted Git diff at the current target", { timeout: 240_000 }, async t => {
   const f = fixture(t);
   const git = (...args: string[]) => {
     const result = spawnSync("git", args, { cwd: f.root, encoding: "utf8", windowsHide: true });
@@ -1151,7 +1155,9 @@ test("a review specialist must read the submitted Git diff at the current target
   git("init", "--initial-branch=main");
   git("config", "user.name", "Taskboard");
   git("config", "user.email", "fixture@example.invalid");
-  git("commit", "--allow-empty", "-m", "Initial");
+  writeFileSync(join(f.root, "config"), "Old config\n");
+  git("add", "config");
+  git("commit", "-m", "Initial");
   const base = git("rev-parse", "HEAD");
   const ready = async <T>(args: string[], input?: object) => {
     const response = await callCli<T>(f.root, args, input);
@@ -1174,7 +1180,11 @@ test("a review specialist must read the submitted Git diff at the current target
   confirmFixtureDraft(f.root, draft.id);
   const approved = await ready<Task>(["approve", draft.id], { revision: draft.revision });
   const started = await ready<{ worktree: string }>(["start", draft.id], { revision: approved.revision });
+  rmSync(join(started.worktree, "config"));
+  mkdirSync(join(started.worktree, "config"));
+  writeFileSync(join(started.worktree, "config", "app.json"), "{ \"enabled\": true }\n");
   writeFileSync(join(started.worktree, "result.txt"), "Result added\n");
+  writeFileSync(join(started.worktree, "binary.dat"), Buffer.from([0, 1, 2, 3]));
   const preview = await ready<{ token: string }>(["preview", draft.id]);
   const initial = await ready<Task>(["submit", draft.id], {
     token: preview.token, message: "feat: add review result", summary: "Result added", checks: ["Checked result"],
@@ -1193,18 +1203,55 @@ test("a review specialist must read the submitted Git diff at the current target
   });
   assert.ok(!dropsOutput.ok);
   assert.equal(dropsOutput.error.code, "EXPERT_PLAN_REQUIRED");
-  const scopedStage = {
+  const fixedLineStage = (line: number, lineRadius = 0) => ({
     ...stage,
-    skillChecks: { [skill]: { tool: "task_review_diff", arguments: { id: draft.id, contextLines: 0 } } },
-  };
+    skillChecks: { [skill]: { tool: "task_review_diff", arguments: { id: draft.id, contextLines: 0, line, lineRadius } } },
+  });
+  const missingLine = fixedLineStage(999999, 8);
+  const unavailable = await callCli(f.root, ["expert-plan", draft.id], { ...replacement, stages: [missingLine] });
+  assert.ok(!unavailable.ok);
+  assert.equal(unavailable.error.code, "SKILL_ACTION_UNAVAILABLE");
+  assert.match(unavailable.error.message, /review:verify.*no changed path has a diff hunk at line 999999/);
+  f.run(store => {
+    const card = store.card(draft.id);
+    const plan = card.expertTeam!.review!;
+    const stages = [{ ...plan.stages[0], skillChecks: missingLine.skillChecks }];
+    store.save({ ...card, expertTeam: { ...card.expertTeam, review: { ...plan, stages } } });
+  });
+  let launches = 0;
+  const blockedSignal = new AbortController().signal;
+  const blockedReview = boardActions(f.root, [], [], blockedSignal, async () => assert.fail("Unexpected executor launch"),
+    () => undefined, () => false, () => () => {}, async () => false, undefined, () => blockedSignal, async () => {
+      launches++;
+      assert.fail("The reviewer must wait for a compatible line filter");
+    });
+  const blocked = await blockedReview("task_review", { id: draft.id });
+  assert.ok(blocked.ok);
+  const { reviewSkillActionIssue } = blocked.data as { reviewSkillActionIssue: string };
+  assert.match(reviewSkillActionIssue, /line 999999/);
+  assert.equal(launches, 0);
+  const blockedBoard = await ready<{ tasks: { id: string; reviewSkillActionIssue?: string }[] }>(["list", "--compact"]);
+  assert.equal(blockedBoard.tasks.find(task => task.id === draft.id)?.reviewSkillActionIssue, reviewSkillActionIssue);
   const { parent: submitted } = await ready<{ parent: Task }>(["expert-plan", draft.id], {
-    ...replacement, stages: [scopedStage],
+    ...replacement, stages: [fixedLineStage(1)],
   });
   assert.equal(submitted.git?.submission?.sha, initial.git?.submission?.sha);
   assert.deepEqual(submitted.history.slice(0, -1), initial.history);
   git("commit", "--allow-empty", "-m", "Advanced target");
   const targetHead = git("rev-parse", "HEAD");
   const { id, revision } = submitted;
+  const submittedHead = submitted.git?.submission?.sha;
+  assert.ok(submittedHead);
+  git("update-ref", "refs/heads/main", submittedHead, targetHead);
+  try {
+    const empty = await ready<{ paths: string[]; reviewSkillActionIssue: string }>(["review", id, "--compact"]);
+    assert.deepEqual(empty.paths, []);
+    assert.match(empty.reviewSkillActionIssue, /review:verify.*no submitted Git diff/);
+    const board = await ready<{ tasks: { id: string; reviewSkillActionIssue?: string }[] }>(["list", "--compact"]);
+    assert.equal(board.tasks.find(task => task.id === id)?.reviewSkillActionIssue, empty.reviewSkillActionIssue);
+  } finally {
+    git("update-ref", "refs/heads/main", targetHead, submittedHead);
+  }
   const reporter = phaseStageReporter(f.root, "review", id, targetHead);
   t.after(() => reporter.close());
   const child = "review-specialist";
@@ -1221,10 +1268,14 @@ test("a review specialist must read the submitted Git diff at the current target
   const review = boardActions(f.root, [], [], signal, async () => assert.fail("Unexpected executor launch"),
     () => undefined, () => false, () => () => {}, async () => false, undefined, () => signal,
     async (_settings, _context, call) => {
-      const args = { id, revision, targetHead, paths: ["result.txt"], contextLines: 0 };
+      const args = { id, revision, targetHead, paths: ["result.txt"], contextLines: 0, line: 1, lineRadius: 0 };
       const stale = await call("task_review_diff", { ...args, targetHead: base });
       assert.equal(stale.ok, false);
-      const diff = await call("task_review_diff", args);
+      git("commit", "--allow-empty", "-m", "Moved target during review");
+      const advanced = git("rev-parse", "HEAD");
+      const diff = await call("task_review_diff", args).finally(() => {
+        git("update-ref", "refs/heads/main", targetHead, advanced);
+      });
       assert.ok(diff.ok, JSON.stringify(diff));
       assert.match((diff.data as { diff: string }).diff, /\+Result added/);
       const item = { id: "diff", type: "mcpToolCall", server: "ai_taskboard", tool: "task_review_diff", status: "completed" };
@@ -1235,13 +1286,34 @@ test("a review specialist must read the submitted Git diff at the current target
       emit("completed", child, oldAnswer);
       emit("completed", lead, { type: "collabAgentToolCall", tool: "wait", agentsStates: { [child]: { status: "completed" } } });
       const done = { ...stageInput, state: "done", result: "Checked Git diff", outputs };
-      const old = { ...item, id: "stale", arguments: { ...args, targetHead: base }, result: { isError: false } };
+      const content = [{ type: "text", text: JSON.stringify(diff) }];
+      const old = { ...item, id: "stale", arguments: { ...args, targetHead: base }, result: { isError: false, content } };
       emit("started", child, old);
       emit("completed", child, old);
       const rejected = await reporter.report(done);
       assert.ok(!rejected.ok);
       assert.equal(rejected.error.code, "SKILL_USE_REQUIRED");
-      const current = { ...item, arguments: args, result: { isError: false } };
+      const emptyArgs = { ...args, paths: ["binary.dat"] };
+      const emptyRead = await call("task_review_diff", emptyArgs);
+      assert.ok(emptyRead.ok);
+      assert.equal((emptyRead.data as { diff: string }).diff, "");
+      for (const empty of [
+        {
+          ...item, id: "empty-mcp", arguments: emptyArgs,
+          result: { isError: false, content: [{ type: "text", text: JSON.stringify(emptyRead) }] },
+        },
+        {
+          id: "empty-dynamic", type: "dynamicToolCall", tool: item.tool, arguments: emptyArgs, success: true,
+          contentItems: [{ type: "inputText", text: JSON.stringify(emptyRead) }],
+        },
+      ]) {
+        emit("started", child, empty);
+        emit("completed", child, empty);
+      }
+      const emptyProof = await reporter.report(done);
+      assert.ok(!emptyProof.ok);
+      assert.equal(emptyProof.error.code, "SKILL_USE_REQUIRED");
+      const current = { ...item, arguments: args, result: { isError: false, content } };
       emit("started", child, current);
       emit("completed", child, current);
       assert.ok((await reporter.report(done)).ok);
@@ -1252,8 +1324,179 @@ test("a review specialist must read the submitted Git diff at the current target
   await ready(["review-approve", id], { revision, targetHead, summary: "Verified", evidence: ["Result added"] });
 });
 
+test("artifact review admits readable formats and binds evidence to the latest submission", { timeout: 120_000 }, async t => {
+  const f = fixture(t);
+  const ready = async <T>(args: string[], input?: object) => {
+    const response = await callCli<T>(f.root, args, input);
+    assert.ok(response.ok, JSON.stringify(response));
+    return response.data;
+  };
+  const expectError = async (result: Promise<CliReply>, code: string) => {
+    const response = await result;
+    assert.ok(!response.ok, JSON.stringify(response));
+    assert.equal(response.error.code, code);
+  };
+  const skill = "anthropics--skills--skills--webapp-testing";
+  const assignment = (source: string, format: "text" | "png") => ({
+    [skill]: { tool: "task_review_artifact", arguments: { source, format } },
+  });
+  const plan = {
+    lead: "qa-engineer",
+    reason: "Verify the current report.",
+    stages: [],
+    skills: [skill],
+    skillChecks: assignment("report.txt", "text"),
+  };
+  await ready(["settings"], { autoMode: false, reviewMode: "reviewer" });
+  const draft = await ready<Task>(["create"], {
+    title: "Review the saved result",
+    description: "Verify the latest saved report.",
+    criteria: ["The current report is readable."],
+    workingDirectory: f.root,
+    expertTeam: { work: { lead: "qa-engineer", reason: "Prepare the report.", stages: [] }, review: plan },
+  });
+  const { id } = draft;
+  confirmFixtureDraft(f.root, id);
+  const approved = await ready<Task>(["approve", id], { revision: draft.revision });
+  await ready(["start", id], { revision: approved.revision });
+  const submit = async (artifacts: string[]) => {
+    const { token } = await ready<{ token: string }>(["preview", id]);
+    return ready<Task>(["submit", id], {
+      token, noChanges: true, summary: "Saved the result", checks: ["Read output"], artifacts,
+    });
+  };
+  type Review = {
+    revision: number;
+    reviewSkillActionIssue?: string;
+    artifacts: { source: string; sha256: string; file: string }[];
+  };
+  const inspect = () => ready<Review>(["review", id, "--compact"]);
+  writeFileSync(join(f.root, "report.txt"), "Prior submission");
+  writeFileSync(join(f.root, "old-only.txt"), "Prior material");
+  const first = await submit(["report.txt", "old-only.txt"]);
+  const original = await inspect();
+  const oldReport = original.artifacts.find(artifact => artifact.source === "report.txt");
+  assert.ok(oldReport);
+  assert.equal(original.reviewSkillActionIssue, undefined);
+  const returned = await ready<Task>(["request-changes", id], {
+    revision: first.revision, targetHead: null, reason: "Replace the report.",
+  });
+  await ready(["start", id], { revision: returned.revision });
+
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
+  const tooManyPixels = Buffer.from(png);
+  tooManyPixels.writeUInt32BE(16_000_001, 16);
+  writeFileSync(join(f.root, "report.txt"), "Current submission");
+  writeFileSync(join(f.root, "oversized.txt"), Buffer.alloc(2 * 1024 * 1024, 0x41));
+  writeFileSync(join(f.root, "invalid.txt"), Buffer.from([0xff, 0x00]));
+  writeFileSync(join(f.root, "invalid.png"), tooManyPixels);
+  writeFileSync(join(f.root, "image.local"), png);
+  const second = await submit(["oversized.txt", "invalid.txt", "invalid.png", "report.txt", "image.local"]);
+  const current = await inspect();
+  const report = current.artifacts.find(artifact => artifact.source === "report.txt");
+  assert.ok(report);
+  assert.notEqual(report.sha256, oldReport.sha256);
+  assert.ok(existsSync(oldReport.file));
+  assert.deepEqual(second.result?.reviewArtifacts, current.artifacts.map(({ source, sha256 }) => ({ source, sha256 })));
+  assert.equal(current.reviewSkillActionIssue, undefined);
+  assert.ok(!current.artifacts.some(artifact => artifact.source === "old-only.txt"));
+
+  const modern = f.run(store => {
+    const card = store.card(id);
+    const { reviewArtifacts, ...legacyResult } = card.result!;
+    assert.ok(reviewArtifacts);
+    store.save({ ...card, result: legacyResult });
+    return card;
+  });
+  try {
+    const legacy = await inspect();
+    assert.deepEqual(legacy.artifacts, []);
+    assert.match(legacy.reviewSkillActionIssue ?? "", /No review material is available/);
+  } finally {
+    f.run(store => store.save(modern));
+  }
+
+  const read = (source: string, sha256: string, format: "text" | "png") => callCli(f.root, ["review-artifact", id], {
+    revision: second.revision, source, sha256, format,
+  });
+  await expectError(read(oldReport.source, oldReport.sha256, "text"), "ARTIFACT_NOT_FOUND");
+  const oldOnly = original.artifacts.find(artifact => artifact.source === "old-only.txt")!;
+  await expectError(read(oldOnly.source, oldOnly.sha256, "text"), "ARTIFACT_NOT_FOUND");
+  const image = current.artifacts.find(artifact => artifact.source === "image.local");
+  assert.ok(image);
+  const imageRead = await read(image.source, image.sha256, "png");
+  assert.ok(imageRead.ok);
+  assert.equal((imageRead.data as { pngBase64: string }).pngBase64, png.toString("base64"));
+  for (const [source, format, code] of [
+    ["oversized.txt", "text", "ARTIFACT_LIMIT"],
+    ["invalid.txt", "text", "ARTIFACT_NOT_TEXT"],
+    ["invalid.png", "png", "ARTIFACT_NOT_PNG"],
+    ["image.local", "text", "ARTIFACT_NOT_TEXT"],
+  ] as const) {
+    const artifact = current.artifacts.find(entry => entry.source === source);
+    assert.ok(artifact);
+    await expectError(read(source, artifact.sha256, format), code);
+    const incompatible = await callCli(f.root, ["expert-plan", id], {
+      ...plan, phase: "review", revision: second.revision, skillChecks: assignment(source, format),
+    });
+    assert.ok(!incompatible.ok);
+    assert.equal(incompatible.error.code, "SKILL_ACTION_UNAVAILABLE");
+    assert.match(incompatible.error.message, /task_review_artifact with source "report.txt" and format text/);
+  }
+
+  const scope = { revision: second.revision, targetHead: null };
+  const signal = new AbortController().signal;
+  let launches = 0;
+  const gateway = boardActions(f.root, [], [], signal, async () => assert.fail("Unexpected executor launch"),
+    () => undefined, () => false, () => () => {}, async () => false, undefined, () => signal,
+    async (_settings, _context, call) => {
+      launches++;
+      const args = { id, revision: second.revision, source: report.source, format: "text" };
+      await expectError(call("task_review_artifact", { ...args, sha256: oldReport.sha256 }), "REVIEW_REQUIRED");
+      const actual = await call("task_review_artifact", { ...args, sha256: report.sha256 });
+      assert.ok(actual.ok);
+      assert.equal((actual.data as { text: string }).text, "Current submission");
+      return { summary: "Checked", evidence: ["Read the current report"], findings: [], needsHuman: false };
+    });
+  writeFileSync(report.file, "Changed submission");
+  try {
+    const corrupt = await gateway("task_review", { id });
+    assert.ok(corrupt.ok);
+    assert.match((corrupt.data as Review).reviewSkillActionIssue ?? "", /with source "image.local" and format png/);
+    assert.equal(launches, 0);
+    await expectError(read(report.source, report.sha256, "text"), "ARTIFACT_CHANGED");
+  } finally {
+    writeFileSync(report.file, "Current submission");
+  }
+  const fresh = await gateway("task_review", { id, knownRevision: second.revision });
+  assert.ok(fresh.ok, JSON.stringify(fresh));
+  assert.equal(launches, 1);
+
+  const reporter = phaseStageReporter(f.root, "review", id, null);
+  t.after(() => reporter.close());
+  const agentId = "current-reviewer";
+  const attempt = { agentId, sessionId: reporter.sessionId };
+  registerReviewSkillAttempt(f.root, id, second.revision, null, attempt);
+  const completedRead = (sha256: string) => {
+    const item = {
+      id: sha256, type: "dynamicToolCall", tool: "task_review_artifact", success: true,
+      arguments: { id, revision: second.revision, source: report.source, sha256, format: "text" },
+    };
+    for (const state of ["started", "completed"]) {
+      reporter.observe({ method: "item/" + state, params: { threadId: agentId, item } }, agentId);
+    }
+  };
+  completedRead(oldReport.sha256);
+  await expectError(reporter.verify(scope), "SKILL_USE_REQUIRED");
+  completedRead(report.sha256);
+  assert.ok((await reporter.verify(scope)).ok);
+  await ready(["review-approve", id], {
+    ...scope, reviewAttempt: attempt, summary: "Checked", evidence: ["Read the current report"],
+  });
+});
+
 for (const mode of ["reviewer", "manager"] as const) {
-  test(`assigned library skills are loaded and verified in ${mode} review mode`, { timeout: 120_000 }, async t => {
+  test(`assigned library skills are loaded and verified in ${mode} review mode`, { timeout: 240_000 }, async t => {
     const f = fixture(t);
     const action = (tool: string, args: object, id: string, isError = false) => ({
       id, type: "mcpToolCall", tool, server: "fixture", status: "completed", arguments: args, result: { isError },
@@ -1355,7 +1598,7 @@ for (const mode of ["reviewer", "manager"] as const) {
     assert.ok((await report.verify({ revision })).ok);
     let submitted = await ready<Task>("submit", submission, task.id);
     if (mode === "reviewer") {
-      const legacy = f.run(store => {
+      f.run(store => {
         const current = store.card(task.id);
         const previous = current.expertTeam!.review!;
         return store.save({
@@ -1366,36 +1609,101 @@ for (const mode of ["reviewer", "manager"] as const) {
           },
         });
       });
+      const previousRead = await ready<{ reviewSkillActionIssue: string }>("review", { compact: true }, task.id);
+      assert.match(previousRead.reviewSkillActionIssue, /node --test/);
+      const mismatched = f.run(store => {
+        const current = store.card(task.id);
+        const previous = current.expertTeam!.review!;
+        return store.save({
+          ...current,
+          expertTeam: {
+            ...current.expertTeam,
+            review: {
+              ...previous,
+              skillChecks: { [reviewSkill]: { tool: "task_review_diff", arguments: { contextLines: 3 } } },
+            },
+          },
+        });
+      });
+      type Snapshot = {
+        revision: number;
+        targetHead: null;
+        paths: string[];
+        artifacts: { source: string; sha256: string; file: string }[];
+        reviewSkillActionIssue?: string;
+      };
+      const snapshot = await ready<Snapshot>("review", { compact: true }, task.id);
+      assert.equal(snapshot.revision, mismatched.revision);
+      assert.equal(snapshot.targetHead, null);
+      assert.deepEqual(snapshot.paths, []);
+      await errorCode(callCli(f.root, ["review", task.id], {
+        revision: mismatched.revision, targetHead: null, paths: [], contextLines: 3,
+      }), "INVALID_INPUT");
+      assert.match(snapshot.reviewSkillActionIssue ?? "", /task_review_diff.*has no submitted Git diff.*task_review_artifact/);
+      const board = await callCli<{ tasks: { id: string; reviewSkillActionIssue?: string }[] }>(f.root, ["list", "--compact"]);
+      assert.ok(board.ok, JSON.stringify(board));
+      assert.equal(board.data.tasks.find(entry => entry.id === task.id)?.reviewSkillActionIssue, snapshot.reviewSkillActionIssue);
+      const [{ source, sha256, file }] = snapshot.artifacts;
+      assert.equal(source, "results.txt");
+      renameSync(file, file + ".hidden");
+      try {
+        const unavailable = await ready<Snapshot>("review", { compact: true }, task.id);
+        assert.match(unavailable.reviewSkillActionIssue ?? "", /No review material is available/);
+        await errorCode(callCli(f.root, ["expert-plan", task.id], {
+          ...review, phase: "review", revision: mismatched.revision,
+        }), "SKILL_ACTION_UNAVAILABLE");
+        assert.deepEqual(f.run(store => store.card(task.id).result), mismatched.result);
+      } finally {
+        renameSync(file + ".hidden", file);
+      }
       let reviewCalls = 0;
       const signal = new AbortController().signal;
       const gateway = boardActions(f.root, [], [], signal, async () => assert.fail("Unexpected executor launch"),
         () => undefined, () => false, () => () => {}, async () => false, undefined, () => signal,
-        async () => {
+        async (_settings, context, call) => {
           reviewCalls++;
+          const fresh = JSON.parse(context) as Snapshot;
+          assert.equal(fresh.revision, submitted.revision);
+          assert.equal(fresh.reviewSkillActionIssue, undefined);
+          const args = { id: task.id, revision: fresh.revision, source, sha256, format: "text" };
+          await errorCode(call("task_review_artifact", { ...args, revision: mismatched.revision }), "REVIEW_REQUIRED");
+          await errorCode(call("task_review_artifact", { ...args, sha256: "0".repeat(64) }), "REVIEW_REQUIRED");
+          writeFileSync(file, "Different content");
+          try {
+            await errorCode(call("task_review_artifact", args), "ARTIFACT_CHANGED");
+          } finally {
+            writeFileSync(file, "Verified");
+          }
+          const artifact = await call("task_review_artifact", args);
+          assert.ok(artifact.ok, JSON.stringify(artifact));
+          assert.equal((artifact.data as { text: string }).text, "Verified");
           return { summary: "Checked", evidence: ["Observed"], findings: [], needsHuman: false };
         });
       for (let read = 0; read < 2; read++) {
-        const response = await gateway("task_review", { id: task.id });
+        const response = await gateway("task_review", {
+          id: task.id, ...(read ? { knownRevision: snapshot.revision } : {}),
+        });
         assert.ok(response.ok);
-        assert.match((response.data as { reviewSkillActionIssue: string }).reviewSkillActionIssue, /node --test/);
+        assert.equal((response.data as { reviewSkillActionIssue: string }).reviewSkillActionIssue, snapshot.reviewSkillActionIssue);
+        if (read) assert.equal((response.data as { evidenceUnchanged?: true }).evidenceUnchanged, true);
       }
       assert.equal(reviewCalls, 0);
       await errorCode(callCli(f.root, ["review-approve", task.id], {
-        revision: legacy.revision, targetHead: null, summary: "Verified", evidence: ["Observed"],
+        revision: mismatched.revision, targetHead: null, summary: "Verified", evidence: ["Observed"],
       }), "SKILL_ACTION_UNAVAILABLE");
       const repaired = await ready<{ parent: Task }>("expert-plan", {
-        ...review, phase: "review", revision: legacy.revision,
+        ...review, phase: "review", revision: mismatched.revision,
         skillChecks: {
           [reviewSkill]: { tool: "task_review_artifact", arguments: { id: task.id, source: "results.txt" } },
         },
       }, task.id);
       submitted = repaired.parent;
       assert.equal(submitted.status, "review");
-      assert.equal(submitted.revision, legacy.revision + 1);
-      assert.deepEqual(submitted.result, legacy.result);
-      assert.deepEqual(submitted.history.slice(0, -1), legacy.history);
+      assert.equal(submitted.revision, mismatched.revision + 1);
+      assert.deepEqual(submitted.result, mismatched.result);
+      assert.deepEqual(submitted.history.slice(0, -1), mismatched.history);
       assert.equal(submitted.history.at(-1)?.action, "expert-plan");
-      const response = await gateway("task_review", { id: task.id });
+      const response = await gateway("task_review", { id: task.id, knownRevision: snapshot.revision });
       assert.ok(response.ok, JSON.stringify(response));
       assert.equal(reviewCalls, 1);
       const reviewExpert = f.run(store => readExpert(store, review.lead));
@@ -1435,6 +1743,7 @@ for (const mode of ["reviewer", "manager"] as const) {
       for (const rejected of [
         { ...reviewAction, id: "failed-read", success: false },
         { ...reviewAction, id: "old-read", arguments: { ...reviewAction.arguments, revision: submitted.revision - 1 } },
+        { ...reviewAction, id: "wrong-digest", arguments: { ...reviewAction.arguments, sha256: "0".repeat(64) } },
       ]) {
         begin(reviewing, reviewerId, rejected, reviewerId);
         observe(reviewing, reviewerId, rejected, reviewerId);

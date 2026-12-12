@@ -4,7 +4,7 @@ import {
   member, nextScheduledRun, number, object, priorities, reasoningEffortPattern, record, requireRevision, requireState, scheduleTimePattern, strings, taskIdPattern,
   TaskboardError, text, validScheduleDate, validDueDate,
 } from "./model.ts";
-import { codexThreadPattern } from "./model.ts";
+import { agentProviders, agentThreadPattern, boardAgentRoles, codexThreadPattern } from "./model.ts";
 import type { Actor, Task, TaskScheduleRule, TaskState } from "./model.ts";
 import { taskWorkingDirectory } from "./storage.ts";
 import { taskQuestionAudience } from "./task-messages.ts";
@@ -84,6 +84,26 @@ function fields(task: Task, input: Record<string, unknown>): Task {
     if (dependencies.length) updated.dependencies = dependencies;
     else delete updated.dependencies;
   }
+  if (input.agents !== undefined) {
+    requireState(task, activeStates);
+    const inputAgents = object(input.agents);
+    const agents = { ...(updated.agents ?? {}) };
+    for (const role of boardAgentRoles) {
+      const assignment = inputAgents[role];
+      if (assignment === undefined) continue;
+      if (assignment === null) delete agents[role];
+      else {
+        const value = object(assignment);
+        const model = text(value.model, role + " model", true);
+        const effort = text(value.effort, role + " reasoning effort", true);
+        if (!reasoningEffortPattern.test(effort)) throw new TaskboardError("INVALID_INPUT", "Invalid " + role + " reasoning effort.");
+        const provider = value.provider === undefined ? undefined : member(value.provider, agentProviders, role + " provider");
+        agents[role] = provider ? { provider, model, effort } : { model, effort };
+      }
+    }
+    if (Object.keys(agents).length) updated.agents = agents;
+    else delete updated.agents;
+  }
   if (input.execution !== undefined) {
     requireState(task, ["draft", "ready"]);
     if (input.execution === null) {
@@ -95,7 +115,9 @@ function fields(task: Task, input: Record<string, unknown>): Task {
       if (effort && !reasoningEffortPattern.test(effort)) {
         throw new TaskboardError("INVALID_INPUT", "Invalid reasoning effort.");
       }
-      updated.execution = { model, effort };
+      const provider = execution.provider === undefined ? undefined :
+        member(execution.provider, agentProviders, "execution provider");
+      updated.execution = provider ? { model, effort, provider } : { model, effort };
     }
   }
   if (input.workingDirectory !== undefined) {
@@ -171,7 +193,7 @@ export function parseRunEntries(value: unknown) {
     }
     for (const key of ["threadId", "stageSessionId"]) {
       const id = item[key];
-      if (id !== undefined && (typeof id !== "string" || !codexThreadPattern.test(id))) {
+      if (id !== undefined && (typeof id !== "string" || !agentThreadPattern.test(id))) {
         throw new TaskboardError("INVALID_INPUT", "Expected a valid run item " + key + ".");
       }
     }
@@ -222,8 +244,8 @@ export function recordRunLog(task: Task, input: Record<string, unknown>): Task {
   const event = updated.history.at(-1)!;
   event.run = parseRunEntries(input.entries);
   if (runThreadId !== undefined) {
-    if (typeof runThreadId !== "string" || !codexThreadPattern.test(runThreadId)) {
-      throw new TaskboardError("INVALID_INPUT", "Expected a valid Codex thread ID for the run log.");
+    if (typeof runThreadId !== "string" || !agentThreadPattern.test(runThreadId)) {
+      throw new TaskboardError("INVALID_INPUT", "Expected a valid agent thread ID for the run log.");
     }
     event.runThreadId = runThreadId;
   }
@@ -246,6 +268,23 @@ export function managerTagReviewId(input: Record<string, unknown>) {
       codexThreadPattern.test(input.managerRequestId) && Array.isArray(input.tags) &&
       Object.keys(input).every(key => ["actor", "managerRequestId", "tags", "revision", "note", "preserveStatus"].includes(key))) {
     return input.managerRequestId;
+  }
+}
+
+export function requireTaskApproval(task: Task, actor: Task["history"][number]["actor"]) {
+  requireState(task, ["draft"]);
+  const questionAudience = taskQuestionAudience(task);
+  if (task.awaitingAnswer === true || questionAudience) {
+    throw new TaskboardError("TASK_AWAITING_ANSWER", "Finish the clarification in the task dialogue before approving the draft.", {
+      questionAudience,
+    });
+  }
+  if (actor !== "user" &&
+      task.history.findLast(event => event.action === "approve" || event.action === "return-to-draft")?.action === "return-to-draft") {
+    throw new TaskboardError("USER_APPROVAL_REQUIRED", "The user must approve this returned draft on the board.");
+  }
+  if (!task.criteria.length) {
+    throw new TaskboardError("CRITERIA_REQUIRED", "Add acceptance criteria before approving the task.");
   }
 }
 
@@ -282,31 +321,29 @@ export function changeTask(task: Task, action: string, input: Record<string, unk
   requireState(task, activeStates);
   switch (action) {
     case "approve": {
-      requireState(task, ["draft"]);
-      const questionAudience = taskQuestionAudience(task);
-      if (task.awaitingAnswer === true || questionAudience) {
-        throw new TaskboardError("TASK_AWAITING_ANSWER", "Finish the clarification in the task dialogue before approving the draft.", {
-          questionAudience,
-        });
-      }
-      if (boardActor(input, "user") !== "user" &&
-          task.history.findLast(event => event.action === "approve" || event.action === "return-to-draft")?.action === "return-to-draft") {
-        throw new TaskboardError("USER_APPROVAL_REQUIRED", "The user must approve this returned draft on the board.");
-      }
-      if (!task.criteria.length) {
-        throw new TaskboardError("CRITERIA_REQUIRED", "Add acceptance criteria before approving the task.");
-      }
+      const actor = boardActor(input, "user");
+      requireTaskApproval(task, actor);
       const managerGoalId = goalInstance(input);
-      const approved = record(task, action, boardActor(input, "user"), "ready");
+      const approved = record(task, action, actor, "ready");
       return managerGoalId ? { ...approved, managerGoalId } : approved;
     }
     case "request-changes":
       requireState(task, ["review"]);
       return record(task, action, input.actor === "reviewer" ? "reviewer" : boardActor(input, "user"),
         "in_progress", text(input.reason, "reason", true));
-    case "pause":
+    case "pause": {
       requireState(task, ["in_progress"]);
-      return record(task, action, "agent", "ready");
+      if (input.dependencies === undefined) return record(task, action, "agent", "ready");
+      requireRevision(task, input.revision, true);
+      const dependencies = strings(input.dependencies, "dependencies");
+      if (!dependencies.length) {
+        throw new TaskboardError("INVALID_INPUT", "Supply at least one prerequisite task ID.");
+      }
+      const ready = fields({ ...task, status: "ready" }, {
+        dependencies: [...(task.dependencies ?? []), ...dependencies],
+      });
+      return record({ ...ready, status: task.status }, action, "agent", "ready", text(input.reason, "reason", true));
+    }
     case "cancel":
       return record(task, action, boardActor(input, "user"), "cancelled", text(input.reason, "reason", true));
     case "comment":
@@ -360,8 +397,8 @@ export function changeTask(task: Task, action: string, input: Record<string, unk
       if (input.codexThreadId !== undefined) {
         const id = text(input.codexThreadId, "codexThreadId", true);
         const replacing = input.actor === "user" && input.previousCodexThreadId === task.codexThreadId;
-        if (!codexThreadPattern.test(id) || (task.codexThreadId && task.codexThreadId !== id && !replacing)) {
-          throw new TaskboardError("INVALID_INPUT", "Expected a valid Codex thread ID for this task.");
+        if (!agentThreadPattern.test(id) || (task.codexThreadId && task.codexThreadId !== id && !replacing)) {
+          throw new TaskboardError("INVALID_INPUT", "Expected a valid agent thread ID for this task.");
         }
         updated.codexThreadId = id;
       }

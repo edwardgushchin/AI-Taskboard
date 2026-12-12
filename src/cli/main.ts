@@ -13,7 +13,7 @@ import { maintenanceQueue, claimMaintenance, releaseMaintenance, maintenanceFail
 import { guardManual, manualAction, isManual } from "./manual-board.ts";
 import { existsSync, readFileSync, watch } from "node:fs";
 import type { FSWatcher, Stats } from "node:fs";
-import { join, relative, sep } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 import { isMainThread, MessageChannel, parentPort, receiveMessageOnPort, workerData } from "node:worker_threads";
 import { acceptanceWaitUnchanged, applyAcceptance, cleanAcceptedTask, inspectReview, inspectReviewDiff, inspectReviewQueue, reopenConflictingReview, reviewDetails, reviewSubmissionIsCurrent, verifyReviewDecision } from "./acceptance.ts";
@@ -22,9 +22,9 @@ import {
   addAttachment, addChatMessage, archiveCancelled, archiveDiagnostics, createWithAttachments, isArchived, reactivateArchivedTask, readAttachment, readTask, restoreReplyImages, sweepArchives,
   saveArchivedUsage, setAttachmentCover, upgradeTagCatalog,
 } from "./archive.ts";
-import { boardAgentRoles, boardReviewMode, taskReviewMode, taskReviewModeVersion, hexTagColor, hasDraftConfirmation, invalidateDraftDiscussion, member, number, object, reasoningEffortPattern, record, registerTags, registerTaskTags, requireRevision, requireState, reviewModes, scheduleTimePattern, strings, tagKey, taskIdPattern, TaskboardError, text, usesIndependentReviewer, validAgentLimitOverrides } from "./model.ts";
+import { agentProviders, boardAgentRoles, boardReviewMode, taskAgentSettings, taskReviewMode, taskReviewModeVersion, hexTagColor, hasDraftConfirmation, invalidateDraftDiscussion, member, number, object, reasoningEffortPattern, record, registerTags, registerTaskTags, requireRevision, requireState, reviewModes, scheduleTimePattern, strings, tagKey, taskIdPattern, TaskboardError, text, usesIndependentReviewer, validAgentLimitOverrides } from "./model.ts";
 import { activeManagerGoal } from "./manager-goal.ts";
-import type { GitHubMilestone, Task } from "./model.ts";
+import type { BoardSettings, GitHubMilestone, Task } from "./model.ts";
 import { codexThreadPattern } from "./model.ts";
 import { draftReplayInputUnavailable, draftReplayUnavailable, exists, initializeBoard, locateBoard, onBoard, readBoardSettings, sha256, withMilestoneLinksLock, withTaskStartLock } from "./storage.ts";
 import { inheritedLimits, recordPendingLimits, recordSettings } from "./settings-notices.ts";
@@ -33,14 +33,14 @@ import type { BoardLocation, BoardStore } from "./storage.ts";
 import { discoverRepository, invokeGit, resolveCommit, scheduleGitMaintenance, useWatchGitInvoker, type GitResult } from "./git.ts";
 import { boardGitInfo, changeRepository, createGitHubMilestone, deleteGitHubMilestone, githubMilestones, githubRepository, inspectRepository, manageRepositoryBranches, publishRepository, pushRepositoryBranch, readGitHub, repositoryRefs, setGitHubMilestoneDueDate, updateGitHubMilestone } from "./repository.ts";
 import { previewSubmission, previewTask, submitTask } from "./submission.ts";
-import { boardActor, changeTask, createTask, managerTagReviewId, recordRunLog } from "./tasks.ts";
+import { boardActor, changeTask, createTask, managerTagReviewId, recordRunLog, requireTaskApproval } from "./tasks.ts";
 import { recordTokenUsage, recordTokenUsageInput, taskMetrics } from "./token-usage.ts";
 import type { ReviewDecisionTiming } from "./token-usage.ts";
 import { projectUsage } from "./project-usage.ts";
 import { managerUsage } from "./manager-usage.ts";
 import { dependencyStatus, unfinishedDependencies, validateDependencies } from "./dependencies.ts";
 import { checkoutTaskWorktree, cleanTaskWorktree, finishTaskStart, hasPending, inspectCleanup, prepareTaskStart, taskWithCurrentWorktree } from "./worktree.ts";
-import { openReviewArtifact, readReviewArtifact, reviewArtifactFiles } from "./artifacts.ts";
+import { hasMultipleReviewSubmissions, openReviewArtifact, readReviewArtifact, reviewArtifactFiles } from "./artifacts.ts";
 import { readTaskDetails } from "./task-details.ts";
 import { acknowledgeTaskMessages, currentReviewApproval, draftDependencyDecision, draftDependencyRequest, draftManagerQuestion, draftManagerReply, managerInbox, matchesDraftDependency, pendingDraftDependency, sendTaskMessage, taskMessages, taskNoticeHistory, taskQuestionAudience } from "./task-messages.ts";
 import { taskActivity } from "./task-activity.ts";
@@ -48,10 +48,11 @@ import packageInfo from "../../package.json" with { type: "json" };
 import { grantTaskTool, requestTaskTool } from "./task-tools.ts";
 import { recoverTestData } from "./test-recovery.ts";
 import { expertContext, expertSkill, listExperts, migrateExperts, readExpert, saveExpert } from "./experts.ts";
-import { claimTeamMailNotification, createExpertPlan, expertStagesStatus, planNewTask, reassessExpertPlan, requireApprovalPlan, requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, requireIndependentReviewResults, requireReviewSkillActions, reviewDecisionSequence, sendTeamMessage, taskExpertPhase, teamInbox, updateExpertStage } from "./expert-team.ts";
+import { claimTeamMailNotification, createExpertPlan, expertStagesStatus, planNewTask, reassessExpertPlan, requireApprovalPlan, requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, requireIndependentReviewResults, requireReviewSkillActions, reviewDecisionSequence, sendTeamMessage, submissionReviewSkillActionIssue, taskExpertPhase, teamInbox, updateExpertStage } from "./expert-team.ts";
 import { syncTaskStatusNotices } from "../desktop/manager-history.ts";
 import { reconcileSettingsDefaults, syncSettingsNotices } from "../desktop/settings-notices.ts";
-import { cachedTaskLimits, createAgentSlots, readProfileTaskLimits, savedDefaults } from "../desktop/agent-limits.ts";
+import { cachedTaskLimits, createAgentSlots, defaultDesktopProfile, readProfileTaskLimits, savedDefaults } from "../desktop/agent-limits.ts";
+import { requestDesktopRestart } from "../desktop/desktop-restart.ts";
 import { deferExecutor, forgetExecutor, isManualExecutorRequest, linkQueuedExecutor, markQueuedExecutorManual, matchesQueuedExecutor,
   preserveLegacyFirstLaunch, queueEarlyExecutor, registerRuntime, runtimeEntries } from "../desktop/board-runtime.ts";
 import { boardWatchHandoffMs } from "../desktop/board-watch-protocol.ts";
@@ -66,6 +67,10 @@ const help = [
   "Commands: init, list, show, create, update, comment, approve, return-to-draft, start, progress,",
   "          pause, block, resume, unblock, preview, submit, review, accept, restore-changes, request-changes, cancel, cleanup, cleanup-status, settings, watch, doctor",
   "          auto-queue (read controls), auto-queue --stdin (revision, paused, order, hold, release, replaceHold)",
+  "          restart [--profile ABSOLUTE_PATH] (restart all open boards in the running desktop profile)",
+  "            Success returns the ready desktop PID. Errors: DESKTOP_RESTART_UNAVAILABLE,",
+  "            DESKTOP_RESTART_REFUSED, DESKTOP_RESTART_RESTORE_FAILED, DESKTOP_RESTART_TIMEOUT.",
+  "            First upgrade: quit an older desktop normally, then install and start the new version.",
   "          list --archived, archive sweep, archive cancelled, chat TASK-ID, attachment add TASK-ID, attachment read TASK-ID",
   "          review-artifact TASK-ID --stdin (revision, source, sha256 and optional offset)",
   "          review-queue (Git status and submission time for tasks in review)",
@@ -129,7 +134,26 @@ function isMergeRepair(task: Task) {
     task.history.findLast(event => event.action === "resolve-conflicts" || event.to === "review" || event.to === "draft")?.action === "resolve-conflicts");
 }
 
-function compactTask(task: Task) {
+function requireDraftApprovalPlan(task: Task, settings: BoardSettings) {
+  if (taskMessages(task, "manager").some(message => message.draftDependencyPending)) {
+    throw new TaskboardError("PENDING_OPERATION", "Finish saving the draft dependency before approval.");
+  }
+  requireApprovalPlan(task, settings);
+}
+
+function managerCanApproveDraft(task: Task, settings: BoardSettings) {
+  if (task.status !== "draft" || task.schedule || !hasDraftConfirmation(task)) return;
+  try {
+    requireDraftApprovalPlan(task, settings);
+    requireTaskApproval(task, "manager");
+    return true as const;
+  } catch (error) {
+    if (!(error instanceof TaskboardError)) throw error;
+    return undefined;
+  }
+}
+
+function compactTask(task: Task, settings: BoardSettings) {
   let draftDiscussion = task.status === "draft" ? task.draftDiscussion : undefined;
   if (draftDiscussion?.phase === "recovering" && !draftDiscussion.legacyTurn && recoveringLegacyDraftTurn(task)) {
     draftDiscussion = { ...draftDiscussion, legacyTurn: true, reason: "unconfirmed" };
@@ -146,6 +170,8 @@ function compactTask(task: Task) {
     codexArchiveRetry: task.codexArchiveRetry, codexArchiveReconciled: task.codexArchiveReconciled,
     dependencies, milestone, dueDate: task.dueDate, workingDirectory, schedule, origin, launchRequested, discussionReturn: task.discussionReturn,
     awaitingAnswer: task.awaitingAnswer, draftConfirmed: task.draftConfirmed, reviewReturn: task.reviewReturn,
+    draftBriefRevision: task.draftBriefRevision,
+    managerCanApproveDraft: managerCanApproveDraft(task, settings),
     questionAudience: taskQuestionAudience(task),
     ...(ownerNoticeHistory.length ? { ownerNoticeHistory } : {}),
     draftDiscussion, historyLength: task.history.length,
@@ -219,8 +245,9 @@ function reviewWithSettings(store: BoardStore, task: Task, review: ReturnType<ty
 type CachedCard = {
   file: Pick<Stats, "mtimeMs" | "ctimeMs" | "ino" | "size">;
   task: CompactTask;
+  approvalMode: string;
   usageVersion?: string;
-  review?: Parameters<typeof reviewSubmissionIsCurrent>[1];
+  review?: Parameters<typeof reviewSubmissionIsCurrent>[1] & { legacyMultipleSubmissions: boolean };
   approval?: NonNullable<Task["history"][number]["reviewApproval"]>;
   note?: ReturnType<typeof currentReviewNote>;
   target?: string;
@@ -237,9 +264,11 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
   if (compact) {
     for (const id of cache.keys()) if (!Object.hasOwn(store.index.tasks, id)) cache.delete(id);
     const cards: CachedCard[] = [];
+    const approvalMode = String(isManual(header.settings)) + ":" + boardReviewMode(header.settings);
     for (const [id, { mtimeMs, ctimeMs, ino, size }, readCard] of store.indexedCards()) {
       const saved = cache.get(id);
-      if (saved && saved.file.mtimeMs === mtimeMs && saved.file.ctimeMs === ctimeMs &&
+      if (saved && (saved.task.status !== "draft" || saved.approvalMode === approvalMode) &&
+          saved.file.mtimeMs === mtimeMs && saved.file.ctimeMs === ctimeMs &&
           saved.file.ino === ino && saved.file.size === size) {
         cards.push(saved);
         continue;
@@ -248,10 +277,14 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
       const reports = task.tokenUsage?.reports;
       const usageVersion = reports?.length ? JSON.stringify(reports.map(({ id, sequence }) => [id, sequence])) : undefined;
       const { git, id: taskId, workingDirectory, result } = task;
-      const review = task.status === "review" ? { id: taskId, git, workingDirectory, result } : undefined;
+      const review = task.status === "review" ? {
+        id: taskId, git, workingDirectory, result,
+        legacyMultipleSubmissions: !result?.reviewArtifacts && hasMultipleReviewSubmissions(task),
+      } : undefined;
       const card: CachedCard = {
         file: { mtimeMs, ctimeMs, ino, size },
-        task: compactTask(task),
+        task: compactTask(task, header.settings),
+        approvalMode,
         usageVersion,
         review,
         approval: currentReviewApproval(task)?.reviewApproval,
@@ -299,7 +332,9 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
       const reviewNoted = currentNote && !currentNote.missingStages && currentNote.targetHead === reviewTargetHead;
       const ownerAcceptanceReady = review && !reviewPending && !task.acceptanceRepair &&
         (mode === "human" || mode === "reviewer-human" && task.reviewApproved) && reviewSubmissionIsCurrent(store, review);
+      const skillActionIssue = review && submissionReviewSkillActionIssue(store, { ...task, ...review });
       return { ...task, reviewTargetHead, reviewPending, reviewStagePause, reviewApprovalTargetHead: approval?.targetHead,
+        ...(skillActionIssue ? { reviewSkillActionIssue: skillActionIssue } : {}),
         acceptanceWaitUnchanged: waitUnchanged,
         ...(ownerAcceptanceReady ? { ownerAcceptanceReady: true as const } : {}),
         ...(reviewNoted ? { reviewNoted: true } : {}), ...(task.dependencies?.length
@@ -818,7 +853,11 @@ function run(
     if (input.action === "claim" && typeof input.id === "string" && Number.isSafeInteger(input.owner))
       return { claimed: claimMaintenance(store, input.id, input.owner as number) };
     if (input.action === "release" && typeof input.id === "string" && Number.isSafeInteger(input.owner)) {
-      releaseMaintenance(store, input.id, input.owner as number); return null;
+      if (input.started !== undefined && typeof input.started !== "boolean") {
+        throw new TaskboardError("INVALID_INPUT", "Maintenance release started must be a boolean.");
+      }
+      releaseMaintenance(store, input.id, input.owner as number, input.started);
+      return null;
     }
     return maintenanceQueue(store);
   }
@@ -1078,7 +1117,7 @@ function run(
         const model = text(settings.model, role + " model", true);
         const effort = text(settings.effort, role + " reasoning effort", true);
         if (!reasoningEffortPattern.test(effort)) throw new TaskboardError("INVALID_INPUT", "Invalid " + role + " reasoning effort.");
-        const provider = settings.provider === undefined ? undefined : member(settings.provider, ["codex"] as const, role + " provider");
+        const provider = settings.provider === undefined ? undefined : member(settings.provider, agentProviders, role + " provider");
         store.index.settings[role] = provider ? { provider, model, effort } : { model, effort };
       }
     }
@@ -1184,7 +1223,7 @@ function run(
         return missingStages ? { ...receipt, reviewStagePause: { targetHead, missingStages } } : receipt;
       };
       const independentResult = () => {
-        requireReviewSkillActions(task, store.index.settings);
+        requireReviewSkillActions(store, task);
         try {
           requireIndependentReviewResults(task, targetHead, input.reviewAttempt, store.index.settings);
         } catch (error) {
@@ -1460,10 +1499,7 @@ function run(
     requireExpertResults(task, "work");
   }
   if (command === "approve" && task.status === "draft") {
-    if (taskMessages(task, "manager").some(message => message.draftDependencyPending)) {
-      throw new TaskboardError("PENDING_OPERATION", "Finish saving the draft dependency before approval.");
-    }
-    requireApprovalPlan(task, store.index.settings);
+    requireDraftApprovalPlan(task, store.index.settings);
   }
   let updated = changeTask(task, command, discussionReturn ? { ...input, actor: "agent" } : input);
   if (command === "block" && input.providerDiscovery !== undefined) {
@@ -1508,7 +1544,7 @@ function run(
     return filters.compact && input.launchDetails === true ? taskLaunchState(task) : task;
   }
   if (command === "update" && task.acceptanceRepair &&
-      ["title", "description", "criteria", "questions", "subtasks", "dependencies", "execution"].some(key => input[key] !== undefined)) {
+      ["title", "description", "criteria", "questions", "subtasks", "dependencies", "execution", "agents"].some(key => input[key] !== undefined)) {
     updated = { ...updated, acceptanceRepair: undefined };
   }
   if (command === "block" && updated.acceptanceRepair?.phase === "failed") {
@@ -1525,7 +1561,7 @@ function run(
     forgetExecutor(store.location.root, id);
     return cancelled;
   }
-  if ((command === "update" || command === "unblock") && input.dependencies !== undefined) validateDependencies(store, updated);
+  if (["update", "unblock", "pause"].includes(command) && input.dependencies !== undefined) validateDependencies(store, updated);
   if (command === "update" && input.queuedExecutor !== true && updated.priority !== task.priority && task.status === "in_progress") {
     const project = store.location.root;
     if (task.codexThreadId) {
@@ -1613,9 +1649,10 @@ function startTask(location: BoardLocation, id: string, input: Record<string, un
   const reply = <T extends { task: Task }>(store: BoardStore, started: T) => {
     if (!compact) return started;
     if (input.launchDetails !== true) return { ...started, task: taskReceipt(started.task) };
-    const { description, criteria, dueDate, execution, git, history, workingDirectory, schedule, toolGrants } = started.task;
+    const { description, criteria, dueDate, git, history, workingDirectory, schedule, toolGrants } = started.task;
     return { ...started, task: { ...taskLaunchState(started.task), description, criteria,
-      execution: isMergeRepair(started.task) ? store.index.settings.reviewer : execution ?? store.index.settings.executor ?? undefined, git, dueDate, workingDirectory, schedule, toolGrants,
+      execution: taskAgentSettings(started.task, isMergeRepair(started.task) ? "reviewer" : "executor", store.index.settings) ?? undefined,
+      git, dueDate, workingDirectory, schedule, toolGrants,
       feedback: history.findLast(event => event.action === "request-changes")?.text } };
   };
   const checkAutomaticStart = (store: BoardStore, task: Task) => {
@@ -1720,6 +1757,7 @@ async function main() {
     allowPositionals: true,
     options: {
       project: { type: "string" },
+      profile: { type: "string" },
       json: { type: "boolean" },
       stdin: { type: "boolean" },
       "input-file": { type: "string" },
@@ -1745,6 +1783,16 @@ async function main() {
     }
     if (values.archived && command !== "list") throw new TaskboardError("INVALID_INPUT", "Use --archived with list.");
     if (values.tag !== undefined && command !== "list") throw new TaskboardError("INVALID_INPUT", "Use --tag with list.");
+    if (values.profile !== undefined && command !== "restart") throw new TaskboardError("INVALID_INPUT", "Use --profile with restart.");
+    if (command === "restart") {
+      const profile = values.profile ?? defaultDesktopProfile();
+      if (id !== undefined || values.stdin || values["input-file"] !== undefined ||
+          !isAbsolute(profile) || profile.includes("\0")) {
+        throw new TaskboardError("INVALID_INPUT", "Restart takes only an optional absolute --profile path.");
+      }
+      send({ ok: true, data: await requestDesktopRestart(profile) });
+      return;
+    }
     const input = readInput(values.stdin, values["input-file"]);
     if (command === submissionJobCommand && values.project !== undefined && id === undefined) {
       process.exitCode = runSubmissionJobWatcher(values.project);
@@ -2009,7 +2057,8 @@ async function main() {
             data = await manageRepositoryBranches(location, action, input);
           } else data = onBoard(location, () => action === "refs" ? repositoryRefs(location) : changeRepository(location, action, input));
         } else {
-          data = command === "init" ? initializeBoard(location, store => snapshotBoard(store, values.compact === true), input.boardType) :
+          data = command === "init" ? initializeBoard(location, store => snapshotBoard(store, values.compact === true), input.boardType,
+            input.provider === undefined ? "codex" : member(input.provider, agentProviders, "provider")) :
             onBoard(location, (store, lockWaitMs) => run(store, command, id, extra, input, values, lockWaitMs),
               command === "token-usage" && values.compact ? 0 : undefined);
         }

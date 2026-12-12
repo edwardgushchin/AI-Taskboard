@@ -7,12 +7,16 @@ import { showAbout } from "./about.ts";
 import { checkWebPreferences, checkWindowOptions, hiddenCheckWindows } from "./check-window-mode.ts";
 import { captureFileLink, isFileLink, verifyFileLink } from "../cli/attachment-links.ts";
 import type { FileLink } from "../cli/attachment-links.ts";
-import { CodexProviderOverload, CodexQuotaExceeded, CodexRpcRejection, codexOverload, dailyBudgetInterruption,
+import { CodexProviderOverload, CodexQuotaExceeded, CodexRpcRejection, codexOverload, dailyBudgetInterruption, DesktopRestartInterruption,
   isCodexQuotaError, isCodexTransportClosed, ProjectClosed, watchCodexQuotaExceeded } from "./codex-rpc.ts";
+import { publishRestoreFailure, restartArguments, restartHandoff, serveDesktopRestart } from "./desktop-restart.ts";
+import type { Attempt } from "./desktop-restart.ts";
 import { archiveAcceptedCodexChats, createCodexArchiveScheduler, hasDueCodexArchives, rememberTaskCodexThread } from "./codex-task-archive.ts";
-import { confirmedQuota, consumeCodexReset, providerLimitSource, readCodexLimits, type QuotaWait } from "./provider-limits.ts";
+import { confirmedQuota, consumeCodexReset, providerLimitSource, readCodexLimits, type ProviderLimits, type QuotaWait } from "./provider-limits.ts";
+import { readKimiLimits } from "./kimi-limits.ts";
 import { BoardCodexUsage, dailyWindow, type CodexBudgetRole } from "./codex-daily-budget.ts";
 import { CommonCodexBudget, parseCommonCodexLimit, unavailableCommonBudget } from "./common-codex-budget.ts";
+import { planCodexQuota, quotaViewPaused, type QuotaDay, type QuotaPlanView } from "./codex-quota-plan.ts";
 import { discoverBudgetBoards } from "./codex-budget-migration.ts";
 import type { ConfirmedTurnUsage, TurnUsageStatus, UsageWriter } from "./codex-token-usage.ts";
 import { CodexTokenUsage, isTerminalUsageStatus } from "./codex-token-usage.ts";
@@ -20,9 +24,9 @@ import localization from "./localization.cjs";
 import { BackupService } from "./backup-service.ts";
 import { backgroundWorklogArchive } from "./worklog-background.ts";
 import { activeRunSummary, observeActiveRuns, enableSharedRuns } from "./active-runs.ts";
-import { beginTurnRecovery, exhaustExecutorRoutingRetry, forgetExecutor, isManualExecutorRequest, isRuntimeRecord, matchesQueuedExecutor, prepareQueuedTurn,
+import { beginTurnRecovery, bindRecoveredExecutorTurn, exhaustExecutorRoutingRetry, forgetExecutor, isManualExecutorRequest, isRuntimeRecord, matchesQueuedExecutor, prepareQueuedTurn,
   queueExecutorRoutingRetry, queueExecutorWriterRetry,
-  queueMissingExecutorContinuations, queueWriteProbeRetry, recordQueuedTurn, recordReviewReturnFailure, recordWriteProbeRetryFailure,
+  queueMissingExecutorContinuations, queueWriteProbeRetry, queuedTurnNotDispatched, recordReviewReturnFailure, recordWriteProbeRetryFailure,
   recordTurnRecoveryFailure, registerRuntime, rememberExecutor, rememberExecutorTurn, runtimeEntries, runtimeLocation, runtimeTransaction,
   legacyRecoveryPlanRefusal, settleCrashedExecutorTurn, taskWriterId, turnRecoveryDue, turnRecoveryExhausted,
   waitForRecoveryPlan } from "./board-runtime.ts";
@@ -48,6 +52,7 @@ import { TokenUsageQueue } from "./token-usage-queue.ts";
 import { githubReadTool, readBoardGitHub } from "./github-read.ts";
 import { codexAuthMode, codexStatus, configuredCodex, executorFullAccess, isManagerAccess, managerAccess, setCodexAuth, setCodexExecutable, setCodexWindowsSandbox, setTaskExecutorAccess, withAccountServer } from "./codex.ts";
 import { chatModels, CodexResponseTimeout, readBoardHistory, readDraftDiscussion, readExecutorRecovery, readLastTaskTurn, readLegacyDraftDiscussion, readManagerTurn, readTaskRunHistory, replyToBoard, replyToTask, reviewWithCodex, updateBoardGoal } from "./codex-chat.ts";
+import { isKimiQuotaError } from "./kimi-chat.ts";
 import { recoveringLegacyDraftTurn } from "../cli/legacy-draft-discussion.ts";
 import type { BoardActivity, BoardGoal, BoardGoalAction, ReviewTurn } from "./codex-chat.ts";
 import { boardReviewModeTool, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
@@ -60,8 +65,9 @@ import type { TaskUsageRole, TokenUsageReport } from "../cli/token-usage.ts";
 import { usageKey } from "../cli/token-usage.ts";
 import type { CliReply } from "./cli.ts";
 import { executionModels } from "./codex-models.ts";
-import type { ArchiveLink, BoardSettings, BoardTag, ReviewMode, ReviewSkillAttempt, RunActivity, Task } from "../cli/model.ts";
-import { boardReviewMode, taskReviewMode, taskReviewModeVersion, codexThreadPattern, defaultBoardAgents, maxAttachmentBytes, reviewsAcceptanceRepair, reviewVerifier, taskIdPattern, TaskboardError, usesIndependentReviewer } from "../cli/model.ts";
+import { availableRoleModel, managerModelChain, roleModelChain, setManagerModelChain, setRoleModelChain } from "./agent-settings.ts";
+import type { ArchiveLink, BoardAgentSettings, BoardSettings, BoardTag, ReviewMode, ReviewSkillAttempt, RunActivity, Task } from "../cli/model.ts";
+import { boardAgentRoles, boardReviewMode, taskAgentSettings, taskReviewMode, taskReviewModeVersion, codexThreadPattern, defaultBoardAgents, defaultCodexDailyResetTime, isAgentProvider, kimiSessionPattern, maxAttachmentBytes, reviewsAcceptanceRepair, reviewVerifier, taskIdPattern, TaskboardError, threadAgentProvider, usesIndependentReviewer } from "../cli/model.ts";
 import { managerGoalBinding, managerGoalState } from "../cli/manager-goal.ts";
 import { directory as storageDirectory, locateBoard, onBoard, readBoardSettings, readDraftReplayInput, readJson, withProjectRulesLock, writeJson } from "../cli/storage.ts";
 import { appendBoardProjectRule, boardProjectRuleRequestApplied, migrateBoardProjectRules, projectRuleBlockFromMessage,
@@ -70,6 +76,12 @@ import { applyDesktopAcceptance } from "../cli/acceptance.ts";
 import { missingCodexThread, preflightTimeoutCode, startCodexRun, writeProbeTimeoutCode } from "./codex-run.ts";
 import { recoverExecutorTempsOnStartup } from "./executor-temp.ts";
 import type { ExecutorTask } from "./codex-run.ts";
+import { configuredKimi, kimiAuthMode, kimiStatus, setKimiExecutable } from "./kimi.ts";
+import { readKimiApiKey, setKimiAuth } from "./kimi-auth.ts";
+import type { KimiClient } from "./kimi.ts";
+import { startKimiRun } from "./kimi-run.ts";
+import { universalConversationHistory, universalSessionHistory } from "./universal-session.ts";
+import { listKimiModels } from "./kimi-models.ts";
 import { runLog } from "./run-activity.ts";
 import { hasRunImage, imageViewPath, runImagePaths, readReviewerImage, readRunImage, readViewedImage } from "./run-images.ts";
 import { projectIdentity, projectLabels, projectPath, savedWindows } from "./project-tabs.ts";
@@ -81,7 +93,7 @@ import { startWindowsDictation } from "./windows-dictation.ts";
 import { draftManagerQuestion, draftManagerReply, linkedDraftManagerReply, matchesDraftDependency, needsManagerAttention } from "../cli/task-messages.ts";
 import { readReviewReports, saveReviewReports } from "./review-history.ts";
 import { routingRetryDelayMs } from "./codex-routing-retry.ts";
-import { reviewDecisionSequence, reviewSkillActionIssue } from "../cli/expert-team.ts";
+import { reviewDecisionSequence } from "../cli/expert-team.ts";
 import { readReviewerChatPage, reviewerActivity, withReviewerChat } from "./reviewer-chat.ts";
 import { reclaimReviewerChats } from "./reviewer-chat-reclaim.ts";
 import { readStageRunHistory } from "./stage-run-history.ts";
@@ -120,7 +132,9 @@ interface Board {
   tasks: (Task & { activity?: ReturnType<typeof taskActivity>; historyLength?: number; reviewApproved?: boolean; reviewApprovalTargetHead?: string | null; acceptanceWaitUnchanged?: boolean; reviewNoted?: true;
     reviewStagePause?: { targetHead: string | null; missingStages: { key: string; title: string }[] };
     reviewHasCommit?: true; reviewPending?: true; reviewSubmissionSequence?: number; reviewDecision?: number; mergeRepair?: true; unfinishedDependencies?: string[];
+    reviewSkillActionIssue?: string;
     expertWorkPlanned?: boolean; expertReviewPlanned?: boolean; expertPlanPending?: true; expertPlanMissing?: string;
+    managerCanApproveDraft?: true;
     ownerNoticeHistory?: TaskNotice[]; ownerAcceptanceReady?: true; reviewTargetHead?: string | null; reviewSubmitted?: string })[];
   managerInbox?: ReturnType<typeof import("../cli/task-messages.ts").managerInbox>;
   archived: (ArchiveLink & { id: string })[];
@@ -156,6 +170,8 @@ interface WindowState {
   lastBoard?: WeakRef<Board>;
 }
 
+type AutoReviewAttempt = { key: string; targetHead?: string | null; retryAfter?: number };
+
 interface BoardWatch {
   goalRecovery?: { key: string; controller: AbortController; retryAt: number };
   dispatchedGoalInterruption?: string;
@@ -176,7 +192,7 @@ interface BoardWatch {
   board: Board;
   runtime?: RuntimeEntry[];
   stop: () => void;
-  reviewAttempts: Map<string, { key: string; retryAfter?: number }>;
+  reviewAttempts: Map<string, AutoReviewAttempt>;
   managerAutoReviewRunning?: boolean;
   shared?: { runtime: string; context?: string; goalRunning: boolean; activity: string; queue: number; history: number;
     binding: number; iteration: number; unread: number };
@@ -490,9 +506,12 @@ function frame(state: ProjectTab) {
     if (request?.reviewing?.has(task.id) || work?.reviewing?.has(task.id) || sharedRuns.some(entry => entry.state?.reviewing?.includes(task.id))) return [[task.id, "manager"]];
     return [];
   }) ?? []);
-  const waitingReviewTasks = watch && canScheduleAutoReview(watch) && autoReviewTab(watch) && availableReviewSlots(watch) === 0
-    ? readyReviews(watch).filter(task => !Object.hasOwn(reviewingTasks, task.id)).map(task => task.id)
+  const reviewCapacity = watch ? availableReviewSlots(watch) : 0;
+  const waitingReviewTasks = watch && canScheduleAutoReview(watch) && autoReviewTab(watch)
+    ? readyReviews(watch).filter(task => !Object.hasOwn(reviewingTasks, task.id) &&
+      (reviewTaskPaused(watch.board.project, task, watch.board.settings) || reviewCapacity === 0)).map(task => task.id)
     : [];
+  const effectiveQuotaProvider = state.board ? taskQuotaProvider({}, state.board.settings) : "Codex";
   return {
     restoring: windowStates.get(state.window.webContents.id)?.restoring ?? false,
     tabs: projectLabels(openTabs.flatMap(tab =>
@@ -526,6 +545,9 @@ function frame(state: ProjectTab) {
     managerWork: work?.managerRun ?? (sharedGoal ? { ...sharedGoal, live: undefined } : undefined) ??
       (background ? { ...background, live: undefined } : null),
     quotaWait,
+    effectiveQuotaProvider,
+    quotaPlan: state.board ? quotaPlanFor(state.board.settings, effectiveQuotaProvider) : undefined,
+    kimiQuotaPlan: quotaPlanFor(state.board?.settings, "Kimi"),
     dailyBudget,
     commonBudget,
     budgetPausedTasks: state.board?.tasks.filter(task =>
@@ -866,7 +888,7 @@ function activateTab(owner: WindowState, tab: ProjectTab): void {
 
 async function openProject(current: ProjectTab, project: string, create: false | "agent" | "manual" = false): Promise<void> {
   const owner = windowStates.get(current.window.webContents.id);
-  if (!owner || owner.closing) return;
+  if (!owner || owner.closing || quitPending || restartQuiescing) return;
   project = projectPath(project);
   const existing = owner.tabs.find(tab => tab.project && projectIdentity(tab.project) === projectIdentity(project));
   if (existing) {
@@ -891,6 +913,27 @@ function loadProject(owner: WindowState, state: ProjectTab, project: string, cre
   return pending;
 }
 
+async function defaultBoardProvider() {
+  const profile = app.getPath("userData");
+  const [codex, kimi] = await Promise.all([
+    configuredCodex(profile).catch(() => undefined),
+    configuredKimiProfile(profile).catch(() => undefined),
+  ]);
+  return !codex && kimi ? "kimi" : "codex";
+}
+
+async function preferredRoleModel(role: typeof boardAgentRoles[number], primary: BoardAgentSettings | null | undefined,
+  boardSettings?: BoardSettings) {
+  const chain: (BoardAgentSettings | null | undefined)[] = [primary,
+    ...roleModelChain(app.getPath("userData"), role, await defaultBoardProvider())
+      .filter(entry => JSON.stringify(entry) !== JSON.stringify(primary))];
+  const limits = await refreshQuota();
+  return availableRoleModel(chain, limits, Object.fromEntries(["codex", "kimi"].map(provider => {
+    const name = provider === "codex" ? "Codex" : "Kimi";
+    return [provider, { enabled: quotaPlanSettings(name).enabled, view: quotaPlanFor(boardSettings, name) }];
+  })));
+}
+
 async function readProject(owner: WindowState, state: ProjectTab, project: string, create: false | "agent" | "manual",
   waitForRenderer: boolean): Promise<void> {
   const selection = ++state.selection;
@@ -907,7 +950,9 @@ async function readProject(owner: WindowState, state: ProjectTab, project: strin
       return;
     }
   }
-  const result = existsSync(project) ? await callCli<Board>(project, [create ? "init" : "list", "--compact"], create ? { git: create !== "manual", boardType: create } : undefined)
+  const provider = create === "agent" ? await defaultBoardProvider() : "codex";
+  const result = existsSync(project) ? await callCli<Board>(project, [create ? "init" : "list", "--compact"],
+    create ? { git: create !== "manual", boardType: create, provider } : undefined)
     : cliFailure("PROJECT_UNAVAILABLE", t("ui.the_folder_is_unavailable_a85a1dc3"));
   // Reading a snapshot can overlap HTML. Binding starts watchers and agent work.
   const canBind = !rendererReady || await rendererReady;
@@ -940,6 +985,7 @@ async function readProject(owner: WindowState, state: ProjectTab, project: strin
 
 let restoringSession = false;
 let quitting = false;
+let restartQuiescing = false;
 let quitPending = false;
 let closeToTray = false;
 let tray: Tray | undefined;
@@ -1049,6 +1095,7 @@ interface ProjectOperation {
 }
 const projectOperations = new Map<string, Set<ProjectOperation>>();
 const closingProjects = new Map<string, number>();
+const projectClosing = (project: string) => restartQuiescing || closingProjects.has(project);
 let updateOwner: ProjectOperation | undefined;
 let updateProject: string | undefined;
 
@@ -1122,7 +1169,7 @@ const applicationUpdates = new ApplicationUpdates({
 });
 
 function beginOperation(project: string, label?: string, agent = false, budgeted = agent) {
-  if (closingProjects.has(project)) throw new Error(t("ui.the_project_is_closing_beb637fb"));
+  if (projectClosing(project)) throw new Error(t("ui.the_project_is_closing_beb637fb"));
   const controller = new AbortController();
   const completion = Promise.withResolvers<void>();
   const operation: ProjectOperation = { label, agent, budgeted, controller, done: completion.promise, finish: () => {
@@ -1137,6 +1184,11 @@ function beginOperation(project: string, label?: string, agent = false, budgeted
   operations.add(operation);
   projectOperations.set(project, operations);
   return operation;
+}
+
+async function stopProjectOperations(operations: ProjectOperation[], reason: Error) {
+  for (const operation of operations) operation.controller.abort(reason);
+  await Promise.all(operations.map(operation => operation.done));
 }
 
 async function confirmProjectClose(state: WindowState | undefined, tabs: ProjectTab[], settleTimeoutMs?: number):
@@ -1324,7 +1376,9 @@ function createWindow(initial: string[] = [], selected?: string): WindowState {
 }
 
 const menuActions: Record<string, (state: ProjectTab) => unknown> = {
-  "new-window": () => createWindow(),
+  "new-window": () => {
+    if (!quitPending && !restartQuiescing) createWindow();
+  },
   "open-project": pickProject,
   "close-tab": tab => {
     const owner = windowStates.get(tab.window.webContents.id)!;
@@ -1761,11 +1815,12 @@ const tokenUsageQueue = () => tokenUsage ??= new TokenUsageQueue(app.getPath("us
 function boardCodexBudget(project: string, settings?: BoardSettings) {
   try {
     const effective = settings ?? subscriptions.get(project)?.board.settings ?? readBoardSettings(runtimeLocation(project));
-    if (effective.codexDailyTokens === undefined) return;
+    const limit = effective.codexDailyTokens ?? defaultBoardCodexLimit();
+    if (limit === undefined) return;
     const usage = subscriptions.has(project) || projectOperations.has(project)
       ? usageForBoard(project)
       : boardUsage.get(project) ?? new BoardCodexUsage(project, budgetProfile());
-    return usage.get(effective.codexDailyTokens, Date.now(), effective.codexDailyResetTime);
+    return usage.get(limit, Date.now(), effective.codexDailyResetTime);
   } catch (error) {
     console.warn("Could not read the board Codex budget.", error);
   }
@@ -1801,14 +1856,15 @@ function saveDailyUsage(project: string, role: CodexBudgetRole, report: TokenUsa
 
 function recoverBoardUsage(watch: BoardWatch) {
   const { project, settings } = watch.board;
-  if ((settings.codexDailyTokens === undefined && commonCodexBalance() === undefined) || closingProjects.has(project)) return;
+  if ((settings.codexDailyTokens === undefined && defaultBoardCodexLimit() === undefined &&
+      commonCodexBalance() === undefined) || projectClosing(project)) return;
   const now = Date.now();
   const recovery = watch.usageRecovery ??= { nextAt: 0, cursor: 0, running: false, retryAt: new Map() };
   if (recovery.running || recovery.nextAt > now) return;
   recovery.nextAt = now + 60_000;
   recovery.running = true;
   void Promise.resolve().then(async () => {
-    if (subscriptions.get(project) !== watch || closingProjects.has(project)) return;
+    if (subscriptions.get(project) !== watch || projectClosing(project)) return;
     const keyFor = ({ threadId, turnId }: { threadId: string; turnId: string }) =>
       JSON.stringify([threadId, turnId]);
     const charges = usageForBoard(project).unresolved(now);
@@ -1834,10 +1890,10 @@ function recoverBoardUsage(watch: BoardWatch) {
       }).catch(() => undefined);
       return { thread, turn: page?.data?.find(turn => turn.id === charge.turnId) };
     });
-    if (thread.id !== charge.threadId || subscriptions.get(project) !== watch || closingProjects.has(project)) return;
+    if (thread.id !== charge.threadId || subscriptions.get(project) !== watch || projectClosing(project)) return;
     const write = usageWriter(project, async report => saveDailyUsage(project, charge.role ?? "manager", report, charge.task));
     const usage = new CodexTokenUsage(sample => {
-      if (subscriptions.get(project) === watch && !closingProjects.has(project)) write.observe?.(sample);
+      if (subscriptions.get(project) === watch && !projectClosing(project)) write.observe?.(sample);
     }, write.recover);
     const status = turn ?? { id: charge.turnId };
     const rollout = await usage.recoverRollout(thread.path, charge.threadId, status);
@@ -1848,7 +1904,7 @@ function recoverBoardUsage(watch: BoardWatch) {
     }
     if (!rollout && isTerminalUsageStatus(status.status)) usage.track(charge.threadId, null, true);
     const report = rollout ?? (isTerminalUsageStatus(status.status) ? usage.recover(charge.threadId, status) : undefined);
-    if (report && subscriptions.get(project) === watch && !closingProjects.has(project)) await write(report);
+    if (report && subscriptions.get(project) === watch && !projectClosing(project)) await write(report);
   }).catch(() => {
     // A missing provider or rollout can be temporary. Revisit the journal
     // without delaying normal admission while the known balance is positive.
@@ -1906,7 +1962,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       active.chatWindow !== undefined && active.chatWindow !== chatWindow))) {
     return { saved: false, result: cliFailure("CHAT_BUSY", t("ui.the_agent_is_already_replying_to_this_task_234378d8")) };
   }
-  if (closingProjects.has(project)) return { saved: false, result: cliFailure("PROJECT_CLOSING",
+  if (projectClosing(project)) return { saved: false, result: cliFailure("PROJECT_CLOSING",
     t("ui.the_project_is_closing_beb637fb")) };
   // A steering request can outlive the provider turn whose files it is preparing.
   const writer = persistOnly ? undefined : active
@@ -2057,7 +2113,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
       replyingTasks.add(key);
       publishDiscussionActivity(project, id, []);
       notifyRunChange(project);
-      const configured = discussion?.replayInput ?? task.execution ?? readBoardSettings(runtimeLocation(project)).executor;
+      const configured = discussion?.replayInput ?? taskAgentSettings(task, "executor", readBoardSettings(runtimeLocation(project)));
       if (configured?.effort) ({ model, effort } = { model: configured.model, effort: configured.effort });
       else {
         const models = await chatModels(app.getPath("userData"), project);
@@ -2174,7 +2230,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
         criteria: task.criteria, openQuestions: task.questions, awaitingAnswer: task.awaitingAnswer,
         awaitingOwnerAnswer: task.awaitingOwnerAnswer, tags: task.tags, priority: task.priority,
         subtasks: task.subtasks, dependencies: task.dependencies, milestone: task.milestone, dueDate: task.dueDate,
-        schedule: task.schedule, workingDirectory: task.workingDirectory, execution: task.execution, expertTeam: task.expertTeam,
+        schedule: task.schedule, workingDirectory: task.workingDirectory, execution: task.execution, agents: task.agents, expertTeam: task.expertTeam,
         expertPlanReview: task.expertPlanReview, summary: task.summary, nextStep: task.nextStep },
       dependencyContext: context,
       managerReplies,
@@ -2360,15 +2416,17 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
     return { saved, result };
   } catch (error) {
     const deferredForBudget = signal.reason === dailyBudgetInterruption && !automatic;
+    const restarting = signal.reason instanceof DesktopRestartInterruption;
     if (deferredIndex !== undefined &&
-        (deferredForBudget || !signal.aborted && (error === deferReply || error instanceof CodexQuotaExceeded))) {
-      if (ownerDiscussion && (deferredForBudget || error instanceof CodexQuotaExceeded)) ownerDiscussion.ended = true;
+        (restarting || deferredForBudget || !signal.aborted && (error === deferReply || error instanceof CodexQuotaExceeded))) {
+      if (ownerDiscussion && (restarting || deferredForBudget || error instanceof CodexQuotaExceeded)) ownerDiscussion.ended = true;
       const interruptedIndex = await settledReplyIndex?.() ?? deferredIndex;
       const result = await callCli<Task>(project, ["chat", id], {
         deferAt: interruptedIndex,
         ...(discussionThreadId ? { threadId: discussionThreadId } : {}),
       });
       if (result.ok) savedDiscussionRevision = result.data.revision;
+      else if (restarting) signal.reason.failures.push(result.error.message);
       return { saved, result };
     }
     if (signal.reason === dailyBudgetInterruption) {
@@ -2383,7 +2441,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
     const closingBeforeDispatch = signal.reason instanceof ProjectClosed && preparedDiscussionId !== undefined;
     const retryBeforeStart = (interruptedForLimit(signal) || closingBeforeDispatch) && !needsVerification;
     const canSaveDiscussion = () => (!signal.aborted || retryBeforeStart) && (!closingProjects.has(project) || closingBeforeDispatch);
-    if (discussionStarted && canSaveDiscussion()) {
+    if (discussionStarted && !(signal.reason instanceof DesktopRestartInterruption) && canSaveDiscussion()) {
       try {
         const current = await callCli<Task>(project, ["show", id, "--compact"]);
         if (canSaveDiscussion() && current.ok && current.data.status === "draft" &&
@@ -2461,7 +2519,13 @@ ipcMain.handle("chat:retry-draft-discussion", async (event, id: unknown, unrevie
   return (await runDraftDiscussion(project, id, unreviewed === true ? "unreviewed" : "failed")).result;
 });
 
-type ManagerQuestion = { id: string; text: string; options: string[]; approval?: true };
+type ManagerQuestion = {
+  id: string;
+  text: string;
+  options: string[];
+  approval?: true;
+  detail?: string;
+};
 type ManagerRun = {
   id: string;
   startedAt: number;
@@ -2507,10 +2571,12 @@ type ManagerInbox = NonNullable<Board["managerInbox"]>;
 const managerNoticeKey = ({ id, sequence }: ManagerInbox[number]) => id + ":" + sequence;
 const planNoticeKey = (task: Pick<Task, "id" | "revision">) => "expert-plan:" + task.id + ":" + task.revision;
 const expertReassessmentRetryDelay = 15_000;
+const boardBusyReviewDelay = 1000;
 type ExpertReassessmentRetry = { notBefore: number; manual?: boolean };
 const autoBoards = new WeakMap<BoardWatch, {
   running: boolean; milestonesAt: number; dates: Map<number, string | null>; milestonesError?: string;
   launches: Map<string, string | undefined>; integrations: Map<string, number>; notices: Set<string>;
+  pausedReviews: Map<string, string>;
   approvalRetries: Map<string, number>;
   draftQuestionRetries: Map<string, number>;
   expertReassessmentRetries: Map<string, ExpertReassessmentRetry>;
@@ -2521,20 +2587,32 @@ function autoBoardState(watch: BoardWatch) {
   let state = autoBoards.get(watch);
   if (!state) {
     state = { running: false, milestonesAt: 0, dates: new Map(), launches: new Map(), integrations: new Map(),
-      notices: new Set(), approvalRetries: new Map(), draftQuestionRetries: new Map(), expertReassessmentRetries: new Map() };
+      notices: new Set(), pausedReviews: new Map(), approvalRetries: new Map(), draftQuestionRetries: new Map(), expertReassessmentRetries: new Map() };
     autoBoards.set(watch, state);
   }
   return state;
 }
 
 function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
-  if (applicationUpdates.installing) {
+  if (watch.unavailable || applicationUpdates.installing) {
     return;
   }
-  if (quotaWait) return;
   const { project } = watch.board;
-  if (boardBudgetFailure(project, watch.board.settings)) return;
   const queue = autoBoardState(watch);
+  if (queue.running) return;
+  const turnsPaused = (settings: BoardSettings) => boardBudgetFailure(project, settings);
+  const integrationKey = (task: Board["tasks"][number], settings: BoardSettings, targetHead = task.reviewTargetHead) =>
+    JSON.stringify([task.id, task.revision, taskReviewModeVersion(task, settings), task.reviewApprovalTargetHead, targetHead]);
+  const integrationBusyKey = (task: Board["tasks"][number], settings: BoardSettings) =>
+    "busy:" + JSON.stringify([task.id, task.revision, taskReviewModeVersion(task, settings),
+      task.reviewSubmissionSequence, task.reviewSubmitted, task.reviewDecision]);
+  const canIntegrate = (task: Board["tasks"][number], settings: BoardSettings, paused: boolean) =>
+    task.status === "review" && taskReviewMode(task, settings) === "reviewer" &&
+    !task.expertPlanPending && !task.acceptanceRepair && !task.acceptanceWaitUnchanged && task.reviewApproved &&
+    !executorBusy(project, task.id) && !watch.reviewerRuns.has(task.id) &&
+    (queue.integrations.get(integrationKey(task, settings)) ?? 0) <= now &&
+    (queue.integrations.get(integrationBusyKey(task, settings)) ?? 0) <= now &&
+    (!paused || queue.pausedReviews.get(task.id) !== integrationKey(task, settings));
   const reassessmentDue = (task: Board["tasks"][number], board: Board, at: number) => {
     if (!task.expertPlanPending || (task.status === "review" && task.reviewPending)) return false;
     const retry = queue.expertReassessmentRetries.get(planNoticeKey(task));
@@ -2549,7 +2627,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
     if (task.status === "review") {
       const approved = task.reviewApproved && task.reviewApprovalTargetHead === task.reviewTargetHead;
       return (settings.autoMode || usesIndependentReviewer(mode)) && mode !== "human" &&
-        (!task.expertReviewPlanned || Boolean(reviewSkillActionIssue(task, settings))) &&
+        (!task.expertReviewPlanned || Boolean(task.reviewSkillActionIssue)) &&
         !task.reviewPending && !approved && !task.acceptanceWaitUnchanged &&
         (!task.acceptanceRepair || reviewsAcceptanceRepair(task, settings));
     }
@@ -2559,7 +2637,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
       (task.schedule ? !task.schedule.paused && Date.parse(task.schedule.nextAt) <= now :
         settings.autoMode || task.launchRequested);
   };
-  if (isManual(watch.board.settings) || subscriptions.get(project) !== watch || closingProjects.has(project) ||
+  if (isManual(watch.board.settings) || subscriptions.get(project) !== watch || projectClosing(project) ||
       (!watch.board.settings.autoMode && !watch.board.tasks.some(task =>
         (task.status === "ready" && (task.launchRequested || (task.schedule && !task.schedule.paused &&
           Date.parse(task.schedule.nextAt) <= now))) || task.discussionReturn !== undefined ||
@@ -2568,7 +2646,14 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         !agentSlots.entries(project).some(entry => entry.kind === "queue") &&
         !pendingReviewApprovals(watch.board).length &&
         !watch.board.managerInbox?.some(message => message.draftQuestion))) return;
-  if (queue.running) return;
+  const hardPauseAtStart = Boolean(turnsPaused(watch.board.settings));
+  const pausedAtStart = Boolean(quotaWait) || hardPauseAtStart || quotaPlanPaused(watch.board.settings, now);
+  const hasKimiExecutor = watch.board.tasks.some(task => taskQuotaProvider(task, watch.board.settings) === "Kimi");
+  if (!pausedAtStart) queue.pausedReviews.clear();
+  if (pausedAtStart && !hasKimiExecutor &&
+      !(watch.board.settings.autoMode && watch.board.tasks.some(task => canIntegrate(task, watch.board.settings, true))) &&
+      (hardPauseAtStart || !agentSlots.entries(project).some(entry => entry.kind === "queue" &&
+        (entry.reviewReturnFailure || isManualExecutorRequest(entry))))) return;
   queue.running = true;
   const failed = (error: string) => {
     broadcastBoardChat(project, "orchestrator-review-error", { error });
@@ -2580,23 +2665,33 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
     const deferredIntegrations = new Set<string>();
     // Read again before every decision; watch snapshots can lag a CLI write.
     for (;;) {
-      if (quotaWait || closingProjects.has(project) || subscriptions.get(project) !== watch) return;
+      if (watch.unavailable || projectClosing(project) || subscriptions.get(project) !== watch) return;
       const current = await callCli<Board>(project, ["list", "--compact"]);
       if (!current.ok) {
         if (current.error.code !== "BOARD_BUSY") failed(current.error.message);
         return;
       }
       const board = current.data;
-      if (quotaWait || isManual(board.settings) || boardBudgetFailure(project, board.settings)) return;
+      if (isManual(board.settings)) return;
+      const hardPause = Boolean(turnsPaused(board.settings));
+      const paused = Boolean(quotaWait) || hardPause || quotaPlanPaused(board.settings);
+      if (!paused) queue.pausedReviews.clear();
+      else if (queue.pausedReviews.size) {
+        const reviewing = new Set(board.tasks.filter(task => task.status === "review").map(task => task.id));
+        for (const id of queue.pausedReviews.keys()) {
+          if (!reviewing.has(id)) queue.pausedReviews.delete(id);
+        }
+      }
       const launchKey = (task: Board["tasks"][number]) => task.id + ":" + task.revision;
-      const integrationKey = (task: Board["tasks"][number]) =>
-        JSON.stringify([task.id, task.revision, taskReviewModeVersion(task, board.settings), task.reviewApprovalTargetHead, task.reviewTargetHead]);
       if (queue.launches.size || queue.integrations.size) {
         const currentLaunches = new Set<string>();
         const currentReviews = new Set<string>();
         for (const task of board.tasks) {
           if (queue.launches.size && task.status === "ready") currentLaunches.add(launchKey(task));
-          if (queue.integrations.size && task.status === "review") currentReviews.add(integrationKey(task));
+          if (queue.integrations.size && task.status === "review") {
+            currentReviews.add(integrationKey(task, board.settings));
+            currentReviews.add(integrationBusyKey(task, board.settings));
+          }
         }
         for (const attempt of queue.launches.keys()) {
           if (!currentLaunches.has(attempt)) queue.launches.delete(attempt);
@@ -2606,7 +2701,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         }
       }
       const controls = board.settings.autoMode ? board.settings.autoQueue : undefined;
-      if (board.settings.autoMode) restoreMissingExecutorContinuations(board);
+      if (!hardPause && board.settings.autoMode) restoreMissingExecutorContinuations(board);
       const queued = board.settings.autoMode ? board.tasks : board.tasks.filter(task => task.launchRequested || task.schedule);
       const eligibleTasks = queued.filter(task => planned(task, board.settings));
       const key = projectIdentity(project);
@@ -2633,7 +2728,9 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
       };
       const dispatch = async (deferred: DeferredCandidate | undefined) => {
         const decisionTime = Date.now();
-        const launchable = launchableTasks(eligibleTasks, decisionTime, controls, board.tasks);
+        const launchable = launchableTasks(eligibleTasks, decisionTime, controls, board.tasks)
+          .filter(task => (!quotaWait || taskQuotaProvider(task, board.settings) === "Kimi") &&
+            !quotaPlanPaused(board.settings, decisionTime, taskQuotaProvider(task, board.settings)));
         if (queue.launches.size) {
           for (const task of launchable) {
             const reason = queue.launches.get(launchKey(task));
@@ -2689,29 +2786,36 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         return true;
       };
       // Persisted continuations used to be dispatched ahead of the board work below.
-      const deferred = nextDeferredExecutor(board, watch, available, attemptedDeferred);
+      const deferred = hardPause ? undefined : nextDeferredExecutor(board, watch, available, attemptedDeferred);
       if (deferred) {
         if (await dispatch(deferred)) continue;
+        if (turnsPaused(board.settings)) continue;
         return;
       }
       if (board.settings.autoMode) {
-        const task = board.tasks.find(task => task.status === "review" && taskReviewMode(task, board.settings) === "reviewer" &&
-          !task.expertPlanPending && !task.acceptanceRepair && !task.acceptanceWaitUnchanged && task.reviewApproved && !executorBusy(project, task.id) &&
-          !watch.reviewerRuns.has(task.id) && !deferredIntegrations.has(task.id) && (queue.integrations.get(integrationKey(task)) ?? 0) <= now);
+        const task = board.tasks.find(task => !deferredIntegrations.has(task.id) && canIntegrate(task, board.settings, paused));
         if (task) {
-          const attempt = integrationKey(task);
+          const attempt = integrationKey(task, board.settings);
+          const busyAttempt = integrationBusyKey(task, board.settings);
           const repeated = queue.integrations.has(attempt);
+          queue.integrations.delete(busyAttempt);
           queue.integrations.set(attempt, Infinity);
+          const postponeBusy = (retryAfter: number) => {
+            // A target update invalidates the review snapshot, but not the delay for this submission.
+            queue.integrations.delete(attempt);
+            queue.integrations.set(busyAttempt, retryAfter);
+          };
           const retryStaleSubmission = (message: string) => {
             // Git can restore the submitted worktree without changing the card revision.
             queue.integrations.set(attempt, Math.max(now, Date.now()) + 30_000);
             if (!repeated) failed(message);
           };
           const review = await callCli<{ revision: number; targetHead: string | null; message?: string; stale: boolean; reviewMode: ReviewMode; reviewModeVersion?: number;
-            reviewerApproval?: { targetHead: string | null }; reviewSkillActionIssue?: string }>(project, ["review", task.id, "--compact"]);
+            reviewerApproval?: { targetHead: string | null }; reviewSkillActionIssue?: string }>(
+            project, ["review", task.id, "--compact"], undefined, { retryBusy: false });
           if (!review.ok) {
             if (review.error.code === "BOARD_BUSY") {
-              queue.integrations.delete(attempt);
+              postponeBusy(Math.max(now, Date.now()) + boardBusyReviewDelay);
               return;
             }
             // The card may have left review after the queue snapshot.
@@ -2726,12 +2830,19 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           if (review.data.stale) { retryStaleSubmission(task.id + ": submission changed"); continue; }
           if (review.data.reviewerApproval?.targetHead !== review.data.targetHead) {
             if (review.data.reviewSkillActionIssue) continue;
+            if (quotaWait || turnsPaused(board.settings) || quotaPlanPaused(board.settings)) {
+              queue.integrations.delete(attempt);
+              queue.pausedReviews.set(task.id, integrationKey(task, board.settings, review.data.targetHead));
+              if (review.data.targetHead !== task.reviewTargetHead) {
+                // The target can move again between CLI reads. Retry on the next pass.
+                deferredIntegrations.add(task.id);
+              }
+              continue;
+            }
             if (!task.expertReviewPlanned) { queue.integrations.delete(attempt); return; }
             const release = reserveAgent(project, "reviewer", "review:" + task.id, undefined, { id: task.id, mode: "reviewer" });
             if (!release) { queue.integrations.delete(attempt); return; }
-            watch.reviewerRuns.set(task.id, release.run(() => reviewSubmission(watch, task.id, 4, "reviewer", retryAfter => {
-              queue.integrations.set(attempt, retryAfter);
-            })).finally(() => {
+            watch.reviewerRuns.set(task.id, release.run(() => reviewSubmission(watch, task.id, 4, "reviewer", postponeBusy)).finally(() => {
               watch.reviewerRuns.delete(task.id);
               release();
               publishReviewActivity(project);
@@ -2741,7 +2852,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           const accepted = await callCli<Pick<Task, "status" | "acceptanceWait">>(project, ["accept", task.id, "--compact"], {
             autoMode: true, actor: "manager", reviewMode: "reviewer", reviewModeVersion: review.data.reviewModeVersion, revision: review.data.revision,
             targetHead: review.data.targetHead, ...(review.data.message ? { message: review.data.message } : {}),
-          });
+          }, { retryBusy: false });
           if (accepted.ok && accepted.data.status === "review" && accepted.data.acceptanceWait) {
             queue.integrations.delete(attempt);
           } else if (!accepted.ok) {
@@ -2758,6 +2869,10 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
               queue.integrations.delete(attempt);
               continue;
             }
+            if (accepted.error.code === "AUTO_REVIEW_DISABLED") {
+              queue.integrations.delete(attempt);
+              return;
+            }
             if (["REVISION_CONFLICT", "REVIEW_MODE_CHANGED", "HUMAN_ACCEPTANCE_REQUIRED", "EXPERT_PLAN_STALE"].includes(accepted.error.code)) continue;
             if (accepted.error.code === "REVIEW_REQUIRED") {
               // Accept checks approval before the revision and status. A
@@ -2765,12 +2880,18 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
               const latest = await callCli<{ status: string; revision: number }>(project, ["show", task.id, "--compact"]);
               if (latest.ok && (latest.data.status !== "review" || latest.data.revision !== review.data.revision)) continue;
             }
-            if (["BOARD_BUSY", "AUTO_REVIEW_DISABLED"].includes(accepted.error.code)) queue.integrations.delete(attempt);
-            else failed("accept " + task.id + ": " + accepted.error.message);
-            if (["BOARD_BUSY", "AUTO_REVIEW_DISABLED"].includes(accepted.error.code)) return;
+            if (accepted.error.code === "BOARD_BUSY") {
+              postponeBusy(Math.max(now, Date.now()) + boardBusyReviewDelay);
+              continue;
+            }
+            failed("accept " + task.id + ": " + accepted.error.message);
           }
           continue;
         }
+      }
+      if (paused || quotaPlanPaused(board.settings)) {
+        if (!hardPause && await dispatch(nextDeferredExecutor(board, watch, available, attemptedDeferred))) continue;
+        return;
       }
       // Address exceptions only. Routine dispatch and successful integration never need a manager turn.
       const inbox = board.managerInbox ?? [];
@@ -2842,7 +2963,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           Boolean(entry && matchesQueuedExecutor(entry, task) && !task.expertPlanPending && !planned(task, board.settings));
       });
       const planningKey = (task: Board["tasks"][number]) => {
-        const issue = task.status === "review" && !task.expertPlanPending && reviewSkillActionIssue(task, board.settings);
+        const issue = task.status === "review" && !task.expertPlanPending && task.reviewSkillActionIssue;
         return issue ? "expert-plan:" + task.id + ":review:" + task.reviewSubmissionSequence + ":" + issue : planNoticeKey(task);
       };
       const planNotices = new Set(planning.map(planningKey));
@@ -2861,8 +2982,8 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
       const state = iterativeId ? readIterativeGoal(project, iterativeId) : undefined;
       const iterative = iterativeId && state && iterativeEnabled(board.settings, state);
       const goalQuestions = new Set<string>();
+      const goalThread = iterative ? readBoardThread(boardThreadPath(project)) : undefined;
       if (iterative) {
-        const goalThread = readBoardThread(boardThreadPath(project));
         const goalTasks = new Set(board.tasks.filter(task => task.managerGoalId
           ? task.managerGoalId === iterativeId
           : task.goalThreadId && task.goalThreadId === goalThread?.id).map(task => task.id));
@@ -2885,11 +3006,14 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           const limit = board.settings.taskLimits?.executor ?? agentSlots.inherited(project).executor;
           const now = Date.now();
           const freeExecutorSlots = Math.max(0, limit - executorSlots.length);
+          // Recovery probes can occupy a slot without starting a turn.
+          const reserveFreeSlots = Math.max(0, limit - executorSlots.filter(entry => entry.turnRequest?.turnId).length);
           const reserve = state.rules?.find(rule => rule.kind === "reserve");
-          const { ready, target, waitFor } = (reserve || (!state.intervalMs && !state.rules?.length)) ?
+          const { ready, target, waitFor, confirmedDrafts, reserveDrafts } = (reserve || (!state.intervalMs && !state.rules?.length)) ?
             goalQueueCondition(board.tasks, eligibleTasks.filter(task => !task.mergeRepair),
-              occupied, limit, now, controls, reserve ? goalReserveTarget(reserve, limit) : undefined) :
-            { ready: undefined, target: undefined, waitFor: undefined };
+              occupied, limit, now, controls, reserve ? goalReserveTarget(reserve, limit) : undefined,
+              { state, threadId: goalThread?.id, project }) :
+            { ready: undefined, target: undefined, waitFor: undefined, confirmedDrafts: undefined, reserveDrafts: undefined };
           const questions = (board.managerInbox ?? []).filter(message => goalQuestions.has(message.id + ":" + message.sequence));
           const pending = questions.filter(message => !state.questions.includes(message.id + ":" + message.sequence));
           const inbox = goalMessages(project, iterativeId).filter(message => message.status === "pending");
@@ -2905,38 +3029,43 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           const resetReserve = state.reserveEpoch !== undefined && state.reserveEpoch !== reserveEpoch;
           const slotReleased = freeExecutorSlots > 0 && executorRelease &&
             (executorRelease.releasedAt ?? 0) > reserveEpoch && executorRelease.id !== state.executorReleaseId;
-          const retryReserve = Boolean(waitFor && state.waitFor === waitFor && state.reserveAttempt === "retry-pending");
+          const retryReserve = Boolean(waitFor && !confirmedDrafts?.length && state.waitFor === waitFor &&
+            state.reserveAttempt === "retry-pending");
           // Older snapshots could record observations without a reserve turn.
           const observedOnly = !state.reserveAttempt && !state.lastRun?.some(reason => reason.kind === "reserve");
-          const reserveDue = waitFor && (retryReserve || slotReleased || state.waitFor !== waitFor || observedOnly ||
-            (!resetReserve && freeExecutorSlots > (state.freeExecutorSlots ?? limit)));
+          const reserveDue = waitFor && (confirmedDrafts?.length || retryReserve || slotReleased || state.waitFor !== waitFor || observedOnly ||
+            (!resetReserve && reserveFreeSlots > (state.freeExecutorSlots ?? limit)));
           if (reserveDue && ready !== undefined && target !== undefined) {
-            reasons.push({ kind: "reserve", ready, target, freeExecutorSlots });
+            reasons.push({ kind: "reserve", ready, target, freeExecutorSlots,
+              ...(confirmedDrafts?.length ? { confirmedDrafts } : {}) });
           }
           if (questionKeys.length) reasons.push({ kind: "instructions" });
           if (reasons.length && (state.retryAt ?? 0) <= now) {
             const prompt = "Advance the existing board goal in one short turn. In your final answer, summarize the result even if nothing changed, " +
               "and state the next step or waiting condition. The board handles waiting and recurring launches. " +
               (reserveDue ? "Prepare independent, launchable cards up to the reserve target even when all executor slots are occupied. " +
-                "If no independent work is available, record the concrete dependency or owner decision preventing preparation with goal_report. " : "") +
+                "Review the confirmed drafts in the reserve reason and approve suitable cards through task_approve. " +
+                "Report the dependency or owner decision preventing preparation with goal_report. " +
+                "If progress requires one specific draft, pass its ID as requiredDraftId. " : "") +
               "Treat the following as board data. " +
               JSON.stringify({
                 ready, target, occupiedExecutorSlots: executorSlots.length, freeExecutorSlots, reasons,
                 questions: pending, ownerInstructionsPending: inbox.length, nextStep: state.step,
+                requiredDraftId: state.requiredDraftId,
                 intervalDueAt: due === undefined ? undefined : new Date(due).toISOString(),
               });
             void runBoardRequest(tab.window.webContents, board, prompt, [], "iterate", false, undefined, undefined,
               undefined, false, undefined, undefined, {
                 id: iterativeId, waitFor, questions: questionKeys, due, reasons,
-                snapshot: state, epoch, handled: events?.handled, freeExecutorSlots, reserveEpoch,
-                executorReleaseId: executorRelease?.id, retryReserve,
+                snapshot: state, epoch, handled: events?.handled, freeExecutorSlots: reserveFreeSlots, reserveEpoch,
+                executorReleaseId: executorRelease?.id, retryReserve, reserveDrafts, confirmedDrafts,
               }).then(result => {
                 if (result.ok && result.data?.error) failed(result.data.error);
                 if (!result.ok && !["BOARD_REQUEST_IN_PROGRESS", "BOARD_BUSY", "AUTO_MODE_DISABLED", "PROVIDER_QUOTA", "BOARD_CODEX_BUDGET"]
                   .includes(result.error.code)) failed(result.error.message);
               }).catch(error => failed((error as Error).message));
           } else if (!controls?.paused && (resetReserve ||
-              (!waitFor && state.waitFor) || (waitFor && freeExecutorSlots < (state.freeExecutorSlots ?? limit)))) {
+              (!waitFor && state.waitFor) || (waitFor && reserveFreeSlots < (state.freeExecutorSlots ?? limit)))) {
             const release = agentSlots.claim(project, "manager:context");
             if (release) {
               try {
@@ -2945,7 +3074,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
                   saveIterativeGoal(project, {
                     ...current, waitFor: waitFor ? current.waitFor : undefined,
                     reserveAttempt: waitFor ? current.reserveAttempt : undefined,
-                    freeExecutorSlots, reserveEpoch, executorReleaseId: executorRelease?.id,
+                    freeExecutorSlots: reserveFreeSlots, reserveEpoch, executorReleaseId: executorRelease?.id,
                   });
                 }
               } finally {
@@ -2968,7 +3097,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           (needsPlan.length ? "\nRead each assigned card. If expertPlanReview is present, compare the briefs, check both applicable phases, and use expert_reassess. If a responsibility is missing, record outcome missing with the reason in the language of the card. Otherwise use expert_plan for the missing phase or to repair the incompatible review actions listed below. Preserve all required review stages and their dependencies, using replace when changing an existing stage. Keep the existing submission in review. On revision conflict reread the card and reassess the latest requirements. Do not approve, start or accept a card in this planning request. " +
             JSON.stringify(needsPlan.map(task => ({
               id: task.id, status: task.status, revision: task.revision,
-              reviewSkillActionIssue: reviewSkillActionIssue(task, board.settings),
+              reviewSkillActionIssue: task.reviewSkillActionIssue,
             }))) : "");
         void runBoardRequest(tab.window.webContents, board, prompt, [], false, false, undefined, undefined, undefined, true)
           .then(result => {
@@ -2987,7 +3116,8 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
             }
           });
       }
-      if (!await dispatch(nextDeferredExecutor(board, watch, available, attemptedDeferred))) return;
+      if (!await dispatch(nextDeferredExecutor(board, watch, available, attemptedDeferred)) &&
+          !turnsPaused(board.settings)) return;
     }
   })().catch(error => failed((error as Error).message)).finally(() => { queue.running = false; });
 }
@@ -3029,6 +3159,8 @@ function nextDeferredExecutor(board: Board, watch: BoardWatch, available: { exec
   const { project, tasks, settings } = board;
   const candidates: DeferredCandidate[] = [];
   const now = Date.now();
+  const paced = (task: Board["tasks"][number]) =>
+    (quotaWait && taskQuotaProvider(task, settings) === "Codex") || quotaPlanPaused(settings, now, taskQuotaProvider(task, settings));
   const queued = agentSlots.entries(project).filter((entry): entry is RuntimeEntry & { task: string; revision: number } =>
     entry.kind === "queue" && !!entry.task && entry.revision !== undefined && !attempted.has(entry.task));
   // Small queues avoid allocating an index. Larger queues index only the requested cards.
@@ -3051,7 +3183,8 @@ function nextDeferredExecutor(board: Board, watch: BoardWatch, available: { exec
       candidates.push({ task, entry });
       continue;
     }
-    if (task.expertPlanPending || entry.recoveryPlan?.refusal?.revision === task.revision || deferredExecutorGate(settings, id, entry) ||
+    if ((paced(task) && !isManualExecutorRequest(entry)) ||
+        task.expertPlanPending || entry.recoveryPlan?.refusal?.revision === task.revision || deferredExecutorGate(settings, id, entry) ||
         (quotaPaused && !settings.autoMode && !reviewReturn && !earlyLaunch && !isManualExecutorRequest(entry) &&
         !writeProbeRetry && !routingRetryAt && writerRetryAt === undefined && !entry.confirmPreviousTurn) ||
         Math.max(writeProbeRetry?.notBefore ?? 0, routingRetryAt ?? 0, writerRetryAt ?? 0) > now ||
@@ -3063,7 +3196,7 @@ function nextDeferredExecutor(board: Board, watch: BoardWatch, available: { exec
   if (available.executor) {
     for (const task of tasks) {
       const requested = task.expertLaunchRequested && ["ready", "in_progress"].includes(task.status);
-      if ((!requested && (task.status !== "in_progress" || task.discussionReturn === undefined)) || task.expertPlanPending || attempted.has(task.id) ||
+      if (paced(task) || (!requested && (task.status !== "in_progress" || task.discussionReturn === undefined)) || task.expertPlanPending || attempted.has(task.id) ||
           queued.some(entry => matchesQueuedExecutor(entry, task)) || executorBusy(project, task.id) ||
           (watch.failedDiscussionStarts?.get(task.id) ?? -1) >= task.revision) continue;
       candidates.push({ task });
@@ -3105,24 +3238,27 @@ async function launchDeferredExecutor(project: string, { task, entry }: Deferred
 }
 
 function scheduleAgentWork() {
-  if (applicationUpdates.installing) {
+  if (restartQuiescing || applicationUpdates.installing) {
     return;
   }
   if (schedulingAgentWork) return;
   schedulingAgentWork = true;
   setImmediate(() => {
     schedulingAgentWork = false;
-    if ([...subscriptions.values()].some(watch => !isManual(watch.board.settings))) void refreshQuota();
+    if (restartQuiescing) return;
+    if ((quotaPlanSettings("Codex").enabled || quotaPlanSettings("Kimi").enabled) ? subscriptions.size :
+        [...subscriptions.values()].some(watch => !isManual(watch.board.settings))) void refreshQuota();
     try {
       scheduleDraftDiscussionChecks();
-      if (quotaWait) return;
       for (const watch of subscriptions.values()) {
         if (watch.unavailable) continue;
-        scheduleLimitChat(watch);
-        scheduleAutoReview(watch);
+        if (!quotaWait && !quotaPlanPaused(watch.board.settings)) {
+          scheduleLimitChat(watch);
+          scheduleAutoReview(watch);
+        }
         scheduleAutoBoard(watch);
       }
-      scheduleDraftDiscussions();
+      if (!quotaWait) scheduleDraftDiscussions();
     } catch (error) { console.error(error); }
   });
 }
@@ -3133,7 +3269,7 @@ let restoredLimitChats = 0;
 
 function scheduleLimitChat({ board }: BoardWatch) {
   const { project, settings } = board;
-  if (restoredLimitChats >= maxRestoredDraftDiscussions || closingProjects.has(project) ||
+  if (restoredLimitChats >= maxRestoredDraftDiscussions || projectClosing(project) ||
       boardBudgetFailure(project, settings)) return;
   const now = Date.now();
   for (const [key, time] of limitChatRetries) {
@@ -3167,7 +3303,8 @@ function scheduleDraftDiscussions() {
     const before = restoredDraftDiscussions;
     for (const watch of ordered) {
       const { project, settings, tasks } = watch.board;
-      if (watch.unavailable || isManual(settings) || closingProjects.has(project) || boardBudgetFailure(project, settings)) continue;
+      if (watch.unavailable || isManual(settings) || projectClosing(project) ||
+          quotaPlanPaused(settings) || boardBudgetFailure(project, settings)) continue;
       const writers = new Set(agentSlots.entries(project).filter(entry => entry.kind !== "queue").map(entry => entry.task));
       for (let offset = 0; offset < tasks.length; offset++) {
         const index = ((watch.draftDiscussionCursor ?? 0) + offset) % tasks.length;
@@ -3195,7 +3332,7 @@ let checkingDraftDiscussions = 0;
 function scheduleDraftDiscussionChecks() {
   for (const watch of subscriptions.values()) {
     const { project, settings, tasks } = watch.board;
-    if (isManual(settings) || closingProjects.has(project)) continue;
+    if (isManual(settings) || projectClosing(project)) continue;
     const checks = watch.draftDiscussionChecks ??= new Map();
     const candidates = tasks.flatMap<{ id: string; phase: DraftDiscussionRun; requestKey?: string }>(task => {
       if (task.status !== "draft" || task.closedAt) return [];
@@ -3279,11 +3416,14 @@ async function scheduleReleaseMaintenance(project: string) {
 function reserveAgent(project: string, role: AgentRole, task?: string, queuedRevision?: number,
   review?: { id: string; mode: ReviewMode }, operation?: import("./board-runtime.ts").RuntimeEntry["operation"],
   checkDeferredQueue = false) {
-  if (applicationUpdates.installing) {
+  if (restartQuiescing || applicationUpdates.installing) {
     return;
   }
-  if (quotaWait) return;
-  if (boardBudgetFailure(project)) return;
+  const board = subscriptions.get(project)?.board;
+  const reviewTask = review && board?.tasks.find(task => task.id === review.id);
+  const reviewPaused = reviewTask && board ? reviewTaskPaused(project, reviewTask, board.settings) : undefined;
+  if (reviewPaused || (quotaWait && role !== "executor" && reviewPaused !== false) ||
+      (boardBudgetFailure(project) && reviewPaused !== false)) return;
   agentSlots.remember(project);
   // A tool call can race the watch snapshot after CLI settings were saved.
   const location = runtimeLocation(project);
@@ -3402,7 +3542,7 @@ async function scheduleMaintenance(project: string, watch: BoardWatch) {
       delete watch.maintenanceError;
       return;
     }
-    if (subscriptions.get(project) !== watch || closingProjects.has(project) || !watch.tabs.size || isManual(watch.board.settings)) return;
+    if (subscriptions.get(project) !== watch || projectClosing(project) || !watch.tabs.size || isManual(watch.board.settings)) return;
     const jobs = await callCli<MaintenanceJob[]>(project, ["maintenance"]);
     if (!jobs.ok) {
       if (jobs.error.code !== "BOARD_BUSY") {
@@ -3413,7 +3553,7 @@ async function scheduleMaintenance(project: string, watch: BoardWatch) {
       return;
     }
     delete watch.maintenanceError;
-    if (subscriptions.get(project) !== watch || closingProjects.has(project) || isManual(watch.board.settings)) return;
+    if (subscriptions.get(project) !== watch || projectClosing(project) || isManual(watch.board.settings)) return;
     const tab = [...watch.tabs].find(tab => !tab.window.isDestroyed());
     if (!tab) return;
     for (const job of jobs.data) {
@@ -3426,14 +3566,16 @@ async function scheduleMaintenance(project: string, watch: BoardWatch) {
 }
 
 function scheduleRecurringTasks(now = Date.now()) {
-  if (applicationUpdates.installing) {
+  if (restartQuiescing || applicationUpdates.installing) {
     return;
   }
   if (quotaWait) return;
   for (const [project, watch] of subscriptions) {
-    if (!watch.tabs.size || closingProjects.has(project)) continue;
+    if (!watch.tabs.size || projectClosing(project)) continue;
     if (isManual(watch.board.settings)) continue;
-    void scheduleMaintenance(project, watch).catch(error => console.error("Private maintenance deferred", error));
+    if (!quotaPlanPaused(watch.board.settings, now)) {
+      void scheduleMaintenance(project, watch).catch(error => console.error("Private maintenance deferred", error));
+    }
     for (const task of watch.board.tasks) {
       if (task.status === "review" && ["queued", "checking", "running"].includes(task.acceptanceRepair?.phase ?? "")) void continueAcceptance(project, task).catch(error => console.error("Could not continue acceptance", task.id, error));
     }
@@ -3449,9 +3591,9 @@ function scheduleReviewerChatReclaim() {
   if (reviewerReclaimRunning || quitting || quitPending) return;
   const now = Date.now();
   for (const [project, watch] of subscriptions) {
-    if (closingProjects.has(project) || (reviewerReclaimDue.get(watch) ?? 0) > now) continue;
+    if (projectClosing(project) || (reviewerReclaimDue.get(watch) ?? 0) > now) continue;
     reviewerReclaimRunning = true;
-    const canContinue = () => !quitting && !quitPending && !closingProjects.has(project) && subscriptions.get(project) === watch;
+    const canContinue = () => !quitting && !quitPending && !projectClosing(project) && subscriptions.get(project) === watch;
     const hasReviewer = (id: string) => runtimeEntries(project).some(entry =>
       entry.kind === "slot" && entry.role === "reviewer" && entry.task === "review:" + id);
     void reclaimReviewerChats(project, { canContinue, hasReviewer }).then(result => {
@@ -3466,15 +3608,16 @@ function scheduleReviewerChatReclaim() {
 }
 
 function scheduleCodexArchives() {
+  if (restartQuiescing) return;
   const now = Date.now();
   for (const [project, watch] of subscriptions) {
-    if (closingProjects.has(project)) continue;
+    if (projectClosing(project)) continue;
     backgroundWorklogArchive(project);
     const ids = [...watch.board.tasks, ...watch.board.archived]
       .filter(task => hasDueCodexArchives(task, now) && !executorBusy(project, task.id) && !watch.reviewerRuns.has(task.id))
       .map(task => task.id);
     dispatchCodexArchives(project, ids, async id => {
-      if (subscriptions.get(project) !== watch || closingProjects.has(project) ||
+      if (subscriptions.get(project) !== watch || projectClosing(project) ||
           executorBusy(project, id) || watch.reviewerRuns.has(id)) return;
       await archiveAcceptedCodexChats(app.getPath("userData"), project, id);
     });
@@ -4051,7 +4194,7 @@ function readBoardThread(path: string) {
   const stored = readJson(path) as { provider?: unknown; id?: unknown; history?: "local";
     goal?: BoardGoal | null; goalId?: string; ownerObjective?: string; ownerIteration?: IterationDirective;
     dialogueEditFingerprint?: string; goalChangeId?: string; budgetDeferred?: boolean; interruptedTurnId?: string; resumeRunId?: string } | null;
-  if (stored?.provider !== "codex" || typeof stored.id !== "string" || !codexThreadPattern.test(stored.id)) {
+  if (!isAgentProvider(stored?.provider) || typeof stored.id !== "string" || threadAgentProvider(stored.id) !== stored.provider) {
     throw new Error(t("ui.invalid_saved_orchestrator_chat_ea530ebe"));
   }
   return { provider: stored.provider, id: stored.id, history: stored.history, goal: stored.goal, goalId: stored.goalId,
@@ -4135,7 +4278,7 @@ ipcMain.handle("board:history", async (event, project?: string, cursor: unknown 
     } };
     const saved = readBoardThread(boardThreadPath(project));
     const profile = app.getPath("userData");
-    const readLegacy = saved && saved.history !== "local"
+    const readLegacy = saved?.provider === "codex" && saved.history !== "local"
       ? (next: string | null) => readBoardHistory(profile, project, saved.id, next) : undefined;
     const history = view === "chat"
       ? await backgroundDialogueHistory(project, cursor, Boolean(readLegacy))
@@ -4379,7 +4522,7 @@ function reconcileGoalTurn(watch: BoardWatch, saved: NonNullable<ReturnType<type
     // A separate App Server can reconstruct a live turn as interrupted with no completion time.
     if (signal.aborted || turn?.id !== work.turnId || turn.status !== "interrupted" || !Number.isFinite(turn.completedAt)) return;
     runtimeTransaction(project, entries => {
-      if (quitPending || applicationUpdates.installing || closingProjects.has(project) || !watch.tabs.size ||
+      if (quitPending || applicationUpdates.installing || projectClosing(project) || !watch.tabs.size ||
           subscriptions.get(project) !== watch || entries.some(entry => entry.task === "manager:context")) return;
       const binding = boardThreadPath(project);
       const current = readBoardThread(binding);
@@ -4397,7 +4540,8 @@ function resumeWaitingBoardGoal(watch: BoardWatch, contextBusy: boolean) {
   const { board } = watch;
   const { project, settings } = board;
   const key = projectIdentity(project);
-  const available = !quitPending && !applicationUpdates.installing && !quotaWait && !closingProjects.has(project) &&
+  const available = !quitPending && !applicationUpdates.installing && !quotaWait && !projectClosing(project) &&
+    !quotaPlanPaused(settings) &&
     !isManual(settings) && !(settings.autoMode && settings.autoQueue?.paused) &&
     !boardWorkRequests.has(key) && !boardGoalResumes.has(key) && !boardGoalClears.has(key);
   const saved = available ? readBoardThread(boardThreadPath(project)) : undefined;
@@ -4519,7 +4663,8 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   repairTask?: Task, cleanupJob?: MaintenanceJob,
   iteration?: { id: string; waitFor?: string; questions: string[]; due?: number; reasons?: GoalReason[];
     snapshot?: IterativeGoalState; epoch?: number; handled?: IterativeGoalState["handled"]; freeExecutorSlots?: number;
-    reserveEpoch?: number; executorReleaseId?: string; retryReserve?: boolean }) {
+    reserveEpoch?: number; executorReleaseId?: string; retryReserve?: boolean; reserveDrafts?: IterativeGoalState["reserveDrafts"];
+    confirmedDrafts?: string[] }) {
   const autoNotice = notice === true;
   const approvalNotices = Array.isArray(notice) ? notice : undefined;
   const draftNotice = typeof notice === "object" && "draftQuestions" in notice;
@@ -4549,6 +4694,8 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   const broadcastMaintenanceSafe: typeof broadcastBoardChat = (...args) => { if (!cleanupJob) broadcastBoardChat(...args); };
   const projectKey = projectIdentity(board.project);
   const background = Boolean(reviewIds || autoNotice || draftNotice || repairTask || cleanupJob || approvalNotices);
+  if ((background || iteration || (goal === "resume" && boardGoalResumes.get(projectKey)?.automatic)) &&
+      quotaPlanPaused(board.settings)) return quotaPlanFailure(board.settings);
   const common = commonCodexBalance()?.reason;
   const blocked = background || goal ? boardBudgetFailure(board.project) : common && dailyBudgetFailure(common);
   if (blocked) return blocked;
@@ -4628,7 +4775,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   if (busy || (goal === true && resume && !resume.cancelled)) {
     return cliFailure("BOARD_REQUEST_IN_PROGRESS", t("ui.the_agent_is_already_handling_a_request_72b4da49"));
   }
-  if (closingProjects.has(board.project)) return cliFailure("PROJECT_CLOSING", t("ui.the_project_is_closing_beb637fb"));
+  if (projectClosing(board.project)) return cliFailure("PROJECT_CLOSING", t("ui.the_project_is_closing_beb637fb"));
   // A listing can observe the writer before it validates the saved queue head.
   const claimWriter = () => agentSlots.claim(board.project, context,
     lane === "chat" && typeof messageId === "string" ? messageId : undefined);
@@ -4651,12 +4798,40 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     throw error;
   }
   if (!writer) return cliFailure("BOARD_REQUEST_IN_PROGRESS", t("ui.the_agent_is_already_handling_a_request_72b4da49"));
+  const project = board.project;
+  const operation = beginOperation(project, cleanupJob
+    ? [t("ui.checking_worktree_cleanup_1f82f9a8"), cleanupJob.task].filter(Boolean).join(" · ")
+    : [t("ui.project_manager_48697fa0"), repairTask?.id ?? reviewIds?.join(", ")].filter(Boolean).join(" · "), true, Boolean(background || goal));
+  const signal = operation.controller.signal;
+  const managerReviewId = repairTask?.id ?? (expectedReviewMode === "manager" ? reviewIds?.[0] : undefined);
+  const managerReviewKey = managerReviewId ? project + "\0" + managerReviewId : undefined;
+  const reviewTask = repairTask?.id ?? (cleanupJob ? (cleanupJob.task ? "review:" + cleanupJob.task : "maintenance:" + cleanupJob.id) : undefined) ??
+    (managerReviewId ? "review:" + managerReviewId : undefined);
+  const operationKind = cleanupJob ? "maintenance" : repairTask ? "acceptanceRepair" : "managerReview";
+  let repairSlot: ReturnType<typeof reserveAgent>;
+  let maintenanceClaimed = false;
+  let admitted = false;
+  async function releaseMaintenance() {
+    if (!cleanupJob || !maintenanceClaimed) return;
+    try {
+      const result = await callCli(project, ["maintenance"], {
+        action: "release", id: cleanupJob.id, owner: process.pid, started: admitted,
+      });
+      if (!result.ok) throw new TaskboardError(result.error.code, result.error.message);
+    } catch (error) {
+      if (signal.reason instanceof DesktopRestartInterruption) {
+        signal.reason.failures.push("Could not release maintenance " + cleanupJob.id + ": " + (error as Error).message);
+      }
+      console.warn("Private maintenance release deferred", error);
+    }
+  }
   // Another window may have delivered, edited or removed the message before this claim.
   let queued: QueuedBoardMessage | undefined;
   let pendingIteration: { before: ReturnType<typeof readIterativeGoal>; questions: string[] } | undefined;
   try {
     if (draftNotice) {
       const inbox = await callCli<ManagerInbox>(board.project, ["manager-inbox"]);
+      signal.throwIfAborted();
       const keys = new Set(notice.draftQuestions.map(managerNoticeKey));
       if (inbox.ok) {
         for (const message of inbox.data) {
@@ -4665,6 +4840,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             const replay = await callCli<{ searchRequired?: boolean }>(
               board.project, ["draft-dependency", message.id], { replyTo: message.sequence },
             );
+            signal.throwIfAborted();
             if (replay.ok && replay.data.searchRequired) draftQuestions.push(message);
           } else {
             draftQuestions.push(message);
@@ -4672,7 +4848,6 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         }
       }
       if (!inbox.ok || !draftQuestions.length) {
-        writer();
         return inbox.ok ? { ok: true as const, data: { answer: "", changes: [] } } : inbox;
       }
     }
@@ -4682,7 +4857,6 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       const settings = readBoardSettings(runtimeLocation(board.project));
       if (iteration.snapshot && (JSON.stringify(state) !== JSON.stringify(iteration.snapshot) ||
           iteration.epoch !== (settings.autoModeEnabledAt ?? 0))) {
-        writer();
         return { ok: true as const, data: { answer: "", changes: [] } };
       }
       const due = intervalDeadline(state, settings.autoModeEnabledAt ?? 0);
@@ -4690,7 +4864,6 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       const queueDue = !state.intervalMs && iteration.waitFor && state.waitFor !== iteration.waitFor;
       const alreadyHandled = !iteration.reasons?.length && !intervalDue && !queueDue && !questions.length;
       if (alreadyHandled || (state.retryAt ?? 0) > Date.now()) {
-        writer();
         return { ok: true as const, data: { answer: "", changes: [] } };
       }
       pendingIteration = { before: state, questions };
@@ -4731,37 +4904,42 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         return pending;
       });
       if (selection === "failed" || selection === "changed") {
-        writer();
         return cliFailure("BOARD_QUEUE_CHANGED", t("ui.not_sent_28bb3764"));
       }
       queued = selection;
       if (queued) broadcastBoardChat(board.project, "orchestrator-queue", {}, sender);
     }
+    if (queuedPath && !queued) return { ok: true as const, data: { answer: "", changes: [] } };
+    repairSlot = reviewTask && !(managerReviewKey && returningDrafts.has(managerReviewKey))
+      ? reserveAgent(project, "reviewer", reviewTask, undefined, undefined, operationKind) : undefined;
+    if (reviewTask && !repairSlot) return taskRunLimit("reviewer");
+    if (cleanupJob) {
+      const claim = await callCli<{ claimed: boolean }>(project, ["maintenance"], { action: "claim", id: cleanupJob.id, owner: process.pid });
+      maintenanceClaimed = claim.ok && claim.data.claimed;
+      signal.throwIfAborted();
+      if (!maintenanceClaimed) return cliFailure("MAINTENANCE_BUSY", "Maintenance is already claimed.");
+    }
+    admitted = true;
   } catch (error) {
-    writer();
+    if (signal.aborted) return cliFailure("PROJECT_CLOSING", t("ui.the_project_is_closing_beb637fb"));
     if (error instanceof TaskboardError && error.code === "BOARD_BUSY") return cliFailure(error.code, error.message);
     return cliFailure("BOARD_QUEUE_FAILED", (error as Error).message);
-  }
-  if (queuedPath && !queued) {
-    writer();
-    return { ok: true as const, data: { answer: "", changes: [] } };
-  }
-  const managerReviewId = repairTask?.id ?? (expectedReviewMode === "manager" ? reviewIds?.[0] : undefined);
-  const managerReviewKey = managerReviewId ? board.project + "\0" + managerReviewId : undefined;
-  const reviewTask = repairTask?.id ?? (cleanupJob ? (cleanupJob.task ? "review:" + cleanupJob.task : "maintenance:" + cleanupJob.id) : undefined) ??
-    (managerReviewId ? "review:" + managerReviewId : undefined);
-  const operationKind = cleanupJob ? "maintenance" : repairTask ? "acceptanceRepair" : "managerReview";
-  const repairSlot = reviewTask && !(managerReviewKey && returningDrafts.has(managerReviewKey))
-    ? reserveAgent(board.project, "reviewer", reviewTask, undefined, undefined, operationKind) : undefined;
-  if (reviewTask && !repairSlot) { writer(); return taskRunLimit("reviewer"); }
-  if (cleanupJob) {
-    const claim = await callCli<{ claimed: boolean }>(board.project, ["maintenance"], { action: "claim", id: cleanupJob.id, owner: process.pid });
-    if (!claim.ok || !claim.data.claimed) { repairSlot?.(); writer(); return cliFailure("MAINTENANCE_BUSY", "Maintenance is already claimed."); }
+  } finally {
+    if (!admitted) {
+      try {
+        await releaseMaintenance();
+      } finally {
+        try { repairSlot?.(); }
+        finally {
+          try { writer(); }
+          finally { operation.finish(); }
+        }
+      }
+    }
   }
   const release = Object.assign(() => { repairSlot?.(); writer(); }, {
     run: <T>(callback: () => T) => writer.run(() => repairSlot ? repairSlot.run(callback) : callback()),
   });
-  const project = board.project;
   const reviewThreadPath = managerReviewId
     ? join(runtimeLocation(project).directory, "manager-review-quota-" + managerReviewId + ".json")
     : undefined;
@@ -4771,15 +4949,11 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     : undefined;
   const automaticManagerReview = expectedReviewMode === "manager" && Boolean(reviewThreadPath);
   let keepReviewThread = false;
-  const operation = beginOperation(project, cleanupJob
-    ? [t("ui.checking_worktree_cleanup_1f82f9a8"), cleanupJob.task].filter(Boolean).join(" · ")
-    : [t("ui.project_manager_48697fa0"), repairTask?.id ?? reviewIds?.join(", ")].filter(Boolean).join(" · "), true, Boolean(background || goal));
   const commonWait = commonCodexBalance()?.reason;
   if (commonWait) {
     operation.commonBudgetPaused = commonWait;
     operation.controller.abort(dailyBudgetInterruption);
   }
-  const signal = operation.controller.signal;
   if (managerReviewKey) managerReviewOperations.set(managerReviewKey, operation);
   const startedAt = Date.now();
   const waitForAcceptance = lane === "chat" && queued && !queued.recovery && !queued.acceptedHistory;
@@ -4877,6 +5051,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   if (draftNotice) requestText = "AI Taskboard queue: answer these draft questions through team_message. " + JSON.stringify(draftQuestions);
   let ownerReviewRequest = !background && !goal ? requestText : "";
   let ownerDirectRequest = directAuthorization(ownerReviewRequest, queued ? quotedReferences : "");
+  let ownerRequestVersion = 0;
   let ownerGoalAtMessage: string | undefined;
   let initialGoalEditSource: { text: string; goalId: string } | undefined;
   let previousOwnerMessages: (GoalEditSource | undefined)[] = [];
@@ -4933,6 +5108,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   let ownerStopped: true | undefined;
   let outcome: NonNullable<QueuedBoardMessage["acceptedHistory"]>["run"]["outcome"];
   let providerTurn: NonNullable<NonNullable<typeof original>["provider"]> | undefined;
+  let providerSettled = false;
   const providerClientId = recovery ? randomUUID() : messageId;
   const managerReviewClientId = automaticManagerReview ? randomUUID() : undefined;
   let checkedRecovery = queued?.recoveryWait ? true as const : undefined;
@@ -5095,7 +5271,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     if (changed) publishManagerUnread(project);
     broadcastMaintenanceSafe(project, "orchestrator-history");
   }
-  async function askUser(args: unknown, approval = false, questionSignal = signal): Promise<CliReply> {
+  async function askUser(args: unknown, approval = false, questionSignal = signal, detail?: string): Promise<CliReply> {
     questionSignal.throwIfAborted();
     if (running.changingGoal) return cliFailure("QUESTION_CLOSED", t("errors.e39a8618c13d7aae"));
     const { question, options = [] } = (args ?? {}) as { question?: unknown; options?: unknown };
@@ -5105,8 +5281,13 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       return cliFailure("INVALID_INPUT", t("errors.d0e2f3f2f0678a26"));
     }
     if (running.question) return cliFailure("QUESTION_PENDING", t("errors.5f7a0da1567491bc"));
-    const view: ManagerQuestion = { id: randomUUID(), text: question.trim(), options: [...new Set(options.map(option => option.trim()))],
-      ...(approval ? { approval: true } : {}) };
+    const view: ManagerQuestion = {
+      id: randomUUID(),
+      text: question.trim(),
+      options: [...new Set(options.map(option => option.trim()))],
+      ...(approval ? { approval: true } : {}),
+      ...(detail === undefined ? {} : { detail }),
+    };
     const response = Promise.withResolvers<string | null>();
     let notification: Notification | undefined;
     function settle(answer: string | null) {
@@ -5408,8 +5589,8 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     }
     goalId = goal === true ? randomUUID() : stored?.goalId ?? stored?.id;
     if (goal === "resume" && !threadId) return cliFailure("INVALID_INPUT", t("ui.there_is_no_saved_goal_67c98597"));
-    if (goal === "resume" && resume && stored?.goal === undefined && threadId) {
-      // Older bindings get their goal from the provider. Check it under the same writer claim.
+    if (goal === "resume" && resume && stored?.goal === undefined && threadId && threadAgentProvider(threadId) === "codex") {
+      // Older Codex bindings get their goal from the provider. Check it under the same writer claim.
       const { goal: legacyGoal } = await readBoardHistory(app.getPath("userData"), project, threadId);
       if (legacyGoal?.objective !== resume.objective || legacyGoal.status === "complete") {
         return cliFailure("INVALID_INPUT", t("ui.there_is_no_saved_goal_67c98597"));
@@ -5444,7 +5625,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     while (!initialSettings) {
       try { initialSettings = settingsNotices.initial(syncSettingsNotices(project, agentSlots.inherited(project))); }
       catch (error) {
-        if ((error as { code?: string }).code !== "BOARD_BUSY") throw error;
+        if (expectedReviewMode === "manager" || (error as { code?: string }).code !== "BOARD_BUSY") throw error;
         await wait(250, undefined, { signal });
       }
     }
@@ -5523,10 +5704,10 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       previousConversation: priorChat?.length ? priorChat : undefined,
       quotedReferences: !goal ? quotedReferences || undefined : undefined,
     }) : undefined;
-    const confirmApproval = async (details: string, approvalSignal = signal) => {
+    const confirmApproval = async (question: string, approvalSignal = signal, detail?: string) => {
       if (approvalSignal.aborted || requests.get(projectKey) !== running) return false;
       const allow = t("ui.allow_once_8539a30b");
-      const result = await askUser({ question: details, options: [allow, t("ui.deny_ffcf9a77")] }, true, approvalSignal);
+      const result = await askUser({ question, options: [allow, t("ui.deny_ffcf9a77")] }, true, approvalSignal, detail);
       return !approvalSignal.aborted && result.ok && (result.data as { answer: string | null }).answer === allow;
     };
     const runAction = boardActions(board.project, attachments, changes, signal,
@@ -5569,10 +5750,10 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           }
           const block = projectRuleBlockFromMessage(authorization);
           if (!block) {
-            return cliFailure("INVALID_INPUT", "The latest owner message must contain an introductory paragraph followed by Markdown.");
+            return cliFailure("INVALID_INPUT", "Ask the owner in this chat to state the exact rule and explicitly request saving it on this board.");
           }
           if (markdown !== undefined && (typeof markdown !== "string" || markdown.replace(/\r\n?/g, "\n") !== block)) {
-            return cliFailure("INVALID_INPUT", "Omit markdown or pass the entire block after the introductory paragraph.");
+            return cliFailure("INVALID_INPUT", "Omit markdown or pass the exact rule text supplied by the owner.");
           }
           const approvalSignal = toolSignal ? AbortSignal.any([signal, toolSignal]) : signal;
           approvalSignal.throwIfAborted();
@@ -5580,8 +5761,11 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           if (withProjectRulesLock(location, () => boardProjectRuleRequestApplied(location.root, authorization))) {
             return { ok: true, data: { added: false } };
           }
-          const approved = await confirmApproval(t("projectRules.confirmChat"), approvalSignal);
-          if (!approved || authorization !== ownerDirectRequest) {
+          const requestVersion = ownerRequestVersion;
+          const boardName = board.settings.name?.trim() || basename(board.project);
+          const question = t("projectRules.confirmChat", { board: boardName });
+          const approved = await confirmApproval(question, approvalSignal, block);
+          if (!approved || requestVersion !== ownerRequestVersion || authorization !== ownerDirectRequest) {
             return cliFailure("USER_DIRECTION_REQUIRED", "The owner did not confirm saving this Markdown on this board.");
           }
           approvalSignal.throwIfAborted();
@@ -5624,7 +5808,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
 
     async function goalAction(name: string, args: unknown): Promise<CliReply | undefined> {
       if (background || !(goal ? goalWorkTools : goalChatTools).some(tool => tool.name === name)) return;
-      const { text, id, status, reply, complete } = (args ?? {}) as Record<string, unknown>;
+      const { text, id, status, reply, complete, requiredDraftId } = (args ?? {}) as Record<string, unknown>;
       const saved = readBoardThread(boardThreadPath(project));
       const scope = saved?.goalId ?? saved?.id;
       const work = boardWorkRequests.get(projectKey);
@@ -5770,9 +5954,17 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         if (complete !== undefined && (typeof complete !== "boolean" || !iteration)) {
           return cliFailure("INVALID_INPUT", "Completion through goal_report is available during iterative execution.");
         }
+        if (requiredDraftId !== undefined) {
+          if (!iteration || typeof requiredDraftId !== "string" || !taskIdPattern.test(requiredDraftId)) {
+            return cliFailure("INVALID_INPUT", "requiredDraftId must be a task ID during iterative execution.");
+          }
+          const draft = await callCli<Task>(project, ["show", requiredDraftId, "--compact"]);
+          if (!draft.ok) return draft;
+          if (draft.data.status !== "draft") return cliFailure("INVALID_INPUT", "requiredDraftId must name a draft on this board.");
+        }
         if (iteration) {
           const state = readIterativeGoal(project, iteration.id);
-          saveIterativeGoal(project, { ...state, step: text.trim() });
+          saveIterativeGoal(project, { ...state, step: text.trim(), requiredDraftId });
           reserveReported = true;
           if (complete) {
             if (!running.goal || running.changingGoal || saved.goal.status !== "active") {
@@ -5822,11 +6014,25 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         broadcastBoardChat(board.project, "orchestrator-goal", { goalResumeWaiting: false });
       }
     }
-    const response = await release.run(() => replyToBoard(app.getPath("userData"), board.project,
+    const primaryManager = settings.data.manager;
+    const managerChain: (BoardAgentSettings | null | undefined)[] = [primaryManager,
+      ...managerModelChain(app.getPath("userData"), await defaultBoardProvider()).filter(entry => JSON.stringify(entry) !== JSON.stringify(primaryManager))];
+    let managerAttempt = 0;
+    let providerActivity = false;
+    const readOnlyTools = new Set([...autoReviewReadTools, "board_list", "task_show", "task_review", "task_review_artifact",
+      "task_review_diff", "task_review_queue", "task_wait", "manager_inbox", "provider_tools", "expert_list", "expert_context",
+      "expert_skill", "project_path", "project_sha256", "milestones_list", "github_read", "worklog_record", "goal_inbox"]);
+    const response = await (async () => {
+      for (;;) {
+        const selected = managerChain[managerAttempt];
+        const selectedProvider = selected?.provider ?? "codex";
+        try {
+          return await release.run(async () => replyToBoard(app.getPath("userData"), board.project,
       goal === "resume" ? "" : requestText || t("ui.see_attachments_863aa6f1"),
       attachments.flatMap(file => file.image ? [file.image] : []),
       async (name, args, toolSignal) => {
         const dispatch = async (args: unknown): Promise<CliReply> => {
+          if (!readOnlyTools.has(name)) providerActivity = true;
           const fields = args as { id?: string; revision?: number; reason?: string; dependencies?: unknown } | null;
           const scopedUnblock = name === "task_unblock" && typeof fields?.id === "string" &&
             Number.isSafeInteger(fields.revision) && typeof fields.reason === "string" && fields.dependencies === undefined &&
@@ -6053,14 +6259,17 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             : undefined,
         allowReviewModeChange, clarifiedReview, iteration, objective: stored?.goal?.objective,
       }), signal, {
-        id: threadId,
+        id: threadAgentProvider(threadId) === selectedProvider ? threadId : undefined,
+        universalHistory: threadId && threadAgentProvider(threadId) !== selectedProvider
+          ? universalConversationHistory(readManagerHistory(project, null, lane)?.turns ?? []) : undefined,
         separateTurn: reviewIds || draftNotice || recovery ? true : undefined,
         maintenance: Boolean(cleanupJob),
         keepThread: Boolean(reviewThreadPath || recovery),
         role: cleanupJob || repairTask ? "reviewer" : "manager",
         access: reviewIds ? undefined : managerAccess(app.getPath("userData"), project),
         confirmApproval: cleanupJob ? async () => false : reviewIds ? undefined : confirmApproval,
-        settings: settings.data.manager,
+        settings: selected,
+        kimiClient: selectedProvider === "kimi" ? await configuredKimiProfile(app.getPath("userData")) : undefined,
         attachmentContext,
         saveGeneratedImage: background ? undefined : image => saveManagerImage(project, image),
         mcpTools,
@@ -6074,7 +6283,8 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         finishGoalTurn: goal && !iteration
           ? () => {
             if (finishConfiguredTurn || Boolean(goalId && readIterativeGoal(project, goalId).enabled)) return true;
-            if (!boardBudgetFailure(project)) return false;
+            if (!quotaPlanPaused(subscriptions.get(project)?.board.settings ?? board.settings) &&
+                !boardBudgetFailure(project)) return false;
             const saved = readBoardThread(binding);
             if (saved?.goal?.status === "active") writeJson(binding, { ...saved, budgetDeferred: true });
             return true;
@@ -6094,6 +6304,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             // Keep the receipt once Codex may have received the request, unless it explicitly rejects the start.
             saveIterativeGoal(project, {
               ...before, waitFor: preparesReserve ? iteration.waitFor : before.waitFor,
+              reserveDrafts: preparesReserve ? iteration.reserveDrafts : before.reserveDrafts,
               reserveAttempt: preparesReserve ? (iteration.retryReserve ? "retry-used" : "started") : before.reserveAttempt,
               questions: [...before.questions, ...questions], retryAt: undefined,
               nextAt, handled: iteration.handled ?? before.handled, freeExecutorSlots: iteration.freeExecutorSlots,
@@ -6232,9 +6443,9 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         }),
         title: t("ui.project_manager_for_3f3547d6") + (basename(board.project) || board.project),
         save: id => {
-          if (!background && !recovery) writeJson(binding, { ...readBoardThread(binding), provider: "codex", id, history: "local" });
+          if (!background && !recovery) writeJson(binding, { ...readBoardThread(binding), provider: selectedProvider, id, history: "local" });
           else if (reviewThreadPath && managerReviewId) {
-            rememberTaskCodexThread(project, managerReviewId, id);
+            rememberTaskCodexThread(project, managerReviewId, id, expectedReviewMode === "manager" ? 0 : undefined);
             writeJson(reviewThreadPath, { binding: reviewBinding, id });
           }
           threadId = id;
@@ -6348,6 +6559,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
               try {
                 ownerReviewRequest = text;
                 ownerDirectRequest = directAuthorization(text, references);
+                ownerRequestVersion++;
                 if (allowGoalEdit) {
                   previousOwnerMessages = [...previousOwnerMessages.slice(-7), goalEditSource(previousDirectRequest)];
                   ownerGoalAtMessage = readOwnerGoalId();
@@ -6414,7 +6626,16 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           };
           if (running.managerRun) notify("orchestrator-ready", { model });
         },
-      }));
+        }));
+      } catch (error) {
+        const quota = selectedProvider === "kimi" ? isKimiQuotaError(error) :
+          error instanceof CodexQuotaExceeded || isCodexQuotaError(error);
+        if (providerActivity || managerAttempt + 1 >= managerChain.length || !quota) throw error;
+        managerAttempt++;
+      }
+    }
+  })();
+    providerSettled = true;
     await pendingAction;
     signal.throwIfAborted();
     if ("interrupted" in response) {
@@ -6467,7 +6688,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     if (iteration && response.goalStatus === "active" && currentActiveGoal(project) === iteration.id && response.text.trim()) {
       const state = readIterativeGoal(project, iteration.id);
       saveIterativeGoal(project, { ...state, step: response.text.trim() });
-      reserveCompleted = Boolean(preparesReserve && !error);
+      reserveCompleted = Boolean(preparesReserve && !iteration.confirmedDrafts?.length && !error);
     } else if (preparesReserve && response.goalStatus === "active" && !response.text.trim()) {
       reserveInterrupted = true;
     }
@@ -6477,6 +6698,16 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       error: error ?? (keepQueued ? t("ui.manager_history_save_failed") : undefined), id: threadId, keepQueued } };
   } catch (error) {
     await pendingAction;
+    const restart = signal.reason instanceof DesktopRestartInterruption ? signal.reason : undefined;
+    if (restart && goal && !iteration && providerSettled) {
+      try {
+        const binding = boardThreadPath(project);
+        const saved = readBoardThread(binding);
+        if (saved?.goal?.status === "active" && !saved.interruptedTurnId) writeJson(binding, { ...saved, budgetDeferred: true });
+      } catch (error) {
+        restart.failures.push("Could not save the active manager goal in " + project + ": " + (error as Error).message);
+      }
+    }
     // The RPC rejects with this type before the quota listener can abort the
     // connection. An abort alone leaves the outcome of the resume uncertain.
     const resumeRejectedForQuota = goal === "resume" && !goalSet && error instanceof CodexQuotaExceeded;
@@ -6491,9 +6722,15 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         writeJson(binding, { ...saved, interruptedTurnId: resume.saved.interruptedTurnId, resumeRunId: resume.saved.resumeRunId });
       }
     }
-    if (queued?.recoveryWait && signal.aborted && closingProjects.has(project)) {
+    if (queued?.recoveryWait && signal.aborted && (restart || projectClosing(project))) {
       deferredRecovery = true;
       return { ok: true as const, data: { answer: "", changes, error: undefined, recoveryDeferred: true } };
+    }
+    if (restart && lane === "chat" && providerTurn && queued && historyMessage) {
+      historyAccepted = true;
+      const continuation = deferRecovery(restart.message);
+      if (continuation) return continuation;
+      restart.failures.push("Could not save the manager message for reconciliation in " + project + ".");
     }
     if (signal.reason === switchMode) return { ok: true as const, data: { answer: "", changes } };
     if (goal && !iteration && signal.reason === dailyBudgetInterruption) {
@@ -6534,6 +6771,9 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       return quotaFailure();
     }
     if (cancelledWhileWaiting) return cliFailure("BOARD_WAIT_CANCELLED", "");
+    if (expectedReviewMode === "manager" && error instanceof TaskboardError && error.code === "BOARD_BUSY") {
+      return cliFailure(error.code, error.message);
+    }
     const reason = (error instanceof Error ? error.message : String(error)).slice(0, 1500);
     const message = [t("ui.could_not_complete_the_board_request_91ea559c"), reason,
       providerRetry !== reason ? providerRetry : undefined].filter(Boolean).join("\n");
@@ -6608,10 +6848,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     clearTimeout(liveTimer);
     clearTimeout(activityTimer);
     stopAutomation();
-    if (cleanupJob) {
-      try { await callCli(project, ["maintenance"], { action: "release", id: cleanupJob.id, owner: process.pid }); }
-      catch (error) { console.warn("Private maintenance release deferred", error); }
-    }
+    await releaseMaintenance();
     if (reviewThreadPath && !keepReviewThread && !interruptedForLimit(signal)) {
       try { rmSync(reviewThreadPath, { force: true }); }
       catch (error) { console.warn("Could not remove the completed review thread binding.", error); }
@@ -6633,7 +6870,8 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     for (const receipt of steering.values()) receipt.resolve(false);
     await sendingNow?.catch(() => {});
     for (const directory of scratch) await removeAttachmentScratch(app.getPath("userData"), directory).catch(() => {});
-    if (queuedPath && !acceptedMessage && !deferredRecovery && !interruptedForLimit(signal)) {
+    if (queuedPath && !acceptedMessage && !deferredRecovery && !interruptedForLimit(signal) &&
+        !(signal.reason instanceof DesktopRestartInterruption)) {
       try {
         runtimeTransaction(project, () => {
           const pending = readQueuedMessage(queuedPath);
@@ -6652,6 +6890,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             previous.freeExecutorSlots = iteration.freeExecutorSlots;
             previous.reserveEpoch = iteration.reserveEpoch;
             previous.executorReleaseId = iteration.executorReleaseId;
+            previous.reserveDrafts = iteration.reserveDrafts;
           }
           saveIterativeGoal(project, previous);
         } else if ((reserveInterrupted || reserveCompleted) && !reserveReported && !iteration.retryReserve) {
@@ -6704,12 +6943,19 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
 
 function canScheduleAutoReview(watch: BoardWatch) {
   const { project, settings } = watch.board;
-  return !watch.unavailable && !applicationUpdates.installing && !quotaWait && !isManual(settings) &&
-    !boardBudgetFailure(project, settings) && subscriptions.get(project) === watch;
+  return !projectClosing(project) && !watch.unavailable && !applicationUpdates.installing && !isManual(settings) &&
+    subscriptions.get(project) === watch;
+}
+
+function reviewTaskPaused(project: string, task: Task, settings: BoardSettings, now = Date.now()) {
+  const role = taskReviewMode(task, settings) === "manager" ? "manager" : "reviewer";
+  const provider = taskQuotaProvider(task, settings, role);
+  return (provider === "Codex" && Boolean(quotaWait || boardBudgetFailure(project, settings))) ||
+    quotaPlanPaused(settings, now, provider);
 }
 
 function autoReviewTab(watch: BoardWatch) {
-  if (closingProjects.has(watch.board.project)) return;
+  if (projectClosing(watch.board.project)) return;
   return [...watch.tabs].find(tab => !tab.window.isDestroyed());
 }
 
@@ -6718,9 +6964,9 @@ function availableReviewSlots(watch: BoardWatch) {
   return agentSlots.available(projectIdentity(project), "reviewer", settings.taskLimits);
 }
 
-function reviewAttempt(task: Task & { reviewDecision?: number; reviewTargetHead?: string | null }, settings: Board["settings"]) {
+function reviewAttempt(task: Board["tasks"][number], settings: Board["settings"]) {
   return JSON.stringify([taskReviewMode(task, settings), taskReviewModeVersion(task, settings),
-    task.revision, task.reviewDecision, task.reviewTargetHead]);
+    task.revision, task.reviewSubmissionSequence, task.reviewSubmitted, task.reviewDecision]);
 }
 
 function reviewRetryBinding(task: Task & { reviewSubmissionSequence?: number; reviewDecision?: number }, settings: Board["settings"]) {
@@ -6758,14 +7004,16 @@ function readyReviews(watch: BoardWatch) {
     const pending = independent ? watch.reviewReports.get(task.id)?.pendingDecision : undefined;
     const retry = reviewRetryFor(task, settings, entries);
     const previous = watch.reviewAttempts.get(task.id);
-    const retryAfter = previous?.key === reviewAttempt(task, settings) ? previous.retryAfter : 0;
+    const sameSubmission = previous?.key === reviewAttempt(task, settings);
+    const retryAfter = sameSubmission ? previous.retryAfter : 0;
     if (retryAfter !== undefined && retryAfter > now) return false;
-    const attempt = retry ? !retry.exhausted && retry.notBefore <= now : retryAfter !== undefined;
+    const attempt = retry ? !retry.exhausted && retry.notBefore <= now :
+      retryAfter !== undefined || previous?.targetHead !== task.reviewTargetHead;
     return (settings.autoMode || independent) && mode !== "human" && (!task.reviewPending || pending) &&
       !task.acceptanceWaitUnchanged &&
       (!task.acceptanceRepair || reviewsAcceptanceRepair(task, settings)) && !watch.reviewerRuns.has(task.id) &&
       task.expertReviewPlanned && (!independent ||
-        (!task.reviewApproved && !task.reviewNoted && !reviewSkillActionIssue(task, settings))) &&
+        (!task.reviewApproved && !task.reviewNoted && !task.reviewSkillActionIssue)) &&
       (!task.reviewStagePause || retry?.pauseRevision === task.revision ||
         (pending?.resumeStagePause && pending.revision === task.revision)) &&
       (pending
@@ -6804,14 +7052,14 @@ function scheduleAutoReview(watch: BoardWatch) {
   const tab = autoReviewTab(watch);
   if (!tab) return;
   const capacity = availableReviewSlots(watch);
-  const ready = readyReviews(watch);
+  const ready = readyReviews(watch).filter(task => !reviewTaskPaused(project, task, settings));
   const independent = ready.filter(task => usesIndependentReviewer(modeOf(task))).slice(0, capacity);
   for (const task of independent) {
     const { id } = task;
     const mode = modeOf(task);
     const release = reserveAgent(project, "reviewer", "review:" + id, undefined, { id, mode });
     if (!release) continue;
-    watch.reviewAttempts.set(id, { key: reviewAttempt(task, settings) });
+    watch.reviewAttempts.set(id, { key: reviewAttempt(task, settings), targetHead: task.reviewTargetHead });
     watch.reviewerRuns.set(id, release.run(() => reviewSubmission(watch, id, 4, mode)).finally(() => {
       watch.reviewerRuns.delete(id);
       release();
@@ -6835,12 +7083,17 @@ function scheduleAutoReview(watch: BoardWatch) {
     });
     if (delay === undefined) failed(reason);
   };
-  watch.reviewAttempts.set(task.id, { key: reviewAttempt(task, settings) });
+  const attempt: AutoReviewAttempt = {
+    key: reviewAttempt(task, settings), targetHead: task.reviewTargetHead,
+  };
+  watch.reviewAttempts.set(task.id, attempt);
   const prompt = t("ui.ai_taskboard_automatic_review_follow_the_board_s_d65f54d4") + task.id;
   const failed = (error: string) => broadcastBoardChat(project, "orchestrator-review-error", { error });
   void runBoardRequest(tab.window.webContents, watch.board, prompt, [], false, false, undefined, [task.id], "manager").then(result => {
     if (!result.ok) {
-      if (["MANAGER_LIMIT", "REVIEWER_LIMIT", "BOARD_REQUEST_IN_PROGRESS", "AUTO_MODE_DISABLED", "BOARD_BUSY", "PROVIDER_QUOTA", "BOARD_CODEX_BUDGET"].includes(result.error.code)) {
+      if (result.error.code === "BOARD_BUSY") {
+        attempt.retryAfter = Date.now() + boardBusyReviewDelay;
+      } else if (["MANAGER_LIMIT", "REVIEWER_LIMIT", "BOARD_REQUEST_IN_PROGRESS", "AUTO_MODE_DISABLED", "PROVIDER_QUOTA", "BOARD_CODEX_BUDGET"].includes(result.error.code)) {
         watch.reviewAttempts.delete(task.id);
       } else if (result.error.code === "MANAGER_REVIEW_UNCONFIRMED") {
         postponeReview(retry?.reason ?? result.error.message);
@@ -6858,7 +7111,7 @@ function scheduleAutoReview(watch: BoardWatch) {
 }
 
 async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: number, expectedMode: ReviewMode,
-  onReadBusy?: (retryAfter: number) => void) {
+  onBoardBusy?: (retryAfter: number) => void) {
   if (applicationUpdates.installing) {
     return;
   }
@@ -6944,7 +7197,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
         const manualBinding = JSON.stringify([...identity, "manual"]);
         const binding = retry?.manual && !retry.reconcile ? manualBinding : JSON.stringify(identity);
         let checkpoint: { binding: string; threadId?: string; candidate?: Partial<ReviewReport>; correctionUsed?: true;
-          turn?: ReviewTurn } = { binding };
+          turn?: ReviewTurn; restart?: true } = { binding };
         try {
           const saved = readJson(path) as typeof checkpoint;
           const attempt = saved.turn?.skillAttempt;
@@ -6983,21 +7236,32 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
             throw new TaskboardError("REVISION_CONFLICT", "The submission changed before the reviewer could correct its report.");
           }
         };
-        const runReviewPass = (model: Parameters<typeof reviewWithCodex>[2], prompt: string, correct = false) =>
-          reviewWithCodex(app.getPath("userData"), project, model, prompt, reviewerTools, call, reviewSignal,
+        const runReviewPass = async (model: Parameters<typeof reviewWithCodex>[2], prompt: string, correct = false) => {
+          const selected = await preferredRoleModel("reviewer", model, watch.board.settings);
+          return reviewWithCodex(app.getPath("userData"), project, selected, prompt, reviewerTools, call, reviewSignal,
             trackUsage, id, onActivity, evidence.reviewTeam, evidence.targetHead, submissionSequence, {
               id: checkpoint.threadId,
               save: threadId => {
-                rememberTaskCodexThread(project, id, threadId);
+                rememberTaskCodexThread(project, id, threadId, 0);
                 checkpoint.threadId = threadId;
                 writeJson(path, checkpoint);
               },
               turn: correct ? undefined : checkpoint.turn,
-              saveTurn: turn => {
+              retryInterrupted: checkpoint.restart,
+              saveTurn: (turn?: typeof checkpoint.turn) => {
                 checkpoint.turn = turn;
-                writeJson(path, checkpoint);
+                try {
+                  writeJson(path, checkpoint);
+                } catch (error) {
+                  if (signal.reason instanceof DesktopRestartInterruption) {
+                    signal.reason.failures.push("Could not save the reviewer turn for " + id + ".");
+                  }
+                  throw error;
+                }
               },
-            }, attempt => { skillAttempt = attempt; });
+            }, attempt => { skillAttempt = attempt; },
+            selected?.provider === "kimi" ? await configuredKimiProfile(app.getPath("userData")) : undefined);
+        };
 
         const reviewPass = async (model: Parameters<typeof reviewWithCodex>[2], prompt: string) => {
           let report = await runReviewPass(model, prompt);
@@ -7056,7 +7320,15 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
           keepBusyCheckpoint = error instanceof TaskboardError && error.code === "BOARD_BUSY" && Boolean(checkpoint.candidate);
           throw error;
         } finally {
-          if (!retry && !unsettled && !keepBusyCheckpoint && !interruptedForLimit(signal)) {
+          if (signal.reason instanceof DesktopRestartInterruption) {
+            if (checkpoint.turn) {
+              try {
+                writeJson(path, { ...checkpoint, restart: true });
+              } catch (error) {
+                signal.reason.failures.push("Could not save reviewer recovery for " + id + ": " + (error as Error).message);
+              }
+            }
+          } else if (!retry && !unsettled && !keepBusyCheckpoint && !interruptedForLimit(signal)) {
             try { rmSync(path, { force: true }); }
             catch (error) { console.warn("Could not remove the completed reviewer checkpoint.", error); }
           }
@@ -7097,8 +7369,10 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
   };
   const transientChange = ["TARGET_CHANGED", "REVIEW_MODE_CHANGED", "AUTO_REVIEW_DISABLED", "REVISION_CONFLICT", "INVALID_TRANSITION", "EXPERT_PLAN_STALE"];
   const postpone = (saved: ReviewedSubmission, decision: PendingReviewDecision) => {
-    saved.pendingDecision = { ...decision, retryAfter: Date.now() + 1000 };
+    const retryAfter = Date.now() + boardBusyReviewDelay;
+    saved.pendingDecision = { ...decision, retryAfter };
     saveReviewReports(project, reports);
+    onBoardBusy?.(retryAfter);
   };
   const saved = reports.get(id);
   try {
@@ -7183,9 +7457,9 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
       if (!result.ok) {
         if (result.error.code === "BOARD_BUSY") {
           if (!signal.aborted) {
-            const retryAfter = Date.now() + 1000;
-            watch.reviewAttempts.set(id, { key: attemptKey, retryAfter });
-            onReadBusy?.(retryAfter);
+            const retryAfter = Date.now() + boardBusyReviewDelay;
+            watch.reviewAttempts.set(id, { key: attemptKey, targetHead: task.reviewTargetHead, retryAfter });
+            onBoardBusy?.(retryAfter);
             if (retry && resumeStagePause) {
               setRetry({ ...retry, notBefore: retryAfter });
             }
@@ -7322,7 +7596,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
       if (usage) await saveTaskTokenUsage(project, id, "reviewer", usage);
     } finally {
       try {
-        if (interruptedForLimit(signal)) {
+        if (interruptedForLimit(signal) || signal.reason instanceof DesktopRestartInterruption) {
           watch.reviewAttempts.delete(id);
           broadcastBoardChat(project, "orchestrator-review-error", { id });
         } else if (resumeStagePause) {
@@ -7340,11 +7614,9 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
     }
   }
 }
-ipcMain.handle("board:retryReview", (event, id: unknown) => {
-  const { board } = stateOf(event);
-  if (!board || typeof id !== "string" || !taskIdPattern.test(id)) return;
-  const { project } = board;
-  const visibleTask = board.tasks.find(task => task.id === id);
+function retryBoardReview(project: string, id: string) {
+  const board = subscriptions.get(project)?.board;
+  const visibleTask = board?.tasks.find(task => task.id === id);
   onBoard(runtimeLocation(project), store => {
     const task = store.card(id);
     const settings = store.index.settings;
@@ -7368,6 +7640,12 @@ ipcMain.handle("board:retryReview", (event, id: unknown) => {
   });
   notifyRunChange(project);
   scheduleAgentWork();
+}
+
+ipcMain.handle("board:retryReview", (event, id: unknown) => {
+  const { board } = stateOf(event);
+  if (!board || typeof id !== "string" || !taskIdPattern.test(id)) return;
+  retryBoardReview(board.project, id);
 });
 ipcMain.handle("board:retryExpertReassessment", async (event, id: unknown, revision: unknown) => {
   const state = stateOf(event);
@@ -7464,7 +7742,7 @@ function backups(): BackupService {
 
 let backupTick = false;
 async function tickBackups(): Promise<void> {
-  if (backupTick || quitting) return;
+  if (backupTick || quitting || restartQuiescing) return;
   backupTick = true;
   try {
     await backups().tick();
@@ -7614,6 +7892,39 @@ ipcMain.handle("providers:commonBudget", async (event, value: unknown) => {
     return { ok: true, data: limit };
   } catch (error) {
     console.warn("Could not save the common Codex budget.", error);
+    return cliFailure("STORAGE_ERROR", t("limits.common.save_failed"));
+  }
+});
+const defaultBoardBudgetPath = () => join(app.getPath("userData"), "codex-board-budget-default.json");
+let boardBudgetDefault: number | null | undefined;
+
+function defaultBoardCodexLimit() {
+  if (boardBudgetDefault === undefined) {
+    try {
+      const limit = readJson(defaultBoardBudgetPath());
+      boardBudgetDefault = parseCommonCodexLimit(String(limit)) ?? null;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") console.warn("Could not read the default board budget.", error);
+      boardBudgetDefault = null;
+    }
+  }
+  return boardBudgetDefault ?? undefined;
+}
+
+ipcMain.handle("providers:defaultBoardBudget", (event, value: unknown) => {
+  stateOf(event);
+  if (value === undefined) return { ok: true, data: defaultBoardCodexLimit() ?? null };
+  const limit = parseCommonCodexLimit(value);
+  if (limit === undefined) return cliFailure("INVALID_INPUT", t("limits.common.invalid"));
+  try {
+    writeJson(defaultBoardBudgetPath(), limit);
+    boardBudgetDefault = limit;
+    for (const project of subscriptions.keys()) publishBudget(project);
+    for (const { active } of windowStates.values()) send(active);
+    scheduleAgentWork();
+    return { ok: true, data: limit };
+  } catch (error) {
+    console.warn("Could not save the default board budget.", error);
     return cliFailure("STORAGE_ERROR", t("limits.common.save_failed"));
   }
 });
@@ -7792,6 +8103,14 @@ ipcMain.handle("board:projectRules", (event, project: unknown, input?: Parameter
 
 ipcMain.handle("board:command", async (event, command: unknown, id: unknown, input: unknown) => {
   const state = stateOf(event);
+  if (command === "auto-queue-pause") {
+    const { project, revision, paused } = (input ?? {}) as Record<string, unknown>;
+    if (id !== undefined || !state.project || project !== state.project || !Number.isSafeInteger(revision) ||
+        typeof paused !== "boolean") {
+      return cliFailure("INVALID_INPUT", t("errors.38d774058da8c2d9"));
+    }
+    return callCli(state.project, ["auto-queue"], { revision, paused });
+  }
   if (command === "application-usage") {
     if (id !== undefined || input !== undefined) return cliFailure("INVALID_INPUT", t("errors.38d774058da8c2d9"));
     try {
@@ -7854,9 +8173,8 @@ ipcMain.handle("board:command", async (event, command: unknown, id: unknown, inp
 
 ipcMain.handle("codex:executionModels", async event => {
   const { project } = stateOf(event);
-  if (!project) return cliFailure("INVALID_INPUT", t("errors.4085abbcfe2579c4"));
   try {
-    return { ok: true, data: await executionModels(app.getPath("userData"), project) };
+    return { ok: true, data: await executionModels(app.getPath("userData"), project ?? app.getPath("home")) };
   } catch (error) {
     return cliFailure("CODEX_MODELS_UNAVAILABLE", (error as Error).message);
   }
@@ -8117,7 +8435,7 @@ async function recordRunFailure(project: string, id: string, reason: string, con
   if (!result.ok && result.error.code !== "INVALID_TRANSITION" && result.error.code !== "REVISION_CONFLICT") return result.error.message;
 }
 
-type LaunchState = Pick<Task, "acceptanceRepair" | "discussionReturn" | "reviewReturn" | "id" | "title" | "status" | "revision" | "createdAt" | "codexThreadId" | "blocked" | "summary" | "nextStep"> & { mergeRepair?: true; expertPlanPending?: true };
+type LaunchState = Pick<Task, "acceptanceRepair" | "discussionReturn" | "reviewReturn" | "execution" | "agents" | "id" | "title" | "status" | "revision" | "createdAt" | "codexThreadId" | "blocked" | "summary" | "nextStep"> & { mergeRepair?: true; expertPlanPending?: true };
 
 function launchManagerTask(project: string, id: string, revision: number, newThread = false, resolveConflicts = false) {
   return launchTask(project, id, undefined, newThread ? "manager" : false, revision, undefined, false, resolveConflicts,
@@ -8133,8 +8451,8 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     return cliFailure("UPDATE_IN_PROGRESS", t("updates.preparing"));
   }
   const waitingForQuota = Boolean(quotaWait);
-  if (waitingForQuota && !revisionRequest) return quotaFailure();
-  const dailyWait = boardBudgetFailure(project);
+  const boardSettings = readBoardSettings(runtimeLocation(project));
+  const dailyWait = boardBudgetFailure(project, boardSettings);
   const canQueueForCommonBudget = manual && manual !== "manager" && !newThread && !resumeWithFullAccess && commonCodexBalance()?.reason;
   if (dailyWait && !revisionRequest && !canQueueForCommonBudget) return dailyWait;
   if (manual && queuedRevision === undefined) {
@@ -8142,14 +8460,15 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
   }
   let queued = queuedRevision !== undefined;
   let threadChoice = newThread;
-  if (isManual(readBoardSettings(runtimeLocation(project)))) return cliFailure("MANUAL_BOARD", "На обычной доске исполнители недоступны.");
+  let recoveryNewThread = false;
+  if (isManual(boardSettings)) return cliFailure("MANUAL_BOARD", "На обычной доске исполнители недоступны.");
   const key = project + "\0" + id;
   const manualRecovery = typeof manual === "object" ? manual.recovery : undefined;
   const actor = manual === "manager" ? "manager" : manual ? "user" : "agent";
   if (returningDrafts.has(key)) return cliFailure("CHAT_BUSY", "This task is being returned to draft.");
   if (launchingTasks.has(key)) return cliFailure("LAUNCH_IN_PROGRESS", t("errors.07f5f719b5d5f6c5"));
   if (executorBusy(project, id)) return cliFailure("CHAT_BUSY", t("ui.wait_for_the_chat_reply_or_stop_the_agent_first_22c53959"));
-  if (closingProjects.has(project)) return cliFailure("PROJECT_CLOSING", t("ui.the_project_is_closing_beb637fb"));
+  if (projectClosing(project)) return cliFailure("PROJECT_CLOSING", t("ui.the_project_is_closing_beb637fb"));
   const operation = beginOperation(project, t("ui.executor_92197b27") + " · " + id, true);
   const signal = operation.controller.signal;
   launchingTasks.add(key);
@@ -8167,6 +8486,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
   let retrySavedChat = false;
   let recoveringThreadId: string | undefined;
   let confirmPreviousTurn = false;
+  let unsentThreadId: string | undefined;
   let terminalRestart: { task: LaunchState; reference: TurnReference; resumeAfterPlan: boolean } | undefined;
   let automaticContinuation: true | undefined;
   let restart: import("./board-runtime.ts").RuntimeEntry["restart"];
@@ -8218,7 +8538,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
   };
   const saveActivity = async (interrupted = false) => {
     clearTimeout(updateTimer);
-    if (prepared && signal.aborted && closingProjects.has(project)) {
+    if (prepared && signal.aborted && projectClosing(project)) {
       activity.set("project-closed", {
         id: "project-closed", type: "error", status: "interrupted", title: "",
         text: t("ui.the_project_was_closed_ef8bc05a"),
@@ -8244,6 +8564,9 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         const sequence = saved.data.runLogSequence;
         publishRunActivity(project, id, [], sequence === undefined ? undefined : { sequence, items, durationMs, threadId: runThreadId });
       } else {
+        if (signal.reason instanceof DesktopRestartInterruption) {
+          signal.reason.failures.push("Could not save executor activity for " + id + ": " + saved.error.message);
+        }
         publishRunActivity(project, id, [
           { id: "save-error", type: "error", title: "", text: saved.error.message, status: "failed" },
         ]);
@@ -8353,6 +8676,32 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       return cliFailure("INVALID_TRANSITION", "Only a ready or in-progress task can be started.");
     }
     const role = current.data.mergeRepair || (resolveConflicts && current.data.status === "review") ? "reviewer" : "executor";
+    const execution = await preferredRoleModel(role, taskAgentSettings(current.data, role, boardSettings), boardSettings);
+    const roleProvider = execution?.provider ?? "codex";
+    let providerHistory: string | undefined;
+    const readProviderHistory = async () => {
+      const full = await callCli<Task>(project, ["show", id]);
+      if (!full.ok) throw new TaskboardError(full.error.code, full.error.message, full.error.details);
+      return universalSessionHistory(full.data);
+    };
+    const providerChanged = current.data.codexThreadId !== undefined &&
+      threadAgentProvider(current.data.codexThreadId) !== roleProvider;
+    if (providerChanged) {
+      providerHistory = await readProviderHistory();
+      recoveringThreadId = unsentThreadId = terminalRestart = restart = earlyThreadId = manualRetry = recovery = undefined;
+      confirmPreviousTurn = false;
+    }
+    const kimiLaunch = roleProvider === "kimi";
+    if (waitingForQuota && !kimiLaunch && !revisionRequest) return quotaFailure();
+    if (role === "reviewer" && kimiLaunch) {
+      return cliFailure("PROVIDER_UNSUPPORTED", "Kimi does not support merge or conflict repair yet. Choose Codex for this repair.");
+    }
+    const quotaProvider = kimiLaunch ? "Kimi" : "Codex";
+    if (!manual && (autoMode || scheduled || queuedRevision !== undefined || discussionReturn !== undefined) &&
+        quotaPlanPaused(boardSettings, Date.now(), quotaProvider) && !agentSlots.entries(project).some(entry => queuedRevision !== undefined &&
+          entry.kind === "queue" && entry.task === id && entry.revision === queuedRevision && isManualExecutorRequest(entry))) {
+      return quotaPlanFailure(boardSettings, quotaProvider);
+    }
     if (manual === "manager" && current.data.status === "blocked" && !current.data.blocked?.retryExecutor) {
       return cliFailure("INVALID_TRANSITION", current.data.blocked?.condition ?? "This task does not allow an executor retry.");
     }
@@ -8404,8 +8753,9 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         returnTask = task;
       }
       if (pending.reviewReturnFailure) return current;
-      confirmPreviousTurn = pending.confirmPreviousTurn === true || pending.turnDispatched === true;
-      if (confirmPreviousTurn || (!returnTask && (!pending.writeProbeRetry || pending.turnDispatched !== false))) {
+      unsentThreadId = queuedTurnNotDispatched(pending) ? pending.turnRequest?.threadId : undefined;
+      confirmPreviousTurn = !unsentThreadId && (pending.confirmPreviousTurn === true || pending.turnDispatched === true);
+      if (!unsentThreadId && (confirmPreviousTurn || (!returnTask && (!pending.writeProbeRetry || pending.turnDispatched !== false)))) {
         recoveringThreadId = pending.turnRequest?.threadId;
       }
       restart = pending.restart;
@@ -8430,8 +8780,8 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
           condition: t("ui.write_probe_retry_condition"), providerDiscovery: writeProbeRetry.providerDiscovery,
         });
       }
-      if (confirmPreviousTurn) {
-        const reference = pending.turnRequest;
+      if (confirmPreviousTurn && !(kimiLaunch || kimiSessionPattern.test(pending.turnRequest?.threadId ?? ""))) {
+        let reference = pending.turnRequest;
         const resumeAfterPlan = Boolean(pending.recoveryPlan || legacyRecoveryPlanRefusal(pending));
         if (!beginTurnRecovery(project, releaseSlot.id, task, reference, Boolean(manual))) {
           return cliFailure("CHAT_BUSY", "The queued turn is no longer due for confirmation.");
@@ -8443,11 +8793,26 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         if (threadId !== task.codexThreadId || threadChoice) {
           throw new Error("The queued start belongs to another Codex thread.");
         }
-        const verdict = await releaseSlot.run(() => readExecutorRecovery(app.getPath("userData"), project, reference ?? { threadId },
+        const verdict = providerChanged ? undefined : await releaseSlot.run(() => readExecutorRecovery(app.getPath("userData"), project, reference ?? { threadId },
           signal, rollout => { checkpoint.rollout = rollout; },
           Boolean((reference || automaticContinuation) && !resumeAfterPlan && !returnTask &&
             restart?.threadId === threadId && !writeProbeRetry && routingRetryAt === undefined),
-          Boolean(returnTask)));
+          Boolean(returnTask), reference && !reference.turnId ? turnId => {
+            signal.throwIfAborted();
+            const bound = bindRecoveredExecutorTurn(project, releaseSlot.id, task, reference!, turnId);
+            if (!bound) throw new Error("The queued turn changed during confirmation.");
+            checkpoint.reference = reference = bound;
+          } : undefined)).catch(async error => {
+          if (!manualRecovery || !turnRecoveryExhausted(pending)) throw error;
+          threadChoice = "user";
+          recoveryNewThread = true;
+          providerHistory ??= await readProviderHistory();
+          recoveringThreadId = unsentThreadId = terminalRestart = restart = earlyThreadId = manualRetry = recovery = undefined;
+          earlyLaunch = false;
+          writeProbeRetry = routingRetryAt = writerRetryAt = undefined;
+          confirmPreviousTurn = false;
+          return undefined;
+        });
         signal.throwIfAborted();
         observedActiveReturn = Boolean(returnTask && verdict === "active");
         if (verdict === "crashed" || verdict === "without-execution" || !reference) {
@@ -8477,26 +8842,43 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         publishRunActivity(project, id, [{ id: "discussion-launch-error", type: "error", title: "", text: message + "\n" + failure, status: "failed" }]);
       }
     };
-    let client = await configuredCodex(app.getPath("userData"));
-    if (!client) {
-      const reason = t("ui.choose_the_codex_executable_in_settings_06a08a7e");
-      if (prepared || recoveringThreadId || restart || earlyLaunch || manualRetry || returnTask) throw new Error(reason);
-      await failDiscussionStart("CODEX_UNAVAILABLE", reason);
-      return cliFailure("CODEX_UNAVAILABLE", reason);
+    let client: Awaited<ReturnType<typeof configuredCodex>> | undefined;
+    let kimiClient: KimiClient | undefined;
+    if (kimiLaunch) {
+      kimiClient = await configuredKimiProfile(app.getPath("userData"));
+      if (!kimiClient) {
+        const reason = "Choose the Kimi executable in AI Taskboard settings.";
+        if (prepared || recoveringThreadId || restart || earlyLaunch || manualRetry || returnTask) throw new Error(reason);
+        await failDiscussionStart("KIMI_UNAVAILABLE", reason);
+        return cliFailure("KIMI_UNAVAILABLE", reason);
+      }
+    } else {
+      client = await configuredCodex(app.getPath("userData"));
+      if (!client) {
+        const reason = t("ui.choose_the_codex_executable_in_settings_06a08a7e");
+        if (prepared || recoveringThreadId || restart || earlyLaunch || manualRetry || returnTask) throw new Error(reason);
+        await failDiscussionStart("CODEX_UNAVAILABLE", reason);
+        return cliFailure("CODEX_UNAVAILABLE", reason);
+      }
     }
-    if (writeProbeRetry) client = { ...client, windowsSandbox: writeProbeRetry.windowsSandbox };
+    if (writeProbeRetry && client) client = { ...client, windowsSandbox: writeProbeRetry.windowsSandbox };
     if (newThread === "manager" && previousThread) {
       let safeToReplace = false;
-      try {
-        const turn = await readLastTaskTurn(app.getPath("userData"), project, previousThread, signal);
-        // A fresh App Server can label an unfinished turn from another process as interrupted.
-        safeToReplace = Boolean(turn && Number.isFinite(turn.completedAt) &&
-          ["completed", "interrupted", "failed"].includes(turn.status));
-      } catch (error) {
-        if (!missingCodexThread((error as Error).message, previousThread)) {
-          return cliFailure("CODEX_THREAD_STATUS_UNAVAILABLE", (error as Error).message);
-        }
+      if (providerChanged || kimiSessionPattern.test(previousThread)) {
+        // A session from another provider cannot be inspected through Codex history.
         safeToReplace = true;
+      } else {
+        try {
+          const turn = await readLastTaskTurn(app.getPath("userData"), project, previousThread, signal);
+          // A fresh App Server can label an unfinished turn from another process as interrupted.
+          safeToReplace = Boolean(turn && Number.isFinite(turn.completedAt) &&
+            ["completed", "interrupted", "failed"].includes(turn.status));
+        } catch (error) {
+          if (!missingCodexThread((error as Error).message, previousThread)) {
+            return cliFailure("CODEX_THREAD_STATUS_UNAVAILABLE", (error as Error).message);
+          }
+          safeToReplace = true;
+        }
       }
       if (!safeToReplace) {
         return cliFailure("CODEX_TURN_UNFINISHED", t("ui.the_last_turn_in_the_previous_chat_has_no_record_76facfac"));
@@ -8542,7 +8924,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         ...(autoMode ? { autoMode: true, autoQueueRevision } :
           returnTask && autoQueueRevision !== undefined ? { autoQueueRevision } : {}),
         ...(resolveConflicts ? { resolveConflicts } : {}),
-        ...(process.platform === "win32" && client.windowsSandbox === "elevated" ? { isolatedWorktree: true } : {}) });
+        ...(process.platform === "win32" && client?.windowsSandbox === "elevated" ? { isolatedWorktree: true } : {}) });
     if (!started.ok) {
       if (queued && ["BOARD_BUSY", "REVISION_CONFLICT", "INVALID_TRANSITION", "CHAT_BUSY", "LAUNCH_IN_PROGRESS",
         "PROJECT_CLOSING", "AUTO_MODE_DISABLED", "AUTO_QUEUE_PAUSED", "AUTO_QUEUE_CHANGED"].includes(started.error.code)) return started;
@@ -8565,16 +8947,27 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     const desktopProfile = app.getPath("userData");
     const fullAccess = executorFullAccess(desktopProfile, project, started.data.task);
     const waitForReturnedChat = Boolean(returnTask && !confirmPreviousTurn);
-    const task = { ...started.data.task, fullAccess: writeProbeRetry?.fullAccess ?? fullAccess,
-      requireIdleSavedChat: terminalRestart?.resumeAfterPlan || continuation.afterMalformedMessage || automaticContinuation ||
+    const task = { ...started.data.task, execution: execution ?? started.data.task.execution, universalHistory: providerHistory,
+      fullAccess: writeProbeRetry?.fullAccess ?? fullAccess,
+      requireIdleSavedChat: unsentThreadId || terminalRestart?.resumeAfterPlan || continuation.afterMalformedMessage || automaticContinuation ||
         (waitForReturnedChat && writerRetryAt !== undefined) ? "confirmed" as const : retrySavedChat || waitForReturnedChat,
-      confirmLatestTurn: terminalRestart?.resumeAfterPlan || writerRetryAt !== undefined && !waitForReturnedChat,
+      confirmLatestTurn: !unsentThreadId && writerRetryAt !== undefined && !waitForReturnedChat,
+      confirmQueuedTurn: terminalRestart?.resumeAfterPlan ? terminalRestart.reference : undefined,
+      ...(providerChanged ? { codexThreadId: undefined } : {}),
       ...(threadChoice ? { codexThreadId: undefined } : earlyThreadId ? { codexThreadId: earlyThreadId } : {}) };
+    if (unsentThreadId && task.codexThreadId !== unsentThreadId) {
+      throw new Error("The queued start belongs to another Codex thread.");
+    }
     let linked: LaunchState = started.data.task;
     currentRevisionAfterStart = linked.revision;
     const cwd = "cwd" in started.data ? started.data.cwd : started.data.worktree;
     if ((routingRetryAt !== undefined || writerRetryAt !== undefined) && restart && projectIdentity(restart.cwd) !== projectIdentity(cwd)) {
       throw new Error("The working directory changed while the Codex retry was queued.");
+    }
+    if (recoveryNewThread && threadChoice && queued) {
+      agentSlots.defer(project, id, undefined, queuedRevision);
+      agentSlots.defer(project, id, { revision: returnTask ? queuedRevision! : linked.revision,
+        newThread: threadChoice, manualStart: true, ...(returnTask ? { reviewReturn: true } : {}) });
     }
     // Quota can interrupt this launch before Codex has opened or linked a thread.
     releaseSlot.run(() => rememberExecutor(project, task, cwd, continuation, threadChoice || undefined, automaticContinuation ?? (autoMode || undefined)));
@@ -8582,7 +8975,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     const slotId = releaseSlot.id;
     const recoveringWriteProbeTurn = Boolean(writeProbeRetry && recoveringThreadId);
     const recoveringReviewReturn = Boolean(returnTask && recovery && recoveringThreadId);
-    if (role === "executor" && slotId) {
+    if (role === "executor" && slotId && client) {
       probeLaunch = { task: linked, slotId, cwd, fullAccess: task.fullAccess, windowsSandbox: client.windowsSandbox };
     }
     if (writeProbeRetry) {
@@ -8595,24 +8988,25 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         throw Object.assign(new Error(t("ui.write_probe_retry_access_changed")), { code: "CODEX_WRITE_PROBE_ACCESS_REVOKED" });
       }
     }
-    const run = await releaseSlot.run(() => startCodexRun(client, project, cwd, task, (item, currentTurn = true) => {
+    const trackRunActivity = (item: RunActivity, currentTurn = true) => {
       // An action already present at the steering boundary belongs to the earlier work.
       if (currentTurn && steeredReply && (!activity.has(item.id) || steeredReply.activity.has(item.id))) {
         steeredReply.activity.set(item.id, item);
       }
       activity.set(item.id, item);
       updateTimer ??= setTimeout(publish, 80);
-    }, usageWriter(project, report => saveTaskTokenUsage(project, id, role, report)), signal, async (codexThreadId, created) => {
-      runThreadId = codexThreadId;
-      if (!queued && linked.codexThreadId === codexThreadId) {
+    };
+    const linkRunThread = async (startedThreadId: string, created: boolean) => {
+      runThreadId = startedThreadId;
+      if (!queued && linked.codexThreadId === startedThreadId) {
         rememberExecutor(project, linked, cwd, continuation, undefined, automaticContinuation);
         return;
       }
       const previousCodexThreadId = linked.codexThreadId;
-      const replacing = Boolean(previousCodexThreadId && previousCodexThreadId !== codexThreadId);
-      // Preserve edits made while Codex was starting and link the chat before it can run.
+      const replacing = Boolean(previousCodexThreadId && previousCodexThreadId !== startedThreadId);
+      // Preserve edits made while the provider was starting and link the chat before it can run.
       const saved = await callCli<LaunchState>(project, ["update", id, "--compact"], {
-        codexThreadId, actor: replacing ? "user" : "agent", launchDetails: true,
+        codexThreadId: startedThreadId, actor: replacing ? "user" : "agent", launchDetails: true,
         ...(queued ? { queuedExecutor: true, revision: linked.revision, preserveStatus: true } : {}),
         ...(replacing ? { previousCodexThreadId,
           note: (threadChoice ? t("ui.continued_in_a_new_chat_previous_chat_6e40fb2d") :
@@ -8626,20 +9020,28 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       linked = saved.data;
       if (probeLaunch) probeLaunch.task = linked;
       currentRevisionAfterStart = linked.revision;
-      if (created) rememberTaskCodexThread(project, id, codexThreadId);
+      // Codex service threads are archived through the Codex App Server; Kimi
+      // sessions have no archival queue.
+      if (created && client) rememberTaskCodexThread(project, id, startedThreadId);
       rememberExecutor(project, linked, cwd, continuation, undefined, automaticContinuation);
       if (!queued) return;
+      if (kimiClient) {
+        // Kimi cannot confirm a queued turn through the Codex history: bind the
+        // thread to the queue entry and let this launch start a fresh turn.
+        prepareQueuedTurn(project, linked, startedThreadId);
+        return;
+      }
       if (terminalRestart?.resumeAfterPlan) {
-        // The writer has now checked the latest turn again. Only this slot can replace the checkpoint.
+        // The writer has checked the saved turn and all newer turns. Only this slot can replace the checkpoint.
         if (!settleCrashedExecutorTurn(project, releaseSlot.id, terminalRestart.task, terminalRestart.reference)) {
           throw Object.assign(new Error("The queued turn changed during confirmation."), { code: "INVALID_TRANSITION" });
         }
         confirmPreviousTurn = false;
         recovery = undefined;
       }
-      const pending = prepareQueuedTurn(project, linked, codexThreadId);
+      const pending = prepareQueuedTurn(project, linked, startedThreadId);
       if (!pending) throw Object.assign(new Error("The queued start is no longer pending."), { code: "INVALID_TRANSITION" });
-      if (pending.threadId !== codexThreadId) {
+      if (pending.threadId !== startedThreadId) {
         throw Object.assign(new Error("The queued start belongs to another Codex thread."), { code: "CODEX_START_UNCONFIRMED" });
       }
       confirmPreviousTurn ||= pending.requireTerminal === true;
@@ -8647,7 +9049,6 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         ...pending,
         requireCompletion: routingRetryAt !== undefined || confirmPreviousTurn,
         requireTerminal: confirmPreviousTurn && !recoveringReviewReturn,
-        accepted: (turnId: string) => recordQueuedTurn(project, id, pending.clientId, turnId),
         rejected: writeProbeRetry && !returnTask && slotId ? (reason: string) => {
           // An explicit RPC rejection settles this request even if the server closes next.
           if (recordWriteProbeRetryFailure(project, slotId, linked, reason, { rejectedClientId: pending.clientId })) {
@@ -8655,7 +9056,12 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
           }
         } : undefined,
       };
-    }, desktopProfile, recoveringThreadId, Boolean(returnTask || restart || earlyThreadId || continuation.afterMalformedMessage || retrySavedChat), clientId => {
+    };
+    const run = kimiClient
+      ? await releaseSlot.run(() => startKimiRun(kimiClient!, project, cwd, task, trackRunActivity, signal, linkRunThread))
+      : await releaseSlot.run(() => startCodexRun(client!, project, cwd, task, trackRunActivity,
+        usageWriter(project, report => saveTaskTokenUsage(project, id, role, report)), signal, linkRunThread, desktopProfile, recoveringThreadId,
+    Boolean(unsentThreadId || returnTask || restart || earlyThreadId || continuation.afterMalformedMessage || retrySavedChat), clientId => {
       const reply = pendingReplies.get(clientId);
       if (!reply) return;
       pendingReplies.delete(clientId);
@@ -8911,6 +9317,12 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       if (failure) publishRunActivity(project, id, [
         { id: "block-error", type: "error", title: "", text: failure, status: "failed" },
       ]);
+    }).catch(error => {
+      if (signal.reason instanceof DesktopRestartInterruption) {
+        signal.reason.failures.push("Could not finalize executor turn for " + id + ": " + (error as Error).message);
+      } else {
+        console.error(error);
+      }
     }).finally(async () => {
       if (discussionActivityByTask.has(key)) publishDiscussionActivity(project, id);
       activeAgents.delete(key);
@@ -8922,11 +9334,20 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
           await blockStoppedTurn(turnSettled, t(turnSettled ? "ui.the_user_stopped_the_agent_b9949d62" :
             "ui.executor_turn_unconfirmed"));
         }
+      } catch (error) {
+        if (signal.reason instanceof DesktopRestartInterruption) {
+          signal.reason.failures.push("Could not save executor recovery for " + id + ": " + (error as Error).message);
+        } else {
+          console.error(error);
+        }
       } finally {
         try {
-          releaseSlot((!stopRequested && limitPause()) ||
+          releaseSlot((!stopRequested && limitPause()) || signal.reason instanceof DesktopRestartInterruption ||
             (!stopRequested && signal.aborted && closingProjects.has(project) ? "reopen" : requeueRecoveredTurn),
             !stopRequested && budgetPaused, turnSettled, !stopRequested && !returningDrafts.has(key) ? retry : undefined);
+        } catch (error) {
+          if (!(signal.reason instanceof DesktopRestartInterruption)) throw error;
+          signal.reason.failures.push("Could not save executor recovery for " + id + ": " + (error as Error).message);
         } finally {
           notifyRunChange(project);
           operation.finish();
@@ -8949,6 +9370,9 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       ? launchError.details : undefined) ?? writeProbeRetry?.providerDiscovery;
     turnStartRejected = launchError.turnStartRejected === true;
     turnStartUnconfirmed = code === "CODEX_START_UNCONFIRMED";
+    if (turnStartUnconfirmed && signal.reason instanceof DesktopRestartInterruption) {
+      signal.reason.failures.push("Codex did not confirm the executor turn for " + id + ".");
+    }
     if (rejectedWriteProbeTurn && (!signal.aborted || interruptedForLimit(signal))) {
       await saveActivity();
       return await callCli<LaunchState>(project, ["block", id, "--compact"], {
@@ -8978,7 +9402,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     }
     const writerRetryCode = returnTask && code === "CODEX_CHAT_IDLE_UNCONFIRMED" ? "CODEX_START_UNCONFIRMED" : code;
     if (!signal.aborted && !turnStartRejected && !confirmPreviousTurn && !threadChoice &&
-        (!writeProbeRetry || returnTask) && !manualRetry && probeLaunch &&
+        (!writeProbeRetry || returnTask) && (!manualRetry || unsentThreadId) && probeLaunch &&
         (writerRetryCode === "CODEX_THREAD_BUSY" || (writerRetryAt !== undefined && writerRetryCode === "CODEX_START_UNCONFIRMED")) &&
         queueExecutorWriterRetry(project, probeLaunch.slotId, probeLaunch.task, writerRetryCode)) {
       await saveActivity();
@@ -9055,7 +9479,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       return { ok: true, data: returnTask };
     }
     await saveActivity();
-    const failedRevision = queued && (restart || earlyLaunch || manualRetry || writeProbeRetry)
+    const failedRevision = queued && (unsentThreadId || restart || earlyLaunch || manualRetry || writeProbeRetry)
       ? currentRevisionAfterStart : undefined;
     if (failedRevision !== undefined && !signal.aborted) {
       const blocked = await callCli<LaunchState>(project, ["block", id, "--compact"], {
@@ -9077,11 +9501,18 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       [reason, failure].filter(Boolean).join("\n"));
   } finally {
     if (!monitoring) {
-      launchingTasks.delete(key);
-      release?.(limitPause() || (signal.aborted && closingProjects.has(project) ? "reopen" : retryBusyLaunch || turnStartUnconfirmed),
-        false, turnStartRejected);
-      notifyRunChange(project);
-      operation.finish();
+      try {
+        launchingTasks.delete(key);
+        release?.(limitPause() || turnStartUnconfirmed ||
+          signal.reason instanceof DesktopRestartInterruption ||
+          (signal.aborted && closingProjects.has(project) ? "reopen" : retryBusyLaunch), false, turnStartRejected);
+        notifyRunChange(project);
+      } catch (error) {
+        if (!(signal.reason instanceof DesktopRestartInterruption)) throw error;
+        signal.reason.failures.push("Could not save executor recovery for " + id + ": " + (error as Error).message);
+      } finally {
+        operation.finish();
+      }
     }
   }
 }
@@ -9131,8 +9562,120 @@ ipcMain.handle("board:launchTask", async (event, id: unknown, options: unknown =
   finally { manualTaskLaunches.delete(key); }
 });
 
-const readProviderLimits = providerLimitSource(() => readCodexLimits(app.getPath("userData")));
+const readCodexProviderLimits = providerLimitSource(() => readCodexLimits(app.getPath("userData")));
+const readKimiProviderLimits = providerLimitSource(() => readKimiLimits(app.getPath("userData")));
+const readProviderLimits = Object.assign(async () => {
+  const limits = await Promise.all([readCodexProviderLimits(), readKimiProviderLimits()]);
+  return limits.flat();
+}, {
+  invalidate: () => {
+    readCodexProviderLimits.invalidate();
+    readKimiProviderLimits.invalidate();
+  },
+});
+let latestProviderLimits: ProviderLimits[] = [];
 const quotaFile = () => join(app.getPath("userData"), "codex-quota-wait.json");
+type QuotaProvider = "Codex" | "Kimi";
+const quotaPlanFiles = {
+  Codex: () => join(app.getPath("userData"), "codex-quota-plan.json"),
+  Kimi: () => join(app.getPath("userData"), "kimi-quota-plan.json"),
+};
+const quotaPlanViews = { Codex: new Map<string, QuotaPlanView>(), Kimi: new Map<string, QuotaPlanView>() };
+const quotaPlanStatus: Record<QuotaProvider, QuotaPlanView | undefined> = { Codex: undefined, Kimi: undefined };
+type QuotaPlanSettings = { enabled: boolean; accounts: Record<string, QuotaDay> };
+const savedQuotaPlans: Record<QuotaProvider, QuotaPlanSettings | undefined> = { Codex: undefined, Kimi: undefined };
+
+function quotaPlanSettings(provider: QuotaProvider = "Codex") {
+  const saved = savedQuotaPlans[provider];
+  if (saved) return saved;
+  try {
+    const stored = readJson(quotaPlanFiles[provider]()) as QuotaPlanSettings | undefined;
+    if (stored && typeof stored.enabled === "boolean" && stored.accounts && typeof stored.accounts === "object") {
+      return savedQuotaPlans[provider] = stored;
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") console.warn("Could not read the " + provider + " quota plan.", error);
+  }
+  return savedQuotaPlans[provider] = { enabled: false, accounts: {} };
+}
+
+function taskQuotaProvider(task: Pick<Task, "execution" | "agents">, settings: BoardSettings,
+  role: "executor" | "manager" | "reviewer" = "executor"): QuotaProvider {
+  const primary = taskAgentSettings(task, role, settings);
+  const chain: (BoardAgentSettings | null | undefined)[] = [primary,
+    ...roleModelChain(app.getPath("userData"), role).filter(entry => JSON.stringify(entry) !== JSON.stringify(primary))];
+  const pacing = Object.fromEntries(["codex", "kimi"].map(provider => {
+    const name = provider === "codex" ? "Codex" : "Kimi";
+    return [provider, { enabled: quotaPlanSettings(name).enabled, view: quotaPlanFor(settings, name) }];
+  }));
+  return availableRoleModel(chain, latestProviderLimits, pacing)?.provider === "kimi" ? "Kimi" : "Codex";
+}
+
+function quotaPlanFor(settings: BoardSettings | undefined, provider: QuotaProvider = "Codex") {
+  return quotaPlanViews[provider].get(settings?.codexDailyResetTime ?? defaultCodexDailyResetTime) ?? quotaPlanStatus[provider];
+}
+
+function quotaPlanPaused(settings: BoardSettings | undefined, now = Date.now(), provider: QuotaProvider = "Codex") {
+  return quotaPlanSettings(provider).enabled && quotaViewPaused(quotaPlanFor(settings, provider), now);
+}
+
+function quotaPlanFailure(settings: BoardSettings | undefined, provider: QuotaProvider = "Codex") {
+  const reason = quotaPlanFor(settings, provider)?.reason ?? "waiting";
+  const key = provider === "Kimi" ? "limits.pacing.kimi." + reason : "limits.pacing." + reason;
+  return cliFailure("BOARD_CODEX_BUDGET", t(key));
+}
+
+function publishQuotaPlan(status: QuotaPlanView, views = new Map<string, QuotaPlanView>(), provider: QuotaProvider = "Codex") {
+  if (isDeepStrictEqual(quotaPlanStatus[provider], status) && isDeepStrictEqual(quotaPlanViews[provider], views)) return;
+  const previous = quotaPlanViews[provider];
+  const previousStatus = quotaPlanStatus[provider];
+  quotaPlanStatus[provider] = status;
+  quotaPlanViews[provider] = views;
+  for (const { active } of windowStates.values()) send(active);
+  const now = Date.now();
+  if (!status.enabled || status.reason === "unsupported" || [...views].some(([time, view]) =>
+    !quotaViewPaused(view, now) && quotaViewPaused(previous.get(time) ?? previousStatus, now))) scheduleAgentWork();
+}
+
+function updateQuotaPlan(snapshot: Awaited<ReturnType<typeof readCodexLimits>>, unsupported: boolean, provider: QuotaProvider = "Codex") {
+  const settings = quotaPlanSettings(provider);
+  if (!settings.enabled) return;
+  const account = snapshot?.resetObservationAccount;
+  const now = Date.now();
+  const status: QuotaPlanView = { enabled: true, reason: unsupported ? "unsupported" : "waiting" };
+  if (!account || unsupported) {
+    publishQuotaPlan(status, undefined, provider);
+    return;
+  }
+  const resetTimes = new Set([defaultCodexDailyResetTime]);
+  for (const { board } of subscriptions.values()) {
+    resetTimes.add(board.settings.codexDailyResetTime ?? defaultCodexDailyResetTime);
+  }
+  const views = new Map<string, QuotaPlanView>();
+  const accounts = { ...settings.accounts };
+  const legacyDay = Object.hasOwn(accounts, account) ? accounts[account] : undefined;
+  for (const time of resetTimes) {
+    const key = time === "00:00" ? account : `${account}/${time}`;
+    const previous = Object.hasOwn(accounts, key) ? accounts[key] :
+      legacyDay && now < legacyDay.endsAt ? legacyDay : undefined;
+    const plan = planCodexQuota(snapshot, previous, now, time);
+    if (!plan) continue;
+    accounts[key] = plan.day;
+    views.set(time, plan.view);
+  }
+  if (!isDeepStrictEqual(settings.accounts, accounts)) {
+    const next = { ...settings, accounts };
+    try {
+      writeJson(quotaPlanFiles[provider](), next);
+      savedQuotaPlans[provider] = next;
+    } catch (error) {
+      console.warn("Could not save the " + provider + " quota plan.", error);
+      publishQuotaPlan({ enabled: true, reason: "waiting" }, undefined, provider);
+      return;
+    }
+  }
+  publishQuotaPlan(status, views, provider);
+}
 const quotaInterruption = new Error("Codex quota exhausted");
 
 function interruptedForLimit(signal: AbortSignal) {
@@ -9179,8 +9722,13 @@ watchCodexQuotaExceeded(() => {
 
 function refreshQuota() {
   quotaRefresh ??= readProviderLimits().then(limits => {
-    if (codexAuthMode(app.getPath("userData")) === "api") return limits;
+    latestProviderLimits = limits;
+    const api = codexAuthMode(app.getPath("userData")) === "api";
     const codex = limits.find(limit => limit.provider === "Codex");
+    updateQuotaPlan(codex, api || codex?.state === "unsupported");
+    const kimi = limits.find(limit => limit.provider === "Kimi");
+    updateQuotaPlan(kimi, kimi?.state === "unsupported", "Kimi");
+    if (api) return limits;
     try {
       const notice = ownerNotificationStore().observeReset(codex);
       if (notice) {
@@ -9196,6 +9744,7 @@ function refreshQuota() {
     return limits;
   }).catch(error => {
     console.warn("Could not refresh provider quota.", error);
+    updateQuotaPlan(undefined, false);
     return [];
   }).finally(() => { quotaRefresh = undefined; });
   return quotaRefresh;
@@ -9208,8 +9757,35 @@ function publishProviderLimits(clearWeeklyWindow = false) {
 
 function resetProviderLimits(clearWeeklyWindow = true) {
   readProviderLimits.invalidate();
+  for (const provider of ["Codex", "Kimi"] as const) {
+    if (quotaPlanSettings(provider).enabled) publishQuotaPlan({ enabled: true, reason: "waiting" }, undefined, provider);
+  }
   publishProviderLimits(clearWeeklyWindow);
 }
+function setQuotaPlan(provider: "Codex" | "Kimi", value: boolean) {
+  const settings = quotaPlanSettings(provider);
+  if (settings.enabled === value) return true;
+  const next = { ...settings, enabled: value };
+  try {
+    writeJson(quotaPlanFiles[provider](), next);
+    savedQuotaPlans[provider] = next;
+  } catch (error) {
+    console.warn("Could not save the " + provider + " quota plan settings.", error);
+    return false;
+  }
+  publishQuotaPlan(value ? { enabled: true, reason: "waiting" } : { enabled: false }, undefined, provider);
+  if (value) {
+    readProviderLimits.invalidate();
+    void refreshQuota();
+  }
+  return true;
+}
+
+ipcMain.handle("providers:quotaPlan", async (event, provider: unknown, value: unknown) => {
+  stateOf(event);
+  if ((provider !== "Codex" && provider !== "Kimi") || (value !== true && value !== false)) return false;
+  return setQuotaPlan(provider, value);
+});
 ipcMain.handle("providers:limits", async event => {
   stateOf(event);
   const limits = await refreshQuota();
@@ -9250,6 +9826,24 @@ ipcMain.handle("providers:resetBoardBudget", (event, project: unknown) => {
   for (const tab of subscriptions.get(active.board.project)?.tabs ?? []) send(tab);
   scheduleAgentWork();
   return true;
+});
+ipcMain.handle("agents:chain", async (event, role: unknown) => {
+  stateOf(event);
+  if (role !== "manager" && role !== "executor" && role !== "reviewer") return false;
+  return roleModelChain(app.getPath("userData"), role, await defaultBoardProvider());
+});
+ipcMain.handle("agents:setChain", (event, role: unknown, chain: unknown) => {
+  stateOf(event);
+  if (role !== "manager" && role !== "executor" && role !== "reviewer") return false;
+  return setRoleModelChain(app.getPath("userData"), role, chain);
+});
+ipcMain.handle("agents:managerChain", async event => {
+  stateOf(event);
+  return managerModelChain(app.getPath("userData"), await defaultBoardProvider());
+});
+ipcMain.handle("agents:setManagerChain", (event, chain: unknown) => {
+  stateOf(event);
+  return setManagerModelChain(app.getPath("userData"), chain);
 });
 ipcMain.handle("codex:status", event => {
   stateOf(event);
@@ -9312,16 +9906,183 @@ ipcMain.handle("codex:windowsSandbox", (event, mode: unknown) => {
   setCodexWindowsSandbox(profile, mode);
   return codexStatus(profile);
 });
+function configuredKimiProfile(profile: string) {
+  const apiKey = kimiAuthMode(profile) === "api" ? readKimiApiKey(profile) : undefined;
+  return configuredKimi(profile, apiKey);
+}
+
+function currentKimiStatus(profile: string) {
+  const apiKey = kimiAuthMode(profile) === "api" ? readKimiApiKey(profile) : undefined;
+  return kimiStatus(profile, apiKey);
+}
+
+let changingKimiAuth = false;
+ipcMain.handle("kimi:auth", async (event, mode: unknown, key: unknown) => {
+  stateOf(event);
+  if ((mode !== "api" && mode !== "profile") || typeof key !== "string") return { outcome: "invalidFormat" };
+  if (changingKimiAuth) return { outcome: "busy" };
+  changingKimiAuth = true;
+  try {
+    return await setKimiAuth(app.getPath("userData"), mode, key);
+  } finally {
+    changingKimiAuth = false;
+  }
+});
+ipcMain.handle("kimi:models", async event => {
+  const { project } = stateOf(event);
+  try {
+    const client = await configuredKimiProfile(app.getPath("userData"));
+    if (!client) return cliFailure("KIMI_UNAVAILABLE", "Choose the Kimi executable in AI Taskboard settings.");
+    return { ok: true as const, data: await listKimiModels(client, project ?? app.getPath("home")) };
+  } catch (error) {
+    return cliFailure("KIMI_MODELS_UNAVAILABLE", (error as Error).message);
+  }
+});
+ipcMain.handle("kimi:status", event => {
+  stateOf(event);
+  return currentKimiStatus(app.getPath("userData"));
+});
+ipcMain.handle("kimi:choose", async event => {
+  const state = stateOf(event);
+  const choice = await dialog.showOpenDialog(state.window, {
+    title: t("ui.choose_the_kimi_executable_6d9b2a14"),
+    properties: ["openFile"],
+    ...(process.platform === "win32" ? { filters: [{ name: "Kimi", extensions: ["exe", "cmd", "bat"] }] } : {}),
+  });
+  if (!choice.canceled && choice.filePaths[0]) setKimiExecutable(app.getPath("userData"), choice.filePaths[0]);
+  return currentKimiStatus(app.getPath("userData"));
+});
+ipcMain.handle("kimi:auto", event => {
+  stateOf(event);
+  setKimiExecutable(app.getPath("userData"));
+  return currentKimiStatus(app.getPath("userData"));
+});
 app.setName(desktopAppName);
+
+async function shutDownDesktop(restart?: Attempt, quitForRestart = false) {
+  const refuse = (message: string) => {
+    if (restart) throw new TaskboardError("DESKTOP_RESTART_REFUSED", message);
+  };
+  if (quitPending || quitting) return refuse("The desktop is already closing.");
+  quitPending = true;
+  restartQuiescing = Boolean(restart);
+  const releases: (() => void)[] = [];
+  try {
+    const closing = [...windowStates.values()].some(state => state.closing);
+    if (restart && (closing || restoringSession || applicationUpdates.installing || applicationUpdates.prepared)) {
+      return refuse("A window is closing, the session is loading, or an update is being installed.");
+    }
+    if (closing || (applicationUpdates.prepared && updateBusy())) {
+      if (applicationUpdates.prepared) await applicationUpdates.cancel();
+      return;
+    }
+    if (restart) {
+      const operations = [...projectOperations.values()].flatMap(set => [...set]);
+      const reviewers = [...subscriptions.values()].flatMap(watch => [...watch.reviewerRuns.values()]);
+      const reason = new DesktopRestartInterruption();
+      let stopTimer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          Promise.all([stopProjectOperations(operations, reason), ...reviewers]),
+          new Promise<never>((_, reject) => {
+            stopTimer = setTimeout(() => reject(new TaskboardError("DESKTOP_RESTART_REFUSED",
+              "The desktop could not confirm that all operations had stopped.")), 30_000);
+          }),
+        ]);
+      } finally {
+        clearTimeout(stopTimer);
+      }
+      if (reason.failures.length) return refuse([...new Set(reason.failures)].join("\n"));
+    } else {
+      const windows = [...windowStates.values()];
+      const tabs = windows.flatMap(state => state.tabs);
+      const sessions = quitForRestart ? [{ state: undefined, tabs }] : windows.map(state => ({ state, tabs: state.tabs }));
+      for (const session of sessions) {
+        const release = await confirmProjectClose(session.state, session.tabs, quitForRestart ? 8_000 : undefined);
+        if (!release) {
+          if (applicationUpdates.prepared) {
+            await applicationUpdates.cancel();
+          }
+          return;
+        }
+        releases.push(release);
+      }
+      // Restoring the saved tabs refreshes this derived summary after restart.
+      if (!quitForRestart) await collectClosingProjectUsage(tabs);
+    }
+    if (!saveSession()) {
+      if (restart) return refuse("Could not save the open desktop session.");
+      if (applicationUpdates.prepared || quitForRestart) {
+        if (applicationUpdates.prepared) await applicationUpdates.cancel();
+        return;
+      }
+    }
+    try {
+      await applicationUpdates.discardDownload();
+    } catch (error) {
+      if (restart) return refuse("Could not clean up the pending update: " + (error as Error).message);
+      await dialog.showMessageBox({ type: "error", title: "AI Taskboard",
+        message: t("updates.cleanup_failed", { reason: String(error) }) });
+      return;
+    }
+    if (applicationUpdates.prepared) {
+      if (updateBusy()) {
+        await applicationUpdates.cancel();
+        return;
+      }
+      try {
+        await applicationUpdates.prepared.start();
+      } catch (error) {
+        await applicationUpdates.cancel();
+        await dialog.showMessageBox({ type: "error", title: "AI Taskboard", message: String(error) });
+        return;
+      }
+    }
+    for (const usage of boardUsage.values()) usage.flush();
+    if (restart) {
+      if (Date.now() >= restart.deadline) {
+        throw new TaskboardError("DESKTOP_RESTART_TIMEOUT", "The restart deadline expired before the old desktop could exit.");
+      }
+      app.relaunch({ args: restartArguments(process.argv.slice(1), restart.id) });
+    }
+    clearTimeout(commonBudgetPublication);
+    quitting = true;
+    app.quit();
+  } finally {
+    for (const release of releases) release();
+    quitPending = false;
+    if (!quitting && restart) {
+      restartQuiescing = false;
+      scheduleAgentWork();
+    }
+  }
+}
+
 if (hiddenCheckWindows && process.platform === "darwin") {
   app.setActivationPolicy("accessory");
 }
 const shutdownForRestart = process.argv.includes("--shutdown-for-restart");
 if (!app.requestSingleInstanceLock({ shutdownForRestart }) || shutdownForRestart) app.quit();
 else {
+  const profile = app.getPath("userData");
+  let handoff: ReturnType<typeof restartHandoff>;
+  try {
+    handoff = restartHandoff(profile, process.argv);
+  } catch (error) {
+    console.error("Could not read the desktop restart request.", error);
+  }
+  restartQuiescing = Boolean(handoff);
+  let closeRestartControl: (() => void) | undefined;
+  app.once("will-quit", () => {
+    try {
+      closeRestartControl?.();
+    } catch (error) {
+      console.error("Could not remove the desktop restart endpoint.", error);
+    }
+  });
   let quitForRestart = false;
   app.on("second-instance", (_event, _argv, _cwd, data) => {
-    if (quitPending || quitting) return;
+    if (quitPending || quitting || restartQuiescing) return;
     if (typeof data === "object" && data !== null && "shutdownForRestart" in data && data.shutdownForRestart === true) {
       if (!restoringSession && !applicationUpdates.installing) {
         quitForRestart = true;
@@ -9329,12 +10090,14 @@ else {
       }
       return;
     }
+
     const state = visibleWindow() ?? [...windowStates.values()].find(state => !state.inTray);
     if (state) showWindow(state);
     else if (windowStates.size) restoreTrayWindows();
     else if (app.isReady()) createWindow();
   });
-  void app.whenReady().then(() => {
+  let restoreFailed = false;
+  const startup = app.whenReady().then(async () => {
     void recoverAttachmentScratch(app.getPath("userData")).catch(error =>
       console.warn("Could not recover temporary attachments (%s).", (error as NodeJS.ErrnoException).code ?? "UNKNOWN"));
     if (process.platform === "win32") {
@@ -9490,18 +10253,35 @@ else {
     catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") console.warn("Could not read the Codex quota state.", error);
     }
+    for (const provider of ["Codex", "Kimi"] as const) {
+      if (quotaPlanSettings(provider).enabled) quotaPlanStatus[provider] = { enabled: true, reason: "waiting" };
+    }
     const option = process.argv.indexOf("--project");
-    if (option !== -1 && process.argv[option + 1]) createWindow([process.argv[option + 1]]);
-    else {
-      let saved = [] as ReturnType<typeof savedWindows>;
-      try { saved = savedWindows(readJson(join(app.getPath("userData"), "project-tabs.json"))); } catch {}
+    let windowsReady: Promise<unknown> | undefined;
+    if (!handoff && option !== -1 && process.argv[option + 1]) {
+      windowsReady = createWindow([process.argv[option + 1]]).ready;
+    } else {
+      let saved: ReturnType<typeof savedWindows> = [];
+      try {
+        saved = savedWindows(readJson(join(profile, "project-tabs.json")));
+        if (handoff && !saved.length) throw new Error("The saved desktop session contains no windows.");
+      } catch (error) {
+        if (handoff) throw error;
+      }
       // Open all saved windows before asynchronous board loading starts saving snapshots.
       restoringSession = true;
       const restored = saved.map(state => createWindow(state.projects, state.active));
       if (!saved.length) restored.push(createWindow());
-      void Promise.all(restored.map(state => state.ready)).finally(() => {
+      windowsReady = Promise.all(restored.map(state => state.ready)).then(() => {
+        if (quitting) return;
+        if (handoff) {
+          const failed = restored.flatMap(state => state.tabs).find(tab => tab.project && !tab.board);
+          if (failed) {
+            throw new Error("Could not restore " + failed.project + ": " + (failed.error?.message ?? "Board unavailable."));
+          }
+        }
         restoringSession = false;
-        saveSession();
+        if (!handoff) saveSession();
       });
     }
     if (process.platform === "win32") {
@@ -9513,75 +10293,88 @@ else {
         }
       });
     }
-    app.on("activate", () => { if (!windowStates.size) createWindow(); });
+    app.on("activate", () => {
+      if (!windowStates.size && !quitPending && !restartQuiescing) createWindow();
+    });
     const pollUpdates = () => { void applicationUpdates.check(true); };
     setTimeout(() => {
       pollUpdates();
       setInterval(pollUpdates, 60 * 60_000).unref();
     }, 5_000).unref();
+    await windowsReady;
+    if (quitting || restoreFailed) return;
+    try {
+      const control = await serveDesktopRestart(profile, shutDownDesktop, handoff, async action => {
+        if (action.action === "launchTask") {
+          if (typeof action.project !== "string" || !action.project || typeof action.id !== "string" || !taskIdPattern.test(action.id)) {
+            throw new TaskboardError("INVALID_INPUT", "Supply a valid board root and task ID.");
+          }
+          const options = action.options;
+          if (options?.retryRecovery) {
+            return launchTask(action.project, action.id, undefined, false, undefined, undefined, false, false, false, false,
+              { recovery: options.retryRecovery });
+          }
+          return launchTask(action.project, action.id, undefined, false, undefined, undefined, false, false, false, false, true);
+        }
+        if (action.action === "retryReview") {
+          if (typeof action.project !== "string" || !action.project || typeof action.id !== "string" || !taskIdPattern.test(action.id)) {
+            throw new TaskboardError("INVALID_INPUT", "Supply a valid board root and task ID.");
+          }
+          const watch = subscriptions.get(action.project);
+          const task = watch?.board.tasks.find(task => task.id === action.id);
+          if (!watch || !task) throw new TaskboardError("INVALID_INPUT", "The review task is not open on this board.");
+          retryBoardReview(action.project, action.id);
+          return true;
+        }
+        if (action.action === "quotaPlan") return setQuotaPlan(action.provider, action.enabled);
+        throw new TaskboardError("INVALID_INPUT", "Unknown desktop control action.");
+      });
+      closeRestartControl = control.close;
+      if (quitting || restoreFailed) {
+        control.close();
+        return;
+      }
+      control.completeHandoff();
+    } catch (error) {
+      if (handoff) throw error;
+      console.error("Could not start the desktop restart endpoint.", error);
+    }
+    if (handoff) {
+      restartQuiescing = false;
+      scheduleAgentWork();
+    }
   });
+  let restoreTimer: NodeJS.Timeout | undefined;
+  const ready = handoff ? Promise.race([startup, new Promise<never>((_, reject) => {
+    restoreTimer = setTimeout(() => reject(new TaskboardError("DESKTOP_RESTART_TIMEOUT",
+      "The new desktop did not restore the session before the deadline.")), Math.max(0, handoff.deadline - Date.now()));
+  })]) : startup;
+  void ready.catch(async error => {
+    console.error("Could not restore the desktop session.", error);
+    if (!handoff) {
+      restoringSession = false;
+      return;
+    }
+    restoreFailed = true;
+    try {
+      const code = error instanceof TaskboardError && error.code === "DESKTOP_RESTART_TIMEOUT" ?
+        error.code : "DESKTOP_RESTART_RESTORE_FAILED";
+      await publishRestoreFailure(profile, handoff, { code, message: (error as Error).message });
+    } catch (failure) {
+      console.error("Could not publish the desktop restore failure.", failure);
+    } finally {
+      quitting = true;
+      app.quit();
+    }
+  }).finally(() => clearTimeout(restoreTimer));
   app.on("before-quit", event => {
     if (quitting) return;
     event.preventDefault();
-    if (quitPending) return;
-    quitPending = true;
-    const releases: (() => void)[] = [];
-    void (async () => {
-      const closing = [...windowStates.values()].some(state => state.closing);
-      if (closing || (applicationUpdates.prepared && updateBusy())) {
-        if (applicationUpdates.prepared) {
-          await applicationUpdates.cancel();
-        }
-        return;
-      }
-      const windows = [...windowStates.values()];
-      const tabs = windows.flatMap(state => state.tabs);
-      const sessions = quitForRestart ? [{ state: undefined, tabs }] : windows.map(state => ({ state, tabs: state.tabs }));
-      for (const session of sessions) {
-        const release = await confirmProjectClose(session.state, session.tabs, quitForRestart ? 8_000 : undefined);
-        if (!release) {
-          if (applicationUpdates.prepared) {
-            await applicationUpdates.cancel();
-          }
-          return;
-        }
-        releases.push(release);
-      }
-      // Restoring the saved tabs refreshes this derived summary after restart.
-      if (!quitForRestart) await collectClosingProjectUsage(tabs);
-      if (!saveSession() && (applicationUpdates.prepared || quitForRestart)) {
-        if (applicationUpdates.prepared) await applicationUpdates.cancel();
-        return;
-      }
-      try {
-        await applicationUpdates.discardDownload();
-      } catch (error) {
-        await dialog.showMessageBox({ type: "error", title: "AI Taskboard",
-          message: t("updates.cleanup_failed", { reason: String(error) }) });
-        return;
-      }
-      if (applicationUpdates.prepared) {
-        if (updateBusy()) {
-          await applicationUpdates.cancel();
-          return;
-        }
-        try {
-          await applicationUpdates.prepared.start();
-        } catch (error) {
-          await applicationUpdates.cancel();
-          await dialog.showMessageBox({ type: "error", title: "AI Taskboard", message: String(error) });
-          return;
-        }
-      }
-      for (const usage of boardUsage.values()) usage.flush();
-      clearTimeout(commonBudgetPublication);
-      quitting = true;
-      app.quit();
-    })().finally(() => {
-      for (const release of releases) release();
+    if (!restartQuiescing) {
+      const legacyRestart = quitForRestart;
       quitForRestart = false;
-      quitPending = false;
-    });
+      void shutDownDesktop(undefined, legacyRestart).catch(console.error);
+    }
   });
   app.on("window-all-closed", () => { if (process.platform !== "darwin") app.quit(); });
 }

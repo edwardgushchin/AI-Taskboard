@@ -1,12 +1,15 @@
 import { taskReviewMode, taskReviewModeVersion, invalidateDraftDiscussion, member, object, strings, text, number, record, requireRevision, requireState, reviewsAcceptanceRepair, TaskboardError, usesIndependentReviewer } from "./model.ts";
-import type { BoardSettings, ExpertPhase, ReviewSkillAttempt, SkillCheck, StageOutputSchema, Task, TaskEvent } from "./model.ts";
+import type { ArtifactKind, BoardSettings, ExpertPhase, ReviewSkillAttempt, SkillCheck, StageOutputSchema, Task, TaskEvent } from "./model.ts";
 import type { BoardStore } from "./storage.ts";
 import { exists } from "./storage.ts";
-import { resolveCommit } from "./git.ts";
+import { git, invokeGit, resolveCommit } from "./git.ts";
+import { readReviewPatch } from "./review-diff.ts";
+import type { ReviewDiffFilter, ReviewDiffSnapshot } from "./review-diff.ts";
 import { isManual } from "./manual-board.ts";
 import { readExpert } from "./experts.ts";
 import { readTask } from "./archive.ts";
-import { artifactSource } from "./artifacts.ts";
+import { artifactSource, canReadReviewArtifact, reviewArtifactFiles } from "./artifacts.ts";
+import type { ReviewArtifactTask } from "./artifacts.ts";
 import { acceptedOwnerAnswer, activeManagerQuestion, currentReviewApproval, draftDependencyDecision, draftDependencySubject, draftManagerQuestion, draftManagerReply, matchesOwnerAnswer, ownerRelayQuestion, pendingDraftDependency, taskQuestionAudience } from "./task-messages.ts";
 import { runtimeEntries } from "../desktop/board-runtime.ts";
 import { changeTask } from "./tasks.ts";
@@ -63,7 +66,8 @@ export function approvalRequirements(task: Task, settings: BoardSettings) {
 export function requireApprovalPlan(task: Task, settings: BoardSettings, action: "creation" | "approval" = "approval") {
   const missing = approvalRequirements(task, settings);
   if (missing.length) throw new TaskboardError("EXPERT_PLAN_REQUIRED", "Missing required card fields for " + action + ": " + missing.join(", ") + ".");
-  requireReviewSkillActions(task, settings);
+  const issue = reviewSkillActionIssue(task, settings);
+  if (issue) throw new TaskboardError("SKILL_ACTION_UNAVAILABLE", issue);
   const phases: Phase[] = task.schedule || taskReviewMode(task, settings) === "human" ? ["work"] : ["work", "review"];
   for (const phase of phases) {
     const plan = task.expertTeam?.[phase];
@@ -130,36 +134,129 @@ function isReviewRead(check: SkillCheck, taskId: string) {
       (key === "format" && (value === "text" || value === "png")));
   }
   if (check.tool === "task_review_diff") {
-    return selectors.every(([key, value]) => typeof value === "number" && Number.isSafeInteger(value) &&
-      ((key === "line" && value >= 1) || (["contextLines", "lineRadius"].includes(key) && value >= 0 && value <= 100)));
+    return (filters.lineRadius === undefined || filters.line !== undefined) &&
+      selectors.every(([key, value]) => typeof value === "number" && Number.isSafeInteger(value) &&
+        ((key === "line" && value >= 1) || (["contextLines", "lineRadius"].includes(key) && value >= 0 && value <= 100)));
   }
   return false;
 }
 
-function unavailableReviewAction(plan: ExpertPhase | undefined, taskId: string) {
+type ReviewSkillMaterials = {
+  hasDiff: (filter?: ReviewDiffFilter) => boolean;
+  readableArtifact: (source?: string, format?: ArtifactKind) => { source: string; format: ArtifactKind } | undefined;
+};
+
+function unavailableReviewAction(plan: ExpertPhase | undefined, taskId: string, materials?: ReviewSkillMaterials) {
   if (!plan) return;
+  let hasDiff: boolean | undefined;
   for (const [name, scope] of [
     ["review lead", plan],
     ...plan.stages.map(stage => ["review:" + stage.key, stage] as const),
   ] as const) {
     for (const [skill, check] of Object.entries(scope.skillChecks ?? {})) {
-      if (isReviewRead(check, taskId)) continue;
-      return name + " (" + skill + "): " + ("command" in check ? check.command : check.tool) +
-        " is unavailable as skill evidence in independent review. Use task_review_diff or task_review_artifact " +
-        "without a server. Omit arguments.id or use " + taskId + ", and take snapshot arguments from the current review. If neither fits the skill, " +
-        "record why and use skills: []. Project tests belong in the work phase.";
+      const prefix = name + " (" + skill + "): " + ("command" in check ? check.command : check.tool);
+      const validRead = "tool" in check && isReviewRead(check, taskId);
+      if (!validRead && !materials) {
+        return prefix + " is unavailable as skill evidence in independent review. Use task_review_diff or task_review_artifact " +
+          "without a server. Omit arguments.id or use " + taskId + ", and take snapshot arguments from the current review. If neither fits the skill, " +
+          "record why and use skills: []. Project tests belong in the work phase.";
+      }
+      if (!materials) continue;
+      let reason: string;
+      if (!validRead) {
+        reason = "the assigned action or arguments are invalid for independent review.";
+      } else if (check.tool === "task_review_diff") {
+        hasDiff ??= materials.hasDiff();
+        const filter = check.arguments as ReviewDiffFilter | undefined;
+        if (!hasDiff) {
+          reason = "the current submission has no submitted Git diff.";
+        } else if (filter?.line !== undefined && !materials.hasDiff(filter)) {
+          reason = "no changed path has a diff hunk at line " + filter.line + " with the assigned filters.";
+        } else {
+          continue;
+        }
+      } else {
+        const { source, format } = check.arguments ?? {};
+        if (materials.readableArtifact(typeof source === "string" ? source : undefined,
+          format === "text" || format === "png" ? format : undefined)) continue;
+        reason = "the current submission has no readable saved review artifact matching the assigned source and format" +
+          (source === undefined ? "." : " (" + JSON.stringify(source) + ").");
+      }
+      const artifact = materials.readableArtifact();
+      hasDiff ??= materials.hasDiff();
+      const alternatives = [
+        ...(hasDiff ? ["task_review_diff with an applicable line filter or without a line filter"] : []),
+        ...(artifact ? ["task_review_artifact with source " + JSON.stringify(artifact.source) + " and format " + artifact.format] : []),
+      ];
+      return prefix + " is unavailable: " + reason + (alternatives.length
+        ? " Use " + alternatives.join(" or ") + " with snapshot arguments from the current review if it fits the skill. Otherwise record why and use skills: []."
+        : " No review material is available for these tools. Record why and use skills: [] when no action fits.");
     }
   }
 }
 
-export function reviewSkillActionIssue(task: Pick<Task, "id" | "expertTeam" | "reviewModeOverride" | "schedule">, settings: BoardSettings) {
+export function reviewSkillActionIssue(task: Pick<Task, "id" | "expertTeam" | "reviewModeOverride" | "schedule">,
+  settings: BoardSettings, materials?: ReviewSkillMaterials) {
   if (!task.schedule && usesIndependentReviewer(taskReviewMode(task, settings))) {
-    return unavailableReviewAction(task.expertTeam?.review, task.id);
+    return unavailableReviewAction(task.expertTeam?.review, task.id, materials);
   }
 }
 
-export function requireReviewSkillActions(task: Parameters<typeof reviewSkillActionIssue>[0], settings: BoardSettings) {
-  const issue = reviewSkillActionIssue(task, settings);
+type ReviewSkillTask = ReviewArtifactTask & Pick<Task, "expertTeam" | "reviewModeOverride" | "schedule" | "status" | "git">;
+
+export function submissionReviewSkillActionIssue(store: BoardStore, task: ReviewSkillTask, snapshot?: ReviewDiffSnapshot | null) {
+  let artifacts: ReturnType<typeof reviewArtifactFiles> | undefined;
+  const readable = new Map<string, boolean>();
+  let head: string | undefined;
+  return reviewSkillActionIssue(task, store.index.settings, task.status === "review" ? {
+    hasDiff: filter => {
+      if (snapshot === null) return false;
+      const repo = store.location.repository;
+      const context = task.git;
+      if (task.result?.noChanges || !context?.submission || !repo) return false;
+      const submitted = context.submission.sha;
+      if (!snapshot) {
+        head ??= resolveCommit(repo.root, context.target);
+        if (!head) return false;
+        if (filter?.line === undefined) {
+          return invokeGit(repo.root, ["diff", "--quiet", "--no-renames", "--merge-base", head, submitted]).code === 1;
+        }
+        const base = git(repo.root, ["merge-base", head, submitted]).trim();
+        const paths = git(repo.root, ["diff", "--no-renames", "--name-only", "-z", base, submitted]).split("\0").filter(Boolean);
+        snapshot = { base, paths };
+      }
+      const { base, paths } = snapshot;
+      if (filter?.line === undefined) return paths.length > 0;
+      return paths.some(path => {
+        try {
+          return readReviewPatch(repo.root, base, submitted, [path], filter).length > 0;
+        } catch (error) {
+          if (error instanceof TaskboardError) return false;
+          throw error;
+        }
+      });
+    },
+    readableArtifact: (source, format) => {
+      artifacts ??= reviewArtifactFiles(store, task);
+      const formats = format ? [format] : ["text", "png"] as const;
+      for (const artifact of artifacts) {
+        if (source !== undefined && source !== artifact.source) continue;
+        for (const candidate of formats) {
+          const key = candidate + "\0" + artifact.file;
+          let matches = readable.get(key);
+          if (matches === undefined) {
+            matches = canReadReviewArtifact(artifact, candidate);
+            readable.set(key, matches);
+          }
+          if (matches) return { source: artifact.source, format: candidate };
+        }
+      }
+    },
+  } : undefined);
+}
+
+export function requireReviewSkillActions(store: BoardStore, task: ReviewSkillTask) {
+  const issue = submissionReviewSkillActionIssue(store, task);
   if (issue) throw new TaskboardError("SKILL_ACTION_UNAVAILABLE", issue);
 }
 
@@ -180,7 +277,7 @@ function checkSkillSelection(expert: ReturnType<typeof readExpert> | undefined, 
   }
 }
 
-function parseExpertPlan(store: BoardStore, task: Pick<Task, "id" | "schedule" | "reviewModeOverride">, phase: Phase, input: Record<string, unknown>,
+function parseExpertPlan(store: BoardStore, task: ReviewSkillTask, phase: Phase, input: Record<string, unknown>,
   previous?: ExpertPhase, skillReads?: unknown): ExpertPhase {
   const lead = input.lead === undefined ? previous?.lead : input.lead === null ? null : text(input.lead, "lead specialization", true);
   const expert = lead ? readExpert(store, lead) : undefined;
@@ -257,7 +354,7 @@ function parseExpertPlan(store: BoardStore, task: Pick<Task, "id" | "schedule" |
   all.forEach(stage => visit(stage.key));
   const plan: ExpertPhase = { lead, reason, ...(skills !== undefined ? { skills } : {}),
     ...(skillChecks ? { skillChecks, skillExpertRevision: expert?.revision } : {}), stages: all };
-  if (phase === "review") requireReviewSkillActions({ ...task, expertTeam: { review: plan } }, store.index.settings);
+  if (phase === "review") requireReviewSkillActions(store, { ...task, expertTeam: { review: plan } });
   return plan;
 }
 
@@ -273,7 +370,7 @@ export function createExpertPlan(store: BoardStore, parentId: string, input: Rec
     throw new TaskboardError("EXPERT_PHASE_RUNNING", "The responsible agent is already running this phase.");
   const settings = store.index.settings;
   const fillsMissingReviewPlan = phase === "review" && !previous?.lead && Boolean(plan.lead);
-  const fixesReviewSkills = phase === "review" && Boolean(reviewSkillActionIssue(parent, settings));
+  const fixesReviewSkills = phase === "review" && Boolean(submissionReviewSkillActionIssue(store, parent));
   if (parent.status === "review" && fixesReviewSkills) {
     const responsibilities = (stage: ExpertPhase["stages"][number]) => ({
       key: stage.key, criteria: stage.criteria, inputs: stage.inputs, outputs: stage.outputs, dependsOn: stage.dependsOn,
@@ -333,7 +430,7 @@ export function reassessExpertPlan(store: BoardStore, id: string, input: Record<
     changed.add(phase);
   }
   const settings = store.index.settings;
-  requireReviewSkillActions({ ...task, expertTeam: candidate }, settings);
+  requireReviewSkillActions(store, { ...task, expertTeam: candidate });
   const phases: Phase[] = task.schedule || taskReviewMode(task, settings) === "human" ? ["work"] : ["work", "review"];
   for (const phase of phases) {
     requireExpertPlan({ ...task, expertTeam: candidate }, phase);
@@ -472,7 +569,7 @@ export function requireSkillProof(task: Task, phase: Phase, key?: string, target
 }
 
 export function skillProofScope(store: BoardStore, task: Task, phase: Phase, key?: string) {
-  if (phase === "review") requireReviewSkillActions(task, store.index.settings);
+  if (phase === "review") requireReviewSkillActions(store, task);
   const plan = task.expertTeam?.[phase];
   const stage = key ? plan?.stages.find(stage => stage.key === key) : undefined;
   if (key && !stage) throw new TaskboardError("INVALID_INPUT", "Unknown specialist stage.");
@@ -491,7 +588,7 @@ export function updateExpertStage(store: BoardStore, id: string, phase: Phase, i
   requireState(task, phase === "work" ? ["in_progress"] : ["review"]);
   requireRevision(task, input.revision, true);
   const settings = store.index.settings;
-  if (phase === "review") requireReviewSkillActions(task, settings);
+  if (phase === "review") requireReviewSkillActions(store, task);
   const approval = phase === "review" ? currentReviewApproval(task, settings)?.reviewApproval : undefined;
   if (approval && (taskReviewMode(task, settings) !== "reviewer-human" || approval.targetHead === targetHead)) {
     throw new TaskboardError("EXPERT_PHASE_CLOSED", "This submission already has a review decision.");

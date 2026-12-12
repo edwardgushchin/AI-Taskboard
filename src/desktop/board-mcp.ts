@@ -108,8 +108,10 @@ export async function openBoardMcp(
   const { port } = server.address() as AddressInfo;
   // AI Taskboard authorizes these tools within the scope of the current chat.
   const policies = tools.map(tool => `${tool.name}={approval_mode="approve"}`).join(",");
+  const url = `http://127.0.0.1:${port}/mcp`;
   return {
-    config: `mcp_servers.${name}={url="http://127.0.0.1:${port}/mcp",bearer_token_env_var="${tokenVariable}",required=true,tool_timeout_sec=${toolTimeoutSeconds},tools={${policies}}}`,
+    config: `mcp_servers.${name}={url="${url}",bearer_token_env_var="${tokenVariable}",required=true,tool_timeout_sec=${toolTimeoutSeconds},tools={${policies}}}`,
+    url,
     env: { [tokenVariable]: token },
     close() {
       if (closing) return closing;

@@ -3,7 +3,7 @@ import { isManual } from "../src/cli/manual-board.ts";
 import { autoQueuePaused } from "../src/cli/auto-queue.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,33 +13,37 @@ import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { changeTask, createTask } from "../src/cli/tasks.ts";
-import { reviewsAcceptanceRepair, TaskboardError, taskIdPattern, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer } from "../src/cli/model.ts";
+import {
+  kimiSessionPattern, reviewsAcceptanceRepair, TaskboardError, taskAgentSettings, taskIdPattern, taskReviewMode,
+  taskReviewModeVersion, threadAgentProvider, usesIndependentReviewer,
+} from "../src/cli/model.ts";
+import { universalSessionHistory } from "../src/desktop/universal-session.ts";
 import type { RunActivity, Task } from "../src/cli/model.ts";
-import { missingCodexThread, preflightTimeoutCode, writeProbeTimeoutCode } from "../src/desktop/codex-run.ts";
-import { CodexRpcRejection, dailyBudgetInterruption, ProjectClosed } from "../src/desktop/codex-rpc.ts";
+import { missingCodexThread, preflightTimeoutCode, writeProbeTimeoutCode, type ExecutorTask } from "../src/desktop/codex-run.ts";
+import { CodexRpcRejection, dailyBudgetInterruption, DesktopRestartInterruption, ProjectClosed } from "../src/desktop/codex-rpc.ts";
 import { createAgentSlots, parseAgentLimits } from "../src/desktop/agent-limits.ts";
 import type { DeferredExecutor } from "../src/desktop/board-runtime.ts";
-import { beginTurnRecovery, deferExecutor, forgetExecutor, isManualExecutorRequest, legacyRecoveryPlanRefusal, linkQueuedExecutor, markQueuedExecutorManual,
+import { beginTurnRecovery, bindRecoveredExecutorTurn, deferExecutor, forgetExecutor, isManualExecutorRequest, legacyRecoveryPlanRefusal, linkQueuedExecutor, markQueuedExecutorManual,
   matchesQueuedExecutor, prepareQueuedTurn,
-  queueExecutorWriterRetry, queueMissingExecutorContinuations, queueWriteProbeRetry, recordWriteProbeRetryFailure,
+  queueExecutorWriterRetry, queueMissingExecutorContinuations, queueWriteProbeRetry, queuedTurnNotDispatched, recordWriteProbeRetryFailure,
   recordReviewReturnFailure, recordTurnRecoveryFailure, rememberExecutor, runtimeEntries, runtimeTransaction,
   settleCrashedExecutorTurn, taskWriterId, turnRecoveryDue, turnRecoveryExhausted, waitForRecoveryPlan } from "../src/desktop/board-runtime.ts";
 import { initializeBoard, onBoard, readBoardSettings } from "../src/cli/storage.ts";
 import { launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
 import { pendingReviewApprovals } from "../src/desktop/automation-delivery.ts";
 import { routingRetryDelayMs } from "../src/desktop/codex-routing-retry.ts";
-import { confirmExecutorTurn, queuedRequestMissing } from "../src/desktop/codex-queued-turn.ts";
+import { confirmExecutorTurn, confirmResumedExecutorTurn, queuedRequestMissing, rolloutStamp } from "../src/desktop/codex-queued-turn.ts";
 import { boardActions } from "../src/desktop/board-actions.ts";
 
 const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), "utf8");
 const parsed = ts.createSourceFile("main.ts", source, ts.ScriptTarget.Latest, true);
 const names = new Set(["launchTask", "launchManagerTask", "recordRunFailure", "publishRunActivity", "notifyRunChange", "saveTaskTokenUsage",
-  "beginOperation", "confirmProjectClose", "projectOperations", "closingProjects", "launchingTasks", "runningTasks", "runActivityByTask",
+  "beginOperation", "stopProjectOperations", "confirmProjectClose", "projectOperations", "closingProjects", "projectClosing", "restartQuiescing", "launchingTasks", "runningTasks", "runActivityByTask",
   "activeAgents", "chatRuns", "windowStates", "executorBusy", "reserveAgent", "scheduleAgentWork", "scheduleRecurringTasks",
   "releaseMaintenance", "scheduleReleaseMaintenance",
   "queuedRecoveryDelay", "schedulingAgentWork", "taskRunLimit", "acceptanceWork", "continueAcceptance",
   "scheduleAutoBoard", "autoBoards", "autoBoardState", "planNoticeKey", "expertReassessmentRetryDelay",
-  "deferredExecutorGate", "nextDeferredExecutor", "restoreMissingExecutorContinuations", "launchDeferredExecutor", "stopChat",
+  "deferredExecutorGate", "taskQuotaProvider", "nextDeferredExecutor", "restoreMissingExecutorContinuations", "launchDeferredExecutor", "stopChat",
   "discussionActivityByTask", "managerNoticeKey", "publishDiscussionActivity",
   "returnTaskToDraft", "returningDrafts", "reviewOperations", "managerReviewOperations", "taskOperations", "steeringOperations",
   "releaseBoardUsage", "boardUsage", "budgetPublications", "interruptedForLimit", "dailyBudgetFailure"]);
@@ -48,6 +52,22 @@ const lifecycle = parsed.statements.filter(node => {
   return ts.isVariableStatement(node) && node.declarationList.declarations.some(declaration =>
     ts.isIdentifier(declaration.name) && names.has(declaration.name.text));
 }).map(node => node.getText(parsed)).join("\n");
+
+function findRuntimePoll(node: ts.Node): ts.CallExpression | undefined {
+  if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "setInterval") {
+    const callback = node.arguments[0];
+    if (callback && ts.isArrowFunction(callback) && ts.isBlock(callback.body) && callback.body.statements.some(statement =>
+      ts.isExpressionStatement(statement) && ts.isCallExpression(statement.expression) &&
+      ts.isIdentifier(statement.expression.expression) && statement.expression.expression.text === "scheduleAgentWork")) {
+      return node;
+    }
+  }
+  return ts.forEachChild(node, findRuntimePoll);
+}
+
+const runtimePoll = findRuntimePoll(parsed);
+assert.ok(runtimePoll);
+const installRuntimePoll = stripTypeScriptTypes(`() => ${runtimePoll.getText(parsed)}.unref()`);
 const frameDeclaration = parsed.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "frame");
 assert.ok(frameDeclaration && ts.isFunctionDeclaration(frameDeclaration));
 const frameReturn = frameDeclaration.body?.statements.find(ts.isReturnStatement);
@@ -59,7 +79,7 @@ function frameValue(name: string) {
   return stripTypeScriptTypes(`(state, sharedRuns, t) => ${property.initializer.getText(parsed)}`);
 }
 const renderer = readFileSync(new URL("../src/desktop/renderer.js", import.meta.url), "utf8");
-const renderStatusSource = renderer.slice(renderer.indexOf("function renderAgentRunStatus("), renderer.indexOf("\nfunction taskIndicator("));
+const renderStatusSource = renderer.slice(renderer.indexOf("function boardPausedByLimit("), renderer.indexOf("\nfunction taskIndicator("));
 const russian = (key: string) => localization.text(key, {}, "ru");
 
 function visibleRunStatus(frame: object, task: Task, compactQueue: boolean) {
@@ -77,6 +97,19 @@ function visibleRunStatus(frame: object, task: Task, compactQueue: boolean) {
   assert.equal(target.hidden, false);
   return target.textContent;
 }
+test("quota pause supersedes stale executor and review errors", () => {
+  const task = createTask("T-0001", { title: "Waiting task" });
+  const inProgress = { ...task, status: "in_progress" as const };
+  assert.equal(visibleRunStatus({
+    budgetPausedTasks: [task.id],
+    routingRetries: { [task.id]: { reason: "thread not loaded", exhausted: true } },
+  }, inProgress, false), russian("ui.waiting_to_resume"));
+  assert.equal(visibleRunStatus({
+    quotaWait: {}, waitingReviewTasks: [task.id],
+    routingRetries: { [task.id]: { reason: "Codex did not respond in time.", exhausted: true } },
+  }, { ...task, status: "review" }, false), russian("task_chat.waiting_for_limit"));
+});
+
 const failure = (code: string, message: string) => ({ ok: false, error: { code, message } });
 const previousThread = "01234567-1234-5678-1234-123456789012";
 const nextThread = "01234567-1234-5678-1234-123456789013";
@@ -92,7 +125,7 @@ async function waitFor(predicate: () => boolean, label: string) {
   assert.ok(predicate(), label);
 }
 
-function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered" | "disconnect" | "closing" | "closing-on-retry" | "board-busy",
+function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "started" | "recovered" | "disconnect" | "closing" | "closing-on-retry" | "board-busy",
   activity?: RunActivity, shared = false, restored?: { task: Task; registry: string }) {
   const task: Task & { mergeRepair?: true } = restored?.task ?? { ...createTask("T-0001", { title: "Reviewed task" }), status: "review",
     codexThreadId: outcome === "board-busy" ? undefined : previousThread,
@@ -100,8 +133,10 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
   const calls: { args: string[]; input: any }[] = [];
   const launched: any[] = [];
   const sentTurns: string[] = [];
+  const preparedTurns: { clientId: string; turnId?: string; recover: boolean }[] = [];
   const closeDialogs: { message: string; detail: string }[] = [];
   const automationErrors: string[] = [];
+  const boardChatEvents: string[] = [];
   const planningRequests: string[] = [];
   const access = { full: false };
   const faults = {
@@ -119,7 +154,9 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
     reason: "",
     wait: undefined as Promise<void> | undefined,
     writerBusy: false,
+    rollout: undefined as { path: string; stamp: string } | undefined,
     request: undefined as Parameters<typeof confirmExecutorTurn>[0] | undefined,
+    resumedRequest: undefined as Parameters<typeof confirmExecutorTurn>[0] | undefined,
   };
   const startupFailures: Array<Error & { afterLink?: boolean }> = [];
   type Completion = { reason: string; disconnected?: boolean; interrupted?: boolean; unconfirmed?: boolean } | undefined;
@@ -158,14 +195,23 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
   const runtime = runInNewContext(stripTypeScriptTypes(lifecycle) +
     `\n({launchTask, launchManagerTask, returnTaskToDraft, scheduleAgentWork, scheduleRecurringTasks, beginOperation, confirmProjectClose,
       closingProjects, projectOperations, runningTasks, activeAgents, stopChat, nextDeferredExecutor, launchDeferredExecutor,
+      installRuntimePoll: ${installRuntimePoll},
       waitingTasks: ${frameValue("waitingTasks")}, routingRetries: ${frameValue("routingRetries")}})`, {
     applicationUpdates: { installing: false },
-    quotaWait: undefined, quotaInterruption: new Error("Fixture quota pause"), refreshQuota: async () => [],
-    CodexRpcRejection, TaskboardError, ProjectClosed, dailyBudgetInterruption, routingRetryDelayMs, preflightTimeoutCode, writeProbeTimeoutCode,
+    quotaWait: undefined, quotaPlanPaused: () => false, quotaInterruption: new Error("Fixture quota pause"), refreshQuota: async () => [], quotaPlanSettings: () => ({ enabled: false }),
+    quotaPlanFor: () => undefined, roleModelChain: () => [], latestProviderLimits: [], availableRoleModel: (chain: unknown[]) => chain[0],
+    preferredRoleModel: async (_role: string, settings: unknown) => settings,
+    configuredKimiProfile: async () => undefined, isKimiQuotaError: () => false,
+    threadAgentProvider, kimiSessionPattern, universalSessionHistory,
+    CodexRpcRejection, TaskboardError, ProjectClosed, dailyBudgetInterruption, DesktopRestartInterruption, routingRetryDelayMs, preflightTimeoutCode, writeProbeTimeoutCode,
     queuedRequestMissing,
     boardBudgetFailure: () => undefined, commonCodexBalance: () => undefined, saveDailyUsage: () => {},
     usageWriter: (_project: string, write: unknown) => write,
     AbortController, AbortSignal, wait, performance, setTimeout, clearTimeout, setImmediate, subscriptions, agentSlots: slots,
+    Date, setInterval, statSync, join,
+    updateCommonBudget: () => {}, retryBudgetImport: () => {}, publishBudget: () => {},
+    resumeWaitingBoardGoal: () => {}, recoverBoardUsage: () => {}, publishManagerUnread: () => {},
+    boardThreadPath: (project: string) => join(location(project), ".tasks", "manager-thread.json"),
     isManual, runtimeLocation: (project: string) => project,
     readBoardSettings: (project: string) => savedSettings.get(project) ?? subscriptions.get(project)?.board.settings ?? {},
     scheduleMaintenance: async () => {}, scheduleAutoReview: () => {}, scheduleDraftDiscussions: () => {},
@@ -173,7 +219,7 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
     scheduleLimitChat: () => {},
     autoQueuePaused, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
     reviewsAcceptanceRepair, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer,
-    currentActiveGoal: () => undefined, backgroundManagerRequests: new Map(),
+    taskAgentSettings, currentActiveGoal: () => undefined, backgroundManagerRequests: new Map(),
     boardGoalResumes: new Map(), replyingTasks: new Set(), rememberTaskCodexThread: () => {},
     projectIdentity: (project: string) => project, isManualExecutorRequest, matchesQueuedExecutor, taskWriterId,
     onBoard: (project: string, read: (store: object) => unknown, timeout?: 0 | 15_000) => {
@@ -187,7 +233,9 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
     },
     queueMissingExecutorContinuations: (project: string, tasks: Task[]) =>
       queueMissingExecutorContinuations(location(project), tasks),
-    legacyRecoveryPlanRefusal, turnRecoveryDue, turnRecoveryExhausted,
+    legacyRecoveryPlanRefusal, queuedTurnNotDispatched, turnRecoveryDue, turnRecoveryExhausted,
+    bindRecoveredExecutorTurn: (project: string, ...args: Parameters<typeof bindRecoveredExecutorTurn> extends [string, ...infer Rest] ? Rest : never) =>
+      bindRecoveredExecutorTurn(location(project), ...args),
     reviewRetryFor: () => undefined,
     beginTurnRecovery: (project: string, ...args: Parameters<typeof beginTurnRecovery> extends [string, ...infer Rest] ? Rest : never) =>
       beginTurnRecovery(location(project), ...args),
@@ -213,7 +261,8 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
     forgetExecutor: (project: string, ...args: [string, boolean?, boolean?]) => forgetExecutor(location(project), ...args),
     prepareQueuedTurn: (project: string, ...args: [Task, string]) => prepareQueuedTurn(location(project), ...args),
     broadcastBoardChat: (_project: string, event: string, details: { error?: string }) => {
-      if (event === "orchestrator-review-error" && details.error) automationErrors.push(details.error);
+      boardChatEvents.push(event);
+      if (event === "orchestrator-review-error" && details?.error) automationErrors.push(details.error);
     }, boardRequests: new Map(), boardWorkRequests: new Map(),
     reviewSkillActionIssue: () => undefined,
     runBoardRequest: async (_sender: unknown, _board: unknown, prompt: string) => {
@@ -226,7 +275,7 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
       closeDialogs.push(options);
       return { response: 1 };
     } },
-    executorFullAccess: () => access.full, process: { platform: process.platform },
+    executorFullAccess: () => access.full, process: { platform: process.platform, pid: process.pid },
     configuredCodex: async () => ({}), runLog: (items: Map<string, unknown>) => [...items.values()], rm: async () => {},
     readLastTaskTurn: async (_profile: string, _project: string, threadId: string) => {
       assert.equal(threadId, previousThread);
@@ -234,7 +283,8 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
       return previousTurn;
     },
     readExecutorRecovery: async (_profile: string, _project: string, reference: Parameters<typeof confirmExecutorTurn>[1],
-      signal: AbortSignal, observeRollout: Parameters<typeof confirmExecutorTurn>[3], allowCrashRecovery: boolean, allowActive: boolean) => {
+      signal: AbortSignal, observeRollout: Parameters<typeof confirmExecutorTurn>[3], allowCrashRecovery: boolean, allowActive: boolean,
+      bindTurn?: (turnId: string) => void) => {
       assert.ok(reference.threadId === previousThread || reference.threadId === nextThread);
       recovery.reads++;
       await recovery.wait;
@@ -242,10 +292,11 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
         throw new Error("The other chat still has no terminal record");
       }
       if (recovery.writerBusy) {
+        if (recovery.rollout) observeRollout(recovery.rollout);
         throw new CodexRpcRejection(`thread ${reference.threadId} already has an active writer`);
       }
       if (recovery.request) {
-        return confirmExecutorTurn(recovery.request, reference, signal, observeRollout, allowCrashRecovery, allowActive);
+        return confirmExecutorTurn(recovery.request, reference, signal, observeRollout, allowCrashRecovery, allowActive, bindTurn);
       }
       if (recovery.reason) throw new Error(recovery.reason);
       return recovery.verdict;
@@ -354,8 +405,10 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
       if (args[0] === "return-to-draft") Object.assign(task, changeTask(task, "return-to-draft", input));
       return { ok: true, data: structuredClone(task) };
     },
-    startCodexRun: async (_client: unknown, _project: string, _cwd: string, snapshot: { codexThreadId?: string; fullAccess?: boolean },
-      onActivity: (item: RunActivity) => void, _usage: unknown, signal: AbortSignal, beforeTurn?: (threadId: string) => Promise<void>) => {
+    startCodexRun: async (_client: unknown, _project: string, _cwd: string, snapshot: ExecutorTask,
+      onActivity: (item: RunActivity) => void, _usage: unknown, signal: AbortSignal,
+      beforeTurn?: (threadId: string) => Promise<void | (typeof preparedTurns)[number]>,
+      _desktopProfile?: string, _recoveringThreadId?: string, requireSavedThread?: boolean) => {
       launched.push(snapshot);
       const launchNumber = launched.length;
       const failure = startupFailures.shift();
@@ -365,8 +418,15 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
       if (outcome === "closing" || (outcome === "closing-on-retry" && launched.length === 2)) await new Promise((_, reject) => {
         signal.addEventListener("abort", () => reject(signal.reason), { once: true });
       });
-      const threadId = outcome === "missing" ? nextThread : snapshot.codexThreadId ?? nextThread;
-      await beforeTurn?.(threadId);
+      if (outcome === "missing-rollout" && requireSavedThread) {
+        throw new CodexRpcRejection("no rollout found for thread id " + snapshot.codexThreadId);
+      }
+      const threadId = outcome === "missing" || outcome === "missing-rollout" ? nextThread : snapshot.codexThreadId ?? nextThread;
+      if ((snapshot.confirmLatestTurn || snapshot.confirmQueuedTurn) && recovery.resumedRequest) {
+        await confirmResumedExecutorTurn(recovery.resumedRequest, threadId, "idle", snapshot.confirmQueuedTurn);
+      }
+      const pending = await beforeTurn?.(threadId);
+      if (pending) preparedTurns.push(pending);
       if (failure) throw failure;
       if (outcome !== "recovered") sentTurns.push(threadId);
       if (activity && (!snapshot.fullAccess || activity.type !== "autoApprovalReview")) onActivity(activity);
@@ -385,9 +445,9 @@ function fixture(outcome: "busy" | "missing" | "failed" | "started" | "recovered
       store.saveIndex();
     });
   };
-  return { runtime, task, registry, calls, launched, previousTurn, recovery, location, completion, retryCompletion, finalCompletion,
+  return { runtime, task, registry, calls, launched, preparedTurns, previousTurn, recovery, location, completion, retryCompletion, finalCompletion,
     subscriptions, slots, savedSettings, access, closeDialogs, openBoard, setSlotLimits, faults, startupFailures,
-    automationErrors, planningRequests, sentTurns };
+    automationErrors, boardChatEvents, planningRequests, sentTurns };
 }
 
 test("manual boards reject direct launches and stale recurring schedules", async () => {
@@ -495,7 +555,7 @@ test("the scheduler launches a due approved card once, waits for an executor slo
   assert.equal(f.task.status, "ready");
   assert.equal(f.task.summary, "Готово");
   assert.ok(Date.parse(f.task.schedule.nextAt) > Date.now());
-  assert.equal(f.slots.available("other", "executor"), 3);
+  await waitFor(() => f.slots.available("other", "executor") === 1, "recurring slot released");
   release();
 });
 
@@ -534,30 +594,30 @@ test("pausing while waiting for a slot prevents launch across windows; an active
 
 test("each board has separate pools with per-role inheritance and unlimited overrides", () => {
   const slots = createAgentSlots();
-  assert.deepEqual(slots.limits, { executor: 3, manager: 0, reviewer: 2 });
+  assert.deepEqual(slots.limits, { executor: 1, manager: 0, reviewer: 1 });
   assert.equal(parseAgentLimits({ executor: 1.5, manager: 1, reviewer: 1 }), undefined);
   assert.deepEqual(parseAgentLimits({ executor: 3, manager: -1, reviewer: 1 }), { executor: 3, manager: 0, reviewer: 1 });
   const manager = slots.acquire("one", "manager");
   const reviewer = slots.acquire("one", "reviewer");
   assert.ok(manager && reviewer);
   const secondManager = slots.acquire("one", "manager"); assert.ok(secondManager); secondManager();
-  const secondReviewer = slots.acquire("one", "reviewer");
-  assert.ok(secondReviewer);
   assert.equal(slots.acquire("one", "reviewer"), undefined);
-  secondReviewer();
+  reviewer();
   assert.equal(slots.available("two", "manager"), Infinity);
-  assert.equal(slots.available("two", "reviewer"), 2);
-  assert.equal(slots.available("one", "executor", { manager: 0 }), 3);
+  assert.equal(slots.available("two", "reviewer"), 1);
+  assert.equal(slots.available("one", "executor", { manager: 0 }), 1);
   const extra = slots.acquire("one", "manager", { manager: 0 });
   assert.ok(extra);
   slots.configure({ executor: 2, manager: 1, reviewer: 2 });
+  const configuredReviewer = slots.acquire("one", "reviewer");
+  assert.ok(configuredReviewer);
   assert.equal(slots.available("one", "executor", { manager: 0 }), 2);
   assert.equal(slots.available("one", "reviewer", { reviewer: 1 }), 0);
   manager();
   manager();
   assert.equal(slots.available("one", "manager"), Infinity);
   extra();
-  reviewer();
+  configuredReviewer();
   assert.equal(slots.available("one", "manager"), Infinity);
   assert.equal(slots.available("one", "reviewer"), 2);
 });
@@ -930,7 +990,7 @@ test("manager task_start saves and dispatches one request through an occupied ex
           const [launch] = reopened.launched;
           assert.equal(launch.git.worktree, worktree);
           assert.equal(launch.codexThreadId, oldThread);
-          assert.deepEqual(launch.execution, task.execution);
+          assert.deepEqual(launch.execution, { ...task.execution, provider: "codex" });
           assert.deepEqual(launch.criteria, task.criteria);
           assert.equal(launch.fullAccess, scenario === "retry");
           task.status = "review";
@@ -1596,12 +1656,26 @@ test("a recovered turn keeps its result without starting another turn", async ()
   }
 });
 
-test("an explicit writer conflict keeps the original executor request eligible for another check", async () => {
+test("an explicit writer conflict keeps the original executor request eligible for a timer check", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.now() });
   const f = fixture("started", undefined, true);
   const project = "project";
   const task = f.task;
   task.status = "in_progress";
-  f.subscriptions.set(project, { board: { project, tasks: [task], settings: {} }, listeners: [] });
+  f.openBoard();
+  const flushDispatch = () => new Promise(resolve => setImmediate(resolve));
+  f.runtime.installRuntimePoll();
+  // Establish the watcher baseline before saving the request.
+  t.mock.timers.tick(1000);
+  await flushDispatch();
+  f.boardChatEvents.length = 0;
+
+  const path = join(f.location(project), "rollout.jsonl");
+  const history = '{"type":"session_meta"}\n';
+  writeFileSync(path, history);
+  const stamp = rolloutStamp(path);
+  assert.ok(stamp);
+  f.recovery.rollout = { path, stamp };
   f.slots.defer(project, task.id, { revision: task.revision, restart: { threadId: previousThread, cwd: "worktree" } });
   const previous = { threadId: previousThread, clientId: "saved-client", turnId: "saved-turn" };
   runtimeTransaction(f.location(project), entries => {
@@ -1610,37 +1684,67 @@ test("an explicit writer conflict keeps the original executor request eligible f
     checkpoint.confirmPreviousTurn = true;
   });
   const pending = () => f.slots.entries(project).find(entry => entry.kind === "queue")!;
-  const makeDue = () => runtimeTransaction(f.location(project), entries => {
-    entries.find(entry => entry.kind === "queue")!.turnRecovery!.notBefore = 0;
-  });
+  const advanceToRetry = async (reads: number) => {
+    const delay = pending().turnRecovery!.notBefore - Date.now();
+    t.mock.timers.tick(delay - 1);
+    await flushDispatch();
+    assert.equal(f.recovery.reads, reads);
+    assert.equal(f.sentTurns.length, 0);
+    t.mock.timers.tick(1);
+    await flushDispatch();
+  };
   f.recovery.writerBusy = true;
-  for (let attempt = 0; attempt < 5; attempt++) {
-    if (attempt) makeDue();
-    f.runtime.scheduleAgentWork();
-    await new Promise(resolve => setImmediate(resolve));
-    assert.equal(f.recovery.reads, attempt + 1);
-    assert.deepEqual(pending().turnRequest, previous);
-    assert.equal(pending().restart?.cwd, "worktree");
-    assert.equal(pending().turnRecovery?.writerBusy, true);
-    assert.ok(pending().turnRecovery!.notBefore > Date.now());
-    assert.equal(turnRecoveryDue(pending(), Date.now()), false);
+  const delays = [15_000, 60_000, 300_000, 300_000, 300_000];
+  for (const [index, delay] of delays.entries()) {
+    if (index === 0) {
+      t.mock.timers.tick(1000);
+      await flushDispatch();
+    } else {
+      await advanceToRetry(index);
+    }
+    const entry = pending();
+    assert.equal(f.recovery.reads, index + 1, f.automationErrors.join("\n"));
+    assert.deepEqual(entry.turnRequest, previous);
+    assert.deepEqual(entry.restart, { threadId: previousThread, cwd: "worktree" });
+    assert.equal(entry.turnRecovery?.attempts, Math.min(index + 1, 4));
+    assert.equal(entry.turnRecovery?.writerBusy, true);
+    assert.equal(entry.turnRecovery?.notBefore, Date.now() + delay);
+    assert.deepEqual(entry.turnRecovery?.rollout, { path, stamp });
+    assert.equal(turnRecoveryDue(entry, Date.now()), false);
     assert.ok(f.slots.entries(project).every(entry => entry.kind !== "slot"));
+    assert.equal(f.launched.length, 0);
   }
-  assert.equal(f.launched.length, 0);
+  assert.equal(rolloutStamp(path), stamp);
+  assert.equal(readFileSync(path, "utf8"), history);
+  assert.deepEqual(f.boardChatEvents, []);
+
   f.recovery.writerBusy = false;
   f.recovery.verdict = "crashed";
-  makeDue();
-  f.runtime.scheduleAgentWork();
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(f.recovery.reads, 6);
-  assert.equal(f.launched.length, 0);
-  f.runtime.scheduleAgentWork();
-  await new Promise(resolve => setImmediate(resolve));
+  const confirmation = Promise.withResolvers<void>();
+  f.recovery.wait = confirmation.promise;
+  try {
+    await advanceToRetry(5);
+    assert.equal(f.recovery.reads, 6);
+    assert.equal(f.launched.length, 0);
+    assert.deepEqual(f.sentTurns, []);
+  } finally {
+    confirmation.resolve();
+  }
+  await flushDispatch();
+  t.mock.timers.tick(1000);
+  await flushDispatch();
   assert.equal(f.launched.length, 1);
   assert.equal(f.launched[0].codexThreadId, previousThread);
+  assert.deepEqual(f.sentTurns, [previousThread]);
+  assert.equal(rolloutStamp(path), stamp);
+  assert.deepEqual(f.boardChatEvents, []);
   task.status = "review";
   f.completion.resolve(undefined);
-  await new Promise(resolve => setImmediate(resolve));
+  await flushDispatch();
+  t.mock.timers.tick(1000);
+  await flushDispatch();
+  assert.equal(f.recovery.reads, 6);
+  assert.deepEqual(f.sentTurns, [previousThread]);
   assert.ok(f.slots.entries(project).every(entry => entry.kind !== "slot" && entry.kind !== "queue"));
 });
 
@@ -1700,7 +1804,9 @@ test("the dispatcher reports a plan refusal after confirming terminal history", 
 });
 
 test("the dispatcher rechecks legacy plan refusals with paged terminal history", async t => {
-  for (const scenario of ["terminal", "unknown", "newer active", "foreign client", "steer only", "unrelated diagnosis"]) {
+  for (const scenario of [
+    "terminal", "unknown", "newer active", "newer interrupted", "foreign client", "steer only", "unrelated diagnosis",
+  ]) {
     await t.test(scenario, async () => {
       const f = fixture("started", undefined, true);
       const project = "project";
@@ -1729,8 +1835,18 @@ test("the dispatcher rechecks legacy plan refusals with paged terminal history",
         if (method === "thread/read") return { thread: { id: previousThread } } as T;
         assert.equal(method, "thread/turns/list");
         if (!params.cursor) {
-          const newer = { id: "newer", status: scenario === "newer active" ? "inProgress" : "completed",
-            completedAt: scenario === "newer active" ? null : 3, items: [] };
+          let status = "completed";
+          if (scenario === "newer active") {
+            status = "inProgress";
+          } else if (scenario === "newer interrupted") {
+            status = "interrupted";
+          }
+          const newer = {
+            id: "newer",
+            status,
+            completedAt: status === "completed" ? 3 : null,
+            items: [],
+          };
           return { data: [newer], nextCursor: "older" } as T;
         }
         assert.equal(params.cursor, "older");
@@ -1741,7 +1857,13 @@ test("the dispatcher rechecks legacy plan refusals with paged terminal history",
       reopened.runtime.scheduleAgentWork();
       await new Promise(resolve => setImmediate(resolve));
 
-      const expectedReads = scenario === "unrelated diagnosis" ? 0 : scenario === "newer active" ? 2 : 3;
+      const newerUnconfirmed = scenario === "newer active" || scenario === "newer interrupted";
+      let expectedReads = 3;
+      if (scenario === "unrelated diagnosis") {
+        expectedReads = 0;
+      } else if (newerUnconfirmed) {
+        expectedReads = 2;
+      }
       assert.equal(requests.length, expectedReads);
       assert.equal(reopened.sentTurns.length, scenario === "terminal" ? 1 : 0);
       assert.equal(reopened.calls.filter(call => call.args[0] === "start").length, scenario === "terminal" ? 1 : 0);
@@ -1757,7 +1879,267 @@ test("the dispatcher rechecks legacy plan refusals with paged terminal history",
         assert.equal(entries[0].kind, "queue");
         assert.equal(entries[0].turnRequest?.clientId, "original-client");
         assert.equal(turnRecoveryDue(entries[0], Date.now()), false);
+        if (newerUnconfirmed) {
+          assert.equal(entries[0].turnRecovery?.reason, "Codex has not confirmed the completion of a newer turn in the chat.");
+        }
       }
+    });
+  }
+});
+
+test("the dispatcher keeps the original plan recovery request when resumed history is unconfirmed", async t => {
+  for (const status of ["inProgress", "interrupted", "completed"]) {
+    await t.test(status, async () => {
+      const f = fixture("started", undefined, true);
+      const project = "project";
+      const saved = {
+        id: "saved-turn",
+        status: "completed",
+        completedAt: 1,
+        items: [{ type: "userMessage", clientId: "saved-client" }],
+      };
+      const reference = { threadId: previousThread, clientId: "saved-client", turnId: saved.id };
+      const latest = { id: "latest", status: "completed", completedAt: 3, items: [] };
+      const intervening = { id: "intervening", status, completedAt: status === "completed" ? 2 : null, items: [] };
+      f.task.status = "in_progress";
+      f.openBoard();
+      f.slots.defer(project, f.task.id, { revision: f.task.revision, restart: { threadId: previousThread, cwd: "worktree" } });
+      runtimeTransaction(f.location(project), entries => {
+        const checkpoint = entries.find(entry => entry.kind === "queue")!;
+        checkpoint.turnRequest = reference;
+        checkpoint.turnDispatched = true;
+        checkpoint.recoveryPlan = {};
+      });
+      f.recovery.request = async <T>(method: string) => {
+        if (method === "thread/read") {
+          return { thread: { id: previousThread } } as T;
+        }
+        assert.equal(method, "thread/turns/list");
+        return { data: [saved] } as T;
+      };
+      const cursors: (string | undefined)[] = [];
+      f.recovery.resumedRequest = async <T>(method: string, params: { threadId?: string; cursor?: string }) => {
+        assert.equal(method, "thread/turns/list");
+        assert.equal(params.threadId, previousThread);
+        cursors.push(params.cursor);
+        if (!params.cursor) {
+          return { data: [latest], nextCursor: "older" } as T;
+        }
+        assert.equal(params.cursor, "older");
+        return { data: [intervening, saved] } as T;
+      };
+      const pending = () => f.slots.entries(project).find(entry => entry.kind === "queue");
+      f.runtime.scheduleAgentWork();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(f.recovery.reads, 1);
+      if (status === "completed") {
+        assert.deepEqual(f.sentTurns, [previousThread]);
+        assert.equal(f.preparedTurns[0]?.recover, false);
+        assert.notEqual(f.preparedTurns[0]?.clientId, reference.clientId);
+        f.task.status = "review";
+        f.completion.resolve(undefined);
+        await waitFor(() => f.slots.entries(project).every(entry => entry.kind !== "slot"), "launch slot released");
+      } else {
+        assert.deepEqual(f.sentTurns, []);
+        assert.deepEqual(f.preparedTurns, []);
+        assert.deepEqual(pending()?.turnRequest, reference);
+        assert.equal(pending()?.turnDispatched, true);
+        assert.equal(pending()?.turnRecovery?.reason, "Codex has not confirmed the completion of a newer turn in the chat.");
+      }
+      assert.deepEqual(cursors, [undefined, "older"]);
+    });
+  }
+});
+
+test("two reopened windows reconcile a four-attempt checkpoint before sending any new turn", async t => {
+  for (const scenario of ["terminal", "unsent", "late interrupted with live writer"]) {
+    await t.test(scenario, async () => {
+      const first = fixture("started", undefined, true);
+      const project = "project";
+      const task = first.task;
+      task.status = "in_progress";
+      const originalRevision = task.revision;
+      const worktree = join(first.registry, "preserved-worktree");
+      mkdirSync(worktree);
+      const edit = join(worktree, "unsaved-result.txt");
+      writeFileSync(edit, "executor edit");
+      task.git!.worktree = worktree;
+      first.slots.defer(project, task.id, { revision: task.revision, restart: { threadId: previousThread, cwd: worktree } });
+      const clientId = "saved-client";
+      const turnId = "saved-turn";
+      const legacyReason = "The queued request was not found in the Codex turn history.";
+      const updateQueue = (update: (entry: import("../src/desktop/board-runtime.ts").RuntimeEntry) => void) => {
+        runtimeTransaction(first.location(project), entries => update(entries.find(entry => entry.kind === "queue")!));
+      };
+      updateQueue(entry => {
+        entry.turnRequest = { threadId: previousThread, clientId };
+        entry.turnDispatched = scenario !== "unsent";
+        entry.confirmPreviousTurn = true;
+        entry.turnRecovery = { attempts: 4, notBefore: Date.now() + 300_000, reason: legacyReason };
+      });
+      const path = join(first.registry, "recovery-rollout.jsonl");
+      const started = (id: string) => ({ type: "event_msg", payload: { type: "task_started", turn_id: id } });
+      const user = (id: string, client_id: string) => ({
+        type: "event_msg",
+        payload: {
+          type: "item_completed", thread_id: previousThread, turn_id: id,
+          item: { type: "UserMessage", client_id, content: [{ type: "Text", text: "Same request" }] },
+        },
+      });
+      const initialRollout = [
+        { type: "session_meta", payload: { id: previousThread } },
+        started("unrelated"), user("unrelated", "other-client"),
+        started("unrelated"), user("unrelated", clientId),
+      ];
+      const writeRollout = (confirmed: boolean) => {
+        const records = confirmed ? [...initialRollout, started(turnId), user(turnId, clientId)] : initialRollout;
+        writeFileSync(path, records.map(record => JSON.stringify(record)).join("\n") + "\n");
+      };
+      let confirmed = scenario === "terminal";
+      let writer = scenario === "late interrupted with live writer";
+      writeRollout(confirmed);
+      const outcome = scenario === "terminal" ? "recovered" : "started";
+      const windows = [fixture(outcome, undefined, true, first), fixture(outcome, undefined, true, first)];
+      for (const window of windows) {
+        window.openBoard();
+        window.recovery.request = async <R>(method: string) => {
+          const thread = { id: previousThread, path, status: { type: "idle" } };
+          if (method === "thread/read") return { thread } as R;
+          if (method === "thread/resume") {
+            if (writer) throw new CodexRpcRejection("thread " + previousThread + " already has an active writer");
+            return { thread } as R;
+          }
+          assert.equal(method, "thread/turns/list");
+          const turn = {
+            id: confirmed ? turnId : "unrelated",
+            status: confirmed && scenario !== "terminal" ? "interrupted" : "completed",
+            completedAt: confirmed && scenario !== "terminal" ? null : 42,
+            itemsView: "full",
+            items: [{ type: "userMessage", content: [{ type: "text", text: "Same request" }] }],
+          };
+          return { data: [turn] } as R;
+        };
+      }
+      const dispatch = () => windows.forEach(window => window.runtime.scheduleAgentWork());
+      const pending = () => first.slots.entries(project).find(entry => entry.kind === "queue");
+      const launches = () => windows.flatMap(window => window.launched);
+      const sends = () => windows.flatMap(window => window.sentTurns);
+      dispatch();
+      if (scenario === "late interrupted with live writer") {
+        await waitFor(() => pending()?.turnRecovery?.reason === queuedRequestMissing, "unknown delivery is reported");
+        const window = windows[0];
+        const frame = { board: window.subscriptions.get(project).board };
+        const routingRetries = window.runtime.routingRetries(frame, window.slots.entries(project), russian);
+        assert.equal(visibleRunStatus({ ...frame, routingRetries }, task, false), russian("ui.executor_queued_request_missing"));
+        assert.equal(pending()?.turnRequest?.turnId, undefined);
+        assert.equal(launches().length, 0);
+        updateQueue(entry => { entry.turnRecovery!.attempts = 4; });
+        assert.equal(turnRecoveryDue(pending()!, Date.now()), false);
+        confirmed = true;
+        writeRollout(true);
+        assert.equal(turnRecoveryDue(pending()!, Date.now()), true);
+        dispatch();
+        await waitFor(() => pending()?.turnRecovery?.writerBusy === true, "live writer prevents continuation");
+        assert.equal(pending()?.turnRequest?.turnId, turnId);
+        assert.equal(launches().length, 0);
+        writer = false;
+        updateQueue(entry => { entry.turnRecovery!.notBefore = 0; });
+        dispatch();
+        await waitFor(() => !pending()?.confirmPreviousTurn, "confirmed interrupted turn is settled");
+        dispatch();
+      }
+      const prepared = () => windows.flatMap(window => window.preparedTurns);
+      await waitFor(() => prepared().length === 1, "only one window prepares the request");
+      assert.equal(launches().length, 1);
+      assert.deepEqual(sends(), scenario === "terminal" ? [] : [previousThread]);
+      assert.equal(launches()[0].codexThreadId, previousThread);
+      assert.equal(launches()[0].git.worktree, worktree);
+      assert.equal(task.revision, originalRevision);
+      assert.equal(readFileSync(edit, "utf8"), "executor edit");
+      if (scenario === "terminal") {
+        assert.equal(prepared()[0].turnId, turnId);
+        assert.equal(prepared()[0].recover, true);
+      }
+      if (scenario === "unsent") {
+        assert.equal(launches()[0].requireIdleSavedChat, "confirmed");
+        assert.equal(prepared()[0].recover, false);
+        assert.equal(windows.reduce((reads, window) => reads + window.recovery.reads, 0), 0);
+        assert.equal(pending()?.turnRecovery, undefined);
+      }
+      task.status = "review";
+      windows.forEach(window => window.completion.resolve(undefined));
+      await waitFor(() => first.slots.entries(project).every(entry => entry.kind !== "slot"), "executor slot released");
+    });
+  }
+});
+
+test("a saved unsent request stays bound to its original chat", async t => {
+  for (const scenario of ["busy restart", "busy ordinary queue", "busy manual retry", "missing ordinary queue"]) {
+    await t.test(scenario, async () => {
+      const project = "project";
+      const missing = scenario === "missing ordinary queue";
+      const f = fixture(missing ? "missing-rollout" : "started", undefined, true);
+      const task = f.task;
+      task.status = "in_progress";
+      const revision = task.revision;
+      const cwd = task.git!.worktree;
+      assert.ok(cwd);
+      const turnRequest = { threadId: previousThread, clientId: "unsent-client" };
+      f.openBoard({ autoMode: true });
+      f.slots.defer(project, task.id, {
+        revision,
+        manualStart: true,
+        ...(scenario === "busy restart" ? { restart: { threadId: previousThread, cwd } } : {}),
+        ...(scenario === "busy manual retry" ? { manualRetry: { threadId: previousThread, cwd } } : {}),
+      });
+      const updateQueue = (update: (entry: import("../src/desktop/board-runtime.ts").RuntimeEntry) => void) => {
+        runtimeTransaction(f.location(project), entries => update(entries.find(entry => entry.kind === "queue")!));
+      };
+      updateQueue(entry => {
+        entry.turnRequest = turnRequest;
+        entry.turnDispatched = false;
+        entry.confirmPreviousTurn = true;
+        entry.turnRecovery = { attempts: 4, notBefore: Date.now() + 300_000, reason: "Old recovery diagnosis" };
+      });
+      if (!missing) {
+        f.startupFailures.push(Object.assign(new Error("The previous Codex turn is still active."), { code: "CODEX_THREAD_BUSY" }));
+      }
+      const pending = () => f.slots.entries(project).find(entry => entry.kind === "queue");
+      f.runtime.scheduleAgentWork();
+      if (missing) {
+        await waitFor(() => task.status === "blocked", "unavailable saved chat is reported");
+        assert.match(task.blocked!.reason, /no rollout found for thread id/);
+        assert.equal(task.codexThreadId, previousThread);
+        assert.equal(task.git!.worktree, cwd);
+        assert.equal(f.calls.some(call => call.args[0] === "update"), false);
+        assert.deepEqual(f.sentTurns, []);
+        return;
+      }
+
+      await waitFor(() => pending()?.writerRetryAt !== undefined, "busy saved chat stays queued");
+      assert.equal(task.status, "in_progress");
+      assert.equal(task.revision, revision);
+      assert.deepEqual(pending()?.turnRequest, turnRequest);
+      assert.equal(pending()?.turnDispatched, false);
+      const frame = { board: f.subscriptions.get(project).board };
+      const routingRetries = f.runtime.routingRetries(frame, f.slots.entries(project), russian);
+      assert.equal(visibleRunStatus({ ...frame, routingRetries }, task, false), "Сохранённый чат Codex занят.");
+      assert.deepEqual(f.sentTurns, []);
+      updateQueue(entry => { entry.writerRetryAt = 0; });
+      f.runtime.scheduleAgentWork();
+      await waitFor(() => f.sentTurns.length === 1, "idle saved chat receives the queued request");
+      assert.equal(f.launched.length, 2);
+      assert.equal(f.launched[1].requireIdleSavedChat, "confirmed");
+      assert.equal(f.launched[1].confirmLatestTurn, false);
+      assert.equal(f.launched[1].git.worktree, cwd);
+      assert.equal(f.preparedTurns[0].clientId, turnRequest.clientId);
+      assert.equal(f.preparedTurns[0].recover, false);
+      assert.deepEqual(f.sentTurns, [previousThread]);
+      assert.equal(task.revision, revision);
+      task.status = "review";
+      f.retryCompletion.resolve(undefined);
+      await waitFor(() => f.slots.entries(project).every(entry => entry.kind !== "slot"), "executor slot released");
+      assert.deepEqual(f.sentTurns, [previousThread]);
     });
   }
 });
@@ -1813,6 +2195,40 @@ test("the dispatcher rechecks a legacy crash checkpoint before preparing exactly
   task.status = "in_progress";
   assert.equal((await manualCheck(retry)).error.code, "INVALID_TRANSITION");
   assert.equal(f.launched.length, 1);
+});
+
+test("an exhausted manual recovery starts a fresh session when the saved turn stays unconfirmed", async () => {
+  const f = fixture("started", undefined, true);
+  const project = "project";
+  const task = f.task;
+  task.status = "in_progress";
+  task.history.push({ at: new Date().toISOString(), actor: "agent", action: "progress", text: "Checkpoint before manual retry" });
+  f.subscriptions.set(project, { board: { project, tasks: [task], settings: {} }, listeners: [] });
+  f.slots.defer(project, task.id, { revision: task.revision, restart: { threadId: previousThread, cwd: "worktree" } });
+  const previous = { threadId: previousThread, clientId: "saved-client", turnId: "saved-turn" };
+  runtimeTransaction(f.location(project), entries => {
+    const checkpoint = entries.find(entry => entry.kind === "queue")!;
+    checkpoint.turnRequest = previous;
+    checkpoint.confirmPreviousTurn = true;
+    checkpoint.turnRecovery = { attempts: 4, notBefore: 0, reason: "Codex has not confirmed the queued turn's completion." };
+  });
+  f.recovery.reason = "Codex has not confirmed the queued turn's completion.";
+
+  const result = await f.runtime.launchTask(project, task.id, undefined, false, undefined, undefined,
+    false, false, false, false, { recovery: previous.clientId });
+
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(f.recovery.reads, 1);
+  assert.equal(f.launched.length, 1);
+  assert.equal(f.launched[0].codexThreadId, undefined);
+  assert.match(f.launched[0].universalHistory, /Checkpoint before manual retry/);
+  assert.equal(f.calls.filter(({ args }) => args[0] === "start").length, 1);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.sentTurns, [nextThread]);
+  task.status = "review";
+  f.completion.resolve(undefined);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(f.slots.entries(project).every(entry => entry.kind !== "slot" && entry.kind !== "queue"));
 });
 
 test("a delayed history recheck leaves an explicitly stopped executor blocked", async () => {
@@ -2235,8 +2651,9 @@ test("explicit continuation uses a new chat and the same worktree, and records t
   assert.equal(result.ok, true);
   assert.equal(f.launched[0].codexThreadId, undefined);
   assert.equal(f.launched[0].git.worktree, "worktree");
-  assert.equal(f.launched[0].execution.model, "executor-model");
-  assert.equal(f.launched[0].execution.effort, "low");
+  assert.equal(f.launched[0].execution.provider, "codex");
+  assert.equal(f.launched[0].execution.model, "gpt-6.2-sol");
+  assert.equal(f.launched[0].execution.effort, "medium");
   assert.equal(f.task.codexThreadId, nextThread);
   assert.ok(f.task.history.at(-1)?.text?.includes(previousThread));
   f.task.status = "review";
