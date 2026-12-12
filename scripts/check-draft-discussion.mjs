@@ -653,9 +653,9 @@ try {
   }
   if (handoffOnly || planOnly || defaultRun || preflightLimit || dialogueOrder) {
     // The deterministic provider is independent of the installed Codex account's quota.
-    const readLimits = 'readCodexLimits(app.getPath("userData"))';
+    const readLimits = "Promise.all([readCodexProviderLimits(), readKimiProviderLimits()])";
     assert.equal(source.split(readLimits).length, 2);
-    source = source.replace(readLimits, "Promise.resolve(undefined)");
+    source = source.replace(readLimits, "Promise.resolve([])");
   }
   if (defaultRun) {
     if (legacyRestart) {
