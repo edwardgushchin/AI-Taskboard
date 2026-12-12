@@ -2200,7 +2200,9 @@ function managerQuestionDialog(question, trigger) {
   const header = element("header", undefined, "sheet-header");
   header.append(title, close);
   const form = element("form", undefined, "sheet-body form");
-  const prompt = chatText(question.text, {});
+  const prompt = question.detail === undefined
+    ? chatText(question.text, {})
+    : element("div", question.text + "\n\n" + question.detail, "manager-question-literal");
   prompt.classList.add("manager-question-text");
   prompt.id = "manager-question-text";
   dialog.setAttribute("aria-describedby", prompt.id);

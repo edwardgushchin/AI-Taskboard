@@ -1424,7 +1424,7 @@
   "projectRules.remove": "Regeln entfernen",
   "projectRules.reorder": "Regeln Regeln",
   "projectRules.save": "Sparen Sie Regeln",
-  "projectRules.confirmChat": "Das gesamte Markdown nach dem ersten Absatz Ihrer letzten Nachricht als eine aktivierte Regel auf diesem Board speichern?",
+  "projectRules.confirmChat": "Diese Regel auf dem Board „{board}“ speichern?",
   "projectRules.saved": "Die Regeln gerettet werden.",
   "projectRules.conflict": "AGENTS.md wurde geändert. Vergleichen Sie die aktuellen Regeln mit Ihrem Entwurf. Wählen Sie erneut „Regeln speichern“, um Ihre Fassung zu übernehmen.",
   "projectRules.load": "Versuchen Sie den Ladevorgang erneut",

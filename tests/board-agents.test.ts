@@ -315,6 +315,174 @@ test("the chat rule includes every block after the introductory paragraph", () =
   assert.equal(projectRuleBlockFromMessage(intro + "\n\n    Keep this code."), "    Keep this code.");
   assert.equal(projectRuleBlockFromMessage(intro + "\n\n"), undefined);
   assert.equal(projectRuleBlockFromMessage(block), undefined);
+  const ruleWithReference = "**Правило** из сообщения выше действует только в черновиках.\n\n- Получите подтверждение перед публикацией.";
+  assert.equal(projectRuleBlockFromMessage(intro + "\n\n" + ruleWithReference), ruleWithReference);
+  const fencedRule = "```markdown\nПеред публикацией проверь, что вывод не содержит ключей.\n```";
+  assert.equal(projectRuleBlockFromMessage(intro + "\n\n" + fencedRule), fencedRule);
+  for (const marker of ["> ", "- ", "1. "]) {
+    const rule = marker + "Перед публикацией проверьте CI.";
+    assert.equal(projectRuleBlockFromMessage(intro + "\n\n" + rule), rule);
+    assert.equal(projectRuleBlockFromMessage(intro + "\n\n" + marker + "Правило из сообщения выше."), undefined);
+  }
+});
+
+test("a one-line request contributes only the owner's rule", () => {
+  assert.equal(projectRuleBlockFromMessage("Разрешаю пушить всегда, запиши в правила проекта"), "Разрешаю пушить всегда");
+  assert.equal(
+    projectRuleBlockFromMessage("Сохрани в правила проекта: Запускай `npm test`, если менялся код."),
+    "Запускай `npm test`, если менялся код.",
+  );
+  assert.equal(projectRuleBlockFromMessage("Run tests, save to project rules."), "Run tests");
+  assert.equal(projectRuleBlockFromMessage("Add to the project rules: Run tests."), "Run tests.");
+  assert.equal(
+    projectRuleBlockFromMessage("Сохрани в правила проекта: Это правило действует только в черновиках."),
+    "Это правило действует только в черновиках.",
+  );
+  const ruleWithReference = "Правило из предыдущего сообщения действует только в черновиках.";
+  assert.equal(projectRuleBlockFromMessage("Запиши в правила проекта: " + ruleWithReference), ruleWithReference);
+  const ruleWithMessageAbove = "**Правило** из сообщения выше применяется после проверки.";
+  assert.equal(projectRuleBlockFromMessage("Запиши в правила проекта: " + ruleWithMessageAbove), ruleWithMessageAbove);
+  const conditionalRule = "Если правило из сообщения выше устарело, обнови описание задачи.";
+  assert.equal(projectRuleBlockFromMessage("Запиши в правила проекта: " + conditionalRule), conditionalRule);
+  const englishRuleWithReference = "The rule from the previous message applies only to drafts.";
+  assert.equal(
+    projectRuleBlockFromMessage("Save to project rules: " + englishRuleWithReference),
+    englishRuleWithReference,
+  );
+});
+
+test("a one-line rule needs both explicit wording and a direct request", () => {
+  const messages = [
+    "Запиши в правила проекта",
+    "Это, запиши в правила проекта",
+    "Запиши в правила проекта: то же самое.",
+    "Запиши в правила проекта: это правило.",
+    "ЭТО  ПРАВИЛО, запиши в правила проекта",
+    "Запиши в правила проекта: «это правило».",
+    "Сохрани в правила проекта: **это же правило**.",
+    "Сохрани в правила проекта: предыдущее правило.",
+    "Запиши в правила проекта: правило из предыдущего сообщения.",
+    "Запиши в правила проекта: правило из сообщения выше.",
+    "Запиши в правила проекта: **Правило** из сообщения выше.",
+    "Запиши в правила проекта:\n\n**Правило** из сообщения выше.",
+    "Запиши в правила проекта:\n\n> **Правило** из сообщения выше.",
+    "Запиши в правила проекта:\n\n- *Правило* из сообщения **выше**.",
+    "Запиши в правила проекта:\n\n1. **Правило** из сообщения  \n   выше.",
+    "Save to project rules: the [rule](#earlier) from the message *above*.",
+    "Запиши в правила проекта:\n\nПравило из сообщения выше.",
+    "Запиши в правила проекта:\r\n\r\n**Правило из сообщения\r\nвыше.**",
+    "Запиши в правила проекта: правило, которое ты предложил выше.",
+    "Запиши в правила проекта: правило, которое ты только что предложил.",
+    "Запиши в правила проекта: то, что ты только что предложил.",
+    "Запиши в правила проекта: то, что ты только что предложил про Git Push.",
+    "Запиши в правила проекта: то, что ты только что предложил по Git Push.",
+    "Запиши в правила проекта:\n\nТо, что ты только что предложил по **Git Push**.",
+    "Запиши в правила проекта: то, что ты написал выше о повторе.",
+    "Запиши в правила проекта:\n\n> То, что ты только что предложил про **Git Push**.",
+    "Запиши в правила проекта: то, что ты написал выше.",
+    "Запиши в правила проекта: то, что менеджер сказал в предыдущем сообщении.",
+    "Запиши в правила проекта:\n\n> То, что ты только что предложил.",
+    "То, что ты только что предложил, запиши в правила проекта",
+    "Запиши в правила проекта: сформулированное выше правило.",
+    "Запиши в правила проекта:\n\n```markdown\nПравило из сообщения выше.\n```",
+    "Запиши в правила проекта:\n\n```md\n**Правило** из сообщения выше.\n```",
+    "Запиши в правила проекта:\n\n    Правило из сообщения выше.",
+    "Save to project rules: the rule you just proposed.",
+    "Save to project rules: what you just proposed.",
+    "Save to project rules: what you just proposed about Git Push.",
+    "Save to project rules: what you just proposed about Git push permissions.",
+    "Save to project rules: what you proposed about the policy that requires review.",
+    "Save to project rules: what you proposed about branches that require review and allow signing.",
+    "Save to project rules: what you proposed about Git Push, especially release branches.",
+    "Save to project rules: what you proposed about Git Push (especially for release branches).",
+    "Save to project rules: what you proposed about Git Push (where it becomes mandatory (for release/* branches)).",
+    "Save to project rules: what you proposed about how Git Push applies to release branches.",
+    "Save to project rules: what you proposed about how Git Push applies to release/v1.2 branches.",
+    "Save to project rules: what you proposed about how Git Push applies to release/* branches.",
+    "Save to project rules: what you proposed about how Git Push applies to `release/v1.*` branches.",
+    "Save to project rules: what you proposed about whether Git Push is now our default policy.",
+    "Save to project rules: what you proposed about when to push.",
+    "Save to project rules: what you proposed about whether Git Push is now mandatory.",
+    "Save to project rules:\n\n> What you proposed about **how Git Push applies** to release branches.",
+    "Save to project rules:\n\n> What you proposed about **Git Push**, particularly branches that require review.",
+    "Save to project rules: what you proposed about the policy which replaces manual checks.",
+    "Save to project rules: what you wrote above regarding release branch signing procedures.",
+    "Save to project rules: what you just proposed about retries.",
+    "Save to project rules: What you proposed about branch protection.",
+    "Save to project rules: What you wrote above regarding release checks.",
+    "Формулировка, которую вы указали в последнем сообщении, добавь в правила проекта",
+    "Текст из моего ответа ниже, добавь в правила проекта",
+    "Сохрани в правила проекта: «формулировка из сообщения № 2».",
+    "Текст из моего последнего ответа, добавь в правила проекта",
+    "Сохрани в правила проекта: **формулировка из прошлого комментария**.",
+    "Сохрани в правила проекта: как в предыдущем сообщении.",
+    "Сохрани в правила проекта: правило из вложения.",
+    "Add to project rules: this rule.",
+    "Add to project rules: the rule from the previous message.",
+    "Save to project rules: the rule from the message above.",
+    "Save to project rules:\n\nThe rule you suggested above.",
+    "Запиши в правила проекта:\n\n- Правило из сообщения выше.\n- Правило из предыдущего сообщения.",
+    "Save to project rules:\n\n1. The rule from the previous message.\n2. What you proposed about Git Push (especially for release branches).",
+    "Save to project rules:\n\n> The rule from the previous message.\n>\n> The rule you suggested above.",
+    "The rule from message #2, save to project rules",
+    "The wording from your last reply, save to project rules",
+    "The same rule, save to project rules",
+    "Какие тесты запускать?, запиши в правила проекта",
+    "Запускай тесты, не записывай в правила проекта",
+    "Запускай тесты, запиши в правила проекта StellarDown",
+    "«Запускай тесты, запиши в правила проекта»",
+    "> Запускай тесты, запиши в правила проекта",
+    "Сохрани в правила проекта: ***",
+    "Run tests, save to project rules?",
+  ];
+  for (const message of messages) {
+    assert.equal(projectRuleBlockFromMessage(message), undefined, message);
+  }
+});
+
+test("a complete rule can refer to previous review or suggestions", () => {
+  const rules = [
+    "Что изменилось с прошлого ревью, фиксируй в отчёте.",
+    "Если менеджер предложил изменить правила, запроси согласование.",
+    "То, что менеджер сказал в предыдущем сообщении, процитируй в отчёте.",
+    "То, что ты предложил про Git Push, проверь в отдельном профиле.",
+    "То, что ты предложил по Git Push, проверь на тестовой ветке.",
+  ];
+  for (const rule of rules) {
+    assert.equal(projectRuleBlockFromMessage("Запиши в правила проекта: " + rule), rule);
+  }
+  const englishRules = [
+    "What you just proposed must be approved before implementation.",
+    "What you proposed about Git Push must pass the review before release.",
+    "What you proposed about Git push permissions must pass review first.",
+    "What you proposed about Git push permissions governs release branches.",
+    "what you proposed about Git signing replaces the current policy.",
+    "What you proposed about branches that require review supersedes the current policy.",
+    "What you proposed about branches that require review and allow signing must pass review first.",
+    "What you proposed about Git Push, especially release branches, must pass review first.",
+    "What you proposed about Git Push is now mandatory.",
+    "What you proposed about Git Push becomes mandatory on Monday.",
+    "What you proposed about Git Push (especially for release/* branches) becomes mandatory on Monday.",
+    "What you proposed about whether Git Push becomes mandatory on Monday must pass review first.",
+    "What you proposed about Git Push is now our default policy.",
+    "What you proposed about how Git Push applies to release/* branches is now our default policy.",
+    "What you proposed about how Git Push applies to release branches is now mandatory.",
+    "What you proposed about how Git Push applies to release/v1.2 branches must pass review first.",
+    "What you proposed about when to push must pass review first.",
+    "What you proposed about how to sign releases must pass review first.",
+    "What you proposed about branch signing is required before release.",
+    "What you proposed about Git signing replaces the policy that requires manual checks.",
+    "What you proposed about that policy replaces manual checks.",
+    "What you proposed about Git Push applies only to drafts.",
+    "What you proposed about Git Push takes effect immediately.",
+    "What you proposed about Git Push supersedes the old procedure.",
+    "What you proposed about Git Push governs release branches.",
+    "What you proposed about branch protection takes effect immediately.",
+    "What you wrote above regarding release checks supersedes the old procedure.",
+  ];
+  for (const rule of englishRules) {
+    assert.equal(projectRuleBlockFromMessage("Save to project rules: " + rule), rule);
+  }
 });
 
 test("chat append publishes one Markdown block and remembers the request across settings saves", t => {
