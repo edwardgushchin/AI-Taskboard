@@ -50,6 +50,7 @@ export interface RuntimeEntry {
     exhausted?: true;
     manual?: true;
     reportBinding?: string;
+    invalidReports?: true;
     pauseRevision?: number;
     providerAttempts?: number;
     reconcile?: true;
