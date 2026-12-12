@@ -6,6 +6,8 @@ import { legacyWorklogPath, migrateWorklog, readProjectWorklog } from "./worklog
 import type { WorklogMigrationIssue } from "./worklog-migration.ts";
 import { boardFindings } from "./findings.ts";
 import { maintainBoard, removeLegacyAttachments } from "./maintenance.ts";
+import { runSubmissionIndexWorker, submissionIndexCommand } from "./submission-index.ts";
+import { runSubmissionJobWatcher, submissionJobCommand } from "./submission-index-job.ts";
 import { reconcileTaskArtifacts } from "./artifact-lifecycle.ts";
 import { maintenanceQueue, claimMaintenance, releaseMaintenance, maintenanceFailure } from "./maintenance-state.ts";
 import { guardManual, manualAction, isManual } from "./manual-board.ts";
@@ -22,7 +24,7 @@ import {
 } from "./archive.ts";
 import { agentProviders, boardAgentRoles, boardReviewMode, taskAgentSettings, taskReviewMode, taskReviewModeVersion, hexTagColor, hasDraftConfirmation, invalidateDraftDiscussion, member, number, object, reasoningEffortPattern, record, registerTags, registerTaskTags, requireRevision, requireState, reviewModes, scheduleTimePattern, strings, tagKey, taskIdPattern, TaskboardError, text, usesIndependentReviewer, validAgentLimitOverrides } from "./model.ts";
 import { activeManagerGoal } from "./manager-goal.ts";
-import type { GitHubMilestone, Task } from "./model.ts";
+import type { BoardSettings, GitHubMilestone, Task } from "./model.ts";
 import { codexThreadPattern } from "./model.ts";
 import { draftReplayInputUnavailable, draftReplayUnavailable, exists, initializeBoard, locateBoard, onBoard, readBoardSettings, sha256, withMilestoneLinksLock, withTaskStartLock } from "./storage.ts";
 import { inheritedLimits, recordPendingLimits, recordSettings } from "./settings-notices.ts";
@@ -31,7 +33,7 @@ import type { BoardLocation, BoardStore } from "./storage.ts";
 import { discoverRepository, invokeGit, resolveCommit, scheduleGitMaintenance, useWatchGitInvoker, type GitResult } from "./git.ts";
 import { boardGitInfo, changeRepository, createGitHubMilestone, deleteGitHubMilestone, githubMilestones, githubRepository, inspectRepository, manageRepositoryBranches, publishRepository, pushRepositoryBranch, readGitHub, repositoryRefs, setGitHubMilestoneDueDate, updateGitHubMilestone } from "./repository.ts";
 import { previewSubmission, previewTask, submitTask } from "./submission.ts";
-import { boardActor, changeTask, createTask, managerTagReviewId, recordRunLog } from "./tasks.ts";
+import { boardActor, changeTask, createTask, managerTagReviewId, recordRunLog, requireTaskApproval } from "./tasks.ts";
 import { recordTokenUsage, recordTokenUsageInput, taskMetrics } from "./token-usage.ts";
 import type { ReviewDecisionTiming } from "./token-usage.ts";
 import { projectUsage } from "./project-usage.ts";
@@ -45,7 +47,7 @@ import { taskActivity } from "./task-activity.ts";
 import packageInfo from "../../package.json" with { type: "json" };
 import { grantTaskTool, requestTaskTool } from "./task-tools.ts";
 import { recoverTestData } from "./test-recovery.ts";
-import { expertContext, expertSkill, listExperts, migrateExperts, readExpert, saveExpert } from "./experts.ts";
+import { assignedExpertSkills, expertContext, expertSkill, expertSkillReadEvent, listExperts, migrateExperts, readExpert, saveExpert } from "./experts.ts";
 import { claimTeamMailNotification, createExpertPlan, expertStagesStatus, planNewTask, reassessExpertPlan, requireApprovalPlan, requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, requireIndependentReviewResults, requireReviewSkillActions, reviewDecisionSequence, sendTeamMessage, submissionReviewSkillActionIssue, taskExpertPhase, teamInbox, updateExpertStage } from "./expert-team.ts";
 import { syncTaskStatusNotices } from "../desktop/manager-history.ts";
 import { reconcileSettingsDefaults, syncSettingsNotices } from "../desktop/settings-notices.ts";
@@ -132,7 +134,26 @@ function isMergeRepair(task: Task) {
     task.history.findLast(event => event.action === "resolve-conflicts" || event.to === "review" || event.to === "draft")?.action === "resolve-conflicts");
 }
 
-function compactTask(task: Task) {
+function requireDraftApprovalPlan(task: Task, settings: BoardSettings) {
+  if (taskMessages(task, "manager").some(message => message.draftDependencyPending)) {
+    throw new TaskboardError("PENDING_OPERATION", "Finish saving the draft dependency before approval.");
+  }
+  requireApprovalPlan(task, settings);
+}
+
+function managerCanApproveDraft(task: Task, settings: BoardSettings) {
+  if (task.status !== "draft" || task.schedule || !hasDraftConfirmation(task)) return;
+  try {
+    requireDraftApprovalPlan(task, settings);
+    requireTaskApproval(task, "manager");
+    return true as const;
+  } catch (error) {
+    if (!(error instanceof TaskboardError)) throw error;
+    return undefined;
+  }
+}
+
+function compactTask(task: Task, settings: BoardSettings) {
   let draftDiscussion = task.status === "draft" ? task.draftDiscussion : undefined;
   if (draftDiscussion?.phase === "recovering" && !draftDiscussion.legacyTurn && recoveringLegacyDraftTurn(task)) {
     draftDiscussion = { ...draftDiscussion, legacyTurn: true, reason: "unconfirmed" };
@@ -149,6 +170,8 @@ function compactTask(task: Task) {
     codexArchiveRetry: task.codexArchiveRetry, codexArchiveReconciled: task.codexArchiveReconciled,
     dependencies, milestone, dueDate: task.dueDate, workingDirectory, schedule, origin, launchRequested, discussionReturn: task.discussionReturn,
     awaitingAnswer: task.awaitingAnswer, draftConfirmed: task.draftConfirmed, reviewReturn: task.reviewReturn,
+    draftBriefRevision: task.draftBriefRevision,
+    managerCanApproveDraft: managerCanApproveDraft(task, settings),
     questionAudience: taskQuestionAudience(task),
     ...(ownerNoticeHistory.length ? { ownerNoticeHistory } : {}),
     draftDiscussion, historyLength: task.history.length,
@@ -222,6 +245,7 @@ function reviewWithSettings(store: BoardStore, task: Task, review: ReturnType<ty
 type CachedCard = {
   file: Pick<Stats, "mtimeMs" | "ctimeMs" | "ino" | "size">;
   task: CompactTask;
+  approvalMode: string;
   usageVersion?: string;
   review?: Parameters<typeof reviewSubmissionIsCurrent>[1] & { legacyMultipleSubmissions: boolean };
   approval?: NonNullable<Task["history"][number]["reviewApproval"]>;
@@ -240,9 +264,11 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
   if (compact) {
     for (const id of cache.keys()) if (!Object.hasOwn(store.index.tasks, id)) cache.delete(id);
     const cards: CachedCard[] = [];
+    const approvalMode = String(isManual(header.settings)) + ":" + boardReviewMode(header.settings);
     for (const [id, { mtimeMs, ctimeMs, ino, size }, readCard] of store.indexedCards()) {
       const saved = cache.get(id);
-      if (saved && saved.file.mtimeMs === mtimeMs && saved.file.ctimeMs === ctimeMs &&
+      if (saved && (saved.task.status !== "draft" || saved.approvalMode === approvalMode) &&
+          saved.file.mtimeMs === mtimeMs && saved.file.ctimeMs === ctimeMs &&
           saved.file.ino === ino && saved.file.size === size) {
         cards.push(saved);
         continue;
@@ -257,7 +283,8 @@ function snapshotBoard(store: BoardStore, compact = false, cache = new Map<strin
       } : undefined;
       const card: CachedCard = {
         file: { mtimeMs, ctimeMs, ino, size },
-        task: compactTask(task),
+        task: compactTask(task, header.settings),
+        approvalMode,
         usageVersion,
         review,
         approval: currentReviewApproval(task)?.reviewApproval,
@@ -782,18 +809,29 @@ function run(
   if (command === "expert-get") return readExpert(store, text(input.expertId, "expert ID", true), false);
   if (command === "expert-save") return saveExpert(store, input);
   if (command === "expert-context") return expertContext(store, strings(input.ids, "expert IDs"));
-  if (command === "expert-skill") {
+  if (command === "expert-skill" || command === "expert-skills") {
     const task = id ? store.card(id) : undefined;
+    const actor = input.actor === "reviewer" ? "reviewer" : "agent";
     if (task) {
       if (input.actor !== "agent" && input.actor !== "reviewer")
         throw new TaskboardError("INVALID_INPUT", "Only the current executor or reviewer may log a task skill.");
-      requireState(task, [input.actor === "reviewer" || task.acceptanceRepair?.phase === "running" ? "review" : "in_progress"]);
+      requireState(task, [actor === "reviewer" || task.acceptanceRepair?.phase === "running" ? "review" : "in_progress"]);
     }
-    const skill = expertSkill(store, text(input.expertId, "expert ID", true), text(input.skillId, "skill ID", true));
-    if (task) store.save({ ...task, history: [...task.history, {
-      at: new Date().toISOString(), action: "expert-skill", actor: input.actor === "reviewer" ? "reviewer" : "agent",
-      expertSkill: { expertId: skill.expertId, skillId: skill.skillId, name: skill.name, source: input.source === "plan" ? "plan" : "tool" },
-    }] });
+    const expertId = text(input.expertId, "expert ID", true);
+    if (command === "expert-skills") {
+      const skillIds = strings(input.skillIds, "skill IDs");
+      const skills = assignedExpertSkills(store, readExpert(store, expertId), skillIds);
+      if (task && skills.length) {
+        const events = skills.map(skill => expertSkillReadEvent(skill, actor, "plan"));
+        store.save({ ...task, history: [...task.history, ...events] });
+      }
+      return skills;
+    }
+    const skill = expertSkill(store, expertId, text(input.skillId, "skill ID", true));
+    if (task) {
+      const event = expertSkillReadEvent(skill, actor, input.source === "plan" ? "plan" : "tool");
+      store.save({ ...task, history: [...task.history, event] });
+    }
     return skill;
   }
   if (command === "expert-plan") return createExpertPlan(store, text(id, "parent task ID", true), input);
@@ -1472,10 +1510,7 @@ function run(
     requireExpertResults(task, "work");
   }
   if (command === "approve" && task.status === "draft") {
-    if (taskMessages(task, "manager").some(message => message.draftDependencyPending)) {
-      throw new TaskboardError("PENDING_OPERATION", "Finish saving the draft dependency before approval.");
-    }
-    requireApprovalPlan(task, store.index.settings);
+    requireDraftApprovalPlan(task, store.index.settings);
   }
   let updated = changeTask(task, command, discussionReturn ? { ...input, actor: "agent" } : input);
   if (command === "block" && input.providerDiscovery !== undefined) {
@@ -1770,6 +1805,14 @@ async function main() {
       return;
     }
     const input = readInput(values.stdin, values["input-file"]);
+    if (command === submissionJobCommand && values.project !== undefined && id === undefined) {
+      process.exitCode = runSubmissionJobWatcher(values.project);
+      return;
+    }
+    if (command === submissionIndexCommand && values.project !== undefined && id === undefined && values.stdin) {
+      send({ ok: true, data: await runSubmissionIndexWorker(values.project, input) });
+      return;
+    }
     if (["server", "server-import", "server-import-chat", "server-run", "server-drain"].includes(command)) {
       if (!id || (command === "server-import" && Object.keys(input).length)) {
         throw new TaskboardError("INVALID_INPUT", "Provide the server route or destination board ID.");
@@ -1910,7 +1953,17 @@ async function main() {
             });
           });
         } else if (command === "maintain") {
-          data = input.attachmentsOnly === true ? onBoard(location, store => { removeLegacyAttachments(store); return { attachmentsRemoved: true }; }) : { cleaned: maintainBoard(location) };
+          if (Object.hasOwn(input, "legacySubmissionIndex")) {
+            throw new TaskboardError("INVALID_INPUT", "Legacy index cleanup requires a trusted record of the index and its writers.");
+          }
+          if (input.attachmentsOnly === true) {
+            data = onBoard(location, store => {
+              removeLegacyAttachments(store);
+              return { attachmentsRemoved: true };
+            });
+          } else {
+            data = { cleaned: maintainBoard(location) };
+          }
         } else if (command === "start") {
           if (!id) throw new TaskboardError("INVALID_INPUT", "Supply a task ID.");
           data = startTask(location, id, input, values.compact === true);

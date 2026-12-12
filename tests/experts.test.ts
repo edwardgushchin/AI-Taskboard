@@ -10,7 +10,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { BoardStore, initializeBoard, onBoard, readJson, writeJson } from "../src/cli/storage.ts";
+import { BoardStore, initializeBoard, onBoard, readJson, withLock, writeJson } from "../src/cli/storage.ts";
 import { expertAssets, expertContext, expertSkill, listExperts, readExpert, saveExpert } from "../src/cli/experts.ts";
 import { createTask } from "../src/cli/tasks.ts";
 import { createExpertPlan, expertStagesStatus, reviewDecisionSequence, reviewSkillActionIssue, sendTeamMessage, skillProofScope, teamInbox, updateExpertStage } from "../src/cli/expert-team.ts";
@@ -24,7 +24,10 @@ import { readStageRunHistory } from "../src/desktop/stage-run-history.ts";
 import type { RunActivity, Task } from "../src/cli/model.ts";
 
 function fixture(t: TestContext) {
-  const parent = realpathSync(tmpdir()); const root = mkdtempSync(join(parent, "taskboard-experts-"));
+  const parent = realpathSync(tmpdir());
+  // A board without a repository must not discover Git metadata above the fixture directory.
+  process.env.GIT_CEILING_DIRECTORIES ??= parent;
+  const root = mkdtempSync(join(parent, "taskboard-experts-"));
   t.after(() => { assert.equal(dirname(realpathSync(root)), parent); rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); assert.equal(existsSync(root), false); });
   const location = { root, directory: join(root, ".tasks"), repository: null };
   initializeBoard(location, () => undefined);
@@ -33,6 +36,86 @@ function fixture(t: TestContext) {
 const brief = (key: string, expertId = "business-analyst", dependsOn: string[] = []) => ({ key, expertId, title: key,
   description: "A concrete stage", inputs: ["Project brief"], outputs: [key + ".md"], criteria: ["Verified result"], dependsOn });
 const builtinIds = readJson(join(expertAssets(), "catalog.json")) as string[];
+
+test("assigned skill batches are complete before a lead or stage can start", { timeout: 180_000 }, async t => {
+  const f = fixture(t);
+  const { expert, task, instructions } = f.run(store => {
+    const expert = saveExpert(store, {
+      id: "batch-fixture", name: "Batch fixture", group: "Test", prompt: "Test skill loading", enabled: true,
+      skills: [
+        { id: "workflow", name: "Workflow", content: "# Workflow\n\nReview the input." },
+        { id: "first", name: "First", content: "# First\n\nCheck the output." },
+        { id: "second", name: "Second", content: "# Second\n\nRecord the result." },
+      ],
+    });
+    const skills = ["second", "missing", "first"];
+    const plan = {
+      lead: expert.id,
+      reason: "Verify the complete skill set before work.",
+      skills,
+      stages: [{ ...brief("verify", expert.id), skills }],
+    };
+    const task = store.create({
+      ...createTask(store.allocateId(), { title: "Check batch loading" }),
+      status: "in_progress",
+      expertTeam: { work: plan },
+    });
+    const instructions = JSON.parse(JSON.stringify(["workflow", "second", "first"].map(id =>
+      expertSkill(store, expert.id, id)))) as ReturnType<typeof expertSkill>[];
+    return { expert, task, instructions };
+  });
+  const reporter = phaseStageReporter(f.root, "work", task.id);
+  t.after(() => reporter.close());
+  const stage = { key: "verify", revision: task.revision, state: "running" };
+  const missing = /batch-fixture\/missing: Skill is not part of this expert/;
+  const readCard = () => f.run(store => store.card(task.id));
+
+  await assert.rejects(leadSkillInstructions(f.root, task.id, expert, task.expertTeam?.work, "agent"), missing);
+  const denied = await reporter.report(stage);
+  assert.ok(!denied.ok);
+  assert.equal(denied.error.code, "SKILL_NOT_FOUND");
+  assert.match(denied.error.message, missing);
+  assert.deepEqual(readCard().history, task.history);
+
+  const skills = ["second", "workflow", "second", "first"];
+  const plan = { ...task.expertTeam!.work!, skills, stages: [{ ...brief("verify", expert.id), skills }] };
+  f.run(store => store.save({ ...store.card(task.id), expertTeam: { work: plan } }));
+  await withLock(f.location.directory, () =>
+    assert.rejects(leadSkillInstructions(f.root, task.id, expert, plan, "agent"), { code: "BOARD_BUSY" }));
+  assert.deepEqual(readCard().history, task.history);
+
+  const lead = await leadSkillInstructions(f.root, task.id, expert, plan, "agent");
+  assert.deepEqual(lead, instructions.map(skill =>
+    "Loaded board skill " + skill.skillId + " (" + skill.directory + ")\n" + skill.content));
+  const started = await reporter.report(stage);
+  assert.ok(started.ok);
+  assert.deepEqual(started.data.assignedSkills, instructions);
+  assert.equal(readCard().history.filter(event => event.expertStageStart).length, 1);
+
+  const single = await callCli(f.root, ["expert-skill", task.id], {
+    expertId: expert.id, skillId: "first", actor: "agent",
+  });
+  assert.deepEqual(single, { ok: true, data: instructions[2] });
+  const reads = readCard().history.filter(event => event.expertSkill);
+  assert.deepEqual(reads.map(event => event.expertSkill!.skillId), ["workflow", "second", "first", "workflow", "second", "first", "first"]);
+  assert.ok(reads.every(event => event.actor === "agent" && event.expertSkill!.expertId === expert.id));
+  assert.deepEqual(reads.map(event => event.expertSkill!.source), ["plan", "plan", "plan", "plan", "plan", "plan", "tool"]);
+  const emptyExpert = { ...expert, skills: [] };
+  assert.deepEqual(await leadSkillInstructions(f.root, task.id, emptyExpert, undefined, "agent"), []);
+
+  const submitted = f.run(store => store.create({
+    ...createTask(store.allocateId(), { title: "Check manager stage loading", workingDirectory: f.root }),
+    status: "review",
+    reviewModeOverride: { mode: "manager", version: 1 },
+    result: { summary: "Checked", checks: [], limitations: [], noChanges: { head: null } },
+    expertTeam: { review: plan },
+  }));
+  const manager = phaseStageReporter(f.root, "review");
+  t.after(() => manager.close());
+  const reviewed = await manager.report({ ...stage, id: submitted.id, revision: submitted.revision, targetHead: null });
+  assert.ok(reviewed.ok, JSON.stringify(reviewed));
+  assert.deepEqual(reviewed.data.assignedSkills, instructions);
+});
 
 test("routed command evidence follows the bound stage attempt", async t => {
   const f = fixture(t);
@@ -819,7 +902,7 @@ test("legacy unchecked workflow is persisted as implicit context before manual a
     const instructions = await leadSkillInstructions(f.root, task.id, f.run(store => readExpert(store, work.lead)), task.expertTeam?.work, "agent");
     assert.match(instructions[0], /Loaded board skill workflow/);
     const stage = await phaseStageReporter(f.root, "work", task.id).report({ revision: task.revision, state: "running", key: "verify" });
-    assert.ok(stage.ok && "assignedSkills" in stage.data && stage.data.assignedSkills.length === 1);
+    assert.ok(stage.ok && stage.data.assignedSkills?.length === 1);
   }
 });
 

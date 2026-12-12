@@ -6,8 +6,8 @@ import { skillEvidence } from "./skill-evidence.ts";
 import { runActivity } from "./run-activity.ts";
 import { stageRunJournal } from "./stage-run-history.ts";
 import type { AgentControl, RpcMessage } from "./codex-rpc.ts";
-import type { claimTeamMailNotification } from "../cli/expert-team.ts";
-import type { Expert } from "../cli/experts.ts";
+import type { claimTeamMailNotification, updateExpertStage } from "../cli/expert-team.ts";
+import type { Expert, expertSkill } from "../cli/experts.ts";
 import { codexThreadPattern, taskIdPattern, TaskboardError } from "../cli/model.ts";
 import type { ExpertPhase, RunActivity } from "../cli/model.ts";
 
@@ -142,24 +142,16 @@ export function watchTeamMail(project: string, taskId: string, control: AgentCon
 
 export async function leadSkillInstructions(project: string, taskId: string, expert: Expert, plan: ExpertPhase | undefined,
   actor: "agent" | "reviewer") {
-  const loaded = [];
-  for (const skillId of assignedSkillIds(expert, plan?.skills)) {
-    const skill = await callCli<{ content: string; directory: string }>(project, ["expert-skill", taskId],
-      { expertId: expert.id, skillId, actor, source: "plan" }, { retryBusy: false });
-    if (!skill.ok) {
-      throw new TaskboardError(skill.error.code, "Could not load " + expert.id + "/" + skillId + ": " + skill.error.message, skill.error.details);
-    }
-    loaded.push("Loaded board skill " + skillId + " (" + skill.data.directory + ")\n" + skill.data.content);
+  const skillIds = plan?.skills ?? [];
+  if (!skillIds.length && !expert.skills.some(skill => skill.id === "workflow")) return [];
+  const reply = await callCli<ReturnType<typeof expertSkill>[]>(project, ["expert-skills", taskId],
+    { expertId: expert.id, skillIds, actor }, { retryBusy: false });
+  if (!reply.ok) {
+    throw new TaskboardError(reply.error.code, reply.error.message, reply.error.details);
   }
-  return loaded;
+  return reply.data.map(skill => "Loaded board skill " + skill.skillId + " (" + skill.directory + ")\n" + skill.content);
 }
 
-function assignedSkillIds(expert: Expert, skills: string[] = []) {
-  const selected = new Set<string>();
-  if (expert.skills.some(skill => skill.id === "workflow")) selected.add("workflow");
-  for (const skill of skills) selected.add(skill);
-  return selected;
-}
 export const expertInstructions = "Board experts are internal instruction packages, never Codex/Claude plugins. Apply these instructions when the corresponding expert/team tools are provided. " +
   "Before working or reviewing as an assigned expert, match the main action in the brief to the skills in the supplied expert package. Choose the most specific match for the requested result, such as writing new copy or editing a supplied draft. Load another skill only when it is needed for a distinct part of the brief. For each selected skill whose instructions you have not received, call expert_skill with that expert's ID and the exact skill ID before doing the work. Follow the returned procedure. " +
   "The plan defines the actions that count toward phase completion. Consult additional relevant procedures when needed, including on older plans, and tell the manager if an assigned action no longer fits. If no specialized procedure applies, use the general workflow. " +
@@ -441,7 +433,7 @@ export function phaseStageReporter(project: string, phase: "work" | "review", id
         const proof = await evidence.verify(input, input.key, agentId);
         if (!proof.ok) return proof;
       }
-      const updated = await callCli<{ skills?: string[]; expertId: string; package: Expert; run?: { agentId?: string } }>(project, ["expert-stage", taskId], { ...input, agentId, sessionId, threadId,
+      const updated = await callCli<ReturnType<typeof updateExpertStage>>(project, ["expert-stage", taskId], { ...input, agentId, sessionId, threadId,
         actor: phase === "work" ? "agent" : id ? "reviewer" : "manager", phase,
         targetHead: id ? targetHead : input.targetHead });
       if (!updated.ok || closed) return updated;
@@ -466,17 +458,7 @@ export function phaseStageReporter(project: string, phase: "work" | "review", id
         open.delete(key);
         journals.get(taskId)?.flush();
       }
-      if (input.state !== "running") return updated;
-      const skills = assignedSkillIds(updated.data.package, updated.data.skills);
-      if (!skills.size) return updated;
-      const assignedSkills = [];
-      for (const skillId of skills) {
-        const skill = await callCli(project, ["expert-skill", ...(id ? [id] : [])],
-          { expertId: updated.data.expertId, skillId, actor: phase === "work" ? "agent" : id ? "reviewer" : "manager", source: "plan" });
-        if (!skill.ok) return skill;
-        assignedSkills.push(skill.data);
-      }
-      return { ...updated, data: { ...updated.data, assignedSkills } };
+      return updated;
     },
   };
 }
