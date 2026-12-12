@@ -28,7 +28,7 @@ import { beginTurnRecovery, bindRecoveredExecutorTurn, exhaustExecutorRoutingRet
   queueExecutorRoutingRetry, queueExecutorWriterRetry,
   queueMissingExecutorContinuations, queueWriteProbeRetry, queuedTurnNotDispatched, recordReviewReturnFailure, recordWriteProbeRetryFailure,
   recordTurnRecoveryFailure, registerRuntime, rememberExecutor, rememberExecutorTurn, runtimeEntries, runtimeLocation, runtimeTransaction,
-  legacyRecoveryPlanRefusal, settleCrashedExecutorTurn, taskWriterId, turnRecoveryDue, turnRecoveryExhausted,
+  legacyRecoveryPlanRefusal, settleCrashedExecutorTurn, taskWriterId, turnRecoveryDue, turnRecoveryExhausted, waitingForWriter,
   waitForRecoveryPlan } from "./board-runtime.ts";
 import type { ExecutorFollowUp, ExecutorRequeueReason, RuntimeEntry } from "./board-runtime.ts";
 import { queuedRequestMissing, type RolloutEvidence, type TurnReference } from "./codex-queued-turn.ts";
@@ -8512,7 +8512,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
   let recoveringThreadId: string | undefined;
   let confirmPreviousTurn = false;
   let unsentThreadId: string | undefined;
-  let terminalRestart: { task: LaunchState; reference: TurnReference; resumeAfterPlan: boolean } | undefined;
+  let terminalRestart: { task: LaunchState; reference: TurnReference; requireFreshTurn: boolean } | undefined;
   let automaticContinuation: true | undefined;
   let restart: import("./board-runtime.ts").RuntimeEntry["restart"];
   let earlyLaunch = false;
@@ -8807,7 +8807,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
       }
       if (confirmPreviousTurn && !(kimiLaunch || kimiSessionPattern.test(pending.turnRequest?.threadId ?? ""))) {
         let reference = pending.turnRequest;
-        const resumeAfterPlan = Boolean(pending.recoveryPlan || legacyRecoveryPlanRefusal(pending));
+        const requireFreshTurn = Boolean(pending.recoveryPlan || legacyRecoveryPlanRefusal(pending) || waitingForWriter(pending));
         if (!beginTurnRecovery(project, releaseSlot.id, task, reference, Boolean(manual))) {
           return cliFailure("CHAT_BUSY", "The queued turn is no longer due for confirmation.");
         }
@@ -8820,7 +8820,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         }
         const verdict = providerChanged ? undefined : await releaseSlot.run(() => readExecutorRecovery(app.getPath("userData"), project, reference ?? { threadId },
           signal, rollout => { checkpoint.rollout = rollout; },
-          Boolean((reference || automaticContinuation) && !resumeAfterPlan && !returnTask &&
+          Boolean((reference || automaticContinuation) && !requireFreshTurn && !returnTask &&
             restart?.threadId === threadId && !writeProbeRetry && routingRetryAt === undefined),
           Boolean(returnTask), reference && !reference.turnId ? turnId => {
             signal.throwIfAborted();
@@ -8848,7 +8848,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
           return current;
         }
         if (verdict === "terminal" && restart && !returnTask) {
-          terminalRestart = { task, reference, resumeAfterPlan };
+          terminalRestart = { task, reference, requireFreshTurn };
         }
       }
     }
@@ -8974,10 +8974,10 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     const waitForReturnedChat = Boolean(returnTask && !confirmPreviousTurn);
     const task = { ...started.data.task, execution: execution ?? started.data.task.execution, universalHistory: providerHistory,
       fullAccess: writeProbeRetry?.fullAccess ?? fullAccess,
-      requireIdleSavedChat: unsentThreadId || terminalRestart?.resumeAfterPlan || continuation.afterMalformedMessage || automaticContinuation ||
+      requireIdleSavedChat: unsentThreadId || terminalRestart?.requireFreshTurn || continuation.afterMalformedMessage || automaticContinuation ||
         (waitForReturnedChat && writerRetryAt !== undefined) ? "confirmed" as const : retrySavedChat || waitForReturnedChat,
       confirmLatestTurn: !unsentThreadId && writerRetryAt !== undefined && !waitForReturnedChat,
-      confirmQueuedTurn: terminalRestart?.resumeAfterPlan ? terminalRestart.reference : undefined,
+      confirmQueuedTurn: terminalRestart?.requireFreshTurn ? terminalRestart.reference : undefined,
       ...(providerChanged ? { codexThreadId: undefined } : {}),
       ...(threadChoice ? { codexThreadId: undefined } : earlyThreadId ? { codexThreadId: earlyThreadId } : {}) };
     if (unsentThreadId && task.codexThreadId !== unsentThreadId) {
@@ -9056,7 +9056,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         prepareQueuedTurn(project, linked, startedThreadId);
         return;
       }
-      if (terminalRestart?.resumeAfterPlan) {
+      if (terminalRestart?.requireFreshTurn) {
         // The writer has checked the saved turn and all newer turns. Only this slot can replace the checkpoint.
         if (!settleCrashedExecutorTurn(project, releaseSlot.id, terminalRestart.task, terminalRestart.reference)) {
           throw Object.assign(new Error("The queued turn changed during confirmation."), { code: "INVALID_TRANSITION" });
