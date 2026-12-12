@@ -176,13 +176,26 @@ function reserveWait(text: string) {
   const waiting = /(?<!\p{L})(?:жд[её]м|жду|ожида[её]м|ожидаю|ожидани|дождаться|зависит от|заблокирован|waiting (?:for|on)|blocked by|awaiting)/giu;
   const dependency = /T-\d+|#\d+|\bCI\b|владельц|пользовател|ревью|проверки|сборки|owner|review|approval|build/iu;
   const negated = /(?:^|\s)(?:не|not|no longer)\s+$/iu;
-  return text.split(/[.!?;\n]/u).some(sentence => {
-    if (/^(?:ожидание|waiting for):\s*\S/iu.test(sentence.trim())) return true;
-    if (!dependency.test(sentence)) return false;
-    for (const match of sentence.matchAll(waiting)) {
-      if (!negated.test(sentence.slice(0, match.index))) return true;
+  const prefix = /^(?:ожидание|waiting for)\s*:\s*/iu;
+  const absent = /^(?:нет|никаких|отсутству(?:ет|ют)|не требуется|none|nothing|no|nil|n\/a|not applicable)(?![\p{L}\d])/iu;
+  return text.split(/[.!?;\n]|,\s*(?=но\s|but\s)/iu).some(sentence => {
+    const clause = sentence.trim();
+    const value = clause.replace(prefix, "");
+    const prefixed = value !== clause;
+    if (prefixed) {
+      const subject = value.replace(/^[^\p{L}\d]+/u, "");
+      if (!subject || absent.test(subject) || /(?:^|\s)(?:нет|отсутствует|отсутствуют)$/iu.test(subject)) {
+        return false;
+      }
     }
-    return false;
+    if (!prefixed && !dependency.test(value)) return false;
+    let hasPredicate = false;
+    for (const match of value.matchAll(waiting)) {
+      hasPredicate = true;
+      if (!negated.test(value.slice(0, match.index))) return true;
+    }
+    // A prefix can introduce a dependency directly, but cannot override a negated status.
+    return prefixed && !hasPredicate;
   });
 }
 

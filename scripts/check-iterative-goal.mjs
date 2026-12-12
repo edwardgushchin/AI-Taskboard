@@ -441,6 +441,8 @@ globalThis.fixtureControl = async (_profile, cwd, thread, action) => {
   return { objective, status: "paused" };
 };
 
+let nextReserveReport;
+
 async function prepareBusyReserve(context, session, action) {
   const previousTurns = count();
   const reasons = context.reasons.filter(reason => reason.kind === "reserve");
@@ -475,19 +477,18 @@ async function prepareBusyReserve(context, session, action) {
     return { interrupted: true };
   }
   if (previousTurns === 4) throw new Error("Fixture: provider start response lost");
-  const reports = {
-    9: "Ждём решения владельца по T-0183.",
-    10: "Проверил очередь. Не ждём ревью.",
-    13: "Ждём завершения CI для ветки main",
-    14: "T-0183 больше не заблокирована",
-    16: "T-0183 больше не заблокирована, но ждём CI.",
-  };
-  const text = reports[previousTurns];
+  let text = nextReserveReport;
+  nextReserveReport = undefined;
+  if (previousTurns === 9) {
+    text = "Ждём решения владельца по T-0183.";
+  } else if (previousTurns === 10) {
+    text = "Проверил очередь. Не ждём ревью.";
+  }
   if (text) {
     const report = await action("goal_report", { text });
     assert.equal(report.ok, true, JSON.stringify(report));
   }
-  if (previousTurns >= 9 && previousTurns <= 16) {
+  if (previousTurns >= 9 && previousTurns < 23) {
     return { text: "Ждём решения владельца по T-0183.", model: "QA fixture", goalStatus: "active" };
   }
   if (previousTurns === 7 || previousTurns === 8) {
@@ -947,23 +948,28 @@ async function runBusyReserve() {
   if (recoveryCase === "used") {
     await unchanged(13, "used retry survives another restart");
     log("Повторное открытие retry-used +0, всего 13.");
-    createReady("Проверка CI", { dependencies: [ids.ordinary] });
-    await settled(14, "CI dependency reported");
-    await unchanged(14, "CI blocks a retry");
-    assert.equal(readIteration().reserveTurn.waiting, true);
-    log("«Ждём завершения CI для ветки main» сохраняет ожидание. Повторов 0, всего 14.");
-
-    createReady("Блокировка снята", { dependencies: [ids.ordinary] });
-    await settled(16, "resolved dependency permits a retry");
-    await unchanged(16, "resolved dependency cannot loop");
-    assert.equal(readIteration().reserveAttempt, "retry-used");
-    log("«T-0183 больше не заблокирована» допускает один повтор, всего 16.");
-
-    createReady("Осталась одна зависимость", { dependencies: [ids.ordinary] });
-    await settled(17, "CI still pending after resolving the task");
-    await unchanged(17, "negation applies only to the resolved dependency");
-    assert.equal(readIteration().reserveTurn.waiting, true);
-    log("«T-0183 больше не заблокирована, но ждём CI» сохраняет ожидание. Повторов 0, всего 17.");
+    const reports = [
+      { text: "Ждём завершения CI для ветки main", waiting: true },
+      { text: "T-0183 больше не заблокирована", waiting: false },
+      { text: "T-0183 больше не заблокирована, но ждём CI.", waiting: true },
+      { text: "Ожидание: нет", waiting: false },
+      { text: "Waiting for: none", waiting: false },
+      { text: "Ожидание: решения владельца по T-0183", waiting: true },
+      { text: "Waiting for: CI on main", waiting: true },
+    ];
+    for (const { text, waiting } of reports) {
+      const before = count();
+      nextReserveReport = text;
+      createReady("Проверить отчёт «" + text + "»", { dependencies: [ids.ordinary] });
+      const expected = before + (waiting ? 1 : 2);
+      await settled(expected, text);
+      await unchanged(expected, text);
+      assert.equal(nextReserveReport, undefined);
+      const state = readIteration();
+      assert.equal(state.reserveAttempt, waiting ? "started" : "retry-used", text);
+      assert.equal(Boolean(state.reserveTurn.waiting), waiting, text);
+      log("«" + text + "» — повторов " + (count() - before - 1) + ", всего " + count() + ".");
+    }
     if (!keepArtifacts) return;
     const paths = [
       "docs/reference/board.md", "docs/explanation/architecture.md", "scripts/check-iterative-goal.mjs", "scripts/electron-check.mjs",
