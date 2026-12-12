@@ -5944,15 +5944,25 @@ test("orchestrator preserves selected attachments, restores blocked drafts, and 
   assert.equal(created.ok, true, JSON.stringify(created.error));
   assert.match(created.data.error, /Provider failed after creation/);
   const id = created.data.changes[0].id;
+  const attachments = (await f.cli(["show", id])).data.attachments;
+  assert.equal(attachments.length, 3);
   const blocked = await f.run("Пока заблокируй её", async (act, _prompt, _images, thread) => {
     assert.equal(thread, f.dialogueId);
     const draft = (await act("task_show", { id })).data;
     assert.equal(draft.attachments.length, 3);
-    assert.equal((await act("task_block", { id, revision: draft.revision, reason: "No layout", condition: "Get layout" })).data.status, "blocked");
+    const result = await act("task_block", {
+      id, revision: draft.revision, reason: "No layout", condition: "Get layout",
+    });
+    t.diagnostic(JSON.stringify(result));
+    assert.equal(result.ok, true, JSON.stringify(result.error));
+    assert.equal(result.data.status, "blocked");
     return { text: "Заблокирована." };
   });
+  assert.equal(blocked.ok, true, JSON.stringify(blocked.error));
+  assert.equal(blocked.data.changes[0].status, "blocked");
   const unblocked = await f.run(`Разблокируй ${id}.`, async act => {
     const result = await act("task_unblock", { id, revision: blocked.data.changes[0].revision, reason: "Layout is ready" });
+    t.diagnostic(JSON.stringify(result));
     assert.equal(result.ok, true, JSON.stringify(result.error));
     assert.equal(result.data.status, "draft");
     return { text: "Черновик разблокирован." };
@@ -5960,6 +5970,7 @@ test("orchestrator preserves selected attachments, restores blocked drafts, and 
   assert.equal(unblocked.ok, true, JSON.stringify(unblocked.error));
   assert.equal(unblocked.data.changes[0].status, "draft");
   const draft = (await f.cli(["show", id])).data;
+  assert.deepEqual(draft.attachments, attachments);
   assert.equal(draft.blocked, undefined);
   assert.equal(draft.git, undefined);
   assert.deepEqual(readdirSync(f.folder), ["project"]);
