@@ -4,15 +4,15 @@ import { createHash, randomUUID } from "node:crypto";
 import childProcess, { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 import { syncBuiltinESMExports } from "node:module";
 import { promisify } from "node:util";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { nextScheduledRun, record, taskAgentSettings } from "../src/cli/model.ts";
 import { locateBoard, onBoard, writeAtomic } from "../src/cli/storage.ts";
 import { writeBoardProjectRules } from "../src/cli/board-agents.ts";
@@ -45,13 +45,19 @@ function git(cwd: string, ...args: string[]): string {
   return result.stdout.trim();
 }
 
-function fixture(t: TestContext, repository = false): string {
+function fixture(t: TestContext, repository = false, waitForWindowsHandles = false): string {
   const parent = realpathSync(tmpdir());
   const root = mkdtempSync(join(parent, "ai-taskboard-test-"));
-  t.after(() => {
+  t.after(async () => {
     if (!existsSync(root)) return;
     assert.equal(dirname(realpathSync(root)), parent);
-    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    if (waitForWindowsHandles) {
+      // Watch aborts asynchronous Git requests on shutdown. Windows can keep
+      // their directory handles briefly after the watch process has exited.
+      await fs.promises.rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+    } else {
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
   });
   if (repository) {
     git(root, "init", "-b", "main");
@@ -4223,6 +4229,7 @@ test("submission commits the confirmed snapshot and rejects changed or incomplet
   assert.deepEqual(cli(root, ["review", task.id]).result, submitted.result);
   assert.equal(git(worktree, "rev-parse", "HEAD"), submitted.git.submission.sha);
   assert.equal(git(worktree, "log", "-1", "--format=%B"), "feat: update the source\n\nTask: " + task.id);
+  assert.deepEqual(readdirSync(join(root, ".tasks", "pending")).filter(name => name.startsWith(".index-")), []);
   assert.ok(!existsSync(join(root, "new [report].csv")));
   assert.equal(git(worktree, "ls-files", "--", "ignored.local"), "");
   const requirements = { actor: "user", criteria: ["Review the updated source and CSV."], note: "Add CSV to acceptance" };
@@ -4298,7 +4305,8 @@ test("submission preview pages reconstruct a long diff for an existing commit", 
     import { DatabaseSync } from "node:sqlite";
     const spawnSync = child.spawnSync;
     child.spawnSync = (command, args, options) => {
-      if (command === "git" && args[0] === "write-tree") {
+      const result = spawnSync(command, args, options);
+      if (args.includes("submission-index-worker")) {
         const lock = new DatabaseSync(${JSON.stringify(join(root, ".tasks", ".lock.sqlite"))});
         try { lock.exec("BEGIN IMMEDIATE"); }
         finally { lock.close(); }
@@ -4309,7 +4317,7 @@ test("submission preview pages reconstruct a long diff for an existing commit", 
           if (update.status !== 0) throw new Error(update.stdout + update.stderr);
         }
       }
-      return spawnSync(command, args, options);
+      return result;
     };
     syncBuiltinESMExports();
   `;
@@ -4323,6 +4331,428 @@ test("submission preview pages reconstruct a long diff for an existing commit", 
   });
   assert.equal(changed.status, 1, changed.stdout + changed.stderr);
   assert.equal(JSON.parse(changed.stdout).error.code, "REVISION_CONFLICT");
+});
+
+test("maintenance preserves a legacy index when given an unrelated exited PID", { timeout: 60_000 }, async t => {
+  const root = fixture(t, true);
+  cli(root, ["init"]);
+  const source = join(root, ".git", "index");
+  const temporary = join(root, ".tasks", "pending", ".index-" + randomUUID());
+  const writer = `
+    const { copyFileSync, utimesSync } = require("node:fs");
+    const [source, index] = process.argv.slice(1);
+    const lock = index + ".lock";
+    const old = new Date(Date.now() - 48 * 60 * 60 * 1000);
+    copyFileSync(source, index);
+    copyFileSync(source, lock);
+    utimesSync(index, old, old);
+    utimesSync(lock, old, old);
+    console.log("paused");
+    process.stdin.on("end", () => copyFileSync(index, lock));
+    process.stdin.resume();
+  `;
+  const child = spawn(process.execPath, ["-e", writer, source, temporary], {
+    env, stdio: ["pipe", "pipe", "inherit"], windowsHide: true,
+  });
+  const closed = once(child, "close");
+  const reader = createInterface({ input: child.stdout });
+  try {
+    const line = await reader[Symbol.asyncIterator]().next();
+    assert.equal(line.value, "paused");
+    const unrelated = spawnSync(process.execPath, ["-e", ""], { windowsHide: true });
+    assert.equal(unrelated.status, 0);
+    cli(root, ["maintain"]);
+    cli(root, ["maintain"], {
+      legacySubmissionIndex: { name: basename(temporary), writerPids: [unrelated.pid] },
+    }, "INVALID_INPUT");
+    const index = readFileSync(source);
+    assert.deepEqual(readFileSync(temporary), index);
+    assert.deepEqual(readFileSync(temporary + ".lock"), index);
+
+    child.stdin.end();
+    assert.deepEqual(await closed, [0, null]);
+    cli(root, ["maintain"]);
+    assert.deepEqual(readFileSync(temporary), index);
+    assert.deepEqual(readFileSync(temporary + ".lock"), index);
+  } finally {
+    reader.close();
+    child.kill();
+    await closed;
+  }
+});
+
+for (const { name, interruptGit, interruptedObserver, earlierBoot, sameBoot, backgroundWatch } of [
+  { name: "maintenance protects the submission index while Git outlives the CLI", interruptGit: false },
+  { name: "maintenance waits for a filter after Git dies with the submission index locked", interruptGit: true },
+  { name: "maintenance recovers a submission index after the job watcher dies", interruptGit: true, interruptedObserver: ".job-ready" },
+  { name: "maintenance recovers a submission index after the job guard dies", interruptGit: true, interruptedObserver: ".job-guard" },
+  { name: "maintenance recovers a submission index from an earlier Windows boot", interruptGit: true, earlierBoot: true },
+  { name: "maintenance recovers a submission index after both observers die in the same boot", interruptGit: true, sameBoot: true },
+  { name: "watch maintenance recovers a submission index after both observers die", interruptGit: true, sameBoot: true, backgroundWatch: true },
+]) test(
+  name,
+  { timeout: 300_000, skip: interruptGit && process.platform !== "win32" }, async t => {
+  const root = fixture(t, true, backgroundWatch);
+  cli(root, ["init"]);
+  const card = cli(root, ["create"], { title: "Exercise submission index cleanup" });
+  approveFixture(root, ["approve", card.id]);
+  const { worktree } = cli(root, ["start", card.id]);
+  const pending = join(root, ".tasks", "pending");
+  const index = readFileSync(join(root, ".git", "index"));
+  const old = new Date(Date.now() - 48 * 60 * 60 * 1000);
+  const marker = join(root, "filter-ready.local");
+  const release = join(root, "filter-release.local");
+  // With no shell metacharacters in the filter command, Git executes Node
+  // directly. Node reads this fixture program from Git's filter input.
+  const filter = `
+    const { existsSync, writeFileSync } = require("node:fs");
+    const marker = process.env.TASKBOARD_TEST_FILTER_STARTED;
+    const release = process.env.TASKBOARD_TEST_FILTER_RELEASE;
+    const index = process.env.GIT_INDEX_FILE;
+    if (index) {
+      writeFileSync(marker, JSON.stringify({ index, filter: process.pid, git: process.ppid }));
+      const limit = Date.now() + 120_000;
+      const gate = new Int32Array(new SharedArrayBuffer(4));
+      while (!existsSync(release) && Date.now() < limit) {
+        Atomics.wait(gate, 0, 0, 25);
+      }
+      if (!existsSync(release)) process.exit(1);
+    }
+    process.stdout.write("changed\\n");
+  `;
+  git(worktree, "config", "filter.taskboard-test.clean", "node");
+  git(worktree, "config", "filter.taskboard-test.required", "true");
+  writeFileSync(join(worktree, ".gitattributes"), "source.txt filter=taskboard-test\n");
+  writeFileSync(join(worktree, "source.txt"), filter);
+
+  const waitFor = async (predicate: () => boolean, message: string, timeout = 100_000) => {
+    const limit = Date.now() + timeout;
+    while (!predicate() && Date.now() < limit) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.ok(predicate(), message);
+  };
+  const checkedProcesses = join(root, "watch-checked-processes.local");
+  let stopWatcher: (() => Promise<void>) | undefined;
+  if (backgroundWatch) {
+    const preload = join(root, "watch-process-probe.mjs");
+    writeFileSync(preload, `
+      import childProcess from "node:child_process";
+      import { writeFileSync } from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+      const spawnSync = childProcess.spawnSync;
+      childProcess.spawnSync = (...args) => {
+        const result = spawnSync(...args);
+        const command = args[1]?.at(-1);
+        if (result.status === 0 && result.stdout?.trim() && args[1]?.includes("-EncodedCommand") &&
+            Buffer.from(command, "base64").toString("utf16le").includes("[TaskboardWindowsProcesses]::Read(0)")) {
+          setImmediate(() => writeFileSync(${JSON.stringify(checkedProcesses)}, ""));
+        }
+        return result;
+      };
+      syncBuiltinESMExports();
+      process.once("message", () => {
+        process.emit("SIGTERM");
+        process.disconnect();
+      });
+    `);
+    const watcher = spawn(process.execPath, ["--import", pathToFileURL(preload).href, ...commandArgs(root, ["watch", "--compact"])], {
+      env, stdio: ["ignore", "pipe", "inherit", "ipc"], windowsHide: true,
+    });
+    const stopped = once(watcher, "close");
+    assert.ok(watcher.stdout);
+    const frames = createInterface({ input: watcher.stdout });
+    stopWatcher = async () => {
+      const deadline = setTimeout(() => watcher.kill(), 15_000).unref();
+      try {
+        if (watcher.connected) {
+          watcher.send("stop");
+        }
+        const [code] = await stopped;
+        assert.equal(code, 0, "watch should release its handles and exit normally");
+      } finally {
+        clearTimeout(deadline);
+        frames.close();
+      }
+    };
+    try {
+      const [initial] = await once(frames, "line");
+      assert.equal(JSON.parse(initial).ok, true);
+    } catch (error) {
+      await stopWatcher();
+      throw error;
+    }
+  }
+  const child = spawn(process.execPath, commandArgs(root, ["preview", card.id, "--compact"]), {
+    env: { ...env, TASKBOARD_TEST_FILTER_STARTED: marker, TASKBOARD_TEST_FILTER_RELEASE: release },
+    stdio: ["ignore", "pipe", "inherit"], windowsHide: true,
+  });
+  let output = "";
+  child.stdout.setEncoding("utf8").on("data", data => {
+    output += data;
+  });
+  const closed = once(child, "close");
+  let active: string | undefined;
+  let filterPid: number | undefined;
+  const exited = (pid: number): boolean => {
+    try {
+      process.kill(pid, 0);
+      return false;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "ESRCH";
+    }
+  };
+  try {
+    await waitFor(() => child.exitCode !== null || existsSync(marker) && readFileSync(marker, "utf8").endsWith("}"),
+      "git add did not start the filter");
+    assert.equal(child.exitCode, null, output);
+    const writer = JSON.parse(readFileSync(marker, "utf8")) as { index: string; filter: number; git: number };
+    active = writer.index;
+    filterPid = writer.filter;
+    const owner = JSON.parse(readFileSync(active + ".owner.json", "utf8"));
+    const lock = active + ".lock";
+    assert.equal(dirname(active), pending);
+    assert.ok(basename(active).startsWith(".index-" + child.pid + "-"));
+    const activeBytes = readFileSync(active);
+    const lockBytes = readFileSync(lock);
+    assert.equal(activeBytes.subarray(0, 4).toString(), "DIRC");
+
+    child.kill();
+    await closed;
+    if (interruptGit) {
+      assert.equal(owner.job, true, "The Windows job must be registered before Git starts");
+      const stoppedObservers = earlierBoot || sameBoot ? [".job-ready", ".job-guard"] :
+        interruptedObserver ? [interruptedObserver] : [];
+      for (const suffix of stoppedObservers) {
+        const registration = readFileSync(active + suffix, "utf8");
+        const observer = Number(/^pid: ([1-9][0-9]*)$/m.exec(registration)?.[1]);
+        assert.ok(Number.isSafeInteger(observer), "The registration must identify the process holding the handle");
+        process.kill(observer, "SIGKILL");
+        await waitFor(() => exited(observer), "The Windows job observer did not exit");
+      }
+      process.kill(owner.worker, "SIGKILL");
+      try {
+        process.kill(writer.git, "SIGKILL");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
+          throw error;
+        }
+      }
+      await new Promise(resolve => setTimeout(resolve, 250));
+      process.kill(writer.filter, 0);
+      assert.equal(existsSync(active + ".job-exited"), false, "The job ended while the filter was alive");
+    }
+    utimesSync(active, old, old);
+    utimesSync(lock, old, old);
+    const intent = join(pending, card.id + ".json");
+    const saved = join(pending, "T-9999.json.saved");
+    const unknown = join(pending, ".index-" + child.pid + "-" + randomUUID());
+    const legacy = join(pending, ".index-" + randomUUID());
+    const preserved = new Map([
+      [intent, Buffer.from(JSON.stringify({ action: "submit", revision: 1 }))],
+      [saved, Buffer.from("saved changes")],
+      [unknown, index],
+      [legacy, index],
+    ]);
+    for (const [path, bytes] of preserved) {
+      writeFileSync(path, bytes);
+      utimesSync(path, old, old);
+    }
+
+    if (backgroundWatch) {
+      await waitFor(() => existsSync(checkedProcesses), "watch did not check the live process tree");
+    } else {
+      cli(root, ["maintain"]);
+    }
+    assert.deepEqual(readFileSync(active), activeBytes);
+    assert.deepEqual(readFileSync(lock), lockBytes);
+    if (interruptedObserver || earlierBoot || sameBoot) {
+      process.kill(writer.filter, 0);
+      assert.equal(existsSync(active + ".job-exited"), false);
+    }
+
+    writeFileSync(release, "");
+    const receipt = active + ".finished";
+    if (earlierBoot) {
+      await waitFor(() => exited(writer.filter), "The Git filter did not exit");
+      assert.equal(existsSync(active + ".job-exited"), false);
+      const ready = active + ".job-ready";
+      const guard = active + ".job-guard";
+      const readyRecord = readFileSync(ready, "utf8");
+      const guardRecord = readFileSync(guard, "utf8");
+      const bootLine = /^boot: [a-f0-9-]{36}$/m;
+      const current = bootLine.exec(readyRecord)?.[0];
+      assert.ok(current, "Registration must contain the Windows boot identifier");
+      assert.equal(bootLine.exec(guardRecord)?.[0], current);
+      const prior = "boot: " + randomUUID();
+      // Simulate the same index on disk after a full restart of the current host.
+      writeFileSync(ready, readyRecord.replace(bootLine, prior));
+      cli(root, ["maintain"]);
+      assert.deepEqual(readFileSync(active), activeBytes);
+      assert.deepEqual(readFileSync(lock), lockBytes);
+      writeFileSync(guard, guardRecord.replace(bootLine, prior + "x"));
+      cli(root, ["maintain"]);
+      assert.deepEqual(readFileSync(active), activeBytes);
+      assert.deepEqual(readFileSync(lock), lockBytes);
+      writeFileSync(guard, guardRecord.replace(bootLine, prior));
+    } else if (sameBoot) {
+      await waitFor(() => exited(writer.filter), "The Git filter did not exit");
+      assert.equal(existsSync(active + ".job-exited"), false);
+    } else {
+      const evidence = interruptGit ? active + ".job-exited" : receipt;
+      await waitFor(() => existsSync(evidence) && readFileSync(evidence, "utf8").endsWith("\n"), "No exit record for the writer");
+      const mismatchedReceipt = unknown + (interruptGit ? ".job-exited" : ".finished");
+      const record = readFileSync(evidence);
+      writeFileSync(mismatchedReceipt, record);
+      preserved.set(mismatchedReceipt, record);
+    }
+    assert.equal(existsSync(lock), interruptGit, "Only interrupted Git should leave its lock");
+    if (interruptGit) {
+      assert.equal(existsSync(receipt), false);
+    } else if (owner.job) {
+      await waitFor(() => existsSync(active + ".job-exited"), "The Windows job still has live processes");
+    }
+    const leftovers = [active, lock, receipt, active + ".job-ready", active + ".job-guard", active + ".job-exited"];
+    for (let pass = 0; pass < 2; pass++) {
+      if (backgroundWatch) {
+        await waitFor(() => leftovers.every(path => !existsSync(path)), "watch did not clear the orphaned submission index", 45_000);
+      } else {
+        cli(root, ["maintain"]);
+      }
+      for (const path of leftovers) {
+        assert.equal(existsSync(path), false, path);
+      }
+      for (const [path, bytes] of preserved) {
+        assert.deepEqual(readFileSync(path), bytes, path);
+      }
+    }
+  } finally {
+    writeFileSync(release, "");
+    child.kill();
+    await closed;
+    await stopWatcher?.();
+    const pid = filterPid;
+    if ((earlierBoot || sameBoot) && pid !== undefined) {
+      await waitFor(() => exited(pid), "The Git filter did not release its process");
+    } else if (active) {
+      const lock = active + ".lock";
+      await waitFor(() => !existsSync(lock) || existsSync(active + ".finished") || existsSync(active + ".job-exited"),
+        "git add did not release its lock or exit");
+    }
+  }
+  assert.deepEqual(readFileSync(join(root, ".git", "index")), index);
+});
+
+test("maintenance removes a real Git index lock from a large trace after the snapshot process crashes", { timeout: 180_000 }, async t => {
+  const root = fixture(t, true);
+  cli(root, ["init"]);
+  const card = cli(root, ["create"], { title: "Exercise recovery after the snapshot process crashes" });
+  approveFixture(root, ["approve", card.id]);
+  const { worktree } = cli(root, ["start", card.id]);
+  writeFileSync(join(worktree, "source.txt"), "changed\n");
+  const request = join(root, "writer-request.local");
+  const preload = `
+    import child from "node:child_process";
+    import { writeFileSync } from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    const spawnSync = child.spawnSync;
+    const spawn = child.spawn;
+    child.spawn = (command, args, options) => {
+      // This case exercises Trace2 recovery without a Windows Job Object.
+      if (options?.env?.TASKBOARD_SUBMISSION_JOB) {
+        return spawn(process.execPath, ["-e", "process.exit(1)"], options);
+      }
+      return spawn(command, args, options);
+    };
+    child.spawnSync = (command, args, options) => {
+      if (command === "git" && args[0] === "add" && options.env.GIT_INDEX_FILE) {
+        writeFileSync(process.env.TASKBOARD_TEST_WRITER_REQUEST, JSON.stringify({
+          worker: process.pid,
+          index: options.env.GIT_INDEX_FILE,
+          flight: options.env.GIT_TRACE2_PARENT_SID,
+        }));
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60_000);
+        throw new Error("Test did not stop the snapshot worker");
+      }
+      return spawnSync(command, args, options);
+    };
+    syncBuiltinESMExports();
+  `;
+  const preview = spawn(process.execPath, commandArgs(root, ["preview", card.id, "--compact"]), {
+    env: { ...env, NODE_OPTIONS: "--import=data:text/javascript;base64," + Buffer.from(preload).toString("base64"),
+      TASKBOARD_TEST_WRITER_REQUEST: request },
+    stdio: ["ignore", "ignore", "inherit"], windowsHide: true,
+  });
+  const previewClosed = once(preview, "close");
+  const waitFor = async (predicate: () => boolean, message: string) => {
+    const limit = Date.now() + 40_000;
+    while (!predicate() && Date.now() < limit) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.ok(predicate(), message);
+  };
+  let workerPid: number | undefined;
+  let gitPid: number | undefined;
+  let writer: ReturnType<typeof spawn> | undefined;
+  let writerClosed: Promise<unknown> | undefined;
+  try {
+    await waitFor(() => existsSync(request) && readFileSync(request, "utf8").endsWith("}"), "Snapshot did not start a writer");
+    const { index, worker, flight } = JSON.parse(readFileSync(request, "utf8"));
+    workerPid = worker;
+    const trace = flight ? index + ".git-trace" : join(root, "test-git-trace.local");
+    // Give real Git an input pipe held by the test so it can keep its own
+    // lock open even after the snapshot worker that requested it has died.
+    writer = spawn("git", ["update-index", "--stdin"], {
+      cwd: worktree, env: { ...env, GIT_INDEX_FILE: index, GIT_TRACE2_EVENT: trace, GIT_TRACE2_PARENT_SID: flight },
+      stdio: ["pipe", "ignore", "inherit"], windowsHide: true,
+    });
+    writerClosed = once(writer, "close");
+    const lock = index + ".lock";
+    await waitFor(() => existsSync(lock), "git update-index did not create its lock");
+    const start = readFileSync(trace, "utf8").trim().split("\n").map(line => JSON.parse(line))
+      .find(event => event.event === "start" && event.argv.includes("--stdin"));
+    assert.ok(start);
+    gitPid = Number.parseInt(/-P([a-fA-F0-9]{8})$/.exec(start.sid)![1], 16);
+    process.kill(workerPid!, "SIGKILL");
+    await previewClosed;
+    workerPid = undefined;
+    assert.equal(existsSync(index + ".finished"), false);
+    cli(root, ["maintain"]);
+    assert.equal(readFileSync(index).subarray(0, 4).toString(), "DIRC");
+    assert.equal(existsSync(lock), true);
+
+    process.kill(gitPid, "SIGKILL");
+    await writerClosed;
+    gitPid = undefined;
+    assert.equal(existsSync(lock), true, "The interrupted Git must leave its own lock");
+    assert.equal(existsSync(index + ".finished"), false);
+    const padding = JSON.stringify({ event: "data", sid: start.sid, value: "x".repeat(4096) }) + "\n";
+    const traceBytes = readFileSync(trace, "utf8") + padding.repeat(300);
+    assert.ok(Buffer.byteLength(traceBytes) > 1024 * 1024);
+    if (flight) {
+      writeFileSync(trace, traceBytes.replaceAll(flight, randomUUID().replaceAll("-", "")));
+      cli(root, ["maintain"]);
+      assert.equal(existsSync(index), true);
+      assert.equal(existsSync(lock), true);
+      writeFileSync(trace, traceBytes);
+    }
+    cli(root, ["maintain"]);
+    for (const path of [index, lock, index + ".owner.json", index + ".git-trace"]) {
+      assert.equal(existsSync(path), false, path);
+    }
+  } finally {
+    writer?.stdin?.end();
+    for (const pid of [gitPid, workerPid]) {
+      if (pid !== undefined) {
+        try { process.kill(pid, "SIGKILL"); }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+        }
+      }
+    }
+    preview.kill();
+    await Promise.all([previewClosed, writerClosed]);
+  }
 });
 
 test("maintenance migrates idle legacy worktrees and repeatedly removes only project legacy attachments", t => {
@@ -4959,6 +5389,8 @@ test("interrupted start and submit recover the existing worktree and commit", t 
   const base = git(root, "rev-parse", "HEAD");
   writeFileSync(pending, JSON.stringify({ action: "start", revision: ready.revision, target: "refs/heads/main", base }));
   git(root, "worktree", "add", "-b", "ai-taskboard/" + ready.id, worktree, base);
+  cli(root, ["maintain"]);
+  assert.equal(JSON.parse(readFileSync(pending, "utf8")).action, "start");
   cli(root, ["cancel", ready.id], { reason: "Check that partial Git state is preserved" }, "PENDING_OPERATION");
 
   const started = cli(root, ["start", ready.id]);

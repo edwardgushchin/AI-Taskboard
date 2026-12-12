@@ -6,6 +6,8 @@ import { legacyWorklogPath, migrateWorklog, readProjectWorklog } from "./worklog
 import type { WorklogMigrationIssue } from "./worklog-migration.ts";
 import { boardFindings } from "./findings.ts";
 import { maintainBoard, removeLegacyAttachments } from "./maintenance.ts";
+import { runSubmissionIndexWorker, submissionIndexCommand } from "./submission-index.ts";
+import { runSubmissionJobWatcher, submissionJobCommand } from "./submission-index-job.ts";
 import { reconcileTaskArtifacts } from "./artifact-lifecycle.ts";
 import { maintenanceQueue, claimMaintenance, releaseMaintenance, maintenanceFailure } from "./maintenance-state.ts";
 import { guardManual, manualAction, isManual } from "./manual-board.ts";
@@ -1792,6 +1794,14 @@ async function main() {
       return;
     }
     const input = readInput(values.stdin, values["input-file"]);
+    if (command === submissionJobCommand && values.project !== undefined && id === undefined) {
+      process.exitCode = runSubmissionJobWatcher(values.project);
+      return;
+    }
+    if (command === submissionIndexCommand && values.project !== undefined && id === undefined && values.stdin) {
+      send({ ok: true, data: await runSubmissionIndexWorker(values.project, input) });
+      return;
+    }
     if (["server", "server-import", "server-import-chat", "server-run", "server-drain"].includes(command)) {
       if (!id || (command === "server-import" && Object.keys(input).length)) {
         throw new TaskboardError("INVALID_INPUT", "Provide the server route or destination board ID.");
@@ -1932,7 +1942,17 @@ async function main() {
             });
           });
         } else if (command === "maintain") {
-          data = input.attachmentsOnly === true ? onBoard(location, store => { removeLegacyAttachments(store); return { attachmentsRemoved: true }; }) : { cleaned: maintainBoard(location) };
+          if (Object.hasOwn(input, "legacySubmissionIndex")) {
+            throw new TaskboardError("INVALID_INPUT", "Legacy index cleanup requires a trusted record of the index and its writers.");
+          }
+          if (input.attachmentsOnly === true) {
+            data = onBoard(location, store => {
+              removeLegacyAttachments(store);
+              return { attachmentsRemoved: true };
+            });
+          } else {
+            data = { cleaned: maintainBoard(location) };
+          }
         } else if (command === "start") {
           if (!id) throw new TaskboardError("INVALID_INPUT", "Supply a task ID.");
           data = startTask(location, id, input, values.compact === true);
