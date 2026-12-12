@@ -9442,8 +9442,9 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
         }
       } finally {
         try {
-          releaseSlot((!stopRequested && limitPause()) || signal.reason instanceof DesktopRestartInterruption ||
-            (!stopRequested && signal.aborted && closingProjects.has(project) ? "reopen" : requeueRecoveredTurn),
+          const reopening = !stopRequested && signal.aborted &&
+            (signal.reason instanceof DesktopRestartInterruption || closingProjects.has(project));
+          releaseSlot((!stopRequested && limitPause()) || (reopening ? "reopen" : requeueRecoveredTurn),
             !stopRequested && budgetPaused, turnSettled, !stopRequested && !returningDrafts.has(key) ? retry : undefined);
         } catch (error) {
           if (!(signal.reason instanceof DesktopRestartInterruption)) throw error;
@@ -9603,9 +9604,9 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
     if (!monitoring) {
       try {
         launchingTasks.delete(key);
-        release?.(limitPause() || turnStartUnconfirmed ||
-          signal.reason instanceof DesktopRestartInterruption ||
-          (signal.aborted && closingProjects.has(project) ? "reopen" : retryBusyLaunch), false, turnStartRejected);
+        const reopening = signal.aborted &&
+          (signal.reason instanceof DesktopRestartInterruption || closingProjects.has(project));
+        release?.(limitPause() || (reopening ? "reopen" : turnStartUnconfirmed || retryBusyLaunch), false, turnStartRejected);
         notifyRunChange(project);
       } catch (error) {
         if (!(signal.reason instanceof DesktopRestartInterruption)) throw error;
