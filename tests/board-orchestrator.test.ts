@@ -251,6 +251,8 @@ function fixture(t: TestContext) {
     prepare: async () => ({ start: async () => {}, cancel: async () => {} }),
   });
   let quotaPaused = false;
+  let budgetExhausted = false;
+  let budgetRefusals = 0;
   let goalRecoveryWork: { runId: string; goalId: string; threadId: string; turnId: string } | undefined;
   let goalRecoveryTurn: { id: string; status: string; completedAt?: number } | undefined;
   let planWaiting = false;
@@ -269,7 +271,13 @@ function fixture(t: TestContext) {
     quotaPlanPaused: () => planWaiting,
     quotaPlanFailure: () => cliFailure("BOARD_CODEX_BUDGET", "Waiting"),
     taskQuotaProvider: () => quotaProvider, quotaPlanStatus: {},
-    boardBudgetFailure: () => undefined, boardCodexBudget: () => undefined, commonCodexBalance: () => undefined,
+    boardBudgetFailure: () => {
+      if (budgetExhausted) {
+        budgetRefusals++;
+        return cliFailure("BOARD_CODEX_BUDGET", "Daily budget exhausted.");
+      }
+    },
+    boardCodexBudget: () => undefined, commonCodexBalance: () => undefined,
     saveDailyUsage: () => {},
     CodexProviderOverload, CodexQuotaExceeded, CodexRpcRejection, CodexResponseTimeout, codexOverload, isCodexTransportClosed,
     dailyBudgetInterruption, DesktopRestartInterruption, isCodexQuotaError, ProjectClosed, routingRetryDelayMs,
@@ -573,6 +581,10 @@ function fixture(t: TestContext) {
     loseReviewPlan: () => {
       losePlanBeforeReview = true;
     },
+    setBudgetExhausted: (value: boolean) => {
+      budgetExhausted = value;
+    },
+    budgetRefusals: () => budgetRefusals,
     setQuotaPaused: (paused: boolean) => { quotaPaused = paused; },
     setQuotaProvider: (provider: "Codex" | "Kimi") => { quotaProvider = provider; },
     interruptForQuota: () => {
@@ -6110,8 +6122,9 @@ test("automatic goal recovery rechecks permission after provider selection", { t
     assert.equal(runtimeEntries(f.project).length, 0);
   };
 
-  for (const change of ["cancel", "replace", "pause", "queue", "disable", "busy"]) {
+  for (const change of ["cancel", "replace", "pause", "queue", "disable", "budget", "busy"]) {
     writeJson(f.binding, saved);
+    calls.length = 0;
     let preparations = 0;
     const snapshots: unknown[] = [];
     let expected: object = saved;
@@ -6130,14 +6143,29 @@ test("automatic goal recovery rechecks permission after provider selection", { t
         await f.cli(["auto-queue"], { revision: 0, paused: true });
       } else if (change === "disable") {
         await f.cli(["settings"], { autoMode: false });
+      } else if (change === "budget") {
+        f.setBudgetExhausted(preparations === 1);
       } else if (preparations === 1) {
         throw new TaskboardError("BOARD_BUSY", "Local preparation is busy.");
       }
     });
     f.recoverGoal(reply);
     f.recoverGoal(reply);
+    if (change === "budget") {
+      try {
+        for (let i = 0; i < 500 && f.activeOperations() && f.budgetRefusals() < 2; i++) {
+          await wait(20);
+        }
+        assert.deepEqual(calls, []);
+        assert.ok(f.budgetRefusals() >= 2, "The retry loop must wait for budget.");
+        assert.deepEqual(readJson(f.binding), saved);
+        assert.equal(runtimeEntries(f.project).length, 0);
+      } finally {
+        f.setBudgetExhausted(false);
+      }
+    }
     await finish();
-    if (change === "busy") {
+    if (change === "busy" || change === "budget") {
       assert.deepEqual(snapshots, [saved, saved]);
       assert.deepEqual(calls, [f.threadId]);
       f.recoverGoal(reply);

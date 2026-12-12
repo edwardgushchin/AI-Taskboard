@@ -6081,7 +6081,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       }
       return replyToBoard(...args);
     };
-    const beginResume = () => {
+    const beginResume = (): void => {
       signal.throwIfAborted();
       const current = readBoardThread(binding);
       if (!resume || resume.cancelled || binding !== resume.binding || !current || current.id !== resume.saved.id ||
@@ -6101,7 +6101,10 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           throw new TaskboardError("AUTO_MODE_DISABLED", "Automatic goal recovery is disabled.");
         }
         const budget = boardBudgetFailure(project, settings);
-        if (budget) return budget;
+        if (budget) {
+          deferredRecovery = true;
+          throw new TaskboardError(budget.error.code, budget.error.message);
+        }
       }
       // Local preparation can still fail without contacting the provider. Consume the
       // interruption only when dispatching, so an ambiguous launch cannot be replayed.
