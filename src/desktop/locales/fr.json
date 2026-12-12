@@ -1424,7 +1424,7 @@
   "projectRules.remove": "Supprimer la règle",
   "projectRules.reorder": "Réorganiser la règle",
   "projectRules.save": "Enregistrer les règles",
-  "projectRules.confirmChat": "Enregistrer tout le Markdown après le premier paragraphe de votre dernier message comme une seule règle activée sur ce tableau ?",
+  "projectRules.confirmChat": "Enregistrer cette règle sur le tableau « {board} » ?",
   "projectRules.saved": "Les règles ont été enregistrées.",
   "projectRules.conflict": "Le fichier AGENTS.md a changé. Comparez les règles actuelles avec votre brouillon, puis sélectionnez de nouveau « Enregistrer les règles » pour appliquer votre version.",
   "projectRules.load": "Réessayer le chargement",

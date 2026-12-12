@@ -71,13 +71,151 @@ function normalize(text: string) {
   return text.replace(/\r\n?/g, "\n");
 }
 
-/** The introductory paragraph is the request. The rest is the rule as supplied by the owner. */
-export function projectRuleBlockFromMessage(message: string) {
+const inlineRuleRequest = /^(?:(?:запиши|сохрани|добавь) в правила проекта|(?:save|add) (?:this )?to (?:the )?project rules)[.!]?$/iu;
+const topicWord = "[\\p{L}\\p{M}\\p{N}_*]+(?:[-/.][\\p{L}\\p{M}\\p{N}_*]+)*";
+const topic = topicWord + "(?: " + topicWord + ")*";
+const russianTopic = "(?: (?:про|о|об|обо|по) " + topic + ")?";
+const englishReference =
+  "^(?:(?:(?:this|that|the) )?(?:rule|text|wording)(?: that)?|what) " +
+  "(?:(?:i|you|we|the manager|the agent) )?(?:(?:just|recently) )?(?:suggested|wrote|mentioned|proposed)" +
+  "(?: (?:above|below|earlier|before|in the previous message))?";
+const englishTopicQualifier = ", (?:especially|particularly|specifically|including|such as) " + topic;
+const englishReferenceWithTopic = new RegExp(
+  englishReference + " (?:about|regarding|on) (" + topic + "(?:" + englishTopicQualifier + ")*)$",
+  "iu",
+);
+const englishClauseMarker = new RegExp(
+  "(?<embedded>(?<= )(?:that|which|who|whom|whose)|(?:^|(?<= ))(?:how|whether|if|what|why|where|when)(?! to ))(?= )|" +
+    "(?<= )(?<coordinated>(?:and|or) )?" +
+    "(?:(?:must|shall|should|will|needs? to|has to|is to|is required to|is prohibited from|" +
+    "appl(?:y|ies)|governs?|supersedes?|replaces?|requires?|prohibits?|allows?)(?= \\S)|" +
+    "(?:(?:is|are|becomes?|became) (?:(?:now|still|already|no longer) )?" +
+    "(?:mandatory|required|optional|prohibited|forbidden|" +
+    "(?:a|an|the|our) (?:[\\p{L}\\p{M}]+ )*?(?:policy|rule|procedure|standard))|" +
+    "takes? effect)(?= |$))",
+  "giu",
+);
+const ruleReferences = [
+  /^(?:это(?: (?:же )?правило)?|то(?: же)? правило|то же самое|(?:предыдущее|вышеуказанное) правило)$/iu,
+  /^(?:(?:это|то) )?(?:правило|текст|формулировка) (?:выше|ниже|из (?:цитаты|вложения|истории чата))$/iu,
+  new RegExp(
+    "^(?:(?:это|то) )?(?:правило|текст|формулировка) из " +
+      "(?:(?:моего|твоего|вашего|этого|предыдущего|прошлого|последнего|вышеуказанного) ){0,2}" +
+      "(?:сообщения|ответа|комментария)(?: № ?[0-9]+)?(?: (?:выше|ниже))?(?: в чате)?$",
+    "iu",
+  ),
+  /^(?:как (?:выше|в (?:предыдущем|прошлом|последнем) сообщении)|то,? что (?:выше|ниже))$/iu,
+  /^(?:(?:выше|ранее|только что) )?(?:предложенное|написанное|привед[её]нное|указанное|сформулированное)(?: (?:выше|ранее|только что))? правило$/iu,
+  new RegExp(
+    "^(?:(?:(?:это|то) )?(?:правило|текст|формулировка),? (?:которое|которую|что)|то,? что) " +
+      "(?:(?:я|ты|вы|мы|бот|менеджер|агент) )?(?:(?:выше|ранее|раньше|только что) )?" +
+      "(?:предложил|написал|прив[её]л|указал|сформулировал|сказал)[аи]?" +
+      "(?: (?:выше|ниже|ранее|раньше|в (?:предыдущем|прошлом|последнем) сообщении))?" + russianTopic + "$",
+    "iu",
+  ),
+  /^(?:(?:this|that|the same)(?: rule)?|the (?:previous|above) rule)$/iu,
+  /^(?:(?:this|that|the) )?(?:rule|text|wording) (?:above|below)$/iu,
+  new RegExp(
+    "^(?:(?:this|that|the) )?(?:rule|text|wording) from " +
+      "(?:(?:this|the|my|your) )?(?:(?:previous|last|above|following) )?" +
+      "(?:message|reply|comment|quote|attachment)(?: #[0-9]+)?(?: (?:above|below))?(?: in (?:the|this) chat)?$",
+    "iu",
+  ),
+  new RegExp(englishReference + "$", "iu"),
+];
+
+function hasEnglishRulePredicate(topicText: string): boolean {
+  let pendingEmbeddedClauses = 0;
+  let inEmbeddedClause = false;
+  for (const marker of topicText.matchAll(englishClauseMarker)) {
+    if (marker.groups?.embedded) {
+      pendingEmbeddedClauses++;
+    } else if (pendingEmbeddedClauses > 0) {
+      pendingEmbeddedClauses--;
+      inEmbeddedClause = true;
+    } else if (!inEmbeddedClause || !marker.groups?.coordinated) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function projectRuleCandidateFromMessage(message: string) {
   const source = normalize(message);
   const [intro] = markdown.parse(source, {});
   if (intro?.type !== "paragraph_open" || !intro.map) return undefined;
   const block = source.split("\n").slice(intro.map[1]).join("\n").replace(/^(?:[ \t]*\n)+/, "");
-  return block.trim() ? block : undefined;
+  if (block.trim()) return block;
+
+  const line = source.trim();
+  if (line.includes("\n") || /[?？]$/u.test(line)) return undefined;
+  const colon = line.indexOf(":");
+  const comma = line.lastIndexOf(",");
+  const before = colon >= 0 && inlineRuleRequest.test(line.slice(0, colon).trim());
+  const after = comma >= 0 && inlineRuleRequest.test(line.slice(comma + 1).trim());
+  if (before === after) return undefined;
+  const rule = (before ? line.slice(colon + 1) : line.slice(0, comma)).trim();
+  if (/[?？]$/u.test(rule) || !/[\p{L}\p{N}]/u.test(rule)) return undefined;
+  return rule;
+}
+
+function withoutParentheticalAsides(text: string) {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  let end = 0;
+  for (const marker of text.matchAll(/[()]/g)) {
+    if (marker[0] === "(") {
+      if (depth === 0) start = marker.index;
+      depth++;
+    } else if (depth > 0) {
+      depth--;
+      if (depth === 0) {
+        parts.push(text.slice(end, start));
+        end = marker.index + 1;
+      }
+    }
+  }
+  parts.push(text.slice(end));
+  return parts.join(" ");
+}
+
+function isRuleReference(text: string) {
+  const reference = withoutParentheticalAsides(text)
+    .replace(/^[\s"'«»“”‘’*_\x60]+|[\s"'«»“”‘’*_\x60.!…]+$/gu, "")
+    .replace(/\s+/gu, " ")
+    .replace(/ ([,.])/gu, "$1");
+  if (ruleReferences.some(pattern => pattern.test(reference))) {
+    return true;
+  }
+  const englishTopic = englishReferenceWithTopic.exec(reference)?.[1];
+  return englishTopic !== undefined && !hasEnglishRulePredicate(englishTopic);
+}
+
+/** Extract actual rule text, which must be supplied in the owner's message. */
+export function projectRuleBlockFromMessage(message: string) {
+  const candidate = projectRuleCandidateFromMessage(message);
+  if (candidate === undefined) return undefined;
+  // Test each Markdown text block in a list or quote without altering the original rule.
+  let content = markdown.parse(candidate, {}).filter(token => token.nesting === 0);
+  if (content.length === 1 && (content[0].type === "fence" || content[0].type === "code_block")) {
+    content = markdown.parse(content[0].content, {}).filter(token => token.nesting === 0);
+  }
+  if (content.length > 0 && content.every(block => {
+    if (block.type !== "inline" || !block.children) return false;
+    const parts = [];
+    for (const token of block.children) {
+      if (token.type === "softbreak" || token.type === "hardbreak") {
+        parts.push(" ");
+      } else if (token.nesting === 0 && token.type !== "html_inline") {
+        parts.push(token.content);
+      }
+    }
+    return isRuleReference(parts.join(""));
+  })) {
+    return undefined;
+  }
+  return candidate;
 }
 
 function splitRules(text: string): ProjectRule[] {

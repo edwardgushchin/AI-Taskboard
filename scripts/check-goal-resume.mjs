@@ -8,6 +8,7 @@ import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { registerRuntime, runtimeEntries } from "../src/desktop/board-runtime.ts";
+import { codexLimitSnapshot } from "../src/desktop/provider-limits.ts";
 import { CodexQuotaExceeded } from "../src/desktop/codex-rpc.ts";
 import { goalMessages, saveManagerHistory, sendGoalMessage } from "../src/desktop/manager-history.ts";
 import { saveIterativeGoal } from "../src/desktop/iterative-goal.ts";
@@ -282,28 +283,54 @@ function prepare() {
       "readTaskRunHistory, replyToTask, reviewWithCodex")
     .replace("width: 1380, height: 900,", "width: 1440, height: 900, show: false, focusable: false,")
     .replace('preload: fileURLToPath(new URL("./preload.cjs", import.meta.url))', "preload: " + JSON.stringify(preloadPath))
+    .replace("watchCodexQuotaExceeded(() => {", "watchCodexQuotaExceeded(globalThis.rejectQuota = () => {")
     .replace(providerRead, "readFixtureCodexLimits()")
     .replaceAll("import.meta.url", JSON.stringify(sourceUrl.href))
     .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, sourceUrl).href));
+  globalThis.fixtureSnapshot = codexLimitSnapshot;
   const fixture = [
     "const readLastTaskTurn = (...args) => globalThis.readFixtureGoalTurn(...args);",
     "const replyToBoard = (...args) => globalThis.goalFixture(...args);",
     "const updateBoardGoal = (...args) => globalThis.goalControl(...args);",
     "let fixtureQuotaBlocked = false;",
     `async function readFixtureCodexLimits() {
-      const now = Date.now();
-      return {
-        provider: "Codex",
-        state: "ready",
-        observedAt: now,
-        windows: [{ name: "Codex", remaining: fixtureQuotaBlocked ? 0 : 100, resetsAt: now + 120_000 }],
-      };
+      if (fixtureQuotaBlocked === "offline") return undefined;
+      const resetsAt = Math.floor(Date.now() / 1000) + 120;
+      const snapshot = globalThis.fixtureSnapshot({
+        rateLimits: {
+          primary: { usedPercent: fixtureQuotaBlocked === true ? 100 : 25, resetsAt },
+          secondary: {
+            usedPercent: fixtureQuotaBlocked === "partial" ? null : fixtureUsed,
+            windowDurationMins: 10080,
+            resetsAt: resetsAt + 5 * 86400,
+          },
+        },
+      });
+      return { ...snapshot, resetObservationAccount: "fixture" };
     }`,
+    "let fixtureUsed = 10;",
     source,
     "globalThis.openGoalWindow = project => createWindow([project]).window;",
     "globalThis.openBlankWindow = () => createWindow().window;",
     "globalThis.goalResources = project => ({ operations: projectOperations.get(project)?.size ?? 0, " +
       "watch: subscriptions.has(project), resume: boardGoalResumes.has(projectIdentity(project)) });",
+    `globalThis.disablePacing = () => {
+      quotaPlanSettings().enabled = false;
+      publishQuotaPlan({ enabled: false });
+    };
+    globalThis.setPacing = async exhausted => {
+      quotaPlanSettings().enabled = true;
+      if (exhausted) {
+        await globalThis.setFixtureQuota(false);
+        fixtureUsed = 90;
+      } else {
+        for (const day of Object.values(quotaPlanSettings().accounts)) {
+          day.startedAt -= 86400000;
+          day.endsAt = Date.now() - 1;
+        }
+      }
+      await globalThis.setFixtureQuota(false);
+    };`,
     `globalThis.setFixtureQuota = async blocked => {
       await quotaRefresh;
       fixtureQuotaBlocked = blocked;
@@ -387,6 +414,8 @@ globalThis.goalFixture = async (_profile, cwd, prompt, _images, _action, _tools,
           session.onTurnEnded({ id: turn.id, status: "interrupted" });
         }
         if (status !== "completed") return { interrupted: true };
+        session.onTurnEnded({ id: turn.id, status });
+        assert.equal(session.finishGoalTurn(), Boolean(turn.boundary));
       } finally {
         signal.removeEventListener("abort", close);
       }
@@ -601,6 +630,11 @@ async function verifyLegacyGates(window) {
   window = await reopenGoal();
   await until(async () => await evaluate(window, "document.querySelector('.board-goal-status').textContent") === "Цель ждёт работы",
     "iterative goal waits for its own condition");
+  await globalThis.setFixtureQuota(true);
+  const status = () => evaluate(window, "document.querySelector('.board-goal-status').textContent");
+  await until(async () => await status() === "Ожидание квоты провайдера", "iterative quota wait");
+  await globalThis.setFixtureQuota(false);
+  await until(async () => await status() === "Цель ждёт работы", "iterative policy restored");
   await delay(1_100);
   assert.equal(reads, 0);
   assert.equal(resumes(), before);
@@ -694,6 +728,48 @@ async function recoveryScenarios(initialWindow) {
     }
   }
 
+  const expectDeferred = async reason => {
+    await until(async () => savedGoal().budgetDeferred && !(await history(window)).data.goalRunning &&
+      await evaluate(window, "document.querySelector('.board-goal-status').textContent") === reason, reason);
+    assert.equal(await resumeEnabled(window), false);
+    assert.equal(savedGoal().id, thread);
+    assert.equal(savedGoal().goalId, seed.goalId);
+  };
+  const boundary = await holdGoal(window);
+  boundary.boundary = true;
+  await globalThis.setPacing(true);
+  boundary.settled.resolve("completed");
+  const beforeReset = resumes();
+  await expectDeferred("Суточная доля недельной квоты Codex исчерпана. Автоматические запуски на паузе.");
+  await closeGoalWindow(window);
+  window = await reopenGoal();
+  await expectDeferred("Суточная доля недельной квоты Codex исчерпана. Автоматические запуски на паузе.");
+  await capture(window, "goal-daily-pause.png");
+  await globalThis.setPacing(false);
+  await expectOneResume(window, beforeReset, "daily allowance after reopening");
+  assert.equal(savedGoal().budgetDeferred, undefined);
+  await until(() => resumeEnabled(window), "daily wait cleared");
+  pass("Completed native turn deferred at the daily allowance boundary. Reopening showed the reason without manual Resume. Available allowance started one turn.");
+
+  globalThis.disablePacing();
+  await holdGoal(window, false);
+  const beforeQuota = resumes();
+  globalThis.rejectQuota();
+  await globalThis.setFixtureQuota("offline");
+  await expectDeferred("Ожидание квоты провайдера");
+  await capture(window, "goal-quota-pause.png");
+  await globalThis.setFixtureQuota("partial");
+  await delay(1100);
+  assert.equal(resumes(), beforeQuota);
+  rejectNextResumeForQuota = true;
+  const rejected = quotaRejectedResumes;
+  await globalThis.setFixtureQuota(false);
+  await until(() => quotaRejectedResumes === rejected + 1, "explicit refusal after quota reset");
+  await expectDeferred("Ожидание квоты провайдера");
+  await Promise.all([globalThis.setFixtureQuota(false), globalThis.setFixtureQuota(false)]);
+  await expectOneResume(window, beforeQuota, "one launch after quota refusal");
+  await until(() => resumeEnabled(window), "quota wait cleared");
+  pass("Quota interrupted a live goal. Offline and incomplete responses left it waiting. An explicit refusal preserved the wait. Concurrent fresh responses launched one turn.");
   await holdGoal(window, false);
   await closeGoalWindow(window);
   assert.equal(savedGoal().interruptedTurnId, undefined);
@@ -711,6 +787,8 @@ async function recoveryScenarios(initialWindow) {
   assert.equal((await api(window, "boardGoal", "pause")).ok, true);
   await until(async () => !(await history(window)).data.goalRunning, "paused turn released");
   const beforePause = resumes();
+  await globalThis.setFixtureQuota(true);
+  await globalThis.setFixtureQuota(false);
   await closeGoalWindow(window);
   window = await reopenGoal();
   await delay(1_100);
@@ -718,6 +796,15 @@ async function recoveryScenarios(initialWindow) {
   assert.equal(savedGoal().goal.status, "paused");
   assert.equal(await evaluate(window, "document.querySelector('.board-goal').dataset.status"), "paused");
   await capture(window, "goal-manually-paused.png");
+  for (const goal of [{ objective, status: "complete" }, null]) {
+    await globalThis.setFixtureQuota(true);
+    writeFileSync(binding, JSON.stringify({ ...savedGoal(), goal, budgetDeferred: true }));
+    await globalThis.setFixtureQuota(false);
+    await delay(1100);
+    assert.deepEqual(savedGoal().goal, goal);
+    assert.equal(resumes(), beforePause);
+  }
+  pass("Quota reset respected manual pause, completion and removal. The iterative goal returned to waiting for its condition.");
   pass("A deliberate pause survives window closure with auto mode on. Reopening launches zero turns and displays the paused goal.");
 
   cli(["settings", "--stdin"], { autoMode: false });
@@ -1035,6 +1122,7 @@ async function rejectLegacyAndQuit(window) {
 
 function writeReport() {
   const paths = ["src/desktop/main.ts", "src/desktop/codex-chat.ts", "src/desktop/codex-rpc.ts",
+    "src/desktop/provider-limits.ts", "src/desktop/codex-quota-plan.ts",
     "src/desktop/chat.js", "src/desktop/renderer.js", "src/desktop/manager-history.ts", "src/desktop/goal-history-worker.ts",
     "src/desktop/goal-history-background.ts", "src/desktop/locales/ru.json",
     "src/desktop/locales/en.json", "src/desktop/preload.cjs", "src/desktop/iterative-goal.ts",

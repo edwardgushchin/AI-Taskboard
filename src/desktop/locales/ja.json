@@ -1424,7 +1424,7 @@
   "projectRules.remove": "ルールを取り除く",
   "projectRules.reorder": "ルール ルール",
   "projectRules.save": "ルール保存",
-  "projectRules.confirmChat": "直近のメッセージの最初の段落に続く Markdown 全体を、このボードで有効なルール 1 件として保存しますか？",
+  "projectRules.confirmChat": "ボード「{board}」にこのルールを保存しますか？",
   "projectRules.saved": "ルール保存",
   "projectRules.conflict": "AGENTS.md が変更されました。現在のルールと下書きを比較し、もう一度「ルールを保存」を選択して下書きを適用してください。",
   "projectRules.load": "ロードを再試行します",

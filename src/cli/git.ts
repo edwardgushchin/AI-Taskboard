@@ -60,12 +60,24 @@ export function scheduleGitMaintenance(root: string): void {
   }
 }
 
-export function invokeGit(cwd: string, args: string[], overrides?: NodeJS.ProcessEnv): GitResult {
+interface GitProcessOptions {
+  uncertainExit?: () => void;
+  detached?: boolean;
+}
+
+export function invokeGit(cwd: string, args: string[], overrides?: NodeJS.ProcessEnv, options?: GitProcessOptions): GitResult {
   try {
-    if (watchGitInvoker) return watchGitInvoker(cwd, args, overrides);
-    const result = spawnSync("git", args, {
+    if (watchGitInvoker && !options) {
+      return watchGitInvoker(cwd, args, overrides);
+    }
+    const spawnOptions = {
       cwd, env: { ...gitEnvironment(), ...overrides }, encoding: "utf8", windowsHide: true, maxBuffer: 64 * 1024 * 1024,
-    });
+      detached: options?.detached,
+    } as const;
+    const result = spawnSync("git", args, spawnOptions);
+    if (result.error || result.signal) {
+      options?.uncertainExit?.();
+    }
     if (result.error) throw result.error;
     return { code: result.status ?? -1, stdout: result.stdout, stderr: result.stderr };
   } catch (cause) {
@@ -82,8 +94,8 @@ export function invokeGit(cwd: string, args: string[], overrides?: NodeJS.Proces
   }
 }
 
-export function git(cwd: string, args: string[], overrides?: NodeJS.ProcessEnv): string {
-  const result = invokeGit(cwd, args, overrides);
+export function git(cwd: string, args: string[], overrides?: NodeJS.ProcessEnv, options?: GitProcessOptions): string {
+  const result = invokeGit(cwd, args, overrides, options);
   if (result.code !== 0) {
     const command = args[0] === "-c" ? args[2] : args[0];
     throw new TaskboardError("GIT_FAILED", "Git failed while running " + command + ".", {
