@@ -67,6 +67,7 @@ function fixture(options: { upload?: boolean; writeFailure?: boolean; attachment
     `\n({ sendChat, stopChat, returnTaskToDraft, activeAgents, frame, windowStates, runningTasks, launchingTasks,
       notifyRunChange, chatRuns, replyingTasks, taskOperations, projectOperations, scheduleAgentWork })`, {
     currentActiveGoal: activeManagerGoal,
+    readAutoBoardVersion: async () => undefined,
     currentManagerGoal: managerGoalState,
     reviewsAcceptanceRepair, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer,
     reviewModeConfirmation, reviewModeQuestion,

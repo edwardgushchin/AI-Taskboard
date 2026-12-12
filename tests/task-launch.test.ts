@@ -214,6 +214,7 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
     boardThreadPath: (project: string) => join(location(project), ".tasks", "manager-thread.json"),
     isManual, runtimeLocation: (project: string) => project,
     readBoardSettings: (project: string) => savedSettings.get(project) ?? subscriptions.get(project)?.board.settings ?? {},
+    readAutoBoardVersion: async () => undefined,
     scheduleMaintenance: async () => {}, scheduleAutoReview: () => {}, scheduleDraftDiscussions: () => {},
     scheduleDraftDiscussionChecks: () => {},
     scheduleLimitChat: () => {},
