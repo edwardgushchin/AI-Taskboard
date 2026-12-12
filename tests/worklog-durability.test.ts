@@ -120,6 +120,73 @@ test("checksum backups bind each mixed diary heading to its historical ID", t =>
   }
 });
 
+test("a mixed archive needs both the original range and identity before repairing legacy shifts", async t => {
+  const project = fixture(t);
+  const journal = join(project, ".tasks", "worklog");
+  const early = Array.from({ length: 46 }, (_, index) => historicalEntry("old-" + index, 0, true));
+  const late = Array.from({ length: 146 }, (_, index) => historicalEntry("new-" + index, 0));
+  const first = early[0]!;
+  const separator = worklogHash("legacy boundary").slice(0, 24);
+  const contents = mixedHeader + early.map(row => row.text + "\n").join("") +
+    identityMarker(separator) + "\n" + late.map(row => row.text + "\n").join("");
+  const copy = Buffer.from(contents);
+
+  // The old importer took each heading through the next marker, including its newline.
+  const shifted = early.map((row, index) => {
+    const id = early[index + 1]?.id ?? separator;
+    const start = contents.indexOf("## ", contents.indexOf(identityMarker(row.id)));
+    const end = contents.indexOf(identityMarker(id), start) + identityMarker(id).length;
+    return { id, day: row.day, text: contents.slice(start, end) };
+  });
+  const original = [...shifted, ...late];
+  mkdirSync(journal);
+  writeWorklogBlocks(journal, original);
+  await archiveWorklog(journal, "2026-12");
+  assert.ok(existsSync(join(journal, "2026-11.sqlite.gz")));
+
+  function assertDeferred() {
+    const rows = readProjectWorklog(project);
+    assert.equal(rows.some(row => row.id === first.id), false);
+    assert.deepEqual(rows, original);
+  }
+
+  assert.deepEqual(migrateWorklog(project).sources, []);
+  assertDeferred();
+  for (const [candidate, reason] of [
+    [contents.replace("turn:old-0 ", "turn:unknown "), "boundary"],
+    [contents.replace("Body for old-0", "## Another heading\nBody for old-0"), "boundary"],
+    [contents.replace("Body for old-0", "Different body"), "conflict"],
+  ] as const) {
+    const source = checksumBackup(project, candidate);
+    const result = migrateWorklog(project);
+    assert.equal(result.complete, false);
+    assert.ok(result.issues.some(issue => issue.reason === reason));
+    assertDeferred();
+    assert.deepEqual(readFileSync(source), Buffer.from(candidate));
+    unlinkSync(source);
+  }
+
+  const expected = [...early, ...late];
+  for (let pass = 0; pass < 2; pass++) {
+    const source = checksumBackup(project, contents);
+    const result = migrateWorklog(project);
+    assert.deepEqual(result.issues, []);
+    assert.equal(result.complete, true);
+    assert.equal(existsSync(source), false);
+    await archiveWorklog(journal, "2026-12");
+    assert.ok(existsSync(join(journal, "2026-11.sqlite.gz")));
+    const rows = readProjectWorklog(project);
+    assert.deepEqual(rows.map(row => row.id), expected.map(row => row.id));
+    for (const [index, row] of rows.entries()) {
+      const block = expected[index]!;
+      const start = copy.indexOf(block.text);
+      assert.ok(start >= 0);
+      assert.equal(row.day, block.day);
+      assert.deepEqual(Buffer.from(row.text), copy.subarray(start, start + Buffer.byteLength(block.text)));
+    }
+  }
+});
+
 test("a mixed backup repairs archived rows imported with the following marker", async t => {
   const project = fixture(t);
   const journal = join(project, ".tasks", "worklog");
