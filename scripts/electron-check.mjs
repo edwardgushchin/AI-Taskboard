@@ -147,6 +147,17 @@ async function runWorker() {
           // Desktop helpers can briefly retain their inherited working directory after exit.
           cwd: windows || phases.length > 1 ? temp : scratch,
         });
+        if ((basename(script) === "check-draft-discussion.mjs" && args.includes("--recovery-only")) ||
+            basename(script) === "check-provider-limits-ipc.mjs") {
+          const failed = ["stdout", "stderr"].some(stream =>
+            /Error occurred in handler|Unexpected application frame|Error invoking remote method|UnhandledPromiseRejection|Frame property was accessed/i
+              .test(readFileSync(join(scratch, ".electron-check-" + index + "-" + stream), "utf8")));
+          const result = `Electron exit=${status}, IPC log=${failed ? "FAIL" : "OK"}\n`;
+          await writeWorkerOutput(process.stdout, Buffer.from(result), cancel);
+          if (failed && status === 0) {
+            return 1;
+          }
+        }
         if (status !== 0) return status;
       } finally {
         for (const file of files) closeSync(file);

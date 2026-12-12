@@ -14,6 +14,7 @@ import type { Attempt } from "./desktop-restart.ts";
 import { archiveAcceptedCodexChats, createCodexArchiveScheduler, hasDueCodexArchives, rememberTaskCodexThread } from "./codex-task-archive.ts";
 import { confirmedQuota, consumeCodexReset, providerLimitSource, readCodexLimits, type ProviderLimits, type QuotaWait } from "./provider-limits.ts";
 import { readKimiLimits } from "./kimi-limits.ts";
+import { providerLimits, registerLimitsWindow } from "./provider-limits-ipc.ts";
 import { BoardCodexUsage, dailyWindow, type CodexBudgetRole } from "./codex-daily-budget.ts";
 import { CommonCodexBudget, parseCommonCodexLimit, unavailableCommonBudget } from "./common-codex-budget.ts";
 import { legacyQuotaResetTime, planAccountQuota, quotaViewPaused, quotaViewState, type QuotaDay, type QuotaPlanView } from "./codex-quota-plan.ts";
@@ -1332,6 +1333,7 @@ function createWindow(initial: string[] = [], selected?: string): WindowState {
     state.restoredActive = state.active;
   }
   windowStates.set(id, state);
+  registerLimitsWindow(window);
   window.webContents.on("did-start-loading", () => {
     state.lastFrame = undefined;
   });
@@ -9974,11 +9976,7 @@ ipcMain.handle("providers:quotaPlan", async (event, provider: unknown, value: un
   if ((provider !== "Codex" && provider !== "Kimi") || (value !== true && value !== false)) return false;
   return setQuotaPlan(provider, value);
 });
-ipcMain.handle("providers:limits", async event => {
-  stateOf(event);
-  const limits = await refreshQuota();
-  return limits.map(({ resetObservationAccount, availableResetIds, ...visible }) => visible);
-});
+ipcMain.handle("providers:limits", event => providerLimits(event, html.href, refreshQuota));
 let confirmingCodexReset = false;
 ipcMain.handle("providers:resetCodex", async (event, expected: unknown) => {
   const tab = stateOf(event);
