@@ -175,6 +175,7 @@ type AutoReviewAttempt = { key: string; targetHead?: string | null; retryAfter?:
 interface BoardWatch {
   goalRecovery?: { key: string; controller: AbortController; retryAt: number };
   dispatchedGoalTurn?: string;
+  settledGoalResumeRunId?: string;
   unavailable?: boolean;
   maintenanceError?: string;
   managerUsageMtime?: number;
@@ -4582,7 +4583,10 @@ function resumeWaitingBoardGoal(watch: BoardWatch, contextBusy: boolean) {
   const eligible = tab && saved?.goal?.status === "active" && settings.autoMode &&
     !boardBudgetFailure(project, settings) && !iterativeEnabled(settings, readIterativeGoal(project, saved.goalId ?? saved.id));
   if (eligible && !contextBusy && !saved.interruptedTurnId && !saved.budgetCompletedTurnId) {
-    reconcileGoalTurn(watch, saved);
+    // A completed resume in this process needs no interruption lookup until a new limit stops it.
+    if (saved.budgetDeferred || !saved.resumeRunId || saved.resumeRunId !== watch.settledGoalResumeRunId) {
+      reconcileGoalTurn(watch, saved);
+    }
     return;
   }
   if (watch.goalRecovery) {
@@ -6700,6 +6704,10 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       outcome = { status: "interrupted", reason };
       const saved = saveAcceptedHistory();
       return { ok: true as const, data: { answer: "", changes, error: reason, keepQueued: !saved } };
+    }
+    if (goal === "resume") {
+      const watch = subscriptions.get(project);
+      if (watch) watch.settledGoalResumeRunId = runId;
     }
     const goalNotice = {
       paused: t("ui.goal_paused_be134ecc"),
