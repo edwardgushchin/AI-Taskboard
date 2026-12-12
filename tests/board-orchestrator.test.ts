@@ -105,7 +105,7 @@ const handlerDependencies = [
   "let quitPending =", "let restartQuiescing =", "const projectClosing =", "function ownerNotificationStore(", "function publishOwnerNotifications(",
   "function showOwnerNotification(", "async function openOwnerNotice(", "function showWindow(",
   "function quotaFailure(", "function queuedQuotaFailure(", "function writeReviewRetry(",
-  "function resumeWaitingBoardGoal(", "const goalRecoveryRetryMs =", "function reconcileGoalTurn(",
+  "function managerQuotaPaused(", "function resumeWaitingBoardGoal(", "const goalRecoveryRetryMs =", "function reconcileGoalTurn(",
 ];
 const handlerSource = stripTypeScriptTypes(main.statements.map(node => node.getText(main)).filter(text =>
   handlerDependencies.some(prefix => text.startsWith(prefix)) ||

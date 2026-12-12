@@ -2661,7 +2661,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
   const pausedAtStart = Boolean(quotaWait) || hardPauseAtStart || quotaPlanPaused(watch.board.settings, now);
   const hasKimiExecutor = watch.board.tasks.some(task => taskQuotaProvider(task, watch.board.settings) === "Kimi");
   if (!pausedAtStart) queue.pausedReviews.clear();
-  if (pausedAtStart && !hasKimiExecutor &&
+  if (pausedAtStart && !hasKimiExecutor && (hardPauseAtStart || managerQuotaPaused(watch.board.settings, now)) &&
       !(watch.board.settings.autoMode && watch.board.tasks.some(task => canIntegrate(task, watch.board.settings, true))) &&
       (hardPauseAtStart || !agentSlots.entries(project).some(entry => entry.kind === "queue" &&
         (entry.reviewReturnFailure || isManualExecutorRequest(entry))))) return;
@@ -2900,7 +2900,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           continue;
         }
       }
-      if (paused || quotaPlanPaused(board.settings)) {
+      if (hardPause || managerQuotaPaused(board.settings)) {
         if (!hardPause && await dispatch(nextDeferredExecutor(board, watch, available, attemptedDeferred))) continue;
         return;
       }
@@ -4556,8 +4556,8 @@ function resumeWaitingBoardGoal(watch: BoardWatch, contextBusy: boolean) {
   const { board } = watch;
   const { project, settings } = board;
   const key = projectIdentity(project);
-  const available = !quitPending && !applicationUpdates.installing && !quotaWait && !projectClosing(project) &&
-    !quotaPlanPaused(settings) &&
+  const available = !quitPending && !applicationUpdates.installing && !projectClosing(project) &&
+    !managerQuotaPaused(settings) &&
     !isManual(settings) && !(settings.autoMode && settings.autoQueue?.paused) &&
     !boardWorkRequests.has(key) && !boardGoalResumes.has(key) && !boardGoalClears.has(key);
   const saved = available ? readBoardThread(boardThreadPath(project)) : undefined;
@@ -6021,7 +6021,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       if (resume.automatic) {
         const settings = readBoardSettings(runtimeLocation(board.project));
         if ((resume.automatic === "interrupted" && !settings.autoMode) || isManual(settings) ||
-            quotaWait || quotaPlanPaused(settings) || boardBudgetFailure(project, settings) ||
+            managerQuotaPaused(settings) || boardBudgetFailure(project, settings) ||
             (settings.autoMode && (settings.autoQueue?.paused ||
               iterativeEnabled(settings, readIterativeGoal(board.project, current.goalId ?? current.id))))) {
           return cliFailure("AUTO_MODE_DISABLED", "Automatic goal recovery is disabled.");
@@ -6317,7 +6317,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         finishGoalTurn: goal && !iteration
           ? () => {
             if (finishConfiguredTurn || Boolean(goalId && readIterativeGoal(project, goalId).enabled)) return true;
-            if (!quotaWait && !quotaPlanPaused(subscriptions.get(project)?.board.settings ?? board.settings) &&
+            if (!managerQuotaPaused(subscriptions.get(project)?.board.settings ?? board.settings) &&
                 !boardBudgetFailure(project)) return false;
             const saved = readBoardThread(binding);
             if (saved?.goal?.status === "active") writeJson(binding, { ...saved, budgetDeferred: true });
@@ -9654,6 +9654,14 @@ function quotaPlanSettings(provider: QuotaProvider = "Codex") {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") console.warn("Could not read the " + provider + " quota plan.", error);
   }
   return savedQuotaPlans[provider] = { enabled: false, accounts: {} };
+}
+
+function managerQuotaPaused(settings: BoardSettings, now = Date.now()) {
+  if (!quotaPlanSettings("Codex").enabled && !quotaPlanSettings("Kimi").enabled) {
+    return Boolean(quotaWait);
+  }
+  const provider = taskQuotaProvider({}, settings, "manager");
+  return (provider === "Codex" && Boolean(quotaWait)) || quotaPlanPaused(settings, now, provider);
 }
 
 function taskQuotaProvider(task: Pick<Task, "execution" | "agents">, settings: BoardSettings,
