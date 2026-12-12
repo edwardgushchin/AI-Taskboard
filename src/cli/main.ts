@@ -47,7 +47,7 @@ import { taskActivity } from "./task-activity.ts";
 import packageInfo from "../../package.json" with { type: "json" };
 import { grantTaskTool, requestTaskTool } from "./task-tools.ts";
 import { recoverTestData } from "./test-recovery.ts";
-import { expertContext, expertSkill, listExperts, migrateExperts, readExpert, saveExpert } from "./experts.ts";
+import { assignedExpertSkills, expertContext, expertSkill, expertSkillReadEvent, listExperts, migrateExperts, readExpert, saveExpert } from "./experts.ts";
 import { claimTeamMailNotification, createExpertPlan, expertStagesStatus, planNewTask, reassessExpertPlan, requireApprovalPlan, requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, requireIndependentReviewResults, requireReviewSkillActions, reviewDecisionSequence, sendTeamMessage, submissionReviewSkillActionIssue, taskExpertPhase, teamInbox, updateExpertStage } from "./expert-team.ts";
 import { syncTaskStatusNotices } from "../desktop/manager-history.ts";
 import { reconcileSettingsDefaults, syncSettingsNotices } from "../desktop/settings-notices.ts";
@@ -809,18 +809,29 @@ function run(
   if (command === "expert-get") return readExpert(store, text(input.expertId, "expert ID", true), false);
   if (command === "expert-save") return saveExpert(store, input);
   if (command === "expert-context") return expertContext(store, strings(input.ids, "expert IDs"));
-  if (command === "expert-skill") {
+  if (command === "expert-skill" || command === "expert-skills") {
     const task = id ? store.card(id) : undefined;
+    const actor = input.actor === "reviewer" ? "reviewer" : "agent";
     if (task) {
       if (input.actor !== "agent" && input.actor !== "reviewer")
         throw new TaskboardError("INVALID_INPUT", "Only the current executor or reviewer may log a task skill.");
-      requireState(task, [input.actor === "reviewer" || task.acceptanceRepair?.phase === "running" ? "review" : "in_progress"]);
+      requireState(task, [actor === "reviewer" || task.acceptanceRepair?.phase === "running" ? "review" : "in_progress"]);
     }
-    const skill = expertSkill(store, text(input.expertId, "expert ID", true), text(input.skillId, "skill ID", true));
-    if (task) store.save({ ...task, history: [...task.history, {
-      at: new Date().toISOString(), action: "expert-skill", actor: input.actor === "reviewer" ? "reviewer" : "agent",
-      expertSkill: { expertId: skill.expertId, skillId: skill.skillId, name: skill.name, source: input.source === "plan" ? "plan" : "tool" },
-    }] });
+    const expertId = text(input.expertId, "expert ID", true);
+    if (command === "expert-skills") {
+      const skillIds = strings(input.skillIds, "skill IDs");
+      const skills = assignedExpertSkills(store, readExpert(store, expertId), skillIds);
+      if (task && skills.length) {
+        const events = skills.map(skill => expertSkillReadEvent(skill, actor, "plan"));
+        store.save({ ...task, history: [...task.history, ...events] });
+      }
+      return skills;
+    }
+    const skill = expertSkill(store, expertId, text(input.skillId, "skill ID", true));
+    if (task) {
+      const event = expertSkillReadEvent(skill, actor, input.source === "plan" ? "plan" : "tool");
+      store.save({ ...task, history: [...task.history, event] });
+    }
     return skill;
   }
   if (command === "expert-plan") return createExpertPlan(store, text(id, "parent task ID", true), input);

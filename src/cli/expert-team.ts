@@ -6,7 +6,7 @@ import { git, invokeGit, resolveCommit } from "./git.ts";
 import { readReviewPatch } from "./review-diff.ts";
 import type { ReviewDiffFilter, ReviewDiffSnapshot } from "./review-diff.ts";
 import { isManual } from "./manual-board.ts";
-import { readExpert } from "./experts.ts";
+import { assignedExpertSkills, expertSkillReadEvent, readExpert } from "./experts.ts";
 import { readTask } from "./archive.ts";
 import { artifactSource, canReadReviewArtifact, reviewArtifactFiles } from "./artifacts.ts";
 import type { ReviewArtifactTask } from "./artifacts.ts";
@@ -671,18 +671,30 @@ export function updateExpertStage(store: BoardStore, id: string, phase: Phase, i
   if (previous) delete previous.threadId;
   const { threadId: _threadId, ...stageRun } = run;
   const sameResult = JSON.stringify(previous) === JSON.stringify(stageRun);
-  if (stage.run?.state === "done") {
-    if (!sameResult) throw new TaskboardError("EXPERT_STAGE_COMPLETE", "This stage already has a recorded result.");
-  } else if (!sameResult || (state === "running" && recordedThread !== run.threadId)) {
-    if (state === "done" && stage.state !== "running") throw new TaskboardError("EXPERT_STAGE_NOT_RUNNING", "Start the stage before recording its result.");
+  if (stage.run?.state === "done" && !sameResult) {
+    throw new TaskboardError("EXPERT_STAGE_COMPLETE", "This stage already has a recorded result.");
+  }
+  if (state === "done" && stage.state !== "running" && stage.state !== "done") {
+    throw new TaskboardError("EXPERT_STAGE_NOT_RUNNING", "Start the stage before recording its result.");
+  }
+  const assignedSkills = state === "running" ? assignedExpertSkills(store, role, stage.skills) : [];
+  const events: TaskEvent[] = [];
+  if (!sameResult || (state === "running" && recordedThread !== run.threadId)) {
     const event: TaskEvent = { at: new Date().toISOString(), action: "expert-stage", actor: phase === "review" ? "reviewer" : "agent", expertStageRun: run };
     const ownRole = stage.expertId === task.expertTeam?.[phase]?.lead;
     if (state === "running" && (ownRole || run.agentId) && (!active || (!ownRole && !active.agentId))) {
       event.expertStageStart = { expertName: role.name, stageTitle: stage.title, outputSchema: stageOutputSchema(stage) };
     }
-    store.save({ ...task, history: [...task.history, event] });
+    events.push(event);
   }
-  return { ...stage, state, run, package: role, dependencies };
+  const actor = input.actor;
+  if (actor === "agent" || actor === "reviewer") {
+    events.push(...assignedSkills.map(skill => expertSkillReadEvent(skill, actor, "plan")));
+  }
+  if (events.length) {
+    store.save({ ...task, history: [...task.history, ...events] });
+  }
+  return { ...stage, state, run, package: role, dependencies, ...(assignedSkills.length ? { assignedSkills } : {}) };
 }
 
 export function teamRoot(store: BoardStore, taskId: string) {
