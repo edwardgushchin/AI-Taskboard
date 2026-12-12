@@ -43,7 +43,7 @@ const names = new Set(["launchTask", "launchManagerTask", "recordRunFailure", "p
   "releaseMaintenance", "scheduleReleaseMaintenance",
   "queuedRecoveryDelay", "schedulingAgentWork", "taskRunLimit", "acceptanceWork", "continueAcceptance",
   "managerQuotaPaused", "scheduleAutoBoard", "autoBoards", "autoBoardState", "planNoticeKey", "expertReassessmentRetryDelay",
-  "deferredExecutorGate", "taskQuotaProvider", "nextDeferredExecutor", "restoreMissingExecutorContinuations", "launchDeferredExecutor", "stopChat",
+  "quotaPlanStatus", "deferredExecutorGate", "taskQuotaProvider", "nextDeferredExecutor", "restoreMissingExecutorContinuations", "launchDeferredExecutor", "stopChat",
   "discussionActivityByTask", "managerNoticeKey", "publishDiscussionActivity",
   "returnTaskToDraft", "returningDrafts", "reviewOperations", "managerReviewOperations", "taskOperations", "steeringOperations",
   "releaseBoardUsage", "boardUsage", "budgetPublications", "interruptedForLimit", "dailyBudgetFailure"]);
