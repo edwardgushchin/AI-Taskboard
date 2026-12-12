@@ -255,6 +255,7 @@ function fixture(t: TestContext) {
   let losePlanBeforeReview = false;
   let quotaProvider: "Codex" | "Kimi" = "Codex";
   const quotaInterruption = new Error("Fixture quota pause");
+  let prepareProvider: (() => Promise<void>) | undefined;
   const operations = new Set<AbortController>();
   const createRuntime = () => runInNewContext(handlerSource + "\n({ frame, scheduleAutoReview, boardRequests, boardWorkRequests, backgroundManagerRequests, acceptanceWork, maintenanceWork, managerQuestion, runBoardRequest, scheduleRecurringTasks, resumeWaitingBoardGoal })", {
     MarkdownIt,
@@ -335,7 +336,11 @@ function fixture(t: TestContext) {
       }
       return settings;
     },
-    defaultBoardProvider: async () => "codex", configuredKimiProfile: async () => undefined,
+    defaultBoardProvider: async () => {
+      await prepareProvider?.();
+      return "codex";
+    },
+    configuredKimiProfile: async () => undefined,
     isAgentProvider, kimiSessionPattern, taskAgentSettings, threadAgentProvider, universalConversationHistory, universalSessionHistory,
     readSettingsNotices, settingsDelivery, syncSettingsNotices, automationDelivery,
     reviewWithCodex: async (_profile: string, cwd: string, settings: ChatSettings | null, context: string,
@@ -523,6 +528,9 @@ function fixture(t: TestContext) {
     folder, project, threadId, dialogueId, binding, chatBinding, idleGoalActions, cliCalls, boardListeners, executorNotifications, managerNotifications,
     reviewing, agentSlots,
     waitingReviews: () => runtime.frame({ project, board: subscriptions.get(project)?.board, window: { webContents: {} } }).waitingReviewTasks,
+    onPrepareProvider: (prepare: () => Promise<void>) => {
+      prepareProvider = prepare;
+    },
     activeOperations: () => operations.size,
     interruptForRestart() {
       const reason = new DesktopRestartInterruption();
@@ -6001,6 +6009,71 @@ test("goal actions use the running chat connection and resume requires an existi
   assert.equal(f.idleGoalActions[0]?.kind, "clear");
 });
 
+test("automatic goal recovery rechecks permission after provider selection", { timeout: 90_000 }, async t => {
+  const f = fixture(t);
+  assert.equal((await f.cli(["init"])).ok, true);
+  assert.equal((await f.cli(["settings"], { autoMode: true })).ok, true);
+  const goal = { objective: "Continue", status: "active" };
+  const saved = { provider: "codex", id: f.threadId, history: "local", goal, interruptedTurnId: randomUUID() };
+  const calls: unknown[] = [];
+  const reply: Parameters<typeof f.recoverGoal>[0] = async (_act, _prompt, _images, id) => {
+    calls.push(id);
+    return { text: "Continued." };
+  };
+  const finish = async () => {
+    for (let i = 0; i < 500 && f.activeOperations(); i++) {
+      await wait(20);
+    }
+    assert.equal(f.activeOperations(), 0);
+    assert.equal(runtimeEntries(f.project).length, 0);
+  };
+
+  for (const change of ["cancel", "replace", "pause", "queue", "disable", "busy"]) {
+    writeJson(f.binding, saved);
+    let preparations = 0;
+    const snapshots: unknown[] = [];
+    let expected: object = saved;
+    f.onPrepareProvider(async () => {
+      preparations++;
+      snapshots.push(readJson(f.binding));
+      if (change === "cancel") {
+        await f.goal("clear");
+      } else if (change === "replace") {
+        expected = { ...saved, goalId: randomUUID() };
+        writeJson(f.binding, expected);
+      } else if (change === "pause") {
+        expected = { ...saved, goal: { ...goal, status: "paused" } };
+        writeJson(f.binding, expected);
+      } else if (change === "queue") {
+        await f.cli(["auto-queue"], { revision: 0, paused: true });
+      } else if (change === "disable") {
+        await f.cli(["settings"], { autoMode: false });
+      } else if (preparations === 1) {
+        throw new TaskboardError("BOARD_BUSY", "Local preparation is busy.");
+      }
+    });
+    f.recoverGoal(reply);
+    f.recoverGoal(reply);
+    await finish();
+    if (change === "busy") {
+      assert.deepEqual(snapshots, [saved, saved]);
+      assert.deepEqual(calls, [f.threadId]);
+      f.recoverGoal(reply);
+      await finish();
+      assert.deepEqual(calls, [f.threadId]);
+    } else {
+      assert.deepEqual(snapshots, [saved], change);
+      assert.deepEqual(calls, [], change);
+      assert.deepEqual(readJson(f.binding), expected, change);
+    }
+    if (change === "queue") {
+      assert.equal((await f.cli(["auto-queue"], { revision: 1, paused: false })).ok, true);
+    } else if (change === "disable") {
+      assert.equal((await f.cli(["settings"], { autoMode: true })).ok, true);
+    }
+  }
+});
+
 test("automatic goal recovery consumes only a confirmed close interruption", { timeout: 40_000 }, async t => {
   const f = fixture(t);
   assert.equal((await f.cli(["init"])).ok, true);
@@ -6054,11 +6127,11 @@ test("automatic goal recovery consumes only a confirmed close interruption", { t
     return { text: "Continued." };
   };
   f.recoverGoal(continueGoal);
-  assert.equal(launches, 0, "Auto mode is off.");
+  assert.equal(attempts, 0, "Auto mode is off.");
   assert.equal((await f.cli(["settings"], { autoMode: true })).ok, true);
   f.setQuotaPaused(true);
   f.recoverGoal(continueGoal);
-  assert.equal(launches, 0, "Provider quota is exhausted.");
+  assert.equal(attempts, 0, "Provider quota is exhausted.");
   f.setQuotaPaused(false);
   // The first local settings read fails before the provider receives a request.
   f.busyDecisions.set("settings", 1);
@@ -6067,7 +6140,7 @@ test("automatic goal recovery consumes only a confirmed close interruption", { t
   try {
     f.recoverGoal(continueGoal);
     f.recoverGoal(continueGoal);
-    assert.equal(launches, 0, "The old writer still holds the context.");
+    assert.equal(attempts, 0, "The old writer still holds the context.");
   } finally {
     runtime();
   }
@@ -6108,6 +6181,11 @@ test("automatic goal recovery consumes only a confirmed close interruption", { t
     assert.equal(runtimeEntries(f.project).length, 0);
     if (failure === "replaced") assert.deepEqual(readJson(f.binding), replacement);
     else checkAttempt(binding);
+    if (failure === "uncertain") {
+      f.recoverGoal(continueGoal);
+      assert.equal(f.activeOperations(), 0);
+      assert.equal(attempts, 2);
+    }
   }
 });
 

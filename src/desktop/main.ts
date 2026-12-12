@@ -6060,7 +6060,13 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       if (work?.goalRunning) work.wakeGoal?.();
       return { ok: true, data: message };
     }
-    if (goal === "resume") {
+    const dispatch: typeof replyToBoard = (...args) => {
+      if (goal === "resume" && !resume?.started) {
+        beginResume();
+      }
+      return replyToBoard(...args);
+    };
+    const beginResume = () => {
       signal.throwIfAborted();
       const current = readBoardThread(binding);
       if (!resume || resume.cancelled || binding !== resume.binding || !current || current.id !== resume.saved.id ||
@@ -6069,7 +6075,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
           current.interruptedTurnId !== resume.saved.interruptedTurnId || current.resumeRunId !== resume.saved.resumeRunId ||
           resume.saved.budgetDeferred && !current.budgetDeferred ||
           current.goal?.status !== resume.saved.goal?.status) {
-        return cliFailure("INVALID_INPUT", t("ui.there_is_no_saved_goal_67c98597"));
+        throw new TaskboardError("INVALID_INPUT", t("ui.there_is_no_saved_goal_67c98597"));
       }
       if (resume.automatic) {
         const settings = readBoardSettings(runtimeLocation(board.project));
@@ -6077,7 +6083,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
             managerQuotaPaused(settings) || boardBudgetFailure(project, settings) ||
             (settings.autoMode && (settings.autoQueue?.paused ||
               iterativeEnabled(settings, readIterativeGoal(board.project, current.goalId ?? current.id))))) {
-          return cliFailure("AUTO_MODE_DISABLED", "Automatic goal recovery is disabled.");
+          throw new TaskboardError("AUTO_MODE_DISABLED", "Automatic goal recovery is disabled.");
         }
       }
       // Local preparation can still fail without contacting the provider. Consume the
@@ -6092,7 +6098,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         resume.waiting = false;
         broadcastBoardChat(board.project, "orchestrator-goal", { goalResumeWaiting: false });
       }
-    }
+    };
     const primaryManager = settings.data.manager;
     const managerChain: (BoardAgentSettings | null | undefined)[] = [primaryManager,
       ...managerModelChain(app.getPath("userData"), await defaultBoardProvider()).filter(entry => JSON.stringify(entry) !== JSON.stringify(primaryManager))];
@@ -6114,7 +6120,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
         }
         const selectedProvider = selected?.provider ?? "codex";
         try {
-          return await release.run(async () => replyToBoard(app.getPath("userData"), board.project,
+          return await release.run(async () => dispatch(app.getPath("userData"), board.project,
       goal === "resume" ? "" : requestText || t("ui.see_attachments_863aa6f1"),
       attachments.flatMap(file => file.image ? [file.image] : []),
       async (name, args, toolSignal) => {
@@ -6863,6 +6869,10 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
     if (cancelledWhileWaiting) return cliFailure("BOARD_WAIT_CANCELLED", "");
     if (deferredRecovery && error instanceof TaskboardError && error.code === "BOARD_CODEX_BUDGET") {
       return queuedPath ? queuedQuotaFailure() : cliFailure(error.code, error.message);
+    }
+    if (goal === "resume" && !resume?.started && error instanceof TaskboardError &&
+        ["BOARD_BUSY", "INVALID_INPUT", "AUTO_MODE_DISABLED"].includes(error.code)) {
+      return cliFailure(error.code, error.message);
     }
     if (expectedReviewMode === "manager" && error instanceof TaskboardError && error.code === "BOARD_BUSY") {
       return cliFailure(error.code, error.message);
