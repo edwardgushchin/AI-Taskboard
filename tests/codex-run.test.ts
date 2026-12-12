@@ -18,7 +18,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
 import { startCodexRun, writeProbeTimeoutCode } from "../src/desktop/codex-run.ts";
-import { checkExecutorSpace, createExecutorTemp, executorSpaceError, executorTempRoots, recoverExecutorTemps, recoverExecutorTempsOnStartup } from "../src/desktop/executor-temp.ts";
+import { checkExecutorSpace, createExecutorTemp, executorSpaceError, executorTempRoots, inspectExecutorTemps, recoverExecutorTemps, recoverExecutorTempsOnStartup } from "../src/desktop/executor-temp.ts";
 import { confirmExecutorTurn, confirmResumedExecutorTurn, lastTurnUnconfirmed } from "../src/desktop/codex-queued-turn.ts";
 import { readDraftDiscussion, readExecutorRecovery, readLegacyDraftDiscussion } from "../src/desktop/codex-chat.ts";
 import { executorFullAccess, setCodexExecutable } from "../src/desktop/codex.ts";
@@ -584,6 +584,90 @@ test("Windows executor temp recovery waits for the job, preserves ownership boun
     const replaced = await recoverExecutorTemps(roots);
     assert.equal(replaced.reasons[crashed.folder], "identity-mismatch");
     assert.ok(existsSync(join(crashed.folder, "fixture")));
+    const orphan = mkdtempSync(join(legacy, "ai-taskboard-executor-temp-"));
+    const missing = mkdtempSync(join(legacy, "ai-taskboard-executor-temp-"));
+    writeFileSync(join(orphan, "fixture"), fixture);
+    writeFileSync(join(missing, "control"), privateData);
+    const stat = statSync(orphan, { bigint: true });
+    const completion = {
+      path: orphan,
+      token: record.token as string,
+      status: "completed" as const,
+      birth: String(stat.birthtimeNs),
+      fileId: String(stat.ino),
+      volumeId: String(stat.dev),
+    };
+    const readManifest = async (path: string) => path === orphan ? completion : undefined;
+    const preview = await inspectExecutorTemps(roots, { readManifest });
+    assert.equal(preview.entries[orphan].reason, "eligible");
+    assert.equal(preview.freedBytes, 0);
+    assert.ok(existsSync(orphan));
+    assert.equal(preview.entries[missing].reason, "owner-missing");
+    assert.match(preview.entries[missing].condition!, /independent launch log or manifest.*exact path and current file ID.*completed attempt/);
+    assert.equal(preview.entries[missing].bytes, privateData.length);
+    assert.equal(preview.entries[crashed.folder].reason, "identity-mismatch");
+    assert.equal(preview.entries[live.folder].reason, "job-present");
+    for (const path of [live.folder, crashed.folder, orphan]) {
+      assert.equal(preview.entries[path].bytes, fixture.length);
+    }
+    const liveHeader = readFileSync(live.folder + ".owner").subarray(0, 512);
+    const liveRecord = JSON.parse(liveHeader.toString().replace(/\0+$/, ""));
+    const active = await inspectExecutorTemps([legacy], {
+      apply: true,
+      readManifest: async path => path === orphan ? { ...completion, token: liveRecord.token } : completion,
+    });
+    assert.equal(active.entries[orphan].reason, "job-present");
+    assert.equal(active.entries[missing].reason, "owner-missing");
+    assert.equal(active.freedBytes, 0);
+    let reads = 0;
+    const changed = await inspectExecutorTemps(roots, {
+      apply: true,
+      readManifest: async path => {
+        if (path !== orphan) return;
+        reads++;
+        return reads === 1 ? completion : { ...completion, fileId: "0" };
+      },
+    });
+    assert.equal(changed.entries[orphan].reason, "manifest-changed");
+    assert.ok(existsSync(orphan));
+    const saved = join(legacy, "saved");
+    reads = 0;
+    const swapped = await inspectExecutorTemps(roots, {
+      apply: true,
+      readManifest: async path => {
+        if (path !== orphan) return;
+        if (++reads === 2) {
+          renameSync(orphan, saved);
+          mkdirSync(orphan);
+          writeFileSync(join(orphan, "control"), privateData);
+        }
+        return completion;
+      },
+    });
+    assert.equal(swapped.entries[orphan].reason, "identity-mismatch");
+    assert.deepEqual(readFileSync(join(orphan, "control")), privateData);
+    rmSync(orphan, { recursive: true });
+    renameSync(saved, orphan);
+    const applied = await inspectExecutorTemps(roots, { readManifest, apply: true });
+    assert.equal(applied.entries[orphan].reason, "removed");
+    assert.equal(applied.freedBytes, fixture.length);
+    assert.equal(existsSync(orphan), false);
+    const repeat = await inspectExecutorTemps(roots, { readManifest, apply: true });
+    assert.equal(repeat.freedBytes, 0);
+    assert.equal(repeat.entries[orphan], undefined);
+    assert.deepEqual(readFileSync(join(missing, "control")), privateData);
+    assert.ok(existsSync(live.folder) && existsSync(crashed.folder));
+    t.diagnostic(JSON.stringify({
+      confirmed: preview.entries[orphan],
+      unknown: preview.entries[missing],
+      replaced: preview.entries[crashed.folder],
+      active: preview.entries[live.folder],
+      changed: changed.entries[orphan].reason,
+      swapped: swapped.entries[orphan].reason,
+      freedBytes: applied.freedBytes,
+      repeatBytes: repeat.freedBytes,
+    }));
+    rmSync(missing, { recursive: true });
     writeFileSync(recordPath, original);
 
     const nested = join(crashed.folder, "build", "win-unpacked", "resources", "package", "payload");
