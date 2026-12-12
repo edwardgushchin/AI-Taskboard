@@ -11,8 +11,11 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { electronCheck } from "./electron-check.mjs";
 import { CodexRpcRejection } from "../src/desktop/codex-rpc.ts";
 import { locateBoard, onBoard } from "../src/cli/storage.ts";
+import { addChatMessage } from "../src/cli/archive.ts";
+import { planNewTask, sendTeamMessage } from "../src/cli/expert-team.ts";
 import { legacyDraftTurn } from "../src/cli/legacy-draft-discussion.ts";
 import { record } from "../src/cli/model.ts";
+import { createTask } from "../src/cli/tasks.ts";
 import { emptyTokenCounts, recordTokenUsage } from "../src/cli/token-usage.ts";
 import localization from "../src/desktop/localization.cjs";
 
@@ -36,13 +39,13 @@ const missingHistoryOnly = process.argv.includes("--missing-history-only");
 const recoveryOnly = process.argv.includes("--recovery-only");
 const defaultRun = !live && !creationOnly && !revisionOnly && !approvalOnly && !handoffOnly && !planOnly && !dialogueOrder;
 const wideViewport = defaultRun || planOnly || preflightLimit || handoffOnly;
-// Recovery restores the board several times and materializes the fixture through
-// real CLI calls. Keep the per-transition deadlines inside the outer watchdog.
-const timeout = clarificationComparison ? 1200000 : recoveryOnly ? 720000 : planOnly || defaultRun ? 480000 : 240000;
+const timeout = clarificationComparison ? 1200000 : planOnly || defaultRun ? 480000 : 240000;
 const singlePass = live || creationOnly || revisionOnly || preflightLimit || handoffOnly || planPrimaryOnly ||
   planBaseline || planQuestionBaseline || crashOnly || missingHistoryOnly || unloadedOnly;
 let passes = [["--first-pass"], ["--restart"]];
-if (dialogueOrder) {
+if (recoveryOnly) {
+  passes = [["--legacy-restart"]];
+} else if (dialogueOrder) {
   if (dialogueBaseline) passes = [[]];
 } else if (singlePass) {
   passes = [[]];
@@ -87,9 +90,12 @@ const until = async (predicate, label) => {
 };
 const settings = { model: "fixture-sol", effort: "high" };
 const readyText = localization.text("draft_discussion.ready", {}, "ru");
+const legacyManagerAnswer = "Use the current brief and export CSV.";
 const show = id => cli(["show", id]);
 const messages = card => card.history.filter(event => event.chat);
-const report = restart ? JSON.parse(readFileSync(evidence, "utf8")) :
+const managerMail = card => card.history.filter(event =>
+  event.expertMessage?.from === "manager" || event.expertMessage?.to === "manager");
+const report = restart && (!recoveryOnly || legacyPeer) ? JSON.parse(readFileSync(evidence, "utf8")) :
   { platform: process.platform, electron: process.versions.electron, chromium: process.versions.chrome, checks: [] };
 const check = text => { report.checks.push(text); console.log("PASS " + text); };
 process.env.GIT_CEILING_DIRECTORIES = scratch;
@@ -333,20 +339,27 @@ globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images,
   }
   const legacy = report.legacyTurns?.find(turn => turn.id === id);
   if (legacy) {
-    appendFileSync(legacyTrace, JSON.stringify({ id, method: "turn/start", pid: process.pid }) + "\n");
     assert.ok(legacy.outcome === "missing" || legacy.revised);
     if (legacy.revised) assert.equal(context.task.description, legacy.description);
     assert.equal(legacy.terminal, true);
-    assert.equal(mode, "initial");
     assert.equal(request, undefined);
-    assert.deepEqual(boardTools.toSorted(), ["github_read", "team_inbox"]);
+    if (legacy.mail === "answered") {
+      assert.equal(mode, "handoff");
+      assert.deepEqual(context.managerReplies.map(reply => reply.text), [legacyManagerAnswer]);
+    } else {
+      assert.equal(mode, "initial");
+      assert.deepEqual(boardTools.toSorted(), ["github_read", "team_inbox"]);
+    }
     const threadId = randomUUID();
     const clientId = randomUUID();
     await draftTurn.prepare(threadId, clientId);
     beforeStart(threadId);
+    appendFileSync(legacyTrace, JSON.stringify({ id, method: "turn/start", pid: process.pid }) + "\n");
     await draftTurn.accepted(clientId, randomUUID());
     draftTurn.settled();
-    return { text: JSON.stringify({ questions: "", awaitingOwnerAnswer: false }) };
+    return { text: JSON.stringify(mode === "handoff"
+      ? { text: readyText, awaitingAnswer: false }
+      : { questions: "", awaitingOwnerAnswer: false }) };
   }
   if (defaultRun && ((context.task.title === restartFirstTitle && mode === "initial") ||
       (context.task.title === restartHandoffTitle && mode === "handoff"))) {
@@ -484,6 +497,7 @@ globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images,
 
 let writer;
 let slot;
+let legacyManager;
 let peer;
 let peerExit;
 void (async () => {
@@ -504,6 +518,8 @@ try {
         planDrafts.set(title, draft);
       }
     }
+  }
+  if (!restart || (recoveryOnly && !legacyPeer)) {
     symlinkSync(dirname(dirname(require.resolve("electron/package.json"))), join(scratch, "node_modules"),
       process.platform === "win32" ? "junction" : "dir");
   }
@@ -512,6 +528,11 @@ try {
     cli(["init"], { git: false });
     cli(["settings"], { executor: { provider: "codex", ...settings } });
     writeFileSync(join(project, "AGENTS.md"), "Use the project fixture.");
+    // Keep the manager busy so the unanswered question remains in the inbox.
+    // The other mail fixture already contains a linked answer.
+    const { registerRuntime } = await import("../src/desktop/board-runtime.ts");
+    legacyManager = registerRuntime(project, { kind: "task", task: "manager:fixture" });
+    assert.ok(legacyManager);
     report.legacyTurns = [];
     const exported = readFileSync(electron2dFixture, "utf8");
     const { task: { tokenUsage, ...snapshot } } = JSON.parse(exported);
@@ -530,43 +551,79 @@ try {
     assert.deepEqual(legacyDraftTurn({ ...source, discussionThread: captured.threadId }), captured);
     assert.equal(legacyDraftTurn({ ...source, discussionThread: captured.turnId }), undefined);
     report.legacyTurns.push({
-      ...captured, id: source.id, outcome: "missing", owners: messages(source), expertTeam: source.expertTeam,
+      ...captured, id: source.id, outcome: "missing", owners: messages(source), savedMail: managerMail(source),
+      expectedStarts: 1, expectedReplies: 1, expertTeam: source.expertTeam,
       source: "Electron2D T-0177",
     });
     writeFileSync(join(artifacts, "electron2d-t0177-pre-retry.json"), exported);
-    for (const [outcome, terminal, revised] of [
-      ["completed", true], ["missing", false], ["unavailable", true], ["completed", true, true], ["missing", true, true],
-    ]) {
-      const card = cli(["create"], plannedDraft({ title: `Electron2D legacy fixture ${outcome}/${terminal}`, execution: settings }));
-      cli(["chat", card.id], { ...settings, text: "The owner answer was saved before the interrupted discussion." });
-      const seed = show(card.id);
-      const running = cli(["draft-discussion", card.id], { revision: seed.revision, phase: "running" });
-      const turn = { id: card.id, threadId: randomUUID(), turnId: randomUUID(), outcome, terminal };
-      cli(["token-usage", card.id], {
-        id: randomUUID(), sequence: 1, role: "discussion",
-        records: [{
-          ...emptyTokenCounts(), model: settings.model, incomplete: true,
-          threadId: turn.threadId, turnId: turn.turnId,
-          completedAt: Date.parse(running.updatedAt), dailyTerminal: terminal,
-        }],
-      });
-      const failed = cli(["draft-discussion", card.id], {
-        revision: running.revision, phase: "failed", reason: localization.text("draft_discussion.interrupted", {}, "ru"),
-      });
-      assert.deepEqual(failed.draftDiscussion, {
-        phase: "failed", reason: localization.text("draft_discussion.interrupted", {}, "ru"),
-      });
-      if (revised) {
-        const description = "Review the edited brief after the original provider turn ended.";
-        // Snapshot from the old release: revised after failure, already recovering without the usage marker.
-        const updated = record({ ...failed, description }, "update", "manager");
-        const recovering = record({ ...updated, draftDiscussion: { phase: "recovering", reason: "unlinked" } },
-          "draft-discussion-recovering", "agent");
-        onBoard(locateBoard(project), store => store.save(record(recovering, "comment", "agent")));
-        Object.assign(turn, { revised, description });
+    onBoard(locateBoard(project), store => {
+      for (const [label, outcome, terminal, revised, expectedStarts, expectedReplies, mail] of [
+        ["original answer", "completed", true, false, 0, 1],
+        ["no terminal proof", "missing", false, true, 0, 0],
+        ["provider unavailable", "unavailable", true, false, 0, 0],
+        ["obsolete answer", "completed", true, true, 1, 1],
+        ["obsolete answer unavailable", "missing", true, true, 1, 1],
+        ["already asked", "completed", true, true, 0, 0, "waiting"],
+        ["manager answered", "completed", true, true, 1, 1, "answered"],
+        ["ambiguous usage", "completed", true, true, 0, 0],
+        ["request without turn ID", "unavailable", false, false, 0, 0],
+      ]) {
+        const input = plannedDraft({ title: "Draft recovery: " + label, execution: settings });
+        const card = createTask(store.allocateId(), input);
+        planNewTask(store, card, input.expertTeam);
+        store.create(card);
+        const owner = addChatMessage(store, card, {
+          ...settings, text: "The owner answer was saved before the interrupted discussion.",
+        });
+        const running = record({ ...owner, draftDiscussion: { phase: "running" } }, "draft-discussion-running", "agent");
+        const turn = { id: card.id, threadId: randomUUID(), turnId: randomUUID(), label, outcome, terminal,
+          expectedStarts, expectedReplies, mail };
+        const withoutTurnId = label === "request without turn ID";
+        const ambiguous = label === "ambiguous usage";
+        let saved;
+        if (withoutTurnId) {
+          const request = { ...settings, threadId: turn.threadId, clientId: randomUUID(), revision: running.revision };
+          saved = store.save(record({ ...running, draftDiscussion: { phase: "recovering", reason: "unconfirmed", request } },
+            "draft-discussion-recovering", "agent"));
+        } else {
+          const usage = {
+            ...emptyTokenCounts(), model: settings.model, incomplete: true,
+            threadId: turn.threadId, turnId: turn.turnId,
+            completedAt: Date.parse(running.updatedAt), dailyTerminal: terminal,
+          };
+          store.save(recordTokenUsage(running, {
+            id: randomUUID(), sequence: 1, role: "discussion",
+            records: ambiguous ? [usage, { ...usage, turnId: randomUUID() }] : [usage],
+          }));
+          const question = mail && sendTeamMessage(store, card.id, card.id, {
+            to: "manager", kind: "question", text: "Which format should the draft use?",
+          });
+          const failed = record({
+            ...store.card(card.id),
+            draftDiscussion: { phase: "failed", reason: localization.text("draft_discussion.interrupted", {}, "ru") },
+          }, "draft-discussion-failed", "agent");
+          saved = failed;
+          if (revised) {
+            const description = "Review the edited brief after the original provider turn ended.";
+            const updated = record({ ...failed, description }, "update", "manager");
+            const recovering = record({ ...updated, draftDiscussion: { phase: "recovering", reason: "unlinked" } },
+              "draft-discussion-recovering", "agent");
+            saved = record(recovering, "comment", "agent");
+            Object.assign(turn, { revised, description });
+          }
+          store.save(saved);
+          if (mail === "answered") {
+            const answer = sendTeamMessage(store, card.id, "manager", {
+              to: card.id, replyTo: question.sequence, text: legacyManagerAnswer,
+            });
+            saved = store.card(card.id);
+            assert.equal(saved.draftDiscussion.managerReply, answer.sequence);
+          }
+        }
+        report.legacyTurns.push({ ...turn, ambiguous, withoutTurnId, owners: messages(saved), savedMail: managerMail(saved),
+          expertTeam: saved.expertTeam, managerReply: saved.draftDiscussion.managerReply });
       }
-      report.legacyTurns.push({ ...turn, owners: messages(failed), expertTeam: failed.expertTeam });
-    }
+    });
     assert.ok(cli(["list", "--compact"]).tasks.some(card => card.id === source.id));
     writeFileSync(evidence, JSON.stringify(report, null, 2));
   }
@@ -2479,47 +2536,91 @@ try {
     peer.stdin.on("error", () => {});
     await until(() => existsSync(legacyPeerReady), "second Electron process opens the same legacy snapshot");
     assert.notEqual(Number(readFileSync(legacyPeerReady, "utf8")), process.pid);
-    for (const entry of report.legacyTurns) {
-      const old = show(entry.id).draftDiscussion;
-      assert.equal(old.phase, entry.revised ? "recovering" : "failed");
+    const readLegacyCards = () => onBoard(locateBoard(project), store =>
+      report.legacyTurns.map(entry => store.card(entry.id)));
+    const ids = new Set(report.legacyTurns.map(entry => entry.id));
+    for (const [index, card] of readLegacyCards().entries()) {
+      const entry = report.legacyTurns[index];
+      const old = card.draftDiscussion;
+      assert.equal(old.phase, entry.revised || entry.withoutTurnId ? "recovering" : "failed");
       if (entry.revised) assert.equal(old.legacyTurn, undefined);
-      assert.equal(old.request, undefined);
+      if (entry.withoutTurnId) {
+        assert.equal(old.request.threadId, entry.threadId);
+        assert.equal(old.request.turnId, undefined);
+      } else {
+        assert.equal(old.request, undefined);
+      }
     }
     writeFileSync(legacyGate, "");
     globalThis.draftFixtureWakeRecovery(project);
-    const eligible = report.legacyTurns.filter(entry => entry.terminal && entry.outcome !== "unavailable");
-    for (const entry of eligible) {
-      await waitReply(entry.id, entry.owners.length + 1);
-      const migrated = show(entry.id);
-      assert.deepEqual(messages(migrated).slice(0, -1), entry.owners);
-      assert.equal(messages(migrated).at(-1).actor, "agent");
-      assert.equal(messages(migrated).at(-1).text, entry.outcome === "completed" && !entry.revised ? "Recovered original question" : readyText);
-      assert.deepEqual(migrated.expertTeam, entry.expertTeam);
-      assert.equal(migrated.draftDiscussion, undefined);
-    }
-    const uncertain = report.legacyTurns.filter(entry => !eligible.includes(entry));
-    for (const entry of uncertain) {
-      const migrated = show(entry.id);
-      assert.deepEqual(messages(migrated), entry.owners);
-      assert.equal(migrated.draftDiscussion.phase, "recovering");
-    }
+    const eligible = report.legacyTurns.filter(entry => entry.expectedReplies || entry.mail === "waiting");
+    await until(() => readLegacyCards().every((card, index) => {
+      const entry = report.legacyTurns[index];
+      return eligible.includes(entry) ? !card.draftDiscussion : card.draftDiscussion?.phase === "recovering";
+    }), "legacy recovery settles every card with a verified outcome");
+    await until(() => {
+      const trace = readFileSync(legacyTrace, "utf8").trim().split("\n").map(line => JSON.parse(line));
+      return report.legacyTurns.every(entry => entry.ambiguous || trace.some(event => event.threadId === entry.threadId));
+    }, "provider checked each unambiguous request");
     assert.equal(await evaluate('Boolean(document.querySelector("#sheet[open]"))'), false);
     peer.stdin.end();
     assert.equal(await peerExit, 0);
+    const traceBeforeReopen = readFileSync(legacyTrace, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    const current = eligible.find(entry => entry.revised && entry.expectedReplies);
+    await evaluate("window.taskboard.menuAction('close-tab')");
+    await until(() => evaluate(`window.taskboard.bootstrap().then(frame => frame.board?.project !== ${JSON.stringify(project)})`),
+      "legacy board closed");
+    await open(project);
+    globalThis.draftFixtureWakeRecovery(project);
+    await display(current.id);
+    await until(() => evaluate(`document.querySelector("#sheet[open] .task-dialogue")?.textContent.includes(${JSON.stringify(readyText)})`),
+      "reopened card displays the saved reply");
+    const { runtimeEntries } = await import("../src/desktop/board-runtime.ts");
+    await until(() => !runtimeEntries(project).some(slot => ids.has(slot.task)),
+      "legacy recovery writers released after reopening the board");
     const trace = readFileSync(legacyTrace, "utf8").trim().split("\n").map(line => JSON.parse(line));
-    for (const entry of report.legacyTurns) {
+    report.legacyRecoveryCounts = readLegacyCards().map((card, index) => {
+      const entry = report.legacyTurns[index];
+      const replies = messages(card);
+      const requestCount = history => history.filter(event => event.id === entry.id && event.method === "turn/start").length;
       const methods = trace.filter(event => event.threadId === entry.threadId).map(event => event.method);
-      assert.ok(methods.includes("thread/turns/list"));
-      assert.equal(trace.filter(event => event.id === entry.id && event.method === "turn/start").length,
-        (entry.outcome === "missing" || entry.revised) && entry.terminal ? 1 : 0);
+      assert.equal(methods.includes("thread/turns/list"), !entry.ambiguous, entry.label);
+      assert.equal(requestCount(traceBeforeReopen), entry.expectedStarts, entry.label);
+      assert.equal(requestCount(trace), entry.expectedStarts, entry.label);
+      assert.equal(replies.length - entry.owners.length, entry.expectedReplies, entry.label);
+      assert.deepEqual(replies.slice(0, entry.owners.length), entry.owners);
+      assert.deepEqual(managerMail(card), entry.savedMail);
+      if (eligible.includes(entry)) {
+        assert.equal(card.draftDiscussion, undefined);
+        assert.deepEqual(card.expertTeam, entry.expertTeam);
+        if (entry.expectedReplies) {
+          const reply = replies.at(-1);
+          assert.equal(reply.actor, "agent");
+          assert.equal(reply.text, entry.outcome === "completed" && !entry.revised ? "Recovered original question" : readyText);
+          if (entry.revised) assert.equal(card.draftConfirmed, true);
+        } else {
+          assert.equal(card.awaitingAnswer, true);
+          assert.equal(card.draftConfirmed, false);
+        }
+      } else {
+        assert.equal(card.draftDiscussion.phase, "recovering");
+        if (entry.withoutTurnId) assert.equal(card.draftDiscussion.request.turnId, undefined);
+      }
+      if (entry.managerReply) assert.equal(card.draftManagerReplyThrough, entry.managerReply);
       if (entry.source === "Electron2D T-0177") {
         assert.deepEqual(methods, ["thread/turns/list", "thread/resume"]);
         check("The anonymized T-0177 export links the historical usage row to the interrupted attempt; one read-only restart applies its result");
       }
-    }
+      const counts = { scenario: entry.label ?? entry.source, requests: requestCount(trace), replies: replies.length - entry.owners.length,
+        savedMail: entry.savedMail.length };
+      console.log("Legacy recovery counts " + JSON.stringify(counts));
+      return counts;
+    });
     check("Two hidden Electron processes recover an old failed draft once with its chat closed and saved owner reply intact");
     check("Already recovering legacy drafts with later edits review the current brief once, with or without the original provider answer");
     check("A terminal legacy attempt without provider history replays once with read-only tools; unconfirmed or unavailable attempts never replay");
+    check("Ambiguous usage never binds; the saved manager question and its linked reply survive recovery and reopening without duplicates");
+    check("A request without a turn ID stays in recovery with zero new requests and replies while its outcome is unknown");
 
   } else if (closeRecovery) {
     const { registerRuntime, runtimeEntries } = await import("../src/desktop/board-runtime.ts");
@@ -2637,7 +2738,7 @@ try {
     check("Recovery starts with an exhausted budget; closing stops new checks and leaves the saved input without a new reply");
     writeFileSync(join(artifacts, "restart-draft-discussion.txt"), [
       "Windows Electron draft discussion (deterministic provider fixture)",
-      "Command: node scripts/check-draft-discussion.mjs" + (recoveryOnly ? " --recovery-only" : "") + " --artifacts .tasks/qa",
+      "Command: node scripts/check-draft-discussion.mjs --artifacts .tasks/qa",
       "Tested HEAD: " + report.head,
       `Platform: ${report.platform}; Electron: ${report.electron}; Chromium: ${report.chromium}; viewport: 1440x900, hidden`,
       "Source representation: UTF-8 working text with CRLF normalized to LF (SHA-256)",
@@ -2845,9 +2946,6 @@ try {
     }
   } else if (crashOnly) {
     await verifyCrashedDrafts();
-  } else if (recoveryOnly) {
-    const { runtimeEntries } = await import("../src/desktop/board-runtime.ts");
-    await prepareRestart(runtimeEntries);
   } else if (revisionOnly) {
     const { runtimeEntries } = await import("../src/desktop/board-runtime.ts");
     await evaluate("window.taskboard.menuAction('new-window')");
@@ -3127,6 +3225,7 @@ try {
   // The interrupted fixture intentionally has no surviving writer after process exit.
   if (process.exitCode) writer?.();
   slot?.();
+  legacyManager?.();
   if (live && !clarificationComparison && !process.exitCode) app.quit();
   else {
     for (const window of BrowserWindow.getAllWindows()) window.destroy();
