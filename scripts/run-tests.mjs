@@ -1,0 +1,108 @@
+import { spawn } from "node:child_process";
+import {
+  appendFileSync, closeSync, mkdtempSync, openSync, readFileSync,
+  readdirSync, readSync, rmSync, writeFileSync
+} from "node:fs";
+import { constants, tmpdir } from "node:os";
+import { basename, join } from "node:path";
+
+const base = tmpdir();
+const prefix = "ai-taskboard-test-";
+const cleanup = { recursive: true, force: true, maxRetries: 5 };
+
+function exited(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return error.code === "ESRCH";
+  }
+}
+
+for (const entry of readdirSync(base, { withFileTypes: true })) {
+  if (!entry.isDirectory() || !/^ai-taskboard-test-[a-zA-Z0-9]{6}$/.test(entry.name)) {
+    continue;
+  }
+  const path = join(base, entry.name);
+  try {
+    const marker = JSON.parse(readFileSync(join(path, ".run.json"), "utf8"));
+    if (marker?.name !== entry.name || !exited(marker.owner) || !exited(marker.child)) {
+      continue;
+    }
+    rmSync(path, cleanup);
+  } catch (error) {
+    if (error.code !== "ENOENT" && !(error instanceof SyntaxError)) {
+      console.warn("Cannot recover", path, error.message);
+    }
+  }
+}
+
+const root = mkdtempSync(join(base, prefix));
+const log = root + ".log";
+const args = process.argv.slice(2);
+if (!args.some(arg => !arg.startsWith("-"))) {
+  args.push("tests/**/*.test.ts");
+}
+
+// Both descriptors survive the owner. Mirror the file without retaining test output.
+let fd;
+let timer;
+let offset = 0;
+function mirror() {
+  const buffer = Buffer.allocUnsafe(65536);
+  let size;
+  while ((size = readSync(fd, buffer, 0, buffer.length, offset))) {
+    process.stdout.write(Buffer.from(buffer.subarray(0, size)));
+    offset += size;
+  }
+}
+
+try {
+  fd = openSync(log, "wx+", 0o600);
+  const child = spawn(process.execPath, [
+    "--import", new URL("./test-process.mjs", import.meta.url).href, "--test", ...args
+  ], {
+    // Keep libuv's Windows job from killing the test when only the owner crashes.
+    detached: process.platform === "win32",
+    windowsHide: true,
+    env: { ...process.env, TEMP: root, TMP: root, TMPDIR: root, TEST_RUN_OWNER: String(process.pid) },
+    stdio: ["inherit", fd, fd]
+  });
+  if (child.pid) {
+    const marker = { name: basename(root), owner: process.pid, child: child.pid };
+    try {
+      writeFileSync(join(root, ".run.json"), JSON.stringify(marker), { flag: "wx" });
+    } catch (error) {
+      child.kill();
+      throw error;
+    }
+  }
+  function cancel(signal) {
+    child.kill(signal);
+  }
+  process.on("SIGINT", cancel);
+  process.on("SIGTERM", cancel);
+  timer = setInterval(mirror, 100);
+  const result = await new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.once("exit", (code, signal) => resolve({ code, signal }));
+  });
+  mirror();
+  process.exitCode = result.code ?? 128 + constants.signals[result.signal];
+  if (result.code !== 0) {
+    appendFileSync(log, "\nnode:test exit=" + process.exitCode + "\n");
+    console.error("Test log:", log);
+  }
+} finally {
+  clearInterval(timer);
+  if (fd !== undefined) {
+    closeSync(fd);
+    if (process.exitCode === 0) {
+      rmSync(log);
+    }
+  }
+  rmSync(root, cleanup);
+}
