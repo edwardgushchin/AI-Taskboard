@@ -173,11 +173,16 @@ interface WindowState {
 type AutoReviewAttempt = { key: string; targetHead?: string | null; retryAfter?: number };
 
 function reserveWait(text: string) {
-  const waiting = /жд[её]м|жду|ожида[её]м|ожидаю|ожидани|дождаться|зависит от|заблокирован|waiting (?:for|on)|blocked by|awaiting/iu;
-  const dependency = /T-\d+|#\d+|владельц|пользовател|ревью|проверки|сборки|owner|review|approval|build/iu;
-  return text.split(/[.!?\n]/u).some(sentence => {
+  const waiting = /(?<!\p{L})(?:жд[её]м|жду|ожида[её]м|ожидаю|ожидани|дождаться|зависит от|заблокирован|waiting (?:for|on)|blocked by|awaiting)/giu;
+  const dependency = /T-\d+|#\d+|\bCI\b|владельц|пользовател|ревью|проверки|сборки|owner|review|approval|build/iu;
+  const negated = /(?:^|\s)(?:не|not|no longer)\s+$/iu;
+  return text.split(/[.!?;\n]/u).some(sentence => {
     if (/^(?:ожидание|waiting for):\s*\S/iu.test(sentence.trim())) return true;
-    return waiting.test(sentence) && dependency.test(sentence) && !/не (?:жд|ожида)|not waiting/iu.test(sentence);
+    if (!dependency.test(sentence)) return false;
+    for (const match of sentence.matchAll(waiting)) {
+      if (!negated.test(sentence.slice(0, match.index))) return true;
+    }
+    return false;
   });
 }
 

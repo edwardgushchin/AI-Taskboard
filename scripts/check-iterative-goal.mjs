@@ -64,12 +64,16 @@ const iterativeHint = "#iterative-goal-hint";
 let ids;
 let window;
 let fixtureCli;
+let busyLocation;
 const releaseExecutors = [];
 
 function cliReply(args, input) {
   const [command, ...positionals] = args.filter(arg => arg !== "--compact");
   try {
-    const location = locateBoard(project, command === "init");
+    const location = busyLocation ?? locateBoard(project, command === "init");
+    if (busyReserve) {
+      busyLocation = location;
+    }
     const compact = args.includes("--compact");
     if (command === "init") return { ok: true, data: initializeBoard(location, () => null) };
     if (command === "start") return { ok: true, data: fixtureCli.startTask(location, positionals[0], input ?? {}, compact) };
@@ -311,7 +315,11 @@ function loadFixtureCli() {
 function prepare() {
   process.env.GIT_CEILING_DIRECTORIES = scratch;
   if (draftReserve && !restarted) mkdirSync(scratch);
-  loadFixtureCli();
+  if (busyReserve && restarted) {
+    fixtureCli = require(join(scratch, "cli-under-test.mjs"));
+  } else {
+    loadFixtureCli();
+  }
   if (!restarted) {
     mkdirSync(project);
     cli(["init"], { git: false });
@@ -322,9 +330,11 @@ function prepare() {
     if (draftReserve) {
       initializeDraftReserve();
     } else {
-      ids.dependency = createReady("Незавершённая зависимость", { managerGoalId: goal, actor: "manager" });
+      // Busy slots need real task starts, but no Git branches or worktrees.
+      const directory = busyReserve ? { workingDirectory: project } : {};
+      ids.dependency = createReady("Незавершённая зависимость", { ...directory, managerGoalId: goal, actor: "manager" });
       cli(["start", ids.dependency]);
-      ids.ordinary = createReady("Карточка вне цели ожидает запуска");
+      ids.ordinary = createReady("Карточка вне цели ожидает запуска", directory);
       cli(["start", ids.ordinary], { actor: "user", queueExecutor: true });
     }
     if (busyReserve) {
@@ -360,6 +370,11 @@ function prepare() {
     contents.on("preload-error", (_event, path, error) => console.error(path, error));
   });
 
+  const entry = join(scratch, "main-under-test.mjs");
+  if (busyReserve && restarted) {
+    require(entry);
+    return;
+  }
   const sourceUrl = new URL("../src/desktop/main.ts", import.meta.url);
   const original = reserveBase
     ? execFileSync("git", ["show", reserveBase + ":src/desktop/main.ts"], { cwd: root, encoding: "utf8" })
@@ -379,6 +394,12 @@ function prepare() {
     assert.match(source, windowOptions);
     source = source.replace(windowOptions, "$1    show: false,\n$2")
       .replace(/void recoverExecutorTempsOnStartup\(join\(app.getPath\("userData"\), "executor-temp-inventory.json"\)\);/, "");
+  }
+  if (busyReserve) {
+    // This scenario exercises openProject and the scheduler without renderer polling.
+    const navigation = "window.loadFile(fileURLToPath(html))";
+    assert.ok(source.includes(navigation));
+    source = source.replace(navigation, 'window.loadURL("about:blank")');
   }
   if (draftReserve) {
     const providerDispatch = "if (!quotaWait) scheduleDraftDiscussions();";
@@ -407,7 +428,6 @@ function prepare() {
     'globalThis.fixtureExecutorSlots = project => agentSlots.entries(project).filter(entry => entry.kind === "slot" && entry.role === "executor").length;',
     "globalThis.fixtureNewWindow = () => createWindow().window;",
   ].join("\n");
-  const entry = join(scratch, "main-under-test.mjs");
   writeFileSync(entry, transformSync(fixture, { loader: "ts", format: "esm" }).code);
   require(entry);
 }
@@ -455,12 +475,19 @@ async function prepareBusyReserve(context, session, action) {
     return { interrupted: true };
   }
   if (previousTurns === 4) throw new Error("Fixture: provider start response lost");
-  if (previousTurns === 9 || previousTurns === 10) {
-    const text = previousTurns === 9 ? "Ждём решения владельца по T-0183." : "Проверил очередь. Не ждём ревью.";
+  const reports = {
+    9: "Ждём решения владельца по T-0183.",
+    10: "Проверил очередь. Не ждём ревью.",
+    13: "Ждём завершения CI для ветки main",
+    14: "T-0183 больше не заблокирована",
+    16: "T-0183 больше не заблокирована, но ждём CI.",
+  };
+  const text = reports[previousTurns];
+  if (text) {
     const report = await action("goal_report", { text });
     assert.equal(report.ok, true, JSON.stringify(report));
   }
-  if (previousTurns >= 9 && previousTurns <= 12) {
+  if (previousTurns >= 9 && previousTurns <= 16) {
     return { text: "Ждём решения владельца по T-0183.", model: "QA fixture", goalStatus: "active" };
   }
   if (previousTurns === 7 || previousTurns === 8) {
@@ -920,6 +947,23 @@ async function runBusyReserve() {
   if (recoveryCase === "used") {
     await unchanged(13, "used retry survives another restart");
     log("Повторное открытие retry-used +0, всего 13.");
+    createReady("Проверка CI", { dependencies: [ids.ordinary] });
+    await settled(14, "CI dependency reported");
+    await unchanged(14, "CI blocks a retry");
+    assert.equal(readIteration().reserveTurn.waiting, true);
+    log("«Ждём завершения CI для ветки main» сохраняет ожидание. Повторов 0, всего 14.");
+
+    createReady("Блокировка снята", { dependencies: [ids.ordinary] });
+    await settled(16, "resolved dependency permits a retry");
+    await unchanged(16, "resolved dependency cannot loop");
+    assert.equal(readIteration().reserveAttempt, "retry-used");
+    log("«T-0183 больше не заблокирована» допускает один повтор, всего 16.");
+
+    createReady("Осталась одна зависимость", { dependencies: [ids.ordinary] });
+    await settled(17, "CI still pending after resolving the task");
+    await unchanged(17, "negation applies only to the resolved dependency");
+    assert.equal(readIteration().reserveTurn.waiting, true);
+    log("«T-0183 больше не заблокирована, но ждём CI» сохраняет ожидание. Повторов 0, всего 17.");
     if (!keepArtifacts) return;
     const paths = [
       "docs/reference/board.md", "docs/explanation/architecture.md", "scripts/check-iterative-goal.mjs", "scripts/electron-check.mjs",
@@ -936,7 +980,7 @@ async function runBusyReserve() {
     writeFileSync(join(artifacts, "goal-reserve-busy-slots.txt"), [
       "Резерв цели при занятых слотах", "",
       [process.platform, process.arch, "Electron " + process.versions.electron, "Node " + process.versions.node].join(", "),
-      "Скрытое окно, Chromium sandbox включён. Linux и macOS не запускались.",
+      "Скрытое окно с about:blank, Chromium sandbox включён. Штатное открытие через openProject. Linux и macOS не запускались.",
       "Команда: node scripts/check-iterative-goal.mjs --reserve-busy-slots --artifacts .tasks/qa",
       "Временная доска, провайдер заменён тестовым. Для восстановления Electron2D сохраняются .tasks/iterative-goal.json и .tasks/manager-chat/ исходного проекта.",
       "", readFileSync(observations, "utf8").trimEnd(), "",
