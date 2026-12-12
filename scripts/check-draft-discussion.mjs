@@ -31,6 +31,7 @@ const planPrimaryOnly = process.argv.includes("--plan-primary-only");
 const planBaseline = process.argv.includes("--expect-plan-gap");
 const planQuestionBaseline = process.argv.includes("--expect-plan-question-gap");
 const crashOnly = process.argv.includes("--crash-recovery-only");
+const unloadedOnly = process.argv.includes("--unloaded-only");
 const missingHistoryOnly = process.argv.includes("--missing-history-only");
 const recoveryOnly = process.argv.includes("--recovery-only");
 const defaultRun = !live && !creationOnly && !revisionOnly && !approvalOnly && !handoffOnly && !planOnly && !dialogueOrder;
@@ -39,7 +40,7 @@ const wideViewport = defaultRun || planOnly || preflightLimit || handoffOnly;
 // real CLI calls. Keep the per-transition deadlines inside the outer watchdog.
 const timeout = clarificationComparison ? 1200000 : recoveryOnly ? 720000 : planOnly || defaultRun ? 480000 : 240000;
 const singlePass = live || creationOnly || revisionOnly || preflightLimit || handoffOnly || planPrimaryOnly ||
-  planBaseline || planQuestionBaseline || crashOnly || missingHistoryOnly;
+  planBaseline || planQuestionBaseline || crashOnly || missingHistoryOnly || unloadedOnly;
 let passes = [["--first-pass"], ["--restart"]];
 if (dialogueOrder) {
   if (dialogueBaseline) passes = [[]];
@@ -125,6 +126,7 @@ const lateAnswers = new Map();
 const recoveryCalls = [];
 const missingHistories = new Map();
 const verifiedEmpty = new Set();
+const unloadedResponses = new Map();
 const crashedDrafts = new Map();
 const emptyHistoryTrace = [];
 const closingProbes = new Map();
@@ -138,6 +140,13 @@ globalThis.draftFixtureHistory = async (_profile, _project, work, _notify, signa
     async request(method, { threadId }) {
       signal.throwIfAborted();
       recoveryCalls.push({ method, threadId });
+      const response = unloadedResponses.get(threadId);
+      if (response && method === "thread/turns/list" && !resumed.has(threadId)) {
+        throw new CodexRpcRejection(response.message, -32600);
+      }
+      if (response?.busy && method === "thread/resume") {
+        return { thread: { id: threadId, status: { type: "active" } } };
+      }
       if (missingHistories.has(threadId)) {
         throw new CodexRpcRejection(method === "thread/resume"
           ? "no rollout found for thread id " + missingHistories.get(threadId) : "thread not loaded");
@@ -603,7 +612,7 @@ try {
     source = source.replace(budgetCheck, budgetCheck + `
       if (globalThis.draftFixtureBudget && project === ${JSON.stringify(project)}) return dailyBudgetFailure();
     `);
-    if (closeRecovery || missingHistoryOnly) {
+    if (closeRecovery || missingHistoryOnly || unloadedOnly) {
       const collectUsage = "async function collectClosingProjectUsage(tabs: ProjectTab[]): Promise<void> {";
       assert.equal(source.split(collectUsage).length, 2);
       source = source.replace(collectUsage, collectUsage + "\n  await globalThis.draftFixtureCloseUsage?.();");
@@ -740,7 +749,7 @@ try {
     }
     writeFileSync(join(artifacts, name), image.toPNG());
   };
-  if (missingHistoryOnly) {
+  if (missingHistoryOnly || unloadedOnly) {
     globalThis.draftFixtureLimits({ quota: true, budget: false });
     recoveryClock = 100_000;
     const rows = [];
@@ -751,7 +760,11 @@ try {
       cli(["draft-discussion", card.id], { revision: run.revision, request: { ...settings, ...reference },
         snapshot: { prompt: "Recover this draft.", files: [], images: [] } });
       cli(["draft-discussion", card.id], { revision: run.revision, phase: "recovering", reason: "unconfirmed" });
-      missingHistories.set(reference.threadId, reference.threadId);
+      if (unloadedOnly) {
+        verifiedEmpty.add(reference.threadId);
+      } else {
+        missingHistories.set(reference.threadId, reference.threadId);
+      }
       rows.push({ id: card.id, ...reference });
     }
     await until(() => {
@@ -774,6 +787,42 @@ try {
       }, "checks and their writers released");
     }
     const [first, second] = rows;
+    if (unloadedOnly) {
+      const list = "thread/turns/list";
+      const resume = "thread/resume";
+      const methods = row => recoveryCalls.filter(call => call.threadId === row.threadId).map(call => call.method);
+      const withId = "thread not loaded: " + second.threadId;
+      unloadedResponses.set(first.threadId, { message: withId });
+      unloadedResponses.set(second.threadId, { message: withId, busy: true });
+      await pulse(100_000, 2);
+      assert.deepEqual(methods(first), [list]);
+      assert.deepEqual(methods(second), [list, resume]);
+      for (const row of rows) {
+        assert.equal(show(row.id).draftDiscussion.phase, "recovering");
+      }
+      check("A foreign thread ID and an active writer both prevent requeueing");
+
+      recoveryCalls.length = 0;
+      unloadedResponses.set(first.threadId, { message: "thread not loaded" });
+      unloadedResponses.set(second.threadId, { message: withId });
+      await pulse(110_000, 2);
+      for (const row of rows) {
+        assert.deepEqual(methods(row), [list, resume, list, list]);
+        assert.equal(show(row.id).draftDiscussion.phase, "queued");
+      }
+      assert.equal(calls.length, 0);
+      globalThis.draftFixtureLimits({ quota: false, budget: false });
+      await until(() => {
+        const drafts = new Map(globalThis.draftFixtureState(project).drafts);
+        return rows.every(row => drafts.has(row.id) && !drafts.get(row.id));
+      }, "both unloaded discussions completed");
+      assert.deepEqual(calls.map(call => call.context.task.id).sort(), rows.map(row => row.id).sort());
+      for (const row of rows) {
+        assert.equal(messages(show(row.id)).length, 1);
+      }
+      check("Both unloaded formats require empty history and start once after quota release");
+      return;
+    }
     await pulse(100_000, 2);
     await pulse(109_999, 0);
     await pulse(110_000, 2);
