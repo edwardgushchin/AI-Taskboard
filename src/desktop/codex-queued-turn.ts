@@ -42,9 +42,20 @@ async function latestExecutorTurn(request: Request, threadId: string, itemsView:
   return data[0];
 }
 
-export async function confirmLatestExecutorTurn(request: Request, threadId: string, status?: string) {
+function terminalTurn(turn: SavedTurn | undefined) {
+  return turn && Number.isFinite(turn.completedAt) && ["completed", "failed", "interrupted"].includes(turn.status);
+}
+
+export async function confirmResumedExecutorTurn(request: Request, threadId: string, status?: string, reference?: TurnReference) {
+  if (reference) {
+    if (status === "idle" && reference.threadId === threadId &&
+        terminalTurn(await findQueuedTurn(request, threadId, { ...reference, requireCompletion: true, requireTerminal: true }))) {
+      return;
+    }
+    throw Object.assign(new Error("Codex has not confirmed the queued turn's completion."), { code: "CODEX_START_UNCONFIRMED" });
+  }
   const turn = status === "idle" ? await latestExecutorTurn(request, threadId, "notLoaded") : undefined;
-  if (!turn || !Number.isFinite(turn.completedAt) || !["completed", "failed", "interrupted"].includes(turn.status)) {
+  if (!terminalTurn(turn)) {
     throw Object.assign(new Error("Codex has not confirmed that the latest turn in the saved chat has ended."),
       { code: "CODEX_START_UNCONFIRMED" });
   }
@@ -97,8 +108,7 @@ export async function findQueuedTurn(request: Request,
           }
           return turn;
         }
-        if (queued.requireTerminal && (!Number.isFinite(turn.completedAt) ||
-            !["completed", "failed", "interrupted"].includes(turn.status))) {
+        if (queued.requireTerminal && !terminalTurn(turn)) {
           throw new Error("Codex has not confirmed the completion of a newer turn in the chat.");
         }
         active ||= turn.status === "inProgress";
@@ -175,8 +185,6 @@ export async function confirmExecutorTurn(request: Request, reference: TurnRefer
   const rolloutPath = path && isAbsolute(path) ? path : undefined;
   const stamp = rolloutPath ? rolloutStamp(rolloutPath) : undefined;
   if (rolloutPath) observeRollout({ path: rolloutPath, stamp });
-  const terminal = (turn: SavedTurn | undefined) => turn && Number.isFinite(turn.completedAt) &&
-    ["completed", "failed", "interrupted"].includes(turn.status);
   const interruptedWithoutCompletion = (turn: SavedTurn | undefined) =>
     turn?.status === "interrupted" && turn.completedAt === null;
   if (!("clientId" in reference)) {
@@ -185,7 +193,7 @@ export async function confirmExecutorTurn(request: Request, reference: TurnRefer
       throw error;
     });
     const canRecoverCrash = allowCrashRecovery && (previous === "unloaded" || interruptedWithoutCompletion(previous));
-    if (previous !== "unloaded" && !terminal(previous) && !canRecoverCrash) {
+    if (previous !== "unloaded" && !terminalTurn(previous) && !canRecoverCrash) {
       throw new Error(lastTurnUnconfirmed);
     }
     const { thread } = await request<{ thread: { id: string; path?: string | null; status?: { type: string } } }>(
@@ -195,7 +203,7 @@ export async function confirmExecutorTurn(request: Request, reference: TurnRefer
     }
     const current = await latestExecutorTurn(request, threadId, "notLoaded");
     if (previous === "unloaded" || current?.id === previous?.id) {
-      if (terminal(current)) return "terminal";
+      if (terminalTurn(current)) return "terminal";
       // Older queue entries have only the thread. Match its newest turn to the
       // local rollout while holding Codex's writer lock.
       if (canRecoverCrash && current?.id && interruptedWithoutCompletion(current) && thread.path && isAbsolute(thread.path)) {
@@ -245,7 +253,7 @@ export async function confirmExecutorTurn(request: Request, reference: TurnRefer
   });
   if (!turn) throw new Error(rollout?.unreadable ? unreadableRollout : queuedRequestMissing);
   if (allowActive && turn.status === "inProgress") return "active" as const;
-  if (!terminal(turn)) {
+  if (!terminalTurn(turn)) {
     throw new Error("Codex has not confirmed the queued turn's completion.");
   }
   if (allowActive && turn.items.every(item => item.type === "userMessage")) {
