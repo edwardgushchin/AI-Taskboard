@@ -7,7 +7,7 @@ import type { BoardAgentSettings } from "../cli/model.ts";
 import { directory, readJson, writeJson } from "../cli/storage.ts";
 import { confirmedQuota } from "./provider-limits.ts";
 import type { ProviderLimits } from "./provider-limits.ts";
-import { quotaViewPaused } from "./codex-quota-plan.ts";
+import { quotaViewState } from "./codex-quota-plan.ts";
 import type { QuotaPlanView } from "./codex-quota-plan.ts";
 
 function validEntry(value: unknown): value is BoardAgentSettings {
@@ -46,14 +46,19 @@ export function setRoleModelChain(dataDirectory: string, role: AgentChainRole, v
 }
 
 export function availableRoleModel(chain: (BoardAgentSettings | null | undefined)[], limits: ProviderLimits[],
-  pacing: Partial<Record<"codex" | "kimi", { enabled: boolean; view?: QuotaPlanView; now?: number }>> = {}) {
+  pacing: Partial<Record<"codex" | "kimi", { enabled: boolean; view?: QuotaPlanView; now?: number }>> = {},
+  role?: AgentChainRole) {
   for (const candidate of chain) {
     const provider = candidate?.provider ?? "codex";
     const snapshot = limits.find(limit => limit.provider.toLowerCase() === provider);
-    const state = confirmedQuota(snapshot);
-    if (state !== undefined && state !== "available") continue;
     const plan = pacing[provider];
-    if (plan?.enabled && quotaViewPaused(plan.view, plan.now ?? Date.now())) continue;
+    const now = plan?.now ?? Date.now();
+    const state = confirmedQuota(snapshot, now);
+    const daily = plan?.enabled ? quotaViewState(plan.view, now) : "available";
+    const reason = state && state !== "available" ? "quota-exhausted" : daily;
+    if (role) console.info("Agent model selection", { role, provider, reason });
+    if (reason === "quota-exhausted" || reason === "exhausted") continue;
+    // Keep a waiting provider selected so the launch gate pauses this chain.
     return candidate;
   }
   return chain[0];

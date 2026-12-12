@@ -27,7 +27,7 @@ import { beginTurnRecovery, bindRecoveredExecutorTurn, deferExecutor, forgetExec
   matchesQueuedExecutor, prepareQueuedTurn,
   queueExecutorWriterRetry, queueMissingExecutorContinuations, queueWriteProbeRetry, queuedTurnNotDispatched, recordWriteProbeRetryFailure,
   recordReviewReturnFailure, recordTurnRecoveryFailure, rememberExecutor, runtimeEntries, runtimeTransaction,
-  settleCrashedExecutorTurn, taskWriterId, turnRecoveryDue, turnRecoveryExhausted, waitForRecoveryPlan } from "../src/desktop/board-runtime.ts";
+  settleCrashedExecutorTurn, taskWriterId, turnRecoveryDue, turnRecoveryExhausted, waitingForWriter, waitForRecoveryPlan } from "../src/desktop/board-runtime.ts";
 import { initializeBoard, onBoard, readBoardSettings } from "../src/cli/storage.ts";
 import { launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
 import { pendingReviewApprovals } from "../src/desktop/automation-delivery.ts";
@@ -42,7 +42,7 @@ const names = new Set(["launchTask", "launchManagerTask", "recordRunFailure", "p
   "activeAgents", "chatRuns", "windowStates", "executorBusy", "reserveAgent", "scheduleAgentWork", "scheduleRecurringTasks",
   "releaseMaintenance", "scheduleReleaseMaintenance",
   "queuedRecoveryDelay", "schedulingAgentWork", "taskRunLimit", "acceptanceWork", "continueAcceptance",
-  "scheduleAutoBoard", "autoBoards", "autoBoardState", "planNoticeKey", "expertReassessmentRetryDelay",
+  "managerQuotaPaused", "scheduleAutoBoard", "autoBoards", "autoBoardState", "planNoticeKey", "expertReassessmentRetryDelay",
   "deferredExecutorGate", "taskQuotaProvider", "nextDeferredExecutor", "restoreMissingExecutorContinuations", "launchDeferredExecutor", "stopChat",
   "discussionActivityByTask", "managerNoticeKey", "publishDiscussionActivity",
   "returnTaskToDraft", "returningDrafts", "reviewOperations", "managerReviewOperations", "taskOperations", "steeringOperations",
@@ -234,7 +234,7 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
     },
     queueMissingExecutorContinuations: (project: string, tasks: Task[]) =>
       queueMissingExecutorContinuations(location(project), tasks),
-    legacyRecoveryPlanRefusal, queuedTurnNotDispatched, turnRecoveryDue, turnRecoveryExhausted,
+    legacyRecoveryPlanRefusal, queuedTurnNotDispatched, turnRecoveryDue, turnRecoveryExhausted, waitingForWriter,
     bindRecoveredExecutorTurn: (project: string, ...args: Parameters<typeof bindRecoveredExecutorTurn> extends [string, ...infer Rest] ? Rest : never) =>
       bindRecoveredExecutorTurn(location(project), ...args),
     reviewRetryFor: () => undefined,
@@ -1720,7 +1720,7 @@ test("an explicit writer conflict keeps the original executor request eligible f
   assert.deepEqual(f.boardChatEvents, []);
 
   f.recovery.writerBusy = false;
-  f.recovery.verdict = "crashed";
+  f.recovery.verdict = "terminal";
   const confirmation = Promise.withResolvers<void>();
   f.recovery.wait = confirmation.promise;
   try {
@@ -1998,6 +1998,8 @@ test("two reopened windows reconcile a four-attempt checkpoint before sending an
       };
       let confirmed = scenario === "terminal";
       let writer = scenario === "late interrupted with live writer";
+      let terminal = scenario === "terminal";
+      let newer = false;
       writeRollout(confirmed);
       const outcome = scenario === "terminal" ? "recovered" : "started";
       const windows = [fixture(outcome, undefined, true, first), fixture(outcome, undefined, true, first)];
@@ -2013,12 +2015,13 @@ test("two reopened windows reconcile a four-attempt checkpoint before sending an
           assert.equal(method, "thread/turns/list");
           const turn = {
             id: confirmed ? turnId : "unrelated",
-            status: confirmed && scenario !== "terminal" ? "interrupted" : "completed",
-            completedAt: confirmed && scenario !== "terminal" ? null : 42,
+            status: confirmed && !terminal ? "interrupted" : "completed",
+            completedAt: confirmed && !terminal ? null : 42,
             itemsView: "full",
             items: [{ type: "userMessage", content: [{ type: "text", text: "Same request" }] }],
           };
-          return { data: [turn] } as R;
+          const active = { ...turn, id: "newer", status: "inProgress", completedAt: null };
+          return { data: newer ? [active, turn] : [turn] } as R;
         };
       }
       const dispatch = () => windows.forEach(window => window.runtime.scheduleAgentWork());
@@ -2046,7 +2049,22 @@ test("two reopened windows reconcile a four-attempt checkpoint before sending an
         writer = false;
         updateQueue(entry => { entry.turnRecovery!.notBefore = 0; });
         dispatch();
-        await waitFor(() => !pending()?.confirmPreviousTurn, "confirmed interrupted turn is settled");
+        await waitFor(() => pending()?.turnRecovery?.reason?.includes("queued turn's completion") === true,
+          "writer release alone does not confirm interruption");
+        const retries = window.runtime.routingRetries(frame, window.slots.entries(project), russian);
+        assert.equal(visibleRunStatus({ ...frame, routingRetries: retries }, task, false),
+          russian("ui.executor_latest_turn_unconfirmed"));
+        assert.equal(launches().length, 0);
+        terminal = true;
+        newer = true;
+        updateQueue(entry => { entry.turnRecovery!.notBefore = 0; });
+        dispatch();
+        await waitFor(() => pending()?.turnRecovery?.reason?.includes("newer turn") === true,
+          "a newer unfinished turn prevents continuation");
+        assert.equal(launches().length, 0);
+        assert.equal(pending()?.turnRequest?.turnId, turnId);
+        newer = false;
+        updateQueue(entry => { entry.turnRecovery!.notBefore = 0; });
         dispatch();
       }
       const prepared = () => windows.flatMap(window => window.preparedTurns);
