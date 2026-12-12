@@ -24,6 +24,9 @@ import type { BoardSession } from "../src/desktop/codex-chat.ts";
 import type { ExecutorTask } from "../src/desktop/codex-run.ts";
 import type { RunActivity } from "../src/cli/model.ts";
 
+// Keep Git discovery for the isolated boards inside the test temp directory.
+process.env.GIT_CEILING_DIRECTORIES = realpathSync(tmpdir());
+
 const fixture = fileURLToPath(new URL("./fixtures/fake-kimi.mjs", import.meta.url));
 const sessionPattern = /^(?:[0-9][0-9A-HJ-NP-TV-Z]{25}|session_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i;
 

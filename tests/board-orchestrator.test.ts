@@ -32,7 +32,7 @@ import { managerInbox, matchesDraftDependency, needsManagerAttention } from "../
 import { reviewDecisionSequence, reviewSkillActionIssue } from "../src/cli/expert-team.ts";
 import { usageKey } from "../src/cli/token-usage.ts";
 import type { RunActivity, Task } from "../src/cli/model.ts";
-import type { BoardSettings, ChatSettings } from "../src/cli/model.ts";
+import type { BoardAgentSettings, BoardSettings, ChatSettings } from "../src/cli/model.ts";
 import type { CliReply } from "../src/desktop/cli.ts";
 import { directory as storageDirectory, locateBoard, onBoard, readBoardSettings, readJson, withProjectRulesLock, writeJson } from "../src/cli/storage.ts";
 import { matchesQueuedExecutor, queueMissingExecutorContinuations, registerRuntime, runtimeEntries, runtimeLocation, runtimeTransaction,
@@ -112,6 +112,7 @@ const handlerSource = stripTypeScriptTypes(main.statements.map(node => node.getT
   handlerDependencies.some(prefix => text.startsWith(prefix)) ||
   text.startsWith("function reviewRetryBinding(") || text.startsWith("function reviewRetryFor(") ||
   text.startsWith("function launchManagerTask(") ||
+  text.startsWith("function retryBoardReview(") ||
   text.startsWith('ipcMain.handle("board:retryReview",') ||
   text.startsWith("function interruptedForLimit(") || text.startsWith("function dailyBudgetFailure(") ||
   /^(?:(?:async )?function (?:frame|boardUnread|publishManagerUnread|managerQuestion|publishReviewActivity|isPastedFile|readBoardThread|saveBoardGoal|parseOwnerGoalEdit|addToGoalPoint|goalDirectionTerms|goalDirectionClauses|goalDirectionSubject|namesGoalDirection|contextualGoalEdit|objectiveForGoalDirection|goalIterationAuthority|changeBoardGoal|resumeBoardGoal|boardThreadPath|broadcastBoardChat|prepareBoardAttachments|runBoardRequest|executorBusy|canScheduleAutoReview|reviewTaskPaused|autoReviewTab|availableReviewSlots|reviewAttempt|readyReviews|scheduleAutoReview|reviewSubmission|saveTaskTokenUsage|reserveAgent|scheduleReleaseMaintenance|scheduleAgentWork|continueAcceptance|returnTaskToDraft|scheduleMaintenance|scheduleRecurringTasks|taskRunLimit|readQueuedMessage|queuedFiles|listQueuedMessages)\(|const (?:imageExtensions|imageTypes|boardRequests|boardGoalClears|boardGoalResumes|boardWorkRequests|backgroundManagerRequests|goalReadTool|goalChatTools|goalWorkTools|deferredExecutors|acceptanceWork|maintenanceWork|releaseMaintenance|returningDrafts|reviewOperations|managerReviewOperations|taskOperations|steeringOperations) =|let schedulingAgentWork =|imageTypes\.set\(|ipcMain\.handle\("board:(?:queue|request|stopOrchestrator|answerQuestion|goal|history|readManagerMessages)",)/.test(text)).join("\n"));
@@ -136,6 +137,7 @@ after(() => {
 const cliFailure = (code: string, message: string) => ({ ok: false as const, error: { code, message } });
 
 function fixture(t: TestContext) {
+  let reviewerProvider: (() => string) | undefined;
   const folder = realpathSync(mkdtempSync(join(tmpdir(), "taskboard-orchestrator-test-")));
   const project = join(folder, "project");
   const attachmentProfile = join(project, ".tasks", "test-profile");
@@ -235,7 +237,7 @@ function fixture(t: TestContext) {
   const questionNotifications: { title: string; body: string; click?: () => void | Promise<void>; closed?: boolean }[] = [];
   const windowStates = new Map();
   const stateOf = () => ({ project, board: subscriptions.get(project)?.board ?? { project, settings: {} } });
-  let reviewSubmission = async (context: any, _call: RunAction, _settings?: ChatSettings | null,
+  let reviewSubmission = async (context: any, _call: RunAction, _settings?: BoardAgentSettings | null,
     _checkpoint?: Parameters<typeof reviewWithCodex>[13]): Promise<unknown> => ({
     summary: "Reviewed submission.", findings: [], needsHuman: false,
     evidence: context.criteria.map(() => "Independently verified by the reviewer fixture."),
@@ -341,6 +343,9 @@ function fixture(t: TestContext) {
     hasPendingMaintenance, Date: class extends Date { static now() { return clock ?? Date.now(); } },
     russianWriting, isManual, manualContext, runtimeEntries, runtimeLocation, runtimeTransaction, onBoard, readBoardSettings, TaskboardError,
     availableRoleModel, managerModelChain, roleModelChain, preferredRoleModel: async (role: string, settings: unknown) => {
+      if (role === "reviewer" && reviewerProvider) {
+        return { ...settings as ChatSettings, provider: reviewerProvider() };
+      }
       if (role === "reviewer" && losePlanBeforeReview) {
         planWaiting = true;
         losePlanBeforeReview = false;
@@ -354,7 +359,7 @@ function fixture(t: TestContext) {
     configuredKimiProfile: async () => undefined,
     isAgentProvider, kimiSessionPattern, taskAgentSettings, threadAgentProvider, universalConversationHistory, universalSessionHistory,
     readSettingsNotices, settingsDelivery, syncSettingsNotices, automationDelivery,
-    reviewWithCodex: async (_profile: string, cwd: string, settings: ChatSettings | null, context: string,
+    reviewWithCodex: async (_profile: string, cwd: string, settings: BoardAgentSettings | null, context: string,
       tools: { name: string }[], call: RunAction, _signal: AbortSignal,
       onUsage: (report: import("../src/cli/token-usage.ts").TokenUsageReport) => Promise<void>,
       _taskId: unknown, _activity: unknown, _plan: unknown, _target: unknown, _sequence: unknown,
@@ -569,6 +574,9 @@ function fixture(t: TestContext) {
     },
     busyDecisions,
     reviewNotices,
+    selectReviewer: (select: () => string) => {
+      reviewerProvider = select;
+    },
     restartReviewRuntime: () => { runtime = createRuntime(); },
     interceptReviewThreadSave: (intercept: typeof saveReviewThread) => { saveReviewThread = intercept; },
     interceptReviewRead: (intercept: typeof withReviewRead) => { withReviewRead = intercept; },
@@ -3532,6 +3540,98 @@ test("reviewers agree to submissions or return defects, and the manager controls
   assert.equal((await f.cli(["show", repaired.id])).data.status, "review");
   assert.equal((await f.cli(["metrics", approved.id])).data.reviews[0].decisionActor, "manager");
 });
+
+for (const scenario of ["Kimi", "Codex to Kimi", "invalid Codex ID", "invalid Kimi ID", "invalid reports"]) {
+  test("reviewer session recovery: " + scenario, { timeout: 120_000 }, async t => {
+    const f = fixture(t);
+    const { id } = await submitForAutoReview(f, "reviewer", false);
+    const review = async () => (await f.cli(["review", id, "--compact"])).data;
+    const before = await review();
+    const startQueue = async () => f.schedule((await f.cli(["list", "--compact"])).data,
+      async () => assert.fail("Unexpected manager run"));
+    const path = join(f.project, ".tasks", "reviewer-quota-" + id + ".json");
+    const codex = randomUUID();
+    const kimi = scenario === "Kimi" ? "01ARZ3NDEKTSV4RRFFQ69G5FAV" : "session_" + randomUUID();
+    const transition = scenario === "Codex to Kimi";
+    const invalid = scenario.startsWith("invalid");
+    let provider = scenario === "Kimi" || scenario === "invalid Kimi ID" ? "kimi" : "codex";
+    f.selectReviewer(() => provider);
+    let calls = 0;
+    f.setReviewer(async (context, _call, settings, checkpoint) => {
+      assert.ok(checkpoint);
+      assert.equal(settings?.provider, provider);
+      calls++;
+      if (invalid && calls === 1) {
+        if (scenario === "invalid reports") {
+          checkpoint.save(codex);
+          return {};
+        }
+        checkpoint.save(provider === "kimi" ? codex : kimi);
+        assert.fail("Invalid ID accepted");
+      }
+      if (scenario === "invalid reports" && calls === 2) {
+        assert.ok(context.reportCorrection);
+        return {};
+      }
+      if (!invalid && !checkpoint.id) {
+        checkpoint.save(provider === "codex" ? codex : kimi);
+        if (provider === "codex") {
+          checkpoint.saveTurn!({ clientId: randomUUID() });
+        }
+        throw new TaskboardError("BOARD_CODEX_BUDGET", "Paused");
+      }
+      if (transition && checkpoint.id === codex) {
+        checkpoint.save(kimi);
+        throw new TaskboardError("BOARD_CODEX_BUDGET", "Paused");
+      }
+      if (invalid) {
+        assert.equal(checkpoint.id, undefined);
+        checkpoint.save(provider === "codex" ? codex : kimi);
+      } else {
+        assert.equal(checkpoint.id, kimi);
+        assert.equal(checkpoint.turn, undefined);
+      }
+      return { summary: "Verified", needsHuman: false, findings: [], evidence: ["Checked"] };
+    });
+    let queue = await startQueue();
+    queue.tick();
+    await queue.done();
+    if (transition) {
+      assert.equal(JSON.parse(readFileSync(path, "utf8")).threadId, codex);
+      provider = "kimi";
+      queue = await startQueue();
+      queue.tick();
+      await queue.done();
+    }
+    const paused = await review();
+    assert.equal(paused.submitted, before.submitted);
+    assert.equal(paused.reviewDecision, before.reviewDecision);
+    if (invalid) {
+      const retry = runtimeEntries(f.project).find(entry => entry.task === "review-retry:" + id)?.reviewRetry;
+      assert.ok(retry?.exhausted, JSON.stringify(f.reviewNotices));
+      assert.equal(Boolean(retry.invalidReports), scenario === "invalid reports");
+      if (scenario !== "invalid reports") {
+        assert.match(retry.reason, provider === "kimi" ? /unexpected session ID/ : /invalid task thread ID/);
+      }
+      await queue.retryReview(id);
+    } else {
+      assert.equal(JSON.parse(readFileSync(path, "utf8")).threadId, kimi);
+      queue = await startQueue();
+    }
+    queue.tick();
+    await queue.done();
+    await queue.refresh();
+    queue.tick();
+    await queue.done();
+    assert.equal(calls, transition || scenario === "invalid reports" ? 3 : 2, JSON.stringify(f.reviewNotices));
+    const { data: task } = await f.cli(["show", id]);
+    assert.equal(task.history.filter((event: { action: string }) => event.action === "review-approve").length, 1,
+      JSON.stringify(f.reviewNotices));
+    assert.equal(task.codexServiceThreads?.includes(kimi) ?? false, false);
+    assert.equal(task.codexServiceThreads?.includes(codex) ?? false, transition || provider === "codex");
+    assert.equal(existsSync(path), false);
+  });
+}
 
 async function submitForAutoReview(f: ReturnType<typeof fixture>, mode: "reviewer" | "manager", autoMode: boolean) {
   const git = (...args: string[]) => {

@@ -596,7 +596,7 @@ function frame(state: ProjectTab) {
       }
       const reviewRetry = reviewRetryFor(task, state.board!.settings, sharedRuns);
       if (reviewRetry) return [[task.id, {
-        reason: reviewRetry.reportBinding ? t("ui.review_report_retry_exhausted") : reviewRetry.reason,
+        reason: reviewRetry.invalidReports ? t("ui.review_report_retry_exhausted") : reviewRetry.reason,
         exhausted: Boolean(reviewRetry.exhausted),
       }]];
       const planRefusal = sharedRuns.find(entry => entry.recoveryPlan?.refusal?.revision === task.revision &&
@@ -7383,7 +7383,15 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
             trackUsage, id, onActivity, evidence.reviewTeam, evidence.targetHead, submissionSequence, {
               id: checkpoint.threadId,
               save: threadId => {
-                rememberTaskCodexThread(project, id, threadId, 0);
+                if (provider === "Codex") {
+                  rememberTaskCodexThread(project, id, threadId, 0);
+                } else if (!kimiSessionPattern.test(threadId)) {
+                  throw new Error("Kimi returned an unexpected session ID.");
+                }
+                if (checkpoint.threadId !== threadId) {
+                  delete checkpoint.turn;
+                  delete checkpoint.restart;
+                }
                 checkpoint.threadId = threadId;
                 writeJson(path, checkpoint);
               },
@@ -7613,7 +7621,7 @@ async function reviewSubmission(watch: BoardWatch, id: string, retryLimit: numbe
           return;
         }
         if (!signal.aborted && result.error.code === "REVIEW_REPORT_INVALID" && invalidReportBinding) {
-          setRetry({ ...invalidReportBinding, reason: result.error.message, notBefore: 0, exhausted: true });
+          setRetry({ ...invalidReportBinding, reason: result.error.message, notBefore: 0, exhausted: true, invalidReports: true });
           if (checkpointToRemove) rmSync(checkpointToRemove, { force: true });
           return;
         }
