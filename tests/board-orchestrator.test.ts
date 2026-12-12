@@ -1278,7 +1278,7 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
       activity?: { blocked?: { at: string; sequence: number } };
     })[],
   };
-  let slots: { kind: string; role: string; task: string; turnRequest?: { turnId: string } }[] | undefined;
+  let slots: { kind: string; role: string; task: string; turnRequest?: { clientId?: string; turnId?: string } }[] | undefined;
   let executorRelease: { kind: string; id: string; releasedAt: number } | undefined;
   const watch = {
     board,
@@ -1415,6 +1415,20 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
   await tick();
   assert.equal(turns.length, 5, "the saved release wakes once even though both slot snapshots matched");
 
+  slots = [{ kind: "slot", role: "executor", task: later[0].id, turnRequest: { clientId: "unconfirmed" } }];
+  await tick();
+  assert.equal(turns.length, 5);
+  slots = [];
+  await tick();
+  assert.equal(turns.length, 5, "returning an unconfirmed slot does not replay the previous release");
+
+  executorRelease = { kind: "executor-release", id: "executor-release:between-polls", releasedAt: Date.now() };
+  await tick();
+  assert.equal(turns.length, 6, "a new release alone wakes the idle manager");
+  assert.deepEqual(turns.at(-1), { ready: 0, target: 2, freeExecutorSlots: 1 });
+  await tick();
+  assert.equal(turns.length, 6, "the same release cannot wake the manager twice");
+
   board.settings.autoModeEnabledAt = 0;
   state = {
     goalId, questions: [], intervalMs: 60_000, nextAt: Date.now() - 1,
@@ -1424,11 +1438,11 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
   watch.tabs.add({ window: { isDestroyed: () => false, webContents: {} } });
   runtime.scheduleAutoBoard(watch);
   await tick();
-  assert.equal(turns.length, 6);
+  assert.equal(turns.length, 7);
   assert.deepEqual(turnReasons.at(-1), [{ kind: "interval" }, { kind: "blocked", scope: early.id }]);
   state = JSON.parse(JSON.stringify(state));
   await tick();
-  assert.equal(turns.length, 6, "reading the saved receipt suppresses repeat delivery");
+  assert.equal(turns.length, 7, "reading the saved receipt suppresses repeat delivery");
 });
 
 test("BOARD_BUSY reading or writing auto-acceptance defers only the affected card", async () => {
