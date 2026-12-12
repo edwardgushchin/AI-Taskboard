@@ -220,6 +220,12 @@ test("unconfirmed recovery backs off, releases the executor slot and rechecks ne
       release();
     }
     assert.deepEqual(runtimeEntries(project).find(entry => entry.kind === "executor-release"), previousRelease);
+    const unconfirmed = slots.acquire(project, "executor", undefined, "T-0002");
+    assert.ok(unconfirmed);
+    unconfirmed.run(() => rememberExecutorTurn(project, "T-0002", { threadId, clientId: "pending-request" }));
+    unconfirmed();
+    assert.deepEqual(runtimeEntries(project).find(entry => entry.kind === "executor-release"), previousRelease);
+    assert.equal(turnRecoveryDue(pending(), pause === undefined ? Number.MAX_SAFE_INTEGER : now + pause - 1), false);
     const other = slots.acquire(project, "executor", undefined, "T-0002");
     assert.ok(other);
     other.run(() => rememberExecutorTurn(project, "T-0002", { threadId, clientId: "other-request", turnId: "other-turn" }));
