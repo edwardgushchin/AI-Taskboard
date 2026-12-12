@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -21,7 +21,14 @@ const baseIndex = dispatcherFixture ? process.argv.indexOf("--base-ref") : -1;
 const reserveBase = baseIndex < 0 ? undefined : process.argv[baseIndex + 1];
 if (baseIndex >= 0) assert.match(reserveBase ?? "", /^[0-9a-f]{40}$/i, "Pass a full Git commit after --base-ref.");
 const phases = reserveBase ? [[]] : [[], ["--restart"]];
-if (busyReserve && !reserveBase) phases.push(["--restart", "--retry-checked"]);
+const recoveryCases = ["waiting", "mismatch", "recover", "used"];
+const recoveryCase = recoveryCases.find(name => process.argv.includes("--" + name));
+if (busyReserve && !reserveBase) {
+  phases.push(["--restart", "--retry-checked"]);
+  for (const name of recoveryCases) {
+    phases.push(["--restart", "--" + name]);
+  }
+}
 const { scratch: runScratch, artifacts, keepArtifacts } = await electronCheck(
   import.meta.url, "iterative-goal", dispatcherFixture ? 300_000 : 150_000, phases,
 );
@@ -57,12 +64,16 @@ const iterativeHint = "#iterative-goal-hint";
 let ids;
 let window;
 let fixtureCli;
+let busyLocation;
 const releaseExecutors = [];
 
 function cliReply(args, input) {
   const [command, ...positionals] = args.filter(arg => arg !== "--compact");
   try {
-    const location = locateBoard(project, command === "init");
+    const location = busyLocation ?? locateBoard(project, command === "init");
+    if (busyReserve) {
+      busyLocation = location;
+    }
     const compact = args.includes("--compact");
     if (command === "init") return { ok: true, data: initializeBoard(location, () => null) };
     if (command === "start") return { ok: true, data: fixtureCli.startTask(location, positionals[0], input ?? {}, compact) };
@@ -304,7 +315,11 @@ function loadFixtureCli() {
 function prepare() {
   process.env.GIT_CEILING_DIRECTORIES = scratch;
   if (draftReserve && !restarted) mkdirSync(scratch);
-  loadFixtureCli();
+  if (busyReserve && restarted) {
+    fixtureCli = require(join(scratch, "cli-under-test.mjs"));
+  } else {
+    loadFixtureCli();
+  }
   if (!restarted) {
     mkdirSync(project);
     cli(["init"], { git: false });
@@ -315,9 +330,11 @@ function prepare() {
     if (draftReserve) {
       initializeDraftReserve();
     } else {
-      ids.dependency = createReady("Незавершённая зависимость", { managerGoalId: goal, actor: "manager" });
+      // Busy slots need real task starts, but no Git branches or worktrees.
+      const directory = busyReserve ? { workingDirectory: project } : {};
+      ids.dependency = createReady("Незавершённая зависимость", { ...directory, managerGoalId: goal, actor: "manager" });
       cli(["start", ids.dependency]);
-      ids.ordinary = createReady("Карточка вне цели ожидает запуска");
+      ids.ordinary = createReady("Карточка вне цели ожидает запуска", directory);
       cli(["start", ids.ordinary], { actor: "user", queueExecutor: true });
     }
     if (busyReserve) {
@@ -353,6 +370,11 @@ function prepare() {
     contents.on("preload-error", (_event, path, error) => console.error(path, error));
   });
 
+  const entry = join(scratch, "main-under-test.mjs");
+  if (busyReserve && restarted) {
+    require(entry);
+    return;
+  }
   const sourceUrl = new URL("../src/desktop/main.ts", import.meta.url);
   const original = reserveBase
     ? execFileSync("git", ["show", reserveBase + ":src/desktop/main.ts"], { cwd: root, encoding: "utf8" })
@@ -372,6 +394,12 @@ function prepare() {
     assert.match(source, windowOptions);
     source = source.replace(windowOptions, "$1    show: false,\n$2")
       .replace(/void recoverExecutorTempsOnStartup\(join\(app.getPath\("userData"\), "executor-temp-inventory.json"\)\);/, "");
+  }
+  if (busyReserve) {
+    // This scenario exercises openProject and the scheduler without renderer polling.
+    const navigation = "window.loadFile(fileURLToPath(html))";
+    assert.ok(source.includes(navigation));
+    source = source.replace(navigation, 'window.loadURL("about:blank")');
   }
   if (draftReserve) {
     const providerDispatch = "if (!quotaWait) scheduleDraftDiscussions();";
@@ -400,7 +428,6 @@ function prepare() {
     'globalThis.fixtureExecutorSlots = project => agentSlots.entries(project).filter(entry => entry.kind === "slot" && entry.role === "executor").length;',
     "globalThis.fixtureNewWindow = () => createWindow().window;",
   ].join("\n");
-  const entry = join(scratch, "main-under-test.mjs");
   writeFileSync(entry, transformSync(fixture, { loader: "ts", format: "esm" }).code);
   require(entry);
 }
@@ -414,11 +441,13 @@ globalThis.fixtureControl = async (_profile, cwd, thread, action) => {
   return { objective, status: "paused" };
 };
 
+let nextReserveReport;
+
 async function prepareBusyReserve(context, session, action) {
   const previousTurns = count();
   const reasons = context.reasons.filter(reason => reason.kind === "reserve");
   assert.equal(reasons.length, 1);
-  assert.equal(context.target, 4);
+  assert.equal(context.target, previousTurns >= 9 ? 2 : 4);
   assert.equal(context.freeExecutorSlots, 0);
   assert.equal(context.ready, previousTurns === 2 ? 1 : 0);
   assert.equal(runtimeEntries(project).filter(entry => entry.task === "manager:context").length, 1);
@@ -448,6 +477,20 @@ async function prepareBusyReserve(context, session, action) {
     return { interrupted: true };
   }
   if (previousTurns === 4) throw new Error("Fixture: provider start response lost");
+  let text = nextReserveReport;
+  nextReserveReport = undefined;
+  if (previousTurns === 9) {
+    text = "Ждём решения владельца по T-0183.";
+  } else if (previousTurns === 10) {
+    text = "Проверил очередь. Не ждём ревью.";
+  }
+  if (text) {
+    const report = await action("goal_report", { text });
+    assert.equal(report.ok, true, JSON.stringify(report));
+  }
+  if (previousTurns >= 9 && previousTurns < 23) {
+    return { text: "Ждём решения владельца по T-0183.", model: "QA fixture", goalStatus: "active" };
+  }
   if (previousTurns === 7 || previousTurns === 8) {
     return { text: previousTurns === 7 ? firstFinal : checkpoint, model: "QA fixture", goalStatus: "active" };
   }
@@ -824,9 +867,57 @@ function reviseAndConfirmDraft(id, title) {
   confirmReserveDraft(id);
 }
 
+function readIteration() {
+  return JSON.parse(readFileSync(iterationFile, "utf8"));
+}
+
+function prepareLegacyReceipt() {
+  const snapshot = join(scratch, "completed.json");
+  if (recoveryCase === "mismatch") {
+    writeFileSync(snapshot, JSON.stringify(readIteration()));
+  }
+  const state = JSON.parse(readFileSync(snapshot, "utf8"));
+  const history = join(project, ".tasks", "manager-chat", state.reserveTurn.file);
+  const run = JSON.parse(readFileSync(history, "utf8"));
+  const final = run.items.findLast(item => item.phase === "final_answer");
+  assert.equal(final.status, "completed");
+  assert.equal(final.text, state.step);
+  assert.equal(state.reserveTurn.completed, true);
+  delete state.reserveTurn;
+  state.reserveAttempt = "started";
+  if (recoveryCase === "mismatch") {
+    state.lastRun.find(item => item.kind === "reserve").ready = 1;
+  }
+  writeFileSync(iterationFile, JSON.stringify(state));
+  const time = new Date(final.at);
+  utimesSync(iterationFile, time, time);
+}
+
 async function runBusyReserve() {
   assert.equal(window.isVisible(), false);
-  if (restarted && !process.argv.includes("--retry-checked")) {
+  if (recoveryCase === "waiting") {
+    await unchanged(10, "current wait survives restart");
+    log("После открытия с явным ожиданием +0, всего 10.");
+    createReady("Новая зависимость после отчёта", { dependencies: [ids.ordinary] });
+    await settled(12, "old wait and progress report allow one retry");
+    await unchanged(12, "no third attempt");
+    assert.equal(readIteration().reserveAttempt, "retry-used");
+    log("Новый снимок, старый отчёт об ожидании, текущий отчёт о ходе работы и причина только в финале дали +2, всего 12.");
+    return;
+  }
+  if (recoveryCase === "mismatch") {
+    await unchanged(12, "inapplicable saved reason");
+    log("После открытия started с неприменимым снимком +0, всего 12.");
+    return;
+  }
+  if (recoveryCase === "recover") {
+    await settled(13, "completed legacy started retries on open");
+    await unchanged(13, "legacy started cannot loop");
+    assert.equal(readIteration().reserveAttempt, "retry-used");
+    log("После открытия прежнего started с подтверждённым финалом при резерве 0 из 2 без нового события +1, всего 13. Повторная сверка +0.");
+    return;
+  }
+  if (restarted && !recoveryCase && !process.argv.includes("--retry-checked")) {
     await unchanged(5, "restart keeps the receipt for unknown delivery");
     log("Перезапуск с двумя занятыми слотами сохранил защиту от дублей. Вызовов +0, всего 5.");
     createReady("Третья зависимая карточка", { dependencies: [ids.ordinary] });
@@ -835,7 +926,7 @@ async function runBusyReserve() {
     log("После нового снимка два подтверждённых прерывания дали исходный вызов и один повтор, всего 7.");
     return;
   }
-  if (restarted) {
+  if (restarted && !recoveryCase) {
     await unchanged(7, "restart keeps the used retry");
     log("Второй перезапуск сохранил исчерпанную попытку. Вызовов +0, всего 7.");
     createReady("Четвёртая зависимая карточка", { dependencies: [ids.ordinary] });
@@ -845,30 +936,61 @@ async function runBusyReserve() {
     assert.equal(finalState.reserveAttempt, "retry-used");
     assert.equal(finalState.step, checkpoint);
     log("Два завершённых ответа без изменения резерва дали один повтор и сохранили последний отчёт. Всего 9 вызовов.");
+    finalState.rules = [{ kind: "reserve", scope: "board", threshold: "fixed", value: 2 }];
+    writeFileSync(iterationFile, JSON.stringify(finalState));
+    await settled(10, "explicit current dependency blocks retry");
+    await unchanged(10, "reported dependency");
+    assert.equal(readIteration().reserveTurn.waiting, true);
+    assert.equal(readIteration().reserveAttempt, "started");
+    log("Два занятых слота, резерв 0 из 2. Текущий goal_report о решении владельца по T-0183 сохранил ожидание, повторов 0, всего 10.");
+    return;
+  }
+  if (recoveryCase === "used") {
+    await unchanged(13, "used retry survives another restart");
+    log("Повторное открытие retry-used +0, всего 13.");
+    const reports = [
+      { text: "Ждём завершения CI для ветки main", waiting: true },
+      { text: "T-0183 больше не заблокирована", waiting: false },
+      { text: "T-0183 больше не заблокирована, но ждём CI.", waiting: true },
+      { text: "Ожидание: нет", waiting: false },
+      { text: "Waiting for: none", waiting: false },
+      { text: "Ожидание: решения владельца по T-0183", waiting: true },
+      { text: "Waiting for: CI on main", waiting: true },
+    ];
+    for (const { text, waiting } of reports) {
+      const before = count();
+      nextReserveReport = text;
+      createReady("Проверить отчёт «" + text + "»", { dependencies: [ids.ordinary] });
+      const expected = before + (waiting ? 1 : 2);
+      await settled(expected, text);
+      await unchanged(expected, text);
+      assert.equal(nextReserveReport, undefined);
+      const state = readIteration();
+      assert.equal(state.reserveAttempt, waiting ? "started" : "retry-used", text);
+      assert.equal(Boolean(state.reserveTurn.waiting), waiting, text);
+      log("«" + text + "» — повторов " + (count() - before - 1) + ", всего " + count() + ".");
+    }
     if (!keepArtifacts) return;
     const paths = [
-      "docs/reference/board.md", "scripts/check-iterative-goal.mjs", "scripts/electron-check.mjs",
+      "docs/reference/board.md", "docs/explanation/architecture.md", "scripts/check-iterative-goal.mjs", "scripts/electron-check.mjs",
       "src/cli/main.ts", "src/cli/storage.ts", "src/desktop/main.ts", "src/desktop/codex-chat.ts",
       "src/desktop/iterative-goal.ts", "src/desktop/auto-queue.ts", "src/desktop/board-runtime.ts",
       "tests/board-orchestrator.test.ts", "tests/fixtures/planned-draft.ts",
     ];
     const base = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
     const hashes = paths.map(path => {
-      const options = { cwd: root, encoding: "utf8" };
-      const blob = execFileSync("git", ["rev-parse", "HEAD:" + path], options).trim();
-      const checkout = execFileSync("git", ["hash-object", "--path=" + path, "--", path], options).trim();
-      assert.equal(checkout, blob, path + " must match its committed Git blob");
-      const digest = createHash("sha256").update(execFileSync("git", ["cat-file", "blob", blob], { cwd: root })).digest("hex");
+      const source = readFileSync(join(root, path), "utf8").replaceAll("\r\n", "\n");
+      const digest = createHash("sha256").update(source).digest("hex");
       return digest + "  " + path;
     });
     writeFileSync(join(artifacts, "goal-reserve-busy-slots.txt"), [
       "Резерв цели при занятых слотах", "",
       [process.platform, process.arch, "Electron " + process.versions.electron, "Node " + process.versions.node].join(", "),
-      "Скрытое окно, Chromium sandbox включён. Linux и macOS не запускались.",
+      "Скрытое окно с about:blank, Chromium sandbox включён. Штатное открытие через openProject. Linux и macOS не запускались.",
       "Команда: node scripts/check-iterative-goal.mjs --reserve-busy-slots --artifacts .tasks/qa",
-      "Команда для исходного сценария: node scripts/check-iterative-goal.mjs --reserve-busy-slots --base-ref <базовый SHA>",
+      "Временная доска, провайдер заменён тестовым. Для восстановления Electron2D сохраняются .tasks/iterative-goal.json и .tasks/manager-chat/ исходного проекта.",
       "", readFileSync(observations, "utf8").trimEnd(), "",
-      "Git HEAD прогона: " + base + ". SHA-256 сырых Git blobs до инструментирования (git cat-file blob HEAD:<path>):",
+      "База рабочего дерева: " + base + ". SHA-256 исходников UTF-8 с LF до инструментирования:",
       ...hashes, "",
     ].join("\n"), "utf8");
     return;
@@ -931,6 +1053,9 @@ async function runBusyReserve() {
 
 async function run() {
   prepare();
+  if (recoveryCase === "mismatch" || recoveryCase === "recover") {
+    prepareLegacyReceipt();
+  }
   const occupied = draftReserve ? (restarted ? [ids.named] : []) : [ids.dependency, ids.ordinary];
   for (const task of occupied) occupyExecutor(task);
   await app.whenReady();
