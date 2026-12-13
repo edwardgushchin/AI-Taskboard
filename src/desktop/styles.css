@@ -1187,6 +1187,10 @@ body:has(.sheet[open])::after { position: fixed; inset: 0; z-index: 4; content: 
   overflow: hidden;
   padding: 0;
 }
+/* Let flex shrink the tile in narrow messages without a percentage in its intrinsic size. */
+.chat-attachments > .chat-attachment:only-child:has(> img) {
+  max-width: calc(var(--chat-preview-width, 250px) + 2px);
+}
 .chat-attachment.has-preview > :is(.icon, span, small) { display: none; }
 .chat-attachment > img {
   display: block;
