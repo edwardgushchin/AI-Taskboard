@@ -250,6 +250,7 @@ interface BoardWatch {
   board: Board;
   snapshotRevision?: number;
   runtime?: RuntimeEntry[];
+  openingRuntime?: RuntimeEntry[];
   stop: () => void;
   reviewAttempts: Map<string, AutoReviewAttempt>;
   managerAutoReviewRunning?: boolean;
@@ -546,7 +547,17 @@ function frame(state: ProjectTab) {
   const dailyBudget = state.board && boardCodexBudget(state.board.project, state.board.settings);
   const commonBudget = commonCodexBalance();
   const reviewerRuns = watch?.reviewerRuns;
-  const sharedRuns = state.board ? agentSlots.entries(state.board.project) : [];
+  // The first frame can precede worker startup. Keep this display-only snapshot
+  // separate from the worker's admission and scheduling signal.
+  if (watch && !watch.runtime && !watch.openingRuntime) {
+    try {
+      watch.openingRuntime = runtimeEntries(watch.board.project);
+    } catch (error) {
+      watch.openingRuntime = [];
+      console.warn("Could not read opening board runtime.", error);
+    }
+  }
+  const sharedRuns = watch?.openingRuntime ?? (state.board ? agentSlots.entries(state.board.project) : []);
   // Local runs are current even when the board watcher still has the previous writer.
   const managerContext = sharedRuns.find(entry => entry.task === "manager:dialogue" && entry.owner !== process.pid);
   const sharedManager = managerContext?.state && { ...managerContext.state, live: undefined };
@@ -861,6 +872,7 @@ function subscribe(project: string, board: Board): BoardWatch {
     if (stopped) return;
     if (runtime) {
       const first = watch.runtime === undefined;
+      watch.openingRuntime = undefined;
       watch.runtime = runtime;
       for (const state of tabs) send(state);
       if (first) scheduleAutoBoard(watch);
