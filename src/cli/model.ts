@@ -144,7 +144,13 @@ export interface RunActivity {
 
 export interface TaskEvent {
   managerRequestId?: string;
-  providerDiscovery?: { method: "mcpServerStatus/list"; reason: string; attempt: 1 | 2 };
+  providerDiscovery?: {
+    method: "mcpServerStatus/list";
+    stage?: "request" | "pagination" | "verification";
+    code?: number | string;
+    reason: string;
+    attempt: 1 | 2;
+  };
   ownerQuestion?: true;
   ownerBriefSource?: number;
   submissionBrief?: Pick<Task, "title" | "description" | "criteria">;
