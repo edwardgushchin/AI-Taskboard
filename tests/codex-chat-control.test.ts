@@ -455,9 +455,13 @@ test("discussion steering and interruption share the streaming connection, inclu
 test("board chat keeps a goal streaming across turns and times out only after inactivity", { timeout: 30_000 }, async t => {
   const directory = mkdtempSync(join(tmpdir(), "ai-taskboard-chat-test-"));
   const openProviders = new Set<() => Promise<void>>();
+  let sessions = 0;
+  let stage = "setup";
   t.after(async () => {
+    t.diagnostic(`Goal provider sessions: ${sessions}, last stage: ${stage}, open: ${openProviders.size}`);
     await Promise.all([...openProviders].map(close => close()));
     rmSync(directory, { recursive: true, force: true, maxRetries: 3 });
+    assert.equal(existsSync(directory), false);
   });
   mkdirSync(join(directory, ".tasks"), { recursive: true });
   writeFileSync(join(directory, ".tasks", "board.json"), JSON.stringify({ settings: { boardType: "manual" } }));
@@ -652,6 +656,7 @@ test("board chat keeps a goal streaming across turns and times out only after in
     createInterface({ input: stdin })
       .on("line", line => {
         const request = JSON.parse(line);
+        recordStage(request.method || "approval reply");
         void handle(request).catch(error => fail(new Error(
           "Provider fixture " + (args[0] || "default") + " / " + (request.method || "approval reply") + ": " + error.message,
           { cause: error })));
@@ -661,6 +666,11 @@ test("board chat keeps a goal streaming across turns and times out only after in
   // Keep the real JSON-RPC streams and HTTP MCP server without paying for a Node
   // startup per goal operation. The discussion test above still uses a child process.
   const spawnProvider = (_command: string, args: string[], options: SpawnOptions) => {
+    const session = ++sessions;
+    const recordStage = (method: string) => {
+      stage = `#${session} ${args[0] || "default"} / ${method}`;
+    };
+    recordStage("startup");
     const stdin = new PassThrough();
     const stdout = new PassThrough();
     const child = Object.assign(new ChildProcess(), { stdin, stdout });
@@ -682,6 +692,7 @@ test("board chat keeps a goal streaming across turns and times out only after in
     };
     openProviders.add(close);
     provider.runInNewContext({
+      recordStage,
       args, stdin, stdout, close, createInterface, assert, cwd: options.cwd, env: options.env ?? process.env,
       fetch: (url: string, init: RequestInit) => fetch(url, { ...init, signal: requests.signal }),
       fail: (error: Error) => {
@@ -839,11 +850,12 @@ test("board chat keeps a goal streaming across turns and times out only after in
   await assert.rejects(runtime("profile", directory, "Do not send", [image], () => {}, [], "", cancelled.signal, {
     ...session, onWaiting: () => cancelled.abort(),
   }), { name: "AbortError" });
-  // Cancellation may terminate the child before it writes the close record.
+  assert.equal(openProviders.size, 0, "cancelled goal");
   assert.deepEqual(waits, [1000, 2000, 4000, 5000]);
 
   const run = (prompt: string) => runtime("profile", directory, prompt, [], () => ({ ok: true }), [], "", controller.signal, session);
   await assert.rejects(run("Silent"), /Codex did not respond in time/);
+  assert.equal(openProviders.size, 0, "inactive goal");
   assert.equal(accepted, 2);
   assert.equal(elapsed, 960_001);
 
