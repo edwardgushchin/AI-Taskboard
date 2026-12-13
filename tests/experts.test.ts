@@ -13,7 +13,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { BoardStore, initializeBoard, onBoard, readJson, withLock, writeJson } from "../src/cli/storage.ts";
 import { expertAssets, expertContext, expertSkill, listExperts, readExpert, saveExpert } from "../src/cli/experts.ts";
 import { createTask } from "../src/cli/tasks.ts";
-import { createExpertPlan, expertStagesStatus, reviewDecisionSequence, reviewSkillActionIssue, sendTeamMessage, skillProofScope, teamInbox, updateExpertStage } from "../src/cli/expert-team.ts";
+import { claimTeamMailNotification, createExpertPlan, expertStagesStatus, reviewDecisionSequence, reviewSkillActionIssue, sendTeamMessage, skillProofScope, teamInbox, updateExpertStage } from "../src/cli/expert-team.ts";
 import { managerInbox } from "../src/cli/task-messages.ts";
 import { callCli, type CliReply } from "../src/desktop/cli.ts";
 import { boardActions } from "../src/desktop/board-actions.ts";
@@ -427,6 +427,79 @@ for (const actor of ["agent", "reviewer"] as const) {
     });
   }
 }
+
+test("team mail can be reclaimed after the sending process exits", t => {
+  const f = fixture(t);
+  const exited = spawnSync(process.execPath, ["-e", ""], { windowsHide: true });
+  assert.equal(exited.status, 0);
+  const task = f.run(store => store.create(createTask(store.allocateId(), { actor: "user", title: "Reconnect" })));
+  const { sequence } = f.run(store => sendTeamMessage(store, task.id, "manager", { to: task.id, text: "Reply" }));
+  f.run(store => {
+    store.save({
+      ...store.card(task.id),
+      teamMailPending: { agent: [{ token: "abandoned", sequence, owner: exited.pid }] },
+    });
+  });
+  const claim = f.run(store => claimTeamMailNotification(store, task.id, "agent", 0, false, true));
+  assert.equal(claim.sequence, sequence);
+  assert.ok(claim.token);
+  assert.deepEqual(f.run(store => store.card(task.id).teamMailPending?.agent), [
+    { token: claim.token, sequence, owner: process.ppid },
+  ]);
+});
+
+test("a delayed team mail acknowledgement survives a later refusal", { timeout: 30_000 }, async t => {
+  const f = fixture(t);
+  const task = f.run(store => store.create(createTask(store.allocateId(), { actor: "user", title: "Slow RPC" })));
+  const post = () => f.run(store => sendTeamMessage(store, task.id, "manager", {
+    to: task.id, text: "Reply",
+  }).sequence);
+  const first = post();
+  const sent = Promise.withResolvers<void>();
+  const confirm = Promise.withResolvers<void>();
+  const requests: string[] = [];
+  const stop = watchTeamMail(f.root, task.id, {
+    interrupt: async () => {},
+    steer: async text => {
+      requests.push(text);
+      sent.resolve();
+      await confirm.promise;
+    },
+  }, "agent");
+  try {
+    await sent.promise;
+    const later = Date.now() + 61_000;
+    const clock = t.mock.method(Date, "now", () => later);
+    const competing = f.run(store => claimTeamMailNotification(store, task.id, "agent", 0, false, true));
+    clock.mock.restore();
+    assert.deepEqual(competing, { sequence: null, busy: true });
+
+    const second = post();
+    const refused = Promise.withResolvers<void>();
+    t.mock.method(console, "error", () => {});
+    const stopSecond = watchTeamMail(f.root, task.id, {
+      interrupt: async () => {},
+      steer: async text => {
+        requests.push(text);
+        refused.resolve();
+        throw new CodexRpcRejection("New turn ended");
+      },
+    }, "agent");
+    t.after(stopSecond);
+    await refused.promise;
+    await stopSecond();
+    confirm.resolve();
+    await stop();
+    assert.deepEqual(requests.map(text => text.match(/sequence (\d+)/)?.[1]), [String(first), String(second)]);
+    const saved = f.run(store => store.card(task.id));
+    assert.deepEqual(saved.teamMailNotifiedThrough, { agent: first });
+    assert.equal(saved.teamMailPending, undefined);
+    assert.equal(f.run(store => claimTeamMailNotification(store, task.id, "agent", 0)).sequence, second);
+  } finally {
+    confirm.resolve();
+    await stop();
+  }
+});
 
 test("a late reviewer refusal cannot undo a competing delivery", { timeout: 30_000 }, async t => {
   const f = fixture(t);

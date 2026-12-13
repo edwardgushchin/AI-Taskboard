@@ -421,9 +421,11 @@ export function validateCard(value: unknown, id: string): Task {
       (value.awaitingAnswer !== undefined && typeof value.awaitingAnswer !== "boolean") ||
       (value.awaitingOwnerAnswer !== undefined && typeof value.awaitingOwnerAnswer !== "boolean") ||
       (value.teamMailPending !== undefined && (!isRecord(value.teamMailPending) ||
-        Object.entries(value.teamMailPending).some(([role, attempt]) =>
-          !["agent", "reviewer"].includes(role) || !isRecord(attempt) || typeof attempt.token !== "string" ||
-          !Number.isSafeInteger(attempt.sequence) || Number(attempt.sequence) < 1 || !Number.isSafeInteger(attempt.expires)))) ||
+        Object.entries(value.teamMailPending).some(([role, attempts]) =>
+          !["agent", "reviewer"].includes(role) || !Array.isArray(attempts) || attempts.some(attempt =>
+            !isRecord(attempt) || typeof attempt.token !== "string" || !attempt.token ||
+            !Number.isSafeInteger(attempt.sequence) || Number(attempt.sequence) < 1 ||
+            !Number.isSafeInteger(attempt.owner) || Number(attempt.owner) < 1 || Number(attempt.owner) > 2147483647)))) ||
       (value.teamMailNotifiedThrough !== undefined && (!isRecord(value.teamMailNotifiedThrough) ||
         Object.entries(value.teamMailNotifiedThrough).some(([role, sequence]) =>
           !["agent", "reviewer"].includes(role) || !Number.isSafeInteger(sequence) || Number(sequence) < 1))) ||

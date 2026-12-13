@@ -1,3 +1,4 @@
+import { alive } from "./maintenance-state.ts";
 import { randomUUID } from "node:crypto";
 import { taskReviewMode, taskReviewModeVersion, invalidateDraftDiscussion, member, object, strings, text, number, record, requireRevision, requireState, reviewsAcceptanceRepair, TaskboardError, usesIndependentReviewer } from "./model.ts";
 import type { ArtifactKind, BoardSettings, ExpertPhase, ReviewSkillAttempt, SkillCheck, StageOutputSchema, Task, TaskEvent } from "./model.ts";
@@ -736,24 +737,33 @@ export function claimTeamMailNotification(store: BoardStore, taskId: string, rol
 
   if (!reserve) return { sequence: message.sequence, ...mailbox };
 
-  // A newer signal covers earlier mail. Only serialize competing sends of the same signal.
-  const current = task.teamMailPending?.[role];
-  if (current && current.sequence >= message.sequence && current.expires > Date.now()) {
+  // The parent desktop process owns the RPC, not the short-lived CLI child.
+  // A slow turn/steer has no deadline. Reclaim only after the owner exits.
+  const active = (task.teamMailPending?.[role] ?? []).filter(attempt => alive(attempt.owner));
+  if (active.some(attempt => attempt.sequence >= message.sequence)) {
     return { sequence: null, busy: true, ...mailbox };
   }
-  const attempt = { token: randomUUID(), sequence: message.sequence, expires: Date.now() + 60_000 };
-  store.save({ ...task, teamMailPending: { ...task.teamMailPending, [role]: attempt } });
+  const attempt = { token: randomUUID(), sequence: message.sequence, owner: process.ppid };
+  store.save({ ...task, teamMailPending: { ...task.teamMailPending, [role]: [...active, attempt] } });
   return { sequence: message.sequence, token: attempt.token, ...mailbox };
 }
 
 export function finishTeamMailNotification(store: BoardStore, taskId: string, role: "agent" | "reviewer",
   token: string, outcome: "confirmed" | "retry") {
   const task = store.card(taskId);
-  const attempt = task.teamMailPending?.[role];
-  if (!attempt || attempt.token !== token) return null;
+  const attempts = task.teamMailPending?.[role] ?? [];
+  const attempt = attempts.find(entry => entry.token === token);
+  if (!attempt) return null;
 
+  // A confirmation covers earlier signals, but a refusal releases only its own attempt.
+  const remaining = attempts.filter(entry =>
+    outcome === "confirmed" ? entry.sequence > attempt.sequence : entry.token !== token);
   const pending = { ...task.teamMailPending };
-  delete pending[role];
+  if (remaining.length) {
+    pending[role] = remaining;
+  } else {
+    delete pending[role];
+  }
   task.teamMailPending = Object.keys(pending).length ? pending : undefined;
   if (outcome === "confirmed") {
     task.teamMailNotifiedThrough = { ...task.teamMailNotifiedThrough, [role]: attempt.sequence };

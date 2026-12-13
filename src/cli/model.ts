@@ -344,7 +344,7 @@ export interface Task {
   goalThreadId?: string;
   managerGoalId?: string;
   managerReadThrough?: number;
-  teamMailPending?: Partial<Record<"agent" | "reviewer", { token: string; sequence: number; expires: number }>>;
+  teamMailPending?: Partial<Record<"agent" | "reviewer", { token: string; sequence: number; owner: number }[]>>;
   teamMailNotifiedThrough?: Partial<Record<"agent" | "reviewer", number>>;
   revision: number;
   createdAt: string;
