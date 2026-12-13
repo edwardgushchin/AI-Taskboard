@@ -420,6 +420,10 @@ export function validateCard(value: unknown, id: string): Task {
         (value.execution.provider !== undefined && !isAgentProvider(value.execution.provider)))) ||
       (value.awaitingAnswer !== undefined && typeof value.awaitingAnswer !== "boolean") ||
       (value.awaitingOwnerAnswer !== undefined && typeof value.awaitingOwnerAnswer !== "boolean") ||
+      (value.teamMailPending !== undefined && (!isRecord(value.teamMailPending) ||
+        Object.entries(value.teamMailPending).some(([role, attempt]) =>
+          !["agent", "reviewer"].includes(role) || !isRecord(attempt) || typeof attempt.token !== "string" ||
+          !Number.isSafeInteger(attempt.sequence) || Number(attempt.sequence) < 1 || !Number.isSafeInteger(attempt.expires)))) ||
       (value.teamMailNotifiedThrough !== undefined && (!isRecord(value.teamMailNotifiedThrough) ||
         Object.entries(value.teamMailNotifiedThrough).some(([role, sequence]) =>
           !["agent", "reviewer"].includes(role) || !Number.isSafeInteger(sequence) || Number(sequence) < 1))) ||
