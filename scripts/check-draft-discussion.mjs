@@ -1001,6 +1001,7 @@ try {
       await evaluate("document.querySelector('.task-chat .chat-status button:enabled')?.click()");
       return false;
     }, "visible draft retry " + id);
+    return show(id).revision;
   };
   const fetchCard = id => evaluate(`window.taskboard.command("show", ${JSON.stringify(id)})`);
   const waitReply = (id, count = 1) => until(async () => {
@@ -1012,13 +1013,15 @@ try {
     }
     throw error;
   });
-  const waitReady = async (id, count = 1) => {
-    await until(async () => {
-      const card = await watchCard(id);
-      if (!card) return false;
-      assert.notEqual(card.draftDiscussion?.phase, "failed", card.draftDiscussion?.reason);
-      return !card.draftDiscussion;
-    }, "ready completion " + id).catch(error => {
+  const readyAt = (card, revision) => {
+    if (!(card?.revision >= revision)) {
+      return false;
+    }
+    assert.notEqual(card.draftDiscussion?.phase, "failed", card.draftDiscussion?.reason);
+    return !card.draftDiscussion;
+  };
+  const waitReady = async (id, count = 1, revision = 0) => {
+    await until(async () => readyAt(await watchCard(id), revision), "ready completion " + id).catch(error => {
       if (defaultRun) console.error("Draft state:", show(id).draftDiscussion, globalThis.draftFixtureState(project));
       throw error;
     });
@@ -1118,10 +1121,8 @@ try {
     assert.deepEqual(questions(show(mail.id)), [firstQuestion.sequence, secondQuestion.sequence]);
     assert.equal(existsSync(join(project, ".tasks", "draft-discussion-inputs", replay.id)), false);
     await display(missingInput.id);
-    await retry(missingInput.id);
-    const retryRevision = show(missingInput.id).revision;
-    await until(async () => (await watchCard(missingInput.id))?.revision >= retryRevision, "renderer received the retry");
-    await waitReady(missingInput.id);
+    const retryRevision = await retry(missingInput.id);
+    await waitReady(missingInput.id, 1, retryRevision);
     assert.deepEqual(calls.filter(call => call.context.task.id === missingInput.id)
       .map(call => call.context.task.description), [currentBrief]);
     await until(() => {
@@ -1858,9 +1859,9 @@ try {
     await until(() => evaluate("document.querySelector('.task-chat').textContent.includes('Fixture provider unavailable')"), "visible failure");
     await capture("draft-discussion-error.png");
     failProvider = false;
-    await retry(failure.id);
+    const retryRevision = await retry(failure.id);
     await waitReply(failure.id);
-    await waitReady(failure.id);
+    await waitReady(failure.id, 1, retryRevision);
     check("Provider failure publishes no readiness until a successful retry");
 
     const held = async (title, description = "Exercise the task workflow.") => {
@@ -2205,7 +2206,7 @@ try {
     await until(() => evaluate(`Boolean(${button(retryLabel)})`), "review retry action after the neutral reply");
     await activate(retryLabel, "mouse");
     await until(() => show(failure.id).revision > failedRevision, "draft retry reaches the board");
-    await waitReady(failure.id, 3);
+    await waitReady(failure.id, 3, show(failure.id).revision);
     await until(available, "approval enabled after retry");
     check("A neutral reply after a failed review leaves approval blocked; the regular retry restores it after successful review");
 
@@ -2879,22 +2880,30 @@ try {
     check("Late completion is saved once. A verified empty provider thread returns the card to the queue for one start");
     check("Legacy running and previously interrupted failed records without a turn do not replay");
 
-    const failure = cli(["create"], plannedDraft({ title: "Provider inactive", execution: settings }));
-    await until(async () => (await watchCard(failure.id))?.draftDiscussion?.phase === "failed" &&
-      !runtimeEntries(project).some(entry => entry.task === failure.id), "confirmed failure in the board with no writer");
-    await until(async () => {
-      await display(failure.id);
-      return evaluate("Boolean(document.querySelector('#sheet[open] .task-chat .chat-status button:enabled'))");
-    }, "retry visible for the confirmed failure");
-    const attemptCount = () => calls.filter(call => call.context.task.id === failure.id).length;
-    assert.equal(attemptCount(), 1);
-    failProvider = false;
-    await retry(failure.id);
-    const retryRevision = show(failure.id).revision;
-    await until(async () => (await watchCard(failure.id))?.revision >= retryRevision, "renderer received the retry");
-    await waitReady(failure.id);
-    assert.equal(attemptCount(), 2);
-    check("A confirmed provider refusal stays failed until one explicit retry succeeds");
+    for (const failAgain of [true, false]) {
+      const { id } = cli(["create"], plannedDraft({ title: "Provider inactive", execution: settings }));
+      await until(async () => (await watchCard(id))?.draftDiscussion?.phase === "failed" &&
+        !runtimeEntries(project).some(entry => entry.task === id), "confirmed failure in the board with no writer");
+      await until(async () => {
+        await display(id);
+        return evaluate("Boolean(document.querySelector('#sheet[open] .task-chat .chat-status button:enabled'))");
+      }, "retry visible for the confirmed failure");
+      const attemptCount = () => calls.filter(call => call.context.task.id === id).length;
+      assert.equal(attemptCount(), 1);
+      const staleFailure = await watchCard(id);
+      assert.equal(staleFailure.draftDiscussion.phase, "failed");
+      failProvider = failAgain;
+      const retryRevision = await retry(id);
+      assert.equal(readyAt(staleFailure, retryRevision), false);
+      if (failAgain) {
+        await assert.rejects(waitReady(id, 1, retryRevision), /Fixture provider unavailable/);
+        assert.equal(show(id).draftDiscussion?.phase, "failed");
+      } else {
+        await waitReady(id, 1, retryRevision);
+      }
+      assert.equal(attemptCount(), 2);
+    }
+    check("Each explicit retry ignores the old failure and reports the second provider outcome");
 
     globalThis.draftFixtureLimits({ quota: true, budget: false });
     const timedOut = cli(["create"], plannedDraft({ title: "Recover a timed-out draft", execution: settings }));
