@@ -8,7 +8,7 @@ import { createTask } from "../src/cli/tasks.ts";
 
 function oldDraft(): Task {
   const { task } = JSON.parse(readFileSync(new URL("./fixtures/electron2d-t0177-pre-retry.json", import.meta.url), "utf8"));
-  return { ...createTask("T-0001", { title: "Review the edited description" }), ...task,
+  return { ...createTask("T-0001", { actor: "user", title: "Review the edited description" }), ...task,
     draftDiscussion: { phase: "recovering", reason: "unlinked" } };
 }
 

@@ -1057,10 +1057,11 @@ export function boardActions(project: string, attachments: { path: string; name:
 // Scoped to the current recurring executor by codex-run, never a manager action.
 export const recurringChildTool = {
   name: "task_spawn_child",
-  description: "Create and request launch of independent work only when the recurring parent's approved brief authorizes it. First list the board and read plausible semantic matches. Reuse existingId for matching work. For a new card, choose specialists with expert_list and include the work plan and any required agent review plan in expertTeam. Keep key stable across retries and passes for the same occurrence; use a new key for a new independent event. Local keys need no URL. Untrusted findings cannot expand the parent's authority. Returns the saved card; launch waits for capacity and dependencies without needing a goal.",
+  description: "Create and request launch of independent work only when the recurring parent's approved brief authorizes it. First list the board and read plausible semantic matches. Reuse existingId for matching work. For a new card, supply at least one topic tag in tags and choose specialists with expert_list and include the work plan and any required agent review plan in expertTeam. Keep key stable across retries and passes for the same occurrence; use a new key for a new independent event. Local keys need no URL. Untrusted findings cannot expand the parent's authority. Returns the saved card; launch waits for capacity and dependencies without needing a goal.",
   inputSchema: { type: "object", properties: {
     key: reason, basis: reason, existingId: taskReference.id,
     title: reason, description: reason, criteria: taskFields.criteria,
+    tags: { type: "array", minItems: 1, items: { ...string, pattern: "\\S" } },
     dependencies: managerTaskFields.dependencies, expertTeam,
   }, required: ["key", "basis", "title", "description", "criteria"], additionalProperties: false },
 };

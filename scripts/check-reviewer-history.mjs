@@ -110,7 +110,7 @@ function seed() {
   mkdirSync(profile);
   writeFileSync(join(profile, "appearance.json"), JSON.stringify({ language: "ru" }));
   const store = initializeBoard(locateBoard(project, true), store => store);
-  const card = store.create(createTask(id, { title, criteria: ["Ранние события сохранены."] }));
+  const card = store.create(createTask(id, { actor: "user", title, criteria: ["Ранние события сохранены."] }));
   store.save(record(card, "submit", "agent", "review", "Сдача для проверки журнала."));
   const path = join(project, ".tasks", "reviewer-chat");
   mkdirSync(path);

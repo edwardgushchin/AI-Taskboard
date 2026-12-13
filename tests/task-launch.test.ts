@@ -98,7 +98,7 @@ function visibleRunStatus(frame: object, task: Task, compactQueue: boolean) {
   return target.textContent;
 }
 test("quota pause supersedes stale executor and review errors", () => {
-  const task = createTask("T-0001", { title: "Waiting task" });
+  const task = createTask("T-0001", { actor: "user", title: "Waiting task" });
   const inProgress = { ...task, status: "in_progress" as const };
   assert.equal(visibleRunStatus({
     budgetPausedTasks: [task.id],
@@ -127,7 +127,7 @@ async function waitFor(predicate: () => boolean, label: string) {
 
 function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "started" | "recovered" | "disconnect" | "closing" | "closing-on-retry" | "board-busy",
   activity?: RunActivity, shared = false, restored?: { task: Task; registry: string }) {
-  const primaryTask: Task & { mergeRepair?: true } = restored?.task ?? { ...createTask("T-0001", { title: "Reviewed task" }), status: "review",
+  const primaryTask: Task & { mergeRepair?: true } = restored?.task ?? { ...createTask("T-0001", { actor: "user", title: "Reviewed task" }), status: "review",
     codexThreadId: outcome === "board-busy" ? undefined : previousThread,
     git: { target: "refs/heads/main", base: "a".repeat(40), branch: "refs/heads/ai-taskboard/T-0001", worktree: "worktree" } };
   const calls: { args: string[]; input: any }[] = [];
@@ -794,7 +794,7 @@ test("a desktop restart resumes the active executor before an older urgent reque
       task.status = "in_progress";
       const urgentWorktree = "urgent-worktree";
       const urgent: Task = {
-        ...createTask("T-0002", { title: "Older urgent task", priority: "urgent" }),
+        ...createTask("T-0002", { actor: "user", title: "Older urgent task", priority: "urgent" }),
         status: "in_progress",
         createdAt: new Date(0).toISOString(),
         codexThreadId: nextThread,

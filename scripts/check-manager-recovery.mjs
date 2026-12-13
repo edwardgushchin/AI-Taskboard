@@ -10,7 +10,7 @@ import { strToU8, zipSync } from "fflate";
 import { runtimeEntries } from "../src/desktop/board-runtime.ts";
 import { locateBoard, onBoard } from "../src/cli/storage.ts";
 import { changeTask, createTask } from "../src/cli/tasks.ts";
-import { plannedDraft } from "../tests/fixtures/planned-draft.ts";
+import { plannedFields } from "../tests/fixtures/planned-draft.ts";
 import { electronCheck } from "./electron-check.mjs";
 
 const baseline = process.argv.includes("--baseline");
@@ -108,12 +108,12 @@ const editCases = {
   [messages.recoverPause]: { tool: "board_auto_queue", args: { revision: 0, hold: ["T-0063"] } },
 };
 const title = "Проверка очереди";
-const draft = plannedDraft({
+const draft = plannedFields({
   title, description: "Карточка для проверки повторного действия.", criteria: ["Создана одна карточка."],
   tags: ["проверка"],
 });
 const cacheTitle = "Оптимизация кэша";
-const cacheDraft = plannedDraft({
+const cacheDraft = plannedFields({
   title: cacheTitle, description: "Сравнить варианты кэширования.", criteria: ["Оценены варианты."],
   tags: ["проверка"],
 });

@@ -259,7 +259,7 @@ test("deferred usage survives archiving, duplicate delivery, failed publication 
     { ...emptyTokenCounts(), totalTokens: 17, threadId: "thread", turnId: "turn", model: "model", incomplete: true },
   ] };
   const { id, revision, history } = initializeBoard(location, store => {
-    const task = createWithAttachments(store, createTask(store.allocateId(), { title: "Archive" }), [{ path: attachment }]);
+    const task = createWithAttachments(store, createTask(store.allocateId(), { actor: "user", title: "Archive" }), [{ path: attachment }]);
     writeFileSync(join(journal, "earlier.json"), JSON.stringify({ project, task: task.id, report: { ...report, sequence: 1 } }));
     writeFileSync(join(journal, "queued.json"), JSON.stringify({ project, task: task.id, report }));
     const closed = store.save(changeTask(task, "cancel", { reason: "Fixture" }));
@@ -317,7 +317,7 @@ test("ordered batches survive a lost acknowledgement and isolate an invalid repo
   mkdirSync(project);
   mkdirSync(pending, { recursive: true });
   const location = locateBoard(project, true);
-  const task = initializeBoard(location, store => store.create(createTask(store.allocateId(), { title: "Batch" })));
+  const task = initializeBoard(location, store => store.create(createTask(store.allocateId(), { actor: "user", title: "Batch" })));
   const report = (id: string, sequence: number, totalTokens: number | null) => ({
     id, sequence, records: [{ ...emptyTokenCounts(), totalTokens, threadId: "thread", turnId: "turn", model: "model", incomplete: true }],
   });
@@ -409,7 +409,7 @@ test("one probe per busy board resumes delivery after its fast retries run out",
     mkdirSync(project);
     const location = locateBoard(project, true);
     const cards = initializeBoard(location, store => ["first", "second"].map(title =>
-      store.create(createTask(store.allocateId(), { title })).id));
+      store.create(createTask(store.allocateId(), { actor: "user", title })).id));
     return { project, location, cards };
   });
   const [busy, ...free] = boards;

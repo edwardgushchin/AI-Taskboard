@@ -762,7 +762,7 @@ test("board snapshots keep cards and verified history while a named session awai
     })).data;
   }
   cli("init", { boardType: "manual" });
-  const card = cli("create", { title: "Existing card" });
+  const card = cli("create", { actor: "user", title: "Existing card" });
   const previous = { id: "1".repeat(16), day: "2026-09-01", text: "Verified history" };
   const journal = join(project, ".tasks", "worklog");
   mkdirSync(journal, { recursive: true });

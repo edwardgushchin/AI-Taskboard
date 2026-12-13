@@ -270,7 +270,7 @@ test("Windows executor startup observes cancellation during the job launcher spa
     '  process.stdout.write(JSON.stringify({ id: message.id, error: { message: "Unexpected RPC after cancellation" } }) + "\\n");',
     '});',
   ].join("\n"));
-  const task = { ...createTask("T-0001", { title: "Cancelled startup" }), workingDirectory: root, fullAccess: true };
+  const task = { ...createTask("T-0001", { actor: "user", title: "Cancelled startup" }), workingDirectory: root, fullAccess: true };
   const reason = new Error("Project closed during executor startup");
   let controller = new AbortController();
   let launches = 0;
@@ -356,7 +356,7 @@ test("Windows executor temp reports Add-Type ENOSPC through the production entry
       const saved = process.env.TEMP;
       process.env.TEMP = tempRoot;
       const marker = join(work, "unexpected-provider");
-      const task = { ...createTask("T-0001", { title: "Compiler failure", description: "" }),
+      const task = { ...createTask("T-0001", { actor: "user", title: "Compiler failure", description: "" }),
         workingDirectory: work, fullAccess: true };
       try {
         await assert.rejects(startCodexRun({
@@ -1796,7 +1796,7 @@ async function codexLaunchFixture(t: TestContext) {
     '});',
   ].join("\n"));
   const task = {
-    ...createTask("T-0001", { title: "Test task", description: "Проверка" }),
+    ...createTask("T-0001", { actor: "user", title: "Test task", description: "Проверка" }),
     git: { target: "refs/heads/main", base, branch: "refs/heads/ai-taskboard/T-0001", worktree },
     execution: { model: "test-model", effort: "high" },
   };
@@ -2822,7 +2822,7 @@ test("assigned rg command can recover verification and submit in the same turn",
     "### Староминский\nПо каждому пункту\n");
   const skill = "anthropics--skills--skills--webapp-testing";
   const draft = await callCli<Task>(folder, ["create"], {
-    title: "Check assigned command evidence",
+    actor: "user", title: "Check assigned command evidence",
     description: "Run the exact command and use its evidence.",
     criteria: ["The task is submitted after verification."],
     workingDirectory: directory,

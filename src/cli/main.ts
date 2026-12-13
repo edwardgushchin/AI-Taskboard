@@ -84,7 +84,8 @@ const help = [
   "          server-run BOARD-ID --stdin (card id, revision, absolute executable, args; local --project)",
   "          server-drain BOARD-ID --stdin (local executable and args for pending queue items)",
   "          message TASK-ID --stdin (text, optional kind), messages TASK-ID (optional afterSequence with --stdin), manager-inbox",
-  "          spawn-child PARENT --stdin (key, basis, title, description, criteria, expertTeam; optional existingId and dependencies)",
+  "          create --stdin (tags required for agent (default) and manager, optional for user)",
+  "          spawn-child PARENT --stdin (key, basis, existingId or title, description, criteria, tags, expertTeam and optional dependencies)",
   "          tool-request TASK-ID --stdin (server, tool, reason), tool-grant TASK-ID --stdin (revision, server, tool; restart required)",
   "          tool-revoke TASK-ID --stdin (revision, server, tool; restart required)",
   "          manager-ack [TASK-ID] --stdin (through for one card, messages with id and through for a batch)",
@@ -921,7 +922,7 @@ function run(
     const criteria = strings(input.criteria, "criteria");
     if (!criteria.length) throw new TaskboardError("INVALID_INPUT", "Child work needs acceptance criteria.");
     let child = createTask(store.allocateId(), { title: input.title, description, criteria,
-      dependencies: input.dependencies, actor: "agent" });
+      tags: input.tags, dependencies: input.dependencies, actor: "agent" });
     const pending = [...(child.dependencies ?? [])];
     const visited = new Set<string>();
     while (pending.length) {
@@ -937,7 +938,7 @@ function run(
     child = changeTask(child, "approve", { revision: child.revision, actor: "agent" });
     child.origin = { parent: id, key, basis };
     child.launchRequested = true;
-    return createWithAttachments(store, child, undefined);
+    return createWithAttachments(store, assignTags(store, child), undefined);
   }
   if (command === "create") {
     const task = createTask(store.allocateId(), input);

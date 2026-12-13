@@ -935,7 +935,7 @@ app.whenReady().then(async () => {
         const input = JSON.parse(readFileSync(0, "utf8"));
         if (action === "seed") {
           const store = initializeBoard({ root: project, directory: join(project, ".tasks"), repository: null }, store => store);
-          const task = createTask("T-0003", { title: "batch-cancel-2" });
+          const task = createTask("T-0003", { actor: "user", title: "batch-cancel-2" });
           store.create({ ...task, status: "blocked", updatedAt: input.at, history: [...task.history, {
             action: "block", actor: "manager", from: "in_progress", to: "blocked", at: input.at, text: input.reason,
           }] });

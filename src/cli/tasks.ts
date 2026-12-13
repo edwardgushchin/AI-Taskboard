@@ -159,10 +159,12 @@ function goalInstance(input: Record<string, unknown>): string | undefined {
 }
 
 export function createTask(id: string, input: Record<string, unknown>): Task {
-  if (input.actor === "manager" &&
+  const actor = boardActor(input);
+  if (actor !== "user" &&
       (!Array.isArray(input.tags) || input.tags.length === 0 ||
         input.tags.some(tag => typeof tag !== "string" || !tag.trim()))) {
-    throw new TaskboardError("TASK_TAGS_REQUIRED", "Supply at least one non-blank tag name in tags, then retry task_create.");
+    const retry = actor === "manager" ? "task_create" : "the creation command";
+    throw new TaskboardError("TASK_TAGS_REQUIRED", `Supply at least one non-blank tag name in tags, then retry ${retry}.`);
   }
   const now = new Date().toISOString();
   const managerGoalId = goalInstance(input);
@@ -177,7 +179,7 @@ export function createTask(id: string, input: Record<string, unknown>): Task {
     status: "draft", revision: 1, createdAt: now, updatedAt: now, summary: "", nextStep: "",
     ...(goalThreadId ? { goalThreadId } : {}),
     ...(managerGoalId ? { managerGoalId } : {}),
-    history: [{ at: now, actor: boardActor(input), action: "create" }],
+    history: [{ at: now, actor, action: "create" }],
   }, input);
 }
 

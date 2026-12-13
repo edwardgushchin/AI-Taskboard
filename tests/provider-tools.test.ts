@@ -15,8 +15,8 @@ import { callCli } from "../src/desktop/cli.ts";
 import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 
 test("tool requests reach the manager and grants are task-scoped, revisioned and restart-only", () => {
-  const first = { ...createTask("T-0001", { title: "First" }), status: "in_progress" as const };
-  const second = { ...createTask("T-0002", { title: "Second" }), status: "in_progress" as const };
+  const first = { ...createTask("T-0001", { actor: "user", title: "First" }), status: "in_progress" as const };
+  const second = { ...createTask("T-0002", { actor: "user", title: "Second" }), status: "in_progress" as const };
   const requested = requestTaskTool(first, { server: "docs", tool: "read", reason: "Read the API documentation" });
   assert.equal(managerInbox([requested])[0]?.kind, "question");
   assert.equal(managerInbox([requested])[0]?.id, first.id);
@@ -78,7 +78,7 @@ test("executor configuration limits external tools, preserves board and policy, 
     error instanceof Error && !error.message.includes("SECRET") && /configuration could not be read/.test(error.message));
   await assert.rejects(verifyExecutorTools(rejected, "thread", []), error =>
     error instanceof Error && !error.message.includes("SECRET") && /No tool access was confirmed/.test(error.message));
-  const revoked = grantTaskTool({ ...createTask("T-0003", { title: "Revocation" }), status: "ready", toolGrants: [{ server: "docs", tool: "read" }] },
+  const revoked = grantTaskTool({ ...createTask("T-0003", { actor: "user", title: "Revocation" }), status: "ready", toolGrants: [{ server: "docs", tool: "read" }] },
     { revision: 1, server: "docs", tool: "read" }, true);
   assert.deepEqual(revoked.toolGrants, []);
 });

@@ -56,7 +56,7 @@ test("assigned skill batches are complete before a lead or stage can start", { t
       stages: [{ ...brief("verify", expert.id), skills }],
     };
     const task = store.create({
-      ...createTask(store.allocateId(), { title: "Check batch loading" }),
+      ...createTask(store.allocateId(), { actor: "user", title: "Check batch loading" }),
       status: "in_progress",
       expertTeam: { work: plan },
     });
@@ -104,7 +104,7 @@ test("assigned skill batches are complete before a lead or stage can start", { t
   assert.deepEqual(await leadSkillInstructions(f.root, task.id, emptyExpert, undefined, "agent"), []);
 
   const submitted = f.run(store => store.create({
-    ...createTask(store.allocateId(), { title: "Check manager stage loading", workingDirectory: f.root }),
+    ...createTask(store.allocateId(), { actor: "user", title: "Check manager stage loading", workingDirectory: f.root }),
     status: "review",
     reviewModeOverride: { mode: "manager", version: 1 },
     result: { summary: "Checked", checks: [], limitations: [], noChanges: { head: null } },
@@ -122,7 +122,7 @@ test("routed command evidence follows the bound stage attempt", async t => {
   const skill = "anthropics--skills--skills--webapp-testing";
   const command = "node check.mjs";
   const task = f.run(store => store.create({
-    ...createTask(store.allocateId(), { title: "Verify the assigned command" }),
+    ...createTask(store.allocateId(), { actor: "user", title: "Verify the assigned command" }),
     status: "in_progress",
     expertTeam: { work: {
       lead: "product-owner",
@@ -208,7 +208,7 @@ test("routed command evidence follows the bound stage attempt", async t => {
 test("the active reviewer gets a signal for newly addressed mail and can read it", { timeout: 15_000 }, async t => {
   const f = fixture(t);
   const task = f.run(store => {
-    const task = store.create(createTask(store.allocateId(), { title: "Review the brief" }));
+    const task = store.create(createTask(store.allocateId(), { actor: "user", title: "Review the brief" }));
     return createExpertPlan(store, task.id, {
       revision: task.revision, phase: "review", lead: "business-analyst", reason: "Confirm the acceptance criteria independently.",
       stages: [brief("verify")],
@@ -239,8 +239,8 @@ test("the active reviewer gets a signal for newly addressed mail and can read it
 test("a legacy child receives team mail written during delivery and after a missed board event", { timeout: 45_000 }, async t => {
   const f = fixture(t);
   const { parent, child } = f.run(store => {
-    const parent = store.create(createTask(store.allocateId(), { title: "Parent mailbox" }));
-    const child = store.create({ ...createTask(store.allocateId(), { title: "Legacy stage" }),
+    const parent = store.create(createTask(store.allocateId(), { actor: "user", title: "Parent mailbox" }));
+    const child = store.create({ ...createTask(store.allocateId(), { actor: "user", title: "Legacy stage" }),
       expertStage: { parentId: parent.id, key: "check", inputs: [], outputs: [] } });
     return { parent, child };
   });
@@ -279,7 +279,7 @@ test("a legacy child receives team mail written during delivery and after a miss
 
 test("unchanged team mail does not spawn CLI processes after the initial claim", async t => {
   const f = fixture(t);
-  const task = f.run(store => store.create(createTask(store.allocateId(), { title: "Quiet mailbox" })));
+  const task = f.run(store => store.create(createTask(store.allocateId(), { actor: "user", title: "Quiet mailbox" })));
   const spawn = t.mock.method(childProcess, "spawn");
   syncBuiltinESMExports();
   const stop = watchTeamMail(f.root, task.id, { interrupt: async () => {}, steer: async () => assert.fail() }, "agent");
@@ -306,7 +306,7 @@ test("executor team mail signals survive a restart and new replies reach the sam
   const f = fixture(t);
   const threadId = "01234567-1234-5678-1234-123456789012";
   const task = f.run(store => store.create({
-    ...createTask(store.allocateId(), { title: "Use the approved fixture" }),
+    ...createTask(store.allocateId(), { actor: "user", title: "Use the approved fixture" }),
     status: "in_progress",
     codexThreadId: threadId,
   }));
@@ -368,7 +368,7 @@ test("executor team mail signals survive a restart and new replies reach the sam
 
 test("expert-notify rejects malformed cursors without claiming a pending reply", async t => {
   const f = fixture(t);
-  const task = f.run(store => store.create(createTask(store.allocateId(), { title: "Validate the notification cursor" })));
+  const task = f.run(store => store.create(createTask(store.allocateId(), { actor: "user", title: "Validate the notification cursor" })));
   const mail = f.run(store => sendTeamMessage(store, task.id, "manager", { to: task.id, text: "Pending reply" }));
   const claim = (afterSequence: unknown) => callCli(f.root, ["expert-notify", task.id], { actor: "agent", afterSequence });
   for (const invalid of ["1x", "0x1", "1", -1]) {
@@ -428,7 +428,7 @@ test("existing board profiles keep their assigned IDs when matching builtins shi
       });
     }
     const task = f.run(store => {
-      const task = store.create(createTask(store.allocateId(), { title: "Keep the old role" }));
+      const task = store.create(createTask(store.allocateId(), { actor: "user", title: "Keep the old role" }));
       createExpertPlan(store, task.id, {
         revision: task.revision,
         phase: "work",
@@ -479,7 +479,7 @@ test("legacy expert copies are pruned while profiles and unknown bytes survive a
   const legacy = join(f.location.directory, "experts");
   const [qa, owner, reviewer] = f.run(store => expertContext(store, ["qa-engineer", "product-owner", "desktop-qa"]));
   f.run(store => {
-    const draft = store.create(createTask(store.allocateId(), { title: "Keep the original lead" }));
+    const draft = store.create(createTask(store.allocateId(), { actor: "user", title: "Keep the original lead" }));
     createExpertPlan(store, draft.id, {
       revision: draft.revision,
       phase: "work",
@@ -563,7 +563,7 @@ test("a new bundled ID preserves the local profile and saved skill assignment on
   writeFileSync(join(f.location.directory, "expert-storage-v1"), "1\n");
 
   const card = f.run(store => store.create({
-    ...createTask(store.allocateId(), { title: "Check the saved puzzle rules" }),
+    ...createTask(store.allocateId(), { actor: "user", title: "Check the saved puzzle rules" }),
     expertTeam: {
       work: {
         lead: local.id,
@@ -632,7 +632,7 @@ test("every upstream skill is pinned and a loaded package carries scripts, refer
 test("work and review stages stay on one card with independent dependency graphs", t => {
   const f = fixture(t);
   f.run(store => {
-    const parent = store.create(createTask(store.allocateId(), { title: "Sprint" }));
+    const parent = store.create(createTask(store.allocateId(), { actor: "user", title: "Sprint" }));
     const reason = "The backend lead needs an independent interface design.";
     assert.throws(() => createExpertPlan(store, parent.id, { revision: 1, stages: [] }), /team rationale/);
     assert.throws(() => createExpertPlan(store, parent.id, { revision: 1, reason, stages: [brief("a", "product-owner", ["b"]), brief("b", "qa-engineer", ["a"])] }), /cycle/);
@@ -655,7 +655,7 @@ test("responsible executor and reviewer have distinct mailboxes on the same card
   const f = fixture(t);
   let id = "", question = 0;
   f.run(store => {
-    const task = store.create(createTask(store.allocateId(), { title: "Team" }));
+    const task = store.create(createTask(store.allocateId(), { actor: "user", title: "Team" }));
     id = task.id;
     sendTeamMessage(store, id, id, { to: "reviewer", text: "Check the API", kind: "update" });
     assert.equal(teamInbox(store, id, "reviewer").messages.length, 1);
@@ -686,7 +686,7 @@ test("public CLI exposes specialization in launch state and rejects unknown assi
   };
   assert.deepEqual(call(["experts"]).data.map(({ id }: { id: string }) => id), [...builtinIds].sort());
   const lead = { lead: "research-scientist", reason: "Research the topic.", stages: [] };
-  const created = call(["create"], { title: "Research", description: "Research the topic.", criteria: ["Findings recorded"],
+  const created = call(["create"], { actor: "user", title: "Research", description: "Research the topic.", criteria: ["Findings recorded"],
     expertId: "research-scientist", expertTeam: { work: lead, review: lead } }).data;
   assert.equal(call(["show", created.id, "--compact"], { launchDetails: true }).data.expertId, "research-scientist");
   assert.equal(call(["update", created.id], { revision: 1, expertId: "unknown-role" }).error.code, "EXPERT_NOT_FOUND");
@@ -812,7 +812,7 @@ test("replacing a stage keeps its previous output schema under the same key", t 
   };
   const newStage = { ...brief("verify"), outputs: ["New report"] };
   const id = f.run(store => {
-    const task = store.create(createTask(store.allocateId(), { title: "Verify plan replacement" }));
+    const task = store.create(createTask(store.allocateId(), { actor: "user", title: "Verify plan replacement" }));
     const first = createExpertPlan(store, task.id, {
       revision: task.revision,
       lead: oldStage.expertId,
@@ -838,7 +838,7 @@ test("replacing a stage keeps its previous output schema under the same key", t 
 test("one native specialist can finish multiple stages but cannot impersonate a different specialization", t => {
   const f = fixture(t);
   const task = f.run(store => {
-    const task = store.create(createTask(store.allocateId(), { title: "Expert handoffs" }));
+    const task = store.create(createTask(store.allocateId(), { actor: "user", title: "Expert handoffs" }));
     const plan = createExpertPlan(store, task.id, {
       revision: task.revision, lead: "product-owner", reason: "The owner coordinates the audit and checks its results.",
       stages: [brief("first"), brief("second"), brief("audit", "qa-engineer")],
@@ -867,7 +867,7 @@ test("legacy unchecked workflow is persisted as implicit context before manual a
   const f = fixture(t);
   const work = { lead: "product-owner", reason: "Coordinate", skills: [], stages: [brief("verify", "product-owner")] };
   const review = { lead: "desktop-qa", reason: "Verify", skills: [], stages: [brief("review", "desktop-qa")] };
-  const input = { title: "Legacy plan", description: "Check migration", criteria: ["Starts"], workingDirectory: f.root, expertTeam: { work, review } };
+  const input = { actor: "user", title: "Legacy plan", description: "Check migration", criteria: ["Starts"], workingDirectory: f.root, expertTeam: { work, review } };
   const cli = async <T>(command: string, id?: string, args?: object) => {
     const result = await callCli<T>(f.root, [command, ...(id ? [id] : [])], args);
     if (!result.ok) assert.fail(JSON.stringify(result.error));
@@ -912,7 +912,7 @@ test("missing explicit skill checks identify the phase before saving a plan or a
   const work = { lead: "cross-desktop-developer", reason: "Build", stages: [] };
   const stage = { ...brief("verify", work.lead), skills: [skill] };
   const review = { lead: "desktop-qa", reason: "Verify", stages: [] };
-  const input = { title: "Incomplete plan", description: "Check errors", criteria: ["Explained"], expertTeam: { work, review } };
+  const input = { actor: "user", title: "Incomplete plan", description: "Check errors", criteria: ["Explained"], expertTeam: { work, review } };
   const checkError = async (result: ReturnType<typeof callCli>, scope: string) => {
     const reply = await result;
     assert.ok(!reply.ok);
@@ -941,7 +941,7 @@ test("missing explicit skill checks identify the phase before saving a plan or a
 test("a resumed native specialist must complete in the current lead run", async t => {
   const f = fixture(t);
   const draft = await callCli<Task>(f.root, ["create"], {
-    title: "Retest the updated page", description: "Verify the page after a revision.", workingDirectory: f.root, criteria: ["Run QA"],
+    actor: "user", title: "Retest the updated page", description: "Verify the page after a revision.", workingDirectory: f.root, criteria: ["Run QA"],
     expertTeam: {
       work: { lead: "product-owner", reason: "QA is delegated.", stages: [brief("verify", "qa-engineer")] },
       review: { lead: "desktop-qa", reason: "Check the result independently.", stages: [] },
@@ -1150,7 +1150,7 @@ test("independent review rejects executor commands on the lead and on specialist
     skillChecks: { [skill]: { command: "node --test tests/experts.test.ts" } },
   };
   const task = f.run(store => store.create({
-    ...createTask(store.allocateId(), { title: "Review saved test results" }),
+    ...createTask(store.allocateId(), { actor: "user", title: "Review saved test results" }),
     reviewModeOverride: { mode: "reviewer-human", version: 1 },
   }));
   const plan = { revision: task.revision, phase: "review", reason: "Verify the recorded checks." };
@@ -1184,7 +1184,7 @@ test("scoped review reads accept their own card ID in both new and saved plans",
   const f = fixture(t);
   f.run(store => {
     const card = store.create({
-      ...createTask(store.allocateId(), { title: "Review the saved material" }),
+      ...createTask(store.allocateId(), { actor: "user", title: "Review the saved material" }),
       reviewModeOverride: { mode: "reviewer-human", version: 1 },
     });
     const skill = "anthropics--skills--skills--webapp-testing";
@@ -1254,7 +1254,7 @@ test("a review specialist must read the submitted Git diff at the current target
     skillChecks: { [skill]: { tool: "task_review_diff", arguments: { contextLines: 0 } } },
   };
   const draft = await ready<Task>(["create"], {
-    title: "Check the stored patch", description: "Use the submitted Git diff.", criteria: ["Result added"],
+    actor: "user", title: "Check the stored patch", description: "Use the submitted Git diff.", criteria: ["Result added"],
     expertTeam: {
       work: { lead: "business-analyst", reason: "Prepare the result.", stages: [] },
       review: { lead: "business-analyst", reason: "Review with an independent specialist.", stages: [stage] },
@@ -1432,7 +1432,7 @@ test("artifact review admits readable formats and binds evidence to the latest s
   };
   await ready(["settings"], { autoMode: false, reviewMode: "reviewer" });
   const draft = await ready<Task>(["create"], {
-    title: "Review the saved result",
+    actor: "user", title: "Review the saved result",
     description: "Verify the latest saved report.",
     criteria: ["The current report is readable."],
     workingDirectory: f.root,
@@ -1602,7 +1602,7 @@ for (const mode of ["reviewer", "manager"] as const) {
     const stageSkill = "anthropics--skills--skills--webapp-testing";
     const reviewSkill = "anthropics--knowledge-work-plugins--design--skills--accessibility-review";
     await ready("settings", { reviewMode: mode });
-    const base = { title: "Verify assigned skills", description: "Use observable actions.", criteria: ["Checked"], workingDirectory: f.root };
+    const base = { actor: "user", title: "Verify assigned skills", description: "Use observable actions.", criteria: ["Checked"], workingDirectory: f.root };
     const work = { lead: "product-owner", reason: "Coordinate and verify the test.", skills: [workSkill],
       skillChecks: { [workSkill]: { tool: "trace", server: "fixture", arguments: { case: "lead" } } },
       stages: [{ ...brief("verify", "qa-engineer"), skills: [stageSkill],

@@ -47,7 +47,7 @@ test("duplicate receipts reuse only a verified summary after a restart", async t
   mkdirSync(project);
   mkdirSync(profile);
   const location = locateBoard(project, true);
-  const task = initializeBoard(location, store => store.create(createTask(store.allocateId(), { title: "Report" })));
+  const task = initializeBoard(location, store => store.create(createTask(store.allocateId(), { actor: "user", title: "Report" })));
   const report = (sequence: number) => ({ id: "card", sequence, records: [
     { ...emptyTokenCounts(), totalTokens: sequence, threadId: "thread", turnId: "turn", model: "fixture", incomplete: true },
   ] });

@@ -1,4 +1,4 @@
-import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
+import { confirmFixtureDraft, plannedDraft, plannedFields } from "./fixtures/planned-draft.ts";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import childProcess, { spawn, spawnSync } from "node:child_process";
@@ -356,14 +356,18 @@ test("a clear answer about named separate work creates one draft after contradic
   assert.deepEqual(cli(root, command, { ...namedPreambleReference, authorizeOnly: true }), { subject: title });
   const newWork = `«отдельной карточкой» означает вынести миграцию из T-1234 в новый черновик.\n\n${question}`;
   const reference = prepare("должны появиться в этом выпуске\nотдельной карточкой", newWork);
-  const draft = plannedDraft({
+  const draft = plannedFields({
     title,
     description: "Перенести сохранённые профили.",
     criteria: ["Изменения владельца сохраняются."],
     tags: ["Профили"],
   });
   assert.deepEqual(cli(root, command, { ...reference, authorizeOnly: true }), { subject: title });
+  for (const tags of [undefined, [], [" "]]) {
+    cli(root, command, { ...reference, draft: { ...draft, tags } }, "INVALID_INPUT");
+  }
   const saved = cli(root, command, { ...reference, draft });
+  assert.deepEqual(cli(root, ["show", saved.dependencyId]).tags, ["Профили"]);
   assert.deepEqual(cli(root, command, { replyTo: reference.replyTo }), saved);
   assert.equal(cli(root, ["show", saved.dependencyId]).status, "draft");
   assert.deepEqual(cli(root, ["show", source.id]).dependencies, [saved.dependencyId]);
@@ -3338,6 +3342,35 @@ test("the board tag catalog migrates older tasks and shares names and colors acr
   assert.equal(readFileSync(indexPath, "utf8"), legacyCatalog);
   cli(root, ["tag", "set"], { name, color: "#12AB34" });
   assert.deepEqual(JSON.parse(readFileSync(indexPath, "utf8")).tags, migrated);
+});
+
+test("automated creation requires topic tags before saving", t => {
+  const root = fixture(t);
+  cli(root, ["init"]);
+  for (const actor of ["agent", undefined, "manager"]) {
+    const draft = { title: "Verify backups", actor };
+    for (const tags of [undefined, [], [" "], ["Backups", "\t"]]) {
+      const error = cli(root, ["create"], { ...draft, tags }, "TASK_TAGS_REQUIRED");
+      assert.match(error.message, /non-blank tag/);
+    }
+  }
+  const empty = cli(root, ["list"]);
+  assert.deepEqual(empty.tasks, []);
+  assert.deepEqual(empty.tags, []);
+  for (const actor of ["agent", undefined, "manager"]) {
+    const card = cli(root, ["create"], { title: "Verify backups", actor, tags: ["Backups", "backups"] });
+    assert.deepEqual(card.tags, ["Backups"]);
+    assert.equal(card.history[0].actor, actor ?? "agent");
+  }
+  assert.equal(cli(root, ["list"]).tags.length, 1);
+  const manual = cli(root, ["create"], { title: "Personal notes", actor: "user" });
+  const path = join(root, ".tasks", "tasks", manual.id + ".json");
+  const legacy = JSON.parse(readFileSync(path, "utf8"));
+  legacy.history[0].actor = "agent";
+  const saved = JSON.stringify(legacy);
+  writeFileSync(path, saved);
+  assert.deepEqual(cli(root, ["show", manual.id]).tags, []);
+  assert.equal(readFileSync(path, "utf8"), saved);
 });
 
 test("manager tags reuse exactly the known Russian names and preserve explicit names", t => {
@@ -7616,10 +7649,17 @@ test("recurring child work deduplicates local and external occurrences and recov
   writeFileSync(localResult, JSON.stringify({ check: "local:check:file:event1", error: "Local check found a failure" }));
   const finding = JSON.parse(readFileSync(localResult, "utf8"));
   const scope = { title: "Repair finding", description: "Fix the observed problem", criteria: ["Check succeeds"], basis: finding.error, key: finding.check };
-  cli(root, ["spawn-child", p.id], scope, "EXPERT_PLAN_REQUIRED");
-  const brief = plannedDraft(scope);
+  for (const tags of [undefined, [], [" "]]) {
+    cli(root, ["spawn-child", p.id], { ...scope, tags }, "TASK_TAGS_REQUIRED");
+  }
+  assert.equal(cli(root, ["list"]).tasks.length, 1);
+  const tagged = { ...scope, tags: ["Diagnostics", "diagnostics"] };
+  cli(root, ["spawn-child", p.id], tagged, "EXPERT_PLAN_REQUIRED");
+  const brief = plannedFields(tagged);
   cli(root, ["spawn-child", p.id], { ...brief, criteria: [] }, "INVALID_INPUT");
   const first = cli(root, ["spawn-child", p.id], brief);
+  assert.deepEqual(first.tags, ["Diagnostics"]);
+  assert.deepEqual(cli(root, ["list"]).tags.map((tag: { name: string }) => tag.name), ["Diagnostics"]);
   assert.equal(first.status, "ready"); assert.equal(first.launchRequested, true);
   assert.equal(first.origin.parent, p.id); assert.deepEqual(first.dependencies, undefined);
   const repeat = cli(root, ["spawn-child", p.id], brief); assert.equal(repeat.id, first.id);
@@ -7646,9 +7686,9 @@ test("recurring child work deduplicates local and external occurrences and recov
   cli(root, ["spawn-child", p.id], { ...brief, key: "bad", dependencies: [p.id] }, "INVALID_INPUT");
   const intermediate = cli(root, ["create"], { title: "Wait for parent", criteria: ["Ready"], dependencies: [p.id] });
   cli(root, ["spawn-child", p.id], { ...brief, key: "transitive", dependencies: [intermediate.id] }, "INVALID_INPUT");
-  const match = cli(root, ["spawn-child", p.id], { ...brief, key: "semantic", existingId: first.id });
+  const match = cli(root, ["spawn-child", p.id], { ...brief, tags: undefined, key: "semantic", existingId: first.id });
   assert.equal(match.id, first.id);
-  assert.equal(cli(root, ["spawn-child", p.id], { ...brief, key: "semantic" }).id, first.id);
+  assert.equal(cli(root, ["spawn-child", p.id], { ...brief, tags: undefined, key: "semantic" }).id, first.id);
   const compactChild = cli(root, ["list", "--compact"]).tasks.find((task: any) => task.id === first.id);
   assert.equal(compactChild.origin.key, brief.key); assert.equal(compactChild.launchRequested, true);
   const firstPath = join(root, ".tasks", "tasks", first.id + ".json");
@@ -7682,7 +7722,7 @@ test("recurring children use independent Git worktrees and ordinary review modes
   const directories = new Set<string>();
   for (const mode of ["human", "reviewer"]) {
     cli(root, ["settings"], { reviewMode: mode, autoMode: false });
-    const child = cli(root, ["spawn-child", created.id], plannedDraft({ key: mode, basis: "Local finding " + mode, title: "Repair " + mode, description: "Fix local finding", criteria: ["Finding resolved"] }));
+    const child = cli(root, ["spawn-child", created.id], plannedDraft({ tags: ["Diagnostics"], key: mode, basis: "Local finding " + mode, title: "Repair " + mode, description: "Fix local finding", criteria: ["Finding resolved"] }));
     const started = cli(root, ["start", child.id], { revision: child.revision });
     assert.ok(started.worktree); assert.notEqual(started.worktree, root); directories.add(started.worktree);
     const current = cli(root, ["show", child.id]);
