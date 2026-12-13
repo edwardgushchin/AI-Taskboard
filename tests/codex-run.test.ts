@@ -7,7 +7,7 @@ import { callCli } from "../src/desktop/cli.ts";
 import childProcess, { execFileSync, spawn, type SpawnOptions } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { syncBuiltinESMExports } from "node:module";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
@@ -770,17 +770,31 @@ test("Windows executor temp recovery waits for the job, preserves ownership boun
     await live.closed;
     await waitForFixture(() => gone(live.providerPid) && gone(live.descendantPid));
     assert.match(readFileSync(live.folder + ".owner", "utf8").slice(512), / A\n/);
-    // A build can leave Electron archives behind. Exercise the real Electron filesystem shim.
-    const electron = fileURLToPath(new URL("../node_modules/electron/dist/electron.exe", import.meta.url));
-    const archive = fileURLToPath(new URL("../node_modules/electron/dist/resources/default_app.asar", import.meta.url));
-    copyFileSync(archive, join(live.folder, "app.asar"));
-    const script = `import { recoverExecutorTemps } from ${JSON.stringify(module)};
-      const result = await recoverExecutorTemps(process.argv.slice(1));
-      console.log(JSON.stringify(result));`;
-    const output = execFileSync(electron, ["--disable-warning=ExperimentalWarning", "--input-type=module", "-e", script, ...roots], {
-      encoding: "utf8", windowsHide: true, timeout: 15_000, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-    });
-    assert.deepEqual(JSON.parse(output).removed, [live.folder]);
+    const electron: string = createRequire(import.meta.url)("electron");
+    const script = fileURLToPath(new URL("./fixtures/executor-temp-electron.cjs", import.meta.url));
+    const resources = join(live.folder, "win-unpacked", "resources");
+    mkdirSync(resources, { recursive: true });
+    copyFileSync(join(parse(electron).dir, "resources", "default_app.asar"), join(resources, "app.asar"));
+    const inventory = join(profile, "electron-inventory.json");
+    for (const expected of [[live.folder], []]) {
+      execFileSync(electron, ["--user-data-dir=" + join(profile, "electron"), script], {
+        windowsHide: true,
+        timeout: 30_000,
+        env: {
+          ...process.env,
+          ELECTRON_RUN_AS_NODE: undefined,
+          TASKBOARD_ASAR_TEST: JSON.stringify({ inventory, node: process.execPath, roots }),
+        },
+      });
+      const result = JSON.parse(readFileSync(inventory, "utf8"));
+      assert.deepEqual(result.removed, expected);
+      assert.deepEqual(result.retry, []);
+      assert.deepEqual(new Set(result.inventory), new Set([unknown, unknownLink]));
+      for (const suffix of ["", ".owner", ".stop"]) {
+        assert.equal(existsSync(live.folder + suffix), false);
+      }
+      assert.equal(hash(readFileSync(join(unknownLink, "control"))), hash(privateData));
+    }
     assert.equal(readdirSync(current).some(name => name.startsWith("ai-taskboard-executor-temp-")), false);
     assert.deepEqual(new Set(readdirSync(legacy)), new Set([parse(unknown).base, parse(unknownLink).base]));
     t.diagnostic(JSON.stringify({
