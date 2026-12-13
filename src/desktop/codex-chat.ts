@@ -532,6 +532,7 @@ interface TurnNotification {
 }
 
 type DraftDiscussionTurn = {
+  trackWrites(writes: Promise<unknown>): void;
   prepare(threadId: string, clientId: string): Promise<void>;
   accepted(clientId: string, turnId: string): Promise<void>;
   settled(): void;
@@ -2056,10 +2057,15 @@ function reply(profile: string, project: string, prompt: string, images: string[
     finishRun?.();
     try { options.worklog?.finish(); }
     finally {
-      await Promise.all([
+      const writes = Promise.all([
         options.worklog?.drainTurn(),
         tokens.save(tokens.finish(!completed), onTokenUsage),
       ]);
+      if (completed && options.draftTurn) {
+        options.draftTurn.trackWrites(writes);
+      } else {
+        await writes;
+      }
     }
   });
 }

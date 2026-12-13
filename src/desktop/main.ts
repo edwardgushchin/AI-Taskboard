@@ -1269,9 +1269,13 @@ function beginOperation(project: string, label?: string, agent = false, budgeted
   return operation;
 }
 
-async function stopProjectOperations(operations: ProjectOperation[], reason: Error) {
+const draftWrites = new Map<Promise<unknown>, string>();
+
+async function stopProjectOperations(operations: ProjectOperation[], reason: Error, projects?: Set<string>) {
   for (const operation of operations) operation.controller.abort(reason);
   await Promise.all(operations.map(operation => operation.done));
+  // A finishing discussion can register its last writes before releasing the slot.
+  await Promise.allSettled([...draftWrites.keys()].filter(write => !projects || projects.has(draftWrites.get(write)!)));
 }
 
 async function confirmProjectClose(state: WindowState | undefined, tabs: ProjectTab[], settleTimeoutMs?: number):
@@ -1308,7 +1312,8 @@ async function confirmProjectClose(state: WindowState | undefined, tabs: Project
   };
   try {
     const active = [...projects].flatMap(project => [...(projectOperations.get(project) ?? [])]);
-    const settled = stopProjectOperations(active, new ProjectClosed(t("ui.the_project_was_closed_ef8bc05a")));
+    const settled = stopProjectOperations(active, new ProjectClosed(t("ui.the_project_was_closed_ef8bc05a")),
+      state ? projects : undefined);
     if (settleTimeoutMs === undefined || !active.length) await settled;
     else {
       const deadline = new AbortController();
@@ -2446,6 +2451,11 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
           signal.throwIfAborted();
           const result = await callCli<Task>(project, ["draft-discussion", id], { clientId, turnId });
           if (!result.ok) throw new Error(result.error.message);
+        },
+        trackWrites(writes) {
+          draftWrites.set(writes, project);
+          void writes.catch(error => console.warn("Could not finish draft writes.", error))
+            .finally(() => draftWrites.delete(writes));
         },
         settled() { discussionPending = false; },
       } : undefined, task.draftDiscussion?.readOnlyReplay === true || task.draftDiscussion?.timeoutReplay === true))
