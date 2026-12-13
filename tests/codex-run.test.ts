@@ -1133,6 +1133,7 @@ test("native app-server preserves history through two owner crashes", { skip: !n
   });
   initializeBoard({ root: project, directory: join(project, ".tasks"), repository: null }, () => {});
   setCodexExecutable(profile, nativeCodex);
+  writeFileSync(join(home, "config.toml"), "check_for_update_on_startup = false\n");
   const missing = { threadId: randomUUID(), turnId: randomUUID(), clientId: randomUUID() };
   assert.deepEqual(await readLegacyDraftDiscussion(profile, project, missing, "initial", AbortSignal.timeout(8000), false),
     { status: "missing-history" });
@@ -1149,6 +1150,14 @@ test("native app-server preserves history through two owner crashes", { skip: !n
       cli_version: "0.125.0", source: "cli", model_provider: "openai",
     },
   }) + "\n");
+  // With no turns, both readers must resume the thread before deciding its state.
+  const empty = { threadId, clientId: randomUUID() };
+  const absentTurn = { threadId, turnId: randomUUID() };
+  assert.deepEqual(await readDraftDiscussion(profile, project, empty, "initial", AbortSignal.timeout(8000), false),
+    { status: "not-started" });
+  await assert.rejects(readLegacyDraftDiscussion(profile, project, absentTurn, "initial", AbortSignal.timeout(8000), false),
+    { code: "CODEX_START_UNCONFIRMED" });
+
   async function releaseProcess(child: ReturnType<typeof spawn>, closed: Promise<unknown>) {
     child.kill();
     await closed;
@@ -1184,6 +1193,8 @@ test("native app-server preserves history through two owner crashes", { skip: !n
       await releaseProcess(owner, ownerClosed);
       assert.ok(runtimeEntries(project).some(entry => entry.id === "old-slot"));
       await assert.rejects(readDraftDiscussion(profile, project, reference, "initial", AbortSignal.timeout(8000), false), /active writer/);
+      await assert.rejects(readLegacyDraftDiscussion(profile, project, absentTurn, "initial", AbortSignal.timeout(8000), false),
+        /active writer/);
       await assert.rejects(readExecutorRecovery(profile, project, reference, AbortSignal.timeout(8000), () => {}, true), /active writer/);
       await assert.rejects(readExecutorRecovery(profile, project, { threadId }, AbortSignal.timeout(8000), () => {}, true), /active writer/);
     } finally {
