@@ -4,6 +4,7 @@ import { beginBoardOperation } from "../desktop/board-worklog.ts";
 import { recoverStageJournal } from "../desktop/stage-run-recovery.ts";
 import { legacyWorklogPath, migrateWorklog, readProjectWorklog } from "./worklog-migration.ts";
 import type { WorklogMigrationIssue } from "./worklog-migration.ts";
+import { cleanTemporaryDiaries } from "./worklog-cleanup.ts";
 import { boardFindings } from "./findings.ts";
 import { maintainBoard, removeLegacyAttachments } from "./maintenance.ts";
 import { runSubmissionIndexWorker, submissionIndexCommand } from "./submission-index.ts";
@@ -625,6 +626,9 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
         const recoveryPending = recoverWorklogQueue(location, migration);
         if (migration.complete && !recoveryPending) {
           nextWorklogMigration = Infinity;
+          void cleanTemporaryDiaries(location.root, gitWork.signal).catch(error => {
+            console.warn("Worklog temporary cleanup failed:", error);
+          });
         }
       } catch (error) {
         if (!(error instanceof TaskboardError && error.code === "BOARD_BUSY")) {
