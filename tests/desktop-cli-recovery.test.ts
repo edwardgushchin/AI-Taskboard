@@ -377,7 +377,9 @@ test("a locked board does not hold the token delivery queue", async t => {
     return successful<Task>(board, ["create"], plannedDraft({ title: "Report" }));
   }));
   const profile = join(scratch, "profile");
+  const pending = join(profile, "pending-token-usage");
   const queue = new TokenUsageQueue(profile, [100, 500, 1_000, 3_000]);
+  const directCard = await successful<Task>(first, ["create"], plannedDraft({ title: "Direct" }));
   const report = {
     id: "lock", sequence: 1, records: [
       { ...emptyTokenCounts(), totalTokens: 17, threadId: "thread", turnId: "turn", model: "model", incomplete: true },
@@ -386,19 +388,31 @@ test("a locked board does not hold the token delivery queue", async t => {
   const lock = new DatabaseSync(join(first, ".tasks", ".lock.sqlite"));
   lock.exec("BEGIN IMMEDIATE");
   const started = performance.now();
-  const writing = Promise.all([queue.enqueue(first, blockedCard.id, report), queue.enqueue(second, freeCard.id, report)]);
+  const direct = callCli(first, ["token-usage", directCard.id], report, { retryBusy: false });
+  let result;
   try {
-    await until(() => readdirSync(join(profile, "pending-token-usage")).length === 1, 12_000);
+    await Promise.all([
+      queue.enqueue(first, blockedCard.id, report),
+      queue.enqueue(second, freeCard.id, report),
+    ]);
+    await until(() => readdirSync(pending).length === 1, 12_000);
+    const [file] = readdirSync(pending);
+    const entry = JSON.parse(readFileSync(join(pending, file), "utf8"));
+    assert.equal(entry.failure.code, "BOARD_BUSY");
     t.diagnostic("Free board delivered while the lock was held in " + Math.round(performance.now() - started) + " ms");
     const free = await successful<Task>(second, ["show", freeCard.id]);
     assert.equal(free.tokenUsage?.byModel[0].totalTokens, 17);
   } finally {
     lock.close();
-    await writing;
+    result = await direct;
   }
-  await until(() => readdirSync(join(profile, "pending-token-usage")).length === 0);
+  await until(() => readdirSync(pending).length === 0);
+  assert.ok(result.ok, JSON.stringify(result));
+  const directSaved = await successful<Task>(first, ["show", directCard.id]);
+  assert.equal(directSaved.tokenUsage?.byModel[0].totalTokens, 17);
   const saved = await successful<Task>(first, ["show", blockedCard.id]);
   assert.equal(saved.tokenUsage?.reports.length, 1);
+  assert.equal(saved.tokenUsage?.byModel[0].totalTokens, 17);
 });
 
 test("one probe per busy board resumes delivery after its fast retries run out", async t => {
