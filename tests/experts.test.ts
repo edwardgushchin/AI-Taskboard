@@ -13,11 +13,11 @@ import { setTimeout as delay } from "node:timers/promises";
 import { BoardStore, initializeBoard, onBoard, readJson, withLock, writeJson } from "../src/cli/storage.ts";
 import { expertAssets, expertContext, expertSkill, listExperts, readExpert, saveExpert } from "../src/cli/experts.ts";
 import { createTask } from "../src/cli/tasks.ts";
-import { createExpertPlan, expertStagesStatus, reviewDecisionSequence, reviewSkillActionIssue, sendTeamMessage, skillProofScope, teamInbox, updateExpertStage } from "../src/cli/expert-team.ts";
+import { claimTeamMailNotification, createExpertPlan, expertStagesStatus, reviewDecisionSequence, reviewSkillActionIssue, sendTeamMessage, skillProofScope, teamInbox, updateExpertStage } from "../src/cli/expert-team.ts";
 import { managerInbox } from "../src/cli/task-messages.ts";
 import { callCli, type CliReply } from "../src/desktop/cli.ts";
 import { boardActions } from "../src/desktop/board-actions.ts";
-import { turnControl } from "../src/desktop/codex-rpc.ts";
+import { CodexRpcRejection, turnControl } from "../src/desktop/codex-rpc.ts";
 import { leadSkillInstructions, notifyTeamMail, phaseStageReporter, watchTeamMail } from "../src/desktop/expert-tools.ts";
 import { registerReviewSkillAttempt, skillEvidence } from "../src/desktop/skill-evidence.ts";
 import { readStageRunHistory } from "../src/desktop/stage-run-history.ts";
@@ -223,13 +223,17 @@ test("the active reviewer gets a signal for newly addressed mail and can read it
     interrupt: async () => {},
     steer: async text => { notice.resolve(text); },
   }, "reviewer", boundary);
-  t.after(() => { clearTimeout(deadline); stop(); });
+  t.after(async () => {
+    clearTimeout(deadline);
+    await stop();
+  });
   const sent = f.run(store => {
     sendTeamMessage(store, task.id, "reviewer", { to: "manager", text: "Reviewer asks for evidence" });
     sendTeamMessage(store, task.id, "manager", { to: task.id, text: "Executor-only handoff" });
     return sendTeamMessage(store, task.id, "manager", { to: "review:verify", text: "Verify the missing loading state." });
   });
   const notification = await notice.promise;
+  await stop();
   assert.match(notification, new RegExp("sequence " + sent.sequence + "\\b"));
   assert.doesNotMatch(notification, /loading state/);
   const inbox = f.run(store => teamInbox(store, task.id, "reviewer", boundary));
@@ -270,6 +274,7 @@ test("a legacy child receives team mail written during delivery and after a miss
     assert.match(await received[1].promise, new RegExp("sequence " + second + "\\b"));
     const third = await post("Only the external writer sees this change");
     assert.match(await received[2].promise, new RegExp("sequence " + third + "\\b"));
+    await stop();
     assert.equal(f.run(store => store.card(child.id).teamMailNotifiedThrough?.agent), third);
   } finally {
     resume.resolve();
@@ -334,7 +339,7 @@ test("executor team mail signals survive a restart and new replies reach the sam
   const question = ask("Which fixture should I use?");
   const answer = reply(question.sequence, "Use the CSV fixture.");
   await first.noticed;
-  first.stop();
+  await first.stop();
   assert.match(JSON.stringify(signals[0]), new RegExp("sequence " + answer.sequence + "\\b"));
 
   const restarted = start("restarted");
@@ -353,7 +358,7 @@ test("executor team mail signals survive a restart and new replies reach the sam
   assert.deepEqual(inbox.data.messages.map(mail => mail.replyTo), [nextQuestion.sequence]);
   const resumed = start("resumed");
   await resumed.noticed;
-  resumed.stop();
+  await resumed.stop();
   assert.equal(signals.length, 2);
   assert.deepEqual(signals.map(entry => {
     const { threadId, expectedTurnId } = entry as { threadId: string; expectedTurnId: string };
@@ -364,6 +369,255 @@ test("executor team mail signals survive a restart and new replies reach the sam
   const saved = f.run(store => store.card(task.id));
   assert.equal(saved.revision, task.revision);
   assert.equal(saved.codexThreadId, threadId);
+});
+
+for (const actor of ["agent", "reviewer"] as const) {
+  for (const rejected of [true, false]) {
+    const cause = rejected ? "RPC rejected" : "delivery outcome unknown";
+    test(actor + " retries team mail after " + cause, { timeout: 45_000 }, async t => {
+      const f = fixture(t);
+      const task = f.run(store => store.create(createTask(store.allocateId(), { actor: "user", title: "Retry" })));
+      const post = () => f.run(store => sendTeamMessage(store, task.id, "manager", {
+        to: actor === "agent" ? task.id : "reviewer", text: "Private reply",
+      }).sequence);
+      const boundary = post();
+      const sequence = post();
+      const requests: object[] = [];
+      const errors = t.mock.method(console, "error", () => {});
+      const start = (turn: string) => {
+        const sent = Promise.withResolvers<void>();
+        const control = turnControl(async <R>(method: string, params: object) => {
+          requests.push({ method, ...params });
+          sent.resolve();
+          if (turn === "old") {
+            if (rejected) throw new CodexRpcRejection("Turn ended");
+            throw Object.assign(new Error("Connection lost"), { code: "CODEX_PROCESS_CLOSED" });
+          }
+          return {} as R;
+        }, "thread", turn);
+        const stop = watchTeamMail(f.root, task.id, control, actor, boundary);
+        t.after(stop);
+        return { stop, sent: sent.promise };
+      };
+      const read = () => f.run(store => store.card(task.id));
+      const old = start("old");
+      await old.sent;
+      await old.stop();
+      assert.deepEqual(errors.mock.calls.map(call => call.arguments), [
+        ["Team mail turn/steer " + cause, { taskId: task.id, actor, sequence }],
+      ]);
+      assert.equal(read().teamMailNotifiedThrough?.[actor], undefined);
+      assert.equal(read().teamMailPending, undefined);
+      const next = start("next");
+      await next.sent;
+      await next.stop();
+      assert.equal(read().teamMailNotifiedThrough?.[actor], sequence);
+      assert.equal(read().teamMailPending, undefined);
+      assert.deepEqual(f.run(store => teamInbox(store, task.id, actor === "agent" ? task.id : actor, boundary)).messages.map(m => m.sequence), [sequence]);
+      const restarted = await callCli(f.root, ["expert-notify", task.id], {
+        actor, afterSequence: boundary, reserve: true,
+      });
+      assert.deepEqual(restarted, { ok: true, data: { sequence: null } });
+      assert.deepEqual(requests.map(request => {
+        const { method, expectedTurnId, input } = request as {
+          method: string; expectedTurnId: string; input: { text: string }[];
+        };
+        return [method, expectedTurnId, input[0].text.match(/sequence (\d+)/)?.[1]];
+      }), [["turn/steer", "old", String(sequence)], ["turn/steer", "next", String(sequence)]]);
+    });
+  }
+}
+
+for (const outcome of ["confirmed", "rejected", "unknown"]) {
+  test("team mail replays " + outcome + " after BOARD_BUSY across turns", { timeout: 30_000 }, async t => {
+    const f = fixture(t);
+    const task = f.run(store => store.create(createTask(store.allocateId(), { actor: "user", title: "Busy" })));
+    const { sequence } = f.run(store => sendTeamMessage(store, task.id, "manager", {
+      to: task.id, text: "Persist the outcome",
+    }));
+    const original = childProcess.spawn;
+    const writes: string[] = [];
+    const replayed = Promise.withResolvers<void>();
+    const retried = Promise.withResolvers<void>();
+    const spawn = t.mock.method(childProcess, "spawn", (file: string, args: string[], options: childProcess.SpawnOptions) => {
+      if (!args.includes("expert-notify-result")) return original(file, args, options);
+      const busy = writes.length < 2;
+      const child = busy
+        ? original(process.execPath, ["-e", `
+            process.stdin.resume();
+            process.stdin.on("end", () => console.log(JSON.stringify({
+              ok: false, error: { code: "BOARD_BUSY", message: "Busy" },
+            })));
+          `], options)
+        : original(file, args, options);
+      const end = t.mock.method(child.stdin!, "end");
+      child.once("close", () => {
+        writes.push(String(end.mock.calls[0].arguments[0]));
+        if (!busy) replayed.resolve();
+      });
+      return child;
+    });
+    syncBuiltinESMExports();
+    const sent = Promise.withResolvers<void>();
+    const calls: string[] = [];
+    const errors = t.mock.method(console, "error", () => {});
+    const start = (turn: string) => watchTeamMail(f.root, task.id, {
+      interrupt: async () => {},
+      steer: async () => {
+        calls.push(turn);
+        if (turn === "next") {
+          retried.resolve();
+          return;
+        }
+        sent.resolve();
+        if (outcome === "rejected") throw new CodexRpcRejection("Turn ended");
+        if (outcome === "unknown") throw new Error("Disconnected");
+      },
+    }, "agent");
+    const old = start("old");
+    let next: ReturnType<typeof start> | undefined;
+    try {
+      await sent.promise;
+      await old();
+      assert.equal(writes.length, 2);
+      assert.equal(errors.mock.calls.at(-1)?.arguments[0], "Team mail notification state error");
+      const pending = f.run(store => store.card(task.id).teamMailPending?.agent?.[0]);
+      assert.ok(pending);
+      next = start("next");
+      await replayed.promise;
+      const expected = { actor: "agent", token: pending.token, outcome: outcome === "confirmed" ? "confirmed" : "retry" };
+      assert.deepEqual(writes.slice(0, 3).map(write => JSON.parse(write)), [expected, expected, expected]);
+      if (outcome !== "confirmed") await retried.promise;
+      await next();
+      assert.deepEqual(readdirSync(join(f.location.directory, "team-mail-results")), []);
+      assert.deepEqual(calls, outcome === "confirmed" ? ["old"] : ["old", "next"]);
+      const saved = f.run(store => store.card(task.id));
+      assert.equal(saved.teamMailNotifiedThrough?.agent, sequence);
+      assert.equal(saved.teamMailPending, undefined);
+    } finally {
+      await old();
+      await next?.();
+      spawn.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
+}
+
+test("team mail can be reclaimed after the sending process exits", t => {
+  const f = fixture(t);
+  const exited = spawnSync(process.execPath, ["-e", ""], { windowsHide: true });
+  assert.equal(exited.status, 0);
+  const task = f.run(store => store.create(createTask(store.allocateId(), { actor: "user", title: "Reconnect" })));
+  const { sequence } = f.run(store => sendTeamMessage(store, task.id, "manager", { to: task.id, text: "Reply" }));
+  f.run(store => {
+    store.save({
+      ...store.card(task.id),
+      teamMailPending: { agent: [{ token: "abandoned", sequence, owner: exited.pid }] },
+    });
+  });
+  const claim = f.run(store => claimTeamMailNotification(store, task.id, "agent", 0, false, true));
+  assert.equal(claim.sequence, sequence);
+  assert.ok(claim.token);
+  assert.deepEqual(f.run(store => store.card(task.id).teamMailPending?.agent), [
+    { token: claim.token, sequence, owner: process.ppid },
+  ]);
+});
+
+test("a delayed team mail acknowledgement survives a later refusal", { timeout: 30_000 }, async t => {
+  const f = fixture(t);
+  const task = f.run(store => store.create(createTask(store.allocateId(), { actor: "user", title: "Slow RPC" })));
+  const post = () => f.run(store => sendTeamMessage(store, task.id, "manager", {
+    to: task.id, text: "Reply",
+  }).sequence);
+  const first = post();
+  const sent = Promise.withResolvers<void>();
+  const confirm = Promise.withResolvers<void>();
+  const requests: string[] = [];
+  const stop = watchTeamMail(f.root, task.id, {
+    interrupt: async () => {},
+    steer: async text => {
+      requests.push(text);
+      sent.resolve();
+      await confirm.promise;
+    },
+  }, "agent");
+  try {
+    await sent.promise;
+    const later = Date.now() + 61_000;
+    const clock = t.mock.method(Date, "now", () => later);
+    const competing = f.run(store => claimTeamMailNotification(store, task.id, "agent", 0, false, true));
+    clock.mock.restore();
+    assert.deepEqual(competing, { sequence: null, busy: true });
+
+    const second = post();
+    const refused = Promise.withResolvers<void>();
+    t.mock.method(console, "error", () => {});
+    const stopSecond = watchTeamMail(f.root, task.id, {
+      interrupt: async () => {},
+      steer: async text => {
+        requests.push(text);
+        refused.resolve();
+        throw new CodexRpcRejection("New turn ended");
+      },
+    }, "agent");
+    t.after(stopSecond);
+    await refused.promise;
+    await stopSecond();
+    confirm.resolve();
+    await stop();
+    assert.deepEqual(requests.map(text => text.match(/sequence (\d+)/)?.[1]), [String(first), String(second)]);
+    const saved = f.run(store => store.card(task.id));
+    assert.deepEqual(saved.teamMailNotifiedThrough, { agent: first });
+    assert.equal(saved.teamMailPending, undefined);
+    assert.equal(f.run(store => claimTeamMailNotification(store, task.id, "agent", 0)).sequence, second);
+  } finally {
+    confirm.resolve();
+    await stop();
+  }
+});
+
+test("a late reviewer refusal cannot undo a competing delivery", { timeout: 30_000 }, async t => {
+  const f = fixture(t);
+  const task = f.run(store => store.create(createTask(store.allocateId(), { actor: "user", title: "Overlap" })));
+  const post = (to: string) => f.run(store => sendTeamMessage(store, task.id, "manager", { to, text: "Reply" }).sequence);
+  const boundary = post("reviewer");
+  const first = post("reviewer");
+  const pending = Promise.withResolvers<string>();
+  const release = Promise.withResolvers<void>();
+  const old = watchTeamMail(f.root, task.id, {
+    interrupt: async () => {},
+    steer: async text => {
+      pending.resolve(text);
+      await release.promise;
+      throw new CodexRpcRejection("Old turn ended");
+    },
+  }, "reviewer", boundary);
+  t.mock.method(console, "error", () => {});
+  try {
+    assert.ok((await pending.promise).includes("sequence " + first + "."));
+    const competing = await callCli(f.root, ["expert-notify", task.id], {
+      actor: "reviewer", afterSequence: boundary, reserve: true,
+    });
+    assert.deepEqual(competing, { ok: true, data: { sequence: null, busy: true } });
+    const next = post("reviewer");
+    post(task.id);
+    const received = Promise.withResolvers<string>();
+    const stop = watchTeamMail(f.root, task.id, {
+      interrupt: async () => {},
+      steer: async text => received.resolve(text),
+    }, "reviewer", boundary);
+    t.after(stop);
+    assert.ok((await received.promise).includes("sequence " + next + "."));
+    await stop();
+    release.resolve();
+    await old();
+    const saved = f.run(store => store.card(task.id));
+    assert.deepEqual(saved.teamMailNotifiedThrough, { reviewer: next });
+    assert.equal(saved.teamMailPending, undefined);
+  } finally {
+    release.resolve();
+    await old();
+  }
 });
 
 test("expert-notify rejects malformed cursors without claiming a pending reply", async t => {

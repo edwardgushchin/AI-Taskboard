@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { watchFile, unwatchFile } from "node:fs";
+import { readdirSync, watchFile, unwatchFile, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { directory, exists, removeFile } from "../cli/storage.ts";
 import { callCli, cliFailure } from "./cli.ts";
 import { skillEvidence } from "./skill-evidence.ts";
 import { runActivity } from "./run-activity.ts";
 import { stageRunJournal } from "./stage-run-history.ts";
-import type { AgentControl, RpcMessage } from "./codex-rpc.ts";
+import { CodexRpcRejection, type AgentControl, type RpcMessage } from "./codex-rpc.ts";
 import type { claimTeamMailNotification, updateExpertStage } from "../cli/expert-team.ts";
 import type { Expert, expertSkill } from "../cli/experts.ts";
 import { codexThreadPattern, taskIdPattern, TaskboardError } from "../cli/model.ts";
@@ -83,9 +84,11 @@ export function notifyTeamMail(project: string, tasks: readonly { id: string; hi
 export function watchTeamMail(project: string, taskId: string, control: AgentControl, actor: "agent" | "reviewer", afterSequence = 0) {
   if (!taskIdPattern.test(taskId)) throw new TaskboardError("INVALID_INPUT", "Invalid team mail task ID.");
   const readers = mailReaders.get(project) ?? new Set<MailReader>();
+  const results = join(project, ".tasks", "team-mail-results");
+  const prefix = taskId + "." + actor + ".";
   const reader: MailReader = { parentId: taskId, wake };
   let path = join(project, ".tasks", "tasks", taskId + ".json");
-  let reading = false;
+  let reading: Promise<void> | undefined;
   let dirty = false;
   let stopped = false;
   let retry: NodeJS.Timeout | undefined;
@@ -95,36 +98,87 @@ export function watchTeamMail(project: string, taskId: string, control: AgentCon
   function wake() {
     if (stopped) return;
     dirty = true;
-    if (!reading && !retry) void check();
+    if (!reading && !retry) reading = check();
+  }
+
+  async function saveResult(token: string, outcome: "confirmed" | "retry", path?: string) {
+    const result = await callCli(project, ["expert-notify-result", taskId], { actor, token, outcome });
+    if (!result.ok) throw new Error(result.error.message);
+    if (path) removeFile(path);
   }
 
   async function check() {
-    reading = true;
     dirty = false;
     try {
-      const claim = await callCli<ReturnType<typeof claimTeamMailNotification>>(project, ["expert-notify", taskId],
-        { actor, afterSequence, includeMailbox: true });
+      // Replay settled RPCs before reserving more mail, even after a turn or process restart.
+      if (exists(results)) {
+        directory(results);
+        for (const name of readdirSync(results)) {
+          if (!name.startsWith(prefix)) continue;
+          const match = /^([a-f0-9-]{36})[.](confirmed|retry)$/.exec(name.slice(prefix.length));
+          if (match) {
+            await saveResult(match[1], match[2] === "confirmed" ? "confirmed" : "retry", join(results, name));
+          }
+        }
+      }
       if (stopped) return;
+      const claim = await callCli<ReturnType<typeof claimTeamMailNotification>>(project, ["expert-notify", taskId],
+        { actor, afterSequence, includeMailbox: true, reserve: true });
       if (!claim.ok) throw new Error(claim.error.message);
-      const { parentId, historyLength, sequence } = claim.data;
+      const { parentId, historyLength, sequence, token, busy } = claim.data;
+      if (busy) {
+        scheduleRetry();
+        return;
+      }
       reader.historyLength = historyLength;
-      if (parentId && parentId !== reader.parentId && taskIdPattern.test(parentId)) {
+      if (!stopped && parentId && parentId !== reader.parentId && taskIdPattern.test(parentId)) {
         unwatchFile(path, wake);
         reader.parentId = parentId;
         path = join(project, ".tasks", "tasks", parentId + ".json");
         watchFile(path, options, wake);
         dirty = true; // Cover mail written before we learned the legacy child's parent.
       }
-      if (sequence !== null) {
-        await control.steer("AI Taskboard: new addressed team mail through sequence " + sequence +
-          ". Read team_inbox and coordinate with the sender. Owner questions need a human answer.", []);
+      if (sequence !== null && token) {
+        let confirmed = false;
+        if (!stopped) {
+          try {
+            await control.steer("AI Taskboard: new addressed team mail through sequence " + sequence +
+              ". Read team_inbox and coordinate with the sender. Owner questions need a human answer.", []);
+            confirmed = true;
+          } catch (error) {
+            const cause = error instanceof CodexRpcRejection ? "RPC rejected" : "delivery outcome unknown";
+            console.error("Team mail turn/steer " + cause, { taskId, actor, sequence });
+          }
+        }
+        const outcome = confirmed ? "confirmed" : "retry";
+        // Exclusive creation publishes the entire result in the filename, without mail content.
+        let marker: string | undefined;
+        try {
+          directory(results, true);
+          const file = join(results, prefix + token + "." + outcome);
+          writeFileSync(file, "", { flag: "wx" });
+          marker = file;
+        } catch (error) {
+          console.error("Could not stage team mail result", { taskId, actor, sequence }, error);
+        }
+        await saveResult(token, outcome, marker);
+        if (!confirmed) scheduleRetry();
       }
-    } catch {
-      if (!stopped) retry = setTimeout(() => { retry = undefined; wake(); }, 5000).unref();
+    } catch (error) {
+      console.error("Team mail notification state error", { taskId, actor }, error);
+      scheduleRetry();
     } finally {
-      reading = false;
-      if (!stopped && dirty && !retry) void check();
+      reading = undefined;
+      if (dirty) wake();
     }
+  }
+
+  function scheduleRetry() {
+    if (stopped) return;
+    retry = setTimeout(() => {
+      retry = undefined;
+      wake();
+    }, 5000).unref();
   }
 
   readers.add(reader);
@@ -137,6 +191,7 @@ export function watchTeamMail(project: string, taskId: string, control: AgentCon
     clearTimeout(retry);
     readers.delete(reader);
     if (!readers.size && mailReaders.get(project) === readers) mailReaders.delete(project);
+    return reading;
   };
 }
 
