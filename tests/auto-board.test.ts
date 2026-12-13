@@ -1270,6 +1270,60 @@ test("automatic acceptance rechecks the approved target when it returns during a
   assert.deepEqual(f.notices, []);
 });
 
+test("automatic acceptance keeps a persistent refusal only until revision change or review exit", async () => {
+  const f = fixture("reviewer");
+  f.add("T-0001", { status: "review", reviewApproved: true });
+  const [task] = f.board.tasks;
+  f.beforeAccept(() => "MERGE_CONFLICT");
+  const now = Date.now();
+  for (let cycle = 0; cycle < 8; cycle++) {
+    task.revision++;
+    const start = now + cycle * 120_000;
+    await f.tick(start);
+    await f.tick(start + 60_000);
+    assert.equal(f.calls.filter(([command]) => command === "accept").length, cycle + 1);
+    assert.equal(f.integrationAttempts(), 1);
+  }
+
+  task.status = "in_progress";
+  f.board.settings.autoMode = false;
+  f.watch.snapshotRevision = 1;
+  await f.tick(now + 960_000);
+  assert.equal(f.integrationAttempts(), 0);
+});
+
+test("paused cleanup retries a busy list and preserves current refusals without polling", async () => {
+  const f = fixture("reviewer");
+  f.add("T-0001", { status: "review", reviewApproved: true });
+  f.add("T-0002", { status: "review", reviewApproved: true });
+  f.beforeAccept(() => "MERGE_CONFLICT");
+  await f.tick();
+  assert.equal(f.integrationAttempts(), 2);
+
+  f.setLimit("exhausted");
+  f.board.tasks[0].status = "done";
+  f.watch.snapshotRevision = 1;
+  f.failList("BOARD_BUSY");
+  const previousCalls = f.calls.length;
+  await f.tick();
+  assert.equal(f.integrationAttempts(), 2);
+  await f.tick();
+  assert.equal(f.integrationAttempts(), 1);
+  await f.tick();
+  assert.deepEqual(f.calls.slice(previousCalls), [["list", "--compact"], ["list", "--compact"]]);
+});
+
+test("successful acceptance releases the attempt even when the next list is busy", async () => {
+  const f = fixture("reviewer");
+  f.beforeAccept(() => f.failList("BOARD_BUSY"));
+  for (let cycle = 1; cycle <= 8; cycle++) {
+    f.add("T-000" + cycle, { status: "review", reviewApproved: true });
+    await f.tick();
+    assert.equal(f.accepted.length, cycle);
+    assert.equal(f.integrationAttempts(), 0);
+  }
+});
+
 test("automatic acceptance retains only attempts for current review snapshots", async () => {
   const f = fixture("reviewer");
   f.add("T-0001", { status: "review", reviewApproved: true });

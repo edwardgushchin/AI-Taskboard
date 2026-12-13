@@ -2648,6 +2648,7 @@ const autoBoards = new WeakMap<BoardWatch, {
   running: boolean; milestonesAt: number; dates: Map<number, string | null>; milestonesError?: string;
   idle?: { version: string; snapshotRevision: number | undefined; until: number };
   launches: Map<string, string | undefined>; integrations: Map<string, number>; notices: Set<string>;
+  integrationSnapshot?: number;
   pausedReviews: Map<string, string>;
   approvalRetries: Map<string, number>;
   draftQuestionRetries: Map<string, number>;
@@ -2741,7 +2742,8 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
       (task.schedule ? !task.schedule.paused && Date.parse(task.schedule.nextAt) <= now :
         settings.autoMode || task.launchRequested);
   };
-  if (isManual(watch.board.settings) || subscriptions.get(project) !== watch || projectClosing(project) ||
+  if (subscriptions.get(project) !== watch || projectClosing(project)) return;
+  const inactive = isManual(watch.board.settings) ||
       (!watch.board.settings.autoMode && !watch.board.tasks.some(task =>
         (task.status === "ready" && (task.launchRequested || (task.schedule && !task.schedule.paused &&
           Date.parse(task.schedule.nextAt) <= now))) || task.discussionReturn !== undefined ||
@@ -2749,15 +2751,18 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         reassessmentDue(task, watch.board, now)) &&
         !agentSlots.entries(project).some(entry => entry.kind === "queue") &&
         !pendingReviewApprovals(watch.board).length &&
-        !watch.board.managerInbox?.some(message => message.draftQuestion))) return;
+        !watch.board.managerInbox?.some(message => message.draftQuestion));
+  const needsCleanup = queue.integrations.size > 0 && queue.integrationSnapshot !== watch.snapshotRevision;
+  if (inactive && !needsCleanup) return;
   const hardPauseAtStart = Boolean(turnsPaused(watch.board.settings));
   const pausedAtStart = Boolean(quotaWait) || hardPauseAtStart || quotaPlanPaused(now);
   const hasKimiExecutor = watch.board.tasks.some(task => taskQuotaProvider(task, watch.board.settings) === "Kimi");
   if (!pausedAtStart) queue.pausedReviews.clear();
-  if (pausedAtStart && !hasKimiExecutor && (hardPauseAtStart || managerQuotaPaused(watch.board.settings, now)) &&
+  const cleanupOnly = inactive || (pausedAtStart && !hasKimiExecutor && (hardPauseAtStart || managerQuotaPaused(watch.board.settings, now)) &&
       !(watch.board.settings.autoMode && watch.board.tasks.some(task => canIntegrate(task, watch.board.settings, true))) &&
       (hardPauseAtStart || !agentSlots.entries(project).some(entry => entry.kind === "queue" &&
-        (entry.reviewReturnFailure || isManualExecutorRequest(entry))))) return;
+        (entry.reviewReturnFailure || isManualExecutorRequest(entry)))));
+  if (cleanupOnly && !needsCleanup) return;
   queue.running = true;
   const failed = (error: string) => {
     broadcastBoardChat(project, "orchestrator-review-error", { error });
@@ -2783,8 +2788,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         return;
       }
       const board = current.data;
-      if (isManual(board.settings)) return;
-      if (version !== undefined) {
+      if (!cleanupOnly && !isManual(board.settings) && version !== undefined) {
         const until = autoBoardIdleUntil(board, now);
         queue.idle = now < until ? { version, snapshotRevision, until } : undefined;
       }
@@ -2815,6 +2819,8 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           if (!currentReviews.has(attempt)) queue.integrations.delete(attempt);
         }
       }
+      queue.integrationSnapshot = snapshotRevision;
+      if (cleanupOnly || isManual(board.settings)) return;
       const controls = board.settings.autoMode ? board.settings.autoQueue : undefined;
       if (!hardPause && board.settings.autoMode) restoreMissingExecutorContinuations(board);
       const queued = board.settings.autoMode ? board.tasks : board.tasks.filter(task => task.launchRequested || task.schedule);
@@ -2975,7 +2981,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
             autoMode: true, actor: "manager", reviewMode: "reviewer", reviewModeVersion: review.data.reviewModeVersion, revision: review.data.revision,
             targetHead: review.data.targetHead, ...(review.data.message ? { message: review.data.message } : {}),
           }, { retryBusy: false });
-          if (accepted.ok && accepted.data.status === "review" && accepted.data.acceptanceWait) {
+          if (accepted.ok && (accepted.data.status === "done" || accepted.data.acceptanceWait)) {
             queue.integrations.delete(attempt);
           } else if (!accepted.ok) {
             if (accepted.error.code === "STALE_SUBMISSION") {
