@@ -579,7 +579,9 @@ body:has(> .project-tabs:not([hidden]))::before {
 :is(.board-chat-log, .task-dialogue) > * + .chat-entry[data-actor="user"] { margin-block-start: 8px; }
 :is(.board-chat, .task-dialogue) .chat-entry[data-actor="user"]:not(.chat-event) { padding: 11px 16px; }
 :is(.board-chat, .task-dialogue, .task-work) .chat-text { font-size: 14px; line-height: 1.65; }
-:is(.board-chat, .task-dialogue) .chat-entry[data-actor="user"] .chat-text { max-inline-size: 68ch; }
+:is(.board-chat, .task-dialogue) .chat-entry[data-actor="user"] .chat-text {
+  max-inline-size: var(--chat-line-width, 68ch);
+}
 .board-chat .chat-run > .chat-entry[data-actor="user"] { justify-self: end; }
 .board-chat-log:not(.board-work) .board-manager-message,
 .task-dialogue .chat-entry[data-actor="agent"]:not(.chat-coordination, .chat-event) {
