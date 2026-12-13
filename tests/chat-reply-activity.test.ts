@@ -45,7 +45,7 @@ const activitySource = parsed.statements.filter(node => {
 }).map(node => node.getText(parsed)).join("\n");
 
 function fixture(options: { upload?: boolean; writeFailure?: boolean; attachmentFailure?: boolean; saveReplyFailure?: boolean; controlled?: boolean; steerFailure?: Error; stopFailure?: boolean; correction?: boolean; returnFailure?: boolean; manual?: boolean; beforeMessageWrite?: (text?: string) => Promise<void> } = {}) {
-  const task = createTask("T-0001", { title: "Discussion" });
+  const task = createTask("T-0001", { actor: "user", title: "Discussion" });
   task.status = "review";
   task.history.push({ at: new Date().toISOString(), actor: "user", action: "comment", text: "Discuss", chat: { model: "test", effort: "low", files: [] } });
   const response = Promise.withResolvers<{ text: string } | { interrupted: true }>();

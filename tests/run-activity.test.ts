@@ -127,7 +127,7 @@ test("first event time survives deltas, completion and journal validation", () =
   assert.equal(update("item/agentMessage/delta", { itemId: "message", delta: "Part" }, "2026-11-14T22:00:00.000Z").at, at);
   const completed = update("item/completed", { item: { id: "message", type: "agentMessage", text: "Done" } }, "2026-11-14T22:01:00.000Z");
   assert.equal(completed.at, at);
-  const task = createTask("T-0001", { title: "Timestamp" });
+  const task = createTask("T-0001", { actor: "user", title: "Timestamp" });
   const saved = JSON.parse(JSON.stringify(recordRunLog(task, { entries: [completed] })));
   assert.equal(saved.history.at(-1).run[0].at, at);
   const deltaFirst = runActivity(new Map(), "item/agentMessage/delta", { itemId: "delta-first", delta: "First" }, at)!;

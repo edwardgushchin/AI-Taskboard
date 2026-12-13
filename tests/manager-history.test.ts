@@ -434,7 +434,7 @@ test("saved status notices stay hidden before and after the card is archived", t
   const project = fixture(t);
   const start = Date.now();
   const store = initializeBoard({ root: project, directory: join(project, ".tasks"), repository: null }, store => store);
-  const task = createTask("T-0042", { title: "Release «Client» — preview" });
+  const task = createTask("T-0042", { actor: "user", title: "Release «Client» — preview" });
   const reasons = ["Retry «client» — v2.1.\nCheck access", "Review «previous attempt» — cancelled.",
     "Review «previous attempt» — cancelled."];
   const events: Task["history"] = [];

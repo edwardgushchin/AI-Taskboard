@@ -1,4 +1,4 @@
-import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
+import { confirmFixtureDraft, plannedDraft, plannedFields } from "../tests/fixtures/planned-draft.ts";
 // Real Electron, CLI and renderer. Pass --live to exercise the installed Codex provider.
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
@@ -3099,7 +3099,7 @@ try {
     const never = () => assert.fail("Unrelated manager action");
     const manager = boardActions(project, [], [], new AbortController().signal, never, () => undefined,
       () => false, never, never, undefined, never);
-    const created = await manager("task_create", plannedDraft({ title: "Created by manager", tags: ["Draft discussion"] }));
+    const created = await manager("task_create", plannedFields({ title: "Created by manager", tags: ["Draft discussion"] }));
     assert.equal(created.ok, true, JSON.stringify(created));
     await waitReady(created.data.id);
     await evaluateOther(`showTask(${JSON.stringify(created.data.id)})`);
@@ -3183,7 +3183,7 @@ try {
     const count = calls.length;
     cli(["create"], plannedDraft({ title: "Invalid creation", attachmentSources: [{ path: join(scratch, "missing") }] }), project, "IO_ERROR");
     await open(manual);
-    const personal = cli(["create"], { title: "Personal card" }, manual);
+    const personal = cli(["create"], { actor: "user", title: "Personal card" }, manual);
     await delay(1600);
     assert.equal(personal.draftDiscussion, undefined);
     assert.equal(calls.length, count);

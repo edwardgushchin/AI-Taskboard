@@ -43,7 +43,7 @@ function sendLine(child: ReturnType<typeof fakeChild>, message: object) {
 }
 
 test("universal session history keeps recent redacted context within its bounds", () => {
-  const task = createTask("T-0001", { title: "Provider switch", description: "" });
+  const task = createTask("T-0001", { actor: "user", title: "Provider switch", description: "" });
   task.history = Array.from({ length: 40 }, (_, index) => ({
     at: new Date(index * 1000).toISOString(), actor: "agent" as const, action: "progress",
     text: "event-" + index + "-" + "x".repeat(2000),
@@ -180,7 +180,7 @@ function kimiClient(env: NodeJS.ProcessEnv = {}) {
 }
 
 function launchTask(work: string) {
-  return { ...createTask("T-0001", { title: "Kimi run", description: "" }), workingDirectory: work } as unknown as ExecutorTask;
+  return { ...createTask("T-0001", { actor: "user", title: "Kimi run", description: "" }), workingDirectory: work } as unknown as ExecutorTask;
 }
 
 test("kimi executor run drives ACP, links the session and maps activity", async t => {

@@ -102,7 +102,7 @@ test("a backup restores the complete pending specialist journal over an earlier 
 test("backups restore an archived review before and after unattended compaction", { timeout: 120_000 }, async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const { project, profile, parent, store } = fixture(t);
-  const archived = record(createTask("T-0001", { title: "Archived completed review" }), "accept", "user", "done");
+  const archived = record(createTask("T-0001", { actor: "user", title: "Archived completed review" }), "accept", "user", "done");
   store.create(archived);
   store.index.settings.archiveAfterDays = 0;
   store.saveIndex();
@@ -200,8 +200,8 @@ test("copy defers under writer locks and restores only verified board data", t =
   const source = join(project, "source.txt");
   writeFileSync(source, "uploaded bytes");
   const attachments = [{ path: source }, { path: source, link: true }];
-  const active = createWithAttachments(store, createTask("T-0001", { title: "Active" }), attachments);
-  const archived = createWithAttachments(store, createTask("T-0002", { title: "Archive" }), attachments);
+  const active = createWithAttachments(store, createTask("T-0001", { actor: "user", title: "Active" }), attachments);
+  const archived = createWithAttachments(store, createTask("T-0002", { actor: "user", title: "Archive" }), attachments);
   store.save(changeTask(archived, "cancel", { reason: "Archive" }));
   saveArtifacts(store, archived.id, project, ["source.txt"], false, undefined, "saved-artifacts");
   store.index.settings.name = "Preserved title";
@@ -316,16 +316,16 @@ test("restoring retains cards and pauses automatic work in external directories"
   const schedule = { everyMinutes: 10, nextAt: new Date(now - 1).toISOString() };
   for (const [index, phase] of (["queued", "running", "failed"] as const).entries()) {
     const draftDiscussion = phase === "failed" ? { phase, reason: "Previous failure" } : { phase };
-    store.create({ ...createTask("T-000" + (index + 1), { title: phase }), draftDiscussion });
+    store.create({ ...createTask("T-000" + (index + 1), { actor: "user", title: phase }), draftDiscussion });
   }
   store.create({
-    ...createTask("T-0004", { title: "Returned from discussion" }),
+    ...createTask("T-0004", { actor: "user", title: "Returned from discussion" }),
     status: "in_progress",
     discussionReturn: 1,
     workingDirectory: profile,
   });
   store.create({
-    ...createTask("T-0005", { title: "Due schedule" }),
+    ...createTask("T-0005", { actor: "user", title: "Due schedule" }),
     status: "ready",
     schedule,
     workingDirectory: profile,
@@ -353,7 +353,7 @@ test("restoring clears pending Codex archival for completed cards and archive en
   const completedThread = randomUUID();
   const retry = { notBefore: now + backupHour, delay: backupHour };
   const archived = record({
-    ...createTask("T-0001", { title: "Archived" }),
+    ...createTask("T-0001", { actor: "user", title: "Archived" }),
     codexThreadId: randomUUID(),
     codexArchivePending: [archivedThread],
     codexArchiveRetry: { [archivedThread]: retry },
@@ -363,7 +363,7 @@ test("restoring clears pending Codex archival for completed cards and archive en
   store.saveIndex();
   assert.deepEqual(sweepArchives(store, new Date(now + backupHour)).archived, [archived.id]);
   const completed = record({
-    ...createTask("T-0002", { title: "Completed" }),
+    ...createTask("T-0002", { actor: "user", title: "Completed" }),
     codexThreadId: randomUUID(),
     codexArchivePending: [completedThread],
     codexArchiveRetry: { [completedThread]: retry },

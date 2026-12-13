@@ -132,7 +132,7 @@ function imageFixture(store: BoardStore) {
 
 test("saved dialogue uses the addressee of a list item or continued request", t => {
   const store = historyFixture(t);
-  let task = store.create(createTask("T-0001", { title: "Sensor slots" }));
+  let task = store.create(createTask("T-0001", { actor: "user", title: "Sensor slots" }));
   const examples = [
     { text: "- Менеджер, подтвердите формат резервного корпуса", visible: false },
     { text: "1. Менеджер, подтвердите формат резервного корпуса", visible: false },
@@ -171,7 +171,7 @@ test("saved dialogue uses the addressee of a list item or continued request", t 
 
 test("one request stays one message through an update, reply, and reopening", t => {
   const store = historyFixture(t);
-  let task = store.create(createTask("T-0001", { title: "Discussion" }));
+  let task = store.create(createTask("T-0001", { actor: "user", title: "Discussion" }));
   task = addChatMessage(store, task, { ...settings, text: request });
   const replyTo = task.history.length - 1;
   const original = { actor: "user", text: request };
@@ -194,7 +194,7 @@ test("one request stays one message through an update, reply, and reopening", t 
 
 test("real repeated sends and distinct update notes survive reopening", t => {
   const store = historyFixture(t);
-  let task = store.create(createTask("T-0001", { title: "Discussion" }));
+  let task = store.create(createTask("T-0001", { actor: "user", title: "Discussion" }));
   task = addChatMessage(store, task, { ...settings, text: request });
   const firstRequest = task.history.length - 1;
   task = store.save(changeTask(task, "update", { description: "First revision", note: "Use the new reference." }));
@@ -219,7 +219,7 @@ test("real repeated sends and distinct update notes survive reopening", t => {
 
 test("matching update notes and the cancellation reason survive outside the dialogue", t => {
   const store = historyFixture(t);
-  let task = store.create(createTask("T-0001", { title: "Discussion" }));
+  let task = store.create(createTask("T-0001", { actor: "user", title: "Discussion" }));
   task = addChatMessage(store, task, { ...settings, text: request });
   const replyTo = task.history.length - 1;
   task = store.save(changeTask(task, "update", { actor: "agent", description: "Agent revision", note: request }));
@@ -242,7 +242,7 @@ test("legacy attachment events expose all four saved welcome PNGs in the card pr
   const store = historyFixture(t);
   const path = imageFixture(store);
   const names = ["welcome-dark-1384.png", "welcome-dark-500.png", "welcome-light-1384.png", "welcome-light-500.png"];
-  let task = store.create(createTask("T-0041", { title: "Welcome" }));
+  let task = store.create(createTask("T-0041", { actor: "user", title: "Welcome" }));
   for (const name of names) {
     task = addAttachment(store, task, { path, name });
   }
@@ -279,7 +279,7 @@ test("legacy attachment events expose all four saved welcome PNGs in the card pr
 test("the card and dialogue keep saved namesake attachments separate by ID", t => {
   const store = historyFixture(t);
   const path = imageFixture(store);
-  let task = store.create(createTask("T-0001", { title: "Attachments" }));
+  let task = store.create(createTask("T-0001", { actor: "user", title: "Attachments" }));
   const legacy: TaskEvent[] = [
     { at: task.createdAt, actor: "user", action: "attach", text: "same.png" },
     { at: task.createdAt, actor: "agent", action: "attach", text: "missing.png" },

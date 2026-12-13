@@ -22,7 +22,7 @@ test("reconciles an accepted card whose only Codex link is the old discussion fi
   const location = locateBoard(project, true);
   const discussionThread = randomUUID();
   const task = initializeBoard(location, store => {
-    const card = { ...createTask(store.allocateId(), { title: "Accepted legacy discussion" }), discussionThread };
+    const card = { ...createTask(store.allocateId(), { actor: "user", title: "Accepted legacy discussion" }), discussionThread };
     return store.create(record(card, "accept", "user", "done"));
   });
   const card = () => onBoard(location, store => readTask(store, task.id));
@@ -63,7 +63,7 @@ test("completed cards recover historical bindings once and archive late bindings
     }],
   });
   const original = initializeBoard(location, store => {
-    const card = createTask(store.allocateId(), { title: "Previously accepted card" });
+    const card = createTask(store.allocateId(), { actor: "user", title: "Previously accepted card" });
     const task = recordTokenUsage(card, report(discussion, "discussion"));
     const done = record({
       ...task, codexThreadId: executor, codexServiceThreads: [alreadyArchived], goalThreadId: goal,
@@ -117,8 +117,8 @@ test("acceptance archives dedicated Codex threads after their writers release th
   const reviewer = randomUUID();
   const unrelated = randomUUID();
   const { id, oldId } = initializeBoard(location, store => {
-    const card = store.create(createTask(store.allocateId(), { title: "Archive after acceptance" }));
-    const old = createTask(store.allocateId(), { title: "Previously accepted" });
+    const card = store.create(createTask(store.allocateId(), { actor: "user", title: "Archive after acceptance" }));
+    const old = createTask(store.allocateId(), { actor: "user", title: "Previously accepted" });
     const accepted = store.create(record(old, "accept", "user", "done"));
     return { id: card.id, oldId: accepted.id };
   });

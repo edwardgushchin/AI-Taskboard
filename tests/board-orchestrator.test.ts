@@ -2,7 +2,7 @@ import { rpcWatchdogFixture, watchdogTransportSource } from "./fixtures/codex-rp
 import { activeManagerGoal, managerGoalBinding, managerGoalState } from "../src/cli/manager-goal.ts";
 import { boardReviewModeTool, reviewModeConfirmation, reviewModeQuestion, reviewModeReceipt,
   reviewModeReply, setReviewModeFromChat } from "../src/desktop/chat-actions.ts";
-import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
+import { confirmFixtureDraft, plannedDraft, plannedFields } from "./fixtures/planned-draft.ts";
 import { isManual, manualContext } from "../src/cli/manual-board.ts";
 import { hasPendingMaintenance } from "../src/cli/maintenance-state.ts";
 import { captureFileLink, isFileLink, verifyFileLink } from "../src/cli/attachment-links.ts";
@@ -819,7 +819,7 @@ test("a prepared update rejects new dialogue before claiming its writer and canc
 test("manager can set and read the board tag palette in HEX", async t => {
   const f = fixture(t);
   assert.equal((await f.cli(["init"])).ok, true);
-  const brief = plannedDraft({ title: "Verify tag color" });
+  const brief = plannedFields({ title: "Verify tag color" });
   const result = await f.run("Set the tag color", async act => {
     for (const fields of [{}, { tags: [] }, { tags: [" ", "\t"] }, { tags: "Интеграции" }]) {
       const rejected = await act("task_create", { ...brief, ...fields });
@@ -847,7 +847,7 @@ test("manager can set and read the board tag palette in HEX", async t => {
     assert.equal(board.tagColors["Интеграции"], "#217D79");
     assert.equal(board.tasks[0].tags[0], "Интеграции");
     assert.equal(board.tasks[0].revision, card.revision);
-    const reused = await act("task_create", plannedDraft({
+    const reused = await act("task_create", plannedFields({
       title: "Document the integration", tags: [" интеграции ", "ИНТЕГРАЦИИ"],
     }));
     assert.equal(reused.ok, true, JSON.stringify(reused.error));
@@ -2503,7 +2503,7 @@ test("manager can route a draft to Luna or Sol without changing board defaults",
   const routed = await f.run("Assign a small inventory", async (act, _prompt, _images, _id, _context, _waiting, _signal, session) => {
     assert.deepEqual(session?.settings, defaultBoardAgents.manager);
     const execution = { model: "gpt-6-luna", effort: "high" };
-    const created = await act("task_create", plannedDraft({ title: "Inventory fixtures", tags: ["Fixtures"], execution }));
+    const created = await act("task_create", plannedFields({ title: "Inventory fixtures", tags: ["Fixtures"], execution }));
     assert.equal(created.ok, true, JSON.stringify(created.error));
     const { id, revision } = created.data;
     assert.deepEqual((await f.cli(["show", id])).data.execution, execution);
@@ -3998,7 +3998,7 @@ test("manager recovery uses the selected saved reply and protects applied change
   const result = await f.run(text, async (act, _prompt, _images, _thread, _context, _waiting, _signal, session) => {
     session!.acceptTurn!(f.dialogueId, "original-turn");
     assert.equal((await f.queue("list")).data.length, 0);
-    const created = await act("task_create", plannedDraft({ title: "Cache", tags: ["Performance"] }));
+    const created = await act("task_create", plannedFields({ title: "Cache", tags: ["Performance"] }));
     assert.equal(created.ok, true, created.error?.message);
     session!.retrying!("Selected model is at capacity.");
     throw new Error("Connection closed before Codex replied.");
@@ -4062,7 +4062,7 @@ test("manager-quota-continuation reconciles a failed turn before continuing with
   const quotaError = new CodexQuotaExceeded("Account quota exhausted.");
   const started = await f.run(message, async (act, _prompt, _images, _thread, _context, _waiting, _signal, session) => {
     session!.acceptTurn!(f.dialogueId, "original-turn");
-    const created = await act("task_create", plannedDraft({ title: "Cache", tags: ["Performance"] }));
+    const created = await act("task_create", plannedFields({ title: "Cache", tags: ["Performance"] }));
     assert.equal(created.ok, true, created.error?.message);
     f.setQuotaPaused(true);
     throw quotaError;
@@ -4637,7 +4637,7 @@ test("send-now-turn-ended leaves the active steering path unchanged", { timeout:
     const waiting = act("task_wait", { ids: [task.id] });
     ready.resolve();
     assert.equal((await waiting).error.code, "USER_MESSAGE_RECEIVED");
-    const created = await act("task_create", plannedDraft({ title: "Use attached notes", tags: ["Notes"], attachmentIds: [2] }));
+    const created = await act("task_create", plannedFields({ title: "Use attached notes", tags: ["Notes"], attachmentIds: [2] }));
     assert.equal(created.ok, true);
     assert.equal((await f.cli(["show", created.data.id])).data.attachments[0].name, "new.png");
     await release.promise;
@@ -5095,7 +5095,7 @@ test("manager can create and dispatch a task in an existing working directory", 
   const f = fixture(t);
   assert.equal((await f.cli(["init"])).ok, true);
   const result = await f.run("Сохрани проверку в указанной папке", async act => {
-    const draft = (await act("task_create", plannedDraft({
+    const draft = (await act("task_create", plannedFields({
       title: "Save a report", criteria: ["The report is present."], tags: ["Reports"], workingDirectory: f.folder,
     }))).data;
     confirmFixtureDraft(f.project, draft.id);
@@ -5114,7 +5114,7 @@ test("the manager cannot approve a draft with a newly saved question", async t =
   const f = fixture(t);
   assert.equal((await f.cli(["init"])).ok, true);
   const result = await f.run("Approve the draft when the clarification is complete.", async act => {
-    const { data: draft } = await act("task_create", plannedDraft({ title: "Choose an export format", tags: ["Export"] }));
+    const { data: draft } = await act("task_create", plannedFields({ title: "Choose an export format", tags: ["Export"] }));
     const approve = (revision: number) => act("task_approve", { id: draft.id, revision });
     assert.equal((await approve(draft.revision)).error.code, "DRAFT_DISCUSSION_REQUIRED");
     const chat = ["chat", draft.id];
@@ -5156,8 +5156,8 @@ test("the manager can approve drafts created while the goal was paused", async t
   let pending: { id: string; revision: number } | undefined;
   const paused = await f.run("Prepare the release cards while the goal is paused.", async act => {
     assert.equal((await act("goal_read", {})).data.goal.status, "paused");
-    const { data: draft } = await act("task_create", plannedDraft({ title: "Verify the release archive", criteria: ["The archive opens."], tags: ["Release"] }));
-    const { data: other } = await act("task_create", plannedDraft({ title: "Update release notes", criteria: ["The notes list user-visible changes."], tags: ["Release"] }));
+    const { data: draft } = await act("task_create", plannedFields({ title: "Verify the release archive", criteria: ["The archive opens."], tags: ["Release"] }));
+    const { data: other } = await act("task_create", plannedFields({ title: "Update release notes", criteria: ["The notes list user-visible changes."], tags: ["Release"] }));
     pending = other;
     assert.equal((await f.cli(["show", draft.id])).data.goalThreadId, undefined);
     confirmFixtureDraft(f.project, draft.id);
@@ -5191,7 +5191,7 @@ test("the goal manager registers and reuses tags through task creation", async t
   const objective = "Cover every applicable public API in the project";
   const result = await f.run(objective, async (act, _text, _images, _id, _context, _waiting, _signal, goal) => {
     goal!.update({ objective, status: "active" });
-    const brief = plannedDraft({
+    const brief = plannedFields({
       title: "Cover empty names",
       description: "Specify the empty-name result in the parser.",
       criteria: ["Empty names return a validation error."],
@@ -5214,7 +5214,7 @@ test("the goal manager registers and reuses tags through task creation", async t
     const { data: tagged } = await act("tag_set_color", { name: "Coverage", color: "#217D79" });
     assert.equal(tagged.color, "#217D79");
 
-    const reused = await act("task_create", plannedDraft({
+    const reused = await act("task_create", plannedFields({
       title: "Cover missing config",
       description: "Specify behavior for an absent config file.",
       criteria: ["Missing config uses defaults."],
@@ -5252,7 +5252,7 @@ test("a goal delegates a bounded slice, waits for submission, and reviews before
   const result = await f.run(objective, async (act, _text, _images, _id, _context, _waiting, _signal, goal) => {
     goal!.update({ objective, status: "active" });
     assert.equal((await act("task_create", { title: "All coverage", description: objective, criteria: ["100%"] })).error.code, "GOAL_SLICE_REQUIRED");
-    const slice = (await act("task_create", plannedDraft({
+    const slice = (await act("task_create", plannedFields({
       title: "Cover empty names",
       description: "Specify the empty-name result in the parser.",
       criteria: ["Empty names return a validation error."],
@@ -5263,7 +5263,7 @@ test("a goal delegates a bounded slice, waits for submission, and reviews before
     confirmFixtureDraft(f.project, slice.id);
     const ready = (await act("task_approve", { id: slice.id, revision: slice.revision })).data;
     assert.equal(ready.status, "ready");
-    const another = (await act("task_create", plannedDraft({
+    const another = (await act("task_create", plannedFields({
       title: "Cover missing config",
       description: "Specify behavior for an absent config file.",
       criteria: ["Missing config uses defaults."],
@@ -5898,7 +5898,7 @@ test("manager keeps large file links through queue, provider context and card cr
     assert.equal(images.length, 0);
     assert.equal(context.attachments[0].path, link.path);
     assert.equal(context.attachments[0].link.size, link.size);
-    const created = await act("task_create", plannedDraft({ title: "Linked", tags: ["Attachments"], attachmentIds: [1] }));
+    const created = await act("task_create", plannedFields({ title: "Linked", tags: ["Attachments"], attachmentIds: [1] }));
     assert.equal(created.ok, true, JSON.stringify(created));
     const card = await f.cli(["show", created.data.id]);
     assert.equal(card.data.attachments[0].link.path, link.path);
@@ -5943,7 +5943,7 @@ test("orchestrator preserves selected attachments, restores blocked drafts, and 
     ]);
     assert.deepEqual(Array.from(images, image => Buffer.from(image.split(",")[1], "base64").toString()), ["first", "second"]);
     assert.equal((await act("task_create", { title: "Draft", attachmentIds: [4] })).error.code, "INVALID_INPUT");
-    const draft = await act("task_create", plannedDraft({ title: "Draft", tags: ["Attachments"], attachmentIds: [1, 2, 3] }));
+    const draft = await act("task_create", plannedFields({ title: "Draft", tags: ["Attachments"], attachmentIds: [1, 2, 3] }));
     assert.equal(draft.ok, true);
     throw new Error("Provider failed after creation");
   }, files);
