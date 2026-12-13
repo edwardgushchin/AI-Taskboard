@@ -1513,6 +1513,7 @@
   "ui.expert_reassessment_queued": "La réévaluation du plan d’expertise est en file d’attente.",
   "ui.expert_reassessment_refresh": "La carte a changé. Ouvrez la soumission actuelle.",
   "ui.retry_expert_reassessment": "Relancer la réévaluation",
+  "task_chat.unavailable_settings": "Modèle ou niveau de raisonnement indisponible. Modifiez les paramètres et réessayez.",
   "task_chat.retry_reply": "Réessayer la réponse",
   "task_chat.sending": "Envoi…",
   "task_chat.retry_send": "Réessayer l’envoi",

@@ -10,7 +10,7 @@ import { confirmExecutorTurn, findQueuedTurn, InterruptedCodexTurn, missingCodex
 import type { RolloutEvidence, TurnReference } from "./codex-queued-turn.ts";
 import { CodexRoutingRetry, isRoutingDiscoveryFailure } from "./codex-routing-retry.ts";
 import { setTimeout as delay } from "node:timers/promises";
-import { CodexQuotaExceeded, CodexRpcRejection, codexOverload, codexRpc, dailyBudgetInterruption, DesktopRestartInterruption, isCodexQuotaError, ProjectClosed, stopCodexProcess, turnControl } from "./codex-rpc.ts";
+import { CodexModelUnavailable, CodexQuotaExceeded, CodexRpcRejection, codexOverload, codexRpc, dailyBudgetInterruption, DesktopRestartInterruption, isCodexQuotaError, ProjectClosed, stopCodexProcess, turnControl } from "./codex-rpc.ts";
 import type { AgentControl, RpcMessage } from "./codex-rpc.ts";
 import { configuredCodex, executorFullAccess, setTaskExecutorAccess } from "./codex.ts";
 import type { ManagerAccess } from "./codex.ts";
@@ -259,6 +259,13 @@ async function withServer<T>(
     await exited;
     clearTimeout(shutdown);
     await stop();
+  }
+}
+
+function requireChatModel(settings: ChatSettings, model?: ModelEntry) {
+  if (!model || (!model.supportedReasoningEfforts.some(option => option.reasoningEffort === settings.effort) &&
+      model.defaultReasoningEffort !== settings.effort)) {
+    throw new CodexModelUnavailable("The model or reasoning effort is unavailable in Codex.");
   }
 }
 
@@ -1433,10 +1440,7 @@ function reply(profile: string, project: string, prompt: string, images: string[
     ]);
     const model = settings === null && !defaults?.model ? models.find(entry => entry.isDefault) :
       models.find(entry => entry.model === (settings?.model ?? defaults?.model));
-    if (settings && (!model || !model.supportedReasoningEfforts.some(option => option.reasoningEffort === settings.effort) &&
-        model.defaultReasoningEffort !== settings.effort)) {
-      throw new Error("The model or reasoning effort is unavailable in Codex.");
-    }
+    if (settings) requireChatModel(settings, model);
     const modelId = model?.model ?? defaults?.model ?? undefined;
     if (settings === null && !modelId) throw new Error("Codex did not report a default model.");
     const effort = settings?.effort ?? defaults?.model_reasoning_effort ?? model?.defaultReasoningEffort;

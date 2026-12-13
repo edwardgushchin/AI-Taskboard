@@ -1513,6 +1513,7 @@
   "ui.expert_reassessment_queued": "Se ha puesto en cola la revisión del plan de expertos.",
   "ui.expert_reassessment_refresh": "La tarjeta cambió. Abre la entrega actual.",
   "ui.retry_expert_reassessment": "Reintentar revisión del plan",
+  "task_chat.unavailable_settings": "Modelo o nivel de razonamiento no disponible. Cambia los ajustes y vuelve a intentarlo.",
   "task_chat.retry_reply": "Reintentar la respuesta",
   "task_chat.sending": "Enviando…",
   "task_chat.retry_send": "Reintentar el envío",

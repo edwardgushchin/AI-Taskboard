@@ -265,6 +265,7 @@
   "ui.expert_reassessment_refresh": "The card changed. Reopen the current submission.",
   "ui.retry_expert_reassessment": "Retry reassessment",
   "ui.reorder_queued_message": "Move queued message {message}. Use Up or Down Arrow.",
+  "task_chat.unavailable_settings": "The model or reasoning effort is unavailable. Choose available settings and select Retry reply.",
   "task_chat.retry_reply": "Retry reply",
   "task_chat.sending": "Sending…",
   "task_chat.retry_send": "Retry send",

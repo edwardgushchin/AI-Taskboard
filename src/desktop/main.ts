@@ -7,7 +7,7 @@ import { showAbout } from "./about.ts";
 import { checkWebPreferences, checkWindowOptions, hiddenCheckWindows } from "./check-window-mode.ts";
 import { captureFileLink, isFileLink, verifyFileLink } from "../cli/attachment-links.ts";
 import type { FileLink } from "../cli/attachment-links.ts";
-import { CodexProviderOverload, CodexQuotaExceeded, CodexRpcRejection, codexOverload, dailyBudgetInterruption, DesktopRestartInterruption,
+import { CodexProviderOverload, CodexModelUnavailable, CodexQuotaExceeded, CodexRpcRejection, codexOverload, dailyBudgetInterruption, DesktopRestartInterruption,
   isCodexQuotaError, isCodexTransportClosed, ProjectClosed, watchCodexQuotaExceeded } from "./codex-rpc.ts";
 import { publishRestoreFailure, restartArguments, restartHandoff, serveDesktopRestart } from "./desktop-restart.ts";
 import type { Attempt } from "./desktop-restart.ts";
@@ -1703,6 +1703,7 @@ interface ChatRequest {
   text: string;
   files: PastedFile[];
   retryAt?: number;
+  replaceSettings?: boolean;
   requestId?: string;
 }
 
@@ -2087,6 +2088,7 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
   let savedDiscussionRevision: number | undefined;
   let managerReply: number | undefined;
   let deferredIndex: number | undefined;
+  let queuedRetry = false;
   let discussionThreadId: string | undefined;
   let settledReplyIndex: (() => Promise<number>) | undefined;
   const finishOwnerDiscussion = !automatic && !active && !persistOnly ? Promise.withResolvers<void>() : undefined;
@@ -2236,7 +2238,10 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
         return { saved, result: reply };
       }
     } else {
-      reply = await callCli<Task>(project, ["chat", id], { retryAt });
+      reply = await callCli<Task>(project, ["chat", id], {
+        retryAt,
+        ...(request.replaceSettings ? { model, effort } : {}),
+      });
     }
     if (!reply.ok) return { saved, result: reply };
     signal.throwIfAborted();
@@ -2257,7 +2262,13 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
         (pending?.length ? last !== pending[0] : last !== latest))) {
       return { saved, result: cliFailure("CHAT_CHANGED", t("ui.this_message_is_no_longer_awaiting_a_reply_6ec519ec")) };
     }
-    if (retryAt !== undefined && message?.chat) ({ model, effort } = message.chat);
+    if (retryAt !== undefined && message?.chat) {
+      queuedRetry = pending?.[0] === last;
+      if (task.unavailableChat === last || (!request.model && !queuedRetry)) {
+        return { saved, result: cliFailure("CHAT_CHANGED", t("ui.this_message_is_no_longer_awaiting_a_reply_6ec519ec")) };
+      }
+      ({ model, effort } = task.limitChatSettings?.index === last ? task.limitChatSettings : message.chat);
+    }
     if (!automatic) deferredIndex = last;
     const continuation = !automatic && task.limitChatContinuation?.index === last ? task.limitChatContinuation : undefined;
     if (!active && !automatic) {
@@ -2510,6 +2521,10 @@ async function sendChat(project: string, id: string, request: ChatRequest, notif
   } catch (error) {
     const deferredForBudget = signal.reason === dailyBudgetInterruption && !automatic;
     const restarting = signal.reason instanceof DesktopRestartInterruption;
+    if (queuedRetry && !signal.aborted && error instanceof CodexModelUnavailable) {
+      const result = await callCli<Task>(project, ["chat", id], { unavailableAt: request.retryAt });
+      if (result.ok) savedDiscussionRevision = result.data.revision;
+    }
     if (deferredIndex !== undefined &&
         (restarting || deferredForBudget || !signal.aborted && (error === deferReply || error instanceof CodexQuotaExceeded))) {
       if (ownerDiscussion && (restarting || deferredForBudget || error instanceof CodexQuotaExceeded)) ownerDiscussion.ended = true;
@@ -2590,6 +2605,7 @@ ipcMain.handle("chat:send", async (event, id: unknown, request: unknown) => {
       typeof input.text !== "string" || !Array.isArray(input.files) || !input.files.every(isPastedFile) ||
       (input.requestId !== undefined && (typeof input.requestId !== "string" ||
         !/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/.test(input.requestId))) ||
+      (input.replaceSettings !== undefined && (typeof input.replaceSettings !== "boolean" || input.retryAt === undefined)) ||
       (input.retryAt !== undefined && (!Number.isSafeInteger(input.retryAt) || input.retryAt < 0)) ||
       (input.retryAt === undefined && !input.text.trim() && !input.files.length)) {
     return { saved: false, result: cliFailure("INVALID_INPUT", t("ui.choose_a_task_a_model_and_a_message_847c6007")) };
@@ -3440,7 +3456,7 @@ function scheduleLimitChat({ board }: BoardWatch) {
   }
   for (const task of board.tasks) {
     const retryAt = task.pendingLimitChat?.[0];
-    if (retryAt === undefined) continue;
+    if (retryAt === undefined || task.unavailableChat === retryAt) continue;
     const key = project + "\0" + task.id;
     if (limitChatRetries.has(key) || activeAgents.has(key) || chatRuns.has(key) || launchingTasks.has(key)) continue;
     limitChatRetries.set(key, now + 5_000);

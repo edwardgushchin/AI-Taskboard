@@ -178,6 +178,7 @@ function compactTask(task: Task, settings: BoardSettings) {
     ...(ownerNoticeHistory.length ? { ownerNoticeHistory } : {}),
     draftDiscussion, historyLength: task.history.length,
     pendingLimitChat: task.pendingLimitChat,
+    unavailableChat: task.unavailableChat,
     activity: taskActivity(task),
     expertWorkPlanned: Boolean(task.nextExpertWork?.lead || task.expertTeam?.work?.lead || task.expertStage),
     expertReviewPlanned: Boolean(task.expertTeam?.review?.lead),
@@ -1321,6 +1322,19 @@ function run(
     throw new TaskboardError("PENDING_OPERATION", "Retry the interrupted Git operation before modifying the task.");
   }
   if (command === "chat") {
+    if (input.unavailableAt !== undefined) {
+      const index = number(input.unavailableAt, "unavailableAt", 0);
+      if (Object.keys(input).length !== 1 || task.pendingLimitChat?.[0] !== index) {
+        throw new TaskboardError("CHAT_CHANGED", "The queued message changed.");
+      }
+      if (task.unavailableChat === index) return task;
+      return store.save({
+        ...task,
+        unavailableChat: index,
+        revision: task.revision + 1,
+        updatedAt: new Date().toISOString(),
+      });
+    }
     if (input.deferAt !== undefined) {
       const threadId = input.threadId;
       if (Object.keys(input).some(key => key !== "deferAt" && key !== "threadId") ||
@@ -1349,8 +1363,22 @@ function run(
       });
     }
     if (input.retryAt === undefined) return addChatMessage(store, task, input);
-    if (Object.keys(input).length !== 1) throw new TaskboardError("INVALID_INPUT", "Retry takes only the saved message index.");
-    number(input.retryAt, "retryAt", 0);
+    const index = number(input.retryAt, "retryAt", 0);
+    if (Object.keys(input).length !== 1) {
+      if (index !== task.unavailableChat || index !== task.pendingLimitChat?.[0] ||
+          Object.keys(input).some(key => !["retryAt", "model", "effort"].includes(key))) {
+        throw new TaskboardError("INVALID_INPUT", "Only a blocked reply can change settings.");
+      }
+      const model = text(input.model, "model", true);
+      const effort = text(input.effort, "effort", true);
+      return store.save({
+        ...task,
+        unavailableChat: undefined,
+        limitChatSettings: { index, model, effort },
+        revision: task.revision + 1,
+        updatedAt: new Date().toISOString(),
+      });
+    }
     return task;
   }
   if (command === "draft-discussion") {

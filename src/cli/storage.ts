@@ -496,6 +496,17 @@ export function validateCard(value: unknown, id: string): Task {
       throw new TaskboardError("CORRUPT_STORAGE", "Invalid chat message for " + id + ".", { id });
     }
   }
+  // Older cards kept the active queue on cancellation. Keep later closed-card messages.
+  if (task.status === "cancelled" && task.pendingLimitChat?.length) {
+    const cancelled = task.history.findLastIndex(event => event?.action === "cancel");
+    if (task.pendingLimitChat[0] < cancelled) {
+      const remaining = task.pendingLimitChat.filter(index => index > cancelled);
+      task.pendingLimitChat = remaining.length ? remaining : undefined;
+      if (task.limitChatContinuation && task.limitChatContinuation.index < cancelled) {
+        delete task.limitChatContinuation;
+      }
+    }
+  }
   return task;
 }
 

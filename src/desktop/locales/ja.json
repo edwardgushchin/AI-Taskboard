@@ -1513,6 +1513,7 @@
   "ui.expert_reassessment_queued": "専門家計画の再評価をキューに追加しました。",
   "ui.expert_reassessment_refresh": "カードが変更されました。最新の提出内容を開いてください。",
   "ui.retry_expert_reassessment": "再評価をやり直す",
+  "task_chat.unavailable_settings": "モデルまたは推論レベルが利用できません。設定を変更して再試行してください。",
   "task_chat.retry_reply": "返信リリース",
   "task_chat.sending": "送信中…",
   "task_chat.retry_send": "返信送信",

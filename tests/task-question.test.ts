@@ -1208,3 +1208,30 @@ test("saving an owner reply queues later unsteered messages without accepting a 
   });
   assert.deepEqual(task.pendingLimitChat, [active + 2]);
 });
+
+test("loading a cancelled card removes only the pre-cancellation queue", () => {
+  const task = createTask("T-0001", { actor: "user", title: "Discussion" });
+  const message = {
+    at: task.createdAt, actor: "user" as const, action: "chat", text: "Before",
+    chat: { model: "old", effort: "low" },
+  };
+  const index = task.history.length;
+  task.history.push(message);
+  task.pendingLimitChat = [index];
+  task.limitChatContinuation = { index, threadId: "old" };
+  const cancelled = changeTask(task, "cancel", { reason: "Stop" });
+  assert.equal(cancelled.pendingLimitChat, undefined);
+  assert.equal(cancelled.limitChatContinuation, undefined);
+  assert.deepEqual(cancelled.history[index], message);
+
+  const later = cancelled.history.length;
+  cancelled.history.push({ ...message, text: "After" });
+  const restored = validateCard({
+    ...cancelled,
+    pendingLimitChat: [index, later],
+    limitChatContinuation: task.limitChatContinuation,
+  }, task.id);
+  assert.deepEqual(restored.pendingLimitChat, [later]);
+  assert.equal(restored.limitChatContinuation, undefined);
+  assert.deepEqual(restored.history.filter(event => event.chat).map(event => event.text), ["Before", "After"]);
+});
