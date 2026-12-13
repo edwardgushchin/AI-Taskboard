@@ -88,7 +88,7 @@ type Run = {
   unblockAttempts?: import("./manager-unblock-recovery.ts").UnblockAttempts;
 };
 type Turn = { messages: Message[]; items: BoardActivity[]; durationMs?: number; lane?: Run["lane"]; goalId?: string;
-  outcome?: Run["outcome"]; recovery?: string };
+  outcome?: Run["outcome"]; recovery?: string; runId?: string };
 // Status sync writes unscoped notices. Goal notices record exchanges with the owner.
 const isStatusNotice = ({ lane, goalId }: Pick<Run, "lane" | "goalId">) => lane === "notice" && !goalId;
 const cursorPrefix = "local:";
@@ -484,6 +484,13 @@ function displayTurns({ message, items, steeredGoalEdits, durationMs, lane, goal
       const completed = outcome?.status === "completed" || Boolean(completedManagerAnswer(current.items));
       turns.push({ ...current, durationMs, outcome: completed ? { status: "completed" } : outcome,
         recovery: completed ? undefined : file });
+      if (completed && file) {
+        // Steering splits a single saved request into several display turns.
+        for (const turn of turns) {
+          turn.runId = file.slice(14, -5);
+          turn.outcome = { status: "completed" };
+        }
+      }
     } else {
       turns.push({ ...current, durationMs });
     }

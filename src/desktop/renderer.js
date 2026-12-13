@@ -3712,6 +3712,12 @@ function draftComposer() {
     for (const { node, height } of measured) deferHistoryRunLayout(node, height);
   }
 
+  function completedDialogueItems(items) {
+    // Stop showing activity without inventing a successful tool or image result.
+    return items.map(item => item.status === "inProgress" && item.type !== "agentMessage"
+      ? { ...item, status: undefined } : item);
+  }
+
   function* renderHistoryTurns(turns, page, delivered, messages, reuseHeights, deferLayout = false) {
     const liveIds = new Set(active?.items?.map(item => item.id));
     let markdownCache = historyMarkup.get(turns);
@@ -3721,13 +3727,15 @@ function draftComposer() {
       historyMarkup.set(turns, markdownCache);
     }
     for (const turn of turns) {
+      const finished = turn.outcome?.status === "completed";
       for (const { text, files, clientId, at } of turn.messages) {
-        if (clientId && (active?.id === clientId || liveIds.has(clientId))) continue;
+        if (!finished && clientId && (active?.id === clientId || liveIds.has(clientId))) continue;
         page.append(chatMessage("user", text, files, false, false, clientId, at));
         if (clientId) delivered.add(clientId);
       }
       const container = element("div", undefined, "chat-run");
-      renderRunActivity(container, turn.items.filter(item => !liveIds.has(item.id)), true, turn.durationMs, undefined,
+      const items = finished ? completedDialogueItems(turn.items) : turn.items.filter(item => !liveIds.has(item.id));
+      renderRunActivity(container, items, true, turn.durationMs, undefined,
         { dialogue: true, seenMessages: messages, markdownCache, managerIncomplete: Boolean(turn.recovery) });
       const recovering = turn.outcome?.status === "recovering" &&
         (active || managerBusy || queued.some(job => job.recovery === turn.recovery && job.retryAt));
@@ -3918,8 +3926,10 @@ function draftComposer() {
               if (!previousReplies.has(reply.dataset.messageId)) reply.setAttribute("data-enter", "");
             }
             log.replaceChildren(olderHistory, greeting, next.page);
-            if (active?.entry) log.append(active.entry);
-            if (active) log.append(active.container, active.thinking);
+            if (active && !useCompletedHistory(active)) {
+              if (active.entry) log.append(active.entry);
+              log.append(active.container, active.thinking);
+            }
             updateOlderHistory();
             greeting.hidden = log.childElementCount > 2;
             updateUnreadMessages();
@@ -3976,6 +3986,7 @@ function draftComposer() {
       const { page } = renderHistoryPage(recentTurns, reuseHeights);
       recentNodes = [...page.children];
       greeting.after(page);
+      if (active) useCompletedHistory(active);
       for (const turns of olderPages) {
         const { page } = renderHistoryPage(turns, reuseHeights);
         olderNodes.push(...page.children);
@@ -4102,8 +4113,25 @@ function draftComposer() {
   input.addEventListener("input", syncAction);
   for (const event of ["input", "select", "click", "compositionend"]) input.addEventListener(event, syncMentions);
   input.addEventListener("blur", closeMentions);
+  function useCompletedHistory(turn) {
+    // History and live snapshots can arrive in either order. Keep the saved
+    // block in place even when a newer request is already visible below it.
+    if (turn.saved) return true;
+    const saved = recentTurns?.findLast(candidate => candidate.outcome?.status === "completed" &&
+      (candidate.runId === turn.id || turn.recovery?.endsWith("-" + candidate.runId + ".json") ||
+        candidate.messages.some(message => message.clientId === turn.id) ||
+        candidate.items.some(item => item.phase === "final_answer" && item.id === turn.id)));
+    if (!saved) return false;
+    turn.entry?.remove();
+    turn.container.remove();
+    turn.thinking.remove();
+    turn.saved = true;
+    return true;
+  }
+
   const renderTurn = (turn, items, completed, managerIncomplete = false) => {
     turn.items = items;
+    if (turn.saved) return;
     const timeline = turn.deliveries.size ? [...items] : items;
     // A delivery can replace the local bubble, but must follow activity already shown at send time.
     for (const [id, delivery] of turn.deliveries) {
@@ -4121,9 +4149,13 @@ function draftComposer() {
       }
     }
     turn.lastItem = timeline.at(-1)?.id;
-    renderActivity(turn.container, completed ? timeline :
-      timeline.filter(item => item.type !== "reasoning" || item.status !== "inProgress"), completed,
-      { dialogue: true, seenMessages, managerIncomplete });
+    let visible = timeline;
+    if (!completed) {
+      visible = timeline.filter(item => item.type !== "reasoning" || item.status !== "inProgress");
+    } else if (!managerIncomplete) {
+      visible = completedDialogueItems(timeline);
+    }
+    renderActivity(turn.container, visible, completed, { dialogue: true, seenMessages, managerIncomplete });
   };
   function runningLabel(running) {
     let status = thinkingLabel();
@@ -4489,13 +4521,13 @@ function draftComposer() {
       sendNext();
     }
   }
-  function beginTurn(id, entry, shared = false) {
+  function beginTurn(id, entry, shared = false, recovery) {
     const container = element("div", undefined, "chat-run");
     const thinking = element("div", undefined, "chat-thinking");
     const label = element("span");
     label.append(element("span", thinkingLabel(), "chat-thinking-text"));
     thinking.append(label);
-    const turn = { id, entry, container, thinking, shared, deliveries: new Map(), items: [] };
+    const turn = { id, entry, container, thinking, shared, recovery, deliveries: new Map(), items: [] };
     active = turn;
     syncGoal();
     busy(true);
@@ -4503,6 +4535,7 @@ function draftComposer() {
     thinking.setAttribute("role", "status");
     thinking.setAttribute("data-enter", "");
     dialogueViewport.update(() => {
+      if (useCompletedHistory(turn)) return;
       if (entry) log.append(entry);
       greeting.hidden = true;
       log.append(container, thinking);
@@ -4668,7 +4701,7 @@ function draftComposer() {
         next.row.remove();
         const entry = next.recovery || next.historyPending ? undefined :
           next.entry ?? chatMessage("user", request, next.messageFiles, true, false, next.id);
-        turn = beginTurn(next.id, entry);
+        turn = beginTurn(next.id, entry, false, next.recovery);
       }
       return turn;
     };
@@ -4711,7 +4744,9 @@ function draftComposer() {
       dialogueViewport.update(() => {
         renderTurn(turn, items, true, Boolean(error));
         updateUnreadMessages();
-        if (answer && !container.querySelector(".chat-run-final")) chatMessage("agent", answer, [], true, true, undefined, items.findLast(item => item.type === "agentMessage")?.at);
+        if (answer && !turn.saved && !container.querySelector(".chat-run-final")) {
+          chatMessage("agent", answer, [], true, true, undefined, items.findLast(item => item.type === "agentMessage")?.at);
+        }
         if (error) chatMessage("agent", error, [], true);
       });
       readVisibleMessages();
