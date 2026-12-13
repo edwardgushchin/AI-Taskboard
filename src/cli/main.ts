@@ -2142,14 +2142,14 @@ async function watchInWorker(port: NonNullable<typeof parentPort>, project: stri
     let previous: ReturnType<typeof runtimeEntries> | undefined;
     const refreshRuntime = () => {
       try {
-        if (!initialized) {
-          slots.remember(project);
-          initialized = true;
-        }
         const entries = runtimeEntries(project);
         if (!isDeepStrictEqual(previous, entries)) {
           previous = entries;
           publish({ runtime: entries });
+        }
+        if (!initialized) {
+          slots.remember(project);
+          initialized = true;
         }
         syncSettingsDefaults(cachedTaskLimits(entries) ?? slots.limits, entries);
       } catch (error) {

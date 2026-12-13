@@ -61,6 +61,7 @@ function fixture(options: { upload?: boolean; writeFailure?: boolean; attachment
   const slots = createAgentSlots();
   const claimedWriters = new Set<string>();
   const sharedRuns = new Map<string, RuntimeEntry[]>();
+  const savedRuns = new Map<string, RuntimeEntry[]>();
   const subscriptions = new Map();
   const launches: number[] = [];
   const runtime = runInNewContext(stripTypeScriptTypes(activitySource.replace("function scheduleAgentWork() {", "function scheduleAgentWork() { if (!subscriptions.size) { noteSchedule(); return; }")) +
@@ -98,7 +99,7 @@ function fixture(options: { upload?: boolean; writeFailure?: boolean; attachment
     },
     registerRuntime: () => () => {}, matchesQueuedExecutor, activeRunSummary, basename, extname, join, performance, projectLabels, AbortController, AbortSignal, wait, subscriptions,
     isManual: () => options.manual, runtimeLocation: (project: string) => project, readBoardSettings: () => ({}),
-    runtimeEntries: (project: string) => sharedRuns.get(project) ?? [],
+    runtimeEntries: (project: string) => savedRuns.get(project) ?? sharedRuns.get(project) ?? [],
     noteSchedule: () => scheduled.push(true), setImmediate: (callback: () => void) => callback(), reserveAgent: slots.acquire,
     scheduleAutoReview: () => {}, scheduleDraftDiscussions: () => {}, scheduleDraftDiscussionChecks: () => {},
     scheduleLimitChat: () => {},
@@ -204,7 +205,7 @@ function fixture(options: { upload?: boolean; writeFailure?: boolean; attachment
   const run = (retry = false) => runtime.sendChat("project-a", task.id,
     { ...request, ...(retry ? { retryAt: task.history.length - 1 } : {}) }, () => {});
   const active = (index = 0): string[] => Array.from(runtime.frame(windows[index].state).replyingTasks);
-  return { task, runtime, sharedRuns, windows, run, active, request, response, delivered, writes, slots, claimedWriters, removed, scheduled, corrections,
+  return { task, runtime, sharedRuns, savedRuns, windows, run, active, request, response, delivered, writes, slots, claimedWriters, removed, scheduled, corrections,
     created, action: (args: unknown, name = "task_request_changes") => action(name, args),
     publish: (items: RunActivity[]) => publish(items), started: started.promise, launches, subscriptions };
 }
@@ -275,6 +276,23 @@ test("a confirmed correction survives reply-storage failure and a resumed discus
   });
   assert.equal((await resumed("task_request_changes", { reason: "Решётка должна быть частью гиперссылки" }) as any).error.code, "INVALID_TRANSITION");
   assert.equal(f.corrections.length, 1);
+});
+
+test("opening frames share the saved queue until the first worker update", () => {
+  const f = fixture();
+  f.task.status = "in_progress";
+  const watch = { board: f.windows[0].state.board, tabs: new Set(), listeners: [] };
+  f.subscriptions.set("project-a", watch);
+  f.savedRuns.set("project-a", [{
+    id: "queue:" + f.task.id, owner: 0, kind: "queue", task: f.task.id, revision: f.task.revision,
+  }]);
+  const waiting = (index: number) => Array.from(f.runtime.frame(f.windows[index].state).waitingTasks);
+  assert.deepEqual(waiting(0), [f.task.id]);
+  f.savedRuns.clear();
+  assert.deepEqual(waiting(1), [f.task.id]);
+  assert.deepEqual(waiting(2), []);
+  Object.assign(watch, { runtime: [], openingRuntime: undefined });
+  assert.deepEqual(waiting(0), []);
 });
 
 test("confirmed queue snapshots agree across board windows and exclude interrupted or stale tasks", () => {

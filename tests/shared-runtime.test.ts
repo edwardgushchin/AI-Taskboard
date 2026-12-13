@@ -7,8 +7,8 @@ import { test } from "node:test";
 import { Worker } from "node:worker_threads";
 import { fileURLToPath } from "node:url";
 import type { Task } from "../src/cli/model.ts";
-import { initializeBoard, locateBoard, onBoard, withLock } from "../src/cli/storage.ts";
-import { cachedTaskLimits, createAgentSlots, readProfileTaskLimits } from "../src/desktop/agent-limits.ts";
+import { initializeBoard, locateBoard, onBoard, withLock, withRuntimeLock } from "../src/cli/storage.ts";
+import { cachedTaskLimits, createAgentSlots, defaultAgentLimits, readProfileTaskLimits } from "../src/desktop/agent-limits.ts";
 import { projectIdentity } from "../src/desktop/project-tabs.ts";
 import { beginTurnRecovery, bindRecoveredExecutorTurn, forgetExecutor, matchesQueuedExecutor, prepareQueuedTurn, queueWriteProbeRetry,
   recordTurnRecoveryFailure, recordWriteProbeRetryFailure, rememberExecutorTurn,
@@ -652,7 +652,7 @@ test("runtime snapshots and reservations stay responsive during a board transact
   const slots = createAgentSlots(true);
   slots.remember(project);
   withLock(location.directory, () => {
-    assert.equal(slots.available(project, "executor"), 3);
+    assert.equal(slots.available(project, "executor"), defaultAgentLimits.executor);
     const release = slots.acquire(project, "executor", undefined, "T-0001")!;
     assert.ok(release);
     assert.equal(runtimeEntries(project).some(entry => entry.task === "T-0001"), true);
@@ -696,7 +696,9 @@ test("board watcher publishes queued requests before and during a busy board rea
   });
   const queuePublished = (message: BoardWatchWorkerUpdate) =>
     "runtime" in message && message.runtime.some(entry => entry.kind === "queue" && entry.task === expected);
-  await withLock(location.directory, () => waitFor(expected, queuePublished));
+  // Neither reading the task list nor persisting initial defaults can proceed yet.
+  await withLock(location.directory, () =>
+    withRuntimeLock(location.directory, () => waitFor(expected, queuePublished)));
   await waitFor("the board after releasing its lock", message => "snapshot" in message && JSON.parse(message.snapshot).ok);
   await withLock(location.directory, () => {
     expected = "T-0002";

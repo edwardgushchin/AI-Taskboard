@@ -199,6 +199,7 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
       installRuntimePoll: ${installRuntimePoll},
       waitingTasks: ${frameValue("waitingTasks")}, routingRetries: ${frameValue("routingRetries")}})`, {
     applicationUpdates: { installing: false },
+    quotaPlanStatus: { Codex: undefined, Kimi: undefined },
     quotaWait: undefined, quotaPlanPaused: () => false, quotaInterruption: new Error("Fixture quota pause"), refreshQuota: async () => [], quotaPlanSettings: () => ({ enabled: false }),
     quotaPlanFor: () => undefined, roleModelChain: () => [], latestProviderLimits: [], availableRoleModel: (chain: unknown[]) => chain[0],
     preferredRoleModel: async (_role: string, settings: unknown) => settings,
@@ -413,7 +414,7 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
       onActivity: (item: RunActivity) => void, _usage: unknown, signal: AbortSignal,
       beforeTurn?: (threadId: string) => Promise<void | (typeof preparedTurns)[number]>,
       _desktopProfile?: string, _recoveringThreadId?: string, requireSavedThread?: boolean) => {
-      launched.push({ ...snapshot, cwd });
+      launched.push({ ...snapshot, cwd, startedAt: performance.now() });
       const launchNumber = launched.length;
       const failure = startupFailures.shift();
       if (failure && !failure.afterLink) throw failure;
@@ -785,7 +786,7 @@ test("saved automatic restarts and review returns wait for both queue controls",
 
 test("a desktop restart resumes the active executor before an older urgent request with one slot", async t => {
   for (const outcome of ["closing", "started"] as const) {
-    await t.test(outcome === "closing" ? "during startup" : "during a running turn", async () => {
+    await t.test(outcome === "closing" ? "during startup" : "during a running turn", async t => {
       const project = "project";
       const taskLimits = { executor: 1, reviewer: 1 };
       const settings = { autoMode: true, taskLimits };
@@ -831,10 +832,13 @@ test("a desktop restart resumes the active executor before an older urgent reque
       assert.equal(first.runtime.activeAgents.size, 0);
       assert.equal(first.slots.entries(project).find(entry => matchesQueuedExecutor(entry, task))?.resumeOnReopen, true);
 
+      const opening = performance.now();
       const reopened = fixture("started", undefined, true, first);
       open(reopened);
       reopened.runtime.scheduleAgentWork();
       await waitFor(() => reopened.runtime.activeAgents.size === 1, "the first executor started");
+      t.diagnostic(`Reopen to first executor (fixture provider): ${(reopened.launched[0].startedAt - opening).toFixed(1)} ms`);
+      reopened.runtime.scheduleAgentWork();
       assert.deepEqual(reopened.launched.map(run => run.id), [task.id]);
       assert.equal(reopened.launched[0].codexThreadId, previousThread);
       assert.equal(reopened.launched[0].cwd, task.git!.worktree);
