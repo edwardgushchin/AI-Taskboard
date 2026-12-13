@@ -89,12 +89,14 @@ const dispatcherSource = stripTypeScriptTypes(main.statements.map(node => node.g
   text.startsWith("const planNoticeKey =") || text.startsWith("const expertReassessmentRetryDelay =") ||
   text.startsWith("const boardBusyReviewDelay =") ||
   text.startsWith("function autoBoardState(") ||
+  text.startsWith("function managerQuotaPaused(") ||
   text.startsWith("const queuedRecoveryDelay =") || text.startsWith("function nextDeferredExecutor(") ||
   text.startsWith("function restoreMissingExecutorContinuations(") ||
   text.startsWith("async function launchDeferredExecutor(") ||
   text.startsWith("const projectClosing =") || text.startsWith("let restartQuiescing =") ||
   text.startsWith("function scheduleAutoBoard(")).join("\n"));
 const dispatcherRecovery = { onBoard, runtimeLocation, queueMissingExecutorContinuations, taskWriterId, TaskboardError,
+  quotaPlanSettings: () => ({ enabled: false }),
   readAutoBoardVersion: async () => undefined,
   availableRoleModel, roleModelChain, taskAgentSettings, taskQuotaProvider: () => "Codex",
   notifyRunChange: () => {}, t: (key: string, parameters = {}) => localization.text(key, parameters, "en") };
@@ -1375,7 +1377,11 @@ test("the goal dispatcher wakes when release order leaves its ready queue below 
     while (runtime.autoBoards.get(watch)?.running) await wait(1);
     assert.deepEqual(errors, []);
   };
+  state.freeExecutorSlots = 0;
+  state.lastRun = [{ kind: "reserve", ready: 1, target: 2, freeExecutorSlots: 0 }];
+  const previousIteration = structuredClone(state);
   await tick();
+  assert.deepEqual(state, previousIteration, "Keep the previous iteration until the worker reports slots.");
   assert.deepEqual(turns, [], "Wait for the first runtime snapshot before reporting free slots.");
   slots = [];
   await tick();
