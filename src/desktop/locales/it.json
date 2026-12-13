@@ -1513,6 +1513,7 @@
   "ui.expert_reassessment_queued": "Il riesame del piano degli esperti è in coda.",
   "ui.expert_reassessment_refresh": "La scheda è cambiata. Apri la consegna attuale.",
   "ui.retry_expert_reassessment": "Ripeti il riesame",
+  "task_chat.unavailable_settings": "Modello o livello di ragionamento non disponibile. Modifica le impostazioni e riprova.",
   "task_chat.retry_reply": "Ritorno Risposta",
   "task_chat.sending": "Invio…",
   "task_chat.retry_send": "Ritorno inviare",

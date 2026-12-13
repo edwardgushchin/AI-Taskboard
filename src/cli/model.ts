@@ -306,6 +306,8 @@ export interface Task {
   reviewModeOverride?: { mode: ReviewMode; version: number };
   draftDiscussion?: DraftDiscussion;
   pendingLimitChat?: number[];
+  unavailableChat?: number;
+  limitChatSettings?: ChatSettings & { index: number };
   limitChatContinuation?: { index: number; threadId: string };
   draftManagerReplyThrough?: number;
   expertId?: string;

@@ -21,6 +21,11 @@ function matchesTaskChatDraft(draft, message) {
 }
 
 function confirmTaskChatMessage(draft, message) {
+  // The history refresh can acknowledge a queued message before the IPC receipt.
+  if (draft.saving === message) {
+    draft.saving = undefined;
+    draft.pending = "replying";
+  }
   if (draft.waitingForSave === message) {
     if (draft.text === message.draftText) draft.text = "";
     draft.files = draft.files.filter(file => !message.files.includes(file));
@@ -946,10 +951,6 @@ function updateChat({ project, id, type, text, items, requestId, savedRevision, 
   if (type === "saved") {
     const message = draft?.outgoing?.get(requestId);
     if (message) confirmTaskChatMessage(draft, message);
-    if (message && draft.saving === message) {
-      draft.saving = undefined;
-      draft.pending = "replying";
-    }
     if (open) {
       byId("task-side").firstElementChild?.refreshOutgoing?.(true);
       void protect(() => showTask(id))();
@@ -1691,7 +1692,9 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
     const coordination = returned || ownerQuestion || (event.actor === "manager" && event.text);
     if (coordination) entry.classList.add("chat-coordination");
     entry.append(element("span", author, "chat-author"));
-    if (task.pendingLimitChat?.includes(index)) {
+    if (task.unavailableChat === index) {
+      entry.append(element("span", () => t("task_chat.unavailable_settings"), "chat-status"));
+    } else if (task.pendingLimitChat?.includes(index)) {
       entry.append(element("span", () => t("task_chat.waiting_for_limit"), "chat-status"));
     }
     if (attachments.length) {
@@ -2087,7 +2090,7 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
   const feedback = element("p", undefined, "chat-status");
   feedback.setAttribute("role", "status");
   const retryReply = button(() => t("task_chat.retry_reply"), () => {
-    if (!retryReply.disabled) void submit(lastMessageIndex);
+    if (!retryReply.disabled) void submit(task.unavailableChat ?? lastMessageIndex);
   }, "quiet chat-retry-reply");
   const send = element("button", undefined, "button primary chat-send");
   send.type = "submit";
@@ -2225,8 +2228,8 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
     quoteDraft.sync();
     // A save receipt can arrive while this panel still has the previous message index.
     const awaitingHistory = [...outgoing.values()].some(message => message.saved);
-    retryReply.hidden = awaitingHistory || Boolean(task.pendingLimitChat?.length) ||
-      lastMessage?.actor !== "user" || working() ||
+    retryReply.hidden = awaitingHistory || working() ||
+      (task.unavailableChat === undefined && (task.pendingLimitChat?.length || lastMessage?.actor !== "user")) ||
       Boolean(frame.board?.archived?.some(card => card.id === task.id));
     retryReply.disabled = retryReply.hidden || Boolean(draft.saving || draft.stopping);
     feedback.textContent = draft.error ?? "";
@@ -2265,7 +2268,7 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
   }
 
   async function discussionSettings() {
-    const configured = task.execution ?? frame.board?.settings?.executor;
+    const configured = task.agents?.executor ?? task.execution ?? frame.board?.settings?.executor;
     if (configured?.effort) return configured;
     if (chatCatalog?.project !== project) {
       chatCatalog = { project, request: api.chatModels() };
@@ -2341,12 +2344,14 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
     delete submission.error;
     area.refreshOutgoing();
     try {
-      const { model, effort } = retrying ? lastMessage.chat : await discussionSettings();
+      const replaceSettings = retrying && task.unavailableChat === retryAt;
+      if (replaceSettings) chatCatalog = undefined;
+      const { model, effort } = retrying && !replaceSettings ? lastMessage.chat : await discussionSettings();
       const files = retrying ? [] : await Promise.all(message.files.map(file => api.filePayload(file)));
       if (frame.project !== project) throw new Error(t("task_chat.project_changed"));
       const { saved, result, waitForLimit } = await api.chatSend(task.id, {
         model, effort, text: retrying ? "" : message.text, files,
-        ...(retrying ? { retryAt } : { requestId: message.id }),
+        ...(retrying ? { retryAt, replaceSettings } : { requestId: message.id }),
       });
       if (saved && message) confirmTaskChatMessage(draft, message);
       if (!result.ok) {

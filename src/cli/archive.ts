@@ -447,6 +447,10 @@ export function addChatMessage(store: BoardStore, task: Task, input: Record<stri
       current.pendingLimitChat = [...(pending ?? []), task.history.length];
     } else if (pendingAfterReply !== pending) {
       current.pendingLimitChat = pendingAfterReply;
+      if (repliesToPending) {
+        delete current.unavailableChat;
+        delete current.limitChatSettings;
+      }
       if (repliesToPending && current.limitChatContinuation?.index === pending?.[0]) delete current.limitChatContinuation;
     }
     if (actor === "user" && task.status === "draft") {

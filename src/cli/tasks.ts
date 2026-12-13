@@ -347,7 +347,13 @@ export function changeTask(task: Task, action: string, input: Record<string, unk
       return record({ ...ready, status: task.status }, action, "agent", "ready", text(input.reason, "reason", true));
     }
     case "cancel":
-      return record(task, action, boardActor(input, "user"), "cancelled", text(input.reason, "reason", true));
+      return record({
+        ...task,
+        pendingLimitChat: undefined,
+        limitChatContinuation: undefined,
+        limitChatSettings: undefined,
+        unavailableChat: undefined,
+      }, action, boardActor(input, "user"), "cancelled", text(input.reason, "reason", true));
     case "comment":
       return record(task, action, boardActor(input), task.status, text(input.text, "text", true));
     case "checklist": {
