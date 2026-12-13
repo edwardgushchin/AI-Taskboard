@@ -1759,7 +1759,8 @@ function reply(profile: string, project: string, prompt: string, images: string[
       }
       if (!session?.resumeGoal && !turn) {
         const reviewThread = options.reviewThread;
-        const projectRules = options.role === "reviewer" || session ? boardProjectRulesPrompt(project) : "";
+        const projectRules = options.taskDiscussion || options.role === "reviewer" || session
+          ? boardProjectRulesPrompt(project) : "";
         signal?.throwIfAborted();
         session?.onTurnStarting?.();
         const reviewClientId = reviewThread?.saveTurn ? randomUUID() : undefined;
