@@ -219,28 +219,61 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
   if (process.argv.includes("--review-loading-only")) {
     assert.equal(window.isVisible(), false);
     await evaluate(`
+      const [other, reviewed] = fixture.board.tasks;
+      reviewed.status = 'review';
+      reviewed.result = { noChanges: false };
       push();
-      const reviewed = { id: 'T-0096', title: 'Waiting on review', status: 'review', revision: 3, criteria: [], attachments: [], history: [] };
       const reviewRequests = [];
-      api.command = (action, id) => {
-        if (action !== 'review' || id !== reviewed.id) throw Error('Unexpected command ' + action);
+      const success = {
+        ok: true,
+        data: { noChanges: true, revision: reviewed.revision, result: {} }
+      };
+      api.command = async (action, id) => {
+        if (action === 'show') {
+          return { ok: true, data: structuredClone(fixture.board.tasks.find(card => card.id === id)) };
+        }
+        if (action !== 'review' || id !== reviewed.id) {
+          throw Error('Unexpected command ' + action);
+        }
         return new Promise(resolve => reviewRequests.push(resolve));
       };
-      const loadReview = () => { void showReview(reviewed); };
+      const loadReview = async () => {
+        await showTask(reviewed.id);
+        const buttons = [...body.querySelectorAll('button')];
+        buttons.find(button => button.textContent === t('ui.review_changes_da4882b7')).click();
+        await Promise.resolve();
+      };
       loadReview();
-      void 0;
     `);
-    await check(`sheet.open && sheetKind === 'review' && body.querySelector('[role=status]')?.textContent === t('ui.loading_2ad65fd8')`,
+    await check(`sheet.open && sheetKind === 'review' && reviewRequests.length === 1 &&
+      body.querySelector('[role=status]')?.innerText === t('ui.loading_2ad65fd8')`,
       "Review displays loading before IPC replies");
-    await evaluate(`sheet.close(); reviewRequests.shift()({ ok: true, data: { noChanges: true, revision: 3, result: {} } }); settle()`);
+    await evaluate(`
+      sheet.close();
+      reviewRequests.shift()(success);
+      settle();
+    `);
     await check(`!sheet.open`, "Late review data does not reopen a dismissed sheet");
-    await evaluate(`loadReview(); reviewRequests.shift()({ ok: false, error: { code: 'IO_ERROR', message: 'Fixture failure' } }); settle()`);
+    await evaluate(`
+      loadReview().then(() => showTask(other.id)).then(() => {
+        reviewRequests.shift()(success);
+        return settle();
+      });
+    `);
+    await check(`sheet.open && sheetKind === 'task' && taskInSheet?.id === other.id`,
+      "Late review data leaves the newly opened task intact");
+    await evaluate(`
+      loadReview().then(() => {
+        reviewRequests.shift()({ ok: false, error: { code: 'IO_ERROR', message: 'Fixture failure' } });
+        return settle();
+      });
+    `);
     await check(`sheet.open && [...body.querySelectorAll('button')].some(button => button.textContent === t('ui.retry_loading_d44dbc69'))`,
       "Failed review loading offers retry");
     await evaluate(`
       [...body.querySelectorAll('button')].find(button => button.textContent === t('ui.retry_loading_d44dbc69')).click();
       waitFor(() => reviewRequests.length > 0).then(() => {
-        reviewRequests.shift()({ ok: true, data: { noChanges: true, revision: 3, result: {} } });
+        reviewRequests.shift()(success);
         return settle();
       });
     `);
