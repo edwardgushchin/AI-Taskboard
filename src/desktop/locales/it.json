@@ -1644,6 +1644,8 @@
   "work.stage_result_unconfirmed": "Risultato non confermato",
   "work.stage_result_details": "Dettagli tecnici",
   "work.review_history_incomplete": "Alcuni eventi di questo tentativo di revisione sono andati persi. Il registro mostra le voci rimaste.",
+  "work.review_findings_label": "Osservazioni",
+  "work.review_evidence": "Prove per criterio",
   "work.review_started": "La revisione è iniziata",
   "work.review_finished": "La revisione è finita",
   "work.review_failed": "Recensione fallita",

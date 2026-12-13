@@ -1680,6 +1680,8 @@
   "work.stage_result_unconfirmed": "Result not confirmed",
   "work.stage_result_details": "Technical details",
   "work.review_history_incomplete": "Some events from this review attempt were lost. The log shows the entries that remain.",
+  "work.review_findings_label": "Findings",
+  "work.review_evidence": "Evidence by criterion",
   "work.review_started": "Review started",
   "work.review_finished": "Review finished",
   "work.review_failed": "Review failed",

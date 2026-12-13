@@ -368,10 +368,60 @@ function stageResultMessage(item, attempt, context) {
       ? "work.stage_result_unconfirmed" : "work.stage_result_pending";
     message.append(element("p", () => t(label), "muted"));
   }
+  message.append(packetDetails(item));
+  return message;
+}
+
+function packetDetails(item) {
   const raw = element("details", undefined, "chat-report-details chat-stage-result-raw");
   const body = element("div", undefined, "chat-report-body");
   body.append(element("pre", item.text));
   raw.append(element("summary", () => t("work.stage_result_details")), body);
+  raw.dataset.item = "packet:" + item.id;
+  return raw;
+}
+
+function reviewPacketMessage(item, context, previous) {
+  if (!context.reviewerAttempt || item.status !== "completed" || !item.text.trimStart().startsWith("{")) return;
+  const assignment = item.type === "userMessage";
+  if (!assignment && (item.type !== "agentMessage" || item.phase === "commentary")) return;
+  let packet;
+  try {
+    packet = JSON.parse(item.text);
+  } catch {
+    return;
+  }
+  const strings = values => Array.isArray(values) && values.every(value => typeof value === "string");
+  const message = element("div", undefined, "chat-stage-result chat-review-packet");
+  function section(label, text) {
+    if (typeof text !== "string" || !text.trim()) return;
+    message.append(element("strong", () => t(label)), chatText(text, context));
+  }
+  function numbered(values) {
+    return values.map((text, index) => text ? (index + 1) + "\\. " + text : "").filter(Boolean).join("\n\n");
+  }
+  if (assignment) {
+    if (packet.id !== context.taskId || !Number.isInteger(packet.revision) ||
+        !["reviewer", "reviewer-human"].includes(packet.reviewMode) ||
+        typeof packet.title !== "string" || typeof packet.description !== "string" || !strings(packet.criteria)) return;
+    message.append(chatText("#" + packet.id + " · " + packet.title, context));
+    if (packet.description) message.append(chatText(packet.description, context));
+    section("ui.acceptance_criteria_7e3779c2", numbered(packet.criteria));
+    section("ui.submission_1577a02d", packet.result?.summary);
+    if (strings(packet.result?.checks)) section("ui.checks_33b2cadc", packet.result.checks.join("\n\n"));
+    if (strings(packet.result?.limitations)) section("ui.limitations_499c4317", packet.result.limitations.join("\n\n"));
+    section("work.review_findings_label", packet.reportCorrection);
+  } else {
+    if (typeof packet.summary !== "string" || !strings(packet.findings) || typeof packet.needsHuman !== "boolean" ||
+        !Array.isArray(packet.evidence) || !packet.evidence.every(value => value === null || typeof value === "string")) return;
+    section("ui.result_817dc3f4", packet.summary);
+    section("work.review_findings_label", numbered(packet.findings));
+    section("work.review_evidence", numbered(packet.evidence));
+    section("notifications.taskQuestion", packet.ownerQuestion);
+    if (packet.needsHuman) message.append(element("strong", () => t("work.review_needs_human")));
+  }
+  const raw = packetDetails(item);
+  raw.open = previous.get(raw.dataset.item) ?? false;
   message.append(raw);
   return message;
 }
@@ -519,7 +569,7 @@ function renderRunActivity(container, items, completed = false, durationMs, task
     const detail = element("details", undefined, "chat-run-item");
     nodeActivities.set(detail, [item]);
     detail.dataset.item = "item:" + item.id;
-    detail.open = previous.get(detail.dataset.item) ?? Boolean(context?.reviewer && kind === "reasoning");
+    detail.open = previous.get(detail.dataset.item) ?? Boolean(context?.reviewer && kind === "reasoning" && item.text.trim());
     const state = activityState([item]);
     const label = state.code === "running" ? t("ui.in_progress_15929530") :
       state.code === "failed" ? t("ui.action_failed_0dcd9696") :
@@ -639,10 +689,11 @@ function renderRunActivity(container, items, completed = false, durationMs, task
       nodeActivities.set(group, batch);
       group.dataset.item = "group:" + batch[0].id;
       group.open = previous.get(group.dataset.item) ?? batch.some(item => previous.get("item:" + item.id));
-      const kinds = [...new Set(batch.map(activityKind))];
+      const actions = batch.filter(item => item.type !== "reasoning");
+      const kinds = [...new Set(actions.map(activityKind))];
       const counts = () => kinds.map(kind => activityCount(batch.filter(item => activityKind(item) === kind).length, kind)).join(" · ");
-      const label = () => activityCount(batch.length, "action");
-      activitySummary(group, label, () => "· " + counts(), kinds.length === 1 ? kinds[0] : "tool", activityState(batch));
+      const label = () => actions.length ? activityCount(actions.length, "action") : t("work.stage_result_details");
+      activitySummary(group, label, () => kinds.length ? "· " + counts() : "", kinds.length === 1 ? kinds[0] : "tool", activityState(batch));
       const children = element("div", undefined, "chat-run-children");
       children.append(...batch.map(operation));
       group.append(children);
@@ -669,6 +720,7 @@ function renderRunActivity(container, items, completed = false, durationMs, task
       if (context?.managerWork || workTimeline) flush();
       previousTurnId = item.providerTurnId;
     }
+    if (workTimeline && previousItem && previousItem.threadId !== item.threadId) flush();
     previousItem = item;
     if (finalItems.has(item)) continue;
     if (context?.dialogue && item.type === "imageGeneration") {
@@ -710,11 +762,16 @@ function renderRunActivity(container, items, completed = false, durationMs, task
     if (item.messagesOnly) continue;
     const showTaskEvent = item.taskChanges?.some(({ action }) =>
       visibleTaskActions.has(action) && !(context?.managerWork && statusNoticeActions.has(action)));
+    if (workTimeline && item.type === "reasoning" && !item.text.trim()) {
+      operations.push(item);
+      continue;
+    }
     if (["userMessage", "agentMessage", "plan", "truncated", "error", "reasoning"].includes(item.type)) {
       flush();
       if (item.type === "userMessage" || item.type === "agentMessage" || item.type === "plan") {
         const attempt = context?.stageAttemptFor?.(item);
-        const message = stageResultMessage(item, attempt, messageContext) ?? chatText(item.text, messageContext);
+        const message = reviewPacketMessage(item, messageContext, previous) ??
+          stageResultMessage(item, attempt, messageContext) ?? chatText(item.text, messageContext);
         let entry = message;
         if (item.type === "userMessage") {
           entry = element("div", undefined, "chat-entry");
@@ -749,7 +806,8 @@ function renderRunActivity(container, items, completed = false, durationMs, task
       nodes.push(row);
       taskEventRows.add(row);
     } else if (workTimeline && !(item.providerTurnId &&
-        ["mcpToolCall", "dynamicToolCall"].includes(item.type))) {
+        (["mcpToolCall", "dynamicToolCall"].includes(item.type) ||
+          (context.reviewerAttempt && item.type === "commandExecution")))) {
       flush();
       nodes.push(operation(item));
     } else {

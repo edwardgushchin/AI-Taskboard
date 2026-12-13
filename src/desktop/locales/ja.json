@@ -1644,6 +1644,8 @@
   "work.stage_result_unconfirmed": "結果は未確認",
   "work.stage_result_details": "技術情報",
   "work.review_history_incomplete": "このレビュー試行のイベントの一部が失われました。ログには残っている記録が表示されます。",
+  "work.review_findings_label": "指摘事項",
+  "work.review_evidence": "基準別の根拠",
   "work.review_started": "レビュー開始",
   "work.review_finished": "レビュー終了",
   "work.review_failed": "レビュー失敗",
