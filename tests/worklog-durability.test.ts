@@ -7,7 +7,9 @@ import { join } from "node:path";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, StatementSync } from "node:sqlite";
+import { symlinkSync } from "node:fs";
+import { cleanTemporaryDiaries } from "../src/cli/worklog-cleanup.ts";
 import { setTimeout as wait } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { boardWorklog, worklogStorage } from "../src/desktop/board-worklog.ts";
@@ -28,9 +30,74 @@ function fixture(t: TestContext) {
   writeFileSync(join(root, ".tasks", "board.json"), JSON.stringify({ settings: { boardType: "manual" } }));
   return root;
 }
+test("temporary cleanup retains unverified files and retries after a concurrent change", async t => {
+  const project = fixture(t);
+  const root = join(project, ".tasks", "worklog");
+  const folder = join(root, "2026", "11");
+  mkdirSync(folder, { recursive: true });
+  const day = "2026-11-12";
+  const id = "1".repeat(24);
+  const diary = legacy(id, "Verified");
+  const file = () => join(folder, "." + day + ".md." + crypto.randomUUID() + ".tmp");
+  const source = file();
+  const unknown = join(folder, ".2026-11-12.md.bad.tmp");
+  const linked = file();
+  const corrupt = file();
+  const mismatch = file();
+  const missing = file();
+  writeFileSync(source, diary);
+  writeFileSync(unknown, diary);
+  symlinkSync(folder, linked, "junction");
+  writeFileSync(corrupt, diary + "\n## Broken");
+  writeFileSync(mismatch, diary.replaceAll("\n", "\r\n"));
+  writeFileSync(missing, diary.replace(id, "2".repeat(24)));
+  const warnings = t.mock.method(console, "warn", (..._args: unknown[]) => {});
+  await cleanTemporaryDiaries(project);
+  assert.ok(existsSync(source));
+  writeWorklogBlocks(root, [{ id, day, text: diary.slice(diary.indexOf("## ")) }]);
+  await archiveWorklog(root);
+  const lock = join(folder, "." + day + ".lock");
+  writeFileSync(lock, "");
+  await cleanTemporaryDiaries(project);
+  assert.ok(existsSync(source));
+  unlinkSync(lock);
+  warnings.mock.resetCalls();
+
+  // Change the source after SQLite has seen the original bytes.
+  const get = StatementSync.prototype.get;
+  const change = t.mock.method(StatementSync.prototype, "get", function (this: StatementSync, ...args: any[]) {
+    const row = Reflect.apply(get, this, args);
+    if (row && args[0] === id && Buffer.isBuffer(args[2])) {
+      writeFileSync(source, diary + "\n");
+    }
+    return row;
+  });
+  await cleanTemporaryDiaries(project);
+  change.mock.restore();
+  assert.equal(readFileSync(source, "utf8"), diary + "\n");
+  await cleanTemporaryDiaries(project);
+  assert.ok(!existsSync(source));
+  for (const path of [unknown, linked, corrupt, mismatch, missing]) {
+    assert.ok(existsSync(path));
+    assert.ok(warnings.mock.calls.some(call => call.arguments.includes(path)));
+  }
+  assert.equal(read(project), diary.slice(diary.indexOf("## ")));
+});
+
 function read(root: string) {
   return readWorklogBlocks(join(root, ".tasks", "worklog")).map(block => block.text).join("");
 }
+
+test("migration preserves a writer lock beside a temporary diary", t => {
+  const project = fixture(t);
+  const folder = join(project, ".tasks", "worklog", "2026", "11");
+  mkdirSync(folder, { recursive: true });
+  const lock = join(folder, ".2026-11-12.lock");
+  writeFileSync(lock, "");
+  writeFileSync(join(folder, ".2026-11-12.md." + crypto.randomUUID() + ".tmp"), "partial");
+  migrateWorklog(project);
+  assert.ok(existsSync(lock));
+});
 const legacy = (id: string, text: string) => `# Codex Worklog — 2026-11-12\n\n## 2026-11-12 19:48 +03:00 — ${text}\n\n<!-- codex-worklog-session:old turn:old -->\n\nOriginal content\n\n<!-- codex-worklog-entry:${id} -->\n`;
 
 test("closing the same turn twice keeps a single final Worklog recovery pass", async t => {
