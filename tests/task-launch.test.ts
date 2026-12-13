@@ -43,7 +43,7 @@ const names = new Set(["launchTask", "launchManagerTask", "recordRunFailure", "p
   "releaseMaintenance", "scheduleReleaseMaintenance",
   "queuedRecoveryDelay", "schedulingAgentWork", "taskRunLimit", "acceptanceWork", "continueAcceptance",
   "managerQuotaPaused", "scheduleAutoBoard", "autoBoards", "autoBoardState", "planNoticeKey", "expertReassessmentRetryDelay",
-  "deferredExecutorGate", "taskQuotaProvider", "nextDeferredExecutor", "restoreMissingExecutorContinuations", "launchDeferredExecutor", "stopChat",
+  "quotaPlanStatus", "deferredExecutorGate", "taskQuotaProvider", "nextDeferredExecutor", "restoreMissingExecutorContinuations", "launchDeferredExecutor", "stopChat",
   "discussionActivityByTask", "managerNoticeKey", "publishDiscussionActivity",
   "returnTaskToDraft", "returningDrafts", "reviewOperations", "managerReviewOperations", "taskOperations", "steeringOperations",
   "releaseBoardUsage", "boardUsage", "budgetPublications", "interruptedForLimit", "dailyBudgetFailure"]);
@@ -199,9 +199,8 @@ function fixture(outcome: "busy" | "missing" | "missing-rollout" | "failed" | "s
       installRuntimePoll: ${installRuntimePoll},
       waitingTasks: ${frameValue("waitingTasks")}, routingRetries: ${frameValue("routingRetries")}})`, {
     applicationUpdates: { installing: false },
-    quotaPlanStatus: { Codex: undefined, Kimi: undefined },
     quotaWait: undefined, quotaPlanPaused: () => false, quotaInterruption: new Error("Fixture quota pause"), refreshQuota: async () => [], quotaPlanSettings: () => ({ enabled: false }),
-    quotaPlanFor: () => undefined, roleModelChain: () => [], latestProviderLimits: [], availableRoleModel: (chain: unknown[]) => chain[0],
+    quotaPlanStatus: {}, quotaPlanFor: () => undefined, roleModelChain: () => [], latestProviderLimits: [], availableRoleModel: (chain: unknown[]) => chain[0],
     preferredRoleModel: async (_role: string, settings: unknown) => settings,
     configuredKimiProfile: async () => undefined, isKimiQuotaError: () => false,
     threadAgentProvider, kimiSessionPattern, universalSessionHistory,
@@ -2645,8 +2644,17 @@ test("the first writer refusal queues the same chat and only resumes after histo
   f.task.status = "in_progress";
   const settings = { autoMode: true, autoQueue: { paused: false, held: [] as string[], order: [], revision: 12 } };
   f.subscriptions.set(project, { board: { project, tasks: [f.task], settings }, listeners: [], tabs: [], reviewerRuns: new Map() });
-  f.startupFailures.push(Object.assign(new Error("Chat has an active writer"), { code: "CODEX_THREAD_BUSY" }),
-    Object.assign(new Error("Latest turn has no completion timestamp"), { code: "CODEX_START_UNCONFIRMED" }));
+  f.startupFailures.push(Object.assign(new Error("Chat has an active writer"), { code: "CODEX_THREAD_BUSY" }));
+  let completedAt: number | null = null;
+  const reads: object[] = [];
+  f.recovery.resumedRequest = async <R>(method: string, params: object) => {
+    reads.push({ method, params });
+    return { data: [{ id: "latest", status: "completed", completedAt, itemsView: "notLoaded" }] } as R;
+  };
+  const latest = {
+    method: "thread/turns/list",
+    params: { threadId: previousThread, sortDirection: "desc", limit: 1, itemsView: "notLoaded" },
+  };
   const pending = () => f.slots.entries(project).find(entry => entry.kind === "queue");
   const makeDue = () => runtimeTransaction(f.location(project), entries => {
     entries.find(entry => entry.kind === "queue")!.writerRetryAt = 0;
@@ -2679,6 +2687,7 @@ test("the first writer refusal queues the same chat and only resumes after histo
   assert.ok(pending()!.writerRetryAt! > Date.now());
   assert.equal(pending()?.turnRequest, undefined);
   await assertReopenedStatus("Сохранённый чат Codex занят.");
+  assert.deepEqual(reads, []);
   makeDue();
   settings.autoQueue.held = [f.task.id];
   await tick();
@@ -2695,12 +2704,16 @@ test("the first writer refusal queues the same chat and only resumes after histo
   assert.ok(pending()!.writerRetryAt! > Date.now());
   assert.equal(pending()?.turnRequest, undefined);
   await assertReopenedStatus("Codex не подтвердил завершение последнего хода.");
+  assert.deepEqual(reads, [latest]);
+  assert.equal(f.preparedTurns.length, 0);
   runtimeTransaction(f.location(project), entries => {
     delete entries.find(entry => entry.kind === "queue")!.writerRetryReason;
   });
   await assertReopenedStatus("Ожидание повтора Codex");
+  completedAt = 123;
   makeDue();
   await tick();
+  assert.deepEqual(reads, [latest, latest]);
   assert.equal(f.launched.length, 3);
   assert.equal(f.launched[2].codexThreadId, previousThread);
   assert.equal(f.launched[2].confirmLatestTurn, true);

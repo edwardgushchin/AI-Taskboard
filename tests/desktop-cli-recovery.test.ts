@@ -7,8 +7,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { PassThrough } from "node:stream";
-import { setTimeout as wait } from "node:timers/promises";
-import { test } from "node:test";
+import timers, { setTimeout as wait } from "node:timers/promises";
+import { after, test } from "node:test";
 import type { Task } from "../src/cli/model.ts";
 import { archiveCancelled, archiveDiagnostics, captureArchivedCard, createWithAttachments, readTask, saveArchivedUsage } from "../src/cli/archive.ts";
 import { initializeBoard, locateBoard, onBoard } from "../src/cli/storage.ts";
@@ -17,6 +17,16 @@ import { emptyTokenCounts, maxTokenUsageBatch, recordTokenUsage } from "../src/c
 import { callCli } from "../src/desktop/cli.ts";
 import { TokenUsageQueue } from "../src/desktop/token-usage-queue.ts";
 import { plannedDraft } from "./fixtures/planned-draft.ts";
+
+const previousCeiling = process.env.GIT_CEILING_DIRECTORIES;
+process.env.GIT_CEILING_DIRECTORIES = fs.realpathSync(tmpdir());
+after(() => {
+  if (previousCeiling === undefined) {
+    delete process.env.GIT_CEILING_DIRECTORIES;
+  } else {
+    process.env.GIT_CEILING_DIRECTORIES = previousCeiling;
+  }
+});
 
 const nativeSpawn = childProcess.spawn;
 const unknownSpawn = () => Object.assign(new Error("spawn UNKNOWN private-path"), {
@@ -333,15 +343,24 @@ test("ordered batches survive a lost acknowledgement and isolate an invalid repo
   }
   const writeEntry = (name: string, item: unknown) =>
     writeFileSync(join(pending, name + ".json"), JSON.stringify({ project, task: task.id, report: item }));
+  const launches = t.mock.method(childProcess, "spawn");
+  syncBuiltinESMExports();
+  t.after(() => {
+    launches.mock.restore();
+    syncBuiltinESMExports();
+  });
   for (let pass = 0; pass < 2; pass++) {
     reports.forEach((item, i) => writeEntry(String(i), item));
     if (pass === 0) {
       writeEntry("2a", invalid);
       writeFileSync(join(pending, "broken.json"), "{");
     }
-    new TokenUsageQueue(profile, []).restore();
+    new TokenUsageQueue(profile, [10, 20]).restore();
     await until(() => readdirSync(pending).length === 2 &&
       JSON.parse(readFileSync(join(pending, "2a.json"), "utf8")).failure?.code === "INVALID_INPUT", 60_000);
+    const attempts = launches.mock.callCount();
+    await wait(100);
+    assert.equal(launches.mock.callCount(), attempts);
     assert.deepEqual(onBoard(location, store => readTask(store, task.id)).tokenUsage, expected);
   }
 });
@@ -394,6 +413,11 @@ test("one probe per busy board resumes delivery after its fast retries run out",
     return { project, location, cards };
   });
   const [busy, ...free] = boards;
+  const sleeps = t.mock.method(timers, "setTimeout");
+  const retries = () => sleeps.mock.calls
+    .filter(call => call.arguments[2]?.ref === false)
+    .map(call => call.arguments[0]);
+  const probes: number[] = [];
   const starts: string[] = [];
   let concurrent = 0;
   let peak = 0;
@@ -401,13 +425,22 @@ test("one probe per busy board resumes delivery after its fast retries run out",
     const child = nativeSpawn(file, args, options);
     if (args.includes("token-usage")) {
       peak = Math.max(peak, ++concurrent);
-      if (args.includes(busy.project)) starts.push(args[args.indexOf("token-usage") + 1]);
-      child.once("close", () => { concurrent--; });
+      if (args.includes(busy.project)) {
+        starts.push(args[args.indexOf("token-usage") + 1]);
+        probes.push(performance.now());
+      }
+      child.once("close", () => {
+        concurrent--;
+      });
     }
     return child;
   });
   syncBuiltinESMExports();
-  t.after(() => { spawn.mock.restore(); syncBuiltinESMExports(); });
+  t.after(() => {
+    spawn.mock.restore();
+    sleeps.mock.restore();
+    syncBuiltinESMExports();
+  });
   const profile = join(root, "profile");
   const pending = join(profile, "pending-token-usage");
   const queue = new TokenUsageQueue(profile, [40, 80]);
@@ -416,6 +449,8 @@ test("one probe per busy board resumes delivery after its fast retries run out",
   ] });
   for (const firstSequence of [1, 4]) {
     const offset = starts.length;
+    const timerOffset = retries().length;
+    const extra = firstSequence === 1 ? 0 : 2 * maxTokenUsageBatch;
     const lock = new DatabaseSync(join(busy.location.directory, ".lock.sqlite"));
     lock.exec("BEGIN IMMEDIATE");
     try {
@@ -426,24 +461,47 @@ test("one probe per busy board resumes delivery after its fast retries run out",
         queue.enqueue(busy.project, busy.cards[0], report(firstSequence)),
         ...free.map(board => queue.enqueue(board.project, board.cards[0], report(firstSequence))),
       ]);
-      await until(() => starts.length >= offset + 4 && concurrent === 0, 60_000);
+      await until(() => retries().length >= timerOffset + 3, 60_000);
+      for (let i = 0; i < extra; i++) {
+        await queue.enqueue(busy.project, busy.cards[0], report(firstSequence + 1));
+      }
+      await until(() => retries().length >= timerOffset + 4 && concurrent === 0, 60_000);
+      assert.deepEqual(retries().slice(timerOffset), [40, 80, 80, 80]);
+      assert.equal(starts.length - offset, 4);
       assert.ok(starts.slice(offset).every(id => id === busy.cards[0]));
       for (const board of free) {
         assert.equal(onBoard(board.location, store => readTask(store, board.cards[0])).tokenUsage?.byModel[0].totalTokens, firstSequence);
       }
-      assert.equal(readdirSync(pending).length, 4);
+      const names = readdirSync(pending).sort();
+      assert.equal(names.length, 4 + extra);
+      const journal = readFileSync(join(pending, names[0]), "utf8");
+      assert.equal(JSON.parse(journal).failure.code, "BOARD_BUSY");
+      if (!extra) {
+        writeFileSync(join(root, "snapshot.json"), journal);
+      }
     } finally {
       lock.close();
     }
+    const released = performance.now();
     await until(() => readdirSync(pending).length === 0, 60_000);
+    const gaps = probes.slice(offset + 1, offset + 4).map((time, i) => Math.round(time - probes[offset + i]));
+    t.diagnostic(`${4 + extra} files, probe intervals ${gaps} ms, drained in ${Math.round(performance.now() - released)} ms`);
     const saved = onBoard(busy.location, store => busy.cards.map(id => readTask(store, id).tokenUsage!));
     assert.deepEqual(saved.map(usage => usage.reports.length), [1, 1]);
     assert.deepEqual(saved.map(usage => usage.byModel[0].totalTokens), [firstSequence + 1, firstSequence]);
     const attempts = starts.length;
     await wait(200);
     assert.equal(starts.length, attempts);
+    assert.equal(retries().length, timerOffset + 4);
     assert.equal(concurrent, 0);
   }
+  // Replay a pre-acknowledgement journal after newer snapshots have arrived.
+  fs.renameSync(join(root, "snapshot.json"), join(pending, "snapshot.json"));
+  new TokenUsageQueue(profile).restore();
+  await until(() => readdirSync(pending).length === 0);
+  const replayed = onBoard(busy.location, store => readTask(store, busy.cards[0]).tokenUsage!);
+  assert.equal(replayed.reports.length, 1);
+  assert.equal(replayed.byModel[0].totalTokens, 5);
   assert.equal(peak, 1);
 });
 
