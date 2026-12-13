@@ -1529,6 +1529,7 @@
   "ui.expert_reassessment_queued": "Ponowna ocena planu eksperckiego została dodana do kolejki.",
   "ui.expert_reassessment_refresh": "Karta się zmieniła. Otwórz aktualne zgłoszenie.",
   "ui.retry_expert_reassessment": "Ponów ocenę planu",
+  "task_chat.unavailable_settings": "Model lub poziom rozumowania jest niedostępny. Zmień ustawienia i ponów próbę.",
   "task_chat.retry_reply": "Odpowiedź Retry",
   "task_chat.sending": "Wysyłam…",
   "task_chat.retry_send": "Wróć wysłać",

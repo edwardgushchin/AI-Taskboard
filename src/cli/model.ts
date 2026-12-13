@@ -306,6 +306,8 @@ export interface Task {
   reviewModeOverride?: { mode: ReviewMode; version: number };
   draftDiscussion?: DraftDiscussion;
   pendingLimitChat?: number[];
+  unavailableChat?: number;
+  limitChatSettings?: ChatSettings & { index: number };
   limitChatContinuation?: { index: number; threadId: string };
   draftManagerReplyThrough?: number;
   expertId?: string;
@@ -350,6 +352,7 @@ export interface Task {
   goalThreadId?: string;
   managerGoalId?: string;
   managerReadThrough?: number;
+  teamMailPending?: Partial<Record<"agent" | "reviewer", { token: string; sequence: number; owner: number }[]>>;
   teamMailNotifiedThrough?: Partial<Record<"agent" | "reviewer", number>>;
   revision: number;
   createdAt: string;

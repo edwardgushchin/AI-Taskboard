@@ -70,6 +70,7 @@ export class CodexMalformedMessage extends Error {
   }
 }
 
+export class CodexModelUnavailable extends Error {}
 export class CodexQuotaExceeded extends CodexRpcRejection {}
 
 export function isCodexTransportClosed(error: unknown) {

@@ -1513,6 +1513,7 @@
   "ui.expert_reassessment_queued": "A reavaliação do plano de especialistas está na fila.",
   "ui.expert_reassessment_refresh": "O cartão mudou. Abra a submissão atual.",
   "ui.retry_expert_reassessment": "Repetir reavaliação",
+  "task_chat.unavailable_settings": "Modelo ou nível de raciocínio indisponível. Altere as configurações e tente novamente.",
   "task_chat.retry_reply": "Tentar responder novamente",
   "task_chat.sending": "Enviando…",
   "task_chat.retry_send": "Tentar enviar novamente",

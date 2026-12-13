@@ -18,13 +18,14 @@ import { createAgentSlots } from "../src/desktop/agent-limits.ts";
 import type { RuntimeEntry } from "../src/desktop/board-runtime.ts";
 import { matchesQueuedExecutor } from "../src/desktop/board-runtime.ts";
 import { reviewModeConfirmation, reviewModeQuestion, taskChatActions } from "../src/desktop/chat-actions.ts";
-import { CodexQuotaExceeded, CodexRpcRejection, dailyBudgetInterruption, DesktopRestartInterruption, ProjectClosed } from "../src/desktop/codex-rpc.ts";
+import { CodexModelUnavailable, CodexQuotaExceeded, CodexRpcRejection, dailyBudgetInterruption, DesktopRestartInterruption, ProjectClosed } from "../src/desktop/codex-rpc.ts";
 import { launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
 import { pendingReviewApprovals } from "../src/desktop/automation-delivery.ts";
 
 const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), "utf8");
 const parsed = ts.createSourceFile("main.ts", source, ts.ScriptTarget.Latest, true);
 const names = new Set([
+  "scheduleLimitChat", "limitChatRetries", "maxRestoredDraftDiscussions", "restoredLimitChats",
   "scheduleAgentWork", "schedulingAgentWork", "queuedRecoveryDelay", "projectClosing", "restartQuiescing",
   "activeAgents", "stopChat", "beginOperation", "projectOperations", "closingProjects", "frame", "send", "notifyRunChange", "sendChat", "saveTaskTokenUsage", "windowStates", "chatRuns", "replyingTasks",
   "launchingTasks", "runningTasks", "runActivityByTask", "imageExtensions", "imageTypes", "recentBoards", "russian", "theme",
@@ -66,7 +67,7 @@ function fixture(options: { upload?: boolean; writeFailure?: boolean; attachment
   const launches: number[] = [];
   const runtime = runInNewContext(stripTypeScriptTypes(activitySource.replace("function scheduleAgentWork() {", "function scheduleAgentWork() { if (!subscriptions.size) { noteSchedule(); return; }")) +
     `\n({ sendChat, stopChat, returnTaskToDraft, activeAgents, frame, windowStates, runningTasks, launchingTasks,
-      notifyRunChange, chatRuns, replyingTasks, taskOperations, projectOperations, scheduleAgentWork })`, {
+      notifyRunChange, chatRuns, replyingTasks, taskOperations, projectOperations, scheduleAgentWork, scheduleLimitChat, limitChatRetries })`, {
     currentActiveGoal: activeManagerGoal,
     readAutoBoardVersion: async () => undefined,
     currentManagerGoal: managerGoalState,
@@ -102,7 +103,7 @@ function fixture(options: { upload?: boolean; writeFailure?: boolean; attachment
     runtimeEntries: (project: string) => savedRuns.get(project) ?? sharedRuns.get(project) ?? [],
     noteSchedule: () => scheduled.push(true), setImmediate: (callback: () => void) => callback(), reserveAgent: slots.acquire,
     scheduleAutoReview: () => {}, scheduleDraftDiscussions: () => {}, scheduleDraftDiscussionChecks: () => {},
-    scheduleLimitChat: () => {},
+    CodexModelUnavailable,
     launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
     boardGoalResumes: new Map(),
     broadcastBoardChat: (_project: string, _type: string, { error }: { error: string }) => assert.fail(error),
@@ -123,7 +124,7 @@ function fixture(options: { upload?: boolean; writeFailure?: boolean; attachment
     taskChatActions: (project: string, card: typeof task, text: string, changed: () => void, callback: any) =>
       taskChatActions(project, structuredClone(card), text, changed, callback),
     maxAttachmentBytes: 64 * 1024 * 1024,
-    callCli: async (_project: string, args: string[], input: { actor?: string; text?: string; model?: string; effort?: string; replyTo?: number; revision?: number; reason?: string; retryAt?: number }) => {
+    callCli: async (_project: string, args: string[], input: { actor?: string; text?: string; model?: string; effort?: string; replyTo?: number; revision?: number; reason?: string; unavailableAt?: number; retryAt?: number }) => {
       if (args[0] === "list") return { ok: true, data: subscriptions.get(_project).board };
       if (args[0] === "review") return { ok: true, data: { revision: task.revision, targetHead: null, settings: { reviewMode: "human" } } };
       if (args[0] === "request-changes") {
@@ -135,7 +136,17 @@ function fixture(options: { upload?: boolean; writeFailure?: boolean; attachment
         task.discussionReturn = task.revision;
       }
       if (args[0] === "attachment") return { ok: false, error: { code: "ATTACHMENT_MISSING" } };
-      if (args[0] === "chat" && input.retryAt !== undefined) return { ok: true, data: task };
+      if (args[0] === "chat" && input.unavailableAt !== undefined) {
+        task.unavailableChat = input.unavailableAt;
+        return { ok: true, data: task };
+      }
+      if (args[0] === "chat" && input.retryAt !== undefined) {
+        if (input.model && input.effort) {
+          task.unavailableChat = undefined;
+          task.limitChatSettings = { index: input.retryAt, model: input.model, effort: input.effort };
+        }
+        return { ok: true, data: task };
+      }
       if (args[0] === "chat" && (options.writeFailure || input?.actor === "agent" && options.saveReplyFailure)) {
         return { ok: false, error: { code: "STORAGE_ERROR" } };
       }
@@ -159,6 +170,10 @@ function fixture(options: { upload?: boolean; writeFailure?: boolean; attachment
       return { ok: true, data: task };
     },
     replyToTask: async (...args: unknown[]) => {
+      const settings = args[2] as { model: string };
+      if (settings.model === "obsolete") {
+        throw new CodexModelUnavailable("Unavailable model");
+      }
       action = args[6] as typeof action;
       publish = args[13] as typeof publish;
       (args[10] as Function)({
@@ -578,4 +593,30 @@ test("discussion ignores status and unfinished dependencies and never starts exe
     assert.equal(f.task.status, status);
     assert.equal(f.runtime.chatRuns.size, 0);
   }
+});
+
+test("a saved unavailable model stops automatic retries until the owner retries with current settings", async () => {
+  const f = fixture();
+  const index = f.task.history.length - 1;
+  f.task.pendingLimitChat = [index];
+  f.task.history[index].chat!.model = "obsolete";
+  const history = structuredClone(f.task.history);
+  const failed = await f.runtime.sendChat("project-a", f.task.id,
+    { ...f.request, model: "", effort: "", retryAt: index }, () => {});
+  assert.equal(failed.result.ok, false);
+  assert.equal(f.task.unavailableChat, index);
+  assert.deepEqual(f.task.history, history);
+  assert.equal(f.runtime.chatRuns.size, 0);
+  const board = { project: "project-a", settings: {}, tasks: [f.task] };
+  for (let pass = 0; pass < 3; pass++) {
+    f.runtime.scheduleLimitChat({ board });
+    assert.equal(f.runtime.limitChatRetries.size, 0);
+    assert.equal(f.runtime.chatRuns.size, 0);
+  }
+  const retry = f.runtime.sendChat("project-a", f.task.id,
+    { ...f.request, replaceSettings: true, retryAt: index }, () => {});
+  f.response.resolve({ text: "Recovered" });
+  assert.equal((await retry).result.ok, true);
+  assert.equal(f.writes.at(-1)?.replyTo, index);
+  assert.equal(f.runtime.chatRuns.size, 0);
 });

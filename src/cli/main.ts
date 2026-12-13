@@ -4,6 +4,7 @@ import { beginBoardOperation } from "../desktop/board-worklog.ts";
 import { recoverStageJournal } from "../desktop/stage-run-recovery.ts";
 import { legacyWorklogPath, migrateWorklog, readProjectWorklog } from "./worklog-migration.ts";
 import type { WorklogMigrationIssue } from "./worklog-migration.ts";
+import { cleanTemporaryDiaries } from "./worklog-cleanup.ts";
 import { boardFindings } from "./findings.ts";
 import { maintainBoard, removeLegacyAttachments } from "./maintenance.ts";
 import { runSubmissionIndexWorker, submissionIndexCommand } from "./submission-index.ts";
@@ -48,7 +49,7 @@ import packageInfo from "../../package.json" with { type: "json" };
 import { grantTaskTool, requestTaskTool } from "./task-tools.ts";
 import { recoverTestData } from "./test-recovery.ts";
 import { assignedExpertSkills, expertContext, expertSkill, expertSkillReadEvent, listExperts, migrateExperts, readExpert, saveExpert } from "./experts.ts";
-import { claimTeamMailNotification, createExpertPlan, expertStagesStatus, planNewTask, reassessExpertPlan, requireApprovalPlan, requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, requireIndependentReviewResults, requireReviewSkillActions, reviewDecisionSequence, sendTeamMessage, submissionReviewSkillActionIssue, taskExpertPhase, teamInbox, updateExpertStage } from "./expert-team.ts";
+import { finishTeamMailNotification, claimTeamMailNotification, createExpertPlan, expertStagesStatus, planNewTask, reassessExpertPlan, requireApprovalPlan, requireCurrentExpertPlan, requireExpertPlan, requireExpertResults, requireIndependentReviewResults, requireReviewSkillActions, reviewDecisionSequence, sendTeamMessage, submissionReviewSkillActionIssue, taskExpertPhase, teamInbox, updateExpertStage } from "./expert-team.ts";
 import { syncTaskStatusNotices } from "../desktop/manager-history.ts";
 import { reconcileSettingsDefaults, syncSettingsNotices } from "../desktop/settings-notices.ts";
 import { cachedTaskLimits, createAgentSlots, defaultDesktopProfile, readProfileTaskLimits, savedDefaults } from "../desktop/agent-limits.ts";
@@ -177,6 +178,7 @@ function compactTask(task: Task, settings: BoardSettings) {
     ...(ownerNoticeHistory.length ? { ownerNoticeHistory } : {}),
     draftDiscussion, historyLength: task.history.length,
     pendingLimitChat: task.pendingLimitChat,
+    unavailableChat: task.unavailableChat,
     activity: taskActivity(task),
     expertWorkPlanned: Boolean(task.nextExpertWork?.lead || task.expertTeam?.work?.lead || task.expertStage),
     expertReviewPlanned: Boolean(task.expertTeam?.review?.lead),
@@ -625,6 +627,9 @@ async function watchBoard(location: BoardLocation, compact: boolean, publish: (s
         const recoveryPending = recoverWorklogQueue(location, migration);
         if (migration.complete && !recoveryPending) {
           nextWorklogMigration = Infinity;
+          void cleanTemporaryDiaries(location.root, gitWork.signal).catch(error => {
+            console.warn("Worklog temporary cleanup failed:", error);
+          });
         }
       } catch (error) {
         if (!(error instanceof TaskboardError && error.code === "BOARD_BUSY")) {
@@ -854,8 +859,11 @@ function run(
   if (command === "expert-inbox") return teamInbox(store, text(id, "task ID", true),
     input.actor === "manager" ? "manager" : input.actor === "user" ? "owner" : input.actor === "reviewer" ? "reviewer" : id!,
     input.afterSequence === undefined ? 0 : number(input.afterSequence, "afterSequence", 0));
+  if (command === "expert-notify-result") return finishTeamMailNotification(store, text(id, "task ID", true),
+    member(input.actor, ["agent", "reviewer"], "actor"), text(input.token, "token", true),
+    member(input.outcome, ["confirmed", "retry"], "outcome"));
   if (command === "expert-notify") return claimTeamMailNotification(store, text(id, "task ID", true),
-    member(input.actor, ["agent", "reviewer"], "actor"), number(input.afterSequence, "afterSequence", 0), input.includeMailbox === true);
+    member(input.actor, ["agent", "reviewer"], "actor"), number(input.afterSequence, "afterSequence", 0), input.includeMailbox === true, input.reserve === true);
   if (command === "expert-message") return sendTeamMessage(store, text(id, "task ID", true),
     typeof input.stage === "string" && (input.actor === "agent" && input.stage.startsWith("work:") ||
       ["reviewer", "manager"].includes(String(input.actor)) && input.stage.startsWith("review:")) ? input.stage :
@@ -1314,6 +1322,19 @@ function run(
     throw new TaskboardError("PENDING_OPERATION", "Retry the interrupted Git operation before modifying the task.");
   }
   if (command === "chat") {
+    if (input.unavailableAt !== undefined) {
+      const index = number(input.unavailableAt, "unavailableAt", 0);
+      if (Object.keys(input).length !== 1 || task.pendingLimitChat?.[0] !== index) {
+        throw new TaskboardError("CHAT_CHANGED", "The queued message changed.");
+      }
+      if (task.unavailableChat === index) return task;
+      return store.save({
+        ...task,
+        unavailableChat: index,
+        revision: task.revision + 1,
+        updatedAt: new Date().toISOString(),
+      });
+    }
     if (input.deferAt !== undefined) {
       const threadId = input.threadId;
       if (Object.keys(input).some(key => key !== "deferAt" && key !== "threadId") ||
@@ -1342,8 +1363,22 @@ function run(
       });
     }
     if (input.retryAt === undefined) return addChatMessage(store, task, input);
-    if (Object.keys(input).length !== 1) throw new TaskboardError("INVALID_INPUT", "Retry takes only the saved message index.");
-    number(input.retryAt, "retryAt", 0);
+    const index = number(input.retryAt, "retryAt", 0);
+    if (Object.keys(input).length !== 1) {
+      if (index !== task.unavailableChat || index !== task.pendingLimitChat?.[0] ||
+          Object.keys(input).some(key => !["retryAt", "model", "effort"].includes(key))) {
+        throw new TaskboardError("INVALID_INPUT", "Only a blocked reply can change settings.");
+      }
+      const model = text(input.model, "model", true);
+      const effort = text(input.effort, "effort", true);
+      return store.save({
+        ...task,
+        unavailableChat: undefined,
+        limitChatSettings: { index, model, effort },
+        revision: task.revision + 1,
+        updatedAt: new Date().toISOString(),
+      });
+    }
     return task;
   }
   if (command === "draft-discussion") {

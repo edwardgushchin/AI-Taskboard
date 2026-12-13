@@ -1,3 +1,4 @@
+import { cleanRuntimeSnapshots } from "./runtime-snapshots.ts";
 import { beginBoardOperation } from "../desktop/board-worklog.ts";
 import { migrateIntegrationWorktree } from "./acceptance.ts";
 import { migrateSavedWorktree } from "./saved-changes.ts";
@@ -48,6 +49,7 @@ export function maintainBoard(location: BoardLocation): string[] {
     });
     return { store, ids };
   });
+  cleanRuntimeSnapshots(location.directory);
   cleanSubmissionIndexes(store);
   const cleaned: string[] = [];
   for (const id of ids) {

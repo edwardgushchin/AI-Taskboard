@@ -1513,6 +1513,7 @@
   "ui.expert_reassessment_queued": "Die Überprüfung des Expertenplans steht in der Warteschlange.",
   "ui.expert_reassessment_refresh": "Die Karte wurde geändert. Öffnen Sie die aktuelle Einreichung.",
   "ui.retry_expert_reassessment": "Überprüfung wiederholen",
+  "task_chat.unavailable_settings": "Modell oder Denkaufwand nicht verfügbar. Einstellungen ändern und Antwort erneut anfordern.",
   "task_chat.retry_reply": "Retry Antworten",
   "task_chat.sending": "Senden…",
   "task_chat.retry_send": "Rückkehr Senden",
