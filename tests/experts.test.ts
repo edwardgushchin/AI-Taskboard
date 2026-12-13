@@ -428,6 +428,81 @@ for (const actor of ["agent", "reviewer"] as const) {
   }
 }
 
+for (const outcome of ["confirmed", "rejected", "unknown"]) {
+  test("team mail replays " + outcome + " after BOARD_BUSY across turns", { timeout: 30_000 }, async t => {
+    const f = fixture(t);
+    const task = f.run(store => store.create(createTask(store.allocateId(), { actor: "user", title: "Busy" })));
+    const { sequence } = f.run(store => sendTeamMessage(store, task.id, "manager", {
+      to: task.id, text: "Persist the outcome",
+    }));
+    const original = childProcess.spawn;
+    const writes: string[] = [];
+    const replayed = Promise.withResolvers<void>();
+    const retried = Promise.withResolvers<void>();
+    const spawn = t.mock.method(childProcess, "spawn", (file: string, args: string[], options: childProcess.SpawnOptions) => {
+      if (!args.includes("expert-notify-result")) return original(file, args, options);
+      const busy = writes.length < 2;
+      const child = busy
+        ? original(process.execPath, ["-e", `
+            process.stdin.resume();
+            process.stdin.on("end", () => console.log(JSON.stringify({
+              ok: false, error: { code: "BOARD_BUSY", message: "Busy" },
+            })));
+          `], options)
+        : original(file, args, options);
+      const end = t.mock.method(child.stdin!, "end");
+      child.once("close", () => {
+        writes.push(String(end.mock.calls[0].arguments[0]));
+        if (!busy) replayed.resolve();
+      });
+      return child;
+    });
+    syncBuiltinESMExports();
+    const sent = Promise.withResolvers<void>();
+    const calls: string[] = [];
+    const errors = t.mock.method(console, "error", () => {});
+    const start = (turn: string) => watchTeamMail(f.root, task.id, {
+      interrupt: async () => {},
+      steer: async () => {
+        calls.push(turn);
+        if (turn === "next") {
+          retried.resolve();
+          return;
+        }
+        sent.resolve();
+        if (outcome === "rejected") throw new CodexRpcRejection("Turn ended");
+        if (outcome === "unknown") throw new Error("Disconnected");
+      },
+    }, "agent");
+    const old = start("old");
+    let next: ReturnType<typeof start> | undefined;
+    try {
+      await sent.promise;
+      await old();
+      assert.equal(writes.length, 2);
+      assert.equal(errors.mock.calls.at(-1)?.arguments[0], "Team mail notification state error");
+      const pending = f.run(store => store.card(task.id).teamMailPending?.agent?.[0]);
+      assert.ok(pending);
+      next = start("next");
+      await replayed.promise;
+      const expected = { actor: "agent", token: pending.token, outcome: outcome === "confirmed" ? "confirmed" : "retry" };
+      assert.deepEqual(writes.slice(0, 3).map(write => JSON.parse(write)), [expected, expected, expected]);
+      if (outcome !== "confirmed") await retried.promise;
+      await next();
+      assert.deepEqual(readdirSync(join(f.location.directory, "team-mail-results")), []);
+      assert.deepEqual(calls, outcome === "confirmed" ? ["old"] : ["old", "next"]);
+      const saved = f.run(store => store.card(task.id));
+      assert.equal(saved.teamMailNotifiedThrough?.agent, sequence);
+      assert.equal(saved.teamMailPending, undefined);
+    } finally {
+      await old();
+      await next?.();
+      spawn.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
+}
+
 test("team mail can be reclaimed after the sending process exits", t => {
   const f = fixture(t);
   const exited = spawnSync(process.execPath, ["-e", ""], { windowsHide: true });

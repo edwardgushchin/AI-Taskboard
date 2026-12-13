@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { watchFile, unwatchFile } from "node:fs";
+import { readdirSync, watchFile, unwatchFile, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { directory, exists, removeFile } from "../cli/storage.ts";
 import { callCli, cliFailure } from "./cli.ts";
 import { skillEvidence } from "./skill-evidence.ts";
 import { runActivity } from "./run-activity.ts";
@@ -83,6 +84,8 @@ export function notifyTeamMail(project: string, tasks: readonly { id: string; hi
 export function watchTeamMail(project: string, taskId: string, control: AgentControl, actor: "agent" | "reviewer", afterSequence = 0) {
   if (!taskIdPattern.test(taskId)) throw new TaskboardError("INVALID_INPUT", "Invalid team mail task ID.");
   const readers = mailReaders.get(project) ?? new Set<MailReader>();
+  const results = join(project, ".tasks", "team-mail-results");
+  const prefix = taskId + "." + actor + ".";
   const reader: MailReader = { parentId: taskId, wake };
   let path = join(project, ".tasks", "tasks", taskId + ".json");
   let reading: Promise<void> | undefined;
@@ -98,9 +101,27 @@ export function watchTeamMail(project: string, taskId: string, control: AgentCon
     if (!reading && !retry) reading = check();
   }
 
+  async function saveResult(token: string, outcome: "confirmed" | "retry", path?: string) {
+    const result = await callCli(project, ["expert-notify-result", taskId], { actor, token, outcome });
+    if (!result.ok) throw new Error(result.error.message);
+    if (path) removeFile(path);
+  }
+
   async function check() {
     dirty = false;
     try {
+      // Replay settled RPCs before reserving more mail, even after a turn or process restart.
+      if (exists(results)) {
+        directory(results);
+        for (const name of readdirSync(results)) {
+          if (!name.startsWith(prefix)) continue;
+          const match = /^([a-f0-9-]{36})[.](confirmed|retry)$/.exec(name.slice(prefix.length));
+          if (match) {
+            await saveResult(match[1], match[2] === "confirmed" ? "confirmed" : "retry", join(results, name));
+          }
+        }
+      }
+      if (stopped) return;
       const claim = await callCli<ReturnType<typeof claimTeamMailNotification>>(project, ["expert-notify", taskId],
         { actor, afterSequence, includeMailbox: true, reserve: true });
       if (!claim.ok) throw new Error(claim.error.message);
@@ -129,10 +150,18 @@ export function watchTeamMail(project: string, taskId: string, control: AgentCon
             console.error("Team mail turn/steer " + cause, { taskId, actor, sequence });
           }
         }
-        const result = await callCli(project, ["expert-notify-result", taskId], {
-          actor, token, outcome: confirmed ? "confirmed" : "retry",
-        });
-        if (!result.ok) throw new Error(result.error.message);
+        const outcome = confirmed ? "confirmed" : "retry";
+        // Exclusive creation publishes the entire result in the filename, without mail content.
+        let marker: string | undefined;
+        try {
+          directory(results, true);
+          const file = join(results, prefix + token + "." + outcome);
+          writeFileSync(file, "", { flag: "wx" });
+          marker = file;
+        } catch (error) {
+          console.error("Could not stage team mail result", { taskId, actor, sequence }, error);
+        }
+        await saveResult(token, outcome, marker);
         if (!confirmed) scheduleRetry();
       }
     } catch (error) {
