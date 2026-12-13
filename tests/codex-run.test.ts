@@ -691,9 +691,13 @@ test("Windows executor temp recovery waits for the job, preserves ownership boun
       const messages: unknown[][] = [];
       const warn = t.mock.method(console, "warn", (...args: unknown[]) => { messages.push(args); });
       try {
+        const started = performance.now();
         blockedRecovery = recoverExecutorTemps(roots);
         const blocked = await Promise.race([blockedRecovery, delay(10_000, undefined, { ref: false })]);
+        const elapsed = performance.now() - started;
+        t.diagnostic(`Locked app.asar recovery took ${elapsed.toFixed(1)} ms`);
         assert.ok(blocked, "one locked file must not stall startup recovery for other directories");
+        assert.ok(elapsed < 10_000);
         assert.deepEqual(blocked.retry, [crashed.folder]);
         assert.ok(messages.some(args => args.includes(crashed.folder) && args.some(value => String(value).includes(locked))));
       } finally {
@@ -707,11 +711,21 @@ test("Windows executor temp recovery waits for the job, preserves ownership boun
       await blockedRecovery;
     }
 
+    const unlocked = await recoverExecutorTemps(roots);
+    assert.deepEqual(unlocked.removed, [crashed.folder]);
+    assert.deepEqual(unlocked.retry, []);
+    assert.equal(existsSync(crashed.folder), false);
+    assert.equal(existsSync(recordPath), false);
+    assert.equal(hash(readFileSync(join(target, "control"))), hash(privateData));
+
+    const denied = await launch(legacy);
+    helpers.push(denied);
+    await crash(denied);
     const sid = execFileSync("whoami.exe", ["/user", "/fo", "csv", "/nh"], {
       windowsHide: true, encoding: "utf8",
     }).match(/S-1-[\d-]+/)?.[0];
     assert.ok(sid, "fixture requires the current user's SID");
-    const protectedFolder = join(crashed.folder, "access-denied");
+    const protectedFolder = join(denied.folder, "access-denied");
     mkdirSync(protectedFolder);
     const restricted = join(protectedFolder, "protected.txt");
     writeFileSync(restricted, privateData);
@@ -736,7 +750,7 @@ test("Windows executor temp recovery waits for the job, preserves ownership boun
       execFileSync("icacls.exe", [restricted, "/deny", "*" + sid + ":(D)"], flags);
       try {
         await recoverExecutorTempsOnStartup(report, [legacy]);
-        assert.deepEqual(JSON.parse(readFileSync(report, "utf8")).retry, [crashed.folder]);
+        assert.deepEqual(JSON.parse(readFileSync(report, "utf8")).retry, [denied.folder]);
         advanceSweep();
         await waitForFixture(() => Boolean(nextSweep));
       } finally {
@@ -748,8 +762,11 @@ test("Windows executor temp recovery waits for the job, preserves ownership boun
     assert.equal(hash(readFileSync(restricted)), hash(privateData));
     advanceSweep();
     await waitForFixture(() => {
-      try { return JSON.parse(readFileSync(report, "utf8")).removed.includes(crashed.folder); }
-      catch { return false; }
+      try {
+        return JSON.parse(readFileSync(report, "utf8")).removed.includes(denied.folder);
+      } catch {
+        return false;
+      }
     });
     assert.equal(nextSweep, undefined);
     timer.mock.restore();
@@ -763,7 +780,7 @@ test("Windows executor temp recovery waits for the job, preserves ownership boun
     assert.equal(hash(readFileSync(join(live.folder, "fixture"))), hash(fixture));
     assert.equal(hash(readFileSync(join(unknown, "control"))), hash(privateData));
     assert.equal(hash(readFileSync(join(unknownLink, "control"))), hash(privateData));
-    assert.equal(existsSync(crashed.folder) || existsSync(recordPath), false);
+    assert.equal(existsSync(denied.folder) || existsSync(denied.folder + ".owner"), false);
     assert.deepEqual((await recoverExecutorTemps(roots)).removed, []);
     assert.equal(gone(live.launcherPid), false);
     process.kill(live.launcherPid, "SIGKILL");
@@ -785,7 +802,7 @@ test("Windows executor temp recovery waits for the job, preserves ownership boun
     assert.deepEqual(new Set(readdirSync(legacy)), new Set([parse(unknown).base, parse(unknownLink).base]));
     t.diagnostic(JSON.stringify({
       currentVolume: parse(current).root, legacyVolume: parse(legacy).root,
-      releasedPayloadBytes: fixture.length * 2, releasedFolders: 2, remainingFinishedFolders: 0,
+      releasedPayloadBytes: fixture.length * 3, releasedFolders: 3, remainingFinishedFolders: 0,
       liveSha256: hash(fixture), preservedUnknownAndJunctionTargetSha256: hash(privateData),
     }));
   } finally {
