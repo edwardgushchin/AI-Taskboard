@@ -994,9 +994,14 @@ test("crash recovery requires the latest exact turn, matching rollout and exclus
 });
 
 test("recovery without a request ID verifies the same terminal turn with an idle writer", async t => {
-  for (const scenario of ["terminal", "unloaded", "unloaded with ID", "other unloaded thread", "empty", "missing timestamp", "changed turn", "active writer", "writer refused"]) {
+  for (const scenario of [
+    "terminal", "unloaded", "unloaded with ID", "other unloaded thread", "empty",
+    "missing timestamp", "lost timestamp", "changed turn", "active writer", "writer refused",
+  ]) {
     await t.test(scenario, async () => {
       const reference = { threadId: "saved-thread" };
+      const reads: object[] = [];
+      const latest = { threadId: reference.threadId, sortDirection: "desc", limit: 1, itemsView: "notLoaded" };
       let claimed = false;
       const request = async <R>(method: string, params: object): Promise<R> => {
         switch (method) {
@@ -1009,7 +1014,7 @@ test("recovery without a request ID verifies the same terminal turn with an idle
               thread: { id: reference.threadId, status: { type: scenario === "active writer" ? "active" : "idle" } },
             } as R;
           case "thread/turns/list":
-            assert.deepEqual(params, { threadId: reference.threadId, sortDirection: "desc", limit: 1, itemsView: "notLoaded" });
+            reads.push({ claimed, params });
             if (scenario === "unloaded" && !claimed) throw new CodexRpcRejection("thread not loaded");
             if (!claimed && (scenario === "unloaded with ID" || scenario === "other unloaded thread")) {
               const id = scenario === "unloaded with ID" ? reference.threadId : "other-thread";
@@ -1019,7 +1024,8 @@ test("recovery without a request ID verifies the same terminal turn with an idle
               data: scenario === "empty" ? [] : [{
                 id: claimed && scenario === "changed turn" ? "another-turn" : "saved-turn",
                 status: "interrupted",
-                completedAt: scenario === "missing timestamp" ? null : 123,
+                completedAt: scenario === "missing timestamp" || (claimed && scenario === "lost timestamp") ? null : 123,
+                itemsView: "notLoaded",
               }],
             } as R;
           default:
@@ -1033,6 +1039,11 @@ test("recovery without a request ID verifies the same terminal turn with an idle
         await assert.rejects(result, Error);
       }
       assert.equal(claimed, !["empty", "missing timestamp", "other unloaded thread"].includes(scenario));
+      const expected = [{ claimed: false, params: latest }];
+      if (claimed && scenario !== "active writer" && scenario !== "writer refused") {
+        expected.push({ claimed: true, params: latest });
+      }
+      assert.deepEqual(reads, expected);
     });
   }
 });
