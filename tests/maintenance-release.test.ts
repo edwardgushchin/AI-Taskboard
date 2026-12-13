@@ -23,6 +23,8 @@ function releaseFixture(callCli: Maintain) {
     ({ reserveAgent, pending: () => typeof releaseMaintenance === "undefined" ? 0 : releaseMaintenance.size })
   `, {
     applicationUpdates: { installing: false },
+    restartQuiescing: false,
+    subscriptions: new Map(),
     quotaWait: undefined,
     boardBudgetFailure: () => undefined,
     agentSlots: { remember() {}, acquire: () => () => {} },
