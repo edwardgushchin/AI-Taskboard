@@ -1,5 +1,6 @@
 import { member, number, object, text, TaskboardError } from "./model.ts";
 import type { Task, TaskEvent, TaskState } from "./model.ts";
+import { addTaskCodexThreads } from "./codex-service-threads.ts";
 
 // Input includes cache reads/writes; output includes reasoning. These subsets
 // must not be added to totalTokens a second time.
@@ -307,6 +308,17 @@ export function taskUsageByModel(usage: TaskUsageSource) {
   return totalTokenUsage(selectTaskUsage(usage).map(entry => entry.record));
 }
 
+export const maxTokenUsageBatch = 16;
+
+export function recordTokenUsageInput(task: Task, input: Record<string, unknown>): Task {
+  if ("id" in input || !("reports" in input)) return recordTokenUsage(task, input);
+  if (!Array.isArray(input.reports) || !input.reports.length || input.reports.length > maxTokenUsageBatch) {
+    throw new TaskboardError("INVALID_INPUT", `Supply between 1 and ${maxTokenUsageBatch} token usage reports.`);
+  }
+  for (const report of input.reports) task = recordTokenUsage(task, object(report));
+  return task;
+}
+
 export function recordTokenUsage(task: Task, input: Record<string, unknown>): Task {
   const report = parseUsageReport(input);
   if (report.reviewTiming) {
@@ -372,7 +384,8 @@ export function recordTokenUsage(task: Task, input: Record<string, unknown>): Ta
     ...(Object.keys(measurementOrder).length ? { measurementOrder } : {}),
   };
   // Telemetry does not change the content revision or invalidate a submission preview.
-  return { ...task, tokenUsage: { ...usage, byModel: taskUsageByModel(usage) } };
+  const updated = { ...task, tokenUsage: { ...usage, byModel: taskUsageByModel(usage) } };
+  return report.role ? addTaskCodexThreads(updated, report.records.map(record => record.threadId)) : updated;
 }
 
 function reviewMetrics(task: Task, selected: ReturnType<typeof selectTaskUsage>) {

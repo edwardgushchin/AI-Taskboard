@@ -135,6 +135,87 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     window.pushBoard({ russian: true, restoring: true });
     void 0;
   `);
+  if (process.argv.includes("--task-card-busy")) {
+    const { checkTaskCardBusy } = await import("./check-task-card-busy.mjs");
+    await checkTaskCardBusy({ window, evaluate, check, capture, scratch, artifacts, keepArtifacts, root });
+    console.log(`Hidden task card busy checks passed: ${checks}`);
+    return;
+  }
+  if (process.argv.includes("--tag-merge-only")) {
+    await evaluate(`
+      fixture.board.tags.push({ name: 'Интерфейс', color: '#217D79' });
+      fixture.board.tasks[1].tags.push('Интерфейс');
+      fixture.board.archived.push(task('T-0101', 'Архивная карточка', { tags: ['UI'], status: 'cancelled' }));
+      let mergeWrites = 0;
+      let lastPreview;
+      api.chatModels = async () => ({
+        ok: true,
+        data: [{ id: 'fixture-model', name: 'Fixture model', effort: 'low', efforts: ['low'] }],
+      });
+      api.command = async (action, _id, input) => {
+        if (action === 'tag-merge-preview') {
+          lastPreview = input;
+          return { ok: true, data: { count: 2, token: 'fixture-merge-token' } };
+        }
+        if (action !== 'tag-merge' || input.token !== 'fixture-merge-token') {
+          throw Error('Unexpected merge command ' + action);
+        }
+        mergeWrites++;
+        for (const card of [...fixture.board.tasks, ...fixture.board.archived]) {
+          card.tags = [...new Set(card.tags.map(tag => tag === input.source ? input.target : tag))];
+        }
+        fixture.board.tags = fixture.board.tags.filter(tag => tag.name !== input.source);
+        push();
+        return { ok: true, data: { count: 2 } };
+      };
+      const mergeForm = () => body.querySelector('.tag-merge');
+      const confirmation = () => mergeForm()?.querySelector('.tag-merge-confirmation');
+      const selectPair = (source, target) => {
+        const [from, to] = mergeForm().querySelectorAll('select');
+        from.value = source;
+        to.value = target;
+        to.dispatchEvent(new Event('change'));
+      };
+      push();
+      boardSettings();
+      void 0;
+    `);
+    await check(`mergeForm().querySelector('button[type=submit]').disabled`, "Choose both tags before previewing");
+    await evaluate(`selectPair('UI', 'UI'); void 0`);
+    await check(`mergeForm().querySelector('button[type=submit]').disabled`, "The same tag cannot be merged into itself");
+    await evaluate(`selectPair('UI', 'Интерфейс'); void 0`);
+    for (const [width, height] of [[1380, 900], [720, 540]]) {
+      window.setContentSize(width, height);
+      await evaluate(`mergeForm().requestSubmit(); waitFor(() => !confirmation().hidden)`);
+      await evaluate(`confirmation().scrollIntoView({ block: 'center' }); settle()`);
+      await check(`(() => {
+        const rect = mergeForm().getBoundingClientRect();
+        return innerWidth === ${width} && innerHeight === ${height} && rect.left >= 0 &&
+          rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight &&
+          confirmation().querySelector('[role=status]').textContent === 'Будет изменено карточек: 2' &&
+          lastPreview.source === 'UI' && lastPreview.target === 'Интерфейс' && mergeWrites === 0;
+      })()`, "Both choices and the pre-confirmation count fit at " + width + " × " + height);
+      if (keepArtifacts) await capture("tag-merge-" + width + ".png");
+      await evaluate(`confirmation().querySelector('button').click(); settle()`);
+      await check(`confirmation().hidden && mergeWrites === 0 && fixture.board.tags.length === 2 &&
+        fixture.board.tasks[1].tags.join('|') === 'UI|Интерфейс' &&
+        fixture.board.archived[0].tags[0] === 'UI'`, "Cancelling preserves the catalog and assignments");
+    }
+    await evaluate(`
+      mergeForm().requestSubmit();
+      waitFor(() => !confirmation().hidden).then(() => {
+        confirmation().querySelectorAll('button')[1].click();
+        return waitFor(() => !mergeForm());
+      });
+    `);
+    await check(`mergeWrites === 1 && fixture.board.tags[0].color === '#217D79' &&
+      findCard('T-0002').querySelectorAll('.tag').length === 1 &&
+      findCard('T-0002').querySelector('.tag').textContent === 'Интерфейс'`,
+      "Confirmation leaves the target badge and color on the refreshed board");
+    assert.equal(window.isVisible(), false);
+    console.log("Hidden tag merge Chromium checks passed: " + checks);
+    return;
+  }
   if (process.argv.includes("--review-loading-only")) {
     assert.equal(window.isVisible(), false);
     await evaluate(`
@@ -520,7 +601,7 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
       await check(`lane('review').querySelectorAll('.task-card').length === 1 && lane('in_progress').querySelectorAll('.task-card').length === 0`, 'repair remains in review');
       await capture(`repair-${theme}-${phase}.png`);
     }
-    await evaluate(`Object.assign(window.taskboard, { themes: async () => [], codexStatus: async () => ({ state: "unavailable" }), chatModels: async () => ({ ok: true, data: [] }) }); settings(); settle()`);
+    await evaluate(`Object.assign(window.taskboard, { themes: async () => [], codexStatus: async () => ({ state: "unavailable" }), kimiStatus: async () => ({ state: "ready", authMode: "profile" }), chatModels: async () => ({ ok: true, data: [] }) }); settings(); settle()`);
     await check(`!body.querySelector('[name="manager"]') && !!body.querySelector('[name="reviewer"]')`, 'manager has no application limit control');
     await capture('manager-application-settings.png');
     await evaluate(`boardSettings(); settle()`);
@@ -689,18 +770,57 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
         }
       }
     }
-    await evaluate(`fixture.russian = true; fixture.quotaWait = {}; push(); void 0`);
-    await check(`Boolean(findCard('T-0096').querySelector('.task-queue-indicator'))`,
-      'account quota keeps the existing queue status');
-    await evaluate(`delete fixture.quotaWait; fixture.budgetPausedTasks = ['T-0096']; push(); void 0`);
-    await check(`!findCard('T-0096').querySelector('.task-queue-indicator') &&
-      findCard('T-0096').querySelector('.task-run-status').textContent === 'Ждёт продолжения'`,
-    'confirmed budget interruption shows a continuation label');
+    await evaluate(`
+      fixture.russian = true;
+      push();
+      const runIconSize = selector => {
+        const icon = findCard('T-0096').querySelector(selector);
+        return [icon.offsetWidth, icon.offsetHeight, getComputedStyle(icon).fontSize].join('/');
+      };
+      const queueIconSize = runIconSize('.task-queue-indicator');
+    `);
+    for (const [key, limit] of [
+      ['quotaWait', {}], ['commonBudget', { reason: 'exhausted' }], ['dailyBudget', { reason: 'exhausted' }],
+    ]) {
+      await evaluate(`fixture.${key} = ${JSON.stringify(limit)}; push(); void 0`);
+      await check(`(() => {
+        const card = findCard('T-0096');
+        const pause = card.querySelector('.task-card-footer .task-budget-pause');
+        return pause?.title === t('task_chat.waiting_for_limit') &&
+          pause.getAttribute('aria-label') === pause.title && !card.querySelector('.task-queue-indicator') &&
+          runIconSize('.task-budget-pause') === queueIconSize;
+      })()`, key + ' replaces an existing queue icon with a same-size pause');
+      await evaluate(`delete fixture.${key}; push(); void 0`);
+      await check(`Boolean(findCard('T-0096').querySelector('.task-queue-indicator'))`,
+        key + ' clearing restores the queue icon');
+    }
+    await evaluate(`fixture.waitingTasks = []; fixture.waitingReviewTasks = ['T-0096'];
+      fixture.commonBudget = { reason: 'exhausted' }; push(); void 0`);
+    await check(`Boolean(findCard('T-0096').querySelector('.task-budget-pause'))`,
+      'the reviewer queue also pauses at the shared limit');
+    await evaluate(`fixture.reviewingTasks = { 'T-0096': 'reviewer' }; push(); void 0`);
+    await check(`Boolean(findCard('T-0096').querySelector('.agent-spinner'))`,
+      'a still-running review keeps its activity icon during limit exhaustion');
+    await evaluate(`delete fixture.commonBudget; delete fixture.reviewingTasks;
+      delete fixture.waitingReviewTasks; fixture.waitingTasks = ['T-0096']; push(); void 0`);
+    await evaluate(`fixture.budgetPausedTasks = ['T-0096']; push(); void 0`);
+    await check(`(() => {
+      const card = findCard('T-0096');
+      const footer = card.querySelector('.task-card-footer');
+      const status = footer?.querySelector('.task-run-status');
+      const pause = status?.querySelector('.codicon-debug-pause');
+      return Boolean(pause) && !status.hidden && !status.textContent &&
+        pause.title === 'Ждёт продолжения' && pause.getAttribute('aria-label') === pause.title &&
+        !card.querySelector('.task-queue-indicator') &&
+        Math.abs(footer.getBoundingClientRect().right - status.getBoundingClientRect().right) <= 1 &&
+        Math.abs(footer.getBoundingClientRect().bottom - status.getBoundingClientRect().bottom) <= 1;
+    })()`, 'confirmed budget interruption shows an accessible pause icon at the bottom right');
     await evaluate(`fixture.budgetPausedTasks = []; fixture.waitingTasks = []; push(); void 0`);
-    await check(`!findCard('T-0096').querySelector('.task-queue-indicator') &&
+    await check(`!findCard('T-0096').querySelector('.task-queue-indicator, .task-budget-pause') &&
       findCard('T-0096').querySelector('.task-run-status').textContent === 'Запуск с доски не активен'`,
     'dequeue replaces the indicator with inactive status');
     await evaluate(`fixture.waitingTasks = ['T-0096']; fixture.runningTasks = ['T-0096']; push(); void 0`);
+    await check(`runIconSize('.agent-spinner') === queueIconSize`, 'the running icon has the same size as queue and pause');
     for (const width of [320, 136]) {
       await evaluate(`findCard('T-0096').style.width = '${width}px'; void 0`);
       await check(`(() => {
@@ -852,8 +972,20 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     return;
   }
   if (process.argv.includes("--auto-only")) {
-    await evaluate(`window.taskboard.command = async (action, id, input) => {
+    await evaluate(`
+    const queueWrites = [];
+    window.taskboard.command = async (action, id, input) => {
       if (action === 'settings') { Object.assign(fixture.board.settings, input); push(); return {ok:true,data:fixture.board.settings}; }
+      if (action === 'auto-queue-pause') {
+        queueWrites.push(input);
+        const queue = fixture.board.settings.autoQueue;
+        if (input.project !== fixture.project || input.revision !== (queue?.revision ?? 0)) {
+          return {ok:false,error:{code:'REVISION_CONFLICT',message:'Queue changed'}};
+        }
+        fixture.board.settings.autoQueue = {...queue,revision:input.revision + 1,paused:input.paused};
+        push();
+        return {ok:true,data:fixture.board.settings.autoQueue};
+      }
       if (action === 'show') return {ok:true,data:{...fixture.board.tasks.find(task => task.id === id), criteria:[]}};
       if (action === 'update') { Object.assign(fixture.board.tasks.find(task => task.id === id), input); push(); return {ok:true,data:fixture.board.tasks.find(task => task.id === id)}; }
       throw new Error('Unexpected action: ' + action);
@@ -863,6 +995,15 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     await check("byId('auto-mode-panel').matches(':popover-open')", "auto mode panel is open");
     await click('#auto-mode-switch');
     await check(`byId('status-auto-mode').dataset.enabled === 'true' && fixture.board.settings.autoMode === true`, "the toggle persists the enabled setting through the board command");
+    await click('#auto-queue-pause-switch');
+    await check(`byId('auto-queue-pause-switch').checked && byId('status-auto-mode').querySelector('.codicon-debug-pause') &&
+      byId('status-auto-mode').title === t('autoMode.queuePaused') && fixture.board.settings.autoMode &&
+      queueWrites[0].project === fixture.project && queueWrites[0].revision === 0 && queueWrites[0].paused`,
+    "pausing the selected queue shows a pause and keeps automatic mode enabled");
+    await click('#auto-queue-pause-switch');
+    await check(`!byId('auto-queue-pause-switch').checked && byId('status-auto-mode').querySelector('.codicon-sync') &&
+      queueWrites[1].revision === 1 && queueWrites[1].paused === false`,
+    "resuming uses the updated revision and restores the running glyph");
     await capture('auto-mode-on.png');
     await evaluate(`push(); void 0`);
     await check(`byId('status-auto-mode').dataset.enabled === 'true'`, "a restored board snapshot retains the mode");
@@ -871,6 +1012,20 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     }
     await click('#auto-mode-switch');
     await check("byId('status-auto-mode').dataset.enabled === 'false'", "the toggle turns automatic mode off");
+    await evaluate(`
+      const firstProject = fixture.project;
+      const firstSettings = fixture.board.settings;
+      const secondSettings = {...firstSettings, autoQueue:{revision:4,paused:true}};
+      fixture.project = 'another-board'; fixture.board.settings = secondSettings; push(); void 0;
+    `);
+    await check(`byId('auto-queue-pause-switch').checked &&
+      Boolean(byId('status-auto-mode').querySelector('.codicon-debug-pause'))`, "switching boards shows that board's saved pause even with auto mode off");
+    await click('#status-auto-mode');
+    await click('#auto-queue-pause-switch');
+    await check(`queueWrites[2].project === 'another-board' && queueWrites[2].revision === 4 &&
+      fixture.board.settings.autoQueue.paused === false && firstSettings.autoQueue.revision === 2`,
+    "resuming the second board edits only its queue");
+    await evaluate(`fixture.project = firstProject; fixture.board.settings = firstSettings; push(); void 0`);
     await evaluate("byId('auto-mode-panel').hidePopover()");
     await evaluate(`fixture.board.tasks[1].unfinishedDependencies = ['T-0001']; push(); void 0`);
     await check(`lane('ready').contains(findCard('T-0002')) && findCard('T-0002').querySelector('.task-dependency-message').textContent.includes('T-0001')`, "dependency waiting retains the ready column and explanation");
@@ -1253,6 +1408,121 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     console.log("Updates Chromium checks passed: " + checks);
     return;
   }
+  if (process.argv.includes("--provider-settings-only")) {
+    await evaluate(`
+      const kimiAuthCalls = [];
+      Object.assign(window.taskboard, {
+        themes: async () => [],
+        codexStatus: async () => ({ state: 'ready', windowsSandbox: 'mxc', authMode: 'profile' }),
+        codexBudget: async () => ({ ok: true, data: null }),
+        defaultBoardBudget: async () => ({ ok: true, data: null }),
+        kimiStatus: async () => ({ state: 'ready', authMode: 'profile' }),
+        setKimiAuth: async (mode, key) => {
+          kimiAuthCalls.push([mode, key]);
+          return key ? { outcome: 'verified', status: { state: 'ready', authMode: 'api' } } :
+            { outcome: 'noKey', status: { state: 'ready', authMode: 'profile' } };
+        },
+        roleModelChain: async () => [
+          { provider: 'codex', model: 'gpt-6.2-sol', effort: 'medium' },
+          { provider: 'kimi', model: 'kimi-code/k3.1-pro', effort: 'max' },
+        ],
+        setRoleModelChain: async (role, chain) => { window.savedManagerChain = chain; return chain; },
+        chatModels: async () => ({ ok: true, data: [{ id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol', effort: 'medium', efforts: ['low', 'medium', 'high'] }] }),
+        kimiModels: async () => ({ ok: true, data: [{ id: 'kimi-code/k3.1-pro', name: 'K3.1 Pro', effort: 'high', efforts: ['low', 'high', 'max'] }] }),
+      });
+      settings();
+      const providerPanels = () => [...body.querySelectorAll('.provider-panel')];
+      settle();
+    `);
+    await check(`providerPanels().length === 2 && providerPanels().every(panel => panel.querySelectorAll('button').length === 0) &&
+      providerPanels()[0].querySelectorAll('select').length === 2 && providerPanels()[1].querySelectorAll('select').length === 1 &&
+      !providerPanels().some(panel => /Исполняемый файл|kimi login|Применить способ входа/.test(panel.textContent))`,
+      "provider panels contain only sandbox and sign-in controls");
+    await evaluate(`
+      const mode = providerPanels()[1].querySelector('select');
+      mode.value = 'api';
+      mode.dispatchEvent(new Event('change'));
+      waitFor(() => kimiAuthCalls.length === 1 && !providerPanels()[1].querySelector('input').parentElement.hidden);
+    `);
+    await check(`kimiAuthCalls[0].join('|') === 'api|' && providerPanels()[1].textContent.includes('Введите ключ Kimi API')`,
+      "selecting Kimi API authentication reveals the key input without an apply button");
+    await evaluate(`
+      const input = providerPanels()[1].querySelector('input');
+      input.value = 'sk-test';
+      input.dispatchEvent(new Event('change'));
+      waitFor(() => kimiAuthCalls.length === 2 && providerPanels()[1].textContent.includes('подтвердила'));
+    `);
+    await check(`kimiAuthCalls[1].join('|') === 'api|sk-test' && providerPanels()[1].querySelector('input').value === ''`,
+      "Kimi API key is applied on entry and cleared from the form");
+    await check(`[...document.querySelectorAll('.manager-model-settings')].map(section => section.dataset.role).join('|') === 'manager|executor|reviewer' &&
+      [...document.querySelectorAll('.manager-model-settings')].every(section => section.querySelectorAll('.manager-model-row').length === 2) &&
+      [...document.querySelectorAll('.manager-model-row [name="model"]')].every(model => model.tagName === 'SELECT')`,
+      "each role has an independent model fallback chain and provider model dropdowns");
+    await evaluate(`
+      const handle = document.querySelector('[data-role="manager"] .manager-model-row .board-queue-handle');
+      handle.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+      waitFor(() => savedManagerChain?.[0]?.provider === 'kimi');
+    `);
+    await check(`savedManagerChain.map(entry => entry.provider).join('|') === 'kimi|codex' &&
+      savedManagerChain[0].model === 'kimi-code/k3.1-pro' && savedManagerChain[0].effort === 'max'`,
+      "manager model fallback order is editable with the keyboard and saved automatically");
+    await evaluate(`
+      const rows = [...document.querySelectorAll('[data-role="manager"] .manager-model-row')];
+      const transfer = new DataTransfer();
+      rows[1].querySelector('.board-queue-handle').dispatchEvent(new DragEvent('dragstart', { bubbles: true, dataTransfer: transfer }));
+      rows[0].dispatchEvent(new DragEvent('dragover', { bubbles: true, dataTransfer: transfer, clientY: 0 }));
+      rows[0].dispatchEvent(new DragEvent('drop', { bubbles: true, dataTransfer: transfer, clientY: 0 }));
+      waitFor(() => savedManagerChain?.[0]?.provider === 'codex');
+    `);
+    await check(`savedManagerChain.map(entry => entry.provider).join('|') === 'codex|kimi'`,
+      "manager model fallback order is editable with mouse drag-and-drop");
+    await evaluate(`
+      sheet.close();
+      Object.assign(fixture.board.settings, {
+        manager: { provider: 'codex', model: 'gpt-manager', effort: 'medium' },
+        executor: { provider: 'codex', model: 'gpt-executor', effort: 'medium' },
+        reviewer: { provider: 'codex', model: 'gpt-reviewer', effort: 'medium' },
+      });
+      fixture.board.tasks[0].agents = { executor: { provider: 'kimi', model: 'kimi-code/k3.1-pro', effort: 'high' } };
+      push();
+      openTaskSheet(fixture.board.tasks[0]);
+      void 0;
+    `);
+    await check(`(() => {
+      const text = body.querySelector('.task-agent-assignments').textContent;
+      return text.includes('Менеджер: Codex · gpt-manager · medium') &&
+        text.includes('Исполнитель: Kimi · kimi-code/k3.1-pro · high · переопределено') &&
+        text.includes('Ревьюер: Codex · gpt-reviewer · medium');
+    })()`, "the task window shows resolved role models and the per-card override");
+    await evaluate(`
+      Object.assign(window.taskboard, {
+        chatModels: async () => ({ ok: true, data: [{ id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol', effort: 'medium', efforts: ['low', 'medium', 'high'] }] }),
+        kimiModels: async () => ({ ok: true, data: [{ id: 'kimi-code/k3.1-pro', name: 'K3.1 Pro', effort: 'high', efforts: ['low', 'high', 'max'] }] }),
+      });
+      boardSettings();
+      waitFor(() => [...body.querySelectorAll('.board-agent-settings')].every(group => group.querySelectorAll('select').length < 3 || group.querySelectorAll('select')[1].options.length > 0));
+    `);
+    await check(`[...body.querySelectorAll('.board-agent-settings')].every(group => group.querySelectorAll('select').length < 3 ||
+      [...group.querySelectorAll('select')[0].options].some(option => option.value === 'kimi'))`,
+      "manager, executor and reviewer all offer the Kimi provider");
+    await evaluate(`
+      const manager = body.querySelectorAll('.board-agent-settings')[0];
+      const provider = manager.querySelectorAll('select')[0];
+      provider.value = 'kimi';
+      provider.dispatchEvent(new Event('change'));
+      void 0;
+    `);
+    await check(`(() => {
+      const manager = body.querySelectorAll('.board-agent-settings')[0];
+      const model = manager.querySelectorAll('select')[1];
+      const effort = manager.querySelectorAll('select')[2];
+      return model.tagName === 'SELECT' && model.value === 'kimi-code/k3.1-pro' &&
+        model.options[1].textContent === 'K3.1 Pro' && [...effort.options].some(option => option.value === 'max');
+    })()`, "Kimi models and thinking efforts use the ACP catalog instead of a text input");
+    await capture('provider-settings.png');
+    console.log("Provider settings Chromium checks passed: " + checks);
+    return;
+  }
   if (process.argv.includes("--settings-only")) {
     await evaluate(`
       const projects = [{ path: 'board-fixture', name: 'Первая доска' }, { path: 'other-board', name: 'Вторая доска' }];
@@ -1286,6 +1556,10 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
         taskLimits: async value => ({ ok: true, data: value ? limits = value : limits }),
         themes: async () => [],
         codexStatus,
+        kimiStatus: async () => ({ state: 'ready', authMode: 'profile' }),
+        setKimiAuth: async () => ({ outcome: 'applied' }),
+        roleModelChain: async () => [{ provider: 'codex', model: 'gpt-6.2-sol', effort: 'medium' }],
+        setRoleModelChain: async (role, chain) => chain,
         setCodexWindowsSandbox: async mode => { windowsSandbox = mode; return codexStatus(); },
         chatModels: async () => ({ ok: true, data: [] }),
       });
@@ -2612,6 +2886,8 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
     Object.assign(window.taskboard, {
       themes: async () => [],
       codexStatus: async () => ({ state: 'unavailable' }),
+      kimiStatus: async () => ({ state: 'ready', authMode: 'profile' }),
+      setKimiAuth: async () => ({ outcome: 'applied' }),
       chooseCodex: async () => ({ state: 'ready', selectedPath: 'codex.exe', clientPath: 'codex.exe', clientVersion: '0.167.1' }),
       autoDetectCodex: async () => ({ state: 'unavailable' }),
       chatModels: async () => ({ ok: true, data: ['manager', 'executor', 'reviewer'].map((id, index) => ({
@@ -2636,17 +2912,14 @@ if (!multiBoardCheck) app.whenReady().then(async () => {
   await check(`previewSetting().checked && previewSetting().labels[0].textContent === 'Показывать превью на карточках'`, "boards without a saved preview preference default to showing covers");
   await evaluate(`
     settings();
-    const providerPanel = () => body.querySelector('.provider-panel');
-    const providerActions = () => Array.from(providerPanel().querySelectorAll('button'));
-    waitFor(() => providerPanel().querySelector('[role="status"]').textContent.includes('не найден'));
+    const providerPanels = () => [...body.querySelectorAll('.provider-panel')];
+    settle();
   `);
-  await check(`providerPanel().querySelector('h3').textContent === 'Провайдер моделей Codex' &&
-    providerActions().map(button => button.textContent).join('|') === 'Выбрать файл…|Найти автоматически|Обновить статус' &&
-    providerActions()[1].hidden`, "provider settings offer executable selection without a plugin setup action");
-  await evaluate(`providerActions()[0].click(); waitFor(() => providerPanel().textContent.includes('0.167.1'))`);
-  await check(`providerPanel().textContent.includes('Исполняемый файл Codex найден.') && !providerActions()[1].hidden`,
-    "the provider panel shows the selected executable and offers to return to automatic detection");
-  await evaluate(`providerActions()[1].click(); waitFor(() => providerActions()[1].hidden)`);
+  await check(`providerPanels().length === 2 && providerPanels().every(panel => panel.querySelectorAll('button').length === 0) &&
+    providerPanels()[0].querySelector('h3').textContent === 'Провайдер моделей Codex' &&
+    providerPanels()[1].querySelector('h3').textContent === 'Провайдер модели Kimi' &&
+    !body.querySelector('.provider-panel').textContent.includes('Исполняемый файл')`,
+    "provider settings keep only the functional sandbox and sign-in controls");
   await evaluate(`
     boardSettings();
     const tagHex = () => byId('tag-settings').querySelector('input[data-tag="UI"]');

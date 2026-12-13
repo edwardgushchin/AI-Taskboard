@@ -9,6 +9,7 @@ import { test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { runInNewContext } from "node:vm";
 import { serialize } from "node:v8";
+import { isDeepStrictEqual } from "node:util";
 import ts from "typescript";
 import { changeTask, createTask } from "../src/cli/tasks.ts";
 import { TaskboardError, reviewsAcceptanceRepair, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer, type RunActivity } from "../src/cli/model.ts";
@@ -17,14 +18,14 @@ import { createAgentSlots } from "../src/desktop/agent-limits.ts";
 import type { RuntimeEntry } from "../src/desktop/board-runtime.ts";
 import { matchesQueuedExecutor } from "../src/desktop/board-runtime.ts";
 import { reviewModeConfirmation, reviewModeQuestion, taskChatActions } from "../src/desktop/chat-actions.ts";
-import { CodexQuotaExceeded, CodexRpcRejection, dailyBudgetInterruption } from "../src/desktop/codex-rpc.ts";
+import { CodexQuotaExceeded, CodexRpcRejection, dailyBudgetInterruption, DesktopRestartInterruption, ProjectClosed } from "../src/desktop/codex-rpc.ts";
 import { launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
 import { pendingReviewApprovals } from "../src/desktop/automation-delivery.ts";
 
 const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), "utf8");
 const parsed = ts.createSourceFile("main.ts", source, ts.ScriptTarget.Latest, true);
 const names = new Set([
-  "scheduleAgentWork", "schedulingAgentWork", "queuedRecoveryDelay",
+  "scheduleAgentWork", "schedulingAgentWork", "queuedRecoveryDelay", "projectClosing", "restartQuiescing",
   "activeAgents", "stopChat", "beginOperation", "projectOperations", "closingProjects", "frame", "send", "notifyRunChange", "sendChat", "saveTaskTokenUsage", "windowStates", "chatRuns", "replyingTasks",
   "launchingTasks", "runningTasks", "runActivityByTask", "imageExtensions", "imageTypes", "recentBoards", "russian", "theme",
   "discussionActivityByTask", "publishDiscussionActivity",
@@ -44,7 +45,7 @@ const activitySource = parsed.statements.filter(node => {
 }).map(node => node.getText(parsed)).join("\n");
 
 function fixture(options: { upload?: boolean; writeFailure?: boolean; attachmentFailure?: boolean; saveReplyFailure?: boolean; controlled?: boolean; steerFailure?: Error; stopFailure?: boolean; correction?: boolean; returnFailure?: boolean; manual?: boolean; beforeMessageWrite?: (text?: string) => Promise<void> } = {}) {
-  const task = createTask("T-0001", { title: "Discussion" });
+  const task = createTask("T-0001", { actor: "user", title: "Discussion" });
   task.status = "review";
   task.history.push({ at: new Date().toISOString(), actor: "user", action: "comment", text: "Discuss", chat: { model: "test", effort: "low", files: [] } });
   const response = Promise.withResolvers<{ text: string } | { interrupted: true }>();
@@ -60,17 +61,24 @@ function fixture(options: { upload?: boolean; writeFailure?: boolean; attachment
   const slots = createAgentSlots();
   const claimedWriters = new Set<string>();
   const sharedRuns = new Map<string, RuntimeEntry[]>();
+  const savedRuns = new Map<string, RuntimeEntry[]>();
   const subscriptions = new Map();
   const launches: number[] = [];
   const runtime = runInNewContext(stripTypeScriptTypes(activitySource.replace("function scheduleAgentWork() {", "function scheduleAgentWork() { if (!subscriptions.size) { noteSchedule(); return; }")) +
     `\n({ sendChat, stopChat, returnTaskToDraft, activeAgents, frame, windowStates, runningTasks, launchingTasks,
       notifyRunChange, chatRuns, replyingTasks, taskOperations, projectOperations, scheduleAgentWork })`, {
     currentActiveGoal: activeManagerGoal,
+    readAutoBoardVersion: async () => undefined,
     currentManagerGoal: managerGoalState,
     reviewsAcceptanceRepair, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer,
     reviewModeConfirmation, reviewModeQuestion,
-    CodexQuotaExceeded, CodexRpcRejection, dailyBudgetInterruption, serialize,
-    quotaWait: undefined, quotaInterruption: new Error("Fixture quota pause"), refreshQuota: async () => [],
+    CodexQuotaExceeded, CodexRpcRejection, dailyBudgetInterruption, DesktopRestartInterruption, ProjectClosed, serialize, isDeepStrictEqual,
+    taskQuotaProvider: () => "Codex",
+    quotaWait: undefined,
+    quotaPlanStatus: { Codex: undefined, Kimi: undefined },
+    quotaPlanPaused: () => false,
+    managerQuotaPaused: () => false,
+    quotaInterruption: new Error("Fixture quota pause"), refreshQuota: async () => [], quotaPlanSettings: () => ({ enabled: false }),
     boardCodexBudget: () => undefined, boardBudgetFailure: () => undefined, commonCodexBalance: () => undefined,
     saveDailyUsage: () => {},
     usageWriter: (_project: string, write: unknown) => write,
@@ -91,6 +99,7 @@ function fixture(options: { upload?: boolean; writeFailure?: boolean; attachment
     },
     registerRuntime: () => () => {}, matchesQueuedExecutor, activeRunSummary, basename, extname, join, performance, projectLabels, AbortController, AbortSignal, wait, subscriptions,
     isManual: () => options.manual, runtimeLocation: (project: string) => project, readBoardSettings: () => ({}),
+    runtimeEntries: (project: string) => savedRuns.get(project) ?? sharedRuns.get(project) ?? [],
     noteSchedule: () => scheduled.push(true), setImmediate: (callback: () => void) => callback(), reserveAgent: slots.acquire,
     scheduleAutoReview: () => {}, scheduleDraftDiscussions: () => {}, scheduleDraftDiscussionChecks: () => {},
     scheduleLimitChat: () => {},
@@ -106,9 +115,8 @@ function fixture(options: { upload?: boolean; writeFailure?: boolean; attachment
     boardRequests: new Map(), boardWorkRequests: new Map(), backgroundManagerRequests: new Map(), boardUnread: () => [], projectIdentity: (path: string) => path,
     app: { getPath: () => "profile" }, managerAccess: () => "auto",
     t: (key: string, parameters = {}) => localization.text(key, parameters, "en"), localization,
-    tmpdir: () => "scratch",
-    mkdtemp: async () => { created.push("scratch/chat"); return "scratch/chat"; },
-    rm: async (path: string) => { removed.push(path); },
+    createAttachmentScratch: async () => { created.push("scratch/chat"); return "scratch/chat"; },
+    removeAttachmentScratch: async (_profile: string, path: string) => { removed.push(path); },
     writeFile: async () => {},
     Buffer,
     cliFailure: (code: string, message: string) => ({ ok: false, error: { code, message } }),
@@ -197,7 +205,7 @@ function fixture(options: { upload?: boolean; writeFailure?: boolean; attachment
   const run = (retry = false) => runtime.sendChat("project-a", task.id,
     { ...request, ...(retry ? { retryAt: task.history.length - 1 } : {}) }, () => {});
   const active = (index = 0): string[] => Array.from(runtime.frame(windows[index].state).replyingTasks);
-  return { task, runtime, sharedRuns, windows, run, active, request, response, delivered, writes, slots, claimedWriters, removed, scheduled, corrections,
+  return { task, runtime, sharedRuns, savedRuns, windows, run, active, request, response, delivered, writes, slots, claimedWriters, removed, scheduled, corrections,
     created, action: (args: unknown, name = "task_request_changes") => action(name, args),
     publish: (items: RunActivity[]) => publish(items), started: started.promise, launches, subscriptions };
 }
@@ -268,6 +276,23 @@ test("a confirmed correction survives reply-storage failure and a resumed discus
   });
   assert.equal((await resumed("task_request_changes", { reason: "Решётка должна быть частью гиперссылки" }) as any).error.code, "INVALID_TRANSITION");
   assert.equal(f.corrections.length, 1);
+});
+
+test("opening frames share the saved queue until the first worker update", () => {
+  const f = fixture();
+  f.task.status = "in_progress";
+  const watch = { board: f.windows[0].state.board, tabs: new Set(), listeners: [] };
+  f.subscriptions.set("project-a", watch);
+  f.savedRuns.set("project-a", [{
+    id: "queue:" + f.task.id, owner: 0, kind: "queue", task: f.task.id, revision: f.task.revision,
+  }]);
+  const waiting = (index: number) => Array.from(f.runtime.frame(f.windows[index].state).waitingTasks);
+  assert.deepEqual(waiting(0), [f.task.id]);
+  f.savedRuns.clear();
+  assert.deepEqual(waiting(1), [f.task.id]);
+  assert.deepEqual(waiting(2), []);
+  Object.assign(watch, { runtime: [], openingRuntime: undefined });
+  assert.deepEqual(waiting(0), []);
 });
 
 test("confirmed queue snapshots agree across board windows and exclude interrupted or stale tasks", () => {

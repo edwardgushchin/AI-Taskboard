@@ -1,8 +1,8 @@
 // Real Electron, board storage, IPC and scheduler with deterministic provider boundaries.
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -15,12 +15,24 @@ import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-dra
 import { electronCheck } from "./electron-check.mjs";
 
 const busyReserve = process.argv.includes("--reserve-busy-slots");
-const baseIndex = busyReserve ? process.argv.indexOf("--base-ref") : -1;
+const draftReserve = process.argv.includes("--reserve-confirmation-only");
+const dispatcherFixture = busyReserve || draftReserve;
+const baseIndex = dispatcherFixture ? process.argv.indexOf("--base-ref") : -1;
 const reserveBase = baseIndex < 0 ? undefined : process.argv[baseIndex + 1];
 if (baseIndex >= 0) assert.match(reserveBase ?? "", /^[0-9a-f]{40}$/i, "Pass a full Git commit after --base-ref.");
 const phases = reserveBase ? [[]] : [[], ["--restart"]];
-if (busyReserve && !reserveBase) phases.push(["--restart", "--retry-checked"]);
-const { scratch, artifacts } = await electronCheck(import.meta.url, "iterative-goal", busyReserve ? 300_000 : 120_000, phases);
+const recoveryCases = ["waiting", "mismatch", "recover", "used"];
+const recoveryCase = recoveryCases.find(name => process.argv.includes("--" + name));
+if (busyReserve && !reserveBase) {
+  phases.push(["--restart", "--retry-checked"]);
+  for (const name of recoveryCases) {
+    phases.push(["--restart", "--" + name]);
+  }
+}
+const { scratch: runScratch, artifacts, keepArtifacts } = await electronCheck(
+  import.meta.url, "iterative-goal", dispatcherFixture ? 300_000 : 150_000, phases,
+);
+const scratch = draftReserve ? join(runScratch, "reserve-confirmation") : runScratch;
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog } = require("electron");
 const { transformSync } = require("esbuild");
@@ -30,6 +42,7 @@ const binding = join(project, ".tasks", "manager-dialog.json");
 const iterationFile = join(project, ".tasks", "iterative-goal.json");
 const launches = join(scratch, "launches.jsonl");
 const failures = join(scratch, "start-failures.jsonl");
+const executorLaunches = join(scratch, "executor-launches.jsonl");
 const observations = join(scratch, "observations.md");
 const profile = join(scratch, "profile");
 const restarted = process.argv.includes("--restart");
@@ -51,34 +64,28 @@ const iterativeHint = "#iterative-goal-hint";
 let ids;
 let window;
 let fixtureCli;
+let busyLocation;
 const releaseExecutors = [];
 
 function cliReply(args, input) {
-  if (fixtureCli) {
-    const [command, ...positionals] = args.filter(arg => arg !== "--compact");
-    try {
-      const location = locateBoard(project, command === "init");
-      const compact = args.includes("--compact");
-      if (command === "init") return { ok: true, data: initializeBoard(location, () => null) };
-      if (command === "start") return { ok: true, data: fixtureCli.startTask(location, positionals[0], input ?? {}, compact) };
-      if (command === "settings" && input === undefined) return { ok: true, data: readBoardSettings(location) };
-      const data = onBoard(location, (store, lockWaitMs) => fixtureCli.run(
-        store, command, positionals[0], positionals[1], input ?? {}, { compact }, lockWaitMs,
-      ));
-      return { ok: true, data };
-    } catch (error) {
-      return { ok: false, error: { code: error.code, message: error.message } };
+  const [command, ...positionals] = args.filter(arg => arg !== "--compact");
+  try {
+    const location = busyLocation ?? locateBoard(project, command === "init");
+    if (busyReserve) {
+      busyLocation = location;
     }
+    const compact = args.includes("--compact");
+    if (command === "init") return { ok: true, data: initializeBoard(location, () => null) };
+    if (command === "start") return { ok: true, data: fixtureCli.startTask(location, positionals[0], input ?? {}, compact) };
+    if (command === "settings" && input === undefined) return { ok: true, data: readBoardSettings(location) };
+    if (command === "show") return { ok: true, data: onBoard(location, store => store.card(positionals[0])) };
+    const data = onBoard(location, (store, lockWaitMs) => fixtureCli.run(
+      store, command, positionals[0], positionals[1], input ?? {}, { compact }, lockWaitMs,
+    ));
+    return { ok: true, data };
+  } catch (error) {
+    return { ok: false, error: { code: error.code, message: error.message } };
   }
-  const result = spawnSync(process.env.TASKBOARD_CHECK_NODE, [
-    "--disable-warning=ExperimentalWarning", join(root, "src/cli/main.ts"), "--project", project, "--json",
-    ...args, ...(input === undefined ? [] : ["--stdin"]),
-  ], { cwd: scratch, input: input && JSON.stringify(input), encoding: "utf8", windowsHide: true });
-  if (result.error) throw result.error;
-  assert.ok(result.stdout, result.stderr);
-  const reply = JSON.parse(result.stdout);
-  assert.equal(result.status, reply.ok ? 0 : 1, result.stderr);
-  return reply;
 }
 
 function cli(args, input) {
@@ -93,6 +100,76 @@ function createReady(title, fields = {}) {
   cli(["approve", draft.id]);
   return draft.id;
 }
+
+function createReserveDraft(title, fields = {}) {
+  return cli(["create"], plannedDraft({ title, tags: ["QA"], actor: "manager", managerGoalId: ids.goal, ...fields })).id;
+}
+
+function replyToReserveDraft(id, text, fields) {
+  const commands = ["chat", id];
+  const draft = cli(commands, { text: "Проверь текущую формулировку.", model: "fixture", effort: "low" });
+  const input = {
+    text,
+    actor: "agent",
+    model: "fixture",
+    effort: "low",
+    replyTo: draft.history.length - 1,
+    revision: draft.revision,
+    ...fields,
+  };
+  return { task: cli(commands, input), input };
+}
+
+function confirmReserveDraft(id, repeat = false) {
+  const { task, input } = replyToReserveDraft(id, "Черновик готов к утверждению.", {
+    awaitingAnswer: false,
+    confirmsDraft: true,
+  });
+  assert.equal(task.status, "draft");
+  assert.equal(task.draftConfirmed, true);
+  if (repeat) {
+    assert.equal(cliReply(["chat", id], input).error?.code, "CHAT_CHANGED");
+  }
+}
+
+function initializeDraftReserve() {
+  ids.named = createReserveDraft("Черновик из следующего шага", { managerGoalId: undefined });
+  ids.alternative = createReserveDraft("Независимая замена");
+  ids.required = createReserveDraft("Обязательная карточка следующего шага");
+  ids.rejected = createReserveDraft("Замена для обязательной карточки");
+  writeGoal("active");
+  cli(["settings"], { iterativeGoal: ids.goal });
+  writeFileSync(iterationFile, JSON.stringify({
+    goalId: ids.goal,
+    questions: [],
+    waitFor: "[2,[],[]]",
+    freeExecutorSlots: 1,
+    reserveAttempt: "retry-used",
+    step: "Резерв 0 из 2. Утвердить #" + ids.named + " после подтверждения разбора.",
+    lastRun: [{ kind: "reserve", ready: 0, target: 2, freeExecutorSlots: 1 }],
+  }));
+}
+
+function occupyExecutor(id) {
+  const release = registerRuntime(project, { kind: "slot", role: "executor", task: id });
+  assert.ok(release);
+  releaseExecutors.push(release);
+}
+
+globalThis.fixtureExecutor = async (cwd, id, _message, _recovery, revision, _continuation, scheduled,
+  _override, _manual, autoMode) => {
+  assert.equal(cwd, project);
+  assert.equal(scheduled, false);
+  assert.equal(autoMode, true);
+  const previousLaunches = records(executorLaunches);
+  appendFileSync(executorLaunches, JSON.stringify({ id, autoMode }) + "\n");
+  assert.equal(id, ids.named, "Only the named card may reach execution with one free slot.");
+  assert.deepEqual(previousLaunches, []);
+  assert.equal(runtimeEntries(project).filter(entry => entry.kind === "slot" && entry.role === "executor").length, 0);
+  cli(["start", id], { revision });
+  occupyExecutor(id);
+  return { ok: true };
+};
 
 function writeGoal(status) {
   writeFileSync(binding, JSON.stringify({
@@ -110,7 +187,11 @@ function log(message) {
 }
 
 function count() {
-  return existsSync(launches) ? readFileSync(launches, "utf8").trim().split("\n").length : 0;
+  return records(launches).length;
+}
+
+function records(path) {
+  return existsSync(path) ? readFileSync(path, "utf8").trim().split("\n").map(line => JSON.parse(line)) : [];
 }
 
 function failureRecords() {
@@ -125,7 +206,7 @@ function refuseOnce(reason) {
 }
 
 async function until(test, description) {
-  const deadline = Date.now() + (busyReserve ? 75_000 : 25_000);
+  const deadline = Date.now() + (dispatcherFixture ? 75_000 : 25_000);
   while (Date.now() < deadline) {
     const value = await test();
     if (value) return value;
@@ -140,11 +221,11 @@ async function settled(expected, description) {
       const managerBusy = runtimeEntries(project).some(entry => entry.task === "manager:context");
       if (managerBusy) return false;
       if (count() === expected) return true;
-      if (busyReserve && globalThis.fixtureQueueIdle(project)) globalThis.fixtureQueuePass(project);
+      if (dispatcherFixture && globalThis.fixtureQueueIdle(project)) globalThis.fixtureQueuePass(project);
       return false;
     }, description);
   } catch (error) {
-    if (busyReserve) {
+    if (dispatcherFixture) {
       console.error("Expected attempts:", expected, "Actual:", count());
       console.error("Saved iteration:", readFileSync(iterationFile, "utf8"));
     }
@@ -153,7 +234,7 @@ async function settled(expected, description) {
 }
 
 async function unchanged(expected, description) {
-  if (busyReserve) {
+  if (dispatcherFixture) {
     for (let pass = 0; pass < 2; pass++) {
       await until(() => globalThis.fixtureQueueIdle(project), "idle automatic dispatcher");
       globalThis.fixtureQueuePass(project);
@@ -222,9 +303,10 @@ function loadFixtureCli() {
   const source = readFileSync(url, "utf8");
   const entry = "void main().catch(fail);";
   assert.ok(source.includes(entry));
-  const module = source.replace(entry, "export { run, startTask };")
+  const module = source.replace(entry, "")
     .replaceAll("import.meta.url", JSON.stringify(url.href))
-    .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, url).href));
+    .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, url).href))
+    .concat("\nexport { run, startTask };\n");
   const path = join(scratch, "cli-under-test.mjs");
   writeFileSync(path, transformSync(module, { loader: "ts", format: "esm" }).code);
   fixtureCli = require(path);
@@ -232,27 +314,38 @@ function loadFixtureCli() {
 
 function prepare() {
   process.env.GIT_CEILING_DIRECTORIES = scratch;
-  if (busyReserve) loadFixtureCli();
+  if (draftReserve && !restarted) mkdirSync(scratch);
+  if (busyReserve && restarted) {
+    fixtureCli = require(join(scratch, "cli-under-test.mjs"));
+  } else {
+    loadFixtureCli();
+  }
   if (!restarted) {
     mkdirSync(project);
     cli(["init"], { git: false });
-    cli(["settings"], { autoMode: false, reviewMode: "reviewer", taskLimits: { executor: 2, reviewer: 2 } });
+    cli(["settings"], { autoMode: false, reviewMode: "reviewer", taskLimits: { executor: draftReserve ? 1 : 2, reviewer: 2 } });
     cli(["tag", "ensure"], { name: "QA", color: "#5B8DEF" });
     const goal = randomUUID();
-    const dependency = createReady("Незавершённая зависимость", { managerGoalId: goal, actor: "manager" });
-    cli(["start", dependency]);
-    const ordinary = createReady("Карточка вне цели ожидает запуска");
-    cli(["start", ordinary], { actor: "user", queueExecutor: true });
-    ids = { thread: randomUUID(), goal, dependency, ordinary };
+    ids = { thread: randomUUID(), goal };
+    if (draftReserve) {
+      initializeDraftReserve();
+    } else {
+      // Busy slots need real task starts, but no Git branches or worktrees.
+      const directory = busyReserve ? { workingDirectory: project } : {};
+      ids.dependency = createReady("Незавершённая зависимость", { ...directory, managerGoalId: goal, actor: "manager" });
+      cli(["start", ids.dependency]);
+      ids.ordinary = createReady("Карточка вне цели ожидает запуска", directory);
+      cli(["start", ids.ordinary], { actor: "user", queueExecutor: true });
+    }
     if (busyReserve) {
       ids.ready = [];
       ids.recurring = ["Первое", "Второе"].map(name => createReady(name + " расписание", { schedule: { everyMinutes: 1 } }));
       writeGoal("active");
       cli(["settings"], { iterativeGoal: goal });
       writeFileSync(iterationFile, JSON.stringify({ goalId: goal, questions: [], waitFor: "[4,[],[]]", freeExecutorSlots: 0 }));
-    } else {
+    } else if (!draftReserve) {
       ids.ready = ["Первая", "Вторая", "Третья", "Четвёртая"].map(name => createReady(name + " готовая карточка"));
-      ids.waiting = createReady("Карточка с зависимостью", { dependencies: [dependency] });
+      ids.waiting = createReady("Карточка с зависимостью", { dependencies: [ids.dependency] });
       const held = createReady("Готовая карточка на удержании");
       cli(["auto-queue"], { revision: 0, hold: [held] });
     }
@@ -277,6 +370,11 @@ function prepare() {
     contents.on("preload-error", (_event, path, error) => console.error(path, error));
   });
 
+  const entry = join(scratch, "main-under-test.mjs");
+  if (busyReserve && restarted) {
+    require(entry);
+    return;
+  }
   const sourceUrl = new URL("../src/desktop/main.ts", import.meta.url);
   const original = reserveBase
     ? execFileSync("git", ["show", reserveBase + ":src/desktop/main.ts"], { cwd: root, encoding: "utf8" })
@@ -288,33 +386,48 @@ function prepare() {
     .replace(/from "(\.\.?\/[^"\n]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, sourceUrl).href));
   assert.match(source, /async function originalLaunchTask\(/);
   assert.doesNotMatch(source, /readTaskRunHistory, replyToBoard,/);
-  if (busyReserve) {
+  const cliImport = "import { callCli,";
+  assert.ok(source.includes(cliImport));
+  source = source.replace(cliImport, cliImport.replace("callCli,", "callCli as originalCallCli,"));
+  if (dispatcherFixture) {
     const windowOptions = /(title: "AI Taskboard",\r?\n)(    \.\.\.\(customTitleBar)/;
-    const cliImport = "import { callCli, cliChild, cliFailure, cliSpawnFailure }";
     assert.match(source, windowOptions);
-    assert.ok(source.includes(cliImport));
     source = source.replace(windowOptions, "$1    show: false,\n$2")
-      .replace(cliImport, cliImport.replace("callCli,", "callCli as originalCallCli,"))
       .replace(/void recoverExecutorTempsOnStartup\(join\(app.getPath\("userData"\), "executor-temp-inventory.json"\)\);/, "");
   }
+  if (busyReserve) {
+    // This scenario exercises openProject and the scheduler without renderer polling.
+    const navigation = "window.loadFile(fileURLToPath(html))";
+    assert.ok(source.includes(navigation));
+    source = source.replace(navigation, 'window.loadURL("about:blank")');
+  }
+  if (draftReserve) {
+    const providerDispatch = "if (!quotaWait) scheduleDraftDiscussions();";
+    assert.ok(source.includes(providerDispatch));
+    // The test supplies draft dialogue replies through the CLI at controlled points.
+    source = source.replace(providerDispatch, "");
+  }
   const fixture = [
-    ...(busyReserve ? [
-      "const callCli = async (project, args, input, options) => {",
-      "  if (input === undefined && ['list', 'settings'].includes(args[0])) return globalThis.fixtureRead(args);",
-      "  return originalCallCli(project, args, input, options);",
-      "};",
-    ] : []),
+    "const callCli = async (project, args, input, options) => {",
+    "  if (input === undefined && ['list', 'settings'].includes(args[0])) return globalThis.fixtureRead(args);",
+    ...(draftReserve ? ['  if (args[0] === "approve") return globalThis.fixtureRead(args, input);'] : []),
+    "  return originalCallCli(project, args, input, options);",
+    "};",
     "const replyToBoard = (...args) => globalThis.fixtureManager(...args);",
     "const updateBoardGoal = (...args) => globalThis.fixtureControl(...args);",
-    'const launchTask = async () => cliFailure("EXECUTOR_LIMIT", "Execution held by QA fixture.");',
+    draftReserve
+      ? "const launchTask = (...args) => globalThis.fixtureExecutor(...args);"
+      : 'const launchTask = async () => cliFailure("EXECUTOR_LIMIT", "Execution held by QA fixture.");',
     source,
     'globalThis.fixtureGoal = project => broadcastBoardChat(project, "orchestrator-goal", {goal: readBoardThread(boardThreadPath(project)).goal});',
     "globalThis.fixtureOpen = (id, project) => openProject(windowStates.get(id).active, project);",
     "globalThis.fixtureChangeGoal = (project, kind) => changeBoardGoal(project, projectIdentity(project), { kind });",
     "globalThis.fixtureQueueIdle = project => !autoBoards.get(subscriptions.get(project))?.running;",
     "globalThis.fixtureQueuePass = project => scheduleAutoBoard(subscriptions.get(project));",
+    "globalThis.fixtureAutoMode = project => Boolean(subscriptions.get(project)?.board.settings.autoMode);",
+    'globalThis.fixtureExecutorSlots = project => agentSlots.entries(project).filter(entry => entry.kind === "slot" && entry.role === "executor").length;',
+    "globalThis.fixtureNewWindow = () => createWindow().window;",
   ].join("\n");
-  const entry = join(scratch, "main-under-test.mjs");
   writeFileSync(entry, transformSync(fixture, { loader: "ts", format: "esm" }).code);
   require(entry);
 }
@@ -323,16 +436,18 @@ globalThis.fixtureControl = async (_profile, cwd, thread, action) => {
   assert.equal(cwd, project);
   assert.equal(thread, ids.thread);
   if (action.kind === "clear") return null;
-  if (busyReserve && action.kind === "resume") return { objective, status: "active" };
+  if (dispatcherFixture && action.kind === "resume") return { objective, status: "active" };
   assert.equal(action.kind, "pause");
   return { objective, status: "paused" };
 };
+
+let nextReserveReport;
 
 async function prepareBusyReserve(context, session, action) {
   const previousTurns = count();
   const reasons = context.reasons.filter(reason => reason.kind === "reserve");
   assert.equal(reasons.length, 1);
-  assert.equal(context.target, 4);
+  assert.equal(context.target, previousTurns >= 9 ? 2 : 4);
   assert.equal(context.freeExecutorSlots, 0);
   assert.equal(context.ready, previousTurns === 2 ? 1 : 0);
   assert.equal(runtimeEntries(project).filter(entry => entry.task === "manager:context").length, 1);
@@ -362,6 +477,23 @@ async function prepareBusyReserve(context, session, action) {
     return { interrupted: true };
   }
   if (previousTurns === 4) throw new Error("Fixture: provider start response lost");
+  let text = nextReserveReport;
+  nextReserveReport = undefined;
+  if (previousTurns === 9) {
+    text = "Ждём решения владельца по T-0183.";
+  } else if (previousTurns === 10) {
+    text = "Проверил очередь. Не ждём ревью.";
+  }
+  if (text) {
+    const report = await action("goal_report", { text });
+    assert.equal(report.ok, true, JSON.stringify(report));
+  }
+  if (previousTurns >= 9 && previousTurns < 23) {
+    return { text: "Ждём решения владельца по T-0183.", model: "QA fixture", goalStatus: "active" };
+  }
+  if (previousTurns === 7 || previousTurns === 8) {
+    return { text: previousTurns === 7 ? firstFinal : checkpoint, model: "QA fixture", goalStatus: "active" };
+  }
   assert.ok(previousTurns === 1 || previousTurns === 2, "Unexpected reserve attempt");
   const number = previousTurns === 1 ? 1 : 3;
   for (let index = 0; index < number; index++) {
@@ -369,6 +501,50 @@ async function prepareBusyReserve(context, session, action) {
   }
   writeFileSync(idsFile, JSON.stringify(ids));
   return { text: firstFinal, model: "QA fixture", goalStatus: "active" };
+}
+
+async function advanceDraftReserve(context, session, action) {
+  const previous = count();
+  appendFileSync(launches, JSON.stringify({ context, at: Date.now() }) + "\n");
+  const expected = [
+    { card: ids.named, reference: ids.named, ready: 0, freeExecutorSlots: 1 },
+    { card: ids.alternative, reference: ids.named, ready: 0, freeExecutorSlots: 0 },
+    { card: ids.required, reference: ids.required, ready: 1, freeExecutorSlots: 0 },
+    { card: ids.required, reference: ids.required, ready: 1, freeExecutorSlots: 0 },
+  ][previous];
+  assert.ok(expected, "Unexpected reserve turn.");
+  const { card, reference, ready, freeExecutorSlots } = expected;
+  assert.match(context.nextStep, new RegExp(reference));
+  assert.deepEqual(context.reasons, [{
+    kind: "reserve",
+    ready,
+    target: 2,
+    freeExecutorSlots,
+    confirmedDrafts: [card],
+  }]);
+  assert.equal(runtimeEntries(project).filter(entry => entry.task === "manager:context").length, 1);
+  session.onTurnStarting();
+  if (previous < 2) {
+    const draft = cli(["show", card, "--compact"]);
+    const approval = await action("task_approve", { id: card, revision: draft.revision });
+    assert.equal(approval.ok, true, JSON.stringify(approval));
+    assert.equal(approval.data.status, "ready");
+  }
+  const step = previous === 0
+    ? "Следующий шаг по #" + ids.named + " либо по независимой альтернативе."
+    : "Для следующего шага обязательно дождаться #" + ids.required + ".";
+  if (previous === 1) {
+    const invalid = await action("goal_report", { text: "Некорректный ID.", requiredDraftId: ids.required + "x" });
+    assert.equal(invalid.error?.code, "INVALID_INPUT");
+    assert.equal(JSON.parse(readFileSync(iterationFile, "utf8")).requiredDraftId, undefined);
+  }
+  const report = await action("goal_report", {
+    text: step,
+    ...(previous >= 1 ? { requiredDraftId: ids.required } : {}),
+  });
+  assert.equal(report.ok, true, JSON.stringify(report));
+  session.onGoal({ objective, status: "active" });
+  return { text: step, model: "QA fixture", goalStatus: "active" };
 }
 
 let ordinaryResumes = 0;
@@ -391,6 +567,7 @@ async function fixtureManager(_profile, cwd, prompt, _images, action, _tools, in
   assert.ok(!prompt.includes(ordinaryQuestion));
   const context = JSON.parse(prompt.slice(prompt.indexOf("{")));
   if (busyReserve) return prepareBusyReserve(context, session, action);
+  if (draftReserve) return advanceDraftReserve(context, session, action);
   const previousTurns = count();
   if (previousTurns === 0) {
     assert.equal(context.target, 4);
@@ -449,11 +626,11 @@ globalThis.fixtureManager = async (...args) => {
   try {
     return await fixtureManager(...args);
   } catch (error) {
-    if (busyReserve && error.message !== "Fixture: provider start response lost") console.error(error);
+    if (dispatcherFixture && error.message !== "Fixture: provider start response lost") console.error(error);
     throw error;
   }
 };
-globalThis.fixtureRead = args => cliReply(args);
+globalThis.fixtureRead = (args, input) => cliReply(args, input);
 
 async function assertHistory(expected) {
   const reply = await evaluate(`window.taskboard.boardHistory(${JSON.stringify(project)}, null, "work")`);
@@ -520,9 +697,227 @@ function writeReport() {
   ].join("\n"), "utf8");
 }
 
+function writeDraftReserveReport() {
+  const revision = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
+  const paths = new Set([
+    "docs/explanation/architecture.md", "docs/reference/board.md", "scripts/check-iterative-goal.mjs", "scripts/electron-check.mjs",
+    "src/cli/main.ts", "src/cli/model.ts", "src/cli/tasks.ts", "src/cli/storage.ts", "src/cli/archive.ts",
+    "src/desktop/main.ts", "src/desktop/board-runtime.ts", "src/desktop/board-actions.ts",
+    "src/desktop/auto-queue.ts", "src/desktop/iterative-goal.ts", "tests/fixtures/planned-draft.ts",
+  ]);
+  const changed = execFileSync("git", ["diff", "--name-only", "HEAD", "--"], { cwd: root, encoding: "utf8" });
+  for (const path of changed.trim().split(/\r?\n/)) {
+    if (path && existsSync(join(root, path))) paths.add(path);
+  }
+  const hashes = [...paths].sort().map(path => {
+    const digest = createHash("sha256").update(readFileSync(join(root, path))).digest("hex");
+    return `- \`${digest}\` \`${path}\``;
+  });
+  writeFileSync(join(artifacts, "T-0547-reserve.md"), [
+    "# Подтверждение черновика для резерва",
+    "",
+    "Скрытый стенд Electron использует обезличенный снимок с резервом 0 из 2 и исчерпанным повтором. " +
+      "Проверены диспетчер, хранилище, CLI и два окна. Вызовы менеджера детерминированы, утверждение вызывает task_approve, " +
+      "исполнительский стенд записывает выбранную диспетчером карточку и вызывает штатный CLI start без внешнего агента.",
+    "При сверке Electron2D карточка уже была завершена, а следующий шаг изменился. " +
+      "Стенд воспроизводит историческое состояние из T-0547 и форму сохранённого снимка резерва.",
+    "",
+    "Профиль " + [process.platform, process.arch, "Electron " + process.versions.electron,
+      "Chromium " + process.versions.chrome, "Node " + process.versions.node].join(", ") + ". Chromium sandbox включён.",
+    "",
+    readFileSync(observations, "utf8").trimEnd(),
+    "",
+    "Команда",
+    "",
+    "```powershell",
+    "node scripts/check-iterative-goal.mjs --reserve-confirmation-only --artifacts .tasks/qa",
+    "```",
+    "",
+    "Git HEAD прогона " + revision + ". SHA-256 байтов рабочей копии до инструментирования, с текущими окончаниями строк.",
+    "",
+    ...hashes,
+    "",
+  ].join("\n"), "utf8");
+}
+
+async function runDraftReserve() {
+  assert.equal(window.isVisible(), false);
+  if (restarted) {
+    await unchanged(4, "restart preserves the reserve dispatch receipt");
+    assert.equal(records(executorLaunches).length, 1);
+    assert.equal(JSON.parse(readFileSync(iterationFile, "utf8")).requiredDraftId, ids.required);
+    log("Перезапуск при незаполненном резерве и занятом слоте дал +0. Всего 4 хода цели, 1 выбор исполнителя.");
+
+    cli(["settings"], { autoMode: false });
+    createReady("Вторая готовая карточка для полного резерва");
+    cli(["settings"], { autoMode: true });
+    await until(() => globalThis.fixtureAutoMode(project), "dispatcher observes enabled autorun");
+    await unchanged(4, "reserve is full before confirmation");
+    reviseAndConfirmDraft(ids.required, "Проверить результат на заполненном резерве.");
+    await unchanged(4, "reserve is full after confirmation");
+    assert.equal(cli(["show", ids.required, "--compact"]).status, "draft");
+    assert.equal(records(executorLaunches).length, 1);
+    log("При полном резерве 2 из 2 подтверждение дало +0 ходов, занятый слот не получил второй запуск.");
+    const reference = readFileSync(join(root, "docs/reference/board.md"), "utf8");
+    assert.match(reference, /подтверждени[ея].{0,100}черновик/iu);
+    assert.match(reference, /requiredDraftId/);
+    assert.match(reference, /Повтор подтверждения той же редакции не запускает ещё один ход/);
+    assert.match(reference, /подтверждение изменённого черновика снова даёт повод для запуска/);
+    log("Справка описывает обязательную карточку через requiredDraftId и разницу между повтором прежнего и подтверждением изменённого брифа.");
+    if (keepArtifacts) writeDraftReserveReport();
+    return;
+  }
+
+  const secondWindow = globalThis.fixtureNewWindow();
+  assert.equal(secondWindow.isVisible(), false);
+  assert.equal(secondWindow.webContents.getLastWebPreferences().sandbox, true);
+  await globalThis.fixtureOpen(secondWindow.webContents.id, project);
+
+  const off = createReserveDraft("Подтверждение при выключенном авторежиме");
+  confirmReserveDraft(off);
+  await unchanged(0, "confirmation with autorun disabled");
+  cli(["cancel", off], { reason: "Изолировать проверку выключенного авторежима." });
+  writeGoal("paused");
+  cli(["settings"], { autoMode: true });
+  await until(() => globalThis.fixtureAutoMode(project), "dispatcher observes enabled autorun");
+  const paused = createReserveDraft("Подтверждение во время ручной паузы");
+  confirmReserveDraft(paused);
+  await unchanged(0, "confirmation during goal pause");
+  cli(["cancel", paused], { reason: "Изолировать проверку ручной паузы." });
+  writeGoal("active");
+  globalThis.fixtureGoal(project);
+  log("Подтверждение при выключенном авторежиме и при явной паузе цели дало по 0 вызовов.");
+
+  const owner = createReserveDraft("Черновик с открытым вопросом владельцу");
+  const question = replyToReserveDraft(owner, "Какой вариант утвердить?", {
+    awaitingAnswer: true,
+    awaitingOwnerAnswer: true,
+  });
+  assert.equal(question.task.awaitingOwnerAnswer, true);
+  const probe = registerRuntime(project, { kind: "slot", role: "executor", task: owner });
+  assert.ok(probe);
+  if (!reserveBase) {
+    await until(() => globalThis.fixtureExecutorSlots(project) === 1, "dispatcher observes recovery probe");
+    await unchanged(0, "recovery probe observed while holding the slot");
+  }
+  probe();
+  assert.equal(runtimeEntries(project).some(entry => entry.kind === "executor-release"), false);
+  await until(() => globalThis.fixtureExecutorSlots(project) === 0, "dispatcher observes the vacant slot");
+  await unchanged(0, "owner question and transient recovery probe");
+  const unrelated = createReserveDraft("Карточка вне цели", { managerGoalId: undefined });
+  confirmReserveDraft(unrelated);
+  await unchanged(0, "unrelated confirmation");
+  log("Служебная проба без хода, открытый вопрос владельцу и подтверждение карточки вне цели дали 0 вызовов.");
+
+  const named = cli(["show", ids.named, "--compact"]);
+  assert.equal(named.managerGoalId, undefined);
+  assert.equal(named.goalThreadId, undefined);
+  confirmReserveDraft(ids.named, true);
+  if (reserveBase) {
+    await unchanged(0, "base misses both confirmation signals");
+    assert.equal(count(), 1, "Base regression: the named confirmation must start one turn, observed zero.");
+  }
+  await settled(1, "named confirmation starts one turn");
+  await until(() => {
+    if (globalThis.fixtureQueueIdle(project)) globalThis.fixtureQueuePass(project);
+    return records(executorLaunches).length === 1;
+  }, "executor dispatcher selects the approved card");
+  await until(() => globalThis.fixtureExecutorSlots(project) === 1, "dispatcher observes the occupied executor slot");
+  await unchanged(1, "repeated confirmation and snapshot with two windows");
+  assert.equal(cli(["show", ids.named, "--compact"]).status, "in_progress");
+  log("Ссылка в следующем шаге дала +1 ход (reserve, confirmedDrafts) для черновика без привязки к цели при двух открытых окнах. " +
+    "Штатное утверждение и доступный слот дали 1 выбор исполнителя. Повтор снимка дал +0.");
+
+  confirmReserveDraft(ids.alternative);
+  await settled(2, "eligible alternative starts one turn");
+  await unchanged(2, "approved alternative and repeated snapshot cannot start another turn");
+  assert.equal(cli(["show", ids.alternative, "--compact"]).status, "ready");
+  assert.equal(records(executorLaunches).length, 1);
+  log("Подтверждение альтернативы при резерве 0 из 2 дало +1 ход (reserve, confirmedDrafts). " +
+    "Карточка утверждена, единственный слот занят, дополнительных выборов исполнителя и ходов цели 0.");
+
+  assert.equal(JSON.parse(readFileSync(iterationFile, "utf8")).requiredDraftId, ids.required);
+  confirmReserveDraft(ids.rejected);
+  await unchanged(2, "alternative cannot replace required draft");
+  assert.equal(cli(["show", ids.rejected, "--compact"]).status, "draft");
+  log("Подтверждение альтернативы при обязательной карточке дало +0. Всего 2 хода цели.");
+  log("Некорректный requiredDraftId отклонён без записи. Следующий вызов с допустимым ID сохранил условие.");
+
+  confirmReserveDraft(ids.required, true);
+  await settled(3, "required draft confirmation starts one turn");
+  assert.equal(cli(["show", ids.required, "--compact"]).status, "draft");
+  confirmReserveDraft(ids.required, true);
+  await unchanged(3, "a fresh positive reply and a repeated signal for the same brief");
+  log("Первое подтверждение обязательного черновика дало +1 ход. Повтор сигнала и новый положительный ответ по неизменному брифу дали +0.");
+
+  await until(() => globalThis.fixtureQueueIdle(project), "idle dispatcher before changing the brief");
+  reviseAndConfirmDraft(ids.required, "Проверить обновлённые условия карточки.");
+  await settled(4, "updated brief confirmed between snapshots starts one new turn");
+  await unchanged(4, "the updated briefing receipt is not repeated");
+  assert.equal(cli(["show", ids.required, "--compact"]).status, "draft");
+  log("Правка и повторное подтверждение того же неутверждённого черновика между снимками дали +1 ход. Повтор снимка дал +0.");
+  secondWindow.destroy();
+  await until(() => secondWindow.isDestroyed(), "second window disposed");
+}
+
+function reviseAndConfirmDraft(id, title) {
+  const draft = cli(["show", id, "--compact"]);
+  const changed = cli(["update", id], { revision: draft.revision, subtasks: [{ title }] });
+  assert.equal(changed.draftConfirmed, false);
+  confirmReserveDraft(id);
+}
+
+function readIteration() {
+  return JSON.parse(readFileSync(iterationFile, "utf8"));
+}
+
+function prepareLegacyReceipt() {
+  const snapshot = join(scratch, "completed.json");
+  if (recoveryCase === "mismatch") {
+    writeFileSync(snapshot, JSON.stringify(readIteration()));
+  }
+  const state = JSON.parse(readFileSync(snapshot, "utf8"));
+  const history = join(project, ".tasks", "manager-chat", state.reserveTurn.file);
+  const run = JSON.parse(readFileSync(history, "utf8"));
+  const final = run.items.findLast(item => item.phase === "final_answer");
+  assert.equal(final.status, "completed");
+  assert.equal(final.text, state.step);
+  assert.equal(state.reserveTurn.completed, true);
+  delete state.reserveTurn;
+  state.reserveAttempt = "started";
+  if (recoveryCase === "mismatch") {
+    state.lastRun.find(item => item.kind === "reserve").ready = 1;
+  }
+  writeFileSync(iterationFile, JSON.stringify(state));
+  const time = new Date(final.at);
+  utimesSync(iterationFile, time, time);
+}
+
 async function runBusyReserve() {
   assert.equal(window.isVisible(), false);
-  if (restarted && !process.argv.includes("--retry-checked")) {
+  if (recoveryCase === "waiting") {
+    await unchanged(10, "current wait survives restart");
+    log("После открытия с явным ожиданием +0, всего 10.");
+    createReady("Новая зависимость после отчёта", { dependencies: [ids.ordinary] });
+    await settled(12, "old wait and progress report allow one retry");
+    await unchanged(12, "no third attempt");
+    assert.equal(readIteration().reserveAttempt, "retry-used");
+    log("Новый снимок, старый отчёт об ожидании, текущий отчёт о ходе работы и причина только в финале дали +2, всего 12.");
+    return;
+  }
+  if (recoveryCase === "mismatch") {
+    await unchanged(12, "inapplicable saved reason");
+    log("После открытия started с неприменимым снимком +0, всего 12.");
+    return;
+  }
+  if (recoveryCase === "recover") {
+    await settled(13, "completed legacy started retries on open");
+    await unchanged(13, "legacy started cannot loop");
+    assert.equal(readIteration().reserveAttempt, "retry-used");
+    log("После открытия прежнего started с подтверждённым финалом при резерве 0 из 2 без нового события +1, всего 13. Повторная сверка +0.");
+    return;
+  }
+  if (restarted && !recoveryCase && !process.argv.includes("--retry-checked")) {
     await unchanged(5, "restart keeps the receipt for unknown delivery");
     log("Перезапуск с двумя занятыми слотами сохранил защиту от дублей. Вызовов +0, всего 5.");
     createReady("Третья зависимая карточка", { dependencies: [ids.ordinary] });
@@ -531,32 +926,71 @@ async function runBusyReserve() {
     log("После нового снимка два подтверждённых прерывания дали исходный вызов и один повтор, всего 7.");
     return;
   }
-  if (restarted) {
+  if (restarted && !recoveryCase) {
     await unchanged(7, "restart keeps the used retry");
     log("Второй перезапуск сохранил исчерпанную попытку. Вызовов +0, всего 7.");
+    createReady("Четвёртая зависимая карточка", { dependencies: [ids.ordinary] });
+    await settled(9, "a finished turn without a checkpoint retries the unchanged deficit once");
+    await unchanged(9, "a second finished turn cannot start an endless planning cycle");
+    const finalState = JSON.parse(readFileSync(iterationFile, "utf8"));
+    assert.equal(finalState.reserveAttempt, "retry-used");
+    assert.equal(finalState.step, checkpoint);
+    log("Два завершённых ответа без изменения резерва дали один повтор и сохранили последний отчёт. Всего 9 вызовов.");
+    finalState.rules = [{ kind: "reserve", scope: "board", threshold: "fixed", value: 2 }];
+    writeFileSync(iterationFile, JSON.stringify(finalState));
+    await settled(10, "explicit current dependency blocks retry");
+    await unchanged(10, "reported dependency");
+    assert.equal(readIteration().reserveTurn.waiting, true);
+    assert.equal(readIteration().reserveAttempt, "started");
+    log("Два занятых слота, резерв 0 из 2. Текущий goal_report о решении владельца по T-0183 сохранил ожидание, повторов 0, всего 10.");
+    return;
+  }
+  if (recoveryCase === "used") {
+    await unchanged(13, "used retry survives another restart");
+    log("Повторное открытие retry-used +0, всего 13.");
+    const reports = [
+      { text: "Ждём завершения CI для ветки main", waiting: true },
+      { text: "T-0183 больше не заблокирована", waiting: false },
+      { text: "T-0183 больше не заблокирована, но ждём CI.", waiting: true },
+      { text: "Ожидание: нет", waiting: false },
+      { text: "Waiting for: none", waiting: false },
+      { text: "Ожидание: решения владельца по T-0183", waiting: true },
+      { text: "Waiting for: CI on main", waiting: true },
+    ];
+    for (const { text, waiting } of reports) {
+      const before = count();
+      nextReserveReport = text;
+      createReady("Проверить отчёт «" + text + "»", { dependencies: [ids.ordinary] });
+      const expected = before + (waiting ? 1 : 2);
+      await settled(expected, text);
+      await unchanged(expected, text);
+      assert.equal(nextReserveReport, undefined);
+      const state = readIteration();
+      assert.equal(state.reserveAttempt, waiting ? "started" : "retry-used", text);
+      assert.equal(Boolean(state.reserveTurn.waiting), waiting, text);
+      log("«" + text + "» — повторов " + (count() - before - 1) + ", всего " + count() + ".");
+    }
+    if (!keepArtifacts) return;
     const paths = [
-      "docs/reference/board.md", "scripts/check-iterative-goal.mjs", "scripts/electron-check.mjs",
+      "docs/reference/board.md", "docs/explanation/architecture.md", "scripts/check-iterative-goal.mjs", "scripts/electron-check.mjs",
       "src/cli/main.ts", "src/cli/storage.ts", "src/desktop/main.ts", "src/desktop/codex-chat.ts",
       "src/desktop/iterative-goal.ts", "src/desktop/auto-queue.ts", "src/desktop/board-runtime.ts",
       "tests/board-orchestrator.test.ts", "tests/fixtures/planned-draft.ts",
     ];
     const base = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
     const hashes = paths.map(path => {
-      const options = { cwd: root, encoding: "utf8" };
-      const blob = execFileSync("git", ["rev-parse", "HEAD:" + path], options).trim();
-      const checkout = execFileSync("git", ["hash-object", "--path=" + path, "--", path], options).trim();
-      assert.equal(checkout, blob, path + " must match its committed Git blob");
-      const digest = createHash("sha256").update(execFileSync("git", ["cat-file", "blob", blob], { cwd: root })).digest("hex");
+      const source = readFileSync(join(root, path), "utf8").replaceAll("\r\n", "\n");
+      const digest = createHash("sha256").update(source).digest("hex");
       return digest + "  " + path;
     });
     writeFileSync(join(artifacts, "goal-reserve-busy-slots.txt"), [
       "Резерв цели при занятых слотах", "",
       [process.platform, process.arch, "Electron " + process.versions.electron, "Node " + process.versions.node].join(", "),
-      "Скрытое окно, Chromium sandbox включён. Linux и macOS не запускались.",
+      "Скрытое окно с about:blank, Chromium sandbox включён. Штатное открытие через openProject. Linux и macOS не запускались.",
       "Команда: node scripts/check-iterative-goal.mjs --reserve-busy-slots --artifacts .tasks/qa",
-      "Команда для исходного сценария: node scripts/check-iterative-goal.mjs --reserve-busy-slots --base-ref <базовый SHA>",
+      "Временная доска, провайдер заменён тестовым. Для восстановления Electron2D сохраняются .tasks/iterative-goal.json и .tasks/manager-chat/ исходного проекта.",
       "", readFileSync(observations, "utf8").trimEnd(), "",
-      "Git HEAD прогона: " + base + ". SHA-256 сырых Git blobs до инструментирования (git cat-file blob HEAD:<path>):",
+      "База рабочего дерева: " + base + ". SHA-256 исходников UTF-8 с LF до инструментирования:",
       ...hashes, "",
     ].join("\n"), "utf8");
     return;
@@ -619,17 +1053,17 @@ async function runBusyReserve() {
 
 async function run() {
   prepare();
-  for (const task of [ids.dependency, ids.ordinary]) {
-    const release = registerRuntime(project, { kind: "slot", role: "executor", task });
-    assert.ok(release);
-    releaseExecutors.push(release);
+  if (recoveryCase === "mismatch" || recoveryCase === "recover") {
+    prepareLegacyReceipt();
   }
+  const occupied = draftReserve ? (restarted ? [ids.named] : []) : [ids.dependency, ids.ordinary];
+  for (const task of occupied) occupyExecutor(task);
   await app.whenReady();
   window = await until(() => BrowserWindow.getAllWindows()[0], "startup window");
-  if (busyReserve) {
+  if (dispatcherFixture) {
     assert.equal(window.webContents.getLastWebPreferences().sandbox, true);
     await globalThis.fixtureOpen(window.webContents.id, project);
-    return runBusyReserve();
+    return draftReserve ? runDraftReserve() : runBusyReserve();
   }
   window.setContentSize(1280, 900);
   window.webContents.focus();
@@ -713,7 +1147,8 @@ async function run() {
   await until(panelOpen, "popover opened using mouse");
   assert.equal(await read(trigger, ".innerText.trim()"), label);
   assert.equal(await read(auto, ".checked"), false);
-  assert.equal(await evaluate("document.querySelectorAll('#auto-mode-panel input').length"), 1);
+  assert.deepEqual(await evaluate("Array.from(document.querySelectorAll('#auto-mode-panel input'), input => input.id)"),
+    ["auto-mode-switch", "auto-queue-pause-switch"]);
   assert.equal(await hintText(), hint);
   const buttonBounds = await read(trigger, ".getBoundingClientRect().toJSON()");
   const panelBounds = await read(panel, ".getBoundingClientRect().toJSON()");
@@ -724,7 +1159,7 @@ async function run() {
   await key(trigger, "Return");
   await until(panelOpen, "keyboard opens the panel");
   assert.equal(await read(auto, ".checked"), false);
-  log("Мышь и Enter открывают панель с одним тумблером. Escape закрывает панель.");
+  log("Мышь и Enter открывают панель с переключателями авторежима и паузы очереди. Escape закрывает панель.");
 
   await click(auto);
   await until(() => read(auto, ".checked"), "ordinary autorun enabled");

@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { isSea } from "node:sea";
 import { object, number, strings, text, TaskboardError } from "./model.ts";
 import { directory, exists, readJson, writeJson, writeAtomic } from "./storage.ts";
+import type { TaskEvent } from "./model.ts";
 import type { BoardStore } from "./storage.ts";
 
 export interface ExpertSkill { id: string; name: string; content?: string; library?: string }
@@ -70,7 +71,11 @@ function builtinPackage(key: string) {
     if (!skill.file) return skill;
     const file = join(path, skill.file);
     files.set(skill.id, file);
-    return { ...skill, content: readFileSync(file, "utf8") };
+    try {
+      return { ...skill, content: readFileSync(file, "utf8") };
+    } catch (cause) {
+      throw skillLoadError(key, skill.id, cause);
+    }
   });
   const expert = validate({ ...manifest, prompt: readFileSync(join(path, "system.md"), "utf8"), skills });
   return { expert, files };
@@ -318,7 +323,36 @@ function inlineSkillPath(store: BoardStore, expertId: string, skill: ExpertSkill
   return path;
 }
 export function expertSkill(store: BoardStore, expertId: string, skillId: string) {
-  const expert = readExpert(store, expertId);
+  return readSkill(store, readExpert(store, expertId), skillId);
+}
+
+export function assignedExpertSkills(store: BoardStore, expert: Expert, assigned: string[] = []) {
+  const ids = new Set<string>();
+  if (expert.skills.some(skill => skill.id === "workflow")) ids.add("workflow");
+  for (const skillId of assigned) ids.add(skillId);
+  return [...ids].map(skillId => {
+    try {
+      return readSkill(store, expert, skillId);
+    } catch (cause) {
+      throw skillLoadError(expert.id, skillId, cause);
+    }
+  });
+}
+
+function skillLoadError(expertId: string, skillId: string, cause: unknown) {
+  const code = cause instanceof TaskboardError ? cause.code : "SKILL_UNAVAILABLE";
+  const reason = cause instanceof Error ? cause.message : String(cause);
+  return new TaskboardError(code, "Could not load " + expertId + "/" + skillId + ": " + reason,
+    cause instanceof TaskboardError ? cause.details : undefined);
+}
+
+export function expertSkillReadEvent(skill: ReturnType<typeof expertSkill>, actor: "agent" | "reviewer",
+  source: "plan" | "tool"): TaskEvent {
+  const { expertId, skillId, name } = skill;
+  return { at: new Date().toISOString(), action: "expert-skill", actor, expertSkill: { expertId, skillId, name, source } };
+}
+
+function readSkill(store: BoardStore, expert: Expert, skillId: string) {
   const skill = expert.skills.find(s => s.id === id(skillId));
   if (!skill) throw new TaskboardError("SKILL_NOT_FOUND", "Skill is not part of this expert.");
   let path: string;
@@ -350,7 +384,7 @@ export function expertSkill(store: BoardStore, expertId: string, skillId: string
       return exists(resolve(path, decodeURIComponent(local))) ? match : "](" + new URL(target, sourceUrl).href + ")";
     });
   }
-  return { expertId, expertRevision: expert.revision, skillId, name: skill.name, directory: path, sourceUrl,
+  return { expertId: expert.id, expertRevision: expert.revision, skillId, name: skill.name, directory: path, sourceUrl,
     content: "Board skill context: board instructions and lifecycle take precedence. Upstream provider plugins, slash commands, hooks and external integrations are not installed. Use only the tools available in this task.\n\n" + content };
 }
 export function expertContext(store: BoardStore, keys: string[]) {

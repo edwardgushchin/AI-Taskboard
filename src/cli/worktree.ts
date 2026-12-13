@@ -281,7 +281,7 @@ export function prepareTaskStart(store: BoardStore, task: Task, input: Record<st
     requireExpertPlan(planned, "work");
     if (!task.schedule && taskReviewMode(task, store.index.settings) !== "human") requireExpertPlan(task, "review");
   }
-  if (ready || input.actor === "user") {
+  if (ready || input.actor === "user" || input.actor === "manager") {
     const dependencies = unfinishedDependencies(task, id => dependencyStatus(store, id));
     if (dependencies.length) {
       throw new TaskboardError("DEPENDENCIES_INCOMPLETE", "Complete the task dependencies before starting.", { dependencies });

@@ -7,7 +7,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CodexQuotaExceeded, CodexRpcRejection, codexRpc, isCodexQuotaError, stopCodexProcess, turnControl } from "../src/desktop/codex-rpc.ts";
+import { CodexQuotaExceeded, CodexRpcRejection, codexOverload, codexRpc, dailyBudgetInterruption, DesktopRestartInterruption, isCodexQuotaError,
+  stopCodexProcess, turnControl } from "../src/desktop/codex-rpc.ts";
 import { isRoutingDiscoveryFailure } from "../src/desktop/codex-routing-retry.ts";
 import { findQueuedTurn } from "../src/desktop/codex-queued-turn.ts";
 import { saveChatImages } from "../src/desktop/chat-images.ts";
@@ -16,7 +17,8 @@ import { runInNewContext } from "node:vm";
 import { boardProjectRulesPrompt, readBoardProjectRules, writeBoardProjectRules } from "../src/cli/board-agents.ts";
 import { readProjectWorklog } from "../src/cli/worklog-migration.ts";
 import { reviewModeInstruction } from "../src/desktop/chat-actions.ts";
-import { codexThreadPattern } from "../src/cli/model.ts";
+import { codexThreadPattern, threadAgentProvider } from "../src/cli/model.ts";
+import { universalSessionHistory, withUniversalHistory } from "../src/desktop/universal-session.ts";
 import { CodexTokenUsage } from "../src/desktop/codex-token-usage.ts";
 import { responseLanguageInstructions, boardAgentInstructions, boardCodexArgs, managerCodexArgs, boardWorklog, worklogReminder, worklogTool } from "../src/desktop/board-agent-hooks.ts";
 import { withBoardMcp } from "../src/desktop/board-mcp.ts";
@@ -264,15 +266,15 @@ test("task discussion streams task usage before success, provider failure, or a 
   for (const outcome of [
     "ok", "unknown", "failed", "closed", "storage-failed", "review", "review-resume", "review-storage-failed", "review-malformed",
     "review-recovered", "quota-failed", "quota-interrupted", "quota-resume",
-    "stop-active", "stop-finished", "stop-race", "stop-no-ack",
+    "stop-active", "stop-finished", "stop-race", "stop-no-ack", "draft-checkpoint",
   ]) {
     const reports: TokenUsageReport[] = [];
     const runtime = runInNewContext(stripTypeScriptTypes(source) + "\n({ replyToTask, reviewWithCodex })", {
       boardProjectRulesPrompt, reviewModeInstruction,
-      randomUUID, stopCodexProcess, isRoutingDiscoveryFailure, findQueuedTurn, codexThreadPattern,
-      CodexQuotaExceeded, CodexRpcRejection, isCodexQuotaError, turnControl,
+      randomUUID, stopCodexProcess, isRoutingDiscoveryFailure, findQueuedTurn, codexThreadPattern, threadAgentProvider, universalSessionHistory, withUniversalHistory,
+      CodexQuotaExceeded, CodexRpcRejection, codexOverload, dailyBudgetInterruption, DesktopRestartInterruption, isCodexQuotaError, turnControl,
       executorExpertTools, expertCommands, trackActiveRun, trackProvider, claimDiscussion, spawn, codexRpc, CodexTokenUsage, manualContext: () => "", readBoardSettings: () => ({}), locateBoard: (path: string) => path, responseLanguageInstructions, boardAgentInstructions, boardCodexArgs, managerCodexArgs, providerActions, boardWorklog, worklogReminder, worklogTool, withBoardMcp, process, setTimeout, clearTimeout, runActivity, runLog,
-      githubReadTool, leadInstructions, phaseStageReporter, subagentInstructions,
+      githubReadTool, leadInstructions, AbortController, AbortSignal, performance, phaseStageReporter, subagentInstructions,
       leadSkillInstructions: async () => [], watchTeamMail: () => () => {},
       callCli: async (_project: string, args: string[]) => {
         assert.equal(args[0], "expert-context");
@@ -337,6 +339,20 @@ test("task discussion streams task usage before success, provider failure, or a 
       }
       assert.equal(activeRunSummary().total, 0);
       assert.ok(counts.includes(1));
+      continue;
+    }
+    if (outcome === "draft-checkpoint") {
+      const events: string[] = [];
+      const stopBeforeSend = new Error("Draft paused before dispatch");
+      await assert.rejects(runtime.replyToTask("profile", folder, { model: "selected", effort: "low" }, "Prompt", [],
+        () => {}, async () => ({ ok: true }), folder, 1024, undefined, undefined, undefined, undefined, undefined,
+        "initial", false, false, true, () => { events.push("beforeStart"); throw stopBeforeSend; }, undefined, {
+          async prepare() { events.push("prepared"); },
+          async accepted() { assert.fail("The paused draft must not start"); },
+          settled() {},
+        }), error => error === stopBeforeSend);
+      assert.deepEqual(events, ["prepared", "beforeStart"]);
+      assert.equal(activeRunSummary().total, 0);
       continue;
     }
     const discussionThread = outcome.startsWith("quota") ? {

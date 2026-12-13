@@ -11,6 +11,22 @@ const tagColors = Object.values(legacyTagColors);
 export const hexTagColor = /^#[0-9a-fA-F]{6}$/;
 export const maxAttachmentBytes = 64 * 1024 * 1024;
 export const codexThreadPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+// Kimi Code uses session UUIDs; older releases used Crockford-base32 ULIDs.
+export const kimiSessionPattern = /^(?:[0-9][0-9A-HJ-NP-TV-Z]{25}|session_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i;
+// A card thread reference accepts either provider's identifier.
+export const agentThreadPattern = /^(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9][0-9A-HJ-NP-TV-Z]{25}|session_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i;
+
+export const agentProviders = ["codex", "kimi"] as const;
+export type AgentProvider = typeof agentProviders[number];
+
+export function isAgentProvider(value: unknown): value is AgentProvider {
+  return value === "codex" || value === "kimi";
+}
+
+export function threadAgentProvider(threadId: string | undefined): AgentProvider | undefined {
+  if (threadId === undefined) return undefined;
+  return kimiSessionPattern.test(threadId) ? "kimi" : codexThreadPattern.test(threadId) ? "codex" : undefined;
+}
 export const imageAttachmentPattern = /\.(png|jpe?g|webp|gif)$/i;
 
 export type TaskState = typeof taskStates[number] | `manual:${string}`;
@@ -54,6 +70,22 @@ export function registerTags(tags: BoardTag[], names: string[]): string[] {
   return [...assigned];
 }
 
+const translatedManagerTags = new Map([
+  ["performance", "производительность"],
+  ["tests", "автоматические тесты"],
+]);
+
+export function registerTaskTags(catalog: BoardTag[], names: string[], input: Record<string, unknown>): string[] {
+  if (input.actor !== "manager") return registerTags(catalog, names);
+  const exact = new Set((input.exactTags === undefined ? [] : strings(input.exactTags, "exactTags")).map(tagKey));
+  const existing = new Set(catalog.map(tag => tagKey(tag.name)));
+  return registerTags(catalog, names.map(name => {
+    const key = tagKey(name);
+    const canonical = translatedManagerTags.get(key);
+    return canonical && !exact.has(key) && existing.has(canonical) ? canonical : name;
+  }));
+}
+
 export interface Attachment {
   name: string;
   file: string;
@@ -85,7 +117,8 @@ export function validAgentLimitOverrides(value: unknown): value is Partial<Agent
       typeof limit === "number" && Number.isSafeInteger(limit) && limit >= 0);
 }
 
-export type BoardAgentSettings = ChatSettings & { provider?: "codex" };
+export type BoardAgentSettings = ChatSettings & { provider?: AgentProvider };
+export type TaskAgentAssignments = Partial<Record<typeof boardAgentRoles[number], BoardAgentSettings>>;
 export const reviewModes = ["human", "manager", "reviewer", "reviewer-human"] as const;
 export type ReviewMode = typeof reviewModes[number];
 
@@ -112,6 +145,8 @@ export interface RunActivity {
 }
 
 export interface TaskEvent {
+  managerRequestId?: string;
+  providerDiscovery?: { method: "mcpServerStatus/list"; reason: string; attempt: 1 | 2 };
   ownerQuestion?: true;
   ownerBriefSource?: number;
   submissionBrief?: Pick<Task, "title" | "description" | "criteria">;
@@ -126,7 +161,7 @@ export interface TaskEvent {
   draftDependencySource?: { id: string; question: number };
   draftDependencyId?: string;
   draftDependencyRequiresChoice?: true;
-  expertMessage?: { from: string; to: string; replyTo?: number };
+  expertMessage?: { from: string; to: string; replyTo?: number; ownerAnswerSequence?: number };
   expertSkill?: { expertId: string; skillId: string; name: string; source: "plan" | "tool" };
   expertSkillProof?: { phase: "work" | "review"; key?: string; targetHead?: string | null;
     agentId: string; sessionId: string; expertId: string; expertRevision: number; items: Record<string, string>;
@@ -255,12 +290,13 @@ export type DraftDiscussion = (
   { phase: "running"; checkpoints?: true; request?: DraftDiscussionRequest } |
   { phase: "recovering"; reason: string; request?: DraftDiscussionRequest; legacyTurn?: true } |
   { phase: "failed"; reason: string }
-) & { managerReply?: number; readOnlyReplay?: true };
+) & { managerReply?: number; readOnlyReplay?: true; timeoutReplay?: true; replayInput?: Pick<DraftDiscussionRequest, "clientId" | "model" | "effort"> };
 
 export interface Task {
   awaitingAnswer?: boolean;
   awaitingOwnerAnswer?: boolean;
   draftConfirmed?: boolean;
+  draftBriefRevision?: number;
   reviewModeOverride?: { mode: ReviewMode; version: number };
   draftDiscussion?: DraftDiscussion;
   pendingLimitChat?: number[];
@@ -299,7 +335,10 @@ export interface Task {
   coverAttachment?: string;
   status: TaskState;
   codexThreadId?: string;
+  /** Saved discussion binding on older cards. */
+  discussionThread?: string;
   codexServiceThreads?: string[];
+  codexArchiveReconciled?: true;
   codexArchivePending?: string[];
   codexArchiveRetry?: Record<string, CodexArchiveRetry>;
   goalThreadId?: string;
@@ -314,7 +353,8 @@ export interface Task {
   nextStep: string;
   dependencies?: string[];
   milestone?: GitHubMilestone;
-  execution?: { model: string; effort?: string };
+  execution?: { model: string; effort?: string; provider?: AgentProvider };
+  agents?: TaskAgentAssignments;
   toolGrants?: { server: string; tool: string }[];
   workingDirectory?: string;
   schedule?: TaskSchedule;
@@ -327,6 +367,7 @@ export interface Task {
     turnRequest?: { threadId: string; clientId: string; turnId?: string } };
   result?: { summary: string; checks: string[]; limitations: string[]; noChanges?: { head: string | null };
     artifactEvidence?: { stage: string; output: string; kind: ArtifactKind; source: string; sha256: string }[];
+    reviewArtifacts?: { source: string; sha256: string }[];
     qaArtifacts?: { source: string; sha256: string; reused?: true }[] };
   artifacts?: { source: string; file: string; sha256: string }[];
   git?: TaskGit;
@@ -357,9 +398,25 @@ export interface BoardSettings {
 
 export const defaultBoardAgents = {
   manager: { provider: "codex", model: "gpt-6.2-sol", effort: "medium" },
-  executor: { provider: "codex", model: "gpt-6.1-sol", effort: "high" },
-  reviewer: { provider: "codex", model: "gpt-6.1-terra", effort: "high" },
+  executor: { provider: "codex", model: "gpt-6.2-sol", effort: "medium" },
+  reviewer: { provider: "codex", model: "gpt-6.2-sol", effort: "medium" },
 } satisfies Record<typeof boardAgentRoles[number], BoardAgentSettings>;
+
+export const defaultKimiBoardAgents = {
+  manager: { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" },
+  executor: { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" },
+  reviewer: { provider: "kimi", model: "kimi-code/k3.1-pro", effort: "high" },
+} satisfies Record<typeof boardAgentRoles[number], BoardAgentSettings>;
+
+export function taskAgentSettings(task: Pick<Task, "agents" | "execution">, role: typeof boardAgentRoles[number],
+  settings: BoardSettings): BoardAgentSettings | null {
+  const assigned = task.agents?.[role];
+  if (assigned) return assigned;
+  if (role === "executor" && task.execution) {
+    return { provider: task.execution.provider ?? "codex", model: task.execution.model, effort: task.execution.effort ?? "" };
+  }
+  return settings[role] === undefined ? defaultBoardAgents[role] : settings[role];
+}
 
 export const reviewVerifier = { model: "gpt-6.1-sol", effort: "xhigh" } satisfies ChatSettings;
 
@@ -392,6 +449,8 @@ export interface CodexArchiveRetry {
 
 export interface ArchiveLink {
   ownerNotices?: { createdAt: string; events: import("./task-messages.ts").TaskNotice[] };
+  codexServiceThreads?: string[];
+  codexArchiveReconciled?: true;
   codexArchivePending?: string[];
   codexArchiveRetry?: Record<string, CodexArchiveRetry>;
   path: string;
@@ -399,6 +458,7 @@ export interface ArchiveLink {
   status: "done" | "cancelled";
   closedAt: string;
   archivedAt: string;
+  usageVersion?: number;
   updatedAt?: string;
   tags?: string[];
   milestone?: GitHubMilestone;
@@ -478,6 +538,7 @@ export function hasDraftConfirmation(task: Task): boolean {
 }
 
 export function invalidateDraftDiscussion(task: Task): Task {
+  task = { ...task, draftBriefRevision: task.revision + 1 };
   if (task.status !== "draft") {
     return {
       ...task,
@@ -485,14 +546,27 @@ export function invalidateDraftDiscussion(task: Task): Task {
       awaitingAnswer: task.awaitingAnswer === true ? true : undefined,
     };
   }
+  const prior = task.draftDiscussion;
+  const keepRequest = prior?.phase === "recovering" || prior?.phase === "running";
+  if (prior?.phase === "queued" && prior.timeoutReplay) {
+    return {
+      ...task,
+      draftConfirmed: false,
+      awaitingAnswer: task.awaitingAnswer === true ? true : undefined,
+      draftDiscussion: {
+        ...prior,
+        phase: "failed",
+        reason: "The draft changed before its automatic retry after a Codex timeout.",
+      },
+    };
+  }
   return {
     ...task,
     draftConfirmed: false,
     awaitingAnswer: task.awaitingAnswer === true ? true : undefined,
-    draftDiscussion: task.draftDiscussion?.phase === "running" || task.draftDiscussion?.phase === "recovering"
-      ? task.draftDiscussion
-      : { phase: "queued", managerReply: task.draftDiscussion?.managerReply,
-        readOnlyReplay: task.draftDiscussion?.readOnlyReplay },
+    draftDiscussion: keepRequest
+      ? prior.replayInput && !prior.request ? { ...prior, replayInput: undefined } : prior
+      : { phase: "queued", managerReply: prior?.managerReply, readOnlyReplay: prior?.readOnlyReplay, timeoutReplay: prior?.timeoutReplay },
   };
 }
 

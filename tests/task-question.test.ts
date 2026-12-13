@@ -12,6 +12,7 @@ import { BoardStore, initializeBoard, validateCard } from "../src/cli/storage.ts
 import { acknowledgeTaskMessages, draftDependencyDecision, draftDependencyRequest, draftDependencySubject, managerInbox,
   sendTaskMessage, taskQuestionAudience, taskQuestionState } from "../src/cli/task-messages.ts";
 import { changeTask, createTask } from "../src/cli/tasks.ts";
+import { boardAgentInstructions } from "../src/desktop/board-agent-hooks.ts";
 
 const source = readFileSync(new URL("../src/desktop/codex-chat.ts", import.meta.url), "utf8");
 const start = source.indexOf("function parseTaskDiscussion(");
@@ -22,7 +23,7 @@ const migration = "Миграция профилей";
 const migrationQuestion = `Вынести «${migration}» в отдельную обязательную зависимость?`;
 
 function dependencyDialogue(question: string, answer: string) {
-  const task = createTask("T-0395", { title: "Выпуск" });
+  const task = createTask("T-0395", { actor: "user", title: "Выпуск" });
   const chat = { at: task.createdAt, action: "chat", chat: { model: "fixture", effort: "low" } } as const;
   task.history.push({ ...chat, actor: "agent", text: question }, { ...chat, actor: "user", text: answer });
   return task;
@@ -425,7 +426,7 @@ test("draft manager replies are linked, persisted once, and survive a concurrent
   const id = "T-0001";
   const read = () => readTask(store, id);
   store.create({
-    ...createTask(id, { title: "Publication format" }),
+    ...createTask(id, { actor: "user", title: "Publication format" }),
     draftDiscussion: { phase: "running" },
     awaitingAnswer: true,
   });
@@ -481,7 +482,7 @@ test("saved owner and manager questions resolve independently", t => {
   const read = () => readTask(new BoardStore(location), id);
   const audience = () => taskQuestionAudience(read());
   store.create({
-    ...createTask(id, { title: "Publication format", criteria: ["Publish the report."] }),
+    ...createTask(id, { actor: "user", title: "Publication format", criteria: ["Publish the report."] }),
     awaitingAnswer: true,
     draftDiscussion: { phase: "running" },
   });
@@ -521,7 +522,7 @@ test("saved owner and manager questions resolve independently", t => {
 });
 
 test("an active task waits only for explicitly linked manager answers", () => {
-  const task = { ...createTask("T-0001", { title: "Report" }), status: "in_progress" as const };
+  const task = { ...createTask("T-0001", { actor: "user", title: "Report" }), status: "in_progress" as const };
   const update = sendTaskMessage(task, { text: "Do we have a format? I will check." }, "agent");
   assert.equal(taskQuestionAudience(update), undefined);
 
@@ -542,7 +543,7 @@ test("team questions use the saved recipient and close only on a linked reply fr
   const id = "T-0001";
   const read = () => readTask(new BoardStore(location), id);
   const audience = () => taskQuestionAudience(read());
-  store.create({ ...createTask(id, { title: "Report" }), status: "review" });
+  store.create({ ...createTask(id, { actor: "user", title: "Report" }), status: "review" });
   const ask = (sender: string, to: string, text: string) =>
     sendTeamMessage(store, id, sender, { kind: "question", to, text });
 
@@ -568,6 +569,106 @@ test("team questions use the saved recipient and close only on a linked reply fr
   assert.equal(audience(), undefined);
 });
 
+test("manager relay saves the owner chat source and closes only the quoted question", t => {
+  const root = mkdtempSync(join(tmpdir(), "task-owner-answer-relay-"));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const location = { root, directory: join(root, ".tasks"), repository: null };
+  const store = initializeBoard(location, store => store);
+  const id = "T-0001";
+  store.create({ ...createTask(id, { actor: "user", title: "Report" }), status: "in_progress" });
+  const read = () => readTask(new BoardStore(location), id);
+  const open = () => taskQuestionState(read()).openOwnerQuestionSequences;
+  const prompt = "Publish the verified report?";
+  const question = sendTeamMessage(store, id, id, { to: "owner", kind: "question", text: prompt });
+  const other = sendTeamMessage(store, id, "reviewer", { to: "owner", kind: "question", text: "Keep the draft?" });
+  assert.deepEqual(open(), [other.sequence, question.sequence]);
+
+  const chat = (text: string) => addChatMessage(store, read(), { model: "fixture", effort: "low", text }).history.length;
+  const ordinary = chat("Thanks for the update.");
+  const quoteOnly = chat(["Quote 1:", "```", prompt, "```"].join("\n"));
+  const ownerAnswerSequence = chat(["Quote 1:", "```", prompt, "```", "User comment:", "```", "Yes", "```"].join("\n"));
+  const relay = { to: id, kind: "decision", replyTo: question.sequence, text: "The owner approved publication." };
+  assert.deepEqual(open(), [other.sequence, question.sequence]);
+  sendTeamMessage(store, id, "manager", relay);
+  assert.deepEqual(open(), [other.sequence, question.sequence]);
+
+  function reject(sender: string, input: Record<string, unknown>) {
+    assert.throws(() => sendTeamMessage(store, id, sender, { ...relay, ownerAnswerSequence, ...input }),
+      (error: unknown) => error instanceof TaskboardError && error.code === "INVALID_INPUT");
+  }
+  reject("manager", { to: "reviewer" });
+  reject("manager", { to: "reviewer", replyTo: other.sequence });
+  reject("manager", { kind: "question" });
+  reject("owner", {});
+  for (const invalid of [ordinary, quoteOnly, question.sequence, read().history.length + 1, "3letters", "0x3", "3e0", 3.5]) {
+    reject("manager", { ownerAnswerSequence: invalid });
+  }
+  assert.deepEqual(open(), [other.sequence, question.sequence]);
+
+  const sent = sendTeamMessage(store, id, "manager", { ...relay, ownerAnswerSequence });
+  assert.deepEqual(open(), [other.sequence]);
+  assert.equal(read().history[sent.sequence - 1].expertMessage?.ownerAnswerSequence, ownerAnswerSequence);
+  assert.deepEqual(sendTeamMessage(store, id, "manager", { ...relay, ownerAnswerSequence }), sent);
+  sendTeamMessage(store, id, "owner", { to: "reviewer", replyTo: other.sequence, text: "Keep the draft." });
+  assert.deepEqual(taskQuestionState(read()), { openOwnerQuestionSequences: [] });
+});
+
+test("legacy owner relay requires an unambiguous quotation and a prior accepted chat source", t => {
+  const root = mkdtempSync(join(tmpdir(), "task-owner-legacy-relay-"));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const location = { root, directory: join(root, ".tasks"), repository: null };
+  const store = initializeBoard(location, store => store);
+  const id = "T-0001";
+  const task = { ...createTask(id, { actor: "user", title: "Report" }), status: "in_progress" as const };
+  const at = task.createdAt;
+  const quote = "Publish the report in the shared folder?";
+  const answer = ["Quote 1:", "```", quote, "```", "User comment:", "```", "Yes", "```"].join("\n");
+  const question = {
+    at, action: "coordination", actor: "agent", messageKind: "question",
+    expertMessage: { from: id, to: "owner" }, text: `${quote} The report is ready.`,
+  } as const;
+  task.history.push(...Array.from({ length: 68 }, () => ({ at, action: "comment", actor: "agent" } as const)));
+  task.history.push(
+    question,
+    { at, action: "comment", actor: "agent" },
+    { at, action: "comment", actor: "agent" },
+    { at, action: "chat", actor: "user", text: answer, chat: { model: "fixture", effort: "low" } },
+    { at, action: "update", actor: "user", text: answer, ownerBriefSource: 73 },
+    { at, action: "comment", actor: "agent" },
+    { at, action: "coordination", actor: "manager", messageKind: "decision", text: "Publish it.",
+      expertMessage: { from: "manager", to: id, replyTo: 70 } },
+  );
+  assert.equal(task.history.length, 76);
+  store.create(task);
+  const saved = readTask(new BoardStore(location), id);
+  const open = (history = saved.history) => taskQuestionState({ ...saved, history }).openOwnerQuestionSequences;
+  assert.deepEqual(open(), []);
+  assert.deepEqual(open(saved.history.slice(0, 75)), [70]);
+
+  const update = saved.history[73];
+  const relay = saved.history[75];
+  for (const [index, event] of [
+    [72, { ...saved.history[72], actor: "agent" }],
+    [73, { ...update, ownerBriefSource: 72 }],
+    [73, { ...update, text: "Unrelated brief edit." }],
+    [75, { ...relay, expertMessage: { from: "manager", to: "reviewer", replyTo: 70 } }],
+  ] as const) {
+    const history = [...saved.history];
+    history[index] = event;
+    assert.deepEqual(open(history), [70]);
+  }
+  const ambiguous = [...saved.history];
+  ambiguous[70] = { ...question, text: `${quote} The draft also needs approval.` };
+  assert.deepEqual(open(ambiguous), [71, 70]);
+
+  const beforeRelay = saved.history.slice(0, 75);
+  store.save({ ...saved, history: beforeRelay });
+  const result = sendTeamMessage(store, id, "manager", { to: id, kind: "decision", replyTo: 70, text: "Publish it." });
+  const reloaded = readTask(new BoardStore(location), id);
+  assert.equal(reloaded.history[result.sequence - 1].expertMessage?.ownerAnswerSequence, 73);
+  assert.deepEqual(open(reloaded.history), []);
+});
+
 test("manager inbox keeps read team questions replyable and delivers one linked answer to each sender", t => {
   const root = mkdtempSync(join(tmpdir(), "active-manager-reply-"));
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
@@ -575,7 +676,7 @@ test("manager inbox keeps read team questions replyable and delivers one linked 
   const store = initializeBoard(location, store => store);
   const id = "T-0001";
   const read = () => readTask(new BoardStore(location), id);
-  store.create({ ...createTask(id, { title: "Report" }), status: "in_progress" });
+  store.create({ ...createTask(id, { actor: "user", title: "Report" }), status: "in_progress" });
   const executor = sendTeamMessage(store, id, id, { to: "manager", kind: "question", text: "May I use the fixture?" });
   const reviewer = sendTeamMessage(store, id, "reviewer", { to: "manager", kind: "question", text: "Which result is required?" });
   store.save(sendTaskMessage(read(), { text: "You have access." }, "manager"));
@@ -623,7 +724,7 @@ function providerResult(result: object, mode?: "initial" | "handoff", onActivity
     boardWorklog: () => ({}),
     readBoardSettings: () => ({}),
     locateBoard: () => ({}),
-    boardAgentInstructions: (_role: string, instructions: string) => instructions,
+    boardAgentInstructions,
     manualContext: () => "",
     chatTools: [],
     executorExpertTools: ["team_inbox", "team_message", "expert_stage", "expert_list"].map(name => ({ name })),
@@ -697,6 +798,20 @@ test("clarification instructions reach automatic review, manager handoff and res
     assert.equal(instructions.includes("Verify relevant attachments and available project files before asking"), usesDraftClarification);
     assert.equal(instructions.includes("recommend a specific option and briefly explain what choosing it would change"), usesDraftClarification);
     assert.equal(instructions.includes("If a question depends on a decision still open, wait for that answer before asking it"), usesDraftClarification);
+  }
+});
+
+test("draft review checks expensive requirements before confirming the saved brief", async () => {
+  for (const [mode, answer] of [
+    ["initial", { questions: "" }],
+    ["handoff", { text: "The draft is ready.", awaitingAnswer: false }],
+    [undefined, { text: "The draft is ready.", awaitingAnswer: false, confirmsDraft: true }],
+  ] as const) {
+    const fixture = providerResult({ text: JSON.stringify(answer) }, mode, undefined, true);
+    await fixture.pending;
+    assert.ok(fixture.tools().includes("team_message"));
+    assert.match(fixture.options().instructions, /Apply Ponytail before the first save/);
+    assert.match(fixture.options().instructions, /disproportionate mandatory check.*team_message/);
   }
 });
 
@@ -829,7 +944,7 @@ test("a saved agent reply keeps its dialogue audience independent of the text", 
   const store = initializeBoard({ root, directory: join(root, ".tasks"), repository: null }, store => store);
   const model = "fixture";
   const effort = "low";
-  let task = store.create(createTask("T-0001", { title: "Dialogue audience" }));
+  let task = store.create(createTask("T-0001", { actor: "user", title: "Dialogue audience" }));
   for (const [dialogueAudience, text] of [
     ["manager", "Уточните у менеджера, сколько мест предусмотрено для сенсоров."],
     ["owner", "Итог: см. https://example.invalid/spec?size=1"],
@@ -868,7 +983,7 @@ test("saving an ordinary reply keeps its owner question visible", t => {
   const root = mkdtempSync(join(tmpdir(), "task-chat-owner-question-"));
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
   const store = initializeBoard({ root, directory: join(root, ".tasks"), repository: null }, store => store);
-  let task = store.create(createTask("T-0001", { title: "Sensor slot" }));
+  let task = store.create(createTask("T-0001", { actor: "user", title: "Sensor slot" }));
   const model = "fixture";
   const effort = "low";
   task = addChatMessage(store, task, { text: "Review the sensor placement.", model, effort });
@@ -899,7 +1014,7 @@ test("a dependency handoff that requires an owner choice saves a visible owner q
   const store = initializeBoard({ root, directory: join(root, ".tasks"), repository: null }, store => store);
   const id = "T-0001";
   const read = () => readTask(store, id);
-  store.create(createTask(id, { title: "Dependency choice" }));
+  store.create(createTask(id, { actor: "user", title: "Dependency choice" }));
   const request = sendTeamMessage(store, id, id, {
     to: "manager", kind: "question", text: "Can the chosen dependency be linked?",
   });
@@ -929,7 +1044,7 @@ test("agent reply timestamps reject malformed input before saving and accept a c
   const location = { root, directory: join(root, ".tasks"), repository: null };
   const store = initializeBoard(location, store => store);
   const settings = { model: "fixture", effort: "low" };
-  let task = store.create(createTask("T-0001", { title: "Timestamp" }));
+  let task = store.create(createTask("T-0001", { actor: "user", title: "Timestamp" }));
   task = addChatMessage(store, task, { ...settings, text: "Answer" });
   const pending = { ...settings, actor: "agent", text: "Received.", replyTo: task.history.length - 1 };
   const at = "2026-11-19T12:34:56.789Z";
@@ -965,8 +1080,8 @@ test("question state persists with replies, survives reads and partial answers, 
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
   const location = { root, directory: join(root, ".tasks"), repository: null };
   const store = initializeBoard(location, store => store);
-  let task = store.create(createTask("T-0001", { title: "Question" }));
-  const neighbor = store.create(createTask("T-0002", { title: "Old question", questions: ["An old question?"] }));
+  let task = store.create(createTask("T-0001", { actor: "user", title: "Question" }));
+  const neighbor = store.create(createTask("T-0002", { actor: "user", title: "Old question", questions: ["An old question?"] }));
   task = store.save({ ...task, draftDiscussion: { phase: "running" } });
   const settings = { model: "fixture", effort: "low" };
   task = addChatMessage(store, task, { ...settings, actor: "agent", text: "Format? Destination?",
@@ -992,7 +1107,7 @@ test("state validation and stale reply protection preserve the last saved state"
   const root = mkdtempSync(join(tmpdir(), "task-question-validation-"));
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
   const store = initializeBoard({ root, directory: join(root, ".tasks"), repository: null }, store => store);
-  let task = store.create({ ...createTask("T-0001", { title: "Question" }), awaitingAnswer: true });
+  let task = store.create({ ...createTask("T-0001", { actor: "user", title: "Question" }), awaitingAnswer: true });
   const settings = { model: "fixture", effort: "low" };
   task = addChatMessage(store, task, { ...settings, text: "Answer" });
   for (const value of ["false", 0, null, {}]) {
@@ -1016,7 +1131,7 @@ test("an active draft reply can finish once while newer messages wait for limits
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
   const settings = { model: "test", effort: "low" };
   const store = initializeBoard({ root, directory: join(root, ".tasks"), repository: null }, store => store);
-  let task = store.create(createTask("T-0001", { title: "Discussion" }));
+  let task = store.create(createTask("T-0001", { actor: "user", title: "Discussion" }));
   task = addChatMessage(store, task, { ...settings, text: "First" });
   const active = task.history.length - 1;
   const revision = task.revision;
@@ -1063,7 +1178,7 @@ test("saving an owner reply queues later unsteered messages without accepting a 
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
   const settings = { model: "test", effort: "low" };
   const store = initializeBoard({ root, directory: join(root, ".tasks"), repository: null }, store => store);
-  let task = store.create(createTask("T-0001", { title: "Discussion" }));
+  let task = store.create(createTask("T-0001", { actor: "user", title: "Discussion" }));
   task = addChatMessage(store, task, { ...settings, text: "First" });
   const active = task.history.length - 1;
   const revision = task.revision;

@@ -12,6 +12,10 @@ export function confirmFixtureDraft(project: string, id: string): void {
 const lead = { lead: "qa-engineer", reason: "One specialist covers the fixture.", skills: [], stages: [] };
 
 export function plannedDraft<T extends object>(fields: T) {
+  return { actor: "user", ...plannedFields(fields) };
+}
+
+export function plannedFields<T extends object>(fields: T) {
   return {
     description: "Exercise the task workflow.",
     criteria: ["The fixture completes."],

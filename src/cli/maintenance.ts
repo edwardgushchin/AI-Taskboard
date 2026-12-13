@@ -12,6 +12,7 @@ import { cleanupRetryDeferred, maintenanceFailure, maintenanceSuccess } from "./
 import { cleanTaskWorktree, findTaskWorktree, hasPending, isolateTaskWorktree, taskResourcesInUse, usableWorktree } from "./worktree.ts";
 import { git, worktrees } from "./git.ts";
 import { TaskboardError } from "./model.ts";
+import { cleanSubmissionIndexes } from "./submission-index.ts";
 
 export function removeLegacyAttachments(store: BoardStore) {
   const root = store.location.root;
@@ -35,17 +36,19 @@ export function maintainBoard(location: BoardLocation): string[] {
     ["for-each-ref", "--format=%(refname)", "refs/heads/ai-taskboard/"]).trim().split("\n") : []);
   let known = new Set<string>();
   let artifacts: string[] = [];
-  const ids = onBoard(location, store => {
+  const { store, ids } = onBoard(location, store => {
     try { removeLegacyAttachments(store); }
     catch (error) { maintenanceFailure(store, "attachments", error); }
     known = new Set([...Object.keys(store.index.tasks), ...Object.keys(store.index.archive)]);
     try { artifacts = taskArtifactFolders(store).filter(id => known.has(id)); }
     catch { /* Unsafe or temporarily inaccessible artifact root. */ }
-    return [...known].filter(id => {
+    const ids = [...known].filter(id => {
       const task = readTask(store, id);
       return task.git && (branches.has(task.git.branch) || Boolean(task.git.worktree && exists(task.git.worktree)) || exists(store.pendingPath(id) + ".saved"));
     });
+    return { store, ids };
   });
+  cleanSubmissionIndexes(store);
   const cleaned: string[] = [];
   for (const id of ids) {
     try {

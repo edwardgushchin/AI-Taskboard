@@ -1,7 +1,7 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rm, statfs, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rm, statfs, unlink } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, parse, resolve } from "node:path";
@@ -136,9 +136,17 @@ async function readLaunchReceipt(path: string) {
 }
 
 type RetentionReason = "owner-missing" | "owner-unverified" | "identity-mismatch" | "unsupported-name";
-type Recovery = "removed" | "retry" | "absent" | RetentionReason | { token: string };
 
-async function removeDrained(path: string, gone?: Set<string>, reportFailure = true): Promise<Recovery> {
+async function matchesDirectory(path: string, directory: import("node:fs").BigIntStats,
+  owner: Pick<Owner, "birth" | "fileId" | "volumeId">) {
+  return directory.isDirectory() && directory.ino !== 0n && directory.birthtimeNs.toString() === owner.birth &&
+    directory.ino.toString() === owner.fileId && directory.dev.toString() === owner.volumeId &&
+    await realpath(path) === path;
+}
+
+type Recovery = "drained" | "removed" | "retry" | "absent" | RetentionReason | { token: string };
+
+async function removeDrained(path: string, gone?: Set<string>, reportFailure = true, inspectOnly = false): Promise<Recovery> {
   try {
     const launch = await readLaunchReceipt(path);
     if (!launch) return "owner-unverified";
@@ -147,11 +155,10 @@ async function removeDrained(path: string, gone?: Set<string>, reportFailure = t
       if (errorCode(error) !== "ENOENT") throw error;
     });
     if (directory) {
-      if (!directory.isDirectory() || directory.ino === 0n || directory.birthtimeNs.toString() !== owner.birth ||
-          directory.ino.toString() !== owner.fileId || directory.dev.toString() !== owner.volumeId ||
-          await realpath(path) !== path) return "identity-mismatch";
+      if (!await matchesDirectory(path, directory, owner)) return "identity-mismatch";
     }
     if (receipt.phase === "A" && !gone?.has(owner.token)) return { token: owner.token };
+    if (inspectOnly) return "drained";
     if (directory) {
       // Node retries at each level of the tree. Retry the directory on the next sweep instead.
       await removeTree(path, { recursive: true, force: true });
@@ -189,6 +196,9 @@ try { $source = $reader.ReadToEnd() } finally { $reader.Dispose() }
 exit $LASTEXITCODE
 `;
       return Buffer.from(bootstrap, "utf16le").toString("base64");
+    }).catch(error => {
+      encodedLauncher = undefined;
+      throw error;
     });
   return encodedLauncher;
 }
@@ -272,7 +282,7 @@ async function recoverExecutorTempPaths(candidates: string[], reportFailure = tr
     if (result === "removed") removed.push(path);
     else if (result === "retry") retry.push(path);
     else if (typeof result === "object") pending.set(path, result.token);
-    else if (result !== "absent") retained[path] = result;
+    else if (result !== "absent" && result !== "drained") retained[path] = result;
   }
   if (pending.size) {
     const result = await goneJobs([...pending.values()], reportFailure);
@@ -290,7 +300,7 @@ async function recoverExecutorTempPaths(candidates: string[], reportFailure = tr
       else if (typeof result === "object") {
         waiting.push(path);
         waitingReasons[path] = "job-unverified";
-      } else if (result !== "absent") retained[path] = result;
+      } else if (result !== "absent" && result !== "drained") retained[path] = result;
     }
   }
   return { retained, removed, retry, waiting, waitingReasons, pending: pending.size, ...(jobQueryError && { jobQueryError }) };
@@ -301,6 +311,104 @@ export async function recoverExecutorTemps(roots = executorTempRoots()) {
   const { retained, waiting, waitingReasons, ...result } = await recoverExecutorTempPaths(discovered.candidates);
   const reasons = { ...discovered.retained, ...retained, ...waitingReasons };
   return { ...result, inventory: Object.keys(reasons), reasons };
+}
+
+const proofRequired = "An independent launch log or manifest must link the exact path and current file ID, volume and creation time to a completed attempt and its Job Object token.";
+
+type Completion = Pick<Owner, "birth" | "fileId" | "volumeId" | "token"> & {
+  path: string;
+  status: "completed";
+};
+
+async function treeBytes(path: string): Promise<number> {
+  const stat = await lstat(path);
+  if (!stat.isDirectory()) return stat.isFile() ? stat.size : 0;
+  let bytes = 0;
+  for (const name of await readdir(path)) {
+    bytes += await treeBytes(join(path, name));
+  }
+  return bytes;
+}
+
+type InspectionOptions = {
+  readManifest?: (path: string) => Promise<Completion | undefined>;
+  apply?: boolean;
+};
+
+async function inspectLegacy(path: string, bytes: number | null, options: InspectionOptions) {
+  let previous: Completion | undefined;
+  while (true) {
+    const source = await options.readManifest?.(path);
+    const record = source && { ...source };
+    if (!record || record.status !== "completed" || record.path !== path ||
+        typeof record.token !== "string" ||
+        !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(record.token)) {
+      return "owner-missing";
+    }
+    if (previous && (previous.token !== record.token || previous.birth !== record.birth ||
+        previous.volumeId !== record.volumeId || previous.fileId !== record.fileId)) {
+      return "manifest-changed";
+    }
+    const jobs = await goneJobs([record.token], false);
+    if (!jobs.gone.has(record.token)) {
+      return jobs.present.has(record.token) ? "job-present" : "job-unverified";
+    }
+    const ownerExists = await lstat(path + ".owner").then(() => true, error => errorCode(error) !== "ENOENT");
+    if (ownerExists) {
+      return "owner-unverified";
+    }
+    if (!await matchesDirectory(path, await lstat(path, { bigint: true }), record)) {
+      return "identity-mismatch";
+    }
+    if (bytes === null) {
+      return "size-unavailable";
+    }
+    if (options.apply !== true) {
+      return "eligible";
+    }
+    if (previous) {
+      await removeTree(path, { recursive: true });
+      return "removed";
+    }
+    previous = record;
+  }
+}
+
+// The caller supplies a trusted, independent launch history. Never infer proof from the scan.
+export async function inspectExecutorTemps(roots = executorTempRoots(), options: InspectionOptions = {}) {
+  const { candidates, retained } = await discoverExecutorTemps(roots);
+  const entries: Record<string, { bytes: number | null; reason: string; condition?: string }> = {};
+  let freedBytes = 0;
+  for (const path of [...candidates, ...Object.keys(retained)]) {
+    const entry = {
+      bytes: await treeBytes(path).catch(() => null),
+      reason: String(retained[path] ?? "owner-unverified"),
+      condition: retained[path] ? proofRequired : undefined,
+    };
+    entries[path] = entry;
+    try {
+      if (!retained[path]) {
+        const result = await removeDrained(path, undefined, false, true);
+        if (typeof result === "object") {
+          const jobs = await goneJobs([result.token], false);
+          entry.reason = jobs.present.has(result.token) ? "job-present" :
+            jobs.gone.has(result.token) ? "drained" : "job-unverified";
+        } else {
+          entry.reason = result;
+          if (result === "owner-missing") entry.condition = proofRequired;
+        }
+        continue;
+      }
+      if (entry.reason !== "owner-missing" || process.platform !== "win32") continue;
+      entry.reason = await inspectLegacy(path, entry.bytes, options);
+      if (entry.reason === "removed") {
+        freedBytes += entry.bytes ?? 0;
+      }
+    } catch (error) {
+      entry.reason = errorCode(error);
+    }
+  }
+  return { entries, freedBytes };
 }
 
 const cleanupRetryDelay = 35_000;
@@ -315,7 +423,27 @@ async function cleanupExecutorTemp(path: string, retryDelay = cleanupRetryDelay,
   }
 }
 
-export async function recoverExecutorTempsOnStartup(report: string, roots = executorTempRoots()) {
+let startupRegistration: Promise<string[]> | undefined;
+
+export async function recoverExecutorTempsOnStartup(report: string, currentRoots = executorTempRoots()) {
+  const storage = import("../cli/storage.ts");
+  const registration = startupRegistration = (async () => {
+    let saved: { roots?: unknown } | undefined;
+    try { saved = JSON.parse(await readFile(report, "utf8")); }
+    catch (error) { if (errorCode(error) !== "ENOENT") warn("inventory read failed", report, error); }
+    const previous = Array.isArray(saved?.roots)
+      ? saved.roots.filter((root): root is string => typeof root === "string" && isAbsolute(root)) : [];
+    const roots = [...new Set([...currentRoots, ...previous])];
+    try {
+      if (roots.length !== previous.length || roots.some((root, index) => root !== previous[index])) {
+        await mkdir(dirname(report), { recursive: true });
+        (await storage).writeJson(report, { ...saved, roots });
+      }
+    } catch (error) { warn("inventory roots could not be saved", report, error); }
+    return roots;
+  })();
+  const roots = await registration;
+  const { writeJson } = await storage;
   const { retained, candidates } = await discoverExecutorTemps(roots);
   const removed: string[] = [];
   let jobQueryError: string | undefined;
@@ -327,9 +455,9 @@ export async function recoverExecutorTempsOnStartup(report: string, roots = exec
     try {
       await mkdir(dirname(report), { recursive: true });
       const reasons = { ...retained, ...result.waitingReasons };
-      await writeFile(report, JSON.stringify({ time: new Date().toISOString(),
+      writeJson(report, { time: new Date().toISOString(), roots,
         inventory: Object.keys(reasons), reasons, removed, retry: result.retry,
-        pending: result.pending, jobQueryError }, null, 2) + "\n");
+        pending: result.pending, jobQueryError });
     } catch (error) {
       warn("inventory report failed", report, error);
     }
@@ -347,6 +475,8 @@ function windowsArgument(value: string) {
 }
 
 export async function createExecutorTemp(root = tmpdir()) {
+  // Record the current root before any new run can leave files there.
+  await startupRegistration;
   const directory = await realpath(root);
   const path = await mkdtemp(join(directory, prefix)).catch(error => { throw executorSpaceError(error, directory); });
   const token = randomUUID();
@@ -399,7 +529,7 @@ export async function createExecutorTemp(root = tmpdir()) {
         started = child.pid !== undefined;
         return child;
       },
-      async stop(child: ChildProcessWithoutNullStreams, exited: Promise<void>) {
+      async stop(child: ChildProcess, exited: Promise<void>) {
         if (child.exitCode !== null || child.signalCode !== null || !child.pid) return;
         try {
           const handle = await open(path + ".stop", "r+");
@@ -431,6 +561,9 @@ export async function createExecutorTemp(root = tmpdir()) {
             });
           }
         }
+      },
+      async [Symbol.asyncDispose]() {
+        await this.cleanup();
       },
     };
   } catch (error) {

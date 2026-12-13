@@ -206,10 +206,14 @@ app.whenReady().then(async () => {
           byId('task-side').querySelector('[aria-controls="task-chat-work"]').click();
           const work = byId('task-chat-work');
           while (work.hidden || !work.textContent.includes(${JSON.stringify(marker)})) {
-            if (performance.now() - start > 10000) throw Error('Reviewer command did not reach the work feed.');
+            if (performance.now() - start > 10000) {
+              throw Error('Reviewer command did not reach the work feed.');
+            }
             await new Promise(requestAnimationFrame);
           }
-          if (!work.getBoundingClientRect().height) throw Error('Work feed has no layout.');
+          if (!work.getBoundingClientRect().height) {
+            throw Error('Work feed has no layout.');
+          }
           return performance.now() - start;
         })()`);
         const after = process.memoryUsage();
@@ -1022,7 +1026,7 @@ app.whenReady().then(async () => {
         const input = JSON.parse(readFileSync(0, "utf8"));
         if (action === "seed") {
           const store = initializeBoard({ root: project, directory: join(project, ".tasks"), repository: null }, store => store);
-          const task = createTask("T-0003", { title: "batch-cancel-2" });
+          const task = createTask("T-0003", { actor: "user", title: "batch-cancel-2" });
           store.create({ ...task, status: "blocked", updatedAt: input.at, history: [...task.history, {
             action: "block", actor: "manager", from: "in_progress", to: "blocked", at: input.at, text: input.reason,
           }] });

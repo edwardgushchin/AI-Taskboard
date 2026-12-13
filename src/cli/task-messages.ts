@@ -84,6 +84,58 @@ export function taskQuestionAudience(task: Task) {
   return taskQuestionState(task).questionAudience;
 }
 
+function ownerTeamQuestion(event: TaskEvent | undefined) {
+  const mail = event?.expertMessage;
+  return event?.action === "coordination" && event.messageKind === "question" &&
+    mail?.to === "owner" && mail.from !== "owner";
+}
+
+export function ownerRelayQuestion(history: TaskEvent[], replyTo: number | undefined, recipient: string) {
+  if (replyTo === undefined || recipient === "manager") return;
+  const question = history[replyTo - 1];
+  if (ownerTeamQuestion(question) && question?.expertMessage?.from === recipient) return replyTo;
+}
+
+export function matchesOwnerAnswer(history: TaskEvent[], question: number, source: number, delivery: number) {
+  if (!Number.isSafeInteger(source) || source <= question || source >= delivery) return false;
+  const answer = history[source - 1];
+  if (answer?.action !== "chat" || answer.actor !== "user" || !answer.chat || !answer.text) return false;
+
+  // The dialogue stores selected text and its optional comment in separate fenced blocks.
+  const text = answer.text.replaceAll("\r\n", "\n");
+  const blocks = /^Quote [1-9]\d*:\n(`{3,})\n([\s\S]*?)\n\1$(?:\nUser comment:\n(`{3,})\n([\s\S]*?)\n\3$)?/gm;
+  const quotes = Array.from(text.matchAll(blocks));
+  if (!quotes.length) return false;
+  const hasReply = Boolean(text.slice(0, quotes[0].index).trim());
+
+  let matched: number | undefined;
+  for (let index = 0; index < source - 1; index++) {
+    const event = history[index];
+    if (!ownerTeamQuestion(event) || !event.text) continue;
+    const questionText = event.text.replaceAll("\r\n", "\n");
+    if (!quotes.some(([, , quote]) => quote.trim() && questionText.includes(quote))) continue;
+    if (matched !== undefined) return false;
+    if (!hasReply && !quotes.some(([, , quote, , comment]) =>
+      quote.trim() && comment?.trim() && questionText.includes(quote))) return false;
+    matched = index + 1;
+  }
+  return matched === question;
+}
+
+export function acceptedOwnerAnswer(history: TaskEvent[], question: number, delivery: number) {
+  let accepted: number | undefined;
+  for (let index = question; index < delivery - 1; index++) {
+    const event = history[index];
+    const source = event.ownerBriefSource;
+    if (event.action !== "update" || event.actor !== "user" || source === undefined || source > index ||
+        source === accepted || event.text !== history[source - 1]?.text ||
+        !matchesOwnerAnswer(history, question, source, delivery)) continue;
+    if (accepted !== undefined) return;
+    accepted = source;
+  }
+  return accepted;
+}
+
 export function taskQuestionState(task: Task): {
   questionAudience?: "owner" | "manager";
   openOwnerQuestionSequences: number[];
@@ -114,6 +166,14 @@ export function taskQuestionState(task: Task): {
       if (question?.from === mail.to && question.to === mail.from &&
           (mail.from !== "manager" || !deferredDependencyReply(task, mail.replyTo, event))) {
         answered.add(mail.replyTo);
+      } else if (mail.from === "manager" && event.actor === "manager" && !answered.has(mail.replyTo)) {
+        const relayQuestion = ownerRelayQuestion(task.history, mail.replyTo, mail.to);
+        if (relayQuestion === undefined) continue;
+        const source = mail.ownerAnswerSequence;
+        const confirmed = source === undefined
+          ? event.messageKind === "decision" && acceptedOwnerAnswer(task.history, relayQuestion, index + 1) !== undefined
+          : matchesOwnerAnswer(task.history, relayQuestion, source, index + 1);
+        if (confirmed) answered.add(relayQuestion);
       }
     }
   }

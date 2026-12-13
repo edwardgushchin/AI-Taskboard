@@ -5,11 +5,12 @@ import {
   renameSync, rmSync, statSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { copyFile } from "node:fs/promises";
+import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { discoverRepository, excludeBoard, git } from "./git.ts";
 import type { Repository } from "./git.ts";
-import { boardAgentRoles, codexThreadPattern, defaultBoardAgents, defaultCodexDailyResetTime, githubRepositoryPattern, hexTagColor, legacyTagColors, reasoningEffortPattern, registerTags, reviewModes, scheduleTimePattern, tagKey, TaskboardError, taskIdPattern, taskStates, validAgentLimitOverrides, validDueDate, validScheduleDate } from "./model.ts";
+import { boardAgentRoles, codexThreadPattern, defaultBoardAgents, defaultCodexDailyResetTime, defaultKimiBoardAgents, githubRepositoryPattern, hexTagColor, isAgentProvider, legacyTagColors, reasoningEffortPattern, registerTags, reviewModes, scheduleTimePattern, tagKey, TaskboardError, taskIdPattern, taskStates, validAgentLimitOverrides, validDueDate, validScheduleDate } from "./model.ts";
 import type { BoardIndex, Task } from "./model.ts";
 import { parseMeasurementOrder, parseUsageReport, taskUsageByModel, tokenFields, totalTokenUsage } from "./token-usage.ts";
 import type { ModelTokenUsage } from "./token-usage.ts";
@@ -179,7 +180,7 @@ export function locateBoard(path: string, initializing = false, initializeGit = 
   return { root, directory: join(root, ".tasks"), repository };
 }
 
-function acquireSqliteLock(lockPath: string, timeoutMs: 0 | 15_000) {
+function acquireSqliteLock(lockPath: string, timeoutMs: number) {
   requireRegular(lockPath);
   const lock = new DatabaseSync(lockPath);
   let closed = false;
@@ -190,6 +191,8 @@ function acquireSqliteLock(lockPath: string, timeoutMs: 0 | 15_000) {
     lock.exec("PRAGMA busy_timeout=" + timeoutMs);
     const waiting = performance.now();
     try {
+      // This database holds only the interprocess lock. A disk journal would notify directory watchers on every read.
+      lock.exec("PRAGMA journal_mode=MEMORY");
       lock.exec("BEGIN IMMEDIATE");
     } catch (error) {
       const code = (error as { errcode?: number }).errcode;
@@ -205,7 +208,7 @@ function acquireSqliteLock(lockPath: string, timeoutMs: 0 | 15_000) {
   }
 }
 
-function withSqliteLock<T>(lockPath: string, timeoutMs: 0 | 15_000, callback: (lockWaitMs: number, release: () => void) => T): T {
+function withSqliteLock<T>(lockPath: string, timeoutMs: number, callback: (lockWaitMs: number, release: () => void) => T): T {
   const { waitMs, release } = acquireSqliteLock(lockPath, timeoutMs);
   let releaseAfterCallback = false;
   try {
@@ -221,7 +224,7 @@ function withSqliteLock<T>(lockPath: string, timeoutMs: 0 | 15_000, callback: (l
   }
 }
 
-export function withLock<T>(directoryPath: string, callback: (lockWaitMs: number) => T, timeoutMs: 0 | 15_000 = 15_000): T {
+export function withLock<T>(directoryPath: string, callback: (lockWaitMs: number) => T, timeoutMs = 15_000): T {
   return withSqliteLock(join(directoryPath, ".lock.sqlite"), timeoutMs, callback);
 }
 
@@ -284,7 +287,7 @@ function isTagList(value: unknown): value is string[] {
 }
 
 function validRoleSettings(value: unknown): boolean {
-  return value == null || (isRecord(value) && (value.provider === undefined || value.provider === "codex") &&
+  return value == null || (isRecord(value) && (value.provider === undefined || isAgentProvider(value.provider)) &&
     typeof value.model === "string" && Boolean(value.model.trim()) &&
     typeof value.effort === "string" && reasoningEffortPattern.test(value.effort));
 }
@@ -340,6 +343,7 @@ function readIndex(path: string): BoardIndex {
         !["archive/" + id + ".json.gz", "archive/" + id + ".zip"].includes(String(entry.path)) ||
         typeof entry.title !== "string" || !["done", "cancelled"].includes(String(entry.status)) ||
         typeof entry.closedAt !== "string" || typeof entry.archivedAt !== "string" ||
+        (entry.usageVersion !== undefined && (!Number.isSafeInteger(entry.usageVersion) || Number(entry.usageVersion) < 1)) ||
         (entry.updatedAt !== undefined && typeof entry.updatedAt !== "string") ||
         (entry.tags !== undefined && !isTagList(entry.tags))) {
       throw new TaskboardError("CORRUPT_STORAGE", "Invalid archive link in the board index.", { id });
@@ -407,16 +411,21 @@ export function validateCard(value: unknown, id: string): Task {
         value.toolGrants.some(entry => !isRecord(entry) || typeof entry.server !== "string" || !entry.server.trim() ||
           typeof entry.tool !== "string" || !entry.tool.trim() || entry.server === "ai_taskboard" ||
           [entry.server, entry.tool].some(name => name.length > 256 || /[\x00-\x1f\x7f]/.test(name))))) ||
+      (value.agents !== undefined && (!isRecord(value.agents) || Object.entries(value.agents)
+        .some(([role, settings]) => !boardAgentRoles.some(candidate => candidate === role) || !validRoleSettings(settings)))) ||
       (value.execution !== undefined && (!isRecord(value.execution) ||
         typeof value.execution.model !== "string" || !value.execution.model.trim() ||
         (value.execution.effort !== undefined &&
-          (typeof value.execution.effort !== "string" || !reasoningEffortPattern.test(value.execution.effort))))) ||
+          (typeof value.execution.effort !== "string" || !reasoningEffortPattern.test(value.execution.effort))) ||
+        (value.execution.provider !== undefined && !isAgentProvider(value.execution.provider)))) ||
       (value.awaitingAnswer !== undefined && typeof value.awaitingAnswer !== "boolean") ||
       (value.awaitingOwnerAnswer !== undefined && typeof value.awaitingOwnerAnswer !== "boolean") ||
       (value.teamMailNotifiedThrough !== undefined && (!isRecord(value.teamMailNotifiedThrough) ||
         Object.entries(value.teamMailNotifiedThrough).some(([role, sequence]) =>
           !["agent", "reviewer"].includes(role) || !Number.isSafeInteger(sequence) || Number(sequence) < 1))) ||
       (value.draftConfirmed !== undefined && typeof value.draftConfirmed !== "boolean") ||
+      (value.draftBriefRevision !== undefined &&
+        (!Number.isSafeInteger(value.draftBriefRevision) || Number(value.draftBriefRevision) < 1)) ||
       !["criteria", "questions", "subtasks"].every(key => Array.isArray(value[key])) || !isTagList(value.tags) ||
       !Array.isArray(value.attachments) || value.attachments.some(entry => !isRecord(entry) ||
         typeof entry.name !== "string" || typeof entry.file !== "string" ||
@@ -503,6 +512,66 @@ function missingTaskFile(id: string) {
   return new TaskboardError("CORRUPT_STORAGE", "The index points to a missing task file.", { id });
 }
 
+export const draftReplayUnavailable = "The original draft review request is unavailable.";
+
+function draftReplaySnapshot(location: BoardLocation, id: string, clientId: string) {
+  if (!taskIdPattern.test(id)) throw new TaskboardError("INVALID_INPUT", "Invalid draft discussion card.");
+  const root = join(location.directory, "draft-discussion-inputs");
+  const path = join(root, id);
+  try {
+    directory(root);
+    directory(path);
+    const saved = readJson(join(path, "request.json")) as {
+      clientId: string; prompt: string; files: { source: string; file: string }[]; images: string[];
+    } | null;
+    if (saved?.clientId !== clientId || typeof saved.prompt !== "string" || !Array.isArray(saved.files) ||
+        !Array.isArray(saved.images) || saved.files.some((file, index) =>
+          file?.file !== "attachment-" + index || typeof file.source !== "string" ||
+          !requireRegular(join(path, file.file)))) return;
+    return { path, saved };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "INVALID_STORAGE_PATH" || code === "CORRUPT_STORAGE") return;
+    throw error;
+  }
+}
+
+export function draftReplayInputUnavailable(location: BoardLocation, id: string, clientId: string): boolean {
+  try {
+    return draftReplaySnapshot(location, id, clientId) === undefined;
+  } catch {
+    // A transient read failure is not evidence that the saved input was lost.
+    return false;
+  }
+}
+
+export async function readDraftReplayInput(location: BoardLocation, id: string, clientId: string, scratch: () => Promise<string>) {
+  const snapshot = draftReplaySnapshot(location, id, clientId);
+  if (!snapshot) throw new TaskboardError("DRAFT_REPLAY_UNAVAILABLE", draftReplayUnavailable);
+  const { path, saved } = snapshot;
+  if (!saved.files.length && !saved.images.length) return { prompt: saved.prompt, images: [] as string[] };
+  const destination = await scratch();
+  const files = new Map<string, string>();
+  for (const [i, { source, file }] of saved.files.entries()) {
+    const copy = join(path, "attachment-" + i);
+    if (file !== "attachment-" + i || !requireRegular(copy)) throw new Error("Invalid saved draft attachment.");
+    const ext = extname(source);
+    const restored = join(destination, file + (/^\.[a-z0-9]{1,10}$/i.test(ext) ? ext : ""));
+    await copyFile(copy, restored);
+    files.set(source, restored);
+  }
+  const attachmentPath = (source: string) => {
+    const copy = files.get(source);
+    if (!copy) throw new Error("Missing saved draft attachment.");
+    return copy;
+  };
+  const prompt = JSON.parse(saved.prompt);
+  for (const attachment of prompt.attachments ?? []) {
+    if (attachment.path) attachment.path = attachmentPath(attachment.path);
+  }
+  return { prompt: JSON.stringify(prompt), images: saved.images.map(attachmentPath) };
+}
+
 export class BoardStore {
   location: BoardLocation;
   index: BoardIndex;
@@ -572,6 +641,11 @@ export class BoardStore {
     return join(this.subdirectory("tasks"), id + ".json");
   }
 
+  archivedUsagePath(id: string, version: number): string {
+    if (!taskIdPattern.test(id)) throw new TaskboardError("TASK_NOT_FOUND", "Invalid task ID.");
+    return join(this.subdirectory("archive"), id + ".usage-" + (version % 2) + ".json");
+  }
+
   private readCardFile(id: string, path = this.cardPath(id)): Task {
     return validateCard(readJson(path), id);
   }
@@ -602,7 +676,7 @@ export class BoardStore {
   save(task: Task): Task {
     writeJson(join(this.subdirectory("tasks"), task.id + ".json"), task);
     const discussion = task.draftDiscussion;
-    const retainsInput = (discussion?.phase === "running" || discussion?.phase === "recovering") &&
+    const retainsInput = discussion?.replayInput || (discussion?.phase === "running" || discussion?.phase === "recovering") &&
       discussion.request?.inputSnapshot;
     const inputs = join(this.location.directory, "draft-discussion-inputs");
     if (!retainsInput) {
@@ -710,8 +784,10 @@ export class BoardStore {
   }
 }
 
-export function initializeBoard<T>(location: BoardLocation, snapshot: (store: BoardStore) => T, boardType: unknown = "agent"): T {
+export function initializeBoard<T>(location: BoardLocation, snapshot: (store: BoardStore) => T, boardType: unknown = "agent",
+  provider: unknown = "codex"): T {
   if (boardType !== "agent" && boardType !== "manual") throw new TaskboardError("INVALID_INPUT", "Unknown board type.");
+  if (!isAgentProvider(provider)) throw new TaskboardError("INVALID_INPUT", "Unknown agent provider.");
   directory(location.directory, true);
   return withLock(location.directory, () => {
     const path = join(location.directory, "board.json");
@@ -720,7 +796,7 @@ export function initializeBoard<T>(location: BoardLocation, snapshot: (store: Bo
       for (const name of ["tasks", "attachments", "archive", "pending"]) {
         directory(join(location.directory, name), true);
       }
-      const agent = { provider: "codex", model: "gpt-6.2-sol", effort: "medium" } satisfies BoardIndex["settings"]["executor"];
+      const agent = provider === "kimi" ? defaultKimiBoardAgents.executor : defaultBoardAgents.executor;
       const board: BoardIndex = {
         version: 1, nextId: 1,
         settings: {
@@ -730,7 +806,7 @@ export function initializeBoard<T>(location: BoardLocation, snapshot: (store: Bo
           reviewMode: "reviewer",
           ...(boardType === "manual"
             ? { ...defaultBoardAgents, manualColumns: defaultColumns(), autoMode: false }
-            : { manager: agent, executor: agent, reviewer: agent, taskLimits: { executor: 2, reviewer: 1 } }),
+            : { manager: agent, executor: agent, reviewer: agent, taskLimits: { executor: 1, reviewer: 1 } }),
         },
         tags: [], tasks: {}, archive: {},
       };
@@ -758,7 +834,7 @@ export function readBoardSettings(location: BoardLocation): BoardIndex["settings
   return new BoardStore(location).index.settings;
 }
 
-export function onBoard<T>(location: BoardLocation, callback: (store: BoardStore, lockWaitMs: number) => T, timeoutMs: 0 | 15_000 = 15_000): T {
+export function onBoard<T>(location: BoardLocation, callback: (store: BoardStore, lockWaitMs: number) => T, timeoutMs = 15_000): T {
   requireBoard(location);
   return withLock(location.directory, lockWaitMs => {
     finishTestRecovery(location);

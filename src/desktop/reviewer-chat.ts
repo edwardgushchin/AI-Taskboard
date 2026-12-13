@@ -5,7 +5,8 @@ import { DatabaseSync } from "node:sqlite";
 import { gzipSync, gunzipSync } from "node:zlib";
 import type { RunActivity } from "../cli/model.ts";
 import { directory, exists, readJson } from "../cli/storage.ts";
-import { readLegacyReviewerJson } from "./reviewer-chat-legacy.ts";
+import { maxPackedReviewerEntryBytes, packedReviewerItem, readLegacyReviewerJson } from "./reviewer-chat-legacy.ts";
+export { maxPackedReviewerEntryBytes };
 
 export type ReviewerAttempt = {
   id: string;
@@ -26,7 +27,9 @@ const previewLength = 8_000;
 const omittedOutput = "\n[…]\n";
 
 function previewItem(item: RunActivity, position: number): RunActivity {
-  if (item.type !== "commandExecution" || item.text.length <= previewLength) return item;
+  if (item.type !== "commandExecution" || item.text.length <= previewLength) {
+    return item;
+  }
   return {
     ...item,
     // Copy the short string so V8 slices cannot keep the original output alive.
@@ -115,12 +118,18 @@ function saveAttempt(path: string, { items: _items, ...header }: ReviewerAttempt
 }
 
 function legacyHistory(path: string, full = false): ReviewerAttempt[] {
-  if (!exists(dirname(path))) return [];
+  if (!exists(dirname(path))) {
+    return [];
+  }
   directory(dirname(path));
-  if (!exists(path + ".json")) return [];
+  if (!exists(path + ".json")) {
+    return [];
+  }
   const file = path + ".json";
   const saved = full ? readJson(file) : readLegacyReviewerJson(file, previewLength, omittedOutput);
-  if (!Array.isArray(saved)) throw new Error("Invalid reviewer chat history.");
+  if (!Array.isArray(saved)) {
+    throw new Error("Invalid reviewer chat history.");
+  }
   return saved as ReviewerAttempt[];
 }
 
@@ -145,17 +154,17 @@ function readHistory(project: string, id: string, before?: string, limit?: numbe
     const start = limit === undefined ? 0 : Math.max(0, end - limit);
     // Project old inline entries inside SQLite before they cross into JS.
     const selectItems = journal?.prepare(`
-      SELECT CASE WHEN compact THEN json_set(item, '$.text',
+      SELECT position, CASE WHEN compact THEN json_set(item, '$.text',
         substr(json_extract(item, '$.text'), 1, ${previewLength - 64}) || ?,
         '$.reviewerOutputPosition', position) ELSE item END AS item,
         CASE WHEN compact THEN substr(CAST(json_extract(item, '$.text') AS BLOB), -256) END AS tail
       FROM (
-        SELECT item, position, length(CAST(item AS BLOB)) > ${previewLength}
+        SELECT item, position, CASE WHEN typeof(item) = 'text' THEN octet_length(item) > ${previewLength}
           AND json_extract(item, '$.type') = 'commandExecution'
           AND json_extract(item, '$.reviewerOutputPosition') IS NULL
           AND (length(json_extract(item, '$.text')) > ${previewLength}
             OR (instr(json_extract(item, '$.text'), char(0)) > 0
-              AND length(CAST(json_extract(item, '$.text') AS BLOB)) > ${previewLength})) AS compact
+              AND length(CAST(json_extract(item, '$.text') AS BLOB)) > ${previewLength})) END AS compact
         FROM entries WHERE attempt_id = ?
       ) ORDER BY position
     `);
@@ -170,9 +179,16 @@ function readHistory(project: string, id: string, before?: string, limit?: numbe
           return { ...old, items };
         }
         const items = selectItems?.all(omittedOutput, header.id).map(row => {
+          if (row.item instanceof Uint8Array) {
+            const position = row.position as number;
+            const item = packedReviewerItem(row.item, position, previewLength, omittedOutput);
+            return item.reviewerOutputPosition === undefined ? previewItem(item, position) : item;
+          }
           const item = JSON.parse(row.item as string) as RunActivity;
           // A byte slice includes output after NUL, which SQLite text substr treats as the end.
-          if (row.tail instanceof Uint8Array) item.text += Buffer.from(row.tail).toString().slice(-64);
+          if (row.tail instanceof Uint8Array) {
+            item.text += Buffer.from(row.tail).toString().slice(-64);
+          }
           return item;
         }) ?? [];
         // A persisted start without a finish belongs to an interrupted process.
@@ -195,7 +211,9 @@ export function readReviewerCommandOutput(project: string, id: string, attempt: 
     item = liveOutputs.get(live)?.get(position);
   }
   item ??= legacyHistory(path, true).find(entry => entry.id === attempt)?.items[position];
-  if (item?.type === "commandExecution") return item.text;
+  if (item?.type === "commandExecution") {
+    return item.text;
+  }
   if (exists(path + ".sqlite")) {
     const output = withHistory(path, database => {
       const hasTable = (name: string) =>
@@ -203,16 +221,27 @@ export function readReviewerCommandOutput(project: string, id: string, attempt: 
       if (hasTable("command_outputs")) {
         const row = database.prepare("SELECT content FROM command_outputs WHERE attempt_id = ? AND position = ?")
           .get(attempt, position);
-        if (row) return JSON.parse(gunzipSync(row.content as Uint8Array).toString("utf8")) as string;
+        if (row) {
+          return JSON.parse(gunzipSync(row.content as Uint8Array).toString("utf8")) as string;
+        }
       }
-      if (!hasTable("entries")) return;
+      if (!hasTable("entries")) {
+        return;
+      }
       const row = database.prepare("SELECT item FROM entries WHERE attempt_id = ? AND position = ?").get(attempt, position);
       if (row) {
-        const saved = JSON.parse(row.item as string) as RunActivity;
-        if (saved.type === "commandExecution" && saved.reviewerOutputPosition === undefined) return saved.text;
+        const json = row.item instanceof Uint8Array
+          ? gunzipSync(row.item, { maxOutputLength: maxPackedReviewerEntryBytes }).toString("utf8")
+          : row.item as string;
+        const saved = JSON.parse(json) as RunActivity;
+        if (saved.type === "commandExecution" && saved.reviewerOutputPosition === undefined) {
+          return saved.text;
+        }
       }
     });
-    if (output !== undefined) return output;
+    if (output !== undefined) {
+      return output;
+    }
   }
   throw new Error("Reviewer command output is unavailable.");
 }

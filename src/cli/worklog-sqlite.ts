@@ -168,11 +168,14 @@ class RestoreWorklogMonth extends Error {
 }
 
 type PreparedMonth = { month: string; path: string; version: string };
+export type LegacyWorklogShift = { id: string; legacy: WorklogBlock };
 type WorklogInsertOptions = {
   replay?: boolean;
   supersedes?: readonly string[];
   verifyIntegrity?: boolean;
   allowCheckoutLineEndings?: boolean;
+  legacyShifts?: readonly LegacyWorklogShift[];
+  legacyBoundary?: { id: string; backup: string };
 };
 
 function normalizeWorklogLineEndings(text: string) {
@@ -205,6 +208,10 @@ function insertWorklogBlocks(root: string, incoming: WorklogBlock[], options: Wo
   const { live, archive } = paths(root, month);
   using db = catalog(root);
   const find = db.prepare("SELECT month, digest, exact_digest FROM identities WHERE id = ?");
+  const boundary = options.legacyBoundary;
+  const recoveredBoundary = Boolean(boundary && !find.get(boundary.id) &&
+    db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'recovered_boundaries'").get() &&
+    db.prepare("SELECT 1 FROM recovered_boundaries WHERE backup = ? AND id = ?").get(boundary.backup, boundary.id));
   const blocks = incoming.map(block => {
     if (!options.allowCheckoutLineEndings || !block.id.startsWith("session-") ||
         block.id !== worklogEmptySessionId(block.text) || find.get(block.id)) return block;
@@ -217,11 +224,20 @@ function insertWorklogBlocks(root: string, incoming: WorklogBlock[], options: Wo
     return block;
   });
   const missing: WorklogBlock[] = [];
+  const shifts = new Map<string, LegacyWorklogShift>();
+  for (const shift of options.legacyShifts ?? []) {
+    const { legacy } = shift;
+    const saved = find.get(legacy.id);
+    if (!saved || saved.month !== month) continue;
+    const lf = normalizeWorklogLineEndings(legacy.text);
+    if ([legacy.text, lf, lf.replaceAll("\n", "\r\n")].some(text =>
+      saved.exact_digest === worklogHash(legacy.day + "\0" + text))) shifts.set(legacy.id, shift);
+  }
   const alternateDigests = new Map<string, unknown>();
   let previousMonth = month;
   for (const block of blocks) {
     const previous = find.get(block.id);
-    if (!previous) {
+    if (!previous || shifts.has(block.id)) {
       missing.push(block);
       continue;
     }
@@ -254,7 +270,7 @@ function insertWorklogBlocks(root: string, incoming: WorklogBlock[], options: Wo
     throw new WorklogConflict(blocks.find(block => find.get(block.id))!.id);
   }
   const destination = paths(root, previousMonth);
-  if (!missing.length) {
+  if (!missing.length && !shifts.size) {
     const path = version(destination.live) ? destination.live : destination.archive;
     if (!options.replay) {
       const verify = (image: DatabaseSync) => {
@@ -277,7 +293,7 @@ function insertWorklogBlocks(root: string, incoming: WorklogBlock[], options: Wo
         verify(image);
       }
     }
-    return { path, added: 0 };
+    return { path, added: 0, recoveredBoundary };
   }
   for (const id of options.supersedes ?? []) {
     if (blocks.some(block => block.id === id) || !find.get(id)) {
@@ -303,12 +319,36 @@ function insertWorklogBlocks(root: string, incoming: WorklogBlock[], options: Wo
     CREATE INDEX IF NOT EXISTS journal.blocks_day ON blocks (day, sequence);
     BEGIN IMMEDIATE;
   `);
-  const insert = db.prepare("INSERT INTO journal.blocks (id, day, text) VALUES (?, ?, ?)");
+  const insert = db.prepare("INSERT INTO journal.blocks (sequence, id, day, text) VALUES (?, ?, ?, ?)");
   const register = db.prepare("INSERT INTO identities (id, month, digest, exact_digest) VALUES (?, ?, ?, ?)");
-  const stored = db.prepare("SELECT day, text FROM journal.blocks WHERE id = ?");
+  const stored = db.prepare("SELECT sequence, day, text FROM journal.blocks WHERE id = ?");
+  const sequences = new Map<string, number | bigint>();
+  if (shifts.size) {
+    const remove = db.prepare("DELETE FROM journal.blocks WHERE id = ?");
+    const unregister = db.prepare("DELETE FROM identities WHERE id = ?");
+    stored.setReadBigInts(true);
+    for (const { id, legacy } of shifts.values()) {
+      const old = stored.get(legacy.id);
+      if (!old || old.day !== legacy.day || typeof old.text !== "string" || typeof old.sequence !== "bigint" ||
+          !sameWorklogMigrationText(old.text, legacy.text) ||
+          find.get(legacy.id)?.exact_digest !== worklogHash(legacy.day + "\0" + old.text)) {
+        throw new WorklogVerificationError(legacy.id);
+      }
+      sequences.set(id, old.sequence);
+      remove.run(legacy.id);
+      unregister.run(legacy.id);
+    }
+    // Insert into the original positions before allocating any new sequences.
+    missing.sort((left, right) => Number(sequences.has(right.id)) - Number(sequences.has(left.id)));
+  }
   for (const block of missing) {
-    insert.run(block.id, block.day, block.text);
+    insert.run(sequences.get(block.id) ?? null, block.id, block.day, block.text);
     register.run(block.id, month, identityDigest(block.text), worklogHash(block.day + "\0" + block.text));
+  }
+  const confirmedBoundary = boundary && shifts.has(boundary.id);
+  if (confirmedBoundary) {
+    db.exec("CREATE TABLE IF NOT EXISTS recovered_boundaries (backup TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (backup, id)) STRICT");
+    db.prepare("INSERT OR IGNORE INTO recovered_boundaries (backup, id) VALUES (?, ?)").run(boundary.backup, boundary.id);
   }
   if (!options.replay) {
     for (const block of blocks) {
@@ -317,7 +357,7 @@ function insertWorklogBlocks(root: string, incoming: WorklogBlock[], options: Wo
   }
   if (options.verifyIntegrity) verifyIntegrity(db, "journal");
   db.exec("COMMIT");
-  return { path: live, added: missing.length };
+  return { path: live, added: missing.length, recoveredBoundary: recoveredBoundary || Boolean(confirmedBoundary) };
 }
 
 export function writeWorklogBlocks(root: string, blocks: WorklogBlock[], options: WorklogInsertOptions = {}) {

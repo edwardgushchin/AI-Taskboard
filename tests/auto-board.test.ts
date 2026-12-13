@@ -1,60 +1,147 @@
 import { isManual } from "../src/cli/manual-board.ts";
+import { autoQueuePaused } from "../src/cli/auto-queue.ts";
 import localization from "../src/desktop/localization.cjs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { lstat } from "node:fs/promises";
 import { stripTypeScriptTypes } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { createAgentSlots } from "../src/desktop/agent-limits.ts";
+import { availableRoleModel } from "../src/desktop/agent-settings.ts";
 import { launchableTasks, needsExpertReassessment, nextReadyTask } from "../src/desktop/auto-queue.ts";
-import { matchesQueuedExecutor, type RuntimeEntry } from "../src/desktop/board-runtime.ts";
+import { isManualExecutorRequest, matchesQueuedExecutor, type RuntimeEntry } from "../src/desktop/board-runtime.ts";
+import { intervalDeadline, iterativeEnabled, type IterativeGoalState } from "../src/desktop/iterative-goal.ts";
+import { confirmExecutorTurn } from "../src/desktop/codex-queued-turn.ts";
+import { CodexRpcRejection } from "../src/desktop/codex-rpc.ts";
 import { pendingReviewApprovals } from "../src/desktop/automation-delivery.ts";
-import { reviewsAcceptanceRepair, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer } from "../src/cli/model.ts";
+import { reviewsAcceptanceRepair, taskAgentSettings, taskReviewMode, taskReviewModeVersion, usesIndependentReviewer } from "../src/cli/model.ts";
 import { reviewSkillActionIssue } from "../src/cli/expert-team.ts";
+import { writeJson } from "../src/cli/storage.ts";
+import { confirmFixtureDraft, plannedDraft } from "./fixtures/planned-draft.ts";
 
 const source = readFileSync(new URL("../src/desktop/main.ts", import.meta.url), "utf8");
 const parsed = ts.createSourceFile("main.ts", source, ts.ScriptTarget.Latest, true);
-const dispatcherFunctions = ["autoBoardState", "scheduleAutoBoard", "nextDeferredExecutor",
-  "launchDeferredExecutor", "resumeWaitingBoardGoal"];
-const dispatcherState = ["autoBoards", "managerNoticeKey", "planNoticeKey", "expertReassessmentRetryDelay"];
+const dispatcherFunctions = ["managerQuotaPaused", "autoBoardState", "scheduleAutoBoard", "scheduleAgentWork", "taskQuotaProvider", "deferredExecutorGate", "nextDeferredExecutor",
+  "launchDeferredExecutor", "resumeWaitingBoardGoal", "scheduleRecurringTasks", "autoBoardIdleUntil"];
+const dispatcherState = ["autoBoards", "managerNoticeKey", "planNoticeKey", "expertReassessmentRetryDelay",
+  "boardBusyReviewDelay", "projectClosing", "restartQuiescing"];
 const code = parsed.statements.filter(node => ts.isFunctionDeclaration(node) &&
   dispatcherFunctions.includes(node.name?.text ?? "") ||
   ts.isVariableStatement(node) && node.declarationList.declarations.some(d => ts.isIdentifier(d.name) &&
     dispatcherState.includes(d.name.text)))
   .map(node => node.getText(parsed)).join("\n");
 
-function fixture(mode = "human") {
+function fixture(mode = "human", readVersion?: () => Promise<string | undefined>) {
   const board: any = { project: "project", settings: { autoMode: true, reviewMode: mode, taskLimits: { executor: 1, reviewer: 1 } },
     tasks: [], managerInbox: [] };
   const watch: any = { board, tabs: new Set([{ window: { isDestroyed: () => false, webContents: {} } },
     { window: { isDestroyed: () => false, webContents: {} } }]), reviewerRuns: new Map() };
+  const subscriptions = new Map([[board.project, watch]]);
+  const boards = new Map([[board.project, board]]);
+  const versions = new Map<string, string>();
+  const versionChecks: string[] = [];
+  const reads: string[] = [];
+  let reconciliationTime: number | undefined;
+  let iterativeGoal: IterativeGoalState | undefined;
+  class FixtureDate extends Date {
+    static now() { return reconciliationTime ?? Date.now(); }
+  }
   const slots = createAgentSlots();
   const queued: RuntimeEntry[] = [];
   const managers = new Map<string, any>(), dialogues = new Map<string, any>();
   const busy = new Map<string, () => void>();
   const launches: string[] = [], accepted: string[] = [], reviews: string[] = [], notices: any[] = [], calls: string[][] = [], errors: string[] = [];
   let afterLaunch: (() => void) | undefined, beforeAccept: ((id: string) => string | void) | undefined;
-  let afterReviewRead: (() => string | void) | undefined, launchError: string | undefined;
+  let afterReviewRead: ((id: string) => string | void) | undefined, launchError: string | undefined;
   let reviewerReadRetryAt: number | undefined;
   let noticeError: string | undefined, blockError: string | undefined;
   const launchRequests: string[] = [];
-  let milestonesError: string | undefined;
-  let budgetWaiting = false;
+  const blockReasons: string[] = [];
+  let milestonesError: string | undefined, listError: string | undefined;
+  let budgetFailure: string | undefined;
+  let quotaPlanWaiting: boolean | "Codex" | "Kimi" = false;
+  let exhausted = false;
+  let recoveredProvider: string | undefined;
+  let fallbackChain: { provider: string; model: string; effort: string }[] = [];
   const fail = (code: string) => ({ ok: false, error: { code, message: code } });
-  const runtime = runInNewContext(stripTypeScriptTypes(code) + "\n({scheduleAutoBoard, autoBoards})", {
+  const goalStarts: string[] = [];
+  const runtime = runInNewContext(stripTypeScriptTypes(code) +
+    "\n({scheduleAutoBoard, scheduleAgentWork, scheduleRecurringTasks, resumeWaitingBoardGoal, autoBoards, pauseQuota: () => { quotaWait = true; }, " +
+    "beginRestart: () => { restartQuiescing = true; }})", {
+    Date: FixtureDate,
+    quitPending: false,
+    boardGoalClears: new Map(),
+    windowStates: new Map(),
+    boardThreadPath: () => "binding",
+    readBoardThread: () => {
+      if (iterativeGoal) {
+        return undefined;
+      }
+      return { budgetDeferred: true, budgetCompletedTurnId: "confirmed", goal: { status: "active", objective: "Continue" } };
+    },
+    iterativeEnabled,
+    readIterativeGoal: () => iterativeGoal ?? { enabled: false },
+    resumeBoardGoal: (_sender: unknown, _board: unknown, objective: string) => {
+      goalStarts.push(objective);
+      managers.set("project", {});
+    },
     quotaWait: undefined,
-    boardBudgetFailure: () => budgetWaiting ? fail("BOARD_CODEX_BUDGET") : undefined,
+    quotaPlanSettings: (provider = "Codex") => ({
+      enabled: quotaPlanWaiting === true || quotaPlanWaiting === provider || recoveredProvider === provider,
+    }),
+    quotaPlanPaused: (_now: number, provider = "Codex") => quotaPlanWaiting === true || quotaPlanWaiting === provider,
+    quotaPlanStatus: new Proxy({}, { get(_target, provider) {
+      const fresh = { enabled: true, observedAt: Date.now(), nextAt: Date.now() + 60_000 };
+      if (provider === recoveredProvider) return fresh;
+      if (exhausted) return { ...fresh, reason: "exhausted" };
+    } }),
+    app: { getPath: () => "/tmp" },
+    roleModelChain: () => fallbackChain,
+    latestProviderLimits: [],
+    availableRoleModel,
+    boardBudgetFailure: () => budgetFailure ? fail("BOARD_CODEX_BUDGET") : undefined,
     applicationUpdates: { installing: false },
+    schedulingAgentWork: false,
+    setImmediate,
+    refreshQuota: async () => {},
+    scheduleDraftDiscussionChecks: () => {},
+    scheduleLimitChat: () => assert.fail("limit chat dispatch while quota is paused"),
+    reviewTaskPaused: () => true,
+    scheduleAutoReview: () => assert.fail("automatic review dispatch while quota is paused"),
+    scheduleDraftDiscussions: () => assert.fail("draft discussion dispatch while quota is paused"),
     restoreMissingExecutorContinuations: () => {},
-    subscriptions: new Map([["project", watch]]), closingProjects: new Set(), boardWorkRequests: managers, boardRequests: dialogues,
+    subscriptions, closingProjects: new Set(), boardWorkRequests: managers, boardRequests: dialogues,
+    scheduleMaintenance: async () => {},
+    readAutoBoardVersion: async (project: string) => {
+      versionChecks.push(project);
+      if (readVersion) return readVersion();
+      return versions.get(project);
+    },
     backgroundManagerRequests: new Map(), boardGoalResumes: new Map(), chatRuns: new Set(),
-    isManual, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
+    isManual, autoQueuePaused, launchableTasks, needsExpertReassessment, nextReadyTask, pendingReviewApprovals,
     taskReviewMode, taskReviewModeVersion, reviewsAcceptanceRepair, usesIndependentReviewer,
-    reviewSkillActionIssue,
-    currentActiveGoal: () => undefined,
-    agentSlots: { ...slots, entries: () => queued },
-    matchesQueuedExecutor, queuedRecoveryDelay: new Set(), projectIdentity: (path: string) => path,
+    taskAgentSettings, reviewSkillActionIssue,
+    currentActiveGoal: () => iterativeGoal?.goalId,
+    goalMessages: () => [],
+    intervalDeadline,
+    agentSlots: { ...slots, entries: () => queued, defer: (_: string, id: string) => {
+      const index = queued.findIndex(entry => entry.task === id);
+      if (index >= 0) queued.splice(index, 1);
+    } },
+    notifyRunChange: () => {},
+    recordReviewReturnFailure: (_: string, task: RuntimeEntry & { id: string }, failure: RuntimeEntry["reviewReturnFailure"]) => {
+      const entry = queued.find(entry => entry.task === task.id && entry.reviewReturn);
+      assert.ok(entry);
+      entry.reviewReturnFailure = failure;
+      return true;
+    },
+    isManualExecutorRequest, matchesQueuedExecutor, queuedRecoveryDelay: new Set(), projectIdentity: (path: string) => path,
     executorBusy: (_: string, id: string) => busy.has(id), t: (key: string) => localization.text(key, {}, "en"),
     broadcastBoardChat: (_: string, __: string, value: any) => errors.push(value.error),
     reserveAgent: (_: string, role: "reviewer", _task: string, _revision: number | undefined, review: { id: string; mode: string }) =>
@@ -69,7 +156,7 @@ function fixture(mode = "human") {
         return;
       }
       const task = board.tasks.find((task: any) => task.id === id);
-      if (!task.needsHuman) task.approvalTarget = task.reviewApprovalTargetHead = "target";
+      if (!task.needsHuman) task.approvalTarget = task.reviewApprovalTargetHead = task.reviewTargetHead ?? "target";
     },
     runBoardRequest: async (...args: any[]) => {
       notices.push(args);
@@ -80,10 +167,16 @@ function fixture(mode = "human") {
       }
       return { ok: true, data: {} };
     },
-    callCli: async (_: string, args: string[], input: any) => {
-      calls.push(args);
+    callCli: async (project: string, args: string[], input: any, options?: { retryBusy?: boolean }) => {
+      calls.push([...args]);
+      const board = boards.get(project)!;
+      if (watch.runCli) {
+        return watch.runCli(args, input);
+      }
       const task = board.tasks.find((task: any) => task.id === args[1]);
       if (args[0] === "list") {
+        reads.push(project);
+        if (listError) { const error = listError; listError = undefined; return fail(error); }
         for (const task of board.tasks) task.unfinishedDependencies = (task.dependencies ?? []).filter((id: string) =>
           board.tasks.find((task: any) => task.id === id)?.status !== "done");
         return { ok: true, data: structuredClone(board) };
@@ -93,9 +186,18 @@ function fixture(mode = "human") {
         return { ok: true, data: { repository: "owner/repo", milestones: [{ number: 1, due_on: "2026-11-20T00:00:00Z" }] } };
       }
       if (args[0] === "review") {
-        const error = afterReviewRead?.();
+        const error = afterReviewRead?.(task.id);
+        if (error === "BOARD_BUSY") {
+          assert.equal(options?.retryBusy, false);
+        }
+        if (error === "INVALID_TRANSITION") {
+          return {
+            ok: false,
+            error: { code: error, message: error, details: { id: task.id, status: task.status } },
+          };
+        }
         if (error) return fail(error);
-        return { ok: true, data: { revision: task.revision, targetHead: "target", stale: task.reviewStale === true,
+        return { ok: true, data: { revision: task.revision, targetHead: task.reviewTargetHead ?? "target", stale: task.reviewStale === true,
         reviewMode: taskReviewMode(task, board.settings), reviewModeVersion: taskReviewModeVersion(task, board.settings),
         reviewerApproval: { targetHead: task.approvalTarget ?? "target" } } };
       }
@@ -103,10 +205,15 @@ function fixture(mode = "human") {
         const error = beforeAccept?.(task.id);
         if (error) return fail(error);
         if (!board.settings.autoMode || board.settings.reviewMode !== "reviewer") return fail("AUTO_MODE_DISABLED");
-        assert.equal(input.actor, "manager"); assert.equal(input.autoMode, true);
+        assert.equal(input.actor, "manager");
+        assert.equal(input.autoMode, true);
+        assert.equal(input.revision, task.revision);
+        assert.equal(input.targetHead, task.reviewTargetHead ?? "target");
+        assert.equal(input.reviewModeVersion, taskReviewModeVersion(task, board.settings));
         accepted.push(task.id); task.status = "done";
       }
       if (args[0] === "block") {
+        blockReasons.push(input.reason);
         if (blockError) { const error = blockError; blockError = undefined; return fail(error); }
         task.status = "blocked";
         board.managerInbox.push({ id: task.id, sequence: 1, kind: "block", blocked: { reason: input.reason, condition: input.condition } });
@@ -132,14 +239,22 @@ function fixture(mode = "human") {
       return { ok: true, data: {} };
     },
   });
-  const tick = async (now = Date.now()) => {
-    runtime.scheduleAutoBoard(watch, now);
-    runtime.scheduleAutoBoard(watch, now);
+  const settle = async () => {
     for (let i = 0; i < 100; i++) {
-      await new Promise(resolve => setImmediate(resolve));
-      if (!runtime.autoBoards.get(watch)?.running) return;
+      if (readVersion) await new Promise(resolve => setTimeout(resolve, 5));
+      else await new Promise(resolve => setImmediate(resolve));
+      if ([...subscriptions.values()].every(watch => !runtime.autoBoards.get(watch)?.running)) return;
     }
     throw new Error("Dispatcher did not settle");
+  };
+  const tick = async (now = Date.now(), throughScheduler = false) => {
+    if (throughScheduler) {
+      runtime.scheduleAgentWork();
+    } else {
+      runtime.scheduleAutoBoard(watch, now);
+      runtime.scheduleAutoBoard(watch, now);
+    }
+    await settle();
   };
   const add = (id: string, fields: any = {}) => board.tasks.push({
     id, status: "ready", priority: "normal", revision: 1, expertWorkPlanned: true, expertReviewPlanned: true, ...fields,
@@ -150,19 +265,312 @@ function fixture(mode = "human") {
     task.status = "review"; task.revision++; task.reviewApproved = mode === "reviewer";
   };
   return { board, watch, slots, queued, launches, accepted, reviews, notices, calls, errors, tick, add, finish, managers, dialogues,
-    launchRequests, failBlock: (code: string) => { blockError = code; },
+    reads, versionChecks, versions,
+    setIterativeGoal: (state: IterativeGoalState) => {
+      iterativeGoal = state;
+      watch.runtime = [];
+    },
+    addBoard: (project: string, autoMode: boolean) => {
+      const other = { ...structuredClone(board), project };
+      other.settings.autoMode = autoMode;
+      boards.set(project, other);
+      subscriptions.set(project, { ...watch, board: other, reviewerRuns: new Map() });
+    },
+    reconcile: async (now: number) => {
+      reconciliationTime = now;
+      try {
+        runtime.scheduleRecurringTasks(now);
+        for (const watch of subscriptions.values()) runtime.scheduleAutoBoard(watch, now);
+        await settle();
+      } finally {
+        reconciliationTime = undefined;
+      }
+    },
+    goalStarts,
+    resumeGoal: () => runtime.resumeWaitingBoardGoal(watch, false),
+    launchRequests, blockReasons, beginRestart: () => runtime.beginRestart(),
+    failBlock: (code: string) => { blockError = code; },
     failNotice: (code: string) => { noticeError = code; },
+    failList: (code: string) => { listError = code; },
     setMilestonesError: (code?: string) => { milestonesError = code; },
     expireMilestones: () => { runtime.autoBoards.get(watch).milestonesAt = 0; },
     integrationAttempts: () => runtime.autoBoards.get(watch)?.integrations.size ?? 0,
     launchAttempts: () => runtime.autoBoards.get(watch)?.launches.size ?? 0,
-    waitForBudget: (value: boolean) => { budgetWaiting = value; },
+    waitForBudget: (value: boolean) => { budgetFailure = value ? "exhausted" : undefined; },
+    waitForQuotaPlan: (value: boolean | "Codex" | "Kimi") => { quotaPlanWaiting = value; },
+    recoverPlan: (provider: string) => {
+      recoveredProvider = provider;
+      quotaPlanWaiting = provider === "Kimi" ? "Codex" : "Kimi";
+    },
+    exhaustPlan: () => {
+      exhausted = true;
+    },
+    setModelChain: (chain: { provider: string; model: string; effort: string }[]) => { fallbackChain = chain; },
+    setLimit: (limit: "exhausted" | "accounting" | "quota") => {
+      if (limit === "quota") {
+        runtime.pauseQuota();
+      } else {
+        budgetFailure = limit;
+      }
+    },
     afterLaunch: (callback: () => void) => { afterLaunch = callback; },
     beforeAccept: (callback: (id: string) => string | void) => { beforeAccept = callback; },
-    afterReviewRead: (callback: () => string | void) => { afterReviewRead = callback; },
+    afterReviewRead: (callback: (id: string) => string | void) => { afterReviewRead = callback; },
     retryReviewerReadAt: (time?: number) => { reviewerReadRetryAt = time; },
     failLaunch: (code: string) => { launchError = code; } };
 }
+
+test("three synchronized idle boards only check their versions on six recurring ticks", async () => {
+  const f = fixture();
+  f.addBoard("second", true);
+  f.addBoard("third", true);
+  f.addBoard("disabled", false);
+  const active = ["project", "second", "third"];
+  for (const project of active) f.versions.set(project, "initial");
+
+  const start = Date.now();
+  await f.reconcile(start);
+  assert.deepEqual(f.reads, active);
+  f.reads.length = 0;
+  f.versionChecks.length = 0;
+
+  for (let tick = 1; tick <= 6; tick++) {
+    await f.reconcile(start + tick * 10_000);
+  }
+  assert.deepEqual(f.reads, []);
+  assert.equal(f.versionChecks.length, 18);
+  for (const project of active) {
+    assert.equal(f.versionChecks.filter(checked => checked === project).length, 6);
+  }
+  assert.deepEqual(f.errors, []);
+});
+
+test("the next recurring tick detects an atomic card edit missed by the subscription", async () => {
+  const project = mkdtempSync(join(tmpdir(), "taskboard-auto-board-"));
+  try {
+    const versionSource = parsed.statements.find(node => ts.isFunctionDeclaration(node) &&
+      node.name?.text === "readAutoBoardVersion");
+    assert.ok(versionSource);
+    const readVersion = runInNewContext(stripTypeScriptTypes(versionSource.getText(parsed)) +
+      "\nreadAutoBoardVersion", { lstat, join });
+    const folder = join(project, ".tasks");
+    const card = join(folder, "tasks", "T-0001.json");
+    mkdirSync(join(folder, "tasks"), { recursive: true });
+    writeJson(join(folder, "board.json"), { tasks: { "T-0001": "tasks/T-0001.json" } });
+    writeJson(card, { status: "draft" });
+    const f = fixture("human", () => readVersion(project));
+    f.add("T-0001", { status: "draft" });
+    f.watch.board = structuredClone(f.board);
+    const start = Date.now();
+    await f.reconcile(start);
+    assert.deepEqual(f.reads, ["project"]);
+
+    writeJson(card, { status: "ready" });
+    f.board.tasks[0].status = "ready";
+    f.board.tasks[0].revision++;
+    assert.equal(f.watch.board.tasks[0].status, "draft");
+    await f.reconcile(start + 10_000);
+    assert.deepEqual(f.launches, ["T-0001"]);
+    assert.equal(f.calls[1][0], "list");
+    await f.reconcile(start + 20_000);
+    assert.deepEqual(f.launchRequests, ["T-0001"]);
+  } finally {
+    rmSync(project, { recursive: true, force: true });
+  }
+});
+
+test("an unchanged board resynchronizes when its subscription reconnects", async () => {
+  const f = fixture();
+  f.versions.set("project", "same");
+  const start = Date.now();
+  await f.reconcile(start);
+  await f.reconcile(start + 10_000);
+  assert.deepEqual(f.reads, ["project"]);
+
+  f.watch.unavailable = true;
+  await f.reconcile(start + 20_000);
+  assert.deepEqual(f.reads, ["project"]);
+  f.watch.unavailable = false;
+  f.watch.snapshotRevision = 1;
+  await f.tick(start + 20_000);
+  await f.reconcile(start + 30_000);
+  assert.deepEqual(f.reads, ["project", "project"]);
+});
+
+test("a known future schedule wakes the idle board at its deadline", async () => {
+  const f = fixture();
+  f.versions.set("project", "same");
+  const start = Date.now();
+  const due = start + 20_000;
+  f.add("T-0001", { schedule: { nextAt: new Date(due).toISOString() } });
+  await f.reconcile(start);
+  await f.reconcile(start + 10_000);
+  assert.deepEqual(f.reads, ["project"]);
+  await f.reconcile(due);
+  assert.equal(f.reads[1], "project");
+  assert.deepEqual(f.launchRequests, ["T-0001"]);
+});
+
+test("the iterative goal wakes an idle board without a card write or duplicate turn", async () => {
+  const f = fixture();
+  f.versions.set("project", "same");
+  const start = Date.now();
+  await f.reconcile(start);
+  await f.reconcile(start + 10_000);
+  assert.deepEqual(f.reads, ["project"]);
+
+  f.setIterativeGoal({ goalId: "goal", enabled: true, questions: [], intervalMs: 20_000, nextAt: start + 20_000 });
+  await f.reconcile(start + 20_000);
+  assert.deepEqual(f.reads, ["project", "project"]);
+  assert.equal(f.notices.length, 1);
+  assert.equal(f.notices[0][4], "iterate");
+});
+
+test("a busy board snapshot defers dispatch without reporting a review failure", async () => {
+  const f = fixture();
+  f.versions.set("project", "idle");
+  await f.tick();
+  f.calls.length = 0;
+  f.add("T-0001");
+  f.versions.set("project", "changed");
+  f.failList("BOARD_BUSY");
+  await f.tick();
+  assert.deepEqual(f.calls, [["list", "--compact"]]);
+  assert.deepEqual(f.errors, []);
+  assert.deepEqual(f.launchRequests, []);
+
+  await f.tick();
+  assert.deepEqual(f.launchRequests, ["T-0001"]);
+  assert.deepEqual(f.launches, ["T-0001"]);
+  assert.deepEqual(f.errors, []);
+});
+
+test("a busy board snapshot defers automatic re-review until a fresh pass", async () => {
+  const f = fixture("reviewer");
+  f.add("T-0001", { status: "review", reviewApproved: true, approvalTarget: "old-target" });
+  f.failList("BOARD_BUSY");
+  await f.tick();
+  assert.deepEqual(f.calls, [["list", "--compact"]]);
+  assert.deepEqual(f.reviews, []);
+  assert.deepEqual(f.accepted, []);
+  assert.deepEqual(f.errors, []);
+
+  await f.tick();
+  assert.deepEqual(f.reviews, ["T-0001"]);
+  assert.deepEqual(f.errors, []);
+});
+
+test("a non-busy board snapshot failure is visible and prevents dispatch", async () => {
+  const f = fixture();
+  f.add("T-0001");
+  f.failList("BOARD_CORRUPT");
+  await f.tick();
+  assert.deepEqual(f.calls, [["list", "--compact"]]);
+  assert.deepEqual(f.launchRequests, []);
+  assert.deepEqual(f.errors, ["BOARD_CORRUPT"]);
+});
+
+test("review-return-launch-recovery preserves a failed return while the board cannot record it", async () => {
+  const f = fixture();
+  f.add("T-0001", { status: "in_progress", revision: 3, reviewReturn: 1 });
+  f.add("T-0002");
+  f.queued.push({
+    id: "queue:T-0001", owner: 0, kind: "queue", task: "T-0001", revision: 1, reviewReturn: true,
+  });
+  f.failLaunch("CODEX_LAUNCH_FAILED");
+  await f.tick();
+  assert.equal(f.queued[0]?.task, "T-0001", "the dispatcher must retain the return for recovery");
+  assert.deepEqual(f.errors, []);
+  assert.deepEqual(f.launches, ["T-0002"]);
+  f.failBlock("BOARD_BUSY");
+  await f.tick();
+  assert.equal(f.queued[0]?.reviewReturnFailure?.reason, "CODEX_LAUNCH_FAILED");
+  assert.equal(f.board.tasks[0].status, "in_progress");
+  f.board.tasks[0].revision++;
+  await f.tick();
+  assert.equal(f.board.tasks[0].status, "blocked");
+  assert.deepEqual(f.blockReasons, ["CODEX_LAUNCH_FAILED", "CODEX_LAUNCH_FAILED"]);
+  assert.deepEqual(f.launchRequests, ["T-0001", "T-0002"]);
+});
+
+test("review-return-launch-recovery retries a busy launch after the operator resumes the queue", async () => {
+  const f = fixture();
+  f.add("T-0001", { status: "in_progress", reviewReturn: 1 });
+  f.queued.push({
+    id: "queue:T-0001", owner: 0, kind: "queue", task: "T-0001", revision: 1, reviewReturn: true,
+  });
+  f.failLaunch("BOARD_BUSY");
+  await f.tick();
+  f.board.settings.autoQueue = { paused: true, held: [], order: [], revision: 1 };
+  f.board.tasks[0].revision++;
+  await f.tick();
+  assert.deepEqual(f.launchRequests, ["T-0001"]);
+  f.board.settings.autoQueue = { paused: false, held: [], order: [], revision: 2 };
+  await f.tick();
+  assert.deepEqual(f.launchRequests, ["T-0001", "T-0001"]);
+  assert.deepEqual(f.launches, ["T-0001"]);
+  assert.deepEqual(f.errors, []);
+});
+
+test("review-return-launch-recovery requires evidence for the same request before starting again", async () => {
+  const reference = { threadId: "thread", clientId: "original-request" };
+  const original = {
+    id: "original-turn", status: "inProgress", completedAt: null as number | null,
+    items: [{ type: "userMessage", clientId: reference.clientId }],
+  };
+  let turns: object[] = [];
+  let loaded = false;
+  const request = async <T>(method: string, params: object) => {
+    if (method === "thread/read") {
+      return { thread: { id: reference.threadId } } as T;
+    }
+    if (method === "thread/resume") {
+      assert.deepEqual(params, { threadId: reference.threadId, excludeTurns: true, permissions: ":read-only" });
+      loaded = true;
+      return { thread: { id: reference.threadId } } as T;
+    }
+    assert.equal(method, "thread/turns/list");
+    assert.equal((params as { itemsView: string }).itemsView, "full");
+    if (!loaded) throw new CodexRpcRejection("thread not loaded: " + reference.threadId);
+    return { data: turns } as T;
+  };
+  const confirm = (turnId?: string) =>
+    confirmExecutorTurn(request, { ...reference, turnId }, AbortSignal.timeout(2_000), () => {}, false, true);
+  await assert.rejects(confirm(), /Delivery is unknown/);
+  turns = [original];
+  assert.equal(await confirm(), "active");
+  assert.equal(await confirm(original.id), "active");
+  await assert.rejects(confirm("other-turn"), /has not confirmed the queued turn in history/);
+  original.status = "interrupted";
+  await assert.rejects(confirm(), /has not confirmed the queued turn's completion/);
+  original.completedAt = 42;
+  turns = [{ ...original, items: [] }];
+  await assert.rejects(confirm(original.id), /did not return the original user message/);
+  turns = [{ ...original, items: [{ type: "userMessage" }] }];
+  await assert.rejects(confirm(original.id), /did not return the original user message/);
+  turns = [original];
+  assert.equal(await confirm(), "without-execution");
+  assert.equal(await confirm(original.id), "without-execution");
+  original.items.push({ type: "commandExecution", clientId: "" });
+  assert.equal(await confirm(), "terminal");
+});
+
+test("executor recovery distinguishes an absent request from an unfinished newer turn", async () => {
+  const reference = { threadId: "thread", clientId: "queued-request" };
+  const foreign = {
+    id: "foreign-turn", status: "interrupted", completedAt: 42 as number | null,
+    items: [{ type: "userMessage", clientId: "another-request" }],
+  };
+  const request = async <T>(method: string) => {
+    if (method === "thread/read") return { thread: { id: reference.threadId } } as T;
+    assert.equal(method, "thread/turns/list");
+    return { data: [foreign] } as T;
+  };
+  const confirm = () => confirmExecutorTurn(request, reference, AbortSignal.timeout(2_000), () => {}, false);
+  await assert.rejects(confirm(), /Delivery is unknown/);
+  foreign.completedAt = null;
+  await assert.rejects(confirm(), /has not confirmed the completion of a newer turn/);
+});
 
 test("a free executor slot goes to the eligible urgent card across ready and persisted starts", async () => {
   for (const urgentReturn of [false, true]) {
@@ -181,6 +589,21 @@ test("a free executor slot goes to the eligible urgent card across ready and per
     await f.tick();
     assert.deepEqual(f.launches, [urgentReturn ? "T-0001" : "T-0002"]);
   }
+});
+
+test("the executor active before reopening resumes ahead of older pending requests", async () => {
+  const f = fixture();
+  f.add("T-0001", { status: "in_progress", priority: "urgent" });
+  f.add("T-0002", { status: "in_progress" });
+  f.queued.push(
+    { id: "queue:T-0001", kind: "queue", task: "T-0001", owner: 0, revision: 1 },
+    { id: "queue:T-0002", kind: "queue", task: "T-0002", owner: 0, revision: 1, resumeOnReopen: true },
+  );
+  await f.tick();
+  assert.deepEqual(f.launches, ["T-0002"]);
+  f.finish("T-0002");
+  await f.tick();
+  assert.deepEqual(f.launches, ["T-0002", "T-0001"]);
 });
 
 test("a long deferred queue skips newer revisions and preserves urgent priority and FIFO order", async () => {
@@ -227,7 +650,114 @@ test("the daily budget defers dispatch until the next eligible scheduler pass", 
   assert.deepEqual(first.launches, ["T-0001"]);
 });
 
-test("a budget-deferred native goal wakes with auto mode off and respects an owner pause", () => {
+test("quota pacing pauses new work across boards but allows approved local acceptance", async () => {
+  const first = fixture("reviewer");
+  const second = fixture();
+  first.add("T-0001", { status: "review", reviewApproved: true });
+  first.add("T-0002");
+  second.add("T-0003");
+  first.waitForQuotaPlan(true);
+  second.waitForQuotaPlan(true);
+  await Promise.all([first.tick(), second.tick()]);
+  assert.deepEqual(first.accepted, ["T-0001"]);
+  assert.deepEqual(first.launches, []);
+  assert.deepEqual(second.launches, []);
+  assert.deepEqual(second.calls, []);
+  first.waitForQuotaPlan(false);
+  second.waitForQuotaPlan(false);
+  await Promise.all([first.tick(), second.tick()]);
+  assert.deepEqual(first.launches, ["T-0002"]);
+  assert.deepEqual(second.launches, ["T-0003"]);
+});
+
+test("Kimi and Codex pacing pause only their own executor launches", async () => {
+  const f = fixture();
+  f.add("T-0001", { execution: { provider: "kimi" } });
+  f.add("T-0002");
+  f.waitForQuotaPlan("Codex");
+  await f.tick();
+  assert.deepEqual(f.launchRequests, ["T-0001"]);
+  f.finish("T-0001");
+  f.waitForQuotaPlan("Kimi");
+  await f.tick();
+  assert.deepEqual(f.launchRequests, ["T-0001", "T-0002"]);
+});
+
+test("Codex quota exhaustion still allows Kimi executor dispatch", async () => {
+  const f = fixture();
+  f.add("T-0001", { execution: { provider: "kimi" } });
+  f.add("T-0002");
+  f.setLimit("quota");
+  await f.tick();
+  assert.deepEqual(f.launchRequests, ["T-0001"]);
+  f.finish("T-0001");
+  await f.tick();
+  assert.deepEqual(f.launchRequests, ["T-0001"]);
+});
+
+test("each primary waits for quota data and dispatches once on recovery", async () => {
+  for (const provider of ["Kimi", "Codex"] as const) {
+    const f = fixture();
+    f.add("T-0001", { execution: { provider: provider.toLowerCase() } });
+    f.setModelChain([{ provider: provider === "Kimi" ? "codex" : "kimi", model: "backup", effort: "high" }]);
+    f.waitForQuotaPlan(provider);
+    await f.tick();
+    await f.tick();
+    assert.deepEqual(f.launchRequests, []);
+    f.waitForQuotaPlan(false);
+    await f.tick();
+    await f.tick();
+    assert.deepEqual(f.launchRequests, ["T-0001"]);
+  }
+});
+
+test("Kimi daily plan exhaustion dispatches the Codex fallback", async () => {
+  const f = fixture();
+  f.add("T-0001", { execution: { provider: "kimi" } });
+  f.setModelChain([{ provider: "codex", model: "gpt-6.2-sol", effort: "medium" }]);
+  f.waitForQuotaPlan("Kimi");
+  await f.tick();
+  await f.tick();
+  assert.deepEqual(f.launchRequests, []);
+  f.exhaustPlan();
+  await f.tick();
+  await f.tick();
+  assert.deepEqual(f.launchRequests, ["T-0001"]);
+});
+
+for (const recovered of ["Kimi", "Codex"] as const) {
+  const other = recovered === "Kimi" ? "Codex" : "Kimi";
+  for (const path of ["inbox", "goal"]) {
+    for (const outcome of ["waiting", "exhausted", "fallback"]) {
+      test(`${path} dispatches once after ${recovered} recovers with ${other} ${outcome}`, async () => {
+        const f = fixture();
+        const model = (name: string) => ({ provider: name.toLowerCase(), model: name, effort: "medium" });
+        f.board.settings.manager = model(outcome === "fallback" ? other : recovered);
+        f.setModelChain([model(outcome === "fallback" ? recovered : other)]);
+        f.board.managerInbox.push({ id: "T-0001", sequence: 1, kind: "question" });
+        const tick = path === "inbox" ? f.tick : f.resumeGoal;
+        const starts = path === "inbox" ? f.notices : f.goalStarts;
+        f.waitForQuotaPlan(true);
+        await tick();
+        await tick();
+        assert.equal(starts.length, 0);
+        f.recoverPlan(recovered);
+        if (outcome === "fallback") {
+          await tick();
+          assert.equal(starts.length, 0);
+        }
+        if (outcome !== "waiting") {
+          f.exhaustPlan();
+        }
+        await tick();
+        await tick();
+        assert.equal(starts.length, 1);
+      });
+    }
+  }
+}
+
+test("a budget-deferred native goal requires confirmation, auto mode, budget and a free context", () => {
   const settings = { autoMode: false, autoQueue: { paused: true } };
   const watch = {
     board: { project: "project", settings },
@@ -238,11 +768,15 @@ test("a budget-deferred native goal wakes with auto mode off and respects an own
   const launched: string[] = [];
   let budgetWaiting = true;
   let deferred = true;
+  let completedTurnId: string | undefined;
+  let reconciliations = 0;
   const resume = runInNewContext(stripTypeScriptTypes(code) + "\nresumeWaitingBoardGoal", {
     applicationUpdates: { installing: false },
     quitPending: false,
     windowStates: new Map(),
     quotaWait: undefined,
+    quotaPlanSettings: () => ({ enabled: false }),
+    quotaPlanPaused: () => false,
     closingProjects: new Set(),
     isManual: () => false,
     projectIdentity: (project: string) => project,
@@ -250,25 +784,40 @@ test("a budget-deferred native goal wakes with auto mode off and respects an own
     boardGoalResumes: resumes,
     boardGoalClears: new Map(),
     boardThreadPath: () => "binding",
-    readBoardThread: () => ({ budgetDeferred: deferred, goal }),
+    managerQuotaPaused: () => false,
+    readBoardThread: () => ({ budgetDeferred: deferred, budgetCompletedTurnId: completedTurnId, goal }),
     boardBudgetFailure: () => budgetWaiting ? {} : undefined,
+    iterativeEnabled: () => false,
+    readIterativeGoal: () => undefined,
+    reconcileGoalTurn() { reconciliations++; },
     resumeBoardGoal: (_sender: unknown, _board: unknown, objective: string, automatic: string) => {
       assert.equal(automatic, "budget");
       launched.push(objective);
       resumes.set("project", true);
     },
   });
-  resume(watch);
+  resume(watch, false);
   budgetWaiting = false;
+  resume(watch, false);
+  settings.autoMode = true;
+  resume(watch, false);
+  settings.autoQueue.paused = false;
   goal.status = "paused";
-  resume(watch);
-  assert.deepEqual(launched, []);
+  resume(watch, false);
   goal.status = "active";
-  resume(watch);
-  resume(watch);
+  resume(watch, true);
+  assert.deepEqual(launched, []);
+  assert.equal(reconciliations, 0);
+  resume(watch, false);
+  assert.equal(reconciliations, 1);
+  assert.deepEqual(launched, []);
+  completedTurnId = "confirmed-turn";
+  resume(watch, false);
+  resume(watch, false);
   resumes.clear();
   deferred = false;
-  resume(watch);
+  completedTurnId = undefined;
+  resume(watch, false);
   assert.deepEqual(launched, ["Plan a release"]);
 });
 
@@ -591,6 +1140,190 @@ test("queue pause preserves reviewer-mode integration while preventing fresh dis
   assert.deepEqual(f.launches, ["T-0002"]);
 });
 
+for (const limit of ["exhausted", "accounting", "quota", "during-review"] as const) {
+  test("local acceptance while provider turns are paused: " + limit, async () => {
+    const f = fixture("reviewer");
+    f.add("T-0001", { status: "review", reviewApproved: true, approvalTarget: "old-target" });
+    f.add("T-0002", { status: "review", reviewApproved: true });
+    f.add("T-0003", {
+      status: "review",
+      reviewApproved: true,
+      reviewModeOverride: { mode: "reviewer-human", version: 1 },
+    });
+    f.add("T-0004", { status: "review" });
+    f.add("T-0005", { priority: "urgent" });
+    f.board.managerInbox.push({ id: "T-0005", kind: "question", sequence: 1 });
+    if (limit === "during-review") {
+      f.afterReviewRead(() => f.setLimit("quota"));
+    } else {
+      f.setLimit(limit);
+    }
+
+    if (limit === "quota") {
+      f.watch.unavailable = true;
+      await f.tick();
+      await f.tick(undefined, true);
+      assert.deepEqual(f.calls, []);
+      f.watch.unavailable = false;
+    }
+    await f.tick(undefined, limit === "quota");
+
+    assert.deepEqual(f.accepted, ["T-0002"]);
+    assert.deepEqual(f.calls.filter(([command]) => command === "accept"),
+      [["accept", "T-0002", "--compact"]]);
+    assert.ok(f.calls.some(([command, id]) => command === "review" && id === "T-0002"));
+    assert.deepEqual(f.board.tasks.map((task: any) => task.status), ["review", "done", "review", "review", "ready"]);
+    assert.deepEqual(f.launches, []);
+    assert.deepEqual(f.reviews, []);
+    assert.deepEqual(f.notices, []);
+    assert.deepEqual(f.errors, []);
+  });
+}
+
+for (const pause of ["daily budget", "quota pacing"]) {
+  test("a stale approval is checked once per paused target and reconsidered after resuming: " + pause, async () => {
+    const f = fixture("reviewer");
+    f.add("T-0001", { status: "review", reviewApproved: true, approvalTarget: "old-target", reviewTargetHead: "target" });
+    const setPaused = pause === "daily budget" ? f.waitForBudget : f.waitForQuotaPlan;
+    setPaused(true);
+    const reviewReads = () => f.calls.filter(([command]) => command === "review").length;
+    await f.tick();
+    const firstPassCalls = f.calls.length;
+    await f.tick();
+    assert.equal(f.calls.length, firstPassCalls);
+    assert.equal(reviewReads(), 1);
+    assert.deepEqual(f.reviews, []);
+    assert.deepEqual(f.accepted, []);
+
+    f.board.tasks[0].reviewTargetHead = "new-target";
+    await f.tick();
+    await f.tick();
+    assert.equal(reviewReads(), 2);
+    assert.deepEqual(f.reviews, []);
+    assert.deepEqual(f.accepted, []);
+
+    f.board.tasks[0].revision++;
+    await f.tick();
+    await f.tick();
+    assert.equal(reviewReads(), 3);
+    assert.deepEqual(f.reviews, []);
+
+    setPaused(false);
+    await f.tick();
+    assert.deepEqual(f.reviews, ["T-0001"]);
+    assert.deepEqual(f.accepted, ["T-0001"]);
+  });
+}
+
+for (const stop of ["restart", "unavailable board"]) {
+  test("paused local acceptance stops between cards on " + stop, async () => {
+    const f = fixture("reviewer");
+    f.add("T-0001", { status: "review", reviewApproved: true });
+    f.add("T-0002", { status: "review", reviewApproved: true });
+    f.waitForBudget(true);
+    f.beforeAccept(() => {
+      if (stop === "restart") {
+        f.beginRestart();
+      } else {
+        f.watch.unavailable = true;
+      }
+    });
+
+    await f.tick();
+
+    assert.deepEqual(f.accepted, ["T-0001"]);
+    assert.deepEqual(f.calls.map(([command]) => command), ["list", "review", "accept"]);
+    assert.deepEqual(f.launches, []);
+    assert.deepEqual(f.reviews, []);
+    assert.deepEqual(f.notices, []);
+  });
+}
+
+test("automatic acceptance rechecks the approved target when it returns during a pause", async () => {
+  const f = fixture("reviewer");
+  f.add("T-0001", {
+    status: "review",
+    reviewApproved: true,
+    approvalTarget: "target-a",
+    reviewApprovalTargetHead: "target-a",
+    reviewTargetHead: "target-a",
+  });
+  const [task] = f.board.tasks;
+  f.waitForBudget(true);
+  f.afterReviewRead(() => {
+    task.reviewTargetHead = "target-b";
+    f.afterReviewRead(() => {});
+    // Restore A after review captures B, before the dispatcher reads the board again.
+    queueMicrotask(() => {
+      task.reviewTargetHead = "target-a";
+    });
+  });
+
+  await f.tick();
+  assert.deepEqual(f.accepted, []);
+  await f.tick();
+
+  assert.equal(f.calls.filter(([command]) => command === "review").length, 2);
+  assert.deepEqual(f.accepted, ["T-0001"]);
+  assert.deepEqual(f.reviews, []);
+  assert.deepEqual(f.launches, []);
+  assert.deepEqual(f.notices, []);
+});
+
+test("automatic acceptance keeps a persistent refusal only until revision change or review exit", async () => {
+  const f = fixture("reviewer");
+  f.add("T-0001", { status: "review", reviewApproved: true });
+  const [task] = f.board.tasks;
+  f.beforeAccept(() => "MERGE_CONFLICT");
+  const now = Date.now();
+  for (let cycle = 0; cycle < 8; cycle++) {
+    task.revision++;
+    const start = now + cycle * 120_000;
+    await f.tick(start);
+    await f.tick(start + 60_000);
+    assert.equal(f.calls.filter(([command]) => command === "accept").length, cycle + 1);
+    assert.equal(f.integrationAttempts(), 1);
+  }
+
+  task.status = "in_progress";
+  f.board.settings.autoMode = false;
+  f.watch.snapshotRevision = 1;
+  await f.tick(now + 960_000);
+  assert.equal(f.integrationAttempts(), 0);
+});
+
+test("paused cleanup retries a busy list and preserves current refusals without polling", async () => {
+  const f = fixture("reviewer");
+  f.add("T-0001", { status: "review", reviewApproved: true });
+  f.add("T-0002", { status: "review", reviewApproved: true });
+  f.beforeAccept(() => "MERGE_CONFLICT");
+  await f.tick();
+  assert.equal(f.integrationAttempts(), 2);
+
+  f.setLimit("exhausted");
+  f.board.tasks[0].status = "done";
+  f.watch.snapshotRevision = 1;
+  f.failList("BOARD_BUSY");
+  const previousCalls = f.calls.length;
+  await f.tick();
+  assert.equal(f.integrationAttempts(), 2);
+  await f.tick();
+  assert.equal(f.integrationAttempts(), 1);
+  await f.tick();
+  assert.deepEqual(f.calls.slice(previousCalls), [["list", "--compact"], ["list", "--compact"]]);
+});
+
+test("successful acceptance releases the attempt even when the next list is busy", async () => {
+  const f = fixture("reviewer");
+  f.beforeAccept(() => f.failList("BOARD_BUSY"));
+  for (let cycle = 1; cycle <= 8; cycle++) {
+    f.add("T-000" + cycle, { status: "review", reviewApproved: true });
+    await f.tick();
+    assert.equal(f.accepted.length, cycle);
+    assert.equal(f.integrationAttempts(), 0);
+  }
+});
+
 test("automatic acceptance retains only attempts for current review snapshots", async () => {
   const f = fixture("reviewer");
   f.add("T-0001", { status: "review", reviewApproved: true });
@@ -615,18 +1348,61 @@ test("automatic acceptance retains only attempts for current review snapshots", 
   assert.equal(f.integrationAttempts(), 0);
 });
 
-test("automatic acceptance retries a busy review read on the next dispatch pass", async () => {
+test("a busy review read ends the pass and retries only the affected attempt after its deadline", async () => {
   const f = fixture("reviewer");
   f.add("T-0001", { status: "review", reviewApproved: true });
-  f.afterReviewRead(() => "BOARD_BUSY");
-  await f.tick();
+  f.add("T-0002", { status: "review", reviewApproved: true });
+  f.add("T-0003", { status: "review", reviewApproved: true });
+  const [failedTask, busyTask] = f.board.tasks;
+  const revision = busyTask.revision;
+  f.afterReviewRead(id => {
+    if (id === failedTask.id) return "GIT_ERROR";
+    if (id === busyTask.id) return "BOARD_BUSY";
+  });
+  const reviewReads = () => f.calls.filter(([command]) => command === "review").map(([, id]) => id);
+
+  const started = Date.now();
+  await f.tick(started);
+
   assert.deepEqual(f.accepted, []);
-  assert.equal(f.calls.filter(([command]) => command === "review").length, 1);
+  assert.equal(busyTask.status, "review");
+  assert.deepEqual(reviewReads(), ["T-0001", "T-0002"]);
+  assert.deepEqual(f.calls.map(([command]) => command), ["list", "review", "list", "review"]);
+  assert.deepEqual(f.errors, ["review T-0001: GIT_ERROR"]);
 
   f.afterReviewRead(() => {});
+  await f.tick(started + 999);
+
+  assert.deepEqual(f.accepted, ["T-0003"]);
+  assert.deepEqual(reviewReads(), ["T-0001", "T-0002", "T-0003"]);
+
+  await f.tick(Date.now() + 1_000);
+
+  assert.equal(busyTask.revision, revision);
+  assert.equal(failedTask.status, "review");
+  assert.deepEqual(f.accepted, ["T-0003", "T-0002"]);
+  assert.deepEqual(reviewReads(), ["T-0001", "T-0002", "T-0003", "T-0002"]);
+  assert.deepEqual(f.errors, ["review T-0001: GIT_ERROR"]);
+});
+
+test("a card leaving review during the read does not delay acceptance of another card", async () => {
+  const f = fixture("reviewer");
+  f.add("T-0001", { status: "review", reviewApproved: true });
+  f.add("T-0002", { status: "review", reviewApproved: true });
+  const [changedTask] = f.board.tasks;
+  f.afterReviewRead(id => {
+    if (id === changedTask.id) {
+      changedTask.status = "in_progress";
+      changedTask.revision++;
+      return "INVALID_TRANSITION";
+    }
+  });
+
   await f.tick();
-  assert.deepEqual(f.accepted, ["T-0001"]);
-  assert.equal(f.calls.filter(([command]) => command === "review").length, 2);
+
+  assert.equal(changedTask.status, "in_progress");
+  assert.deepEqual(f.calls.filter(([command]) => command === "accept"), [["accept", "T-0002", "--compact"]]);
+  assert.deepEqual(f.accepted, ["T-0002"]);
   assert.deepEqual(f.errors, []);
 });
 
@@ -656,6 +1432,130 @@ test("automatic acceptance rechecks a restored submission without changing its r
     assert.equal(f.integrationAttempts(), 0);
   }
 });
+
+test("a busy review read preserves the stale submission notice", async () => {
+  const f = fixture("reviewer");
+  f.add("T-0001", { status: "review", reviewApproved: true, reviewStale: true });
+  const now = Date.now();
+  await f.tick(now);
+  assert.equal(f.errors.length, 1);
+
+  f.afterReviewRead(() => "BOARD_BUSY");
+  await f.tick(now + 60_000);
+  f.afterReviewRead(() => {});
+  await f.tick(now + 61_000);
+
+  assert.equal(f.calls.filter(([command]) => command === "review").length, 3);
+  assert.equal(f.errors.length, 1);
+});
+
+for (const staleAt of ["review", "accept"] as const) {
+  test("automatic acceptance rechecks a restored Git worktree after stale " + staleAt, async t => {
+    const root = mkdtempSync(join(tmpdir(), "ai-taskboard-auto-accept-"));
+    t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+    const entry = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
+    const env = {
+      ...process.env,
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
+    };
+    const git = (...args: string[]) => {
+      const result = spawnSync("git", args, { cwd: root, env, encoding: "utf8", windowsHide: true });
+      assert.equal(result.status, 0, result.stderr);
+      return result.stdout.trim();
+    };
+    const call = (args: string[], input?: unknown) => {
+      const command = ["--disable-warning=ExperimentalWarning", entry, "--project", root, "--json", ...args];
+      if (input !== undefined) {
+        command.push("--stdin");
+      }
+      const result = spawnSync(process.execPath, command, {
+        env, encoding: "utf8", input: input === undefined ? undefined : JSON.stringify(input), windowsHide: true,
+      });
+      assert.ok(result.stdout, result.stderr);
+      const payload = JSON.parse(result.stdout);
+      assert.equal(result.status, payload.ok ? 0 : 1, result.stdout);
+      return payload;
+    };
+    const cli = (args: string[], input?: unknown) => {
+      const result = call(args, input);
+      assert.equal(result.ok, true, JSON.stringify(result));
+      return result.data;
+    };
+
+    git("init", "-b", "main");
+    git("config", "user.name", "Taskboard Tests");
+    git("config", "user.email", "test@example.invalid");
+    writeFileSync(join(root, "source.txt"), "baseline\n");
+    git("add", "source.txt");
+    git("commit", "-m", "chore: initialize test repository");
+    const targetHead = git("rev-parse", "HEAD");
+    cli(["init"]);
+    cli(["settings"], { autoMode: true, reviewMode: "reviewer" });
+    const { id } = cli(["create"], plannedDraft({ title: "Deliver a Git change" }));
+    confirmFixtureDraft(root, id);
+    cli(["approve", id]);
+    const { worktree } = cli(["start", id]);
+    const submittedFile = join(worktree, "source.txt");
+    writeFileSync(submittedFile, "submitted\n");
+    const { token } = cli(["preview", id]);
+    const { revision } = cli(["submit", id], {
+      token, message: "fix: deliver change", summary: "Delivered", checks: ["Read the result"],
+    });
+    cli(["review-approve", id], { revision, targetHead, summary: "Reviewed", evidence: ["Read the change"] });
+
+    let injectEdit = true;
+    const reviewResults: boolean[] = [];
+    const acceptResults: string[] = [];
+    const f = fixture("reviewer");
+    f.watch.runCli = (args: string[], input: unknown) => {
+      const [command] = args;
+      if (injectEdit && command === staleAt) {
+        writeFileSync(submittedFile, "unsubmitted edit\n");
+        injectEdit = false;
+      }
+      const result = call(args, input);
+      if (command === "review") {
+        reviewResults.push(result.data.stale);
+      }
+      if (command === "accept") {
+        acceptResults.push(result.ok ? "accepted" : result.error.code);
+      }
+      return result;
+    };
+    const snapshot = cli(["list", "--compact"]);
+    Object.assign(f.board, { settings: snapshot.settings, tasks: snapshot.tasks });
+
+    const now = Date.now();
+    await f.tick(now);
+    assert.deepEqual(reviewResults, [staleAt === "review"]);
+    assert.deepEqual(acceptResults, staleAt === "accept" ? ["STALE_SUBMISSION"] : []);
+    const waiting = cli(["show", id, "--compact"]);
+    assert.equal(waiting.status, "review");
+    assert.equal(waiting.revision, revision);
+    assert.equal(git("rev-parse", "HEAD"), targetHead);
+    assert.equal(readFileSync(submittedFile, "utf8"), "unsubmitted edit\n");
+
+    await f.tick(now + 29_999);
+    assert.equal(reviewResults.length, 1);
+    const retry = Date.now() + 30_000;
+    await f.tick(retry);
+    assert.deepEqual(reviewResults, [staleAt === "review", true]);
+    assert.equal(f.errors.length, 1);
+
+    git("-C", worktree, "restore", "--", "source.txt");
+    await f.tick(retry + 29_999);
+    assert.equal(reviewResults.length, 2);
+    await f.tick(retry + 30_000);
+    assert.deepEqual(reviewResults, [staleAt === "review", true, false]);
+    assert.deepEqual(acceptResults, staleAt === "accept" ? ["STALE_SUBMISSION", "accepted"] : ["accepted"]);
+    assert.deepEqual(f.reviews, []);
+    assert.equal(f.errors.length, 1);
+    assert.equal(cli(["show", id, "--compact"]).status, "done");
+    assert.equal(readFileSync(join(root, "source.txt"), "utf8"), "submitted\n");
+    assert.equal(f.integrationAttempts(), 0);
+  });
+}
 
 test("a moving target defers the affected acceptance without delaying other cards", async () => {
   const f = fixture("reviewer");

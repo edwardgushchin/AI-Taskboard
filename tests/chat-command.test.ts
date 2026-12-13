@@ -57,7 +57,7 @@ test("the screenshot command renders readable Russian and Windows paths live and
   // Captured commandExecution from the T-0032 log shown in T-0037/image.png.
   const entry: RunActivity = JSON.parse(readFileSync(new URL("fixtures/T-0032-unicode-command.json", import.meta.url), "utf8"));
   const original = JSON.stringify(entry);
-  const saved = JSON.parse(JSON.stringify(recordRunLog(createTask("T-0037", { title: "Unicode" }), { entries: [entry] })));
+  const saved = JSON.parse(JSON.stringify(recordRunLog(createTask("T-0037", { actor: "user", title: "Unicode" }), { entries: [entry] })));
   for (const items of [[entry], saved.history.at(-1).run]) {
     const container = new Element("li");
     renderRunActivity(container, items);

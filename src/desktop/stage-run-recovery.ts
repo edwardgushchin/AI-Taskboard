@@ -14,6 +14,7 @@ export function stageScratch(name: string) {
 }
 
 export function writerFinished(project: string, path: string, id: string) {
+  if (exists(path + ".pending")) return false;
   const marker = stageRunWriterPath(path);
   if (exists(marker)) {
     const pid = readJson(marker);
@@ -33,12 +34,13 @@ export function writerFinished(project: string, path: string, id: string) {
     (entry.kind === "queue" && entry.task === id && entry.confirmPreviousTurn && !entry.stoppedTurn));
 }
 
-export function stageJournalMatches(data: Buffer, session: string) {
+export function stageJournalMatches(data: Buffer, session: string, allowMissingSession = false) {
   let items: unknown;
   try { items = JSON.parse(data.toString("utf8")); }
   catch { return false; }
   return Array.isArray(items) && items.length > 0 && items.every(item =>
-    item && item.stageSessionId === session && typeof item.id === "string" && item.id.length > 0 &&
+    item && (item.stageSessionId === session || (allowMissingSession && item.stageSessionId === undefined)) &&
+    typeof item.id === "string" && item.id.length > 0 &&
     ["type", "title", "text", "status"].every(key => typeof item[key] === "string") &&
     (item.threadId === undefined || typeof item.threadId === "string") &&
     (item.providerTurnId === undefined || typeof item.providerTurnId === "string") &&

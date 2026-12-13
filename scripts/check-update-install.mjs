@@ -26,6 +26,9 @@ mkdirSync(artifacts, { recursive: true });
 // Keep the installed app and Chromium on the same path when TEMP uses an 8.3 alias.
 const tempRoot = realpathSync.native(tmpdir());
 if (!process.env.TASKBOARD_UPDATE_QA_SCRATCH) {
+    const cleanRegistrations = () => execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-File",
+        join(root, "scripts", "update-qa-registration.ps1")], { windowsHide: true, stdio: "inherit" });
+    cleanRegistrations();
     const directory = mkdtempSync(join(tempRoot, "taskboard-update-install-"));
     let status = 1;
     try {
@@ -41,6 +44,7 @@ if (!process.env.TASKBOARD_UPDATE_QA_SCRATCH) {
     finally {
         // Native packaging helpers can retain directory handles until their Node owner exits.
         assert.equal(dirname(directory), tempRoot);
+        cleanRegistrations();
         const cleanup = spawnSync(process.execPath, ["--input-type=module", "-e",
             'import { rm } from "node:fs/promises"; await rm(process.argv[1], { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });',
             directory], { cwd: tempRoot, windowsHide: true, stdio: "inherit" });
@@ -49,8 +53,10 @@ if (!process.env.TASKBOARD_UPDATE_QA_SCRATCH) {
         const path = join(artifacts, reportName);
         if (existsSync(path)) {
             const report = JSON.parse(readFileSync(path, "utf8"));
-            report.cleanupScratchRemoved = true;
-            writeFileSync(path, JSON.stringify(report, null, 2));
+            if (report.scratchDirectory === directory) {
+                report.cleanupScratchRemoved = true;
+                writeFileSync(path, JSON.stringify(report, null, 2));
+            }
         }
         console.log("Isolated NSIS QA cleaned: " + directory);
     }
@@ -69,13 +75,15 @@ const installDirectory = join(scratch, "Installed client with spaces");
 const profile = join(scratch, "Profile with spaces");
 const control = join(scratch, "control");
 const productExecutable = "AI Taskboard QA " + randomUUID().slice(0, 8);
+const registryKey = "Software\\AI Taskboard Update QA " + process.pid + "-" + productExecutable.slice(-8);
 const oldVersion = "0.1.0-alpha";
 const newVersion = "0.1.1-alpha";
 const newerVersion = "0.1.2-alpha";
 const nativeProgressRevision = "8a16179f152576e2d50c12c19da42d936c0f0211";
 const absoluteDeadlineRevision = "e665ebc45362bdf59ab0abac2a2eecc4537eb037";
 const record = { startedAt: new Date().toISOString(), platform: process.platform, arch: process.arch,
-    node: process.version, oldVersion, newVersion, checks: [], packages: [], sourceHashes: {} };
+    node: process.version, oldVersion, newVersion, scratchDirectory: scratch, registryKey: "HKCU\\" + registryKey,
+    checks: [], packages: [], sourceHashes: {} };
 record.sourceHashesLF = {};
 record.seams = ["QA-only bootstrap substitutes release HTTP responses and the model provider; real manager registration/callback, IPC, renderer, download/hash verification, helper, shutdown, NSIS and restart run unchanged.",
     "Unique appId/executableName isolate installed product; NSIS PATH hooks and desktop/start-menu shortcuts are disabled in QA only. Process safety hook is retained.",
@@ -1252,7 +1260,9 @@ try {
         .replace(/!ifdef BUILD_UNINSTALLER[\s\S]*?!endif/, "")
         .replace(/!macro customInstall\b[\s\S]*?!macroend/, "!macro customInstall\n!macroend")
         .replace(/!macro customUnInstall\b[\s\S]*?!macroend/, "!macro customUnInstall\n!macroend");
-    writeFileSync(join(project, "installer.nsh"), installerInclude);
+    // Both versions use the same registration for native NSIS update discovery.
+    writeFileSync(join(project, "installer.nsh"), '!define INSTALL_REGISTRY_KEY "' + registryKey + '"\n' +
+        '!define UNINSTALL_REGISTRY_KEY "' + registryKey + '\\Uninstall"\n' + installerInclude);
     const qaModules = ["semver", "markdown-it", "fflate", "prismjs", "argparse", "entities", "linkify-it", "mdurl", "punycode.js", "uc.micro"];
     const modulesRoot = dirname(dirname(require.resolve("electron/package.json")));
     for (const name of qaModules) {

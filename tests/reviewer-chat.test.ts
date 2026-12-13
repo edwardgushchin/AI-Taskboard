@@ -3,12 +3,13 @@ import { fork } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, statSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
 import type { RunActivity } from "../src/cli/model.ts";
 import { readReviewerChat, readReviewerChatPage, readReviewerCommandOutput, withReviewerChat } from "../src/desktop/reviewer-chat.ts";
 import { reclaimReviewerChats, reclaimScratchDirectory } from "../src/desktop/reviewer-chat-reclaim.ts";
@@ -107,7 +108,7 @@ test("old SQLite and JSON histories keep the actual tail after NUL", async t => 
   } finally {
     db.close();
   }
-  for (const id of ["T-0042", "T-0043"]) {
+  function checkHistory(id: string) {
     const [saved] = readReviewerChatPage(project, id).attempts;
     const [preview, report] = saved.items;
     assert.equal(preview.reviewerOutputPosition, 0);
@@ -116,6 +117,20 @@ test("old SQLite and JSON histories keep the actual tail after NUL", async t => 
     assert.ok(preview.text.length < 8_100);
     assert.deepEqual(report, note);
     assert.equal(readReviewerCommandOutput(project, id, saved.id, 0), body);
+  }
+  checkHistory("T-0042");
+  checkHistory("T-0043");
+  const packed = gzipSync(JSON.stringify(item));
+  const journal = new DatabaseSync(chatFile(project, "T-0043"));
+  try {
+    const replace = journal.prepare("UPDATE entries SET item = ? WHERE position = 0");
+    replace.run(packed);
+    checkHistory("T-0043");
+    packed[packed.length - 8] ^= 1;
+    replace.run(packed);
+    assert.throws(() => readReviewerChatPage(project, "T-0043"), /Corrupt compressed reviewer entry/);
+  } finally {
+    journal.close();
   }
 });
 
@@ -130,6 +145,128 @@ test("shortening streamed output frees SQLite pages without truncating the file 
   assert.equal(measured.afterWrite.integrity, "ok");
   t.diagnostic(JSON.stringify({ baseline: measured }));
 });
+
+test("reclaim compresses large reviewer entries without free pages and preserves every byte", async t => {
+  const project = await mkdtemp(join(tmpdir(), "taskboard-reviewer-chat-"));
+  t.after(() => rm(project, { recursive: true, force: true }));
+  await mkdir(join(project, ".tasks"));
+  const id = "T-0042";
+  const compact = { id: "note", type: "agentMessage", title: "", text: "Результат проверки", status: "completed" };
+  const output = { ...compact, id: "output", type: "commandExecution", text: "Проверка ✓\n".repeat(128 * 1024) };
+  for (let cycle = 0; cycle < 2; cycle++) {
+    // Reproduce the inline schema that maintenance still encounters on existing boards.
+    await withReviewerChat(project, id, () => {}, async publish => publish([compact]));
+    const file = chatFile(project, id);
+    const db = new DatabaseSync(file);
+    const attempt = readReviewerChat(project, id).at(-1)!;
+    try {
+      db.prepare("INSERT INTO entries (attempt_id, position, item) VALUES (?, 1, ?)").run(attempt.id, JSON.stringify(output));
+    } finally {
+      db.close();
+    }
+    const original = readReviewerChat(project, id);
+    const before = sqliteMetrics(file);
+    assert.equal(before.freePages, 0);
+    assert.deepEqual(await reclaimReviewerChats(project), { reclaimed: 1, deferred: 0, errors: [] });
+    const after = sqliteMetrics(file);
+    assert.ok(after.bytes < before.bytes / 8);
+    assert.equal(after.integrity, "ok");
+    assert.deepEqual(readReviewerChatPage(project, id).attempts, original);
+    assert.equal(readReviewerCommandOutput(project, id, attempt.id, 1), output.text);
+    assert.deepEqual(await reclaimReviewerChats(project), { reclaimed: 0, deferred: 0, errors: [] });
+    assert.deepEqual(await readdir(join(project, ".tasks", reclaimScratchDirectory)), [".lock.sqlite"]);
+    t.diagnostic(JSON.stringify({ before: before.bytes, after: after.bytes }));
+  }
+});
+
+for (const contention of ["board gate", "review journal"] as const) {
+  test(`reclaim retries a busy ${contention} during inspection and publication`, async t => {
+    const project = await mkdtemp(join(tmpdir(), "taskboard-reviewer-chat-"));
+    t.after(() => rm(project, { recursive: true, force: true }));
+    const board = join(project, ".tasks");
+    await mkdir(board);
+    const id = "T-0042";
+    const item = { id: "output", type: "agentMessage", title: "", text: "Output\n".repeat(64 * 1024), status: "completed" };
+    await withReviewerChat(project, id, () => {}, async publish => publish([item]));
+    const compact = join(board, reclaimScratchDirectory, "compact.sqlite");
+    const visits = { inspect: 0, publish: 0 };
+    const result = await reclaimReviewerChats(project, {
+      canContinue: () => {
+        const phase = existsSync(compact) ? "publish" : "inspect";
+        if (++visits[phase] === 1) {
+          const journal = contention === "review journal";
+          const lock = new DatabaseSync(journal ? chatFile(project, id) : join(board, ".lock.sqlite"));
+          lock.exec(journal ? "BEGIN; SELECT COUNT(*) FROM entries" : "BEGIN IMMEDIATE");
+          setImmediate(() => lock.close());
+        }
+        return true;
+      },
+    });
+    assert.deepEqual(result, { reclaimed: 1, deferred: 0, errors: [] });
+    assert.deepEqual(visits, { inspect: 2, publish: 2 });
+    assert.deepEqual(readReviewerChatPage(project, id).attempts[0]?.items, [item]);
+    assert.deepEqual(await readdir(join(board, reclaimScratchDirectory)), [".lock.sqlite"]);
+  });
+}
+
+for (const contention of ["board gate", "review journal"] as const) {
+  for (const blockedPhase of ["inspection", "publication"] as const) {
+    test(`reclaim defers a persistently busy ${contention} during ${blockedPhase}`, { timeout: 15_000 }, async t => {
+      const project = await mkdtemp(join(tmpdir(), "taskboard-reviewer-chat-"));
+      t.after(() => rm(project, { recursive: true, force: true }));
+      const board = join(project, ".tasks");
+      await mkdir(board);
+      const id = "T-0042";
+      const item = {
+        id: "output",
+        type: "agentMessage",
+        title: "",
+        text: "Output\n".repeat(64 * 1024),
+        status: "completed",
+      };
+      await withReviewerChat(project, id, () => {}, async publish => publish([item]));
+
+      const file = chatFile(project, id);
+      const original = await readFile(file);
+      const history = readReviewerChat(project, id);
+      const scratch = join(board, reclaimScratchDirectory);
+      const compact = join(scratch, "compact.sqlite");
+      const journal = contention === "review journal";
+      const probes: Promise<number>[] = [];
+      let lock: DatabaseSync | undefined;
+      try {
+        const result = await reclaimReviewerChats(project, {
+          canContinue: () => {
+            const phase = existsSync(compact) ? "publication" : "inspection";
+            if (phase !== blockedPhase) return true;
+            if (!lock) {
+              lock = new DatabaseSync(journal ? file : join(board, ".lock.sqlite"));
+              lock.exec(journal ? "BEGIN; SELECT COUNT(*) FROM entries" : "BEGIN IMMEDIATE");
+            }
+            const start = performance.now();
+            probes.push(new Promise(resolve => {
+              setImmediate(() => resolve(performance.now() - start));
+            }));
+            return true;
+          },
+        });
+        assert.deepEqual(result, { reclaimed: 0, deferred: 1, errors: [] });
+        assert.equal(probes.length, 6);
+        const longestProbe = Math.max(...await Promise.all(probes));
+        assert.ok(longestProbe < 500, `Main process probe delayed the event loop by ${longestProbe} ms`);
+      } finally {
+        lock?.close();
+      }
+
+      assert.ok((await readFile(file)).equals(original));
+      assert.deepEqual(readReviewerChat(project, id), history);
+      assert.deepEqual(await readdir(scratch), [".lock.sqlite"]);
+      assert.deepEqual(await reclaimReviewerChats(project), { reclaimed: 1, deferred: 0, errors: [] });
+      assert.deepEqual(readReviewerChat(project, id), history);
+      assert.deepEqual(await readdir(scratch), [".lock.sqlite"]);
+    });
+  }
+}
 
 test("reclaim scans completed attempts, skips open transactions and preserves paginated mixed history", { timeout: 120_000 }, async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });

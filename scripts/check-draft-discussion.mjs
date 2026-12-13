@@ -1,4 +1,4 @@
-import { confirmFixtureDraft, plannedDraft } from "../tests/fixtures/planned-draft.ts";
+import { confirmFixtureDraft, plannedDraft, plannedFields } from "../tests/fixtures/planned-draft.ts";
 // Real Electron, CLI and renderer. Pass --live to exercise the installed Codex provider.
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
@@ -11,7 +11,11 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { electronCheck } from "./electron-check.mjs";
 import { CodexRpcRejection } from "../src/desktop/codex-rpc.ts";
 import { locateBoard, onBoard } from "../src/cli/storage.ts";
+import { addChatMessage } from "../src/cli/archive.ts";
+import { planNewTask, sendTeamMessage } from "../src/cli/expert-team.ts";
 import { legacyDraftTurn } from "../src/cli/legacy-draft-discussion.ts";
+import { record } from "../src/cli/model.ts";
+import { createTask } from "../src/cli/tasks.ts";
 import { emptyTokenCounts, recordTokenUsage } from "../src/cli/token-usage.ts";
 import localization from "../src/desktop/localization.cjs";
 
@@ -23,20 +27,32 @@ const preflightLimit = process.argv.includes("--preflight-limit");
 const approvalOnly = process.argv.includes("--approval-only");
 const handoffOnly = process.argv.includes("--handoff-only");
 const handoffBaseline = process.argv.includes("--expect-handoff-gap");
+const dialogueOrder = process.argv.includes("--dialogue-order");
+const dialogueBaseline = process.argv.includes("--expect-dialogue-order-gap");
 const planOnly = process.argv.includes("--plan-only");
 const planPrimaryOnly = process.argv.includes("--plan-primary-only");
 const planBaseline = process.argv.includes("--expect-plan-gap");
 const planQuestionBaseline = process.argv.includes("--expect-plan-question-gap");
+const crashOnly = process.argv.includes("--crash-recovery-only");
+const unloadedOnly = process.argv.includes("--unloaded-only");
+const missingHistoryOnly = process.argv.includes("--missing-history-only");
 const recoveryOnly = process.argv.includes("--recovery-only");
-const defaultRun = !live && !creationOnly && !revisionOnly && !approvalOnly && !handoffOnly && !planOnly;
+const defaultRun = !live && !creationOnly && !revisionOnly && !approvalOnly && !handoffOnly && !planOnly && !dialogueOrder;
 const wideViewport = defaultRun || planOnly || preflightLimit || handoffOnly;
-// Recovery restores the board several times and materializes the fixture through
-// real CLI calls. Keep the per-transition deadlines inside the outer watchdog.
-const timeout = clarificationComparison ? 1200000 : recoveryOnly ? 720000 : planOnly || defaultRun ? 480000 : 240000;
-const { scratch, artifacts } = await electronCheck(import.meta.url, "draft-discussion", timeout,
-  live || creationOnly || revisionOnly || preflightLimit || handoffOnly || planPrimaryOnly || planBaseline || planQuestionBaseline
-    ? [[]] : defaultRun ? [["--first-pass"], ["--restart"], ["--legacy-restart"], ["--close-recovery"]]
-      : [["--first-pass"], ["--restart"]]);
+const timeout = clarificationComparison ? 1200000 : planOnly || defaultRun ? 480000 : 240000;
+const singlePass = live || creationOnly || revisionOnly || preflightLimit || handoffOnly || planPrimaryOnly ||
+  planBaseline || planQuestionBaseline || crashOnly || missingHistoryOnly || unloadedOnly;
+let passes = [["--first-pass"], ["--restart"]];
+if (recoveryOnly) {
+  passes = [["--legacy-restart"]];
+} else if (dialogueOrder) {
+  if (dialogueBaseline) passes = [[]];
+} else if (singlePass) {
+  passes = [[]];
+} else if (defaultRun) {
+  passes.push(["--legacy-restart"], ["--close-recovery"]);
+}
+const { scratch, artifacts } = await electronCheck(import.meta.url, "draft-discussion", timeout, passes);
 const require = createRequire(import.meta.url);
 const { app, BrowserWindow, dialog, ipcMain } = require("electron");
 const closeRecovery = process.argv.includes("--close-recovery");
@@ -46,7 +62,7 @@ const restart = process.argv.includes("--restart") || closeRecovery || legacyRes
 const project = join(scratch, legacyRestart ? "legacy-board" : "board");
 const manual = join(scratch, "personal");
 const profile = join(scratch, legacyPeer ? "peer-profile" : legacyRestart ? "legacy-profile" : "profile");
-const evidence = join(approvalOnly || planOnly ? scratch : artifacts, "draft-discussion.json");
+const evidence = join(approvalOnly || planOnly || dialogueOrder ? scratch : artifacts, "draft-discussion.json");
 const cliPath = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
 const cli = (args, input, root = project, error, { nodeArgs = [], env } = {}) => {
   const result = spawnSync(process.env.TASKBOARD_CHECK_NODE, [
@@ -74,9 +90,12 @@ const until = async (predicate, label) => {
 };
 const settings = { model: "fixture-sol", effort: "high" };
 const readyText = localization.text("draft_discussion.ready", {}, "ru");
+const legacyManagerAnswer = "Use the current brief and export CSV.";
 const show = id => cli(["show", id]);
 const messages = card => card.history.filter(event => event.chat);
-const report = restart ? JSON.parse(readFileSync(evidence, "utf8")) :
+const managerMail = card => card.history.filter(event =>
+  event.expertMessage?.from === "manager" || event.expertMessage?.to === "manager");
+const report = restart && (!recoveryOnly || legacyPeer) ? JSON.parse(readFileSync(evidence, "utf8")) :
   { platform: process.platform, electron: process.versions.electron, chromium: process.versions.chrome, checks: [] };
 const check = text => { report.checks.push(text); console.log("PASS " + text); };
 process.env.GIT_CEILING_DIRECTORIES = scratch;
@@ -101,14 +120,20 @@ const calls = [];
 let mutableSources = [];
 let failProvider = true;
 let preflightAttempts = 0;
+let preflightClose;
 let dispatchedDrafts = 0;
+const preflightFiles = new Map();
+const preflightAttachmentText = "Attachment for the draft dispatch check.";
 const restartFirstTitle = "Restart first discussion";
 const restartManagerQuestion = "Which delivery date should the draft use?";
 const restartManagerAnswer = "Use the date already in the brief.";
 const restartHandoffTitle = "Restart manager handoff";
 const lateAnswers = new Map();
 const recoveryCalls = [];
+const missingHistories = new Map();
 const verifiedEmpty = new Set();
+const unloadedResponses = new Map();
+const crashedDrafts = new Map();
 const emptyHistoryTrace = [];
 const closingProbes = new Map();
 const timedRecoveryThreads = new Set();
@@ -121,6 +146,25 @@ globalThis.draftFixtureHistory = async (_profile, _project, work, _notify, signa
     async request(method, { threadId }) {
       signal.throwIfAborted();
       recoveryCalls.push({ method, threadId });
+      const response = unloadedResponses.get(threadId);
+      if (response && method === "thread/turns/list" && !resumed.has(threadId)) {
+        throw new CodexRpcRejection(response.message, -32600);
+      }
+      if (response?.busy && method === "thread/resume") {
+        return { thread: { id: threadId, status: { type: "active" } } };
+      }
+      if (missingHistories.has(threadId)) {
+        throw new CodexRpcRejection(method === "thread/resume"
+          ? "no rollout found for thread id " + missingHistories.get(threadId) : "thread not loaded");
+      }
+      const crash = crashedDrafts.get(threadId);
+      if (crash) {
+        if (method === "thread/read" || method === "thread/resume") {
+          return { thread: { id: threadId, path: crash.path, status: { type: "idle" } } };
+        }
+        assert.equal(method, "thread/turns/list");
+        return { data: [{ id: crash.turnId, status: "interrupted", completedAt: null, itemsView: "full", items: [] }] };
+      }
       const legacy = report.legacyTurns?.find(turn => turn.threadId === threadId);
       if (legacy) {
         appendFileSync(legacyTrace, JSON.stringify({ threadId, method, pid: process.pid }) + "\n");
@@ -133,7 +177,8 @@ globalThis.draftFixtureHistory = async (_profile, _project, work, _notify, signa
         assert.equal(method, "thread/turns/list");
         return { data: [{ id: legacy.turnId, completedAt: Date.now(), status: "completed", itemsView: "full",
           items: [{ type: "agentMessage", phase: "final_answer",
-            text: JSON.stringify({ questions: "Recovered original question", awaitingOwnerAnswer: true }) }],
+            text: legacy.revised ? "Old provider reply in a retired format" :
+              JSON.stringify({ questions: "Recovered original question", awaitingOwnerAnswer: true }) }],
         }], nextCursor: null };
       }
       const closing = closingProbes.get(threadId);
@@ -165,7 +210,7 @@ globalThis.draftFixtureHistory = async (_profile, _project, work, _notify, signa
       if (verifiedEmpty.has(threadId)) {
         if (!resumed.has(threadId)) {
           emptyHistoryTrace.push("list: thread not loaded");
-          throw new CodexRpcRejection("thread not loaded");
+          throw new CodexRpcRejection("thread not loaded: " + threadId, -32600);
         }
         emptyHistoryTrace.push("list: empty");
         return { data: [], nextCursor: null };
@@ -195,6 +240,7 @@ const neutralReply = "Здесь можно обсуждать постанов�
 const legacyTitle = "Черновик с подтверждением в старом формате";
 let releaseLegacyNeutral;
 const handoffTurns = new Map();
+let dialogueWrite;
 const historyGates = new Map();
 const planGates = new Map();
 const planWait = "Жду, пока менеджер пересмотрит экспертный план.";
@@ -224,6 +270,7 @@ const askPlanManager = async (mcp, question) => {
   assert.equal(payload.result?.isError, false, payload.result?.content?.[0]?.text);
   const saved = JSON.parse(payload.result.content[0].text);
   assert.ok(saved.ok && Number.isInteger(saved.data.sequence), "Expected a saved team question");
+  return saved.data.sequence;
 };
 globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images, _commentary, action, _scratch,
   _limit, _usage, onControl, _signal, id, _activity, mode, mcp, draftTurn, boardTools, beforeStart) => {
@@ -231,19 +278,33 @@ globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images,
   assert.equal(cwd, project);
   assert.equal(context.task.id, id);
   if (preflightLimit) {
+    const { runtimeEntries } = await import("../src/desktop/board-runtime.ts");
+    assert.equal(runtimeEntries(project).filter(entry => entry.kind === "task" && entry.task === id).length, 1);
+    const [attachment] = context.attachments;
+    assert.equal(readFileSync(attachment.path, "utf8"), preflightAttachmentText);
+    preflightFiles.set(id, [...preflightFiles.get(id) ?? [], attachment.path]);
+    const threadId = randomUUID();
+    const clientId = randomUUID();
+    await draftTurn.prepare(threadId, clientId);
     if (++preflightAttempts === 1) {
+      cli(["draft-discussion", id], { revision: show(id).revision, phase: "queued", unsentClientId: randomUUID() }, project, "CHAT_CHANGED");
       globalThis.handoffApp.quota({});
       _signal.throwIfAborted();
     }
-    beforeStart();
+    if (context.task.title === "Close before turn/start" && !preflightClose) {
+      preflightClose = globalThis.handoffApp.closeProject(project);
+      _signal.throwIfAborted();
+    }
+    beforeStart(threadId);
     dispatchedDrafts++;
     if (context.task.title === "Interrupted after turn/start") {
-      const clientId = randomUUID();
-      await draftTurn.prepare(randomUUID(), clientId);
       await draftTurn.accepted(clientId, randomUUID());
+      cli(["draft-discussion", id], { revision: show(id).revision, phase: "queued", unsentClientId: clientId }, project, "CHAT_CHANGED");
       globalThis.handoffApp.quota({});
       _signal.throwIfAborted();
     }
+    await draftTurn.accepted(clientId, randomUUID());
+    draftTurn.settled();
     return { text: JSON.stringify({ questions: "" }) };
   }
   const approvedDialogue = approvalOnly && context.task.title === returnedTitle && mode !== "initial";
@@ -257,22 +318,48 @@ globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images,
     // Change the originals after CLI staging, at the provider boundary.
     for (const path of mutableSources) writeFileSync(path, "Changed after staging");
   }
-  calls.push({ context, configured, mode, images: images.map(path => readFileSync(path).toString("base64")),
-    documents: context.attachments.filter(file => file.path && file.name.endsWith(".txt")).map(file => readFileSync(file.path, "utf8")) });
+  const documents = context.attachments.filter(file => file.path && file.name.endsWith(".txt"))
+    .map(file => readFileSync(file.path, "utf8"));
+  calls.push({ context, configured, mode, images: images.map(path => readFileSync(path).toString("base64")), documents });
   const request = context.latestUserMessage?.text;
-  const legacy = report.legacyTurns?.find(turn => turn.id === id);
-  if (legacy) {
-    appendFileSync(legacyTrace, JSON.stringify({ id, method: "turn/start", pid: process.pid }) + "\n");
-    assert.equal(legacy.outcome, "missing");
-    assert.equal(legacy.terminal, true);
-    assert.equal(mode, "initial");
-    assert.equal(request, undefined);
-    assert.deepEqual(boardTools.toSorted(), ["github_read", "team_inbox"]);
+  if (context.task.title === "Replay after crash" || context.task.title === "Mail before crash") {
+    const threadId = randomUUID();
     const clientId = randomUUID();
-    await draftTurn.prepare(randomUUID(), clientId);
+    await draftTurn.prepare(threadId, clientId);
+    beforeStart(threadId);
     await draftTurn.accepted(clientId, randomUUID());
     draftTurn.settled();
-    return { text: JSON.stringify({ questions: "", awaitingOwnerAnswer: false }) };
+    if (mode === "handoff") {
+      assert.deepEqual(context.managerReplies.map(reply => reply.text), ["Second answer"]);
+      return { text: JSON.stringify({ text: readyText, awaitingAnswer: false }) };
+    }
+    assert.equal(context.marker, "immutable prompt");
+    assert.deepEqual(documents, ["Original snapshot"]);
+    return { text: JSON.stringify({ questions: "" }) };
+  }
+  const legacy = report.legacyTurns?.find(turn => turn.id === id);
+  if (legacy) {
+    assert.ok(legacy.outcome === "missing" || legacy.revised);
+    if (legacy.revised) assert.equal(context.task.description, legacy.description);
+    assert.equal(legacy.terminal, true);
+    assert.equal(request, undefined);
+    if (legacy.mail === "answered") {
+      assert.equal(mode, "handoff");
+      assert.deepEqual(context.managerReplies.map(reply => reply.text), [legacyManagerAnswer]);
+    } else {
+      assert.equal(mode, "initial");
+      assert.deepEqual(boardTools.toSorted(), ["github_read", "team_inbox"]);
+    }
+    const threadId = randomUUID();
+    const clientId = randomUUID();
+    await draftTurn.prepare(threadId, clientId);
+    beforeStart(threadId);
+    appendFileSync(legacyTrace, JSON.stringify({ id, method: "turn/start", pid: process.pid }) + "\n");
+    await draftTurn.accepted(clientId, randomUUID());
+    draftTurn.settled();
+    return { text: JSON.stringify(mode === "handoff"
+      ? { text: readyText, awaitingAnswer: false }
+      : { questions: "", awaitingOwnerAnswer: false }) };
   }
   if (defaultRun && ((context.task.title === restartFirstTitle && mode === "initial") ||
       (context.task.title === restartHandoffTitle && mode === "handoff"))) {
@@ -288,6 +375,7 @@ globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images,
       const snapshot = join(project, ".tasks", "draft-discussion-inputs", id, file);
       assert.deepEqual(readFileSync(snapshot), readFileSync(source));
     }
+    beforeStart(threadId);
     await draftTurn.accepted(clientId, randomUUID());
     if (context.task.title === restartFirstTitle) {
       await askPlanManager(mcp, { to: "manager", kind: "question", text: restartManagerQuestion });
@@ -326,9 +414,9 @@ globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images,
     }
     return { text: JSON.stringify({ questions: "", awaitingOwnerAnswer: false }) };
   }
-  if (handoffOnly) {
+  if (handoffOnly || dialogueOrder) {
     const finish = Promise.withResolvers();
-    const turn = { finish, mode, request, activity: _activity };
+    const turn = { finish, mode, request, activity: _activity, mcp, context };
     handoffTurns.set(id, turn);
     onControl({ interrupt: async () => finish.resolve({ interrupted: true }) });
     return finish.promise;
@@ -409,6 +497,7 @@ globalThis.draftFixtureReply = async (_profile, cwd, configured, prompt, images,
 
 let writer;
 let slot;
+let legacyManager;
 let peer;
 let peerExit;
 void (async () => {
@@ -429,6 +518,8 @@ try {
         planDrafts.set(title, draft);
       }
     }
+  }
+  if (!restart || (recoveryOnly && !legacyPeer)) {
     symlinkSync(dirname(dirname(require.resolve("electron/package.json"))), join(scratch, "node_modules"),
       process.platform === "win32" ? "junction" : "dir");
   }
@@ -437,6 +528,11 @@ try {
     cli(["init"], { git: false });
     cli(["settings"], { executor: { provider: "codex", ...settings } });
     writeFileSync(join(project, "AGENTS.md"), "Use the project fixture.");
+    // Keep the manager busy so the unanswered question remains in the inbox.
+    // The other mail fixture already contains a linked answer.
+    const { registerRuntime } = await import("../src/desktop/board-runtime.ts");
+    legacyManager = registerRuntime(project, { kind: "task", task: "manager:fixture" });
+    assert.ok(legacyManager);
     report.legacyTurns = [];
     const exported = readFileSync(electron2dFixture, "utf8");
     const { task: { tokenUsage, ...snapshot } } = JSON.parse(exported);
@@ -455,32 +551,79 @@ try {
     assert.deepEqual(legacyDraftTurn({ ...source, discussionThread: captured.threadId }), captured);
     assert.equal(legacyDraftTurn({ ...source, discussionThread: captured.turnId }), undefined);
     report.legacyTurns.push({
-      ...captured, id: source.id, outcome: "missing", owners: messages(source), expertTeam: source.expertTeam,
+      ...captured, id: source.id, outcome: "missing", owners: messages(source), savedMail: managerMail(source),
+      expectedStarts: 1, expectedReplies: 1, expertTeam: source.expertTeam,
       source: "Electron2D T-0177",
     });
     writeFileSync(join(artifacts, "electron2d-t0177-pre-retry.json"), exported);
-    for (const [outcome, terminal] of [["completed", true], ["missing", false], ["unavailable", true]]) {
-      const card = cli(["create"], plannedDraft({ title: `Electron2D legacy fixture ${outcome}/${terminal}`, execution: settings }));
-      cli(["chat", card.id], { ...settings, text: "The owner answer was saved before the interrupted discussion." });
-      const seed = show(card.id);
-      const running = cli(["draft-discussion", card.id], { revision: seed.revision, phase: "running" });
-      const turn = { id: card.id, threadId: randomUUID(), turnId: randomUUID(), outcome, terminal };
-      cli(["token-usage", card.id], {
-        id: randomUUID(), sequence: 1, role: "discussion",
-        records: [{
-          ...emptyTokenCounts(), model: settings.model, incomplete: true,
-          threadId: turn.threadId, turnId: turn.turnId,
-          completedAt: Date.parse(running.updatedAt), dailyTerminal: terminal,
-        }],
-      });
-      const failed = cli(["draft-discussion", card.id], {
-        revision: running.revision, phase: "failed", reason: localization.text("draft_discussion.interrupted", {}, "ru"),
-      });
-      assert.deepEqual(failed.draftDiscussion, {
-        phase: "failed", reason: localization.text("draft_discussion.interrupted", {}, "ru"),
-      });
-      report.legacyTurns.push({ ...turn, owners: messages(failed), expertTeam: failed.expertTeam });
-    }
+    onBoard(locateBoard(project), store => {
+      for (const [label, outcome, terminal, revised, expectedStarts, expectedReplies, mail] of [
+        ["original answer", "completed", true, false, 0, 1],
+        ["no terminal proof", "missing", false, true, 0, 0],
+        ["provider unavailable", "unavailable", true, false, 0, 0],
+        ["obsolete answer", "completed", true, true, 1, 1],
+        ["obsolete answer unavailable", "missing", true, true, 1, 1],
+        ["already asked", "completed", true, true, 0, 0, "waiting"],
+        ["manager answered", "completed", true, true, 1, 1, "answered"],
+        ["ambiguous usage", "completed", true, true, 0, 0],
+        ["request without turn ID", "unavailable", false, false, 0, 0],
+      ]) {
+        const input = plannedDraft({ title: "Draft recovery: " + label, execution: settings });
+        const card = createTask(store.allocateId(), input);
+        planNewTask(store, card, input.expertTeam);
+        store.create(card);
+        const owner = addChatMessage(store, card, {
+          ...settings, text: "The owner answer was saved before the interrupted discussion.",
+        });
+        const running = record({ ...owner, draftDiscussion: { phase: "running" } }, "draft-discussion-running", "agent");
+        const turn = { id: card.id, threadId: randomUUID(), turnId: randomUUID(), label, outcome, terminal,
+          expectedStarts, expectedReplies, mail };
+        const withoutTurnId = label === "request without turn ID";
+        const ambiguous = label === "ambiguous usage";
+        let saved;
+        if (withoutTurnId) {
+          const request = { ...settings, threadId: turn.threadId, clientId: randomUUID(), revision: running.revision };
+          saved = store.save(record({ ...running, draftDiscussion: { phase: "recovering", reason: "unconfirmed", request } },
+            "draft-discussion-recovering", "agent"));
+        } else {
+          const usage = {
+            ...emptyTokenCounts(), model: settings.model, incomplete: true,
+            threadId: turn.threadId, turnId: turn.turnId,
+            completedAt: Date.parse(running.updatedAt), dailyTerminal: terminal,
+          };
+          store.save(recordTokenUsage(running, {
+            id: randomUUID(), sequence: 1, role: "discussion",
+            records: ambiguous ? [usage, { ...usage, turnId: randomUUID() }] : [usage],
+          }));
+          const question = mail && sendTeamMessage(store, card.id, card.id, {
+            to: "manager", kind: "question", text: "Which format should the draft use?",
+          });
+          const failed = record({
+            ...store.card(card.id),
+            draftDiscussion: { phase: "failed", reason: localization.text("draft_discussion.interrupted", {}, "ru") },
+          }, "draft-discussion-failed", "agent");
+          saved = failed;
+          if (revised) {
+            const description = "Review the edited brief after the original provider turn ended.";
+            const updated = record({ ...failed, description }, "update", "manager");
+            const recovering = record({ ...updated, draftDiscussion: { phase: "recovering", reason: "unlinked" } },
+              "draft-discussion-recovering", "agent");
+            saved = record(recovering, "comment", "agent");
+            Object.assign(turn, { revised, description });
+          }
+          store.save(saved);
+          if (mail === "answered") {
+            const answer = sendTeamMessage(store, card.id, "manager", {
+              to: card.id, replyTo: question.sequence, text: legacyManagerAnswer,
+            });
+            saved = store.card(card.id);
+            assert.equal(saved.draftDiscussion.managerReply, answer.sequence);
+          }
+        }
+        report.legacyTurns.push({ ...turn, ambiguous, withoutTurnId, owners: messages(saved), savedMail: managerMail(saved),
+          expertTeam: saved.expertTeam, managerReply: saved.draftDiscussion.managerReply });
+      }
+    });
     assert.ok(cli(["list", "--compact"]).tasks.some(card => card.id === source.id));
     writeFileSync(evidence, JSON.stringify(report, null, 2));
   }
@@ -508,11 +651,11 @@ try {
       "globalThis.draftFixtureReply(profile, project, settings, prompt, images, options.onCommentary, runAction, options.imageDirectory, imageLimit, onTokenUsage, onControl, signal, taskId, options.onActivity, mode, { config, env }, draftTurn, boardTools.map(tool => tool.name), options.beforeStart)")));
     source = source.replace(chatUrl.href, pathToFileURL(chatEntry).href);
   }
-  if (handoffOnly || planOnly || defaultRun || preflightLimit) {
+  if (handoffOnly || planOnly || defaultRun || preflightLimit || dialogueOrder) {
     // The deterministic provider is independent of the installed Codex account's quota.
-    const readLimits = 'readCodexLimits(app.getPath("userData"))';
+    const readLimits = "Promise.all([readCodexProviderLimits(), readKimiProviderLimits()])";
     assert.equal(source.split(readLimits).length, 2);
-    source = source.replace(readLimits, "Promise.resolve(undefined)");
+    source = source.replace(readLimits, "Promise.resolve([])");
   }
   if (defaultRun) {
     if (legacyRestart) {
@@ -526,7 +669,7 @@ try {
     source = source.replace(budgetCheck, budgetCheck + `
       if (globalThis.draftFixtureBudget && project === ${JSON.stringify(project)}) return dailyBudgetFailure();
     `);
-    if (closeRecovery) {
+    if (closeRecovery || missingHistoryOnly || unloadedOnly) {
       const collectUsage = "async function collectClosingProjectUsage(tabs: ProjectTab[]): Promise<void> {";
       assert.equal(source.split(collectUsage).length, 2);
       source = source.replace(collectUsage, collectUsage + "\n  await globalThis.draftFixtureCloseUsage?.();");
@@ -550,8 +693,8 @@ try {
         quota: Boolean(quotaWait),
         budget: boardBudgetFailure(project),
         checkingDrafts: checkingDraftDiscussions,
-        draftCheckTimes: [...subscriptions.get(project)?.draftDiscussionChecks ?? []],
-        drafts: subscriptions.get(project)?.board.tasks.map(card => [card.id, card.draftDiscussion?.phase]),
+        draftCheckTimes: Array.from(subscriptions.get(project)?.draftDiscussionChecks ?? [], ([id, check]) => [id, check.due]),
+        drafts: subscriptions.get(project)?.board.tasks.map(card => [card.id, card.draftDiscussion?.phase, card.revision]),
         writers: agentSlots.entries(project).map(entry => [entry.kind, entry.task]),
       });
       globalThis.draftFixtureWakeRecovery = project => {
@@ -564,13 +707,27 @@ try {
         return checkingDraftDiscussions;
       };`;
   }
-  if (handoffOnly || preflightLimit) {
+  if (handoffOnly || preflightLimit || dialogueOrder) {
     source += `
       globalThis.handoffApp = {
         quota: updateQuota,
         isIdle: project => !projectOperations.get(project)?.size,
+        closeProject: project => confirmProjectClose(undefined, [{ project }]),
       };
     `;
+  }
+  if (dialogueOrder) {
+    const writeReply = 'const result = await callCli<Task>(project, ["chat", id], {\n      ...answer,';
+    assert.equal(source.split(writeReply).length, 2);
+    globalThis.dialogueWrite = id => dialogueWrite?.id === id ? dialogueWrite : undefined;
+    source = source.replace(writeReply, `const gate = globalThis.dialogueWrite(id);
+    if (gate) {
+      gate.waiting = true;
+      await gate.release.promise;
+    }
+    const result = gate?.failure ? cliFailure("INTERNAL", gate.failure) :
+      await callCli<Task>(project, ["chat", id], {
+      ...answer,`);
   }
   const entry = join(scratch, legacyPeer ? "peer-main.mjs" : "main-under-test.mjs");
   writeFileSync(entry, compile(source));
@@ -636,26 +793,170 @@ try {
     assert.equal(await evaluate('Boolean(document.querySelector("#sheet[open]"))'), false);
     return;
   }
-  if (preflightLimit) {
-    const card = cli(["create"], plannedDraft({ title: "Interrupted before turn/start", execution: settings }));
+  const watchCard = id => evaluate(`window.taskboard.bootstrap().then(frame =>
+    frame.board?.tasks.find(card => card.id === ${JSON.stringify(id)}))`);
+  const capture = async name => {
+    assertHidden(window);
+    await evaluate("document.fonts.ready.then(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))))");
+    const image = await window.webContents.capturePage(undefined, { stayHidden: true });
+    assertHidden(window);
+    assert.deepEqual(window.getContentSize(), viewport);
+    if (wideViewport || dialogueOrder) {
+      assert.deepEqual(image.getSize(), { width: viewport[0], height: viewport[1] });
+    }
+    writeFileSync(join(artifacts, name), image.toPNG());
+  };
+  if (missingHistoryOnly || unloadedOnly) {
+    globalThis.draftFixtureLimits({ quota: true, budget: false });
+    recoveryClock = 100_000;
+    const rows = [];
+    for (let n = 0; n < 2; n++) {
+      const card = cli(["create"], plannedDraft({ title: "Missing provider journal " + n, execution: settings }));
+      const run = cli(["draft-discussion", card.id], { revision: card.revision, phase: "running", checkpoints: true });
+      const reference = { threadId: randomUUID(), clientId: randomUUID() };
+      cli(["draft-discussion", card.id], { revision: run.revision, request: { ...settings, ...reference },
+        snapshot: { prompt: "Recover this draft.", files: [], images: [] } });
+      cli(["draft-discussion", card.id], { revision: run.revision, phase: "recovering", reason: "unconfirmed" });
+      if (unloadedOnly) {
+        verifiedEmpty.add(reference.threadId);
+      } else {
+        missingHistories.set(reference.threadId, reference.threadId);
+      }
+      rows.push({ id: card.id, ...reference });
+    }
     await until(() => {
-      const current = show(card.id);
-      assert.notEqual(current.draftDiscussion?.phase, "failed", current.draftDiscussion?.reason);
-      return preflightAttempts === 1 && globalThis.handoffApp.isIdle(project);
-    }, "interrupted preflight released");
+      const phases = new Map(globalThis.draftFixtureState(project).drafts);
+      return rows.every(row => phases.get(row.id) === "recovering");
+    }, "saved requests in the scheduler");
+    async function pulse(time, count) {
+      recoveryClock = time;
+      recoveryPulse = true;
+      try {
+        for (let i = 0; i < count; i++) {
+          const active = globalThis.draftFixturePulseRecovery();
+          assert.equal(active, i + 1, "at " + time + ": " + JSON.stringify(globalThis.draftFixtureState(project)));
+        }
+        assert.equal(globalThis.draftFixturePulseRecovery(), count, "admitted checks at " + time);
+      } finally { recoveryPulse = false; }
+      await until(() => {
+        const state = globalThis.draftFixtureState(project);
+        return state.checkingDrafts === 0 && !state.writers.some(([, id]) => rows.some(row => row.id === id));
+      }, "checks and their writers released");
+    }
+    const [first, second] = rows;
+    if (unloadedOnly) {
+      const list = "thread/turns/list";
+      const resume = "thread/resume";
+      const methods = row => recoveryCalls.filter(call => call.threadId === row.threadId).map(call => call.method);
+      const withId = "thread not loaded: " + second.threadId;
+      unloadedResponses.set(first.threadId, { message: withId });
+      unloadedResponses.set(second.threadId, { message: withId, busy: true });
+      await pulse(100_000, 2);
+      assert.deepEqual(methods(first), [list]);
+      assert.deepEqual(methods(second), [list, resume]);
+      for (const row of rows) {
+        assert.equal(show(row.id).draftDiscussion.phase, "recovering");
+      }
+      check("A foreign thread ID and an active writer both prevent requeueing");
+
+      recoveryCalls.length = 0;
+      unloadedResponses.set(first.threadId, { message: "thread not loaded" });
+      unloadedResponses.set(second.threadId, { message: withId });
+      await pulse(110_000, 2);
+      for (const row of rows) {
+        assert.deepEqual(methods(row), [list, resume, list, list]);
+        assert.equal(show(row.id).draftDiscussion.phase, "queued");
+      }
+      assert.equal(calls.length, 0);
+      globalThis.draftFixtureLimits({ quota: false, budget: false });
+      await until(() => {
+        const drafts = new Map(globalThis.draftFixtureState(project).drafts);
+        return rows.every(row => drafts.has(row.id) && !drafts.get(row.id));
+      }, "both unloaded discussions completed");
+      assert.deepEqual(calls.map(call => call.context.task.id).sort(), rows.map(row => row.id).sort());
+      for (const row of rows) {
+        assert.equal(messages(show(row.id)).length, 1);
+      }
+      check("Both unloaded formats require empty history and start once after quota release");
+      return;
+    }
+    await pulse(100_000, 2);
+    await pulse(109_999, 0);
+    await pulse(110_000, 2);
+    await pulse(120_000, 0);
+    assert.equal(recoveryCalls.filter(call => call.method === "thread/resume").length, 4);
+    for (const { id } of rows) {
+      assert.equal(show(id).draftDiscussion?.phase, "recovering");
+      assert.equal(calls.some(call => call.context.task.id === id), false);
+    }
+    await evaluate(`showTask(${JSON.stringify(first.id)})`);
+    await until(() => evaluate("Boolean(document.querySelector('.task-chat .chat-status button:disabled'))"),
+      "visible recovery without retry for missing history");
+    await capture("draft-missing-history.png");
+    // A new revision is immediately eligible, and a rejection about another thread keeps ordinary cadence.
+    const revised = cli(["update", second.id], { revision: show(second.id).revision, title: "Revised missing journal" });
+    missingHistories.set(second.threadId, first.threadId);
+    await until(() => globalThis.draftFixtureState(project).drafts.some(([id, , revision]) =>
+      id === second.id && revision === revised.revision), "new card revision in the scheduler");
+    await pulse(121_000, 1);
+    await pulse(131_000, 1);
+    missingHistories.delete(second.threadId);
+    lateAnswers.set(second.threadId, { id: randomUUID(), status: "inProgress", itemsView: "full",
+      items: [{ type: "userMessage", clientId: second.clientId }] });
+    await pulse(141_000, 1);
+    await pulse(151_000, 1);
+    // A late original answer is saved once, without running the discussion again.
+    for (const row of rows) {
+      missingHistories.delete(row.threadId);
+      lateAnswers.set(row.threadId, { id: randomUUID(), status: "completed", completedAt: Date.now(),
+        itemsView: "full", items: [{ type: "userMessage", clientId: row.clientId },
+          { type: "agentMessage", phase: "final_answer", text: JSON.stringify({ questions: "", awaitingOwnerAnswer: false }) }] });
+    }
+    await pulse(170_000, 2);
+    assert.equal(messages(show(first.id)).length, 1);
+    assert.equal(calls.some(call => call.context.task.id === first.id), false);
+    await until(() => !new Map(globalThis.draftFixtureState(project).drafts).get(first.id), "completed draft leaves recovery");
+    await pulse(171_000, 0);
+    assert.ok(!globalThis.draftFixtureState(project).draftCheckTimes.some(([id]) => id === first.id));
+    check("Two missing journals get one quick retry; repeated absence waits a minute, changed inputs and unrelated errors stay responsive, and a late reply is saved once");
+    return;
+  }
+  if (preflightLimit) {
+    const { runtimeEntries } = await import("../src/desktop/board-runtime.ts");
+    const attachment = join(scratch, "preflight-input.txt");
+    writeFileSync(attachment, preflightAttachmentText);
+    const createDraft = title => cli(["create"], plannedDraft({
+      title, execution: settings, attachmentSources: [{ path: attachment }],
+    }));
+    const assertReleased = async id => {
+      await until(() => !runtimeEntries(project).some(entry => entry.task === id), "draft agent released " + id);
+      const files = preflightFiles.get(id);
+      assert.ok(files?.length, "Expected a staged attachment for " + id);
+      for (const file of files) {
+        assert.notEqual(file, attachment);
+        assert.equal(existsSync(file), false, "Staged attachment survived release: " + file);
+      }
+    };
+    const card = createDraft("Interrupted before turn/start");
+    await until(() => preflightAttempts === 1 && globalThis.handoffApp.isIdle(project), "interrupted preflight released");
+    await assertReleased(card.id);
     assert.equal(show(card.id).draftDiscussion?.phase, "queued");
     assert.equal(dispatchedDrafts, 0);
+    assert.equal(messages(show(card.id)).length, 0);
+    check("Quota interruption before turn/start leaves queued with 0 starts and 0 replies.");
     globalThis.handoffApp.quota(undefined);
-    await until(() => {
-      const current = show(card.id);
-      assert.notEqual(current.draftDiscussion?.phase, "failed", current.draftDiscussion?.reason);
-      return current.draftConfirmed;
+    await until(async () => {
+      const current = await watchCard(card.id);
+      assert.notEqual(current?.draftDiscussion?.phase, "failed", current?.draftDiscussion?.reason);
+      return current?.draftConfirmed;
     }, "draft confirmed after quota restored");
     assert.equal(preflightAttempts, 2);
     assert.equal(dispatchedDrafts, 1);
-    assert.equal(messages(show(card.id)).length, 1);
-    const sent = cli(["create"], plannedDraft({ title: "Interrupted after turn/start", execution: settings }));
-    await until(() => show(sent.id).draftDiscussion?.phase === "recovering", "dispatched turn awaits verification");
+    assert.deepEqual(messages(show(card.id)).map(event => event.actor), ["agent"]);
+    await assertReleased(card.id);
+    check("After quota returns, the queued draft records 1 start and 1 agent reply.");
+    const sent = createDraft("Interrupted after turn/start");
+    await until(async () => (await watchCard(sent.id))?.draftDiscussion?.phase === "recovering", "dispatched turn awaits verification");
     const request = show(sent.id).draftDiscussion.request;
     assert.ok(request?.turnId);
     await until(() => recoveryCalls.some(call => call.threadId === request.threadId), "dispatched turn verified");
@@ -670,12 +971,25 @@ try {
       error: { message: "Fixture confirms a failed turn." },
     });
     globalThis.handoffApp.quota(undefined);
-    await until(() => show(sent.id).draftDiscussion?.phase === "failed", "confirmed failure permits explicit retry");
+    await until(async () => (await watchCard(sent.id))?.draftDiscussion?.phase === "failed", "confirmed failure permits explicit retry");
     assert.equal(dispatchedDrafts, 2);
+    await assertReleased(sent.id);
+    check("Quota interruption after turn/start leaves this draft at 1 start after recovery confirms failure.");
+    const closing = createDraft("Close before turn/start");
+    await until(() => Boolean(preflightClose), "project close during draft preflight");
+    const release = await preflightClose;
+    try {
+      assert.equal(show(closing.id).draftDiscussion?.phase, "queued");
+      assert.equal(dispatchedDrafts, 2);
+    } finally { release(); }
+    await until(async () => (await watchCard(closing.id))?.draftConfirmed, "closed project resumes its prepared draft");
+    assert.equal(dispatchedDrafts, 3);
+    assert.deepEqual(messages(show(closing.id)).map(event => event.actor), ["agent"]);
+    await assertReleased(closing.id);
     await until(() => !readdirSync(staging).some(name => name.startsWith("ai-taskboard-chat-")), "staging cleanup");
     assertHidden(window);
-    check("Draft interrupted before turn/start remains queued and dispatches exactly once after quota returns.");
-    check("A turn sent before quota interruption is checked without replay; a confirmed failure permits explicit retry.");
+    check("Closing after preparation leaves the draft queued, then it records 1 start and 1 agent reply.");
+    check("Agent entries and staged attachments are released after interruption and completion. The window stays hidden.");
     return;
   }
   const display = id => evaluate(`showTask(${JSON.stringify(id)})`);
@@ -688,8 +1002,6 @@ try {
       return false;
     }, "visible draft retry " + id);
   };
-  const watchCard = id => evaluate(`window.taskboard.bootstrap().then(frame =>
-    frame.board?.tasks.find(card => card.id === ${JSON.stringify(id)}))`);
   const fetchCard = id => evaluate(`window.taskboard.command("show", ${JSON.stringify(id)})`);
   const waitReply = (id, count = 1) => until(async () => {
     const card = await fetchCard(id);
@@ -730,16 +1042,95 @@ try {
     assert.equal(await evaluate("document.querySelector('.task-dialogue:not([hidden])')?.querySelectorAll('.chat-entry').length"), 1);
     assert.ok(await evaluate("document.querySelector('.task-dialogue .chat-entry time')?.textContent"));
   };
-  const capture = async name => {
-    assertHidden(window);
-    await evaluate("document.fonts.ready.then(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))))");
-    const image = await window.webContents.capturePage(undefined, { stayHidden: true });
-    assertHidden(window);
-    assert.deepEqual(window.getContentSize(), viewport);
-    if (wideViewport) {
-      assert.deepEqual(image.getSize(), { width: viewport[0], height: viewport[1] });
-    }
-    writeFileSync(join(artifacts, name), image.toPNG());
+  if (dialogueOrder) {
+    const { verifyDraftDialogueOrder } = await import("./draft-dialogue-order-check.mjs");
+    await verifyDraftDialogueOrder({
+      artifacts, askManager: askPlanManager, baseline: dialogueBaseline, capture, check, cli, display, evaluate,
+      evidence, handoffTurns, messages,
+      openWrite: gate => { dialogueWrite = gate; }, project, reopen, report, restart, settings,
+      show, staging, until, viewport, window,
+    });
+    return;
+  }
+  const questions = card => card.history.flatMap((event, index) =>
+    event.messageKind === "question" && event.expertMessage?.to === "manager" ? [index + 1] : []);
+  const verifyCrashedDrafts = async () => {
+    globalThis.draftFixtureLimits({ quota: false, budget: true });
+    const crashTurn = (card, managerReply, { keepInput = true } = {}) => {
+      const threadId = randomUUID(), clientId = randomUUID(), turnId = randomUUID();
+      const path = join(scratch, threadId + ".jsonl");
+      writeFileSync(path, [
+        { type: "session_meta", payload: { id: threadId } },
+        { type: "event_msg", payload: { type: "task_started", turn_id: turnId } },
+      ].map(row => JSON.stringify(row)).join("\n"));
+      const running = cli(["draft-discussion", card.id], { revision: card.revision, phase: "running", checkpoints: true });
+      const source = join(staging, "saved-input.txt");
+      writeFileSync(source, "Original snapshot");
+      const prompt = JSON.stringify({ task: { id: card.id, status: "draft", title: card.title }, marker: "immutable prompt",
+        attachments: [{ name: "saved-input.txt", path: source }] });
+      cli(["draft-discussion", card.id], { revision: running.revision, request: { ...settings, threadId, clientId, managerReply },
+        snapshot: { prompt, files: [source], images: [] } });
+      cli(["draft-discussion", card.id], { clientId, turnId });
+      writeFileSync(source, "Changed after dispatch");
+      if (!keepInput) {
+        assert.equal(show(card.id).draftDiscussion.request.inputSnapshot, true);
+        unlinkSync(join(project, ".tasks", "draft-discussion-inputs", card.id, "request.json"));
+      }
+      crashedDrafts.set(threadId, { path, turnId });
+    };
+    const replay = cli(["create"], plannedDraft({ title: "Replay after crash", execution: settings }));
+    const mail = cli(["create"], plannedDraft({ title: "Mail before crash", execution: settings }));
+    const currentBrief = "Current brief for explicit retry";
+    const missingInput = cli(["create"], plannedDraft({ title: "Crash without saved request", description: currentBrief,
+      execution: settings }));
+    const questionToManager = text => cli(["expert-message", mail.id], { actor: "agent", to: "manager", kind: "question", text });
+    const answerQuestion = (question, text) => cli(["expert-message", mail.id], { actor: "manager", to: mail.id, replyTo: question.sequence, text });
+    crashTurn(replay);
+    crashTurn(mail);
+    crashTurn(missingInput, undefined, { keepInput: false });
+    const firstQuestion = questionToManager("First saved question");
+    await until(async () => (await watchCard(replay.id))?.draftDiscussion?.phase === "queued", "confirmed crash queued under budget");
+    await until(async () => (await watchCard(mail.id))?.awaitingAnswer === true, "persisted question waits for manager");
+    await until(async () => ["failed", "queued"].includes((await watchCard(missingInput.id))?.draftDiscussion?.phase),
+      "confirmed crash with no saved request leaves recovery");
+    const failure = show(missingInput.id);
+    assert.equal(failure.draftDiscussion?.phase, "failed");
+    assert.equal(failure.draftDiscussion.reason, "The original draft review request is unavailable.");
+    assert.equal(calls.some(call => call.context.task.id === missingInput.id), false);
+    await display(missingInput.id);
+    await until(() => evaluate("Boolean(document.querySelector('.task-chat .chat-status button:enabled'))"),
+      "visible manual retry after losing the original request");
+    await capture("draft-crash-without-request.png");
+    assert.equal(show(mail.id).draftDiscussion, undefined);
+    assert.equal(messages(show(mail.id)).length, 0);
+    const firstAnswer = answerQuestion(firstQuestion, "First answer");
+    crashTurn(show(mail.id), firstAnswer.sequence);
+    const secondQuestion = questionToManager("Second saved question");
+    const secondAnswer = answerQuestion(secondQuestion, "Second answer");
+    await until(async () => (await fetchCard(mail.id)).data?.draftManagerReplyThrough === firstAnswer.sequence, "crashed handoff consumed once");
+    assert.equal(show(mail.id).draftDiscussion.managerReply, secondAnswer.sequence);
+    globalThis.draftFixtureLimits({ quota: false, budget: false });
+    await waitReady(replay.id);
+    await waitReady(mail.id);
+    assert.equal(show(mail.id).draftManagerReplyThrough, secondAnswer.sequence);
+    assert.deepEqual(calls.filter(call => call.context.task.id === mail.id).map(call => call.mode), ["handoff"]);
+    assert.equal(calls.filter(call => call.context.task.id === replay.id).length, 1);
+    assert.deepEqual(questions(show(mail.id)), [firstQuestion.sequence, secondQuestion.sequence]);
+    assert.equal(existsSync(join(project, ".tasks", "draft-discussion-inputs", replay.id)), false);
+    await display(missingInput.id);
+    await retry(missingInput.id);
+    const retryRevision = show(missingInput.id).revision;
+    await until(async () => (await watchCard(missingInput.id))?.revision >= retryRevision, "renderer received the retry");
+    await waitReady(missingInput.id);
+    assert.deepEqual(calls.filter(call => call.context.task.id === missingInput.id)
+      .map(call => call.context.task.description), [currentBrief]);
+    await until(() => {
+      const state = globalThis.draftFixtureState(project);
+      return state.checkingDrafts === 0 &&
+        !state.writers.some(([, id]) => [replay.id, mail.id, missingInput.id].includes(id));
+    }, "crash recovery releases the draft writers");
+    check("A confirmed crash without the saved request fails with a reason and retries the current brief only on demand");
+    check("An exact crash replays its saved prompt and attachment once; two interrupted questions preserve the unanswered and answered handoffs");
   };
   const prepareRestart = async runtimeEntries => {
     const result = await evaluate(`window.taskboard.command("create", undefined, ${JSON.stringify(
@@ -2145,45 +2536,91 @@ try {
     peer.stdin.on("error", () => {});
     await until(() => existsSync(legacyPeerReady), "second Electron process opens the same legacy snapshot");
     assert.notEqual(Number(readFileSync(legacyPeerReady, "utf8")), process.pid);
-    for (const entry of report.legacyTurns) {
-      const old = show(entry.id).draftDiscussion;
-      assert.equal(old.phase, "failed");
-      assert.equal(old.request, undefined);
+    const readLegacyCards = () => onBoard(locateBoard(project), store =>
+      report.legacyTurns.map(entry => store.card(entry.id)));
+    const ids = new Set(report.legacyTurns.map(entry => entry.id));
+    for (const [index, card] of readLegacyCards().entries()) {
+      const entry = report.legacyTurns[index];
+      const old = card.draftDiscussion;
+      assert.equal(old.phase, entry.revised || entry.withoutTurnId ? "recovering" : "failed");
+      if (entry.revised) assert.equal(old.legacyTurn, undefined);
+      if (entry.withoutTurnId) {
+        assert.equal(old.request.threadId, entry.threadId);
+        assert.equal(old.request.turnId, undefined);
+      } else {
+        assert.equal(old.request, undefined);
+      }
     }
     writeFileSync(legacyGate, "");
     globalThis.draftFixtureWakeRecovery(project);
-    const eligible = report.legacyTurns.filter(entry => entry.terminal && entry.outcome !== "unavailable");
-    for (const entry of eligible) {
-      await waitReply(entry.id, entry.owners.length + 1);
-      const migrated = show(entry.id);
-      assert.deepEqual(messages(migrated).slice(0, -1), entry.owners);
-      assert.equal(messages(migrated).at(-1).actor, "agent");
-      assert.equal(messages(migrated).at(-1).text, entry.outcome === "completed" ? "Recovered original question" : readyText);
-      assert.deepEqual(migrated.expertTeam, entry.expertTeam);
-      assert.equal(migrated.draftDiscussion, undefined);
-    }
-    const uncertain = report.legacyTurns.filter(entry => !eligible.includes(entry));
-    for (const entry of uncertain) {
-      const migrated = show(entry.id);
-      assert.deepEqual(messages(migrated), entry.owners);
-      assert.equal(migrated.draftDiscussion.phase, "recovering");
-    }
+    const eligible = report.legacyTurns.filter(entry => entry.expectedReplies || entry.mail === "waiting");
+    await until(() => readLegacyCards().every((card, index) => {
+      const entry = report.legacyTurns[index];
+      return eligible.includes(entry) ? !card.draftDiscussion : card.draftDiscussion?.phase === "recovering";
+    }), "legacy recovery settles every card with a verified outcome");
+    await until(() => {
+      const trace = readFileSync(legacyTrace, "utf8").trim().split("\n").map(line => JSON.parse(line));
+      return report.legacyTurns.every(entry => entry.ambiguous || trace.some(event => event.threadId === entry.threadId));
+    }, "provider checked each unambiguous request");
     assert.equal(await evaluate('Boolean(document.querySelector("#sheet[open]"))'), false);
     peer.stdin.end();
     assert.equal(await peerExit, 0);
+    const traceBeforeReopen = readFileSync(legacyTrace, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    const current = eligible.find(entry => entry.revised && entry.expectedReplies);
+    await evaluate("window.taskboard.menuAction('close-tab')");
+    await until(() => evaluate(`window.taskboard.bootstrap().then(frame => frame.board?.project !== ${JSON.stringify(project)})`),
+      "legacy board closed");
+    await open(project);
+    globalThis.draftFixtureWakeRecovery(project);
+    await display(current.id);
+    await until(() => evaluate(`document.querySelector("#sheet[open] .task-dialogue")?.textContent.includes(${JSON.stringify(readyText)})`),
+      "reopened card displays the saved reply");
+    const { runtimeEntries } = await import("../src/desktop/board-runtime.ts");
+    await until(() => !runtimeEntries(project).some(slot => ids.has(slot.task)),
+      "legacy recovery writers released after reopening the board");
     const trace = readFileSync(legacyTrace, "utf8").trim().split("\n").map(line => JSON.parse(line));
-    for (const entry of report.legacyTurns) {
+    report.legacyRecoveryCounts = readLegacyCards().map((card, index) => {
+      const entry = report.legacyTurns[index];
+      const replies = messages(card);
+      const requestCount = history => history.filter(event => event.id === entry.id && event.method === "turn/start").length;
       const methods = trace.filter(event => event.threadId === entry.threadId).map(event => event.method);
-      assert.ok(methods.includes("thread/turns/list"));
-      assert.equal(trace.filter(event => event.id === entry.id && event.method === "turn/start").length,
-        entry.outcome === "missing" && entry.terminal ? 1 : 0);
+      assert.equal(methods.includes("thread/turns/list"), !entry.ambiguous, entry.label);
+      assert.equal(requestCount(traceBeforeReopen), entry.expectedStarts, entry.label);
+      assert.equal(requestCount(trace), entry.expectedStarts, entry.label);
+      assert.equal(replies.length - entry.owners.length, entry.expectedReplies, entry.label);
+      assert.deepEqual(replies.slice(0, entry.owners.length), entry.owners);
+      assert.deepEqual(managerMail(card), entry.savedMail);
+      if (eligible.includes(entry)) {
+        assert.equal(card.draftDiscussion, undefined);
+        assert.deepEqual(card.expertTeam, entry.expertTeam);
+        if (entry.expectedReplies) {
+          const reply = replies.at(-1);
+          assert.equal(reply.actor, "agent");
+          assert.equal(reply.text, entry.outcome === "completed" && !entry.revised ? "Recovered original question" : readyText);
+          if (entry.revised) assert.equal(card.draftConfirmed, true);
+        } else {
+          assert.equal(card.awaitingAnswer, true);
+          assert.equal(card.draftConfirmed, false);
+        }
+      } else {
+        assert.equal(card.draftDiscussion.phase, "recovering");
+        if (entry.withoutTurnId) assert.equal(card.draftDiscussion.request.turnId, undefined);
+      }
+      if (entry.managerReply) assert.equal(card.draftManagerReplyThrough, entry.managerReply);
       if (entry.source === "Electron2D T-0177") {
         assert.deepEqual(methods, ["thread/turns/list", "thread/resume"]);
         check("The anonymized T-0177 export links the historical usage row to the interrupted attempt; one read-only restart applies its result");
       }
-    }
+      const counts = { scenario: entry.label ?? entry.source, requests: requestCount(trace), replies: replies.length - entry.owners.length,
+        savedMail: entry.savedMail.length };
+      console.log("Legacy recovery counts " + JSON.stringify(counts));
+      return counts;
+    });
     check("Two hidden Electron processes recover an old failed draft once with its chat closed and saved owner reply intact");
+    check("Already recovering legacy drafts with later edits review the current brief once, with or without the original provider answer");
     check("A terminal legacy attempt without provider history replays once with read-only tools; unconfirmed or unavailable attempts never replay");
+    check("Ambiguous usage never binds; the saved manager question and its linked reply survive recovery and reopening without duplicates");
+    check("A request without a turn ID stays in recovery with zero new requests and replies while its outcome is unknown");
 
   } else if (closeRecovery) {
     const { registerRuntime, runtimeEntries } = await import("../src/desktop/board-runtime.ts");
@@ -2301,7 +2738,7 @@ try {
     check("Recovery starts with an exhausted budget; closing stops new checks and leaves the saved input without a new reply");
     writeFileSync(join(artifacts, "restart-draft-discussion.txt"), [
       "Windows Electron draft discussion (deterministic provider fixture)",
-      "Command: node scripts/check-draft-discussion.mjs" + (recoveryOnly ? " --recovery-only" : "") + " --artifacts .tasks/qa",
+      "Command: node scripts/check-draft-discussion.mjs --artifacts .tasks/qa",
       "Tested HEAD: " + report.head,
       `Platform: ${report.platform}; Electron: ${report.electron}; Chromium: ${report.chromium}; viewport: 1440x900, hidden`,
       "Source representation: UTF-8 working text with CRLF normalized to LF (SHA-256)",
@@ -2358,8 +2795,6 @@ try {
     assert.equal(waiting.draftConfirmed, false);
     assert.equal(waiting.awaitingOwnerAnswer, false);
     assert.equal(messages(waiting).at(-1).text, localization.text("task_question.waiting_for_manager", {}, "ru"));
-    const questions = card => card.history.flatMap((event, index) =>
-      event.messageKind === "question" && event.expertMessage?.to === "manager" ? [index + 1] : []);
     assert.equal(questions(waiting).length, 1);
     const [question] = questions(waiting);
     assert.equal(waiting.history[question - 1].text, restartManagerQuestion);
@@ -2455,9 +2890,46 @@ try {
     assert.equal(attemptCount(), 1);
     failProvider = false;
     await retry(failure.id);
+    const retryRevision = show(failure.id).revision;
+    await until(async () => (await watchCard(failure.id))?.revision >= retryRevision, "renderer received the retry");
     await waitReady(failure.id);
     assert.equal(attemptCount(), 2);
     check("A confirmed provider refusal stays failed until one explicit retry succeeds");
+
+    globalThis.draftFixtureLimits({ quota: true, budget: false });
+    const timedOut = cli(["create"], plannedDraft({ title: "Recover a timed-out draft", execution: settings }));
+    const transition = (phase, fields = {}) => cli(["draft-discussion", timedOut.id], {
+      revision: show(timedOut.id).revision, phase, ...fields,
+    });
+    transition("running", { checkpoints: true });
+    const threadId = randomUUID();
+    const clientId = randomUUID();
+    const turnId = randomUUID();
+    cli(["draft-discussion", timedOut.id], {
+      revision: show(timedOut.id).revision,
+      request: { threadId, clientId, model: settings.model, effort: settings.effort },
+      snapshot: { prompt: "Review the saved draft.", files: [], images: [] },
+    });
+    cli(["draft-discussion", timedOut.id], { clientId, turnId });
+    transition("recovering", { reason: "Codex did not respond in time. (tool)" });
+    const timedOutCalls = () => calls.filter(call => call.context.task.id === timedOut.id);
+    await until(() => recoveryCalls.some(call => call.threadId === threadId), "timed-out turn is checked");
+    assert.equal(show(timedOut.id).draftDiscussion.phase, "recovering");
+    assert.equal(timedOutCalls().length, 0);
+    lateAnswers.set(threadId, {
+      id: turnId, status: "interrupted", completedAt: Date.now(), itemsView: "full",
+      items: [{ type: "userMessage", clientId }],
+    });
+    await until(() => show(timedOut.id).draftDiscussion?.timeoutReplay === true, "confirmed timeout retry queued");
+    assert.equal(timedOutCalls().length, 0);
+    globalThis.draftFixtureLimits({ quota: false, budget: false });
+    await waitReady(timedOut.id);
+    assert.equal(timedOutCalls().length, 1);
+    assert.deepEqual(show(timedOut.id).expertTeam, timedOut.expertTeam);
+    assert.deepEqual(timedOutCalls()[0].context.task.expertTeam, timedOut.expertTeam);
+    check("An unknown timed-out draft waits for confirmation and then starts once with its saved plans");
+
+    await verifyCrashedDrafts();
 
     if (report.ui) {
       await waitReady(report.ui);
@@ -2472,9 +2944,8 @@ try {
       assert.equal(show(report.question).git, undefined);
       check("Restart retains previously ready cards, saved answers and original timestamps");
     }
-  } else if (recoveryOnly) {
-    const { runtimeEntries } = await import("../src/desktop/board-runtime.ts");
-    await prepareRestart(runtimeEntries);
+  } else if (crashOnly) {
+    await verifyCrashedDrafts();
   } else if (revisionOnly) {
     const { runtimeEntries } = await import("../src/desktop/board-runtime.ts");
     await evaluate("window.taskboard.menuAction('new-window')");
@@ -2628,7 +3099,7 @@ try {
     const never = () => assert.fail("Unrelated manager action");
     const manager = boardActions(project, [], [], new AbortController().signal, never, () => undefined,
       () => false, never, never, undefined, never);
-    const created = await manager("task_create", plannedDraft({ title: "Created by manager", tags: ["Draft discussion"] }));
+    const created = await manager("task_create", plannedFields({ title: "Created by manager", tags: ["Draft discussion"] }));
     assert.equal(created.ok, true, JSON.stringify(created));
     await waitReady(created.data.id);
     await evaluateOther(`showTask(${JSON.stringify(created.data.id)})`);
@@ -2712,7 +3183,7 @@ try {
     const count = calls.length;
     cli(["create"], plannedDraft({ title: "Invalid creation", attachmentSources: [{ path: join(scratch, "missing") }] }), project, "IO_ERROR");
     await open(manual);
-    const personal = cli(["create"], { title: "Personal card" }, manual);
+    const personal = cli(["create"], { actor: "user", title: "Personal card" }, manual);
     await delay(1600);
     assert.equal(personal.draftDiscussion, undefined);
     assert.equal(calls.length, count);
@@ -2754,6 +3225,7 @@ try {
   // The interrupted fixture intentionally has no surviving writer after process exit.
   if (process.exitCode) writer?.();
   slot?.();
+  legacyManager?.();
   if (live && !clarificationComparison && !process.exitCode) app.quit();
   else {
     for (const window of BrowserWindow.getAllWindows()) window.destroy();

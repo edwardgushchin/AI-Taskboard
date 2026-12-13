@@ -81,6 +81,11 @@ type Run = {
   provider?: ProviderTurn;
   recoveryProviders?: ProviderTurn[];
   checkedRecovery?: true;
+  ownerStopped?: true;
+  unblockSteps?: import("./manager-unblock-recovery.ts").UnblockStep[];
+  savedEdit?: import("./manager-saved-edit.ts").SavedManagerEdit;
+  unblockUnsafe?: true;
+  unblockAttempts?: import("./manager-unblock-recovery.ts").UnblockAttempts;
 };
 type Turn = { messages: Message[]; items: BoardActivity[]; durationMs?: number; lane?: Run["lane"]; goalId?: string;
   outcome?: Run["outcome"]; recovery?: string };
@@ -365,13 +370,29 @@ export function readManagerRecovery(project: string, file: string) {
     startedAt: Number(file.slice(0, 13)), id: file.slice(14, -5) };
 }
 
+export function latestGoalWorkTurn(project: string) {
+  const folder = join(project, ".tasks", "manager-chat");
+  if (!exists(folder)) return;
+  directory(folder);
+  for (const name of readdirSync(folder).filter(name => filePattern.test(name)).sort().reverse()) {
+    const run = readJson(join(folder, name)) as Run;
+    if (run.lane !== "work" || !run.goalId) continue;
+    const item = run.items.findLast(item => item.providerTurnId);
+    if (!run.ownerStopped && item?.threadId && item.providerTurnId) {
+      return { runId: name.slice(14, -5), goalId: run.goalId, threadId: item.threadId, turnId: item.providerTurnId };
+    }
+    // A newer work request with no provider identity supersedes earlier attempts.
+    return;
+  }
+}
+
 export function stopManagerRecovery(project: string, file: string, reason: string) {
   const recovery = readManagerRecovery(project, file);
   if (!recovery) return;
   const { startedAt, id, originalMessage, ...run } = recovery;
   // The queue transaction already holds the runtime lock. The set of unread replies is unchanged.
   writeJson(join(project, ".tasks", "manager-chat", managerHistoryFile(startedAt, id)), {
-    ...run, message: originalMessage, outcome: { status: "interrupted", reason },
+    ...run, message: originalMessage, ownerStopped: true, outcome: { status: "interrupted", reason },
   });
 }
 
@@ -450,9 +471,13 @@ function displayTurns({ message, items, steeredGoalEdits, durationMs, lane, goal
       continue;
     }
     if (current.messages.length || current.items.length) turns.push(current);
-    current = { messages: [{ ...item.userMessage, clientId: item.id,
-      goalEditSource: steeredGoalEdits?.[item.id],
-      ...(item.at ? { at: item.userMessage.at ?? item.at } : {}) }], items: [], ...scope };
+    const { text, files, at = item.at } = item.userMessage;
+    const steeringMessage: Message = { clientId: item.id, text, files };
+    if (at !== undefined) steeringMessage.at = at;
+    if (steeredGoalEdits && Object.hasOwn(steeredGoalEdits, item.id)) {
+      steeringMessage.goalEditSource = steeredGoalEdits[item.id];
+    }
+    current = { messages: [steeringMessage], items: [], ...scope };
   }
   if (current.messages.length || current.items.length) {
     if (lane === "chat" && message) {

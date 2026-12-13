@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -15,7 +15,7 @@ import { BackupService } from "../src/desktop/backup-service.ts";
 import { backupHour, backupLifetime, createBackup, restoreBackup, verifyBackup } from "../src/desktop/board-backups.ts";
 import { archiveAcceptedCodexChats } from "../src/desktop/codex-task-archive.ts";
 import { managerUnread, readManagerHistory, saveManagerHistory } from "../src/desktop/manager-history.ts";
-import { readReviewerChat, withReviewerChat } from "../src/desktop/reviewer-chat.ts";
+import { readReviewerChat, readReviewerCommandOutput, withReviewerChat } from "../src/desktop/reviewer-chat.ts";
 import { reclaimReviewerChats, reclaimScratchDirectory } from "../src/desktop/reviewer-chat-reclaim.ts";
 import { compactStageRunHistory } from "../src/desktop/stage-run-compaction.ts";
 import { readStageRunHistory, stageRunJournal } from "../src/desktop/stage-run-history.ts";
@@ -78,17 +78,39 @@ test("a backup restores active JSON and compressed stage history in the same sna
   assert.deepEqual(readStageRunHistory(restored, id), expected);
 });
 
+test("a backup restores the complete pending specialist journal over an earlier snapshot", async t => {
+  const { project, profile, parent } = fixture(t);
+  const id = "T-0001";
+  const session = randomUUID();
+  const folder = join(project, ".tasks", "stage-run-history", id, "review");
+  mkdirSync(folder, { recursive: true });
+  const path = join(folder, session + ".json");
+  const first = { id: "one", stageSessionId: session, type: "agentMessage", title: "", text: "first", status: "completed" };
+  const items = [first, { ...first, id: "two", text: "last" }];
+  writeFileSync(path, JSON.stringify([first]));
+  writeFileSync(path + ".pending", JSON.stringify(items));
+  writeFileSync(path + ".writer", JSON.stringify(process.pid));
+  const backups = join(profile, "board-backups");
+  const saved = createBackup(backups, project, Date.now());
+  const restored = restoreBackup(backups, saved.id, parent, Date.now());
+  assert.deepEqual(readStageRunHistory(restored, id).review, items);
+  await compactStageRunHistory(restored);
+  assert.deepEqual(readStageRunHistory(restored, id).review, items);
+  assert.deepEqual(fs.readdirSync(join(restored, ".tasks", "stage-run-history", id, "review")), [session + ".json.gz"]);
+});
+
 test("backups restore an archived review before and after unattended compaction", { timeout: 120_000 }, async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const { project, profile, parent, store } = fixture(t);
-  const archived = record(createTask("T-0001", { title: "Archived completed review" }), "accept", "user", "done");
+  const archived = record(createTask("T-0001", { actor: "user", title: "Archived completed review" }), "accept", "user", "done");
   store.create(archived);
   store.index.settings.archiveAfterDays = 0;
   store.saveIndex();
   assert.deepEqual(sweepArchives(store, new Date(Date.now() + backupHour)).archived, [archived.id]);
-  const reviewItem = { id: "check", type: "commandExecution", title: "Review check", text: "OK", status: "completed" };
+  const reviewItem = { id: "check", type: "commandExecution", title: "Review check",
+    text: "Output retained after compaction\n".repeat(16 * 1024), status: "completed" };
   await withReviewerChat(project, archived.id, () => {}, async publish => {
-    publish([{ ...reviewItem, status: "inProgress", text: "x".repeat(8 * 1024 * 1024) }]);
+    publish([{ ...reviewItem, status: "inProgress", text: randomBytes(8 * 1024 * 1024).toString("base64") }]);
     t.mock.timers.tick(250);
     publish([reviewItem]);
     t.mock.timers.tick(250);
@@ -120,7 +142,8 @@ test("backups restore an archived review before and after unattended compaction"
     assert.equal(existsSync(join(restored, scratch)), false);
     assert.equal(readTask(new BoardStore(locateBoard(restored)), archived.id).status, "done");
     const history = readReviewerChat(restored, archived.id);
-    assert.deepEqual(history.map(attempt => attempt.items), [[reviewItem]]);
+    assert.equal(history[0].items[0].reviewerOutputPosition, 0);
+    assert.equal(readReviewerCommandOutput(restored, archived.id, history[0].id, 0), reviewItem.text);
     assert.deepEqual(history, readReviewerChat(project, archived.id));
   }
   t.diagnostic(JSON.stringify({ archivedBackup: { initialBytes, compactedBytes, restored: 2 } }));
@@ -178,8 +201,8 @@ test("copy defers under writer locks and restores only verified board data", t =
   const source = join(project, "source.txt");
   writeFileSync(source, "uploaded bytes");
   const attachments = [{ path: source }, { path: source, link: true }];
-  const active = createWithAttachments(store, createTask("T-0001", { title: "Active" }), attachments);
-  const archived = createWithAttachments(store, createTask("T-0002", { title: "Archive" }), attachments);
+  const active = createWithAttachments(store, createTask("T-0001", { actor: "user", title: "Active" }), attachments);
+  const archived = createWithAttachments(store, createTask("T-0002", { actor: "user", title: "Archive" }), attachments);
   store.save(changeTask(archived, "cancel", { reason: "Archive" }));
   saveArtifacts(store, archived.id, project, ["source.txt"], false, undefined, "saved-artifacts");
   store.index.settings.name = "Preserved title";
@@ -294,16 +317,16 @@ test("restoring retains cards and pauses automatic work in external directories"
   const schedule = { everyMinutes: 10, nextAt: new Date(now - 1).toISOString() };
   for (const [index, phase] of (["queued", "running", "failed"] as const).entries()) {
     const draftDiscussion = phase === "failed" ? { phase, reason: "Previous failure" } : { phase };
-    store.create({ ...createTask("T-000" + (index + 1), { title: phase }), draftDiscussion });
+    store.create({ ...createTask("T-000" + (index + 1), { actor: "user", title: phase }), draftDiscussion });
   }
   store.create({
-    ...createTask("T-0004", { title: "Returned from discussion" }),
+    ...createTask("T-0004", { actor: "user", title: "Returned from discussion" }),
     status: "in_progress",
     discussionReturn: 1,
     workingDirectory: profile,
   });
   store.create({
-    ...createTask("T-0005", { title: "Due schedule" }),
+    ...createTask("T-0005", { actor: "user", title: "Due schedule" }),
     status: "ready",
     schedule,
     workingDirectory: profile,
@@ -331,7 +354,7 @@ test("restoring clears pending Codex archival for completed cards and archive en
   const completedThread = randomUUID();
   const retry = { notBefore: now + backupHour, delay: backupHour };
   const archived = record({
-    ...createTask("T-0001", { title: "Archived" }),
+    ...createTask("T-0001", { actor: "user", title: "Archived" }),
     codexThreadId: randomUUID(),
     codexArchivePending: [archivedThread],
     codexArchiveRetry: { [archivedThread]: retry },
@@ -341,7 +364,7 @@ test("restoring clears pending Codex archival for completed cards and archive en
   store.saveIndex();
   assert.deepEqual(sweepArchives(store, new Date(now + backupHour)).archived, [archived.id]);
   const completed = record({
-    ...createTask("T-0002", { title: "Completed" }),
+    ...createTask("T-0002", { actor: "user", title: "Completed" }),
     codexThreadId: randomUUID(),
     codexArchivePending: [completedThread],
     codexArchiveRetry: { [completedThread]: retry },
@@ -375,5 +398,5 @@ test("restoring clears pending Codex archival for completed cards and archive en
     assert.deepEqual(readTask(new BoardStore(source), task.id).codexArchivePending, task.codexArchivePending);
     await archiveAcceptedCodexChats(profile, source.root, task.id, archive, () => now + backupHour);
   }
-  assert.deepEqual(calls, [archivedThread, completedThread]);
+  assert.deepEqual(calls, [archivedThread, archived.codexThreadId, completedThread, completed.codexThreadId]);
 });
