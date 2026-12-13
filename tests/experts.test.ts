@@ -10,10 +10,10 @@ import { syncBuiltinESMExports } from "node:module";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { BoardStore, initializeBoard, onBoard, readJson, withLock, writeJson } from "../src/cli/storage.ts";
+import { BoardStore, initializeBoard, locateBoard, onBoard, readJson, withLock, writeJson } from "../src/cli/storage.ts";
 import { expertAssets, expertContext, expertSkill, listExperts, readExpert, saveExpert } from "../src/cli/experts.ts";
 import { createTask } from "../src/cli/tasks.ts";
-import { createExpertPlan, expertStagesStatus, reviewDecisionSequence, reviewSkillActionIssue, sendTeamMessage, skillProofScope, teamInbox, updateExpertStage } from "../src/cli/expert-team.ts";
+import { createExpertPlan, planNewTask, expertStagesStatus, reviewDecisionSequence, reviewSkillActionIssue, sendTeamMessage, skillProofScope, teamInbox, updateExpertStage } from "../src/cli/expert-team.ts";
 import { managerInbox } from "../src/cli/task-messages.ts";
 import { callCli, type CliReply } from "../src/desktop/cli.ts";
 import { boardActions } from "../src/desktop/board-actions.ts";
@@ -1229,7 +1229,33 @@ test("scoped review reads accept their own card ID in both new and saved plans",
 });
 
 test("a review specialist must read the submitted Git diff at the current target", { timeout: 240_000 }, async t => {
+  // A timeout does not cancel the test promise. Drain it before fixture teardown,
+  // including compact list children that can reply before their pipes close.
+  const closed: Promise<void>[] = [];
+  const original = childProcess.spawn;
+  const spawn = t.mock.method(childProcess, "spawn", (...args: Parameters<typeof original>) => {
+    t.signal.throwIfAborted();
+    const child = original(...args);
+    closed.push(new Promise(resolve => child.once("close", () => resolve())));
+    return child;
+  });
+  syncBuiltinESMExports();
+  let scenario: Promise<void>;
+  t.after(async () => {
+    try {
+      await Promise.allSettled([scenario]);
+      await Promise.all(closed);
+    } finally {
+      spawn.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
   const f = fixture(t);
+  scenario = checkGitReview(t, f);
+  await scenario;
+});
+
+async function checkGitReview(t: TestContext, f: ReturnType<typeof fixture>) {
   const git = (...args: string[]) => {
     const result = spawnSync("git", args, { cwd: f.root, encoding: "utf8", windowsHide: true });
     assert.equal(result.status, 0, result.stderr);
@@ -1243,34 +1269,45 @@ test("a review specialist must read the submitted Git diff at the current target
   git("commit", "-m", "Initial");
   const base = git("rev-parse", "HEAD");
   const ready = async <T>(args: string[], input?: object) => {
+    t.signal.throwIfAborted();
     const response = await callCli<T>(f.root, args, input);
+    t.signal.throwIfAborted();
     assert.ok(response.ok, JSON.stringify(response));
     return response.data;
   };
-  await ready(["settings"], { reviewMode: "reviewer" });
+  const location = locateBoard(f.root);
   const skill = "anthropics--skills--skills--webapp-testing";
   const stage = {
     ...brief("verify", "qa-engineer"), skills: [skill],
     skillChecks: { [skill]: { tool: "task_review_diff", arguments: { contextLines: 0 } } },
   };
-  const draft = await ready<Task>(["create"], {
-    actor: "user", title: "Check the stored patch", description: "Use the submitted Git diff.", criteria: ["Result added"],
-    expertTeam: {
+  const draft = onBoard(location, store => {
+    store.index.settings.reviewMode = "reviewer";
+    const task = createTask(store.allocateId(), {
+      actor: "user",
+      title: "Check the stored patch",
+      description: "Use the submitted Git diff.",
+      criteria: ["Result added"],
+    });
+    planNewTask(store, task, {
       work: { lead: "business-analyst", reason: "Prepare the result.", stages: [] },
       review: { lead: "business-analyst", reason: "Review with an independent specialist.", stages: [stage] },
-    },
+    });
+    return store.create({ ...task, status: "ready", draftConfirmed: true, awaitingAnswer: false });
   });
-  confirmFixtureDraft(f.root, draft.id);
-  const approved = await ready<Task>(["approve", draft.id], { revision: draft.revision });
-  const started = await ready<{ worktree: string }>(["start", draft.id], { revision: approved.revision });
+  const started = await ready<{ worktree: string }>(["start", draft.id], { revision: draft.revision });
   rmSync(join(started.worktree, "config"));
   mkdirSync(join(started.worktree, "config"));
   writeFileSync(join(started.worktree, "config", "app.json"), "{ \"enabled\": true }\n");
   writeFileSync(join(started.worktree, "result.txt"), "Result added\n");
   writeFileSync(join(started.worktree, "binary.dat"), Buffer.from([0, 1, 2, 3]));
-  const preview = await ready<{ token: string }>(["preview", draft.id]);
+  // The submission index worker relaunches process.argv[1], so keep the CLI entry point.
+  const preview = await ready<{ token: string }>(["preview", draft.id, "--compact"]);
   const initial = await ready<Task>(["submit", draft.id], {
-    token: preview.token, message: "feat: add review result", summary: "Result added", checks: ["Checked result"],
+    token: preview.token,
+    message: "feat: add review result",
+    summary: "Result added",
+    checks: ["Checked result"],
   });
   f.run(store => {
     const card = store.card(draft.id);
@@ -1281,20 +1318,18 @@ test("a review specialist must read the submitted Git diff at the current target
   const replacement = {
     revision: initial.revision, phase: "review", reason: "Use an independent read of the submitted change.", replace: true,
   };
-  const dropsOutput = await callCli(f.root, ["expert-plan", draft.id], {
-    ...replacement, stages: [{ ...stage, outputs: ["shorter"] }],
-  });
-  assert.ok(!dropsOutput.ok);
-  assert.equal(dropsOutput.error.code, "EXPERT_PLAN_REQUIRED");
+  const replaceStage = (replacementStage: typeof stage) => onBoard(location, store =>
+    createExpertPlan(store, draft.id, { ...replacement, stages: [replacementStage] }));
+  assert.throws(() => replaceStage({ ...stage, outputs: ["shorter"] }), { code: "EXPERT_PLAN_REQUIRED" });
   const fixedLineStage = (line: number, lineRadius = 0) => ({
     ...stage,
     skillChecks: { [skill]: { tool: "task_review_diff", arguments: { id: draft.id, contextLines: 0, line, lineRadius } } },
   });
   const missingLine = fixedLineStage(999999, 8);
-  const unavailable = await callCli(f.root, ["expert-plan", draft.id], { ...replacement, stages: [missingLine] });
-  assert.ok(!unavailable.ok);
-  assert.equal(unavailable.error.code, "SKILL_ACTION_UNAVAILABLE");
-  assert.match(unavailable.error.message, /review:verify.*no changed path has a diff hunk at line 999999/);
+  assert.throws(() => replaceStage(missingLine), {
+    code: "SKILL_ACTION_UNAVAILABLE",
+    message: /review:verify.*no changed path has a diff hunk at line 999999/,
+  });
   f.run(store => {
     const card = store.card(draft.id);
     const plan = card.expertTeam!.review!;
@@ -1302,7 +1337,7 @@ test("a review specialist must read the submitted Git diff at the current target
     store.save({ ...card, expertTeam: { ...card.expertTeam, review: { ...plan, stages } } });
   });
   let launches = 0;
-  const blockedSignal = new AbortController().signal;
+  const blockedSignal = t.signal;
   const blockedReview = boardActions(f.root, [], [], blockedSignal, async () => assert.fail("Unexpected executor launch"),
     () => undefined, () => false, () => () => {}, async () => false, undefined, () => blockedSignal, async () => {
       launches++;
@@ -1315,9 +1350,7 @@ test("a review specialist must read the submitted Git diff at the current target
   assert.equal(launches, 0);
   const blockedBoard = await ready<{ tasks: { id: string; reviewSkillActionIssue?: string }[] }>(["list", "--compact"]);
   assert.equal(blockedBoard.tasks.find(task => task.id === draft.id)?.reviewSkillActionIssue, reviewSkillActionIssue);
-  const { parent: submitted } = await ready<{ parent: Task }>(["expert-plan", draft.id], {
-    ...replacement, stages: [fixedLineStage(1)],
-  });
+  const { parent: submitted } = replaceStage(fixedLineStage(1));
   assert.equal(submitted.git?.submission?.sha, initial.git?.submission?.sha);
   assert.deepEqual(submitted.history.slice(0, -1), initial.history);
   git("commit", "--allow-empty", "-m", "Advanced target");
@@ -1347,11 +1380,13 @@ test("a review specialist must read the submitted Git diff at the current target
   });
   const stageInput = { revision, key: stage.key, agentId: child };
   assert.ok((await reporter.report({ ...stageInput, state: "running" })).ok);
-  const signal = new AbortController().signal;
+  const signal = t.signal;
   const review = boardActions(f.root, [], [], signal, async () => assert.fail("Unexpected executor launch"),
     () => undefined, () => false, () => () => {}, async () => false, undefined, () => signal,
     async (_settings, _context, call) => {
       const args = { id, revision, targetHead, paths: ["result.txt"], contextLines: 0, line: 1, lineRadius: 0 };
+      const staleRevision = await call("task_review_diff", { ...args, revision: revision - 1 });
+      assert.equal(staleRevision.ok, false);
       const stale = await call("task_review_diff", { ...args, targetHead: base });
       assert.equal(stale.ok, false);
       git("commit", "--allow-empty", "-m", "Moved target during review");
@@ -1405,7 +1440,7 @@ test("a review specialist must read the submitted Git diff at the current target
   const result = await review("task_review", { id });
   assert.ok(result.ok, JSON.stringify(result));
   await ready(["review-approve", id], { revision, targetHead, summary: "Verified", evidence: ["Result added"] });
-});
+}
 
 test("artifact review admits readable formats and binds evidence to the latest submission", { timeout: 120_000 }, async t => {
   const f = fixture(t);
