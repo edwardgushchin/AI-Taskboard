@@ -67,7 +67,7 @@ const instructions = new URL("./agent-instructions/", import.meta.url);
 export function executorInstructions(cliLaunch = taskboardCliLaunch(bundled, entry)) {
   const readInstructions = (name: string) => readFileSync(new URL(name + ".md", instructions), "utf8").trim();
   return boardAgentInstructions("executor", [
-    "AI Taskboard has already started this card and assigned its working directory. Read the current card, then work in that directory. Pass --project with the board root in every CLI invocation. After a restart use the current TEMP for disposable files; the previous run's temporary directory has been retired.",
+    "AI Taskboard has already started this card and assigned its working directory. Work there using the linked card. Pass --project with the board root in every CLI invocation. After a restart use the current TEMP for disposable files; the previous run's temporary directory has been retired.",
     "If a provider MCP tool is missing, use task_tool_request with server, tool and a reason. The manager discovers tools with provider_tools and saves an assignment with task_tool_grant. Assignments apply on the next task run. Keep working on independent steps. If the missing tool prevents further work on a required step, record that blocker and the condition for resuming.",
     checkWaitInstructions,
     "Before starting a check with a known space requirement, call check_executor_space with the absolute output path and the estimated bytes. Without an estimate, run the check as usual.",
@@ -213,7 +213,7 @@ function writeProbeDetail(output: string): string {
   return detail ? " " + detail : "";
 }
 
-export type ExecutorTask = Pick<Task, "expertId" | "expertTeam" | "expertStage" | "expertStages" | "acceptanceRepair" | "id" | "title" | "description" | "criteria" | "dueDate" | "summary" | "nextStep" | "execution" | "git" | "codexThreadId" | "codexServiceThreads" | "workingDirectory" | "schedule" | "toolGrants"> &
+export type ExecutorTask = Pick<Task, "expertId" | "expertTeam" | "expertStage" | "expertStages" | "acceptanceRepair" | "id" | "createdAt" | "revision" | "title" | "description" | "criteria" | "dueDate" | "summary" | "nextStep" | "execution" | "git" | "codexThreadId" | "codexServiceThreads" | "workingDirectory" | "schedule" | "toolGrants"> &
   {
     feedback?: string;
     fullAccess?: boolean;
@@ -222,6 +222,11 @@ export type ExecutorTask = Pick<Task, "expertId" | "expertTeam" | "expertStage" 
     confirmQueuedTurn?: TurnReference;
     universalHistory?: string;
   };
+
+export function executorCardReference(task: ExecutorTask, resumed: boolean) {
+  const action = resumed ? "Если нет полного снимка этой ревизии, прочитай" : "Прочитай";
+  return `${action} через show ${task.id} --compact (createdAt=${task.createdAt}, revision=${task.revision}).`;
+}
 
 export { missingCodexThread } from "./codex-queued-turn.ts";
 
@@ -801,7 +806,7 @@ export async function startCodexRun(client: Client, project: string, cwd: string
         "Папка задачи: " + cwd,
         "У задачи нет отдельной ветки или worktree. Используй сценарий сдачи результата вне Git из инструкции.",
       ] : []),
-      "Прочитай актуальную карточку через show " + task.id + " --compact.",
+      executorCardReference(task, Boolean(existing)),
       ...(existing ? [
         "При продолжении сверяй сохранённый этап и изменения в рабочей копии. Если исход начатого действия неизвестен, установи его перед повтором.",
       ] : []),
@@ -832,7 +837,6 @@ export async function startCodexRun(client: Client, project: string, cwd: string
       "Перед сдачей проверь читаемость написанных вручную исходников и тестов. Разверни разметку, ветви и многооператорные строки в обычные блоки. Для ввода сначала проверяй допустимый формат и символы, затем нормализуй и преобразуй значения. В проверках используй допустимые варианты и строки, которые преобразователь ошибочно сделал бы допустимыми, например цифры с буквами или специальные записи числа в десятичном поле. Проверь исправление ошибочного ввода. После форматирования запусти проверку затронутого поведения.",
       "Если доступ отклонён, продолжай разрешённым способом и запроси у менеджера смену режима, если она нужна для обязательного шага. При исчерпании доступных способов заблокируй задачу. В причине укажи шаг, нужный ресурс и причину отказа, в условии разблокировки — конкретное действие для продолжения.",
       "Рабочая папка: " + cwd,
-      JSON.stringify({ title: task.title, description: task.description, criteria: task.criteria, summary: task.summary, nextStep: task.nextStep }),
       "Use the current description and criteria as active requirements. Resolve confirmed defects in the feedback within that scope. If a remark conflicts with an explicit requirement, preserve the requirement and ask the owner to decide.",
       "If you are continuing after asking a question through team_message, read team_inbox for the linked reply before proceeding.",
       ...(task.feedback ? ["Замечание к последней сдаче: " + task.feedback] : []),

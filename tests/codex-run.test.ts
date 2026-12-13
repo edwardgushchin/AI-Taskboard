@@ -1818,6 +1818,77 @@ async function codexLaunchFixture(t: TestContext) {
   return { folder, worktree, git, capture, thread, task, client, skillCommand };
 }
 
+test("executor card reference follows the board and revision across turns", async t => {
+  const { folder, worktree, capture, thread, task, client } = await codexLaunchFixture(t);
+  const second = await codexLaunchFixture(t);
+  const fields = plannedDraft({
+    title: "Unique launch title",
+    description: "Original brief",
+    criteria: ["First criterion", "Second criterion"],
+  });
+  const draft = await callCli<Task>(folder, ["create"], fields);
+  const other = await callCli<Task>(second.folder, ["create"], { ...fields, description: "Other board" });
+  assert.ok(draft.ok && other.ok);
+  assert.equal(draft.data.id, other.data.id);
+  const show = ["show", task.id, "--compact"];
+  const read = async (root: string) => {
+    const reply = await callCli<Task>(root, show);
+    assert.ok(reply.ok);
+    t.diagnostic(`show r${reply.data.revision}: ${Buffer.byteLength(JSON.stringify(reply))} UTF-8 bytes`);
+    return reply.data;
+  };
+  const launch = async (card: Task, resume: boolean) => {
+    const run = await startCodexRun(client(resume ? "resumed" : "completed"), folder, worktree, {
+      ...task,
+      title: card.title,
+      description: card.description,
+      criteria: card.criteria,
+      createdAt: card.createdAt,
+      revision: card.revision,
+      codexThreadId: resume ? thread : undefined,
+    });
+    await run.completion;
+    const { requests } = JSON.parse(readFileSync(capture, "utf8"));
+    const prompt = requests.find((request: { method: string }) => request.method === "turn/start").params.input[0].text;
+    t.diagnostic(`turn/start r${card.revision}: ${Buffer.byteLength(prompt)} UTF-8 bytes`);
+    assert.ok(prompt.includes("Корень доски: " + folder));
+    assert.ok(prompt.includes("show " + card.id + " --compact"));
+    assert.ok(prompt.includes("createdAt=" + card.createdAt + ", revision=" + card.revision));
+    assert.ok(prompt.includes(resume ? "Если нет полного снимка этой ревизии, прочитай" : "Прочитай"));
+    for (const field of [card.title, card.description, ...card.criteria]) {
+      assert.ok(!prompt.includes(field));
+    }
+    assert.ok(prompt.includes(worktree));
+  };
+  const original = await read(folder);
+  assert.deepEqual(original.criteria, fields.criteria);
+  await launch(original, false);
+  await launch(original, true);
+  const edit = { actor: "user", revision: original.revision, description: "Edited brief", criteria: ["Changed criterion"] };
+  const updated = await callCli<Task>(folder, ["update", task.id], edit);
+  assert.ok(updated.ok, JSON.stringify(updated));
+  const changed = await read(folder);
+  assert.equal(changed.description, edit.description);
+  assert.deepEqual(changed.criteria, edit.criteria);
+  assert.ok(changed.revision > original.revision);
+  await launch(changed, true);
+  const stale = await callCli(folder, ["update", task.id], { ...edit, description: "Stale brief" });
+  assert.ok(!stale.ok);
+  assert.equal(stale.error.code, "REVISION_CONFLICT");
+
+  const file = join(folder, ".tasks", "tasks", task.id + ".json");
+  renameSync(file, file + ".offline");
+  const missing = await callCli(folder, show);
+  assert.ok(!missing.ok);
+  assert.ok(missing.error.message);
+  assert.equal((await read(second.folder)).description, "Other board");
+  copyFileSync(join(second.folder, ".tasks", "tasks", task.id + ".json"), file);
+  assert.notEqual((await read(folder)).createdAt, original.createdAt);
+  renameSync(file, file + ".replacement");
+  renameSync(file + ".offline", file);
+  assert.equal((await read(folder)).description, edit.description);
+});
+
 test("the executor startup deadline distinguishes preflight calls from an unconfirmed turn", async t => {
   const { folder, worktree, capture, task, client } = await codexLaunchFixture(t);
   const originalTimer = setTimeout;
@@ -2318,7 +2389,7 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
   assert.match(suppliedRules, /Executor CURRENT rule/);
   assert.doesNotMatch(suppliedRules, /Executor (OLD|DISABLED) rule/);
   assert.match(readFileSync(join(worktree, "AGENTS.md"), "utf8"), /Executor OLD rule/);
-  assert.match(turn.params.input[0].text, /T-0001.*Проверка/s);
+  assert.match(turn.params.input[0].text, /Прочитай через show T-0001 --compact/);
   assert.match(turn.params.input[0].text, /После записи результата в карточку и перед итоговым ответом.*mcp__ai_taskboard__worklog_record/);
   assert.ok(started.params.developerInstructions.includes(russianWriting));
   assert.match(started.params.developerInstructions, /Before preview\/submit, update documentation/);
@@ -2556,7 +2627,7 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
     /mcp__ai_taskboard__worklog_record[\s\S]*Use only the built-in worklog_record tool and canonical project/);
   assert.deepEqual(readProjectWorklog(folder, { taskId: "T-0001" }), authored);
   assert.match(resumedCalls[5].params.input[0].text, /Check the CSV header\./);
-  assert.match(resumedCalls[5].params.input[0].text, /"summary":"Created the report\.".*"nextStep":"Verify the report\."/);
+  assert.doesNotMatch(resumedCalls[5].params.input[0].text, /Created the report|Verify the report/);
   assert.match(resumedCalls[5].params.input[0].text, /После возврата проверь другие затронутые сценарии того же критерия/);
   assert.match(resumedCalls[5].params.input[0].text, /mcp__ai_taskboard__worklog_record.*подключён к текущему ходу.*из истории относятся к прошлым ходам/);
   assert.equal(resumedCalls[5].params.additionalContext.ai_taskboard_worklog.kind, "application");
@@ -2587,6 +2658,7 @@ test("the Codex launch probes access, applies settings, and monitors the turn", 
   const recoveredCalls = JSON.parse(readFileSync(capture, "utf8")).requests;
   assert.deepEqual(recoveredCalls.map((req: { method: string }) => req.method),
     ["initialize", "command/exec", "config/read", "thread/resume", "thread/start", "mcpServerStatus/list", "turn/start"]);
+  assert.match(recoveredCalls[6].params.input[0].text, /Прочитай через show T-0001 --compact/);
   assert.equal(recoveredCalls[3].params.threadId, unavailable);
   assert.equal(recoveredCalls[4].params.cwd, worktree);
   assert.ok(!("projectId" in recoveredCalls[4].params));
