@@ -701,6 +701,7 @@
   "ui.generated_image_07d5dbeb": "Imagem gerada",
   "ui.tasks_started_50af3215": "Tarefas iniciadas",
   "ui.no_output_868de65b": "Nenhuma saída.",
+  "work.save_command_output": "Guardar a saída completa…",
   "ui.original_command_40a5f550": "Comando original",
   "ui.manager_executor_31a479f6": "Gerente → Executor",
   "ui.reviewer_manager_bba0652d": "Revisor → Gerente",

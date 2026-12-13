@@ -701,6 +701,7 @@
   "ui.generated_image_07d5dbeb": "生成された画像",
   "ui.tasks_started_50af3215": "タスクが開始されました",
   "ui.no_output_868de65b": "出力はありません。",
+  "work.save_command_output": "出力全体を保存…",
   "ui.original_command_40a5f550": "オリジナルコマンド",
   "ui.manager_executor_31a479f6": "マネージャー → 実行エージェント",
   "ui.reviewer_manager_bba0652d": "レビュー担当者 → マネージャー",
