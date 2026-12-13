@@ -26,6 +26,8 @@ contextBridge.exposeInMainWorld("taskboard", {
   taskRunHistory: id => ipcRenderer.invoke("board:taskRunHistory", id),
   stageRunHistory: id => ipcRenderer.invoke("board:stageRunHistory", id),
   reviewerChat: (id, before) => ipcRenderer.invoke("board:reviewerChat", id, before),
+  saveReviewerCommandOutput: (id, attempt, position) =>
+    ipcRenderer.invoke("board:saveReviewerCommandOutput", id, attempt, position),
   boardQueue: (project, action, id, draft, goal, files, reviewModeQuestionId, quotedReferences) =>
     ipcRenderer.invoke("board:queue", project, action, id, draft, goal, files, reviewModeQuestionId, quotedReferences),
   boardGoal: (kind, objective) => ipcRenderer.invoke("board:goal", kind, objective),

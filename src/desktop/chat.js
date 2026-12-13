@@ -593,6 +593,22 @@ function renderRunActivity(container, items, completed = false, durationMs, task
     const appendOutput = () => {
       if (command) detail.insertBefore(element("pre", command, "chat-run-command"), original);
       detail.insertBefore(element("pre", () => item.text || t("ui.no_output_868de65b"), "chat-run-output"), original);
+      if (context?.reviewerAttempt && item.reviewerOutputPosition !== undefined) {
+        const save = button(() => t("work.save_command_output"), async () => {
+          save.disabled = true;
+          try {
+            const result = await api.saveReviewerCommandOutput(taskId, context.reviewerAttempt, item.reviewerOutputPosition);
+            if (!result.ok) {
+              notice(boardError(result.error));
+            }
+          } catch (error) {
+            notice(error.message);
+          } finally {
+            save.disabled = false;
+          }
+        }, "quiet");
+        detail.insertBefore(save, original);
+      }
       if (original) {
         const source = element("pre", item.title);
         if (workTimeline) source.dataset.chatAnchor = original.dataset.item + "/text";
@@ -1838,6 +1854,7 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
           taskId: task.id,
           taskWork: true,
           reviewer: true,
+          reviewerAttempt: key,
           workAuthor: () => t("ui.reviewer_50c42665") + " · #" + order,
           taskRunImages,
         });

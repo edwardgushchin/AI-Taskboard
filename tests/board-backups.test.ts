@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -15,7 +15,7 @@ import { BackupService } from "../src/desktop/backup-service.ts";
 import { backupHour, backupLifetime, createBackup, restoreBackup, verifyBackup } from "../src/desktop/board-backups.ts";
 import { archiveAcceptedCodexChats } from "../src/desktop/codex-task-archive.ts";
 import { managerUnread, readManagerHistory, saveManagerHistory } from "../src/desktop/manager-history.ts";
-import { readReviewerChat, withReviewerChat } from "../src/desktop/reviewer-chat.ts";
+import { readReviewerChat, readReviewerCommandOutput, withReviewerChat } from "../src/desktop/reviewer-chat.ts";
 import { reclaimReviewerChats, reclaimScratchDirectory } from "../src/desktop/reviewer-chat-reclaim.ts";
 import { compactStageRunHistory } from "../src/desktop/stage-run-compaction.ts";
 import { readStageRunHistory, stageRunJournal } from "../src/desktop/stage-run-history.ts";
@@ -110,7 +110,7 @@ test("backups restore an archived review before and after unattended compaction"
   const reviewItem = { id: "check", type: "commandExecution", title: "Review check",
     text: "Output retained after compaction\n".repeat(16 * 1024), status: "completed" };
   await withReviewerChat(project, archived.id, () => {}, async publish => {
-    publish([{ ...reviewItem, status: "inProgress", text: "x".repeat(8 * 1024 * 1024) }]);
+    publish([{ ...reviewItem, status: "inProgress", text: randomBytes(8 * 1024 * 1024).toString("base64") }]);
     t.mock.timers.tick(250);
     publish([reviewItem]);
     t.mock.timers.tick(250);
@@ -142,7 +142,8 @@ test("backups restore an archived review before and after unattended compaction"
     assert.equal(existsSync(join(restored, scratch)), false);
     assert.equal(readTask(new BoardStore(locateBoard(restored)), archived.id).status, "done");
     const history = readReviewerChat(restored, archived.id);
-    assert.deepEqual(history.map(attempt => attempt.items), [[reviewItem]]);
+    assert.equal(history[0].items[0].reviewerOutputPosition, 0);
+    assert.equal(readReviewerCommandOutput(restored, archived.id, history[0].id, 0), reviewItem.text);
     assert.deepEqual(history, readReviewerChat(project, archived.id));
   }
   t.diagnostic(JSON.stringify({ archivedBackup: { initialBytes, compactedBytes, restored: 2 } }));

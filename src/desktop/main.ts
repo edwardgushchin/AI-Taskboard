@@ -95,7 +95,7 @@ import { draftManagerQuestion, draftManagerReply, linkedDraftManagerReply, match
 import { readReviewReports, saveReviewReports } from "./review-history.ts";
 import { routingRetryDelayMs } from "./codex-routing-retry.ts";
 import { reviewDecisionSequence } from "../cli/expert-team.ts";
-import { readReviewerChatPage, reviewerActivity, withReviewerChat } from "./reviewer-chat.ts";
+import { readReviewerChatPage, readReviewerCommandOutput, reviewerActivity, withReviewerChat } from "./reviewer-chat.ts";
 import { reclaimReviewerChats } from "./reviewer-chat-reclaim.ts";
 import { readStageRunHistory } from "./stage-run-history.ts";
 import { compactStageRunHistory } from "./stage-run-compaction.ts";
@@ -4523,6 +4523,25 @@ ipcMain.handle("board:reviewerChat", (event, id: unknown, before: unknown) => {
   try {
     if (before !== undefined && typeof before !== "string") return cliFailure("INVALID_INPUT", t("errors.f6cce3ef8b13aaf9"));
     return { ok: true, data: readReviewerChatPage(project, id, before) };
+  } catch (error) {
+    return cliFailure("REVIEWER_CHAT_FAILED", (error as Error).message);
+  }
+});
+
+ipcMain.handle("board:saveReviewerCommandOutput", async (event, id: unknown, attempt: unknown, position: unknown) => {
+  const { project, window } = stateOf(event);
+  if (!project || typeof id !== "string" || !taskIdPattern.test(id) ||
+      typeof attempt !== "string" || !attempt || attempt.length > 256 ||
+      typeof position !== "number" || !Number.isSafeInteger(position) || position < 0) {
+    return cliFailure("INVALID_INPUT", t("errors.f6cce3ef8b13aaf9"));
+  }
+  try {
+    const result = await dialog.showSaveDialog(window, { defaultPath: id + "-command-output.txt" });
+    if (result.canceled || !result.filePath) {
+      return { ok: true, data: null };
+    }
+    await writeFile(result.filePath, readReviewerCommandOutput(project, id, attempt, position), "utf8");
+    return { ok: true, data: null };
   } catch (error) {
     return cliFailure("REVIEWER_CHAT_FAILED", (error as Error).message);
   }

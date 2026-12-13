@@ -882,6 +882,7 @@
   "ui.generated_image_07d5dbeb": "Generated image",
   "ui.tasks_started_50af3215": "Tasks started",
   "ui.no_output_868de65b": "No output.",
+  "work.save_command_output": "Save full output…",
   "ui.original_command_40a5f550": "Original command",
   "ui.manager_executor_31a479f6": "Manager → Executor",
   "ui.reviewer_manager_bba0652d": "Reviewer → Manager",
