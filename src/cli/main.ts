@@ -1515,10 +1515,17 @@ function run(
   }
   let updated = changeTask(task, command, discussionReturn ? { ...input, actor: "agent" } : input);
   if (command === "block" && input.providerDiscovery !== undefined) {
-    const { method, reason, attempt } = object(input.providerDiscovery);
+    const { method, stage, code, reason, attempt } = object(input.providerDiscovery);
+    if (stage !== undefined && stage !== "request" && stage !== "pagination" && stage !== "verification") {
+      throw new TaskboardError("INVALID_INPUT", "Invalid provider discovery stage.");
+    }
+    if (code !== undefined && !(typeof code === "number" && Number.isSafeInteger(code)) &&
+        !(typeof code === "string" && /^[A-Z][A-Z_]{0,39}$/.test(code))) {
+      throw new TaskboardError("INVALID_INPUT", "Invalid provider discovery code.");
+    }
     if (method !== "mcpServerStatus/list" || typeof reason !== "string" || !reason.trim() || reason.length > 160 ||
         (attempt !== 1 && attempt !== 2)) throw new TaskboardError("INVALID_INPUT", "Invalid provider discovery diagnostic.");
-    updated.history.at(-1)!.providerDiscovery = { method, reason, attempt };
+    updated.history.at(-1)!.providerDiscovery = { method, stage, code, reason, attempt };
   }
   if (command === "approve" && !hasDraftConfirmation(task)) {
     throw new TaskboardError("DRAFT_DISCUSSION_REQUIRED", "The agent must confirm the current draft before approval.");

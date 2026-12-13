@@ -9641,7 +9641,7 @@ async function launchTask(project: string, id: string, revisionRequest?: { input
   } catch (error) {
     const launchError = error as { code?: string; turnStartRejected?: true; details?: unknown };
     const { code } = launchError;
-    const providerDiscovery = (code === "PROVIDER_TOOLS_UNAVAILABLE" || code === preflightTimeoutCode
+    const providerDiscovery = (code === "PROVIDER_TOOLS_UNAVAILABLE" || code === "TOOL_UNAVAILABLE" || code === preflightTimeoutCode
       ? launchError.details : undefined) ?? writeProbeRetry?.providerDiscovery;
     turnStartRejected = launchError.turnStartRejected === true;
     turnStartUnconfirmed = code === "CODEX_START_UNCONFIRMED";

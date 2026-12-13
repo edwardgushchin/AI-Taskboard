@@ -1520,6 +1520,16 @@ async function codexLaunchFixture(t: TestContext) {
     '  } else if (method === "config/read") {',
     '    result = { config: { mcp_servers: { ai_taskboard: { url: "http://127.0.0.1/mcp" } } } };',
     '  } else if (method === "mcpServerStatus/list") {',
+    '    if (outcome === "discovery-protocol") {',
+    '      send({ id, error: { code: -32602, message: "Bearer TOKEN_SECRET", data: { config: "CONFIG_SECRET" } } });',
+    '      return;',
+    '    }',
+    '    if (outcome === "discovery-cursor" || outcome === "discovery-missing") {',
+    '      const repeat = outcome === "discovery-cursor";',
+    '      const tools = repeat ? { task_spawn_child: {} } : { worklog_record: {} };',
+    '      send({ id, result: { data: [{ name: "ai_taskboard", tools }], nextCursor: repeat ? "TOKEN_SECRET" : null } });',
+    '      return;',
+    '    }',
     '    if (outcome === "discovery-overload-then-silent") {',
     '      if (requests.filter(request => request.method === method).length === 1) {',
     '        send({ id, error: { code: -32001, message: "private provider diagnostic" } });',
@@ -1859,7 +1869,7 @@ test("the executor startup deadline distinguishes preflight calls from an unconf
       }
       if (discoveryAttempt !== undefined) {
         const details = (error as NodeJS.ErrnoException & { details?: unknown }).details;
-        const expected = { method, reason: "executor startup deadline expired", attempt: discoveryAttempt };
+        const expected = { method, stage: "request", code: "CODEX_PREFLIGHT_TIMEOUT", reason: "executor startup deadline expired", attempt: discoveryAttempt };
         assert.deepEqual(details, expected);
         const draft = await callCli<Task>(folder, ["create"], plannedDraft({ title: "Discovery deadline " + discoveryAttempt }));
         assert.ok(draft.ok);
@@ -2108,6 +2118,29 @@ test("a rejected write probe cleans its own failed directory and preserves pre-e
   }
 });
 
+for (const [outcome, stage, code, reason, attempt, pages] of [
+  ["discovery-protocol", "request", -32602, "request rejected (RPC -32602)", 1, 1],
+  ["discovery-cursor", "pagination", "INVALID_PAGE", "repeated pagination cursor", 1, 2],
+  ["discovery-missing", "verification", "MISSING_TOOL", "Required ai_taskboard tools did not initialize (task_spawn_child).", 1, 1],
+  ["wait:mcpServerStatus/list", "request", "ETIMEDOUT", "provider request timed out", 2, 2],
+] as const) {
+  test("executor discovery stops before turn/start for " + outcome, async t => {
+    const { folder, worktree, capture, task, client } = await codexLaunchFixture(t);
+    const scheduled = { ...task, schedule: { everyMinutes: 5, nextAt: "2020-01-01T00:00:00Z" } };
+    const launch = startCodexRun(client(outcome), folder, worktree, scheduled);
+    const error = await launch.then(() => assert.fail("Expected discovery failure"),
+      (failure: Error & { code: string; details: unknown }) => failure);
+    const { requests } = JSON.parse(readFileSync(capture, "utf8")) as { requests: { method: string }[] };
+    const method = "mcpServerStatus/list";
+    assert.equal(requests.filter(request => request.method === method).length, pages);
+    assert.ok(!requests.some(request => request.method === "turn/start"));
+    assert.equal(error.code, "PROVIDER_TOOLS_UNAVAILABLE");
+    assert.deepEqual(error.details, { method, stage, code, reason, attempt });
+    assert.ok(error.message.includes(reason));
+    assert.doesNotMatch(error.message + JSON.stringify(error), /TOKEN_SECRET|CONFIG_SECRET|mcp_servers/);
+  });
+}
+
 test("executor discovery recovers in the linked thread before dispatching a single turn", async t => {
   const { folder, worktree, capture, thread, task, client } = await codexLaunchFixture(t);
   for (const outcome of ["discovery-overload", "discovery-busy"]) {
@@ -2126,7 +2159,7 @@ test("executor discovery recovers in the linked thread before dispatching a sing
       const saved = await callCli<Task>(folder, ["show", draft.data.id]);
       assert.ok(saved.ok);
       assert.deepEqual(saved.data.history.at(-1)?.providerDiscovery, {
-        method: "mcpServerStatus/list", reason: "server overloaded (RPC -32001)", attempt: 2,
+        method: "mcpServerStatus/list", stage: "request", code: -32001, reason: "server overloaded (RPC -32001)", attempt: 2,
       });
     } else assert.equal(await (await launch).completion, undefined);
     const { requests } = JSON.parse(readFileSync(capture, "utf8")) as { requests: { method: string; params: { threadId?: string } }[] };

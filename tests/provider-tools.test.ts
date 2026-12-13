@@ -142,7 +142,16 @@ test("a discovery retry discards partial pages and cancellation stops the retry"
         "required tool": /Required ai_taskboard tools.*worklog_record/,
         grant: /did not confirm docs\/read/,
       };
-      await assert.rejects(check, errors[lost]);
+      await assert.rejects(check, error => {
+        assert.ok(error instanceof Error);
+        assert.match(error.message, errors[lost]);
+        assert.ok("details" in error);
+        assert.partialDeepStrictEqual(error.details, {
+          method: "mcpServerStatus/list", stage: "verification", attempt: 2,
+          code: lost === "board" ? "BOARD_UNAVAILABLE" : "MISSING_TOOL",
+        });
+        return true;
+      });
     }
     assert.equal(requests.length, 3);
     assert.deepEqual(requests[0], requests[2]);
