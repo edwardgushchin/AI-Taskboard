@@ -256,6 +256,15 @@ test("Windows executor startup observes cancellation during the job launcher spa
 }, async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "taskboard-executor-start-abort-")));
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5 }));
+  const previousCeiling = process.env.GIT_CEILING_DIRECTORIES;
+  process.env.GIT_CEILING_DIRECTORIES = realpathSync(tmpdir());
+  t.after(() => {
+    if (previousCeiling === undefined) {
+      delete process.env.GIT_CEILING_DIRECTORIES;
+    } else {
+      process.env.GIT_CEILING_DIRECTORIES = previousCeiling;
+    }
+  });
   const location = { root, directory: join(root, ".tasks"), repository: null };
   initializeBoard(location, () => {});
   const temporary = join(root, "temp");
@@ -273,12 +282,17 @@ test("Windows executor startup observes cancellation during the job launcher spa
   const task = { ...createTask("T-0001", { actor: "user", title: "Cancelled startup" }), workingDirectory: root, fullAccess: true };
   const reason = new Error("Project closed during executor startup");
   let controller = new AbortController();
-  let launches = 0;
+  const launches: { closed: boolean; writes: () => number }[] = [];
   const originalSpawn = childProcess.spawn;
   const intercepted = t.mock.method(childProcess, "spawn", ((file: string, args: string[], options: SpawnOptions) => {
     const child = originalSpawn(file, args, options);
     if (options?.env?.TASKBOARD_EXECUTOR_JOB_PROBE === "0") {
-      launches++;
+      const write = t.mock.method(child.stdin!, "write");
+      const launch = { closed: false, writes: () => write.mock.callCount() };
+      launches.push(launch);
+      child.once("close", () => {
+        launch.closed = true;
+      });
       controller.abort(reason);
     }
     return child;
@@ -289,10 +303,12 @@ test("Windows executor startup observes cancellation during the job launcher spa
       controller = new AbortController();
       await assert.rejects(startCodexRun({ path: process.execPath, args: [provider], version: "test", env: process.env },
         root, root, task, undefined, undefined, controller.signal), error => error === reason);
+      assert.equal(launches.length, cycle + 1);
+      assert.equal(launches[cycle].writes(), 0, "unexpected RPC after cancellation");
+      assert.equal(launches[cycle].closed, true);
       assert.deepEqual(readdirSync(temporary), []);
       assert.equal(runtimeEntries(root).some(entry => entry.kind === "provider"), false);
     }
-    assert.equal(launches, 2);
   } finally {
     intercepted.mock.restore();
     syncBuiltinESMExports();
