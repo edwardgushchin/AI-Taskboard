@@ -2686,7 +2686,7 @@ const autoBoards = new WeakMap<BoardWatch, {
   running: boolean; milestonesAt: number; dates: Map<number, string | null>; milestonesError?: string;
   idle?: { version: string; snapshotRevision: number | undefined; until: number };
   launches: Map<string, string | undefined>; integrations: Map<string, number>; notices: Set<string>;
-  integrationSnapshot?: number;
+  cleanupSnapshot?: number;
   pausedReviews: Map<string, string>;
   approvalRetries: Map<string, number>;
   draftQuestionRetries: Map<string, number>;
@@ -2790,7 +2790,8 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
         !agentSlots.entries(project).some(entry => entry.kind === "queue") &&
         !pendingReviewApprovals(watch.board).length &&
         !watch.board.managerInbox?.some(message => message.draftQuestion));
-  const needsCleanup = queue.integrations.size > 0 && queue.integrationSnapshot !== watch.snapshotRevision;
+  const needsCleanup = (queue.launches.size > 0 || queue.integrations.size > 0) &&
+    queue.cleanupSnapshot !== watch.snapshotRevision;
   if (inactive && !needsCleanup) return;
   const hardPauseAtStart = Boolean(turnsPaused(watch.board.settings));
   const pausedAtStart = Boolean(quotaWait) || hardPauseAtStart || quotaPlanPaused(now);
@@ -2857,7 +2858,7 @@ function scheduleAutoBoard(watch: BoardWatch, now = Date.now()) {
           if (!currentReviews.has(attempt)) queue.integrations.delete(attempt);
         }
       }
-      queue.integrationSnapshot = snapshotRevision;
+      queue.cleanupSnapshot = snapshotRevision;
       if (cleanupOnly || isManual(board.settings)) return;
       const controls = board.settings.autoMode ? board.settings.autoQueue : undefined;
       if (!hardPause && board.settings.autoMode) restoreMissingExecutorContinuations(board);
