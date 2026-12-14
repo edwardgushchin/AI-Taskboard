@@ -74,3 +74,41 @@ export async function lock(path: string) {
     $h.Dispose()
   `], { BOARD_TEST_FILE: path });
 }
+
+export function interruptedChild(profile: string, root: string, phase: string) {
+  return childReady(process.execPath, ["--input-type=module", "-e", `
+    import fs from "node:fs/promises";
+    import { syncBuiltinESMExports } from "node:module";
+    import { createAttachmentScratch } from ${JSON.stringify(moduleUrl)};
+    const phase = process.env.PHASE;
+    function stop(result) {
+      console.log(result);
+      setInterval(() => {}, 60_000);
+      return new Promise(() => {});
+    }
+    const open = fs.open;
+    fs.open = async (...args) => {
+      if (phase === "open") return stop(phase);
+      const file = await open(...args);
+      const write = file.writeFile.bind(file);
+      let count = 0;
+      file.writeFile = async data => {
+        count++;
+        if (count === (phase === "prefix" ? 1 : 2)) {
+          await write(data.slice(0, 4));
+          if (phase === "full") throw Object.assign(new Error(), { code: "ENOSPC" });
+          return stop(phase);
+        }
+        await write(data);
+      };
+      return file;
+    };
+    syncBuiltinESMExports();
+    try {
+      await createAttachmentScratch(process.env.BOARD_TEST_PROFILE, "chat");
+      stop("unexpected success");
+    } catch (error) {
+      stop(error.code);
+    }
+  `], { ...scratchEnv(profile, root), PHASE: phase });
+}

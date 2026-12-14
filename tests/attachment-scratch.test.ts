@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { test } from "node:test";
-import { fixture, lock, recoverInTemp, stagedChild } from "./attachment-scratch-fixture.ts";
+import { fixture, interruptedChild, lock, recoverInTemp, stagedChild } from "./attachment-scratch-fixture.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { createAttachmentScratch, recoverAttachmentScratch, removeAttachmentScratch } from "../src/desktop/attachment-scratch.ts";
 
@@ -91,3 +91,76 @@ test("a locked attachment is retried and its receipt survives until cleanup succ
     t.diagnostic(`Cycle ${cycle}: directory and receipt removed after unlock`);
   }
 });
+
+for (const phase of ["open", "prefix", "identity", "full"]) {
+  test("interrupted registration: " + phase, async t => {
+    const { profile, root } = await fixture(t);
+    const registry = join(profile, "attachment-scratch");
+    const live = await stagedChild(profile, root);
+    try {
+      for (let cycle = 1; cycle <= 2; cycle++) {
+        const owner = await interruptedChild(profile, root, phase);
+        try {
+          if (phase === "identity") {
+            await recoverAttachmentScratch(profile);
+            assert.equal((await readdir(registry)).length, 2);
+            assert.equal((await readdir(root)).length, 3);
+          }
+        } finally {
+          await owner.kill();
+        }
+        assert.equal(owner.ready, phase === "full" ? "ENOSPC" : phase);
+        if (phase === "full") {
+          assert.deepEqual(await readdir(registry), [basename(live.ready)]);
+          assert.equal((await readdir(root)).length, 2);
+        }
+        await recoverInTemp(profile, root);
+        assert.deepEqual((await readdir(root)).sort(), [basename(live.ready), "profile"]);
+        assert.deepEqual(await readdir(registry), [basename(live.ready)]);
+        assert.deepEqual(await readFile(join(live.ready, "0.png")), Buffer.alloc(4096));
+        t.diagnostic(phase + " cycle " + cycle + " dead dirs/receipts/bytes 0/0/0, live 1/1/4096");
+      }
+    } finally {
+      await live.kill();
+    }
+    await recoverAttachmentScratch(profile);
+  });
+}
+
+test("an incomplete receipt cannot authorize recursive deletion", async t => {
+  const { profile, root } = await fixture(t);
+  const owner = await interruptedChild(profile, root, "identity");
+  await owner.kill();
+  assert.equal(owner.ready, "identity");
+  const [name] = await readdir(join(profile, "attachment-scratch"));
+  const file = join(root, name, "source.png");
+  await writeFile(file, "keep");
+  await recoverAttachmentScratch(profile);
+  assert.equal(await readFile(file, "utf8"), "keep");
+});
+
+for (const copyMarker of [false, true]) {
+  const scenario = copyMarker ? "a replacement with a copied marker" : "an empty replacement directory";
+  test("an incomplete receipt preserves " + scenario, async t => {
+    const { profile, root } = await fixture(t);
+    const owner = await interruptedChild(profile, root, "identity");
+    await owner.kill();
+    assert.equal(owner.ready, "identity");
+    const registry = join(profile, "attachment-scratch");
+    const [name] = await readdir(registry);
+    const path = join(root, name);
+    const original = join(root, "original");
+    await rename(path, original);
+    await mkdir(path);
+    const [marker] = await readdir(original);
+    if (copyMarker) {
+      await mkdir(join(path, marker));
+    }
+    const replacement = await stat(path, { bigint: true });
+    await recoverInTemp(profile, root);
+    assert.equal((await stat(path, { bigint: true })).ino, replacement.ino);
+    assert.deepEqual(await readdir(path), copyMarker ? [marker] : []);
+    assert.deepEqual(await readdir(original), [marker]);
+    assert.deepEqual(await readdir(registry), []);
+  });
+}
