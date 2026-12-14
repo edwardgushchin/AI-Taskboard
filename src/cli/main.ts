@@ -40,7 +40,8 @@ import type { ReviewDecisionTiming } from "./token-usage.ts";
 import { projectUsage } from "./project-usage.ts";
 import { managerUsage } from "./manager-usage.ts";
 import { dependencyStatus, unfinishedDependencies, validateDependencies } from "./dependencies.ts";
-import { checkoutTaskWorktree, cleanTaskWorktree, finishTaskStart, hasPending, inspectCleanup, prepareTaskStart, taskWithCurrentWorktree } from "./worktree.ts";
+import { buildWorktree, checkoutTaskWorktree, cleanTaskWorktree, finishTaskStart, hasPending, inspectCleanup, prepareTaskStart, taskWithCurrentWorktree } from "./worktree.ts";
+import { prepareBuild } from "./build-output.ts";
 import { hasMultipleReviewSubmissions, openReviewArtifact, readReviewArtifact, reviewArtifactFiles } from "./artifacts.ts";
 import { readTaskDetails } from "./task-details.ts";
 import { acknowledgeTaskMessages, currentReviewApproval, draftDependencyDecision, draftDependencyRequest, draftManagerQuestion, draftManagerReply, managerInbox, matchesDraftDependency, pendingDraftDependency, sendTaskMessage, taskMessages, taskNoticeHistory, taskQuestionAudience } from "./task-messages.ts";
@@ -66,7 +67,7 @@ const taskActions = new Set(["approve", "return-to-draft", "request-changes", "c
 const help = [
   "Usage: ai-taskboard [--project PATH] [--json] COMMAND [TASK-ID] [--stdin]",
   "Commands: init, list, show, create, update, comment, approve, return-to-draft, start, progress,",
-  "          pause, block, resume, unblock, preview, submit, review, accept, restore-changes, request-changes, cancel, cleanup, cleanup-status, settings, watch, doctor",
+  "          pause, block, resume, unblock, build, preview, submit, review, accept, restore-changes, request-changes, cancel, cleanup, cleanup-status, settings, watch, doctor",
   "          auto-queue (read controls), auto-queue --stdin (revision, paused, order, hold, release, replaceHold)",
   "          restart [--profile ABSOLUTE_PATH] (restart all open boards in the running desktop profile)",
   "            Success returns the ready desktop PID. Errors: DESKTOP_RESTART_UNAVAILABLE,",
@@ -2010,6 +2011,24 @@ async function main() {
         } else if (command === "start") {
           if (!id) throw new TaskboardError("INVALID_INPUT", "Supply a task ID.");
           data = startTask(location, id, input, values.compact === true);
+        } else if (command === "build") {
+          if (!id) throw new TaskboardError("INVALID_INPUT", "Supply a task ID.");
+          const build = withTaskStartLock(location, id, () => {
+            const { path, gitDir } = onBoard(location, store => buildWorktree(store, store.card(id)));
+            const release = registerRuntime(location.root, { kind: "task", task: id });
+            if (!release) throw new TaskboardError("CHAT_BUSY", "The task has an active draft operation.");
+            try {
+              return { run: prepareBuild(path, gitDir, input), release };
+            } catch (error) {
+              release();
+              throw error;
+            }
+          });
+          try {
+            data = await build.run();
+          } finally {
+            build.release();
+          }
         } else if (command === "cancel") {
           if (!id) throw new TaskboardError("INVALID_INPUT", "Supply a task ID.");
           const { store, task } = onBoard(location, (store, lockWaitMs) => ({
