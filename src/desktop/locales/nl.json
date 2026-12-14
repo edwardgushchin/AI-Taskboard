@@ -1645,6 +1645,8 @@
   "work.stage_result_unconfirmed": "Resultaat niet bevestigd",
   "work.stage_result_details": "Technische details",
   "work.review_history_incomplete": "Een deel van de gebeurtenissen van deze beoordelingspoging is verloren gegaan. Het logboek toont de bewaarde vermeldingen.",
+  "work.review_findings_label": "Bevindingen",
+  "work.review_evidence": "Bewijs per criterium",
   "work.review_started": "Reviews begonnen",
   "work.review_finished": "Recensie voltooid",
   "work.review_failed": "Recensie mislukt",

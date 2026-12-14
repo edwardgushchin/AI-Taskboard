@@ -1645,6 +1645,8 @@
   "work.stage_result_unconfirmed": "Résultat non confirmé",
   "work.stage_result_details": "Détails techniques",
   "work.review_history_incomplete": "Certains événements de cette tentative de revue ont été perdus. Le journal affiche les entrées conservées.",
+  "work.review_findings_label": "Observations",
+  "work.review_evidence": "Justificatifs par critère",
   "work.review_started": "La révision commence",
   "work.review_finished": "La révision est terminée",
   "work.review_failed": "La révision échoue",

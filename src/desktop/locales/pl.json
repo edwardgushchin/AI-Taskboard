@@ -1661,6 +1661,8 @@
   "work.stage_result_unconfirmed": "Wynik niepotwierdzony",
   "work.stage_result_details": "Szczegóły techniczne",
   "work.review_history_incomplete": "Część zdarzeń z tej próby recenzji została utracona. Dziennik pokazuje zachowane wpisy.",
+  "work.review_findings_label": "Uwagi",
+  "work.review_evidence": "Dowody według kryteriów",
   "work.review_started": "Recenzja rozpoczęła się",
   "work.review_finished": "Przegląd zakończony",
   "work.review_failed": "Recenzja nie powiodła się",
