@@ -1,9 +1,10 @@
-import { lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rm, rmdir, unlink } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, readFile, realpath, rm, rmdir, unlink } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
-const scratchName = /^ai-taskboard-(?:chat|orchestrator)-[a-zA-Z0-9]{6}$/;
+const scratchName = /^ai-taskboard-(?:chat|orchestrator)-(?:[a-zA-Z0-9]{6}|([1-9]\d*)-[a-f0-9]{32})$/;
 const records = (profile: string) => join(profile, "attachment-scratch");
 const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
 
@@ -15,22 +16,27 @@ async function identity(directory: string) {
 export async function createAttachmentScratch(profile: string, kind: "chat" | "orchestrator", root = tmpdir()) {
   const parent = await realpath(root);
   await mkdir(records(profile), { recursive: true, mode: 0o700 });
-  const directory = await mkdtemp(join(parent, "ai-taskboard-" + kind + "-"));
+  const name = "ai-taskboard-" + kind + "-" + process.pid + "-" + randomBytes(16).toString("hex");
+  const directory = join(parent, name);
+  const receipt = join(records(profile), name);
+  const file = await open(receipt, "wx", 0o600);
+  let created = false;
   try {
-    const id = await identity(directory);
-    if (!id) throw new Error("Could not identify the temporary attachment directory.");
-    const receipt = join(records(profile), basename(directory));
-    const file = await open(receipt, "wx", 0o600);
     try {
-      try { await file.writeFile(JSON.stringify({ parent, id, pid: process.pid })); }
-      finally { await file.close(); }
-    } catch (error) {
-      await unlink(receipt);
-      throw error;
+      // The newline commits the parent before mkdir. Only a complete JSON object authorizes recursive cleanup.
+      await file.writeFile('{"parent":' + JSON.stringify(parent) + '\n');
+      await mkdir(directory, { mode: 0o700 });
+      created = true;
+      const id = await identity(directory);
+      if (!id) throw new Error("Could not identify the temporary attachment directory.");
+      await file.writeFile("," + JSON.stringify({ id, pid: process.pid }).slice(1));
+    } finally {
+      await file.close();
     }
     return directory;
   } catch (error) {
-    await rmdir(directory);
+    if (created) await rmdir(directory);
+    await unlink(receipt);
     throw error;
   }
 }
@@ -43,15 +49,35 @@ function ownerExited(pid: number) {
 }
 
 async function removeRegistered(profile: string, name: string, requestedDirectory?: string) {
-  if (!scratchName.test(name)) return;
+  const match = scratchName.exec(name);
+  if (!match) return;
+  const creator = Number(match[1]);
+  if (match[1] && requestedDirectory === undefined && !ownerExited(creator)) return;
   const receipt = join(records(profile), name);
   try {
     const info = await lstat(receipt);
     if (!info.isFile() || info.size > 4096) return;
-    const { parent, id, pid } = JSON.parse(await readFile(receipt, "utf8"));
+    const data = await readFile(receipt, "utf8");
+    if (match[1] && (!data.includes("\n") || !data.endsWith("}"))) {
+      if (requestedDirectory !== undefined) return;
+      const end = data.indexOf("\n");
+      if (end !== -1) {
+        const { parent } = JSON.parse(data.slice(0, end) + "}");
+        if (typeof parent !== "string" || !isAbsolute(parent) || await realpath(parent) !== parent) return;
+        try {
+          await rmdir(join(parent, name));
+        } catch (error) {
+          if (!missing(error)) throw error;
+        }
+      }
+      await unlink(receipt);
+      return;
+    }
+    const { parent, id, pid } = JSON.parse(data);
+    if (match[1] && creator !== pid) return;
     if (typeof parent !== "string" || !isAbsolute(parent) || typeof id !== "string" ||
         (requestedDirectory === undefined
-          ? id.split("/")[1] === "0" || !ownerExited(pid) || await realpath(parent) !== parent
+          ? id.split("/")[1] === "0" || (!match[1] && !ownerExited(pid)) || await realpath(parent) !== parent
           : parent !== dirname(requestedDirectory) || pid !== process.pid)) return;
     const directory = join(parent, name);
     // A partial removal must keep its receipt. Recheck identity even after a sharing violation.
