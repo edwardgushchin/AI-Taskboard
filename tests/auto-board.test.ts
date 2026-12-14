@@ -1019,6 +1019,59 @@ test("automatic dispatch resumes a paused merge repair when only reviewer capaci
   f.finish("T-0001");
 });
 
+for (const [mode, change] of [
+  ["disabled", "removed"],
+  ["disabled", "revised"],
+  ["disabled", "started"],
+  ["paused", "removed"],
+  ["paused", "revised"],
+  ["paused", "started"],
+]) {
+  test(`launch keys follow fresh snapshots while dispatch is ${mode}: ${change}`, async () => {
+    const f = fixture();
+    f.add("T-0001");
+    const [task] = f.board.tasks;
+    // Simulate a successful launch whose transition is not visible yet.
+    f.afterLaunch(() => {
+      task.status = "ready";
+    });
+    await f.tick();
+    f.finish(task.id);
+    task.status = "ready";
+    task.revision = 1;
+    await f.tick();
+    assert.deepEqual(f.launches, [task.id]);
+    assert.equal(f.launchAttempts(), 1);
+
+    if (mode === "disabled") {
+      f.board.settings.autoMode = false;
+    } else {
+      f.setLimit("exhausted");
+    }
+    f.watch.snapshotRevision = 1;
+    await f.tick();
+    assert.equal(f.launchAttempts(), 1);
+    const reads = f.reads.length;
+    await f.tick();
+    assert.equal(f.reads.length, reads);
+
+    if (change === "removed") {
+      f.board.tasks.pop();
+    } else if (change === "revised") {
+      task.revision++;
+    } else {
+      task.status = "in_progress";
+    }
+    f.watch.snapshotRevision++;
+    f.failList("BOARD_BUSY");
+    await f.tick();
+    assert.equal(f.launchAttempts(), 1);
+    await f.tick();
+    assert.equal(f.launchAttempts(), 0);
+    assert.deepEqual(f.launches, [task.id]);
+  });
+}
+
 test("automatic dispatch releases launch keys after each completed lifecycle", async () => {
   const f = fixture();
   f.add("T-0001");
