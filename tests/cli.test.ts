@@ -4660,7 +4660,18 @@ test("build output cleanup isolates sequential and parallel acceptance cycles", 
     const path = require("node:path");
     const [output, release] = process.argv.slice(1);
     fs.mkdirSync(path.join(output, "bin"));
-    fs.writeFileSync(path.join(output, "bin", "result.bin"), Buffer.alloc(${buildBytes}, 23));
+    const manifest = {};
+    function produce(name, content) {
+      const file = path.join(output, name);
+      fs.writeFileSync(file, content, { flag: "wx" });
+      const s = fs.statSync(file, { bigint: true });
+      manifest[name] = [s.dev, s.ino, s.birthtimeNs, s.size, s.mtimeNs, s.ctimeNs].join(":");
+    }
+    if (release) {
+      produce("bin/edit.txt", "original");
+    }
+    produce("bin/result.bin", Buffer.alloc(${buildBytes}, 23));
+    fs.writeFileSync(process.env.AI_TASKBOARD_BUILD_MANIFEST, JSON.stringify(manifest), { flag: "wx" });
     if (release) {
       const timer = setInterval(() => {
         if (fs.existsSync(release)) clearInterval(timer);
@@ -4783,14 +4794,18 @@ test("build output cleanup isolates sequential and parallel acceptance cycles", 
     assert.equal((await first.closed)[0], 0, JSON.stringify(first.response()));
     await watchCleanup(first.task.id);
     assert.equal(measure(outputSecond), buildBytes);
+    const userFile = join(second.run(), "bin", "user-notes.txt");
+    const edited = join(second.run(), "bin", "edit.txt");
+    writeFileSync(edited, "changed by user");
+    writeFileSync(userFile, "keep handwritten notes");
+    assert.equal(readFileSync(userFile, "utf8"), "keep handwritten notes");
     writeFileSync(second.release, "");
     assert.equal((await second.closed)[0], 0, JSON.stringify(second.response()));
-    const userFile = join(second.run(), "bin", "user-notes.txt");
-    writeFileSync(userFile, "keep handwritten notes");
     assert.deepEqual(cli(root, ["maintain"]).cleaned, []);
     assert.deepEqual([measure(outputFirst), measure(outputSecond)], [0, 0]);
     const residual = status(second.task.id);
     assert.equal(residual.reason, "DIRTY_WORKTREE");
+    assert.equal(readFileSync(edited, "utf8"), "changed by user");
     assert.equal(readFileSync(userFile, "utf8"), "keep handwritten notes");
     assert.equal(readFileSync(join(qa, "keep.txt"), "utf8"), "needed QA");
     assert.match(worklogText(root), /worktree cleanup: worktree removed/);

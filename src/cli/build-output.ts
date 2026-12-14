@@ -10,7 +10,7 @@ const placeholder = "{output}";
 const runName = /^run-[A-Za-z0-9]{6}$/;
 
 type Output = { identity: string; children?: Record<string, Output> };
-type Run = { directory: string; output?: Output };
+type Run = { directory: string; confirmed?: Output };
 
 function outputIdentity(path: string) {
   const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false });
@@ -22,15 +22,21 @@ function outputIdentity(path: string) {
   }
 }
 
-function snapshot(path: string): Output | undefined {
+function snapshot(path: string, manifest: Record<string, unknown>, relative = ""): Output | undefined {
   const entry = outputIdentity(path);
   if (!entry) return undefined;
-  if (!entry.directory) return { identity: entry.identity };
+  if (!entry.directory) {
+    if (Object.hasOwn(manifest, relative) && manifest[relative] === entry.identity) {
+      return { identity: entry.identity };
+    }
+    return undefined;
+  }
   const children: Record<string, Output> = Object.create(null);
   for (const name of readdirSync(path)) {
-    const child = snapshot(join(path, name));
+    const child = snapshot(join(path, name), manifest, relative ? relative + "/" + name : name);
     if (child) children[name] = child;
   }
+  if (relative && !Object.keys(children).length) return undefined;
   return { identity: entry.identity, children };
 }
 
@@ -57,6 +63,7 @@ export function prepareBuild(worktree: string, gitDir: string, input: Record<str
     throw new TaskboardError("BUILD_OUTPUT_UNAVAILABLE", "The filesystem did not identify the build output directory.");
   }
   const record = join(records, basename(path) + ".json");
+  const manifestPath = record + ".manifest";
   const run: Run = { directory: identity.identity };
   try {
     writeJson(record, run);
@@ -68,6 +75,7 @@ export function prepareBuild(worktree: string, gitDir: string, input: Record<str
     const result = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
       const child = spawn(executable, args.map(arg => arg.replaceAll(placeholder, () => path)), {
         cwd: worktree, stdio: ["ignore", process.stderr, process.stderr], windowsHide: true,
+        env: { ...process.env, AI_TASKBOARD_BUILD_MANIFEST: manifestPath },
       });
       child.once("error", reject);
       child.once("close", (code, signal) => resolve({ code, signal }));
@@ -84,11 +92,15 @@ export function prepareBuild(worktree: string, gitDir: string, input: Record<str
     if (!result.signal) {
       directory(join(worktree, ".tasks"));
       directory(area);
-      const output = snapshot(path);
-      if (!output?.children || output.identity !== run.directory) {
+      const manifest = exists(manifestPath) ? readJson(manifestPath) : {};
+      if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+        throw new TaskboardError("INVALID_INPUT", "Expected a build manifest object.");
+      }
+      const confirmed = snapshot(path, manifest as Record<string, unknown>);
+      if (!confirmed?.children || confirmed.identity !== run.directory) {
         throw new TaskboardError("BUILD_OUTPUT_CHANGED", "The build output directory was replaced.");
       }
-      writeJson(record, { ...run, output });
+      writeJson(record, { ...run, confirmed });
     }
     if (result.code !== 0) throw new TaskboardError("BUILD_FAILED", "The build command failed.", result);
     return { path };
@@ -103,10 +115,10 @@ export function cleanBuildOutputs(worktree: string, gitDir: string, accepted: bo
     .map(name => name.endsWith(".json") ? name.slice(0, -5) : "")
     .filter(name => runName.test(name))
     .map(name => ({ name, run: readJson(join(records, name + ".json")) as Run }));
-  if (runs.some(({ run }) => !run.output)) {
+  if (runs.some(({ run }) => !run.confirmed)) {
     throw new TaskboardError("DIRTY_WORKTREE", "A build has no completion record.", { path: worktree });
   }
-  if (!accepted || !runs.some(({ run }) => run.output)) return;
+  if (!accepted || !runs.length) return;
   const area = join(worktree, outputArea);
   if (!exists(area)) return;
   directory(join(worktree, ".tasks"));
@@ -115,8 +127,8 @@ export function cleanBuildOutputs(worktree: string, gitDir: string, accepted: bo
     "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", outputArea,
   ]).split("\0"));
   for (const { name, run } of runs) {
-    if (run.output?.children && run.output.identity === run.directory) {
-      cleanOutput(worktree, outputArea + "/" + name, run.output, ignored);
+    if (run.confirmed?.children && run.confirmed.identity === run.directory) {
+      cleanOutput(worktree, outputArea + "/" + name, run.confirmed, ignored);
     }
   }
 }
