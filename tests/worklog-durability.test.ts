@@ -104,19 +104,45 @@ test("closing the same turn twice keeps a single final Worklog recovery pass", a
   const root = fixture(t);
   const log = boardWorklog(root, "executor", "T-0042", true);
   log.start("thread", "turn-1");
-  assert.ok(log.drain(), "starting a turn must still retry saved entries");
-  log.observe({ method: "turn/completed", params: { threadId: "thread", turn: { id: "turn-1", status: "completed" } } }, "thread");
+  const initialWrite = log.drain();
+  assert.ok(initialWrite, "starting a turn must still retry saved entries");
+  log.observe({
+    method: "turn/completed",
+    params: { threadId: "thread", turn: { id: "turn-1", status: "completed" } },
+  }, "thread");
   const finalWrite = log.drain();
   assert.ok(finalWrite);
+  assert.notEqual(finalWrite, initialWrite);
   log.finish("completed");
   try {
     assert.equal(log.drain(), finalWrite);
   } finally {
     await log.drain();
   }
+  // Entries arriving after the final pass must wait for the next turn.
+  const storage = worklogStorage(root, false);
+  const currentMonth = worklogMonth();
+  const current = { ...delivery, turnId: "current", stamp: currentMonth + "-01 10:00 +00:00" };
+  mkdirSync(join(root, ".tasks", "pending"), { recursive: true });
+  for (const entry of [delivery, current]) {
+    writeFileSync(storage.pendingPath(entry), JSON.stringify(entry));
+  }
+  log.finish();
+  await log.drain();
+  assert.equal(log.drain(), finalWrite);
+  for (const entry of [delivery, current]) {
+    assert.ok(existsSync(storage.pendingPath(entry)));
+  }
+
   log.start("thread", "turn-2");
   assert.notEqual(log.drain(), finalWrite);
   await log.drain();
+  for (const entry of [delivery, current]) {
+    assert.equal(existsSync(storage.pendingPath(entry)), false);
+    const month = entry.stamp.slice(0, 7);
+    const blocks = readWorklogBlocks(join(root, ".tasks", "worklog"), { month, search: "Verified recovery result" });
+    assert.equal(blocks.length, 1, month);
+  }
 });
 
 const mixedDay = "2026-11-15";
