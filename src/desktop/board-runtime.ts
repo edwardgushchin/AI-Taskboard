@@ -17,6 +17,7 @@ export interface RuntimeEntry {
   owner: number;
   kind: "slot" | "provider" | "turn" | "task" | "defaults" | "queue" | "executor-release" | "review-retry";
   role?: keyof AgentLimits;
+  maintenanceTask?: string;
   task?: string;
   operation?: "maintenance" | "acceptanceRepair" | "managerReview" | "mergeRepair";
   pid?: number;
@@ -706,6 +707,10 @@ export function registerRuntime(project: string, value: Omit<RuntimeEntry, "id" 
   accept: (entries: RuntimeEntry[]) => boolean = () => true) {
   const id = randomUUID();
   const accepted = runtimeTransaction(project, entries => {
+    if (value.task && entries.some(entry => entry.kind !== "queue" && (
+      (value.maintenanceTask && value.maintenanceTask === taskWriterId(entry.task)) ||
+      (entry.maintenanceTask && entry.maintenanceTask === taskWriterId(value.task))
+    ))) return false;
     if (value.task && entries.some(entry => entry.kind !== "queue" &&
         (value.task?.startsWith("draft:") || entry.task?.startsWith("draft:")) &&
         taskWriterId(entry.task) === taskWriterId(value.task))) return false;

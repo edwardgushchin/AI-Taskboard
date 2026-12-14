@@ -54,6 +54,9 @@ function boardOperations(entries: RuntimeEntry[], overrides?: Partial<AgentLimit
         const kind = entry.task === "manager:context" ? "goal" : "managerConversation";
         return [{ role: "manager" as const, kind, task }];
       }
+      if (entry.task === "manager:maintenance") {
+        return [{ role: "manager" as const, kind: "maintenance", task: entry.maintenanceTask }];
+      }
       if (entry.task === "manager:background" && !backgroundUsesReviewSlot) {
         const kind = entry.state?.lane === "maintenance" ? "maintenance" : "boardAutomation";
         return [{ role: "manager" as const, kind, task }];
