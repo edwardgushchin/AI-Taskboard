@@ -175,9 +175,10 @@ function fixture(t: TestContext, provider?: typeof import("../src/desktop/codex-
       if (failure) return failure;
     }
     const executable = await fixtureCli();
+    const cliEnv = { ...env, NODE_COMPILE_CACHE: join(dirname(executable), "cache") };
     const execute = () => {
       const result = spawnSync(process.execPath, [executable, "--project", cwd, "--json", ...args,
-        ...(input === undefined ? [] : ["--stdin"])], { env, encoding: "utf8", input: JSON.stringify(input), windowsHide: true });
+        ...(input === undefined ? [] : ["--stdin"])], { env: cliEnv, encoding: "utf8", input: JSON.stringify(input), windowsHide: true });
       assert.ok(result.stdout, result.stderr);
       const reply = JSON.parse(result.stdout);
       if (args[0] === "init" && reply.ok) assert.equal(reply.data.project, project);
@@ -1008,25 +1009,23 @@ describe("acceptance of a converted queue hold dispatches once when a slot opens
       };
       await cli(["init"], { git: false });
       const create = (title: string, dependencies: string[] = []) =>
-        cli(["create"], plannedDraft({ title, criteria: ["Verified"], dependencies }));
+        cli(["create"], plannedDraft({ title, criteria: ["Verified"], dependencies, workingDirectory: f.project }));
       const submit = async (id: string) => {
         const { token } = await cli(["preview", id]);
         return cli(["submit", id], { token, noChanges: true, summary: "Verified result", checks: ["Verified"] });
       };
-      const accept = async (id: string) => {
-        const { revision } = await cli(["show", id, "--compact"]);
+      const accept = async ({ id, revision }: Task) => {
         const done = await cli(["accept", id], { actor: "user", revision });
         assert.equal(done.status, "done");
       };
       const previous = await create("Already accepted input");
       await cli(["approve", previous.id]);
       await cli(["start", previous.id]);
-      await submit(previous.id);
-      await accept(previous.id);
+      await accept(await submit(previous.id));
       const formatter = await create("Formatter correction");
       await cli(["approve", formatter.id]);
       await cli(["start", formatter.id]);
-      await submit(formatter.id);
+      const formatterReview = await submit(formatter.id);
       const dependent = await create("Work waiting for formatter acceptance", [previous.id]);
       const heldForDecision = await create("Work waiting for a separate decision", [formatter.id]);
       const cancelled = await create("Cancelled input");
@@ -1116,7 +1115,7 @@ describe("acceptance of a converted queue hold dispatches once when a slot opens
       await tick();
       assert.deepEqual(launches, []);
       // The second window commits acceptance while the first window still holds its old snapshot.
-      await accept(formatter.id);
+      await accept(formatterReview);
       await tick();
       const eligible = await cli(["show", dependent.id, "--compact"]);
       assert.equal(eligible.status, "ready");
