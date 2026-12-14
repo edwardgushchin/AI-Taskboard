@@ -83,6 +83,10 @@ function cardAttachments(task: Task) {
 function render(task: Task): Element[] {
   const taskChat = runInNewContext(source + "\ntaskChat", {
     IntersectionObserver: class { observe() {} },
+    ResizeObserver: class {
+      observe() {}
+      disconnect() {}
+    },
     hasDraftConfirmation,
     manualBoard: () => false,
     chatViewport: () => ({

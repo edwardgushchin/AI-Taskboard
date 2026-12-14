@@ -1,3 +1,65 @@
+// fit-content uses the unwrapped text. Limit its contribution to the longest
+// rendered line, leaving attachments and timestamps free to set a wider minimum.
+function userMessageWidths(list) {
+  const pending = new Set();
+  let frame;
+  let width = 0;
+  const observer = new ResizeObserver(entries => {
+    const feed = entries.find(entry => entry.target === list);
+    const resized = feed && feed.contentRect.width !== width;
+    if (resized) width = feed.contentRect.width;
+    if (!width) return;
+
+    const messages = resized
+      ? list.querySelectorAll('.chat-entry[data-actor="user"] > .chat-text')
+      : entries.map(entry => entry.target).filter(target => target !== list);
+    if (!messages.length) return;
+    for (const message of messages) {
+      observer.unobserve(message);
+      pending.add(message);
+    }
+    // Writing in the resize callback can trigger another notification for the same row.
+    frame ??= requestAnimationFrame(fit);
+  });
+  function fit() {
+    frame = undefined;
+    for (const message of pending) {
+      message.style.removeProperty("--chat-line-width");
+    }
+    // Batch layout reads between the reset and the final writes.
+    const range = document.createRange();
+    const sizes = new Map();
+    for (const message of pending) {
+      if (!message.matches("p") && message.querySelector(":scope > :not(p)")) continue;
+      const paragraphs = message.matches("p") || !message.children.length ? [message] : message.children;
+      let longest = 0;
+      for (const paragraph of paragraphs) {
+        const left = paragraph.getBoundingClientRect().left;
+        range.selectNodeContents(paragraph);
+        for (const rect of range.getClientRects()) {
+          longest = Math.max(longest, rect.right - left);
+        }
+      }
+      if (longest && longest < message.clientWidth - 1) sizes.set(message, Math.ceil(longest));
+    }
+    for (const [message, size] of sizes) {
+      message.style.setProperty("--chat-line-width", size + "px");
+    }
+    pending.clear();
+  }
+  observer.observe(list);
+  return {
+    observe(message) {
+      observer.observe(message);
+    },
+    disconnect() {
+      observer.disconnect();
+      cancelAnimationFrame(frame);
+      pending.clear();
+    },
+  };
+}
+
 function appendChatTime(entry, at) {
   if (typeof at !== "string" || !at.trim()) return;
   const value = new Date(at);
@@ -1438,6 +1500,7 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
   header.append(tabs);
   area.append(header);
   const list = element("ol", undefined, "chat-log task-dialogue");
+  const messageWidths = userMessageWidths(list);
   bindLocalized(list, "aria-label", () => t("ui.messages_e8e13717"), true);
   list.tabIndex = 0;
   const work = element("ol", undefined, "chat-log task-work");
@@ -1481,6 +1544,7 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
   let pendingViewport = previousWork?.viewport;
   if (!pendingViewport && workHistory.position) pendingViewport = { position: workHistory.position };
   area.disposeWork = () => {
+    messageWidths.disconnect();
     workHistory.position = pendingViewport?.position ?? workViewport.snapshotPosition();
     workViewport.dispose();
     stages.isConnected = undefined;
@@ -1783,8 +1847,10 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
     }
     if (event.text && !(event.action === "attach" && attachments.length)) {
       const text = event.text;
-      entry.append(returned ? reviewerFindings(text, task.id) :
-        chatText(text, { taskId: task.id, coordination, agent: event.action === "chat" && event.actor === "agent" }));
+      const body = returned ? reviewerFindings(text, task.id) :
+        chatText(text, { taskId: task.id, coordination, agent: event.action === "chat" && event.actor === "agent" });
+      entry.append(body);
+      if (event.actor === "user") messageWidths.observe(body);
     }
     appendChatTime(entry, event.at);
     list.append(entry);
@@ -2040,7 +2106,11 @@ function taskChat(task, discussionHandoff, previousWork, questionSequence) {
         }
         row.append(tiles);
       }
-      if (message.text) row.append(chatText(message.text, { taskId: task.id }));
+      if (message.text) {
+        const text = chatText(message.text, { taskId: task.id });
+        row.append(text);
+        messageWidths.observe(text);
+      }
       if (message.error && !message.saved) {
         const retry = button(() => t("task_chat.retry_send"), () => void submit(undefined, message), "quiet");
         retry.disabled = Boolean(draft.saving || draft.stopping);

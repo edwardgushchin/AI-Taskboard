@@ -2686,6 +2686,7 @@ function draftComposer() {
     }
   }
   const log = element("div", undefined, "board-chat-log");
+  const messageWidths = userMessageWidths(log);
   const savedQuestion = element("section", undefined, "chat-entry chat-coordination board-notification-question");
   savedQuestion.hidden = true;
   savedQuestion.tabIndex = -1;
@@ -3499,6 +3500,7 @@ function draftComposer() {
       const message = actor === "agent" ? chatText(text, { agent: true }) : element("p", text, "chat-text");
       if (actor !== "agent") showHexColors(message, true);
       entry.append(message);
+      if (actor === "user") messageWidths.observe(message);
     }
     appendChatTime(entry, at);
     if (insert) log.append(entry);
@@ -3686,6 +3688,7 @@ function draftComposer() {
     clearTimeout(workStatusTimer);
     cancelAnimationFrame(readFrame);
     readObserver.disconnect();
+    messageWidths.disconnect();
     dialogueViewport.dispose();
     workViewport.dispose();
     editor.closeQuestion();
