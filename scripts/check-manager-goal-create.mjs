@@ -48,6 +48,17 @@ function cli(args, input) {
   return reply.data;
 }
 
+function cardLink(id) {
+  // Background updates can advance the draft revision while the board opens.
+  const card = cli(["show", id, "--compact"]);
+  return {
+    id: card.id,
+    title: card.title,
+    goalThreadId: card.goalThreadId,
+    managerGoalId: card.managerGoalId ?? null,
+  };
+}
+
 function readJson(path) {
   return JSON.parse(readFileSync(path, "utf8"));
 }
@@ -298,13 +309,12 @@ async function run() {
     writeFileSync(join(scratch, "conflict-seed.json"), JSON.stringify({
       work: await snapshot("work"),
       chat: await snapshot("chat"),
-      linked: cli(["show", linked.id, "--compact"]),
-      card: cli(["show", cardId, "--compact"]),
+      linked: cardLink(linked.id),
+      card: cardLink(cardId),
       goalId: before.goalId,
       goal: before.goal,
     }));
   } else {
-
     await until(() => evaluate("!document.querySelector('.board-goal-conflict').hidden && " +
       "document.querySelector('.board-goal-conflict').textContent.includes(" + JSON.stringify(independent.objective) + ")"),
     "visible independent goal conflict");
@@ -316,7 +326,7 @@ async function run() {
     assert.deepEqual(dialogue.goalConflict.goal, independent);
     assert.equal(managerGoalState(project)?.iterativeGoalId, seed.goalId);
     assert.deepEqual(readJson(goalsPath)[dialogueThread], independent);
-    assert.deepEqual(cli(["show", readFileSync(join(scratch, "card-id"), "utf8"), "--compact"]), seed.card);
+    assert.deepEqual(cardLink(seed.card.id), seed.card);
     const history = await api("boardHistory", project, null, "chat");
     assert.deepEqual(history.data.goalConflict, independent);
     assert.deepEqual(JSON.parse(JSON.stringify(history.data.turns)), seed.chat);
@@ -324,18 +334,27 @@ async function run() {
     assert.deepEqual(JSON.parse(JSON.stringify(work)), seed.work);
     assert.equal(seed.card.goalThreadId, dialogueThread);
     assert.equal(seed.linked.managerGoalId, saved.goalId);
-    assert.deepEqual(cli(["show", seed.linked.id, "--compact"]), seed.linked);
+    assert.equal(seed.linked.goalThreadId, thread);
+    assert.deepEqual(cardLink(seed.linked.id), seed.linked);
     assert.match(JSON.stringify(history.data.turns), /Создай новую цель/);
     assert.ok(await evaluate("document.querySelector('.board-goal-conflict').getBoundingClientRect().height > 0"));
     await capture("goal-conflict.png");
-    pass("Конфликт виден после отдельного запуска; текст и статус независимой цели, история и карточка сохранены.");
+    pass("При открытии виден конфликт. Тексты и статусы обеих целей, обе истории и связи двух карточек сохранены.");
   }
 
   writeFileSync(join(scratch, "checks.json"), JSON.stringify(reports));
   const sourcePaths = ["src/desktop/main.ts", "src/desktop/codex-chat.ts", "src/desktop/manager-request-context.ts",
     "src/desktop/renderer.js", "src/desktop/chat.js", "scripts/check-manager-goal-create.mjs"];
-  const testedSource = Object.fromEntries(sourcePaths.map(path => [path,
-    { sha256: createHash("sha256").update(readFileSync(join(root, path))).digest("hex"), representation: "worktree bytes" }]));
+  const testedSource = Object.fromEntries(sourcePaths.map(path => {
+    const bytes = readFileSync(join(root, path));
+    const lf = bytes.toString("utf8").replaceAll("\r\n", "\n");
+    return [path, {
+      sha256: createHash("sha256").update(bytes).digest("hex"),
+      representation: "worktree bytes",
+      lfSha256: createHash("sha256").update(lf, "utf8").digest("hex"),
+      lfRepresentation: "UTF-8, CRLF to LF only",
+    }];
+  }));
   writeFileSync(join(artifacts, "report.json"), JSON.stringify({
     scenario: "T-0630",
     electron: process.versions.electron,
@@ -352,7 +371,7 @@ async function run() {
     "Скрытый Electron 1280×800, изолированные доска, профиль и App Server. Рабочие доски и аккаунт Codex не использовались.", "",
     ...reports.map(text => "- PASS: " + text), "",
     "| Windows | Linux | macOS |", "| --- | --- | --- |", "| PASS | Не запускалось | Не запускалось |", "",
-    "SHA-256 исходников и представление worktree bytes записаны в `report.json`.", "",
+    "В `report.json` поле `sha256` относится к байтам рабочей копии. Для сравнения с содержимым Git используйте `lfSha256` после замены CRLF на LF.", "",
   ].join("\n"));
 }
 
