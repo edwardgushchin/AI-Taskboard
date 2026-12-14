@@ -769,7 +769,7 @@ observeActiveRuns(() => {
 });
 
 function publishReviewActivity(project: string) {
-  for (const requests of [boardRequests, boardWorkRequests, backgroundManagerRequests]) {
+  for (const requests of [boardRequests, boardWorkRequests, backgroundManagerRequests, maintenanceRequests]) {
     requests.get(projectIdentity(project))?.publishRun?.();
   }
   for (const { active } of windowStates.values()) {
@@ -899,6 +899,7 @@ function subscribe(project: string, board: Board): BoardWatch {
         boardRequests.get(key)?.settingsChanged?.();
         boardWorkRequests.get(key)?.settingsChanged?.();
         backgroundManagerRequests.get(key)?.settingsChanged?.();
+        maintenanceRequests.get(key)?.settingsChanged?.();
       }
       activitySettingsChanged = watch.board.settings.name !== result.data.settings.name ||
         JSON.stringify(watch.board.settings.taskLimits) !== JSON.stringify(result.data.settings.taskLimits);
@@ -2672,6 +2673,7 @@ const boardGoalResumes = new Map<string, {
   cancelled: boolean;
 }>();
 const boardWorkRequests = new Map<string, ManagerRequest>();
+const maintenanceRequests = new Map<string, ManagerRequest>();
 const backgroundManagerRequests = new Map<string, ManagerRequest>();
 enableSharedRuns();
 const agentSlots = createAgentSlots(true, project => subscriptions.get(project)?.runtime);
@@ -4923,8 +4925,8 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   const blocked = background || goal ? boardBudgetFailure(board.project) : common && dailyBudgetFailure(common);
   if (blocked) return blocked;
   const lane = goal || background ? "work" : "chat";
-  const requests = background ? backgroundManagerRequests : goal ? boardWorkRequests : boardRequests;
-  const context = background ? "manager:background" : goal ? "manager:context" : "manager:dialogue";
+  const requests = cleanupJob ? maintenanceRequests : background ? backgroundManagerRequests : goal ? boardWorkRequests : boardRequests;
+  const context = cleanupJob ? "manager:maintenance" : background ? "manager:background" : goal ? "manager:context" : "manager:dialogue";
   if (files.reduce((total, file) => total + file.bytes.byteLength, 0) > maxAttachmentBytes) {
     return cliFailure("ATTACHMENT_LIMIT", t("ui.attachments_are_limited_to_64_mib_per_task_ae680c16"));
   }
@@ -5001,7 +5003,7 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   if (projectClosing(board.project)) return cliFailure("PROJECT_CLOSING", t("ui.the_project_is_closing_beb637fb"));
   // A listing can observe the writer before it validates the saved queue head.
   const claimWriter = () => agentSlots.claim(board.project, context,
-    lane === "chat" && typeof messageId === "string" ? messageId : undefined);
+    lane === "chat" && typeof messageId === "string" ? messageId : undefined, cleanupJob?.task);
   const runId = randomUUID();
   let writer;
   try {
@@ -5028,9 +5030,9 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
   const signal = operation.controller.signal;
   const managerReviewId = repairTask?.id ?? (expectedReviewMode === "manager" ? reviewIds?.[0] : undefined);
   const managerReviewKey = managerReviewId ? project + "\0" + managerReviewId : undefined;
-  const reviewTask = repairTask?.id ?? (cleanupJob ? (cleanupJob.task ? "review:" + cleanupJob.task : "maintenance:" + cleanupJob.id) : undefined) ??
+  const reviewTask = repairTask?.id ??
     (managerReviewId ? "review:" + managerReviewId : undefined);
-  const operationKind = cleanupJob ? "maintenance" : repairTask ? "acceptanceRepair" : "managerReview";
+  const operationKind = repairTask ? "acceptanceRepair" : "managerReview";
   let repairSlot: ReturnType<typeof reserveAgent>;
   let maintenanceClaimed = false;
   let admitted = false;
@@ -5137,6 +5139,9 @@ async function runBoardRequest(sender: Electron.WebContents, board: Board | unde
       ? reserveAgent(project, "reviewer", reviewTask, undefined, undefined, operationKind) : undefined;
     if (reviewTask && !repairSlot) return taskRunLimit("reviewer");
     if (cleanupJob) {
+      if (restartQuiescing || applicationUpdates.installing || quotaWait) {
+        return cliFailure("MAINTENANCE_BUSY", "Maintenance is paused.");
+      }
       const claim = await callCli<{ claimed: boolean }>(project, ["maintenance"], { action: "claim", id: cleanupJob.id, owner: process.pid });
       maintenanceClaimed = claim.ok && claim.data.claimed;
       signal.throwIfAborted();

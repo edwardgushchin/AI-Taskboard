@@ -140,9 +140,11 @@ export function createAgentSlots(shared = false, snapshot?: (path: string) => Ru
         projects.set(projectIdentity(project), project);
       }
     },
-    claim(project: string, task: string, queuedMessageId?: string) {
-      if (sharedProject) return registerRuntime(sharedProject(project), { kind: "task", task, queuedMessageId },
-        entries => !entries.some(entry => entry.kind !== "queue" && entry.task === task));
+    claim(project: string, task: string, queuedMessageId?: string, maintenanceTask?: string) {
+      if (sharedProject) {
+        return registerRuntime(sharedProject(project), { kind: "task", task, queuedMessageId, maintenanceTask }, entries =>
+          !entries.some(entry => entry.kind !== "queue" && entry.task === task));
+      }
       return Object.assign(() => {}, { id: undefined, run: <T>(callback: () => T) => callback() });
     },
     inherited(project: string) { return sharedProject ? inherited(sharedProject(project)) : limits; },

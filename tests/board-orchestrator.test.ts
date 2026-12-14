@@ -117,7 +117,7 @@ const handlerSource = stripTypeScriptTypes(main.statements.map(node => node.getT
   text.startsWith("function retryBoardReview(") ||
   text.startsWith('ipcMain.handle("board:retryReview",') ||
   text.startsWith("function interruptedForLimit(") || text.startsWith("function dailyBudgetFailure(") ||
-  /^(?:(?:async )?function (?:frame|boardUnread|publishManagerUnread|managerQuestion|publishReviewActivity|isPastedFile|readBoardThread|saveBoardGoal|parseOwnerGoalEdit|addToGoalPoint|goalDirectionTerms|goalDirectionClauses|goalDirectionSubject|namesGoalDirection|contextualGoalEdit|objectiveForGoalDirection|goalIterationAuthority|changeBoardGoal|resumeBoardGoal|boardThreadPath|broadcastBoardChat|prepareBoardAttachments|runBoardRequest|executorBusy|canScheduleAutoReview|reviewTaskPaused|autoReviewTab|availableReviewSlots|reviewAttempt|readyReviews|scheduleAutoReview|reviewSubmission|saveTaskTokenUsage|reserveAgent|scheduleReleaseMaintenance|scheduleAgentWork|continueAcceptance|returnTaskToDraft|scheduleMaintenance|scheduleRecurringTasks|taskRunLimit|readQueuedMessage|queuedFiles|listQueuedMessages)\(|const (?:imageExtensions|imageTypes|boardRequests|boardGoalClears|boardGoalResumes|boardWorkRequests|backgroundManagerRequests|goalReadTool|goalChatTools|goalWorkTools|deferredExecutors|acceptanceWork|maintenanceWork|releaseMaintenance|returningDrafts|reviewOperations|managerReviewOperations|taskOperations|steeringOperations) =|let schedulingAgentWork =|imageTypes\.set\(|ipcMain\.handle\("board:(?:queue|request|stopOrchestrator|answerQuestion|goal|history|readManagerMessages)",)/.test(text)).join("\n"));
+  /^(?:(?:async )?function (?:frame|boardUnread|publishManagerUnread|managerQuestion|publishReviewActivity|isPastedFile|readBoardThread|saveBoardGoal|parseOwnerGoalEdit|addToGoalPoint|goalDirectionTerms|goalDirectionClauses|goalDirectionSubject|namesGoalDirection|contextualGoalEdit|objectiveForGoalDirection|goalIterationAuthority|changeBoardGoal|resumeBoardGoal|boardThreadPath|broadcastBoardChat|prepareBoardAttachments|runBoardRequest|executorBusy|canScheduleAutoReview|reviewTaskPaused|autoReviewTab|availableReviewSlots|reviewAttempt|readyReviews|scheduleAutoReview|reviewSubmission|saveTaskTokenUsage|reserveAgent|scheduleReleaseMaintenance|scheduleAgentWork|continueAcceptance|returnTaskToDraft|scheduleMaintenance|scheduleRecurringTasks|taskRunLimit|readQueuedMessage|queuedFiles|listQueuedMessages)\(|const (?:imageExtensions|imageTypes|boardRequests|boardGoalClears|boardGoalResumes|boardWorkRequests|backgroundManagerRequests|maintenanceRequests|goalReadTool|goalChatTools|goalWorkTools|deferredExecutors|acceptanceWork|maintenanceWork|releaseMaintenance|returningDrafts|reviewOperations|managerReviewOperations|taskOperations|steeringOperations) =|let schedulingAgentWork =|imageTypes\.set\(|ipcMain\.handle\("board:(?:queue|request|stopOrchestrator|answerQuestion|goal|history|readManagerMessages)",)/.test(text)).join("\n"));
 const cliSource = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
 let cliDirectory: string | undefined;
 let cliEntry: Promise<string> | undefined;
@@ -7563,7 +7563,7 @@ test("recurring maintenance skips idle queues and retries a busy external job on
   assert.equal(checks(), 2);
 });
 
-test("private cleanup repair persists, shares reviewer capacity and preserves a done card without a goal", async t => {
+test("private cleanup repair persists, runs independently of reviewer capacity and preserves a done card without a goal", async t => {
   const f = fixture(t);
   f.agentSlots.configure({ ...f.agentSlots.limits, reviewer: 1 });
   const git = (...args: string[]) => {
@@ -7593,14 +7593,43 @@ test("private cleanup repair persists, shares reviewer capacity and preserves a 
   await writeFile(queuePath, JSON.stringify(jobs));
   const { data: pending } = await f.cli(["maintenance"]);
   assert.equal(pending.length, 1);
-  const release = f.agentSlots.acquire(f.project, "reviewer", { reviewer: 1 }, "other-review")!;
-  assert.equal((await f.cleanup(pending[0], async () => assert.fail("Reviewer pool full"))).error.code, "REVIEWER_LIMIT");
-  assert.equal((await f.cli(["maintenance"])).data.length, 1);
+  await f.cli(["settings"], { taskLimits: { reviewer: 1 } });
+  Object.assign(f.agentSlots, createAgentSlots(true));
+  const other = createAgentSlots(true);
+  const review = (id: string) => other.acquire(f.project, "reviewer", { reviewer: 1 }, "review:" + id);
+  const occupied = review(card.id)!;
+  const refused = await f.cleanup(pending[0], async () => assert.fail("Worktree in use"));
+  assert.equal(refused.ok, false);
+  occupied();
+  const release = review("T-0002")!;
+  let entered = false;
+  await f.cleanup(pending[0], async () => {
+    entered = true;
+    assert.equal(review("T-0003"), undefined);
+    f.cancelOperations();
+    throw new Error("Stopped by owner");
+  });
+  assert.equal(entered, true);
+  assert.equal(f.activeOperations(), 0);
+  assert.equal(runtimeEntries(f.project).some(entry => entry.task === "manager:maintenance"), false);
   release();
+  const interrupted = JSON.parse(readFileSync(queuePath, "utf8"));
+  assert.equal(interrupted[0].owner, undefined);
+  assert.equal(interrupted[0].repairAttempts, 1);
+  // A separate crash scenario starts from the original queue with a dead owner.
+  await writeFile(queuePath, JSON.stringify(jobs));
+  f.restartReviewRuntime();
   const result = await f.cleanup(pending[0], async (action, _prompt, _images, id, _context, _waiting, _signal, meta) => {
     assert.equal(id, undefined);
     assert.equal(meta?.role, "reviewer"); assert.equal(meta?.objective, undefined); assert.equal(meta?.resume, false);
-    assert.equal(f.agentSlots.available(f.project, "reviewer", { reviewer: 1 }), 0);
+    assert.equal(other.available(f.project, "reviewer", { reviewer: 1 }), 1);
+    assert.equal(other.claim(f.project, "manager:maintenance"), undefined);
+    assert.equal(review(card.id), undefined);
+    const finish = review("T-0002")!;
+    assert.equal(review("T-0003"), undefined);
+    const entries = runtimeEntries(f.project);
+    assert.equal(entries.find(entry => entry.task === "manager:maintenance")?.maintenanceTask, card.id);
+    finish();
     assert.equal(f.agentSlots.available(f.project, "executor", { executor: 1 }), 1);
     assert.equal((await f.cli(["maintenance"], { action: "claim", id: pending[0].id, owner: process.pid })).data.claimed, false);
     assert.equal(readFileSync(dependency, "utf8"), "known dependency bytes");
@@ -7612,11 +7641,13 @@ test("private cleanup repair persists, shares reviewer capacity and preserves a 
     return { text: "Internal cleanup repaired." };
   });
   assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(f.activeOperations(), 0);
+  assert.equal(runtimeEntries(f.project).some(entry => entry.task === "manager:maintenance"), false);
   assert.deepEqual((await f.cli(["maintenance"])).data, []);
   assert.ok(!existsSync(started.worktree));
   assert.equal((await f.cli(["show", card.id])).data.status, "done");
   assert.equal((await f.cli(["list"])).data.tasks.length, 1);
-  assert.deepEqual(await f.history(), historyBefore);
+  assert.deepEqual(structuredClone(await f.history()), structuredClone(historyBefore));
   assert.equal(f.pendingQuestion(), undefined);
   assert.equal(f.agentSlots.available(f.project, "reviewer", { reviewer: 1 }), 1);
 });
